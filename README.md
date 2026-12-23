@@ -4,6 +4,8 @@ Maho 是一个 C++20 应用程序框架。项目继承 `Maho::FEngineBase`，通
 
 **Phase 2.2 的 Engine 已冻结，覆盖 Core 和 Runtime。** `FEngineBase` 内置 [Runtime/Async](Docs/Async.md)，统一管理工作线程、专用线程和应用插件的生命周期。独立审查、回归结果和各平台待验项见[五端验收记录](Docs/EngineAcceptance.md)。
 
+**Common 的八个插件已冻结**，应用仍可按需选用或零插件运行。参见[接口与依赖](Plugins/Common/README.md)和[冻结验收记录](Docs/CommonAcceptance.md)。
+
 [Phase 2 的 HAL](Docs/HAL.md) 随 Core 编译，提供动态库、调试与诊断、系统与线程、应用目录、子进程、环境变量修改、内存映射和目录变化监听。可按需包含 `<Core/HAL/...>` 或统一包含 `<Maho.h>`。
 
 [Phase 2.1 的 Android Runtime](Docs/Android.md) 支持 API 26 起的设备。NDK App Glue 持续处理系统事件，应用在 `OnRun()` 中自行安排短任务或常驻循环。窗口、焦点、内存压力、状态恢复和退出接口见 [AndroidLifecycle.h](Engine/Runtime/Public/Runtime/Platform/AndroidLifecycle.h)。
@@ -127,7 +129,7 @@ cmake --workflow --preset windows-shipping
 - `MAHO_PLATFORM_WINDOWS/MACOS/LINUX/ANDROID/IOS` 分别表示五个平台。用 `#if MAHO_PLATFORM_WINDOWS` 等判断。配置使用 `MAHO_BUILD_DEVELOPMENT` 和 `MAHO_BUILD_SHIPPING`。这些宏的值为 0 或 1。
 - `FMemory` 默认使用标准 C++ 分配和释放。项目通过 `MAHO_MALLOC_SOURCE` 在构建时替换后端。释放时须传回原始指针、字节数和对齐值。
 - 模块 ABI 已升级为 **2**，所有模块须重新编译。服务查询改用 `Acquire<T>()`。宿主在管理器析构前须完成安全卸载。构建选择、迁移要求、停止和回滚流程见 [模块与服务](Docs/Modules.md)。
-- [Common 插件](Plugins/Common/README.md) 提供 Log、Paths、Config 和 VFS，按宿主清单选用。Development 的 Log 通过基座专用线程按序输出。
+- [Common 插件](Plugins/Common/README.md) 提供 Log、Paths、Config、VFS、Name、Reflect、Archive 和 Transaction，按宿主清单选用。文件变化监听直接使用 [Core HAL 的 FDirectoryWatcher](Docs/HAL.md#文件变化监听)。
 - [Core 单元测试](Engine/Core/Tests/) 和 [Runtime 单元测试](Engine/Runtime/Tests/) 跟随模块。根目录 [Tests](Tests/) 包含跨模块集成测试和示例资源测试。冻结后的日常开发默认在 Windows 上验证 Development 与 Shipping，继续保持五端兼容。
 
 ### 断言与错误处理

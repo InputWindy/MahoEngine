@@ -1,6 +1,8 @@
 # Common 应用基础插件
 
-按需选用，零插件应用仍可直接进入 `MahoMain`。四个插件移植自 [Maho2 的固定版本](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/Common)，保留 [MIT 许可](../../LICENSE.Maho2.txt)。接入时遵守 [Maho 的装卸与借用协议](../../Docs/Modules.md)。
+**2026-12-24 功能冻结。** 下表列出已冻结的八个逻辑模块。冻结期间允许验收、测试、缺陷修复和文档维护。新增能力须先明确解冻相应范围，详见[项目准则](../../AGENTS.md)和[验收记录](../../Docs/CommonAcceptance.md)。
+
+按需选用，零插件应用仍可直接进入 `MahoMain`。八个插件移植自 [Maho2 的固定版本](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/Common)，保留 [MIT 许可](../../LICENSE.Maho2.txt)。接入时遵守 [Maho 的装卸与借用协议](../../Docs/Modules.md)。
 
 | 逻辑模块 | 公共接口目标 | 默认实现 | 必需模块 | 可选服务 |
 |---|---|---|---|---|
@@ -8,6 +10,12 @@
 | Paths | `Maho::Paths` | `MahoPaths` | 无 | 无 |
 | Config | `Maho::Config` | `MahoConfig` | Paths | VFS 提供虚拟路径读取 |
 | VFS | `Maho::VFS` | `MahoVFS` | 无 | Log 提供诊断 |
+| Name | `Maho::Name` | `MahoName` | 无 | 无 |
+| Reflect | `Maho::Reflect` | `MahoReflect` | Log | 无 |
+| Archive | `Maho::Archive` | `MahoArchive` | Reflect、Log | 无 |
+| Transaction | `Maho::Transaction` | `MahoTransaction` | Log | 反射快照需要 Archive 和 Reflect |
+
+单目录文件变化监听可直接使用 [Core HAL 的 FDirectoryWatcher](../../Docs/HAL.md#文件变化监听)。由一个线程调用 `Poll`，范围为目录的直接子项，重命名按删除和新增报告。出现 `Rescan` 时，调用方需要重新枚举目录。
 
 ## 宿主接入
 
@@ -19,11 +27,18 @@ target_link_libraries(MyApp PRIVATE Maho::Log)
 maho_link_plugins(MyApp Log)
 ```
 
-若同时使用四个插件，将后两行换成下面的配置。
+若同时使用路径、配置、日志和虚拟文件系统，将后两行换成下面的配置。
 
 ```cmake
 target_link_libraries(MyApp PRIVATE Maho::Log Maho::Paths Maho::Config Maho::VFS)
 maho_link_plugins(MyApp Log Paths Config VFS)
+```
+
+若编辑器需要驻留名称、保存反射对象、撤销和重做，使用以下清单。只记录普通命令时可缩减到 `maho_link_plugins(MyApp Transaction Log)`。Transaction 的公共头引用 Archive 与 Reflect 的接口，链接这些接口不会自动装载相应模块。
+
+```cmake
+target_link_libraries(MyApp PRIVATE Maho::Name Maho::Reflect Maho::Archive Maho::Transaction)
+maho_link_plugins(MyApp Name Reflect Archive Transaction Log)
 ```
 
 `FEngineBase` 在项目启动前安装构建清单，退出时按依赖逆序卸载。项目可用 `OVERRIDES Log=ProjectLog` 等选项在构建时替换实现。[四插件联调测试](../../Tests/Integration/IntegrationTests.cpp) 使用独立的 Core 宿主，直接验证装卸和服务借用。
@@ -56,6 +71,28 @@ maho_link_plugins(MyApp Log Paths Config VFS)
 
 卸载外部后端所属的模块前，须撤销挂载并等待在途操作、快照和删除器全部结束。停止 VFS 后已有凭证仍可读取或撤销挂载，不能新挂载、写入、删除或建包。
 
+### [Name](Name/Public/Name/IName.h)
+
+`MakeName("Player")` 按字节驻留字符串，空串得到 `KNameNone`。并发调用同一名称得到相同的 `FName`，可直接比较或作为哈希表键。编号仅在同一名称池实例内有效，存档应保存字符串。持有 `GetNamePool()` 凭证时可用 `Resolve` 读取稳定视图。要在归还凭证后保留文本，使用返回独立字符串的 `NameToString`。
+
+### [Reflect](Reflect/Public/Reflect/IReflect.h)
+
+通过 `TReflectTypeBuilder<T>` 描述类型名、版本、成员和字段元数据，使用 `Register(*registry)` 登记。跨模块类型标识复用 Runtime 的 `TypeToken<T>()`，类型名和字段名用于存档。相同标识或名称的重复登记会失败。查询返回描述符副本。停止后已有借用可查询或撤销登记。
+
+数组访问函数位于生成描述符的模块。查询、编解码、释放副本期间，调用方须用模块依赖或额外的提供方借用保护该模块。登记方要在卸载前等所有使用结束并撤销登记，启动失败也要覆盖。参见 [登记方](../../Tests/Integration/SchemaProvider.cpp) 与 [宿主](../../Tests/Integration/SchemaTests.cpp)。
+
+### [Archive](Archive/Public/Archive/IArchive.h)
+
+`GetArchiveService()` 提供 MARC v1 二进制和 UTF-8 JSON 两种格式。二进制类型名和 JSON 中显式提供的 `$type` 必须匹配。类型名保持稳定时可按字段名跨版本读取，未知字段跳过，缺失字段保持目标原值，`bTransient` 字段不参与读写。JSON 的 `$` 前缀留给元数据。
+
+调用方持有服务凭证，确保所有相关类型及数组访问函数在操作期间有效。在不同的对象和缓冲区上可并发调用。检查返回的 `FArchiveResult::bSucceeded`。反序列化直接更新目标，失败时先前字段可能已经写入。需要整体成功才生效时，先解码到临时对象。
+
+### [Transaction](Transaction/Public/Transaction/ITransaction.h)
+
+单个写入线程负责编辑和撤销重做。可并发查询历史摘要。普通 `RecordAction` 同时提供执行和撤销函数，默认编辑已执行，传入 `true` 时立即执行。嵌套 `FScopedTransaction` 提交时合入外层，未提交就离开作用域会取消该层。默认保留 128 条撤销历史，`SetMaxHistory(0)` 取消限制。
+
+反射编辑先用 `CaptureReflectedBefore` 取快照，修改后用 `RecordReflectedChange` 记录。服务按需借用 Archive 和 Reflect。历史条目引用原对象，调用方须保持其地址、类型登记和回调所属模块有效。退出前先结束作用域，等待回放结束，调用 `ClearHistory`，再释放对象和撤销登记。停止时拒绝新编辑，待在途操作完成后销毁历史和捕获，不执行用户的撤销函数。回调不得重入写操作，捕获的移动和析构不得抛异常或阻塞。
+
 ## Windows 回归
 
 ```powershell
@@ -67,4 +104,4 @@ cmake --build --preset windows-shipping
 ctest --preset windows-shipping --output-on-failure
 ```
 
-仅运行四项插件测试时，在对应的 CTest 命令后追加 `-R '^Common\.'`。
+仅运行插件测试时，在对应的 CTest 命令后追加 `-R '^Common\.'`。`Common.Schema` 通过真实应用入口验证跨模块数组访问、并发名称驻留与反射查询、JSON 读写和二进制快照撤销重做。

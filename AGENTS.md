@@ -1,5 +1,11 @@
 # Maho 项目协作准则
 
+## Common 功能冻结
+
+**2026-12-24 已冻结 `Plugins/Common`。** 本次基线包括 Log、Paths、Config、VFS、Name、Reflect、Archive 和 Transaction 的公共接口、默认实现、依赖与构建接入。冻结期间只做验收、测试、缺陷修复和文档维护。新增 Common 插件、扩展公共接口或改变既有行为契约须先由开发者明确解冻相应范围。
+
+Diag 与 FileWatch 未纳入本次基线。现有单目录变化监听使用 Core HAL 的 `FDirectoryWatcher`。其他插件和项目可继续使用已冻结的接口，遵守下文 R0、R1 及 [Common 插件约定](Plugins/Common/README.md)。验收结果与平台限制见 [Common 冻结记录](Docs/CommonAcceptance.md)。
+
 ## Engine 功能冻结 · Phase 2.2
 
 **2026-12-24 已冻结整个 Engine。** 冻结范围为 `Engine/Core` 和 `Engine/Runtime`，包括 `FEngineBase` 的插件生命周期及 [Runtime/Async](Docs/Async.md) 的 `FTaskSystem`、`FThreadedServer`、`TMailbox` 和统一线程管理。冻结期间只做验收、测试、缺陷修复和文档维护。新增基础能力或扩展公共接口须先由开发者明确解冻相应范围。基线、独立审查结论与待验平台见[验收记录](Docs/EngineAcceptance.md)。

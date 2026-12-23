@@ -51,9 +51,33 @@ function(add_common_test name)
 endfunction()
 
 add_common_test(Log Log)
+add_common_test(Name Name)
+add_common_test(Reflect Reflect Log)
+add_common_test(Archive Archive Reflect Log)
+add_common_test(Transaction Transaction Archive Reflect Log)
 add_common_test(PathsConfig Config Paths)
 add_common_test(VFS VFS)
 add_common_test(Integration Log Paths Config VFS)
+
+# Run through the application entry so Async owns all test work. The schema
+# provider and the application compile the same type in separate images.
+function(add_common_engine_test name)
+    set(host Maho${name}Tests)
+    add_executable(${host} ${name}Tests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(${host})
+    target_link_libraries(${host} PRIVATE Maho::Runtime)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(${host} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(${host} ${ARGN})
+    add_test(NAME Common.${name} COMMAND ${host} WORKING_DIRECTORY "$<TARGET_FILE_DIR:${host}>")
+    set_tests_properties(Common.${name} PROPERTIES TIMEOUT 45)
+endfunction()
+
+maho_add_plugin(NAME TestSchema MODULE TestSchema DEFAULT SOURCES SchemaProvider.cpp
+                PRIVATE_DEPS Maho::Name Maho::Reflect)
+add_common_engine_test(Schema TestSchema Transaction Archive Reflect Name Log)
+target_link_libraries(MahoSchemaTests PRIVATE Maho::Transaction Maho::Name)
 
 # Exercise the application entry and generated manifest together, including
 # unloading a real DLL after the last plugin-owned capture has been destroyed.
