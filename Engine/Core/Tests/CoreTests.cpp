@@ -52,11 +52,17 @@ int main(int argc, char** argv)
     if (Reports != 1 + MAHO_BUILD_DEVELOPMENT)
         return 2;
 
+    Maho::FModuleManager empty;
+    if (!empty.InstallBatch({}) || empty.InstalledCount() != 0 || !empty.UninstallAll())
+        return 5;
+
     Maho::FServiceRegistry registry;
     int value = 7;
-    if (!registry.Register(&value) || registry.Find<int>() != &value)
+    if (!registry.Register(&value))
         return 3;
-    if (!registry.Unregister(&value) || registry.Count() != 0)
+    auto lease = registry.Acquire<int>();
+    if (!lease || &*lease != &value || !registry.Unregister(&value) ||
+        registry.Count() != 0 || registry.Acquire<int>() || *lease != 7)
         return 4;
     return 0;
 }

@@ -14,5 +14,6 @@
 #include <Core/HAL/Process.h>
 #include <Core/HAL/System.h>
 #include <Core/HAL/Thread.h>
+#include <Core/Memory/Memory.h>
 #include <Core/Module/Module.h>
 #include <Core/Module/ServiceRegistry.h>

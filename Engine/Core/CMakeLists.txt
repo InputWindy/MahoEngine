@@ -1,4 +1,12 @@
 set(_kind STATIC)
+set(MAHO_MALLOC_SOURCE "" CACHE FILEPATH "Project source defining Maho::Detail::GetMallocBackend in Core")
+set(_allocator Private/Memory/DefaultBackend.cpp)
+if(MAHO_MALLOC_SOURCE)
+    if(NOT EXISTS "${MAHO_MALLOC_SOURCE}" OR IS_DIRECTORY "${MAHO_MALLOC_SOURCE}" OR MAHO_MALLOC_SOURCE MATCHES ";")
+        message(FATAL_ERROR "MAHO_MALLOC_SOURCE must name one backend source file")
+    endif()
+    set(_allocator "${MAHO_MALLOC_SOURCE}")
+endif()
 if(MAHO_MODULAR)
     set(_kind SHARED)
 endif()
@@ -15,6 +23,8 @@ add_library(MahoCore ${_kind}
     Private/HAL/MemoryMappedFile.cpp
     Private/HAL/Process.cpp
     Private/HAL/Thread.cpp
+    Private/Memory/Memory.cpp
+    "${_allocator}"
     Private/Module/Module.cpp
     Private/Module/ServiceRegistry.cpp)
 add_library(Maho::Core ALIAS MahoCore)

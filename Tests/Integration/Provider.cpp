@@ -1,28 +1,13 @@
-#include "Contracts.h"
-#include <Core/Module/Module.h>
+#include "ProviderFixture.h"
 
 namespace
 {
-class FProvider final : public Maho::IModule, public Test::IValue
+struct FConstant final : Test::IValue
 {
-public:
-    bool Startup(Maho::FModuleContext& Context) override
-    {
-        auto* Trace = Context.Services.Find<Test::FTrace>();
-        if (!Trace)
-            return false;
-        Trace->Record('P');
-        return Context.Services.Register<Test::IValue>(this);
-    }
-
-    void Shutdown(Maho::FModuleContext& Context) override
-    {
-        Context.Services.Find<Test::FTrace>()->Record('p');
-        Context.Services.Unregister<Test::IValue>(this);
-    }
-
-    int Read() const override { return 42; }
+    static constexpr char Id = 'D';
+    int Read() const noexcept override { return 42; }
 };
+using FProvider = Test::TProvider<FConstant>;
 } // namespace
 
 MAHO_IMPLEMENT_MODULE(FProvider, "Provider", nullptr)

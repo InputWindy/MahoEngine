@@ -2,7 +2,7 @@
 
 Maho 是一个 C++20 应用程序框架。项目实现同一个 `MahoMain`，CMake 负责选择 Windows、macOS、Linux、Android 或 iOS 的原生入口，编译并打包应用。
 
-**Engine 已冻结功能范围。** `Engine/Core` 与 `Engine/Runtime` 以 Phase 2.2 为基线，冻结期间只做验收、测试、缺陷修复和文档维护。macOS 与 iOS 的原生验收待有 Mac 和 Xcode 后继续，详见 [五端验收记录](Docs/EngineAcceptance.md)。
+**Phase 2.2 的 Engine 功能范围已冻结。** `Engine/Core` 已补齐原始内存分配、模块停止与装卸、服务借用，并通过插件构建时替换验证。`Engine/Runtime` 保持冻结。macOS 与 iOS 的原生验收待有 Mac 和 Xcode 后继续，详见 [五端验收记录](Docs/EngineAcceptance.md)。
 
 [Phase 2 的 HAL](Docs/HAL.md) 随 Core 编译，提供动态库、调试与诊断、系统与线程、应用目录、子进程、环境变量修改、内存映射和目录变化监听。可按需包含 `<Core/HAL/...>` 或统一包含 `<Maho.h>`。
 
@@ -120,8 +120,9 @@ cmake --workflow --preset windows-shipping
 | `MAHO_VERIFY` | 求值一次，失败终止 | 求值一次，失败终止 |
 
 - `MAHO_PLATFORM_WINDOWS/MACOS/LINUX/ANDROID/IOS` 分别表示五个平台。用 `#if MAHO_PLATFORM_WINDOWS` 等判断。配置使用 `MAHO_BUILD_DEVELOPMENT` 和 `MAHO_BUILD_SHIPPING`。这些宏的值为 0 或 1。
-- 模块统一用 `CORE_API`、`MYPLUGIN_API` 等导出声明。CMake 生成相应的头文件，静态模式下导出宏为空。模块的依赖顺序、失败回滚、服务所有权见 [模块说明](Docs/Modules.md)。
-- [Core 单元测试](Engine/Core/Tests/) 和 [Runtime 单元测试](Engine/Runtime/Tests/) 跟随模块。根目录 [Tests](Tests/) 包含跨模块集成测试和示例资源测试。两个测试模块仅供测试。此阶段不引入 Task、Paths 或 VFS。
+- `FMemory` 默认使用标准 C++ 分配和释放。项目通过 `MAHO_MALLOC_SOURCE` 在构建时替换后端。释放时须传回原始指针、字节数和对齐值。
+- 模块 ABI 已升级为 **2**，所有模块须重新编译。服务查询改用 `Acquire<T>()`。宿主在管理器析构前须完成安全卸载。构建选择、迁移要求、停止和回滚流程见 [模块与服务](Docs/Modules.md)。
+- [Core 单元测试](Engine/Core/Tests/) 和 [Runtime 单元测试](Engine/Runtime/Tests/) 跟随模块。根目录 [Tests](Tests/) 包含跨模块集成测试和示例资源测试。集成测试中的插件仅用于验收。此阶段不引入 Task、Paths 或 VFS。
 
 ### 断言与错误处理
 

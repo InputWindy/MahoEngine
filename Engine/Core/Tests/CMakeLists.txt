@@ -32,3 +32,21 @@ if(MAHO_MODULAR)
     add_dependencies(MahoLibraryTests MahoHALFixture)
     target_compile_definitions(MahoLibraryTests PRIVATE MAHO_HAL_TEST_LIBRARY="$<TARGET_FILE_NAME:MahoHALFixture>")
 endif()
+
+add_executable(MahoMemoryTests Memory/MemoryTests.cpp)
+maho_configure_target(MahoMemoryTests)
+target_link_libraries(MahoMemoryTests PRIVATE Maho::Core Threads::Threads)
+add_test(NAME Core.Memory COMMAND MahoMemoryTests)
+set_tests_properties(Core.Memory PROPERTIES TIMEOUT 30)
+
+# Keep the normal exit-code contract above for every project. Only our test
+# backend also proves that the selected source handled the final Free call.
+if(MAHO_MALLOC_SOURCE)
+    file(REAL_PATH "${MAHO_MALLOC_SOURCE}" selected_backend)
+    file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/Memory/TestMalloc.cpp" test_backend)
+    if(selected_backend STREQUAL test_backend)
+        add_test(NAME Core.Memory.ProjectBackend COMMAND MahoMemoryTests)
+        set_tests_properties(Core.Memory.ProjectBackend PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "Maho test backend paired the static allocation")
+    endif()
+endif()
