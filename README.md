@@ -1,12 +1,12 @@
 # Maho · Phase 2.2
 
-Maho 是一个 C++20 应用程序框架。项目实现同一个 `MahoMain`，CMake 负责选择 Windows、macOS、Linux、Android 或 iOS 的原生入口，编译并打包应用。
+Maho 是一个 C++20 应用程序框架。项目继承 `Maho::FEngineBase`，通过 `MAHO_IMPLEMENT_ENGINE` 绑定应用类型。CMake 负责选择 Windows、macOS、Linux、Android 或 iOS 的原生入口，编译并打包应用。
 
-**Phase 2.2 的 Engine 功能范围已冻结。** `Engine/Core` 已补齐原始内存分配、模块停止与装卸、服务借用，并通过插件构建时替换验证。`Engine/Runtime` 保持冻结。macOS 与 iOS 的原生验收待有 Mac 和 Xcode 后继续，详见 [五端验收记录](Docs/EngineAcceptance.md)。
+**Phase 2.2 的 Engine 已冻结，覆盖 Core 和 Runtime。** `FEngineBase` 内置 [Runtime/Async](Docs/Async.md)，统一管理工作线程、专用线程和应用插件的生命周期。独立审查、回归结果和各平台待验项见[五端验收记录](Docs/EngineAcceptance.md)。
 
 [Phase 2 的 HAL](Docs/HAL.md) 随 Core 编译，提供动态库、调试与诊断、系统与线程、应用目录、子进程、环境变量修改、内存映射和目录变化监听。可按需包含 `<Core/HAL/...>` 或统一包含 `<Maho.h>`。
 
-[Phase 2.1 的 Android Runtime](Docs/Android.md) 支持 API 26 起的设备。NDK App Glue 持续处理系统事件，应用在 `MahoMain` 中自行安排短任务或常驻循环。窗口、焦点、内存压力、状态恢复和退出接口见 [AndroidLifecycle.h](Engine/Runtime/Public/Runtime/Platform/AndroidLifecycle.h)。
+[Phase 2.1 的 Android Runtime](Docs/Android.md) 支持 API 26 起的设备。NDK App Glue 持续处理系统事件，应用在 `OnRun()` 中自行安排短任务或常驻循环。窗口、焦点、内存压力、状态恢复和退出接口见 [AndroidLifecycle.h](Engine/Runtime/Public/Runtime/Platform/AndroidLifecycle.h)。
 
 [Phase 2.2 的 iOS Runtime](Docs/Apple.md#ios) 支持 iOS 15.0 起的真机与模拟器。每个进程运行一次 `MahoMain`，可在窗口连接前启动。应用通过 [IOSLifecycle.h](Engine/Runtime/Public/Runtime/Platform/IOSLifecycle.h) 处理场景事件、访问主线程窗口、发布或恢复快照，以及协作停止。
 
@@ -47,10 +47,12 @@ dotnet tool install wix --tool-path Build/tools/wix4 --version 4.0.6 --allow-rol
 ```cpp
 #include <EntryPoint.h>
 
-int MahoMain(int argc, char* argv[])
+class FHello final : public Maho::FEngineBase
 {
-    return 0;
-}
+    int OnRun() override { return 0; }
+};
+
+MAHO_IMPLEMENT_ENGINE(FHello)
 ```
 
 **CMakeLists.txt**
@@ -68,11 +70,14 @@ cmake --workflow --preset windows-development
 
 每个预设有独立的 CMake 缓存。切回示例时运行 `cmake --preset windows-development -DMAHO_APPLICATION_DIR=`。一次配置只选择一个待打包应用。只构建框架时将 `MAHO_BUILD_SAMPLES` 和 `BUILD_TESTING` 设为 `OFF`，然后单独执行构建步骤。
 
-- `<EntryPoint.h>` 已声明全局 `MahoMain`，仅在应用的一个翻译单元中包含。Windows 将宽字符命令行转为 UTF-8。
+- 每个应用只在一个源文件的全局作用域使用一次 `MAHO_IMPLEMENT_ENGINE`。迁移旧项目时移除手写的 `MahoMain`，由 Runtime 为每次入口调用创建一个派生类实例。
+- [FEngineBase](Engine/Runtime/Public/Runtime/EngineBase.h) 依次调用 `OnParseCommandLine(int argc, const char* const* argv)`、`OnStartup()`、`OnRun()`、`OnShutdown()`。四个回调都可按需重写。Windows 将参数转为 UTF-8。项目可继承空的 `Maho::FEngineConfig` 并自行保存解析结果。
+- 参数解析成功后，基座创建线程池并按构建清单启动插件，再调用 `OnStartup()`。零插件项目也可以用 `TaskSystem().Advance(frame)` 推进帧，用 `AddTask` 声明读写依赖。业务对象可持有 `FThreadedServer` 在专用线程执行工作，通过 `TMailbox<T>` 在指定时机移交数据。
+- 项目启动成功后只调用一次 `OnRun()`，默认返回 0。返回或抛出异常后，基座关闭项目投递、排空任务，再调用一次 `OnShutdown()`。项目启动失败也会排空已提交任务，跳过 `OnShutdown()`。派生对象释放后由基座逆序卸载插件并回收线程。
 - `<Maho.h>` 汇总 Core 的公共接口。需要使用诊断、模块或服务时显式包含它。普通源文件可按需包含 `<Core/...>`。
-- `Maho::Runtime` 是 CMake 的 `INTERFACE` 目标，传递 Core 依赖。各平台的原生入口随应用编译。应用自行决定上下文和主循环。
+- `Maho::Runtime` 和 Core 采用相同的链接模式。桌面 Development 中宿主和插件共享同一份调度代码，Shipping 与移动端静态链接。各平台的入口随应用编译，应用自行决定主循环。
 - Windows 和 Linux 的 `Binaries/.../Assets` 是构建输出。更换项目或移除资源时，旧条目会移到对应构建目录的 `previous-assets-*` 中。应用存档请使用[应用数据目录](Docs/HAL-Paths.md)。
-- 桌面端使用 `MahoMain` 的返回值作为进程退出码。Android 在每个 Activity 首次恢复时启动独立的应用线程，常驻应用收到退出请求后应及时返回。iOS 在后台队列调用一次入口，UIKit 继续管理主线程和窗口。移动端返回值记入设备日志。
+- 正常退出时桌面端使用 `OnRun()` 的返回值作为进程退出码。Android 在每个 Activity 首次恢复时启动独立的应用线程，常驻应用收到退出请求后应及时返回。iOS 在后台队列调用一次入口，UIKit 继续管理主线程和窗口。移动端返回值记入设备日志。
 
 ## 五个平台
 
@@ -113,8 +118,8 @@ cmake --workflow --preset windows-shipping
 
 | 能力 | Development | Shipping |
 |---|---|---|
-| 桌面 Core 和插件 | 默认动态链接 | 默认静态链接 |
-| Android 与 iOS Core 和插件 | 静态链接 | 静态链接 |
+| 桌面 Core、Runtime 和插件 | 默认动态链接 | 默认静态链接 |
+| Android 与 iOS Core、Runtime 和插件 | 静态链接 | 静态链接 |
 | `MAHO_CHECK`、`MAHO_CHECKF` | 失败时报告并终止 | 不求值 |
 | `MAHO_ENSURE`、`MAHO_ENSURE_BREAK` | 每个调用点只报告首次失败 | 不求值 |
 | `MAHO_VERIFY` | 求值一次，失败终止 | 求值一次，失败终止 |
@@ -122,7 +127,7 @@ cmake --workflow --preset windows-shipping
 - `MAHO_PLATFORM_WINDOWS/MACOS/LINUX/ANDROID/IOS` 分别表示五个平台。用 `#if MAHO_PLATFORM_WINDOWS` 等判断。配置使用 `MAHO_BUILD_DEVELOPMENT` 和 `MAHO_BUILD_SHIPPING`。这些宏的值为 0 或 1。
 - `FMemory` 默认使用标准 C++ 分配和释放。项目通过 `MAHO_MALLOC_SOURCE` 在构建时替换后端。释放时须传回原始指针、字节数和对齐值。
 - 模块 ABI 已升级为 **2**，所有模块须重新编译。服务查询改用 `Acquire<T>()`。宿主在管理器析构前须完成安全卸载。构建选择、迁移要求、停止和回滚流程见 [模块与服务](Docs/Modules.md)。
-- [Common 插件](Plugins/Common/README.md) 提供 Log、Paths、Config 和 VFS，按宿主清单选用。Log 可以独立启动。Task 暂未移植。
+- [Common 插件](Plugins/Common/README.md) 提供 Log、Paths、Config 和 VFS，按宿主清单选用。Development 的 Log 通过基座专用线程按序输出。
 - [Core 单元测试](Engine/Core/Tests/) 和 [Runtime 单元测试](Engine/Runtime/Tests/) 跟随模块。根目录 [Tests](Tests/) 包含跨模块集成测试和示例资源测试。冻结后的日常开发默认在 Windows 上验证 Development 与 Shipping，继续保持五端兼容。
 
 ### 断言与错误处理
@@ -135,6 +140,6 @@ cmake --workflow --preset windows-shipping
 
 ## 来源与协作
 
-Core 的模块接口和诊断约定沿用 [Maho2](https://github.com/InputWindy/Maho2) 的设计。复用部分保留 [Maho2 MIT 许可](LICENSE.Maho2.txt)。
+Core 的模块接口和诊断约定沿用 [Maho2](https://github.com/InputWindy/Maho2) 的设计。Runtime 的任务系统、专用线程和消息容器移植自 [Maho2 的固定版本](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Engine/Core/Public/Core/Task)。复用部分保留 [Maho2 MIT 许可](LICENSE.Maho2.txt)。
 
 后续功能只使用 Maho 已有的公共基础能力和标准 C++ 库。能力不足时立即停止相关开发并主动报告，具体以 [AGENTS.md](AGENTS.md) 的 R0 和 R1 为准。

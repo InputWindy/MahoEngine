@@ -121,5 +121,6 @@ ${sources}}};
 }
 ")
     target_include_directories(${host} PRIVATE "${dir}")
+    target_compile_definitions(${host} PRIVATE MAHO_HAS_PLUGIN_MANIFEST=1)
     target_link_libraries(${host} PRIVATE Maho::Core)
 endfunction()

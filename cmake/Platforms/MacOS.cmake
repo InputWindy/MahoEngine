@@ -17,11 +17,11 @@ function(maho_platform_application target assets identifier)
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "@executable_path/../Frameworks")
     if(MAHO_MODULAR)
-        set_target_properties(MahoCore PROPERTIES
+        set_target_properties(MahoCore MahoRuntime PROPERTIES
             BUILD_WITH_INSTALL_NAME_DIR TRUE
             INSTALL_NAME_DIR "@rpath")
         set_target_properties(${target} PROPERTIES
-            XCODE_EMBED_FRAMEWORKS MahoCore
+            XCODE_EMBED_FRAMEWORKS "MahoCore;MahoRuntime"
             XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY YES)
     endif()
     add_custom_target(maho_package

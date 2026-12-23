@@ -4,21 +4,20 @@
 #  define _CRT_SECURE_NO_WARNINGS // HAL specifies std::getenv for reads.
 #endif
 #include <Core/HAL/Paths.h>
-#include <Core/HAL/Thread.h>
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
+#include <Runtime/Async/Async.h>
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <mutex>
 #include <system_error>
+#include <utility>
 
 namespace
 {
@@ -82,7 +81,15 @@ public:
             SetConsoleStream(ELogConsoleStreamType::Stderr);
 #if MAHO_WITH_LOGGING
         LogFilePath = DefaultLogPath();
-        Writer = std::async(std::launch::async, [this] { RunWriter(); });
+        if (context.Services.Acquire<IAsyncRuntime>())
+        {
+            if (!Writer.Initialize())
+                return false;
+            AsyncOutput = true;
+            Writer.Invoke([this] { OpenLogFileOnServer(); });
+        }
+        else
+            OpenLogFileOnServer();
 #endif
         return context.Services.Register<ILog>(this);
     }
@@ -90,28 +97,29 @@ public:
     void RequestStop(FModuleContext&) noexcept override
     {
         Stopping.store(true);
-#if MAHO_WITH_LOGGING
-        WakeWriter();
-#endif
     }
 
     EModuleStopStatus PollStop(FModuleContext&) noexcept override
     {
 #if MAHO_WITH_LOGGING
-        if (Writer.valid())
-        {
-            if (Writer.wait_for(std::chrono::seconds::zero()) != std::future_status::ready)
-                return EModuleStopStatus::Pending;
-            // Release the completed async state while the image is still loaded.
-            try { Writer.get(); }
-            catch (...) { return EModuleStopStatus::Failed; }
-        }
+        // An existing lease may be publishing the final line. Never wait on it.
+        std::unique_lock lock(Mutex, std::try_to_lock);
+        if (!lock || (AsyncOutput && !Writer.IsIdle()))
+            return EModuleStopStatus::Pending;
+        if (WriterFailed.load())
+            return EModuleStopStatus::Failed;
 #endif
         return EModuleStopStatus::Ready;
     }
 
     void Shutdown(FModuleContext& context) override
     {
+#if MAHO_WITH_LOGGING
+        // The owner fence is closed. No further server posts are allowed.
+        Writer.Shutdown();
+        FlushStreams();
+        CloseLogFileOnServer();
+#endif
         context.Services.Unregister<ILog>(this);
     }
 
@@ -125,36 +133,48 @@ public:
         if (level < GetLevel() || Stopping.load())
             return;
         FLogEntry entry{0, level, FormatTimestampNow(), std::string(category), std::string(message)};
+        std::lock_guard lock(Mutex);
+        if (Stopping.load())
+            return;
+        // Publish the sequence, snapshot and FIFO submission in the same order.
+        entry.Sequence = NextSequence;
+        Ring.push_back(std::move(entry));
+#if MAHO_WITH_LOGGING
+        try
         {
-            std::lock_guard lock(Mutex);
-            if (Stopping.load())
+            if (!SubmitOutput([this, line = Ring.back()] { WriteEntryOnServer(line); }))
+            {
+                Ring.pop_back();
                 return;
-            // Publish the sequence, snapshot and output in the same order.
-            entry.Sequence = NextSequence;
-            Ring.push_back(std::move(entry));
-#if MAHO_WITH_LOGGING
-            try { Queue.push_back(Ring.back()); }
-            catch (...) { Ring.pop_back(); throw; }
-#endif
-            ++NextSequence;
-            if (Ring.size() > KRingCapacity)
-                Ring.pop_front();
+            }
         }
-#if MAHO_WITH_LOGGING
-        WakeWriter();
+        catch (...) { Ring.pop_back(); throw; }
 #endif
+        ++NextSequence;
+        if (Ring.size() > KRingCapacity)
+            Ring.pop_front();
     }
 
     void Flush() override
     {
 #if MAHO_WITH_LOGGING
-        std::unique_lock lock(Mutex);
-        const auto target = NextSequence - 1;
-        if (Flushed >= target)
+        if (AsyncOutput && Writer.IsServerThread())
+        {
+            FlushStreams();
             return;
-        FlushThrough = target;
-        WakeWriter();
-        Drained.wait(lock, [&] { return Flushed >= target || WriterFailed; });
+        }
+        std::unique_lock lock(Mutex);
+        const bool submitted = !Stopping.load() && SubmitOutput([this] { FlushStreams(); });
+        lock.unlock();
+        if (AsyncOutput)
+            Writer.Flush();
+        if (!submitted)
+        {
+            // Late calls through existing leases cannot post to a stopped server.
+            // At this point no writer is left. Serialize such flushes with each other.
+            lock.lock();
+            FlushStreams();
+        }
 #endif
     }
 
@@ -176,76 +196,40 @@ private:
     std::uint64_t NextSequence = 1;
 
 #if MAHO_WITH_LOGGING
-    // This queue contains only owned log entries. No foreign callbacks or Task dependency.
-    std::deque<FLogEntry> Queue;
-    std::atomic<bool> Wake{false};
-    std::condition_variable Drained;
-    std::uint64_t FlushThrough = 0;
-    std::uint64_t Flushed = 0;
-    bool WriterFailed = false;
+    FThreadedServer Writer{"Log"};
+    bool AsyncOutput = false;
+    std::atomic<bool> WriterFailed{false};
     std::filesystem::path LogFilePath;
     std::ofstream LogFile;
     std::uint64_t CurrentFileBytes = 0;
-    std::future<void> Writer;
 
-    void WakeWriter() noexcept
+    // Called before publication or under Mutex. A standalone Core host has no
+    // Runtime and performs the same operation synchronously, without a side pool.
+    template<class F>
+    bool SubmitOutput(F output)
     {
-        Wake.store(true);
-        Wake.notify_one();
+        if (!AsyncOutput)
+        {
+            output();
+            return true;
+        }
+        return Writer.TryPost([this, output = std::move(output)] {
+            try { output(); }
+            catch (...)
+            {
+                Stopping.store(true);
+                WriterFailed.store(true);
+                throw;
+            }
+        });
     }
 
-    void RunWriter()
+    void FlushStreams()
     {
-        try
-        {
-            std::error_code ec;
-            (void)HAL::SetCurrentThreadName("Log", ec);
-            OpenLogFileOnServer();
-            std::deque<FLogEntry> batch;
-            for (;;)
-            {
-                Wake.wait(false);
-                Wake.store(false);
-                bool stop;
-                bool flush;
-                std::uint64_t through;
-                {
-                    std::lock_guard lock(Mutex);
-                    batch.swap(Queue);
-                    through = NextSequence - 1;
-                    stop = Stopping.load();
-                    flush = stop || FlushThrough > Flushed;
-                }
-                for (const auto& entry : batch)
-                    WriteEntryOnServer(entry);
-                batch.clear();
-                if (flush)
-                {
-                    if (LogFile.is_open())
-                        LogFile.flush();
-                    std::fflush(stdout);
-                    std::fflush(stderr);
-                    {
-                        std::lock_guard lock(Mutex);
-                        Flushed = through;
-                    }
-                    Drained.notify_all();
-                }
-                if (stop)
-                    break;
-            }
-            CloseLogFileOnServer();
-        }
-        catch (...)
-        {
-            {
-                std::lock_guard lock(Mutex);
-                Stopping.store(true);
-                WriterFailed = true;
-            }
-            Drained.notify_all();
-            throw;
-        }
+        if (LogFile.is_open())
+            LogFile.flush();
+        std::fflush(stdout);
+        std::fflush(stderr);
     }
 
     void OpenLogFileOnServer()

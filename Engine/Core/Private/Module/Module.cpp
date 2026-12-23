@@ -35,9 +35,10 @@ FGetModuleDescriptorFn Resolve(HAL::FDynamicLibrary& image, FModuleSource source
     return entry ? std::bit_cast<FGetModuleDescriptorFn>(entry) : nullptr;
 }
 
-bool Error(std::string_view Reason, std::string_view Name)
+bool Error(std::string_view Reason, std::string_view Name) noexcept
 {
-    ReportError((std::string(Reason) + ": " + std::string(Name)).c_str());
+    try { ReportError((std::string(Reason) + ": " + std::string(Name)).c_str()); }
+    catch (...) { ReportError("Module operation failed, diagnostic unavailable"); }
     return false;
 }
 
@@ -279,6 +280,10 @@ FModuleOperationResult FModuleManager::BeginInstallBatch(std::span<const FModule
 
     const auto Baseline = Impl->Modules.size();
     Impl->Modules.reserve(Baseline + N);
+    // A factory may fail because allocation is exhausted. Prepare the
+    // rollback name before inserting any partially initialized instance.
+    for (const auto& Module : Staged)
+        Impl->FailedStartup.reserve(std::string_view(Module->Descriptor->Name).size());
     // Only a valid stop range may be resumed by Poll. Validation and loading
     // are synchronous and protected against re-entry by the mutation guard.
     Impl->Result = {};

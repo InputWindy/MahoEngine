@@ -1,0 +1,32 @@
+function(check_engine mode expected_status expected_trace)
+    # Deliberately run outside the binary directory. Each process owns its log.
+    set(dir "${CMAKE_CURRENT_BINARY_DIR}/EngineAsync/${mode}")
+    file(MAKE_DIRECTORY "${dir}")
+    set(log "${dir}/Saved/Logs/Maho.log")
+    file(REMOVE "${log}")
+    if(mode STREQUAL "plugin-failure")
+        set(ENV{MAHO_TEST_FAIL_ASYNC_PLUGIN} 1)
+    else()
+        unset(ENV{MAHO_TEST_FAIL_ASYNC_PLUGIN})
+    endif()
+    execute_process(COMMAND "${PROGRAM}" "${mode}" WORKING_DIRECTORY "${dir}"
+        RESULT_VARIABLE status OUTPUT_VARIABLE trace OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 12)
+    string(REPLACE "\r\n" "\n" trace "${trace}")
+    if(NOT status STREQUAL expected_status OR NOT trace STREQUAL expected_trace)
+        message(FATAL_ERROR "Unexpected engine trace for ${mode} (exit ${status})\n${trace}")
+    endif()
+    if(LOGGING)
+        file(READ "${log}" output)
+        if(NOT output MATCHES "plugin-start" OR output MATCHES "unconsumed" OR
+           (mode STREQUAL "success" AND NOT output MATCHES "project-run") OR
+           (NOT mode STREQUAL "plugin-failure" AND NOT output MATCHES "plugin-shutdown"))
+            message(FATAL_ERROR "Incomplete log for ${mode}: ${output}")
+        endif()
+    elseif(EXISTS "${log}")
+        message(FATAL_ERROR "Unexpected Shipping log for ${mode}")
+    endif()
+endfunction()
+
+check_engine(success 0 "plugin\nstart\nrun\nend\nstop\ncapture\nshutdown\ndestroy")
+check_engine(project-failure 1 "plugin\nstart\nstop\ncapture\nshutdown\ndestroy")
+check_engine(plugin-failure 1 "plugin\nstop\ncapture\ndestroy")

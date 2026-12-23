@@ -10,7 +10,7 @@ struct ANativeWindow;
 
 namespace Maho::Android
 {
-// Per NativeActivity. Call from MahoMain, not from the UI or glue thread.
+// Per NativeActivity. Consume events on the application entry thread.
 enum class EEventType
 {
     Start, Resume, Pause, Stop,
@@ -50,7 +50,7 @@ void RequestExit();
 // block for lifecycle events, or recursively borrow the window in this callback.
 [[nodiscard]] bool WithWindow(const std::function<void(ANativeWindow*)>& visitor);
 
-// The restored bytes remain valid until MahoMain returns. Publish a new copy
+// The restored bytes remain valid until the application entry returns. Publish a new copy
 // whenever the app state changes. SaveState is an acknowledgement, not a prompt.
 inline constexpr std::size_t MaxSavedStateSize = 64 * 1024;
 [[nodiscard]] std::span<const std::byte> GetRestoredState() noexcept;

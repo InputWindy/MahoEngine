@@ -1,4 +1,4 @@
-#include <EntryPoint.h>
+#include "../MahoMain.h"
 #include <cstdio>
 #include <cstdlib>
 #include <exception>

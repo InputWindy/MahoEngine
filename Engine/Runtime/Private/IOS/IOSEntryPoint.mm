@@ -1,6 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <dispatch/dispatch.h>
-#include <EntryPoint.h>
+#include "../MahoMain.h"
 #include "Lifecycle.h"
 #include <cstdlib>
 #include <exception>

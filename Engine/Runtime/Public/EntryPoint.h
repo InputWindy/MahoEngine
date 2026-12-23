@@ -1,16 +1,19 @@
 #pragma once
 
-// Include in the host's Main.cpp only, never in Maho.h or a precompiled header.
 #include <Core/Base/Platform.h>
-extern int MahoMain(int argc, char* argv[]);
+#include <Runtime/EngineBase.h>
 
-#if MAHO_PLATFORM_WINDOWS
-#  include <Runtime/Platform/WindowsEntryPoint.h>
-#elif MAHO_PLATFORM_LINUX
-#  include <Runtime/Platform/LinuxEntryPoint.h>
-#elif MAHO_PLATFORM_ANDROID
+#if MAHO_PLATFORM_ANDROID
 #  include <Runtime/Platform/AndroidEntryPoint.h>
 #elif MAHO_PLATFORM_IOS
 #  include <Runtime/Platform/IOSLifecycle.h>
 #endif
-// Apple host sources are attached to the application by CMake.
+
+// Bind exactly one engine at global scope per application. Each invocation owns its instance.
+#define MAHO_IMPLEMENT_ENGINE(EngineType)                                     \
+    int Maho::Detail::RunEngine(int argc, const char* const* argv)             \
+    {                                                                         \
+        EngineType engine;                                                    \
+        ::Maho::FEngineBase& base = engine;                                   \
+        return base.Execute(argc, argv);                                      \
+    }

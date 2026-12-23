@@ -4,7 +4,7 @@
 
 | 逻辑模块 | 公共接口目标 | 默认实现 | 必需模块 | 可选服务 |
 |---|---|---|---|---|
-| Log | `Maho::Log` | `MahoLog` | 无 | 无 |
+| Log | `Maho::Log` | `MahoLog` | 无 | Runtime 提供日志专用线程 |
 | Paths | `Maho::Paths` | `MahoPaths` | 无 | 无 |
 | Config | `Maho::Config` | `MahoConfig` | Paths | VFS 提供虚拟路径读取 |
 | VFS | `Maho::VFS` | `MahoVFS` | 无 | Log 提供诊断 |
@@ -26,7 +26,7 @@ target_link_libraries(MyApp PRIVATE Maho::Log Maho::Paths Maho::Config Maho::VFS
 maho_link_plugins(MyApp Log Paths Config VFS)
 ```
 
-宿主包含 `<MahoPlugins.h>` 并显式安装清单。动态模式传入受信任的插件部署绝对目录。项目可用 `OVERRIDES Log=ProjectLog` 等选项替换实现。参见[四插件联调测试](../../Tests/Integration/IntegrationTests.cpp)。
+`FEngineBase` 在项目启动前安装构建清单，退出时按依赖逆序卸载。项目可用 `OVERRIDES Log=ProjectLog` 等选项在构建时替换实现。[四插件联调测试](../../Tests/Integration/IntegrationTests.cpp) 使用独立的 Core 宿主，直接验证装卸和服务借用。
 
 查询函数返回可移动的借用凭证，默认查询全局注册表。模块应传入自己的 `Context.Services`，例如 `if (auto log = Maho::GetLog(Context.Services))`。每次使用前判空，卸载前归还相关凭证。
 
@@ -35,7 +35,7 @@ maho_link_plugins(MyApp Log Paths Config VFS)
 ### [Log](Log/Public/Log/ILog.h)
 
 - 支持 Trace、Debug、Info、Warn、Error、Critical 六级日志，默认 Info。按序号查询最近 2048 条记录。时间戳使用 UTC。
-- Development 由单独的标准库异步工作线程写控制台和文件，不需要 Task。可选 stdout、stderr 或不镜像。启动前设置非空且非 `0` 的 `MAHO_LOG_STDERR` 可让首条日志就走 stderr。控制台输出 UTF-8 字节，不直接修改 Windows 代码页或控制台模式。
+- Development 的 Log 持有 `FThreadedServer Writer{"Log"}`。调用 `Initialize()` 时由 `FEngineBase` 的线程池分配专用线程，`Invoke` 打开日志文件，后续记录按投递顺序输出。仅使用 Core、未提供 `IAsyncRuntime` 的独立宿主同步写入。可选 stdout、stderr 或不镜像。启动前设置非空且非 `0` 的 `MAHO_LOG_STDERR` 可让首条日志就走 stderr。控制台输出 UTF-8 字节，不直接修改 Windows 代码页或控制台模式。
 - 桌面使用启动时工作目录下的 `Saved/Logs/Maho.log`，移动端使用 HAL 返回的 `Data` 应用目录下的 `Logs/Maho.log`。Log 独立于 Paths，修改路径别名不改变已选定的文件。按 5 MiB 轮转，最多保留三份备份。无法打开文件时仍可使用近期记录和控制台。
 - `Flush()` 等待此前接收的日志完成输出。停止时不接收新记录，排空队列后才确认就绪。旧凭证仍可读取已有记录。需要转发 Core 诊断时，使用默认注册表的常驻宿主可显式调用 `Maho::SetErrorSink(&Maho::ForwardCoreErrorToLog)`。宿主负责撤销，不将可卸载插件函数注册为常驻回调。
 - 与 Maho2 一样，Shipping 关闭格式化日志和控制台、文件输出。日志宏不求值，显式 `LogRaw` 仍可写入近期记录。支持 `std::format` 的工具链可使用格式字符串和参数，其他工具链可使用纯文本或 `LogRaw`。

@@ -46,7 +46,7 @@ struct FEvent
 // Stop application work cooperatively. UIKit retains control of process lifetime.
 void RequestExit();
 
-// Only MahoMain consumes events. A stop request wakes even an indefinite wait.
+// Only the application entry thread consumes events. A stop request wakes even an indefinite wait.
 // Returns false on timeout, a drained stop, or a call outside the entry thread.
 [[nodiscard]] bool PollEvent(FEvent& event);
 [[nodiscard]] bool WaitEvent(FEvent& event, std::chrono::milliseconds timeout =

@@ -1,4 +1,5 @@
-#include <EntryPoint.h>
+#include "../MahoMain.h"
+#include <Runtime/Platform/AndroidEntryPoint.h>
 #include <Core/HAL/Paths.h>
 #include "Lifecycle.h"
 

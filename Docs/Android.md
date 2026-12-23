@@ -1,6 +1,6 @@
 # Android · Phase 2.1
 
-Android 最低支持 **API 26**。应用依旧只需包含 `<EntryPoint.h>` 并实现 `int MahoMain(int argc, char* argv[])`。Runtime 使用 [NativeActivity](https://developer.android.com/reference/android/app/NativeActivity) 和 NDK 自带的 `android_native_app_glue`。CMake 把应用、入口、Core 和 C++ 运行库链接到同一个共享库。项目侧无需 Java 代码、Gradle 或单独的 Runtime 动态库。
+Android 最低支持 **API 26**。应用包含 `<EntryPoint.h>`，用 `MAHO_IMPLEMENT_ENGINE` 绑定 `FEngineBase` 派生类。Runtime 使用 [NativeActivity](https://developer.android.com/reference/android/app/NativeActivity) 和 NDK 自带的 `android_native_app_glue`。CMake 把应用、入口、Core 和 C++ 运行库链接到同一个共享库。项目侧无需 Java 代码、Gradle 或单独的 Runtime 动态库。
 
 Runtime 内部的 [MahoActivity.java](../Engine/Runtime/Private/Android/MahoActivity.java) 继承 NativeActivity，仅适配[系统返回](https://developer.android.com/guide/navigation/custom-back/predictive-back-gesture)和[内存回收通知](https://developer.android.com/reference/android/content/ComponentCallbacks2)。原生生命周期、窗口及状态保存继续由 App Glue 处理。
 
@@ -47,7 +47,14 @@ cmake --build --preset android-shipping-package
 ```cpp
 #include <EntryPoint.h>
 
-int MahoMain(int argc, char* argv[])
+class FApplication final : public Maho::FEngineBase
+{
+    int OnRun() override;
+};
+
+MAHO_IMPLEMENT_ENGINE(FApplication)
+
+int FApplication::OnRun()
 {
 #if MAHO_PLATFORM_ANDROID
     using namespace Maho::Android;
@@ -65,7 +72,7 @@ int MahoMain(int argc, char* argv[])
 }
 ```
 
-`argc` 为 1，`argv[0]` 为应用 ID。以下接口仅限在本次 `MahoMain` 线程内使用。其他翻译单元可按需包含 [`<Runtime/Platform/AndroidLifecycle.h>`](../Engine/Runtime/Public/Runtime/Platform/AndroidLifecycle.h)。APK 资源通过 `Maho::GetAndroidAssetManager()` 借用，返回前关闭应用打开的 `AAsset`。
+`OnParseCommandLine` 收到的 `argc` 为 1，`argv[0]` 为应用 ID。以下接口仅限在本次应用入口线程内使用。其他翻译单元可按需包含 [`<Runtime/Platform/AndroidLifecycle.h>`](../Engine/Runtime/Public/Runtime/Platform/AndroidLifecycle.h)。APK 资源通过 `Maho::GetAndroidAssetManager()` 借用，返回前关闭应用打开的 `AAsset`。
 
 | 应用需求 | 接口和约定 |
 |---|---|

@@ -79,9 +79,12 @@ std::optional<std::string> Property(const char* name)
         return std::nullopt;
     std::optional<std::string> result;
     __system_property_read_callback(property,
-        [](void* out, const char*, const char* value, std::uint32_t) {
+        [](void* out, const char*, const char* value, std::uint32_t) noexcept {
             if (value && *value)
-                static_cast<std::optional<std::string>*>(out)->emplace(value);
+            {
+                try { static_cast<std::optional<std::string>*>(out)->emplace(value); }
+                catch (...) {} // Keep the optional empty at the Android callback boundary.
+            }
         }, &result);
     return result;
 }

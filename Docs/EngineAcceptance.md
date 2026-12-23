@@ -1,5 +1,35 @@
 # Engine 五端验收 · Phase 2.2
 
+## Engine 冻结基线 · 2026-12-24
+
+`Engine/Core` 和 `Engine/Runtime` 已冻结。本轮将 `FEngineBase`、构建清单驱动的插件生命周期和 [Runtime/Async](Async.md) 一并纳入基线。模块 ABI 保持为 2。独立审查按 [AGENTS.md](../AGENTS.md) 的 R0、R1 核对了工作树，并在缺陷修复后复核。在文档规定的线程、借用和停机约束下，未发现仍阻止功能冻结的问题。
+
+### 审查发现与回归
+
+| 风险 | 处理及复验 |
+|---|---|
+| 提供方占用唯一工作线程，消费者无法清理邮箱或完成排队任务 | 修复前 `Runtime.AsyncOwners` 在 15 秒超时。默认后端按需使用线程池管理的临时线程协助当前实例，宿主轮询保持非阻塞。[归属测试](../Engine/Runtime/Tests/AsyncOwnerTests.cpp) 验证消费者先完成任务和消息析构，提供方仍能继续运行。 |
+| 已提交的分块因后续复制或分配异常失去依赖，批量返回过早 | 抛出前收敛本批已发布的节点，批量 `Dispatch` 返回汇合句柄。覆盖第三次复制抛出、异常后继续提交、可复制大闭包的分块独立状态及整批等待。 |
+| 任务借用临时存储，旧邮箱跨实例引用已失效的宿主 | 拒绝把供应区内普通值隐式绑定成读句柄，禁止借用临时容器。覆盖供应区复用、邮箱关闭后再次创建宿主。宿主用独立服务上下文检查未归还的借用。 |
+| 停止、回滚或诊断时遗漏对象寿命 | 覆盖专用线程并发投递与停止、同索引跨图跟踪、[真实插件与入口回滚](../Tests/Integration/AsyncConsumer.cpp)以及[工厂抛出异常](../Tests/Integration/ModuleTests.cpp)。同时修正调度线程与 Android 属性读取回调的异常边界。 |
+
+### 本轮实测
+
+| 环境 | Development | Shipping |
+|---|---|---|
+| Windows x64，VS 2022，默认内存后端 | 动态，CTest 28/28 | 静态，CTest 28/28 |
+| Windows x64，[替代内存后端](../Engine/Core/Tests/Memory/TestMalloc.cpp) | 动态，CTest 29/29 | 静态，CTest 29/29 |
+| Windows x64，默认后端，异步与模块生命周期 5 项 | 每项连续 50 次通过 | 每项连续 50 次通过 |
+| Windows x64，MSVC AddressSanitizer，异步与模块 7 项 | 每项连续 8 次通过 | 未运行 |
+
+重复测试选用 `ctest --preset windows-development -R "Async|ModuleLifecycle" --repeat until-fail:50 -j 4 --output-on-failure`，静态配置使用 `windows-shipping`。AddressSanitizer 另覆盖两种模块实现，检查内存访问，未运行 ThreadSanitizer。
+
+Linux x64 两种配置均交叉编译并链接了示例、异步与模块测试。Android ARM64 API 26 两种配置均交叉构建了示例和 Log。两端本轮均未运行这些产物。macOS、iOS 原生验收仍待 Mac 和 Xcode。本轮未复验安装包与签名，下文历史平台结果只对应各自基线。
+
+冻结清单覆盖 `Engine/` 下全部 104 个文件。文本统一为 UTF-8 无 BOM 和 LF，按使用 `/` 的仓库相对路径逐字符升序排列。每行写小写 SHA-256、两个空格、路径和 LF。清单 SHA-256 为 `d2a054f17afa027a9febaae063dd928b0e733abb898d94ecd5ee52063fb17e47`。替代后端与 AddressSanitizer 隔离副本已逐文件核对一致。
+
+本地证据在 `Build/EngineInputs-20261224.sha256`、`Build/freeze-engine-*.log`、`Build/check-before-cleanup-development.log`、`Build/alt-engine-*-1798043486/verify.log` 和 `Build/asan-engine-1798043397/asan.log`。构建目录不纳入 Git。
+
 ## Core 重新冻结基线 · 2026-12-23
 
 Core 在 `c215189` 基础上完成 [R1 限定范围](../AGENTS.md#本轮-core-补齐范围与验收标准) 内的补齐和联调，现已重新冻结。冻结基线包括 `FMemory`、模块安全退出、服务借用和插件构建选择，模块 ABI 为 2。保持统一 `MahoMain`，未修改 Runtime。macOS 和 iOS 原生验收仍待 Mac 与 Xcode。

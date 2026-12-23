@@ -1,6 +1,6 @@
 # 模块与服务
 
-应用在需要插件时创建 `Maho::FModuleManager`。零插件应用可以直接进入并退出 `MahoMain`。Runtime 不自动装载插件，也不负责等待异步工作。完整示例见 [Tests/Integration](../Tests/Integration/)。
+`FEngineBase` 在 `OnStartup()` 前用 `FModuleManager` 安装构建清单，项目清理后按依赖逆序卸载。省略清单即可零插件运行。项目和插件通过 [Runtime/Async](Async.md) 提交工作，基座按实例等待工作和捕获对象清理。完整示例见[入口集成测试](../Tests/Integration/EngineAsyncTests.cpp)。
 
 ## 构建时选择实现
 
@@ -22,7 +22,7 @@ maho_link_plugins(OtherApp Consumer Provider OVERRIDES Provider=AlternativeProvi
 
 - 每个宿主创建后调用一次 `maho_link_plugins`，显式列出全部逻辑模块。每个选用的模块只能选一个实现。省略 `MODULE` 表示默认实现与逻辑名同名。已有工程中若目标名与描述符不同，须补写 `MODULE 逻辑名 DEFAULT`。
 - 每个实现用 `MAHO_IMPLEMENT_MODULE(FProvider, "Provider", nullptr)` 导出工厂。在消费者的描述符中给出具有静态存储期、以空指针结尾的依赖名数组，见 [Consumer.cpp](../Tests/Integration/Consumer.cpp)。宏静态校验名称，装载时还会核对清单中的 `ExpectedName`。模块 ABI 已升级为 **2**，所有实现和宿主须一起重编。
-- 宿主包含生成的 `<MahoPlugins.h>`，调用 `Manager.InstallBatch(Maho::Plugins, PluginDirectory)`。动态模式只接受受信任的绝对目录和相邻库文件名。Windows、Linux 部署在可执行文件旁，macOS 应用放在 `Contents/Frameworks`。静态模式直接引用唯一工厂符号，忽略目录。
+- 应用入口自动读取生成的 `<MahoPlugins.h>`。动态模式只接受受信任的绝对目录和相邻库文件名。Windows、Linux 部署在可执行文件旁，macOS 应用放在 `Contents/Frameworks`。静态模式直接引用唯一工厂符号，忽略目录。
 - 同一构建使用兼容的 C++ 工具链及运行库。服务类型标识采用编译器类型拼写，只用于本次构建。跨模块接口须放在独立、具名的共享头文件中。
 
 ## 服务借用
@@ -39,6 +39,8 @@ if (auto value = Context.Services.Acquire<Test::IValue>())
 同一提供方的所有服务共享一份借用控制。关闭借用入口与并发获取由同一把锁协调。提前 `Unregister` 或 `Clear` 只能撤销自己的登记，旧借用依然有效，提供方仍须保留对象。最后一份凭证归还只通知 Core，由宿主下一次推进操作时决定能否销毁。阻塞等待前应先归还自己持有的相关凭证。
 
 ## 宿主如何推进装卸
+
+以下管理器操作由基座或独立的 Core 契约测试宿主执行。应用运行期间保持构建清单不变。基座在安装前注册 `IAsyncRuntime` 并设置 `SetQuiescenceFence`，使正常退出和启动失败回滚都经过同一套异步检查。
 
 同一管理器的全部操作与状态查询由宿主在同一线程串行执行。服务借用可以跨线程。安装先检查 ABI、名称、依赖和环，按依赖顺序同步执行 `Startup`。正常退出按相反顺序逐个停止，消费者清理时仍能借用依赖。单模块卸载会拒绝仍被依赖的提供方，其余模块继续运行。
 

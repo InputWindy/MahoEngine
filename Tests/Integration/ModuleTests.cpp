@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <new>
 #include <string_view>
 
 namespace
@@ -21,6 +22,9 @@ constexpr FModuleDescriptor B{KModuleAbiVersion, "B", BDeps, NeverCreate, Noop};
 constexpr FModuleDescriptor Bad{KModuleAbiVersion + 1, "Invalid", nullptr, NeverCreate, Noop};
 constexpr FModuleDescriptor Legacy{1, "Legacy", nullptr, NeverCreate, Noop};
 constexpr FModuleDescriptor Impostor{KModuleAbiVersion, "Other", nullptr, NeverCreate, Noop};
+constexpr const char* FactoryDeps[] = {"Provider", nullptr};
+constexpr FModuleDescriptor BadFactory{KModuleAbiVersion, "ThrowingModuleFactory", FactoryDeps,
+    []() -> IModule* { throw std::bad_alloc(); }, [](IModule*) { std::abort(); }};
 
 bool TransferBothWays(const Test::FMemoryTransfer& Transfer, std::size_t Size, std::size_t Alignment)
 {
@@ -67,6 +71,12 @@ int main(int argc, char** argv)
     EXPECT(!Manager.InstallBatch(Batch.first(1), Directory));
     EXPECT(Manager.InstalledCount() == 0 && Trace.Size == 0);
 
+    const FModuleSource FactoryFailure[] = {Plugins[1], {[] { return &BadFactory; }}};
+    const auto Failure = Manager.InstallBatch(FactoryFailure, Directory);
+    EXPECT(Failure.Status == EModuleOperationStatus::Failed && Failure.Module == BadFactory.Name);
+    EXPECT(Registry.Count() == 1 && Manager.InstalledCount() == 0);
+    EXPECT(std::string_view(Trace.Events) == "Pp");
+    Trace = {};
     Trace.Fail = true;
     EXPECT(!Manager.InstallBatch(Batch, Directory));
     EXPECT(Registry.Count() == 1 && Manager.InstalledCount() == 0);

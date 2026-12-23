@@ -54,3 +54,19 @@ add_common_test(Log Log)
 add_common_test(PathsConfig Config Paths)
 add_common_test(VFS VFS)
 add_common_test(Integration Log Paths Config VFS)
+
+# Exercise the application entry and generated manifest together, including
+# unloading a real DLL after the last plugin-owned capture has been destroyed.
+maho_add_plugin(NAME TestAsyncConsumer MODULE AsyncConsumer DEFAULT SOURCES AsyncConsumer.cpp
+                PRIVATE_DEPS Maho::Runtime Maho::Log)
+add_executable(MahoEngineAsyncTests EngineAsyncTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoEngineAsyncTests)
+target_link_libraries(MahoEngineAsyncTests PRIVATE Maho::Runtime Maho::Log)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoEngineAsyncTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoEngineAsyncTests AsyncConsumer Log)
+add_test(NAME Integration.EngineAsync COMMAND "${CMAKE_COMMAND}"
+    "-DPROGRAM=$<TARGET_FILE:MahoEngineAsyncTests>" "-DLOGGING=$<CONFIG:Development>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckEngineAsync.cmake")
+set_tests_properties(Integration.EngineAsync PROPERTIES TIMEOUT 45)

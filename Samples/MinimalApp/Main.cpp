@@ -2,32 +2,47 @@
 #include <EntryPoint.h>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 std::string ReadGreeting();
 #if MAHO_PLATFORM_IOS
 void ShowIOSStatus(int code);
 #endif
 
-static int RunSample(int argc, char* argv[])
+struct FSampleConfig : Maho::FEngineConfig
 {
-    Maho::InstallFatalHandlers();
-    const auto greeting = ReadGreeting();
-    if (greeting.empty())
-    {
-        Maho::ReportError("Cannot read bundled Assets/hello.txt");
-        return 2;
-    }
-    std::printf("%s\n", greeting.c_str());
-    for (int i = 1; i < argc; ++i)
-        std::printf("argv[%d]=%s\n", i, argv[i]);
-    return 0;
-}
+    std::vector<std::string> Arguments;
+};
 
-int MahoMain(int argc, char* argv[])
+class FMinimalApp final : public Maho::FEngineBase
 {
-    const int code = RunSample(argc, argv);
+    FSampleConfig Config;
+
+    bool OnParseCommandLine(int argc, const char* const* argv) override
+    {
+        for (int i = 1; i < argc; ++i)
+            Config.Arguments.emplace_back(argv[i]);
+        return true;
+    }
+
+    int OnRun() override
+    {
+        Maho::InstallFatalHandlers();
+        const auto greeting = ReadGreeting();
+        const int code = greeting.empty() ? 2 : 0;
+        if (greeting.empty())
+            Maho::ReportError("Cannot read bundled Assets/hello.txt");
+        else
+        {
+            std::printf("%s\n", greeting.c_str());
+            for (std::size_t i = 0; i < Config.Arguments.size(); ++i)
+                std::printf("argv[%zu]=%s\n", i + 1, Config.Arguments[i].c_str());
+        }
 #if MAHO_PLATFORM_IOS
-    ShowIOSStatus(code);
+        ShowIOSStatus(code);
 #endif
-    return code;
-}
+        return code;
+    }
+};
+
+MAHO_IMPLEMENT_ENGINE(FMinimalApp)

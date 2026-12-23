@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 namespace
 {
@@ -61,7 +62,24 @@ void DrawFrame()
 }
 } // namespace
 
-int MahoMain(int argc, char* argv[])
+class FAndroidLifecycleTest final : public Maho::FEngineBase
+{
+    std::string ApplicationId;
+
+    bool OnParseCommandLine(int argc, const char* const* argv) override
+    {
+        if (argc != 1)
+            return false;
+        ApplicationId = argv[0];
+        return true;
+    }
+
+    int OnRun() override;
+};
+
+MAHO_IMPLEMENT_ENGINE(FAndroidLifecycleTest)
+
+int FAndroidLifecycleTest::OnRun()
 {
     using namespace Maho::Android;
     using namespace std::chrono_literals;
@@ -71,7 +89,7 @@ int MahoMain(int argc, char* argv[])
     const unsigned count = valid ? (std::to_integer<unsigned>(restored[1]) + 1) % 256 : 1;
     const bool assets = Maho::GetAndroidAssetManager() != nullptr;
     __android_log_print(ANDROID_LOG_INFO, Tag, "ENTER restored=%d count=%u assets=%d", valid, count, assets);
-    if (argc != 1 || !assets || (!restored.empty() && !valid))
+    if (!assets || (!restored.empty() && !valid))
         return 1;
     const std::array snapshot{Version, static_cast<std::byte>(count)};
     if (!SetSavedState(snapshot))
@@ -79,7 +97,7 @@ int MahoMain(int argc, char* argv[])
 
     // Android Data is files/<application id>/Data. The adb marker lives in files/.
     std::error_code ec;
-    const auto data = Maho::HAL::GetApplicationDirectory(Maho::HAL::EApplicationDirectory::Data, argv[0], ec);
+    const auto data = Maho::HAL::GetApplicationDirectory(Maho::HAL::EApplicationDirectory::Data, ApplicationId, ec);
     if (ec)
         return 3;
     const auto marker = data.parent_path().parent_path() / "exit.request";

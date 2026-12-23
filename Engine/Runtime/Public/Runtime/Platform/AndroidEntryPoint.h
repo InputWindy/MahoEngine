@@ -5,6 +5,6 @@
 
 namespace Maho
 {
-// Borrowed from NativeActivity, valid on the entry thread during MahoMain only.
+// Borrowed from NativeActivity, valid only on the application entry thread during this invocation.
 [[nodiscard]] AAssetManager* GetAndroidAssetManager() noexcept;
 }

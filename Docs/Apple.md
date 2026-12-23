@@ -1,6 +1,6 @@
 # macOS 与 iOS 构建
 
-在装有完整 Xcode、对应 SDK 和 CMake 3.25+ 的 macOS 构建机上，从仓库根目录执行。两个平台的宿主源码都随应用编译。项目代码提供 `MahoMain`。不生成 Runtime 动态库。
+在装有完整 Xcode、对应 SDK 和 CMake 3.25+ 的 macOS 构建机上，从仓库根目录执行。两个平台的宿主源码都随应用编译。项目通过 `MAHO_IMPLEMENT_ENGINE` 绑定 `FEngineBase` 派生类。macOS 动态构建将 Core 和 Runtime 一同嵌入 `Contents/Frameworks`。
 
 ## macOS
 
@@ -25,7 +25,7 @@ cmake --build --preset macos-shipping-package
 
 ## iOS
 
-真机和模拟器的最低部署版本均为 **iOS 15.0**。预设将 `CMAKE_OSX_DEPLOYMENT_TARGET` 设为 `15.0`，配置时可以提高版本。两个目标都使用 `MAHO_PLATFORM_IOS`，Core 静态集成，Runtime 仍然是 CMake 的 `INTERFACE` 目标。包内资源位于 `Assets`，Apple 两端均可通过 `CFBundleCopyResourceURL` 读取。
+真机和模拟器的最低部署版本均为 **iOS 15.0**。预设将 `CMAKE_OSX_DEPLOYMENT_TARGET` 设为 `15.0`，配置时可以提高版本。两个目标都使用 `MAHO_PLATFORM_IOS`，Core 和 Runtime 均静态集成。包内资源位于 `Assets`，Apple 两端均可通过 `CFBundleCopyResourceURL` 读取。
 
 ### 应用入口与事件
 
@@ -34,7 +34,14 @@ cmake --build --preset macos-shipping-package
 ```cpp
 #include <EntryPoint.h>
 
-int MahoMain(int argc, char* argv[])
+class FApplication final : public Maho::FEngineBase
+{
+    int OnRun() override;
+};
+
+MAHO_IMPLEMENT_ENGINE(FApplication)
+
+int FApplication::OnRun()
 {
 #if MAHO_PLATFORM_IOS
     using namespace Maho::IOS;

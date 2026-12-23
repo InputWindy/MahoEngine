@@ -74,13 +74,26 @@ bool CheckWindow(const FLifecycleState& state)
 }
 } // namespace
 
-int MahoMain(int argc, char* argv[])
+class FIOSLifecycleTest final : public Maho::FEngineBase
+{
+    std::string run;
+
+    bool OnParseCommandLine(int argc, const char* const* argv) override
+    {
+        for (int i = 1; i + 1 < argc; ++i)
+            if (std::string_view(argv[i]) == "--maho-lifecycle")
+                run = argv[i + 1];
+        return true;
+    }
+
+    int OnRun() override;
+};
+
+MAHO_IMPLEMENT_ENGINE(FIOSLifecycleTest)
+
+int FIOSLifecycleTest::OnRun()
 {
     using namespace Maho::IOS;
-    std::string run;
-    for (int i = 1; i + 1 < argc; ++i)
-        if (std::string_view(argv[i]) == "--maho-lifecycle")
-            run = argv[i + 1];
 
     // The simulator script reads a flushed trace scoped to this run. Device
     // builds use the same checks and report to the Xcode console.
