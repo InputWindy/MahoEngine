@@ -1,4 +1,4 @@
-# Maho · Phase 2.2
+# MahoEngine · Phase 2.2
 
 Maho 是一个 C++20 应用程序框架。项目继承 `Maho::FEngineBase`，通过 `MAHO_IMPLEMENT_ENGINE` 绑定应用类型。CMake 负责选择 Windows、macOS、Linux、Android 或 iOS 的原生入口，编译并打包应用。
 
