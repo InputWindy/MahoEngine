@@ -36,3 +36,21 @@ add_test(NAME Integration.UnsafeShutdown COMMAND "${CMAKE_COMMAND}"
     -P "${MAHO_ROOT}/Engine/Core/Tests/ExpectFatal.cmake")
 set_tests_properties(Integration.ModuleLifecycle Integration.UnsafeShutdown PROPERTIES
     TIMEOUT 30 WORKING_DIRECTORY "$<TARGET_FILE_DIR:TestLifecycleConsumer>")
+
+function(add_common_test name)
+    set(host Maho${name}Tests)
+    add_executable(${host} ${name}Tests.cpp)
+    maho_configure_target(${host})
+    target_link_libraries(${host} PRIVATE Threads::Threads)
+    foreach(module IN LISTS ARGN)
+        target_link_libraries(${host} PRIVATE Maho::${module})
+    endforeach()
+    maho_link_plugins(${host} ${ARGN})
+    add_test(NAME Common.${name} COMMAND ${host} WORKING_DIRECTORY "$<TARGET_FILE_DIR:${host}>")
+    set_tests_properties(Common.${name} PROPERTIES TIMEOUT 45)
+endfunction()
+
+add_common_test(Log Log)
+add_common_test(PathsConfig Config Paths)
+add_common_test(VFS VFS)
+add_common_test(Integration Log Paths Config VFS)

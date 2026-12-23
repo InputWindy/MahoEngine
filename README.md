@@ -122,7 +122,8 @@ cmake --workflow --preset windows-shipping
 - `MAHO_PLATFORM_WINDOWS/MACOS/LINUX/ANDROID/IOS` 分别表示五个平台。用 `#if MAHO_PLATFORM_WINDOWS` 等判断。配置使用 `MAHO_BUILD_DEVELOPMENT` 和 `MAHO_BUILD_SHIPPING`。这些宏的值为 0 或 1。
 - `FMemory` 默认使用标准 C++ 分配和释放。项目通过 `MAHO_MALLOC_SOURCE` 在构建时替换后端。释放时须传回原始指针、字节数和对齐值。
 - 模块 ABI 已升级为 **2**，所有模块须重新编译。服务查询改用 `Acquire<T>()`。宿主在管理器析构前须完成安全卸载。构建选择、迁移要求、停止和回滚流程见 [模块与服务](Docs/Modules.md)。
-- [Core 单元测试](Engine/Core/Tests/) 和 [Runtime 单元测试](Engine/Runtime/Tests/) 跟随模块。根目录 [Tests](Tests/) 包含跨模块集成测试和示例资源测试。集成测试中的插件仅用于验收。此阶段不引入 Task、Paths 或 VFS。
+- [Common 插件](Plugins/Common/README.md) 提供 Log、Paths、Config 和 VFS，按宿主清单选用。Log 可以独立启动。Task 暂未移植。
+- [Core 单元测试](Engine/Core/Tests/) 和 [Runtime 单元测试](Engine/Runtime/Tests/) 跟随模块。根目录 [Tests](Tests/) 包含跨模块集成测试和示例资源测试。冻结后的日常开发默认在 Windows 上验证 Development 与 Shipping，继续保持五端兼容。
 
 ### 断言与错误处理
 
