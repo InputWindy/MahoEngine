@@ -1,0 +1,44 @@
+name: Maho Phase 1
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Build configuration for all five platforms
+        type: choice
+        options: [development, shipping]
+        required: true
+      collect:
+        description: Upload the generated packages as workflow artifacts
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }} / ${{ inputs.configuration }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows, linux, macos, android, ios]
+    # Provision the SDKs and signing identities on trusted build machines.
+    runs-on: [self-hosted, "maho-${{ matrix.platform }}"]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require signing for Shipping
+        if: inputs.configuration == 'shipping'
+        run: cmake --preset ${{ matrix.platform }}-shipping -DMAHO_REQUIRE_SIGNING=ON
+      - name: Build, test and package
+        run: cmake --workflow --preset ${{ matrix.platform }}-${{ inputs.configuration }}
+      - name: Collect packages
+        if: inputs.collect
+        uses: actions/upload-artifact@v4
+        with:
+          name: Maho-${{ matrix.platform }}-${{ inputs.configuration }}
+          path: Packages/
+          if-no-files-found: error

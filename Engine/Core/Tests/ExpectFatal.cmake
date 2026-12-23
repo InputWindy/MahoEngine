@@ -1,0 +1,5 @@
+execute_process(COMMAND "${PROGRAM}" "${ARGUMENT}" RESULT_VARIABLE status ERROR_VARIABLE diagnostics TIMEOUT 15)
+string(FIND "${diagnostics}" "${EXPECTED}" found)
+if(status STREQUAL "0" OR status MATCHES "timeout" OR found LESS 0)
+    message(FATAL_ERROR "Expected fatal '${EXPECTED}', got ${status}: ${diagnostics}")
+endif()

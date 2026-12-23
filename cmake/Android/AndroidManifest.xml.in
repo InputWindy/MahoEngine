@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="@identifier@"
+          android:versionCode="@MAHO_ANDROID_VERSION_CODE@"
+          android:versionName="@version@">
+    <uses-sdk android:minSdkVersion="@min_sdk@"
+              android:targetSdkVersion="@MAHO_ANDROID_TARGET_SDK@" />
+    <application android:label="@target@"
+                 android:hasCode="true"
+                 android:enableOnBackInvokedCallback="true"
+                 android:allowBackup="false"
+                 android:debuggable="@debuggable@"
+                 android:extractNativeLibs="false">
+        <activity android:name="org.maho.runtime.MahoActivity"
+                  android:exported="true"
+                  android:configChanges="orientation|keyboardHidden|screenSize">
+            <meta-data android:name="android.app.lib_name" android:value="@target@" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

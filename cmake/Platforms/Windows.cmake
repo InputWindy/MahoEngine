@@ -1,0 +1,7 @@
+include("${MAHO_ROOT}/cmake/MahoPackage.cmake")
+function(maho_platform_application target assets identifier)
+    if(MINGW)
+        target_link_options(${target} PRIVATE -municode)
+    endif()
+    maho_desktop_package("${target}" "${assets}" "${identifier}")
+endfunction()

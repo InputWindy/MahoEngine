@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.25)
+# Run against test fixtures only. Leave the actual application output untouched.
+set(work "${CMAKE_CURRENT_BINARY_DIR}/staging test")
+set(bin "${work}/output/bin")
+file(MAKE_DIRECTORY "${work}/a/old" "${work}/b/shared" "${work}/empty")
+file(WRITE "${work}/a/old/only.txt" "first")
+file(WRITE "${work}/a/shared" "was a file")
+file(WRITE "${work}/b/shared/new.txt" "second")
+
+function(stage name)
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${work}/${name}"
+        "-DBIN=${bin}" "-DOUTPUT_ROOT=${work}/output" -P "${STAGE_SCRIPT}"
+        WORKING_DIRECTORY "${work}" COMMAND_ERROR_IS_FATAL ANY)
+endfunction()
+
+stage(a)
+file(READ "${bin}/Assets/old/only.txt" first)
+stage(b)
+stage(b)
+file(READ "${bin}/Assets/shared/new.txt" second)
+if(EXISTS "${bin}/Assets/old" OR NOT first STREQUAL "first" OR NOT second STREQUAL "second")
+    message(FATAL_ERROR "Stale or missing staged resource")
+endif()
+stage(empty)
+stage(b)
+stage(a)
+file(READ "${bin}/Assets/shared" restored)
+if(NOT restored STREQUAL "was a file")
+    message(FATAL_ERROR "An obsolete directory blocked the replacement file")
+endif()
+stage(empty)
+if(EXISTS "${bin}/Assets/shared" OR NOT EXISTS "${work}/a/old/only.txt"
+   OR NOT EXISTS "${work}/b/shared/new.txt")
+    message(FATAL_ERROR "An empty app inherited resources or an input was modified")
+endif()
