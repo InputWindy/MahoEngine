@@ -1,9 +1,9 @@
 // Adapted from Maho2 Render (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
-/// @brief `MahoRDG` module entry: pure mechanism `IRDGService` implementation (flat RDG frame
-///        scheduling, priority-ordered features, named persistent render targets, multi-stream
-///        geometry pool, vertex-factory registry, content-hashed PSO cache, GPU timing).
+/// @brief `MahoRDG` module entry: pure mechanism `IRDGService` implementation (flat RDG RAII frame
+///        scheduling, named persistent render targets, multi-stream geometry pool, vertex-factory
+///        registry, content-hashed PSO cache, GPU timing).
 
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
@@ -37,27 +37,45 @@ inline constexpr std::uint32_t KFallbackTargetHeight = 540;
 
 struct FPipelineCacheEntry
 {
-	std::uint64_t      Hash                       = 0;
-	ERHIFormat         ColorFormat                = ERHIFormat::Unknown;
-	ERHIFormat         DepthFormat                = ERHIFormat::Unknown;
-	std::uint32_t      PushConstantBytes          = 0;
-	std::uint32_t      UniformBindingCount        = 0;
-	std::uint32_t      SampledTextureBindingCount = 0;
-	std::uint32_t      StorageBufferBindingCount  = 0;
-	std::uint32_t      StorageImageBindingCount   = 0;
-	bool               bAlphaBlend                = false;
-	ERHIBlendModeType  BlendMode                  = ERHIBlendModeType::Opaque;
-	bool               bUseBindlessSet1           = false;
-	bool               bDepthTest                 = true;
-	bool               bDepthWrite                = true;
-	ERHICompareOp      DepthCompareOp             = ERHICompareOp::Greater;
-	ERHICullMode       CullMode                   = ERHICullMode::Back;
-	ERHIFrontFace      FrontFace                  = ERHIFrontFace::CounterClockwise;
-	bool               bDepthBias                 = false;
-	float              DepthBiasConstant          = 0.0f;
-	float              DepthBiasSlope             = 0.0f;
-	FRHIPipelineHandle Handle{};
+	std::uint64_t                                          Hash                       = 0;
+	ERHIFormat                                             ColorFormat                = ERHIFormat::Unknown;
+	std::array<ERHIFormat, KMaxRHIColorAttachments>        ColorFormats{};
+	std::uint32_t                                          ColorAttachmentCount       = 0;
+	std::array<ERHIBlendModeType, KMaxRHIColorAttachments> ColorBlendModes{};
+	bool                                                   bUsePerAttachmentBlend     = false;
+	ERHIFormat                                             DepthFormat                = ERHIFormat::Unknown;
+	std::uint32_t                                          PushConstantBytes          = 0;
+	std::uint32_t                                          UniformBindingCount        = 0;
+	std::uint32_t                                          SampledTextureBindingCount = 0;
+	std::uint32_t                                          StorageBufferBindingCount  = 0;
+	std::uint32_t                                          StorageImageBindingCount   = 0;
+	bool                                                   bAlphaBlend                = false;
+	ERHIBlendModeType                                      BlendMode                  = ERHIBlendModeType::Opaque;
+	bool                                                   bUseBindlessSet1           = false;
+	bool                                                   bDepthTest                 = true;
+	bool                                                   bDepthWrite                = true;
+	ERHICompareOp                                          DepthCompareOp             = ERHICompareOp::Greater;
+	bool                                                   bStencilTest               = false;
+	FRHIStencilFaceState                                   StencilFront{};
+	FRHIStencilFaceState                                   StencilBack{};
+	ERHIPrimitiveTopology                                  Topology                   = ERHIPrimitiveTopology::TriangleList;
+	ERHIPolygonMode                                        PolygonMode                = ERHIPolygonMode::Fill;
+	ERHICullMode                                           CullMode                   = ERHICullMode::Back;
+	ERHIFrontFace                                          FrontFace                  = ERHIFrontFace::CounterClockwise;
+	bool                                                   bDepthClamp                = false;
+	bool                                                   bDepthBias                 = false;
+	float                                                  DepthBiasConstant          = 0.0f;
+	float                                                  DepthBiasSlope             = 0.0f;
+	ERHISampleCount                                        SampleCount                = ERHISampleCount::Count1;
+	FRHIPipelineHandle                                     Handle{};
 };
+
+[[nodiscard]] bool SameStencilFace(const FRHIStencilFaceState& A, const FRHIStencilFaceState& B) noexcept
+{
+	return A.FailOp == B.FailOp && A.PassOp == B.PassOp && A.DepthFailOp == B.DepthFailOp
+		&& A.CompareOp == B.CompareOp && A.CompareMask == B.CompareMask
+		&& A.WriteMask == B.WriteMask && A.Reference == B.Reference;
+}
 
 [[nodiscard]] std::uint64_t HashPipelineDesc(const FRHIGraphicsPipelineDesc& Desc) noexcept
 {
@@ -72,6 +90,16 @@ struct FPipelineCacheEntry
 		std::uint32_t Bits = 0;
 		std::memcpy(&Bits, &Value, sizeof(Bits));
 		Mix(Bits);
+	};
+	const auto MixStencil = [&Mix](const FRHIStencilFaceState& Face) noexcept
+	{
+		Mix(static_cast<std::uint64_t>(Face.FailOp));
+		Mix(static_cast<std::uint64_t>(Face.PassOp));
+		Mix(static_cast<std::uint64_t>(Face.DepthFailOp));
+		Mix(static_cast<std::uint64_t>(Face.CompareOp));
+		Mix(Face.CompareMask);
+		Mix(Face.WriteMask);
+		Mix(Face.Reference);
 	};
 
 	for (const std::uint32_t Word : Desc.VertexSpirv)
@@ -97,6 +125,16 @@ struct FPipelineCacheEntry
 		Mix(Attribute.Offset);
 	}
 	Mix(static_cast<std::uint64_t>(Desc.ColorFormat));
+	Mix(Desc.ColorAttachmentCount);
+	for (std::uint32_t Index = 0; Index < Desc.ColorAttachmentCount && Index < KMaxRHIColorAttachments; ++Index)
+	{
+		Mix(static_cast<std::uint64_t>(Desc.ColorFormats[Index]));
+		if (Desc.bUsePerAttachmentBlend)
+		{
+			Mix(static_cast<std::uint64_t>(Desc.ColorBlendModes[Index]));
+		}
+	}
+	Mix(Desc.bUsePerAttachmentBlend ? 1u : 0u);
 	Mix(static_cast<std::uint64_t>(Desc.DepthFormat));
 	Mix(Desc.PushConstantBytes);
 	Mix(Desc.UniformBindingCount);
@@ -109,11 +147,21 @@ struct FPipelineCacheEntry
 	Mix(Desc.bDepthTest ? 1u : 0u);
 	Mix(Desc.bDepthWrite ? 1u : 0u);
 	Mix(static_cast<std::uint64_t>(Desc.DepthCompareOp));
+	Mix(Desc.bStencilTest ? 1u : 0u);
+	if (Desc.bStencilTest)
+	{
+		MixStencil(Desc.StencilFront);
+		MixStencil(Desc.StencilBack);
+	}
+	Mix(static_cast<std::uint64_t>(Desc.Topology));
+	Mix(static_cast<std::uint64_t>(Desc.PolygonMode));
 	Mix(static_cast<std::uint64_t>(Desc.CullMode));
 	Mix(static_cast<std::uint64_t>(Desc.FrontFace));
+	Mix(Desc.bDepthClamp ? 1u : 0u);
 	Mix(Desc.bDepthBias ? 1u : 0u);
 	MixFloat(Desc.DepthBiasConstant);
 	MixFloat(Desc.DepthBiasSlope);
+	Mix(static_cast<std::uint64_t>(Desc.SampleCount));
 	return Hash;
 }
 
@@ -155,8 +203,9 @@ struct FComputePipelineCacheEntry
 [[nodiscard]] bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept
 {
 	return Lhs.Width == Rhs.Width && Lhs.Height == Rhs.Height && Lhs.Depth == Rhs.Depth
-		&& Lhs.MipLevels == Rhs.MipLevels && Lhs.Format == Rhs.Format && Lhs.Usage == Rhs.Usage
-		&& Lhs.Dimension == Rhs.Dimension;
+		&& Lhs.ArrayLayers == Rhs.ArrayLayers && Lhs.MipLevels == Rhs.MipLevels
+		&& Lhs.Format == Rhs.Format && Lhs.Usage == Rhs.Usage
+		&& Lhs.Dimension == Rhs.Dimension && Lhs.SampleCount == Rhs.SampleCount;
 }
 
 struct FNamedRenderTarget
@@ -184,12 +233,7 @@ public:
 	bool Initialize(const FWorkerPool& InPool, std::size_t InFramesInFlight) override;
 	void Shutdown() override;
 
-	bool RegisterFeature(IRDGFeature* Feature) override;
-	bool UnregisterFeature(IRDGFeature* Feature) override;
-
-	bool BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv) override;
-	bool ExecuteFrame(FTaskSystem& System, const FFrameAdvance& Adv,
-		FRDGFrameSetupFn SetupFn, bool bIncludeRegisteredFeatures) override;
+	[[nodiscard]] FRDGFrame BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv) override;
 
 	// ── IRDGService: geometry pool ─────────────────────────────────────────────────────────
 
@@ -228,16 +272,20 @@ public:
 	// ── IRDGService: timings & state ───────────────────────────────────────────────────────
 
 	bool GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const override;
-	[[nodiscard]] FTaskHandle  GetLastSubmitTaskHandle() const noexcept override { return LastSubmitTaskHandle; }
+	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept override { return Builder.GetLastCompileStats(); }
+	[[nodiscard]] FTaskHandle      GetLastSubmitTaskHandle() const noexcept override { return LastSubmitTaskHandle; }
 	[[nodiscard]] bool         LastSubmitSucceeded() const noexcept override { return bLastSubmitSucceeded.load(std::memory_order_acquire); }
 	[[nodiscard]] bool         IsInitialized() const noexcept override { return bInitialized; }
 	[[nodiscard]] std::size_t  GetFramesInFlight() const noexcept override { return FrameSlotCount; }
-	[[nodiscard]] std::size_t  GetFeatureCount() const noexcept override { return Features.size(); }
 	[[nodiscard]] FRHIExtent2D GetSwapchainExtent() const noexcept override { return FrameExtent; }
 	[[nodiscard]] std::size_t  GetTransientTextureCreateCount() const noexcept override { return Builder.GetTransientCreateCount(); }
 	[[nodiscard]] std::size_t  GetTransientTextureReuseCount() const noexcept override { return Builder.GetTransientReuseCount(); }
 	[[nodiscard]] std::size_t  GetTransientBufferCreateCount() const noexcept override { return Builder.GetTransientBufferCreateCount(); }
 	[[nodiscard]] std::size_t  GetTransientBufferReuseCount() const noexcept override { return Builder.GetTransientBufferReuseCount(); }
+
+protected:
+	bool SubmitOpenFrame() noexcept override;
+	void AbortOpenFrame() noexcept override;
 
 private:
 	struct FNamedTargetResolveContext
@@ -246,8 +294,18 @@ private:
 		std::size_t       Slot   = 0;
 	};
 
-	[[nodiscard]] bool RunFrameInternal(FTaskSystem& System, const FFrameAdvance& Adv,
-		bool bRunFeatures, FRDGFrameSetupFn* CustomSetup);
+	struct FOpenFrameState
+	{
+		bool                       bOpen = false;
+		FTaskSystem*               System = nullptr;
+		std::size_t                Slot = 0;
+		std::uint64_t              Frame = 0;
+		FTaskHandle                Admission{};
+		FTaskHandle                TimingReadback{};
+		FNamedTargetResolveContext ResolveContext{};
+	};
+
+	void DrainAndCloseOpenFrame() noexcept;
 	[[nodiscard]] FRHIExtent2D ResolveSwapchainExtent();
 	[[nodiscard]] std::vector<FRDGNamedTarget> SnapshotNamedTargets(std::size_t Slot) const;
 	static bool ResolveNamedTargetCallback(const void* UserData, std::string_view Name,
@@ -259,8 +317,6 @@ private:
 	void ReapRetiredTextures(std::uint64_t CurrentFrame);
 	[[nodiscard]] FTaskHandle AddTimingReadbackTask(FTaskSystem& System, FTaskHandle Admission);
 	void PublishGpuTimings(std::vector<FRDGPassGpuTiming>&& Timings);
-	[[nodiscard]] FTaskHandle AddPresentAndSubmitPasses(FTaskSystem& System, std::size_t Slot,
-		FTaskHandle TimingReadback);
 
 	const FServiceRegistry* Services = nullptr;
 	// Lifetime-protected lease on IRHI held for the duration of Initialize..Shutdown.
@@ -275,7 +331,6 @@ private:
 	std::vector<FMeshGeometry>              Meshes;
 	std::vector<std::uint32_t>              FreeMeshIds;
 	std::size_t                             LiveMeshCount = 0;
-	std::vector<IRDGFeature*>               Features;
 	std::vector<FPipelineCacheEntry>        PipelineCache;
 	std::vector<FComputePipelineCacheEntry> ComputePipelineCache;
 	std::vector<IVertexFactory*>            VertexFactories;
@@ -288,6 +343,7 @@ private:
 	std::vector<std::pair<FRHITextureHandle, std::uint64_t>> RetiredTextures;
 
 	FRDGBuilder       Builder;
+	FOpenFrameState   OpenFrame{};
 	FTaskHandle       LastSubmitTaskHandle{};
 	std::atomic<bool> bLastSubmitSucceeded{ false };
 	std::atomic<bool> bStopping{ false };
@@ -356,15 +412,7 @@ bool FRDGModule::Initialize(const FWorkerPool& InPool, std::size_t InFramesInFli
 	(void)Builder.Initialize(*RHILease, InPool, FrameSlotCount);
 	bInitialized = true;
 
-	for (IRDGFeature* Feature : Features)
-	{
-		if (Feature != nullptr && !Feature->InitializeResources(*this, *RHILease))
-		{
-			MAHO_LOG_ERROR("RDG", "feature '{}' failed to initialize its resources", Feature->GetName());
-		}
-	}
-
-	MAHO_LOG_INFO("RDG", "initialized: {} ring slots, features={}", FrameSlotCount, Features.size());
+	MAHO_LOG_INFO("RDG", "initialized: {} ring slots", FrameSlotCount);
 	return true;
 }
 
@@ -375,18 +423,11 @@ void FRDGModule::Shutdown()
 		return;
 	}
 
-	if (RHILease)
+	if (OpenFrame.bOpen)
 	{
-		for (std::size_t Index = Features.size(); Index > 0; --Index)
-		{
-			IRDGFeature* Feature = Features[Index - 1];
-			if (Feature != nullptr)
-			{
-				Feature->ReleaseResources(*RHILease);
-			}
-		}
+		MAHO_LOG_WARN("RDG", "Shutdown called with an open frame; aborting and draining slot");
+		DrainAndCloseOpenFrame();
 	}
-	Features.clear();
 
 	ReleasePipelineCache();
 	ReleaseNamedTargets();
@@ -435,47 +476,6 @@ void FRDGModule::Shutdown()
 	LastSwapchainExtent = FRHIExtent2D{};
 	FrameExtent         = FRHIExtent2D{};
 	bInitialized        = false;
-}
-
-// ── Features ───────────────────────────────────────────────────────────────────────────────
-
-bool FRDGModule::RegisterFeature(IRDGFeature* Feature)
-{
-	if (Feature == nullptr || bStopping.load(std::memory_order_acquire))
-	{
-		return false;
-	}
-	if (std::find(Features.begin(), Features.end(), Feature) != Features.end())
-	{
-		return false;
-	}
-
-	Features.push_back(Feature);
-	if (bInitialized && RHILease)
-	{
-		if (!Feature->InitializeResources(*this, *RHILease))
-		{
-			Features.pop_back();
-			MAHO_LOG_ERROR("RDG", "feature '{}' failed to initialize on registration", Feature->GetName());
-			return false;
-		}
-	}
-	return true;
-}
-
-bool FRDGModule::UnregisterFeature(IRDGFeature* Feature)
-{
-	const auto It = std::find(Features.begin(), Features.end(), Feature);
-	if (It == Features.end())
-	{
-		return false;
-	}
-	if (bInitialized && RHILease)
-	{
-		Feature->ReleaseResources(*RHILease);
-	}
-	Features.erase(It);
-	return true;
 }
 
 // ── Named persistent render targets ───────────────────────────────────────────────────────
@@ -955,6 +955,10 @@ FRHIPipelineHandle FRDGModule::GetOrCreateGraphicsPipeline(const FRHIGraphicsPip
 	for (const FPipelineCacheEntry& Entry : PipelineCache)
 	{
 		if (Entry.Hash == Hash && Entry.ColorFormat == Desc.ColorFormat
+			&& Entry.ColorAttachmentCount == Desc.ColorAttachmentCount
+			&& Entry.ColorFormats == Desc.ColorFormats
+			&& Entry.bUsePerAttachmentBlend == Desc.bUsePerAttachmentBlend
+			&& Entry.ColorBlendModes == Desc.ColorBlendModes
 			&& Entry.DepthFormat == Desc.DepthFormat
 			&& Entry.PushConstantBytes == Desc.PushConstantBytes
 			&& Entry.UniformBindingCount == Desc.UniformBindingCount
@@ -964,10 +968,17 @@ FRHIPipelineHandle FRDGModule::GetOrCreateGraphicsPipeline(const FRHIGraphicsPip
 			&& Entry.bAlphaBlend == Desc.bAlphaBlend && Entry.BlendMode == Desc.BlendMode
 			&& Entry.bUseBindlessSet1 == Desc.bUseBindlessSet1
 			&& Entry.bDepthTest == Desc.bDepthTest && Entry.bDepthWrite == Desc.bDepthWrite
-			&& Entry.DepthCompareOp == Desc.DepthCompareOp && Entry.CullMode == Desc.CullMode
-			&& Entry.FrontFace == Desc.FrontFace && Entry.bDepthBias == Desc.bDepthBias
+			&& Entry.DepthCompareOp == Desc.DepthCompareOp
+			&& Entry.bStencilTest == Desc.bStencilTest
+			&& SameStencilFace(Entry.StencilFront, Desc.StencilFront)
+			&& SameStencilFace(Entry.StencilBack, Desc.StencilBack)
+			&& Entry.Topology == Desc.Topology && Entry.PolygonMode == Desc.PolygonMode
+			&& Entry.CullMode == Desc.CullMode
+			&& Entry.FrontFace == Desc.FrontFace && Entry.bDepthClamp == Desc.bDepthClamp
+			&& Entry.bDepthBias == Desc.bDepthBias
 			&& Entry.DepthBiasConstant == Desc.DepthBiasConstant
-			&& Entry.DepthBiasSlope == Desc.DepthBiasSlope && Entry.Handle.IsValid())
+			&& Entry.DepthBiasSlope == Desc.DepthBiasSlope
+			&& Entry.SampleCount == Desc.SampleCount && Entry.Handle.IsValid())
 		{
 			return Entry.Handle;
 		}
@@ -983,6 +994,10 @@ FRHIPipelineHandle FRDGModule::GetOrCreateGraphicsPipeline(const FRHIGraphicsPip
 	FPipelineCacheEntry Entry{};
 	Entry.Hash                       = Hash;
 	Entry.ColorFormat                = Desc.ColorFormat;
+	Entry.ColorAttachmentCount       = Desc.ColorAttachmentCount;
+	Entry.ColorFormats               = Desc.ColorFormats;
+	Entry.bUsePerAttachmentBlend     = Desc.bUsePerAttachmentBlend;
+	Entry.ColorBlendModes            = Desc.ColorBlendModes;
 	Entry.DepthFormat                = Desc.DepthFormat;
 	Entry.PushConstantBytes          = Desc.PushConstantBytes;
 	Entry.UniformBindingCount        = Desc.UniformBindingCount;
@@ -995,11 +1010,18 @@ FRHIPipelineHandle FRDGModule::GetOrCreateGraphicsPipeline(const FRHIGraphicsPip
 	Entry.bDepthTest                 = Desc.bDepthTest;
 	Entry.bDepthWrite                = Desc.bDepthWrite;
 	Entry.DepthCompareOp             = Desc.DepthCompareOp;
+	Entry.bStencilTest               = Desc.bStencilTest;
+	Entry.StencilFront               = Desc.StencilFront;
+	Entry.StencilBack                = Desc.StencilBack;
+	Entry.Topology                   = Desc.Topology;
+	Entry.PolygonMode                = Desc.PolygonMode;
 	Entry.CullMode                   = Desc.CullMode;
 	Entry.FrontFace                  = Desc.FrontFace;
+	Entry.bDepthClamp                = Desc.bDepthClamp;
 	Entry.bDepthBias                 = Desc.bDepthBias;
 	Entry.DepthBiasConstant          = Desc.DepthBiasConstant;
 	Entry.DepthBiasSlope             = Desc.DepthBiasSlope;
+	Entry.SampleCount                = Desc.SampleCount;
 	Entry.Handle                     = Created;
 	PipelineCache.push_back(Entry);
 	return Created;
@@ -1132,117 +1154,22 @@ FRHIExtent2D FRDGModule::ResolveSwapchainExtent()
 	return LastSwapchainExtent;
 }
 
-FTaskHandle FRDGModule::AddPresentAndSubmitPasses(FTaskSystem& System, std::size_t Slot,
-	FTaskHandle TimingReadback)
+FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 {
-	IRHI* const             Rhi                 = &*RHILease;
-	std::atomic<bool>*      RecordFailed        = Builder.GetActiveRecordFailedFlag();
-	std::atomic<bool>*      SubmitSucceededFlag = &bLastSubmitSucceeded;
-	const FRDGTextureHandle PresentSourceHandle = Builder.GetPresentSource();
-	const FRHITextureHandle PresentSrcTexture   = Builder.ResolveActiveTexture(PresentSourceHandle);
-	const std::uint32_t     RecordedPassCount   = Builder.GetPassCount();
-	const std::span<const FRHICommandListHandle> RecordedHandles = Builder.GetPassCommandHandles();
-
-	FTaskHandle PresentHandle{};
-	if (PresentSourceHandle.IsValid())
-	{
-		PresentHandle = Builder.AddPass("RDG.PresentPass",
-			[this, PresentSourceHandle, RecordedPassCount,
-				RecordedHandles](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-			{
-				if (!Pass.ReadTexture(PresentSourceHandle, ERHITextureState::TransferSrc))
-				{
-					return {};
-				}
-
-				FTaskBuilder& TaskBuilder = Pass.GetTaskBuilder();
-				for (std::uint32_t Index = 0; Index < RecordedPassCount; ++Index)
-				{
-					TaskBuilder.DependsOn(Builder.GetPassTaskHandle(Index));
-				}
-				(void)TaskBuilder.ReadSpan(RecordedHandles);
-
-				return [](const FRDGPassContext&) {};
-			});
-
-		if (Builder.HasBuildError())
-		{
-			return KInvalidTaskHandle;
-		}
-	}
-
-	const std::span<const FRHICommandListHandle> AllHandles = Builder.GetPassCommandHandles();
-	LastSubmitTaskHandle = System.AddTask("RDG.SubmitFrame",
-		[Rhi, Slot, PresentSrcTexture, AllHandles, PresentHandle, TimingReadback,
-			RecordFailed, SubmitSucceededFlag](FTaskBuilder& TaskBuilder)
-		{
-			auto CommandHandles = TaskBuilder.ReadSpan(AllHandles);
-			if (PresentHandle.IsValid())
-			{
-				TaskBuilder.DependsOn(PresentHandle);
-			}
-			if (TimingReadback.IsValid())
-			{
-				TaskBuilder.DependsOn(TimingReadback);
-			}
-			return [Rhi, Slot, PresentSrcTexture, CommandHandles, RecordFailed,
-				SubmitSucceededFlag]()
-			{
-				if (RecordFailed != nullptr && RecordFailed->load(std::memory_order_acquire))
-				{
-					MAHO_LOG_ERROR("RDG",
-						"aborting SubmitFrameAndPresent on slot {}: a pass failed to acquire a command list",
-						Slot);
-					SubmitSucceededFlag->store(false, std::memory_order_release);
-					return;
-				}
-
-				std::vector<FRHICommandListHandle> Submit;
-				Submit.reserve(CommandHandles.size());
-				for (std::size_t Index = 0; Index < CommandHandles.size(); ++Index)
-				{
-					const FRHICommandListHandle Handle = CommandHandles[Index];
-					if (Handle.IsValid())
-					{
-						Submit.push_back(Handle);
-					}
-				}
-
-				const bool bOk = Rhi->SubmitFrameAndPresent(Slot, Submit, PresentSrcTexture);
-				SubmitSucceededFlag->store(bOk, std::memory_order_release);
-				if (!bOk)
-				{
-					MAHO_LOG_ERROR("RDG", "SubmitFrameAndPresent failed (slot={}, lists={})", Slot,
-						Submit.size());
-				}
-			};
-		});
-
-	return LastSubmitTaskHandle;
-}
-
-bool FRDGModule::BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv)
-{
-	return RunFrameInternal(System, Adv, true, nullptr);
-}
-
-bool FRDGModule::ExecuteFrame(FTaskSystem& System, const FFrameAdvance& Adv,
-	FRDGFrameSetupFn SetupFn, bool bIncludeRegisteredFeatures)
-{
-	return RunFrameInternal(System, Adv, bIncludeRegisteredFeatures, &SetupFn);
-}
-
-bool FRDGModule::RunFrameInternal(FTaskSystem& System, const FFrameAdvance& Adv,
-	bool bRunFeatures, FRDGFrameSetupFn* CustomSetup)
-{
-	bLastSubmitSucceeded.store(false, std::memory_order_release);
-	LastSubmitTaskHandle = KInvalidTaskHandle;
-
 	if (!bInitialized || !RHILease || FrameSlotCount == 0
 		|| bStopping.load(std::memory_order_acquire))
 	{
-		return false;
+		return {};
 	}
+	if (OpenFrame.bOpen)
+	{
+		MAHO_LOG_ERROR("RDG", "BeginFrame rejected: another frame is already open on slot {}",
+			OpenFrame.Slot);
+		return {};
+	}
+
+	bLastSubmitSucceeded.store(false, std::memory_order_release);
+	LastSubmitTaskHandle = KInvalidTaskHandle;
 
 	const std::size_t Slot = Adv.Slot % FrameSlotCount;
 	FrameNumber            = Adv.Frame;
@@ -1258,80 +1185,101 @@ bool FRDGModule::RunFrameInternal(FTaskSystem& System, const FFrameAdvance& Adv,
 		});
 
 	std::vector<FRDGNamedTarget> NamedTargets = SnapshotNamedTargets(Slot);
-	FNamedTargetResolveContext   ResolveContext{ this, Slot };
+
+	OpenFrame.bOpen          = true;
+	OpenFrame.System         = &System;
+	OpenFrame.Slot           = Slot;
+	OpenFrame.Frame          = Adv.Frame;
+	OpenFrame.Admission      = Admission;
+	OpenFrame.ResolveContext = FNamedTargetResolveContext{ this, Slot };
 
 	FRDGFrameDesc FrameDesc{};
 	FrameDesc.SwapchainExtent     = FrameExtent;
 	FrameDesc.NamedTargets        = NamedTargets;
-	FrameDesc.NamedTargetUserData = &ResolveContext;
+	FrameDesc.NamedTargetUserData = &OpenFrame.ResolveContext;
 	FrameDesc.ResolveNamedTarget  = &FRDGModule::ResolveNamedTargetCallback;
 
 	Builder.BeginFrame(System, Slot, FrameDesc, Admission, Adv.Frame);
-	const FTaskHandle TimingReadback = AddTimingReadbackTask(System, Admission);
+	OpenFrame.TimingReadback = AddTimingReadbackTask(System, Admission);
 
-	if (bRunFeatures && !Features.empty())
+	return MakeFrame(this, &Builder);
+}
+
+void FRDGModule::DrainAndCloseOpenFrame() noexcept
+{
+	if (!OpenFrame.bOpen)
 	{
-		// Deterministic priority order (ascending); registration order breaks ties.
-		std::vector<IRDGFeature*> Ordered = Features;
-		std::stable_sort(Ordered.begin(), Ordered.end(),
-			[](const IRDGFeature* Lhs, const IRDGFeature* Rhs) noexcept
-			{
-				const std::int32_t P0 = (Lhs != nullptr) ? Lhs->GetPriority() : 0;
-				const std::int32_t P1 = (Rhs != nullptr) ? Rhs->GetPriority() : 0;
-				return P0 < P1;
-			});
-
-		for (IRDGFeature* Feature : Ordered)
-		{
-			if (Feature != nullptr)
-			{
-				Feature->SetupPasses(Builder, Adv);
-			}
-		}
+		return;
 	}
 
-	if (CustomSetup != nullptr && *CustomSetup)
+	FTaskSystem* const System         = OpenFrame.System;
+	const FTaskHandle  Admission      = OpenFrame.Admission;
+	const FTaskHandle  TimingReadback = OpenFrame.TimingReadback;
+
+	Builder.DiscardOpenFrame();
+	OpenFrame = FOpenFrameState{};
+
+	if (System != nullptr)
 	{
-		(*CustomSetup)(Builder, Adv);
+		if (Admission.IsValid())
+		{
+			System->Wait(Admission);
+		}
+		if (TimingReadback.IsValid())
+		{
+			System->Wait(TimingReadback);
+		}
+	}
+}
+
+bool FRDGModule::SubmitOpenFrame() noexcept
+{
+	if (!OpenFrame.bOpen)
+	{
+		return false;
+	}
+
+	if (!bInitialized || !RHILease || bStopping.load(std::memory_order_acquire))
+	{
+		DrainAndCloseOpenFrame();
+		return false;
 	}
 
 	if (Builder.HasBuildError())
 	{
 		MAHO_LOG_ERROR("RDG", "aborting frame {} submit: build errors occurred during pass setup",
-			Adv.Frame);
-		// Wait out already-enqueued tasks in this slot before returning false so no partial frame
-		// is ever submitted and the slot stays clean for the next frame.
-		const std::uint32_t Count = Builder.GetPassCount();
-		std::vector<FTaskHandle> Pending;
-		Pending.reserve(Count + 2);
-		Pending.push_back(Admission);
-		if (TimingReadback.IsValid())
-		{
-			Pending.push_back(TimingReadback);
-		}
-		for (std::uint32_t Index = 0; Index < Count; ++Index)
-		{
-			const FTaskHandle PassTask = Builder.GetPassTaskHandle(Index);
-			if (PassTask.IsValid())
-			{
-				Pending.push_back(PassTask);
-			}
-		}
-		Builder.EndFrame();
-		for (const FTaskHandle Task : Pending)
-		{
-			if (Task.IsValid())
-			{
-				System.Wait(Task);
-			}
-		}
+			OpenFrame.Frame);
+		DrainAndCloseOpenFrame();
 		return false;
 	}
 
-	const FTaskHandle SubmitHandle = AddPresentAndSubmitPasses(System, Slot, TimingReadback);
-	const bool        bOk          = SubmitHandle.IsValid() && !Builder.HasBuildError();
-	Builder.EndFrame();
-	return bOk;
+	try
+	{
+		FTaskSystem&      System         = *OpenFrame.System;
+		const FTaskHandle TimingReadback = OpenFrame.TimingReadback;
+		FTaskHandle       SubmitHandle   = KInvalidTaskHandle;
+		const bool        bCompiled      = Builder.CompileAndDispatch(System, TimingReadback,
+			&bLastSubmitSucceeded, SubmitHandle);
+		if (!bCompiled || !SubmitHandle.IsValid() || Builder.HasBuildError())
+		{
+			DrainAndCloseOpenFrame();
+			return false;
+		}
+		LastSubmitTaskHandle = SubmitHandle;
+		Builder.EndFrame();
+		OpenFrame = FOpenFrameState{};
+		return true;
+	}
+	catch (...)
+	{
+		DrainAndCloseOpenFrame();
+		return false;
+	}
+}
+
+void FRDGModule::AbortOpenFrame() noexcept
+{
+	DrainAndCloseOpenFrame();
 }
 
 } // namespace

@@ -43,6 +43,14 @@ struct FVulkanDeviceSupport
 	bool             bShaderBufferInt64Atomics    = false;
 	bool             bShaderImageInt64Atomics     = false;
 	bool             bTextureCompressionBC        = false;
+	bool             bTextureCompressionETC2      = false;
+	bool             bTextureCompressionASTC      = false;
+	bool             bDepthClamp                  = false;
+	bool             bFillModeNonSolid            = false;
+	bool             bIndependentBlend            = false;
+	bool             bTimelineSemaphore           = false;
+	std::uint32_t    MaxColorAttachments          = 4;
+	std::uint32_t    SupportedSampleCountsMask    = 1u;
 	std::uint32_t    MaxPushConstantBytes         = 128;
 	std::uint32_t    MaxTextureDimension2D        = 4096;
 	std::uint32_t    ApiVersion                   = VK_API_VERSION_1_3;

@@ -60,15 +60,45 @@ struct FVulkanStorageMipViews
 	std::uint32_t                                 Count = 0;
 };
 
+/// @brief Per-(Mip, Layer) 2D attachment views for rendering directly into a specific mip or array slice / cube face.
+struct FVulkanAttachmentSubViews
+{
+	std::uint32_t            MipLevels   = 1;
+	std::uint32_t            ArrayLayers = 1;
+	/// @brief Flattened `[Mip * ArrayLayers + Layer]` single-mip, single-layer 2D attachment views.
+	std::vector<VkImageView> Views;
+
+	[[nodiscard]] VkImageView Get(std::uint32_t Mip, std::uint32_t Layer) const noexcept
+	{
+		if (Mip >= MipLevels || Layer >= ArrayLayers)
+		{
+			return VK_NULL_HANDLE;
+		}
+		const std::size_t Index = static_cast<std::size_t>(Mip) * ArrayLayers + Layer;
+		return (Index < Views.size()) ? Views[Index] : VK_NULL_HANDLE;
+	}
+};
+
+/// @brief A VMA-backed transient aliasing memory heap (placed buffers & images bind to offsets inside it).
+struct FVulkanAliasingHeap
+{
+	VmaAllocation Allocation     = VK_NULL_HANDLE;
+	VkDeviceMemory Memory        = VK_NULL_HANDLE;
+	VkDeviceSize  BaseOffset     = 0;
+	std::uint64_t SizeBytes      = 0;
+	std::uint32_t MemoryTypeBits = 0;
+};
+
 /// @brief A live `VkBuffer` plus the data every recording thread needs (a value copy is enough).
 struct FVulkanBuffer
 {
 	VkBuffer          Buffer     = VK_NULL_HANDLE;
-	VmaAllocation     Allocation = VK_NULL_HANDLE;
+	VmaAllocation     Allocation = VK_NULL_HANDLE; ///< `VK_NULL_HANDLE` for placed/aliased buffers
 	void*             MappedData = nullptr;
 	std::uint64_t     Size       = 0;
 	ERHIBufferUsage   Usage      = ERHIBufferUsage::None;
 	ERHIMemoryUsage   Memory     = ERHIMemoryUsage::GpuOnly;
+	bool              bAliased   = false;
 
 	/// @brief `vkGetBufferDeviceAddress` result captured at creation (`0` when BDA is unavailable).
 	///
@@ -81,34 +111,50 @@ struct FVulkanTexture
 {
 	VkImage           Image      = VK_NULL_HANDLE;
 	VkImageView       View       = VK_NULL_HANDLE;
-	VmaAllocation     Allocation = VK_NULL_HANDLE;
-	std::uint32_t     Width      = 0;
-	std::uint32_t     Height     = 0;
-	std::uint32_t     MipLevels  = 1;
-	ERHIFormat        Format     = ERHIFormat::Unknown;
-	VkFormat          VkFormat   = VK_FORMAT_UNDEFINED;
-	VkImageAspectFlags Aspect    = VK_IMAGE_ASPECT_COLOR_BIT;
-	ERHITextureUsage  Usage      = ERHITextureUsage::None;
+	/// @brief Depth-only sampled view for combined depth-stencil formats (sampling D24S8 in shaders requires
+	///        `VK_IMAGE_ASPECT_DEPTH_BIT` only; `View` retains both aspects for attachment rendering).
+	VkImageView       SampledView = VK_NULL_HANDLE;
+	VmaAllocation     Allocation  = VK_NULL_HANDLE; ///< `VK_NULL_HANDLE` for placed/aliased textures
+	std::uint32_t     Width       = 0;
+	std::uint32_t     Height      = 0;
+	std::uint32_t     MipLevels   = 1;
+	ERHIFormat        Format      = ERHIFormat::Unknown;
+	VkFormat          VkFormat    = VK_FORMAT_UNDEFINED;
+	VkImageAspectFlags Aspect     = VK_IMAGE_ASPECT_COLOR_BIT;
+	ERHITextureUsage  Usage       = ERHITextureUsage::None;
+	ERHISampleCount   SampleCount = ERHISampleCount::Count1;
+	bool              bAliased    = false;
 
-	/// @brief Depth of a 3D image (`1` for every 2D / cube texture).
-	std::uint32_t     Depth      = 1;
-	/// @brief `VkImageCreateInfo::arrayLayers` (`1`, or `6` for a cube).
+	/// @brief Depth of a 3D image (`1` for every 2D / 2DArray / cube texture).
+	std::uint32_t     Depth       = 1;
+	/// @brief `VkImageCreateInfo::arrayLayers` (`1`, `6` for cube, or `Desc.ArrayLayers` for 2DArray).
 	std::uint32_t     ArrayLayers = 1;
 	/// @brief The dimension the image was created with (`CreateTexture` validates against it).
 	ERHITextureDimension Dimension = ERHITextureDimension::Texture2D;
 
-	/// @brief Per-level views, allocated ONLY for `Storage && MipLevels > 1` (empty otherwise).
-	///
-	/// A `shared_ptr` rather than a member array: the texture entry is copied out of the handle pool on
-	/// every bind, and paying 16 pointers for the common (single-mip) case would be pure waste.
+	/// @brief Per-level storage views, allocated ONLY for `Storage && (MipLevels > 1 || Cube)`.
 	std::shared_ptr<FVulkanStorageMipViews> StorageMipViews;
 
+	/// @brief Per-(Mip, Layer) 2D attachment views, allocated for attachments with `MipLevels > 1 || ArrayLayers > 1`.
+	std::shared_ptr<FVulkanAttachmentSubViews> AttachmentSubViews;
+
+	/// @brief The image view a SAMPLED binding must use (depth-only view for D24S8, `View` otherwise).
+	[[nodiscard]] VkImageView GetSampledView() const noexcept
+	{
+		return (SampledView != VK_NULL_HANDLE) ? SampledView : View;
+	}
+
+	/// @brief The image view an attachment binding at `(MipLevel, ArrayLayer)` must use.
+	[[nodiscard]] VkImageView GetAttachmentView(std::uint32_t MipLevel, std::uint32_t ArrayLayer) const noexcept
+	{
+		if (AttachmentSubViews)
+		{
+			return AttachmentSubViews->Get(MipLevel, ArrayLayer);
+		}
+		return (MipLevel == 0 && ArrayLayer == 0) ? View : VK_NULL_HANDLE;
+	}
+
 	/// @brief The image view a STORAGE binding at `MipLevel` must use (`VK_NULL_HANDLE` when invalid).
-	///
-	/// The per-level table wins whenever it exists: a CUBE texture always has one (a CUBE view is not a
-	/// legal storage-image view, so the table carries the `2D_ARRAY` views a compute shader writes), and
-	/// a multi-mip 2D / 3D storage texture needs one `levelCount == 1` view per level. A plain single-mip
-	/// 2D texture reuses the full `View` (its `levelCount` is already 1).
 	[[nodiscard]] VkImageView GetStorageView(std::uint32_t MipLevel) const noexcept
 	{
 		if (StorageMipViews && MipLevel < StorageMipViews->Count)
@@ -311,6 +357,18 @@ public:
 		const FRHIComputePipelineDesc& Desc);
 	[[nodiscard]] bool DestroyComputePipeline(FRHIComputePipelineHandle Handle);
 
+	// ── Intra-frame transient aliasing heaps (VMA-backed placed resources) ─────────────────
+
+	[[nodiscard]] FRHIMemoryRequirements GetTextureMemoryRequirements(const FRHITextureDesc& Desc);
+	[[nodiscard]] FRHIMemoryRequirements GetBufferMemoryRequirements(const FRHIBufferDesc& Desc);
+	[[nodiscard]] FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
+		std::uint32_t MemoryTypeBits);
+	[[nodiscard]] bool                   DestroyAliasingHeap(FRHIAliasingHeapHandle Handle);
+	[[nodiscard]] FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
+		std::uint64_t HeapOffset, const FRHITextureDesc& Desc);
+	[[nodiscard]] FRHIBufferHandle       CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
+		std::uint64_t HeapOffset, const FRHIBufferDesc& Desc);
+
 	/// @brief Copies `OutData.size()` bytes out of `Handle` (`GpuToCpu` = invalidate + memcpy).
 	[[nodiscard]] bool ReadbackBuffer(FRHIBufferHandle Handle, std::span<std::byte> OutData,
 		std::uint64_t SourceOffset);
@@ -404,14 +462,16 @@ private:
 		Texture,
 		Pipeline,
 		ComputePipeline,
+		AliasingHeap,
 	};
 
 	struct FDeferredDelete
 	{
-		EDeferredType Type = EDeferredType::Buffer;
-		FVulkanBuffer Buffer{};
-		FVulkanTexture Texture{};
-		FVulkanPipeline Pipeline{};
+		EDeferredType       Type = EDeferredType::Buffer;
+		FVulkanBuffer       Buffer{};
+		FVulkanTexture      Texture{};
+		FVulkanPipeline     Pipeline{};
+		FVulkanAliasingHeap AliasingHeap{};
 	};
 
 	void PushDeferred(FDeferredDelete&& Entry);
@@ -511,11 +571,12 @@ private:
 	std::atomic<std::uint32_t> CacheRejectedLoadCounter{ 0 };
 	std::atomic<bool>          bCacheLoadedFromBytes{ false };
 
-	TVulkanHandlePool<FVulkanBuffer, FRHIBufferTag>     Buffers;
-	TVulkanHandlePool<FVulkanTexture, FRHITextureTag>   Textures;
-	TVulkanHandlePool<FVulkanPipeline, FRHIPipelineTag> Pipelines;
+	TVulkanHandlePool<FVulkanBuffer, FRHIBufferTag>             Buffers;
+	TVulkanHandlePool<FVulkanTexture, FRHITextureTag>           Textures;
+	TVulkanHandlePool<FVulkanPipeline, FRHIPipelineTag>         Pipelines;
 	/// @brief Compute pipelines live in their OWN pool so the two handle types can never be confused.
-	TVulkanHandlePool<FVulkanPipeline, FRHIComputePipelineTag> ComputePipelines;
+	TVulkanHandlePool<FVulkanPipeline, FRHIComputePipelineTag>  ComputePipelines;
+	TVulkanHandlePool<FVulkanAliasingHeap, FRHIAliasingHeapTag> AliasingHeaps;
 
 	mutable std::mutex                    DeferredMutex;
 	std::vector<std::vector<FDeferredDelete>> Pending;

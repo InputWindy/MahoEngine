@@ -4,7 +4,7 @@
 
 | 逻辑模块 | 公共接口 | 默认实现 | 必需模块 | 可选服务 |
 |---|---|---|---|---|
-| `UI` | [IUI.h](../Plugins/UI/Public/UI/IUI.h)、[UIFontAtlas.h](../Plugins/UI/Public/UI/UIFontAtlas.h) | `MahoUI` | 无 | `Log`（记录装卸诊断） |
+| `UI` | [IUI.h](../Plugins/App/UI/Public/UI/IUI.h)、[UIFontAtlas.h](../Plugins/App/UI/Public/UI/UIFontAtlas.h) | `MahoUI` | 无 | `Log`（记录装卸诊断） |
 
 渲染后端控制接口 `IUIFeatureService` 保留在同一公共头中，当前暂未接入具体图形后端实现，`GetUIFeatureService()` 在未安装 UI 渲染后端插件时返回空借用。
 
@@ -24,7 +24,7 @@ maho_link_plugins(MyApp UI)
 - **两阶段保留布局与子树哈希缓存。** `UIEvaluateLayout` / `FUIInvalidationCache` 完整支持 `Canvas`、`VerticalBox`、`HorizontalBox`、`Grid`、`Overlay`、`ScrollBox` 六类容器、权重分配、内边距、锚点以及多根节点平铺遍历（修复了上游仅压入 `Root[0]` 漏掉其余同级根节点的问题）。树与视口未变化时直接命中缓存并标记脏保留面板。
 - **几何焦点路由与可激活层栈。** `FUIFocusRouter` 基于排版后的矩形执行四向最近邻导航，`Confirm` 派发与点击一致的 `Clicked` 事件，`PushActivatableLayer` / `PopActivatableLayer` / `Back` 支持模态层焦点保存与恢复。
 - **脏标记属性绑定。** `BindProperty` / `UpdateBoundValue` / `FlushDirtyBindings` 支持按 `(NodeId, PropertyName)` 暂存变更并批量回写至树，相同值不标脏。
-- **纯机制 MSDF 字体排版核心。** [UIFontAtlas.h](../Plugins/UI/Public/UI/UIFontAtlas.h) 提供 UTF-8 编解码、字素簇识别、UAX#14-lite 断行、Latin/CJK/Symbol 三级回退链与 3 通道距离场光栅化及采样核心。
+- **纯机制 MSDF 字体排版核心。** [UIFontAtlas.h](../Plugins/App/UI/Public/UI/UIFontAtlas.h) 提供 UTF-8 编解码、字素簇识别、UAX#14-lite 断行、Latin/CJK/Symbol 三级回退链与 3 通道距离场光栅化及采样核心。
 - **Maho 生命周期与借用协议。** `GetUIService()` / `GetUIFeatureService()` 返回 `TServiceLease<T>`。`RequestStop` 原子关闭新写操作，已有借用仍可安全执行只读快照与 `DrainEvents`，待全部借用归还后 `Shutdown` 清理数据并注销服务。
 
 ## 验证记录

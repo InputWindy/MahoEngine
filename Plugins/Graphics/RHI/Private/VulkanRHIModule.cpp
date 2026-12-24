@@ -224,6 +224,20 @@ public:
 		std::uint64_t& OutAsyncEpoch) override;
 	bool             IsAsyncComputeComplete(std::uint64_t AsyncEpoch) override;
 	IRHICommandList* AcquireAsyncComputeCommandList(std::size_t Slot) override;
+	bool             SubmitGraphBatches(std::size_t Slot,
+		std::span<const FRHISubmitBatch> Batches, FRHITextureHandle PresentSrcTexture) override;
+
+	// ── IRHI transient aliasing heaps ────────────────────────────────────────────────────
+
+	FRHIMemoryRequirements GetTextureMemoryRequirements(const FRHITextureDesc& Desc) override;
+	FRHIMemoryRequirements GetBufferMemoryRequirements(const FRHIBufferDesc& Desc) override;
+	FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
+		std::uint32_t MemoryTypeBits) override;
+	void                   DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) override;
+	FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
+		std::uint64_t HeapOffset, const FRHITextureDesc& Desc) override;
+	FRHIBufferHandle       CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
+		std::uint64_t HeapOffset, const FRHIBufferDesc& Desc) override;
 
 private:
 	[[nodiscard]] bool IsAcceptingCalls() const noexcept
@@ -248,6 +262,8 @@ private:
 
 	[[nodiscard]] bool SubmitOnServer(std::size_t Slot,
 		std::span<const FRHICommandListHandle> CommandLists, FRHITextureHandle PresentSrcTexture);
+	[[nodiscard]] bool SubmitGraphBatchesOnServer(std::size_t Slot,
+		std::span<const FRHISubmitBatch> Batches, FRHITextureHandle PresentSrcTexture);
 	[[nodiscard]] bool SubmitWithoutPresent(std::size_t Slot,
 		const std::vector<VkCommandBuffer>& CommandBuffers);
 	void RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIndex,
@@ -334,6 +350,11 @@ private:
 	std::atomic<std::uint64_t> CompletedAsyncEpoch{ 0 };
 	std::atomic<std::uint64_t> AsyncSubmitCount{ 0 };
 	bool bAsyncPoolDirty = false;
+
+	// Timeline semaphore for RDG multi-queue cross-batch synchronization (Graphics <-> AsyncCompute).
+	VkSemaphore   GraphTimelineSemaphore = VK_NULL_HANDLE;
+	std::uint64_t GraphTimelineCounter   = 0;
+	std::array<std::uint64_t, KMaxFramesInFlight> SlotAsyncTimelineValue{};
 };
 
 // ── Module lifecycle ───────────────────────────────────────────────────────────────────────
@@ -1252,6 +1273,25 @@ bool FVulkanRHIModule::CreateAsyncComputeObjects()
 	CompletedAsyncEpoch.store(0, std::memory_order_release);
 	AsyncSubmitCount.store(0, std::memory_order_release);
 	bAsyncPoolDirty = false;
+
+	GraphTimelineCounter = 0;
+	SlotAsyncTimelineValue.fill(0);
+	if (Context.Capabilities().bTimelineSemaphore)
+	{
+		VkSemaphoreTypeCreateInfo TypeInfo{};
+		TypeInfo.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+		TypeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+		TypeInfo.initialValue  = 0;
+
+		VkSemaphoreCreateInfo SemInfo{};
+		SemInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		SemInfo.pNext = &TypeInfo;
+		if (vkCreateSemaphore(Context.GetDevice(), &SemInfo, nullptr, &GraphTimelineSemaphore) != VK_SUCCESS)
+		{
+			GraphTimelineSemaphore = VK_NULL_HANDLE;
+			MAHO_LOG_WARN("RHI", "failed to create RDG timeline semaphore; multi-queue sync will serialize");
+		}
+	}
 	return true;
 }
 
@@ -1260,6 +1300,11 @@ void FVulkanRHIModule::DestroyAsyncComputeObjects()
 	const VkDevice Device = Context.GetDevice();
 	if (Device != VK_NULL_HANDLE)
 	{
+		if (GraphTimelineSemaphore != VK_NULL_HANDLE)
+		{
+			vkDestroySemaphore(Device, GraphTimelineSemaphore, nullptr);
+			GraphTimelineSemaphore = VK_NULL_HANDLE;
+		}
 		for (VkFence& Fence : AsyncFences)
 		{
 			if (Fence != VK_NULL_HANDLE)
@@ -1465,6 +1510,87 @@ IRHICommandList* FVulkanRHIModule::AcquireAsyncComputeCommandList(std::size_t Sl
 			bAsyncPoolDirty = false;
 		}
 		return CommandLists.AcquireAsync();
+	});
+}
+
+// ── Transient aliasing heaps ───────────────────────────────────────────────────────────────
+
+FRHIMemoryRequirements FVulkanRHIModule::GetTextureMemoryRequirements(const FRHITextureDesc& Desc)
+{
+	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	{
+		return {};
+	}
+	return Server.Invoke([this, &Desc]() { return Resources.GetTextureMemoryRequirements(Desc); });
+}
+
+FRHIMemoryRequirements FVulkanRHIModule::GetBufferMemoryRequirements(const FRHIBufferDesc& Desc)
+{
+	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	{
+		return {};
+	}
+	return Server.Invoke([this, &Desc]() { return Resources.GetBufferMemoryRequirements(Desc); });
+}
+
+FRHIAliasingHeapHandle FVulkanRHIModule::CreateAliasingHeap(std::uint64_t SizeBytes,
+	std::uint32_t MemoryTypeBits)
+{
+	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	{
+		return {};
+	}
+	return Server.Invoke([this, SizeBytes, MemoryTypeBits]()
+	{
+		return Resources.CreateAliasingHeap(SizeBytes, MemoryTypeBits);
+	});
+}
+
+void FVulkanRHIModule::DestroyAliasingHeap(FRHIAliasingHeapHandle Heap)
+{
+	if (!Heap.IsValid() || !bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	{
+		return;
+	}
+	Server.Invoke([this, Heap]() { (void)Resources.DestroyAliasingHeap(Heap); });
+}
+
+FRHITextureHandle FVulkanRHIModule::CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
+	std::uint64_t HeapOffset, const FRHITextureDesc& Desc)
+{
+	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	{
+		return {};
+	}
+	return Server.Invoke([this, Heap, HeapOffset, &Desc]()
+	{
+		return Resources.CreateAliasedTexture(Heap, HeapOffset, Desc);
+	});
+}
+
+FRHIBufferHandle FVulkanRHIModule::CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
+	std::uint64_t HeapOffset, const FRHIBufferDesc& Desc)
+{
+	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	{
+		return {};
+	}
+	return Server.Invoke([this, Heap, HeapOffset, &Desc]()
+	{
+		return Resources.CreateAliasedBuffer(Heap, HeapOffset, Desc);
+	});
+}
+
+bool FVulkanRHIModule::SubmitGraphBatches(std::size_t Slot,
+	std::span<const FRHISubmitBatch> Batches, FRHITextureHandle PresentSrcTexture)
+{
+	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	{
+		return false;
+	}
+	return Server.Invoke([this, Slot, Batches, PresentSrcTexture]() -> bool
+	{
+		return SubmitGraphBatchesOnServer(Slot, Batches, PresentSrcTexture);
 	});
 }
 
@@ -1856,6 +1982,17 @@ void FVulkanRHIModule::BeginFrameSlot(std::size_t Slot)
 		{
 			(void)vkWaitForFences(Device, 1, &InFlightFences[Slot], VK_TRUE, UINT64_MAX);
 		}
+		if (Slot < KMaxFramesInFlight && GraphTimelineSemaphore != VK_NULL_HANDLE
+			&& SlotAsyncTimelineValue[Slot] > 0)
+		{
+			VkSemaphoreWaitInfo WaitInfo{};
+			WaitInfo.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+			WaitInfo.semaphoreCount = 1;
+			WaitInfo.pSemaphores    = &GraphTimelineSemaphore;
+			WaitInfo.pValues        = &SlotAsyncTimelineValue[Slot];
+			(void)vkWaitSemaphores(Device, &WaitInfo, UINT64_MAX);
+			SlotAsyncTimelineValue[Slot] = 0;
+		}
 
 		PublishSlotCompletion(Slot);
 
@@ -2184,6 +2321,299 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 	else if (PresentResult != VK_SUCCESS)
 	{
 		MAHO_LOG_ERROR("RHI", "vkQueuePresentKHR failed: {}", static_cast<int>(PresentResult));
+	}
+	return true;
+}
+
+bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
+	std::span<const FRHISubmitBatch> Batches, FRHITextureHandle PresentSrcTexture)
+{
+	if (!Context.IsInitialized() || Slot >= InFlightFences.size())
+	{
+		return false;
+	}
+
+	// Fast path: empty or single graphics-only batch delegates directly to `SubmitOnServer`.
+	if (Batches.empty())
+	{
+		return SubmitOnServer(Slot, {}, PresentSrcTexture);
+	}
+	bool bHasAsyncBatch = false;
+	for (const FRHISubmitBatch& Batch : Batches)
+	{
+		if (Batch.Queue == ERHIQueueType::AsyncCompute)
+		{
+			bHasAsyncBatch = true;
+			break;
+		}
+	}
+	if (!bHasAsyncBatch)
+	{
+		std::vector<FRHICommandListHandle> Flat;
+		for (const FRHISubmitBatch& Batch : Batches)
+		{
+			Flat.insert(Flat.end(), Batch.CommandLists.begin(), Batch.CommandLists.end());
+		}
+		return SubmitOnServer(Slot, Flat, PresentSrcTexture);
+	}
+
+	const VkDevice Device = Context.GetDevice();
+	if (GraphTimelineSemaphore == VK_NULL_HANDLE)
+	{
+		MAHO_LOG_ERROR("RHI", "SubmitGraphBatches requires timelineSemaphore support");
+		return false;
+	}
+
+	// Resolve every batch's command buffers up front so a stale handle aborts before any queue submit.
+	std::vector<std::vector<VkCommandBuffer>> ResolvedCmds(Batches.size());
+	std::uint32_t LastGraphicsBatchIndex = UINT32_MAX;
+	for (std::size_t Index = 0; Index < Batches.size(); ++Index)
+	{
+		const FRHISubmitBatch& Batch = Batches[Index];
+		ResolvedCmds[Index].reserve(Batch.CommandLists.size());
+		for (const FRHICommandListHandle Handle : Batch.CommandLists)
+		{
+			VkCommandBuffer Cmd = VK_NULL_HANDLE;
+			const bool bOk = (Batch.Queue == ERHIQueueType::AsyncCompute)
+				? CommandLists.ResolveAsync(Handle, Cmd)
+				: CommandLists.Resolve(Handle, Slot, Cmd);
+			if (!bOk || Cmd == VK_NULL_HANDLE)
+			{
+				MAHO_LOG_ERROR("RHI", "SubmitGraphBatches rejected stale command list {}/{} in batch {}",
+					Handle.Index, Handle.Generation, Index);
+				return false;
+			}
+			ResolvedCmds[Index].push_back(Cmd);
+		}
+		if (Batch.Queue == ERHIQueueType::Graphics)
+		{
+			LastGraphicsBatchIndex = static_cast<std::uint32_t>(Index);
+		}
+	}
+
+	// Assign monotonic timeline signal values to each batch.
+	std::vector<std::uint64_t> BatchSignalValues(Batches.size(), 0);
+	std::uint64_t              MaxAsyncSignal = 0;
+	for (std::size_t Index = 0; Index < Batches.size(); ++Index)
+	{
+		BatchSignalValues[Index] = ++GraphTimelineCounter;
+		if (Batches[Index].Queue == ERHIQueueType::AsyncCompute)
+		{
+			MaxAsyncSignal = BatchSignalValues[Index];
+		}
+	}
+
+	const auto SubmitOneBatch2 = [&](VkQueue Queue, std::span<const VkCommandBuffer> Cmds,
+		std::span<const VkSemaphoreSubmitInfo> Waits, std::span<const VkSemaphoreSubmitInfo> Signals,
+		VkFence Fence) -> bool
+	{
+		std::vector<VkCommandBufferSubmitInfo> CmdInfos;
+		CmdInfos.reserve(Cmds.size());
+		for (VkCommandBuffer Cmd : Cmds)
+		{
+			VkCommandBufferSubmitInfo Info{};
+			Info.sType         = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+			Info.commandBuffer = Cmd;
+			CmdInfos.push_back(Info);
+		}
+
+		VkSubmitInfo2 Submit2{};
+		Submit2.sType                    = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+		Submit2.waitSemaphoreInfoCount   = static_cast<std::uint32_t>(Waits.size());
+		Submit2.pWaitSemaphoreInfos      = Waits.empty() ? nullptr : Waits.data();
+		Submit2.commandBufferInfoCount   = static_cast<std::uint32_t>(CmdInfos.size());
+		Submit2.pCommandBufferInfos      = CmdInfos.empty() ? nullptr : CmdInfos.data();
+		Submit2.signalSemaphoreInfoCount = static_cast<std::uint32_t>(Signals.size());
+		Submit2.pSignalSemaphoreInfos    = Signals.empty() ? nullptr : Signals.data();
+
+		const VkResult Res = vkQueueSubmit2(Queue, 1, &Submit2, Fence);
+		if (Res != VK_SUCCESS)
+		{
+			MAHO_LOG_ERROR("RHI", "vkQueueSubmit2 failed: {}", static_cast<int>(Res));
+			return false;
+		}
+		return true;
+	};
+
+	const auto CollectTimelineWaits = [&](std::size_t BatchIndex,
+		std::vector<VkSemaphoreSubmitInfo>& OutWaits)
+	{
+		const FRHISubmitBatch& Batch = Batches[BatchIndex];
+		for (std::uint32_t W = 0; W < Batch.WaitBatchCount && W < Batch.WaitBatchIndices.size(); ++W)
+		{
+			const std::uint32_t Dep = Batch.WaitBatchIndices[W];
+			if (Dep < BatchIndex && BatchSignalValues[Dep] > 0)
+			{
+				VkSemaphoreSubmitInfo Wait{};
+				Wait.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+				Wait.semaphore = GraphTimelineSemaphore;
+				Wait.value     = BatchSignalValues[Dep];
+				Wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				OutWaits.push_back(Wait);
+			}
+		}
+	};
+
+	// Determine whether we are presenting on this submit.
+	const int VSync = ReadVSyncRequest();
+	if (ActiveSurface)
+	{
+		(void)SyncPresentationSurfaceOnServer(VSync, true);
+	}
+	bool bDoPresent = PresentSrcTexture.IsValid()
+		&& !bHeadless.load(std::memory_order_acquire)
+		&& static_cast<bool>(ActiveSurface)
+		&& Context.GetSurface() != VK_NULL_HANDLE;
+
+	std::uint32_t PresentImageIndex = 0;
+	if (bDoPresent)
+	{
+		const HAL::FWindowSurfaceState SurfaceState = ActiveSurface.GetState();
+		if (SurfaceState.Revoking || SurfaceState.Lost)
+		{
+			DetachSurfaceOnServer();
+			bDoPresent = false;
+		}
+		else if (!SurfaceState.CanPresent() || !Swapchain.IsValid())
+		{
+			bDoPresent = false;
+		}
+		else
+		{
+			const VkResult AcquireRes = Swapchain.Acquire(ImageAvailableSemaphores[Slot], PresentImageIndex);
+			if (AcquireRes != VK_SUCCESS && AcquireRes != VK_SUBOPTIMAL_KHR)
+			{
+				bDoPresent = false;
+			}
+		}
+	}
+
+	// Submit all batches; the final Graphics batch (or a synthetic tail submit if all batches were
+	// AsyncCompute) carries the slot fence and optional present blit.
+	bool bSlotFenceSubmitted = false;
+	for (std::size_t Index = 0; Index < Batches.size(); ++Index)
+	{
+		const FRHISubmitBatch& Batch       = Batches[Index];
+		const bool             bIsLastGfx  = (Index == LastGraphicsBatchIndex);
+		const VkQueue          TargetQueue = (Batch.Queue == ERHIQueueType::AsyncCompute)
+			? Context.GetComputeQueue()
+			: Context.GetGraphicsQueue();
+
+		std::vector<VkSemaphoreSubmitInfo> Waits;
+		CollectTimelineWaits(Index, Waits);
+
+		std::vector<VkSemaphoreSubmitInfo> Signals;
+		VkSemaphoreSubmitInfo TimelineSig{};
+		TimelineSig.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+		TimelineSig.semaphore = GraphTimelineSemaphore;
+		TimelineSig.value     = BatchSignalValues[Index];
+		TimelineSig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+		Signals.push_back(TimelineSig);
+
+		std::vector<VkCommandBuffer> Cmds = ResolvedCmds[Index];
+		VkFence                      Fence = VK_NULL_HANDLE;
+
+		if (bIsLastGfx)
+		{
+			if (bDoPresent)
+			{
+				RecordPresentBlit(Slot, PresentImageIndex, PresentSrcTexture);
+				if (Slot < PresentCommandBuffers.size() && PresentCommandBuffers[Slot] != VK_NULL_HANDLE)
+				{
+					Cmds.push_back(PresentCommandBuffers[Slot]);
+				}
+				VkSemaphoreSubmitInfo ImgWait{};
+				ImgWait.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+				ImgWait.semaphore = ImageAvailableSemaphores[Slot];
+				ImgWait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+					| VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+				Waits.push_back(ImgWait);
+
+				VkSemaphoreSubmitInfo PresentSig{};
+				PresentSig.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+				PresentSig.semaphore = Swapchain.GetRenderFinishedSemaphore(PresentImageIndex);
+				PresentSig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				Signals.push_back(PresentSig);
+			}
+			(void)vkResetFences(Device, 1, &InFlightFences[Slot]);
+			Fence               = InFlightFences[Slot];
+			bSlotFenceSubmitted = true;
+		}
+
+		if (!SubmitOneBatch2(TargetQueue, Cmds, Waits, Signals, Fence))
+		{
+			if (bSlotFenceSubmitted)
+			{
+				(void)RecreateFenceSignalled(Slot);
+			}
+			return false;
+		}
+		if (Batch.Queue == ERHIQueueType::AsyncCompute)
+		{
+			bAsyncPoolDirty = true;
+		}
+	}
+
+	if (!bSlotFenceSubmitted)
+	{
+		// All batches ran on AsyncCompute; submit a zero-cmd Graphics fence signal waiting on the
+		// latest async timeline value so `BeginFrameSlot` and `IsSlotComplete` observe completion cleanly.
+		std::vector<VkSemaphoreSubmitInfo> Waits;
+		if (MaxAsyncSignal > 0)
+		{
+			VkSemaphoreSubmitInfo Wait{};
+			Wait.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+			Wait.semaphore = GraphTimelineSemaphore;
+			Wait.value     = MaxAsyncSignal;
+			Wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+			Waits.push_back(Wait);
+		}
+		std::vector<VkSemaphoreSubmitInfo> Signals;
+		std::vector<VkCommandBuffer>       TailCmds;
+		if (bDoPresent)
+		{
+			RecordPresentBlit(Slot, PresentImageIndex, PresentSrcTexture);
+			if (Slot < PresentCommandBuffers.size() && PresentCommandBuffers[Slot] != VK_NULL_HANDLE)
+			{
+				TailCmds.push_back(PresentCommandBuffers[Slot]);
+			}
+			VkSemaphoreSubmitInfo ImgWait{};
+			ImgWait.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+			ImgWait.semaphore = ImageAvailableSemaphores[Slot];
+			ImgWait.stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+			Waits.push_back(ImgWait);
+
+			VkSemaphoreSubmitInfo PresentSig{};
+			PresentSig.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+			PresentSig.semaphore = Swapchain.GetRenderFinishedSemaphore(PresentImageIndex);
+			PresentSig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+			Signals.push_back(PresentSig);
+		}
+		(void)vkResetFences(Device, 1, &InFlightFences[Slot]);
+		if (!SubmitOneBatch2(Context.GetGraphicsQueue(), TailCmds, Waits, Signals, InFlightFences[Slot]))
+		{
+			(void)RecreateFenceSignalled(Slot);
+			return false;
+		}
+	}
+
+	if (Slot < KMaxFramesInFlight)
+	{
+		SlotAsyncTimelineValue[Slot] = MaxAsyncSignal;
+	}
+	AdvanceSubmittedEpoch(Slot);
+
+	if (bDoPresent)
+	{
+		const VkResult PresentResult = Swapchain.Present(Context.GetGraphicsQueue(), PresentImageIndex);
+		if (PresentResult == VK_ERROR_SURFACE_LOST_KHR)
+		{
+			DetachSurfaceOnServer();
+		}
+		else if (PresentResult == VK_ERROR_OUT_OF_DATE_KHR || PresentResult == VK_SUBOPTIMAL_KHR)
+		{
+			bResizeRequested.store(true, std::memory_order_release);
+		}
 	}
 	return true;
 }

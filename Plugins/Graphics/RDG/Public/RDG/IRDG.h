@@ -1,20 +1,19 @@
 // Adapted from Maho2 Render (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
-/// @brief Flat Render Dependency Graph (`IRDGPassBuilder` / `IRDGBuilder` / `IRDGFeature` / `IRDGService`).
+/// @brief Two-phase compiled Render Dependency Graph (`IRDGPassBuilder` / `IRDGBuilder` / `FRDGFrame` / `IRDGService`).
 ///
 /// This header is PURE MECHANISM shared by 2D sprite pipelines, declarative UI, mobile forward 3D,
 /// PC GPU-driven rendering, and off-screen compute/bake tasks:
-///   - Flat frame graph scheduled directly onto the driving `FTaskSystem` (no nested task graph, no
-///     private worker pool);
-///   - Automatic image & buffer barrier derivation during serial setup, with explicit error propagation
-///     when pass/barrier/resource budgets are exceeded or stale handles are used;
-///   - Named persistent render targets (per-ring-slot), frame-local transient texture/buffer pools,
-///     and externally owned texture/buffer imports;
-///   - Extensible `IRDGFeature` ordering by numeric priority (`GetPriority()`) with named convention
-///     constants (`KRDGPriority*`) — never hard-coding a mandatory 3D stage;
-///   - Direct frame-graph execution (`ExecuteFrame`) for callers that declare passes ad-hoc without
-///     registering persistent features, alongside feature-driven `BuildFrame`;
+///   - Two-phase DAG compilation: `AddPass` declares resources & closures into a dynamically-sized
+///     graph, then `FRDGFrame::Submit()` compiles the whole frame (dead-pass culling, VMA intra-frame
+///     transient memory aliasing, exact image/buffer barrier derivation, and multi-queue Graphics /
+///     AsyncCompute timeline-semaphore batching) before dispatching parallel command recording onto
+///     the driving `FTaskSystem`;
+///   - Move-only RAII frame scope (`FRDGFrame` returned by `IRDGService::BeginFrame`): callers own
+///     control flow directly via `IRDGBuilder` and close with `Submit()` (or auto-abort on scope exit);
+///   - Named persistent render targets (per-ring-slot), frame-local transient texture/buffer pools
+///     with intra-frame VMA aliasing, and externally owned texture/buffer imports;
 ///   - Multi-stream geometry pool, `IVertexFactory` registry, content-hashed Graphics/Compute PSO
 ///     cache, and asynchronous per-pass GPU timing.
 #pragma once
@@ -38,12 +37,40 @@ namespace Maho
 /// @brief Sentinel returned by `IRDGService::UploadMeshGeometry` on failure.
 inline constexpr std::uint32_t KInvalidMeshId = 0xFFFFFFFFu;
 
-/// @brief Conventional feature execution priorities (lower runs first; any int32_t is valid).
-///        These are purely ordering conventions — a 2D or UI-only app never has to register a 3D feature.
-inline constexpr std::int32_t KRDGPrioritySetup       = 0;
-inline constexpr std::int32_t KRDGPriorityGeometry    = 1000;
-inline constexpr std::int32_t KRDGPriorityPostProcess = 2000;
-inline constexpr std::int32_t KRDGPriorityOverlay     = 3000;
+/// @brief Optional flags on an RDG pass (`IRDGBuilder::AddPass`).
+enum class ERDGPassFlags : std::uint32_t
+{
+	None         = 0,
+	/// @brief Schedule this compute pass on the dedicated AsyncCompute queue (timeline-synced to Graphics).
+	AsyncCompute = 1u << 0,
+	/// @brief Keep this pass alive even if its declared outputs have no external/present consumer.
+	NeverCull    = 1u << 1,
+};
+
+[[nodiscard]] constexpr ERDGPassFlags operator|(ERDGPassFlags Lhs, ERDGPassFlags Rhs) noexcept
+{
+	return static_cast<ERDGPassFlags>(static_cast<std::uint32_t>(Lhs) | static_cast<std::uint32_t>(Rhs));
+}
+
+[[nodiscard]] constexpr bool HasFlag(ERDGPassFlags Value, ERDGPassFlags Flag) noexcept
+{
+	const std::uint32_t Bits = static_cast<std::uint32_t>(Flag);
+	return Bits != 0 && (static_cast<std::uint32_t>(Value) & Bits) == Bits;
+}
+
+/// @brief Compile-time observables from the most recent `FRDGFrame::Submit()`.
+struct FRDGCompileStats
+{
+	std::uint32_t DeclaredPassCount        = 0;
+	std::uint32_t ExecutedPassCount        = 0;
+	std::uint32_t CulledPassCount          = 0;
+	std::uint32_t AsyncComputePassCount    = 0;
+	std::uint32_t SubmitBatchCount         = 0;
+	std::uint32_t TransientTextureCount    = 0;
+	std::uint32_t TransientBufferCount     = 0;
+	std::uint64_t UnaliasedTransientBytes  = 0;
+	std::uint64_t AliasedHeapBytes         = 0;
+};
 
 /// @brief One RDG pass's real GPU execution duration (milliseconds) from hardware timestamp queries.
 struct FRDGPassGpuTiming
@@ -99,50 +126,50 @@ struct FRDGPassContext
 
 using FRDGExecuteFn = TUniqueFunction<void(const FRDGPassContext&)>;
 
-/// @brief Setup-time view of one pass: declares RDG reads/writes and exposes the underlying task builder.
+/// @brief Setup-time view of one pass: declares RDG resource reads/writes and pass flags.
 class IRDGPassBuilder
 {
 public:
 	virtual ~IRDGPassBuilder() = default;
 
-	/// @brief Declares a texture read in `DesiredState`. Returns false on stale handle or barrier overflow.
+	/// @brief Declares a texture read in `DesiredState`. Returns false on stale handle.
 	virtual bool ReadTexture(FRDGTextureHandle Handle,
 		ERHITextureState DesiredState = ERHITextureState::ShaderRead) = 0;
 
 	/// @brief Declares a texture write in `DesiredState` (`Undefined` derives Color/Depth attachment).
 	///        Same-state consecutive writes to `StorageWrite` automatically emit a write-after-write barrier.
-	///        Returns false on stale handle or barrier overflow.
+	///        Returns false on stale handle.
 	virtual bool WriteTexture(FRDGTextureHandle Handle,
 		ERHITextureState DesiredState = ERHITextureState::Undefined) = 0;
 
-	/// @brief Declares a buffer read in `DesiredState`. Returns false on stale handle or barrier overflow.
+	/// @brief Declares a buffer read in `DesiredState`. Returns false on stale handle.
 	virtual bool ReadBuffer(FRDGBufferHandle Handle,
 		ERHIBufferState DesiredState = ERHIBufferState::ShaderRead) = 0;
 
 	/// @brief Declares a buffer write in `DesiredState` (`Undefined` defaults to `StorageReadWrite`).
 	///        Same-state consecutive writes automatically emit a write-after-write barrier.
-	///        Returns false on stale handle or barrier overflow.
+	///        Returns false on stale handle.
 	virtual bool WriteBuffer(FRDGBufferHandle Handle,
 		ERHIBufferState DesiredState = ERHIBufferState::StorageReadWrite) = 0;
 
-	/// @brief Exposes the pass task's `FTaskBuilder` so a caller can also declare CPU data dependencies.
-	[[nodiscard]] virtual FTaskBuilder& GetTaskBuilder() noexcept = 0;
+	/// @brief Marks this pass with `ERDGPassFlags` (e.g. `AsyncCompute`, `NeverCull`).
+	virtual void SetFlags(ERDGPassFlags Flags) noexcept = 0;
 
-	/// @brief True if any declaration in this pass failed (stale handle or barrier budget exceeded).
+	/// @brief True if any declaration in this pass failed (e.g. stale handle).
 	[[nodiscard]] virtual bool HasError() const noexcept = 0;
 };
 
-/// @brief Frame-local RDG builder passed to features and direct frame-build callbacks.
+/// @brief Frame-local RDG builder returned inside `FRDGFrame`.
 class IRDGBuilder
 {
 public:
 	virtual ~IRDGBuilder() = default;
 
-	/// @brief Adds one render/compute pass to the driving `FTaskSystem`.
-	///        Returns `KInvalidTaskHandle` and marks the frame faulted if the pass budget is exhausted
-	///        or if any resource/barrier declaration inside `SetupFn` failed.
-	virtual FTaskHandle AddPass(std::string_view Name,
-		TUniqueFunction<FRDGExecuteFn(IRDGPassBuilder&)> SetupFn) = 0;
+	/// @brief Declares one render or compute pass in the frame DAG.
+	///        Returns `true` when setup succeeded; returns `false` and marks the frame faulted on error.
+	virtual bool AddPass(std::string_view Name,
+		TUniqueFunction<FRDGExecuteFn(IRDGPassBuilder&)> SetupFn,
+		ERDGPassFlags Flags = ERDGPassFlags::None) = 0;
 
 	virtual FRDGTextureHandle CreateTransientTexture(const FRHITextureDesc& Desc) = 0;
 
@@ -174,36 +201,88 @@ public:
 
 class IRDGService;
 
-/// @brief Pluggable rendering contributor (2D sprites, declarative UI, 3D forward, GPU-driven, post, ...).
-///        Ordered deterministically by `GetPriority()` (ascending), with registration order breaking ties.
-class IRDGFeature
+/// @brief Move-only RAII scope for one open RDG frame (`IRDGService::BeginFrame`).
+///
+/// Use `operator->` / `operator*` / `Get()` to declare resources and passes on `IRDGBuilder`, then
+/// call `Submit()` to schedule present/submission and close the frame. Leaving scope without calling
+/// `Submit()` (or calling `Abort()`) safely drains any already-enqueued tasks for the slot without
+/// submitting a partial frame to the GPU.
+class FRDGFrame final
 {
 public:
-	virtual ~IRDGFeature() = default;
+	FRDGFrame() noexcept = default;
+	FRDGFrame(const FRDGFrame&) = delete;
+	FRDGFrame& operator=(const FRDGFrame&) = delete;
 
-	[[nodiscard]] virtual std::string_view GetName() const noexcept = 0;
+	FRDGFrame(FRDGFrame&& Other) noexcept
+		: Service(Other.Service)
+		, BuilderPtr(Other.BuilderPtr)
+	{
+		Other.Service    = nullptr;
+		Other.BuilderPtr = nullptr;
+	}
 
-	/// @brief Execution order priority (lower runs first; defaults to `KRDGPriorityGeometry`).
-	[[nodiscard]] virtual std::int32_t GetPriority() const noexcept { return KRDGPriorityGeometry; }
+	FRDGFrame& operator=(FRDGFrame&& Other) noexcept
+	{
+		if (this != &Other)
+		{
+			Abort();
+			Service          = Other.Service;
+			BuilderPtr       = Other.BuilderPtr;
+			Other.Service    = nullptr;
+			Other.BuilderPtr = nullptr;
+		}
+		return *this;
+	}
 
-	/// @brief Called when registered on an initialized RDG service (or during `IRDGService::Initialize`).
-	virtual bool InitializeResources(IRDGService& RDG, IRHI& RHI) = 0;
+	~FRDGFrame() noexcept
+	{
+		Abort();
+	}
 
-	/// @brief Called on unregistration or before `IRDGService::Shutdown`.
-	virtual void ReleaseResources(IRHI& RHI) = 0;
+	[[nodiscard]] explicit operator bool() const noexcept { return Service != nullptr && BuilderPtr != nullptr; }
+	[[nodiscard]] bool     IsValid() const noexcept       { return Service != nullptr && BuilderPtr != nullptr; }
 
-	/// @brief Contributes this frame's passes to the flat RDG.
-	virtual void SetupPasses(IRDGBuilder& Builder, const FFrameAdvance& Adv) = 0;
+	[[nodiscard]] IRDGBuilder* operator->() const noexcept { return BuilderPtr; }
+	[[nodiscard]] IRDGBuilder& operator*() const noexcept  { return *BuilderPtr; }
+	[[nodiscard]] IRDGBuilder* Get() const noexcept        { return BuilderPtr; }
+
+	/// @brief Finalizes the open frame: appends present/submit tasks and closes the slot.
+	///        If any build error occurred during pass setup, aborts and drains the slot and returns false.
+	bool Submit() noexcept;
+
+	/// @brief Aborts the open frame without GPU submission, drains any already-enqueued tasks for
+	///        this slot, and disarms this handle. Safe to call repeatedly or on an empty handle.
+	void Abort() noexcept;
+
+private:
+	friend class IRDGService;
+
+	FRDGFrame(IRDGService* InService, IRDGBuilder* InBuilder) noexcept
+		: Service(InService)
+		, BuilderPtr(InBuilder)
+	{
+	}
+
+	IRDGService* Service    = nullptr;
+	IRDGBuilder* BuilderPtr = nullptr;
 };
 
-/// @brief Callback form for direct/ad-hoc frame graph declaration (`IRDGService::ExecuteFrame`).
-using FRDGFrameSetupFn = TUniqueFunction<void(IRDGBuilder&, const FFrameAdvance&)>;
-
-/// @brief The RDG service (`MahoRDG`): single rendering interface for all upper-layer render logic.
+/// @brief The RDG service (`MahoRDG`): single rendering-graph mechanism for upper-layer renderers.
 class IRDGService
 {
 protected:
+	friend class FRDGFrame;
+
 	virtual ~IRDGService() = default;
+
+	[[nodiscard]] static FRDGFrame MakeFrame(IRDGService* Service, IRDGBuilder* Builder) noexcept
+	{
+		return FRDGFrame(Service, Builder);
+	}
+
+	virtual bool SubmitOpenFrame() noexcept = 0;
+	virtual void AbortOpenFrame() noexcept  = 0;
 
 public:
 	// ── Lifetime ───────────────────────────────────────────────────────────────────────────
@@ -214,24 +293,12 @@ public:
 	virtual bool Initialize(const FWorkerPool& Pool, std::size_t FramesInFlight) = 0;
 	virtual void Shutdown() = 0;
 
-	// ── Features ───────────────────────────────────────────────────────────────────────────
+	// ── Frame execution (RAII) ─────────────────────────────────────────────────────────────
 
-	virtual bool RegisterFeature(IRDGFeature* Feature) = 0;
-	virtual bool UnregisterFeature(IRDGFeature* Feature) = 0;
-
-	// ── Frame execution ────────────────────────────────────────────────────────────────────
-
-	/// @brief Runs all registered `IRDGFeature`s in ascending priority order, then submits (and
-	///        optionally presents if `SetPresentSource` was called).
-	/// @return `true` when the frame graph built cleanly and scheduled its submit task; `false` when
-	///         a build error (budget overflow, stale handle barrier failure, invalid state) aborted submit.
-	virtual bool BuildFrame(FTaskSystem& System, const FFrameAdvance& Adv) = 0;
-
-	/// @brief Builds and submits a frame by invoking `SetupFn` directly (in addition to or without
-	///        registered features). If `bIncludeRegisteredFeatures` is true, registered features run in
-	///        priority order before `SetupFn`.
-	virtual bool ExecuteFrame(FTaskSystem& System, const FFrameAdvance& Adv,
-		FRDGFrameSetupFn SetupFn, bool bIncludeRegisteredFeatures = false) = 0;
+	/// @brief Opens a frame-graph scope for `Adv` on `System`.
+	///        Returns an empty `FRDGFrame` if the service is not initialized, stopping, or another
+	///        frame is already open. Call `FRDGFrame::Submit()` to schedule GPU submission.
+	[[nodiscard]] virtual FRDGFrame BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv) = 0;
 
 	// ── Multi-stream mesh geometry pool ────────────────────────────────────────────────────
 
@@ -270,18 +337,37 @@ public:
 
 	// ── GPU timings & frame state ──────────────────────────────────────────────────────────
 
-	virtual bool                      GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const = 0;
-	[[nodiscard]] virtual FTaskHandle GetLastSubmitTaskHandle() const noexcept = 0;
+	virtual bool                          GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const = 0;
+	[[nodiscard]] virtual FRDGCompileStats GetLastCompileStats() const noexcept = 0;
+	[[nodiscard]] virtual FTaskHandle     GetLastSubmitTaskHandle() const noexcept = 0;
 	[[nodiscard]] virtual bool        LastSubmitSucceeded() const noexcept = 0;
 	[[nodiscard]] virtual bool        IsInitialized() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetFramesInFlight() const noexcept = 0;
-	[[nodiscard]] virtual std::size_t GetFeatureCount() const noexcept = 0;
 	[[nodiscard]] virtual FRHIExtent2D GetSwapchainExtent() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetTransientTextureCreateCount() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetTransientTextureReuseCount() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetTransientBufferCreateCount() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetTransientBufferReuseCount() const noexcept = 0;
 };
+
+inline bool FRDGFrame::Submit() noexcept
+{
+	IRDGService* const Target = Service;
+	Service                   = nullptr;
+	BuilderPtr                = nullptr;
+	return (Target != nullptr) ? Target->SubmitOpenFrame() : false;
+}
+
+inline void FRDGFrame::Abort() noexcept
+{
+	IRDGService* const Target = Service;
+	Service                   = nullptr;
+	BuilderPtr                = nullptr;
+	if (Target != nullptr)
+	{
+		Target->AbortOpenFrame();
+	}
+}
 
 /// @brief Acquires a lifetime-protected lease on the RDG service.
 [[nodiscard]] inline TServiceLease<IRDGService> GetRDGService(

@@ -7,6 +7,7 @@ function(maho_add_common_interface module)
     target_link_libraries(Maho${module}Interface INTERFACE Maho::Core)
 endfunction()
 
+add_subdirectory(Math)
 add_subdirectory(Log)
 add_subdirectory(Paths)
 add_subdirectory(Name)

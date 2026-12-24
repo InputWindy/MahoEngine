@@ -28,8 +28,8 @@
 namespace Maho::RHI
 {
 
-/// @brief Color attachments a single `BeginRendering` may bind (mirrors the upper-layer contract).
-inline constexpr std::uint32_t KMaxColorAttachments = 4;
+/// @brief Color attachments a single `BeginRendering` may bind (mirrors `KMaxRHIColorAttachments`).
+inline constexpr std::uint32_t KMaxColorAttachments = KMaxRHIColorAttachments;
 
 /// @brief Hard ceiling for the single-sourced `K` (`r.FramesInFlight`); keeps fixed-size bookkeeping
 ///        honest without a heap allocation per slot.
@@ -37,9 +37,8 @@ inline constexpr std::size_t KMaxFramesInFlight = 16;
 
 /// @brief Timestamp queries ONE ring slot owns (`IRHI::GetMaxTimestampQueriesPerSlot`).
 ///
-/// 128 covers the RDG's full per-frame pass budget (`KMaxRDGPassesPerFrame == 64`) at two queries per
-/// pass, so the profiler never silently stops timing the tail of a heavy frame.
-inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
+/// 512 covers up to 256 passes per frame at two queries per pass.
+inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 
 // ----------------------------------------------------------------------------------------------
 
@@ -65,6 +64,12 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	case ERHIFormat::BC1_SRGB:            return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
 	case ERHIFormat::BC5_UNorm:           return VK_FORMAT_BC5_UNORM_BLOCK;
 	case ERHIFormat::BC7_UNorm:           return VK_FORMAT_BC7_UNORM_BLOCK;
+	case ERHIFormat::ETC2_R8G8B8A8_UNorm: return VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
+	case ERHIFormat::ETC2_R8G8B8A8_SRGB:  return VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK;
+	case ERHIFormat::ASTC_4x4_UNorm:      return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+	case ERHIFormat::ASTC_4x4_SRGB:       return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+	case ERHIFormat::ASTC_6x6_UNorm:      return VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
+	case ERHIFormat::ASTC_6x6_SRGB:       return VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
 	case ERHIFormat::Unknown:             break;
 	}
 	return VK_FORMAT_UNDEFINED;
@@ -93,6 +98,12 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:  return ERHIFormat::BC1_SRGB;
 	case VK_FORMAT_BC5_UNORM_BLOCK:      return ERHIFormat::BC5_UNorm;
 	case VK_FORMAT_BC7_UNORM_BLOCK:      return ERHIFormat::BC7_UNorm;
+	case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK: return ERHIFormat::ETC2_R8G8B8A8_UNorm;
+	case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:  return ERHIFormat::ETC2_R8G8B8A8_SRGB;
+	case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:      return ERHIFormat::ASTC_4x4_UNorm;
+	case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:       return ERHIFormat::ASTC_4x4_SRGB;
+	case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:      return ERHIFormat::ASTC_6x6_UNorm;
+	case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:       return ERHIFormat::ASTC_6x6_SRGB;
 	default:                            break;
 	}
 	return ERHIFormat::Unknown;
@@ -136,8 +147,7 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 // through the four helpers below, so the three paths can never disagree about a compressed row — the
 // exact class of bug that produces a squashed / striped texture with every draw issued correctly.
 
-/// @brief `true` for the four BC formats whose addressing unit is a 4x4 texel block.
-[[nodiscard]] inline bool IsBlockCompressedFormat(ERHIFormat Format) noexcept
+[[nodiscard]] inline bool IsBCCompressedFormat(ERHIFormat Format) noexcept
 {
 	switch (Format)
 	{
@@ -152,7 +162,33 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	return false;
 }
 
-/// @brief Bytes of ONE 4x4 block (`8` for BC1, `16` for BC5 / BC7, `0` for an uncompressed format).
+[[nodiscard]] inline bool IsETC2CompressedFormat(ERHIFormat Format) noexcept
+{
+	return Format == ERHIFormat::ETC2_R8G8B8A8_UNorm || Format == ERHIFormat::ETC2_R8G8B8A8_SRGB;
+}
+
+[[nodiscard]] inline bool IsASTCCompressedFormat(ERHIFormat Format) noexcept
+{
+	switch (Format)
+	{
+	case ERHIFormat::ASTC_4x4_UNorm:
+	case ERHIFormat::ASTC_4x4_SRGB:
+	case ERHIFormat::ASTC_6x6_UNorm:
+	case ERHIFormat::ASTC_6x6_SRGB:
+		return true;
+	default:
+		break;
+	}
+	return false;
+}
+
+/// @brief `true` for any block-compressed format (BCn / ETC2 / ASTC).
+[[nodiscard]] inline bool IsBlockCompressedFormat(ERHIFormat Format) noexcept
+{
+	return IsBCCompressedFormat(Format) || IsETC2CompressedFormat(Format) || IsASTCCompressedFormat(Format);
+}
+
+/// @brief Bytes of ONE texel block (`8` for BC1, `16` for BC5/BC7/ETC2-RGBA/ASTC, `0` for uncompressed).
 [[nodiscard]] inline std::uint32_t GetFormatBlockBytes(ERHIFormat Format) noexcept
 {
 	switch (Format)
@@ -162,6 +198,12 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 		return 8;
 	case ERHIFormat::BC5_UNorm:
 	case ERHIFormat::BC7_UNorm:
+	case ERHIFormat::ETC2_R8G8B8A8_UNorm:
+	case ERHIFormat::ETC2_R8G8B8A8_SRGB:
+	case ERHIFormat::ASTC_4x4_UNorm:
+	case ERHIFormat::ASTC_4x4_SRGB:
+	case ERHIFormat::ASTC_6x6_UNorm:
+	case ERHIFormat::ASTC_6x6_SRGB:
 		return 16;
 	default:
 		break;
@@ -169,20 +211,17 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	return 0;
 }
 
-/// @brief Texel-block edge of the format's addressing unit (`4` for BCn, `1` for everything else).
-///
-/// One number for BOTH axes on purpose: every BC format Vulkan exposes is 4x4, and a future 2:1 block
-/// format would have to grow a second helper rather than silently reuse this one.
+/// @brief Texel-block edge of the format's addressing unit (`6` for ASTC 6x6, `4` for BCn/ETC2/ASTC 4x4, `1` otherwise).
 [[nodiscard]] inline std::uint32_t GetFormatBlockEdge(ERHIFormat Format) noexcept
 {
+	if (Format == ERHIFormat::ASTC_6x6_UNorm || Format == ERHIFormat::ASTC_6x6_SRGB)
+	{
+		return 6u;
+	}
 	return IsBlockCompressedFormat(Format) ? 4u : 1u;
 }
 
 /// @brief Bytes of ONE tightly packed row of `WidthTexels` texels of `Format`.
-///
-/// A compressed row is counted in BLOCKS: `ceil(Width / 4) * blockBytes`, so 136 texels is 34 blocks =
-/// 272 bytes for BC1 — never `136 * 8`.
-/// @return `0` for a format with no host layout at all (depth) — the callers treat that as a rejection.
 [[nodiscard]] inline std::uint64_t GetFormatRowBytes(ERHIFormat Format,
 	std::uint32_t WidthTexels) noexcept
 {
@@ -192,8 +231,8 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	}
 	if (IsBlockCompressedFormat(Format))
 	{
-		const std::uint64_t Blocks =
-			(static_cast<std::uint64_t>(WidthTexels) + 3u) / 4u;
+		const std::uint64_t Edge   = static_cast<std::uint64_t>(GetFormatBlockEdge(Format));
+		const std::uint64_t Blocks = (static_cast<std::uint64_t>(WidthTexels) + Edge - 1u) / Edge;
 		return Blocks * static_cast<std::uint64_t>(GetFormatBlockBytes(Format));
 	}
 	return static_cast<std::uint64_t>(WidthTexels)
@@ -201,11 +240,6 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 }
 
 /// @brief Bytes of a tightly packed `Width x Height x Depth` region repeated for `LayerCount` layers.
-///
-/// The ONE size a CPU upload has to satisfy, for both compressed and uncompressed formats: a BCn
-/// format rounds the HEIGHT up to whole blocks as well (`ceil(Height / 4)` rows of blocks), which is
-/// what makes a 136x136 BC1 upload exactly `34 * 34 * 8 = 9,248` bytes.
-/// @return `0` when the format has no host layout (depth / unknown) or any extent is zero.
 [[nodiscard]] inline std::uint64_t GetFormatLinearSize(ERHIFormat Format, std::uint32_t Width,
 	std::uint32_t Height, std::uint32_t Depth, std::uint32_t LayerCount) noexcept
 {
@@ -220,8 +254,9 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 		return 0;
 	}
 
+	const std::uint64_t Edge = static_cast<std::uint64_t>(GetFormatBlockEdge(Format));
 	const std::uint64_t Rows = IsBlockCompressedFormat(Format)
-		? (static_cast<std::uint64_t>(Height) + 3u) / 4u
+		? (static_cast<std::uint64_t>(Height) + Edge - 1u) / Edge
 		: static_cast<std::uint64_t>(Height);
 	return RowBytes * Rows * static_cast<std::uint64_t>(Depth)
 		* static_cast<std::uint64_t>(LayerCount);
@@ -335,8 +370,75 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 128;
 	case ERHICompareOp::LessOrEqual:    return VK_COMPARE_OP_LESS_OR_EQUAL;
 	case ERHICompareOp::Greater:        return VK_COMPARE_OP_GREATER;
 	case ERHICompareOp::GreaterOrEqual: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+	case ERHICompareOp::Equal:          return VK_COMPARE_OP_EQUAL;
+	case ERHICompareOp::NotEqual:       return VK_COMPARE_OP_NOT_EQUAL;
+	case ERHICompareOp::Never:          return VK_COMPARE_OP_NEVER;
 	}
 	return VK_COMPARE_OP_ALWAYS;
+}
+
+[[nodiscard]] inline VkStencilOp ToVkStencilOp(ERHIStencilOp Op) noexcept
+{
+	switch (Op)
+	{
+	case ERHIStencilOp::Keep:              return VK_STENCIL_OP_KEEP;
+	case ERHIStencilOp::Zero:              return VK_STENCIL_OP_ZERO;
+	case ERHIStencilOp::Replace:           return VK_STENCIL_OP_REPLACE;
+	case ERHIStencilOp::IncrementAndClamp: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+	case ERHIStencilOp::DecrementAndClamp: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+	case ERHIStencilOp::Invert:            return VK_STENCIL_OP_INVERT;
+	case ERHIStencilOp::IncrementAndWrap:  return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+	case ERHIStencilOp::DecrementAndWrap:  return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+	}
+	return VK_STENCIL_OP_KEEP;
+}
+
+[[nodiscard]] inline VkStencilOpState ToVkStencilOpState(const FRHIStencilFaceState& Face) noexcept
+{
+	VkStencilOpState Out{};
+	Out.failOp      = ToVkStencilOp(Face.FailOp);
+	Out.passOp      = ToVkStencilOp(Face.PassOp);
+	Out.depthFailOp = ToVkStencilOp(Face.DepthFailOp);
+	Out.compareOp   = ToVkCompareOp(Face.CompareOp);
+	Out.compareMask = Face.CompareMask;
+	Out.writeMask   = Face.WriteMask;
+	Out.reference   = Face.Reference;
+	return Out;
+}
+
+[[nodiscard]] inline VkSampleCountFlagBits ToVkSampleCount(ERHISampleCount Samples) noexcept
+{
+	switch (Samples)
+	{
+	case ERHISampleCount::Count1: return VK_SAMPLE_COUNT_1_BIT;
+	case ERHISampleCount::Count2: return VK_SAMPLE_COUNT_2_BIT;
+	case ERHISampleCount::Count4: return VK_SAMPLE_COUNT_4_BIT;
+	case ERHISampleCount::Count8: return VK_SAMPLE_COUNT_8_BIT;
+	}
+	return VK_SAMPLE_COUNT_1_BIT;
+}
+
+[[nodiscard]] inline VkPrimitiveTopology ToVkTopology(ERHIPrimitiveTopology Topology) noexcept
+{
+	switch (Topology)
+	{
+	case ERHIPrimitiveTopology::TriangleList:  return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	case ERHIPrimitiveTopology::TriangleStrip: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+	case ERHIPrimitiveTopology::LineList:      return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+	case ERHIPrimitiveTopology::LineStrip:     return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+	case ERHIPrimitiveTopology::PointList:     return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+	}
+	return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+}
+
+[[nodiscard]] inline VkPolygonMode ToVkPolygonMode(ERHIPolygonMode Mode) noexcept
+{
+	return Mode == ERHIPolygonMode::Wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+}
+
+[[nodiscard]] inline bool HasStencilAspect(ERHIFormat Format) noexcept
+{
+	return Format == ERHIFormat::D24_UNorm_S8_UInt;
 }
 
 [[nodiscard]] inline VkCullModeFlags ToVkCullMode(ERHICullMode Mode) noexcept
@@ -434,6 +536,16 @@ struct FVulkanStateMapping
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 		Mapping.Access2      = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+		break;
+	case ERHITextureState::DepthReadOnly:
+		// Simultaneously allows early/late depth testing AND shader sampling (decals, soft particles, water).
+		Mapping.Stage2       = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+			| VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+			| VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+		Mapping.Access2      = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+		Mapping.Layout       = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 		break;
 	case ERHITextureState::ShaderRead:
 		// COMPUTE is part of the read stage on purpose: SSAO, volumetrics, bloom and the half-resolution
@@ -533,10 +645,33 @@ struct FVulkanBufferStateMapping
 ///        (the right thing for a whole-texture transition), and a mip-chain builder passes EXACTLY one
 ///        level because mip `i-1` is a transfer source while mip `i` is a transfer destination in the
 ///        same blit.
+/// @brief Mask of Synchronization2 pipeline stages legal on a compute-only queue family.
+inline constexpr VkPipelineStageFlags2 KComputeOnlyQueueStages =
+	VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
+	| VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT
+	| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+	| VK_PIPELINE_STAGE_2_TRANSFER_BIT
+	| VK_PIPELINE_STAGE_2_COPY_BIT
+	| VK_PIPELINE_STAGE_2_CLEAR_BIT
+	| VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+	| VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+
+[[nodiscard]] inline VkPipelineStageFlags2 FilterStagesForQueue(VkPipelineStageFlags2 Stages,
+	bool bComputeOnlyQueue) noexcept
+{
+	if (!bComputeOnlyQueue)
+	{
+		return Stages;
+	}
+	const VkPipelineStageFlags2 Filtered = Stages & KComputeOnlyQueueStages;
+	return (Filtered != 0) ? Filtered : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+}
+
 inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageAspectFlags Aspect, ERHITextureState OldState, ERHITextureState NewState,
 	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS,
-	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS)
+	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS,
+	bool bComputeOnlyQueue = false)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE)
 	{
@@ -549,20 +684,15 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageMemoryBarrier2 Barrier{};
 	Barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
 	Barrier.pNext               = nullptr;
-	Barrier.srcStageMask        = Source.Stage2;
+	Barrier.srcStageMask        = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
 	Barrier.srcAccessMask       = Source.Access2;
-	Barrier.dstStageMask        = Destination.Stage2;
+	Barrier.dstStageMask        = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
 	Barrier.dstAccessMask       = Destination.Access2;
 	Barrier.oldLayout           = Source.Layout;
 	Barrier.newLayout           = Destination.Layout;
 	Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.image               = Image;
-	// EVERY mip / array layer the image owns, not just mip 0 layer 0: a barrier that covers only
-	// one subresource leaves the rest in their previous layout, and the resulting validation error
-	// ("image layout does not match") appears only once an upper layer starts using mips > 0.
-	// `LayerCount` defaults to `VK_REMAINING_ARRAY_LAYERS`, which is what makes a 6-face CUBE
-	// texture transition EVERY face instead of silently leaving faces 1..5 undefined.
 	Barrier.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount,
 		BaseArrayLayer, LayerCount };
 
@@ -689,7 +819,7 @@ inline bool RecordTextureBlit(VkCommandBuffer CommandBuffer, VkImage Source, VkI
 /// hand-off needs. `Offset == 0 && Size == VK_WHOLE_SIZE` covers the whole buffer, so the caller never
 /// has to pass a size it may not know.
 inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
-	ERHIBufferState OldState, ERHIBufferState NewState)
+	ERHIBufferState OldState, ERHIBufferState NewState, bool bComputeOnlyQueue = false)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Buffer == VK_NULL_HANDLE)
 	{
@@ -702,9 +832,9 @@ inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
 	VkBufferMemoryBarrier2 Barrier{};
 	Barrier.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
 	Barrier.pNext               = nullptr;
-	Barrier.srcStageMask        = Source.Stage2;
+	Barrier.srcStageMask        = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
 	Barrier.srcAccessMask       = Source.Access2;
-	Barrier.dstStageMask        = Destination.Stage2;
+	Barrier.dstStageMask        = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
 	Barrier.dstAccessMask       = Destination.Access2;
 	Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;

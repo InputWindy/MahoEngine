@@ -494,7 +494,7 @@ std::uint32_t FVulkanResourceManager::RegisterBindlessTexture(FRHITextureHandle 
 
 	VkDescriptorImageInfo ImageInfo{};
 	ImageInfo.sampler     = VkSamplerHandle;
-	ImageInfo.imageView   = Texture.View;
+	ImageInfo.imageView   = Texture.GetSampledView();
 	ImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
 	VkWriteDescriptorSet Write{};
@@ -630,6 +630,21 @@ void FVulkanResourceManager::Shutdown()
 			FDeferredDelete Delete{};
 			Delete.Type     = EDeferredType::ComputePipeline;
 			Delete.Pipeline = Entry;
+			ReleaseDeferred(Delete);
+		}
+	}
+	{
+		std::vector<FVulkanAliasingHeap> Entries = AliasingHeaps.DrainAll();
+		for (FVulkanAliasingHeap& Entry : Entries)
+		{
+			if (Entry.Allocation == VK_NULL_HANDLE)
+			{
+				continue;
+			}
+			++Leaked;
+			FDeferredDelete Delete{};
+			Delete.Type         = EDeferredType::AliasingHeap;
+			Delete.AliasingHeap = Entry;
 			ReleaseDeferred(Delete);
 		}
 	}
@@ -1235,14 +1250,278 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 
 FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& Desc)
 {
+	return CreateAliasedTexture({}, 0, Desc);
+}
+
+FRHIMemoryRequirements FVulkanResourceManager::GetTextureMemoryRequirements(const FRHITextureDesc& Desc)
+{
+	FRHIMemoryRequirements Out{};
+	if (Device == VK_NULL_HANDLE || Desc.Width == 0 || Desc.Height == 0)
+	{
+		return Out;
+	}
+
+	const bool b3D      = Desc.Dimension == ERHITextureDimension::Texture3D;
+	const bool bCube    = Desc.Dimension == ERHITextureDimension::TextureCube;
+	const bool b2DArray = Desc.Dimension == ERHITextureDimension::Texture2DArray;
+	const VkFormat Format = ToVkFormat(Desc.Format);
+	if (Format == VK_FORMAT_UNDEFINED)
+	{
+		return Out;
+	}
+
+	const std::uint32_t ArrayLayers = bCube ? 6u
+		: (b2DArray ? (std::max)(1u, Desc.ArrayLayers) : 1u);
+
+	VkImageCreateInfo ImageInfo{};
+	ImageInfo.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	ImageInfo.imageType     = b3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+	ImageInfo.format        = Format;
+	ImageInfo.extent        = VkExtent3D{ Desc.Width, Desc.Height, b3D ? (std::max)(1u, Desc.Depth) : 1u };
+	ImageInfo.mipLevels     = (std::min)((Desc.MipLevels > 0) ? Desc.MipLevels : 1u, KMaxTextureMipLevels);
+	ImageInfo.arrayLayers   = ArrayLayers;
+	ImageInfo.samples       = ToVkSampleCount(Desc.SampleCount);
+	ImageInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
+	ImageInfo.usage         = ToVkImageUsage(Desc.Usage);
+	ImageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+	std::array<std::uint32_t, 2> SharedFamilies{};
+	const bool bComputeCapableUse = !HasFlag(Desc.Usage, ERHITextureUsage::ColorAttachment)
+		&& !HasFlag(Desc.Usage, ERHITextureUsage::DepthStencilAttachment);
+	const std::uint32_t SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, bComputeCapableUse);
+	if (SharedFamilyCount > 1)
+	{
+		ImageInfo.sharingMode           = VK_SHARING_MODE_CONCURRENT;
+		ImageInfo.queueFamilyIndexCount = SharedFamilyCount;
+		ImageInfo.pQueueFamilyIndices   = SharedFamilies.data();
+	}
+	ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	ImageInfo.flags         = bCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
+	if (ImageInfo.usage == 0)
+	{
+		ImageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+	}
+
+	VkImage Probe = VK_NULL_HANDLE;
+	if (vkCreateImage(Device, &ImageInfo, nullptr, &Probe) != VK_SUCCESS)
+	{
+		return Out;
+	}
+	VkMemoryRequirements Reqs{};
+	vkGetImageMemoryRequirements(Device, Probe, &Reqs);
+	vkDestroyImage(Device, Probe, nullptr);
+
+	Out.SizeBytes      = Reqs.size;
+	Out.Alignment      = (std::max)(std::uint64_t{ 1 }, static_cast<std::uint64_t>(Reqs.alignment));
+	Out.MemoryTypeBits = Reqs.memoryTypeBits;
+	return Out;
+}
+
+FRHIMemoryRequirements FVulkanResourceManager::GetBufferMemoryRequirements(const FRHIBufferDesc& Desc)
+{
+	FRHIMemoryRequirements Out{};
+	if (Device == VK_NULL_HANDLE || Desc.SizeBytes == 0)
+	{
+		return Out;
+	}
+
+	VkBufferCreateInfo BufferInfo{};
+	BufferInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	BufferInfo.size        = Desc.SizeBytes;
+	const bool bDeviceAddress = (Context != nullptr) && Context->Capabilities().bBufferDeviceAddress;
+	BufferInfo.usage       = ToVkBufferUsage(Desc.Usage);
+	if (bDeviceAddress)
+	{
+		BufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	}
+	BufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	std::array<std::uint32_t, 2> SharedFamilies{};
+	const std::uint32_t SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, true);
+	if (SharedFamilyCount > 1)
+	{
+		BufferInfo.sharingMode           = VK_SHARING_MODE_CONCURRENT;
+		BufferInfo.queueFamilyIndexCount = SharedFamilyCount;
+		BufferInfo.pQueueFamilyIndices   = SharedFamilies.data();
+	}
+	if (BufferInfo.usage == 0)
+	{
+		BufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	}
+
+	VkBuffer Probe = VK_NULL_HANDLE;
+	if (vkCreateBuffer(Device, &BufferInfo, nullptr, &Probe) != VK_SUCCESS)
+	{
+		return Out;
+	}
+	VkMemoryRequirements Reqs{};
+	vkGetBufferMemoryRequirements(Device, Probe, &Reqs);
+	vkDestroyBuffer(Device, Probe, nullptr);
+
+	Out.SizeBytes      = Reqs.size;
+	Out.Alignment      = (std::max)(std::uint64_t{ 1 }, static_cast<std::uint64_t>(Reqs.alignment));
+	Out.MemoryTypeBits = Reqs.memoryTypeBits;
+	return Out;
+}
+
+FRHIAliasingHeapHandle FVulkanResourceManager::CreateAliasingHeap(std::uint64_t SizeBytes,
+	std::uint32_t MemoryTypeBits)
+{
+	if (Device == VK_NULL_HANDLE || Allocator == VK_NULL_HANDLE || SizeBytes == 0 || MemoryTypeBits == 0)
+	{
+		return {};
+	}
+
+	VkMemoryRequirements Reqs{};
+	Reqs.size           = SizeBytes;
+	Reqs.alignment      = 65536; // conservative 64 KiB heap alignment covers all GPU images/buffers
+	Reqs.memoryTypeBits = MemoryTypeBits;
+
+	// `vmaAllocateMemory` (raw heap allocation, without a VkBuffer/VkImage) does not accept
+	// `VMA_MEMORY_USAGE_AUTO*`; use explicit `VMA_MEMORY_USAGE_UNKNOWN` + `DEVICE_LOCAL` flags.
+	VmaAllocationCreateInfo AllocInfo{};
+	AllocInfo.usage         = VMA_MEMORY_USAGE_UNKNOWN;
+	AllocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	AllocInfo.flags         = VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT;
+
+	VmaAllocation     Allocation = VK_NULL_HANDLE;
+	VmaAllocationInfo Info{};
+	VkResult          Result = vmaAllocateMemory(Allocator, &Reqs, &AllocInfo, &Allocation, &Info);
+	if (Result != VK_SUCCESS)
+	{
+		// Fallback on integrated/software GPUs where a heap type may omit DEVICE_LOCAL
+		AllocInfo.requiredFlags  = 0;
+		AllocInfo.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+		Result = vmaAllocateMemory(Allocator, &Reqs, &AllocInfo, &Allocation, &Info);
+	}
+	if (Result != VK_SUCCESS || Allocation == VK_NULL_HANDLE || Info.deviceMemory == VK_NULL_HANDLE)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "CreateAliasingHeap(size={}, typeBits=0x{:x}) failed: {}",
+			SizeBytes, MemoryTypeBits, static_cast<int>(Result));
+		return {};
+	}
+
+	FVulkanAliasingHeap Entry{};
+	Entry.Allocation     = Allocation;
+	Entry.Memory         = Info.deviceMemory;
+	Entry.BaseOffset     = Info.offset;
+	Entry.SizeBytes      = SizeBytes;
+	Entry.MemoryTypeBits = MemoryTypeBits;
+	return AliasingHeaps.Add(Entry);
+}
+
+bool FVulkanResourceManager::DestroyAliasingHeap(FRHIAliasingHeapHandle Handle)
+{
+	FVulkanAliasingHeap Entry;
+	if (!AliasingHeaps.Remove(Handle, Entry))
+	{
+		return false;
+	}
+	FDeferredDelete Delete{};
+	Delete.Type         = EDeferredType::AliasingHeap;
+	Delete.AliasingHeap = Entry;
+	PushDeferred(std::move(Delete));
+	return true;
+}
+
+FRHIBufferHandle FVulkanResourceManager::CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
+	std::uint64_t HeapOffset, const FRHIBufferDesc& Desc)
+{
+	if (!Heap.IsValid())
+	{
+		return CreateBuffer(Desc);
+	}
+	if (Device == VK_NULL_HANDLE || Allocator == VK_NULL_HANDLE || Desc.SizeBytes == 0)
+	{
+		return {};
+	}
+
+	FVulkanAliasingHeap HeapEntry;
+	if (!AliasingHeaps.Get(Heap, HeapEntry) || HeapEntry.Allocation == VK_NULL_HANDLE)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "CreateAliasedBuffer got stale aliasing heap ({}/{})",
+			Heap.Index, Heap.Generation);
+		return {};
+	}
+
+	VkBufferCreateInfo BufferInfo{};
+	BufferInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	BufferInfo.size        = Desc.SizeBytes;
+	const bool bDeviceAddress = (Context != nullptr) && Context->Capabilities().bBufferDeviceAddress;
+	BufferInfo.usage       = ToVkBufferUsage(Desc.Usage);
+	if (bDeviceAddress)
+	{
+		BufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	}
+	BufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	std::array<std::uint32_t, 2> SharedFamilies{};
+	const std::uint32_t SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, true);
+	if (SharedFamilyCount > 1)
+	{
+		BufferInfo.sharingMode           = VK_SHARING_MODE_CONCURRENT;
+		BufferInfo.queueFamilyIndexCount = SharedFamilyCount;
+		BufferInfo.pQueueFamilyIndices   = SharedFamilies.data();
+	}
+	if (BufferInfo.usage == 0)
+	{
+		BufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	}
+
+	VkBuffer Buffer = VK_NULL_HANDLE;
+	if (vkCreateBuffer(Device, &BufferInfo, nullptr, &Buffer) != VK_SUCCESS)
+	{
+		return {};
+	}
+
+	VkMemoryRequirements Reqs{};
+	vkGetBufferMemoryRequirements(Device, Buffer, &Reqs);
+	if (HeapOffset + Reqs.size > HeapEntry.SizeBytes
+		|| (Reqs.alignment > 0 && (HeapOffset % Reqs.alignment) != 0))
+	{
+		MAHO_LOG_ERROR("RHI.Resources",
+			"CreateAliasedBuffer offset/size invalid (offset={}, req={}, align={}, heap={})",
+			HeapOffset, Reqs.size, Reqs.alignment, HeapEntry.SizeBytes);
+		vkDestroyBuffer(Device, Buffer, nullptr);
+		return {};
+	}
+
+	const VkResult BindResult = vmaBindBufferMemory2(Allocator, HeapEntry.Allocation,
+		static_cast<VkDeviceSize>(HeapOffset), Buffer, nullptr);
+	if (BindResult != VK_SUCCESS)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "vmaBindBufferMemory2 failed: {}", static_cast<int>(BindResult));
+		vkDestroyBuffer(Device, Buffer, nullptr);
+		return {};
+	}
+
+	FVulkanBuffer Entry{};
+	Entry.Buffer     = Buffer;
+	Entry.Allocation = VK_NULL_HANDLE;
+	Entry.MappedData = nullptr;
+	Entry.Size       = Desc.SizeBytes;
+	Entry.Usage      = Desc.Usage;
+	Entry.Memory     = ERHIMemoryUsage::GpuOnly;
+	Entry.bAliased   = true;
+	if (bDeviceAddress)
+	{
+		VkBufferDeviceAddressInfo AddressInfo{};
+		AddressInfo.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+		AddressInfo.buffer = Buffer;
+		Entry.DeviceAddress = vkGetBufferDeviceAddress(Device, &AddressInfo);
+	}
+	return Buffers.Add(Entry);
+}
+
+FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
+	std::uint64_t HeapOffset, const FRHITextureDesc& Desc)
+{
 	if (Device == VK_NULL_HANDLE || Desc.Width == 0 || Desc.Height == 0)
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "CreateTexture rejected ({}x{})", Desc.Width, Desc.Height);
 		return {};
 	}
 
-	const bool b3D   = Desc.Dimension == ERHITextureDimension::Texture3D;
-	const bool bCube = Desc.Dimension == ERHITextureDimension::TextureCube;
+	const bool b3D      = Desc.Dimension == ERHITextureDimension::Texture3D;
+	const bool bCube    = Desc.Dimension == ERHITextureDimension::TextureCube;
+	const bool b2DArray = Desc.Dimension == ERHITextureDimension::Texture2DArray;
 	if (b3D && Desc.Depth == 0)
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "CreateTexture rejected a Texture3D with Depth == 0 ({}x{})",
@@ -1256,7 +1535,8 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 			Desc.Width, Desc.Height, Desc.Depth);
 		return {};
 	}
-	const std::uint32_t ArrayLayers = bCube ? 6u : 1u;
+	const std::uint32_t ArrayLayers = bCube ? 6u
+		: (b2DArray ? (std::max)(1u, Desc.ArrayLayers) : 1u);
 
 	const VkFormat Format = ToVkFormat(Desc.Format);
 	if (Format == VK_FORMAT_UNDEFINED)
@@ -1265,17 +1545,16 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 		return {};
 	}
 
-	// Wave 2C / W2C.3: a BCn image is only legal on a device that ENABLED `textureCompressionBC`, and it
-	// may not be a colour / depth attachment or a storage image (Vulkan grants BC formats SAMPLED +
-	// TRANSFER features only). Rejecting here turns a driver-side `VK_ERROR_FORMAT_NOT_SUPPORTED` (or, far
-	// worse, a validation error) into one log line, and it is the reason the capability bit exists.
 	if (IsBlockCompressedFormat(Desc.Format))
 	{
-		if (Context == nullptr || !Context->Capabilities().bTextureCompressionBC)
+		const bool bSupported = (Context != nullptr)
+			&& ((IsBCCompressedFormat(Desc.Format) && Context->Capabilities().bTextureCompressionBC)
+				|| (IsETC2CompressedFormat(Desc.Format) && Context->Capabilities().bTextureCompressionETC2)
+				|| (IsASTCCompressedFormat(Desc.Format) && Context->Capabilities().bTextureCompressionASTC));
+		if (!bSupported)
 		{
 			MAHO_LOG_ERROR("RHI.Resources",
-				"CreateTexture rejected a block-compressed format: textureCompressionBC is not enabled "
-				"(FRHICapabilities::bTextureCompressionBC is false on this device)");
+				"CreateTexture rejected a block-compressed format not supported by this device");
 			return {};
 		}
 		if (HasFlag(Desc.Usage, ERHITextureUsage::ColorAttachment)
@@ -1283,8 +1562,24 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 			|| HasFlag(Desc.Usage, ERHITextureUsage::Storage))
 		{
 			MAHO_LOG_ERROR("RHI.Resources",
-				"CreateTexture rejected a BCn texture with ColorAttachment / DepthStencilAttachment / "
-				"Storage usage: a compressed image is a sampled + transfer format only");
+				"CreateTexture rejected a compressed texture with Attachment / Storage usage");
+			return {};
+		}
+	}
+
+	const std::uint32_t SampleCountNum = static_cast<std::uint32_t>(Desc.SampleCount);
+	if (SampleCountNum > 1u)
+	{
+		if (Context == nullptr || (Context->Capabilities().SupportedSampleCountsMask & SampleCountNum) == 0u)
+		{
+			MAHO_LOG_ERROR("RHI.Resources", "CreateTexture rejected unsupported MSAA sample count {}",
+				SampleCountNum);
+			return {};
+		}
+		if (b3D || bCube || Desc.MipLevels > 1)
+		{
+			MAHO_LOG_ERROR("RHI.Resources",
+				"CreateTexture rejected MSAA with Texture3D / TextureCube / MipLevels > 1");
 			return {};
 		}
 	}
@@ -1294,26 +1589,18 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 	ImageInfo.imageType     = b3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
 	ImageInfo.format        = Format;
 	ImageInfo.extent        = VkExtent3D{ Desc.Width, Desc.Height, b3D ? Desc.Depth : 1u };
-	ImageInfo.mipLevels     = (Desc.MipLevels > 0) ? Desc.MipLevels : 1;	if (ImageInfo.mipLevels > KMaxTextureMipLevels)
+	ImageInfo.mipLevels     = (Desc.MipLevels > 0) ? Desc.MipLevels : 1;
+	if (ImageInfo.mipLevels > KMaxTextureMipLevels)
 	{
 		MAHO_LOG_WARN("RHI.Resources", "CreateTexture clamped MipLevels {} -> {}", ImageInfo.mipLevels,
 			KMaxTextureMipLevels);
 		ImageInfo.mipLevels = KMaxTextureMipLevels;
 	}
 	ImageInfo.arrayLayers   = ArrayLayers;
-	ImageInfo.samples       = VK_SAMPLE_COUNT_1_BIT;
+	ImageInfo.samples       = ToVkSampleCount(Desc.SampleCount);
 	ImageInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
 	ImageInfo.usage         = ToVkImageUsage(Desc.Usage);
 	ImageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
-	// Wave 2C / W2C.3: a SAMPLED / TRANSFER / STORAGE image the async-compute queue may read or write is
-	// declared CONCURRENT on both families. An ATTACHMENT keeps EXCLUSIVE: a compute-only family cannot
-	// legally own a colour / depth attachment, so those two usages are mutually exclusive by construction.
-	//
-	// The array `pQueueFamilyIndices` points at MUST outlive `vmaCreateImage` below, so it is declared at
-	// FUNCTION scope. Scoping it to a block here left `ImageInfo` holding a dangling pointer into reclaimed
-	// stack, which `vkCreateImage` then read as {VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED} and
-	// (rightly) rejected -- the source of the VUID-VkImageCreateInfo-sharingMode-01420 errors and of the
-	// follow-on VUID-vkQueueSubmit-pSubmits-04626 "not created allowing concurrent access" violations.
 	std::array<std::uint32_t, 2> SharedFamilies{};
 	const bool bComputeCapableUse = !HasFlag(Desc.Usage, ERHITextureUsage::ColorAttachment)
 		&& !HasFlag(Desc.Usage, ERHITextureUsage::DepthStencilAttachment);
@@ -1325,49 +1612,94 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 		ImageInfo.pQueueFamilyIndices   = SharedFamilies.data();
 	}
 	ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	// A cube texture must be created CUBE_COMPATIBLE or every later `VK_IMAGE_VIEW_TYPE_CUBE` view
-	// creation is a validation error (VUID-VkImageViewCreateInfo-image-01003).
 	ImageInfo.flags         = bCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
 	if (ImageInfo.usage == 0)
 	{
 		ImageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
 	}
 
-	const VmaAllocationCreateInfo AllocationInfo = MakeDeviceLocalAllocation();
-
-	VkImage           Image      = VK_NULL_HANDLE;
-	VmaAllocation     Allocation = VK_NULL_HANDLE;
-	const VkResult    Result     = vmaCreateImage(Allocator, &ImageInfo, &AllocationInfo, &Image,
-		&Allocation, nullptr);
-	if (Result != VK_SUCCESS)
+	VkImage       Image      = VK_NULL_HANDLE;
+	VmaAllocation Allocation = VK_NULL_HANDLE;
+	bool          bAliased   = false;
+	if (Heap.IsValid())
 	{
-		MAHO_LOG_ERROR("RHI.Resources", "vmaCreateImage({}x{}, format={}) failed: {}",
-			Desc.Width, Desc.Height, static_cast<int>(Format), static_cast<int>(Result));
-		return {};
+		FVulkanAliasingHeap HeapEntry;
+		if (!AliasingHeaps.Get(Heap, HeapEntry) || HeapEntry.Allocation == VK_NULL_HANDLE)
+		{
+			MAHO_LOG_ERROR("RHI.Resources", "CreateAliasedTexture got stale aliasing heap ({}/{})",
+				Heap.Index, Heap.Generation);
+			return {};
+		}
+		if (vkCreateImage(Device, &ImageInfo, nullptr, &Image) != VK_SUCCESS)
+		{
+			MAHO_LOG_ERROR("RHI.Resources", "vkCreateImage(aliased {}x{}) failed", Desc.Width, Desc.Height);
+			return {};
+		}
+		VkMemoryRequirements Reqs{};
+		vkGetImageMemoryRequirements(Device, Image, &Reqs);
+		if (HeapOffset + Reqs.size > HeapEntry.SizeBytes
+			|| (Reqs.alignment > 0 && (HeapOffset % Reqs.alignment) != 0))
+		{
+			MAHO_LOG_ERROR("RHI.Resources",
+				"CreateAliasedTexture offset/size invalid (offset={}, req={}, align={}, heap={})",
+				HeapOffset, Reqs.size, Reqs.alignment, HeapEntry.SizeBytes);
+			vkDestroyImage(Device, Image, nullptr);
+			return {};
+		}
+		const VkResult BindResult = vmaBindImageMemory2(Allocator, HeapEntry.Allocation,
+			static_cast<VkDeviceSize>(HeapOffset), Image, nullptr);
+		if (BindResult != VK_SUCCESS)
+		{
+			MAHO_LOG_ERROR("RHI.Resources", "vmaBindImageMemory2 failed: {}", static_cast<int>(BindResult));
+			vkDestroyImage(Device, Image, nullptr);
+			return {};
+		}
+		bAliased = true;
 	}
+	else
+	{
+		const VmaAllocationCreateInfo AllocationInfo = MakeDeviceLocalAllocation();
+		const VkResult Result = vmaCreateImage(Allocator, &ImageInfo, &AllocationInfo, &Image,
+			&Allocation, nullptr);
+		if (Result != VK_SUCCESS)
+		{
+			MAHO_LOG_ERROR("RHI.Resources", "vmaCreateImage({}x{}, format={}) failed: {}",
+				Desc.Width, Desc.Height, static_cast<int>(Format), static_cast<int>(Result));
+			return {};
+		}
+	}
+
+	const auto DestroyCreatedImage = [this, Image, Allocation, bAliased]()
+	{
+		if (bAliased)
+		{
+			vkDestroyImage(Device, Image, nullptr);
+		}
+		else
+		{
+			vmaDestroyImage(Allocator, Image, Allocation);
+		}
+	};
 
 	const VkImageAspectFlags Aspect = GetAspectFlags(Desc.Format);
 
-	// A VkImageView may only be created for an image whose usage allows it. A transfer-only texture
-	// (e.g. a staging target) therefore gets NO view at all instead of an invalid one: Vulkan rejects
-	// `vkCreateImageView` on an image created with TRANSFER_DST alone (VUID-VkImageViewCreateInfo-image-04441).
-	// A STORAGE image needs a view for exactly the same reason a sampled one does: `BindStorageTexture`
-	// writes a `VkDescriptorImageInfo.imageView`, and without a view the descriptor is invalid.
 	const bool bNeedsView = HasFlag(Desc.Usage, ERHITextureUsage::ColorAttachment)
 		|| HasFlag(Desc.Usage, ERHITextureUsage::DepthStencilAttachment)
 		|| HasFlag(Desc.Usage, ERHITextureUsage::Sampled)
 		|| HasFlag(Desc.Usage, ERHITextureUsage::Storage);
 
-	VkImageView View = VK_NULL_HANDLE;
+	const VkImageViewType MainViewType = b3D ? VK_IMAGE_VIEW_TYPE_3D
+		: (bCube ? VK_IMAGE_VIEW_TYPE_CUBE
+			: (b2DArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D));
+
+	VkImageView View        = VK_NULL_HANDLE;
+	VkImageView SampledView = VK_NULL_HANDLE;
 	if (bNeedsView)
 	{
 		VkImageViewCreateInfo ViewInfo{};
 		ViewInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 		ViewInfo.image                           = Image;
-		// The MAIN view is what a sampled binding uses, so it must match the shader's sampler type:
-		// `sampler3D` needs a 3D view, `samplerCube` a CUBE view (which reads all 6 layers at once).
-		ViewInfo.viewType                        = b3D ? VK_IMAGE_VIEW_TYPE_3D
-			: (bCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D);
+		ViewInfo.viewType                        = MainViewType;
 		ViewInfo.format                          = Format;
 		ViewInfo.components                      = VkComponentMapping{
 			VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
@@ -1382,36 +1714,82 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 		{
 			MAHO_LOG_ERROR("RHI.Resources", "vkCreateImageView for {}x{} texture failed",
 				Desc.Width, Desc.Height);
-			vmaDestroyImage(Allocator, Image, Allocation);
+			DestroyCreatedImage();
 			return {};
+		}
+
+		// Sampling a combined depth-stencil image (e.g. D24_UNorm_S8_UInt) in a shader requires a
+		// depth-only aspect mask on the sampled VkImageView (Vulkan spec forbids BOTH depth+stencil
+		// aspects in a sampled image descriptor).
+		if (HasStencilAspect(Desc.Format) && HasFlag(Desc.Usage, ERHITextureUsage::Sampled))
+		{
+			VkImageViewCreateInfo DepthViewInfo          = ViewInfo;
+			DepthViewInfo.subresourceRange.aspectMask    = VK_IMAGE_ASPECT_DEPTH_BIT;
+			if (vkCreateImageView(Device, &DepthViewInfo, nullptr, &SampledView) != VK_SUCCESS)
+			{
+				MAHO_LOG_ERROR("RHI.Resources", "vkCreateImageView(depth sampled) failed");
+				vkDestroyImageView(Device, View, nullptr);
+				DestroyCreatedImage();
+				return {};
+			}
 		}
 	}
 
 	FVulkanTexture Entry{};
-	Entry.Image      = Image;
-	Entry.View       = View;
-	Entry.Allocation = Allocation;
-	Entry.Width      = Desc.Width;
-	Entry.Height     = Desc.Height;
-	Entry.Depth      = b3D ? Desc.Depth : 1u;
+	Entry.Image       = Image;
+	Entry.View        = View;
+	Entry.SampledView = SampledView;
+	Entry.Allocation  = Allocation;
+	Entry.Width       = Desc.Width;
+	Entry.Height      = Desc.Height;
+	Entry.Depth       = b3D ? Desc.Depth : 1u;
 	Entry.ArrayLayers = ArrayLayers;
-	Entry.Dimension  = Desc.Dimension;
-	Entry.MipLevels  = ImageInfo.mipLevels;
-	Entry.Format     = Desc.Format;
-	Entry.VkFormat   = Format;
-	Entry.Aspect     = Aspect;
-	Entry.Usage      = Desc.Usage;
+	Entry.Dimension   = Desc.Dimension;
+	Entry.MipLevels   = ImageInfo.mipLevels;
+	Entry.Format      = Desc.Format;
+	Entry.VkFormat    = Format;
+	Entry.Aspect      = Aspect;
+	Entry.Usage       = Desc.Usage;
+	Entry.SampleCount = Desc.SampleCount;
+	Entry.bAliased    = bAliased;
 
-	// A STORAGE texture with a mip chain needs one `levelCount == 1` view PER LEVEL: Vulkan forbids a
-	// `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` descriptor from referencing a view with `levelCount > 1`, and a
-	// compute downsample / upsample / blur chain writes exactly one level per dispatch. Creating them
-	// here — at creation time, on the RHI thread — is what keeps `BindStorageTextureMip` lock-free.
-	//
-	// A CUBE always gets the table even with ONE mip: `VK_IMAGE_VIEW_TYPE_CUBE` is not a legal STORAGE
-	// image view, so the per-level table is the only way a compute shader can write faces through a
-	// `VK_IMAGE_VIEW_TYPE_2D_ARRAY` (`image2DArray`) view. A 3D texture's per-level views stay 3D.
+	const auto CleanupOnError = [this, &Entry, DestroyCreatedImage]()
+	{
+		if (Entry.AttachmentSubViews)
+		{
+			for (VkImageView Sub : Entry.AttachmentSubViews->Views)
+			{
+				if (Sub != VK_NULL_HANDLE)
+				{
+					vkDestroyImageView(Device, Sub, nullptr);
+				}
+			}
+			Entry.AttachmentSubViews.reset();
+		}
+		if (Entry.StorageMipViews)
+		{
+			for (std::uint32_t M = 0; M < Entry.StorageMipViews->Count; ++M)
+			{
+				if (Entry.StorageMipViews->Views[M] != VK_NULL_HANDLE)
+				{
+					vkDestroyImageView(Device, Entry.StorageMipViews->Views[M], nullptr);
+				}
+			}
+			Entry.StorageMipViews.reset();
+		}
+		if (Entry.SampledView != VK_NULL_HANDLE)
+		{
+			vkDestroyImageView(Device, Entry.SampledView, nullptr);
+		}
+		if (Entry.View != VK_NULL_HANDLE)
+		{
+			vkDestroyImageView(Device, Entry.View, nullptr);
+		}
+		DestroyCreatedImage();
+	};
+
 	const bool bNeedsStorageViews = HasFlag(Desc.Usage, ERHITextureUsage::Storage)
-		&& (ImageInfo.mipLevels > 1 || bCube) && View != VK_NULL_HANDLE;
+		&& (ImageInfo.mipLevels > 1 || bCube || b2DArray) && View != VK_NULL_HANDLE;
 	if (bNeedsStorageViews)
 	{
 		auto MipViews = std::make_shared<FVulkanStorageMipViews>();
@@ -1421,7 +1799,7 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 			MipViewInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 			MipViewInfo.image                           = Image;
 			MipViewInfo.viewType                        = b3D ? VK_IMAGE_VIEW_TYPE_3D
-				: (bCube ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+				: ((bCube || b2DArray) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
 			MipViewInfo.format                          = Format;
 			MipViewInfo.components                      = VkComponentMapping{
 				VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
@@ -1436,17 +1814,57 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 			{
 				MAHO_LOG_ERROR("RHI.Resources", "vkCreateImageView for storage mip {} of {}x{} failed",
 					Mip, Desc.Width, Desc.Height);
-				for (std::uint32_t Created = 0; Created < Mip; ++Created)
-				{
-					vkDestroyImageView(Device, MipViews->Views[Created], nullptr);
-				}
-				vkDestroyImageView(Device, View, nullptr);
-				vmaDestroyImage(Allocator, Image, Allocation);
+				Entry.StorageMipViews = std::move(MipViews);
+				CleanupOnError();
 				return {};
 			}
 			++MipViews->Count;
 		}
 		Entry.StorageMipViews = std::move(MipViews);
+	}
+
+	// Per-(Mip, Layer) 2D attachment views enable rendering directly to any CSM array slice, cubemap
+	// face, or specific mip level (without mutating descriptor pools or locking during parallel record).
+	const bool bIsAttachment = HasFlag(Desc.Usage, ERHITextureUsage::ColorAttachment)
+		|| HasFlag(Desc.Usage, ERHITextureUsage::DepthStencilAttachment);
+	const bool bNeedsSubViews = bIsAttachment && !b3D && (ImageInfo.mipLevels > 1 || ArrayLayers > 1)
+		&& View != VK_NULL_HANDLE;
+	if (bNeedsSubViews)
+	{
+		auto SubViews         = std::make_shared<FVulkanAttachmentSubViews>();
+		SubViews->MipLevels   = ImageInfo.mipLevels;
+		SubViews->ArrayLayers = ArrayLayers;
+		SubViews->Views.assign(static_cast<std::size_t>(ImageInfo.mipLevels) * ArrayLayers, VK_NULL_HANDLE);
+		for (std::uint32_t Mip = 0; Mip < ImageInfo.mipLevels; ++Mip)
+		{
+			for (std::uint32_t Layer = 0; Layer < ArrayLayers; ++Layer)
+			{
+				VkImageViewCreateInfo SubInfo{};
+				SubInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+				SubInfo.image                           = Image;
+				SubInfo.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
+				SubInfo.format                          = Format;
+				SubInfo.components                      = VkComponentMapping{
+					VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+					VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
+				SubInfo.subresourceRange.aspectMask     = Aspect;
+				SubInfo.subresourceRange.baseMipLevel   = Mip;
+				SubInfo.subresourceRange.levelCount     = 1;
+				SubInfo.subresourceRange.baseArrayLayer = Layer;
+				SubInfo.subresourceRange.layerCount     = 1;
+
+				const std::size_t FlatIdx = static_cast<std::size_t>(Mip) * ArrayLayers + Layer;
+				if (vkCreateImageView(Device, &SubInfo, nullptr, &SubViews->Views[FlatIdx]) != VK_SUCCESS)
+				{
+					MAHO_LOG_ERROR("RHI.Resources",
+						"vkCreateImageView for attachment sub-view (mip={}, layer={}) failed", Mip, Layer);
+					Entry.AttachmentSubViews = std::move(SubViews);
+					CleanupOnError();
+					return {};
+				}
+			}
+		}
+		Entry.AttachmentSubViews = std::move(SubViews);
 	}
 
 	return Textures.Add(Entry);
@@ -2013,9 +2431,40 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 		return {};
 	}
 
-	// Depth-only is a first-class shape (ShadowMap / DepthPrepass): NO color attachment at all. Everything
-	// below branches on these two predicates instead of assuming a color target exists.
-	const bool bHasColor = Desc.ColorFormat != ERHIFormat::Unknown;
+	// Resolve effective color attachment formats (explicit MRT list or legacy single `ColorFormat`).
+	std::array<ERHIFormat, KMaxColorAttachments> ResolvedColorFormats{};
+	std::uint32_t                                ResolvedColorCount = 0;
+	if (Desc.ColorAttachmentCount > 0)
+	{
+		const std::uint32_t MaxAttachments = (Context != nullptr)
+			? Context->Capabilities().MaxColorAttachments
+			: KMaxColorAttachments;
+		if (Desc.ColorAttachmentCount > MaxAttachments)
+		{
+			MAHO_LOG_ERROR("RHI.Resources",
+				"CreateGraphicsPipeline requested {} color attachments (device limit={})",
+				Desc.ColorAttachmentCount, MaxAttachments);
+			return {};
+		}
+		ResolvedColorCount = Desc.ColorAttachmentCount;
+		for (std::uint32_t Index = 0; Index < ResolvedColorCount; ++Index)
+		{
+			ResolvedColorFormats[Index] = Desc.ColorFormats[Index];
+			if (ResolvedColorFormats[Index] == ERHIFormat::Unknown)
+			{
+				MAHO_LOG_ERROR("RHI.Resources",
+					"CreateGraphicsPipeline MRT attachment {} has Unknown format", Index);
+				return {};
+			}
+		}
+	}
+	else if (Desc.ColorFormat != ERHIFormat::Unknown)
+	{
+		ResolvedColorCount      = 1;
+		ResolvedColorFormats[0] = Desc.ColorFormat;
+	}
+
+	const bool bHasColor = ResolvedColorCount > 0;
 	const bool bHasDepth = Desc.DepthFormat != ERHIFormat::Unknown;
 
 	if (Desc.VertexSpirv.empty())
@@ -2176,22 +2625,25 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 
 	VkPipelineInputAssemblyStateCreateInfo InputAssembly{};
 	InputAssembly.sType    = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-	InputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	InputAssembly.topology = ToVkTopology(Desc.Topology);
 
 	VkPipelineViewportStateCreateInfo ViewportState{};
 	ViewportState.sType         = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
 	ViewportState.viewportCount = 1;
 	ViewportState.scissorCount  = 1;
 
+	const bool bAllowWireframe = (Desc.PolygonMode == ERHIPolygonMode::Wireframe)
+		&& (Context != nullptr) && Context->Capabilities().bFillModeNonSolid;
+	const bool bAllowDepthClamp = Desc.bDepthClamp
+		&& (Context != nullptr) && Context->Capabilities().bDepthClamp;
+
 	VkPipelineRasterizationStateCreateInfo Rasterization{};
 	Rasterization.sType       = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-	Rasterization.polygonMode = VK_POLYGON_MODE_FILL;
+	Rasterization.depthClampEnable = bAllowDepthClamp ? VK_TRUE : VK_FALSE;
+	Rasterization.polygonMode = bAllowWireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
 	Rasterization.cullMode    = ToVkCullMode(Desc.CullMode);
 	Rasterization.frontFace   = ToVkFrontFace(Desc.FrontFace);
 	Rasterization.lineWidth   = 1.0f;
-	// Depth bias is the ShadowMap acne / decal Z-fighting knob. It is gated on the pipeline actually
-	// owning a depth attachment: `depthBiasEnable` without one is meaningless and the Validation Layer
-	// flags the state as inconsistent.
 	Rasterization.depthBiasEnable         = (bHasDepth && Desc.bDepthBias) ? VK_TRUE : VK_FALSE;
 	Rasterization.depthBiasConstantFactor = (bHasDepth && Desc.bDepthBias) ? Desc.DepthBiasConstant : 0.0f;
 	Rasterization.depthBiasSlopeFactor    = (bHasDepth && Desc.bDepthBias) ? Desc.DepthBiasSlope : 0.0f;
@@ -2199,108 +2651,105 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 
 	VkPipelineMultisampleStateCreateInfo Multisample{};
 	Multisample.sType                = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-	Multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	Multisample.rasterizationSamples = ToVkSampleCount(Desc.SampleCount);
+
+	const bool bHasStencil = bHasDepth && HasStencilAspect(Desc.DepthFormat);
+	const bool bUseStencil = bHasStencil && Desc.bStencilTest;
 
 	VkPipelineDepthStencilStateCreateInfo DepthStencil{};
-	DepthStencil.sType            = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-	DepthStencil.depthTestEnable  = (bHasDepth && Desc.bDepthTest) ? VK_TRUE : VK_FALSE;
-	DepthStencil.depthWriteEnable = (bHasDepth && Desc.bDepthWrite) ? VK_TRUE : VK_FALSE;
-	DepthStencil.depthCompareOp   = ToVkCompareOp(Desc.DepthCompareOp);
+	DepthStencil.sType                 = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+	DepthStencil.depthTestEnable       = (bHasDepth && Desc.bDepthTest) ? VK_TRUE : VK_FALSE;
+	DepthStencil.depthWriteEnable      = (bHasDepth && Desc.bDepthWrite) ? VK_TRUE : VK_FALSE;
+	DepthStencil.depthCompareOp        = ToVkCompareOp(Desc.DepthCompareOp);
 	DepthStencil.depthBoundsTestEnable = VK_FALSE;
-	DepthStencil.stencilTestEnable     = VK_FALSE;
+	DepthStencil.stencilTestEnable     = bUseStencil ? VK_TRUE : VK_FALSE;
+	if (bUseStencil)
+	{
+		DepthStencil.front = ToVkStencilOpState(Desc.StencilFront);
+		DepthStencil.back  = ToVkStencilOpState(Desc.StencilBack);
+	}
 
-	// `bAlphaBlend` is the pre-enum spelling, kept for every existing caller: it is honoured only when
-	// the explicit mode was left at `Opaque`, so setting `BlendMode` always wins.
-	const ERHIBlendModeType EffectiveBlend =
+	const ERHIBlendModeType DefaultBlend =
 		(Desc.BlendMode == ERHIBlendModeType::Opaque && Desc.bAlphaBlend)
 		? ERHIBlendModeType::AlphaBlend
 		: Desc.BlendMode;
 
-	VkPipelineColorBlendAttachmentState ColorBlendAttachment{};
-	ColorBlendAttachment.colorWriteMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
-		| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-	ColorBlendAttachment.colorBlendOp        = VK_BLEND_OP_ADD;
-	ColorBlendAttachment.alphaBlendOp        = VK_BLEND_OP_ADD;
-	ColorBlendAttachment.blendEnable         = VK_FALSE;
-	ColorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-	ColorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
-	ColorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-	ColorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-
-	switch (EffectiveBlend)
+	const auto BuildBlendAttachment = [](ERHIBlendModeType Mode, ERHIFormat TargetFormat) noexcept
 	{
-	case ERHIBlendModeType::Opaque:
-		// The source replaces the destination unconditionally (blend disabled).
-		break;
+		VkPipelineColorBlendAttachmentState Att{};
+		Att.colorWriteMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+			| VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+		Att.colorBlendOp        = VK_BLEND_OP_ADD;
+		Att.alphaBlendOp        = VK_BLEND_OP_ADD;
+		Att.blendEnable         = VK_FALSE;
+		Att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+		Att.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+		Att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+		Att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
 
-	case ERHIBlendModeType::AlphaBlend:
-		// Standard straight-alpha blending: colour is weighted by the source alpha and the destination
-		// keeps `1 - SrcAlpha`; the alpha CHANNEL accumulates with `One / OneMinusSrcAlpha` so a stack of
-		// transparent layers converges to opaque instead of fading out.
-		ColorBlendAttachment.blendEnable         = VK_TRUE;
-		ColorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-		ColorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-		ColorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-		ColorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-		break;
+		if (IsIntegerColorFormat(TargetFormat))
+		{
+			return Att;
+		}
 
-	case ERHIBlendModeType::Additive:
-		// One / One: emissive fire, muzzle flash, rain streaks, light shafts. The destination keeps
-		// everything it had and the source is ADDS to it, so overlapping emitters accumulate.
-		ColorBlendAttachment.blendEnable         = VK_TRUE;
-		ColorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-		ColorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-		ColorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-		ColorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-		break;
+		switch (Mode)
+		{
+		case ERHIBlendModeType::Opaque:
+			break;
+		case ERHIBlendModeType::AlphaBlend:
+			Att.blendEnable         = VK_TRUE;
+			Att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+			Att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+			Att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+			Att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+			break;
+		case ERHIBlendModeType::Additive:
+			Att.blendEnable         = VK_TRUE;
+			Att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+			Att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+			Att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+			Att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+			break;
+		case ERHIBlendModeType::PremultipliedAlpha:
+			Att.blendEnable         = VK_TRUE;
+			Att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+			Att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+			Att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+			Att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+			break;
+		}
+		return Att;
+	};
 
-	case ERHIBlendModeType::PremultipliedAlpha:
-		// One / OneMinusSrcAlpha: the shader has already multiplied its colour by alpha (premultiplied
-		// smoke / lit particles), so the source is used verbatim and only occludes what is behind it.
-		ColorBlendAttachment.blendEnable         = VK_TRUE;
-		ColorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-		ColorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-		ColorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-		ColorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-		break;
-	}
+	const bool bUseIndependentBlend = Desc.bUsePerAttachmentBlend
+		&& (Context != nullptr) && Context->Capabilities().bIndependentBlend;
 
-	// An INTEGER colour attachment (`R32_UInt` VT page table / `R32G32_UInt` visibility buffer) cannot be
-	// blended at all: Vulkan has no blend equation for an unsigned-integer format, so `blendEnable =
-	// VK_TRUE` is a pipeline-creation validation error (and a driver fault on hardware that does not
-	// reject it). The blend MODE of a data pass is meaningless, so the request is folded away here
-	// instead of being pushed back onto every caller as "remember not to set BlendMode on this one".
-	// The `One / Zero` factors keep the state obviously equivalent to "blend disabled".
-	if (bHasColor && IsIntegerColorFormat(Desc.ColorFormat))
+	std::array<VkPipelineColorBlendAttachmentState, KMaxColorAttachments> ColorBlendAttachments{};
+	std::array<VkFormat, KMaxColorAttachments>                            ColorFormatValues{};
+	for (std::uint32_t Index = 0; Index < ResolvedColorCount; ++Index)
 	{
-		ColorBlendAttachment.blendEnable         = VK_FALSE;
-		ColorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-		ColorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
-		ColorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-		ColorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+		const ERHIBlendModeType Mode = bUseIndependentBlend ? Desc.ColorBlendModes[Index] : DefaultBlend;
+		ColorBlendAttachments[Index] = BuildBlendAttachment(Mode, ResolvedColorFormats[Index]);
+		ColorFormatValues[Index]     = ToVkFormat(ResolvedColorFormats[Index]);
 	}
 
 	VkPipelineColorBlendStateCreateInfo ColorBlend{};
-	ColorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-	// A depth-only pipeline has NO color attachment, so the blend state must be empty too: a
-	// `attachmentCount` of 1 against a zero colorAttachmentCount in the pipeline-rendering info is a
-	// validation error.
-	ColorBlend.attachmentCount = bHasColor ? 1u : 0u;
-	ColorBlend.pAttachments    = bHasColor ? &ColorBlendAttachment : nullptr;
+	ColorBlend.sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+	ColorBlend.attachmentCount = ResolvedColorCount;
+	ColorBlend.pAttachments    = bHasColor ? ColorBlendAttachments.data() : nullptr;
 
-	const std::array<VkDynamicState, 2> DynamicStates = {
+	std::array<VkDynamicState, 3> DynamicStates = {
 		VK_DYNAMIC_STATE_VIEWPORT,
 		VK_DYNAMIC_STATE_SCISSOR,
+		VK_DYNAMIC_STATE_STENCIL_REFERENCE,
 	};
 	VkPipelineDynamicStateCreateInfo DynamicState{};
 	DynamicState.sType             = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-	DynamicState.dynamicStateCount = static_cast<std::uint32_t>(DynamicStates.size());
+	DynamicState.dynamicStateCount = bUseStencil ? 3u : 2u;
 	DynamicState.pDynamicStates    = DynamicStates.data();
 
-	// Dynamic Rendering describes the attachments in the pipeline itself: `VkPipelineRenderingCreateInfo`
-	// is always used, so no `VkRenderPass` compatibility object is needed.
-	const VkFormat ColorFormatValue = bHasColor ? ToVkFormat(Desc.ColorFormat) : VK_FORMAT_UNDEFINED;
-	const VkFormat DepthFormatValue = bHasDepth ? ToVkFormat(Desc.DepthFormat) : VK_FORMAT_UNDEFINED;
+	const VkFormat DepthFormatValue   = bHasDepth ? ToVkFormat(Desc.DepthFormat) : VK_FORMAT_UNDEFINED;
+	const VkFormat StencilFormatValue = bHasStencil ? DepthFormatValue : VK_FORMAT_UNDEFINED;
 
 	VkPipelineRenderingCreateInfo RenderingCreateInfo{};
 
@@ -2319,11 +2768,10 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	PipelineInfo.layout              = PipelineLayout;
 
 	RenderingCreateInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-	// Depth-only: zero color attachments and a NULL format array (not a one-entry array holding
-	// VK_FORMAT_UNDEFINED, which the layer rejects).
-	RenderingCreateInfo.colorAttachmentCount    = bHasColor ? 1u : 0u;
-	RenderingCreateInfo.pColorAttachmentFormats = bHasColor ? &ColorFormatValue : nullptr;
+	RenderingCreateInfo.colorAttachmentCount    = ResolvedColorCount;
+	RenderingCreateInfo.pColorAttachmentFormats = bHasColor ? ColorFormatValues.data() : nullptr;
 	RenderingCreateInfo.depthAttachmentFormat   = DepthFormatValue;
+	RenderingCreateInfo.stencilAttachmentFormat = StencilFormatValue;
 	PipelineInfo.pNext                          = &RenderingCreateInfo;
 	PipelineInfo.renderPass                     = VK_NULL_HANDLE;
 
@@ -2543,17 +2991,37 @@ void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
 	case EDeferredType::Buffer:
 		if (Entry.Buffer.Buffer != VK_NULL_HANDLE)
 		{
-			vmaDestroyBuffer(Allocator, Entry.Buffer.Buffer, Entry.Buffer.Allocation);
+			if (Entry.Buffer.bAliased)
+			{
+				vkDestroyBuffer(Device, Entry.Buffer.Buffer, nullptr);
+			}
+			else
+			{
+				vmaDestroyBuffer(Allocator, Entry.Buffer.Buffer, Entry.Buffer.Allocation);
+			}
 		}
 		break;
 
 	case EDeferredType::Texture:
+		if (Entry.Texture.AttachmentSubViews)
+		{
+			for (VkImageView Sub : Entry.Texture.AttachmentSubViews->Views)
+			{
+				if (Sub != VK_NULL_HANDLE)
+				{
+					vkDestroyImageView(Device, Sub, nullptr);
+				}
+			}
+			Entry.Texture.AttachmentSubViews.reset();
+		}
+		if (Entry.Texture.SampledView != VK_NULL_HANDLE)
+		{
+			vkDestroyImageView(Device, Entry.Texture.SampledView, nullptr);
+		}
 		if (Entry.Texture.View != VK_NULL_HANDLE)
 		{
 			vkDestroyImageView(Device, Entry.Texture.View, nullptr);
 		}
-		// The per-level storage views are owned by the texture, so they die with it — a leaked
-		// `VkImageView` here would keep the image's memory alive past `vmaDestroyImage`.
 		if (Entry.Texture.StorageMipViews)
 		{
 			for (std::uint32_t Mip = 0; Mip < Entry.Texture.StorageMipViews->Count; ++Mip)
@@ -2567,7 +3035,21 @@ void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
 		}
 		if (Entry.Texture.Image != VK_NULL_HANDLE)
 		{
-			vmaDestroyImage(Allocator, Entry.Texture.Image, Entry.Texture.Allocation);
+			if (Entry.Texture.bAliased)
+			{
+				vkDestroyImage(Device, Entry.Texture.Image, nullptr);
+			}
+			else
+			{
+				vmaDestroyImage(Allocator, Entry.Texture.Image, Entry.Texture.Allocation);
+			}
+		}
+		break;
+
+	case EDeferredType::AliasingHeap:
+		if (Entry.AliasingHeap.Allocation != VK_NULL_HANDLE)
+		{
+			vmaFreeMemory(Allocator, Entry.AliasingHeap.Allocation);
 		}
 		break;
 

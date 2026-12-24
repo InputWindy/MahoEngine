@@ -1,6 +1,6 @@
 # Common 应用基础插件
 
-**2026-12-24 功能冻结。** 下表列出已冻结的八个逻辑模块。冻结期间允许验收、测试、缺陷修复和文档维护。新增能力须先明确解冻相应范围，详见[项目准则](../../AGENTS.md)和[验收记录](../../Docs/CommonAcceptance.md)。
+**2026-12-24 功能冻结。** 下表列出已冻结的八个逻辑模块。冻结期间允许验收、测试、缺陷修复和文档维护。新增能力须先明确解冻相应范围，详见[项目准则](../../AGENTS.md)和[验收记录](../../Docs/CommonAcceptance.md)。另有纯头文件数学契约插件 [Math](Math/CMakeLists.txt)（`Maho::Math`，零依赖、未纳入该次八模块冻结清单）一并归入本目录。
 
 按需选用，零插件应用仍可直接进入 `MahoMain`。八个插件移植自 [Maho2 的固定版本](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/Common)，保留 [MIT 许可](../../LICENSE.Maho2.txt)。接入时遵守 [Maho 的装卸与借用协议](../../Docs/Modules.md)。
 

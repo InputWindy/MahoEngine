@@ -13,6 +13,7 @@
 #include <Core/HAL/Window.h>
 #include <Core/Module/ServiceRegistry.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -102,7 +103,15 @@ struct FRHICapabilities
 	bool             bShaderBufferInt64Atomics     = false;
 	bool             bShaderImageInt64Atomics      = false;
 	bool             bTextureCompressionBC         = false;
+	bool             bTextureCompressionETC2       = false;
+	bool             bTextureCompressionASTC       = false;
+	bool             bDepthClamp                   = false;
+	bool             bFillModeNonSolid             = false;
+	bool             bIndependentBlend             = false;
+	std::uint32_t    MaxColorAttachments           = 4;
+	std::uint32_t    SupportedSampleCountsMask     = 1u; ///< Bitmask of supported sample counts (1, 2, 4, 8)
 	bool             bHasDedicatedAsyncComputeQueue = false;
+	bool             bTimelineSemaphore            = false;
 };
 
 /// @brief Sentinel returned by `IRHI::RegisterBindlessTexture` when registration fails or Bindless is off.
@@ -158,6 +167,61 @@ enum class ERHIFormat : std::uint8_t
 	BC1_SRGB,
 	BC5_UNorm,
 	BC7_UNorm,
+	ETC2_R8G8B8A8_UNorm,
+	ETC2_R8G8B8A8_SRGB,
+	ASTC_4x4_UNorm,
+	ASTC_4x4_SRGB,
+	ASTC_6x6_UNorm,
+	ASTC_6x6_SRGB,
+};
+
+/// @brief Maximum color attachments bound in a single Dynamic Rendering pass (MRT).
+inline constexpr std::uint32_t KMaxRHIColorAttachments = 8;
+
+/// @brief MSAA sample count for textures and graphics pipelines.
+enum class ERHISampleCount : std::uint8_t
+{
+	Count1 = 1,
+	Count2 = 2,
+	Count4 = 4,
+	Count8 = 8,
+};
+
+/// @brief Input-assembly primitive topology.
+enum class ERHIPrimitiveTopology : std::uint8_t
+{
+	TriangleList  = 0,
+	TriangleStrip = 1,
+	LineList      = 2,
+	LineStrip     = 3,
+	PointList     = 4,
+};
+
+/// @brief Rasterizer polygon fill mode.
+enum class ERHIPolygonMode : std::uint8_t
+{
+	Fill      = 0,
+	Wireframe = 1,
+};
+
+/// @brief Stencil buffer operation.
+enum class ERHIStencilOp : std::uint8_t
+{
+	Keep              = 0,
+	Zero              = 1,
+	Replace           = 2,
+	IncrementAndClamp = 3,
+	DecrementAndClamp = 4,
+	Invert            = 5,
+	IncrementAndWrap  = 6,
+	DecrementAndWrap  = 7,
+};
+
+/// @brief Logical queue selector for RDG passes and multi-queue submission.
+enum class ERHIQueueType : std::uint8_t
+{
+	Graphics     = 0,
+	AsyncCompute = 1,
 };
 
 enum class ERHITextureUsage : std::uint32_t
@@ -227,6 +291,7 @@ enum class ERHITextureState : std::uint8_t
 	Undefined = 0,
 	ColorAttachment,
 	DepthStencilAttachment,
+	DepthReadOnly,
 	ShaderRead,
 	TransferSrc,
 	TransferDst,
@@ -280,6 +345,21 @@ enum class ERHICompareOp : std::uint8_t
 	LessOrEqual,
 	Greater,
 	GreaterOrEqual,
+	Equal,
+	NotEqual,
+	Never,
+};
+
+/// @brief Per-face stencil operation & comparison state.
+struct FRHIStencilFaceState
+{
+	ERHIStencilOp FailOp      = ERHIStencilOp::Keep;
+	ERHIStencilOp PassOp      = ERHIStencilOp::Keep;
+	ERHIStencilOp DepthFailOp = ERHIStencilOp::Keep;
+	ERHICompareOp CompareOp   = ERHICompareOp::Always;
+	std::uint32_t CompareMask = 0xFFu;
+	std::uint32_t WriteMask   = 0xFFu;
+	std::uint32_t Reference   = 0u;
 };
 
 enum class ERHIVertexFormat : std::uint8_t
@@ -350,21 +430,24 @@ struct FRHIBufferDesc
 
 enum class ERHITextureDimension : std::uint8_t
 {
-	Texture2D   = 0,
-	Texture3D   = 1,
-	TextureCube = 2,
+	Texture2D      = 0,
+	Texture3D      = 1,
+	TextureCube    = 2,
+	Texture2DArray = 3,
 };
 
 struct FRHITextureDesc
 {
-	std::uint32_t        Width     = 1;
-	std::uint32_t        Height    = 1;
-	std::uint32_t        MipLevels = 1;
-	ERHIFormat           Format    = ERHIFormat::R8G8B8A8_UNorm;
-	ERHITextureUsage     Usage     = ERHITextureUsage::ColorAttachment;
+	std::uint32_t        Width       = 1;
+	std::uint32_t        Height      = 1;
+	std::uint32_t        MipLevels   = 1;
+	ERHIFormat           Format      = ERHIFormat::R8G8B8A8_UNorm;
+	ERHITextureUsage     Usage       = ERHITextureUsage::ColorAttachment;
 	std::string_view     DebugName;
-	std::uint32_t        Depth     = 1;
-	ERHITextureDimension Dimension = ERHITextureDimension::Texture2D;
+	std::uint32_t        Depth       = 1;
+	std::uint32_t        ArrayLayers = 1;
+	ERHITextureDimension Dimension   = ERHITextureDimension::Texture2D;
+	ERHISampleCount      SampleCount = ERHISampleCount::Count1;
 };
 
 struct FRHIVertexAttribute
@@ -402,7 +485,14 @@ struct FRHIGraphicsPipelineDesc
 	std::span<const std::uint32_t>       FragmentSpirv;
 	std::span<const FRHIVertexBinding>   VertexBindings;
 	std::span<const FRHIVertexAttribute> VertexAttributes;
+	/// @brief Legacy single-target color format. Ignored when `ColorAttachmentCount > 0`.
 	ERHIFormat                           ColorFormat                = ERHIFormat::R8G8B8A8_UNorm;
+	/// @brief MRT color attachment formats (`0` = use legacy `ColorFormat`, `1..8` = explicit MRT list).
+	std::array<ERHIFormat, KMaxRHIColorAttachments> ColorFormats{};
+	std::uint32_t                        ColorAttachmentCount       = 0;
+	/// @brief Optional per-attachment blend modes when `bUsePerAttachmentBlend == true`.
+	std::array<ERHIBlendModeType, KMaxRHIColorAttachments> ColorBlendModes{};
+	bool                                 bUsePerAttachmentBlend     = false;
 	ERHIFormat                           DepthFormat                = ERHIFormat::D32_SFloat;
 	std::uint32_t                        PushConstantBytes          = 0;
 	std::uint32_t                        UniformBindingCount        = 0;
@@ -414,11 +504,18 @@ struct FRHIGraphicsPipelineDesc
 	bool                                 bDepthTest                 = true;
 	bool                                 bDepthWrite                = true;
 	ERHICompareOp                        DepthCompareOp             = ERHICompareOp::Greater;
+	bool                                 bStencilTest               = false;
+	FRHIStencilFaceState                 StencilFront{};
+	FRHIStencilFaceState                 StencilBack{};
+	ERHIPrimitiveTopology                Topology                   = ERHIPrimitiveTopology::TriangleList;
+	ERHIPolygonMode                      PolygonMode                = ERHIPolygonMode::Fill;
 	ERHICullMode                         CullMode                   = ERHICullMode::Back;
 	ERHIFrontFace                        FrontFace                  = ERHIFrontFace::CounterClockwise;
+	bool                                 bDepthClamp                = false;
 	bool                                 bDepthBias                 = false;
 	float                                DepthBiasConstant          = 0.0f;
 	float                                DepthBiasSlope             = 0.0f;
+	ERHISampleCount                      SampleCount                = ERHISampleCount::Count1;
 	bool                                 bUseBindlessSet1           = false;
 	std::string_view                     DebugName;
 };
@@ -467,17 +564,31 @@ struct FRHIClearColor
 struct FRHIRenderingColorAttachment
 {
 	FRHITextureHandle Texture;
-	ERHILoadOp        LoadOp     = ERHILoadOp::Load;
-	ERHIStoreOp       StoreOp    = ERHIStoreOp::Store;
+	ERHILoadOp        LoadOp         = ERHILoadOp::Load;
+	ERHIStoreOp       StoreOp        = ERHIStoreOp::Store;
 	FRHIClearColor    ClearValue{};
+	std::uint32_t     MipLevel       = 0;
+	std::uint32_t     ArrayLayer     = 0;
+	/// @brief Optional 1x resolve target for an MSAA `Texture` (leave invalid for non-MSAA).
+	FRHITextureHandle ResolveTexture{};
+	std::uint32_t     ResolveMipLevel   = 0;
+	std::uint32_t     ResolveArrayLayer = 0;
 };
 
 struct FRHIRenderingDepthAttachment
 {
 	FRHITextureHandle Texture;
-	ERHILoadOp        LoadOp     = ERHILoadOp::Load;
-	ERHIStoreOp       StoreOp    = ERHIStoreOp::Store;
-	float             ClearDepth = 0.0f;
+	ERHILoadOp        LoadOp         = ERHILoadOp::Load;
+	ERHIStoreOp       StoreOp        = ERHIStoreOp::Store;
+	float             ClearDepth     = 0.0f;
+	ERHILoadOp        StencilLoadOp  = ERHILoadOp::DontCare;
+	ERHIStoreOp       StencilStoreOp = ERHIStoreOp::DontCare;
+	std::uint32_t     ClearStencil   = 0u;
+	std::uint32_t     MipLevel       = 0;
+	std::uint32_t     ArrayLayer     = 0;
+	/// @brief When true, binds the depth/stencil attachment in read-only layout so shaders may
+	///        simultaneously depth-test and sample the same depth texture.
+	bool              bReadOnly      = false;
 };
 
 struct FRHIRenderingInfo
@@ -507,6 +618,7 @@ public:
 	virtual void SetViewport(float X, float Y, float Width, float Height,
 		float MinDepth = 0.0f, float MaxDepth = 1.0f) = 0;
 	virtual void SetScissor(std::int32_t X, std::int32_t Y, std::uint32_t Width, std::uint32_t Height) = 0;
+	virtual void SetStencilReference(std::uint32_t Reference) = 0;
 
 	virtual void BindPipeline(FRHIPipelineHandle Pipeline) = 0;
 	virtual void BindVertexBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer, std::uint64_t Offset = 0) = 0;
@@ -627,6 +739,36 @@ struct FRHIPipelineCacheStats
 	bool          bCacheValid         = false;
 	bool          bLoadedFromBytes    = false;
 };
+
+/// @brief One queue batch inside a multi-queue RDG submission (`IRHI::SubmitGraphBatches`).
+///
+/// Batches execute in array order with exact timeline-semaphore dependencies:
+///   - `WaitBatchIndex` (if `!= KInvalidBatchIndex`) waits on that earlier batch's timeline signal
+///     before executing this batch on `Queue`.
+struct FRHISubmitBatch
+{
+	static constexpr std::uint32_t KInvalidBatchIndex = 0xFFFFFFFFu;
+
+	ERHIQueueType                          Queue          = ERHIQueueType::Graphics;
+	std::span<const FRHICommandListHandle> CommandLists;
+	/// @brief Optional dependency indices into the same `Batches` span (up to 4 cross-queue waits).
+	std::array<std::uint32_t, 4>           WaitBatchIndices{
+		KInvalidBatchIndex, KInvalidBatchIndex, KInvalidBatchIndex, KInvalidBatchIndex };
+	std::uint32_t                          WaitBatchCount = 0;
+};
+
+/// @brief Memory size & alignment returned by `IRHI::GetTextureMemoryRequirements` /
+///        `IRHI::GetBufferMemoryRequirements` for intra-frame transient memory aliasing.
+struct FRHIMemoryRequirements
+{
+	std::uint64_t SizeBytes      = 0;
+	std::uint64_t Alignment      = 256;
+	std::uint32_t MemoryTypeBits = 0;
+};
+
+/// @brief Opaque handle to a transient aliasing memory heap managed by VMA/RHI (`Generation == 0` invalid).
+struct FRHIAliasingHeapTag {};
+using FRHIAliasingHeapHandle = TRHIHandle<FRHIAliasingHeapTag>;
 
 // ── Device service ──────────────────────────────────────────────────────────────────────────
 
@@ -757,6 +899,26 @@ public:
 		std::uint64_t& OutAsyncEpoch) = 0;
 	virtual bool             IsAsyncComputeComplete(std::uint64_t AsyncEpoch) = 0;
 	virtual IRHICommandList* AcquireAsyncComputeCommandList(std::size_t Slot) = 0;
+
+	/// @brief Multi-queue frame submission with timeline-semaphore cross-queue synchronization.
+	///        Executes Graphics and AsyncCompute batches concurrently where dependencies allow,
+	///        presents `PresentSrcTexture` after the final Graphics batch, and signals the slot fence.
+	virtual bool             SubmitGraphBatches(std::size_t Slot,
+		std::span<const FRHISubmitBatch> Batches, FRHITextureHandle PresentSrcTexture) = 0;
+
+	// ── Intra-frame transient aliasing heaps (VMA-backed placed resources) ─────────────────
+
+	[[nodiscard]] virtual FRHIMemoryRequirements GetTextureMemoryRequirements(
+		const FRHITextureDesc& Desc) = 0;
+	[[nodiscard]] virtual FRHIMemoryRequirements GetBufferMemoryRequirements(
+		const FRHIBufferDesc& Desc) = 0;
+	[[nodiscard]] virtual FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
+		std::uint32_t MemoryTypeBits) = 0;
+	virtual void                                 DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) = 0;
+	[[nodiscard]] virtual FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
+		std::uint64_t HeapOffset, const FRHITextureDesc& Desc) = 0;
+	[[nodiscard]] virtual FRHIBufferHandle       CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
+		std::uint64_t HeapOffset, const FRHIBufferDesc& Desc) = 0;
 };
 
 /// @brief Acquires a lifetime-protected lease on the RHI service.

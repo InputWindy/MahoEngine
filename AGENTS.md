@@ -14,7 +14,7 @@ Diag 与 FileWatch 未纳入本次基线。现有单目录变化监听使用 Cor
 
 ## Window 与 Input 功能冻结
 
-**2026-12-24 已冻结 `Plugins/Window` 和 `Plugins/Input`。** 冻结范围包括两个通用应用插件的公共接口、逻辑模块名、默认实现、依赖与构建接入。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展接口或改变行为契约须先由开发者明确解冻相应范围。接口用法、冻结清单和待验项见 [Window 与 Input](Docs/WindowInput.md)。
+**2026-12-24 已冻结 `Plugins/App/Window` 和 `Plugins/App/Input`。** 冻结范围包括两个通用应用插件的公共接口、逻辑模块名、默认实现、依赖与构建接入。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展接口或改变行为契约须先由开发者明确解冻相应范围。接口用法、冻结清单和待验项见 [Window 与 Input](Docs/WindowInput.md)。
 
 ## Engine 冻结范围 · Phase 2.2 基线
 

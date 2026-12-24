@@ -4,8 +4,8 @@ Window 和 Input 是两个可独立选用的通用应用插件。桌面与移动
 
 | 逻辑模块 | 公共接口 | 默认构建目标 | 使用场景 |
 |---|---|---|---|
-| Window | [IWindow](../Plugins/Window/Public/Window/IWindow.h) | `MahoWindow` | 多窗口、系统事件、关闭请求、光标、文本输入和呈现表面 |
-| Input | [IInputFrames](../Plugins/Input/Public/Input/IInputFrames.h)、[IInputService](../Plugins/Input/Public/Input/IInput.h) | `MahoInput` | 帧快照、多消费者、动作映射和离线回放 |
+| Window | [IWindow](../Plugins/App/Window/Public/Window/IWindow.h) | `MahoWindow` | 多窗口、系统事件、关闭请求、光标、文本输入和呈现表面 |
+| Input | [IInputFrames](../Plugins/App/Input/Public/Input/IInputFrames.h)、[IInputService](../Plugins/App/Input/Public/Input/IInput.h) | `MahoInput` | 帧快照、多消费者、动作映射和离线回放 |
 
 两者均可单独安装，无其他必需插件。项目只链接接口，按[模块与服务](Modules.md)选择实现。只做离线输入求值时，两行均可省略 Window。
 
@@ -84,7 +84,7 @@ Window 已将[呈现表面](WindowSurface.md)纳入冻结范围。Input 继续�
 | `Plugins/Window/` | 4 | `54caf21ff7faab2bb1ea9574705d443a879f95dd51620d7858fcd9e8362d3832` |
 | `Plugins/Input/` | 5 | `b6d5528752cda5c90feee8d84df1e8e6a13b2f63e836b062d105a4c92b6ac289` |
 
-每份清单覆盖对应目录的全部文件。文本统一为 UTF-8 无 BOM 和 LF，按使用 `/` 的仓库相对路径逐字符升序排列。每行写文件的小写 SHA-256、两个空格、路径和 LF。
+每份清单覆盖对应目录的全部文件。文本统一为 UTF-8 无 BOM 和 LF，按使用 `/` 的仓库相对路径逐字符升序排列。每行写文件的小写 SHA-256、两个空格、路径和 LF。（上表为 2026-12-24 冻结时的原路径记录，现已整体移入 `Plugins/App/Window/` 与 `Plugins/App/Input/`，文件内容不变。）
 
 本次 Windows 两套配置各通过 42/42，专项和其他平台见[呈现表面验收](WindowSurface.md#验证)。提交 `86720ea` 的 Window 原清单为 4 个文件，SHA-256 为 `0a7cbc606dff1f3240b727a5261ccc1da1128577bf3eea50fc3ef8a94ba495f4`。
 

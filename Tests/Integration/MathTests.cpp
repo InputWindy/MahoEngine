@@ -1,4 +1,4 @@
-// Unit tests for Plugins/Math: f32/f64 vectors, boxes, quaternions, API-agnostic projections,
+// Unit tests for Plugins/Common/Math: f32/f64 vectors, boxes, quaternions, API-agnostic projections,
 // multi-dimensional transforms (2D / 2.5D / 3D), and TSpaceTraits<Dim>.
 #include <Math/IMath.h>
 #include <Math/SpaceTraits.h>

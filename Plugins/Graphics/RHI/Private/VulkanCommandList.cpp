@@ -42,12 +42,13 @@ constexpr std::uint32_t KStorageDescriptorsPerPool  = 1024;
 
 FVulkanCommandList::FVulkanCommandList(FVulkanContext& InContext, FVulkanResourceManager& InResources,
 	FWorkerCommandBucket& InBucket,
-	VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle)
+	VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle, bool bInComputeOnlyQueue)
 	: Context(InContext)
 	, Resources(InResources)
 	, Bucket(InBucket)
 	, CommandBuffer(InCommandBuffer)
 	, Handle(InHandle)
+	, bComputeOnlyQueue(bInComputeOnlyQueue)
 {
 }
 
@@ -147,7 +148,8 @@ void FVulkanCommandList::TransitionTexture(FRHITextureHandle Texture, ERHITextur
 		return;
 	}
 
-	RecordImageBarrier(CommandBuffer, Resolved.Image, Resolved.Aspect, OldState, NewState);
+	RecordImageBarrier(CommandBuffer, Resolved.Image, Resolved.Aspect, OldState, NewState,
+		0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS, bComputeOnlyQueue);
 }
 
 void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
@@ -175,17 +177,41 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 			return;
 		}
 
+		const VkImageView AttachView = Resolved.GetAttachmentView(Attachment.MipLevel, Attachment.ArrayLayer);
+		if (AttachView == VK_NULL_HANDLE)
+		{
+			MAHO_LOG_ERROR("RHI.CommandList",
+				"BeginRendering color attachment invalid subresource (mip={}, layer={})",
+				Attachment.MipLevel, Attachment.ArrayLayer);
+			return;
+		}
+
 		VkRenderingAttachmentInfo& Out = ColorAttachments[ColorCount];
 		Out.sType         = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-		Out.imageView     = Resolved.View;
+		Out.imageView     = AttachView;
 		Out.imageLayout   = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		Out.loadOp        = ToVkLoadOp(Attachment.LoadOp);
 		Out.storeOp       = ToVkStoreOp(Attachment.StoreOp);
-		// `VkClearColorValue` is a UNION: writing the `float32` arm of an INTEGER attachment stores the
-		// FLOAT BIT PATTERN instead of the integer the caller named, and a visibility buffer / VT page
-		// table then reads `0x3F800000` where it asked for `1`. `FRHIClearColor` stays the interface (it
-		// carries no format), so the integer arm is selected from the texture's own format and the value
-		// is the one the caller spelled (e.g. `{7, 9, 0, 0}` -> `{7u, 9u, 0u, 0u}`).
+		if (Attachment.ResolveTexture.IsValid())
+		{
+			FVulkanTexture ResolveResolved;
+			if (!ResolveTexture(Attachment.ResolveTexture, ResolveResolved))
+			{
+				return;
+			}
+			const VkImageView ResolveView = ResolveResolved.GetAttachmentView(
+				Attachment.ResolveMipLevel, Attachment.ResolveArrayLayer);
+			if (ResolveView == VK_NULL_HANDLE)
+			{
+				MAHO_LOG_ERROR("RHI.CommandList",
+					"BeginRendering resolve attachment invalid subresource (mip={}, layer={})",
+					Attachment.ResolveMipLevel, Attachment.ResolveArrayLayer);
+				return;
+			}
+			Out.resolveMode        = VK_RESOLVE_MODE_AVERAGE_BIT;
+			Out.resolveImageView   = ResolveView;
+			Out.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		}
 		if (IsIntegerColorFormat(Resolved.Format))
 		{
 			Out.clearValue.color.uint32[0] = static_cast<std::uint32_t>(Attachment.ClearValue.R);
@@ -202,7 +228,9 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 	}
 
 	bool                      bHasDepth       = false;
+	bool                      bHasStencil     = false;
 	VkRenderingAttachmentInfo DepthAttachment{};
+	VkRenderingAttachmentInfo StencilAttachment{};
 
 	if (Info.DepthAttachment != nullptr)
 	{
@@ -212,14 +240,42 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 			return;
 		}
 
+		const VkImageView DepthView = Resolved.GetAttachmentView(
+			Info.DepthAttachment->MipLevel, Info.DepthAttachment->ArrayLayer);
+		if (DepthView == VK_NULL_HANDLE)
+		{
+			MAHO_LOG_ERROR("RHI.CommandList",
+				"BeginRendering depth attachment invalid subresource (mip={}, layer={})",
+				Info.DepthAttachment->MipLevel, Info.DepthAttachment->ArrayLayer);
+			return;
+		}
+
+		const VkImageLayout DepthLayout = Info.DepthAttachment->bReadOnly
+			? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+			: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
 		DepthAttachment.sType         = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-		DepthAttachment.imageView     = Resolved.View;
-		DepthAttachment.imageLayout   = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+		DepthAttachment.imageView     = DepthView;
+		DepthAttachment.imageLayout   = DepthLayout;
 		DepthAttachment.loadOp        = ToVkLoadOp(Info.DepthAttachment->LoadOp);
-		DepthAttachment.storeOp       = ToVkStoreOp(Info.DepthAttachment->StoreOp);
+		DepthAttachment.storeOp       = Info.DepthAttachment->bReadOnly ? VK_ATTACHMENT_STORE_OP_NONE
+			: ToVkStoreOp(Info.DepthAttachment->StoreOp);
 		DepthAttachment.clearValue.depthStencil = VkClearDepthStencilValue{
-			Info.DepthAttachment->ClearDepth, 0 };
+			Info.DepthAttachment->ClearDepth, Info.DepthAttachment->ClearStencil };
 		bHasDepth = true;
+
+		if (HasStencilAspect(Resolved.Format))
+		{
+			StencilAttachment.sType         = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+			StencilAttachment.imageView     = DepthView;
+			StencilAttachment.imageLayout   = DepthLayout;
+			StencilAttachment.loadOp        = ToVkLoadOp(Info.DepthAttachment->StencilLoadOp);
+			StencilAttachment.storeOp       = Info.DepthAttachment->bReadOnly ? VK_ATTACHMENT_STORE_OP_NONE
+				: ToVkStoreOp(Info.DepthAttachment->StencilStoreOp);
+			StencilAttachment.clearValue.depthStencil = VkClearDepthStencilValue{
+				Info.DepthAttachment->ClearDepth, Info.DepthAttachment->ClearStencil };
+			bHasStencil = true;
+		}
 	}
 
 	const VkExtent2D Area{ Info.RenderArea.Width, Info.RenderArea.Height };
@@ -232,6 +288,7 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 	Rendering.colorAttachmentCount = ColorCount;
 	Rendering.pColorAttachments    = ColorCount > 0 ? ColorAttachments.data() : nullptr;
 	Rendering.pDepthAttachment     = bHasDepth ? &DepthAttachment : nullptr;
+	Rendering.pStencilAttachment   = bHasStencil ? &StencilAttachment : nullptr;
 
 	vkCmdBeginRendering(CommandBuffer, &Rendering);
 	bRendering = true;
@@ -276,6 +333,15 @@ void FVulkanCommandList::SetScissor(std::int32_t X, std::int32_t Y, std::uint32_
 	}
 	VkRect2D Scissor{ VkOffset2D{ X, Y }, VkExtent2D{ Width, Height } };
 	vkCmdSetScissor(CommandBuffer, 0, 1, &Scissor);
+}
+
+void FVulkanCommandList::SetStencilReference(std::uint32_t Reference)
+{
+	if (!bRecording)
+	{
+		return;
+	}
+	vkCmdSetStencilReference(CommandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, Reference);
 }
 
 void FVulkanCommandList::BindPipeline(FRHIPipelineHandle Pipeline)
@@ -584,16 +650,19 @@ void FVulkanCommandList::FlushPendingDescriptors()
 	for (std::uint32_t Slot = 0; Slot < SampledCount && Slot < KMaxSampledTextureBindings; ++Slot)
 	{
 		const FPendingSampledTexture& Pending = PendingSampledTextures[Slot];
-		if (!Pending.bBound || Pending.Texture.View == VK_NULL_HANDLE)
+		const VkImageView SampleView = Pending.Texture.GetSampledView();
+		if (!Pending.bBound || SampleView == VK_NULL_HANDLE)
 		{
 			continue;
 		}
 
 		ImageInfos[Slot].sampler     = Pending.Sampler;
-		ImageInfos[Slot].imageView   = Pending.Texture.View;
-		// `UploadTexture` leaves every texture in this layout (it is also the only state the RDG ever
-		// asks a sampled texture for), so the descriptor states it without a second bookkeeping field.
-		ImageInfos[Slot].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		ImageInfos[Slot].imageView   = SampleView;
+		// Depth textures sampled during a DepthReadOnly render pass stay in
+		// DEPTH_STENCIL_READ_ONLY_OPTIMAL; regular sampled textures are in SHADER_READ_ONLY_OPTIMAL.
+		ImageInfos[Slot].imageLayout = (bRendering && IsDepthFormat(Pending.Texture.Format))
+			? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+			: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
 		Writes[WriteCount].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		Writes[WriteCount].dstSet          = DescriptorSet;
@@ -828,7 +897,7 @@ void FVulkanCommandList::BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState 
 		return;
 	}
 
-	(void)RecordBufferBarrier(CommandBuffer, Resolved.Buffer, OldState, NewState);
+	(void)RecordBufferBarrier(CommandBuffer, Resolved.Buffer, OldState, NewState, bComputeOnlyQueue);
 }
 
 void FVulkanCommandList::CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst,
@@ -1809,7 +1878,7 @@ IRHICommandList* FVulkanCommandListManager::AcquireAsync()
 		const FRHICommandListHandle Handle{ EncodedIndex, AsyncGeneration };
 
 		AsyncBucket.Lists.push_back(std::make_unique<FVulkanCommandList>(*Context, *Resources,
-			AsyncBucket, CommandBuffer, Handle));
+			AsyncBucket, CommandBuffer, Handle, Context->HasDedicatedComputeQueue()));
 	}
 
 	FVulkanCommandList& Acquired = *AsyncBucket.Lists[AsyncBucket.NextFreeIndex++];

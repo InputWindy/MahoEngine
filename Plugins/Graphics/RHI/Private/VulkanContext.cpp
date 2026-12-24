@@ -246,6 +246,14 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 	Support.ApiVersion            = Properties.apiVersion;
 	Support.MaxPushConstantBytes  = Properties.limits.maxPushConstantsSize;
 	Support.MaxTextureDimension2D = Properties.limits.maxImageDimension2D;
+	Support.MaxColorAttachments   = (std::min)(Properties.limits.maxColorAttachments, KMaxColorAttachments);
+	const VkSampleCountFlags CombinedSamples =
+		Properties.limits.framebufferColorSampleCounts & Properties.limits.framebufferDepthSampleCounts;
+	std::uint32_t SampleMask = 1u;
+	if ((CombinedSamples & VK_SAMPLE_COUNT_2_BIT) != 0) SampleMask |= 2u;
+	if ((CombinedSamples & VK_SAMPLE_COUNT_4_BIT) != 0) SampleMask |= 4u;
+	if ((CombinedSamples & VK_SAMPLE_COUNT_8_BIT) != 0) SampleMask |= 8u;
+	Support.SupportedSampleCountsMask = SampleMask;
 
 	VkPhysicalDeviceFeatures CoreFeatures{};
 	vkGetPhysicalDeviceFeatures(Physical, &CoreFeatures);
@@ -256,6 +264,11 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 	Support.bMultiDrawIndirect           = CoreFeatures.multiDrawIndirect == VK_TRUE
 		&& CoreFeatures.drawIndirectFirstInstance == VK_TRUE;
 	Support.bTextureCompressionBC        = CoreFeatures.textureCompressionBC == VK_TRUE;
+	Support.bTextureCompressionETC2      = CoreFeatures.textureCompressionETC2 == VK_TRUE;
+	Support.bTextureCompressionASTC      = CoreFeatures.textureCompressionASTC_LDR == VK_TRUE;
+	Support.bDepthClamp                  = CoreFeatures.depthClamp == VK_TRUE;
+	Support.bFillModeNonSolid            = CoreFeatures.fillModeNonSolid == VK_TRUE;
+	Support.bIndependentBlend            = CoreFeatures.independentBlend == VK_TRUE;
 
 	const bool bCanQuery12 = ApiCeiling >= VK_API_VERSION_1_2 && Properties.apiVersion >= VK_API_VERSION_1_2;
 	const bool bCanQuery13 = ApiCeiling >= VK_API_VERSION_1_3 && Properties.apiVersion >= VK_API_VERSION_1_3;
@@ -293,6 +306,7 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 			&& Features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE;
 		Support.bBufferDeviceAddress      = Features12.bufferDeviceAddress == VK_TRUE;
 		Support.bDrawIndirectCount        = Features12.drawIndirectCount == VK_TRUE;
+		Support.bTimelineSemaphore        = Features12.timelineSemaphore == VK_TRUE;
 		Support.bShaderBufferInt64Atomics =
 			Features12.shaderBufferInt64Atomics == VK_TRUE && CoreFeatures.shaderInt64 == VK_TRUE;
 		Support.bShaderImageInt64Atomics  = bHasImageAtomicExtension
@@ -769,6 +783,11 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 		Features12.drawIndirectCount = VK_TRUE;
 		bNeedFeatures12              = true;
 	}
+	if (HardwareSupport.bTimelineSemaphore)
+	{
+		Features12.timelineSemaphore = VK_TRUE;
+		bNeedFeatures12              = true;
+	}
 	if (EffectiveLevel == ERHIFeatureLevel::HighEnd
 		&& HardwareSupport.bBindless && HardwareSupport.bBufferDeviceAddress)
 	{
@@ -790,8 +809,13 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 	CoreFeatures.samplerAnisotropy = HardwareSupport.bSamplerAnisotropy ? VK_TRUE : VK_FALSE;
 	CoreFeatures.shaderStorageImageExtendedFormats =
 		HardwareSupport.bExtendedStorageImageFormats ? VK_TRUE : VK_FALSE;
-	CoreFeatures.shaderInt64          = HardwareSupport.bShaderBufferInt64Atomics ? VK_TRUE : VK_FALSE;
-	CoreFeatures.textureCompressionBC = HardwareSupport.bTextureCompressionBC ? VK_TRUE : VK_FALSE;
+	CoreFeatures.shaderInt64              = HardwareSupport.bShaderBufferInt64Atomics ? VK_TRUE : VK_FALSE;
+	CoreFeatures.textureCompressionBC     = HardwareSupport.bTextureCompressionBC ? VK_TRUE : VK_FALSE;
+	CoreFeatures.textureCompressionETC2   = HardwareSupport.bTextureCompressionETC2 ? VK_TRUE : VK_FALSE;
+	CoreFeatures.textureCompressionASTC_LDR = HardwareSupport.bTextureCompressionASTC ? VK_TRUE : VK_FALSE;
+	CoreFeatures.depthClamp               = HardwareSupport.bDepthClamp ? VK_TRUE : VK_FALSE;
+	CoreFeatures.fillModeNonSolid         = HardwareSupport.bFillModeNonSolid ? VK_TRUE : VK_FALSE;
+	CoreFeatures.independentBlend         = HardwareSupport.bIndependentBlend ? VK_TRUE : VK_FALSE;
 	if (HardwareSupport.bMultiDrawIndirect)
 	{
 		CoreFeatures.multiDrawIndirect         = VK_TRUE;
@@ -912,7 +936,15 @@ void FVulkanContext::FillCapabilities(ERHIFeatureLevel EffectiveLevel)
 	Caps.bShaderBufferInt64Atomics      = HardwareSupport.bShaderBufferInt64Atomics;
 	Caps.bShaderImageInt64Atomics       = HardwareSupport.bShaderImageInt64Atomics;
 	Caps.bTextureCompressionBC          = HardwareSupport.bTextureCompressionBC;
+	Caps.bTextureCompressionETC2        = HardwareSupport.bTextureCompressionETC2;
+	Caps.bTextureCompressionASTC        = HardwareSupport.bTextureCompressionASTC;
+	Caps.bDepthClamp                    = HardwareSupport.bDepthClamp;
+	Caps.bFillModeNonSolid              = HardwareSupport.bFillModeNonSolid;
+	Caps.bIndependentBlend              = HardwareSupport.bIndependentBlend;
+	Caps.MaxColorAttachments            = HardwareSupport.MaxColorAttachments;
+	Caps.SupportedSampleCountsMask      = HardwareSupport.SupportedSampleCountsMask;
 	Caps.bHasDedicatedAsyncComputeQueue = bDedicatedComputeQueue;
+	Caps.bTimelineSemaphore             = HardwareSupport.bTimelineSemaphore;
 	Caps.MaxBindlessTextures            = Caps.bBindless ? KMaxBindlessTextures : 0u;
 	Caps.MaxPushConstantBytes           = HardwareSupport.MaxPushConstantBytes;
 	Caps.MaxTextureDimension2D          = HardwareSupport.MaxTextureDimension2D;

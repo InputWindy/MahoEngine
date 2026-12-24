@@ -16,7 +16,7 @@
 |---|---|---|
 | Engine/Core、Engine/Runtime | 零插件、HAL、内存、模块 ABI 2、模块级服务借用、逆序停止与启动回滚、统一入口及异步执行 | [Engine 共 135 个文件](EngineAcceptance.md) |
 | Plugins/Common | Paths、Log、Config、VFS、Name、Reflect、Archive、Transaction | [八个插件](CommonAcceptance.md)及[实际依赖表](../Plugins/Common/README.md) |
-| Plugins/Window、Plugins/Input | 窗口、事件、表面凭证、输入帧、映射和回放，均可独立选用 | [Window 4 个文件、Input 5 个文件](WindowInput.md) |
+| Plugins/App/Window、Plugins/App/Input | 窗口、事件、表面凭证、输入帧、映射和回放，均可独立选用 | [Window 4 个文件、Input 5 个文件](WindowInput.md) |
 
 [上游 Common 清单](https://github.com/InputWindy/Maho2/blob/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/Common/CMakeLists.txt)还有 Diag 和 FileWatch，均未纳入本次基线。单目录变化可用 [FDirectoryWatcher](HAL.md#文件变化监听)。上游 Platform 的系统适配已归 HAL，应用层职责拆给 Window 和 Input。任务框架已内嵌 Runtime，无独立 Task 插件。
 
@@ -25,7 +25,7 @@
 | 层 | 负责什么 | 接手时要守住的边界 |
 |---|---|---|
 | [HAL](../Engine/Core/Public/Core/HAL/Window.h) | 窗口、原生连接、视图、Apple 图层、像素尺寸、代次和撤销通知 | Windows 提供 HWND 和 HINSTANCE，Linux 提供 XID 和 Display，Android 提供 ANativeWindow，macOS 和 iOS 只交付 CAMetalLayer。HAL 不等待特定 GPU Fence |
-| [Window](../Plugins/Window/Public/Window/IWindow.h) | 由使用方在窗口驱动线程调用 `AcquireSurface` 取得凭证 | 每个原生窗口同时只有一个呈现方。`WithWindow` 仅限同步短借。无窗上下文拒绝申请 |
+| [Window](../Plugins/App/Window/Public/Window/IWindow.h) | 由使用方在窗口驱动线程调用 `AcquireSurface` 取得凭证 | 每个原生窗口同时只有一个呈现方。`WithWindow` 仅限同步短借。无窗上下文拒绝申请 |
 | RHI（待迁） | 图形 API 的表面对象、设备、资源、命令、交换链、同步、提交和呈现 | 仅私有后端可直用开发者批准的图形 API。不得接管窗口、宿主视图或事件。公共头不引入平台 SDK，第三方依赖另行审批 |
 | RDG 与绘制方（待迁） | 图声明资源读写，组织 Pass 和提交。绘制方选择场景、内容、绘制顺序及最终输出 | 同一套图接口应能表达离屏和有窗绘制。是否拆成独立模块、是否同时呈现多个窗口均待确认 |
 
@@ -92,7 +92,7 @@ git -C $upstream grep -n -E 'BuildFrame\(|SetPresentSource\(|InitializeForPlatfo
 
 - 应用用 `maho_link_plugins` 声明完整清单，选择唯一实现。消费者只依赖接口。实际使用窗口呈现的插件须声明 Window 依赖以保证逆序停机。纯离屏需求不强制加载 Window。上游 `GetRHI()` 返回裸指针。迁移时，插件通过自身 `Context.Services` 发布服务，消费者用可移动借用覆盖整个访问期。
 - 通过 `context.Services.Acquire<IAsyncRuntime>()` 取得借用，判空后用 `ForModule(MAHO_LOGICAL_MODULE_NAME)` 获取自己的上下文。用 `TaskSystem()` 驱动本图，用 `WorkerPool()` 查询并行槽。专用线程用 `FThreadedServer`，外部异步回调用 `TMailbox` 投递数据。参见 [AsyncConsumer](../Tests/Integration/AsyncConsumer.cpp)。
-- `RequestStop` 幂等封闭入口，`PollStop` 非阻塞检查任务、回调、捕获和外部引用。启动失败也要安全停止，只有成功启动才会收到 `Shutdown`。不要照搬上游在 `Shutdown` 才向线程提交清理工作的顺序。参见 [WindowPump](../Plugins/Window/Private/WindowPump.h)、[生命周期测试](../Tests/Integration/LifecycleTests.cpp)和[表面测试](../Tests/Integration/WindowSurfaceTests.cpp)。
+- `RequestStop` 幂等封闭入口，`PollStop` 非阻塞检查任务、回调、捕获和外部引用。启动失败也要安全停止，只有成功启动才会收到 `Shutdown`。不要照搬上游在 `Shutdown` 才向线程提交清理工作的顺序。参见 [WindowPump](../Plugins/App/Window/Private/WindowPump.h)、[生命周期测试](../Tests/Integration/LifecycleTests.cpp)和[表面测试](../Tests/Integration/WindowSurfaceTests.cpp)。
 
 ### 后续通用底座线索
 

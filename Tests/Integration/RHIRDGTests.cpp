@@ -74,6 +74,47 @@ void main() {
 }
 )";
 
+constexpr std::string_view KMrt2FragGlsl = R"(#version 450
+layout(push_constant) uniform PC { vec4 Color0; vec4 Color1; } pc;
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 outColor0;
+layout(location = 1) out vec4 outColor1;
+void main() {
+    outColor0 = pc.Color0;
+    outColor1 = pc.Color1;
+}
+)";
+
+constexpr std::string_view KSampledArrayFragGlsl = R"(#version 450
+layout(set = 0, binding = 4) uniform sampler2DArray uTexArray;
+layout(push_constant) uniform PC { float Layer; float Mip; vec2 Pad; } pc;
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 outColor;
+void main() {
+    outColor = textureLod(uTexArray, vec3(clamp(vUV, 0.0, 1.0), pc.Layer), pc.Mip);
+}
+)";
+
+constexpr std::string_view KSampledDepthFragGlsl = R"(#version 450
+layout(set = 0, binding = 4) uniform sampler2D uDepth;
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 outColor;
+void main() {
+    float d = texture(uDepth, clamp(vUV, 0.0, 1.0)).r;
+    outColor = vec4(d, d, d, 1.0);
+}
+)";
+
+constexpr std::string_view KComputeFillFragGlsl = R"(#version 450
+layout(set = 0, binding = 12) readonly buffer InBuf { uint Values[]; };
+layout(location = 0) in vec2 vUV;
+layout(location = 0) out vec4 outColor;
+void main() {
+    float v = float(Values[10] & 255u) / 255.0;
+    outColor = vec4(v, 0.0, 1.0 - v, 1.0);
+}
+)";
+
 constexpr std::string_view KSampledSpriteFragGlsl = R"(#version 450
 layout(set = 0, binding = 4) uniform sampler2D uTex;
 layout(push_constant) uniform PC { vec4 Tint; } pc;
@@ -196,32 +237,6 @@ public:
 	}
 };
 
-// Priority-ordered feature test helper.
-class FRecordingOrderFeature final : public IRDGFeature
-{
-public:
-	FRecordingOrderFeature(std::string InName, std::int32_t InPriority, std::vector<std::string>& OutLog)
-		: Name(std::move(InName))
-		, Priority(InPriority)
-		, OrderLog(OutLog)
-	{
-	}
-
-	std::string_view GetName() const noexcept override { return Name; }
-	std::int32_t     GetPriority() const noexcept override { return Priority; }
-	bool             InitializeResources(IRDGService&, IRHI&) override { bInit = true; return true; }
-	void             ReleaseResources(IRHI&) override { bReleased = true; }
-	void             SetupPasses(IRDGBuilder&, const FFrameAdvance&) override { OrderLog.push_back(Name); }
-
-	bool bInit     = false;
-	bool bReleased = false;
-
-private:
-	std::string               Name;
-	std::int32_t              Priority = 0;
-	std::vector<std::string>& OrderLog;
-};
-
 template <class Predicate>
 bool PumpWindowUntil(IWindow& Window, Predicate Ready)
 {
@@ -262,6 +277,10 @@ class FRHIRDGTestApp final : public FEngineBase
 		std::vector<std::uint32_t> ComputeWriteSpv;
 		std::vector<std::uint32_t> GpuCullSpv;
 		std::vector<std::uint32_t> StorageImgSpv;
+		std::vector<std::uint32_t> Mrt2FragSpv;
+		std::vector<std::uint32_t> ArrayFragSpv;
+		std::vector<std::uint32_t> DepthReadFragSpv;
+		std::vector<std::uint32_t> ComputeConsumerFragSpv;
 
 		EXPECT(Compiler->CompileGlslStageToSpirv(KFullscreenVertGlsl, EShaderStageType::Vertex, "FS", FullscreenVertSpv));
 		EXPECT(Compiler->CompileGlslStageToSpirv(KSolidColorFragGlsl, EShaderStageType::Fragment, "Solid", SolidFragSpv));
@@ -271,6 +290,10 @@ class FRHIRDGTestApp final : public FEngineBase
 		EXPECT(Compiler->CompileGlslStageToSpirv(KComputeWriteCompGlsl, EShaderStageType::Compute, "CompWrite", ComputeWriteSpv));
 		EXPECT(Compiler->CompileGlslStageToSpirv(KGpuCullCompGlsl, EShaderStageType::Compute, "GpuCull", GpuCullSpv));
 		EXPECT(Compiler->CompileGlslStageToSpirv(KComputeStorageImageGlsl, EShaderStageType::Compute, "StorageImg", StorageImgSpv));
+		EXPECT(Compiler->CompileGlslStageToSpirv(KMrt2FragGlsl, EShaderStageType::Fragment, "Mrt2", Mrt2FragSpv));
+		EXPECT(Compiler->CompileGlslStageToSpirv(KSampledArrayFragGlsl, EShaderStageType::Fragment, "ArraySample", ArrayFragSpv));
+		EXPECT(Compiler->CompileGlslStageToSpirv(KSampledDepthFragGlsl, EShaderStageType::Fragment, "DepthRead", DepthReadFragSpv));
+		EXPECT(Compiler->CompileGlslStageToSpirv(KComputeFillFragGlsl, EShaderStageType::Fragment, "CompConsume", ComputeConsumerFragSpv));
 
 		{
 			std::vector<std::uint32_t> BadSpv;
@@ -413,69 +436,73 @@ class FRHIRDGTestApp final : public FEngineBase
 
 			{
 				const FFrameAdvance Adv = TaskSystem().Advance(FrameIndex++);
-				EXPECT(RDG->ExecuteFrame(TaskSystem(), Adv,
-					[&](IRDGBuilder& Builder, const FFrameAdvance&)
-					{
-						FRDGTextureHandle Canvas = Builder.ImportRenderTarget("Canvas2D");
-						EXPECT(Canvas.IsValid());
-						FRDGTextureHandle ExtSprite = Builder.ImportExternalTexture(
-							"SpriteTex", SpriteTex, SpriteTexDesc, ERHITextureState::ShaderRead);
-						EXPECT(ExtSprite.IsValid());
+				{
+					FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), Adv);
+					EXPECT(Graph);
 
-						// Pass 1: 2D Sprite fills canvas with opaque red (255, 0, 0, 255)
-						EXPECT(Builder.AddPass("Sprite2D.Pass",
-							[Canvas, ExtSprite, SpritePso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-							{
-								EXPECT(Pass.ReadTexture(ExtSprite, ERHITextureState::ShaderRead));
-								EXPECT(Pass.WriteTexture(Canvas, ERHITextureState::ColorAttachment));
-								return [Canvas, ExtSprite, SpritePso](const FRDGPassContext& Ctx)
-								{
-									FRHIRenderingColorAttachment ColorAtt{};
-									ColorAtt.Texture    = Ctx.GetRHITexture(Canvas);
-									ColorAtt.LoadOp     = ERHILoadOp::Clear;
-									ColorAtt.StoreOp    = ERHIStoreOp::Store;
-									ColorAtt.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
-									FRHIRenderingInfo Info{};
-									Info.RenderArea       = { W, H };
-									Info.ColorAttachments = std::span(&ColorAtt, 1);
-									Ctx.CommandList.BeginRendering(Info);
-									Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
-									Ctx.CommandList.SetScissor(0, 0, W, H);
-									Ctx.CommandList.BindPipeline(SpritePso);
-									Ctx.CommandList.BindSampledTexture(0, Ctx.GetRHITexture(ExtSprite),
-										ERHISamplerType::NearestClamp);
-									const float Tint[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
-									Ctx.CommandList.PushConstants(SpritePso, 0, sizeof(Tint), Tint);
-									Ctx.CommandList.Draw(3);
-									Ctx.CommandList.EndRendering();
-								};
-							}).IsValid());
+					FRDGTextureHandle Canvas = Graph->ImportRenderTarget("Canvas2D");
+					EXPECT(Canvas.IsValid());
+					FRDGTextureHandle ExtSprite = Graph->ImportExternalTexture(
+						"SpriteTex", SpriteTex, SpriteTexDesc, ERHITextureState::ShaderRead);
+					EXPECT(ExtSprite.IsValid());
 
-						// Pass 2: Declarative UI overlay on right half with scissor + 50% alpha green
-						EXPECT(Builder.AddPass("UI.OverlayPass",
-							[Canvas, UIOverlayPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					// Pass 1: 2D Sprite fills canvas with opaque red (255, 0, 0, 255)
+					EXPECT(Graph->AddPass("Sprite2D.Pass",
+						[Canvas, ExtSprite, SpritePso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.ReadTexture(ExtSprite, ERHITextureState::ShaderRead));
+							EXPECT(Pass.WriteTexture(Canvas, ERHITextureState::ColorAttachment));
+							return [Canvas, ExtSprite, SpritePso](const FRDGPassContext& Ctx)
 							{
-								EXPECT(Pass.WriteTexture(Canvas, ERHITextureState::ColorAttachment));
-								return [Canvas, UIOverlayPso](const FRDGPassContext& Ctx)
-								{
-									FRHIRenderingColorAttachment ColorAtt{};
-									ColorAtt.Texture = Ctx.GetRHITexture(Canvas);
-									ColorAtt.LoadOp  = ERHILoadOp::Load;
-									ColorAtt.StoreOp = ERHIStoreOp::Store;
-									FRHIRenderingInfo Info{};
-									Info.RenderArea       = { W, H };
-									Info.ColorAttachments = std::span(&ColorAtt, 1);
-									Ctx.CommandList.BeginRendering(Info);
-									Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
-									Ctx.CommandList.SetScissor(int(W / 2), 0, W / 2, H);
-									Ctx.CommandList.BindPipeline(UIOverlayPso);
-									const float UiColor[4] = { 0.0f, 1.0f, 0.0f, 0.5f };
-									Ctx.CommandList.PushConstants(UIOverlayPso, 0, sizeof(UiColor), UiColor);
-									Ctx.CommandList.Draw(3);
-									Ctx.CommandList.EndRendering();
-								};
-							}).IsValid());
-					}));
+								FRHIRenderingColorAttachment ColorAtt{};
+								ColorAtt.Texture    = Ctx.GetRHITexture(Canvas);
+								ColorAtt.LoadOp     = ERHILoadOp::Clear;
+								ColorAtt.StoreOp    = ERHIStoreOp::Store;
+								ColorAtt.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W, H };
+								Info.ColorAttachments = std::span(&ColorAtt, 1);
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
+								Ctx.CommandList.SetScissor(0, 0, W, H);
+								Ctx.CommandList.BindPipeline(SpritePso);
+								Ctx.CommandList.BindSampledTexture(0, Ctx.GetRHITexture(ExtSprite),
+									ERHISamplerType::NearestClamp);
+								const float Tint[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+								Ctx.CommandList.PushConstants(SpritePso, 0, sizeof(Tint), Tint);
+								Ctx.CommandList.Draw(3);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+
+					// Pass 2: Declarative UI overlay on right half with scissor + 50% alpha green
+					EXPECT(Graph->AddPass("UI.OverlayPass",
+						[Canvas, UIOverlayPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteTexture(Canvas, ERHITextureState::ColorAttachment));
+							return [Canvas, UIOverlayPso](const FRDGPassContext& Ctx)
+							{
+								FRHIRenderingColorAttachment ColorAtt{};
+								ColorAtt.Texture = Ctx.GetRHITexture(Canvas);
+								ColorAtt.LoadOp  = ERHILoadOp::Load;
+								ColorAtt.StoreOp = ERHIStoreOp::Store;
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W, H };
+								Info.ColorAttachments = std::span(&ColorAtt, 1);
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
+								Ctx.CommandList.SetScissor(int(W / 2), 0, W / 2, H);
+								Ctx.CommandList.BindPipeline(UIOverlayPso);
+								const float UiColor[4] = { 0.0f, 1.0f, 0.0f, 0.5f };
+								Ctx.CommandList.PushConstants(UIOverlayPso, 0, sizeof(UiColor), UiColor);
+								Ctx.CommandList.Draw(3);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+
+					EXPECT(Graph.Submit());
+					EXPECT(!Graph);
+				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
 
@@ -554,46 +581,49 @@ class FRHIRDGTestApp final : public FEngineBase
 				DepthDesc.Usage  = ERHITextureUsage::DepthStencilAttachment;
 
 				const FFrameAdvance Adv = TaskSystem().Advance(FrameIndex++);
-				EXPECT(RDG->ExecuteFrame(TaskSystem(), Adv,
-					[&](IRDGBuilder& Builder, const FFrameAdvance&)
-					{
-						FRDGTextureHandle Color = Builder.ImportRenderTarget("Canvas2D");
-						FRDGTextureHandle Depth = Builder.CreateTransientTexture(DepthDesc);
-						EXPECT(Color.IsValid() && Depth.IsValid());
+				{
+					FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), Adv);
+					EXPECT(Graph);
 
-						EXPECT(Builder.AddPass("Forward3D.Draw",
-							[Color, Depth, FwdPso, Geom, &SimpleVF](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					FRDGTextureHandle Color = Graph->ImportRenderTarget("Canvas2D");
+					FRDGTextureHandle Depth = Graph->CreateTransientTexture(DepthDesc);
+					EXPECT(Color.IsValid() && Depth.IsValid());
+
+					EXPECT(Graph->AddPass("Forward3D.Draw",
+						[Color, Depth, FwdPso, Geom, &SimpleVF](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteTexture(Color));
+							EXPECT(Pass.WriteTexture(Depth)); // derives DepthStencilAttachment
+							return [Color, Depth, FwdPso, Geom, &SimpleVF](const FRDGPassContext& Ctx)
 							{
-								EXPECT(Pass.WriteTexture(Color));
-								EXPECT(Pass.WriteTexture(Depth)); // derives DepthStencilAttachment
-								return [Color, Depth, FwdPso, Geom, &SimpleVF](const FRDGPassContext& Ctx)
-								{
-									FRHIRenderingColorAttachment ColorAtt{};
-									ColorAtt.Texture    = Ctx.GetRHITexture(Color);
-									ColorAtt.LoadOp     = ERHILoadOp::Clear;
-									ColorAtt.StoreOp    = ERHIStoreOp::Store;
-									ColorAtt.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
-									FRHIRenderingDepthAttachment DepthAtt{};
-									DepthAtt.Texture    = Ctx.GetRHITexture(Depth);
-									DepthAtt.LoadOp     = ERHILoadOp::Clear;
-									DepthAtt.StoreOp    = ERHIStoreOp::Store;
-									DepthAtt.ClearDepth = 0.0f; // Reverse-Z far
-									FRHIRenderingInfo Info{};
-									Info.RenderArea       = { W, H };
-									Info.ColorAttachments = std::span(&ColorAtt, 1);
-									Info.DepthAttachment  = &DepthAtt;
-									Ctx.CommandList.BeginRendering(Info);
-									Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
-									Ctx.CommandList.SetScissor(0, 0, W, H);
-									Ctx.CommandList.BindPipeline(FwdPso);
-									EXPECT(SimpleVF.BindStreams(Ctx.CommandList, Geom));
-									const float Blue[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
-									Ctx.CommandList.PushConstants(FwdPso, 0, sizeof(Blue), Blue);
-									Ctx.CommandList.DrawIndexed(Geom.IndexCount);
-									Ctx.CommandList.EndRendering();
-								};
-							}).IsValid());
-					}));
+								FRHIRenderingColorAttachment ColorAtt{};
+								ColorAtt.Texture    = Ctx.GetRHITexture(Color);
+								ColorAtt.LoadOp     = ERHILoadOp::Clear;
+								ColorAtt.StoreOp    = ERHIStoreOp::Store;
+								ColorAtt.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
+								FRHIRenderingDepthAttachment DepthAtt{};
+								DepthAtt.Texture    = Ctx.GetRHITexture(Depth);
+								DepthAtt.LoadOp     = ERHILoadOp::Clear;
+								DepthAtt.StoreOp    = ERHIStoreOp::Store;
+								DepthAtt.ClearDepth = 0.0f; // Reverse-Z far
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W, H };
+								Info.ColorAttachments = std::span(&ColorAtt, 1);
+								Info.DepthAttachment  = &DepthAtt;
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
+								Ctx.CommandList.SetScissor(0, 0, W, H);
+								Ctx.CommandList.BindPipeline(FwdPso);
+								EXPECT(SimpleVF.BindStreams(Ctx.CommandList, Geom));
+								const float Blue[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+								Ctx.CommandList.PushConstants(FwdPso, 0, sizeof(Blue), Blue);
+								Ctx.CommandList.DrawIndexed(Geom.IndexCount);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+
+					EXPECT(Graph.Submit());
+				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
 
@@ -624,77 +654,80 @@ class FRHIRDGTestApp final : public FEngineBase
 				IndirectCntDesc.Memory    = ERHIMemoryUsage::GpuOnly;
 
 				const FFrameAdvance Adv2 = TaskSystem().Advance(FrameIndex++);
-				EXPECT(RDG->ExecuteFrame(TaskSystem(), Adv2,
-					[&](IRDGBuilder& Builder, const FFrameAdvance&)
-					{
-						FRDGTextureHandle Color  = Builder.ImportRenderTarget("Canvas2D");
-						FRDGTextureHandle Depth  = Builder.CreateTransientTexture(DepthDesc);
-						FRDGBufferHandle  ArgBuf = Builder.CreateTransientBuffer(IndirectArgDesc);
-						FRDGBufferHandle  CntBuf = Builder.CreateTransientBuffer(IndirectCntDesc);
-						EXPECT(ArgBuf.IsValid() && CntBuf.IsValid());
+				{
+					FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), Adv2);
+					EXPECT(Graph);
 
-						// Pass 1: Compute writes indirect command + draw count
-						EXPECT(Builder.AddPass("GPUDriven.Cull",
-							[ArgBuf, CntBuf, CullPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-							{
-								EXPECT(Pass.WriteBuffer(ArgBuf, ERHIBufferState::StorageReadWrite));
-								EXPECT(Pass.WriteBuffer(CntBuf, ERHIBufferState::StorageReadWrite));
-								return [ArgBuf, CntBuf, CullPso](const FRDGPassContext& Ctx)
-								{
-									Ctx.CommandList.BindComputePipeline(CullPso);
-									Ctx.CommandList.BindStorageBuffer(0, Ctx.GetRHIBuffer(ArgBuf));
-									Ctx.CommandList.BindStorageBuffer(1, Ctx.GetRHIBuffer(CntBuf));
-									Ctx.CommandList.Dispatch(1, 1, 1);
-								};
-							}).IsValid());
+					FRDGTextureHandle Color  = Graph->ImportRenderTarget("Canvas2D");
+					FRDGTextureHandle Depth  = Graph->CreateTransientTexture(DepthDesc);
+					FRDGBufferHandle  ArgBuf = Graph->CreateTransientBuffer(IndirectArgDesc);
+					FRDGBufferHandle  CntBuf = Graph->CreateTransientBuffer(IndirectCntDesc);
+					EXPECT(ArgBuf.IsValid() && CntBuf.IsValid());
 
-						// Pass 2: Graphics reads IndirectRead and draws green via DrawIndexedIndirectCount (or Indirect)
-						const bool bIndirectCount = RHI->GetCapabilities().bDrawIndirectCount;
-						EXPECT(Builder.AddPass("GPUDriven.Draw",
-							[Color, Depth, ArgBuf, CntBuf, FwdPso, Geom, bIndirectCount,
-								&SimpleVF](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					// Pass 1: Compute writes indirect command + draw count
+					EXPECT(Graph->AddPass("GPUDriven.Cull",
+						[ArgBuf, CntBuf, CullPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteBuffer(ArgBuf, ERHIBufferState::StorageReadWrite));
+							EXPECT(Pass.WriteBuffer(CntBuf, ERHIBufferState::StorageReadWrite));
+							return [ArgBuf, CntBuf, CullPso](const FRDGPassContext& Ctx)
 							{
-								EXPECT(Pass.ReadBuffer(ArgBuf, ERHIBufferState::IndirectRead));
-								EXPECT(Pass.ReadBuffer(CntBuf, ERHIBufferState::IndirectRead));
-								EXPECT(Pass.WriteTexture(Color));
-								EXPECT(Pass.WriteTexture(Depth));
-								return [Color, Depth, ArgBuf, CntBuf, FwdPso, Geom, bIndirectCount,
-									&SimpleVF](const FRDGPassContext& Ctx)
+								Ctx.CommandList.BindComputePipeline(CullPso);
+								Ctx.CommandList.BindStorageBuffer(0, Ctx.GetRHIBuffer(ArgBuf));
+								Ctx.CommandList.BindStorageBuffer(1, Ctx.GetRHIBuffer(CntBuf));
+								Ctx.CommandList.Dispatch(1, 1, 1);
+							};
+						}));
+
+					// Pass 2: Graphics reads IndirectRead and draws green via DrawIndexedIndirectCount (or Indirect)
+					const bool bIndirectCount = RHI->GetCapabilities().bDrawIndirectCount;
+					EXPECT(Graph->AddPass("GPUDriven.Draw",
+						[Color, Depth, ArgBuf, CntBuf, FwdPso, Geom, bIndirectCount,
+							&SimpleVF](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.ReadBuffer(ArgBuf, ERHIBufferState::IndirectRead));
+							EXPECT(Pass.ReadBuffer(CntBuf, ERHIBufferState::IndirectRead));
+							EXPECT(Pass.WriteTexture(Color));
+							EXPECT(Pass.WriteTexture(Depth));
+							return [Color, Depth, ArgBuf, CntBuf, FwdPso, Geom, bIndirectCount,
+								&SimpleVF](const FRDGPassContext& Ctx)
+							{
+								FRHIRenderingColorAttachment ColorAtt{};
+								ColorAtt.Texture    = Ctx.GetRHITexture(Color);
+								ColorAtt.LoadOp     = ERHILoadOp::Clear;
+								ColorAtt.StoreOp    = ERHIStoreOp::Store;
+								ColorAtt.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
+								FRHIRenderingDepthAttachment DepthAtt{};
+								DepthAtt.Texture    = Ctx.GetRHITexture(Depth);
+								DepthAtt.LoadOp     = ERHILoadOp::Clear;
+								DepthAtt.StoreOp    = ERHIStoreOp::Store;
+								DepthAtt.ClearDepth = 0.0f;
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W, H };
+								Info.ColorAttachments = std::span(&ColorAtt, 1);
+								Info.DepthAttachment  = &DepthAtt;
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
+								Ctx.CommandList.SetScissor(0, 0, W, H);
+								Ctx.CommandList.BindPipeline(FwdPso);
+								EXPECT(SimpleVF.BindStreams(Ctx.CommandList, Geom));
+								const float Green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+								Ctx.CommandList.PushConstants(FwdPso, 0, sizeof(Green), Green);
+								if (bIndirectCount)
 								{
-									FRHIRenderingColorAttachment ColorAtt{};
-									ColorAtt.Texture    = Ctx.GetRHITexture(Color);
-									ColorAtt.LoadOp     = ERHILoadOp::Clear;
-									ColorAtt.StoreOp    = ERHIStoreOp::Store;
-									ColorAtt.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
-									FRHIRenderingDepthAttachment DepthAtt{};
-									DepthAtt.Texture    = Ctx.GetRHITexture(Depth);
-									DepthAtt.LoadOp     = ERHILoadOp::Clear;
-									DepthAtt.StoreOp    = ERHIStoreOp::Store;
-									DepthAtt.ClearDepth = 0.0f;
-									FRHIRenderingInfo Info{};
-									Info.RenderArea       = { W, H };
-									Info.ColorAttachments = std::span(&ColorAtt, 1);
-									Info.DepthAttachment  = &DepthAtt;
-									Ctx.CommandList.BeginRendering(Info);
-									Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
-									Ctx.CommandList.SetScissor(0, 0, W, H);
-									Ctx.CommandList.BindPipeline(FwdPso);
-									EXPECT(SimpleVF.BindStreams(Ctx.CommandList, Geom));
-									const float Green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
-									Ctx.CommandList.PushConstants(FwdPso, 0, sizeof(Green), Green);
-									if (bIndirectCount)
-									{
-										Ctx.CommandList.DrawIndexedIndirectCount(
-											Ctx.GetRHIBuffer(ArgBuf), 0, Ctx.GetRHIBuffer(CntBuf), 0, 1);
-									}
-									else
-									{
-										Ctx.CommandList.DrawIndexedIndirect(Ctx.GetRHIBuffer(ArgBuf), 0, 1);
-									}
-									Ctx.CommandList.EndRendering();
-								};
-							}).IsValid());
-					}));
+									Ctx.CommandList.DrawIndexedIndirectCount(
+										Ctx.GetRHIBuffer(ArgBuf), 0, Ctx.GetRHIBuffer(CntBuf), 0, 1);
+								}
+								else
+								{
+									Ctx.CommandList.DrawIndexedIndirect(Ctx.GetRHIBuffer(ArgBuf), 0, 1);
+								}
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+
+					EXPECT(Graph.Submit());
+				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
 
@@ -731,62 +764,66 @@ class FRHIRDGTestApp final : public FEngineBase
 				for (int Round = 0; Round < 3; ++Round)
 				{
 					const FFrameAdvance Adv = TaskSystem().Advance(FrameIndex++);
-					EXPECT(RDG->ExecuteFrame(TaskSystem(), Adv,
-						[&](IRDGBuilder& Builder, const FFrameAdvance&)
-						{
-							FRDGTextureHandle Target = Builder.ImportRenderTarget("UavTarget");
-							FRDGTextureHandle Temp   = Builder.CreateTransientTexture(UavDesc);
-							EXPECT(Target.IsValid() && Temp.IsValid());
+					{
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), Adv);
+						EXPECT(Graph);
 
-							// Clear to 0 via ColorAttachment
-							EXPECT(Builder.AddPass("Clear",
-								[Target](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-								{
-									EXPECT(Pass.WriteTexture(Target, ERHITextureState::ColorAttachment));
-									return [Target](const FRDGPassContext& Ctx)
-									{
-										FRHIRenderingColorAttachment Att{};
-										Att.Texture    = Ctx.GetRHITexture(Target);
-										Att.LoadOp     = ERHILoadOp::Clear;
-										Att.StoreOp    = ERHIStoreOp::Store;
-										Att.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
-										FRHIRenderingInfo Info{};
-										Info.RenderArea       = { W, H };
-										Info.ColorAttachments = std::span(&Att, 1);
-										Ctx.CommandList.BeginRendering(Info);
-										Ctx.CommandList.EndRendering();
-									};
-								}).IsValid());
+						FRDGTextureHandle Target = Graph->ImportRenderTarget("UavTarget");
+						FRDGTextureHandle Temp   = Graph->CreateTransientTexture(UavDesc);
+						EXPECT(Target.IsValid() && Temp.IsValid());
 
-							// Two consecutive StorageWrite compute passes (+0.25 red, then +0.50 red -> 0.75)
-							EXPECT(Builder.AddPass("AddQuarter",
-								[Target, ImgPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						// Clear to 0 via ColorAttachment
+						EXPECT(Graph->AddPass("Clear",
+							[Target, Temp](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(Target, ERHITextureState::ColorAttachment));
+								EXPECT(Pass.WriteTexture(Temp, ERHITextureState::ColorAttachment));
+								return [Target](const FRDGPassContext& Ctx)
 								{
-									EXPECT(Pass.WriteTexture(Target, ERHITextureState::StorageWrite));
-									return [Target, ImgPso](const FRDGPassContext& Ctx)
-									{
-										Ctx.CommandList.BindComputePipeline(ImgPso);
-										Ctx.CommandList.BindStorageTexture(0, Ctx.GetRHITexture(Target));
-										const float Delta[4] = { 0.25f, 0.0f, 0.0f, 0.0f };
-										Ctx.CommandList.PushComputeConstants(ImgPso, 0, sizeof(Delta), Delta);
-										Ctx.CommandList.Dispatch(W / 8, H / 8, 1);
-									};
-								}).IsValid());
+									FRHIRenderingColorAttachment Att{};
+									Att.Texture    = Ctx.GetRHITexture(Target);
+									Att.LoadOp     = ERHILoadOp::Clear;
+									Att.StoreOp    = ERHIStoreOp::Store;
+									Att.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
+									FRHIRenderingInfo Info{};
+									Info.RenderArea       = { W, H };
+									Info.ColorAttachments = std::span(&Att, 1);
+									Ctx.CommandList.BeginRendering(Info);
+									Ctx.CommandList.EndRendering();
+								};
+							}));
 
-							EXPECT(Builder.AddPass("AddHalf",
-								[Target, ImgPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						// Two consecutive StorageWrite compute passes (+0.25 red, then +0.50 red -> 0.75)
+						EXPECT(Graph->AddPass("AddQuarter",
+							[Target, ImgPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(Target, ERHITextureState::StorageWrite));
+								return [Target, ImgPso](const FRDGPassContext& Ctx)
 								{
-									EXPECT(Pass.WriteTexture(Target, ERHITextureState::StorageWrite));
-									return [Target, ImgPso](const FRDGPassContext& Ctx)
-									{
-										Ctx.CommandList.BindComputePipeline(ImgPso);
-										Ctx.CommandList.BindStorageTexture(0, Ctx.GetRHITexture(Target));
-										const float Delta[4] = { 0.50f, 0.0f, 0.0f, 0.0f };
-										Ctx.CommandList.PushComputeConstants(ImgPso, 0, sizeof(Delta), Delta);
-										Ctx.CommandList.Dispatch(W / 8, H / 8, 1);
-									};
-								}).IsValid());
-						}));
+									Ctx.CommandList.BindComputePipeline(ImgPso);
+									Ctx.CommandList.BindStorageTexture(0, Ctx.GetRHITexture(Target));
+									const float Delta[4] = { 0.25f, 0.0f, 0.0f, 0.0f };
+									Ctx.CommandList.PushComputeConstants(ImgPso, 0, sizeof(Delta), Delta);
+									Ctx.CommandList.Dispatch(W / 8, H / 8, 1);
+								};
+							}));
+
+						EXPECT(Graph->AddPass("AddHalf",
+							[Target, ImgPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(Target, ERHITextureState::StorageWrite));
+								return [Target, ImgPso](const FRDGPassContext& Ctx)
+								{
+									Ctx.CommandList.BindComputePipeline(ImgPso);
+									Ctx.CommandList.BindStorageTexture(0, Ctx.GetRHITexture(Target));
+									const float Delta[4] = { 0.50f, 0.0f, 0.0f, 0.0f };
+									Ctx.CommandList.PushComputeConstants(ImgPso, 0, sizeof(Delta), Delta);
+									Ctx.CommandList.Dispatch(W / 8, H / 8, 1);
+								};
+							}));
+
+						EXPECT(Graph.Submit());
+					}
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
 				}
@@ -801,45 +838,627 @@ class FRHIRDGTestApp final : public FEngineBase
 				EXPECT(Red >= 180 && Red <= 205); // ~0.75 * 255 = 191
 			}
 
-			// ── 2f. Feature priority ordering + Empty graph + Stale handle / budget error gates
+			// ── 2f. RAII FRDGFrame lifecycle: Empty graph, Move, Nested rejection, Auto-abort, Stale fault
 			{
-				std::vector<std::string> Order;
-				FRecordingOrderFeature   Late("Overlay", KRDGPriorityOverlay, Order);
-				FRecordingOrderFeature   Early("Setup", KRDGPrioritySetup, Order);
-				FRecordingOrderFeature   Mid("Mid2D", 500, Order);
-				// Register deliberately out of priority order
-				EXPECT(RDG->RegisterFeature(&Late));
-				EXPECT(RDG->RegisterFeature(&Mid));
-				EXPECT(RDG->RegisterFeature(&Early));
+				// Empty graph (0 passes, no present source): legal no-op submit; also verify move semantics
+				{
+					const FFrameAdvance Adv = TaskSystem().Advance(FrameIndex++);
+					FRDGFrame Original = RDG->BeginFrame(TaskSystem(), Adv);
+					EXPECT(Original);
+					// Second concurrent BeginFrame while one is open must be rejected cleanly
+					FRDGFrame Nested = RDG->BeginFrame(TaskSystem(), Adv);
+					EXPECT(!Nested);
+					FRDGFrame Moved = std::move(Original);
+					EXPECT(!Original && Moved);
+					EXPECT(Moved.Submit());
+					EXPECT(!Moved);
+					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+					EXPECT(RDG->LastSubmitSucceeded());
+				}
 
-				// Empty graph (features emit 0 passes, no present source): legal no-op submit
-				const FFrameAdvance Adv = TaskSystem().Advance(FrameIndex++);
-				EXPECT(RDG->BuildFrame(TaskSystem(), Adv));
-				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
-				EXPECT(RDG->LastSubmitSucceeded());
-				EXPECT(Order.size() == 3 && Order[0] == "Setup" && Order[1] == "Mid2D" && Order[2] == "Overlay");
+				// Scope exit without Submit() must auto-abort and drain cleanly so next frame succeeds
+				{
+					const FFrameAdvance AbortAdv = TaskSystem().Advance(FrameIndex++);
+					{
+						FRDGFrame Abandoned = RDG->BeginFrame(TaskSystem(), AbortAdv);
+						EXPECT(Abandoned);
+						EXPECT(Abandoned->AddPass("AbandonedNoOp",
+							[](IRDGPassBuilder&) -> FRDGExecuteFn
+							{
+								return [](const FRDGPassContext&) {};
+							}));
+						// Intentionally leave scope without calling Submit()
+					}
+					EXPECT(!RDG->LastSubmitSucceeded());
 
-				EXPECT(RDG->UnregisterFeature(&Late));
-				EXPECT(RDG->UnregisterFeature(&Mid));
-				EXPECT(RDG->UnregisterFeature(&Early));
-				EXPECT(Late.bReleased && Mid.bReleased && Early.bReleased);
+					const FFrameAdvance NextAdv = TaskSystem().Advance(FrameIndex++);
+					FRDGFrame FollowUp = RDG->BeginFrame(TaskSystem(), NextAdv);
+					EXPECT(FollowUp && FollowUp.Submit());
+					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+					EXPECT(RDG->LastSubmitSucceeded());
+				}
 
 				// Stale handle inside pass setup must fault the frame and abort submit
-				FRDGTextureHandle StaleHandle{ 0, 99999 };
-				const FFrameAdvance BadAdv = TaskSystem().Advance(FrameIndex++);
-				EXPECT(!RDG->ExecuteFrame(TaskSystem(), BadAdv,
-					[StaleHandle](IRDGBuilder& Builder, const FFrameAdvance&)
-					{
-						EXPECT(!Builder.SetPresentSource(StaleHandle));
-						EXPECT(!Builder.AddPass("BadStalePass",
-							[StaleHandle](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+				{
+					FRDGTextureHandle   StaleHandle{ 0, 99999 };
+					const FFrameAdvance BadAdv = TaskSystem().Advance(FrameIndex++);
+					FRDGFrame           Graph  = RDG->BeginFrame(TaskSystem(), BadAdv);
+					EXPECT(Graph);
+					EXPECT(!Graph->SetPresentSource(StaleHandle));
+					EXPECT(!Graph->AddPass("BadStalePass",
+						[StaleHandle](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(!Pass.ReadTexture(StaleHandle));
+							EXPECT(Pass.HasError());
+							return [](const FRDGPassContext&) {};
+						}));
+					EXPECT(Graph->HasBuildError());
+					EXPECT(!Graph.Submit());
+					EXPECT(!Graph);
+				}
+			}
+
+			// ── 2g. Batch 1 RHI features: MRT (2 color targets + independent blend), Texture2DArray
+			//        per-mip/layer rendering, DepthReadOnly + Stencil, MSAA 4x + Resolve, LineList + DepthClamp
+			{
+				// (i) MRT: render simultaneously to two RTs (RT0 opaque red, RT1 alpha-blended green over blue)
+				FRHITextureDesc MrtDesc{};
+				MrtDesc.Width  = W;
+				MrtDesc.Height = H;
+				MrtDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
+				MrtDesc.Usage  = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
+				EXPECT(RDG->CreateOrResizeRenderTarget("MrtRT0", MrtDesc));
+				EXPECT(RDG->CreateOrResizeRenderTarget("MrtRT1", MrtDesc));
+
+				FRHIGraphicsPipelineDesc MrtPsoDesc{};
+				MrtPsoDesc.VertexSpirv           = FullscreenVertSpv;
+				MrtPsoDesc.FragmentSpirv         = Mrt2FragSpv;
+				MrtPsoDesc.ColorAttachmentCount  = 2;
+				MrtPsoDesc.ColorFormats[0]       = ERHIFormat::R8G8B8A8_UNorm;
+				MrtPsoDesc.ColorFormats[1]       = ERHIFormat::R8G8B8A8_UNorm;
+				MrtPsoDesc.bUsePerAttachmentBlend = true;
+				MrtPsoDesc.ColorBlendModes[0]    = ERHIBlendModeType::Opaque;
+				MrtPsoDesc.ColorBlendModes[1]    = ERHIBlendModeType::AlphaBlend;
+				MrtPsoDesc.DepthFormat           = ERHIFormat::Unknown;
+				MrtPsoDesc.PushConstantBytes     = 32;
+				MrtPsoDesc.bDepthTest            = false;
+				MrtPsoDesc.bDepthWrite           = false;
+				MrtPsoDesc.CullMode              = ERHICullMode::None;
+				MrtPsoDesc.DebugName             = "Mrt2PSO";
+				FRHIPipelineHandle MrtPso        = RDG->GetOrCreateGraphicsPipeline(MrtPsoDesc);
+				EXPECT(MrtPso.IsValid());
+
+				const FFrameAdvance AdvMrt = TaskSystem().Advance(FrameIndex++);
+				{
+					FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvMrt);
+					EXPECT(Graph);
+					FRDGTextureHandle RT0 = Graph->ImportRenderTarget("MrtRT0");
+					FRDGTextureHandle RT1 = Graph->ImportRenderTarget("MrtRT1");
+					EXPECT(Graph->AddPass("Mrt.ClearRT1",
+						[RT1](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteTexture(RT1, ERHITextureState::ColorAttachment));
+							return [RT1](const FRDGPassContext& Ctx)
 							{
-								EXPECT(!Pass.ReadTexture(StaleHandle));
-								EXPECT(Pass.HasError());
+								FRHIRenderingColorAttachment Att{};
+								Att.Texture    = Ctx.GetRHITexture(RT1);
+								Att.LoadOp     = ERHILoadOp::Clear;
+								Att.StoreOp    = ERHIStoreOp::Store;
+								Att.ClearValue = { 0.0f, 0.0f, 1.0f, 1.0f };
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W, H };
+								Info.ColorAttachments = std::span(&Att, 1);
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+					EXPECT(Graph->AddPass("Mrt.DrawBoth",
+						[RT0, RT1, MrtPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteTexture(RT0, ERHITextureState::ColorAttachment));
+							EXPECT(Pass.WriteTexture(RT1, ERHITextureState::ColorAttachment));
+							return [RT0, RT1, MrtPso](const FRDGPassContext& Ctx)
+							{
+								std::array<FRHIRenderingColorAttachment, 2> Atts{};
+								Atts[0].Texture    = Ctx.GetRHITexture(RT0);
+								Atts[0].LoadOp     = ERHILoadOp::Clear;
+								Atts[0].StoreOp    = ERHIStoreOp::Store;
+								Atts[0].ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
+								Atts[1].Texture    = Ctx.GetRHITexture(RT1);
+								Atts[1].LoadOp     = ERHILoadOp::Load;
+								Atts[1].StoreOp    = ERHIStoreOp::Store;
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W, H };
+								Info.ColorAttachments = Atts;
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.BindPipeline(MrtPso);
+								const float Colors[8] = {
+									1.0f, 0.0f, 0.0f, 1.0f, // RT0: red (opaque)
+									0.0f, 1.0f, 0.0f, 0.5f, // RT1: 50% green over blue
+								};
+								Ctx.CommandList.PushConstants(MrtPso, 0, sizeof(Colors), Colors);
+								Ctx.CommandList.Draw(3);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+					EXPECT(Graph.Submit());
+				}
+				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+				EXPECT(RDG->LastSubmitSucceeded());
+
+				std::uint32_t OutW = 0, OutH = 0;
+				std::vector<std::byte> Pixels;
+				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("MrtRT0", AdvMrt.Slot % KFramesInFlight),
+					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(std::to_integer<std::uint8_t>(Pixels[0]) > 240 && std::to_integer<std::uint8_t>(Pixels[1]) < 10);
+				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("MrtRT1", AdvMrt.Slot % KFramesInFlight),
+					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(std::to_integer<std::uint8_t>(Pixels[1]) > 110 && std::to_integer<std::uint8_t>(Pixels[1]) < 145
+					&& std::to_integer<std::uint8_t>(Pixels[2]) > 110 && std::to_integer<std::uint8_t>(Pixels[2]) < 145);
+
+				// (ii) Texture2DArray (3 layers, 2 mips) -> render into layer 2 mip 1 -> sample into Canvas2D
+				FRHITextureDesc ArrDesc{};
+				ArrDesc.Width       = W;
+				ArrDesc.Height      = H;
+				ArrDesc.MipLevels   = 2;
+				ArrDesc.ArrayLayers = 3;
+				ArrDesc.Dimension   = ERHITextureDimension::Texture2DArray;
+				ArrDesc.Format      = ERHIFormat::R8G8B8A8_UNorm;
+				ArrDesc.Usage       = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled;
+
+				FRHIGraphicsPipelineDesc ArrSamplePsoDesc{};
+				ArrSamplePsoDesc.VertexSpirv                = FullscreenVertSpv;
+				ArrSamplePsoDesc.FragmentSpirv              = ArrayFragSpv;
+				ArrSamplePsoDesc.ColorFormat                = ERHIFormat::R8G8B8A8_UNorm;
+				ArrSamplePsoDesc.DepthFormat                = ERHIFormat::Unknown;
+				ArrSamplePsoDesc.PushConstantBytes          = 16;
+				ArrSamplePsoDesc.SampledTextureBindingCount = 1;
+				ArrSamplePsoDesc.bDepthTest                 = false;
+				ArrSamplePsoDesc.bDepthWrite                = false;
+				ArrSamplePsoDesc.CullMode                   = ERHICullMode::None;
+				ArrSamplePsoDesc.DebugName                  = "ArraySamplePSO";
+				FRHIPipelineHandle ArrSamplePso             = RDG->GetOrCreateGraphicsPipeline(ArrSamplePsoDesc);
+				EXPECT(ArrSamplePso.IsValid());
+
+				const FFrameAdvance AdvArr = TaskSystem().Advance(FrameIndex++);
+				{
+					FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvArr);
+					EXPECT(Graph);
+					FRDGTextureHandle ArrTex = Graph->CreateTransientTexture(ArrDesc);
+					FRDGTextureHandle OutRT  = Graph->ImportRenderTarget("Canvas2D");
+					EXPECT(Graph->AddPass("Array.RenderSlice2Mip1",
+						[ArrTex](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteTexture(ArrTex, ERHITextureState::ColorAttachment));
+							return [ArrTex](const FRDGPassContext& Ctx)
+							{
+								FRHIRenderingColorAttachment Att{};
+								Att.Texture    = Ctx.GetRHITexture(ArrTex);
+								Att.MipLevel   = 1;
+								Att.ArrayLayer = 2;
+								Att.LoadOp     = ERHILoadOp::Clear;
+								Att.StoreOp    = ERHIStoreOp::Store;
+								Att.ClearValue = { 0.0f, 1.0f, 1.0f, 1.0f }; // cyan
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W / 2, H / 2 };
+								Info.ColorAttachments = std::span(&Att, 1);
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+					EXPECT(Graph->AddPass("Array.SampleSlice2Mip1",
+						[ArrTex, OutRT, ArrSamplePso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.ReadTexture(ArrTex, ERHITextureState::ShaderRead));
+							EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
+							return [ArrTex, OutRT, ArrSamplePso](const FRDGPassContext& Ctx)
+							{
+								FRHIRenderingColorAttachment Att{};
+								Att.Texture    = Ctx.GetRHITexture(OutRT);
+								Att.LoadOp     = ERHILoadOp::Clear;
+								Att.StoreOp    = ERHIStoreOp::Store;
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W, H };
+								Info.ColorAttachments = std::span(&Att, 1);
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.BindPipeline(ArrSamplePso);
+								Ctx.CommandList.BindSampledTexture(0, Ctx.GetRHITexture(ArrTex),
+									ERHISamplerType::NearestClamp);
+								const float Pc[4] = { 2.0f, 1.0f, 0.0f, 0.0f };
+								Ctx.CommandList.PushConstants(ArrSamplePso, 0, sizeof(Pc), Pc);
+								Ctx.CommandList.Draw(3);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+					EXPECT(Graph.Submit());
+				}
+				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+				EXPECT(RDG->LastSubmitSucceeded());
+				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("Canvas2D", AdvArr.Slot % KFramesInFlight),
+					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(std::to_integer<std::uint8_t>(Pixels[0]) < 10
+					&& std::to_integer<std::uint8_t>(Pixels[1]) > 240
+					&& std::to_integer<std::uint8_t>(Pixels[2]) > 240);
+
+				// (iii) DepthReadOnly + Stencil (D24_UNorm_S8_UInt): clear depth=0.5 & stencil=7, then
+				//       draw with stencil Equal(7) + DepthReadOnly while sampling the depth buffer in fragment shader
+				FRHITextureDesc DsDesc{};
+				DsDesc.Width  = W;
+				DsDesc.Height = H;
+				DsDesc.Format = ERHIFormat::D24_UNorm_S8_UInt;
+				DsDesc.Usage  = ERHITextureUsage::DepthStencilAttachment | ERHITextureUsage::Sampled;
+
+				FRHIGraphicsPipelineDesc DepthReadPsoDesc{};
+				DepthReadPsoDesc.VertexSpirv                = FullscreenVertSpv;
+				DepthReadPsoDesc.FragmentSpirv              = DepthReadFragSpv;
+				DepthReadPsoDesc.ColorFormat                = ERHIFormat::R8G8B8A8_UNorm;
+				DepthReadPsoDesc.DepthFormat                = ERHIFormat::D24_UNorm_S8_UInt;
+				DepthReadPsoDesc.SampledTextureBindingCount = 1;
+				DepthReadPsoDesc.bDepthTest                 = true;
+				DepthReadPsoDesc.bDepthWrite                = false;
+				DepthReadPsoDesc.DepthCompareOp             = ERHICompareOp::Always;
+				DepthReadPsoDesc.bStencilTest               = true;
+				DepthReadPsoDesc.StencilFront.CompareOp     = ERHICompareOp::Equal;
+				DepthReadPsoDesc.StencilBack.CompareOp      = ERHICompareOp::Equal;
+				DepthReadPsoDesc.CullMode                   = ERHICullMode::None;
+				DepthReadPsoDesc.DebugName                  = "DepthReadStencilPSO";
+				FRHIPipelineHandle DepthReadPso             = RDG->GetOrCreateGraphicsPipeline(DepthReadPsoDesc);
+				EXPECT(DepthReadPso.IsValid());
+
+				const FFrameAdvance AdvDs = TaskSystem().Advance(FrameIndex++);
+				{
+					FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvDs);
+					EXPECT(Graph);
+					FRDGTextureHandle DsTex = Graph->CreateTransientTexture(DsDesc);
+					FRDGTextureHandle OutRT = Graph->ImportRenderTarget("Canvas2D");
+					EXPECT(Graph->AddPass("DS.Seed",
+						[DsTex](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteTexture(DsTex, ERHITextureState::DepthStencilAttachment));
+							return [DsTex](const FRDGPassContext& Ctx)
+							{
+								FRHIRenderingDepthAttachment DAtt{};
+								DAtt.Texture        = Ctx.GetRHITexture(DsTex);
+								DAtt.LoadOp         = ERHILoadOp::Clear;
+								DAtt.StoreOp        = ERHIStoreOp::Store;
+								DAtt.ClearDepth     = 0.5f;
+								DAtt.StencilLoadOp  = ERHILoadOp::Clear;
+								DAtt.StencilStoreOp = ERHIStoreOp::Store;
+								DAtt.ClearStencil   = 7u;
+								FRHIRenderingInfo Info{};
+								Info.RenderArea      = { W, H };
+								Info.DepthAttachment = &DAtt;
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+					EXPECT(Graph->AddPass("DS.ReadOnlyAndStencilTest",
+						[DsTex, OutRT, DepthReadPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.ReadTexture(DsTex, ERHITextureState::DepthReadOnly));
+							EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
+							return [DsTex, OutRT, DepthReadPso](const FRDGPassContext& Ctx)
+							{
+								FRHIRenderingColorAttachment CAtt{};
+								CAtt.Texture    = Ctx.GetRHITexture(OutRT);
+								CAtt.LoadOp     = ERHILoadOp::Clear;
+								CAtt.StoreOp    = ERHIStoreOp::Store;
+								CAtt.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
+								FRHIRenderingDepthAttachment DAtt{};
+								DAtt.Texture        = Ctx.GetRHITexture(DsTex);
+								DAtt.LoadOp         = ERHILoadOp::Load;
+								DAtt.StoreOp        = ERHIStoreOp::DontCare;
+								DAtt.StencilLoadOp  = ERHILoadOp::Load;
+								DAtt.StencilStoreOp = ERHIStoreOp::DontCare;
+								DAtt.bReadOnly      = true;
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W, H };
+								Info.ColorAttachments = std::span(&CAtt, 1);
+								Info.DepthAttachment  = &DAtt;
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.BindPipeline(DepthReadPso);
+								Ctx.CommandList.SetStencilReference(7u);
+								Ctx.CommandList.BindSampledTexture(0, Ctx.GetRHITexture(DsTex),
+									ERHISamplerType::NearestClamp);
+								Ctx.CommandList.Draw(3);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+					EXPECT(Graph.Submit());
+				}
+				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+				EXPECT(RDG->LastSubmitSucceeded());
+				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("Canvas2D", AdvDs.Slot % KFramesInFlight),
+					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				const std::uint8_t DepthGray = std::to_integer<std::uint8_t>(Pixels[0]);
+				if (!(DepthGray >= 115 && DepthGray <= 140))
+				{
+					std::fprintf(stderr, "DepthReadOnly diagnostic: DepthGray=%u (RGBA=%u,%u,%u,%u)\n",
+						DepthGray,
+						std::to_integer<std::uint8_t>(Pixels[0]),
+						std::to_integer<std::uint8_t>(Pixels[1]),
+						std::to_integer<std::uint8_t>(Pixels[2]),
+						std::to_integer<std::uint8_t>(Pixels[3]));
+				}
+				EXPECT(DepthGray >= 115 && DepthGray <= 140); // 0.5 * 255 = 127
+
+				// (iv) MSAA 4x + hardware Resolve + LineList + DepthClamp pipeline creation
+				if ((RHI->GetCapabilities().SupportedSampleCountsMask & 4u) != 0u)
+				{
+					FRHITextureDesc MsaaDesc{};
+					MsaaDesc.Width       = W;
+					MsaaDesc.Height      = H;
+					MsaaDesc.Format      = ERHIFormat::R8G8B8A8_UNorm;
+					MsaaDesc.Usage       = ERHITextureUsage::ColorAttachment;
+					MsaaDesc.SampleCount = ERHISampleCount::Count4;
+
+					FRHIGraphicsPipelineDesc MsaaPsoDesc{};
+					MsaaPsoDesc.VertexSpirv       = FullscreenVertSpv;
+					MsaaPsoDesc.FragmentSpirv     = SolidFragSpv;
+					MsaaPsoDesc.ColorFormat       = ERHIFormat::R8G8B8A8_UNorm;
+					MsaaPsoDesc.DepthFormat       = ERHIFormat::Unknown;
+					MsaaPsoDesc.PushConstantBytes = 16;
+					MsaaPsoDesc.bDepthTest        = false;
+					MsaaPsoDesc.bDepthWrite       = false;
+					MsaaPsoDesc.CullMode          = ERHICullMode::None;
+					MsaaPsoDesc.SampleCount       = ERHISampleCount::Count4;
+					MsaaPsoDesc.bDepthClamp       = RHI->GetCapabilities().bDepthClamp;
+					MsaaPsoDesc.DebugName         = "Msaa4xPSO";
+					FRHIPipelineHandle MsaaPso    = RDG->GetOrCreateGraphicsPipeline(MsaaPsoDesc);
+					EXPECT(MsaaPso.IsValid());
+
+					FRHIGraphicsPipelineDesc LinePsoDesc = MsaaPsoDesc;
+					LinePsoDesc.SampleCount              = ERHISampleCount::Count1;
+					LinePsoDesc.Topology                 = ERHIPrimitiveTopology::LineList;
+					LinePsoDesc.PolygonMode              = ERHIPolygonMode::Wireframe;
+					LinePsoDesc.DebugName                = "LineWirePSO";
+					EXPECT(RDG->GetOrCreateGraphicsPipeline(LinePsoDesc).IsValid());
+
+					const FFrameAdvance AdvMsaa = TaskSystem().Advance(FrameIndex++);
+					{
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvMsaa);
+						EXPECT(Graph);
+						FRDGTextureHandle MsaaTex = Graph->CreateTransientTexture(MsaaDesc);
+						FRDGTextureHandle OutRT   = Graph->ImportRenderTarget("Canvas2D");
+						EXPECT(Graph->AddPass("MSAA4x.Resolve",
+							[MsaaTex, OutRT, MsaaPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(MsaaTex, ERHITextureState::ColorAttachment));
+								EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
+								return [MsaaTex, OutRT, MsaaPso](const FRDGPassContext& Ctx)
+								{
+									FRHIRenderingColorAttachment CAtt{};
+									CAtt.Texture        = Ctx.GetRHITexture(MsaaTex);
+									CAtt.ResolveTexture = Ctx.GetRHITexture(OutRT);
+									CAtt.LoadOp         = ERHILoadOp::Clear;
+									CAtt.StoreOp        = ERHIStoreOp::DontCare;
+									CAtt.ClearValue     = { 0.0f, 0.0f, 0.0f, 1.0f };
+									FRHIRenderingInfo Info{};
+									Info.RenderArea       = { W, H };
+									Info.ColorAttachments = std::span(&CAtt, 1);
+									Ctx.CommandList.BeginRendering(Info);
+									Ctx.CommandList.BindPipeline(MsaaPso);
+									const float Yellow[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
+									Ctx.CommandList.PushConstants(MsaaPso, 0, sizeof(Yellow), Yellow);
+									Ctx.CommandList.Draw(3);
+									Ctx.CommandList.EndRendering();
+								};
+							}));
+						EXPECT(Graph.Submit());
+					}
+					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+					EXPECT(RDG->LastSubmitSucceeded());
+					EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("Canvas2D", AdvMsaa.Slot % KFramesInFlight),
+						OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+					EXPECT(std::to_integer<std::uint8_t>(Pixels[0]) > 240
+						&& std::to_integer<std::uint8_t>(Pixels[1]) > 240
+						&& std::to_integer<std::uint8_t>(Pixels[2]) < 10);
+				}
+			}
+
+			// ── 2h. Batch 2.5 Two-Phase RDG: Dead-pass culling, VMA intra-frame memory aliasing,
+			//        >64 passes (80 passes), and RDG AsyncCompute cross-queue timeline synchronization
+			{
+				// (i) Dead-pass culling + VMA intra-frame aliasing:
+				//     - 3 dead passes writing only to unconsumed transient textures -> MUST be culled
+				//     - 4 sequential non-overlapping large transient textures (256x256) -> MUST alias into
+				//       a heap strictly smaller than their unaliased sum
+				FRHITextureDesc AliasDesc{};
+				AliasDesc.Width  = 256;
+				AliasDesc.Height = 256;
+				AliasDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
+				AliasDesc.Usage  = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled;
+
+				std::atomic<int> DeadPassRan{ 0 };
+				const FFrameAdvance AdvOpt = TaskSystem().Advance(FrameIndex++);
+				{
+					FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvOpt);
+					EXPECT(Graph);
+
+					// Dead chain: 3 passes whose transient outputs never reach any external RT
+					FRDGTextureHandle Dead0 = Graph->CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle Dead1 = Graph->CreateTransientTexture(AliasDesc);
+					EXPECT(Graph->AddPass("DeadPass0",
+						[Dead0, &DeadPassRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteTexture(Dead0, ERHITextureState::ColorAttachment));
+							return [&DeadPassRan](const FRDGPassContext&) { DeadPassRan.fetch_add(1); };
+						}));
+					EXPECT(Graph->AddPass("DeadPass1",
+						[Dead0, Dead1, &DeadPassRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.ReadTexture(Dead0, ERHITextureState::ShaderRead));
+							EXPECT(Pass.WriteTexture(Dead1, ERHITextureState::ColorAttachment));
+							return [&DeadPassRan](const FRDGPassContext&) { DeadPassRan.fetch_add(1); };
+						}));
+					EXPECT(Graph->AddPass("DeadPass2",
+						[Dead1, &DeadPassRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteTexture(Dead1, ERHITextureState::ColorAttachment));
+							return [&DeadPassRan](const FRDGPassContext&) { DeadPassRan.fetch_add(1); };
+						}));
+
+					// Live sequential chain A -> B -> C -> D -> OutRT: lifetimes [0,1], [1,2], [2,3], [3,4]
+					// Non-overlapping pairs (A & C, B & D) MUST alias inside the VMA heap!
+					FRDGTextureHandle ChainA = Graph->CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle ChainB = Graph->CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle ChainC = Graph->CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle ChainD = Graph->CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle OutRT  = Graph->ImportRenderTarget("Canvas2D");
+
+					const auto AddClearAndSample = [&](const char* Name, FRDGTextureHandle InTex,
+						FRDGTextureHandle DstTex, std::uint32_t DstW, std::uint32_t DstH)
+					{
+						EXPECT(Graph->AddPass(Name,
+							[InTex, DstTex, DstW, DstH](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								if (InTex.IsValid())
+								{
+									EXPECT(Pass.ReadTexture(InTex, ERHITextureState::ShaderRead));
+								}
+								EXPECT(Pass.WriteTexture(DstTex, ERHITextureState::ColorAttachment));
+								return [DstTex, DstW, DstH](const FRDGPassContext& Ctx)
+								{
+									FRHIRenderingColorAttachment Att{};
+									Att.Texture    = Ctx.GetRHITexture(DstTex);
+									Att.LoadOp     = ERHILoadOp::Clear;
+									Att.StoreOp    = ERHIStoreOp::Store;
+									Att.ClearValue = { 0.2f, 0.4f, 0.8f, 1.0f };
+									FRHIRenderingInfo Info{};
+									Info.RenderArea       = { DstW, DstH };
+									Info.ColorAttachments = std::span(&Att, 1);
+									Ctx.CommandList.BeginRendering(Info);
+									Ctx.CommandList.EndRendering();
+								};
+							}));
+					};
+					AddClearAndSample("Alias.A", {}, ChainA, 256, 256);
+					AddClearAndSample("Alias.B", ChainA, ChainB, 256, 256);
+					AddClearAndSample("Alias.C", ChainB, ChainC, 256, 256);
+					AddClearAndSample("Alias.D", ChainC, ChainD, 256, 256);
+					AddClearAndSample("Alias.Out", ChainD, OutRT, W, H);
+
+					EXPECT(Graph.Submit());
+				}
+				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+				EXPECT(RDG->LastSubmitSucceeded());
+				EXPECT(DeadPassRan.load() == 0);
+				const FRDGCompileStats OptStats = RDG->GetLastCompileStats();
+				EXPECT(OptStats.DeclaredPassCount == 8 && OptStats.CulledPassCount == 3
+					&& OptStats.ExecutedPassCount == 5);
+				EXPECT(OptStats.UnaliasedTransientBytes > 0
+					&& OptStats.AliasedHeapBytes < OptStats.UnaliasedTransientBytes);
+
+				// (ii) >64 passes dynamic DAG (80 passes in one frame, proving old 64-pass ceiling is gone)
+				const FFrameAdvance Adv80 = TaskSystem().Advance(FrameIndex++);
+				{
+					FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), Adv80);
+					EXPECT(Graph);
+					FRDGTextureHandle OutRT = Graph->ImportRenderTarget("Canvas2D");
+					for (int p = 0; p < 80; ++p)
+					{
+						EXPECT(Graph->AddPass("HeavyPass",
+							[OutRT](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
 								return [](const FRDGPassContext&) {};
-							}).IsValid());
-						EXPECT(Builder.HasBuildError());
-					}));
+							}));
+					}
+					EXPECT(Graph.Submit());
+				}
+				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+				EXPECT(RDG->LastSubmitSucceeded());
+				EXPECT(RDG->GetLastCompileStats().ExecutedPassCount == 80);
+
+				// (iii) RDG AsyncCompute pass -> timeline-synced Graphics consumer pass -> pixel readback
+				FRHIComputePipelineDesc AsyncCompDesc{};
+				AsyncCompDesc.ComputeSpirv              = ComputeWriteSpv;
+				AsyncCompDesc.PushConstantBytes         = sizeof(std::uint32_t);
+				AsyncCompDesc.StorageBufferBindingCount = 1;
+				AsyncCompDesc.DebugName                 = "RDGAsyncCompPSO";
+				FRHIComputePipelineHandle AsyncCompPso  = RDG->GetOrCreateComputePipeline(AsyncCompDesc);
+				EXPECT(AsyncCompPso.IsValid());
+
+				FRHIGraphicsPipelineDesc ConsumePsoDesc{};
+				ConsumePsoDesc.VertexSpirv               = FullscreenVertSpv;
+				ConsumePsoDesc.FragmentSpirv             = ComputeConsumerFragSpv;
+				ConsumePsoDesc.ColorFormat               = ERHIFormat::R8G8B8A8_UNorm;
+				ConsumePsoDesc.DepthFormat               = ERHIFormat::Unknown;
+				ConsumePsoDesc.StorageBufferBindingCount = 1;
+				ConsumePsoDesc.bDepthTest                = false;
+				ConsumePsoDesc.bDepthWrite               = false;
+				ConsumePsoDesc.CullMode                  = ERHICullMode::None;
+				ConsumePsoDesc.DebugName                 = "RDGAsyncConsumePSO";
+				FRHIPipelineHandle ConsumePso            = RDG->GetOrCreateGraphicsPipeline(ConsumePsoDesc);
+				EXPECT(ConsumePso.IsValid());
+
+				FRHIBufferDesc SharedBufDesc{};
+				SharedBufDesc.SizeBytes = 64 * sizeof(std::uint32_t);
+				SharedBufDesc.Usage     = ERHIBufferUsage::Storage;
+				SharedBufDesc.Memory    = ERHIMemoryUsage::GpuOnly;
+
+				const FFrameAdvance AdvAsync = TaskSystem().Advance(FrameIndex++);
+				{
+					FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvAsync);
+					EXPECT(Graph);
+					FRDGBufferHandle  AsyncBuf = Graph->CreateTransientBuffer(SharedBufDesc);
+					FRDGTextureHandle OutRT    = Graph->ImportRenderTarget("Canvas2D");
+
+					// Values[10] = 10 * 3 + 170 = 200 -> red channel ~= 200
+					EXPECT(Graph->AddPass("RDG.AsyncComputeProducer",
+						[AsyncBuf, AsyncCompPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteBuffer(AsyncBuf, ERHIBufferState::StorageReadWrite));
+							return [AsyncBuf, AsyncCompPso](const FRDGPassContext& Ctx)
+							{
+								Ctx.CommandList.BindComputePipeline(AsyncCompPso);
+								Ctx.CommandList.BindStorageBuffer(0, Ctx.GetRHIBuffer(AsyncBuf));
+								const std::uint32_t Bias = 170u;
+								Ctx.CommandList.PushComputeConstants(AsyncCompPso, 0, sizeof(Bias), &Bias);
+								Ctx.CommandList.Dispatch(4, 1, 1);
+							};
+						},
+						ERDGPassFlags::AsyncCompute));
+
+					EXPECT(Graph->AddPass("RDG.GraphicsConsumer",
+						[AsyncBuf, OutRT, ConsumePso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.ReadBuffer(AsyncBuf, ERHIBufferState::ShaderRead));
+							EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
+							return [AsyncBuf, OutRT, ConsumePso](const FRDGPassContext& Ctx)
+							{
+								FRHIRenderingColorAttachment CAtt{};
+								CAtt.Texture    = Ctx.GetRHITexture(OutRT);
+								CAtt.LoadOp     = ERHILoadOp::Clear;
+								CAtt.StoreOp    = ERHIStoreOp::Store;
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = { W, H };
+								Info.ColorAttachments = std::span(&CAtt, 1);
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.BindPipeline(ConsumePso);
+								Ctx.CommandList.BindStorageBuffer(0, Ctx.GetRHIBuffer(AsyncBuf));
+								Ctx.CommandList.Draw(3);
+								Ctx.CommandList.EndRendering();
+							};
+						}));
+
+					EXPECT(Graph.Submit());
+				}
+				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+				EXPECT(RDG->LastSubmitSucceeded());
+				const FRDGCompileStats AsyncStats = RDG->GetLastCompileStats();
+				if (RHI->GetCapabilities().bHasDedicatedAsyncComputeQueue
+					&& RHI->GetCapabilities().bTimelineSemaphore)
+				{
+					EXPECT(AsyncStats.AsyncComputePassCount == 1 && AsyncStats.SubmitBatchCount == 2);
+				}
+
+				std::uint32_t          OutW = 0, OutH = 0;
+				std::vector<std::byte> Pixels;
+				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("Canvas2D", AdvAsync.Slot % KFramesInFlight),
+					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				const std::uint8_t AsyncRed = std::to_integer<std::uint8_t>(Pixels[0]);
+				EXPECT(AsyncRed >= 195 && AsyncRed <= 205); // 200
 			}
 
 			EXPECT(RHI->GetValidationErrorCount() == 0);
@@ -888,32 +1507,35 @@ class FRHIRDGTestApp final : public FEngineBase
 				const auto RenderOneWindowedFrame = [&](float R, float G, float B)
 				{
 					const FFrameAdvance Adv = TaskSystem().Advance(FrameIndex++);
-					EXPECT(RDG->ExecuteFrame(TaskSystem(), Adv,
-						[R, G, B](IRDGBuilder& Builder, const FFrameAdvance&)
-						{
-							FRDGTextureHandle Src = Builder.ImportRenderTarget("SwapSrc");
-							EXPECT(Src.IsValid());
-							EXPECT(Builder.SetPresentSource(Src));
-							const FRHIExtent2D Ext = Builder.GetTextureExtent(Src);
-							EXPECT(Builder.AddPass("WindowClear",
-								[Src, Ext, R, G, B](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					{
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), Adv);
+						EXPECT(Graph);
+
+						FRDGTextureHandle Src = Graph->ImportRenderTarget("SwapSrc");
+						EXPECT(Src.IsValid());
+						EXPECT(Graph->SetPresentSource(Src));
+						const FRHIExtent2D Ext = Graph->GetTextureExtent(Src);
+						EXPECT(Graph->AddPass("WindowClear",
+							[Src, Ext, R, G, B](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(Src, ERHITextureState::ColorAttachment));
+								return [Src, Ext, R, G, B](const FRDGPassContext& Ctx)
 								{
-									EXPECT(Pass.WriteTexture(Src, ERHITextureState::ColorAttachment));
-									return [Src, Ext, R, G, B](const FRDGPassContext& Ctx)
-									{
-										FRHIRenderingColorAttachment Att{};
-										Att.Texture    = Ctx.GetRHITexture(Src);
-										Att.LoadOp     = ERHILoadOp::Clear;
-										Att.StoreOp    = ERHIStoreOp::Store;
-										Att.ClearValue = { R, G, B, 1.0f };
-										FRHIRenderingInfo Info{};
-										Info.RenderArea       = Ext;
-										Info.ColorAttachments = std::span(&Att, 1);
-										Ctx.CommandList.BeginRendering(Info);
-										Ctx.CommandList.EndRendering();
-									};
-								}).IsValid());
-						}));
+									FRHIRenderingColorAttachment Att{};
+									Att.Texture    = Ctx.GetRHITexture(Src);
+									Att.LoadOp     = ERHILoadOp::Clear;
+									Att.StoreOp    = ERHIStoreOp::Store;
+									Att.ClearValue = { R, G, B, 1.0f };
+									FRHIRenderingInfo Info{};
+									Info.RenderArea       = Ext;
+									Info.ColorAttachments = std::span(&Att, 1);
+									Ctx.CommandList.BeginRendering(Info);
+									Ctx.CommandList.EndRendering();
+								};
+							}));
+
+						EXPECT(Graph.Submit());
+					}
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
 				};

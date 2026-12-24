@@ -54,7 +54,8 @@ class FVulkanCommandList final : public IRHICommandList
 public:
 	FVulkanCommandList(FVulkanContext& InContext, FVulkanResourceManager& InResources,
 		FWorkerCommandBucket& InBucket,
-		VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle);
+		VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle,
+		bool bInComputeOnlyQueue = false);
 	~FVulkanCommandList() override = default;
 
 	FVulkanCommandList(const FVulkanCommandList&)            = delete;
@@ -82,6 +83,7 @@ public:
 		float MinDepth = 0.0f, float MaxDepth = 1.0f) override;
 	void SetScissor(std::int32_t X, std::int32_t Y, std::uint32_t Width,
 		std::uint32_t Height) override;
+	void SetStencilReference(std::uint32_t Reference) override;
 
 	void BindPipeline(FRHIPipelineHandle Pipeline) override;
 	void BindVertexBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer,
@@ -199,10 +201,11 @@ private:
 	FVulkanResourceManager& Resources;
 	FWorkerCommandBucket&   Bucket;
 
-	VkCommandBuffer       CommandBuffer = VK_NULL_HANDLE;
+	VkCommandBuffer       CommandBuffer     = VK_NULL_HANDLE;
 	FRHICommandListHandle Handle{};
-	bool                  bRecording = false;
-	bool                  bRendering = false;
+	bool                  bRecording        = false;
+	bool                  bRendering        = false;
+	bool                  bComputeOnlyQueue = false;
 
 	FVulkanPipeline BoundPipeline{};
 	bool            bHasBoundPipeline = false;

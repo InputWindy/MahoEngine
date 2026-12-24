@@ -1,6 +1,6 @@
 # HAL 与 Window 的呈现表面
 
-[HAL 窗口接口](../Engine/Core/Public/Core/HAL/Window.h) 管理原生目标和有效期。[Window 插件](../Plugins/Window/Public/Window/IWindow.h) 负责在窗口所属线程接入。设备、图形 API 表面对象、交换链、GPU 同步和呈现归 RHI 私有后端。只有经批准的图形 API 可以消费原生目标，其他上层代码遵守 [R0](../AGENTS.md)。离屏渲染可完全省略 Window。
+[HAL 窗口接口](../Engine/Core/Public/Core/HAL/Window.h) 管理原生目标和有效期。[Window 插件](../Plugins/App/Window/Public/Window/IWindow.h) 负责在窗口所属线程接入。设备、图形 API 表面对象、交换链、GPU 同步和呈现归 RHI 私有后端。只有经批准的图形 API 可以消费原生目标，其他上层代码遵守 [R0](../AGENTS.md)。离屏渲染可完全省略 Window。
 
 **2026-12-24 已重新冻结。** 本文所述接口和平台实现归入 [Engine](EngineAcceptance.md) 与 [Window](WindowInput.md) 基线。冻结不代表已经验证真实 GPU 呈现。后续接入见 [RHI 与 RDG 迁移交接](RenderingHandoff.md)。
 
