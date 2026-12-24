@@ -1,20 +1,16 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Pure Scene Graph, Persistent Entity Identity, and Multi-Dimensional Transform Propagation
-///        mechanism (`Scene` logical module).
+/// @brief Project-side reference Scene Graph, Persistent Entity Identity, and Multi-Dimensional
+///        Transform Propagation plugin (`Scene` logical module).
 ///
-/// v2 Parallel-Mechanism Red Lines:
-///   - Depends ONLY on `ECS` (+ `Core`, `Runtime`, `Math`, `WorldTypes`).
-///   - ZERO dependency on `WorldPartition`, `SpatialAccel`, `Physics`, `Navigation`, or `Graphics`.
-///   - `ISceneGraph` operates on an externally owned `IECSRegistry&` supplied by `FGameplayFramework`
-///     (or host), never creating its own hidden ECS/Spatial/Partition silos or holding permanent
-///     cross-module `TServiceLease`s (compliant with R1-10).
-///   - Dimensional transform components are parameterized by `ESpaceDimType` (`TLocalTransformComponent<Dim>`,
-///     `TWorldTransformComponent<Dim>`) with typed aliases for 2D / 2.5D / 3D.
-///   - Hierarchy reparenting maintains exact subtree depths and prevents cycles; destroying a parent
-///     applies configurable `EParentDestroyPolicy`.
-///   - Parallel transform propagation uses strictly const parent lookups (`GetComponentConst<T>`),
-///     eliminating write-frame data races, and computes exact rotated/scaled OBB -> FAabb3 bounds.
+/// Architectural Note (R1-2 Mechanism vs. Policy):
+///   - Concrete ECS components (Transforms, Hierarchy, Bounds, Sort) belong to game projects,
+///     NOT to the core Maho engine. This directory (`Samples/SceneReference`) is a ready-to-copy
+///     project-side reference plugin demonstrating how a game project layers its own scene graph
+///     components on top of Maho's pure engine mechanisms (`ECS`, `SpatialAccel`, `WorldPartition`,
+///     `GameplayFramework`).
+///   - Projects may link this reference plugin directly, copy & customize its components (e.g.
+///     fixed-point transforms, split Position/Rotation/Scale, skeletal sockets), or omit it entirely.
 #pragma once
 
 #include <Core/Module/ServiceRegistry.h>
@@ -35,8 +31,15 @@ namespace Maho
 {
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
-// Standard Scene ECS Components (all trivially copyable PODs)
+// Reference Project-Side Scene ECS Components (all trivially copyable PODs)
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+/// @brief Optional 2D / 2.5D rendering sort policy component (project-side reference).
+struct FRenderSortComponent
+{
+    std::int32_t SortingLayer = 0;
+    std::int32_t OrderInLayer = 0;
+};
 
 /// @brief Stable 128-bit persistent identity component.
 struct FEntityGuidComponent
@@ -229,7 +232,8 @@ public:
     return Services.Acquire<ISceneService>();
 }
 
-static_assert(std::is_trivially_copyable_v<FEntityGuidComponent>
+static_assert(std::is_trivially_copyable_v<FRenderSortComponent>
+        && std::is_trivially_copyable_v<FEntityGuidComponent>
         && std::is_trivially_copyable_v<FHierarchyComponent>
         && std::is_trivially_copyable_v<FLocalTransform2DComponent>
         && std::is_trivially_copyable_v<FWorldTransform2DComponent>

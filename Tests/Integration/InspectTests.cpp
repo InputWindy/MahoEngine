@@ -22,7 +22,7 @@
 #include <RHI/IRHI.h>
 #include <Reflect/IReflect.h>
 #include <Runtime/Async/ThreadedServer.h>
-#include <Scene/IScene.h>
+#include <SpatialAccel/ISpatialAccel.h>
 #include <WorldPartition/IWorldPartition.h>
 
 #include <chrono>
@@ -167,10 +167,10 @@ protected:
 
 		// ── 3. Verify ECS <-> Reflect + Scene + WorldPartition Introspection ─────────────────
 		auto Reflect = GetReflectRegistry();
-		auto EcsSvc  = GetECSService();
-		auto SceneSvc = GetSceneService();
-		auto PartFac  = GetWorldPartitionFactory();
-		MAHO_VERIFY(Reflect && EcsSvc && SceneSvc && PartFac);
+		auto EcsSvc     = GetECSService();
+		auto SpatialSvc = GetSpatialAccelService();
+		auto PartFac    = GetWorldPartitionFactory();
+		MAHO_VERIFY(Reflect && EcsSvc && SpatialSvc && PartFac);
 
 		MAHO_VERIFY(
 			TReflectTypeBuilder<FTestHealthComponent>("FTestHealthComponent")
@@ -196,15 +196,14 @@ protected:
 			FTestUnreflectedBlob{ 0x11223344u, 0x55667788u });
 		MAHO_VERIFY(Hero.IsValid());
 
-		FSceneGraphDesc SceneDesc{};
-		SceneDesc.Dimension = ESpaceDimType::Space3D;
-		ISceneGraph* Scene = SceneSvc->CreateGraph(*Reg, SceneDesc);
-		MAHO_VERIFY(Scene != nullptr);
-		FTransform3D HeroXform{};
-		HeroXform.Position = FVec3d{ 10.0, 2.0, -5.0 };
-		const FEntity SceneNode = Scene->SpawnNode3D(FEntityGuid{ 0xAAA1u, 0xBBB2u }, HeroXform);
-		MAHO_VERIFY(SceneNode.IsValid());
-		Scene->PropagateTransforms();
+		FSpatialIndexDesc SpatialDesc{};
+		SpatialDesc.Name      = "MainSpatial";
+		SpatialDesc.Dimension = ESpaceDimType::Space3D;
+		ISpatialIndex* Spatial = SpatialSvc->CreateIndex(SpatialDesc);
+		MAHO_VERIFY(Spatial != nullptr);
+		const FSpatialProxyHandle HeroProxy = Spatial->Insert(
+			FAabb3{ FVec3{ 9.0f, 1.0f, -6.0f }, FVec3{ 11.0f, 3.0f, -4.0f } }, Hero.Pack());
+		MAHO_VERIFY(HeroProxy.IsValid());
 
 		IWorldPartitionSession* Part = PartFac->CreateSession("MainWorld");
 		MAHO_VERIFY(Part != nullptr);
@@ -227,10 +226,10 @@ protected:
 		(void)Part->UpdateStreaming(4, 4, 4);
 
 		FInspectWorldBinding Binding{};
-		Binding.Name      = "main";
-		Binding.Registry  = Reg;
-		Binding.Scene     = Scene;
-		Binding.Partition = Part;
+		Binding.Name         = "main";
+		Binding.Registry     = Reg;
+		Binding.SpatialIndex = Spatial;
+		Binding.Partition    = Part;
 		MAHO_VERIFY(Inspect->RegisterWorld(Binding));
 
 		{
@@ -250,9 +249,9 @@ protected:
 			MAHO_VERIFY(EntityRes.PayloadJson.find("\"TeamId\":2") != std::string::npos);
 			MAHO_VERIFY(EntityRes.PayloadJson.find("\"$unreflected\":true") != std::string::npos);
 
-			const auto SceneRes = Inspect->QueryPath("/world/main/scene");
-			MAHO_VERIFY(SceneRes.bOk);
-			MAHO_VERIFY(SceneRes.PayloadJson.find("10.0000") != std::string::npos);
+			const auto SpatialRes = Inspect->QueryPath("/world/main/spatial");
+			MAHO_VERIFY(SpatialRes.bOk);
+			MAHO_VERIFY(SpatialRes.PayloadJson.find("\"liveCount\":1") != std::string::npos);
 
 			const auto PartRes = Inspect->QueryPath("/world/main/partition?activeOnly=false");
 			MAHO_VERIFY(PartRes.bOk);
@@ -452,7 +451,7 @@ protected:
 		// Clean teardown in reverse dependency order
 		MAHO_VERIFY(Inspect->UnregisterWorld("main"));
 		MAHO_VERIFY(PartFac->DestroySession(Part));
-		MAHO_VERIFY(SceneSvc->DestroyGraph(Scene));
+		MAHO_VERIFY(SpatialSvc->DestroyIndex(Spatial));
 		MAHO_VERIFY(EcsSvc->DestroyRegistry(Reg));
 		MAHO_VERIFY(Reflect->UnregisterType(TypeToken<FTestWorldClockSingleton>()));
 		MAHO_VERIFY(Reflect->UnregisterType(TypeToken<FTestHealthComponent>()));

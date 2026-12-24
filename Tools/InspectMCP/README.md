@@ -33,6 +33,6 @@ python Tools/InspectMCP/maho_inspect_mcp.py \
 - `maho_profile_hotspots` — P50/P95/P99 frame & GPU timings, Top hotspots across MainThread/TaskGraph/ThreadedServer/GPU, Critical Path, and spike frames
 - `maho_render_state` — RHI resource ledger & validation, compiled RDG DAG (passes, culling, dependencies, barriers, VMA aliasing, GPU timings), Material PSO & compile diagnostics
 - `maho_capture_render_target` — RGBA8 render-target readback, pixel health metrics, and PNG capture
-- `maho_world_state` — World directory, ECS archetypes/singletons/reflected entity components, Scene nodes, WorldPartition DataLayers & cells
+- `maho_world_state` — World directory, ECS archetypes/singletons/reflected entity components, SpatialAccel BVH stats, WorldPartition DataLayers & cells
 - `maho_asset_streaming` — Asset streaming budget, counters, and resident/loading/failed slot inventory
 - `maho_flight_recorder` — trigger live snapshot dump or list/read offline snapshots

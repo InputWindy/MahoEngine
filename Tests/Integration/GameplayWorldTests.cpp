@@ -22,12 +22,14 @@
 #include <GameplayFramework/GameplayFramework.h>
 #include <Runtime/Async/AsyncHost.h>
 #include <Runtime/EngineBase.h>
+#include <Scene/IScene.h>
 #include <WorldPartition/LevelInstancePacker.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -560,20 +562,72 @@ bool TestSpatialLeaseV2()
 }
 
 // ── 6. FGameplayFramework<Space3D, OpenWorld> Full E2E + Fault Injection ────────────────────────
+// Demonstrates how a project wires its own SceneReference plugin + custom components onto the
+// component-agnostic `FGameplayFramework` + `TSpatialSyncBridge` + `FPartitionStreamingBridge`.
 
 bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
 {
     using namespace Maho;
+
+    struct FProjectStreamRole
+    {
+        bool          bCellScoped = true;
+        bool          bDirty      = false;
+        std::uint64_t StateWord   = 0;
+    };
+
+    struct FProjectCellBlueprint
+    {
+        FEntityGuid   Guid{};
+        bool          bCellScoped      = true;
+        FTransform3D  Transform{};
+        FVec3         LocalHalfExtents{ 0.5f, 0.5f, 0.5f };
+        std::uint64_t InitialStateWord = 0;
+    };
+
+    struct FProjectEntityDelta
+    {
+        FEntityGuid   Guid{};
+        std::uint64_t StateWord = 0;
+        FVec3d        Position{};
+    };
+
     FGameplayFramework<ESpaceDimType::Space3D, EGameType::OpenWorld> OpenWorld;
     FGameplayFrameworkDesc Desc{};
     Desc.WorldName          = "OpenWorld200km";
     Desc.LwcRebaseThreshold = 512.0;
     Desc.LwcSnapCellSize    = 256.0;
     CHECK(OpenWorld.Initialize(Desc));
-    CHECK(OpenWorld.GetScene() != nullptr);
     CHECK(OpenWorld.GetSpatialIndex() != nullptr);
     CHECK(OpenWorld.GetPartition() != nullptr);
     CHECK(OpenWorld.GetStreamingBridge() != nullptr);
+
+    // Project-side reference Scene plugin attached externally to Framework's ECS registry.
+    auto SceneSvc = GetSceneService();
+    CHECK(SceneSvc);
+    FSceneGraphDesc SceneDesc{};
+    SceneDesc.Name      = "OpenWorld200km.Scene";
+    SceneDesc.Dimension = ESpaceDimType::Space3D;
+    ISceneGraph* Scene  = SceneSvc->CreateGraph(OpenWorld.GetRegistry(), SceneDesc);
+    CHECK(Scene != nullptr);
+
+    TSpatialSyncBridge<FSceneBoundsComponent> SpatialBridge;
+    SpatialBridge.Bind(OpenWorld.GetRegistry(), *OpenWorld.GetSpatialIndex());
+
+    std::map<FCellKey, std::vector<FProjectEntityDelta>> SavedDeltas;
+
+    OpenWorld.AddStageHook(EGameplayStage::PostSimulation, [&](const FGameplayStageContext& Ctx)
+    {
+        Scene->PropagateTransforms(Ctx.OriginTracker->GetState(), Ctx.Tasks);
+        if (Ctx.bOriginRebased && Ctx.bRebaseOverflowed)
+        {
+            SpatialBridge.FullResync([](const FSceneBoundsComponent& B) noexcept { return B.RelativeWorldAabb; });
+        }
+        else
+        {
+            SpatialBridge.SyncFromRegistry([](const FSceneBoundsComponent& B) noexcept { return B.RelativeWorldAabb; });
+        }
+    });
 
     FGridDesc Grid{};
     Grid.Name         = "Main";
@@ -594,8 +648,8 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
 
     // Fault injection: first load attempt throws an exception -> MUST recover to Unloaded and succeed on retry!
     std::atomic<int> LoadAttempts{ 0 };
-    OpenWorld.GetStreamingBridge()->SetCellContentLoader(
-        [&](const FCellKey& Key, const FCellDescriptor&, TCellContentPayload<ESpaceDimType::Space3D>& Out) -> bool
+    OpenWorld.GetStreamingBridge()->SetCellLoader(
+        [&](const FCellKey& Key, const FCellDescriptor&, FCellLoadedPayload& Out) -> bool
         {
             const int Attempt = LoadAttempts.fetch_add(1, std::memory_order_acq_rel);
             if (Attempt == 0)
@@ -603,21 +657,93 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
                 throw std::runtime_error("Simulated I/O failure on attempt 0");
             }
             Out.Key = Key;
-            TCellEntityBlueprint<ESpaceDimType::Space3D> Chest{};
+            std::vector<FProjectCellBlueprint> Bps;
+
+            FProjectCellBlueprint Chest{};
             Chest.Guid             = ChestGuid;
-            Chest.Role             = EEntityStreamingRoleType::CellScoped;
+            Chest.bCellScoped      = true;
             Chest.Transform        = FTransform3D{ { 200010.0, 2.0, 20.0 }, FQuat::Identity(), { 1, 1, 1 } };
             Chest.LocalHalfExtents = { 1.0f, 1.0f, 1.0f };
             Chest.InitialStateWord = 0x10;
-            Out.Entities.push_back(Chest);
+            Bps.push_back(Chest);
 
-            TCellEntityBlueprint<ESpaceDimType::Space3D> Npc{};
+            FProjectCellBlueprint Npc{};
             Npc.Guid             = NpcGuid;
-            Npc.Role             = EEntityStreamingRoleType::CellScoped;
+            Npc.bCellScoped      = true;
             Npc.Transform        = FTransform3D{ { 200015.0, 2.0, 25.0 }, FQuat::Identity(), { 1, 1, 1 } };
             Npc.LocalHalfExtents = { 0.5f, 1.0f, 0.5f };
-            Out.Entities.push_back(Npc);
+            Bps.push_back(Npc);
+
+            Out.UserData = std::move(Bps);
             return true;
+        });
+
+    OpenWorld.GetStreamingBridge()->SetCellMaterializer(
+        [&](const FCellKey& Key, FChunkGroupId GroupId, IECSRegistry& Reg, const FCellLoadedPayload& Payload)
+        {
+            const auto* Bps = std::any_cast<std::vector<FProjectCellBlueprint>>(&Payload.UserData);
+            if (Bps == nullptr) { return; }
+            const auto DeltaIt = SavedDeltas.find(Key);
+            for (const FProjectCellBlueprint& Bp : *Bps)
+            {
+                if (Bp.Guid.IsValid() && Scene->FindEntityByGuid(Bp.Guid).IsValid())
+                {
+                    continue; // Already alive (e.g., promoted to GlobalRoaming).
+                }
+                FTransform3D Xform  = Bp.Transform;
+                std::uint64_t State = Bp.InitialStateWord;
+                bool bRestored      = false;
+                if (DeltaIt != SavedDeltas.end() && Bp.bCellScoped)
+                {
+                    for (const FProjectEntityDelta& Ed : DeltaIt->second)
+                    {
+                        if (Ed.Guid == Bp.Guid)
+                        {
+                            State          = Ed.StateWord;
+                            Xform.Position = Ed.Position;
+                            bRestored      = true;
+                            break;
+                        }
+                    }
+                }
+                const FEntity E = Scene->SpawnNode3D(Bp.Guid, Xform, Bp.LocalHalfExtents, GroupId);
+                if (E.IsValid())
+                {
+                    (void)Reg.AddComponent(E, FProjectStreamRole{ Bp.bCellScoped, bRestored, State });
+                }
+            }
+        });
+
+    OpenWorld.GetStreamingBridge()->SetCellBeforeUnloadCallback(
+        [&](const FCellKey& Key, FChunkGroupId GroupId, IECSRegistry& Reg)
+        {
+            std::vector<FProjectEntityDelta> List;
+            const IECSRegistry& ConstReg = Reg;
+            ConstReg.Query()
+                .WithPartitionGroup(GroupId)
+                .WithInactive(true)
+                .ForEach([&](FEntity E, const FEntityGuidComponent& G, const FProjectStreamRole& Role)
+                {
+                    if (!Role.bCellScoped || !Role.bDirty || !G.Guid.IsValid()) { return; }
+                    FProjectEntityDelta Ed{};
+                    Ed.Guid      = G.Guid;
+                    Ed.StateWord = Role.StateWord;
+                    if (const auto* W = ConstReg.GetComponentConst<FWorldTransform3DComponent>(E))
+                    {
+                        Ed.Position = W->Absolute.Position;
+                    }
+                    List.push_back(Ed);
+                });
+            if (!List.empty())
+            {
+                SavedDeltas[Key] = std::move(List);
+            }
+        });
+
+    OpenWorld.GetStreamingBridge()->SetCellAfterUnloadCallback(
+        [&](const FCellKey&, FChunkGroupId, IECSRegistry&)
+        {
+            (void)Scene->ReconcileDeletedEntities();
         });
 
     FStreamingSourceDesc Player{};
@@ -650,23 +776,36 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
     OpenWorld.Tick(Params);
     CHECK(OpenWorld.GetPartition()->GetCellState(FarKey) == ECellStateType::Activated);
 
-    const FEntity ChestE = OpenWorld.GetScene()->FindEntityByGuid(ChestGuid);
-    const FEntity NpcE   = OpenWorld.GetScene()->FindEntityByGuid(NpcGuid);
+    const FEntity ChestE = Scene->FindEntityByGuid(ChestGuid);
+    const FEntity NpcE   = Scene->FindEntityByGuid(NpcGuid);
     CHECK(ChestE.IsValid() && NpcE.IsValid());
 
     // Mark Chest dirty (opened) and promote NPC to GlobalRoaming.
-    CHECK(OpenWorld.GetStreamingBridge()->MarkEntityStateDirty(ChestE, 0xCAFEu));
-    CHECK(OpenWorld.GetStreamingBridge()->PromoteToGlobalRoaming(NpcE));
+    if (auto* R = OpenWorld.GetRegistry().GetComponent<FProjectStreamRole>(ChestE))
+    {
+        R->StateWord = 0xCAFEu;
+        R->bDirty    = true;
+    }
+    if (auto* R = OpenWorld.GetRegistry().GetComponent<FProjectStreamRole>(NpcE))
+    {
+        R->bCellScoped = false;
+    }
+    CHECK(OpenWorld.GetStreamingBridge()->PromoteToGlobalGroup(NpcE));
 
-    // Verify D2 relative coordinate precision at 200 km + Frustum extraction!
+    // Verify D2 relative coordinate precision at 200 km + Frustum extraction via SpatialAccel -> Scene!
     const auto* ChestW = OpenWorld.GetRegistry().GetComponentConst<FWorldTransform3DComponent>(ChestE);
     CHECK(ChestW != nullptr && std::abs(ChestW->RelativePosition.X) < 512.0f);
 
     const FMat4 View = FMat4::LookAt(ChestW->RelativePosition + FVec3{ 0, 0, 10.0f },
         ChestW->RelativePosition, { 0, 1, 0 });
     const FMat4 Proj = FMat4::Perspective(KPi * 0.5f, 1.0f, 0.5f, 100.0f, EClipDepthRangeType::ReverseZeroToOne);
+    std::vector<std::uint64_t> RawHits;
+    OpenWorld.GetSpatialIndex()->QueryFrustum(
+        FFrustum::FromViewProjection(Proj * View, EClipDepthRangeType::ReverseZeroToOne), RawHits);
+    std::vector<FEntity> Candidates;
+    for (const std::uint64_t P : RawHits) { Candidates.push_back(FEntity::Unpack(P)); }
     std::vector<FSceneSnapshotItem> Vis;
-    OpenWorld.ExtractSnapshotInFrustum(FFrustum::FromViewProjection(Proj * View, EClipDepthRangeType::ReverseZeroToOne), Vis);
+    Scene->ExtractSnapshotForEntities(Candidates, Vis);
     CHECK(!Vis.empty());
 
     // Teleport away to unload FarCell: Chest saves delta & unloads, NPC survives!
@@ -676,9 +815,9 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
     Tasks.Advance(13);
     OpenWorld.Tick(Params);
     CHECK(OpenWorld.GetPartition()->GetCellState(FarKey) == ECellStateType::Unloaded);
-    CHECK(!OpenWorld.GetScene()->FindEntityByGuid(ChestGuid).IsValid());
-    CHECK(OpenWorld.GetScene()->FindEntityByGuid(NpcGuid).IsValid()); // Survived!
-    CHECK(OpenWorld.GetStreamingBridge()->GetSavedCellDeltaCount() == 1u);
+    CHECK(!Scene->FindEntityByGuid(ChestGuid).IsValid());
+    CHECK(Scene->FindEntityByGuid(NpcGuid).IsValid()); // Survived!
+    CHECK(SavedDeltas.size() == 1u);
 
     // Return to 200 km: Chest restores StateWord == 0xCAFEu, NPC is NOT duplicated!
     Player.Location      = { 200000.0, 2.0, 20.0 };
@@ -691,11 +830,15 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
     Tasks.Advance(15);
     OpenWorld.Tick(Params);
 
-    const FEntity ReloadedChest = OpenWorld.GetScene()->FindEntityByGuid(ChestGuid);
+    const FEntity ReloadedChest = Scene->FindEntityByGuid(ChestGuid);
     CHECK(ReloadedChest.IsValid());
-    const auto* Role = OpenWorld.GetRegistry().GetComponentConst<FStreamingRoleComponent>(ReloadedChest);
+    const auto* Role = OpenWorld.GetRegistry().GetComponentConst<FProjectStreamRole>(ReloadedChest);
     CHECK(Role != nullptr && Role->StateWord == 0xCAFEu);
 
+    SpatialBridge.Unbind();
+    OpenWorld.GetStreamingBridge()->Shutdown();
+    CHECK(SceneSvc->DestroyGraph(Scene));
+    SceneSvc.Reset();
     OpenWorld.Shutdown();
     return true;
 }

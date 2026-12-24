@@ -1,10 +1,13 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Optional WorldPartition <-> ECS/Scene asynchronous streaming materialization bridge.
+/// @brief Component-agnostic WorldPartition <-> ECS asynchronous streaming orchestrator.
 ///        Only instantiated by `FGameplayFramework<Dim, GameType>` specializations that opt into
 ///        `bUseWorldPartition == true` (e.g. `<Space3D, OpenWorld>`).
-///        Non-streaming games (`<Space2D, FPS>`, `<Space2_5D, MOBA>`) NEVER instantiate this bridge,
-///        never spawn a background cell loader thread, and never link `MahoWorldPartition`.
+///        Handles dedicated `FThreadedServer` async cell loading, `TMailbox` completion marshalling,
+///        `LoadGeneration` stale-load rejection, exception-safe failure recovery, and per-cell
+///        ECS `FChunkGroupId` activation/deactivation/destruction — while delegating concrete
+///        entity/component materialization & delta persistence to project-supplied callbacks.
+///        ZERO hard-coded ECS components and ZERO `IScene` dependency.
 #pragma once
 
 #include <ECS/IECS.h>
@@ -12,10 +15,10 @@
 #include <Runtime/Async/EventChannel.h>
 #include <Runtime/Async/ThreadedServer.h>
 #include <Runtime/Async/UniqueFunction.h>
-#include <Scene/IScene.h>
 #include <WorldPartition/IWorldPartition.h>
 
 #include <algorithm>
+#include <any>
 #include <atomic>
 #include <cstdint>
 #include <map>
@@ -25,90 +28,61 @@
 namespace Maho
 {
 
-/// @brief Streaming lifecycle ownership tier for entities materialized by WorldPartition.
-enum class EEntityStreamingRoleType : std::uint8_t
+/// @brief Opaque per-cell load payload carried from the async loader thread back to the main thread.
+///        Projects store whatever decoded cell representation they want inside `UserData` (and may
+///        also populate engine-neutral `PackedClusters`).
+struct FCellLoadedPayload
 {
-    Static        = 0, ///< Bound to cell chunk group; bulk-unloaded with zero delta
-    CellScoped    = 1, ///< Bound to cell chunk group; dirty state saved to CellDelta on unload & restored on reload
-    GlobalRoaming = 2, ///< Lives in KGlobalChunkGroup; survives cell unloads
+    FCellKey                            Key{};
+    std::any                            UserData;
+    std::vector<FPackedInstanceCluster> PackedClusters;
 };
 
-struct FStreamingRoleComponent
-{
-    EEntityStreamingRoleType Role      = EEntityStreamingRoleType::GlobalRoaming;
-    bool                     bDirty    = false;
-    std::uint64_t            StateWord = 0;
-};
+/// @brief Runs on the dedicated `GameplayCellLoader` background thread (or synchronously if no
+///        `IAsyncRuntime` is installed). Must NOT mutate `IECSRegistry` directly.
+using FCellAsyncLoadFn = TUniqueFunction<bool(const FCellKey& Key, const FCellDescriptor& Desc,
+    FCellLoadedPayload& OutPayload)>;
 
-static_assert(std::is_trivially_copyable_v<FStreamingRoleComponent>,
-    "FStreamingRoleComponent must stay trivially copyable");
+/// @brief Runs on the main thread when a cell finishes loading, receiving its dedicated `FChunkGroupId`
+///        so the project can spawn whatever ECS entities/components belong to that cell.
+using FCellMaterializeFn = TUniqueFunction<void(const FCellKey& Key, FChunkGroupId GroupId,
+    IECSRegistry& Registry, const FCellLoadedPayload& Payload)>;
 
-/// @brief Dimensional entity blueprint inside a streamed cell (carries ONLY `Dim`'s transform type!).
-template <ESpaceDimType Dim>
-struct TCellEntityBlueprint
-{
-    FEntityGuid                            Guid{};
-    EEntityStreamingRoleType               Role = EEntityStreamingRoleType::Static;
-    typename TSpaceTraits<Dim>::FTransform Transform{};
-    FVec3                                  LocalHalfExtents{ 0.5f, 0.5f, 0.5f };
-    std::uint64_t                          InitialStateWord = 0;
-};
+/// @brief Runs on the main thread right before the cell's ECS chunk group is bulk-destroyed on unload,
+///        allowing the project to save any dirty entity deltas or reconcile project-side indexes.
+using FCellBeforeUnloadFn = TUniqueFunction<void(const FCellKey& Key, FChunkGroupId GroupId,
+    IECSRegistry& Registry)>;
 
-template <ESpaceDimType Dim>
-struct TCellContentPayload
-{
-    FCellKey                                   Key{};
-    std::vector<TCellEntityBlueprint<Dim>>     Entities;
-    std::vector<FPackedInstanceCluster>        PackedClusters;
-};
+/// @brief Runs on the main thread right after `Registry.DestroyPartitionGroup(GroupId)` completes,
+///        allowing project-side scene/spatial indexes to reconcile deleted entities immediately.
+using FCellAfterUnloadFn = TUniqueFunction<void(const FCellKey& Key, FChunkGroupId GroupId,
+    IECSRegistry& Registry)>;
 
-struct FEntityStateDelta
-{
-    FEntityGuid   Guid{};
-    std::uint64_t StateWord = 0;
-    FVec3d        Position{};
-};
-
-struct FSceneCellDelta
-{
-    FCellKey                       Key{};
-    std::uint32_t                  Revision = 0;
-    std::vector<FEntityStateDelta> EntityDeltas;
-};
-
-template <ESpaceDimType Dim>
-using TCellContentLoaderFn = TUniqueFunction<bool(const FCellKey& Key, const FCellDescriptor& Desc,
-    TCellContentPayload<Dim>& OutPayload)>;
-
-/// @brief Header-only async streaming bridge connecting `IWorldPartitionSession` to `ISceneGraph` + `IECSRegistry`.
+/// @brief Header-only async streaming bridge connecting `IWorldPartitionSession` to `IECSRegistry`.
 ///        Uses `Runtime/Async` (`FThreadedServer` + `TMailbox`) with exception-safe stop & LoadGeneration tracking.
-template <ESpaceDimType Dim>
-class TPartitionStreamingBridge final : public ICellActivationSink
+class FPartitionStreamingBridge final : public ICellActivationSink
 {
 public:
-    TPartitionStreamingBridge()
+    FPartitionStreamingBridge()
         : LoaderServer("GameplayCellLoader", Detail::AsyncModuleName)
         , CompletedLoads(Detail::AsyncModuleName)
     {
     }
 
-    ~TPartitionStreamingBridge() override
+    ~FPartitionStreamingBridge() override
     {
         Shutdown();
     }
 
-    TPartitionStreamingBridge(const TPartitionStreamingBridge&) = delete;
-    TPartitionStreamingBridge& operator=(const TPartitionStreamingBridge&) = delete;
+    FPartitionStreamingBridge(const FPartitionStreamingBridge&) = delete;
+    FPartitionStreamingBridge& operator=(const FPartitionStreamingBridge&) = delete;
 
-    bool Initialize(IECSRegistry& InRegistry, ISceneGraph& InScene,
-        IWorldPartitionSession& InPartition, bool bEnableAsyncServer)
+    bool Initialize(IECSRegistry& InRegistry, IWorldPartitionSession& InPartition, bool bEnableAsyncServer)
     {
         Registry  = &InRegistry;
-        Scene     = &InScene;
         Partition = &InPartition;
         bStopping.store(false, std::memory_order_release);
 
-        (void)Registry->RegisterComponent<FStreamingRoleComponent>();
         Partition->SetActivationSink(this);
 
         if (bEnableAsyncServer)
@@ -147,28 +121,44 @@ public:
                 std::lock_guard Lock(LoaderMutex);
                 CellLoader = {};
             }
+            CellMaterializer  = {};
+            CellBeforeUnload  = {};
+            CellAfterUnload   = {};
             CellBindings.clear();
-            CellDeltas.clear();
         }
         catch (...)
         {
         }
         Partition = nullptr;
-        Scene     = nullptr;
         Registry  = nullptr;
     }
 
-    void SetCellContentLoader(TCellContentLoaderFn<Dim> Loader)
+    void SetCellLoader(FCellAsyncLoadFn Loader)
     {
         std::lock_guard Lock(LoaderMutex);
         CellLoader = std::move(Loader);
+    }
+
+    void SetCellMaterializer(FCellMaterializeFn Materializer)
+    {
+        CellMaterializer = std::move(Materializer);
+    }
+
+    void SetCellBeforeUnloadCallback(FCellBeforeUnloadFn Callback)
+    {
+        CellBeforeUnload = std::move(Callback);
+    }
+
+    void SetCellAfterUnloadCallback(FCellAfterUnloadFn Callback)
+    {
+        CellAfterUnload = std::move(Callback);
     }
 
     /// @brief Drains completed async loads deterministically and notifies `IWorldPartitionSession`
     ///        with the exact `LoadGen` token (calls `NotifyCellLoadFailed` on failures so cells never hang).
     std::size_t PumpAsyncCellLoads()
     {
-        if (Registry == nullptr || Scene == nullptr || Partition == nullptr) { return 0; }
+        if (Registry == nullptr || Partition == nullptr) { return 0; }
 
         std::vector<FCompletedLoad> Batch;
         CompletedLoads.Drain(Batch);
@@ -211,36 +201,19 @@ public:
         (void)PumpAsyncCellLoads();
     }
 
-    bool PromoteToGlobalRoaming(FEntity Entity)
+    /// @brief Promotes an entity out of its cell chunk group into `KGlobalChunkGroup` so it survives cell unloads.
+    bool PromoteToGlobalGroup(FEntity Entity)
     {
         if (Registry == nullptr || !Registry->IsAlive(Entity)) { return false; }
-        if (auto* Role = Registry->GetComponent<FStreamingRoleComponent>(Entity))
-        {
-            Role->Role = EEntityStreamingRoleType::GlobalRoaming;
-        }
         return Registry->SetEntityPartitionGroup(Entity, KGlobalChunkGroup);
     }
 
-    bool MarkEntityStateDirty(FEntity Entity, std::uint64_t NewStateWord)
+    [[nodiscard]] FChunkGroupId FindCellChunkGroup(const FCellKey& Key) const noexcept
     {
-        if (Registry == nullptr || !Registry->IsAlive(Entity)) { return false; }
-        auto* Role = Registry->GetComponent<FStreamingRoleComponent>(Entity);
-        if (Role == nullptr) { return false; }
-        Role->StateWord = NewStateWord;
-        Role->bDirty    = true;
-        return true;
+        const auto It = CellBindings.find(Key);
+        return (It != CellBindings.end()) ? It->second.GroupId : KGlobalChunkGroup;
     }
 
-    [[nodiscard]] const FSceneCellDelta* FindCellDelta(const FCellKey& Key) const noexcept
-    {
-        const auto It = CellDeltas.find(Key);
-        return (It != CellDeltas.end()) ? &It->second : nullptr;
-    }
-
-    void SetCellDelta(const FSceneCellDelta& Delta) { CellDeltas[Delta.Key] = Delta; }
-    void ClearCellDeltas() { CellDeltas.clear(); }
-
-    [[nodiscard]] std::size_t GetSavedCellDeltaCount() const noexcept { return CellDeltas.size(); }
     [[nodiscard]] std::size_t GetPendingAsyncLoadCount() const noexcept
     {
         return InFlightLoads.load(std::memory_order_acquire);
@@ -357,51 +330,23 @@ public:
 
     void OnCellUnloadRequested(const FCellKey& Key) override
     {
-        if (Registry == nullptr || Scene == nullptr) { return; }
+        if (Registry == nullptr) { return; }
         auto It = CellBindings.find(Key);
         if (It == CellBindings.end()) { return; }
 
         const FChunkGroupId GroupId = It->second.GroupId;
-
-        // Export dirty CellScoped deltas before bulk-destroying the chunk group.
-        FSceneCellDelta Delta{};
-        Delta.Key = Key;
-        if (const FSceneCellDelta* Prev = FindCellDelta(Key))
+        if (CellBeforeUnload)
         {
-            Delta.Revision = Prev->Revision + 1u;
-        }
-        else
-        {
-            Delta.Revision = 1u;
-        }
-
-        const IECSRegistry& ConstReg = *Registry;
-        ConstReg.Query()
-            .WithPartitionGroup(GroupId)
-            .WithInactive(true)
-            .ForEach([&](FEntity E, const FEntityGuidComponent& G, const FStreamingRoleComponent& Role)
-            {
-                if (Role.Role != EEntityStreamingRoleType::CellScoped || !Role.bDirty || !G.Guid.IsValid())
-                {
-                    return;
-                }
-                FEntityStateDelta Ed{};
-                Ed.Guid      = G.Guid;
-                Ed.StateWord = Role.StateWord;
-                if (const auto* W = ConstReg.GetComponentConst<TWorldTransformComponent<Dim>>(E))
-                {
-                    Ed.Position = TSpaceTraits<Dim>::GetAbsolutePosition3d(W->Absolute);
-                }
-                Delta.EntityDeltas.push_back(Ed);
-            });
-
-        if (!Delta.EntityDeltas.empty())
-        {
-            CellDeltas[Key] = std::move(Delta);
+            CellBeforeUnload(Key, GroupId, *Registry);
         }
 
         (void)Registry->DestroyPartitionGroup(GroupId);
-        (void)Scene->ReconcileDeletedEntities();
+
+        if (CellAfterUnload)
+        {
+            CellAfterUnload(Key, GroupId, *Registry);
+        }
+
         It->second.bMaterialized = false;
         It->second.bActive       = false;
         It->second.Clusters.clear();
@@ -410,10 +355,10 @@ public:
 private:
     struct FCompletedLoad
     {
-        FCellKey                 Key{};
-        std::uint64_t            LoadGen    = 0;
-        TCellContentPayload<Dim> Payload;
-        bool                     bSucceeded = false;
+        FCellKey           Key{};
+        std::uint64_t      LoadGen    = 0;
+        FCellLoadedPayload Payload;
+        bool               bSucceeded = false;
     };
 
     struct FCellBinding
@@ -434,7 +379,7 @@ private:
         return NextGroupId - 1u;
     }
 
-    void MaterializeCellPayload(const FCellKey& Key, const TCellContentPayload<Dim>& Payload)
+    void MaterializeCellPayload(const FCellKey& Key, const FCellLoadedPayload& Payload)
     {
         const FChunkGroupId GroupId = AllocateGroupForCell(Key);
         FCellBinding&       Binding = CellBindings[Key];
@@ -442,7 +387,10 @@ private:
         if (Binding.bMaterialized)
         {
             (void)Registry->DestroyPartitionGroup(GroupId);
-            (void)Scene->ReconcileDeletedEntities();
+            if (CellAfterUnload)
+            {
+                CellAfterUnload(Key, GroupId, *Registry);
+            }
             Binding.Clusters.clear();
         }
 
@@ -451,71 +399,29 @@ private:
         Binding.bMaterialized = true;
         Binding.Clusters      = Payload.PackedClusters;
 
-        const FSceneCellDelta* SavedDelta = FindCellDelta(Key);
-
-        for (const TCellEntityBlueprint<Dim>& Bp : Payload.Entities)
+        if (CellMaterializer)
         {
-            if (Bp.Guid.IsValid() && Scene->FindEntityByGuid(Bp.Guid).IsValid())
-            {
-                continue; // Already alive (e.g., promoted to GlobalRoaming).
-            }
-
-            const FChunkGroupId TargetGroup = (Bp.Role == EEntityStreamingRoleType::GlobalRoaming)
-                ? KGlobalChunkGroup : GroupId;
-
-            auto Transform      = Bp.Transform;
-            std::uint64_t State = Bp.InitialStateWord;
-            bool bRestoredDirty = false;
-
-            if (SavedDelta != nullptr && Bp.Role == EEntityStreamingRoleType::CellScoped && Bp.Guid.IsValid())
-            {
-                for (const FEntityStateDelta& Ed : SavedDelta->EntityDeltas)
-                {
-                    if (Ed.Guid == Bp.Guid)
-                    {
-                        State          = Ed.StateWord;
-                        bRestoredDirty = true;
-                        if constexpr (Dim == ESpaceDimType::Space2D)
-                        {
-                            Transform.Position = Ed.Position.XY();
-                        }
-                        else if constexpr (Dim == ESpaceDimType::Space2_5D)
-                        {
-                            Transform.PlanarPosition = Ed.Position.XY();
-                            Transform.Elevation      = Ed.Position.Z;
-                        }
-                        else
-                        {
-                            Transform.Position = Ed.Position;
-                        }
-                        break;
-                    }
-                }
-            }
-
-            const FEntity E = Scene->template SpawnNode<Dim>(Bp.Guid, Transform, Bp.LocalHalfExtents, TargetGroup);
-            if (E.IsValid())
-            {
-                (void)Registry->AddComponent(E, FStreamingRoleComponent{ Bp.Role, bRestoredDirty, State });
-            }
+            CellMaterializer(Key, GroupId, *Registry, Payload);
         }
     }
 
     IECSRegistry*           Registry  = nullptr;
-    ISceneGraph*            Scene     = nullptr;
     IWorldPartitionSession* Partition = nullptr;
 
-    std::atomic<bool>           bStopping{ false };
-    std::atomic<std::size_t>    InFlightLoads{ 0 };
-    bool                        bHasAsyncServer = false;
-    FThreadedServer             LoaderServer;
-    TMailbox<FCompletedLoad>    CompletedLoads;
-    mutable std::mutex          LoaderMutex;
-    TCellContentLoaderFn<Dim>   CellLoader;
+    std::atomic<bool>        bStopping{ false };
+    std::atomic<std::size_t> InFlightLoads{ 0 };
+    bool                     bHasAsyncServer = false;
+    FThreadedServer          LoaderServer;
+    TMailbox<FCompletedLoad> CompletedLoads;
+    mutable std::mutex       LoaderMutex;
+    FCellAsyncLoadFn         CellLoader;
 
-    std::map<FCellKey, FCellBinding>    CellBindings;
-    std::map<FCellKey, FSceneCellDelta> CellDeltas;
-    FChunkGroupId                       NextGroupId = 1;
+    FCellMaterializeFn       CellMaterializer;
+    FCellBeforeUnloadFn      CellBeforeUnload;
+    FCellAfterUnloadFn       CellAfterUnload;
+
+    std::map<FCellKey, FCellBinding> CellBindings;
+    FChunkGroupId                    NextGroupId = 1;
 };
 
 } // namespace Maho

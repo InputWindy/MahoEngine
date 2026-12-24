@@ -5,7 +5,7 @@
 #   - Zero third-party dependencies, zero platform SDK headers, zero GUI/Editor coupling.
 #   - Public header interface (`Maho::Inspect`) carries ONLY Core + Runtime/Async value types.
 #   - Default implementation (`MahoInspect`) links header-only public interfaces of optional
-#     subsystems (Log, Reflect, RHI, RDG, Material, Asset, ECS, Scene, SpatialAccel, WorldPartition,
+#     subsystems (Log, Reflect, RHI, RDG, Material, Asset, ECS, SpatialAccel, WorldPartition,
 #     Input, UI) and queries every service dynamically via `FServiceRegistry::Acquire<T>()`,
 #     degrading cleanly when any subset of plugins is omitted.
 
@@ -35,7 +35,6 @@ maho_add_plugin(
         Maho::RDG
         Maho::Material
         Maho::ECS
-        Maho::Scene
         Maho::SpatialAccel
         Maho::WorldPartition
         Maho::Input

@@ -22,7 +22,7 @@ enum class EInspectThreadAffinity : std::uint8_t
 	/// @brief Safe to execute immediately on any thread (including the live IPC thread).
 	AnyThread = 0,
 	/// @brief Marshalled to the driving main thread via `TMailbox` and executed inside
-	///        `IInspectService::PumpMainThread()` so ECS / Scene / RDG / WorldPartition
+	///        `IInspectService::PumpMainThread()` so ECS / SpatialAccel / RDG / WorldPartition
 	///        are never read concurrently with frame mutation.
 	MainThread = 1,
 };
@@ -181,20 +181,19 @@ struct FInspectConfig
 };
 
 /// @brief Non-owning bundle of optional gameplay world pointers a project can register with `IInspectService`
-///        so Agent queries under `/world/{Name}/*` can inspect ECS, Scene, SpatialAccel, and WorldPartition.
+///        so Agent queries under `/world/{Name}/*` can inspect ECS, SpatialAccel, and WorldPartition.
+///        Project-side scene graphs can register custom topics via `IInspectService::RegisterTopic`.
 class IECSRegistry;
-class ISceneGraph;
 class ISpatialIndex;
 class IWorldPartitionSession;
 class FWorldOriginTracker;
 
 struct FInspectWorldBinding
 {
-	std::string             Name;
-	IECSRegistry*           Registry      = nullptr;
-	ISceneGraph*            Scene         = nullptr;
-	ISpatialIndex*          SpatialIndex  = nullptr;
-	IWorldPartitionSession* Partition     = nullptr;
+	std::string                Name;
+	IECSRegistry*              Registry      = nullptr;
+	ISpatialIndex*             SpatialIndex  = nullptr;
+	IWorldPartitionSession*    Partition     = nullptr;
 	const FWorldOriginTracker* OriginTracker = nullptr;
 };
 

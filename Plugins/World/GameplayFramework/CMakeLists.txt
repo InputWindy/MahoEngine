@@ -12,7 +12,6 @@ target_link_libraries(MahoGameplayFrameworkInterface INTERFACE
     Maho::WorldTypes
     Maho::Asset
     Maho::ECS
-    Maho::Scene
     Maho::SpatialAccel
     Maho::WorldPartition
     Maho::SpatialLease

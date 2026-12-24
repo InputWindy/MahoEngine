@@ -5,7 +5,6 @@
 ///        - `FAssetKey` (128-bit persistent asset key)
 ///        - `FWorldOriginState`, `FWorldOriginRebaseEvent`, `FWorldOriginTracker` (LWC independent of streaming)
 ///        - `FSimulationClock` (frame number, variable dt, fixed dt, elapsed logical time)
-///        - `FRenderSortComponent` (2D/2.5D sorting policy decoupled from Math transforms)
 ///        - `EGameplayStage` (standard composable frame pipeline stages)
 ///
 /// Red line: zero plugin dependencies (Core + Math + C++20 STL only).
@@ -183,16 +182,9 @@ enum class EGameplayStage : std::uint8_t
     PreSimulation   = 0, ///< Origin tracking / streaming pump / input ingest
     FixedSimulation = 1, ///< Deterministic fixed-step physics / lockstep / MOBA ticks
     Simulation      = 2, ///< Variable-step gameplay, AI, Navigation, Animation logic
-    PostSimulation  = 3, ///< Scene hierarchy transform propagation & spatial index sync
+    PostSimulation  = 3, ///< Project post-simulation systems (e.g. transform propagation & spatial sync)
     Extraction      = 4, ///< Read-only snapshot extraction for Renderer / Audio / Net
     Count           = 5,
-};
-
-/// @brief 2D / 2.5D rendering sort policy component (decoupled from pure math transforms).
-struct FRenderSortComponent
-{
-    std::int32_t SortingLayer = 0;
-    std::int32_t OrderInLayer = 0;
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
@@ -489,8 +481,6 @@ static_assert(std::is_trivially_copyable_v<FInstanceAssetKey> && sizeof(FInstanc
     "FInstanceAssetKey must stay a 16-byte POD");
 static_assert(std::is_trivially_copyable_v<FSimulationClock>,
     "FSimulationClock must stay trivially copyable");
-static_assert(std::is_trivially_copyable_v<FRenderSortComponent>,
-    "FRenderSortComponent must stay trivially copyable");
 static_assert(std::is_trivially_copyable_v<FWorldOriginState>,
     "FWorldOriginState must stay trivially copyable");
 

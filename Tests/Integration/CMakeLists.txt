@@ -157,21 +157,22 @@ target_link_libraries(MahoMathTests PRIVATE Maho::Math Maho::WorldTypes)
 add_test(NAME Gameplay.Math COMMAND MahoMathTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMathTests>")
 set_tests_properties(Gameplay.Math PROPERTIES TIMEOUT 30)
 
-# Gameplay v2 build-time pruning verification: links ONLY ECS + Scene + SpatialAccel (ZERO WorldPartition/SpatialLease).
+# Gameplay v2 build-time pruning verification: links ONLY ECS + SpatialAccel (ZERO WorldPartition/SpatialLease/Scene).
 add_executable(MahoGameplayPruned2DTests GameplayPruned2DTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoGameplayPruned2DTests)
 target_link_libraries(MahoGameplayPruned2DTests PRIVATE Maho::Runtime Maho::GameplayFramework)
 if(MAHO_PLATFORM STREQUAL "MacOS")
     target_sources(MahoGameplayPruned2DTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
-maho_link_plugins(MahoGameplayPruned2DTests Scene SpatialAccel ECS)
+maho_link_plugins(MahoGameplayPruned2DTests SpatialAccel ECS)
 add_test(NAME Gameplay.Pruned2D COMMAND MahoGameplayPruned2DTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayPruned2DTests>")
 set_tests_properties(Gameplay.Pruned2D PROPERTIES TIMEOUT 60)
 
-# Gameplay v2 full mechanism contract + concurrency + fault-injection + OpenWorld E2E tests.
+# Gameplay v2 full mechanism contract + concurrency + fault-injection + OpenWorld E2E tests
+# (also exercises the project-side `Samples/SceneReference` sample plugin on top of pure engine mechanisms).
 add_executable(MahoGameplayWorldTests GameplayWorldTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoGameplayWorldTests)
-target_link_libraries(MahoGameplayWorldTests PRIVATE Maho::Runtime Maho::GameplayFramework)
+target_link_libraries(MahoGameplayWorldTests PRIVATE Maho::Runtime Maho::GameplayFramework Maho::SceneReference)
 if(MAHO_PLATFORM STREQUAL "MacOS")
     target_sources(MahoGameplayWorldTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
@@ -188,7 +189,7 @@ target_link_libraries(MahoAssetPipelineTests PRIVATE
 if(MAHO_PLATFORM STREQUAL "MacOS")
     target_sources(MahoAssetPipelineTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
-maho_link_plugins(MahoAssetPipelineTests Log VFS Asset ECS Scene SpatialAccel WorldPartition)
+maho_link_plugins(MahoAssetPipelineTests Log VFS Asset ECS SpatialAccel WorldPartition)
 add_test(NAME Integration.AssetPipeline COMMAND MahoAssetPipelineTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAssetPipelineTests>")
 set_tests_properties(Integration.AssetPipeline PROPERTIES TIMEOUT 120)
 
@@ -206,17 +207,17 @@ add_test(NAME Integration.AssetReplacement COMMAND MahoAssetReplacementTests WOR
 set_tests_properties(Integration.AssetReplacement PROPERTIES TIMEOUT 45)
 
 # Agent-First Observability & Introspection E2E test (TaskGraph/ThreadedServer trace, CriticalPath,
-# Spike capture, ECS<->Reflect, Scene, WorldPartition, RHI/RDG/Material/Asset, PNG health, Live IPC).
+# Spike capture, ECS<->Reflect, SpatialAccel, WorldPartition, RHI/RDG/Material/Asset, PNG health, Live IPC).
 add_executable(MahoInspectTests InspectTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoInspectTests)
 target_link_libraries(MahoInspectTests PRIVATE
     Maho::Runtime Maho::Log Maho::Reflect Maho::Inspect Maho::Asset
-    Maho::RHI Maho::RDG Maho::Material Maho::ECS Maho::Scene Maho::WorldPartition)
+    Maho::RHI Maho::RDG Maho::Material Maho::ECS Maho::SpatialAccel Maho::WorldPartition)
 if(MAHO_PLATFORM STREQUAL "MacOS")
     target_sources(MahoInspectTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
 maho_link_plugins(MahoInspectTests Log Paths Config VFS Name Reflect Archive
-    ShaderCompiler RHI RDG Material Asset ECS Scene SpatialAccel WorldPartition Inspect)
+    ShaderCompiler RHI RDG Material Asset ECS SpatialAccel WorldPartition Inspect)
 add_test(NAME Integration.Inspect COMMAND MahoInspectTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoInspectTests>")
 set_tests_properties(Integration.Inspect PROPERTIES TIMEOUT 90)
 

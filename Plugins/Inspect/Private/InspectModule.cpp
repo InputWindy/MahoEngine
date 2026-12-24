@@ -28,7 +28,6 @@
 #include <Runtime/Async/EventChannel.h>
 #include <Runtime/Async/TaskTrace.h>
 #include <Runtime/Async/ThreadedServer.h>
-#include <Scene/IScene.h>
 #include <SpatialAccel/ISpatialAccel.h>
 #include <UI/IUI.h>
 #include <WorldPartition/IWorldPartition.h>
@@ -1385,7 +1384,7 @@ private:
 			static constexpr const char* KKnownModules[] = {
 				"Log", "Paths", "Config", "VFS", "Name", "Reflect", "Archive", "Transaction",
 				"Window", "Input", "UI", "Asset", "ShaderCompiler", "RHI", "RDG", "Material",
-				"ECS", "Scene", "SpatialAccel", "WorldPartition", "SpatialLease", "Inspect"
+				"ECS", "SpatialAccel", "WorldPartition", "SpatialLease", "Inspect"
 			};
 			bool bFirst = true;
 			for (const char* M : KKnownModules)
@@ -1972,7 +1971,6 @@ private:
 			bFirst = false;
 			Out << "{\"name\":" << QuoteJson(Name)
 				<< ",\"hasEcs\":" << (W.Registry != nullptr ? "true" : "false")
-				<< ",\"hasScene\":" << (W.Scene != nullptr ? "true" : "false")
 				<< ",\"hasSpatialAccel\":" << (W.SpatialIndex != nullptr ? "true" : "false")
 				<< ",\"hasPartition\":" << (W.Partition != nullptr ? "true" : "false");
 			if (bIncludeSummaries)
@@ -2026,7 +2024,7 @@ private:
 			std::ostringstream Out;
 			Out << "{\"name\":" << QuoteJson(W.Name)
 				<< ",\"ecs\":" << (W.Registry ? BuildWorldEcsJson(*W.Registry, Query) : std::string("null"))
-				<< ",\"scene\":" << (W.Scene ? BuildWorldSceneJson(*W.Scene, Query) : std::string("null"))
+				<< ",\"spatial\":" << (W.SpatialIndex ? BuildWorldSpatialJson(*W.SpatialIndex) : std::string("null"))
 				<< ",\"partition\":" << (W.Partition ? BuildWorldPartitionJson(*W.Partition, Query) : std::string("null"))
 				<< '}';
 			return MakeJsonResponse(Out.str());
@@ -2036,10 +2034,10 @@ private:
 			if (!W.Registry) { return MakeErrorResponse(404, "World has no ECS registry"); }
 			return MakeJsonResponse(BuildWorldEcsJson(*W.Registry, Query));
 		}
-		if (Sub == "scene")
+		if (Sub == "spatial")
 		{
-			if (!W.Scene) { return MakeErrorResponse(404, "World has no Scene graph"); }
-			return MakeJsonResponse(BuildWorldSceneJson(*W.Scene, Query));
+			if (!W.SpatialIndex) { return MakeErrorResponse(404, "World has no SpatialAccel index"); }
+			return MakeJsonResponse(BuildWorldSpatialJson(*W.SpatialIndex));
 		}
 		if (Sub == "partition")
 		{
@@ -2204,44 +2202,19 @@ private:
 		return Out.str();
 	}
 
-	std::string BuildWorldSceneJson(const ISceneGraph& Scene, const FInspectQuery& Query) const
+	std::string BuildWorldSpatialJson(const ISpatialIndex& Spatial) const
 	{
-		const FSceneGraphStats S = Scene.GetStats();
+		const FSpatialIndexStats S = Spatial.GetStats();
 		std::ostringstream Out;
-		Out << "{\"dimension\":" << static_cast<unsigned>(Scene.GetDimension())
-			<< ",\"trackedNodes\":" << S.TrackedNodeCount
-			<< ",\"trackedGuids\":" << S.TrackedGuidCount
-			<< ",\"maxHierarchyDepth\":" << S.MaxHierarchyDepth
-			<< ",\"propagationCount\":" << S.PropagationCount
-			<< ",\"lastUpdatedNodes\":" << S.LastUpdatedNodeCount;
-
-		const std::size_t Limit = static_cast<std::size_t>(Query.GetParamU64("limit", 32u));
-		if (Limit > 0u)
-		{
-			const FAabb3 HugeBox{ FVec3{ -1e9f, -1e9f, -1e9f }, FVec3{ 1e9f, 1e9f, 1e9f } };
-			std::vector<FSceneSnapshotItem> Items;
-			Scene.ExtractSnapshotInBox(HugeBox, Items);
-			const std::size_t Cap = std::min(Limit, Items.size());
-			Out << ",\"nodes\":[";
-			for (std::size_t I = 0; I < Cap; ++I)
-			{
-				if (I > 0u) { Out << ','; }
-				const FSceneSnapshotItem& It = Items[I];
-				Out << "{\"entity\":" << It.Entity.Pack()
-					<< ",\"guid\":" << QuoteJson(FormatHex64(It.Guid.High) + "-" + FormatHex64(It.Guid.Low))
-					<< ",\"pos\":[" << FormatJsonDouble(It.RelativePosition.X) << ','
-					<< FormatJsonDouble(It.RelativePosition.Y) << ','
-					<< FormatJsonDouble(It.RelativePosition.Z) << ']'
-					<< ",\"aabbMin\":[" << FormatJsonDouble(It.RelativeWorldAabb.Min.X) << ','
-					<< FormatJsonDouble(It.RelativeWorldAabb.Min.Y) << ','
-					<< FormatJsonDouble(It.RelativeWorldAabb.Min.Z) << ']'
-					<< ",\"aabbMax\":[" << FormatJsonDouble(It.RelativeWorldAabb.Max.X) << ','
-					<< FormatJsonDouble(It.RelativeWorldAabb.Max.Y) << ','
-					<< FormatJsonDouble(It.RelativeWorldAabb.Max.Z) << "]}";
-			}
-			Out << ']';
-		}
-		Out << '}';
+		Out << "{\"name\":" << QuoteJson(Spatial.GetName())
+			<< ",\"dimension\":" << static_cast<unsigned>(Spatial.GetDimension())
+			<< ",\"liveCount\":" << S.LiveCount
+			<< ",\"internalNodeCount\":" << S.InternalNodeCount
+			<< ",\"maxDepth\":" << S.MaxDepth
+			<< ",\"updatesSkippedByLoose\":" << S.UpdatesSkippedByLoose
+			<< ",\"structuralUpdates\":" << S.StructuralUpdates
+			<< ",\"originShifts\":" << S.OriginShifts
+			<< '}';
 		return Out.str();
 	}
 
@@ -2468,7 +2441,7 @@ private:
 			});
 
 		(void)RegisterTopic(
-			FInspectTopicDesc{ "/world", "Gameplay worlds directory & ECS/Scene/WorldPartition drill-down (/world/<name>/ecs|scene|partition)",
+			FInspectTopicDesc{ "/world", "Gameplay worlds directory & ECS/SpatialAccel/WorldPartition drill-down (/world/<name>/ecs|spatial|partition)",
 				EInspectThreadAffinity::MainThread },
 			[this](const FInspectQuery& Q) -> FInspectResponse
 			{
