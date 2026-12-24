@@ -12,7 +12,7 @@
 ///          (`TSpatialSyncBridge`, `FPartitionStreamingBridge`, `FCellAssetStreamer`).
 ///   - Project side owns ALL concrete ECS components (Transforms, Hierarchy, Bounds, Gameplay state)
 ///     and wires them via pluggable `IGameplayFeature` instances (symmetric to `IRenderFeature` in
-///     `TRenderFramework`). See `Samples/SceneReference` for a project-side reference Scene plugin.
+///     `TRenderFramework`). See `Samples/MinimalApp/SceneReference` for a project-side reference Scene plugin.
 ///   - Stage-free, DAG-driven scheduling:
 ///     No hard-coded `EGameplayStage` enum. Features are ordered deterministically by `GetOrder()`
 ///     and submit parallel work onto `FTaskSystem`, whose `FMemoryAccessLedger` automatically

@@ -192,7 +192,7 @@ add_test(NAME Gameplay.Pruned2D COMMAND MahoGameplayPruned2DTests WORKING_DIRECT
 set_tests_properties(Gameplay.Pruned2D PROPERTIES TIMEOUT 60)
 
 # Gameplay v2 full mechanism contract + concurrency + fault-injection + OpenWorld E2E tests
-# (also exercises the project-side `Samples/SceneReference` sample plugin on top of pure engine mechanisms).
+# (also exercises the project-side `Samples/MinimalApp/SceneReference` sample plugin on top of pure engine mechanisms).
 add_executable(MahoGameplayWorldTests GameplayWorldTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoGameplayWorldTests)
 target_link_libraries(MahoGameplayWorldTests PRIVATE Maho::Runtime Maho::GameplayFramework Maho::SceneReference)
@@ -283,3 +283,26 @@ endif()
 maho_link_plugins(MahoScriptReplacementTests Script OVERRIDES Script=AlternativeScriptBackend)
 add_test(NAME Integration.ScriptReplacement COMMAND MahoScriptReplacementTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoScriptReplacementTests>")
 set_tests_properties(Integration.ScriptReplacement PROPERTIES TIMEOUT 45)
+
+# Runtime Audio plugin integration test (software mixer, 2D spatialization, voice stealing, .masset AudioClip, miniaudio/null fallback).
+add_executable(MahoAudioTests AudioTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoAudioTests)
+target_link_libraries(MahoAudioTests PRIVATE Maho::Runtime Maho::Audio)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoAudioTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoAudioTests Log Audio)
+add_test(NAME Integration.Audio COMMAND MahoAudioTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAudioTests>")
+set_tests_properties(Integration.Audio PROPERTIES TIMEOUT 45)
+
+# Graphics UIRenderFeature integration test (IUIFeatureService + IRenderFeature + MSDF atlas + hit-test + GPU pixel readback).
+add_executable(MahoUIRenderFeatureTests UIRenderFeatureTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoUIRenderFeatureTests)
+target_link_libraries(MahoUIRenderFeatureTests PRIVATE
+    Maho::Runtime Maho::UI Maho::RenderFramework Maho::UIRenderFeature)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoUIRenderFeatureTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoUIRenderFeatureTests Log Paths Config UI ShaderCompiler RHI RDG UIRenderFeature)
+add_test(NAME Integration.UIRenderFeature COMMAND MahoUIRenderFeatureTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoUIRenderFeatureTests>")
+set_tests_properties(Integration.UIRenderFeature PROPERTIES TIMEOUT 60)

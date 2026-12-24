@@ -5,7 +5,7 @@
 ///
 /// Architectural Note (R1-2 Mechanism vs. Policy):
 ///   - Concrete ECS components (Transforms, Hierarchy, Bounds, Sort) belong to game projects,
-///     NOT to the core Maho engine. This directory (`Samples/SceneReference`) is a ready-to-copy
+///     NOT to the core Maho engine. This directory (`Samples/MinimalApp/SceneReference`) is a ready-to-copy
 ///     project-side reference plugin demonstrating how a game project layers its own scene graph
 ///     components on top of Maho's pure engine mechanisms (`ECS`, `SpatialAccel`, `WorldPartition`,
 ///     `GameplayFramework`).

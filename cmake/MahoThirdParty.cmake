@@ -4,6 +4,8 @@
 # Isolation guarantees (R0-1):
 #   - `maho_ensure_lua54()`: pure ANSI C Lua 5.4.7 VM (MIT), approved strictly as the PRIVATE
 #     implementation dependency of the default `Plugins/Script/Backends/Lua54` backend.
+#   - `maho_ensure_miniaudio()`: single-header C audio playback library (MIT-0 / Public Domain),
+#     approved strictly for `Plugins/Audio` private device backend (analogous to Vulkan in RHI).
 #   - `maho_ensure_lz4()`: tiny C library (BSD-2-Clause), permitted in both runtime (`MahoAsset`)
 #     and offline `Tools/AssetCompiler` for streaming chunk decompression/compression.
 #   - `maho_ensure_offline_dcc_deps()`: strictly offline-only (`Tools/AssetCompiler`), NEVER linked
@@ -136,6 +138,28 @@ function(maho_ensure_lua54)
         target_link_libraries(maho_lua54_static PRIVATE m)
     endif()
     add_library(Maho::ThirdParty::Lua54 ALIAS maho_lua54_static)
+endfunction()
+
+function(maho_ensure_miniaudio)
+    if(TARGET Maho::ThirdParty::MiniAudio)
+        return()
+    endif()
+
+    _maho_bind_local_source(MAHO_MINIAUDIO "miniaudio")
+    FetchContent_Declare(
+        maho_miniaudio
+        GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+        GIT_TAG        0.11.21
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_GetProperties(maho_miniaudio)
+    if(NOT maho_miniaudio_POPULATED)
+        FetchContent_Populate(maho_miniaudio)
+    endif()
+
+    add_library(maho_miniaudio_iface INTERFACE)
+    target_include_directories(maho_miniaudio_iface INTERFACE "${maho_miniaudio_SOURCE_DIR}")
+    add_library(Maho::ThirdParty::MiniAudio ALIAS maho_miniaudio_iface)
 endfunction()
 
 function(maho_ensure_offline_dcc_deps)
