@@ -123,3 +123,34 @@ endif()
 
 add_frontend_contract(UI UI)
 target_link_libraries(MahoPluginUITests PRIVATE Threads::Threads)
+
+# Full RHI (Vulkan 1.3 Core + VMA) + ShaderCompiler (shaderc) + RDG integration suite.
+add_executable(MahoRHIRDGTests RHIRDGTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoRHIRDGTests)
+target_link_libraries(MahoRHIRDGTests PRIVATE
+    Maho::Runtime Maho::Log Maho::Paths Maho::Config Maho::Window
+    Maho::RHI Maho::ShaderCompiler Maho::RDG)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoRHIRDGTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoRHIRDGTests RDG ShaderCompiler RHI Window Config Paths Log)
+add_test(NAME Integration.RHIRDG COMMAND MahoRHIRDGTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIRDGTests>")
+set_tests_properties(Integration.RHIRDG PROPERTIES TIMEOUT 90)
+
+# Gameplay foundation tests: Math, ECS, WorldPartition, SpatialAccel, and full 2D/2.5D/3D Scene E2E.
+add_executable(MahoMathTests MathTests.cpp)
+maho_configure_target(MahoMathTests)
+target_link_libraries(MahoMathTests PRIVATE Maho::Math)
+add_test(NAME Gameplay.Math COMMAND MahoMathTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMathTests>")
+set_tests_properties(Gameplay.Math PROPERTIES TIMEOUT 30)
+
+add_executable(MahoGameplayWorldTests GameplayWorldTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoGameplayWorldTests)
+target_link_libraries(MahoGameplayWorldTests PRIVATE
+    Maho::Runtime Maho::Math Maho::ECS Maho::WorldPartition Maho::SpatialAccel Maho::Scene)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoGameplayWorldTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoGameplayWorldTests Scene SpatialAccel WorldPartition ECS)
+add_test(NAME Gameplay.WorldE2E COMMAND MahoGameplayWorldTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayWorldTests>")
+set_tests_properties(Gameplay.WorldE2E PROPERTIES TIMEOUT 60)

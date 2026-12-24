@@ -1,0 +1,768 @@
+// Adapted from Maho2 RHI (73e19235e358), copyright (c) 2026 InputWindy.
+// MIT license, see LICENSE.Maho2.txt.
+/// @file
+/// @brief Backend-agnostic GPU abstraction (`IRHI`): value-semantic resource handles, formats, usage
+///        bitmasks, dynamic-rendering attachment descriptions, per-pass parallel command recording,
+///        explicit frame epochs, persistent pipeline cache, async compute, and `HAL::FWindowSurface`
+///        presentation lifecycle integration.
+/// @note This header contains ZERO `vulkan/vulkan.h`, zero `Windows.h`, zero VMA, and zero third-party
+///       types. Every GPU resource crossing a module boundary is an 8-byte `{Index, Generation}` value
+///       handle.
+#pragma once
+
+#include <Core/HAL/Window.h>
+#include <Core/Module/ServiceRegistry.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace Maho
+{
+
+// ── Value-semantic GPU handles ───────────────────────────────────────────────────────────────
+
+/// @brief Strongly typed `{Index, Generation}` GPU handle (`Generation == 0` means invalid).
+template <typename TTag>
+struct TRHIHandle
+{
+	std::uint32_t Index      = 0;
+	std::uint32_t Generation = 0; // 0 == invalid
+
+	[[nodiscard]] constexpr bool IsValid() const noexcept
+	{
+		return Generation != 0;
+	}
+
+	[[nodiscard]] constexpr bool operator==(const TRHIHandle&) const noexcept = default;
+	[[nodiscard]] constexpr bool operator!=(const TRHIHandle&) const noexcept = default;
+};
+
+struct FRHIBufferTag {};
+struct FRHITextureTag {};
+struct FRHIPipelineTag {};
+struct FRHIComputePipelineTag {};
+struct FRHICommandListTag {};
+
+using FRHIBufferHandle          = TRHIHandle<FRHIBufferTag>;
+using FRHITextureHandle         = TRHIHandle<FRHITextureTag>;
+using FRHIPipelineHandle        = TRHIHandle<FRHIPipelineTag>;
+using FRHIComputePipelineHandle = TRHIHandle<FRHIComputePipelineTag>;
+using FRHICommandListHandle     = TRHIHandle<FRHICommandListTag>;
+
+static_assert(sizeof(FRHIBufferHandle) == 8 && sizeof(FRHITextureHandle) == 8
+		&& sizeof(FRHIPipelineHandle) == 8 && sizeof(FRHIComputePipelineHandle) == 8
+		&& sizeof(FRHICommandListHandle) == 8,
+	"RHI handles must stay 8-byte POD values (no cross-module owning pointers)");
+static_assert(std::is_trivially_copyable_v<FRHIBufferHandle> && std::is_trivially_copyable_v<FRHITextureHandle>
+	&& std::is_trivially_copyable_v<FRHIComputePipelineHandle>);
+
+// ── Feature-level tiers, hardware capabilities and native interop ───────────────────────────
+
+/// @brief Hardware rendering capability tier.
+enum class ERHIFeatureLevel : std::uint8_t
+{
+	/// @brief Vulkan 1.3 Core baseline: Dynamic Rendering + Synchronization2 + MDI + DrawIndirectCount.
+	Desktop = 0,
+
+	/// @brief Vulkan 1.3 Core + high-end extensions: Bindless / descriptor_indexing + BDA
+	///        (+ optional RayTracing / MeshShaders).
+	HighEnd = 1,
+};
+
+[[nodiscard]] constexpr const char* ToString(ERHIFeatureLevel Level) noexcept
+{
+	switch (Level)
+	{
+	case ERHIFeatureLevel::Desktop: return "Desktop";
+	case ERHIFeatureLevel::HighEnd: return "HighEnd";
+	}
+	return "Unknown";
+}
+
+/// @brief Effective device capabilities, resolved once at `IRHI::Initialize`.
+struct FRHICapabilities
+{
+	ERHIFeatureLevel FeatureLevel                  = ERHIFeatureLevel::Desktop;
+	bool             bDynamicRendering             = false;
+	bool             bSynchronization2             = false;
+	bool             bBindless                     = false;
+	bool             bBufferDeviceAddress          = false;
+	bool             bRayTracing                   = false;
+	bool             bMeshShaders                  = false;
+	bool             bExtendedStorageImageFormats  = false;
+	bool             bMultiDrawIndirect            = false;
+	bool             bDrawIndirectCount            = false;
+	std::uint32_t    MaxBindlessTextures           = 0;
+	std::uint32_t    MaxPushConstantBytes          = 128;
+	std::uint32_t    MaxTextureDimension2D         = 4096;
+	bool             bShaderBufferInt64Atomics     = false;
+	bool             bShaderImageInt64Atomics      = false;
+	bool             bTextureCompressionBC         = false;
+	bool             bHasDedicatedAsyncComputeQueue = false;
+};
+
+/// @brief Sentinel returned by `IRHI::RegisterBindlessTexture` when registration fails or Bindless is off.
+inline constexpr std::uint32_t KInvalidBindlessIndex = 0xFFFFFFFFu;
+
+/// @brief Size of the global Set 1 Bindless sampled-texture table on HighEnd devices.
+inline constexpr std::uint32_t KMaxBindlessTextures = 4096;
+
+/// @brief Opaque native handles for out-of-tree interop plugins. `void*` keeps backend SDK headers private.
+struct FRHINativeVulkanHandles
+{
+	void*         Instance                 = nullptr;
+	void*         PhysicalDevice           = nullptr;
+	void*         Device                   = nullptr;
+	void*         GraphicsQueue            = nullptr;
+	std::uint32_t GraphicsQueueFamilyIndex = 0;
+	std::uint32_t ApiVersion               = 0;
+};
+
+/// @brief Device initialization parameters passed to `IRHI::Initialize`.
+struct FRHIInitDesc
+{
+	/// @brief Frame ring depth `K` (`1 .. 16`).
+	std::size_t        FramesInFlight      = 2;
+	/// @brief Per-worker parallel command recording width (`FWorkerPool::GetParallelSlotCount()`).
+	std::size_t        ParallelWorkerSlots = 1;
+	/// @brief Optional window presentation surface lease acquired from `IWindow::AcquireSurface`.
+	///        Leave empty for pure headless / off-screen device initialization (no Window plugin required).
+	///        On success, the RHI takes ownership of the lease and monitors revocation / loss / resize.
+	///        On failure, the lease is NOT retained (or is reset cleanly).
+	HAL::FWindowSurface Surface{};
+};
+
+// ── Formats, usage bitmasks and render states ───────────────────────────────────────────────
+
+enum class ERHIFormat : std::uint8_t
+{
+	Unknown = 0,
+	R8G8B8A8_UNorm,
+	R8G8B8A8_SRGB,
+	B8G8R8A8_UNorm,
+	B8G8R8A8_SRGB,
+	R16G16B16A16_SFloat,
+	D32_SFloat,
+	D24_UNorm_S8_UInt,
+	R8_UNorm,
+	R16_SFloat,
+	R32_SFloat,
+	R16G16_SFloat,
+	R32_UInt,
+	R32G32_UInt,
+	BC1_UNorm,
+	BC1_SRGB,
+	BC5_UNorm,
+	BC7_UNorm,
+};
+
+enum class ERHITextureUsage : std::uint32_t
+{
+	None                   = 0,
+	ColorAttachment        = 1u << 0,
+	DepthStencilAttachment = 1u << 1,
+	Sampled                = 1u << 2,
+	TransferSrc            = 1u << 3,
+	TransferDst            = 1u << 4,
+	Storage                = 1u << 5,
+};
+
+[[nodiscard]] constexpr ERHITextureUsage operator|(ERHITextureUsage Lhs, ERHITextureUsage Rhs) noexcept
+{
+	return static_cast<ERHITextureUsage>(static_cast<std::uint32_t>(Lhs) | static_cast<std::uint32_t>(Rhs));
+}
+
+[[nodiscard]] constexpr bool HasFlag(ERHITextureUsage Value, ERHITextureUsage Flag) noexcept
+{
+	const std::uint32_t Bits = static_cast<std::uint32_t>(Flag);
+	return Bits != 0 && (static_cast<std::uint32_t>(Value) & Bits) == Bits;
+}
+
+enum class ERHIBufferUsage : std::uint32_t
+{
+	None        = 0,
+	Vertex      = 1u << 0,
+	Index       = 1u << 1,
+	Uniform     = 1u << 2,
+	Storage     = 1u << 3,
+	TransferSrc = 1u << 4,
+	TransferDst = 1u << 5,
+	Indirect    = 1u << 6,
+};
+
+[[nodiscard]] constexpr ERHIBufferUsage operator|(ERHIBufferUsage Lhs, ERHIBufferUsage Rhs) noexcept
+{
+	return static_cast<ERHIBufferUsage>(static_cast<std::uint32_t>(Lhs) | static_cast<std::uint32_t>(Rhs));
+}
+
+[[nodiscard]] constexpr bool HasFlag(ERHIBufferUsage Value, ERHIBufferUsage Flag) noexcept
+{
+	const std::uint32_t Bits = static_cast<std::uint32_t>(Flag);
+	return Bits != 0 && (static_cast<std::uint32_t>(Value) & Bits) == Bits;
+}
+
+enum class ERHIMemoryUsage : std::uint8_t
+{
+	GpuOnly = 0,
+	CpuToGpu,
+	GpuToCpu,
+};
+
+enum class ERHISamplerType : std::uint8_t
+{
+	LinearRepeat      = 0,
+	LinearClamp       = 1,
+	NearestRepeat     = 2,
+	NearestClamp      = 3,
+	LinearRepeatAniso = 4,
+	LinearClampAniso  = 5,
+};
+
+enum class ERHITextureState : std::uint8_t
+{
+	Undefined = 0,
+	ColorAttachment,
+	DepthStencilAttachment,
+	ShaderRead,
+	TransferSrc,
+	TransferDst,
+	Present,
+	StorageWrite,
+};
+
+enum class ERHIBufferState : std::uint8_t
+{
+	Undefined        = 0,
+	TransferDst      = 1,
+	TransferSrc      = 2,
+	ShaderRead       = 3,
+	StorageReadWrite = 4,
+	VertexInput      = 5,
+	IndexInput       = 6,
+	UniformRead      = 7,
+	IndirectRead     = 8,
+};
+
+enum class ERHILoadOp : std::uint8_t
+{
+	Load = 0,
+	Clear,
+	DontCare,
+};
+
+enum class ERHIStoreOp : std::uint8_t
+{
+	Store = 0,
+	DontCare,
+};
+
+enum class ERHICullMode : std::uint8_t
+{
+	None = 0,
+	Back,
+	Front,
+};
+
+enum class ERHIFrontFace : std::uint8_t
+{
+	CounterClockwise = 0,
+	Clockwise,
+};
+
+enum class ERHICompareOp : std::uint8_t
+{
+	Always = 0,
+	Less,
+	LessOrEqual,
+	Greater,
+	GreaterOrEqual,
+};
+
+enum class ERHIVertexFormat : std::uint8_t
+{
+	Float2 = 0,
+	Float3,
+	Float4,
+	UInt32,
+	UNorm16x4,
+	SNorm16x2,
+	UNorm16x2,
+	Half2,
+};
+
+enum class ERHIBlendModeType : std::uint8_t
+{
+	Opaque             = 0,
+	AlphaBlend         = 1,
+	Additive           = 2,
+	PremultipliedAlpha = 3,
+};
+
+// ── Sizes / copy regions ────────────────────────────────────────────────────────────────────
+
+struct FRHIExtent2D
+{
+	std::uint32_t Width  = 0;
+	std::uint32_t Height = 0;
+
+	[[nodiscard]] constexpr bool operator==(const FRHIExtent2D&) const noexcept = default;
+	[[nodiscard]] constexpr bool operator!=(const FRHIExtent2D&) const noexcept = default;
+};
+
+struct FRHIExtent3D
+{
+	std::uint32_t Width  = 1;
+	std::uint32_t Height = 1;
+	std::uint32_t Depth  = 1;
+};
+
+struct FRHIOffset3D
+{
+	std::int32_t X = 0;
+	std::int32_t Y = 0;
+	std::int32_t Z = 0;
+};
+
+/// @brief Texture copy region. `Extent == {0, 0, 0}` means the full mip extent.
+struct FRHITextureCopyRegion
+{
+	std::uint32_t MipLevel       = 0;
+	std::uint32_t BaseArrayLayer = 0;
+	std::uint32_t LayerCount     = 1;
+	FRHIOffset3D  SrcOffset      = { 0, 0, 0 };
+	FRHIOffset3D  DstOffset      = { 0, 0, 0 };
+	FRHIExtent3D  Extent         = { 0, 0, 0 }; // 0,0,0 = whole mip extent
+};
+
+// ── Resource / pipeline descriptors ─────────────────────────────────────────────────────────
+
+struct FRHIBufferDesc
+{
+	std::uint64_t    SizeBytes = 0;
+	ERHIBufferUsage  Usage     = ERHIBufferUsage::None;
+	ERHIMemoryUsage  Memory    = ERHIMemoryUsage::GpuOnly;
+	std::string_view DebugName;
+};
+
+enum class ERHITextureDimension : std::uint8_t
+{
+	Texture2D   = 0,
+	Texture3D   = 1,
+	TextureCube = 2,
+};
+
+struct FRHITextureDesc
+{
+	std::uint32_t        Width     = 1;
+	std::uint32_t        Height    = 1;
+	std::uint32_t        MipLevels = 1;
+	ERHIFormat           Format    = ERHIFormat::R8G8B8A8_UNorm;
+	ERHITextureUsage     Usage     = ERHITextureUsage::ColorAttachment;
+	std::string_view     DebugName;
+	std::uint32_t        Depth     = 1;
+	ERHITextureDimension Dimension = ERHITextureDimension::Texture2D;
+};
+
+struct FRHIVertexAttribute
+{
+	std::uint32_t    Location = 0;
+	std::uint32_t    Binding  = 0;
+	ERHIVertexFormat Format   = ERHIVertexFormat::Float3;
+	std::uint32_t    Offset   = 0;
+};
+
+struct FRHIVertexBinding
+{
+	std::uint32_t Binding      = 0;
+	std::uint32_t Stride       = 0;
+	bool          bPerInstance = false;
+};
+
+inline constexpr std::uint32_t KMaxUniformBindings        = 4;  // binding 0 .. 3
+inline constexpr std::uint32_t KMaxSampledTextureBindings = 8;  // binding 4 .. 11
+inline constexpr std::uint32_t KMaxStorageBufferBindings  = 8;  // binding 12 .. 19
+inline constexpr std::uint32_t KMaxStorageImageBindings   = 4;  // binding 20 .. 23
+
+inline constexpr std::uint32_t KStorageBufferBindingBase =
+	KMaxUniformBindings + KMaxSampledTextureBindings;
+inline constexpr std::uint32_t KStorageImageBindingBase =
+	KStorageBufferBindingBase + KMaxStorageBufferBindings;
+inline constexpr std::uint32_t KSet0BindingCount =
+	KStorageImageBindingBase + KMaxStorageImageBindings;
+inline constexpr std::uint32_t KStorageBufferExtensionBindingBase =
+	KStorageBufferBindingBase + 4;
+
+struct FRHIGraphicsPipelineDesc
+{
+	std::span<const std::uint32_t>       VertexSpirv;
+	std::span<const std::uint32_t>       FragmentSpirv;
+	std::span<const FRHIVertexBinding>   VertexBindings;
+	std::span<const FRHIVertexAttribute> VertexAttributes;
+	ERHIFormat                           ColorFormat                = ERHIFormat::R8G8B8A8_UNorm;
+	ERHIFormat                           DepthFormat                = ERHIFormat::D32_SFloat;
+	std::uint32_t                        PushConstantBytes          = 0;
+	std::uint32_t                        UniformBindingCount        = 0;
+	std::uint32_t                        SampledTextureBindingCount = 0;
+	std::uint32_t                        StorageBufferBindingCount  = 0;
+	ERHIBlendModeType                    BlendMode                  = ERHIBlendModeType::Opaque;
+	std::uint32_t                        StorageImageBindingCount   = 0;
+	bool                                 bAlphaBlend                = false;
+	bool                                 bDepthTest                 = true;
+	bool                                 bDepthWrite                = true;
+	ERHICompareOp                        DepthCompareOp             = ERHICompareOp::Greater;
+	ERHICullMode                         CullMode                   = ERHICullMode::Back;
+	ERHIFrontFace                        FrontFace                  = ERHIFrontFace::CounterClockwise;
+	bool                                 bDepthBias                 = false;
+	float                                DepthBiasConstant          = 0.0f;
+	float                                DepthBiasSlope             = 0.0f;
+	bool                                 bUseBindlessSet1           = false;
+	std::string_view                     DebugName;
+};
+
+struct FRHIComputePipelineDesc
+{
+	std::span<const std::uint32_t> ComputeSpirv;
+	std::uint32_t                  PushConstantBytes          = 0;
+	std::uint32_t                  UniformBindingCount        = 0; // binding 0 .. 3
+	std::uint32_t                  SampledTextureBindingCount = 0; // binding 4 .. 11
+	std::uint32_t                  StorageBufferBindingCount  = 0; // binding 12 .. 19
+	std::uint32_t                  StorageImageBindingCount   = 0; // binding 20 .. 23
+	bool                           bUseBindlessSet1           = false;
+	std::string_view               DebugName;
+};
+
+struct FRHIDrawIndexedIndirectCommand
+{
+	std::uint32_t IndexCount    = 0;
+	std::uint32_t InstanceCount = 0;
+	std::uint32_t FirstIndex    = 0;
+	std::int32_t  VertexOffset  = 0;
+	std::uint32_t FirstInstance = 0;
+};
+
+struct FRHIDispatchIndirectCommand
+{
+	std::uint32_t GroupCountX = 0;
+	std::uint32_t GroupCountY = 0;
+	std::uint32_t GroupCountZ = 0;
+};
+
+static_assert(sizeof(FRHIDrawIndexedIndirectCommand) == 20 && sizeof(FRHIDispatchIndirectCommand) == 12,
+	"Indirect command structs must match Vulkan ABI verbatim");
+
+// ── Dynamic rendering attachments ───────────────────────────────────────────────────────────
+
+struct FRHIClearColor
+{
+	float R = 0.0f;
+	float G = 0.0f;
+	float B = 0.0f;
+	float A = 1.0f;
+};
+
+struct FRHIRenderingColorAttachment
+{
+	FRHITextureHandle Texture;
+	ERHILoadOp        LoadOp     = ERHILoadOp::Load;
+	ERHIStoreOp       StoreOp    = ERHIStoreOp::Store;
+	FRHIClearColor    ClearValue{};
+};
+
+struct FRHIRenderingDepthAttachment
+{
+	FRHITextureHandle Texture;
+	ERHILoadOp        LoadOp     = ERHILoadOp::Load;
+	ERHIStoreOp       StoreOp    = ERHIStoreOp::Store;
+	float             ClearDepth = 0.0f;
+};
+
+struct FRHIRenderingInfo
+{
+	FRHIExtent2D                                  RenderArea{};
+	std::span<const FRHIRenderingColorAttachment> ColorAttachments;
+	const FRHIRenderingDepthAttachment*           DepthAttachment = nullptr;
+};
+
+// ── Per-pass parallel command recording ─────────────────────────────────────────────────────
+
+class IRHICommandList
+{
+public:
+	virtual ~IRHICommandList() = default;
+
+	[[nodiscard]] virtual FRHICommandListHandle GetHandle() const noexcept = 0;
+
+	virtual void Begin() = 0;
+	virtual void End()   = 0;
+
+	virtual void TransitionTexture(FRHITextureHandle Texture, ERHITextureState OldState, ERHITextureState NewState) = 0;
+
+	virtual void BeginRendering(const FRHIRenderingInfo& Info) = 0;
+	virtual void EndRendering()                                = 0;
+
+	virtual void SetViewport(float X, float Y, float Width, float Height,
+		float MinDepth = 0.0f, float MaxDepth = 1.0f) = 0;
+	virtual void SetScissor(std::int32_t X, std::int32_t Y, std::uint32_t Width, std::uint32_t Height) = 0;
+
+	virtual void BindPipeline(FRHIPipelineHandle Pipeline) = 0;
+	virtual void BindVertexBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer, std::uint64_t Offset = 0) = 0;
+	virtual void BindIndexBuffer(FRHIBufferHandle Buffer, std::uint64_t Offset = 0, bool bIndex32 = true) = 0;
+
+	virtual void BindUniformBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer,
+		std::uint64_t Offset = 0, std::uint64_t Range = 0) = 0;
+	virtual void BindSampledTexture(std::uint32_t Binding, FRHITextureHandle Texture,
+		ERHISamplerType Sampler = ERHISamplerType::LinearRepeat) = 0;
+
+	virtual void PushConstants(FRHIPipelineHandle Pipeline, std::uint32_t Offset, std::uint32_t SizeBytes,
+		const void* Data) = 0;
+
+	virtual void Draw(std::uint32_t VertexCount, std::uint32_t InstanceCount = 1,
+		std::uint32_t FirstVertex = 0, std::uint32_t FirstInstance = 0) = 0;
+	virtual void DrawIndexed(std::uint32_t IndexCount, std::uint32_t InstanceCount = 1,
+		std::uint32_t FirstIndex = 0, std::int32_t VertexOffset = 0, std::uint32_t FirstInstance = 0) = 0;
+	virtual void DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
+		std::uint32_t DrawCount, std::uint32_t Stride = sizeof(FRHIDrawIndexedIndirectCommand)) = 0;
+	virtual void DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
+		FRHIBufferHandle CountBuffer, std::uint64_t CountOffset, std::uint32_t MaxDrawCount,
+		std::uint32_t Stride = sizeof(FRHIDrawIndexedIndirectCommand)) = 0;
+
+	// ── Compute ────────────────────────────────────────────────────────────────────────────
+
+	virtual void BindComputePipeline(FRHIComputePipelineHandle Pipeline) = 0;
+	virtual void BindStorageBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer,
+		std::uint64_t Offset = 0, std::uint64_t Range = 0) = 0;
+	virtual void BindStorageTexture(std::uint32_t Binding, FRHITextureHandle Texture) = 0;
+	virtual void BindStorageTextureMip(std::uint32_t Binding, FRHITextureHandle Texture,
+		std::uint32_t MipLevel) = 0;
+	virtual void PushComputeConstants(FRHIComputePipelineHandle Pipeline, std::uint32_t Offset,
+		std::uint32_t SizeBytes, const void* Data) = 0;
+	virtual void Dispatch(std::uint32_t GroupCountX, std::uint32_t GroupCountY = 1,
+		std::uint32_t GroupCountZ = 1) = 0;
+	virtual void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) = 0;
+
+	// ── Explicit buffer synchronization / copies ───────────────────────────────────────────
+
+	virtual void BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState OldState,
+		ERHIBufferState NewState) = 0;
+	virtual void CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst, std::uint64_t SizeBytes,
+		std::uint64_t SrcOffset = 0, std::uint64_t DstOffset = 0) = 0;
+	virtual void FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset, std::uint64_t SizeBytes,
+		std::uint32_t Data) = 0;
+
+	// ── Texture mip chain / blit ───────────────────────────────────────────────────────────
+
+	virtual void GenerateMipmaps(FRHITextureHandle Texture,
+		ERHITextureState CurrentState = ERHITextureState::TransferDst,
+		ERHITextureState FinalState   = ERHITextureState::ShaderRead) = 0;
+	virtual void BlitTexture(FRHITextureHandle Src, FRHITextureHandle Dst, bool bLinearFilter = true) = 0;
+
+	// ── GPU timestamps ─────────────────────────────────────────────────────────────────────
+
+	virtual void ResetTimestampQueries(std::uint32_t First, std::uint32_t Count) = 0;
+	virtual void WriteTimestamp(std::uint32_t QueryIndex, bool bBottomOfPipe) = 0;
+
+	// ── Asynchronous frame-recorded texture transfers ──────────────────────────────────────
+
+	virtual void CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHandle Dst,
+		const FRHITextureCopyRegion& Region = {}, std::uint64_t SrcBufferOffset = 0) = 0;
+	virtual void CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHandle Dst,
+		const FRHITextureCopyRegion& Region = {}, std::uint64_t DstBufferOffset = 0) = 0;
+};
+
+// ── Persistent pipeline cache container ─────────────────────────────────────────────────────
+
+inline constexpr std::uint32_t KPipelineCacheMagic0      = 0x4D41484Fu; // 'M''A''H''O'
+inline constexpr std::uint32_t KPipelineCacheMagic1      = 0x43414348u; // 'C''A''C''H'
+inline constexpr std::uint16_t KPipelineCacheVersion     = 1u;
+inline constexpr std::uint32_t KPipelineCacheHeaderBytes = 32u;
+
+struct FRHIPipelineCacheHeader
+{
+	std::uint32_t Magic0       = KPipelineCacheMagic0;
+	std::uint32_t Magic1       = KPipelineCacheMagic1;
+	std::uint16_t Version      = KPipelineCacheVersion;
+	std::uint16_t HeaderBytes  = static_cast<std::uint16_t>(KPipelineCacheHeaderBytes);
+	std::uint32_t VendorId     = 0;
+	std::uint32_t DeviceId     = 0;
+	std::uint32_t ApiVersion   = 0;
+	std::uint32_t PayloadBytes = 0;
+	std::uint32_t PayloadCrc32 = 0;
+};
+
+static_assert(sizeof(FRHIPipelineCacheHeader) == KPipelineCacheHeaderBytes,
+	"FRHIPipelineCacheHeader must be exactly 32 bytes");
+static_assert(std::is_trivially_copyable_v<FRHIPipelineCacheHeader>
+		&& std::is_standard_layout_v<FRHIPipelineCacheHeader>,
+	"FRHIPipelineCacheHeader must be trivially copyable and standard layout");
+
+[[nodiscard]] inline std::uint32_t ComputePipelineCacheCrc32(std::span<const std::byte> Bytes) noexcept
+{
+	std::uint32_t Crc = 0xFFFFFFFFu;
+	for (const std::byte Value : Bytes)
+	{
+		Crc ^= static_cast<std::uint32_t>(Value);
+		for (std::uint32_t Bit = 0; Bit < 8u; ++Bit)
+		{
+			const std::uint32_t Mask = 0u - (Crc & 1u);
+			Crc = (Crc >> 1u) ^ (0xEDB88320u & Mask);
+		}
+	}
+	return ~Crc;
+}
+
+struct FRHIPipelineCacheStats
+{
+	std::uint32_t CacheBytes          = 0;
+	std::uint32_t FileBytes           = 0;
+	std::uint32_t CachedPipelineCount = 0;
+	std::uint32_t CacheHitCount       = 0;
+	std::uint32_t LoadedPayloadBytes  = 0;
+	std::uint32_t RejectedLoadCount   = 0;
+	std::uint32_t VendorId            = 0;
+	std::uint32_t DeviceId            = 0;
+	bool          bCacheValid         = false;
+	bool          bLoadedFromBytes    = false;
+};
+
+// ── Device service ──────────────────────────────────────────────────────────────────────────
+
+/// @brief Backend-agnostic RHI service.
+///
+/// Threading & lifecycle contract:
+///   - All queue / swapchain / resource lifecycle calls serialize on the RHI's dedicated server thread
+///     (`FThreadedServer` owned by the RHI module via `Runtime/Async`).
+///   - `AcquireCommandList(Slot, ParallelWorkerSlot)` is lock-free and safe for parallel worker recording.
+///   - Epoch queries (`GetCurrentFrameEpoch`, `GetCompletedFrameEpoch`, `IsFrameEpochComplete`,
+///     `IsSlotComplete`) and cached swapchain/state queries are lock-free and safe from any thread.
+///   - Presentation uses `HAL::FWindowSurface`. When the surface reports `Revoking` or `Lost` (including
+///     while idle), the RHI waits GPU idle, destroys its swapchain and native graphics surface, and resets
+///     the `FWindowSurface` lease without requiring another frame or a window-service call.
+///   - During `RequestStop`, new work is rejected and teardown is driven asynchronously on the RHI thread;
+///     `PollStop` remains `Pending` until GPU drain, resource teardown, and surface release complete.
+class IRHI
+{
+protected:
+	virtual ~IRHI() = default;
+
+public:
+	// ── Lifetime & Presentation Surface ────────────────────────────────────────────────────
+
+	/// @brief Initializes the GPU device (headless if `Desc.Surface` is empty; windowed otherwise).
+	///        When initialized with a surface, RHI assumes ownership of `Desc.Surface` and monitors
+	///        its revocation / loss / resize automatically.
+	virtual bool Initialize(FRHIInitDesc&& Desc) = 0;
+
+	/// @brief Shuts down the GPU device, releases all GPU objects, and resets any held `FWindowSurface`.
+	virtual void ShutdownDevice() = 0;
+
+	/// @brief Attaches or replaces the presentation surface on a live device (for example after
+	///        mobile foreground restore or window recreation). Passing an empty surface detaches
+	///        presentation and switches to off-screen mode cleanly.
+	virtual bool AttachSurface(HAL::FWindowSurface&& Surface) = 0;
+
+	/// @brief Explicitly detaches the presentation surface: waits GPU idle, destroys the swapchain
+	///        and native surface object, and resets the `HAL::FWindowSurface` lease.
+	virtual void DetachSurface() = 0;
+
+	/// @brief True when a live presentation surface is currently attached and not revoked/lost.
+	[[nodiscard]] virtual bool HasPresentationSurface() const noexcept = 0;
+
+	/// @brief Requests a swapchain resize to `Width x Height` (0x0 enters minimized/paused present).
+	virtual bool Resize(std::uint32_t Width, std::uint32_t Height) = 0;
+
+	/// @brief Waits until all queued GPU work on every queue has completed.
+	virtual void WaitIdle() = 0;
+
+	// ── Resources ──────────────────────────────────────────────────────────────────────────
+
+	virtual FRHIBufferHandle          CreateBuffer(const FRHIBufferDesc& Desc) = 0;
+	virtual void                      DestroyBuffer(FRHIBufferHandle Buffer) = 0;
+	virtual bool                      UploadBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
+		std::uint64_t DstOffset = 0) = 0;
+	[[nodiscard]] virtual std::uint64_t GetBufferDeviceAddress(FRHIBufferHandle Buffer) const noexcept = 0;
+
+	virtual FRHITextureHandle         CreateTexture(const FRHITextureDesc& Desc) = 0;
+	virtual void                      DestroyTexture(FRHITextureHandle Texture) = 0;
+	virtual bool                      UploadTexture(FRHITextureHandle Texture, std::span<const std::byte> PixelData,
+		const FRHITextureCopyRegion& Region = {}, ERHITextureState FinalState = ERHITextureState::ShaderRead) = 0;
+
+	virtual FRHIPipelineHandle        CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& Desc) = 0;
+	virtual void                      DestroyPipeline(FRHIPipelineHandle Pipeline) = 0;
+	virtual bool                      GenerateTextureMipmaps(FRHITextureHandle Texture,
+		ERHITextureState CurrentState = ERHITextureState::ShaderRead,
+		ERHITextureState FinalState   = ERHITextureState::ShaderRead) = 0;
+
+	[[nodiscard]] virtual std::uint32_t RegisterBindlessTexture(FRHITextureHandle Texture,
+		ERHISamplerType Sampler = ERHISamplerType::LinearRepeat) = 0;
+	virtual void                      UnregisterBindlessTexture(std::uint32_t BindlessIndex) = 0;
+
+	virtual FRHIComputePipelineHandle CreateComputePipeline(const FRHIComputePipelineDesc& Desc) = 0;
+	virtual void                      DestroyComputePipeline(FRHIComputePipelineHandle Pipeline) = 0;
+
+	virtual bool                      ReadbackBuffer(FRHIBufferHandle Buffer, std::span<std::byte> OutData,
+		std::uint64_t SrcOffset = 0) = 0;
+	virtual bool                      ReadbackTexture(FRHITextureHandle Texture, std::uint32_t& OutWidth,
+		std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8,
+		ERHITextureState CurrentState = ERHITextureState::TransferSrc) = 0;
+
+	// ── GPU timestamps ─────────────────────────────────────────────────────────────────────
+
+	[[nodiscard]] virtual double        GetTimestampPeriodNs() const noexcept = 0;
+	[[nodiscard]] virtual std::uint32_t GetMaxTimestampQueriesPerSlot() const noexcept = 0;
+	[[nodiscard]] virtual std::uint32_t ReadFrameTimestamps(std::size_t Slot,
+		std::span<std::uint64_t> OutTicks) const = 0;
+
+	// ── Frame execution / parallel recording ───────────────────────────────────────────────
+
+	virtual void             BeginFrameSlot(std::size_t Slot) = 0;
+	virtual IRHICommandList* AcquireCommandList(std::size_t Slot, std::size_t ParallelWorkerSlot) = 0;
+	virtual bool             SubmitFrameAndPresent(std::size_t Slot,
+		std::span<const FRHICommandListHandle> CommandLists, FRHITextureHandle PresentSrcTexture) = 0;
+
+	// ── Read-only state / validation diagnostics ───────────────────────────────────────────
+
+	[[nodiscard]] virtual bool                    IsInitialized() const noexcept = 0;
+	[[nodiscard]] virtual bool                    IsHeadless() const noexcept = 0;
+	[[nodiscard]] virtual ERHIFormat              GetSwapchainFormat() const noexcept = 0;
+	[[nodiscard]] virtual FRHIExtent2D            GetSwapchainExtent() const noexcept = 0;
+	[[nodiscard]] virtual ERHIFeatureLevel        GetFeatureLevel() const noexcept = 0;
+	[[nodiscard]] virtual const FRHICapabilities& GetCapabilities() const noexcept = 0;
+	[[nodiscard]] virtual FRHINativeVulkanHandles GetNativeVulkanHandles() const noexcept = 0;
+	[[nodiscard]] virtual std::uint64_t           GetValidationErrorCount() const noexcept = 0;
+	[[nodiscard]] virtual std::uint64_t           GetValidationWarningCount() const noexcept = 0;
+	[[nodiscard]] virtual std::uint64_t           GetBlockingUploadCount() const noexcept = 0;
+	[[nodiscard]] virtual std::uint64_t           GetReadbackCount() const noexcept = 0;
+
+	// ── Explicit frame-ordering epochs ─────────────────────────────────────────────────────
+
+	[[nodiscard]] virtual std::uint64_t GetCurrentFrameEpoch() const noexcept = 0;
+	[[nodiscard]] virtual std::uint64_t GetCompletedFrameEpoch() const noexcept = 0;
+	[[nodiscard]] virtual bool          IsFrameEpochComplete(std::uint64_t Epoch) const noexcept = 0;
+	[[nodiscard]] virtual bool          IsSlotComplete(std::size_t Slot) const noexcept = 0;
+	[[nodiscard]] virtual std::size_t   GetFramesInFlight() const noexcept = 0;
+
+	// ── Persistent pipeline cache ──────────────────────────────────────────────────────────
+
+	virtual bool LoadPipelineCacheBytes(std::span<const std::byte> CacheBytes) = 0;
+	virtual bool SavePipelineCacheBytes(std::vector<std::byte>& OutCacheBytes) = 0;
+	virtual void GetPipelineCacheStats(FRHIPipelineCacheStats& OutStats) = 0;
+
+	// ── Dedicated async-compute queue ──────────────────────────────────────────────────────
+
+	virtual bool             SubmitAsyncCompute(FRHICommandListHandle CommandList,
+		std::uint64_t& OutAsyncEpoch) = 0;
+	virtual bool             IsAsyncComputeComplete(std::uint64_t AsyncEpoch) = 0;
+	virtual IRHICommandList* AcquireAsyncComputeCommandList(std::size_t Slot) = 0;
+};
+
+/// @brief Acquires a lifetime-protected lease on the RHI service.
+[[nodiscard]] inline TServiceLease<IRHI> GetRHI(const FServiceRegistry& Services = GetServiceRegistry())
+{
+	return Services.Acquire<IRHI>();
+}
+
+} // namespace Maho
