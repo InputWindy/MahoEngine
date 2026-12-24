@@ -107,11 +107,12 @@ void OnCommand(android_app* app, int32_t command)
     {
     case APP_CMD_INIT_WINDOW: case APP_CMD_CONTENT_RECT_CHANGED: case APP_CMD_WINDOW_RESIZED:
     case APP_CMD_CONFIG_CHANGED: case APP_CMD_GAINED_FOCUS: case APP_CMD_LOST_FOCUS:
-    case APP_CMD_PAUSE: case APP_CMD_RESUME: case APP_CMD_STOP:
+    case APP_CMD_START: case APP_CMD_PAUSE: case APP_CMD_RESUME: case APP_CMD_STOP:
     {
         const auto state = life.Snapshot();
         Maho::HAL::Detail::UpdateAndroidWindow(host.Windows.get(), state.HasWindow ? app->window : nullptr,
-            state.Focused && state.Resumed, app->config, command == APP_CMD_INIT_WINDOW);
+            state.Focused && state.Resumed, app->config, command == APP_CMD_INIT_WINDOW,
+            !state.Started, state.Resumed);
         break;
     }
     }

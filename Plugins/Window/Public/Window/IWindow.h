@@ -41,6 +41,8 @@ public:
     // and metrics but no native handle, pump thread, or synthetic events.
     virtual bool Open(std::error_code& ec) = 0;
     [[nodiscard]] virtual HAL::FWindowId CreateWindow(const FWindowDesc& desc, std::error_code& ec) = 0;
+    // A surface still owned by an RHI consumer starts withdrawal and
+    // returns operation_in_progress. Retry after release, continuing to pump.
     virtual bool DestroyWindow(HAL::FWindowId id, std::error_code& ec) = 0;
     virtual bool SetMainWindow(HAL::FWindowId id, std::error_code& ec) = 0;
     virtual bool GetWindows(std::vector<FWindowState>& out, std::error_code& ec) const = 0;
@@ -76,6 +78,11 @@ public:
     // Synchronous on the native owner thread. No retention, waits, re-entry,
     // exceptions, mutation of the host view or direct platform calls.
     virtual bool WithWindow(HAL::FWindowId id, const HAL::FWindowVisitor& visitor, std::error_code& ec) = 0;
+
+    // Acquire on the window driver thread into an empty output. One owner
+    // per native window. The independent Core lease can move to a rendering
+    // thread and survives return of the service. See HAL::FWindowSurface.
+    virtual bool AcquireSurface(HAL::FWindowId id, HAL::FWindowSurface& out, std::error_code& ec) = 0;
 };
 
 [[nodiscard]] inline TServiceLease<IWindow> GetWindow(const FServiceRegistry& services = GetServiceRegistry())

@@ -141,6 +141,11 @@ public:
             java.Env->CallVoidMethod(java.Object, unbind, Route);
     }
 
+    bool AcquireSurface(FWindowId id, FWindowSurface& out, std::error_code& ec) override
+    {
+        return Source.AcquireSurface(EWindowPlatform::Android, id, nullptr, out, ec);
+    }
+
     bool WithWindow(FWindowId id, const FWindowVisitor& visitor, std::error_code& ec) override
     {
         return Source.Visit(EWindowPlatform::Android, id, visitor, ec);
@@ -375,7 +380,7 @@ FAndroidWindowSource* AndroidSource() noexcept { return Current; }
 void BindAndroidWindowSource(FAndroidWindowSource* source) noexcept { Current = source; }
 
 void UpdateAndroidWindow(FAndroidWindowSource* source, ANativeWindow* window, bool focused,
-                         AConfiguration* configuration, bool replace) noexcept
+                         AConfiguration* configuration, bool replace, bool background, bool active) noexcept
 {
     if (!source) return;
     if (!focused || !window || replace)
@@ -405,7 +410,7 @@ void UpdateAndroidWindow(FAndroidWindowSource* source, ANativeWindow* window, bo
         m.Height = static_cast<int>(std::lround(m.PixelHeight / m.Scale));
         m.Focused = focused;
     }
-    source->Update(window, nullptr, m, replace);
+    source->Update(window, nullptr, m, replace, background, active);
 }
 
 void StopAndroidWindow(FAndroidWindowSource* source) noexcept

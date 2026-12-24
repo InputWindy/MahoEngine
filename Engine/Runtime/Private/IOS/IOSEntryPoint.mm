@@ -36,12 +36,18 @@ FWindowMetrics Measure(UIWindow* window)
             insets.top, insets.left, insets.bottom, insets.right};
 }
 
+void UpdateWindowState(UIWindow* window)
+{
+    const auto state = Life().Snapshot();
+    Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)window, state.Active, !state.Foreground);
+}
+
 void UpdateMetrics(UIWindow* window)
 {
     if (window && window == CurrentWindow)
     {
         Life().Resize(Measure(window));
-        Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)window, Life().Snapshot().Active);
+        UpdateWindowState(window);
     }
 }
 
@@ -225,7 +231,7 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
     CurrentWindow = window;
     NSData* data = ReadState(session.stateRestorationActivity);
     Life().Connect(Measure(window), {static_cast<const std::byte*>(data.bytes), data.length});
-    Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)window, Life().Snapshot().Active);
+    UpdateWindowState(window);
 }
 
 - (BOOL)ownsScene:(UIScene*)scene
@@ -237,7 +243,10 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
 - (void)sceneWillEnterForeground:(UIScene*)scene
 {
     if ([self ownsScene:scene])
+    {
         Life().Notify(EEventType::Foreground);
+        UpdateWindowState(self.window);
+    }
 }
 - (void)sceneDidBecomeActive:(UIScene*)scene
 {
@@ -245,7 +254,7 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
     {
         UpdateMetrics(self.window);
         Life().Notify(EEventType::Active);
-        Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)self.window, true);
+        UpdateWindowState(self.window);
     }
 }
 - (void)sceneWillResignActive:(UIScene*)scene
@@ -253,7 +262,7 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
     if ([self ownsScene:scene])
     {
         Life().Notify(EEventType::Inactive);
-        Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)self.window, false);
+        UpdateWindowState(self.window);
     }
 }
 - (void)sceneDidEnterBackground:(UIScene*)scene
@@ -261,7 +270,9 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
     if ([self ownsScene:scene])
     {
         Life().Notify(EEventType::Background);
-        Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)self.window, false);
+        // After RequestExit the lifecycle snapshot stops changing, but
+        // UIKit still needs us to retire outstanding presentation access.
+        Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)self.window, false, true);
     }
 }
 - (void)sceneDidDisconnect:(UIScene*)scene
@@ -269,7 +280,7 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
     // UIKit may already have detached the window from its UIWindowScene.
     if (self.window && self.window == CurrentWindow)
     {
-        Maho::HAL::Detail::UpdateIOSWindow(nullptr, false);
+        Maho::HAL::Detail::UpdateIOSWindow(nullptr, false, true);
         CurrentWindow = nil;
         Life().Notify(EEventType::WindowDestroyed);
     }

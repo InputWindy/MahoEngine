@@ -33,11 +33,15 @@ public:
 
     // One platform producer; retire the old surface before handing control
     // back to the OS. A synchronous visitor may still hold its short borrow.
-    void Update(void* window, void* view, FWindowMetrics metrics, bool replace = false) noexcept
+    void Update(void* window, void* view, FWindowMetrics metrics, bool replace = false,
+                bool background = false, bool active = true, bool visible = true) noexcept
     {
         std::unique_lock lock(Mutex);
         if (Id && (replace || Window != window || View != view))
         {
+            // Seal access before notifying consumers. The OS may be waiting
+            // for this call, so drain independently of event delivery.
+            const auto surface = Sink ? Sink->Surfaces.Lost(Id) : nullptr;
             if (!Stopped)
                 Publish(EWindowEvent::Destroyed);
             ++Session;
@@ -45,16 +49,31 @@ public:
             Window = View = nullptr;
             lock.unlock();
             { std::lock_guard drain(Borrow); }
+            if (surface) surface->WaitForReturn();
             lock.lock();
         }
-        if (!window || Stopped)
+        if (!window) return;
+        if (Stopped)
+        {
+            // RequestExit starts withdrawal on either thread. A later
+            // iOS background notification still needs the owner's return.
+            if (background && AppleLayer && Id && Sink)
+            {
+                const auto surface = Sink->Surfaces.Suspend(Id);
+                lock.unlock();
+                if (surface) surface->WaitForReturn();
+            }
             return;
+        }
         const auto previous = Metrics;
         Window = window;
         View = view;
         if (PixelInsets)
             ApplyInsets(metrics);
         Metrics = metrics;
+        Background = background;
+        Active = active;
+        Visible = visible;
         if (!Id)
         {
             static std::atomic<FWindowId> next{0};
@@ -64,6 +83,7 @@ public:
             return;
         }
         Metrics.Generation = Generation;
+        RefreshSurface();
         if (previous.SafeLeft != metrics.SafeLeft || previous.SafeTop != metrics.SafeTop ||
             previous.SafeRight != metrics.SafeRight || previous.SafeBottom != metrics.SafeBottom ||
             previous.Width != metrics.Width || previous.Height != metrics.Height ||
@@ -72,6 +92,12 @@ public:
             Publish(EWindowEvent::Resized);
         if (previous.Focused != metrics.Focused)
             Publish(metrics.Focused ? EWindowEvent::FocusGained : EWindowEvent::FocusLost);
+        if (Background && AppleLayer && Sink)
+        {
+            const auto surface = Sink->Surfaces.Suspend(Id);
+            lock.unlock();
+            if (surface) surface->WaitForReturn();
+        }
     }
 
     // Android layout and surface notifications may arrive in either order.
@@ -84,6 +110,7 @@ public:
         if (!Id) return;
         const auto previous = Metrics;
         ApplyInsets(Metrics);
+        RefreshSurface();
         if (previous.SafeLeft != Metrics.SafeLeft || previous.SafeTop != Metrics.SafeTop ||
             previous.SafeRight != Metrics.SafeRight || previous.SafeBottom != Metrics.SafeBottom)
             Publish(EWindowEvent::Resized);
@@ -111,7 +138,12 @@ public:
     {
         std::lock_guard lock(Mutex);
         if (!std::exchange(Stopped, true))
+        {
+            // RequestExit can run on the consumer. It only starts withdrawal.
+            // The actual OS window removal still drains any outstanding use.
+            if (Sink && Id) Sink->Surfaces.Retire(Id);
             Publish(EWindowEvent::Quit);
+        }
         Ready.notify_one();
     }
 
@@ -151,6 +183,22 @@ public:
         return true;
     }
 
+    bool AcquireSurface(EWindowPlatform platform, FWindowId id, void* layer,
+                        FWindowSurface& out, std::error_code& ec)
+    {
+        std::lock_guard lock(Mutex);
+        if (!Sink || Stopped || !Id || Id != id)
+            return Fail(ec, std::errc::no_such_file_or_directory);
+        if (Background)
+            return Fail(ec, std::errc::resource_unavailable_try_again);
+        const bool apple = platform == EWindowPlatform::IOS;
+        FNativeWindow native{platform, apple ? nullptr : Window, nullptr, nullptr, Generation, layer};
+        if (!Sink->Surfaces.Acquire(id, native, Metrics, Visible, false, Background, out, ec, Active))
+            return false;
+        AppleLayer = apple;
+        return true;
+    }
+
     bool Visit(EWindowPlatform platform, FWindowId id, const FWindowVisitor& visitor, std::error_code& ec)
     {
         std::lock_guard borrow(Borrow);
@@ -164,6 +212,13 @@ public:
     }
 
 private:
+    bool Visible = true, Background = false, Active = true, AppleLayer = false;
+    void RefreshSurface() noexcept
+    {
+        if (Sink && Id)
+            Sink->Surfaces.Update(Id, Metrics, Visible, false, Background, Active);
+    }
+
     struct FInsets { int Left, Top, Right, Bottom; };
     std::optional<FInsets> PixelInsets;
 

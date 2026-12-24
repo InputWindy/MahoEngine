@@ -32,8 +32,20 @@ public:
         return false;
     }
     bool IsStopping() const noexcept { return Stopping.load(); }
-    void Stop() noexcept { Stopping.store(true); }
-    bool Drained() const noexcept { return Server.IsIdle(); }
+    void Stop() noexcept
+    {
+        Stopping.store(true);
+        // Seal immediately, even if the native owner is inside a modal
+        // message loop. Retirement owns all subsequent calls once published.
+        std::lock_guard lock(Gate);
+        if (Opened && !Retired.load()) (void)System.RequestSurfaceStop();
+    }
+
+    bool Drained() noexcept
+    {
+        if (Dedicated) return Server.IsIdle();
+        return !Opened || System.RequestSurfaceStop();
+    }
 
     // Called by the module manager only after stop and all service returns.
     void Shutdown()
@@ -193,6 +205,15 @@ private:
             std::lock_guard lock(Gate);
             Fault = ec ? ec : std::make_error_code(std::errc::operation_canceled);
             Retired.store(true);
+        }
+        // Keep the native owner dispatching until the rendering owner
+        // releases its last platform reference. In particular a Win32
+        // swapchain teardown may itself send synchronous window messages.
+        while (!System.RequestSurfaceStop())
+        {
+            try { (void)System.Pump(milliseconds(4), ec); }
+            catch (...) {}
+            std::this_thread::sleep_for(milliseconds(1));
         }
         System.Close();
     }

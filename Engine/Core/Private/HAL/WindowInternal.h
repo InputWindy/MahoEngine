@@ -1,5 +1,6 @@
 #pragma once
 #include <Core/HAL/Window.h>
+#include "WindowSurface.h"
 #include <algorithm>
 #include <deque>
 #include <memory>
@@ -19,6 +20,7 @@ inline bool Fail(std::error_code& ec, std::errc reason) noexcept
 class FWindowEvents
 {
 public:
+    FSurfaceRegistry Surfaces;
     void Push(FWindowEvent event) noexcept;
     void Resync() noexcept;
     bool Poll(FWindowEvent& out) noexcept;
@@ -54,6 +56,8 @@ private:
 
 inline void FWindowEvents::Push(FWindowEvent event) noexcept
 {
+    if (event.Type == EWindowEvent::Destroyed)
+        Surfaces.Lost(event.Window);
     std::lock_guard lock(Mutex);
     if (QuitAt)
         return;
@@ -149,6 +153,7 @@ public:
     virtual bool SetTextInput(FWindowId id, const FTextInputState* state, std::error_code& ec) = 0;
     virtual bool SetCursorOptions(FWindowId id, FCursorOptions options, std::error_code& ec) = 0;
     virtual bool GetMetrics(FWindowId id, FWindowMetrics& out, std::error_code& ec) = 0;
+    virtual bool AcquireSurface(FWindowId id, FWindowSurface& out, std::error_code& ec) = 0;
     virtual bool WithWindow(FWindowId id, const FWindowVisitor& visitor, std::error_code& ec) = 0;
     virtual bool Pump(std::chrono::milliseconds timeout, std::error_code& ec) = 0;
     virtual bool Wake(std::error_code& ec) noexcept = 0;

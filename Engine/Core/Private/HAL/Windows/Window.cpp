@@ -275,7 +275,24 @@ struct FWindow
     {
         auto event = Event(type);
         if (Metrics(event.Metrics))
+        {
+            UpdateSurface(event.Metrics);
             Events.Push(std::move(event));
+        }
+        else
+            Events.Resync();
+    }
+
+    void UpdateSurface(const FWindowMetrics& metrics) const noexcept
+    {
+        Events.Surfaces.Update(Id, metrics, ::IsWindowVisible(Hwnd) != FALSE, ::IsIconic(Hwnd) != FALSE, false);
+    }
+
+    void RefreshSurface() const noexcept
+    {
+        FWindowMetrics metrics;
+        if (Metrics(metrics))
+            UpdateSurface(metrics);
         else
             Events.Resync();
     }
@@ -743,6 +760,7 @@ LRESULT FWindow::Message(UINT message, WPARAM wp, LPARAM lp)
     const HWND hwnd = Hwnd;
     if (message == WM_DESTROY)
     {
+        Events.Surfaces.Lost(Id);
         ::DragAcceptFiles(hwnd, FALSE);
         EndComposition(true);
         LosePointer();
@@ -777,6 +795,13 @@ LRESULT FWindow::Message(UINT message, WPARAM wp, LPARAM lp)
         PositionCandidate();
         PublishMetrics(EWindowEvent::Resized);
         return 0;
+    case WM_WINDOWPOSCHANGED:
+        // A show/hide without a size change need not send WM_SIZE. Let
+        // DefWindowProc deliver any associated WM_MOVE and WM_SIZE too.
+        if (const auto* position = reinterpret_cast<const WINDOWPOS*>(lp);
+            position && (position->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
+            RefreshSurface();
+        break;
     case WM_MOVE:
         if (Cursor.Confine && !UpdateClip())
             LosePointer();
@@ -801,6 +826,8 @@ LRESULT FWindow::Message(UINT message, WPARAM wp, LPARAM lp)
             if ((Fullscreen && !MonitorBounds(hwnd, rect)) || !ApplyBounds(hwnd, rect))
                 Events.Resync();
         }
+        // A backing-scale change can preserve the same client pixel extent.
+        RefreshSurface();
         return 0;
     case WM_CANCELMODE:
         LosePointer();
@@ -1236,6 +1263,20 @@ public:
             return false;
         visitor({EWindowPlatform::Windows, window->Hwnd, Instance, nullptr, id});
         return true;
+    }
+
+    bool AcquireSurface(FWindowId id, FWindowSurface& out, std::error_code& ec) override
+    {
+        const auto* window = Find(id, ec);
+        if (!window)
+            return false;
+        const FDpiScope dpi;
+        FWindowMetrics metrics;
+        if (!window->Metrics(metrics))
+            return SystemFailure(ec);
+        const FNativeWindow native{EWindowPlatform::Windows, window->Hwnd, Instance, nullptr, id};
+        return Events.Surfaces.Acquire(id, native, metrics, ::IsWindowVisible(window->Hwnd) != FALSE,
+                                      ::IsIconic(window->Hwnd) != FALSE, false, out, ec);
     }
 
     bool Pump(std::chrono::milliseconds timeout, std::error_code& ec) override

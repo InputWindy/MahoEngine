@@ -4,7 +4,7 @@ Window 和 Input 是两个可独立选用的通用应用插件。桌面与移动
 
 | 逻辑模块 | 公共接口 | 默认构建目标 | 使用场景 |
 |---|---|---|---|
-| Window | [IWindow](../Plugins/Window/Public/Window/IWindow.h) | `MahoWindow` | 多窗口、系统事件、关闭请求、光标和文本输入 |
+| Window | [IWindow](../Plugins/Window/Public/Window/IWindow.h) | `MahoWindow` | 多窗口、系统事件、关闭请求、光标、文本输入和呈现表面 |
 | Input | [IInputFrames](../Plugins/Input/Public/Input/IInputFrames.h)、[IInputService](../Plugins/Input/Public/Input/IInput.h) | `MahoInput` | 帧快照、多消费者、动作映射和离线回放 |
 
 两者均可单独安装，无其他必需插件。项目只链接接口，按[模块与服务](Modules.md)选择实现。只做离线输入求值时，两行均可省略 Window。
@@ -57,6 +57,10 @@ bool Sample(std::uint64_t number, float dt, std::vector<Maho::HAL::FWindowEvent>
 
 `FRawKeySample` 的键码由宿主约定，同一键码取第一个样本。将手柄摇杆等映射为动作时，给它分配独立键码和 `FInputValue{X,Y,Z}`，明确提供 `bDown`。零向量且 `bDown=true` 会按数字键按下处理。`Tick` 使用宿主提供的时间步，非正或非有限时间步只处理边沿。详见[动作测试](../Tests/Integration/InputTests.cpp)。
 
+## 跨帧呈现
+
+`IWindow::AcquireSurface` 把指定窗口的可移动呈现凭证交给一个使用方。桌面窗口带凭证销毁时先撤销，返回 `operation_in_progress`，待归还后重试。移动端由宿主驱动撤销。窗口独立使用、强制失效、后台处理及停机顺序见[窗口呈现表面](WindowSurface.md)。接口变更后宿主、插件和替代实现须一起重新构建。
+
 ## 线程和寿命
 
 - 在模块启动线程串行驱动 Window，只有主窗口缓存查询可跨线程。引擎下优先通过 [FThreadedServer](Async.md) 持续分派消息，HAL 要求应用线程时回到入口线程驱动。独立 Core 宿主不具备 Async 时直接在安装线程分派。专用模式下 `PollEvents` 不等待模态拖动。显式窗口命令及 `WithWindow` 为同步操作，可能等待消息线程。系统模态分派尚未结束时，停机可保持 `Pending`。
@@ -68,21 +72,23 @@ bool Sample(std::uint64_t number, float dt, std::vector<Maho::HAL::FWindowEvent>
 
 沿用 Maho2 固定版本 [Platform](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/Platform) 的窗口管理、相对位移和 16 帧历史，以及 [Input](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/Input) 的映射规则，保留 [MIT 归属](../LICENSE.Maho2.txt)。使用独立的三个浮点输入分量，避免要求项目安装 Math。迁移中修复了释放帧经正下限限幅后产生非零值、消费键缺样时漏出释放动作、有限大值平方溢出三种情况。
 
-- 桌面测试覆盖 [Window 单独使用](../Tests/Integration/WindowTests.cpp)、[动作](../Tests/Integration/InputTests.cpp)、[帧、回放与回滚](../Tests/Integration/InputFramesTests.cpp)和[引擎联动](../Tests/Integration/WindowInputTests.cpp)。可运行 `ctest --preset windows-development -R '^Integration[.](Window|WindowInput|Input|InputFrames)$' --output-on-failure`，Shipping 换用对应预设。
-- [移动端联动测试](../Tests/E2E/WindowInput/Main.cpp)通过独立构建目录和 `MAHO_APPLICATION_DIR=Tests/E2E/WindowInput` 选用。Android 模拟器指定 `ANDROID_ABI=x86_64` 并构建 `WindowInputDevice_apk`。成功时日志包含 `WindowInputDevice hosted frame passed` 和 `MahoMain exit=0`。测试只验证宿主窗口、借用、设备读取及输入帧流转，硬件覆盖见 [HAL 验收](HAL-WindowInput.md)。
+- 桌面测试覆盖 [Window 单独使用](../Tests/Integration/WindowTests.cpp)、[表面撤销与退出](../Tests/Integration/WindowSurfaceTests.cpp)、[动作](../Tests/Integration/InputTests.cpp)、[帧、回放与回滚](../Tests/Integration/InputFramesTests.cpp)和[引擎联动](../Tests/Integration/WindowInputTests.cpp)。可运行 `ctest --preset windows-development -R '^Integration[.](Window|WindowSurface|WindowInput|Input|InputFrames)$' --output-on-failure`，Shipping 换用对应预设。
+- [移动端联动测试](../Tests/E2E/WindowInput/Main.cpp)通过独立构建目录和 `MAHO_APPLICATION_DIR=Tests/E2E/WindowInput` 选用。Android 模拟器指定 `ANDROID_ABI=x86_64` 并构建 `WindowInputDevice_apk`。成功时日志包含 `WindowInputDevice hosted frame passed` 和 `MahoMain exit=0`。测试验证宿主窗口、短借、呈现凭证、设备读取及输入帧流转，硬件覆盖见 [HAL 验收](HAL-WindowInput.md)。
 
-## 冻结基线 · 2026-12-24
+## 当前冻结基线 · 2026-12-24
 
-两个插件的公共接口、逻辑模块名、默认实现、依赖与构建接入已冻结。项目仍可按同一契约替换实现。维护范围见[协作准则](../AGENTS.md)，底层平台适配见 [Engine 冻结记录](EngineAcceptance.md)。
+Window 已将[呈现表面](WindowSurface.md)纳入冻结范围。Input 继续沿用原清单。接口、逻辑模块名、默认实现、依赖和构建接入均已冻结，项目仍可按同一契约替换实现。维护范围见[协作准则](../AGENTS.md)，底层适配见 [Engine 冻结记录](EngineAcceptance.md)。
 
 | 目录 | 文件数 | 清单 SHA-256 |
 |---|---:|---|
-| `Plugins/Window/` | 4 | `0a7cbc606dff1f3240b727a5261ccc1da1128577bf3eea50fc3ef8a94ba495f4` |
+| `Plugins/Window/` | 4 | `54caf21ff7faab2bb1ea9574705d443a879f95dd51620d7858fcd9e8362d3832` |
 | `Plugins/Input/` | 5 | `b6d5528752cda5c90feee8d84df1e8e6a13b2f63e836b062d105a4c92b6ac289` |
 
 每份清单覆盖对应目录的全部文件。文本统一为 UTF-8 无 BOM 和 LF，按使用 `/` 的仓库相对路径逐字符升序排列。每行写文件的小写 SHA-256、两个空格、路径和 LF。
 
-## 迁移验收 · 2026-12-24
+本次 Windows 两套配置各通过 42/42，专项和其他平台见[呈现表面验收](WindowSurface.md#验证)。提交 `86720ea` 的 Window 原清单为 4 个文件，SHA-256 为 `0a7cbc606dff1f3240b727a5261ccc1da1128577bf3eea50fc3ef8a94ba495f4`。
+
+## 原迁移验收 · 86720ea · 2026-12-24
 
 | 目标 | 结果 | 范围 |
 |---|---|---|

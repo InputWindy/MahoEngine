@@ -5,6 +5,8 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <GameController/GameController.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
+#import <QuartzCore/QuartzCore.h>
+#import <QuartzCore/CAMetalLayer.h>
 
 #include <cmath>
 #include <iterator>
@@ -71,6 +73,11 @@ FWindowMetrics Metrics(NSWindow* window, FWindowId identity)
             safe.left, safe.top, safe.right, safe.bottom};
 }
 
+bool Visible(NSWindow* window)
+{
+    return window.isVisible && !NSApp.isHidden;
+}
+
 NSString* TitleString(std::string_view title)
 {
     return title.empty() ? @"" : [[NSString alloc] initWithBytes:title.data()
@@ -83,6 +90,7 @@ constexpr short WakeSubtype = 0x4D48;
 constexpr NSInteger WakeCookie = 0x4D41484F;
 NSUInteger SourceGeneration = 0;
 std::uint64_t NextTouch = 0; // AppKit main thread only, shared by pens and trackpads
+bool ClosedWindowsPending = false; // one source, AppKit main thread only
 
 bool PostWake(NSApplication* app)
 {
@@ -96,7 +104,10 @@ bool PostWake(NSApplication* app)
 }
 } // namespace
 
+@class MahoHALContentView;
+
 @interface MahoHALWindow : NSWindow
+@property(nonatomic, strong) MahoHALContentView* closedView;
 @property(nonatomic) BOOL coversScreen;
 @property(nonatomic) NSWindowStyleMask savedStyle;
 @property(nonatomic) NSRect savedFrame;
@@ -136,6 +147,9 @@ bool PostWake(NSApplication* app)
     NSMutableDictionary<id, MahoHALContact*>* _touches;
     NSMutableDictionary<NSNumber*, MahoHALContact*>* _tablets;
 }
+@property(nonatomic, strong) CAMetalLayer* mahoMetalLayer;
+- (void)syncPresentation:(const FWindowMetrics&)metrics;
+- (void)refreshPresentation:(NSNotification*)notification;
 - (void)attach:(FWindowEvents*)events identity:(FWindowId)identity;
 - (void)detach;
 - (void)releaseCursor;
@@ -295,9 +309,13 @@ bool PostWake(NSApplication* app)
         name:NSApplicationDidBecomeActiveNotification object:NSApp];
     [center addObserver:self selector:@selector(refreshFocus:)
         name:NSApplicationDidResignActiveNotification object:NSApp];
+    [center addObserver:self selector:@selector(refreshPresentation:)
+        name:NSApplicationDidHideNotification object:NSApp];
+    [center addObserver:self selector:@selector(refreshPresentation:)
+        name:NSApplicationDidUnhideNotification object:NSApp];
 }
 
-- (void)detach
+- (void)detachInput
 {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [self unregisterDraggedTypes];
@@ -307,6 +325,40 @@ bool PostWake(NSApplication* app)
     _events = nullptr;
     [self.inputContext discardMarkedText];
 }
+
+- (void)detach
+{
+    if (_events)
+        [self detachInput];
+    [_mahoMetalLayer removeFromSuperlayer];
+    _mahoMetalLayer = nil;
+}
+
+// The backing layer and all input responders remain AppKit's. Only the
+// presentation sublayer is lent to the graphics backend.
+- (void)syncPresentation:(const FWindowMetrics&)metrics
+{
+    if (!_events || !_mahoMetalLayer || !self.window)
+        return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (_mahoMetalLayer.superlayer != self.layer)
+        [self.layer insertSublayer:_mahoMetalLayer atIndex:0];
+    _mahoMetalLayer.frame = self.bounds;
+    _mahoMetalLayer.contentsScale = metrics.Scale;
+    if (metrics.PixelWidth > 0 && metrics.PixelHeight > 0)
+        _mahoMetalLayer.drawableSize = CGSizeMake(metrics.PixelWidth, metrics.PixelHeight);
+    [CATransaction commit];
+    _events->Surfaces.Update(_identity, metrics, Visible(self.window), self.window.isMiniaturized, false);
+}
+- (void)refreshPresentation:(NSNotification*)notification
+{
+    if (_mahoMetalLayer && self.window)
+        [self syncPresentation:Metrics(self.window, _identity)];
+}
+- (void)windowDidMiniaturize:(NSNotification*)note { [self refreshPresentation:note]; }
+- (void)windowDidDeminiaturize:(NSNotification*)note { [self refreshPresentation:note]; }
+- (void)windowDidChangeOcclusionState:(NSNotification*)note { [self refreshPresentation:note]; }
 
 - (BOOL)setEditorState:(const FTextInputState*)state
 {
@@ -351,12 +403,33 @@ bool PostWake(NSApplication* app)
     return NO;
 }
 
+// A direct -close bypasses windowShouldClose:. HAL's own CloseWindow
+// clears the delegate first, so only an external close reaches here.
+- (void)windowWillClose:(NSNotification*)note
+{
+    MahoHALWindow* window = note.object;
+    if (!_events || window.delegate != self)
+        return;
+    // Keep the existing view and layer alive if AppKit drops its hierarchy.
+    // Do not wait for a renderer or allocate a retirement list here.
+    window.closedView = self;
+    ClosedWindowsPending = true;
+    FWindowEvents* events = std::exchange(_events, nullptr);
+    events->Push({EWindowEvent::Destroyed, _identity}); // seals the lease before publishing
+    window.delegate = nil;
+    [self detachInput];
+}
+
 - (void)windowDidResize:(NSNotification*)notification
 {
     if (_cursor.Confine && ![self centerPointer])
         [self releaseCursor];
     if (_events)
-        _events->Push({EWindowEvent::Resized, _identity, Metrics(self.window, _identity)});
+    {
+        const auto metrics = Metrics(self.window, _identity);
+        [self syncPresentation:metrics];
+        _events->Push({EWindowEvent::Resized, _identity, metrics});
+    }
 }
 - (void)windowDidMove:(NSNotification*)notification
 {
@@ -368,6 +441,7 @@ bool PostWake(NSApplication* app)
 - (void)refreshFocus:(NSNotification*)notification
 {
     const FWindowMetrics metrics = Metrics(self.window, _identity);
+    [self syncPresentation:metrics];
     if (!_events || metrics.Focused == _focused)
         return;
     _focused = metrics.Focused;
@@ -892,6 +966,13 @@ namespace
 {
 void CloseWindow(NSWindow* window)
 {
+    MahoHALWindow* host = (MahoHALWindow*)window;
+    if (host.closedView)
+    {
+        [host.closedView detach];
+        host.closedView = nil;
+        return;
+    }
     window.delegate = nil;
     [(MahoHALContentView*)window.contentView detach];
     [window close];
@@ -917,6 +998,7 @@ public:
             for (NSWindow* window in Windows.objectEnumerator)
                 CloseWindow(window);
             [Windows removeAllObjects];
+            ClosedWindowsPending = false;
         }
     }
 
@@ -1002,6 +1084,7 @@ public:
             if (((MahoHALWindow*)window).coversScreen)
                 return Fail(ec, std::errc::device_or_resource_busy);
             [window setContentSize:NSMakeSize(width, height)];
+            [(MahoHALContentView*)window.contentView refreshPresentation:nil];
             return true;
         }
     }
@@ -1057,6 +1140,7 @@ public:
                 [window makeKeyAndOrderFront:nil];
             else
                 [window orderOut:nil];
+            [(MahoHALContentView*)window.contentView refreshPresentation:nil];
             return true;
         }
     }
@@ -1093,6 +1177,7 @@ public:
                 [window setFrame:window.savedFrame display:window.isVisible];
             }
             [window makeFirstResponder:responder];
+            [(MahoHALContentView*)window.contentView refreshPresentation:nil];
             return true;
         }
     }
@@ -1126,6 +1211,37 @@ public:
             if (!window)
                 return false;
             out = Metrics(window, identity);
+            return true;
+        }
+    }
+
+    bool AcquireSurface(FWindowId identity, FWindowSurface& out, std::error_code& ec) override
+    {
+        @autoreleasepool {
+            if (![NSThread isMainThread])
+                return Fail(ec, std::errc::operation_not_permitted);
+            NSWindow* window = Find(identity, ec);
+            if (!window)
+                return false;
+            MahoHALContentView* view = (MahoHALContentView*)window.contentView;
+            if (!view || view.window != window)
+                return Fail(ec, std::errc::no_such_device);
+            view.wantsLayer = YES;
+            CAMetalLayer* layer = view.mahoMetalLayer;
+            if (!layer)
+                layer = [CAMetalLayer layer];
+            if (!view.layer || !layer)
+                return Fail(ec, std::errc::resource_unavailable_try_again);
+            const auto metrics = Metrics(window, identity);
+            const FNativeWindow native{EWindowPlatform::MacOS, nullptr, nullptr, nullptr,
+                                       identity, (__bridge void*)layer};
+            FWindowSurface lease;
+            if (!Events.Surfaces.Acquire(identity, native, metrics, Visible(window),
+                                         window.isMiniaturized, false, lease, ec))
+                return false;
+            view.mahoMetalLayer = layer;
+            [view syncPresentation:metrics];
+            out = std::move(lease);
             return true;
         }
     }
@@ -1171,6 +1287,7 @@ public:
                 until = NSDate.distantPast;
             }
             [App updateWindows];
+            ReapClosedWindows();
             return true;
         }
     }
@@ -1188,11 +1305,36 @@ public:
     }
 
 private:
+    void ReapClosedWindows()
+    {
+        if (!ClosedWindowsPending)
+            return;
+        ClosedWindowsPending = false;
+        for (NSNumber* key in Windows.allKeys)
+        {
+            MahoHALWindow* window = (MahoHALWindow*)Windows[key];
+            if (!window.closedView)
+                continue;
+            const auto identity = key.unsignedLongLongValue;
+            if (!Events.Surfaces.Retire(identity))
+            {
+                ClosedWindowsPending = true;
+                continue;
+            }
+            Events.Surfaces.Lost(identity);
+            [Windows removeObjectForKey:key];
+            CloseWindow(window);
+        }
+    }
+
     NSWindow* Find(FWindowId identity, std::error_code& ec) const
     {
-        NSWindow* window = Windows[@(identity)];
-        if (!window)
+        MahoHALWindow* window = (MahoHALWindow*)Windows[@(identity)];
+        if (!window || window.closedView)
+        {
             Fail(ec, std::errc::no_such_file_or_directory);
+            return nil;
+        }
         return window;
     }
 

@@ -25,6 +25,7 @@ add_library(MahoCore ${_kind}
     Private/HAL/Process.cpp
     Private/HAL/Thread.cpp
     Private/HAL/Window.cpp
+    Private/HAL/WindowSurface.cpp
     Private/Memory/Memory.cpp
     "${_allocator}"
     Private/Module/Module.cpp
@@ -43,7 +44,7 @@ elseif(APPLE)
     target_sources(MahoCore PRIVATE Private/HAL/Apple/Paths.mm Private/HAL/Apple/System.cpp)
     target_sources(MahoCore PRIVATE Private/HAL/Apple/Input.mm)
     set_source_files_properties(Private/HAL/Apple/Input.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(MahoCore PRIVATE "-framework Foundation" "-framework GameController" "-framework CoreHaptics")
+    target_link_libraries(MahoCore PRIVATE "-framework Foundation" "-framework QuartzCore" "-framework GameController" "-framework CoreHaptics")
     if(MAHO_MOBILE)
         target_sources(MahoCore PRIVATE Private/HAL/Apple/IOSWindow.mm)
         set_source_files_properties(Private/HAL/Apple/IOSWindow.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")

@@ -139,12 +139,19 @@ bool FWindowSystem::Open(std::error_code& ec)
     return ok;
 }
 
+bool FWindowSystem::RequestSurfaceStop() noexcept
+{
+    return !Impl || Impl->Events.Surfaces.Stop();
+}
+
 void FWindowSystem::Close() noexcept
 {
     if (!Impl)
         return;
     if (Impl->Owner != std::this_thread::get_id() || Impl->Busy)
         ReportFatal("FWindowSystem must close outside native dispatch on its owner thread");
+    if (!RequestSurfaceStop())
+        ReportFatal("Window surfaces must be returned before closing the event source");
     delete std::exchange(Impl, nullptr);
     InUse.clear();
 }
@@ -166,7 +173,14 @@ FWindowId FWindowSystem::Create(const FWindowDesc& desc, std::error_code& ec)
 bool FWindowSystem::Destroy(FWindowId id, std::error_code& ec)
 {
     return FImpl::Call(Impl, ec, [&](auto& driver) {
-        return id ? driver.Destroy(id, ec) : Detail::Fail(ec, std::errc::invalid_argument);
+        if (!id) return Detail::Fail(ec, std::errc::invalid_argument);
+#if !MAHO_PLATFORM_ANDROID && !MAHO_PLATFORM_IOS
+        if (!Impl->Events.Surfaces.Retire(id))
+            return Detail::Fail(ec, std::errc::operation_in_progress);
+#endif
+        if (!driver.Destroy(id, ec)) return false;
+        Impl->Events.Surfaces.Lost(id);
+        return true;
     });
 }
 
@@ -236,6 +250,15 @@ bool FWindowSystem::GetMetrics(FWindowId id, FWindowMetrics& out, std::error_cod
 {
     return FImpl::Call(Impl, ec, [&](auto& driver) {
         return id ? driver.GetMetrics(id, out, ec) : Detail::Fail(ec, std::errc::invalid_argument);
+    });
+}
+
+bool FWindowSystem::AcquireSurface(FWindowId id, FWindowSurface& out, std::error_code& ec)
+{
+    return FImpl::Call(Impl, ec, [&](auto& driver) {
+        if (!id) return Detail::Fail(ec, std::errc::invalid_argument);
+        if (out) return Detail::Fail(ec, std::errc::device_or_resource_busy);
+        return driver.AcquireSurface(id, out, ec);
     });
 }
 

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -30,6 +31,7 @@ struct FWindowMetrics
     bool Focused = false;
     std::uint64_t Generation = 0; // changes when a system-owned surface is replaced
     double SafeLeft = 0, SafeTop = 0, SafeRight = 0, SafeBottom = 0; // client units
+    bool operator==(const FWindowMetrics&) const = default;
 };
 
 struct FWindowRect
@@ -124,16 +126,71 @@ struct FCursorOptions
 enum class EWindowPlatform { Windows, Linux, MacOS, Android, IOS };
 struct FNativeWindow
 {
-    EWindowPlatform Platform;
+    EWindowPlatform Platform{};
     void* Window = nullptr; // HWND, XID cast through uintptr_t, NSWindow, ANativeWindow, UIWindow
     void* Instance = nullptr; // HINSTANCE or Display*
     void* View = nullptr; // NSView or UIView
     std::uint64_t Generation = 0;
+    void* Layer = nullptr; // CAMetalLayer only for a presentation lease
 };
 using FWindowVisitor = std::function<void(const FNativeWindow&)>;
 
+struct FWindowSurfaceState
+{
+    FWindowId Window = 0;
+    FWindowMetrics Metrics{};
+    bool Visible = false;
+    bool Minimized = false;
+    bool Background = false;
+    bool Active = false; // application lifecycle, independent of keyboard focus
+    bool Revoking = false;
+    bool Lost = false; // native withdrawal, including destruction outside HAL
+    std::uint64_t Revision = 0;
+
+    [[nodiscard]] bool CanPresent() const noexcept
+    {
+        return Window && Visible && !Minimized && !Background && Active && !Revoking && !Lost &&
+               Metrics.PixelWidth > 0 && Metrics.PixelHeight > 0;
+    }
+};
+
+namespace Detail { struct FSurfaceControl; class FSurfaceRegistry; }
+
+// One presentation owner per native window. Unlike WithWindow, this Core
+// lease can move to the RHI thread and span frames. Never operate on the OS
+// window, view or event connection. Only use the target with an approved
+// graphics API. Query before each use and handle native loss during a call.
+// Keep the lease until all graphics references and in-flight uses are gone.
+// Observe revocation even when idle. Release must not depend on the native
+// pump, the UI thread, a future frame or another window-service call.
+class FWindowSurface final
+{
+public:
+    FWindowSurface() = default;
+    CORE_API ~FWindowSurface();
+    FWindowSurface(const FWindowSurface&) = delete;
+    FWindowSurface& operator=(const FWindowSurface&) = delete;
+    CORE_API FWindowSurface(FWindowSurface&& other) noexcept;
+    CORE_API FWindowSurface& operator=(FWindowSurface&& other) noexcept;
+
+    // Const operations may run concurrently. Serialize moves and Reset
+    // against all uses. Presence alone never authorizes a new submission.
+    [[nodiscard]] explicit operator bool() const noexcept { return bool(Control); }
+    [[nodiscard]] CORE_API FWindowSurfaceState GetState() const noexcept;
+    [[nodiscard]] CORE_API bool TryGetNative(FNativeWindow& out) const noexcept;
+    // True on a different revision or withdrawal. False on timeout/empty
+    // or a negative duration. Waits are capped at INT_MAX milliseconds.
+    // A timeout is never permission to destroy the target.
+    [[nodiscard]] CORE_API bool WaitForChange(std::uint64_t revision,
+                                            std::chrono::milliseconds timeout) const noexcept;
+    CORE_API void Reset() noexcept;
+private:
+    friend class Detail::FSurfaceRegistry;
+    std::shared_ptr<Detail::FSurfaceControl> Control;
+};
+
 // One open source per process. Constructing it is inert. The thread that opens
-// the source owns all calls (including Close) except Wake and Poll. Use the
+// the source owns all calls (including Close) except Wake, Poll and RequestSurfaceStop. Use the
 // AppKit main thread on macOS, the application entry thread on mobile.
 // Stop concurrent callers before Close. Never reenter from a native visitor.
 class CORE_API FWindowSystem final
@@ -145,12 +202,21 @@ public:
     FWindowSystem& operator=(const FWindowSystem&) = delete;
 
     [[nodiscard]] bool Open(std::error_code& ec);
+    // Any thread, while open. Permanently seal surface admission and
+    // return false while an owner still needs to finish. Keep pumping.
+    [[nodiscard]] bool RequestSurfaceStop() noexcept;
+    // All surface owners must have returned before Close or destruction.
     void Close() noexcept;
     [[nodiscard]] bool IsOpen() const noexcept { return Impl != nullptr; }
 
     // Desktop only. Mobile windows arrive as Created/Destroyed events.
     [[nodiscard]] FWindowId Create(const FWindowDesc& desc, std::error_code& ec);
+    // Desktop: if leased, starts irrevocable withdrawal and returns
+    // operation_in_progress. Keep pumping and retry after the lease returns.
     [[nodiscard]] bool Destroy(FWindowId id, std::error_code& ec);
+    // Owner thread. Output must be empty. Hidden windows may be leased
+    // but TryGetNative succeeds only while the surface is presentable.
+    [[nodiscard]] bool AcquireSurface(FWindowId id, FWindowSurface& out, std::error_code& ec);
     [[nodiscard]] bool SetTitle(FWindowId id, std::string_view title, std::error_code& ec);
     [[nodiscard]] bool SetSize(FWindowId id, int width, int height, std::error_code& ec);
     [[nodiscard]] bool GetDisplays(std::vector<FDisplayInfo>& out, std::error_code& ec);

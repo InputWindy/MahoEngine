@@ -259,6 +259,11 @@ public:
         return Native(id, ec, [&](auto& system) { return system.SetTextInput(id, edit, ec); });
     }
 
+    bool AcquireSurface(FWindowId id, HAL::FWindowSurface& out, std::error_code& ec) override
+    {
+        return Native(id, ec, [&](auto& system) { return system.AcquireSurface(id, out, ec); });
+    }
+
     bool WithWindow(FWindowId id, const HAL::FWindowVisitor& visitor, std::error_code& ec) override
     {
         if (!Check(ec)) return false;

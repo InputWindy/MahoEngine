@@ -10,8 +10,110 @@ using namespace std::chrono_literals;
 #define EXPECT(test) do { if (!(test)) { \
     std::fprintf(stderr, "Mobile window test failed at %d: %s\n", __LINE__, #test); return 1; } } while (false)
 
+// Simulate the OS separately from the rendering owner. Unconditional
+// release before any assertion on a blocked producer prevents a test failure
+// from turning into a hang in the future destructor.
+int SurfaceLifetime()
+{
+    FWindowEvents events;
+    FMobileWindowSource source;
+    FWindowMetrics size{320, 480, 640, 960, 2, false};
+    int native = 0, layer = 0;
+    std::error_code ec;
+    FWindowSurface lease, other;
+    FWindowEvent event;
+    FNativeWindow target{};
+    source.Attach(events);
+    source.Update(&native, nullptr, size);
+    EXPECT(events.Poll(event) && event.Type == EWindowEvent::Created);
+    const auto first = event.Window;
+    EXPECT(source.AcquireSurface(EWindowPlatform::Android, first, nullptr, lease, ec));
+    EXPECT(lease.TryGetNative(target) && target.Window == &native && target.Generation == 1);
+    EXPECT(!source.AcquireSurface(EWindowPlatform::Android, first, nullptr, other, ec));
+    const auto before = lease.GetState();
+    // Losing focus alone must not suspend the display.
+    EXPECT(!before.Metrics.Focused && before.CanPresent());
+    source.Update(&native, nullptr, size, false, false, false);
+    EXPECT(lease.WaitForChange(before.Revision, 0ms) && !lease.GetState().Active);
+    EXPECT(!lease.GetState().Background && !lease.TryGetNative(target) && !target.Window);
+    source.Update(&native, nullptr, size, false, true, false);
+    EXPECT(lease.GetState().Background && !lease.GetState().CanPresent());
+    size.PixelWidth = 0;
+    source.Update(&native, nullptr, size);
+    EXPECT(!lease.GetState().CanPresent());
+    size.PixelWidth = 640;
+    source.Update(&native, nullptr, size);
+    source.SetHostInsets(10, 0, 0, 0);
+    EXPECT(lease.GetState().Metrics.SafeLeft == 5 && lease.TryGetNative(target));
+    // Replacing the surface can reuse the exact address. Do not poll
+    // Destroyed until the independent withdrawal path has been exercised.
+    const auto revision = lease.GetState().Revision;
+    auto replaced = std::async(std::launch::async, [&] { source.Update(&native, nullptr, size, true); });
+    const bool withdrawing = lease.WaitForChange(revision, 2s) && lease.GetState().Revoking &&
+        lease.GetState().Lost && !lease.TryGetNative(target) && !target.Window &&
+        replaced.wait_for(10ms) == std::future_status::timeout &&
+        !source.AcquireSurface(EWindowPlatform::Android, first, nullptr, other, ec);
+    lease.Reset();
+    replaced.get();
+    EXPECT(withdrawing);
+    FWindowId second = 0;
+    while (events.Poll(event))
+        if (event.Type == EWindowEvent::Created) second = event.Window;
+    EXPECT(second && second != first);
+    EXPECT(!source.AcquireSurface(EWindowPlatform::Android, first, nullptr, other, ec));
+    EXPECT(source.AcquireSurface(EWindowPlatform::Android, second, nullptr, lease, ec));
+    EXPECT(lease.TryGetNative(target) && target.Generation == 2);
+    source.Stop();
+    EXPECT(lease.GetState().Revoking && !lease.TryGetNative(target));
+    auto removal = std::async(std::launch::async, [&] { source.Update(nullptr, nullptr, {}); });
+    const bool pending = removal.wait_for(20ms) == std::future_status::timeout;
+    lease.Reset();
+    removal.get();
+    EXPECT(pending);
+    source.Detach();
+
+    FMobileWindowSource apple;
+    FWindowEvents ui;
+    apple.Attach(ui);
+    apple.Update(&native, &native, size);
+    EXPECT(ui.Poll(event) && event.Type == EWindowEvent::Created);
+    const auto id = event.Window;
+    EXPECT(apple.AcquireSurface(EWindowPlatform::IOS, id, &layer, lease, ec));
+    EXPECT(lease.TryGetNative(target) && target.Layer == &layer && !target.View && !target.Window);
+    auto background = std::async(std::launch::async, [&] {
+        apple.Update(&native, &native, size, false, true, false);
+    });
+    const auto end = std::chrono::steady_clock::now() + 2s;
+    auto state = lease.GetState();
+    while (!state.Revoking && std::chrono::steady_clock::now() < end)
+    {
+        (void)lease.WaitForChange(state.Revision, 20ms);
+        state = lease.GetState();
+    }
+    const bool suspended = state.Background && state.Revoking && !state.Lost &&
+        !lease.TryGetNative(target) && background.wait_for(10ms) == std::future_status::timeout;
+    lease.Reset();
+    background.get();
+    EXPECT(suspended && !apple.AcquireSurface(EWindowPlatform::IOS, id, &layer, lease, ec));
+    apple.Update(&native, &native, size);
+    EXPECT(apple.AcquireSurface(EWindowPlatform::IOS, id, &layer, lease, ec));
+    EXPECT(lease.GetState().CanPresent());
+    apple.Stop();
+    EXPECT(lease.GetState().Revoking && !lease.TryGetNative(target));
+    auto lateBackground = std::async(std::launch::async, [&] {
+        apple.Update(&native, &native, size, false, true, false);
+    });
+    const bool stillHeld = lateBackground.wait_for(20ms) == std::future_status::timeout;
+    lease.Reset();
+    lateBackground.get();
+    EXPECT(stillHeld && !apple.AcquireSurface(EWindowPlatform::IOS, id, &layer, lease, ec));
+    apple.Detach();
+    return 0;
+}
+
 int main()
 {
+    EXPECT(SurfaceLifetime() == 0);
     FMobileWindowSource source;
     FWindowEvents events;
     FWindowEvent event;

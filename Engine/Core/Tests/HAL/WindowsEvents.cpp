@@ -141,6 +141,37 @@ bool CheckDevices(DWORD apartment)
     return true;
 }
 
+bool CheckSurfaceLoss()
+{
+    FWindowSystem system;
+    FWindowSurface surface, next;
+    FNativeWindow target{};
+    std::error_code ec;
+    EXPECT(system.Open(ec));
+    const auto id = system.Create({"Presentation", 180, 120, true, false}, ec);
+    EXPECT(id && system.AcquireSurface(id, surface, ec));
+    EXPECT(!surface.TryGetNative(target));
+    EXPECT(system.SetVisible(id, true, ec) && surface.TryGetNative(target));
+    EXPECT(target.Generation == id && target.Window && target.Instance);
+    const auto hwnd = static_cast<HWND>(target.Window);
+    ::ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    EXPECT(surface.GetState().Minimized && !surface.GetState().CanPresent());
+    EXPECT(!surface.TryGetNative(target) && !target.Window);
+    ::ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    EXPECT(surface.TryGetNative(target) && !surface.GetState().Minimized);
+    // Simulate OS teardown outside the normal HAL Destroy/retry protocol.
+    // The lease must be invalidated even before polling Destroyed.
+    EXPECT(::DestroyWindow(hwnd));
+    EXPECT(surface.GetState().Lost && surface.GetState().Revoking);
+    EXPECT(!surface.TryGetNative(target) && !target.Instance && !target.Window);
+    EXPECT(!system.AcquireSurface(id, next, ec) && !next);
+    EXPECT(!system.RequestSurfaceStop());
+    surface.Reset();
+    EXPECT(system.RequestSurfaceStop());
+    system.Close();
+    return true;
+}
+
 bool CheckDesktop()
 {
     std::error_code ec;
@@ -334,5 +365,5 @@ bool Exercise()
 int main()
 {
     return CheckDevices(COINIT_MULTITHREADED) && CheckDevices(COINIT_APARTMENTTHREADED) &&
-           CheckDesktop() && Exercise() ? 0 : 1;
+           CheckSurfaceLoss() && CheckDesktop() && Exercise() ? 0 : 1;
 }

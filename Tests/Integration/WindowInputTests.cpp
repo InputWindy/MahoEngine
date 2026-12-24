@@ -155,6 +155,29 @@ class FWindowInputTest final : public FEngineBase
         EXPECT(std::ranges::none_of(frame.Events, [second](const auto& event) { return event.Window == second; }));
 
         EXPECT(Windows->SetMainWindow(second, ec));
+        // Move the lease to an independent submission owner. It must
+        // observe retirement without a second window call or a new frame.
+        bool retired = false;
+        FThreadedServer render("SurfaceConsumer");
+        EXPECT(render.Initialize());
+        HAL::FWindowSurface surface;
+        EXPECT(Windows->AcquireSurface(first, surface, ec));
+        EXPECT(render.TryPost([lease = std::move(surface), &retired]() mutable {
+            using namespace std::chrono_literals;
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            auto state = lease.GetState();
+            while (!state.Revoking && std::chrono::steady_clock::now() < deadline)
+            {
+                (void)lease.WaitForChange(state.Revision, 50ms);
+                state = lease.GetState();
+            }
+            retired = state.Revoking && !state.CanPresent();
+            lease.Reset();
+        }));
+        EXPECT(!Windows->DestroyWindow(first, ec) && ec == std::errc::operation_in_progress);
+        render.Flush();
+        EXPECT(retired && !surface);
+        render.Shutdown();
         EXPECT(Windows->DestroyWindow(first, ec));
         EXPECT(!Windows->WithWindow(first, [](const auto&) noexcept {}, ec) && ec);
         EXPECT(Windows->GetWindows(states, ec) && !ec && states.size() == 1 && states[0].Id == second);

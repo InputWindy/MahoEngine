@@ -143,7 +143,7 @@ struct FAtoms
 {
     Atom Protocols, Delete, Name, Utf8, Aware, Enter, Position, Leave, Drop,
          TypeList, StatusReply, Selection, Finished, Copy, Uris, Payload, Incremental,
-         Supported, State, Fullscreen, Desktop, WorkArea;
+         Supported, State, Fullscreen, Desktop, WorkArea, WmState, Hidden;
 };
 
 struct FTransfer
@@ -170,14 +170,22 @@ struct FXWindow
 // Xlib otherwise terminates the process on a protocol error (e.g. the drop
 // source disappearing before our reply). Scope trapping to checked requests,
 // flush their replies before restoring the handler, and pass other displays
-// through. Only one window source is open and its Xlib calls are serialized.
+// through. Keep other users of this Display out of the trap while the owner
+// issues and checks its requests. Release it before lending a native target.
 class FXRequest
 {
 public:
     explicit FXRequest(Display* display) : Connection(display)
     {
+        XLockDisplay(Connection);
         Active = this;
         Previous.store(XSetErrorHandler(&Handle));
+    }
+    FXRequest(Display* display, FSurfaceRegistry& surfaces, const FXWindow& window) : FXRequest(display)
+    {
+        Surfaces = &surfaces;
+        Target = window.Handle;
+        Id = window.Id;
     }
     ~FXRequest()
     {
@@ -187,16 +195,28 @@ public:
     bool Finish()
     {
         XSync(Connection, False);
-        XSetErrorHandler(Previous.exchange(nullptr));
+        // The handler is process-wide. A different Display may already be
+        // entering Handle when we restore the previous callback. Keep its
+        // forwarding address valid through the window source's lifetime.
+        XSetErrorHandler(Previous.load());
         Active = nullptr;
+        XUnlockDisplay(Connection);
+        // DestroyNotify can still be pending. Only the watched window's
+        // own protocol error is proof of loss, never a drag source's error.
+        if (TargetLost)
+            Surfaces->Lost(Id);
         return !Failed;
     }
+    static void Detach() noexcept { Previous.store(nullptr); }
 private:
     static int Handle(Display* display, XErrorEvent* error) noexcept
     {
         if (Active && display == Active->Connection)
         {
             Active->Failed = true;
+            if (Active->Surfaces && error->resourceid == Active->Target &&
+                (error->error_code == BadWindow || error->error_code == BadDrawable))
+                Active->TargetLost = true;
             return 0;
         }
         auto previous = Previous.load();
@@ -205,11 +225,14 @@ private:
     inline static thread_local FXRequest* Active = nullptr;
     inline static std::atomic<XErrorHandler> Previous{};
     Display* Connection;
-    bool Failed = false;
+    FSurfaceRegistry* Surfaces = nullptr;
+    ::Window Target = None;
+    FWindowId Id = 0;
+    bool Failed = false, TargetLost = false;
 };
 
-// Only the owner calls Xlib. Wake writes an eventfd, so other threads never
-// need to touch the Display or a native window during blocking waits.
+// Only the owner drives the window and consumes events. Graphics presentation
+// may share the connection. Wake writes an eventfd without taking its lock.
 class FXDriver final : public FWindowDriver
 {
 public:
@@ -228,11 +251,14 @@ public:
     bool SetCursorOptions(FWindowId id, FCursorOptions options, std::error_code& ec) override;
     bool GetMetrics(FWindowId id, FWindowMetrics& out, std::error_code& ec) override;
     bool WithWindow(FWindowId id, const FWindowVisitor& visitor, std::error_code& ec) override;
+    bool AcquireSurface(FWindowId id, FWindowSurface& out, std::error_code& ec) override;
     bool Pump(milliseconds timeout, std::error_code& ec) override;
     bool Wake(std::error_code& ec) noexcept override;
 
 private:
     FXWindow* Find(FWindowId id, std::error_code& ec);
+    bool ReadSurface(const FXWindow& window, FWindowSurface* out, std::error_code& ec);
+    void RefreshSurface(const FXWindow& window);
     void UpdateKeys();
     void SetHints(::Window window, int width, int height);
     void ReleaseCursor(FXWindow& window, bool notify);
@@ -250,6 +276,7 @@ private:
 
     FWindowEvents& Events;
     Display* Connection = nullptr;
+    bool ThreadSupport = false;
     int WakeFd = -1, XiOpcode = 0;
     int RandrEvent = -1, RandrVersion = 0;
     FXPointerInput Pointers;
@@ -277,11 +304,16 @@ FXDriver::~FXDriver()
         if (Invisible)
             XFreeCursor(Connection, Invisible);
         XCloseDisplay(Connection);
+        FXRequest::Detach();
     }
 }
 
 bool FXDriver::Open(std::error_code& ec)
 {
+    // Must precede the first Xlib operation, including XOpenDisplay. A
+    // single-threaded Xlib can still serve ordinary window and input calls.
+    static const bool threaded = XInitThreads() != 0;
+    ThreadSupport = threaded;
     Connection = XOpenDisplay(nullptr);
     if (!Connection)
         return Fail(ec, std::errc::no_such_device);
@@ -297,7 +329,8 @@ bool FXDriver::Open(std::error_code& ec)
              atom("XdndDrop"), atom("XdndTypeList"), atom("XdndStatus"), atom("XdndSelection"),
              atom("XdndFinished"), atom("XdndActionCopy"), atom("text/uri-list"), atom("_MAHO_DROP"),
              atom("INCR"), atom("_NET_SUPPORTED"), atom("_NET_WM_STATE"),
-             atom("_NET_WM_STATE_FULLSCREEN"), atom("_NET_CURRENT_DESKTOP"), atom("_NET_WORKAREA")};
+             atom("_NET_WM_STATE_FULLSCREEN"), atom("_NET_CURRENT_DESKTOP"), atom("_NET_WORKAREA"),
+             atom("WM_STATE"), atom("_NET_WM_STATE_HIDDEN")};
     int event = 0, error = 0, major = 0, minor = 0;
     const auto root = DefaultRootWindow(Connection);
     if (XRRQueryExtension(Connection, &event, &error) && XRRQueryVersion(Connection, &major, &minor))
@@ -429,6 +462,7 @@ void FXDriver::Remove(FXWindow& window, bool alreadyDestroyed)
     window.TextInput.Close();
     if (!alreadyDestroyed)
         XDestroyWindow(Connection, window.Handle);
+    remove.Finish();
     const auto id = window.Id;
     const auto handle = window.Handle;
     Windows.erase(handle);
@@ -455,7 +489,7 @@ bool FXDriver::SetTitle(FWindowId id, std::string_view title, std::error_code& e
     // Both properties carry the exact UTF-8 bytes. No LC_CTYPE conversion.
     if (title.size() > static_cast<std::size_t>(XMaxRequestSize(Connection) - 6) * 4)
         return Fail(ec, std::errc::value_too_large);
-    FXRequest request(Connection);
+    FXRequest request(Connection, Events.Surfaces, *window);
     for (Atom atom : {Atoms.Name, static_cast<Atom>(XA_WM_NAME)})
         XChangeProperty(Connection, window->Handle, atom, Atoms.Utf8, 8, PropModeReplace,
                         reinterpret_cast<const unsigned char*>(title.data()), static_cast<int>(title.size()));
@@ -467,11 +501,13 @@ bool FXDriver::SetSize(FWindowId id, int width, int height, std::error_code& ec)
     auto* window = Find(id, ec);
     if (!window)
         return false;
-    FXRequest request(Connection);
+    FXRequest request(Connection, Events.Surfaces, *window);
     if (!window->Resizable)
         SetHints(window->Handle, width, height);
     XResizeWindow(Connection, window->Handle, width, height);
-    return request.Finish() || Fail(ec, std::errc::io_error);
+    if (!request.Finish()) return Fail(ec, std::errc::io_error);
+    RefreshSurface(*window);
+    return true;
 }
 
 std::vector<unsigned long> FXDriver::Property(::Window window, Atom atom, Atom type)
@@ -569,7 +605,7 @@ bool FXDriver::SetPosition(FWindowId id, int x, int y, std::error_code& ec)
     if (!window) return false;
     if (x < SHRT_MIN || x > SHRT_MAX || y < SHRT_MIN || y > SHRT_MAX)
         return Fail(ec, std::errc::result_out_of_range);
-    FXRequest request(Connection);
+    FXRequest request(Connection, Events.Surfaces, *window);
     XMoveWindow(Connection, window->Handle, x, y);
     return request.Finish() || Fail(ec, std::errc::io_error);
 }
@@ -578,19 +614,21 @@ bool FXDriver::SetVisible(FWindowId id, bool visible, std::error_code& ec)
 {
     auto* window = Find(id, ec);
     if (!window) return false;
-    FXRequest request(Connection);
+    FXRequest request(Connection, Events.Surfaces, *window);
     if (visible)
         XMapRaised(Connection, window->Handle);
     else
         XWithdrawWindow(Connection, window->Handle, DefaultScreen(Connection));
-    return request.Finish() || Fail(ec, std::errc::io_error);
+    if (!request.Finish()) return Fail(ec, std::errc::io_error);
+    RefreshSurface(*window);
+    return true;
 }
 
 bool FXDriver::SetFullscreen(FWindowId id, bool fullscreen, std::error_code& ec)
 {
     auto* window = Find(id, ec);
     if (!window) return false;
-    FXRequest request(Connection);
+    FXRequest request(Connection, Events.Surfaces, *window);
     const auto root = DefaultRootWindow(Connection);
     const auto supported = Property(root, Atoms.Supported, XA_ATOM);
     if (std::find(supported.begin(), supported.end(), Atoms.Fullscreen) == supported.end())
@@ -627,7 +665,7 @@ bool FXDriver::SetTextInput(FWindowId id, const FTextInputState* state, std::err
 {
     auto* window = Find(id, ec);
     if (!window) return false;
-    FXRequest request(Connection);
+    FXRequest request(Connection, Events.Surfaces, *window);
     const bool success = window->TextInput.Set(state, window->Metrics.Focused);
     if (!request.Finish()) return Fail(ec, std::errc::io_error);
     return success || Fail(ec, std::errc::operation_not_supported);
@@ -638,7 +676,7 @@ bool FXDriver::GetMetrics(FWindowId id, FWindowMetrics& out, std::error_code& ec
     auto* window = Find(id, ec);
     if (!window)
         return false;
-    FXRequest request(Connection);
+    FXRequest request(Connection, Events.Surfaces, *window);
     XWindowAttributes attr{};
     if (!XGetWindowAttributes(Connection, window->Handle, &attr) || !request.Finish())
         return Fail(ec, std::errc::resource_unavailable_try_again);
@@ -655,13 +693,60 @@ bool FXDriver::WithWindow(FWindowId id, const FWindowVisitor& visitor, std::erro
         return false;
     // A native DestroyNotify can already be pending in the X queue, even
     // though the owner has not yet pumped it. Do not lend that stale XID.
-    FXRequest request(Connection);
+    FXRequest request(Connection, Events.Surfaces, *window);
     XWindowAttributes attr{};
     if (!XGetWindowAttributes(Connection, window->Handle, &attr) || !request.Finish())
         return Fail(ec, std::errc::resource_unavailable_try_again);
     visitor({EWindowPlatform::Linux, reinterpret_cast<void*>(static_cast<std::uintptr_t>(window->Handle)),
              Connection, nullptr, window->Metrics.Generation});
     return true;
+}
+
+bool FXDriver::AcquireSurface(FWindowId id, FWindowSurface& out, std::error_code& ec)
+{
+    if (!ThreadSupport)
+        return Fail(ec, std::errc::operation_not_supported);
+    const auto* window = Find(id, ec);
+    return window && ReadSurface(*window, &out, ec);
+}
+
+bool FXDriver::ReadSurface(const FXWindow& window, FWindowSurface* out, std::error_code& ec)
+{
+    // Query the server even if DestroyNotify or ConfigureNotify has not yet
+    // reached the pump. Unmapped includes withdrawn and iconified windows.
+    FXRequest request(Connection, Events.Surfaces, window);
+    XWindowAttributes attr{};
+    if (!XGetWindowAttributes(Connection, window.Handle, &attr))
+        return Fail(ec, std::errc::resource_unavailable_try_again);
+    const auto state = Property(window.Handle, Atoms.WmState, Atoms.WmState);
+    bool minimized = !state.empty() && state.front() == IconicState;
+    if (state.empty())
+    {
+        const auto flags = Property(window.Handle, Atoms.State, XA_ATOM);
+        minimized = std::find(flags.begin(), flags.end(), Atoms.Hidden) != flags.end();
+    }
+    if (!request.Finish())
+        return Fail(ec, std::errc::resource_unavailable_try_again);
+
+    auto metrics = window.Metrics;
+    metrics.Width = metrics.PixelWidth = attr.width;
+    metrics.Height = metrics.PixelHeight = attr.height;
+    const bool visible = attr.map_state == IsViewable;
+    if (out)
+    {
+        const FNativeWindow native{EWindowPlatform::Linux,
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(window.Handle)), Connection, nullptr, metrics.Generation};
+        return Events.Surfaces.Acquire(window.Id, native, metrics, visible, minimized, false, *out, ec);
+    }
+    Events.Surfaces.Update(window.Id, metrics, visible, minimized, false);
+    return true;
+}
+
+void FXDriver::RefreshSurface(const FXWindow& window)
+{
+    if (!Events.Surfaces.Has(window.Id)) return;
+    std::error_code ec;
+    if (!ReadSurface(window, nullptr, ec)) Events.Resync();
 }
 
 bool FXDriver::SelectMotion(bool enable)
@@ -677,7 +762,7 @@ void FXDriver::ReleaseCursor(FXWindow& window, bool notify)
 {
     if (CursorOwner != window.Handle)
         return;
-    FXRequest release(Connection);
+    FXRequest release(Connection, Events.Surfaces, window);
     if (Options.RawMotion)
         SelectMotion(false);
     if (Options.Capture || Options.Confine)
@@ -715,7 +800,7 @@ bool FXDriver::SetCursorOptions(FWindowId id, FCursorOptions options, std::error
         return Fail(ec, std::errc::device_or_resource_busy);
     if (!options.Visible && !Invisible)
     {
-        FXRequest request(Connection);
+        FXRequest request(Connection, Events.Surfaces, *window);
         const auto bitmap = XCreateBitmapFromData(Connection, handle, "\0", 1, 1);
         XColor black{};
         const auto cursor = XCreatePixmapCursor(Connection, bitmap, bitmap, &black, &black, 0, 0);
@@ -724,7 +809,7 @@ bool FXDriver::SetCursorOptions(FWindowId id, FCursorOptions options, std::error
             return Fail(ec, std::errc::io_error);
         Invisible = cursor;
     }
-    FXRequest request(Connection);
+    FXRequest request(Connection, Events.Surfaces, *window);
     const auto serial = NextRequest(Connection);
     if (grab && XGrabPointer(Connection, handle, False, PointerMotionMask | ButtonPressMask |
             ButtonReleaseMask | EnterWindowMask | LeaveWindowMask, GrabModeAsync, GrabModeAsync,
@@ -847,7 +932,7 @@ void FXDriver::ReadDrop(FXWindow& window)
     int format = 0;
     unsigned long count = 0, extra = 0;
     unsigned char* buffer = nullptr;
-    FXRequest read(Connection);
+    FXRequest read(Connection, Events.Surfaces, window);
     const int status = XGetWindowProperty(Connection, window.Handle, Atoms.Payload, 0,
         maxBytes / 4, True, AnyPropertyType, &actual, &format, &count, &extra, &buffer);
     std::unique_ptr<unsigned char, decltype(&XFree)> owner(buffer, XFree);
@@ -1112,18 +1197,25 @@ void FXDriver::Dispatch(XEvent& input)
         }
         return;
     case PropertyNotify:
+        if (input.xproperty.atom == Atoms.WmState || input.xproperty.atom == Atoms.State)
+            RefreshSurface(window);
         if (window.Transfer.Incremental && input.xproperty.atom == Atoms.Payload &&
             input.xproperty.state == PropertyNewValue)
             ReadDrop(window);
         return;
     case DestroyNotify:
+        Events.Surfaces.Lost(window.Id);
         Remove(window, true);
+        return;
+    case MapNotify:
+        RefreshSurface(window);
         return;
     case ConfigureNotify:
         if (window.Metrics.Width == input.xconfigure.width && window.Metrics.Height == input.xconfigure.height)
             return;
         window.Metrics.Width = window.Metrics.PixelWidth = input.xconfigure.width;
         window.Metrics.Height = window.Metrics.PixelHeight = input.xconfigure.height;
+        RefreshSurface(window);
         event.Type = EWindowEvent::Resized;
         event.Metrics = window.Metrics;
         break;
@@ -1141,9 +1233,13 @@ void FXDriver::Dispatch(XEvent& input)
             ReleaseCursor(window, true);
         }
         if (window.Metrics.Focused == focused)
+        {
+            if (input.type == UnmapNotify) RefreshSurface(window);
             return;
+        }
         window.TextInput.Focus(focused);
         window.Metrics.Focused = focused;
+        RefreshSurface(window);
         event.Type = focused ? EWindowEvent::FocusGained : EWindowEvent::FocusLost;
         event.Metrics = window.Metrics;
         break;

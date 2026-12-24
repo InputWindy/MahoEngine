@@ -47,6 +47,15 @@ class FMobileTest final : public FEngineBase
                 std::vector<FInputFrame> read;
                 if (frames->ReadInputFrames(cursor, read) != EInputFrameRead::Complete || read.size() != 1 ||
                     read[0].Window != main.Id || read[0].Gamepads.size() != pads.size()) return 9;
+                HAL::FWindowSurface surface;
+                if (!window->AcquireSurface(main.Id, surface, ec)) return 11;
+                HAL::FNativeWindow target{};
+                if (!surface.TryGetNative(target) || target.Generation != main.Metrics.Generation ||
+                    (target.Platform == HAL::EWindowPlatform::IOS ? !target.Layer : !target.Window))
+                    return 12;
+                if (!surface.GetState().CanPresent()) return 13;
+                surface.Reset();
+                HAL::WriteDiagnostic(false, "WindowInputDevice presentation lease passed");
                 HAL::WriteDiagnostic(false, "WindowInputDevice hosted frame passed");
                 return 0;
             }

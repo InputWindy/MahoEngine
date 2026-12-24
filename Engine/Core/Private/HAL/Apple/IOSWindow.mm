@@ -1,5 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
+#import <QuartzCore/QuartzCore.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <dispatch/dispatch.h>
 #include "../MobileWindow.h"
 #include "TextInput.h"
@@ -24,6 +26,33 @@ FMobileWindowSource& Source()
 }
 __weak UIWindow* HostedWindow;
 __weak UIView* HostedView;
+bool HostedActive = false;
+bool HostedBackground = false;
+CAMetalLayer* PresentationLayer;
+
+// The scene delegate keeps its original root view and responder chain.
+// Geometry and attachment belong to the main queue, including on rotation.
+void LayoutPresentation(UIView* view, const FWindowMetrics& metrics)
+{
+    if (!PresentationLayer || !view)
+        return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (PresentationLayer.superlayer != view.layer)
+        [view.layer insertSublayer:PresentationLayer atIndex:0];
+    PresentationLayer.frame = view.bounds;
+    if (metrics.Scale > 0)
+        PresentationLayer.contentsScale = metrics.Scale;
+    if (metrics.PixelWidth > 0 && metrics.PixelHeight > 0)
+        PresentationLayer.drawableSize = CGSizeMake(metrics.PixelWidth, metrics.PixelHeight);
+    [CATransaction commit];
+}
+
+void RemovePresentation()
+{
+    [PresentationLayer removeFromSuperlayer];
+    PresentationLayer = nil;
+}
 } // namespace
 
 // The proxy is a native text document, never a visible field or hit target.
@@ -207,6 +236,10 @@ __weak UIView* HostedView;
     [view addGestureRecognizer:_hover];
     [view addGestureRecognizer:_wheel];
     NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(visibilityChanged:)
+        name:UIWindowDidBecomeVisibleNotification object:HostedWindow];
+    [center addObserver:self selector:@selector(visibilityChanged:)
+        name:UIWindowDidBecomeHiddenNotification object:HostedWindow];
     [center addObserver:self selector:@selector(lockChanged:)
         name:UIPointerLockStateDidChangeNotification object:nil];
     [center addObserver:self selector:@selector(keyboard:)
@@ -215,6 +248,12 @@ __weak UIView* HostedView;
         name:UIKeyboardWillHideNotification object:nil];
     [center addObserver:self selector:@selector(connected:) name:GCMouseDidConnectNotification object:nil];
     [center addObserver:self selector:@selector(disconnected:) name:GCMouseDidDisconnectNotification object:nil];
+}
+- (void)visibilityChanged:(NSNotification*)note
+{
+    UIWindow* window = HostedWindow;
+    if (window && window == note.object && _view == HostedView)
+        UpdateIOSWindow((__bridge void*)window, HostedActive, HostedBackground);
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer*)gesture
        shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer*)other { return YES; }
@@ -409,8 +448,8 @@ __weak UIView* HostedView;
 }
 - (void)detach
 {
-    [self setFocused:NO];
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self setFocused:NO];
     [_view removeGestureRecognizer:_hover];
     [_view removeGestureRecognizer:_wheel];
     _view.multipleTouchEnabled = _oldMultitouch;
@@ -449,14 +488,22 @@ class FIOSDriver final : public FMobileWindowDriver
 public:
     FIOSDriver(FMobileWindowSource& source, FWindowEvents& events) : FMobileWindowDriver(source, events)
     {
-        OnMain([] { EnsureSurface(HostedWindow.windowScene.activationState == UISceneActivationStateForegroundActive); });
+        OnMain([] {
+            UIWindow* window = HostedWindow;
+            if (window)
+                UpdateIOSWindow((__bridge void*)window, HostedActive, HostedBackground);
+        });
     }
     ~FIOSDriver() override
     {
         // Retiring the input ticket first prevents layout callbacks during
         // responder teardown from attaching recognizers to the old session.
         Source.Detach();
-        OnMain([] { [Surface detach]; Surface = nil; });
+        OnMain([] {
+            RemovePresentation();
+            [Surface detach];
+            Surface = nil;
+        });
     }
 
     template<class F>
@@ -481,6 +528,49 @@ public:
     bool SetCursorOptions(FWindowId identity, FCursorOptions options, std::error_code& ec) override
     {
         return Configure(identity, ec, [options](MahoHALSurfaceInput* surface) { return [surface setCursor:options]; });
+    }
+
+    bool AcquireSurface(FWindowId id, FWindowSurface& out, std::error_code& ec) override
+    {
+        FWindowSurface lease;
+        std::exception_ptr failure;
+        OnMain([&] {
+            UIWindow* window = HostedWindow;
+            UIView* view = HostedView;
+            if (!window || !view || !window.windowScene || view != window.rootViewController.view ||
+                view.window != window)
+                return;
+            FWindowMetrics metrics{};
+            if (!Source.GetMetrics(id, metrics, ec))
+                return;
+            if (HostedBackground)
+            {
+                Fail(ec, std::errc::resource_unavailable_try_again);
+                return;
+            }
+            CAMetalLayer* layer = PresentationLayer;
+            if (!layer)
+                layer = [CAMetalLayer layer];
+            if (!layer || !view.layer)
+            {
+                Fail(ec, std::errc::resource_unavailable_try_again);
+                return;
+            }
+            try
+            {
+                if (Source.AcquireSurface(EWindowPlatform::IOS, id, (__bridge void*)layer, lease, ec))
+                {
+                    PresentationLayer = layer;
+                    LayoutPresentation(view, metrics);
+                }
+            }
+            catch (...) { failure = std::current_exception(); }
+        });
+        if (failure) std::rethrow_exception(failure);
+        if (!lease)
+            return ec ? false : Fail(ec, std::errc::no_such_file_or_directory);
+        out = std::move(lease);
+        return true;
     }
 
     bool WithWindow(FWindowId id, const FWindowVisitor& visitor, std::error_code& ec) override
@@ -623,17 +713,30 @@ void BindIOSWindowSource(bool bound) noexcept { EntryThread = bound; }
 bool IsIOSEntryThread() noexcept { return EntryThread; }
 bool IOSPrefersPointerLocked() noexcept { return [Surface lockRequested]; }
 
-void UpdateIOSWindow(void* native, bool focused) noexcept
+void UpdateIOSWindow(void* native, bool focused, bool background) noexcept
 {
+    // Resigning the old text responder can synchronously cause UIKit to
+    // lay out the old hierarchy again. It must not publish another window.
+    static bool detaching = false;
+    if (detaching)
+        return;
     UIWindow* window = (__bridge UIWindow*)native;
     UIView* view = window.rootViewController.view;
-    if (HostedWindow != window || HostedView != view)
+    if (HostedWindow != window || HostedView != view || (!window && (Surface || PresentationLayer)))
     {
+        // Revoke the old generation and drain its owner before touching the
+        // layer, even when UIKit has already cleared its weak window link.
+        detaching = true;
+        Source().Update(nullptr, nullptr, {});
+        RemovePresentation();
         [Surface detach];
         Surface = nil;
+        detaching = false;
     }
     HostedWindow = window;
     HostedView = view;
+    HostedActive = focused;
+    HostedBackground = background;
     FWindowMetrics m{};
     if (window && view)
     {
@@ -650,7 +753,10 @@ void UpdateIOSWindow(void* native, bool focused) noexcept
         m.SafeRight = safe.right;
         m.SafeBottom = safe.bottom;
     }
-    Source().Update(native, (__bridge void*)view, m);
+    if (!background)
+        LayoutPresentation(view, m);
+    const bool visible = window && view && !window.isHidden && !view.isHidden;
+    Source().Update(view ? native : nullptr, (__bridge void*)view, m, false, background, focused, visible);
     EnsureSurface(focused);
 }
 
@@ -665,6 +771,8 @@ void ForwardIOSInput(void* native, void* input) noexcept
         Keys(session, (UIPressesEvent*)event);
 }
 
+// RequestExit only revokes. The layer stays attached until the owner has
+// drained at driver teardown or scene disconnection.
 void StopIOSWindow() noexcept { Source().Stop(); }
 
 std::unique_ptr<FWindowDriver> OpenWindowDriver(FWindowEvents& events, std::error_code& ec)
