@@ -387,4 +387,20 @@ struct FAssetStreamingStats
     std::uint64_t TotalBytesDecompressed = 0;
 };
 
+/// @brief Read-only runtime snapshot of one live/loading/failed slot in `IAssetService`.
+struct FAssetSlotInspectInfo
+{
+    FAssetHandle    Handle{};
+    FAssetGuid      Guid{};
+    std::string     VirtualPath;
+    EAssetType      AssetType            = EAssetType::Unknown;
+    EAssetLoadState State                = EAssetLoadState::Unloaded;
+    std::uint32_t   RefCount             = 0;
+    std::uint64_t   LoadGen              = 0;
+    std::uint64_t   LastUseSeq           = 0;
+    std::uint64_t   MemoryFootprintBytes = 0;
+    std::uint32_t   ResidentChunkCount   = 0;
+    std::string     LastError;
+};
+
 } // namespace Maho

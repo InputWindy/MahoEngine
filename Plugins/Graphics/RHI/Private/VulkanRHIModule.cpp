@@ -151,6 +151,14 @@ public:
 	{
 		return Resources.BlockingReadbackCount();
 	}
+	void GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const override
+	{
+		Resources.GetResourceInspectStats(OutStats);
+	}
+	void CopyRecentValidationMessages(std::vector<FRHIValidationMessage>& OutMessages) const override
+	{
+		Context.CopyRecentValidationMessages(OutMessages);
+	}
 	[[nodiscard]] std::uint64_t GetBufferDeviceAddress(FRHIBufferHandle Buffer) const noexcept override
 	{
 		if (!Context.Capabilities().bBufferDeviceAddress)

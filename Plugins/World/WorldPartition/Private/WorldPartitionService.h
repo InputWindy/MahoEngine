@@ -72,6 +72,18 @@ public:
         FCellKey& OutKey) const noexcept override;
 
     [[nodiscard]] FWorldPartitionStats GetStats() const override;
+    void EnumerateDataLayers(std::vector<FDataLayerInspectInfo>& OutLayers) const override
+    {
+        DataLayers.Enumerate(OutLayers);
+    }
+    void EnumerateCells(std::vector<FCellInspectInfo>& OutCells, bool bNonUnloadedOnly) const override
+    {
+        StateMachine.EnumerateCells(Hash, OutCells, bNonUnloadedOnly);
+    }
+    [[nodiscard]] std::span<const FStreamingSourceDesc> GetStreamingSources() const noexcept override
+    {
+        return Sources;
+    }
 
 private:
     struct FRegisteredLevelInstance

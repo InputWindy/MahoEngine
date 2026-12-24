@@ -20,6 +20,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -136,6 +138,8 @@ public:
 		return ValidationWarnings.load(std::memory_order_relaxed);
 	}
 
+	void CopyRecentValidationMessages(std::vector<FRHIValidationMessage>& OutMessages) const;
+
 	void WaitDeviceIdle() const;
 
 private:
@@ -221,6 +225,8 @@ private:
 	bool                       bUsingKhrTimeline            = false;
 	std::atomic<std::uint64_t> ValidationErrors{ 0 };
 	std::atomic<std::uint64_t> ValidationWarnings{ 0 };
+	mutable std::mutex         ValidationLogMutex;
+	std::deque<FRHIValidationMessage> RecentValidationMessages;
 };
 
 } // namespace Maho::RHI

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -299,6 +300,7 @@ public:
 	[[nodiscard]] std::size_t      GetTransientBufferCreateCount() const noexcept { return TransientBufferCreates; }
 	[[nodiscard]] std::size_t      GetTransientBufferReuseCount() const noexcept { return TransientBufferReuses; }
 	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept { return LastCompileStats; }
+	bool GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const;
 
 	static FRHITextureHandle ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept;
 	static FRHIBufferHandle  ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept;
@@ -360,6 +362,9 @@ private:
 	std::uint32_t           TimestampPassCapacity  = 0;
 	bool                    bTimestampsEnabled     = false;
 	FRDGCompileStats        LastCompileStats{};
+	mutable std::mutex      SnapshotMutex;
+	FRDGGraphInspectSnapshot LastGraphSnapshot{};
+	bool                    bHasLastGraphSnapshot  = false;
 
 	std::array<FRDGSlotState, KMaxRDGFrameSlots> Slots{};
 };

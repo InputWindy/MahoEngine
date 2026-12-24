@@ -265,6 +265,13 @@ public:
 		FMaterialInstanceHandle Instance,
 		std::string_view VertexFactoryName,
 		std::string_view PassName) const = 0;
+
+	/// @brief Captures a read-only diagnostic snapshot of live materials, instances, PSO counts,
+	///        shader permutation states, and compilation diagnostics for Agent inspection.
+	virtual void GetInspectSnapshot(FMaterialServiceInspectSnapshot& OutSnapshot) const
+	{
+		OutSnapshot = FMaterialServiceInspectSnapshot{};
+	}
 };
 
 /// @brief Acquires a lifetime-protected lease on the Material service.

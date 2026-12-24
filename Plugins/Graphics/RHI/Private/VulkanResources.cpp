@@ -3496,4 +3496,65 @@ std::size_t FVulkanResourceManager::GetPendingDeleteCount() const
 	return Count;
 }
 
+void FVulkanResourceManager::GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const
+{
+	OutStats = FRHIResourceInspectStats{};
+
+	Buffers.ForEachLive([&OutStats](const FVulkanBuffer& B)
+	{
+		++OutStats.LiveBufferCount;
+		if (!B.bAliased)
+		{
+			OutStats.LiveBufferBytes += B.Size;
+		}
+	});
+
+	Textures.ForEachLive([&OutStats](const FVulkanTexture& T)
+	{
+		++OutStats.LiveTextureCount;
+		if (!T.bAliased && !T.bExternalSwapchain)
+		{
+			std::uint64_t Bpp = GetFormatBytesPerPixel(T.Format);
+			if (Bpp == 0)
+			{
+				Bpp = (T.Format == ERHIFormat::D32_SFloat || T.Format == ERHIFormat::D24_UNorm_S8_UInt) ? 4u : 1u;
+			}
+			const std::uint64_t BaseSlice = static_cast<std::uint64_t>(T.Width) * T.Height * T.Depth * Bpp;
+			const std::uint64_t MipFactor = (T.MipLevels > 1u) ? 4u : 3u;
+			OutStats.LiveTextureEstBytes += (BaseSlice * MipFactor / 3u) * std::max<std::uint32_t>(1u, T.ArrayLayers);
+		}
+	});
+
+	OutStats.LiveGraphicsPsoCount = Pipelines.LiveCount();
+	OutStats.LiveComputePsoCount  = ComputePipelines.LiveCount();
+
+	AliasingHeaps.ForEachLive([&OutStats](const FVulkanAliasingHeap& H)
+	{
+		++OutStats.LiveAliasingHeapCount;
+		OutStats.LiveAliasingHeapBytes += H.SizeBytes;
+	});
+
+	{
+		std::lock_guard Lock(DeferredMutex);
+		for (const std::vector<FDeferredDelete>& Slot : Pending)
+		{
+			OutStats.DeferredDestroyPending += Slot.size();
+		}
+		for (const std::vector<FDeferredDelete>& Slot : Quarantine)
+		{
+			OutStats.DeferredDestroyQuarantine += Slot.size();
+		}
+	}
+
+	{
+		std::lock_guard Lock(BindlessMutex);
+		std::size_t Occupied = 0;
+		for (bool bUsed : BindlessOccupied)
+		{
+			if (bUsed) { ++Occupied; }
+		}
+		OutStats.BindlessOccupiedCount = Occupied;
+	}
+}
+
 } // namespace Maho::RHI

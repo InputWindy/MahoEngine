@@ -95,6 +95,16 @@ struct FComponentTypeDesc
     std::string_view Name;
 };
 
+/// @brief Read-only summary of one ECS Archetype for runtime introspection.
+struct FArchetypeInspectInfo
+{
+    std::uint32_t            ArchetypeId    = 0;
+    std::uint32_t            ChunkCapacity  = 0;
+    std::size_t              ChunkCount     = 0;
+    std::size_t              EntityCount    = 0;
+    std::vector<const void*> ComponentTypes;
+};
+
 template <CComponent T>
 [[nodiscard]] constexpr FComponentTypeDesc MakeComponentDesc() noexcept
 {
@@ -200,6 +210,14 @@ public:
     [[nodiscard]] virtual std::size_t GetRegisteredComponentCount() const noexcept = 0;
     [[nodiscard]] virtual std::size_t GetArchetypeCount() const noexcept = 0;
     [[nodiscard]] virtual std::size_t GetChunkCount() const noexcept = 0;
+
+    // ── Read-only introspection (for diagnostics / Agent inspection) ──────────────────────────
+
+    virtual void EnumerateRegisteredComponents(std::vector<FComponentTypeDesc>& OutDescs) const = 0;
+    virtual void EnumerateArchetypes(std::vector<FArchetypeInspectInfo>& OutArchetypes) const = 0;
+    virtual void EnumerateSingletonTypes(std::vector<const void*>& OutTypeIds) const = 0;
+    virtual bool GetEntityComponentTypes(FEntity Entity, std::vector<const void*>& OutTypeIds) const = 0;
+    [[nodiscard]] virtual bool GetComponentDescriptorRaw(const void* TypeId, FComponentTypeDesc& OutDesc) const noexcept = 0;
 
     virtual FEntity CreateEntityInPartitionRaw(FChunkGroupId ChunkGroup,
         std::span<const FComponentTypeDesc> Types,

@@ -118,9 +118,14 @@ public:
     [[nodiscard]] virtual bool TryGetLevelInstanceCellKey(const FEntityGuid& InstanceGuid,
         FCellKey& OutKey) const noexcept = 0;
 
-    // ── Stats ─────────────────────────────────────────────────────────────────────────────────
+    // ── Stats & read-only introspection ───────────────────────────────────────────────────────
 
     [[nodiscard]] virtual FWorldPartitionStats GetStats() const = 0;
+    virtual void EnumerateDataLayers(std::vector<FDataLayerInspectInfo>& OutLayers) const = 0;
+    /// @brief Enumerates cells for introspection. Set `bNonUnloadedOnly = true` to inspect only
+    ///        active / loaded / loading cells (avoids dumping massive unloaded grids).
+    virtual void EnumerateCells(std::vector<FCellInspectInfo>& OutCells, bool bNonUnloadedOnly = false) const = 0;
+    [[nodiscard]] virtual std::span<const FStreamingSourceDesc> GetStreamingSources() const noexcept = 0;
 };
 
 class IWorldPartitionFactory

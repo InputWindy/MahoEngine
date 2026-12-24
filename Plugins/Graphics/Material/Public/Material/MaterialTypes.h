@@ -248,6 +248,34 @@ struct FMaterialCompileDiagnostic
 	std::string   RawCompilerLog; ///< Untouched full compiler log
 };
 
+/// @brief Read-only diagnostic summary of one shader permutation job inside `IMaterialService`.
+struct FMaterialShaderJobInspectInfo
+{
+	std::string                DebugName;
+	std::string                VertexFactoryName;
+	std::string                PassName;
+	std::uint8_t               StateCode = 0; ///< 0=Pending, 1=Compiling, 2=Ready, 3=Failed
+	FMaterialCompileDiagnostic Diagnostic{};
+};
+
+/// @brief Read-only diagnostic summary of the entire Material service state.
+struct FMaterialServiceInspectSnapshot
+{
+	std::size_t                                LiveMasterCount        = 0;
+	std::size_t                                LiveInstanceCount      = 0;
+	std::size_t                                VertexFactoryCount     = 0;
+	std::size_t                                ShadingModelCount      = 0;
+	std::size_t                                PassTemplateCount      = 0;
+	std::size_t                                GraphicsPsoCount       = 0;
+	std::size_t                                ComputePsoCount        = 0;
+	std::uint32_t                              ReadyJobCount          = 0;
+	std::uint32_t                              PendingJobCount        = 0;
+	std::uint32_t                              FailedJobCount         = 0;
+	std::uint64_t                              DdcHitCount            = 0;
+	std::uint64_t                              DdcMissCount           = 0;
+	std::vector<FMaterialShaderJobInspectInfo> Jobs;
+};
+
 // ── Serialization, target & service configuration ───────────────────────────────────────────
 
 enum class EMaterialCodecFormat : std::uint8_t

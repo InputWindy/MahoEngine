@@ -1,0 +1,473 @@
+// Copyright (c) 2026 Maho Engine contributors.
+/// @file
+/// @brief Comprehensive E2E Integration Suite for the Agent-First Observability Plugin (`Plugins/Inspect`):
+///   1. Option-A Runtime `FTaskTrace` observers: `FTaskGraph` DAG edges + `FThreadedServer` tasks captured
+///      into bounded ring buffers without enabling unbounded `FTaskTrace` vectors.
+///   2. Main-thread `MAHO_INSPECT_SCOPE`, counters, frame summaries, Critical Path calculation,
+///      P50/P95/P99 aggregation, and automatic Spike capture + FlightRecorder dump.
+///   3. ECS <-> Reflect field-level entity & singleton JSON introspection + unreflected fallback,
+///      plus Scene graph & WorldPartition DataLayer/Cell introspection.
+///   4. RHI resource ledger + RDG compiled DAG (passes, culling, barriers, aliasing, GPU timings) +
+///      named RT pixel-health & standards-compliant PNG capture + Material + Asset streaming inspection.
+///   5. Live file-mailbox IPC on `FThreadedServer("InspectIPC")` handling both `AnyThread` and
+///      `MainThread` (`TMailbox` -> `PumpMainThread()`) queries concurrently, followed by clean shutdown.
+#include <Asset/IAsset.h>
+#include <Core/Diagnostics/Assertion.h>
+#include <ECS/IECS.h>
+#include <EntryPoint.h>
+#include <Inspect/IInspect.h>
+#include <Log/ILog.h>
+#include <Material/IMaterial.h>
+#include <RDG/IRDG.h>
+#include <RHI/IRHI.h>
+#include <Reflect/IReflect.h>
+#include <Runtime/Async/ThreadedServer.h>
+#include <Scene/IScene.h>
+#include <WorldPartition/IWorldPartition.h>
+
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+
+using namespace Maho;
+
+struct FTestHealthComponent
+{
+	float        CurrentHp = 100.0f;
+	float        MaxHp     = 100.0f;
+	std::int32_t TeamId    = 1;
+	bool         bAlive    = true;
+};
+
+struct FTestUnreflectedBlob
+{
+	std::uint32_t Magic = 0x12345678u;
+	std::uint32_t Flags = 0xCAFEBABEu;
+};
+
+struct FTestWorldClockSingleton
+{
+	double   ElapsedSeconds = 12.5;
+	std::int32_t DayIndex   = 3;
+};
+
+[[nodiscard]] std::string ReadWholeFile(const std::filesystem::path& P)
+{
+	std::ifstream In(P, std::ios::binary);
+	if (!In) { return {}; }
+	std::ostringstream Ss;
+	Ss << In.rdbuf();
+	return Ss.str();
+}
+
+class FInspectIntegrationApp final : public FEngineBase
+{
+protected:
+	int OnRun() override
+	{
+		const auto NowTicks = std::chrono::steady_clock::now().time_since_epoch().count();
+		const auto TempRoot = std::filesystem::current_path()
+			/ ("_maho_inspect_e2e_" + std::to_string(NowTicks));
+		std::error_code Ec;
+		std::filesystem::create_directories(TempRoot, Ec);
+		MAHO_VERIFY(!Ec);
+
+		auto Inspect = GetInspectService();
+		MAHO_VERIFY(Inspect);
+
+		// ── 1. Configure FlightRecorder + Spike detection + Live IPC ─────────────────────────
+		FInspectConfig Cfg{};
+		Cfg.MaxRetainedFrames        = 32;
+		Cfg.MaxRetainedSpans         = 4096;
+		Cfg.SpikeThresholdMs         = 2.0; // Deliberately low so a 5ms sleep triggers a spike
+		Cfg.OutputDirectory          = TempRoot / "snapshots";
+		Cfg.bDumpOnSpike             = true;
+		Cfg.bEnableLiveIpc           = true;
+		Cfg.IpcDirectory             = TempRoot / "ipc";
+		Cfg.MainThreadQueryTimeoutMs = 3000;
+		MAHO_VERIFY(Inspect->Configure(Cfg));
+		MAHO_VERIFY(Inspect->IsLiveIpcActive());
+		MAHO_VERIFY(std::filesystem::exists(Cfg.IpcDirectory / "endpoint.json"));
+
+		// Verify topic discovery works
+		{
+			const auto Res = Inspect->QueryPath("/topics");
+			MAHO_VERIFY(Res.bOk);
+			MAHO_VERIFY(Res.PayloadJson.find("/profile/summary") != std::string::npos);
+			MAHO_VERIFY(Res.PayloadJson.find("/render/rdg") != std::string::npos);
+			MAHO_VERIFY(Res.PayloadJson.find("/world") != std::string::npos);
+			MAHO_VERIFY(Res.PayloadJson.find("/asset/streaming") != std::string::npos);
+		}
+
+		// ── 2. Verify Option-A TaskGraph + ThreadedServer + MainScope + Counter + Spike ──────
+		FThreadedServer TestServer("TestAudioIO");
+		MAHO_VERIFY(TestServer.Initialize());
+
+		auto& Tasks = TaskSystem();
+		Tasks.Advance(1);
+		{
+			MAHO_INSPECT_SCOPE("Gameplay", "MainFrameTick");
+			auto A = Tasks.AddTask("PhysicsStep", [](FTaskBuilder&)
+			{
+				return []() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+			});
+			(void)Tasks.AddTask("AnimBlend", [A](FTaskBuilder& B)
+			{
+				B.DependsOn(A);
+				return []() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+			});
+			TestServer.Post([]() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); });
+			Tasks.Wait();
+			TestServer.Flush();
+			std::this_thread::sleep_for(std::chrono::milliseconds(3));
+		}
+		Inspect->RecordCounter("Gameplay", "ActiveEntities", 42.0);
+		Inspect->MarkFrameEnd(1);
+
+		// Confirm frame summary, critical path, spike detection, and auto spike dump
+		{
+			std::vector<FInspectFrameSummary> Frames;
+			Inspect->CopyRecentFrameSummaries(8, Frames);
+			MAHO_VERIFY(Frames.size() == 1u);
+			MAHO_VERIFY(Frames[0].FrameNumber == 1u);
+			MAHO_VERIFY(Frames[0].FrameDurationMs >= 2.0);
+			MAHO_VERIFY(Frames[0].bIsSpike);
+
+			const auto SummaryRes = Inspect->QueryPath("/profile/summary?window=10");
+			MAHO_VERIFY(SummaryRes.bOk);
+			MAHO_VERIFY(SummaryRes.PayloadJson.find("Gameplay.ActiveEntities") != std::string::npos);
+			MAHO_VERIFY(SummaryRes.PayloadJson.find("42.0000") != std::string::npos);
+
+			const auto FrameRes = Inspect->QueryPath("/profile/frame/1");
+			MAHO_VERIFY(FrameRes.bOk);
+#if MAHO_WITH_TRACE
+			MAHO_VERIFY(FrameRes.PayloadJson.find("PhysicsStep") != std::string::npos);
+			MAHO_VERIFY(FrameRes.PayloadJson.find("AnimBlend") != std::string::npos);
+			MAHO_VERIFY(FrameRes.PayloadJson.find("TestAudioIO") != std::string::npos);
+			MAHO_VERIFY(FrameRes.PayloadJson.find("MainFrameTick") != std::string::npos);
+#endif
+			MAHO_VERIFY(std::filesystem::exists(Cfg.OutputDirectory / "spike_frame_1.json"));
+
+			// Export unified Chrome Trace JSON
+			const auto TraceFile = TempRoot / "unified_trace.json";
+			MAHO_VERIFY(Inspect->WriteUnifiedChromeTraceFile(TraceFile));
+			const std::string TraceJson = ReadWholeFile(TraceFile);
+			MAHO_VERIFY(TraceJson.find("\"traceEvents\"") != std::string::npos);
+			MAHO_VERIFY(TraceJson.find("\"MainThread\"") != std::string::npos);
+		}
+		TestServer.Shutdown();
+
+		// ── 3. Verify ECS <-> Reflect + Scene + WorldPartition Introspection ─────────────────
+		auto Reflect = GetReflectRegistry();
+		auto EcsSvc  = GetECSService();
+		auto SceneSvc = GetSceneService();
+		auto PartFac  = GetWorldPartitionFactory();
+		MAHO_VERIFY(Reflect && EcsSvc && SceneSvc && PartFac);
+
+		MAHO_VERIFY(
+			TReflectTypeBuilder<FTestHealthComponent>("FTestHealthComponent")
+				.Field("CurrentHp", &FTestHealthComponent::CurrentHp)
+				.Field("MaxHp", &FTestHealthComponent::MaxHp)
+				.Field("TeamId", &FTestHealthComponent::TeamId)
+				.Field("bAlive", &FTestHealthComponent::bAlive)
+				.Register(&*Reflect));
+		MAHO_VERIFY(
+			TReflectTypeBuilder<FTestWorldClockSingleton>("FTestWorldClockSingleton")
+				.Field("ElapsedSeconds", &FTestWorldClockSingleton::ElapsedSeconds)
+				.Field("DayIndex", &FTestWorldClockSingleton::DayIndex)
+				.Register(&*Reflect));
+
+		IECSRegistry* Reg = EcsSvc->CreateRegistry("MainWorld");
+		MAHO_VERIFY(Reg != nullptr);
+		MAHO_VERIFY(Reg->RegisterComponent<FTestHealthComponent>());
+		MAHO_VERIFY(Reg->RegisterComponent<FTestUnreflectedBlob>());
+		MAHO_VERIFY(Reg->SetSingleton<FTestWorldClockSingleton>(FTestWorldClockSingleton{ 45.25, 7 }));
+
+		const FEntity Hero = Reg->CreateEntity(
+			FTestHealthComponent{ 87.5f, 100.0f, 2, true },
+			FTestUnreflectedBlob{ 0x11223344u, 0x55667788u });
+		MAHO_VERIFY(Hero.IsValid());
+
+		FSceneGraphDesc SceneDesc{};
+		SceneDesc.Dimension = ESpaceDimType::Space3D;
+		ISceneGraph* Scene = SceneSvc->CreateGraph(*Reg, SceneDesc);
+		MAHO_VERIFY(Scene != nullptr);
+		FTransform3D HeroXform{};
+		HeroXform.Position = FVec3d{ 10.0, 2.0, -5.0 };
+		const FEntity SceneNode = Scene->SpawnNode3D(FEntityGuid{ 0xAAA1u, 0xBBB2u }, HeroXform);
+		MAHO_VERIFY(SceneNode.IsValid());
+		Scene->PropagateTransforms();
+
+		IWorldPartitionSession* Part = PartFac->CreateSession("MainWorld");
+		MAHO_VERIFY(Part != nullptr);
+		FGridDesc Grid{};
+		Grid.Name         = "MainGrid";
+		Grid.CellSize     = 100.0;
+		Grid.LoadingRange = 200.0;
+		MAHO_VERIFY(Part->RegisterGrid(Grid));
+		FDataLayerDesc Layer{};
+		Layer.Name             = "BossArena";
+		Layer.LayerBit         = 1;
+		Layer.InitialStateType = EDataLayerStateType::Activated;
+		MAHO_VERIFY(Part->RegisterDataLayer(Layer));
+		FCellDescriptor Cell{};
+		Cell.Key           = FCellKey{ 0, 0, 0, 0 };
+		Cell.Bounds        = FBox3d{ FVec3d{ 0.0, 0.0, 0.0 }, FVec3d{ 100.0, 100.0, 100.0 } };
+		Cell.DataLayerMask = (1ull << 1u);
+		Cell.LoadType      = ECellLoadType::AlwaysLoaded;
+		MAHO_VERIFY(Part->RegisterCell(Cell));
+		(void)Part->UpdateStreaming(4, 4, 4);
+
+		FInspectWorldBinding Binding{};
+		Binding.Name      = "main";
+		Binding.Registry  = Reg;
+		Binding.Scene     = Scene;
+		Binding.Partition = Part;
+		MAHO_VERIFY(Inspect->RegisterWorld(Binding));
+
+		{
+			const auto WorldList = Inspect->QueryPath("/world");
+			MAHO_VERIFY(WorldList.bOk);
+			MAHO_VERIFY(WorldList.PayloadJson.find("\"name\":\"main\"") != std::string::npos);
+
+			const auto EcsSummary = Inspect->QueryPath("/world/main/ecs?limit=16");
+			MAHO_VERIFY(EcsSummary.bOk);
+			MAHO_VERIFY(EcsSummary.PayloadJson.find("FTestHealthComponent") != std::string::npos);
+			MAHO_VERIFY(EcsSummary.PayloadJson.find("FTestWorldClockSingleton") != std::string::npos);
+			MAHO_VERIFY(EcsSummary.PayloadJson.find("45.2500") != std::string::npos);
+
+			const auto EntityRes = Inspect->QueryPath("/world/main/ecs?entity=" + std::to_string(Hero.Pack()));
+			MAHO_VERIFY(EntityRes.bOk);
+			MAHO_VERIFY(EntityRes.PayloadJson.find("\"CurrentHp\":87.5000") != std::string::npos);
+			MAHO_VERIFY(EntityRes.PayloadJson.find("\"TeamId\":2") != std::string::npos);
+			MAHO_VERIFY(EntityRes.PayloadJson.find("\"$unreflected\":true") != std::string::npos);
+
+			const auto SceneRes = Inspect->QueryPath("/world/main/scene");
+			MAHO_VERIFY(SceneRes.bOk);
+			MAHO_VERIFY(SceneRes.PayloadJson.find("10.0000") != std::string::npos);
+
+			const auto PartRes = Inspect->QueryPath("/world/main/partition?activeOnly=false");
+			MAHO_VERIFY(PartRes.bOk);
+			MAHO_VERIFY(PartRes.PayloadJson.find("BossArena") != std::string::npos);
+		}
+
+		// ── 4. Verify RHI / RDG / Material / Asset + PNG Pixel Health ────────────────────────
+		auto AssetSvc = GetAssetService();
+		MAHO_VERIFY(AssetSvc);
+		{
+			const auto AssetRes = Inspect->QueryPath("/asset/streaming");
+			MAHO_VERIFY(AssetRes.bOk);
+			MAHO_VERIFY(AssetRes.PayloadJson.find("\"available\":true") != std::string::npos);
+		}
+
+		auto MatSvc = GetMaterialService();
+		MAHO_VERIFY(MatSvc);
+		MAHO_VERIFY(MatSvc->Initialize());
+		{
+			const auto MatRes = Inspect->QueryPath("/render/material");
+			MAHO_VERIFY(MatRes.bOk);
+			MAHO_VERIFY(MatRes.PayloadJson.find("\"available\":true") != std::string::npos);
+		}
+		MatSvc->Shutdown();
+
+		auto Rhi = GetRHI();
+		auto Rdg = GetRDGService();
+		FRHIInitDesc RhiDesc{};
+		RhiDesc.FramesInFlight      = 2;
+		RhiDesc.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
+		if (Rhi && Rdg && Rhi->Initialize(std::move(RhiDesc)))
+		{
+			MAHO_VERIFY(Rdg->Initialize(WorkerPool(), 2));
+			FRHITextureDesc RtDesc{};
+			RtDesc.Width  = 16;
+			RtDesc.Height = 16;
+			RtDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
+			RtDesc.Usage  = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc | ERHITextureUsage::Sampled;
+			MAHO_VERIFY(Rdg->CreateOrResizeRenderTarget("InspectColor", RtDesc));
+
+			const FFrameAdvance Adv = Tasks.Advance(2);
+			{
+				FRDGFrame Frame = Rdg->BeginFrame(Tasks, Adv);
+				MAHO_VERIFY(static_cast<bool>(Frame));
+				auto& B = *Frame;
+				const FRDGTextureHandle ColorH = B.ImportRenderTarget("InspectColor", ERHITextureState::Undefined);
+				MAHO_VERIFY(ColorH.IsValid());
+
+				// Live pass clearing InspectColor to green-ish RGBA
+				{
+					const bool bAdded1 = B.AddPass("ClearGreen",
+						[ColorH](IRDGPassBuilder& P) -> FRDGExecuteFn
+						{
+							const bool bOk = P.WriteTexture(ColorH, ERHITextureState::ColorAttachment);
+							MAHO_VERIFY(bOk);
+							return [ColorH](const FRDGPassContext& Ctx)
+							{
+								FRHIRenderingColorAttachment ColorAtt{};
+								ColorAtt.Texture    = Ctx.GetRHITexture(ColorH);
+								ColorAtt.LoadOp     = ERHILoadOp::Clear;
+								ColorAtt.StoreOp    = ERHIStoreOp::Store;
+								ColorAtt.ClearValue = FRHIClearColor{ 0.25f, 0.75f, 0.50f, 1.0f };
+								FRHIRenderingInfo Info{};
+								Info.RenderArea       = FRHIExtent2D{ 16, 16 };
+								Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>(&ColorAtt, 1u);
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.EndRendering();
+							};
+						},
+						ERDGPassFlags::NeverCull);
+					MAHO_VERIFY(bAdded1);
+				}
+
+				// Transition to TransferSrc for readback
+				{
+					const bool bAdded2 = B.AddPass("PrepareReadback",
+						[ColorH](IRDGPassBuilder& P) -> FRDGExecuteFn
+						{
+							const bool bOk = P.ReadTexture(ColorH, ERHITextureState::TransferSrc);
+							MAHO_VERIFY(bOk);
+							return [](const FRDGPassContext&) {};
+						},
+						ERDGPassFlags::NeverCull);
+					MAHO_VERIFY(bAdded2);
+				}
+
+				// Dead pass to prove culled passes appear in RDG inspect snapshot
+				{
+					FRHITextureDesc DeadDesc = RtDesc;
+					DeadDesc.DebugName = "UnusedTemp";
+					const FRDGTextureHandle DeadH = B.CreateTransientTexture(DeadDesc);
+					const bool bAdded3 = B.AddPass("DeadUnusedPass",
+						[DeadH](IRDGPassBuilder& P) -> FRDGExecuteFn
+						{
+							const bool bOk = P.WriteTexture(DeadH, ERHITextureState::ColorAttachment);
+							MAHO_VERIFY(bOk);
+							return [](const FRDGPassContext&) {};
+						});
+					MAHO_VERIFY(bAdded3);
+				}
+
+				MAHO_VERIFY(Frame.Submit());
+			}
+			Tasks.Wait();
+			Rhi->WaitIdle();
+
+			const auto RhiRes = Inspect->QueryPath("/render/rhi");
+			MAHO_VERIFY(RhiRes.bOk);
+			MAHO_VERIFY(RhiRes.PayloadJson.find("\"initialized\":true") != std::string::npos);
+
+			const auto RdgRes = Inspect->QueryPath("/render/rdg");
+			MAHO_VERIFY(RdgRes.bOk);
+			MAHO_VERIFY(RdgRes.PayloadJson.find("ClearGreen") != std::string::npos);
+			MAHO_VERIFY(RdgRes.PayloadJson.find("DeadUnusedPass") != std::string::npos);
+			MAHO_VERIFY(RdgRes.PayloadJson.find("\"alive\":false") != std::string::npos);
+
+			const auto PngPath = TempRoot / "inspect_color.png";
+			const auto RtRes = Inspect->QueryPath("/render/rdg/rt/InspectColor?slot="
+				+ std::to_string(Adv.Slot) + "&out=" + PngPath.generic_string());
+			MAHO_VERIFY(RtRes.bOk);
+			MAHO_VERIFY(RtRes.PayloadJson.find("\"isAllBlack\":false") != std::string::npos);
+			MAHO_VERIFY(std::filesystem::exists(PngPath));
+			const std::string PngBytes = ReadWholeFile(PngPath);
+			MAHO_VERIFY(PngBytes.size() > 32u
+				&& static_cast<unsigned char>(PngBytes[0]) == 137u
+				&& PngBytes[1] == 'P' && PngBytes[2] == 'N' && PngBytes[3] == 'G');
+
+			Rdg->Shutdown();
+			Rhi->ShutdownDevice();
+		}
+
+		// Also directly test PNG writer & pixel health even if no Vulkan device exists on CI
+		{
+			std::vector<std::byte> Pixels(4u * 4u * 4u);
+			for (std::size_t I = 0; I < 16u; ++I)
+			{
+				Pixels[I * 4 + 0] = static_cast<std::byte>(200u);
+				Pixels[I * 4 + 1] = static_cast<std::byte>(100u);
+				Pixels[I * 4 + 2] = static_cast<std::byte>(50u);
+				Pixels[I * 4 + 3] = static_cast<std::byte>(255u);
+			}
+			FInspectPixelHealth Health{};
+			const auto DirectPng = TempRoot / "direct_test.png";
+			MAHO_VERIFY(Inspect->AnalyzeAndWriteRgba8Png(4, 4, Pixels.data(), Pixels.size(), DirectPng, Health));
+			MAHO_VERIFY(!Health.bIsAllBlack && Health.bIsUniform && Health.Width == 4 && Health.Height == 4);
+			MAHO_VERIFY(std::filesystem::exists(DirectPng));
+		}
+
+		// ── 5. Verify Live File-Mailbox IPC (Both AnyThread and MainThread marshalling) ──────
+		{
+			const auto ReqDir = Cfg.IpcDirectory / "requests";
+			const auto ResDir = Cfg.IpcDirectory / "responses";
+
+			// Issue an AnyThread request + a MainThread (/world/main/ecs) request via files
+			{
+				std::ofstream F1(ReqDir / "req_any.req.json", std::ios::binary | std::ios::trunc);
+				F1 << "{\"id\":\"req_any\",\"path\":\"/profile/summary?window=5\"}\n";
+				std::ofstream F2(ReqDir / "req_main.req.json", std::ios::binary | std::ios::trunc);
+				F2 << "{\"id\":\"req_main\",\"path\":\"/world/main/ecs?entity=" << Hero.Pack() << "\"}\n";
+			}
+
+			const auto Res1Path = ResDir / "req_any.res.json";
+			const auto Res2Path = ResDir / "req_main.res.json";
+			const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (std::chrono::steady_clock::now() < Deadline)
+			{
+				(void)Inspect->PumpMainThread(0);
+				if (std::filesystem::exists(Res1Path) && std::filesystem::exists(Res2Path))
+				{
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+
+			MAHO_VERIFY(std::filesystem::exists(Res1Path));
+			MAHO_VERIFY(std::filesystem::exists(Res2Path));
+			const std::string R1 = ReadWholeFile(Res1Path);
+			const std::string R2 = ReadWholeFile(Res2Path);
+			MAHO_VERIFY(R1.find("\"ok\":true") != std::string::npos);
+			MAHO_VERIFY(R1.find("frameMsP50") != std::string::npos);
+			MAHO_VERIFY(R2.find("\"ok\":true") != std::string::npos);
+			MAHO_VERIFY(R2.find("\"CurrentHp\":87.5000") != std::string::npos);
+		}
+
+		// ── 6. Verify Full FlightRecorder Snapshot Dump ──────────────────────────────────────
+		{
+			const auto FullSnap = TempRoot / "full_snapshot.json";
+			std::string Err;
+			MAHO_VERIFY(Inspect->WriteFlightRecorderSnapshot(FullSnap, &Err));
+			const std::string Json = ReadWholeFile(FullSnap);
+			MAHO_VERIFY(Json.find("\"schemaVersion\": 1") != std::string::npos);
+			MAHO_VERIFY(Json.find("\"profile\":") != std::string::npos);
+			MAHO_VERIFY(Json.find("\"render\":") != std::string::npos);
+			MAHO_VERIFY(Json.find("\"worlds\":") != std::string::npos);
+		}
+
+		// Clean teardown in reverse dependency order
+		MAHO_VERIFY(Inspect->UnregisterWorld("main"));
+		MAHO_VERIFY(PartFac->DestroySession(Part));
+		MAHO_VERIFY(SceneSvc->DestroyGraph(Scene));
+		MAHO_VERIFY(EcsSvc->DestroyRegistry(Reg));
+		MAHO_VERIFY(Reflect->UnregisterType(TypeToken<FTestWorldClockSingleton>()));
+		MAHO_VERIFY(Reflect->UnregisterType(TypeToken<FTestHealthComponent>()));
+
+		FInspectConfig StopCfg = Cfg;
+		StopCfg.bEnableLiveIpc = false;
+		MAHO_VERIFY(Inspect->Configure(StopCfg));
+		MAHO_VERIFY(!Inspect->IsLiveIpcActive());
+
+		std::filesystem::remove_all(TempRoot, Ec);
+		std::printf("[InspectIntegrationTests] PASS\n");
+		return 0;
+	}
+};
+
+} // namespace
+
+MAHO_IMPLEMENT_ENGINE(FInspectIntegrationApp)

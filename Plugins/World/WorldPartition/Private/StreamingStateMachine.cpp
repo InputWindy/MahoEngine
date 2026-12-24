@@ -618,4 +618,31 @@ void CStreamingStateMachine::AccumulateStateCounts(FWorldPartitionStats& Stats) 
     }
 }
 
+void CStreamingStateMachine::EnumerateCells(const CSpatialHash& Hash,
+    std::vector<FCellInspectInfo>& OutCells, bool bNonUnloadedOnly) const
+{
+    OutCells.clear();
+    OutCells.reserve(bNonUnloadedOnly ? NonUnloadedCells.size() : Runtimes.size());
+    for (const auto& [Key, Rt] : Runtimes)
+    {
+        if (bNonUnloadedOnly && Rt.StateType == ECellStateType::Unloaded)
+        {
+            continue;
+        }
+        FCellInspectInfo Info{};
+        Info.Key            = Key;
+        Info.StateType      = Rt.StateType;
+        Info.LoadGeneration = Rt.LoadGeneration;
+        Info.Priority       = Rt.Priority;
+        Info.bHlodProxy     = Rt.bHlodProxy;
+        if (const FCellDescriptor* Desc = Hash.FindCell(Key))
+        {
+            Info.DataLayerMask    = Desc->DataLayerMask;
+            Info.bAlwaysLoaded    = (Desc->LoadType == ECellLoadType::AlwaysLoaded);
+            Info.bSpatiallyLoaded = (Desc->LoadType == ECellLoadType::Spatial);
+        }
+        OutCells.push_back(Info);
+    }
+}
+
 } // namespace Maho::WorldPartitionDetail

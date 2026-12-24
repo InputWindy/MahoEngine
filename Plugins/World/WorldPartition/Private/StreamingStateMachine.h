@@ -64,6 +64,8 @@ public:
     [[nodiscard]] bool AllSourceChildrenActivated(const FCellKey& ProxyKey, const CSpatialHash& Hash) const noexcept;
 
     void AccumulateStateCounts(FWorldPartitionStats& Stats) const noexcept;
+    void EnumerateCells(const CSpatialHash& Hash, std::vector<FCellInspectInfo>& OutCells,
+        bool bNonUnloadedOnly) const;
 
 private:
     struct FSourceEval

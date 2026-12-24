@@ -1004,4 +1004,79 @@ void* CArchetypeStorage::GetColumnDataStatic(const void* ChunkHandle, const void
     return Header->Chunk->ColumnPtr(Col);
 }
 
+void CArchetypeStorage::EnumerateRegisteredComponents(std::vector<FComponentTypeDesc>& OutDescs) const
+{
+    OutDescs.clear();
+    OutDescs.reserve(Components.size());
+    for (const auto& [TypeId, Rec] : Components)
+    {
+        FComponentTypeDesc Desc{};
+        Desc.TypeId    = Rec.TypeId;
+        Desc.Size      = Rec.Size;
+        Desc.Alignment = Rec.Alignment;
+        Desc.Name      = Rec.Name;
+        OutDescs.push_back(Desc);
+    }
+    std::sort(OutDescs.begin(), OutDescs.end(),
+        [](const FComponentTypeDesc& A, const FComponentTypeDesc& B) noexcept
+        {
+            if (A.Name != B.Name) { return A.Name < B.Name; }
+            return A.TypeId < B.TypeId;
+        });
+}
+
+void CArchetypeStorage::EnumerateArchetypes(std::vector<FArchetypeInspectInfo>& OutArchetypes) const
+{
+    OutArchetypes.clear();
+    OutArchetypes.reserve(Archetypes.size());
+    for (const auto& Arch : Archetypes)
+    {
+        if (!Arch) { continue; }
+        FArchetypeInspectInfo Info{};
+        Info.ArchetypeId    = Arch->Id;
+        Info.ChunkCapacity  = Arch->ChunkCapacity;
+        Info.ChunkCount     = Arch->Chunks.size();
+        Info.ComponentTypes = Arch->SortedTypes;
+        std::size_t Entities = 0;
+        for (const auto& Ch : Arch->Chunks)
+        {
+            if (Ch) { Entities += Ch->Count; }
+        }
+        Info.EntityCount = Entities;
+        OutArchetypes.push_back(std::move(Info));
+    }
+}
+
+void CArchetypeStorage::EnumerateSingletonTypes(std::vector<const void*>& OutTypeIds) const
+{
+    OutTypeIds.clear();
+    OutTypeIds.reserve(Singletons.size());
+    for (const auto& [TypeId, _] : Singletons)
+    {
+        OutTypeIds.push_back(TypeId);
+    }
+    std::sort(OutTypeIds.begin(), OutTypeIds.end());
+}
+
+bool CArchetypeStorage::GetEntityComponentTypes(FEntity Entity, std::vector<const void*>& OutTypeIds) const
+{
+    OutTypeIds.clear();
+    if (!IsAlive(Entity)) { return false; }
+    const FEntitySlot& Slot = EntitySlots[Entity.Index];
+    if (Slot.ArchetypeId >= Archetypes.size() || !Archetypes[Slot.ArchetypeId]) { return false; }
+    OutTypeIds = Archetypes[Slot.ArchetypeId]->SortedTypes;
+    return true;
+}
+
+bool CArchetypeStorage::GetComponentDescriptor(const void* TypeId, FComponentTypeDesc& OutDesc) const noexcept
+{
+    const auto It = Components.find(TypeId);
+    if (It == Components.end()) { return false; }
+    OutDesc.TypeId    = It->second.TypeId;
+    OutDesc.Size      = It->second.Size;
+    OutDesc.Alignment = It->second.Alignment;
+    OutDesc.Name      = It->second.Name;
+    return true;
+}
+
 } // namespace Maho::EcsDetail
