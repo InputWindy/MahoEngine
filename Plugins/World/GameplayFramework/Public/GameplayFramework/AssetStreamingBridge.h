@@ -1,30 +1,21 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Optional `Asset` <-> `WorldPartition` / `ECS` streaming integration header.
-///        Links `TCellEntityBlueprint<Dim>` asset references (`FAssetGuid`) to `IAssetService`
-///        so WorldPartition cells automatically stream in required Mesh / Texture / Audio /
-///        Animation assets via `AssetIO` when materialized and release handles cleanly on cell unload.
+/// @brief Optional `Asset` <-> `WorldPartition` streaming integration header.
+///        Coordinates cell-scoped `FAssetHandle` acquisition on `AssetIO` when a WorldPartition cell
+///        loads and releases handles cleanly on cell unload (zero hard-coded ECS components).
 #pragma once
 
 #include <Asset/IAsset.h>
-#include <ECS/IECS.h>
-#include <GameplayFramework/PartitionStreamingBridge.h>
+#include <WorldPartition/WorldPartitionTypes.h>
+#include <WorldTypes/WorldTypes.h>
 
+#include <cstddef>
 #include <map>
+#include <span>
 #include <vector>
 
 namespace Maho
 {
-
-/// @brief ECS component attaching one primary asset reference + runtime handle to a streamed entity.
-struct FAssetRefComponent
-{
-    FAssetGuid   AssetGuid{};
-    FAssetHandle Handle{};
-};
-
-static_assert(std::is_trivially_copyable_v<FAssetRefComponent>,
-    "FAssetRefComponent must stay trivially copyable for ECS archetype chunks");
 
 /// @brief Coordinates cell-scoped asset streaming handles with `IAssetService`.
 ///        Acquires `FAssetHandle`s asynchronously on `AssetIO` when a cell materializes,

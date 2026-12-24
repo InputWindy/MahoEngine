@@ -4,11 +4,15 @@
 ///
 /// Architectural Model:
 ///   - Engine side provides:
-///       1. Parallel, zero-cross-coupling mechanism plugins (`ECS`, `Scene`, `SpatialAccel`,
+///       1. Parallel, component-agnostic mechanism plugins (`ECS`, `SpatialAccel`,
 ///          `WorldPartition`, `SpatialLease`, plus reserved interfaces `Physics`, `Navigation`,
 ///          `AI`, `Animation`).
 ///       2. This header-only assembly scaffold (`TGameplayTraits<Dim, GameType>` +
-///          `FGameplayFramework<Dim, GameType>`).
+///          `FGameplayFramework<Dim, GameType>`) plus generic bridges (`TSpatialSyncBridge`,
+///          `FPartitionStreamingBridge`, `FCellAssetStreamer`).
+///   - Project side owns ALL concrete ECS components (Transforms, Hierarchy, Bounds, Gameplay state)
+///     and wires them via stage hooks (`AddStageHook`) and bridge callbacks. See `Samples/SceneReference`
+///     for a ready-to-copy project-side reference Scene Graph plugin.
 ///   - Project side specializes `TGameplayTraits<Dim, GameType>` (or subclasses/specializes
 ///     `FGameplayFramework<Dim, GameType>`) using either built-in `EGameType` or ANY project-defined
 ///     enum / tag value (via C++20 `auto GameType` non-type template parameter — zero engine edits!).
@@ -28,7 +32,6 @@
 #include <Runtime/Async/AsyncHost.h>
 #include <Runtime/Async/TaskSystem.h>
 #include <Runtime/Async/UniqueFunction.h>
-#include <Scene/IScene.h>
 #include <SpatialAccel/ISpatialAccel.h>
 #include <SpatialLease/ISpatialLease.h>
 #include <WorldPartition/IWorldPartition.h>
@@ -40,8 +43,10 @@
 #include <Physics/IPhysics.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -69,7 +74,6 @@ template <ESpaceDimType Dim, auto GameType>
 struct TGameplayTraits
 {
     static constexpr ESpaceDimType           Dimension           = Dim;
-    static constexpr bool                    bUseScene           = true;
     static constexpr bool                    bUseSpatialAccel    = true;
     static constexpr bool                    bUseWorldPartition  = false;
     static constexpr bool                    bUseSpatialLease    = false;
@@ -86,12 +90,11 @@ struct TGameplayTraits
 
 // ── Built-in Canonical Preset Specializations (R1-3 Zero-Config Defaults) ─────────────────────────
 
-/// @brief `(2D, FPS)`: ECS + Scene(2D) + SpatialAccel(2D). ZERO WorldPartition, ZERO LWC overhead.
+/// @brief `(2D, FPS)`: ECS + SpatialAccel(2D) + FixedStep. ZERO WorldPartition, ZERO LWC overhead.
 template <>
 struct TGameplayTraits<ESpaceDimType::Space2D, EGameType::FPS>
 {
     static constexpr ESpaceDimType           Dimension           = ESpaceDimType::Space2D;
-    static constexpr bool                    bUseScene           = true;
     static constexpr bool                    bUseSpatialAccel    = true;
     static constexpr bool                    bUseWorldPartition  = false;
     static constexpr bool                    bUseSpatialLease    = false;
@@ -106,12 +109,11 @@ struct TGameplayTraits<ESpaceDimType::Space2D, EGameType::FPS>
     static constexpr bool                    bUseFixedStep       = true;
 };
 
-/// @brief `(2.5D, MOBA)`: ECS + Scene(2.5D) + SpatialAccel(2.5D) + Deterministic FixedStep. ZERO WorldPartition.
+/// @brief `(2.5D, MOBA)`: ECS + SpatialAccel(2.5D) + Deterministic FixedStep. ZERO WorldPartition.
 template <>
 struct TGameplayTraits<ESpaceDimType::Space2_5D, EGameType::MOBA>
 {
     static constexpr ESpaceDimType           Dimension           = ESpaceDimType::Space2_5D;
-    static constexpr bool                    bUseScene           = true;
     static constexpr bool                    bUseSpatialAccel    = true;
     static constexpr bool                    bUseWorldPartition  = false;
     static constexpr bool                    bUseSpatialLease    = false;
@@ -126,12 +128,11 @@ struct TGameplayTraits<ESpaceDimType::Space2_5D, EGameType::MOBA>
     static constexpr bool                    bUseFixedStep       = true;
 };
 
-/// @brief `(3D, OpenWorld)`: ECS + Scene(3D) + SpatialAccel(3D) + WorldPartition + LWC TileRebase.
+/// @brief `(3D, OpenWorld)`: ECS + SpatialAccel(3D) + WorldPartition + LWC TileRebase.
 template <>
 struct TGameplayTraits<ESpaceDimType::Space3D, EGameType::OpenWorld>
 {
     static constexpr ESpaceDimType           Dimension           = ESpaceDimType::Space3D;
-    static constexpr bool                    bUseScene           = true;
     static constexpr bool                    bUseSpatialAccel    = true;
     static constexpr bool                    bUseWorldPartition  = true;
     static constexpr bool                    bUseSpatialLease    = false;
@@ -149,14 +150,13 @@ struct TGameplayTraits<ESpaceDimType::Space3D, EGameType::OpenWorld>
 /// @brief Runtime creation parameters for a Gameplay Framework world instance.
 struct FGameplayFrameworkDesc
 {
-    std::string          WorldName         = "World";
-    EParentDestroyPolicy ParentDestroyPolicy = EParentDestroyPolicy::DetachChildren;
-    double               LwcTileSize       = KDefaultLwcTileSize;
-    double               LwcRebaseThreshold = KDefaultLwcMaxRelativeOffset * 0.5;
-    double               LwcSnapCellSize   = 256.0;
-    std::uint32_t        SpatialInitialCapacity = 256;
-    float                SpatialLooseMargin = 0.25f;
-    float                SpatialLookAhead   = 2.0f;
+    std::string   WorldName              = "World";
+    double        LwcTileSize            = KDefaultLwcTileSize;
+    double        LwcRebaseThreshold     = KDefaultLwcMaxRelativeOffset * 0.5;
+    double        LwcSnapCellSize        = 256.0;
+    std::uint32_t SpatialInitialCapacity = 256;
+    float         SpatialLooseMargin     = 0.25f;
+    float         SpatialLookAhead       = 2.0f;
 };
 
 struct FGameplayFrameParams
@@ -174,18 +174,20 @@ struct FGameplayFrameParams
 /// @brief Non-owning blackboard view passed to stage callbacks so systems access only enabled mechanisms.
 struct FGameplayStageContext
 {
-    const FSimulationClock* Clock         = nullptr;
-    IECSRegistry*           Registry      = nullptr;
-    ISceneGraph*            Scene         = nullptr;
-    ISpatialIndex*          SpatialIndex  = nullptr;
-    IWorldPartitionSession* Partition     = nullptr;
-    ISpatialLeaseSession*   LeaseSession  = nullptr;
-    IPhysicsWorld*          Physics       = nullptr;
-    INavWorld*              Navigation    = nullptr;
-    IAIWorld*               AI            = nullptr;
-    IAnimationWorld*        Animation     = nullptr;
-    FWorldOriginTracker*    OriginTracker = nullptr;
-    FTaskSystem*            Tasks         = nullptr;
+    const FSimulationClock* Clock          = nullptr;
+    IECSRegistry*           Registry       = nullptr;
+    ISpatialIndex*          SpatialIndex   = nullptr;
+    IWorldPartitionSession* Partition      = nullptr;
+    ISpatialLeaseSession*   LeaseSession   = nullptr;
+    IPhysicsWorld*          Physics        = nullptr;
+    INavWorld*              Navigation     = nullptr;
+    IAIWorld*               AI             = nullptr;
+    IAnimationWorld*        Animation      = nullptr;
+    FWorldOriginTracker*    OriginTracker  = nullptr;
+    FTaskSystem*            Tasks          = nullptr;
+    bool                    bOriginRebased = false;
+    bool                    bRebaseOverflowed = false;
+    FVec3d                  OriginRebaseDelta{};
 };
 
 using FGameplayStageCallback = TUniqueFunction<void(const FGameplayStageContext&)>;
@@ -201,8 +203,6 @@ public:
     using FTransformT = typename FSpace::FTransform;
 
     static_assert(FTraits::Dimension == Dim, "TGameplayTraits::Dimension must match FGameplayFramework Dim");
-    static_assert(!FTraits::bUseWorldPartition || FTraits::bUseScene,
-        "bUseWorldPartition requires bUseScene == true for entity materialization");
 
     FGameplayFramework() = default;
     ~FGameplayFramework() { Shutdown(); }
@@ -226,25 +226,12 @@ public:
         // 2. Configure standalone LWC origin tracker & publish as ECS singletons.
         OriginTracker.Configure(FTraits::DefaultLwcPolicy, FTraits::DefaultRebaseAxes,
             Desc.LwcTileSize, Desc.LwcRebaseThreshold, Desc.LwcSnapCellSize);
-        Clock               = {};
+        Clock                = {};
         Clock.FixedDeltaTime = FTraits::DefaultFixedDt;
         (void)Registry->SetSingleton<FWorldOriginState>(OriginTracker.GetState());
         (void)Registry->SetSingleton<FSimulationClock>(Clock);
 
-        // 3. Scene Graph (optional via Traits::bUseScene).
-        if constexpr (FTraits::bUseScene)
-        {
-            SceneLease = Services.Acquire<ISceneService>();
-            if (!SceneLease) { Shutdown(); return false; }
-            FSceneGraphDesc SDesc{};
-            SDesc.Name                = Desc.WorldName + ".Scene";
-            SDesc.Dimension           = Dim;
-            SDesc.ParentDestroyPolicy = Desc.ParentDestroyPolicy;
-            Scene = SceneLease->CreateGraph(*Registry, SDesc);
-            if (Scene == nullptr) { Shutdown(); return false; }
-        }
-
-        // 4. SpatialAccel (optional via Traits::bUseSpatialAccel).
+        // 3. SpatialAccel (optional via Traits::bUseSpatialAccel).
         if constexpr (FTraits::bUseSpatialAccel)
         {
             SpatialLease = Services.Acquire<ISpatialAccelService>();
@@ -258,14 +245,9 @@ public:
             IdxDesc.Name            = IdxName;
             SpatialIndex = SpatialLease->CreateIndex(IdxDesc);
             if (SpatialIndex == nullptr) { Shutdown(); return false; }
-
-            if constexpr (FTraits::bUseScene)
-            {
-                SpatialBridge.Bind(*Registry, *SpatialIndex);
-            }
         }
 
-        // 5. WorldPartition + Async Streaming Bridge (optional via Traits::bUseWorldPartition).
+        // 4. WorldPartition + Async Streaming Bridge (optional via Traits::bUseWorldPartition).
         if constexpr (FTraits::bUseWorldPartition)
         {
             PartitionLease = Services.Acquire<IWorldPartitionFactory>();
@@ -275,15 +257,15 @@ public:
 
             AsyncLease = Services.Acquire<IAsyncRuntime>();
             const bool bUseAsync = static_cast<bool>(AsyncLease);
-            StreamingBridge = std::make_unique<TPartitionStreamingBridge<Dim>>();
-            if (!StreamingBridge->Initialize(*Registry, *Scene, *Partition, bUseAsync))
+            StreamingBridge = std::make_unique<FPartitionStreamingBridge>();
+            if (!StreamingBridge->Initialize(*Registry, *Partition, bUseAsync))
             {
                 Shutdown();
                 return false;
             }
         }
 
-        // 6. Authoring SpatialLease (optional via Traits::bUseSpatialLease).
+        // 5. Authoring SpatialLease (optional via Traits::bUseSpatialLease).
         if constexpr (FTraits::bUseSpatialLease)
         {
             LeaseServiceLease = Services.Acquire<ISpatialLeaseService>();
@@ -292,7 +274,7 @@ public:
             if (LeaseSession == nullptr) { Shutdown(); return false; }
         }
 
-        // 7. Reserved future mechanisms (acquired ONLY if project enables them and installs an impl).
+        // 6. Reserved future mechanisms (acquired ONLY if project enables them and installs an impl).
         if constexpr (FTraits::bUsePhysics)
         {
             PhysicsLease = Services.Acquire<IPhysicsService>();
@@ -339,13 +321,13 @@ public:
             if (AnimWorld == nullptr) { Shutdown(); return false; }
         }
 
-        OriginCursor    = OriginTracker.GetLatestEventSequence();
+        OriginCursor     = OriginTracker.GetLatestEventSequence();
         FixedAccumulator = 0.0;
-        bInitialized    = true;
+        bInitialized     = true;
         return true;
     }
 
-    /// @brief Strict reverse-order teardown: stops async streams -> destroys instances -> releases leases.
+    /// @brief Strict reverse-order teardown: clears stage hooks -> stops async streams -> destroys instances -> releases leases.
     void Shutdown() noexcept
     {
         for (auto& StageList : CustomStageHooks)
@@ -397,19 +379,9 @@ public:
         }
         if constexpr (FTraits::bUseSpatialAccel)
         {
-            if constexpr (FTraits::bUseScene)
-            {
-                SpatialBridge.Unbind();
-            }
             if (SpatialIndex != nullptr && SpatialLease) { (void)SpatialLease->DestroyIndex(SpatialIndex); }
             SpatialIndex = nullptr;
             SpatialLease.Reset();
-        }
-        if constexpr (FTraits::bUseScene)
-        {
-            if (Scene != nullptr && SceneLease) { (void)SceneLease->DestroyGraph(Scene); }
-            Scene = nullptr;
-            SceneLease.Reset();
         }
         if (Registry != nullptr && EcsLease)
         {
@@ -444,6 +416,10 @@ public:
         Clock.ElapsedTime   += SafeDt;
         Clock.FixedStepCount = 0;
 
+        bFrameOriginRebased    = false;
+        bFrameRebaseOverflowed = false;
+        FrameRebaseDelta       = {};
+
         Registry->BeginFrame(Params.FrameNumber);
 
         // ── Stage 0: PreSimulation (LWC Origin, Rebase propagation, WorldPartition streaming) ──
@@ -455,13 +431,16 @@ public:
             {
                 FVec3d TotalDelta{};
                 for (const FWorldOriginRebaseEvent& Ev : Events) { TotalDelta += Ev.Delta; }
-                if constexpr (FTraits::bUseSpatialAccel && FTraits::bUseScene)
+                bFrameOriginRebased    = true;
+                bFrameRebaseOverflowed = bOverflowed;
+                FrameRebaseDelta       = TotalDelta;
+
+                if constexpr (FTraits::bUseSpatialAccel)
                 {
-                    SpatialBridge.ApplyOriginRebase(TotalDelta, bOverflowed);
-                }
-                else if constexpr (FTraits::bUseSpatialAccel)
-                {
-                    (void)SpatialIndex->ShiftOrigin(TotalDelta);
+                    if (!bOverflowed)
+                    {
+                        (void)SpatialIndex->ShiftOrigin(TotalDelta);
+                    }
                 }
                 if constexpr (FTraits::bUsePhysics)    { (void)PhysicsWorld->ShiftOrigin(TotalDelta); }
                 if constexpr (FTraits::bUseNavigation) { (void)NavWorld->ShiftOrigin(TotalDelta); }
@@ -509,75 +488,31 @@ public:
         if constexpr (FTraits::bUseAnimation)  { AnimWorld->Evaluate(Clock); }
         RunStageHooks(EGameplayStage::Simulation, Params.Tasks);
 
-        // ── Stage 3: PostSimulation (Scene hierarchy transform propagation -> SpatialAccel sync) ──
-        if constexpr (FTraits::bUseScene)
-        {
-            Scene->PropagateTransforms(OriginTracker.GetState(), Params.Tasks);
-        }
-        if constexpr (FTraits::bUseSpatialAccel && FTraits::bUseScene)
-        {
-            SpatialBridge.SyncFromRegistry();
-        }
+        // ── Stage 3: PostSimulation (project transform propagation & spatial sync hooks) ────────
         RunStageHooks(EGameplayStage::PostSimulation, Params.Tasks);
 
         // ── Stage 4: Extraction (read-only render/audio/net snapshot hooks) ─────────────────────
         RunStageHooks(EGameplayStage::Extraction, Params.Tasks);
     }
 
-    // ── Snapshot Extraction Convenience (uses SpatialAccel when enabled, falls back to Scene) ───
-
-    void ExtractSnapshotInBox(const FAabb3& RelativeQueryBox, std::vector<FSceneSnapshotItem>& OutItems) const
-    {
-        OutItems.clear();
-        if constexpr (!FTraits::bUseScene) { return; }
-        if constexpr (FTraits::bUseSpatialAccel)
-        {
-            std::vector<std::uint64_t> RawIds;
-            SpatialIndex->QueryAabb(RelativeQueryBox, RawIds);
-            std::vector<FEntity> Candidates;
-            Candidates.reserve(RawIds.size());
-            for (const std::uint64_t Packed : RawIds) { Candidates.push_back(FEntity::Unpack(Packed)); }
-            Scene->ExtractSnapshotForEntities(Candidates, OutItems);
-        }
-        else
-        {
-            Scene->ExtractSnapshotInBox(RelativeQueryBox, OutItems);
-        }
-    }
-
-    void ExtractSnapshotInFrustum(const FFrustum& Frustum, std::vector<FSceneSnapshotItem>& OutItems) const
-    {
-        OutItems.clear();
-        if constexpr (!FTraits::bUseScene || !FTraits::bUseSpatialAccel) { return; }
-        std::vector<std::uint64_t> RawIds;
-        SpatialIndex->QueryFrustum(Frustum, RawIds);
-        std::vector<FEntity> Candidates;
-        Candidates.reserve(RawIds.size());
-        for (const std::uint64_t Packed : RawIds) { Candidates.push_back(FEntity::Unpack(Packed)); }
-        Scene->ExtractSnapshotForEntities(Candidates, OutItems);
-    }
-
     // ── Direct Typed Accessors (available based on TTraits) ───────────────────────────────────
 
-    [[nodiscard]] IECSRegistry&            GetRegistry() noexcept { return *Registry; }
-    [[nodiscard]] const IECSRegistry&      GetRegistry() const noexcept { return *Registry; }
-    [[nodiscard]] FWorldOriginTracker&     GetOriginTracker() noexcept { return OriginTracker; }
+    [[nodiscard]] IECSRegistry&              GetRegistry() noexcept { return *Registry; }
+    [[nodiscard]] const IECSRegistry&        GetRegistry() const noexcept { return *Registry; }
+    [[nodiscard]] FWorldOriginTracker&       GetOriginTracker() noexcept { return OriginTracker; }
     [[nodiscard]] const FWorldOriginTracker& GetOriginTracker() const noexcept { return OriginTracker; }
-    [[nodiscard]] const FSimulationClock&  GetClock() const noexcept { return Clock; }
+    [[nodiscard]] const FSimulationClock&    GetClock() const noexcept { return Clock; }
 
-    [[nodiscard]] ISceneGraph*             GetScene() noexcept { return Scene; }
-    [[nodiscard]] const ISceneGraph*       GetScene() const noexcept { return Scene; }
-    [[nodiscard]] ISpatialIndex*           GetSpatialIndex() noexcept { return SpatialIndex; }
-    [[nodiscard]] const ISpatialIndex*     GetSpatialIndex() const noexcept { return SpatialIndex; }
-    [[nodiscard]] FSceneSpatialBridge&     GetSpatialBridge() noexcept { return SpatialBridge; }
-    [[nodiscard]] IWorldPartitionSession*  GetPartition() noexcept { return Partition; }
+    [[nodiscard]] ISpatialIndex*             GetSpatialIndex() noexcept { return SpatialIndex; }
+    [[nodiscard]] const ISpatialIndex*       GetSpatialIndex() const noexcept { return SpatialIndex; }
+    [[nodiscard]] IWorldPartitionSession*    GetPartition() noexcept { return Partition; }
     [[nodiscard]] const IWorldPartitionSession* GetPartition() const noexcept { return Partition; }
-    [[nodiscard]] TPartitionStreamingBridge<Dim>* GetStreamingBridge() noexcept { return StreamingBridge.get(); }
-    [[nodiscard]] ISpatialLeaseSession*    GetLeaseSession() noexcept { return LeaseSession; }
-    [[nodiscard]] IPhysicsWorld*           GetPhysics() noexcept { return PhysicsWorld; }
-    [[nodiscard]] INavWorld*               GetNavigation() noexcept { return NavWorld; }
-    [[nodiscard]] IAIWorld*                GetAI() noexcept { return AIWorld; }
-    [[nodiscard]] IAnimationWorld*         GetAnimation() noexcept { return AnimWorld; }
+    [[nodiscard]] FPartitionStreamingBridge* GetStreamingBridge() noexcept { return StreamingBridge.get(); }
+    [[nodiscard]] ISpatialLeaseSession*      GetLeaseSession() noexcept { return LeaseSession; }
+    [[nodiscard]] IPhysicsWorld*             GetPhysics() noexcept { return PhysicsWorld; }
+    [[nodiscard]] INavWorld*                 GetNavigation() noexcept { return NavWorld; }
+    [[nodiscard]] IAIWorld*                  GetAI() noexcept { return AIWorld; }
+    [[nodiscard]] IAnimationWorld*           GetAnimation() noexcept { return AnimWorld; }
 
 private:
     void RunStageHooks(EGameplayStage Stage, FTaskSystem* Tasks)
@@ -586,18 +521,20 @@ private:
         if (List.empty()) { return; }
 
         FGameplayStageContext Ctx{};
-        Ctx.Clock         = &Clock;
-        Ctx.Registry      = Registry;
-        Ctx.Scene         = Scene;
-        Ctx.SpatialIndex  = SpatialIndex;
-        Ctx.Partition     = Partition;
-        Ctx.LeaseSession  = LeaseSession;
-        Ctx.Physics       = PhysicsWorld;
-        Ctx.Navigation    = NavWorld;
-        Ctx.AI            = AIWorld;
-        Ctx.Animation     = AnimWorld;
-        Ctx.OriginTracker = &OriginTracker;
-        Ctx.Tasks         = Tasks;
+        Ctx.Clock             = &Clock;
+        Ctx.Registry          = Registry;
+        Ctx.SpatialIndex      = SpatialIndex;
+        Ctx.Partition         = Partition;
+        Ctx.LeaseSession      = LeaseSession;
+        Ctx.Physics           = PhysicsWorld;
+        Ctx.Navigation        = NavWorld;
+        Ctx.AI                = AIWorld;
+        Ctx.Animation         = AnimWorld;
+        Ctx.OriginTracker     = &OriginTracker;
+        Ctx.Tasks             = Tasks;
+        Ctx.bOriginRebased    = bFrameOriginRebased;
+        Ctx.bRebaseOverflowed = bFrameRebaseOverflowed;
+        Ctx.OriginRebaseDelta = FrameRebaseDelta;
 
         for (FGameplayStageCallback& Hook : List)
         {
@@ -606,15 +543,17 @@ private:
     }
 
     FGameplayFrameworkDesc Desc{};
-    bool                   bInitialized     = false;
+    bool                   bInitialized           = false;
     FSimulationClock       Clock{};
-    double                 FixedAccumulator = 0.0;
+    double                 FixedAccumulator       = 0.0;
     FWorldOriginTracker    OriginTracker{};
-    std::uint64_t          OriginCursor     = 0;
+    std::uint64_t          OriginCursor           = 0;
+    bool                   bFrameOriginRebased    = false;
+    bool                   bFrameRebaseOverflowed = false;
+    FVec3d                 FrameRebaseDelta{};
 
     // Leases held in strict dependency order; released in reverse order inside Shutdown().
     TServiceLease<IECSService>             EcsLease;
-    TServiceLease<ISceneService>           SceneLease;
     TServiceLease<ISpatialAccelService>    SpatialLease;
     TServiceLease<IWorldPartitionFactory>  PartitionLease;
     TServiceLease<IAsyncRuntime>           AsyncLease;
@@ -624,17 +563,15 @@ private:
     TServiceLease<IAIService>              AILease;
     TServiceLease<IAnimationService>       AnimLease;
 
-    IECSRegistry*                                      Registry     = nullptr;
-    ISceneGraph*                                       Scene        = nullptr;
-    ISpatialIndex*                                     SpatialIndex = nullptr;
-    FSceneSpatialBridge                                SpatialBridge;
-    IWorldPartitionSession*                            Partition    = nullptr;
-    std::unique_ptr<TPartitionStreamingBridge<Dim>>    StreamingBridge;
-    ISpatialLeaseSession*                              LeaseSession = nullptr;
-    IPhysicsWorld*                                     PhysicsWorld = nullptr;
-    INavWorld*                                         NavWorld     = nullptr;
-    IAIWorld*                                          AIWorld      = nullptr;
-    IAnimationWorld*                                   AnimWorld    = nullptr;
+    IECSRegistry*                              Registry     = nullptr;
+    ISpatialIndex*                             SpatialIndex = nullptr;
+    IWorldPartitionSession*                    Partition    = nullptr;
+    std::unique_ptr<FPartitionStreamingBridge> StreamingBridge;
+    ISpatialLeaseSession*                      LeaseSession = nullptr;
+    IPhysicsWorld*                             PhysicsWorld = nullptr;
+    INavWorld*                                 NavWorld     = nullptr;
+    IAIWorld*                                  AIWorld      = nullptr;
+    IAnimationWorld*                           AnimWorld    = nullptr;
 
     std::array<std::vector<FGameplayStageCallback>, static_cast<std::size_t>(EGameplayStage::Count)> CustomStageHooks;
 };

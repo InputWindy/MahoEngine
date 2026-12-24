@@ -69,7 +69,7 @@ public:
 	[[nodiscard]] virtual FInspectResponse QueryPath(std::string_view UriPath,
 		std::string_view BodyJson = {}) = 0;
 
-	// ── 3. World Directory Registration (for Multi-Instance ECS/Scene/WorldPartition) ────────
+	// ── 3. World Directory Registration (for Multi-Instance ECS/SpatialAccel/WorldPartition) ─
 
 	/// @brief Registers a named gameplay world bundle for `/world/{Name}/*` introspection.
 	///        Caller MUST call `UnregisterWorld(Name)` before destroying the underlying registries/graphs.

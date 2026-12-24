@@ -154,12 +154,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "maho_world_state",
-        "description": "List gameplay worlds or inspect a world's ECS (archetypes, singletons, reflected entity fields), Scene hierarchy, or WorldPartition cells/DataLayers.",
+        "description": "List gameplay worlds or inspect a world's ECS (archetypes, singletons, reflected entity fields), SpatialAccel index stats, or WorldPartition cells/DataLayers.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "world": {"type": "string", "description": "Registered world name (omit to list all worlds)."},
-                "subsystem": {"type": "string", "enum": ["", "ecs", "scene", "partition"]},
+                "subsystem": {"type": "string", "enum": ["", "ecs", "spatial", "partition"]},
                 "entity": {"type": "integer", "description": "Optional ECS entity index or packed ID for full field-level JSON drill-down."},
                 "limit": {"type": "integer", "description": "Max entities/nodes to enumerate (default 32)."},
             },

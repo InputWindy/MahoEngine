@@ -1,13 +1,13 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Optional ECS <-> SpatialAccel synchronization bridge used by `FGameplayFramework`
-///        whenever a specialization enables both `Scene` and `SpatialAccel`.
-///        Consumes ECS lifecycle tombstones automatically so destroyed entities / unloaded chunk
-///        groups never leave stale proxies in `ISpatialIndex`.
+/// @brief Component-agnostic ECS <-> SpatialAccel synchronization bridge (`TSpatialSyncBridge`).
+///        Projects supply their own bounds component type and optional extractor/layer functor;
+///        the engine bridge handles ECS lifecycle tombstone draining, partition-group activation
+///        gating, proxy handle tracking, and LWC origin-rebase shifting with ZERO hard-coded
+///        ECS components.
 #pragma once
 
 #include <ECS/IECS.h>
-#include <Scene/IScene.h>
 #include <SpatialAccel/ISpatialAccel.h>
 
 #include <cstdint>
@@ -17,17 +17,15 @@
 namespace Maho
 {
 
-/// @brief Optional ECS component attaching a spatial layer bitmask to a scene entity.
-struct FSpatialLayerComponent
-{
-    std::uint64_t LayerBits = 1ull;
-};
-
-static_assert(std::is_trivially_copyable_v<FSpatialLayerComponent>,
-    "FSpatialLayerComponent must stay trivially copyable");
-
-/// @brief Header-only bridge keeping an `ISpatialIndex` in sync with `IECSRegistry` + `FSceneBoundsComponent`.
-class FSceneSpatialBridge
+/// @brief Header-only generic bridge keeping an `ISpatialIndex` in sync with any project-defined
+///        ECS bounds component `TBoundsComp`.
+///
+/// `TBoundsComp` can be any trivially copyable ECS component chosen by the project.
+/// `SyncFromRegistry(ExtractAabb, ExtractLayerBits)` invokes:
+///   - `FAabb3 ExtractAabb(const TBoundsComp&)` to read the D2 relative world AABB;
+///   - `std::uint64_t ExtractLayerBits(const IECSRegistry&, FEntity, const TBoundsComp&)` (optional, defaults to `1ull`).
+template <CComponent TBoundsComp>
+class TSpatialSyncBridge
 {
 public:
     void Bind(IECSRegistry& InRegistry, ISpatialIndex& InIndex)
@@ -36,7 +34,6 @@ public:
         Index           = &InIndex;
         LifecycleCursor = InRegistry.GetLifecycleEventSequence();
         EntityToProxy.clear();
-        (void)Registry->RegisterComponent<FSpatialLayerComponent>();
     }
 
     void Unbind()
@@ -50,31 +47,37 @@ public:
         Index    = nullptr;
     }
 
-    /// @brief Applies origin rebase events to the spatial index (full resync on ring overflow).
-    void ApplyOriginRebase(const FVec3d& TotalDelta, bool bRingOverflowed)
+    /// @brief Applies origin rebase events to the spatial index.
+    /// @return `true` if `ShiftOrigin` succeeded without needing a full resync; `false` if caller
+    ///         should invoke `FullResync(...)` after updating project world bounds.
+    [[nodiscard]] bool ApplyOriginRebase(const FVec3d& TotalDelta, bool bRingOverflowed)
     {
-        if (Index == nullptr) { return; }
+        if (Index == nullptr) { return true; }
         if (bRingOverflowed || !Index->ShiftOrigin(TotalDelta))
         {
-            FullResync();
+            ClearTracking();
+            return false;
         }
+        return true;
     }
 
-    /// @brief Reclaims proxies for destroyed entities / removed bounds, and inserts/updates active ones.
-    void SyncFromRegistry()
+    /// @brief Reclaims proxies for destroyed entities / removed `TBoundsComp` / inactive partition
+    ///        groups, and inserts or updates active ones using project-supplied extractors.
+    template <typename TExtractAabbFn, typename TExtractLayerFn>
+    void SyncFromRegistry(TExtractAabbFn&& ExtractAabb, TExtractLayerFn&& ExtractLayerBits)
     {
         if (Registry == nullptr || Index == nullptr) { return; }
 
-        // 1. Drain ECS tombstones for deleted entities or removed FSceneBoundsComponent.
+        // 1. Drain ECS tombstones for deleted entities or removed TBoundsComp.
         std::vector<FEcsLifecycleEvent> Events;
         bool bOverflowed = false;
-        (void)Registry->ReadComponentRemovals<FSceneBoundsComponent>(LifecycleCursor, Events, &bOverflowed);
+        (void)Registry->ReadComponentRemovals<TBoundsComp>(LifecycleCursor, Events, &bOverflowed);
 
         if (bOverflowed)
         {
             for (auto It = EntityToProxy.begin(); It != EntityToProxy.end(); )
             {
-                if (!Registry->IsAlive(It->first) || !Registry->HasComponent<FSceneBoundsComponent>(It->first))
+                if (!Registry->IsAlive(It->first) || !Registry->HasComponent<TBoundsComp>(It->first))
                 {
                     (void)Index->Remove(It->second);
                     It = EntityToProxy.erase(It);
@@ -113,21 +116,18 @@ public:
             }
         }
 
-        // 3. Insert / update all active entities carrying FSceneBoundsComponent.
+        // 3. Insert / update all active entities carrying TBoundsComp.
         const IECSRegistry& ConstReg = *Registry;
-        ConstReg.Query().ForEach([&](FEntity Entity, const FSceneBoundsComponent& Bounds)
+        ConstReg.Query().ForEach([&](FEntity Entity, const TBoundsComp& Bounds)
         {
-            if (!Bounds.RelativeWorldAabb.IsValid()) { return; }
-            std::uint64_t LayerBits = 1ull;
-            if (const auto* LayerComp = ConstReg.GetComponentConst<FSpatialLayerComponent>(Entity))
-            {
-                LayerBits = LayerComp->LayerBits;
-            }
+            const FAabb3 WorldAabb = ExtractAabb(Bounds);
+            if (!WorldAabb.IsValid()) { return; }
+            const std::uint64_t LayerBits = ExtractLayerBits(ConstReg, Entity, Bounds);
 
             auto It = EntityToProxy.find(Entity);
             if (It == EntityToProxy.end())
             {
-                const FSpatialProxyHandle Handle = Index->Insert(Bounds.RelativeWorldAabb, Entity.Pack(), LayerBits);
+                const FSpatialProxyHandle Handle = Index->Insert(WorldAabb, Entity.Pack(), LayerBits);
                 if (Handle.IsValid())
                 {
                     EntityToProxy.emplace(Entity, Handle);
@@ -136,12 +136,20 @@ public:
             else
             {
                 (void)Index->SetLayerBits(It->second, LayerBits);
-                (void)Index->Update(It->second, Bounds.RelativeWorldAabb);
+                (void)Index->Update(It->second, WorldAabb);
             }
         });
     }
 
-    void FullResync()
+    template <typename TExtractAabbFn>
+    void SyncFromRegistry(TExtractAabbFn&& ExtractAabb)
+    {
+        SyncFromRegistry(
+            std::forward<TExtractAabbFn>(ExtractAabb),
+            [](const IECSRegistry&, FEntity, const TBoundsComp&) noexcept -> std::uint64_t { return 1ull; });
+    }
+
+    void ClearTracking()
     {
         if (Index != nullptr) { Index->Clear(); }
         EntityToProxy.clear();
@@ -149,7 +157,22 @@ public:
         {
             LifecycleCursor = Registry->GetLifecycleEventSequence();
         }
-        SyncFromRegistry();
+    }
+
+    template <typename TExtractAabbFn, typename TExtractLayerFn>
+    void FullResync(TExtractAabbFn&& ExtractAabb, TExtractLayerFn&& ExtractLayerBits)
+    {
+        ClearTracking();
+        SyncFromRegistry(
+            std::forward<TExtractAabbFn>(ExtractAabb),
+            std::forward<TExtractLayerFn>(ExtractLayerBits));
+    }
+
+    template <typename TExtractAabbFn>
+    void FullResync(TExtractAabbFn&& ExtractAabb)
+    {
+        ClearTracking();
+        SyncFromRegistry(std::forward<TExtractAabbFn>(ExtractAabb));
     }
 
     [[nodiscard]] FSpatialProxyHandle FindProxy(FEntity Entity) const noexcept
