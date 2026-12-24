@@ -150,6 +150,29 @@ maho_link_plugins(MahoMaterialTests Log Paths Config VFS Reflect Archive Window 
 add_test(NAME Integration.Material COMMAND MahoMaterialTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMaterialTests>")
 set_tests_properties(Integration.Material PROPERTIES TIMEOUT 90)
 
+# RenderFramework build-time pruning verification: links ONLY Log + Paths + Config + RHI + RDG (ZERO Material/ShaderCompiler/Window).
+add_executable(MahoRenderFrameworkPrunedTests RenderFrameworkPrunedTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoRenderFrameworkPrunedTests)
+target_link_libraries(MahoRenderFrameworkPrunedTests PRIVATE Maho::Runtime Maho::RenderFramework)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoRenderFrameworkPrunedTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoRenderFrameworkPrunedTests RDG RHI Config Paths Log)
+add_test(NAME Integration.RenderFrameworkPruned COMMAND MahoRenderFrameworkPrunedTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRenderFrameworkPrunedTests>")
+set_tests_properties(Integration.RenderFrameworkPruned PROPERTIES TIMEOUT 90)
+
+# RenderFramework full profile, capability negotiation, rollback & symmetric Gameplay<->Render hand-off tests.
+add_executable(MahoRenderFrameworkTests RenderFrameworkTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoRenderFrameworkTests)
+target_link_libraries(MahoRenderFrameworkTests PRIVATE
+    Maho::Runtime Maho::GameplayFramework Maho::RenderFramework)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoRenderFrameworkTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoRenderFrameworkTests Log Paths Config VFS Reflect Archive RHI ShaderCompiler RDG Material SpatialAccel ECS)
+add_test(NAME Integration.RenderFramework COMMAND MahoRenderFrameworkTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRenderFrameworkTests>")
+set_tests_properties(Integration.RenderFramework PROPERTIES TIMEOUT 90)
+
 # Math & WorldTypes foundation tests.
 add_executable(MahoMathTests MathTests.cpp)
 maho_configure_target(MahoMathTests)

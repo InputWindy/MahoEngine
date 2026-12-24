@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Maho Engine contributors.
-# Pure header-only Gameplay Framework assembly scaffold (`FGameplayFramework<Dim, GameType>`).
+# Pure header-only Gameplay Framework assembly scaffold (`TGameplayFramework<Dim, GameType, TTraits>`).
 # Links ONLY INTERFACE headers — zero plugin implementations are forced onto any project's link line.
 # Projects declare only the plugins their specialization actually uses via `maho_link_plugins(...)`.
 add_library(MahoGameplayFrameworkInterface INTERFACE)

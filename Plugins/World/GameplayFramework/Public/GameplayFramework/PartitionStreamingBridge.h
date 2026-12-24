@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
 /// @brief Component-agnostic WorldPartition <-> ECS asynchronous streaming orchestrator.
-///        Only instantiated by `FGameplayFramework<Dim, GameType>` specializations that opt into
+///        Only instantiated by `TGameplayFramework<Dim, GameType>` specializations that opt into
 ///        `bUseWorldPartition == true` (e.g. `<Space3D, OpenWorld>`).
 ///        Handles dedicated `FThreadedServer` async cell loading, `TMailbox` completion marshalling,
 ///        `LoadGeneration` stale-load rejection, exception-safe failure recovery, and per-cell
