@@ -2,6 +2,8 @@
 # Approved third-party dependency fetcher & target wrappers.
 #
 # Isolation guarantees (R0-1):
+#   - `maho_ensure_lua54()`: pure ANSI C Lua 5.4.7 VM (MIT), approved strictly as the PRIVATE
+#     implementation dependency of the default `Plugins/Script/Backends/Lua54` backend.
 #   - `maho_ensure_lz4()`: tiny C library (BSD-2-Clause), permitted in both runtime (`MahoAsset`)
 #     and offline `Tools/AssetCompiler` for streaming chunk decompression/compression.
 #   - `maho_ensure_offline_dcc_deps()`: strictly offline-only (`Tools/AssetCompiler`), NEVER linked
@@ -65,6 +67,75 @@ function(maho_ensure_lz4)
     target_include_directories(maho_lz4_static PUBLIC "${maho_lz4_SOURCE_DIR}/lib")
     _maho_configure_third_party_target(maho_lz4_static)
     add_library(Maho::ThirdParty::LZ4 ALIAS maho_lz4_static)
+endfunction()
+
+function(maho_ensure_lua54)
+    if(TARGET Maho::ThirdParty::Lua54)
+        return()
+    endif()
+
+    _maho_bind_local_source(MAHO_LUA54 "lua")
+    FetchContent_Declare(
+        maho_lua54
+        GIT_REPOSITORY https://github.com/lua/lua.git
+        GIT_TAG        v5.4.7
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_GetProperties(maho_lua54)
+    if(NOT maho_lua54_POPULATED)
+        FetchContent_Populate(maho_lua54)
+    endif()
+
+    set(_lua_core_sources
+        "${maho_lua54_SOURCE_DIR}/lapi.c"
+        "${maho_lua54_SOURCE_DIR}/lcode.c"
+        "${maho_lua54_SOURCE_DIR}/lctype.c"
+        "${maho_lua54_SOURCE_DIR}/ldebug.c"
+        "${maho_lua54_SOURCE_DIR}/ldo.c"
+        "${maho_lua54_SOURCE_DIR}/ldump.c"
+        "${maho_lua54_SOURCE_DIR}/lfunc.c"
+        "${maho_lua54_SOURCE_DIR}/lgc.c"
+        "${maho_lua54_SOURCE_DIR}/llex.c"
+        "${maho_lua54_SOURCE_DIR}/lmem.c"
+        "${maho_lua54_SOURCE_DIR}/lobject.c"
+        "${maho_lua54_SOURCE_DIR}/lopcodes.c"
+        "${maho_lua54_SOURCE_DIR}/lparser.c"
+        "${maho_lua54_SOURCE_DIR}/lstate.c"
+        "${maho_lua54_SOURCE_DIR}/lstring.c"
+        "${maho_lua54_SOURCE_DIR}/ltable.c"
+        "${maho_lua54_SOURCE_DIR}/ltm.c"
+        "${maho_lua54_SOURCE_DIR}/lundump.c"
+        "${maho_lua54_SOURCE_DIR}/lvm.c"
+        "${maho_lua54_SOURCE_DIR}/lzio.c"
+        "${maho_lua54_SOURCE_DIR}/lauxlib.c"
+        "${maho_lua54_SOURCE_DIR}/lbaselib.c"
+        "${maho_lua54_SOURCE_DIR}/lcorolib.c"
+        "${maho_lua54_SOURCE_DIR}/ldblib.c"
+        "${maho_lua54_SOURCE_DIR}/liolib.c"
+        "${maho_lua54_SOURCE_DIR}/lmathlib.c"
+        "${maho_lua54_SOURCE_DIR}/loadlib.c"
+        "${maho_lua54_SOURCE_DIR}/loslib.c"
+        "${maho_lua54_SOURCE_DIR}/lstrlib.c"
+        "${maho_lua54_SOURCE_DIR}/ltablib.c"
+        "${maho_lua54_SOURCE_DIR}/lutf8lib.c"
+        "${maho_lua54_SOURCE_DIR}/linit.c"
+    )
+
+    add_library(maho_lua54_static STATIC ${_lua_core_sources})
+    target_include_directories(maho_lua54_static PUBLIC "${maho_lua54_SOURCE_DIR}")
+    if(MAHO_PLATFORM STREQUAL "IOS")
+        # iOS forbids system()/popen(); avoid calling unavailable POSIX process APIs.
+        target_compile_definitions(maho_lua54_static PRIVATE LUA_USE_IOS)
+    elseif(UNIX AND NOT APPLE)
+        target_compile_definitions(maho_lua54_static PRIVATE LUA_USE_POSIX)
+    elseif(APPLE)
+        target_compile_definitions(maho_lua54_static PRIVATE LUA_USE_MACOSX)
+    endif()
+    _maho_configure_third_party_target(maho_lua54_static)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(maho_lua54_static PRIVATE m)
+    endif()
+    add_library(Maho::ThirdParty::Lua54 ALIAS maho_lua54_static)
 endfunction()
 
 function(maho_ensure_offline_dcc_deps)
