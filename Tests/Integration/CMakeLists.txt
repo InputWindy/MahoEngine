@@ -178,3 +178,29 @@ endif()
 maho_link_plugins(MahoGameplayWorldTests Scene SpatialAccel WorldPartition SpatialLease ECS)
 add_test(NAME Gameplay.WorldE2E COMMAND MahoGameplayWorldTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayWorldTests>")
 set_tests_properties(Gameplay.WorldE2E PROPERTIES TIMEOUT 60)
+
+# Asset Pipeline E2E: Single-pass offline DCC -> .masset/.mpak (Texture BC7/ASTC, StaticMesh+LOD+Meshlets,
+# SkeletalMesh+Skeleton+Animation, Audio PCM pages, DataAsset, 2-level DDC) + Runtime AssetIO async streaming.
+add_executable(MahoAssetPipelineTests AssetPipelineTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoAssetPipelineTests)
+target_link_libraries(MahoAssetPipelineTests PRIVATE
+    Maho::Runtime Maho::Log Maho::VFS Maho::Asset Maho::AssetCompiler Maho::GameplayFramework)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoAssetPipelineTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoAssetPipelineTests Log VFS Asset ECS Scene SpatialAccel WorldPartition)
+add_test(NAME Integration.AssetPipeline COMMAND MahoAssetPipelineTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAssetPipelineTests>")
+set_tests_properties(Integration.AssetPipeline PROPERTIES TIMEOUT 120)
+
+# Asset plugin build-time replacement contract test (R1-4).
+maho_add_plugin(NAME AlternativeAssetProvider MODULE Asset SOURCES AlternativeAssetProvider.cpp
+                PRIVATE_DEPS Maho::Asset Maho::VFS)
+add_executable(MahoAssetReplacementTests AssetReplacementTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoAssetReplacementTests)
+target_link_libraries(MahoAssetReplacementTests PRIVATE Maho::Runtime Maho::Asset)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoAssetReplacementTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoAssetReplacementTests VFS Asset OVERRIDES Asset=AlternativeAssetProvider)
+add_test(NAME Integration.AssetReplacement COMMAND MahoAssetReplacementTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAssetReplacementTests>")
+set_tests_properties(Integration.AssetReplacement PROPERTIES TIMEOUT 45)

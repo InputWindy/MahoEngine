@@ -10,6 +10,7 @@ target_link_libraries(MahoGameplayFrameworkInterface INTERFACE
     Maho::Runtime
     Maho::Math
     Maho::WorldTypes
+    Maho::Asset
     Maho::ECS
     Maho::Scene
     Maho::SpatialAccel
