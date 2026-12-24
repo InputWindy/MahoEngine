@@ -1,12 +1,13 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
 /// @brief Dimensional space templates & traits (`ESpaceDimType`, `EPartitionAxisPlaneType`,
-///        `ELwcPolicyType`, `TSpaceTraits<Dim>`): unified coordinate/partition/transform vocabulary
-///        shared by 2D, 2.5D, and 3D AAA open-world games.
+///        `ELwcPolicyType`, `TSpaceTraits<Dim>`): unified coordinate/partition/transform/OBB-to-AABB
+///        vocabulary shared by 2D, 2.5D, and 3D games.
 #pragma once
 
 #include <Math/IMath.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace Maho
@@ -15,7 +16,7 @@ namespace Maho
 /// @brief First-class world dimensionality.
 enum class ESpaceDimType : std::uint8_t
 {
-    Space2D   = 0, ///< Pure 2D: (X, Y) + rotation angle + sorting layer/order
+    Space2D   = 0, ///< Pure 2D: (X, Y) + rotation angle
     Space2_5D = 1, ///< 2.5D (isometric / HD-2D / multi-floor): 2D plane (X, Y) + real elevation + floor
     Space3D   = 2, ///< Full 3D open world: (X, Y, Z) + quaternion + optional 3D volume partition
 };
@@ -62,10 +63,10 @@ struct TSpaceTraits;
 template <>
 struct TSpaceTraits<ESpaceDimType::Space2D>
 {
-    static constexpr ESpaceDimType           Dimension           = ESpaceDimType::Space2D;
-    static constexpr EPartitionAxisPlaneType DefaultAxisPlane    = EPartitionAxisPlaneType::XY_2D;
-    static constexpr ERebaseAxisMaskType     DefaultRebaseAxes   = ERebaseAxisMaskType::XY;
-    static constexpr std::uint32_t           AxisCount           = 2;
+    static constexpr ESpaceDimType           Dimension         = ESpaceDimType::Space2D;
+    static constexpr EPartitionAxisPlaneType DefaultAxisPlane  = EPartitionAxisPlaneType::XY_2D;
+    static constexpr ERebaseAxisMaskType     DefaultRebaseAxes = ERebaseAxisMaskType::XY;
+    static constexpr std::uint32_t           AxisCount         = 2;
 
     using FAbsPos    = FVec2d;
     using FRelPos    = FVec2;
@@ -75,6 +76,8 @@ struct TSpaceTraits<ESpaceDimType::Space2D>
 
     [[nodiscard]] static constexpr FVec3d ToVec3d(const FVec2d& P) noexcept { return { P.X, P.Y, 0.0 }; }
     [[nodiscard]] static constexpr FVec2d FromVec3d(const FVec3d& P) noexcept { return { P.X, P.Y }; }
+    [[nodiscard]] static constexpr FVec3 ToVec3(const FVec2& P) noexcept { return { P.X, P.Y, 0.0f }; }
+    [[nodiscard]] static constexpr FVec2 FromVec3(const FVec3& P) noexcept { return { P.X, P.Y }; }
 
     [[nodiscard]] static constexpr FBox3d ToBox3d(const FBox2d& B) noexcept
     {
@@ -86,29 +89,49 @@ struct TSpaceTraits<ESpaceDimType::Space2D>
         return { { B.Min.X, B.Min.Y }, { B.Max.X, B.Max.Y } };
     }
 
+    [[nodiscard]] static constexpr FVec3d GetAbsolutePosition3d(const FTransform2D& T) noexcept
+    {
+        return { T.Position.X, T.Position.Y, 0.0 };
+    }
+
     [[nodiscard]] static FTransform2D ComposeTransform(const FTransform2D& Parent, const FTransform2D& Local) noexcept
     {
-        const float C = std::cos(Parent.RotationRad);
-        const float S = std::sin(Parent.RotationRad);
-        const double Sx = Local.Position.X * static_cast<double>(Parent.Scale.X);
-        const double Sy = Local.Position.Y * static_cast<double>(Parent.Scale.Y);
+        const double Angle = static_cast<double>(Parent.RotationRad);
+        const double C     = std::cos(Angle);
+        const double S     = std::sin(Angle);
+        const double Sx    = Local.Position.X * static_cast<double>(Parent.Scale.X);
+        const double Sy    = Local.Position.Y * static_cast<double>(Parent.Scale.Y);
         FTransform2D Out{};
-        Out.Position     = { Parent.Position.X + Sx * C - Sy * S, Parent.Position.Y + Sx * S + Sy * C };
-        Out.RotationRad  = Parent.RotationRad + Local.RotationRad;
-        Out.Scale        = { Parent.Scale.X * Local.Scale.X, Parent.Scale.Y * Local.Scale.Y };
-        Out.SortingLayer = (Local.SortingLayer != 0) ? Local.SortingLayer : Parent.SortingLayer;
-        Out.OrderInLayer = Parent.OrderInLayer + Local.OrderInLayer;
+        Out.Position    = { Parent.Position.X + Sx * C - Sy * S, Parent.Position.Y + Sx * S + Sy * C };
+        Out.RotationRad = Parent.RotationRad + Local.RotationRad;
+        Out.Scale       = { Parent.Scale.X * Local.Scale.X, Parent.Scale.Y * Local.Scale.Y };
         return Out;
+    }
+
+    /// @brief Exact rotated+scaled 2D OBB -> world-aligned FAabb3 (Z=0).
+    [[nodiscard]] static FAabb3 ComputeRelativeWorldAabb(const FTransform2D& World,
+        const FVec2& RelativePos, const FVec3& LocalHalfExtents) noexcept
+    {
+        const float Ex = std::abs(LocalHalfExtents.X * World.Scale.X);
+        const float Ey = std::abs(LocalHalfExtents.Y * World.Scale.Y);
+        const float C  = std::abs(std::cos(World.RotationRad));
+        const float S  = std::abs(std::sin(World.RotationRad));
+        const float Hx = C * Ex + S * Ey;
+        const float Hy = S * Ex + C * Ey;
+        return FAabb3{
+            { RelativePos.X - Hx, RelativePos.Y - Hy, 0.0f },
+            { RelativePos.X + Hx, RelativePos.Y + Hy, 0.0f }
+        };
     }
 };
 
 template <>
 struct TSpaceTraits<ESpaceDimType::Space2_5D>
 {
-    static constexpr ESpaceDimType           Dimension           = ESpaceDimType::Space2_5D;
-    static constexpr EPartitionAxisPlaneType DefaultAxisPlane    = EPartitionAxisPlaneType::XY_Floor;
-    static constexpr ERebaseAxisMaskType     DefaultRebaseAxes   = ERebaseAxisMaskType::XY;
-    static constexpr std::uint32_t           AxisCount           = 3;
+    static constexpr ESpaceDimType           Dimension         = ESpaceDimType::Space2_5D;
+    static constexpr EPartitionAxisPlaneType DefaultAxisPlane  = EPartitionAxisPlaneType::XY_Floor;
+    static constexpr ERebaseAxisMaskType     DefaultRebaseAxes = ERebaseAxisMaskType::XY;
+    static constexpr std::uint32_t           AxisCount         = 3;
 
     using FAbsPos    = FVec3d;
     using FRelPos    = FVec3;
@@ -118,15 +141,23 @@ struct TSpaceTraits<ESpaceDimType::Space2_5D>
 
     [[nodiscard]] static constexpr FVec3d ToVec3d(const FVec3d& P) noexcept { return P; }
     [[nodiscard]] static constexpr FVec3d FromVec3d(const FVec3d& P) noexcept { return P; }
+    [[nodiscard]] static constexpr FVec3 ToVec3(const FVec3& P) noexcept { return P; }
+    [[nodiscard]] static constexpr FVec3 FromVec3(const FVec3& P) noexcept { return P; }
     [[nodiscard]] static constexpr FBox3d ToBox3d(const FBox3d& B) noexcept { return B; }
     [[nodiscard]] static constexpr FBox3d FromBox3d(const FBox3d& B) noexcept { return B; }
 
+    [[nodiscard]] static constexpr FVec3d GetAbsolutePosition3d(const FTransform2_5D& T) noexcept
+    {
+        return T.ToAbsolute3d();
+    }
+
     [[nodiscard]] static FTransform2_5D ComposeTransform(const FTransform2_5D& Parent, const FTransform2_5D& Local) noexcept
     {
-        const float C = std::cos(Parent.YawRad);
-        const float S = std::sin(Parent.YawRad);
-        const double Sx = Local.PlanarPosition.X * static_cast<double>(Parent.Scale.X);
-        const double Sy = Local.PlanarPosition.Y * static_cast<double>(Parent.Scale.Y);
+        const double Angle = static_cast<double>(Parent.YawRad);
+        const double C     = std::cos(Angle);
+        const double S     = std::sin(Angle);
+        const double Sx    = Local.PlanarPosition.X * static_cast<double>(Parent.Scale.X);
+        const double Sy    = Local.PlanarPosition.Y * static_cast<double>(Parent.Scale.Y);
         FTransform2_5D Out{};
         Out.PlanarPosition = { Parent.PlanarPosition.X + Sx * C - Sy * S,
                                Parent.PlanarPosition.Y + Sx * S + Sy * C };
@@ -136,18 +167,34 @@ struct TSpaceTraits<ESpaceDimType::Space2_5D>
                                Parent.Scale.Y * Local.Scale.Y,
                                Parent.Scale.Z * Local.Scale.Z };
         Out.FloorLayer     = Parent.FloorLayer + Local.FloorLayer;
-        Out.SortOrder      = Parent.SortOrder + Local.SortOrder;
         return Out;
+    }
+
+    /// @brief Exact yaw-rotated + scaled 2.5D OBB -> world-aligned FAabb3.
+    [[nodiscard]] static FAabb3 ComputeRelativeWorldAabb(const FTransform2_5D& World,
+        const FVec3& RelativePos, const FVec3& LocalHalfExtents) noexcept
+    {
+        const float Ex = std::abs(LocalHalfExtents.X * World.Scale.X);
+        const float Ey = std::abs(LocalHalfExtents.Y * World.Scale.Y);
+        const float Ez = std::abs(LocalHalfExtents.Z * World.Scale.Z);
+        const float C  = std::abs(std::cos(World.YawRad));
+        const float S  = std::abs(std::sin(World.YawRad));
+        const float Hx = C * Ex + S * Ey;
+        const float Hy = S * Ex + C * Ey;
+        return FAabb3{
+            { RelativePos.X - Hx, RelativePos.Y - Hy, RelativePos.Z - Ez },
+            { RelativePos.X + Hx, RelativePos.Y + Hy, RelativePos.Z + Ez }
+        };
     }
 };
 
 template <>
 struct TSpaceTraits<ESpaceDimType::Space3D>
 {
-    static constexpr ESpaceDimType           Dimension           = ESpaceDimType::Space3D;
-    static constexpr EPartitionAxisPlaneType DefaultAxisPlane    = EPartitionAxisPlaneType::XZ_Horizontal;
-    static constexpr ERebaseAxisMaskType     DefaultRebaseAxes   = ERebaseAxisMaskType::XYZ;
-    static constexpr std::uint32_t           AxisCount           = 3;
+    static constexpr ESpaceDimType           Dimension         = ESpaceDimType::Space3D;
+    static constexpr EPartitionAxisPlaneType DefaultAxisPlane  = EPartitionAxisPlaneType::XZ_Horizontal;
+    static constexpr ERebaseAxisMaskType     DefaultRebaseAxes = ERebaseAxisMaskType::XYZ;
+    static constexpr std::uint32_t           AxisCount         = 3;
 
     using FAbsPos    = FVec3d;
     using FRelPos    = FVec3;
@@ -157,8 +204,15 @@ struct TSpaceTraits<ESpaceDimType::Space3D>
 
     [[nodiscard]] static constexpr FVec3d ToVec3d(const FVec3d& P) noexcept { return P; }
     [[nodiscard]] static constexpr FVec3d FromVec3d(const FVec3d& P) noexcept { return P; }
+    [[nodiscard]] static constexpr FVec3 ToVec3(const FVec3& P) noexcept { return P; }
+    [[nodiscard]] static constexpr FVec3 FromVec3(const FVec3& P) noexcept { return P; }
     [[nodiscard]] static constexpr FBox3d ToBox3d(const FBox3d& B) noexcept { return B; }
     [[nodiscard]] static constexpr FBox3d FromBox3d(const FBox3d& B) noexcept { return B; }
+
+    [[nodiscard]] static constexpr FVec3d GetAbsolutePosition3d(const FTransform3D& T) noexcept
+    {
+        return T.Position;
+    }
 
     [[nodiscard]] static FTransform3D ComposeTransform(const FTransform3D& Parent, const FTransform3D& Local) noexcept
     {
@@ -174,6 +228,23 @@ struct TSpaceTraits<ESpaceDimType::Space3D>
                          Parent.Scale.Y * Local.Scale.Y,
                          Parent.Scale.Z * Local.Scale.Z };
         return Out;
+    }
+
+    /// @brief Exact quaternion-rotated + scaled 3D OBB -> world-aligned FAabb3 (`|R| * (|Scale| * HalfExtents)`).
+    [[nodiscard]] static FAabb3 ComputeRelativeWorldAabb(const FTransform3D& World,
+        const FVec3& RelativePos, const FVec3& LocalHalfExtents) noexcept
+    {
+        const FMat4 Rot = World.Rotation.Normalized().ToMat4();
+        const float Ex  = std::abs(LocalHalfExtents.X * World.Scale.X);
+        const float Ey  = std::abs(LocalHalfExtents.Y * World.Scale.Y);
+        const float Ez  = std::abs(LocalHalfExtents.Z * World.Scale.Z);
+        const float Hx  = std::abs(Rot.At(0, 0)) * Ex + std::abs(Rot.At(1, 0)) * Ey + std::abs(Rot.At(2, 0)) * Ez;
+        const float Hy  = std::abs(Rot.At(0, 1)) * Ex + std::abs(Rot.At(1, 1)) * Ey + std::abs(Rot.At(2, 1)) * Ez;
+        const float Hz  = std::abs(Rot.At(0, 2)) * Ex + std::abs(Rot.At(1, 2)) * Ey + std::abs(Rot.At(2, 2)) * Ez;
+        return FAabb3{
+            { RelativePos.X - Hx, RelativePos.Y - Hy, RelativePos.Z - Hz },
+            { RelativePos.X + Hx, RelativePos.Y + Hy, RelativePos.Z + Hz }
+        };
     }
 };
 

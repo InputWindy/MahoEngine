@@ -1,12 +1,11 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
+// Copyright (c) 2026 Maho Engine contributors.
 #include "WorldPartitionService.h"
 
 #include <WorldPartition/LevelInstancePacker.h>
 
 #include <algorithm>
 #include <cmath>
-#include <set>
+#include <unordered_set>
 
 namespace Maho::WorldPartitionDetail
 {
@@ -16,275 +15,154 @@ CWorldPartitionSession::CWorldPartitionSession(std::string InName)
 {
 }
 
+CWorldPartitionSession::~CWorldPartitionSession()
+{
+    NotifySinkUnloadAll();
+    Sink = nullptr;
+}
+
+void CWorldPartitionSession::NotifySinkUnloadAll()
+{
+    if (Sink == nullptr) { return; }
+    std::vector<FCellKey> AllKeys;
+    AllKeys.reserve(Hash.GetCellCount());
+    for (const auto& [K, _] : Hash.GetAllCells()) { AllKeys.push_back(K); }
+    std::sort(AllKeys.begin(), AllKeys.end());
+
+    for (const FCellKey& Key : AllKeys)
+    {
+        const ECellStateType St = StateMachine.GetState(Key);
+        if (St == ECellStateType::Activated)
+        {
+            Sink->OnCellDeactivateRequested(Key);
+            StateMachine.SetState(Key, ECellStateType::Loaded);
+        }
+        if (St == ECellStateType::Activated || St == ECellStateType::Loaded || St == ECellStateType::Loading)
+        {
+            Sink->OnCellUnloadRequested(Key);
+            StateMachine.SetState(Key, ECellStateType::Unloaded);
+        }
+    }
+}
+
 void CWorldPartitionSession::Reset()
 {
-    Grids.clear();
-    HlodLayers.clear();
-    Sources.clear();
-    SpatialHash.Reset();
+    NotifySinkUnloadAll();
+    Sink = nullptr;
+    Hash.Reset();
     DataLayers.Reset();
     StateMachine.Reset();
-    OriginTracker.Reset();
-    OriginRebaseRing.ClearRetainingSequence();
+    Sources.clear();
+    HlodLayers.clear();
+    HlodGridIndices.clear();
     LevelInstances.clear();
     UpdateCount             = 0;
     LastLoadCount           = 0;
     LastActivateCount       = 0;
     LastDeactivateCount     = 0;
     LastUnloadCount         = 0;
+    LastLoadFailureCount    = 0;
     LastHlodActivateCount   = 0;
     LastHlodDeactivateCount = 0;
-    HlodFailoverCount       = 0;
     HlodRollbackCount       = 0;
     LastHysteresisRetained  = 0;
     LastPendingCount        = 0;
 }
 
-void CWorldPartitionSession::ConfigureLwc(ELwcPolicyType Policy, ERebaseAxisMaskType RebaseAxes,
-    double TileSize, double RebaseThreshold, double SnapCellSize)
-{
-    OriginTracker.Configure(Policy, RebaseAxes, TileSize, RebaseThreshold, SnapCellSize);
-}
-
-std::int32_t CWorldPartitionSession::FindGridIndexByName(std::string_view GridName) const noexcept
-{
-    for (std::size_t I = 0; I < Grids.size(); ++I)
-    {
-        if (Grids[I].Name == GridName)
-        {
-            return static_cast<std::int32_t>(I);
-        }
-    }
-    return -1;
-}
-
 bool CWorldPartitionSession::RegisterGrid(const FGridDesc& Desc)
 {
-    if (Desc.Name.empty() || !(Desc.CellSize > 0.0) || !std::isfinite(Desc.CellSize)
-        || !(Desc.LoadingRange >= Desc.CellSize) || !std::isfinite(Desc.LoadingRange)
-        || Desc.LevelCount < 1 || Desc.LevelCount > 32)
-    {
-        return false;
-    }
-    if (FindGridIndexByName(Desc.Name) >= 0)
-    {
-        return false;
-    }
-    Grids.push_back(Desc);
-    return true;
+    return Hash.AddGrid(Desc);
 }
 
-bool CWorldPartitionSession::RegisterHlodLayer(const FHlodLayerDesc& Desc)
+void CWorldPartitionSession::EnsureHlodProxyForSource(const FCellDescriptor& SourceDesc, FCellKey& OutProxyKey)
 {
-    if (Desc.Name.empty() || !(Desc.CellSize > 0.0) || !std::isfinite(Desc.CellSize)
-        || !(Desc.LoadingRange > 0.0) || !std::isfinite(Desc.LoadingRange))
-    {
-        return false;
-    }
-    if (FindHlodLayer(Desc.Name) >= 0)
-    {
-        return false;
-    }
-    if (!Desc.ParentLayerName.empty())
-    {
-        if (Desc.ParentLayerName == Desc.Name || FindHlodLayer(Desc.ParentLayerName) < 0)
-        {
-            return false;
-        }
-    }
-    HlodLayers.push_back(Desc);
-    return true;
-}
-
-std::int32_t CWorldPartitionSession::FindHlodLayer(std::string_view LayerName) const
-{
-    for (std::size_t I = 0; I < HlodLayers.size(); ++I)
-    {
-        if (HlodLayers[I].Name == LayerName)
-        {
-            return static_cast<std::int32_t>(I);
-        }
-    }
-    return -1;
-}
-
-FCellKey CWorldPartitionSession::ComputeHlodProxyCellKey(const FCellKey& SourceKey,
-    std::int32_t HlodLayerIndex) const
-{
-    if (SourceKey.GridIndex >= Grids.size()
-        || HlodLayerIndex < 0 || static_cast<std::size_t>(HlodLayerIndex) >= HlodLayers.size())
-    {
-        return SourceKey;
-    }
-
-    const FGridDesc& Grid      = Grids[SourceKey.GridIndex];
-    const FHlodLayerDesc& Layer = HlodLayers[static_cast<std::size_t>(HlodLayerIndex)];
-
-    std::int32_t TargetLevel = SourceKey.Level;
-    while (TargetLevel + 1 < Grid.LevelCount && GridCellSizeAtLevel(Grid, TargetLevel) < Layer.CellSize)
-    {
-        ++TargetLevel;
-    }
-    if (TargetLevel <= SourceKey.Level)
-    {
-        return SourceKey;
-    }
-
-    const FBox3d SrcBounds = CellBoundsOf(Grid, SourceKey.Level, SourceKey.CoordX, SourceKey.CoordY, SourceKey.CoordZ);
-    const FVec3d Center    = SrcBounds.Center();
-    const FCellCoord3 C    = QuantizeToLevel(Grid, TargetLevel, Center);
-    return FCellKey{ SourceKey.GridIndex, TargetLevel, C.X, C.Y, C.Z };
-}
-
-void CWorldPartitionSession::EnsureHlodProxyChainRegistered(const FCellKey& ProxyKey,
-    std::int32_t HlodLayerIndex, std::uint64_t DataLayerMask)
-{
-    if (HlodLayerIndex < 0 || static_cast<std::size_t>(HlodLayerIndex) >= HlodLayers.size()
-        || ProxyKey.GridIndex >= Grids.size())
+    OutProxyKey = ComputeHlodProxyCellKey(SourceDesc.Key, SourceDesc.HlodLayerIndex);
+    if (Hash.FindCell(OutProxyKey) != nullptr)
     {
         return;
     }
 
-    if (StateMachine.Contains(ProxyKey))
+    FCellDescriptor Proxy{};
+    Proxy.Key            = OutProxyKey;
+    Proxy.Bounds         = Hash.CellBoundsOf(OutProxyKey);
+    // Keep proxy in base layer (mask = 0) so optional quest layers never hide base-world HLOD.
+    Proxy.DataLayerMask  = 0;
+    Proxy.Priority       = HlodLayers[static_cast<std::size_t>(SourceDesc.HlodLayerIndex)].Priority;
+    Proxy.LoadType       = ECellLoadType::Spatial;
+    Proxy.HlodLayerIndex = -1;
+    Proxy.bHlodProxy     = true;
+
+    if (Hash.InsertCell(Proxy))
     {
-        (void)StateMachine.MergeDataLayerMask(ProxyKey, DataLayerMask);
-        const auto* Existing = StateMachine.Find(ProxyKey);
-        if (Existing != nullptr && Existing->ProxyCellKey != ProxyKey)
-        {
-            const std::int32_t ParentIdx = FindHlodLayer(HlodLayers[static_cast<std::size_t>(HlodLayerIndex)].ParentLayerName);
-            if (ParentIdx >= 0)
-            {
-                EnsureHlodProxyChainRegistered(Existing->ProxyCellKey, ParentIdx, DataLayerMask);
-            }
-        }
-        return;
-    }
-
-    const FGridDesc& Grid = Grids[ProxyKey.GridIndex];
-    const FHlodLayerDesc& Layer = HlodLayers[static_cast<std::size_t>(HlodLayerIndex)];
-
-    FCellDescriptor ProxyDesc{};
-    ProxyDesc.Key            = ProxyKey;
-    ProxyDesc.Bounds         = CellBoundsOf(Grid, ProxyKey.Level, ProxyKey.CoordX, ProxyKey.CoordY, ProxyKey.CoordZ);
-    ProxyDesc.DataLayerMask  = DataLayerMask;
-    ProxyDesc.LoadType       = ECellLoadType::Spatial;
-    ProxyDesc.HlodLayerIndex = HlodLayerIndex;
-    ProxyDesc.bHlodProxy     = true;
-    ProxyDesc.ProxyCellKey   = ProxyKey;
-
-    const std::int32_t ParentIdx = Layer.ParentLayerName.empty() ? -1 : FindHlodLayer(Layer.ParentLayerName);
-    if (ParentIdx >= 0)
-    {
-        const FCellKey ParentKey = ComputeHlodProxyCellKey(ProxyKey, ParentIdx);
-        if (ParentKey != ProxyKey)
-        {
-            ProxyDesc.ProxyCellKey = ParentKey;
-            EnsureHlodProxyChainRegistered(ParentKey, ParentIdx, DataLayerMask);
-        }
-    }
-
-    if (SpatialHash.Insert(ProxyDesc.Key, ProxyDesc.Bounds))
-    {
-        (void)StateMachine.Register(ProxyDesc);
+        StateMachine.RegisterCell(Proxy);
     }
 }
 
 bool CWorldPartitionSession::RegisterCell(const FCellDescriptor& InDesc)
 {
-    if (InDesc.Key.GridIndex >= Grids.size())
+    if (InDesc.Key.GridIndex >= Hash.GetGrids().size())
     {
         return false;
     }
-    const FGridDesc& Grid = Grids[InDesc.Key.GridIndex];
-    if (InDesc.Key.Level < 0 || InDesc.Key.Level >= Grid.LevelCount)
-    {
-        return false;
-    }
-    if (!InDesc.Bounds.IsValid() || StateMachine.Contains(InDesc.Key))
-    {
-        return false;
-    }
-
-    // Validate bounds center maps to the declared key coordinate.
-    const FCellCoord3 Expected = QuantizeToLevel(Grid, InDesc.Key.Level, InDesc.Bounds.Center());
-    if (Expected.X != InDesc.Key.CoordX || Expected.Y != InDesc.Key.CoordY || Expected.Z != InDesc.Key.CoordZ)
+    if (InDesc.HlodLayerIndex >= static_cast<std::int32_t>(HlodLayers.size()))
     {
         return false;
     }
 
     FCellDescriptor Desc = InDesc;
-    Desc.ProxyCellKey    = Desc.Key;
-
-    if (!Desc.bHlodProxy && Desc.LoadType == ECellLoadType::Spatial && Desc.HlodLayerIndex >= 0)
+    if (Desc.LoadType == ECellLoadType::Spatial && !Desc.Bounds.IsValid())
     {
-        if (static_cast<std::size_t>(Desc.HlodLayerIndex) >= HlodLayers.size())
-        {
-            return false;
-        }
-        const FCellKey DerivedProxy = ComputeHlodProxyCellKey(Desc.Key, Desc.HlodLayerIndex);
-        const bool bCallerSpecified = !(InDesc.ProxyCellKey == FCellKey{});
-        if (bCallerSpecified && InDesc.ProxyCellKey != DerivedProxy && InDesc.ProxyCellKey != Desc.Key)
-        {
-            return false;
-        }
-        Desc.ProxyCellKey = DerivedProxy;
-        if (DerivedProxy != Desc.Key)
-        {
-            EnsureHlodProxyChainRegistered(DerivedProxy, Desc.HlodLayerIndex, Desc.DataLayerMask);
-        }
+        Desc.Bounds = Hash.CellBoundsOf(Desc.Key);
+    }
+    if (Desc.HlodLayerIndex >= 0 && !Desc.bHlodProxy)
+    {
+        EnsureHlodProxyForSource(Desc, Desc.ProxyCellKey);
     }
 
-    if (!SpatialHash.Insert(Desc.Key, Desc.Bounds))
+    if (!Hash.InsertCell(Desc))
     {
         return false;
     }
-    if (!StateMachine.Register(Desc))
-    {
-        (void)SpatialHash.Remove(Desc.Key);
-        return false;
-    }
+    StateMachine.RegisterCell(Desc);
     return true;
 }
 
 bool CWorldPartitionSession::UnregisterCell(const FCellKey& Key)
 {
-    if (!StateMachine.Contains(Key))
+    if (Hash.FindCell(Key) == nullptr)
     {
         return false;
     }
-    const ECellStateType State = StateMachine.GetState(Key);
+    const ECellStateType St = StateMachine.GetState(Key);
     if (Sink != nullptr)
     {
-        if (State == ECellStateType::Activated)
+        if (St == ECellStateType::Activated)
         {
             Sink->OnCellDeactivateRequested(Key);
         }
-        if (State == ECellStateType::Activated || State == ECellStateType::Loaded
-            || State == ECellStateType::Loading)
+        if (St == ECellStateType::Activated || St == ECellStateType::Loaded || St == ECellStateType::Loading)
         {
-            (void)StateMachine.SetState(Key, ECellStateType::Unloading);
             Sink->OnCellUnloadRequested(Key);
         }
     }
-    (void)SpatialHash.Remove(Key);
-    return StateMachine.Unregister(Key);
+    StateMachine.UnregisterCell(Key);
+    (void)Hash.RemoveCell(Key);
+
+    // Prune any LevelInstances bound to this cell so no stale cell linkage remains.
+    for (auto It = LevelInstances.begin(); It != LevelInstances.end(); )
+    {
+        if (It->second.CellKey == Key) { It = LevelInstances.erase(It); }
+        else                           { ++It; }
+    }
+    return true;
 }
 
 void CWorldPartitionSession::ClearCells()
 {
-    SpatialHash.Reset();
-    StateMachine.Clear();
+    NotifySinkUnloadAll();
+    StateMachine.ClearCells();
+    Hash.ClearCells();
     LevelInstances.clear();
-}
-
-std::uint32_t CWorldPartitionSession::GetCellCount() const noexcept
-{
-    return static_cast<std::uint32_t>(StateMachine.GetCellCount());
-}
-
-const FCellDescriptor* CWorldPartitionSession::FindCell(const FCellKey& Key) const noexcept
-{
-    return StateMachine.Find(Key);
 }
 
 bool CWorldPartitionSession::RegisterDataLayer(const FDataLayerDesc& Desc)
@@ -302,258 +180,282 @@ EDataLayerStateType CWorldPartitionSession::GetEffectiveDataLayerState(std::stri
     return DataLayers.GetEffectiveState(LayerName);
 }
 
-std::uint32_t CWorldPartitionSession::GetDataLayerEpoch() const noexcept
-{
-    return DataLayers.GetEpoch();
-}
-
 void CWorldPartitionSession::SetStreamingSources(std::span<const FStreamingSourceDesc> InSources)
 {
     Sources.assign(InSources.begin(), InSources.end());
 }
 
-void CWorldPartitionSession::SetActivationSink(ICellActivationSink* InSink)
-{
-    Sink = InSink;
-}
-
 std::size_t CWorldPartitionSession::UpdateStreaming(std::uint32_t MaxLoadsPerFrame,
     std::uint32_t MaxActivationsPerFrame, std::uint32_t MaxUnloadsPerFrame)
 {
-    ++UpdateCount;
+    const FStreamingPlan Plan = StateMachine.Plan(Hash, DataLayers, Sources,
+        MaxLoadsPerFrame, MaxActivationsPerFrame, MaxUnloadsPerFrame);
+
     LastLoadCount           = 0;
     LastActivateCount       = 0;
     LastDeactivateCount     = 0;
     LastUnloadCount         = 0;
     LastHlodActivateCount   = 0;
     LastHlodDeactivateCount = 0;
+    LastHysteresisRetained  = Plan.HysteresisRetained;
+    LastPendingCount        = Plan.PendingCount;
 
-    FStreamingPlan Plan;
-    StateMachine.Plan(Grids, Sources, DataLayers, HlodLayers,
-        MaxLoadsPerFrame, MaxActivationsPerFrame, MaxUnloadsPerFrame,
-        KWorldPartitionUnloadHysteresisRatio, Plan);
+    std::size_t Ops = 0;
 
-    LastHysteresisRetained = Plan.HysteresisRetainedCount;
-    LastPendingCount       = Plan.PendingCount;
-
-    std::size_t Executed = 0;
-    std::set<FCellKey> DeactivatedProxiesThisFrame;
-
-    // Phase 1: Unload
-    for (const FCellKey& Key : Plan.ToUnload)
-    {
-        (void)StateMachine.SetState(Key, ECellStateType::Unloading);
-        if (Sink != nullptr)
-        {
-            Sink->OnCellUnloadRequested(Key);
-        }
-        (void)StateMachine.SetState(Key, ECellStateType::Unloaded);
-        ++LastUnloadCount;
-        ++Executed;
-    }
-
-    // Phase 2: Deactivate HLOD proxies BEFORE activating source cells (zero ghosting)
-    for (const FCellKey& ProxyKey : Plan.ToDeactivateHlod)
-    {
-        if (Sink != nullptr)
-        {
-            Sink->OnCellDeactivateRequested(ProxyKey);
-        }
-        (void)StateMachine.SetState(ProxyKey, ECellStateType::Loaded);
-        DeactivatedProxiesThisFrame.insert(ProxyKey);
-        ++LastHlodDeactivateCount;
-        ++HlodFailoverCount;
-        ++Executed;
-    }
-
-    // Phase 3: Deactivate source cells
+    // Phase 1: Deactivate cells leaving activation (ALWAYS before Phase 2 unload — prevents zombie proxy!).
     for (const FCellKey& Key : Plan.ToDeactivate)
     {
-        if (Sink != nullptr)
-        {
-            Sink->OnCellDeactivateRequested(Key);
-        }
-        (void)StateMachine.SetState(Key, ECellStateType::Loaded);
+        if (StateMachine.GetState(Key) != ECellStateType::Activated) { continue; }
+        if (Sink != nullptr) { Sink->OnCellDeactivateRequested(Key); }
+        StateMachine.SetState(Key, ECellStateType::Loaded);
         ++LastDeactivateCount;
-        ++Executed;
+        ++Ops;
     }
 
-    // Phase 4: Activate source cells (rollback deactivated proxy if sink refuses -> zero holes)
+    // Phase 2: Unload cells leaving range (safe because Phase 1 already deactivated any Activated cells).
+    for (const FCellKey& Key : Plan.ToUnload)
+    {
+        const ECellStateType St = StateMachine.GetState(Key);
+        if (St == ECellStateType::Unloaded) { continue; }
+        if (Sink != nullptr) { Sink->OnCellUnloadRequested(Key); }
+        StateMachine.SetState(Key, ECellStateType::Unloaded);
+        ++LastUnloadCount;
+        ++Ops;
+    }
+
+    // Phase 3: Hide HLOD proxies whose source children are already activated.
+    for (const FCellKey& Key : Plan.ToDeactivateHlod)
+    {
+        if (StateMachine.GetState(Key) != ECellStateType::Activated) { continue; }
+        if (Sink != nullptr) { Sink->OnCellDeactivateRequested(Key); }
+        StateMachine.SetState(Key, ECellStateType::Loaded);
+        ++LastHlodDeactivateCount;
+        ++Ops;
+    }
+
+    // Phase 4: Activate normal cells (copy FCellDescriptor by value for re-entrancy safety!).
+    std::vector<FCellKey> ProxiesToVerifyRollback;
     for (const FCellKey& Key : Plan.ToActivate)
     {
-        const FCellDescriptor* Desc = StateMachine.Find(Key);
-        if (Desc == nullptr) { continue; }
-        const bool bAccepted = (Sink == nullptr) || Sink->OnCellActivateRequested(Key, *Desc);
-        if (bAccepted)
+        const FCellDescriptor* DescPtr = Hash.FindCell(Key);
+        if (DescPtr == nullptr || StateMachine.GetState(Key) != ECellStateType::Loaded) { continue; }
+        const FCellDescriptor DescCopy = *DescPtr;
+
+        // Hide its HLOD proxy first if active.
+        if (DescCopy.HlodLayerIndex >= 0 && StateMachine.GetState(DescCopy.ProxyCellKey) == ECellStateType::Activated)
         {
-            (void)StateMachine.SetState(Key, ECellStateType::Activated);
+            if (Sink != nullptr) { Sink->OnCellDeactivateRequested(DescCopy.ProxyCellKey); }
+            StateMachine.SetState(DescCopy.ProxyCellKey, ECellStateType::Loaded);
+            ++LastHlodDeactivateCount;
+        }
+
+        const bool bActivated = (Sink == nullptr) ? true : Sink->OnCellActivateRequested(Key, DescCopy);
+        if (bActivated)
+        {
+            StateMachine.SetState(Key, ECellStateType::Activated);
             ++LastActivateCount;
-            ++Executed;
+            ++Ops;
         }
-        else if (Desc->ProxyCellKey != Key && DeactivatedProxiesThisFrame.count(Desc->ProxyCellKey) != 0)
+        else if (DescCopy.HlodLayerIndex >= 0)
         {
-            if (!StateMachine.HasVisibleDescendant(Desc->ProxyCellKey))
-            {
-                const FCellDescriptor* ProxyDesc = StateMachine.Find(Desc->ProxyCellKey);
-                if (ProxyDesc != nullptr && (Sink == nullptr || Sink->OnCellActivateRequested(Desc->ProxyCellKey, *ProxyDesc)))
-                {
-                    (void)StateMachine.SetState(Desc->ProxyCellKey, ECellStateType::Activated);
-                    DeactivatedProxiesThisFrame.erase(Desc->ProxyCellKey);
-                    ++HlodRollbackCount;
-                }
-            }
+            // Defer proxy rollback check until after all sibling activations complete (eliminates ghosting!).
+            ProxiesToVerifyRollback.push_back(DescCopy.ProxyCellKey);
         }
     }
 
-    // Phase 5: Activate HLOD proxies AFTER source deactivation (zero distant holes)
-    for (const FCellKey& ProxyKey : Plan.ToActivateHlod)
+    // Deferred HLOD rollback: only reactivate proxy if NO sibling source cell is currently Activated.
+    for (const FCellKey& ProxyKey : ProxiesToVerifyRollback)
     {
-        const FCellDescriptor* Desc = StateMachine.Find(ProxyKey);
-        if (Desc == nullptr) { continue; }
-        if (StateMachine.HasVisibleDescendant(ProxyKey)) { continue; }
-        const bool bAccepted = (Sink == nullptr) || Sink->OnCellActivateRequested(ProxyKey, *Desc);
-        if (bAccepted)
+        if (StateMachine.GetState(ProxyKey) != ECellStateType::Loaded) { continue; }
+        if (StateMachine.HasActivatedSourceChild(ProxyKey, Hash)) { continue; }
+        const FCellDescriptor* ProxyPtr = Hash.FindCell(ProxyKey);
+        if (ProxyPtr == nullptr) { continue; }
+        const FCellDescriptor ProxyCopy = *ProxyPtr;
+        if (Sink == nullptr || Sink->OnCellActivateRequested(ProxyKey, ProxyCopy))
         {
-            (void)StateMachine.SetState(ProxyKey, ECellStateType::Activated);
-            ++LastHlodActivateCount;
-            ++HlodFailoverCount;
-            ++Executed;
+            StateMachine.SetState(ProxyKey, ECellStateType::Activated);
+            ++HlodRollbackCount;
         }
     }
 
-    // Phase 6: Load
+    // Phase 5: Activate HLOD proxies when not covered by source children.
+    for (const FCellKey& Key : Plan.ToActivateHlod)
+    {
+        const FCellDescriptor* DescPtr = Hash.FindCell(Key);
+        if (DescPtr == nullptr || StateMachine.GetState(Key) != ECellStateType::Loaded) { continue; }
+        if (StateMachine.HasActivatedSourceChild(Key, Hash)) { continue; }
+        const FCellDescriptor DescCopy = *DescPtr;
+
+        if (Sink == nullptr || Sink->OnCellActivateRequested(Key, DescCopy))
+        {
+            StateMachine.SetState(Key, ECellStateType::Activated);
+            ++LastHlodActivateCount;
+            ++Ops;
+        }
+    }
+
+    // Phase 6: Issue new Loads — set state to Loading BEFORE calling Sink so synchronous NotifyCellLoaded works!
     for (const FCellKey& Key : Plan.ToLoad)
     {
-        const FCellDescriptor* Desc = StateMachine.Find(Key);
-        if (Desc == nullptr) { continue; }
-        const bool bAccepted = (Sink == nullptr) || Sink->OnCellLoadRequested(Key, *Desc);
-        if (bAccepted)
+        const FCellDescriptor* DescPtr = Hash.FindCell(Key);
+        if (DescPtr == nullptr || StateMachine.GetState(Key) != ECellStateType::Unloaded) { continue; }
+        const FCellDescriptor DescCopy = *DescPtr;
+        const std::uint64_t   LoadGen  = StateMachine.BeginLoad(Key);
+
+        if (Sink == nullptr)
         {
-            (void)StateMachine.SetState(Key, ECellStateType::Loading);
+            (void)StateMachine.NotifyLoaded(Key, LoadGen);
             ++LastLoadCount;
-            ++Executed;
+            ++Ops;
+        }
+        else if (Sink->OnCellLoadRequested(Key, DescCopy, LoadGen))
+        {
+            ++LastLoadCount;
+            ++Ops;
+        }
+        else
+        {
+            (void)StateMachine.NotifyLoadFailed(Key, LoadGen);
+            ++LastLoadFailureCount;
         }
     }
 
-    return Executed;
+    ++UpdateCount;
+    return Ops;
 }
 
-bool CWorldPartitionSession::NotifyCellLoaded(const FCellKey& Key)
+bool CWorldPartitionSession::NotifyCellLoaded(const FCellKey& Key, std::uint64_t LoadGen)
 {
-    return StateMachine.NotifyLoaded(Key);
+    return StateMachine.NotifyLoaded(Key, LoadGen);
 }
 
-ECellStateType CWorldPartitionSession::GetCellState(const FCellKey& Key) const
+bool CWorldPartitionSession::NotifyCellLoadFailed(const FCellKey& Key, std::uint64_t LoadGen)
 {
-    return StateMachine.GetState(Key);
+    const bool bOk = StateMachine.NotifyLoadFailed(Key, LoadGen);
+    if (bOk) { ++LastLoadFailureCount; }
+    return bOk;
 }
 
-void CWorldPartitionSession::QueryIntersectingCells(const FBox3d& Region,
-    std::vector<FCellKey>& OutCells) const
+void CWorldPartitionSession::QueryIntersectingCells(const FBox3d& Region, std::vector<FCellKey>& OutCells) const
 {
-    OutCells.clear();
-    SpatialHash.Query(Region, Grids, OutCells);
-    std::sort(OutCells.begin(), OutCells.end());
-    OutCells.erase(std::unique(OutCells.begin(), OutCells.end()), OutCells.end());
+    Hash.QueryRegion(Region, OutCells);
 }
 
 void CWorldPartitionSession::QueryCellsAt(const FVec3d& Position, std::vector<FCellKey>& OutCells) const
 {
-    OutCells.clear();
-    SpatialHash.QueryCoordsAt(Position, Grids, OutCells);
-    std::sort(OutCells.begin(), OutCells.end());
-    OutCells.erase(std::unique(OutCells.begin(), OutCells.end()), OutCells.end());
+    Hash.QueryAt(Position, OutCells);
 }
 
-void CWorldPartitionSession::UpdateWorldOrigin(const FVec3d& FocusWorldPos)
+bool CWorldPartitionSession::RegisterHlodLayer(const FHlodLayerDesc& Desc)
 {
-    const FWorldOriginState OldState = OriginTracker.GetState();
-    if (OriginTracker.Update(FocusWorldPos))
+    if (Desc.Name.empty() || !std::isfinite(Desc.CellSize) || !(Desc.CellSize > 0.0)
+        || !std::isfinite(Desc.LoadingRange) || !(Desc.LoadingRange > 0.0))
     {
-        const FWorldOriginState NewState = OriginTracker.GetState();
-        (void)OriginRebaseRing.Push(OldState.Origin, NewState.Origin, FocusWorldPos, NewState.RebaseCount);
+        return false;
     }
+    if (FindHlodLayer(Desc.Name) >= 0) { return false; }
+
+    // Validate GridName if specified (inherit its AxisPlane).
+    EPartitionAxisPlaneType AxisPlane = EPartitionAxisPlaneType::XZ_Horizontal;
+    if (!Desc.GridName.empty())
+    {
+        const std::int32_t BaseIdx = Hash.FindGridIndex(Desc.GridName);
+        if (BaseIdx < 0) { return false; }
+        AxisPlane = Hash.GetGrids()[static_cast<std::size_t>(BaseIdx)].AxisPlane;
+    }
+    else if (!Hash.GetGrids().empty())
+    {
+        AxisPlane = Hash.GetGrids()[0].AxisPlane;
+    }
+
+    FGridDesc ProxyGrid{};
+    ProxyGrid.Name         = "__HLOD_" + Desc.Name;
+    ProxyGrid.GridType     = EGridType::Landmark;
+    ProxyGrid.AxisPlane    = AxisPlane;
+    ProxyGrid.CellSize     = Desc.CellSize;
+    ProxyGrid.LoadingRange = Desc.LoadingRange;
+    ProxyGrid.Priority     = Desc.Priority;
+    if (!Hash.AddGrid(ProxyGrid))
+    {
+        return false;
+    }
+
+    const std::uint32_t ProxyGridIdx = static_cast<std::uint32_t>(Hash.GetGrids().size() - 1u);
+    HlodLayers.push_back(Desc);
+    HlodGridIndices.push_back(ProxyGridIdx);
+    return true;
 }
 
-FWorldOriginState CWorldPartitionSession::GetWorldOriginState() const
+std::int32_t CWorldPartitionSession::FindHlodLayer(std::string_view LayerName) const
 {
-    return OriginTracker.GetState();
+    for (std::size_t I = 0; I < HlodLayers.size(); ++I)
+    {
+        if (HlodLayers[I].Name == LayerName) { return static_cast<std::int32_t>(I); }
+    }
+    return -1;
 }
 
-FVec3 CWorldPartitionSession::ToRelative(const FVec3d& Absolute) const
+FCellKey CWorldPartitionSession::ComputeHlodProxyCellKey(const FCellKey& SourceKey, std::int32_t HlodLayerIndex) const
 {
-    return OriginTracker.GetState().ToRelativeFloat(Absolute);
-}
-
-FVec3d CWorldPartitionSession::ToAbsolute(const FVec3& Relative) const
-{
-    return OriginTracker.GetState().ToAbsoluteDouble(Relative);
-}
-
-std::size_t CWorldPartitionSession::ReadOriginRebaseEvents(std::uint64_t& InOutCursor,
-    std::vector<FWorldOriginRebaseEvent>& OutEvents) const
-{
-    return OriginRebaseRing.ReadSince(InOutCursor, OutEvents);
-}
-
-std::uint64_t CWorldPartitionSession::GetOriginRebaseEventSequence() const noexcept
-{
-    return OriginRebaseRing.GetLatestSequence();
-}
-
-std::uint32_t CWorldPartitionSession::GetOriginRebaseEventCount() const noexcept
-{
-    return OriginRebaseRing.GetEventCount();
+    if (HlodLayerIndex < 0 || static_cast<std::size_t>(HlodLayerIndex) >= HlodGridIndices.size())
+    {
+        return {};
+    }
+    const FBox3d SourceBounds = Hash.CellBoundsOf(SourceKey);
+    const FVec3d Center       = SourceBounds.IsValid() ? SourceBounds.Center() : FVec3d{};
+    return Hash.Quantize(HlodGridIndices[static_cast<std::size_t>(HlodLayerIndex)], 0, Center);
 }
 
 std::uint32_t CWorldPartitionSession::GetHlodProxyCellCount() const noexcept
 {
-    return static_cast<std::uint32_t>(StateMachine.GetHlodProxyCount());
+    FWorldPartitionStats S{};
+    StateMachine.AccumulateStateCounts(S);
+    return S.HlodProxyCellCount;
 }
 
 bool CWorldPartitionSession::IsHlodProxyCell(const FCellKey& Key) const
 {
-    return StateMachine.IsHlodProxy(Key);
+    const FCellDescriptor* D = Hash.FindCell(Key);
+    return D != nullptr && D->bHlodProxy;
 }
 
 bool CWorldPartitionSession::IsHlodProxyActive(const FCellKey& Key) const
 {
-    return StateMachine.IsHlodProxy(Key) && StateMachine.GetState(Key) == ECellStateType::Activated;
+    return IsHlodProxyCell(Key) && StateMachine.GetState(Key) == ECellStateType::Activated;
 }
 
 bool CWorldPartitionSession::RegisterLevelInstance(const FLevelInstanceDesc& Desc)
 {
-    if (!Desc.InstanceGuid.IsValid() || Desc.Clusters.empty()
-        || LevelInstances.find(Desc.InstanceGuid) != LevelInstances.end())
+    if (!Desc.InstanceGuid.IsValid() || Desc.Clusters.empty() || !Desc.Bounds.IsValid())
     {
         return false;
     }
-    for (const FPackedInstanceCluster& Cluster : Desc.Clusters)
+    if (LevelInstances.find(Desc.InstanceGuid) != LevelInstances.end())
     {
-        if (!Cluster.IsValid())
-        {
-            return false;
-        }
+        return false;
     }
 
-    const std::int32_t GridIdx = FindGridIndexByName(Desc.GridName);
+    std::int32_t GridIdx = -1;
+    if (!Desc.GridName.empty())
+    {
+        GridIdx = Hash.FindGridIndex(Desc.GridName);
+    }
+    else if (!Hash.GetGrids().empty())
+    {
+        GridIdx = 0;
+    }
     if (GridIdx < 0)
     {
         return false;
     }
 
-    const FGridDesc& Grid = Grids[static_cast<std::size_t>(GridIdx)];
-    const FVec3d Anchor   = Desc.Bounds.IsValid() ? Desc.Bounds.Center() : Desc.Translation;
-    const FCellCoord3 C   = QuantizeToLevel(Grid, 0, Anchor);
-    const FCellKey Key{ static_cast<std::uint32_t>(GridIdx), 0, C.X, C.Y, C.Z };
-
-    if (!StateMachine.Contains(Key))
+    const FCellKey CellKey = Hash.Quantize(static_cast<std::uint32_t>(GridIdx), 0, Desc.Bounds.Center());
+    if (Hash.FindCell(CellKey) == nullptr)
     {
         FCellDescriptor Cell{};
-        Cell.Key           = Key;
-        Cell.Bounds        = CellBoundsOf(Grid, 0, C.X, C.Y, C.Z);
+        Cell.Key           = CellKey;
+        Cell.Bounds        = Hash.CellBoundsOf(CellKey);
         Cell.DataLayerMask = Desc.DataLayerMask;
-        Cell.InstanceCount = Desc.SourceInstanceCount;
         Cell.LoadType      = ECellLoadType::Spatial;
         if (!RegisterCell(Cell))
         {
@@ -561,98 +463,82 @@ bool CWorldPartitionSession::RegisterLevelInstance(const FLevelInstanceDesc& Des
         }
     }
 
-    LevelInstances.emplace(Desc.InstanceGuid, FRegisteredLevelInstance{ Desc, Key });
+    LevelInstances.emplace(Desc.InstanceGuid, FRegisteredLevelInstance{ Desc, CellKey });
     return true;
-}
-
-std::uint32_t CWorldPartitionSession::GetLevelInstanceCount() const noexcept
-{
-    return static_cast<std::uint32_t>(LevelInstances.size());
 }
 
 std::span<const FPackedInstanceCluster> CWorldPartitionSession::GetLevelInstanceClusters(
     const FEntityGuid& InstanceGuid) const
 {
     const auto It = LevelInstances.find(InstanceGuid);
-    return (It != LevelInstances.end()) ? std::span<const FPackedInstanceCluster>(It->second.Desc.Clusters)
-                                        : std::span<const FPackedInstanceCluster>{};
+    if (It == LevelInstances.end()) { return {}; }
+    return It->second.Desc.Clusters;
 }
 
 FLevelInstancePackStats CWorldPartitionSession::GetLevelInstanceStats() const noexcept
 {
     FLevelInstancePackStats Total{};
-    for (const auto& [Guid, Entry] : LevelInstances)
+    try
     {
-        const FLevelInstancePackStats S = EvaluateLevelInstancePackStats(Entry.Desc);
-        Total.SourceInstanceCount += S.SourceInstanceCount;
-        Total.ClusterCount        += S.ClusterCount;
-        Total.PackedInstanceCount += S.PackedInstanceCount;
-        Total.DroppedInstanceCount += S.DroppedInstanceCount;
+        std::unordered_set<FInstanceAssetKey, FInstanceAssetKeyHasher> Meshes;
+        std::unordered_set<FInstanceAssetKey, FInstanceAssetKeyHasher> Materials;
+        for (const auto& [_, Reg] : LevelInstances)
+        {
+            Total.SourceInstanceCount += Reg.Desc.SourceInstanceCount;
+            Total.ClusterCount        += static_cast<std::uint32_t>(Reg.Desc.Clusters.size());
+            for (const FPackedInstanceCluster& C : Reg.Desc.Clusters)
+            {
+                Total.PackedInstanceCount += C.InstanceCount();
+                Meshes.insert(C.MeshKey);
+                Materials.insert(C.MaterialKey);
+            }
+        }
+        Total.DistinctMeshCount     = static_cast<std::uint32_t>(Meshes.size());
+        Total.DistinctMaterialCount = static_cast<std::uint32_t>(Materials.size());
+        Total.DroppedInstanceCount  = (Total.SourceInstanceCount > Total.PackedInstanceCount)
+            ? (Total.SourceInstanceCount - Total.PackedInstanceCount) : 0u;
+        Total.CompressionRatio      = LevelInstanceCompressionRatio(Total.PackedInstanceCount, Total.ClusterCount);
     }
-    Total.CompressionRatio = LevelInstanceCompressionRatio(Total.PackedInstanceCount, Total.ClusterCount);
+    catch (...)
+    {
+    }
     return Total;
 }
 
-FCellKey CWorldPartitionSession::GetLevelInstanceCellKey(const FEntityGuid& InstanceGuid) const
+bool CWorldPartitionSession::TryGetLevelInstanceCellKey(const FEntityGuid& InstanceGuid,
+    FCellKey& OutKey) const noexcept
 {
     const auto It = LevelInstances.find(InstanceGuid);
-    return (It != LevelInstances.end()) ? It->second.CellKey : FCellKey{};
+    if (It == LevelInstances.end()) { return false; }
+    OutKey = It->second.CellKey;
+    return true;
 }
 
 FWorldPartitionStats CWorldPartitionSession::GetStats() const
 {
     FWorldPartitionStats S{};
-    S.GridCount = static_cast<std::uint32_t>(Grids.size());
-    S.CellCount = static_cast<std::uint32_t>(StateMachine.GetCellCount());
-
-    for (const auto& [Key, Rt] : StateMachine.GetCells())
-    {
-        switch (Rt.StateType)
-        {
-        case ECellStateType::Unloaded:  ++S.UnloadedCount;  break;
-        case ECellStateType::Loading:   ++S.LoadingCount;   break;
-        case ECellStateType::Loaded:    ++S.LoadedCount;    break;
-        case ECellStateType::Activated: ++S.ActivatedCount; break;
-        case ECellStateType::Unloading: ++S.UnloadingCount; break;
-        }
-        if (Rt.Desc.bHlodProxy)
-        {
-            ++S.HlodProxyCellCount;
-            if (Rt.StateType == ECellStateType::Activated) { ++S.HlodProxyActivatedCount; }
-            else if (Rt.StateType == ECellStateType::Loaded) { ++S.HlodProxyLoadedCount; }
-        }
-    }
-
+    S.GridCount               = static_cast<std::uint32_t>(Hash.GetGrids().size());
+    S.CellCount               = Hash.GetCellCount();
+    StateMachine.AccumulateStateCounts(S);
     S.LastLoadCount           = LastLoadCount;
     S.LastActivateCount       = LastActivateCount;
     S.LastDeactivateCount     = LastDeactivateCount;
     S.LastUnloadCount         = LastUnloadCount;
+    S.LastLoadFailureCount    = LastLoadFailureCount;
     S.HysteresisRetainedCount = LastHysteresisRetained;
     S.PendingCount            = LastPendingCount;
     S.DataLayerEpoch          = DataLayers.GetEpoch();
     S.UpdateCount             = UpdateCount;
-
-    const FWorldOriginState Origin = OriginTracker.GetState();
-    S.WorldOriginX = Origin.Origin.X;
-    S.WorldOriginY = Origin.Origin.Y;
-    S.WorldOriginZ = Origin.Origin.Z;
-    S.TileSize     = Origin.TileSize;
-    S.RebaseCount  = Origin.RebaseCount;
-
     S.HlodLayerCount          = static_cast<std::uint32_t>(HlodLayers.size());
     S.LastHlodActivateCount   = LastHlodActivateCount;
     S.LastHlodDeactivateCount = LastHlodDeactivateCount;
-    S.HlodFailoverCount       = HlodFailoverCount;
     S.HlodRollbackCount       = HlodRollbackCount;
 
-    const FLevelInstancePackStats PackStats = GetLevelInstanceStats();
+    const FLevelInstancePackStats Li = GetLevelInstanceStats();
     S.LevelInstanceCount  = static_cast<std::uint32_t>(LevelInstances.size());
-    S.PackedClusterCount  = PackStats.ClusterCount;
-    S.PackedInstanceCount = PackStats.PackedInstanceCount;
-    S.PackedDroppedCount  = PackStats.DroppedInstanceCount;
-
-    S.OriginRebaseEventSequence = OriginRebaseRing.GetLatestSequence();
-    S.OriginRebaseEventCount    = OriginRebaseRing.GetEventCount();
+    S.PackedClusterCount  = Li.ClusterCount;
+    S.PackedInstanceCount = Li.PackedInstanceCount;
+    S.PackedDroppedCount  = Li.DroppedInstanceCount;
     return S;
 }
 

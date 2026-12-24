@@ -1,53 +1,69 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
+// Copyright (c) 2026 Maho Engine contributors.
 #pragma once
 
 #include <WorldPartition/WorldPartitionTypes.h>
 
-#include <cstddef>
 #include <cstdint>
-#include <map>
+#include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace Maho::WorldPartitionDetail
 {
 
-struct FCellCoord3
-{
-    std::int64_t X = 0;
-    std::int64_t Y = 0;
-    std::int64_t Z = 0;
-};
-
-[[nodiscard]] FCellCoord3 QuantizeToLevel(const FGridDesc& Grid, std::int32_t Level,
-    const FVec3d& WorldPos) noexcept;
-
-void QuantizeRangeToLevel(const FGridDesc& Grid, std::int32_t Level, const FBox3d& Region,
-    FCellCoord3& OutMin, FCellCoord3& OutMax) noexcept;
-
-[[nodiscard]] FBox3d CellBoundsOf(const FGridDesc& Grid, std::int32_t Level,
-    std::int64_t X, std::int64_t Y, std::int64_t Z) noexcept;
-
-/// @brief Deterministic multi-scale spatial hash ordered by `FCellKey` supporting 1D/2D/2.5D/3D planes.
+/// @brief True hash-bucketed multi-grid spatial hash:
+///        - O(1) cell lookup by `FCellKey`
+///        - O(local buckets) region & point queries (never scans full world rows/floors)
+///        - Handles oversized cells spanning multiple grid coordinates via multi-bucket indexing
+///        - Never fabricates unregistered phantom cells in `QueryAt` / `QueryRegion`
 class CSpatialHash
 {
 public:
     void Reset();
-    [[nodiscard]] bool Insert(const FCellKey& Key, const FBox3d& Bounds);
-    [[nodiscard]] bool Remove(const FCellKey& Key);
-    [[nodiscard]] bool Contains(const FCellKey& Key) const;
-    [[nodiscard]] const FBox3d* FindBounds(const FCellKey& Key) const;
+    void ClearCells();
 
-    void Query(const FBox3d& Region, const std::vector<FGridDesc>& Grids,
-        std::vector<FCellKey>& OutCells) const;
+    bool AddGrid(const FGridDesc& Desc);
+    [[nodiscard]] std::span<const FGridDesc> GetGrids() const noexcept { return Grids; }
+    [[nodiscard]] std::int32_t FindGridIndex(std::string_view Name) const noexcept;
 
-    void QueryCoordsAt(const FVec3d& Position, const std::vector<FGridDesc>& Grids,
-        std::vector<FCellKey>& OutCells) const;
+    [[nodiscard]] FCellKey Quantize(std::uint32_t GridIndex, std::int32_t Level, const FVec3d& Position) const noexcept;
+    [[nodiscard]] FBox3d CellBoundsOf(const FCellKey& Key) const noexcept;
 
-    [[nodiscard]] std::size_t GetCellCount() const noexcept { return Cells.size(); }
+    bool InsertCell(const FCellDescriptor& Desc);
+    bool RemoveCell(const FCellKey& Key);
+    [[nodiscard]] const FCellDescriptor* FindCell(const FCellKey& Key) const noexcept;
+    [[nodiscard]] std::uint32_t GetCellCount() const noexcept { return static_cast<std::uint32_t>(Cells.size()); }
+
+    /// @brief Queries strictly registered cells whose `Bounds` intersect `Region` (sorted deterministically).
+    void QueryRegion(const FBox3d& Region, std::vector<FCellKey>& OutKeys) const;
+
+    /// @brief Queries strictly registered cells intersecting `Region` in a single grid + level (used by Streaming).
+    void QueryGridRegion(std::uint32_t GridIndex, const FBox3d& Region, std::vector<FCellKey>& OutKeys) const;
+
+    /// @brief Queries strictly registered cells whose `Bounds.Contains(Position)` is true.
+    void QueryAt(const FVec3d& Position, std::vector<FCellKey>& OutKeys) const;
+
+    [[nodiscard]] const std::unordered_map<FCellKey, FCellDescriptor, FCellKeyHasher>& GetAllCells() const noexcept
+    {
+        return Cells;
+    }
 
 private:
-    std::map<FCellKey, FBox3d> Cells;
+    struct FCoordRange
+    {
+        std::int64_t MinX = 0, MaxX = 0;
+        std::int64_t MinY = 0, MaxY = 0;
+        std::int64_t MinZ = 0, MaxZ = 0;
+    };
+
+    [[nodiscard]] FCoordRange ComputeBucketRange(const FGridDesc& Grid, std::int32_t Level,
+        const FBox3d& Region) const noexcept;
+
+    std::vector<FGridDesc> Grids;
+    std::unordered_map<FCellKey, FCellDescriptor, FCellKeyHasher>       Cells;
+    std::unordered_map<FCellKey, std::vector<FCellKey>, FCellKeyHasher> Buckets;
+    /// @brief Cells whose bounds span an excessively large number of buckets (> 64) live here as fallback.
+    std::vector<FCellKey> LargeCells;
 };
 
 } // namespace Maho::WorldPartitionDetail

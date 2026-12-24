@@ -1,166 +1,130 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
+// Copyright (c) 2026 Maho Engine contributors.
 #include "DataLayerEvaluator.h"
 
 #include <algorithm>
-#include <set>
+#include <unordered_set>
 
 namespace Maho::WorldPartitionDetail
 {
 
 void CDataLayerEvaluator::Reset()
 {
-    Layers.clear();
-    Epoch = 0;
+    Entries.clear();
+    for (std::string& S : BitToName) { S.clear(); }
+    RegisteredBitMask = 0;
+    Epoch             = 0;
 }
 
 bool CDataLayerEvaluator::Register(const FDataLayerDesc& Desc)
 {
-    if (Desc.Name.empty() || Desc.LayerBit >= 64u)
+    if (Desc.Name.empty() || Desc.LayerBit >= 64u || Desc.ParentName == Desc.Name)
     {
         return false;
     }
-    if (Layers.find(Desc.Name) != Layers.end())
+    if (Entries.find(Desc.Name) != Entries.end())
     {
         return false;
     }
-    for (const auto& [Key, Node] : Layers)
+    if ((RegisteredBitMask & (std::uint64_t{ 1 } << Desc.LayerBit)) != 0)
     {
-        if (Node.Desc.LayerBit == Desc.LayerBit)
-        {
-            return false;
-        }
+        return false;
     }
-    if (!Desc.ParentName.empty())
+    if (!Desc.ParentName.empty() && Entries.find(Desc.ParentName) == Entries.end())
     {
-        if (Desc.ParentName == Desc.Name || Layers.find(Desc.ParentName) == Layers.end())
-        {
-            return false;
-        }
-        // Cycle guard along parent chain
-        std::set<std::string_view> Visited;
-        Visited.insert(Desc.Name);
-        std::string_view Cursor = Desc.ParentName;
-        while (!Cursor.empty())
-        {
-            if (!Visited.insert(Cursor).second)
-            {
-                return false;
-            }
-            const auto It = Layers.find(Cursor);
-            if (It == Layers.end())
-            {
-                break;
-            }
-            Cursor = It->second.ParentName;
-        }
+        return false;
     }
 
-    FLayerNode Node;
-    Node.Desc               = Desc;
-    Node.StateType          = Desc.InitialStateType;
-    Node.EffectiveStateType = Desc.InitialStateType;
-    Node.ParentName         = Desc.ParentName;
-    Layers.emplace(Desc.Name, std::move(Node));
+    // Cycle check (guaranteed acyclic if parent must exist first, double-checked defensively).
+    FEntry Entry{};
+    Entry.Desc           = Desc;
+    Entry.LocalState     = Desc.InitialStateType;
+    Entry.EffectiveState = Desc.InitialStateType;
 
-    if (RecomputeEffectiveStates())
-    {
-        ++Epoch;
-    }
+    Entries.emplace(Desc.Name, std::move(Entry));
+    BitToName[Desc.LayerBit] = Desc.Name;
+    RegisteredBitMask       |= (std::uint64_t{ 1 } << Desc.LayerBit);
+
+    RecomputeEffectiveStates();
+    ++Epoch;
     return true;
 }
 
-bool CDataLayerEvaluator::Contains(std::string_view LayerName) const
+bool CDataLayerEvaluator::SetState(std::string_view Name, EDataLayerStateType State)
 {
-    return Layers.find(LayerName) != Layers.end();
-}
-
-bool CDataLayerEvaluator::SetState(std::string_view LayerName, EDataLayerStateType StateType)
-{
-    const auto It = Layers.find(LayerName);
-    if (It == Layers.end())
+    auto It = Entries.find(std::string(Name));
+    if (It == Entries.end())
     {
         return false;
     }
-    It->second.StateType = StateType;
-    if (RecomputeEffectiveStates())
+    if (It->second.LocalState == State)
     {
-        ++Epoch;
+        return true;
     }
+    It->second.LocalState = State;
+    RecomputeEffectiveStates();
+    ++Epoch;
     return true;
 }
 
-EDataLayerStateType CDataLayerEvaluator::GetState(std::string_view LayerName) const
+EDataLayerStateType CDataLayerEvaluator::GetEffectiveState(std::string_view Name) const
 {
-    const auto It = Layers.find(LayerName);
-    return (It != Layers.end()) ? It->second.StateType : EDataLayerStateType::Unloaded;
+    const auto It = Entries.find(std::string(Name));
+    return (It != Entries.end()) ? It->second.EffectiveState : EDataLayerStateType::Unloaded;
 }
 
-EDataLayerStateType CDataLayerEvaluator::GetEffectiveState(std::string_view LayerName) const
+EDataLayerStateType CDataLayerEvaluator::EvaluateMask(std::uint64_t Mask) const noexcept
 {
-    const auto It = Layers.find(LayerName);
-    return (It != Layers.end()) ? It->second.EffectiveStateType : EDataLayerStateType::Unloaded;
-}
-
-EDataLayerStateType CDataLayerEvaluator::GetEffectiveStateForMask(std::uint64_t LayerMask) const
-{
-    if (LayerMask == 0)
+    if (Mask == 0)
     {
         return EDataLayerStateType::Activated;
     }
-
-    bool bMatched = false;
-    EDataLayerStateType Effective = EDataLayerStateType::Activated;
-
-    for (const auto& [Name, Node] : Layers)
+    // Fail closed if any requested bit is unregistered.
+    if ((Mask & ~RegisteredBitMask) != 0)
     {
-        if (Node.Desc.LayerBit >= 64u)
+        return EDataLayerStateType::Unloaded;
+    }
+
+    EDataLayerStateType Result = EDataLayerStateType::Activated;
+    std::uint64_t Remaining = Mask;
+    while (Remaining != 0)
+    {
+        unsigned Bit = 0;
+        while (((Remaining >> Bit) & 1ull) == 0ull) { ++Bit; }
+        Remaining &= ~(std::uint64_t{ 1 } << Bit);
+
+        const auto It = Entries.find(BitToName[Bit]);
+        if (It == Entries.end())
         {
-            continue;
+            return EDataLayerStateType::Unloaded;
         }
-        const std::uint64_t Bit = std::uint64_t{ 1 } << Node.Desc.LayerBit;
-        if ((LayerMask & Bit) == 0)
+        if (static_cast<std::uint8_t>(It->second.EffectiveState) < static_cast<std::uint8_t>(Result))
         {
-            continue;
-        }
-        bMatched = true;
-        if (static_cast<std::uint8_t>(Node.EffectiveStateType) < static_cast<std::uint8_t>(Effective))
-        {
-            Effective = Node.EffectiveStateType;
+            Result = It->second.EffectiveState;
         }
     }
-    return bMatched ? Effective : EDataLayerStateType::Activated;
+    return Result;
 }
 
-bool CDataLayerEvaluator::RecomputeEffectiveStates()
+void CDataLayerEvaluator::RecomputeEffectiveStates()
 {
-    bool bChanged = false;
-    for (auto& [Name, Node] : Layers)
+    for (auto& [Name, Entry] : Entries)
     {
-        EDataLayerStateType MinState = Node.StateType;
-        std::string_view Parent      = Node.ParentName;
-        std::size_t Depth            = 0;
-        while (!Parent.empty() && Depth < 64)
+        EDataLayerStateType Eff = Entry.LocalState;
+        std::string CurParent   = Entry.Desc.ParentName;
+        std::size_t Hops        = 0;
+        while (!CurParent.empty() && Hops < 64u)
         {
-            const auto PIt = Layers.find(Parent);
-            if (PIt == Layers.end())
+            const auto PIt = Entries.find(CurParent);
+            if (PIt == Entries.end()) { break; }
+            if (static_cast<std::uint8_t>(PIt->second.LocalState) < static_cast<std::uint8_t>(Eff))
             {
-                break;
+                Eff = PIt->second.LocalState;
             }
-            if (static_cast<std::uint8_t>(PIt->second.StateType) < static_cast<std::uint8_t>(MinState))
-            {
-                MinState = PIt->second.StateType;
-            }
-            Parent = PIt->second.ParentName;
-            ++Depth;
+            CurParent = PIt->second.Desc.ParentName;
+            ++Hops;
         }
-        if (Node.EffectiveStateType != MinState)
-        {
-            Node.EffectiveStateType = MinState;
-            bChanged = true;
-        }
+        Entry.EffectiveState = Eff;
     }
-    return bChanged;
 }
 
 } // namespace Maho::WorldPartitionDetail

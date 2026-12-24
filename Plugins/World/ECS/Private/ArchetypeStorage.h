@@ -1,7 +1,4 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
-/// @file
-/// @brief Private Archetype + 16 KB 64 B-aligned SoA chunk engine with Chunk Partition Groups.
+// Copyright (c) 2026 Maho Engine contributors.
 #pragma once
 
 #include <ECS/IECS.h>
@@ -11,176 +8,267 @@
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <string_view>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-namespace Maho::Detail
+namespace Maho::EcsDetail
 {
-
-inline constexpr std::uint32_t KNoArchetype = 0xFFFFFFFFu;
-
-struct FChunkHeader
-{
-    std::uint32_t     Count          = 0;
-    std::uint32_t     Capacity       = 0;
-    const void*       Owner          = nullptr; ///< const FArchetype*
-    FPartitionGroupId PartitionGroup = KGlobalPartitionGroup;
-    std::array<std::uint64_t, KMaxArchetypeComponents> LastWriteFrames{};
-};
-
-struct alignas(KChunkAlignment) FChunk
-{
-    std::byte Storage[KChunkBytes];
-
-    [[nodiscard]] FChunkHeader* Header() noexcept
-    {
-        return reinterpret_cast<FChunkHeader*>(Storage);
-    }
-
-    [[nodiscard]] const FChunkHeader* Header() const noexcept
-    {
-        return reinterpret_cast<const FChunkHeader*>(Storage);
-    }
-};
-
-static_assert(sizeof(FChunk) == KChunkBytes, "Chunk must be exactly 16 KB");
-static_assert(alignof(FChunk) == KChunkAlignment, "Chunk must be 64 B aligned");
-
-struct FArchetype
-{
-    std::uint32_t              Id = 0;
-    std::vector<const void*>   Types;
-    std::vector<std::uint32_t> Sizes;
-    std::vector<std::uint32_t> Alignments;
-    std::vector<std::uint32_t> ColumnOffsets;
-    std::uint32_t              Capacity       = 0;
-    std::uint32_t              EntitiesOffset = 0;
-
-    std::vector<std::unique_ptr<FChunk>> Chunks;
-
-    std::unordered_map<const void*, std::uint32_t> AddEdges;
-    std::unordered_map<const void*, std::uint32_t> RemoveEdges;
-};
 
 struct FComponentRecord
 {
-    std::uint32_t                 Size              = 0;
-    std::uint32_t                 Alignment         = 1;
-    bool                          bLayoutRegistered = false;
-    std::string_view              Name;
+    const void*   TypeId    = nullptr;
+    std::uint32_t Size      = 0;
+    std::uint32_t Alignment = 1;
+    std::string   Name;
     std::unique_ptr<std::uint8_t> LedgerToken;
 };
 
-struct FEntityLocation
+struct FChunk
 {
-    std::uint32_t     Generation     = 1;
-    std::uint32_t     ArchetypeId    = KNoArchetype;
-    std::uint32_t     ChunkIndex     = 0;
-    std::uint32_t     RowIndex       = 0;
-    FPartitionGroupId PartitionGroup = KGlobalPartitionGroup;
-    bool              bAlive         = false;
+    std::byte*                 Memory         = nullptr; ///< 16 KB aligned block from `FMemory::Malloc`
+    std::uint32_t              ArchetypeId    = 0;
+    std::uint32_t              Capacity       = 0;
+    std::uint32_t              Count          = 0;
+    FChunkGroupId              ChunkGroup     = KGlobalChunkGroup;
+    bool                       bActive        = true;
+    std::vector<std::size_t>   ColumnOffsets;
+    std::vector<std::uint64_t> LastWriteFrames;
+
+    FChunk() = default;
+    ~FChunk();
+    FChunk(const FChunk&) = delete;
+    FChunk& operator=(const FChunk&) = delete;
+
+    bool AllocateMemory() noexcept;
+    void FreeMemory() noexcept;
+
+    [[nodiscard]] FEntity* Entities() noexcept { return reinterpret_cast<FEntity*>(Memory); }
+    [[nodiscard]] const FEntity* Entities() const noexcept { return reinterpret_cast<const FEntity*>(Memory); }
+
+    [[nodiscard]] std::byte* ColumnPtr(std::size_t ColIdx) noexcept
+    {
+        return Memory + ColumnOffsets[ColIdx];
+    }
+
+    [[nodiscard]] const std::byte* ColumnPtr(std::size_t ColIdx) const noexcept
+    {
+        return Memory + ColumnOffsets[ColIdx];
+    }
 };
 
-class FArchetypeStorage
+struct FArchetype
+{
+    std::uint32_t                         Id = 0;
+    std::vector<const void*>              SortedTypes;
+    std::vector<std::uint32_t>            Sizes;
+    std::vector<std::uint32_t>            Alignments;
+    std::vector<std::size_t>              ColumnOffsets;
+    std::uint32_t                         ChunkCapacity = 0;
+    std::unordered_map<const void*, std::size_t> TypeToColumn;
+
+    std::vector<std::unique_ptr<FChunk>>  Chunks;
+    /// @brief O(1) lookup of non-full chunk indices per ChunkGroup (eliminates O(N^2) AllocateRow).
+    std::unordered_map<FChunkGroupId, std::vector<std::size_t>> NonFullChunksByGroup;
+
+    [[nodiscard]] std::size_t FindColumn(const void* TypeId) const noexcept
+    {
+        const auto It = TypeToColumn.find(TypeId);
+        return (It != TypeToColumn.end()) ? It->second : static_cast<std::size_t>(-1);
+    }
+
+    [[nodiscard]] bool HasType(const void* TypeId) const noexcept
+    {
+        return TypeToColumn.find(TypeId) != TypeToColumn.end();
+    }
+};
+
+struct FEntitySlot
+{
+    std::uint32_t Generation  = 1;
+    std::uint32_t ArchetypeId = 0;
+    std::size_t   ChunkIndex  = 0;
+    std::uint32_t Row         = 0;
+    bool          bAlive      = false;
+};
+
+struct FSingletonEntry
+{
+    std::uint32_t          Size      = 0;
+    std::uint32_t          Alignment = 1;
+    std::vector<std::byte> Bytes;
+};
+
+class FLifecycleEventRing
 {
 public:
-    FArchetypeStorage();
-    ~FArchetypeStorage();
+    static constexpr std::size_t KCapacity = 4096;
 
-    bool          RegisterComponent(const FComponentTypeDesc& Desc);
-    std::uint8_t* GetOrCreateLedgerToken(const void* TypeId);
-
-    [[nodiscard]] std::size_t GetRegisteredComponentCount() const noexcept { return Components.size(); }
-    [[nodiscard]] std::size_t GetArchetypeCount() const noexcept { return Archetypes.size(); }
-    [[nodiscard]] std::size_t GetChunkCount() const noexcept;
-
-    FEntity CreateEntity(FPartitionGroupId PartitionGroup,
-        std::span<const FComponentTypeDesc> Types,
-        std::span<const void* const> InitialData);
-    bool    DestroyEntity(FEntity Entity);
-
-    [[nodiscard]] bool        IsAlive(FEntity Entity) const noexcept;
-    [[nodiscard]] std::size_t GetEntityCount() const noexcept { return LiveEntityCount; }
-    void                      Clear();
-
-    bool AddComponent(FEntity Entity, const FComponentTypeDesc& Desc, const void* Data);
-    bool RemoveComponent(FEntity Entity, const void* TypeId);
-    [[nodiscard]] bool        HasComponent(FEntity Entity, const void* TypeId) const noexcept;
-    [[nodiscard]] void*       GetComponent(FEntity Entity, const void* TypeId, bool bMarkWritten) noexcept;
-    [[nodiscard]] const void* GetComponentConst(FEntity Entity, const void* TypeId) const noexcept;
-
-    // ── Chunk Partition Group operations ──────────────────────────────────────────────────────
-
-    bool SetEntityPartitionGroup(FEntity Entity, FPartitionGroupId PartitionGroup);
-    [[nodiscard]] FPartitionGroupId GetEntityPartitionGroup(FEntity Entity) const noexcept;
-    void SetPartitionGroupActive(FPartitionGroupId PartitionGroup, bool bActive);
-    [[nodiscard]] bool IsPartitionGroupActive(FPartitionGroupId PartitionGroup) const noexcept;
-    std::size_t DestroyPartitionGroup(FPartitionGroupId PartitionGroup);
-    [[nodiscard]] std::size_t GetPartitionGroupEntityCount(FPartitionGroupId PartitionGroup) const noexcept;
-
-    // ── Queries & write clock ─────────────────────────────────────────────────────────────────
-
-    void QueryChunks(const FEntityQueryDesc& Desc, std::vector<FEntityChunkView>& OutChunks);
-
-    [[nodiscard]] std::uint64_t GetWriteVersion() const noexcept { return WriteVersion; }
-    void SetWriteVersion(std::uint64_t FrameNumber) noexcept
+    void Clear() noexcept
     {
-        WriteVersion = (FrameNumber == 0) ? 1u : FrameNumber;
+        NextSequence = 1;
+        Count        = 0;
+    }
+
+    void Push(EEcsLifecycleEventType Type, FEntity Entity, const void* CompTypeId, FChunkGroupId Group) noexcept
+    {
+        FEcsLifecycleEvent Ev{};
+        Ev.Sequence        = NextSequence++;
+        Ev.EventType       = Type;
+        Ev.Entity          = Entity;
+        Ev.ComponentTypeId = CompTypeId;
+        Ev.ChunkGroup      = Group;
+
+        const std::size_t Slot = static_cast<std::size_t>((Ev.Sequence - 1u) % KCapacity);
+        Buffer[Slot] = Ev;
+        if (Count < KCapacity)
+        {
+            ++Count;
+        }
+    }
+
+    std::size_t ReadSince(std::uint64_t& InOutCursor,
+        std::vector<FEcsLifecycleEvent>& OutEvents,
+        const void* FilterComponentTypeId,
+        bool* OutOverflowed) const
+    {
+        OutEvents.clear();
+        if (OutOverflowed != nullptr) { *OutOverflowed = false; }
+        if (Count == 0) { return 0; }
+
+        const std::uint64_t LatestSeq = NextSequence - 1u;
+        const std::uint64_t OldestSeq = LatestSeq - static_cast<std::uint64_t>(Count) + 1u;
+
+        if (InOutCursor >= LatestSeq)
+        {
+            return 0;
+        }
+        if (InOutCursor > 0 && (InOutCursor + 1u) < OldestSeq)
+        {
+            if (OutOverflowed != nullptr) { *OutOverflowed = true; }
+        }
+
+        const std::uint64_t StartSeq = (InOutCursor + 1u < OldestSeq) ? OldestSeq : (InOutCursor + 1u);
+        for (std::uint64_t Seq = StartSeq; Seq <= LatestSeq; ++Seq)
+        {
+            const FEcsLifecycleEvent& Ev = Buffer[static_cast<std::size_t>((Seq - 1u) % KCapacity)];
+            if (FilterComponentTypeId != nullptr)
+            {
+                // Component-filtered reads return strictly ComponentRemoved events for that component
+                // (entity destroys already emit one ComponentRemoved per component on the entity).
+                if (Ev.EventType != EEcsLifecycleEventType::ComponentRemoved
+                    || Ev.ComponentTypeId != FilterComponentTypeId)
+                {
+                    continue;
+                }
+            }
+            OutEvents.push_back(Ev);
+        }
+        InOutCursor = LatestSeq;
+        return OutEvents.size();
+    }
+
+    [[nodiscard]] std::uint64_t GetLatestSequence() const noexcept
+    {
+        return (Count == 0) ? 0u : (NextSequence - 1u);
     }
 
 private:
-    struct FSignatureHash
-    {
-        std::size_t operator()(const std::vector<const void*>& Signature) const noexcept;
-    };
-
-    struct FQueryKey
-    {
-        std::vector<const void*> WithAll;
-        std::vector<const void*> WithNone;
-        std::vector<const void*> WithAny;
-
-        bool operator==(const FQueryKey&) const noexcept = default;
-    };
-
-    struct FQueryKeyHash
-    {
-        std::size_t operator()(const FQueryKey& Key) const noexcept;
-    };
-
-    static bool ComputeLayout(std::uint32_t Capacity, const std::vector<std::uint32_t>& Sizes,
-        const std::vector<std::uint32_t>& Alignments, std::vector<std::uint32_t>& OutColumnOffsets,
-        std::uint32_t& OutEntitiesOffset, std::size_t& OutTotalBytes);
-
-    static std::uint32_t ComputeCapacity(const std::vector<std::uint32_t>& Sizes,
-        const std::vector<std::uint32_t>& Alignments);
-
-    static void* GetColumnDataCallback(const void* ChunkHandle, const void* TypeId) noexcept;
-    static std::size_t FindTypeIndex(const FArchetype& Archetype, const void* TypeId) noexcept;
-
-    std::uint32_t GetOrCreateArchetype(const std::vector<const void*>& SortedTypes);
-    std::uint32_t AllocateRow(FArchetype& Archetype, FPartitionGroupId PartitionGroup,
-        std::uint32_t& OutChunkIndex);
-    void          SwapRemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t RowIndex);
-    void          MigrateEntity(FEntity Entity, std::uint32_t TargetArchetypeId,
-        FPartitionGroupId TargetGroup, const void* AddedTypeId, const void* AddedData);
-    void          InvalidateQueryCache();
-
-    static bool ArchetypeMatches(const FArchetype& Archetype, const FQueryKey& Key) noexcept;
-
-    std::unordered_map<const void*, FComponentRecord>                   Components;
-    std::vector<std::unique_ptr<FArchetype>>                            Archetypes;
-    std::unordered_map<std::vector<const void*>, std::uint32_t, FSignatureHash> SignatureToArchetype;
-    std::unordered_map<FQueryKey, std::vector<std::uint32_t>, FQueryKeyHash>    QueryCache;
-
-    std::vector<FEntityLocation>          EntitySlots;
-    std::vector<std::uint32_t>            FreeSlots;
-    std::unordered_set<FPartitionGroupId> InactivePartitionGroups;
-
-    std::size_t   LiveEntityCount = 0;
-    std::uint64_t WriteVersion    = 1;
+    std::array<FEcsLifecycleEvent, KCapacity> Buffer{};
+    std::uint64_t                             NextSequence = 1;
+    std::size_t                               Count        = 0;
 };
 
-} // namespace Maho::Detail
+class CArchetypeStorage
+{
+public:
+    CArchetypeStorage();
+    ~CArchetypeStorage();
+
+    bool RegisterComponent(const FComponentTypeDesc& Desc);
+    [[nodiscard]] bool IsComponentRegistered(const void* TypeId) const noexcept;
+    [[nodiscard]] std::string_view GetComponentName(const void* TypeId) const noexcept;
+    [[nodiscard]] std::uint8_t* GetOrCreateLedgerToken(const void* TypeId);
+
+    [[nodiscard]] std::size_t GetRegisteredComponentCount() const noexcept { return Components.size(); }
+    [[nodiscard]] std::size_t GetArchetypeCount() const noexcept { return Archetypes.size(); }
+    [[nodiscard]] std::size_t GetChunkCount() const noexcept { return TotalChunkCount; }
+    [[nodiscard]] std::size_t GetEntityCount() const noexcept { return LiveEntityCount; }
+
+    FEntity CreateEntity(FChunkGroupId ChunkGroup,
+        std::span<const FComponentTypeDesc> Types,
+        std::span<const void* const> InitialData);
+
+    bool DestroyEntity(FEntity Entity);
+    [[nodiscard]] bool IsAlive(FEntity Entity) const noexcept;
+    void Clear();
+
+    bool AddComponent(FEntity Entity, const FComponentTypeDesc& Desc, const void* Data);
+    bool RemoveComponent(FEntity Entity, const void* TypeId);
+    [[nodiscard]] bool HasComponent(FEntity Entity, const void* TypeId) const noexcept;
+    [[nodiscard]] void* GetComponent(FEntity Entity, const void* TypeId, bool bMarkWritten) noexcept;
+    [[nodiscard]] const void* GetComponentConst(FEntity Entity, const void* TypeId) const noexcept;
+
+    bool SetEntityChunkGroup(FEntity Entity, FChunkGroupId ChunkGroup);
+    [[nodiscard]] FChunkGroupId GetEntityChunkGroup(FEntity Entity) const noexcept;
+    void SetChunkGroupActive(FChunkGroupId ChunkGroup, bool bActive);
+    [[nodiscard]] bool IsChunkGroupActive(FChunkGroupId ChunkGroup) const noexcept;
+    std::size_t DestroyChunkGroup(FChunkGroupId ChunkGroup);
+    [[nodiscard]] std::size_t GetChunkGroupEntityCount(FChunkGroupId ChunkGroup) const noexcept;
+
+    bool SetSingleton(const FComponentTypeDesc& Desc, const void* Data);
+    bool RemoveSingleton(const void* TypeId);
+    [[nodiscard]] bool HasSingleton(const void* TypeId) const noexcept;
+    [[nodiscard]] void* GetSingleton(const void* TypeId) noexcept;
+    [[nodiscard]] const void* GetSingletonConst(const void* TypeId) const noexcept;
+
+    std::size_t ReadLifecycleEvents(std::uint64_t& InOutCursor,
+        std::vector<FEcsLifecycleEvent>& OutEvents,
+        const void* FilterComponentTypeId,
+        bool* OutOverflowed) const;
+
+    [[nodiscard]] std::uint64_t GetLifecycleEventSequence() const noexcept
+    {
+        return LifecycleRing.GetLatestSequence();
+    }
+
+    void QueryChunks(const FEntityQueryDesc& Desc, std::vector<FEntityChunkView>& OutChunks);
+    void QueryChunksConst(const FEntityQueryDesc& Desc, std::vector<FEntityChunkView>& OutChunks) const;
+
+    [[nodiscard]] std::uint64_t GetCurrentFrame() const noexcept { return CurrentFrame; }
+    [[nodiscard]] std::uint64_t GetWriteVersion() const noexcept { return WriteVersion; }
+    void BeginFrame(std::uint64_t FrameNumber) noexcept { CurrentFrame = FrameNumber; }
+
+    static void* GetColumnDataStatic(const void* ChunkHandle, const void* TypeId) noexcept;
+
+private:
+    struct FChunkHandleInfo
+    {
+        const FArchetype* Archetype = nullptr;
+        FChunk*           Chunk     = nullptr;
+    };
+
+    [[nodiscard]] std::uint32_t GetOrCreateArchetype(const std::vector<const void*>& SortedTypes);
+    [[nodiscard]] bool AllocateRow(FArchetype& Arch, FChunkGroupId Group,
+        std::size_t& OutChunkIdx, std::uint32_t& OutRow);
+    void RemoveRowSwapBack(FArchetype& Arch, std::size_t ChunkIdx, std::uint32_t Row);
+    void RegisterNonFullChunk(FArchetype& Arch, FChunkGroupId Group, std::size_t ChunkIdx);
+    void EmitEntityDestroyEvents(const FArchetype& Arch, FEntity Entity, FChunkGroupId Group);
+    void MatchArchetypes(const FEntityQueryDesc& Desc, std::vector<std::uint32_t>& OutIds) const;
+
+    std::unordered_map<const void*, FComponentRecord> Components;
+    std::vector<std::unique_ptr<FArchetype>>          Archetypes;
+    std::vector<FEntitySlot>                          EntitySlots;
+    std::vector<std::uint32_t>                        FreeEntityIndices;
+    std::unordered_set<FChunkGroupId>                 InactiveGroups;
+    std::unordered_map<const void*, FSingletonEntry>  Singletons;
+    FLifecycleEventRing                               LifecycleRing;
+
+    std::size_t   LiveEntityCount = 0;
+    std::size_t   TotalChunkCount = 0;
+    std::uint64_t CurrentFrame    = 1;
+    std::uint64_t WriteVersion    = 0;
+};
+
+} // namespace Maho::EcsDetail

@@ -1,14 +1,13 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
+// Copyright (c) 2026 Maho Engine contributors.
 #pragma once
 
 #include <WorldPartition/WorldPartitionTypes.h>
 
-#include <cstddef>
 #include <cstdint>
-#include <map>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 namespace Maho::WorldPartitionDetail
 {
@@ -16,29 +15,33 @@ namespace Maho::WorldPartitionDetail
 class CDataLayerEvaluator
 {
 public:
-    struct FLayerNode
-    {
-        FDataLayerDesc      Desc;
-        EDataLayerStateType StateType          = EDataLayerStateType::Activated;
-        EDataLayerStateType EffectiveStateType = EDataLayerStateType::Activated;
-        std::string         ParentName;
-    };
-
     void Reset();
-    [[nodiscard]] bool Register(const FDataLayerDesc& Desc);
-    [[nodiscard]] bool Contains(std::string_view LayerName) const;
-    [[nodiscard]] bool SetState(std::string_view LayerName, EDataLayerStateType StateType);
-    [[nodiscard]] EDataLayerStateType GetState(std::string_view LayerName) const;
-    [[nodiscard]] EDataLayerStateType GetEffectiveState(std::string_view LayerName) const;
-    [[nodiscard]] EDataLayerStateType GetEffectiveStateForMask(std::uint64_t LayerMask) const;
+
+    bool Register(const FDataLayerDesc& Desc);
+    bool SetState(std::string_view Name, EDataLayerStateType State);
+    [[nodiscard]] EDataLayerStateType GetEffectiveState(std::string_view Name) const;
     [[nodiscard]] std::uint32_t GetEpoch() const noexcept { return Epoch; }
-    [[nodiscard]] std::size_t   GetLayerCount() const noexcept { return Layers.size(); }
+
+    /// @brief Evaluates effective state for a 64-bit `DataLayerMask`.
+    ///        `Mask == 0` -> `Activated` (base world).
+    ///        Unregistered bits fail closed (`Unloaded`).
+    ///        Multiple registered bits take the minimum (most restrictive) state.
+    [[nodiscard]] EDataLayerStateType EvaluateMask(std::uint64_t Mask) const noexcept;
 
 private:
-    [[nodiscard]] bool RecomputeEffectiveStates();
+    struct FEntry
+    {
+        FDataLayerDesc      Desc;
+        EDataLayerStateType LocalState     = EDataLayerStateType::Activated;
+        EDataLayerStateType EffectiveState = EDataLayerStateType::Activated;
+    };
 
-    std::map<std::string, FLayerNode, std::less<>> Layers;
-    std::uint32_t Epoch = 0;
+    void RecomputeEffectiveStates();
+
+    std::unordered_map<std::string, FEntry> Entries;
+    std::string                             BitToName[64];
+    std::uint64_t                           RegisteredBitMask = 0;
+    std::uint32_t                           Epoch             = 0;
 };
 
 } // namespace Maho::WorldPartitionDetail

@@ -1,10 +1,9 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include <Core/Diagnostics/Fatal.h>
 #include <Core/Module/Module.h>
-#include <Runtime/Async/AsyncHost.h>
 #include <Scene/IScene.h>
 
-#include "SceneWorld.h"
+#include "SceneGraph.h"
 
 #include <atomic>
 #include <memory>
@@ -20,175 +19,89 @@ class FSceneModule final : public Maho::IModule, public Maho::ISceneService
 public:
     bool Startup(Maho::FModuleContext& Context) override
     {
-        bAccepting.store(true, std::memory_order_release);
-
-        EcsLease       = Context.Services.Acquire<Maho::IECSService>();
-        PartitionLease = Context.Services.Acquire<Maho::IWorldPartitionFactory>();
-        SpatialLease   = Context.Services.Acquire<Maho::ISpatialAccelService>();
-        AsyncLease     = Context.Services.Acquire<Maho::IAsyncRuntime>();
-
-        if (!EcsLease || !PartitionLease || !SpatialLease)
-        {
-            Maho::ReportError("Scene: missing required ECS / WorldPartition / SpatialAccel service");
-            ReleaseDependencyLeases();
-            return false;
-        }
-
         if (!Context.Services.Register<Maho::ISceneService>(static_cast<Maho::ISceneService*>(this)))
         {
             Maho::ReportError("Scene: failed to register ISceneService");
-            ReleaseDependencyLeases();
             return false;
         }
+        bAccepting.store(true, std::memory_order_release);
         return true;
     }
 
     void RequestStop(Maho::FModuleContext&) noexcept override
     {
         bAccepting.store(false, std::memory_order_release);
-        std::lock_guard Lock(Mutex);
-        for (const auto& World : Worlds)
-        {
-            World->BeginStop();
-        }
-    }
-
-    Maho::EModuleStopStatus PollStop(Maho::FModuleContext&) noexcept override
-    {
-        std::lock_guard Lock(Mutex);
-        for (const auto& World : Worlds)
-        {
-            if (!World->IsStopReady())
-            {
-                return Maho::EModuleStopStatus::Pending;
-            }
-        }
-        return Maho::EModuleStopStatus::Ready;
     }
 
     void Shutdown(Maho::FModuleContext& Context) override
     {
-        Context.Services.Unregister<Maho::ISceneService>(static_cast<Maho::ISceneService*>(this));
+        try
         {
+            bAccepting.store(false, std::memory_order_release);
+            Context.Services.Unregister<Maho::ISceneService>(static_cast<Maho::ISceneService*>(this));
             std::lock_guard Lock(Mutex);
-            for (auto& World : Worlds)
-            {
-                Maho::IECSRegistry* Reg             = World->RawRegistry();
-                Maho::IWorldPartitionSession* Part  = World->RawPartition();
-                Maho::ISpatialTree* Tree            = World->RawSpatialTree();
-                World.reset();
-                if (Tree != nullptr && SpatialLease)   { (void)SpatialLease->DestroyTree(Tree); }
-                if (Part != nullptr && PartitionLease) { (void)PartitionLease->DestroySession(Part); }
-                if (Reg != nullptr && EcsLease)        { (void)EcsLease->DestroyRegistry(Reg); }
-            }
-            Worlds.clear();
-            NextWorldId = 0;
+            Graphs.clear();
+            GraphCount.store(0, std::memory_order_release);
+            NextId = 0;
         }
-        ReleaseDependencyLeases();
+        catch (...)
+        {
+            Maho::ReportError("Scene: unexpected exception during Shutdown");
+        }
     }
 
-    [[nodiscard]] Maho::ISceneWorld* CreateWorld(const Maho::FSceneWorldDesc& InDesc) override
+    [[nodiscard]] Maho::ISceneGraph* CreateGraph(Maho::IECSRegistry& Registry,
+        const Maho::FSceneGraphDesc& InDesc) override
     {
-        if (!bAccepting.load(std::memory_order_acquire))
-        {
-            return nullptr;
-        }
+        if (!bAccepting.load(std::memory_order_acquire)) { return nullptr; }
         std::lock_guard Lock(Mutex);
-        if (!bAccepting.load(std::memory_order_acquire) || !EcsLease)
-        {
-            return nullptr;
-        }
+        if (!bAccepting.load(std::memory_order_acquire)) { return nullptr; }
 
-        Maho::FSceneWorldDesc Desc = InDesc;
+        Maho::FSceneGraphDesc Desc = InDesc;
         if (Desc.Name.empty())
         {
-            Desc.Name = "SceneWorld#" + std::to_string(NextWorldId++);
+            Desc.Name = "SceneGraph#" + std::to_string(NextId++);
         }
 
-        Maho::IECSRegistry* Reg = EcsLease->CreateRegistry(Desc.Name + ".ECS");
-        if (Reg == nullptr)
-        {
-            return nullptr;
-        }
-
-        Maho::IWorldPartitionSession* Part = nullptr;
-        if (Desc.bEnablePartition && PartitionLease)
-        {
-            Part = PartitionLease->CreateSession(Desc.Name + ".Partition");
-            if (Part == nullptr)
-            {
-                (void)EcsLease->DestroyRegistry(Reg);
-                return nullptr;
-            }
-        }
-
-        Maho::ISpatialTree* Tree = nullptr;
-        if (Desc.bEnableSpatial && SpatialLease)
-        {
-            Tree = SpatialLease->CreateTree(Desc.Dimension, Desc.SpatialConfig, Desc.Name + ".Spatial");
-            if (Tree == nullptr)
-            {
-                if (Part != nullptr) { (void)PartitionLease->DestroySession(Part); }
-                (void)EcsLease->DestroyRegistry(Reg);
-                return nullptr;
-            }
-        }
-
-        const bool bUseAsync = static_cast<bool>(AsyncLease);
-        auto World = std::make_unique<Maho::SceneDetail::CSceneWorld>(Desc, Reg, Part, Tree, bUseAsync);
-        Maho::ISceneWorld* Handle = World.get();
-        Worlds.push_back(std::move(World));
+        auto Graph = std::make_unique<Maho::SceneDetail::CSceneGraph>(Registry, Desc);
+        Maho::ISceneGraph* Handle = Graph.get();
+        Graphs.push_back(std::move(Graph));
+        GraphCount.store(Graphs.size(), std::memory_order_release);
         return Handle;
     }
 
-    bool DestroyWorld(Maho::ISceneWorld* World) override
+    bool DestroyGraph(Maho::ISceneGraph* Graph) override
     {
-        if (World == nullptr) { return false; }
+        if (Graph == nullptr) { return false; }
         std::lock_guard Lock(Mutex);
-        for (auto It = Worlds.begin(); It != Worlds.end(); ++It)
+        for (auto It = Graphs.begin(); It != Graphs.end(); ++It)
         {
-            if (It->get() == World)
+            if (It->get() == Graph)
             {
-                Maho::IECSRegistry* Reg            = (*It)->RawRegistry();
-                Maho::IWorldPartitionSession* Part = (*It)->RawPartition();
-                Maho::ISpatialTree* Tree           = (*It)->RawSpatialTree();
-                Worlds.erase(It);
-                if (Tree != nullptr && SpatialLease)   { (void)SpatialLease->DestroyTree(Tree); }
-                if (Part != nullptr && PartitionLease) { (void)PartitionLease->DestroySession(Part); }
-                if (Reg != nullptr && EcsLease)        { (void)EcsLease->DestroyRegistry(Reg); }
+                Graphs.erase(It);
+                GraphCount.store(Graphs.size(), std::memory_order_release);
                 return true;
             }
         }
         return false;
     }
 
-    [[nodiscard]] std::size_t GetWorldCount() const noexcept override
+    [[nodiscard]] std::size_t GetGraphCount() const noexcept override
     {
-        std::lock_guard Lock(Mutex);
-        return Worlds.size();
+        return GraphCount.load(std::memory_order_acquire);
     }
 
 private:
-    void ReleaseDependencyLeases() noexcept
-    {
-        AsyncLease.Reset();
-        SpatialLease.Reset();
-        PartitionLease.Reset();
-        EcsLease.Reset();
-    }
-
-    mutable std::mutex                                        Mutex;
-    std::atomic<bool>                                         bAccepting{ false };
-    Maho::TServiceLease<Maho::IECSService>                    EcsLease;
-    Maho::TServiceLease<Maho::IWorldPartitionFactory>         PartitionLease;
-    Maho::TServiceLease<Maho::ISpatialAccelService>           SpatialLease;
-    Maho::TServiceLease<Maho::IAsyncRuntime>                  AsyncLease;
-    std::vector<std::unique_ptr<Maho::SceneDetail::CSceneWorld>> Worlds;
-    std::size_t                                               NextWorldId = 0;
+    mutable std::mutex                                           Mutex;
+    std::atomic<bool>                                            bAccepting{ false };
+    std::atomic<std::size_t>                                     GraphCount{ 0 };
+    std::vector<std::unique_ptr<Maho::SceneDetail::CSceneGraph>> Graphs;
+    std::size_t                                                  NextId = 0;
 };
 
 } // namespace
 
-static constexpr const char* KSceneDependencies[] = { "ECS", "WorldPartition", "SpatialAccel", nullptr };
+// Scene ONLY depends on ECS — zero WorldPartition or SpatialAccel hard dependency.
+static constexpr const char* KSceneDependencies[] = { "ECS", nullptr };
 
 MAHO_IMPLEMENT_MODULE(FSceneModule, "Scene", KSceneDependencies)

@@ -2,14 +2,16 @@
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
 /// @brief Generic, multi-instance Archetype + 16 KB SoA Chunk ECS contract (`ECS` logical module),
-///        enhanced with Chunk-level Partition Groups (`FPartitionGroupId`) for O(Chunk) open-world
-///        streaming activation, deactivation (freeze without memory churn), and bulk unloading.
+///        serving as the shared entity-instance data foundation for all parallel Gameplay mechanisms.
 ///
-/// Red lines:
-///   - 100% generic mechanism: zero business components, zero math/scene/asset/RHI coupling.
-///   - Service access uses `TServiceLease<IECSService>` (R1-10 module-level borrowing).
-///   - Integrates with `Runtime/Async` (`FTaskSystem`, `FWorkerPool`, `TypeToken<T>()`).
-///   - Structural changes are frame-boundary operations (run only after `FTaskSystem::Wait()`).
+/// Key v2 foundation guarantees:
+///   - 100% generic mechanism: zero business components, zero Scene/SpatialAccel/WorldPartition/RHI coupling.
+///   - Raw 16 KB SoA chunks allocated via `FMemory::Malloc/Free` (R1-11).
+///   - Generic Chunk Groups (`FChunkGroupId`) for O(Chunk) bulk activation, deactivation, and unloading.
+///   - Per-registry World Singletons (`SetSingleton<T> / GetSingleton<T>`) with automatic LedgerTokens.
+///   - Multi-consumer Entity Destruction & Component Removal Event Streams (Tombstones) so parallel
+///     mechanisms (SpatialAccel, Physics, Navigation, AI, Audio) automatically reclaim external handles.
+///   - Explicit concurrency & stop-period contract documented on `IECSService` and `IECSRegistry`.
 #pragma once
 
 #include <Core/Module/ServiceRegistry.h>
@@ -27,21 +29,16 @@
 namespace Maho
 {
 
-/// @brief Bytes per SoA chunk (16 KB cache-friendly block).
-inline constexpr std::size_t KChunkBytes = 16384;
-
-/// @brief Chunk alignment (one 64 B cache line).
-inline constexpr std::size_t KChunkAlignment = 64;
-
-/// @brief Maximum component columns per archetype.
+inline constexpr std::size_t KChunkBytes             = 16384;
+inline constexpr std::size_t KChunkAlignment         = 64;
 inline constexpr std::size_t KMaxArchetypeComponents = 32;
 
-/// @brief Chunk partition group identifier (0 = global / roaming / always-active group).
-///        Non-zero IDs bind chunks to a streaming cell or sub-scene for O(Chunk) bulk operations.
-using FPartitionGroupId = std::uint64_t;
-inline constexpr FPartitionGroupId KGlobalPartitionGroup = 0;
+using FChunkGroupId = std::uint64_t;
+inline constexpr FChunkGroupId KGlobalChunkGroup = 0;
 
-/// @brief Generational entity handle (`Generation == 0` is invalid).
+using FPartitionGroupId = FChunkGroupId;
+inline constexpr FPartitionGroupId KGlobalPartitionGroup = KGlobalChunkGroup;
+
 struct FEntity
 {
     std::uint32_t Index      = 0;
@@ -50,11 +47,39 @@ struct FEntity
     [[nodiscard]] constexpr bool IsValid() const noexcept { return Generation != 0; }
     [[nodiscard]] constexpr bool operator==(const FEntity&) const noexcept = default;
     [[nodiscard]] constexpr bool operator!=(const FEntity&) const noexcept = default;
+    [[nodiscard]] constexpr bool operator<(const FEntity& Rhs) const noexcept
+    {
+        return (Index != Rhs.Index) ? (Index < Rhs.Index) : (Generation < Rhs.Generation);
+    }
+
+    [[nodiscard]] constexpr std::uint64_t Pack() const noexcept
+    {
+        return (static_cast<std::uint64_t>(Generation) << 32) | static_cast<std::uint64_t>(Index);
+    }
+
+    [[nodiscard]] static constexpr FEntity Unpack(std::uint64_t Packed) noexcept
+    {
+        return FEntity{
+            static_cast<std::uint32_t>(Packed & 0xFFFFFFFFull),
+            static_cast<std::uint32_t>(Packed >> 32)
+        };
+    }
 };
 
 inline constexpr FEntity KInvalidEntity{};
 
-/// @brief Concept for ECS components (trivially copyable POD; empty tag structs are valid).
+struct FEntityHasher
+{
+    [[nodiscard]] std::size_t operator()(FEntity E) const noexcept
+    {
+        std::uint64_t X = E.Pack();
+        X ^= X >> 30; X *= 0xBF58476D1CE4E5B9ull;
+        X ^= X >> 27; X *= 0x94D049BB133111EBull;
+        X ^= X >> 31;
+        return static_cast<std::size_t>(X);
+    }
+};
+
 template <typename T>
 concept CComponent = std::is_trivially_copyable_v<T>
     && !std::is_reference_v<T>
@@ -62,7 +87,6 @@ concept CComponent = std::is_trivially_copyable_v<T>
     && !std::is_volatile_v<T>
     && !std::is_same_v<T, FEntity>;
 
-/// @brief Cross-DLL component descriptor (pure value ABI).
 struct FComponentTypeDesc
 {
     const void*      TypeId    = nullptr;
@@ -83,15 +107,29 @@ template <CComponent T>
     };
 }
 
-/// @brief Raw SoA view of one matched 16 KB chunk.
+enum class EEcsLifecycleEventType : std::uint8_t
+{
+    EntityDestroyed  = 0,
+    ComponentRemoved = 1,
+};
+
+struct FEcsLifecycleEvent
+{
+    std::uint64_t          Sequence        = 0;
+    EEcsLifecycleEventType EventType       = EEcsLifecycleEventType::EntityDestroyed;
+    FEntity                Entity{};
+    const void*            ComponentTypeId = nullptr;
+    FChunkGroupId          ChunkGroup      = KGlobalChunkGroup;
+};
+
 struct FEntityChunkView
 {
-    const void*       ChunkHandle    = nullptr;
-    const FEntity*    Entities       = nullptr;
-    std::uint32_t     EntityCount    = 0;
-    std::uint32_t     ArchetypeId    = 0;
-    FPartitionGroupId PartitionGroup = KGlobalPartitionGroup;
-    bool              bActive        = true;
+    const void*    ChunkHandle    = nullptr;
+    const FEntity* Entities       = nullptr;
+    std::uint32_t  EntityCount    = 0;
+    std::uint32_t  ArchetypeId    = 0;
+    FChunkGroupId  PartitionGroup = KGlobalChunkGroup;
+    bool           bActive        = true;
 
     void* (*GetColumnDataFn)(const void* ChunkHandle, const void* TypeId) noexcept = nullptr;
 
@@ -139,7 +177,7 @@ struct FEntityQueryDesc
     std::span<const FChangeFilterDesc> ChangedFilters;
     std::span<const void* const>       WriteTypes;
     bool                               bFilterPartitionGroup = false;
-    FPartitionGroupId                  PartitionGroup        = KGlobalPartitionGroup;
+    FChunkGroupId                      PartitionGroup        = KGlobalChunkGroup;
     bool                               bIncludeInactive      = false;
 };
 
@@ -147,7 +185,6 @@ class IECSRegistry;
 class FEntityQueryBuilder;
 class FEntityCommandBuffer;
 
-/// @brief Independent Archetype SoA data container owned by `IECSService`.
 class IECSRegistry
 {
 public:
@@ -155,18 +192,16 @@ public:
 
     [[nodiscard]] virtual std::string_view GetName() const noexcept = 0;
 
-    // ── Component registration & ledger tokens ────────────────────────────────────────────────
-
     virtual bool RegisterComponentRaw(const FComponentTypeDesc& Desc) = 0;
+    [[nodiscard]] virtual bool IsComponentRegisteredRaw(const void* TypeId) const noexcept = 0;
+    [[nodiscard]] virtual std::string_view GetComponentNameRaw(const void* TypeId) const noexcept = 0;
     [[nodiscard]] virtual std::uint8_t* GetOrCreateComponentLedgerTokenRaw(const void* TypeId) = 0;
 
     [[nodiscard]] virtual std::size_t GetRegisteredComponentCount() const noexcept = 0;
     [[nodiscard]] virtual std::size_t GetArchetypeCount() const noexcept = 0;
     [[nodiscard]] virtual std::size_t GetChunkCount() const noexcept = 0;
 
-    // ── Entity & component structural operations (frame boundary only) ────────────────────────
-
-    virtual FEntity CreateEntityInPartitionRaw(FPartitionGroupId PartitionGroup,
+    virtual FEntity CreateEntityInPartitionRaw(FChunkGroupId ChunkGroup,
         std::span<const FComponentTypeDesc> Types,
         std::span<const void* const> InitialData) = 0;
 
@@ -181,30 +216,31 @@ public:
     [[nodiscard]] virtual void* GetComponentRaw(FEntity Entity, const void* TypeId, bool bMarkWritten) noexcept = 0;
     [[nodiscard]] virtual const void* GetComponentConstRaw(FEntity Entity, const void* TypeId) const noexcept = 0;
 
-    // ── Chunk-level Partition Group operations (O(Chunk) open-world streaming) ────────────────
+    virtual bool SetEntityPartitionGroup(FEntity Entity, FChunkGroupId ChunkGroup) = 0;
+    [[nodiscard]] virtual FChunkGroupId GetEntityPartitionGroup(FEntity Entity) const noexcept = 0;
+    virtual void SetPartitionGroupActive(FChunkGroupId ChunkGroup, bool bActive) = 0;
+    [[nodiscard]] virtual bool IsPartitionGroupActive(FChunkGroupId ChunkGroup) const noexcept = 0;
+    virtual std::size_t DestroyPartitionGroup(FChunkGroupId ChunkGroup) = 0;
+    [[nodiscard]] virtual std::size_t GetPartitionGroupEntityCount(FChunkGroupId ChunkGroup) const noexcept = 0;
 
-    /// @brief Moves an entity to another partition group (e.g. cell-scoped -> global roaming).
-    virtual bool SetEntityPartitionGroup(FEntity Entity, FPartitionGroupId PartitionGroup) = 0;
+    virtual bool SetSingletonRaw(const FComponentTypeDesc& Desc, const void* Data) = 0;
+    virtual bool RemoveSingletonRaw(const void* TypeId) = 0;
+    [[nodiscard]] virtual bool HasSingletonRaw(const void* TypeId) const noexcept = 0;
+    [[nodiscard]] virtual void* GetSingletonRaw(const void* TypeId) noexcept = 0;
+    [[nodiscard]] virtual const void* GetSingletonConstRaw(const void* TypeId) const noexcept = 0;
 
-    [[nodiscard]] virtual FPartitionGroupId GetEntityPartitionGroup(FEntity Entity) const noexcept = 0;
+    virtual std::size_t ReadLifecycleEvents(std::uint64_t& InOutCursor,
+        std::vector<FEcsLifecycleEvent>& OutEvents,
+        const void* FilterComponentTypeId = nullptr,
+        bool* OutOverflowed = nullptr) const = 0;
 
-    /// @brief Toggles chunk-level active state for an entire partition group without moving bytes.
-    ///        Default queries skip inactive partition groups; `WithInactive()` still sees them.
-    virtual void SetPartitionGroupActive(FPartitionGroupId PartitionGroup, bool bActive) = 0;
-
-    [[nodiscard]] virtual bool IsPartitionGroupActive(FPartitionGroupId PartitionGroup) const noexcept = 0;
-
-    /// @brief Bulk-destroys every entity & chunk belonging to `PartitionGroup` in O(ChunkCount).
-    /// @return Number of entities destroyed.
-    virtual std::size_t DestroyPartitionGroup(FPartitionGroupId PartitionGroup) = 0;
-
-    /// @brief Number of live entities currently stored in `PartitionGroup`.
-    [[nodiscard]] virtual std::size_t GetPartitionGroupEntityCount(FPartitionGroupId PartitionGroup) const noexcept = 0;
-
-    // ── Queries, change clock & ECB playback ──────────────────────────────────────────────────
+    [[nodiscard]] virtual std::uint64_t GetLifecycleEventSequence() const noexcept = 0;
 
     virtual void QueryChunksRaw(const FEntityQueryDesc& Desc,
         std::vector<FEntityChunkView>& OutChunks) = 0;
+
+    virtual void QueryChunksConstRaw(const FEntityQueryDesc& Desc,
+        std::vector<FEntityChunkView>& OutChunks) const = 0;
 
     [[nodiscard]] virtual std::uint64_t GetCurrentFrame() const noexcept = 0;
     [[nodiscard]] virtual std::uint64_t GetWriteVersion() const noexcept = 0;
@@ -212,42 +248,31 @@ public:
 
     virtual void Playback(FEntityCommandBuffer& Buffer) = 0;
 
-    // ── Inline typed convenience wrappers ─────────────────────────────────────────────────────
+    template <CComponent T>
+    bool RegisterComponent() { return RegisterComponentRaw(MakeComponentDesc<T>()); }
 
     template <CComponent T>
-    bool RegisterComponent()
-    {
-        return RegisterComponentRaw(MakeComponentDesc<T>());
-    }
+    [[nodiscard]] bool IsComponentRegistered() const noexcept { return IsComponentRegisteredRaw(TypeToken<T>()); }
 
     template <CComponent T>
-    [[nodiscard]] std::uint8_t* GetComponentLedgerToken()
-    {
-        return GetOrCreateComponentLedgerTokenRaw(TypeToken<T>());
-    }
+    [[nodiscard]] std::uint8_t* GetComponentLedgerToken() { return GetOrCreateComponentLedgerTokenRaw(TypeToken<T>()); }
 
-    [[nodiscard]] FEntity CreateEntity()
+    [[nodiscard]] FEntity CreateEntity() { return CreateEntityInPartitionRaw(KGlobalChunkGroup, {}, {}); }
+
+    template <CComponent... Ts>
+    [[nodiscard]] FEntity CreateEntity(const Ts&... Values) { return CreateEntityInPartition(KGlobalChunkGroup, Values...); }
+
+    [[nodiscard]] FEntity CreateEntityInPartition(FChunkGroupId ChunkGroup)
     {
-        return CreateEntityInPartitionRaw(KGlobalPartitionGroup, {}, {});
+        return CreateEntityInPartitionRaw(ChunkGroup, {}, {});
     }
 
     template <CComponent... Ts>
-    [[nodiscard]] FEntity CreateEntity(const Ts&... Values)
-    {
-        return CreateEntityInPartition(KGlobalPartitionGroup, Values...);
-    }
-
-    [[nodiscard]] FEntity CreateEntityInPartition(FPartitionGroupId PartitionGroup)
-    {
-        return CreateEntityInPartitionRaw(PartitionGroup, {}, {});
-    }
-
-    template <CComponent... Ts>
-    [[nodiscard]] FEntity CreateEntityInPartition(FPartitionGroupId PartitionGroup, const Ts&... Values)
+    [[nodiscard]] FEntity CreateEntityInPartition(FChunkGroupId ChunkGroup, const Ts&... Values)
     {
         const std::array<FComponentTypeDesc, sizeof...(Ts)> Descs{ MakeComponentDesc<Ts>()... };
         const std::array<const void*, sizeof...(Ts)>        Data{ MakeInitialDataPointer(Values)... };
-        return CreateEntityInPartitionRaw(PartitionGroup, Descs, Data);
+        return CreateEntityInPartitionRaw(ChunkGroup, Descs, Data);
     }
 
     template <CComponent T>
@@ -264,16 +289,10 @@ public:
     }
 
     template <CComponent T>
-    bool RemoveComponent(FEntity Entity)
-    {
-        return RemoveComponentRaw(Entity, TypeToken<T>());
-    }
+    bool RemoveComponent(FEntity Entity) { return RemoveComponentRaw(Entity, TypeToken<T>()); }
 
     template <CComponent T>
-    [[nodiscard]] bool HasComponent(FEntity Entity) const noexcept
-    {
-        return HasComponentRaw(Entity, TypeToken<T>());
-    }
+    [[nodiscard]] bool HasComponent(FEntity Entity) const noexcept { return HasComponentRaw(Entity, TypeToken<T>()); }
 
     template <CComponent T>
     [[nodiscard]] T* GetComponent(FEntity Entity) noexcept
@@ -289,7 +308,50 @@ public:
         return static_cast<const T*>(GetComponentConstRaw(Entity, TypeToken<T>()));
     }
 
+    template <CComponent T>
+    [[nodiscard]] const T* GetComponentConst(FEntity Entity) const noexcept
+    {
+        static_assert(!std::is_empty_v<T>, "Tag components have no data; use HasComponent<T>()");
+        return static_cast<const T*>(GetComponentConstRaw(Entity, TypeToken<T>()));
+    }
+
+    template <CComponent T>
+    bool SetSingleton(const T& Value)
+    {
+        static_assert(!std::is_empty_v<T>, "Singletons must carry data");
+        return SetSingletonRaw(MakeComponentDesc<T>(), static_cast<const void*>(&Value));
+    }
+
+    template <CComponent T>
+    bool RemoveSingleton() { return RemoveSingletonRaw(TypeToken<T>()); }
+
+    template <CComponent T>
+    [[nodiscard]] bool HasSingleton() const noexcept { return HasSingletonRaw(TypeToken<T>()); }
+
+    template <CComponent T>
+    [[nodiscard]] T* GetSingleton() noexcept
+    {
+        static_assert(!std::is_empty_v<T>, "Singletons must carry data");
+        return static_cast<T*>(GetSingletonRaw(TypeToken<T>()));
+    }
+
+    template <CComponent T>
+    [[nodiscard]] const T* GetSingleton() const noexcept
+    {
+        static_assert(!std::is_empty_v<T>, "Singletons must carry data");
+        return static_cast<const T*>(GetSingletonConstRaw(TypeToken<T>()));
+    }
+
+    template <CComponent T>
+    std::size_t ReadComponentRemovals(std::uint64_t& InOutCursor,
+        std::vector<FEcsLifecycleEvent>& OutEvents,
+        bool* OutOverflowed = nullptr) const
+    {
+        return ReadLifecycleEvents(InOutCursor, OutEvents, TypeToken<T>(), OutOverflowed);
+    }
+
     [[nodiscard]] FEntityQueryBuilder Query();
+    [[nodiscard]] FEntityQueryBuilder Query() const;
 
 private:
     template <CComponent T>
@@ -299,12 +361,6 @@ private:
     }
 };
 
-/// @brief Multi-instance ECS container factory service (logical module `"ECS"`).
-///
-/// Thread safety: `CreateRegistry` / `DestroyRegistry` / `GetRegistryCount` are thread-safe.
-/// Individual `IECSRegistry` instances follow the frame-boundary / parallel-query contract.
-/// During module stop (`RequestStop`), `CreateRegistry` returns `nullptr` while existing registries
-/// remain usable until their consumers release their `TServiceLease<IECSService>`.
 class IECSService
 {
 public:

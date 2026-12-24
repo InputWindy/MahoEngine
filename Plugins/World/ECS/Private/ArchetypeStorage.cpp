@@ -1,980 +1,1007 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
+// Copyright (c) 2026 Maho Engine contributors.
 #include "ArchetypeStorage.h"
 
-#include <Core/Diagnostics/Fatal.h>
+#include <Core/Memory/Memory.h>
 
 #include <algorithm>
 #include <cstring>
-#include <utility>
 
-namespace Maho::Detail
+namespace Maho::EcsDetail
 {
 namespace
 {
 
-constexpr std::size_t KColumnGranularity = 16;
-
-[[nodiscard]] constexpr std::size_t AlignUp(std::size_t Value, std::size_t Alignment) noexcept
+[[nodiscard]] std::size_t AlignUp(std::size_t Value, std::size_t Alignment) noexcept
 {
-    return (Alignment <= 1u) ? Value : ((Value + Alignment - 1u) / Alignment) * Alignment;
+    if (Alignment <= 1u) { return Value; }
+    return ((Value + Alignment - 1u) / Alignment) * Alignment;
 }
 
-[[nodiscard]] std::size_t HashCombine(std::size_t Seed, std::size_t Value) noexcept
+[[nodiscard]] bool IsPowerOfTwo(std::uint32_t Value) noexcept
 {
-    return Seed ^ (Value + 0x9E3779B97F4A7C15ull + (Seed << 6) + (Seed >> 2));
+    return Value != 0u && (Value & (Value - 1u)) == 0u;
 }
 
-[[nodiscard]] std::size_t HashTypes(const std::vector<const void*>& Types, std::size_t Seed) noexcept
+struct FChunkHeader
 {
-    for (const void* TypeId : Types)
-    {
-        Seed = HashCombine(Seed, reinterpret_cast<std::size_t>(TypeId));
-    }
-    return Seed;
-}
-
-[[nodiscard]] FEntity* ChunkEntities(FChunk& Chunk, const FArchetype& Archetype) noexcept
-{
-    return reinterpret_cast<FEntity*>(Chunk.Storage + Archetype.EntitiesOffset);
-}
-
-[[nodiscard]] const FEntity* ChunkEntities(const FChunk& Chunk, const FArchetype& Archetype) noexcept
-{
-    return reinterpret_cast<const FEntity*>(Chunk.Storage + Archetype.EntitiesOffset);
-}
-
-[[nodiscard]] std::byte* ChunkColumnBase(FChunk& Chunk, const FArchetype& Archetype, std::size_t Col) noexcept
-{
-    return Chunk.Storage + Archetype.ColumnOffsets[Col];
-}
-
-[[nodiscard]] std::vector<const void*> CanonicalizeTypes(std::span<const void* const> Raw)
-{
-    std::vector<const void*> Sorted(Raw.begin(), Raw.end());
-    std::sort(Sorted.begin(), Sorted.end());
-    Sorted.erase(std::unique(Sorted.begin(), Sorted.end()), Sorted.end());
-    return Sorted;
-}
+    const FArchetype* Archetype = nullptr;
+    FChunk*           Chunk     = nullptr;
+};
 
 } // namespace
 
-std::size_t FArchetypeStorage::FSignatureHash::operator()(
-    const std::vector<const void*>& Signature) const noexcept
+FChunk::~FChunk()
 {
-    return HashTypes(Signature, 0xCBF29CE484222325ull);
+    FreeMemory();
 }
 
-std::size_t FArchetypeStorage::FQueryKeyHash::operator()(const FQueryKey& Key) const noexcept
+bool FChunk::AllocateMemory() noexcept
 {
-    std::size_t Seed = HashTypes(Key.WithAll, 0xCBF29CE484222325ull);
-    Seed = HashTypes(Key.WithNone, HashCombine(Seed, 0xA5A5A5A5u));
-    Seed = HashTypes(Key.WithAny, HashCombine(Seed, 0x5A5A5A5Au));
-    return Seed;
-}
-
-FArchetypeStorage::FArchetypeStorage()  = default;
-FArchetypeStorage::~FArchetypeStorage() = default;
-
-std::size_t FArchetypeStorage::GetChunkCount() const noexcept
-{
-    std::size_t Total = 0;
-    for (const std::unique_ptr<FArchetype>& Archetype : Archetypes)
+    if (Memory != nullptr)
     {
-        Total += Archetype->Chunks.size();
-    }
-    return Total;
-}
-
-bool FArchetypeStorage::RegisterComponent(const FComponentTypeDesc& Desc)
-{
-    if (Desc.TypeId == nullptr)
-    {
-        ReportError("ECS: RegisterComponent with null TypeId");
-        return false;
-    }
-
-    const std::uint32_t Alignment = (Desc.Size == 0) ? 1u : ((Desc.Alignment == 0) ? 1u : Desc.Alignment);
-    if (Alignment > KChunkAlignment || (Alignment & (Alignment - 1u)) != 0)
-    {
-        ReportError("ECS: component alignment must be a power of two <= 64");
-        return false;
-    }
-
-    const auto Existing = Components.find(Desc.TypeId);
-    if (Existing != Components.end())
-    {
-        FComponentRecord& Record = Existing->second;
-        if (!Record.bLayoutRegistered)
-        {
-            Record.Size              = Desc.Size;
-            Record.Alignment         = Alignment;
-            Record.Name              = Desc.Name;
-            Record.bLayoutRegistered = true;
-            return true;
-        }
-        if (Record.Size != Desc.Size || Record.Alignment != Alignment)
-        {
-            ReportError("ECS: component re-registered with conflicting layout");
-            return false;
-        }
         return true;
     }
-
-    FComponentRecord Record;
-    Record.Size              = Desc.Size;
-    Record.Alignment         = Alignment;
-    Record.Name              = Desc.Name;
-    Record.bLayoutRegistered = true;
-    Record.LedgerToken       = std::make_unique<std::uint8_t>(std::uint8_t{ 0 });
-    Components.emplace(Desc.TypeId, std::move(Record));
+    void* Raw = FMemory::Malloc(KChunkBytes, KChunkAlignment);
+    if (Raw == nullptr)
+    {
+        return false;
+    }
+    Memory = static_cast<std::byte*>(Raw);
+    std::memset(Memory, 0, KChunkBytes);
     return true;
 }
 
-std::uint8_t* FArchetypeStorage::GetOrCreateLedgerToken(const void* TypeId)
+void FChunk::FreeMemory() noexcept
 {
-    if (TypeId == nullptr)
+    if (Memory != nullptr)
     {
-        return nullptr;
+        FMemory::Free(Memory, KChunkBytes, KChunkAlignment);
+        Memory = nullptr;
     }
-    const auto Existing = Components.find(TypeId);
-    if (Existing != Components.end())
-    {
-        return Existing->second.LedgerToken.get();
-    }
-
-    FComponentRecord Record;
-    Record.bLayoutRegistered = false;
-    Record.LedgerToken       = std::make_unique<std::uint8_t>(std::uint8_t{ 0 });
-    const auto Inserted = Components.emplace(TypeId, std::move(Record));
-    return Inserted.first->second.LedgerToken.get();
 }
 
-bool FArchetypeStorage::ComputeLayout(std::uint32_t Capacity, const std::vector<std::uint32_t>& Sizes,
-    const std::vector<std::uint32_t>& Alignments, std::vector<std::uint32_t>& OutColumnOffsets,
-    std::uint32_t& OutEntitiesOffset, std::size_t& OutTotalBytes)
+CArchetypeStorage::CArchetypeStorage()
 {
-    OutColumnOffsets.assign(Sizes.size(), 0u);
+    // Archetype 0 is always the empty archetype (entities with zero components).
+    (void)GetOrCreateArchetype({});
+}
 
-    std::size_t Offset = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
-    OutEntitiesOffset  = static_cast<std::uint32_t>(Offset);
-    Offset += static_cast<std::size_t>(Capacity) * sizeof(FEntity);
-    if (Offset > KChunkBytes)
+CArchetypeStorage::~CArchetypeStorage()
+{
+    Clear();
+}
+
+bool CArchetypeStorage::RegisterComponent(const FComponentTypeDesc& Desc)
+{
+    if (Desc.TypeId == nullptr)
     {
-        OutTotalBytes = Offset;
+        return false;
+    }
+    const std::uint32_t SafeAlign = (Desc.Alignment == 0u) ? 1u : Desc.Alignment;
+    if (!IsPowerOfTwo(SafeAlign) || SafeAlign > KChunkAlignment)
+    {
+        return false;
+    }
+    if (Desc.Size > (KChunkBytes / 2u))
+    {
         return false;
     }
 
-    for (std::size_t Index = 0; Index < Sizes.size(); ++Index)
+    auto It = Components.find(Desc.TypeId);
+    if (It != Components.end())
     {
-        if (Sizes[Index] == 0)
+        return It->second.Size == Desc.Size && It->second.Alignment == SafeAlign;
+    }
+
+    FComponentRecord Rec{};
+    Rec.TypeId      = Desc.TypeId;
+    Rec.Size        = Desc.Size;
+    Rec.Alignment   = SafeAlign;
+    Rec.Name        = std::string(Desc.Name);
+    Rec.LedgerToken = std::make_unique<std::uint8_t>(std::uint8_t{ 0 });
+    Components.emplace(Desc.TypeId, std::move(Rec));
+    return true;
+}
+
+bool CArchetypeStorage::IsComponentRegistered(const void* TypeId) const noexcept
+{
+    return TypeId != nullptr && Components.find(TypeId) != Components.end();
+}
+
+std::string_view CArchetypeStorage::GetComponentName(const void* TypeId) const noexcept
+{
+    if (TypeId == nullptr) { return {}; }
+    const auto It = Components.find(TypeId);
+    return (It != Components.end()) ? std::string_view(It->second.Name) : std::string_view{};
+}
+
+std::uint8_t* CArchetypeStorage::GetOrCreateLedgerToken(const void* TypeId)
+{
+    if (TypeId == nullptr) { return nullptr; }
+    auto It = Components.find(TypeId);
+    if (It != Components.end())
+    {
+        return It->second.LedgerToken.get();
+    }
+    // Auto-create a token placeholder for singletons or unregistered query types.
+    FComponentRecord Rec{};
+    Rec.TypeId      = TypeId;
+    Rec.LedgerToken = std::make_unique<std::uint8_t>(std::uint8_t{ 0 });
+    auto [Inserted, _] = Components.emplace(TypeId, std::move(Rec));
+    return Inserted->second.LedgerToken.get();
+}
+
+std::uint32_t CArchetypeStorage::GetOrCreateArchetype(const std::vector<const void*>& SortedTypes)
+{
+    for (const auto& Arch : Archetypes)
+    {
+        if (Arch->SortedTypes == SortedTypes)
         {
-            OutColumnOffsets[Index] = 0;
-            continue;
-        }
-        const std::size_t Align = std::max(KColumnGranularity, static_cast<std::size_t>(Alignments[Index]));
-        Offset = AlignUp(Offset, Align);
-        if (Offset > KChunkBytes)
-        {
-            OutTotalBytes = Offset;
-            return false;
-        }
-        OutColumnOffsets[Index] = static_cast<std::uint32_t>(Offset);
-        Offset += static_cast<std::size_t>(Capacity) * Sizes[Index];
-        if (Offset > KChunkBytes)
-        {
-            OutTotalBytes = Offset;
-            return false;
+            return Arch->Id;
         }
     }
 
-    OutTotalBytes = Offset;
-    return Offset <= KChunkBytes;
-}
-
-std::uint32_t FArchetypeStorage::ComputeCapacity(const std::vector<std::uint32_t>& Sizes,
-    const std::vector<std::uint32_t>& Alignments)
-{
-    std::size_t BytesPerRow = sizeof(FEntity);
-    for (std::uint32_t Size : Sizes)
-    {
-        BytesPerRow += Size;
-    }
-    const std::size_t Usable = (KChunkBytes > sizeof(FChunkHeader)) ? (KChunkBytes - sizeof(FChunkHeader)) : 0u;
-    std::uint32_t Cap = static_cast<std::uint32_t>(Usable / BytesPerRow);
-
-    std::vector<std::uint32_t> Offsets;
-    std::uint32_t EntitiesOff = 0;
-    std::size_t Total = 0;
-    while (Cap > 0 && !ComputeLayout(Cap, Sizes, Alignments, Offsets, EntitiesOff, Total))
-    {
-        --Cap;
-    }
-    return Cap;
-}
-
-std::size_t FArchetypeStorage::FindTypeIndex(const FArchetype& Archetype, const void* TypeId) noexcept
-{
-    const auto It = std::lower_bound(Archetype.Types.begin(), Archetype.Types.end(), TypeId);
-    if (It == Archetype.Types.end() || *It != TypeId)
-    {
-        return Archetype.Types.size();
-    }
-    return static_cast<std::size_t>(It - Archetype.Types.begin());
-}
-
-void* FArchetypeStorage::GetColumnDataCallback(const void* ChunkHandle, const void* TypeId) noexcept
-{
-    if (ChunkHandle == nullptr || TypeId == nullptr)
-    {
-        return nullptr;
-    }
-    auto* Chunk = const_cast<FChunk*>(static_cast<const FChunk*>(ChunkHandle));
-    const auto* Archetype = static_cast<const FArchetype*>(Chunk->Header()->Owner);
-    if (Archetype == nullptr)
-    {
-        return nullptr;
-    }
-    const std::size_t Col = FindTypeIndex(*Archetype, TypeId);
-    if (Col >= Archetype->Types.size() || Archetype->Sizes[Col] == 0)
-    {
-        return nullptr;
-    }
-    return Chunk->Storage + Archetype->ColumnOffsets[Col];
-}
-
-std::uint32_t FArchetypeStorage::GetOrCreateArchetype(const std::vector<const void*>& SortedTypes)
-{
-    const auto Found = SignatureToArchetype.find(SortedTypes);
-    if (Found != SignatureToArchetype.end())
-    {
-        return Found->second;
-    }
-    if (SortedTypes.size() > KMaxArchetypeComponents)
-    {
-        ReportError("ECS: archetype exceeds KMaxArchetypeComponents");
-        return KNoArchetype;
-    }
-
-    auto Arch   = std::make_unique<FArchetype>();
-    Arch->Id    = static_cast<std::uint32_t>(Archetypes.size());
-    Arch->Types = SortedTypes;
+    auto Arch = std::make_unique<FArchetype>();
+    Arch->Id          = static_cast<std::uint32_t>(Archetypes.size());
+    Arch->SortedTypes = SortedTypes;
     Arch->Sizes.reserve(SortedTypes.size());
     Arch->Alignments.reserve(SortedTypes.size());
+    Arch->ColumnOffsets.resize(SortedTypes.size(), 0);
 
-    for (const void* TypeId : SortedTypes)
+    std::size_t BytesPerEntity = sizeof(FEntity);
+    for (std::size_t I = 0; I < SortedTypes.size(); ++I)
     {
-        const auto It = Components.find(TypeId);
-        if (It == Components.end() || !It->second.bLayoutRegistered)
+        const FComponentRecord& Rec = Components.at(SortedTypes[I]);
+        Arch->Sizes.push_back(Rec.Size);
+        Arch->Alignments.push_back(Rec.Alignment);
+        Arch->TypeToColumn.emplace(SortedTypes[I], I);
+        BytesPerEntity += Rec.Size;
+    }
+
+    // Reserve leading header space for FChunkHeader so GetColumnDataStatic can resolve without extra maps.
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+    const std::size_t Usable    = KChunkBytes - DataStart;
+
+    std::uint32_t Cap = static_cast<std::uint32_t>(Usable / std::max<std::size_t>(BytesPerEntity, sizeof(FEntity)));
+    while (Cap > 0)
+    {
+        std::size_t Cursor = DataStart + static_cast<std::size_t>(Cap) * sizeof(FEntity);
+        bool bFits = true;
+        for (std::size_t I = 0; I < SortedTypes.size(); ++I)
         {
-            ReportError("ECS: attempted to create archetype with unregistered component");
-            return KNoArchetype;
-        }
-        Arch->Sizes.push_back(It->second.Size);
-        Arch->Alignments.push_back(It->second.Alignment);
-    }
-
-    Arch->Capacity = ComputeCapacity(Arch->Sizes, Arch->Alignments);
-    if (Arch->Capacity == 0)
-    {
-        ReportError("ECS: archetype row too large to fit inside a 16 KB chunk");
-        return KNoArchetype;
-    }
-
-    std::size_t TotalBytes = 0;
-    if (!ComputeLayout(Arch->Capacity, Arch->Sizes, Arch->Alignments,
-            Arch->ColumnOffsets, Arch->EntitiesOffset, TotalBytes))
-    {
-        return KNoArchetype;
-    }
-
-    const std::uint32_t NewId = Arch->Id;
-    SignatureToArchetype.emplace(SortedTypes, NewId);
-    Archetypes.push_back(std::move(Arch));
-    InvalidateQueryCache();
-    return NewId;
-}
-
-std::uint32_t FArchetypeStorage::AllocateRow(FArchetype& Archetype, FPartitionGroupId PartitionGroup,
-    std::uint32_t& OutChunkIndex)
-{
-    for (std::uint32_t Index = 0; Index < Archetype.Chunks.size(); ++Index)
-    {
-        FChunkHeader* Header = Archetype.Chunks[Index]->Header();
-        if (Header->PartitionGroup == PartitionGroup && Header->Count < Header->Capacity)
-        {
-            OutChunkIndex = Index;
-            return Header->Count++;
-        }
-    }
-
-    auto Chunk = std::make_unique<FChunk>();
-    std::memset(Chunk->Storage, 0, sizeof(FChunkHeader));
-    FChunkHeader* Header   = Chunk->Header();
-    Header->Count          = 1;
-    Header->Capacity       = Archetype.Capacity;
-    Header->Owner          = &Archetype;
-    Header->PartitionGroup = PartitionGroup;
-    Header->LastWriteFrames.fill(WriteVersion);
-
-    OutChunkIndex = static_cast<std::uint32_t>(Archetype.Chunks.size());
-    Archetype.Chunks.push_back(std::move(Chunk));
-    return 0u;
-}
-
-void FArchetypeStorage::SwapRemoveRow(FArchetype& Archetype, std::uint32_t ChunkIndex, std::uint32_t RowIndex)
-{
-    FChunk& Chunk        = *Archetype.Chunks[ChunkIndex];
-    FChunkHeader* Header = Chunk.Header();
-    const std::uint32_t LastRow = Header->Count - 1u;
-
-    if (RowIndex != LastRow)
-    {
-        FEntity* Entities  = ChunkEntities(Chunk, Archetype);
-        const FEntity Moved = Entities[LastRow];
-        Entities[RowIndex] = Moved;
-
-        for (std::size_t Col = 0; Col < Archetype.Types.size(); ++Col)
-        {
-            const std::uint32_t Size = Archetype.Sizes[Col];
-            if (Size == 0)
+            if (Arch->Sizes[I] == 0)
             {
+                Arch->ColumnOffsets[I] = 0;
                 continue;
             }
-            std::byte* Base = ChunkColumnBase(Chunk, Archetype, Col);
-            std::memcpy(Base + static_cast<std::size_t>(RowIndex) * Size,
-                        Base + static_cast<std::size_t>(LastRow) * Size, Size);
-        }
-
-        FEntityLocation& MovedLoc = EntitySlots[Moved.Index];
-        MovedLoc.ChunkIndex = ChunkIndex;
-        MovedLoc.RowIndex   = RowIndex;
-    }
-
-    --Header->Count;
-    if (Header->Count == 0)
-    {
-        const std::uint32_t LastChunkIdx = static_cast<std::uint32_t>(Archetype.Chunks.size() - 1u);
-        if (ChunkIndex != LastChunkIdx)
-        {
-            Archetype.Chunks[ChunkIndex] = std::move(Archetype.Chunks[LastChunkIdx]);
-            FChunk& Relocated = *Archetype.Chunks[ChunkIndex];
-            const std::uint32_t Count = Relocated.Header()->Count;
-            const FEntity* Entities = ChunkEntities(Relocated, Archetype);
-            for (std::uint32_t Row = 0; Row < Count; ++Row)
+            Cursor = AlignUp(Cursor, Arch->Alignments[I]);
+            Arch->ColumnOffsets[I] = Cursor;
+            Cursor += static_cast<std::size_t>(Cap) * Arch->Sizes[I];
+            if (Cursor > KChunkBytes)
             {
-                EntitySlots[Entities[Row].Index].ChunkIndex = ChunkIndex;
+                bFits = false;
+                break;
             }
         }
-        Archetype.Chunks.pop_back();
+        if (bFits)
+        {
+            break;
+        }
+        --Cap;
+    }
+    Arch->ChunkCapacity = std::max<std::uint32_t>(Cap, 1u);
+
+    const std::uint32_t Id = Arch->Id;
+    Archetypes.push_back(std::move(Arch));
+    return Id;
+}
+
+void CArchetypeStorage::RegisterNonFullChunk(FArchetype& Arch, FChunkGroupId Group, std::size_t ChunkIdx)
+{
+    auto& List = Arch.NonFullChunksByGroup[Group];
+    if (std::find(List.begin(), List.end(), ChunkIdx) == List.end())
+    {
+        List.push_back(ChunkIdx);
     }
 }
 
-FEntity FArchetypeStorage::CreateEntity(FPartitionGroupId PartitionGroup,
+bool CArchetypeStorage::AllocateRow(FArchetype& Arch, FChunkGroupId Group,
+    std::size_t& OutChunkIdx, std::uint32_t& OutRow)
+{
+    auto It = Arch.NonFullChunksByGroup.find(Group);
+    if (It != Arch.NonFullChunksByGroup.end())
+    {
+        auto& List = It->second;
+        while (!List.empty())
+        {
+            const std::size_t Idx = List.back();
+            if (Idx < Arch.Chunks.size() && Arch.Chunks[Idx] != nullptr)
+            {
+                FChunk& Ch = *Arch.Chunks[Idx];
+                if (Ch.ChunkGroup == Group && Ch.Count < Ch.Capacity)
+                {
+                    OutChunkIdx = Idx;
+                    OutRow      = Ch.Count++;
+                    if (Ch.Count >= Ch.Capacity)
+                    {
+                        List.pop_back();
+                    }
+                    return true;
+                }
+            }
+            List.pop_back();
+        }
+    }
+
+    auto NewChunk = std::make_unique<FChunk>();
+    if (!NewChunk->AllocateMemory())
+    {
+        return false;
+    }
+
+    NewChunk->ArchetypeId   = Arch.Id;
+    NewChunk->Capacity      = Arch.ChunkCapacity;
+    NewChunk->Count         = 1;
+    NewChunk->ChunkGroup    = Group;
+    NewChunk->bActive       = (InactiveGroups.find(Group) == InactiveGroups.end());
+    NewChunk->ColumnOffsets = Arch.ColumnOffsets;
+    NewChunk->LastWriteFrames.assign(Arch.SortedTypes.size(), CurrentFrame);
+
+    auto* Header      = reinterpret_cast<FChunkHeader*>(NewChunk->Memory);
+    Header->Archetype = &Arch;
+    Header->Chunk     = NewChunk.get();
+
+    const std::size_t NewIdx = Arch.Chunks.size();
+    Arch.Chunks.push_back(std::move(NewChunk));
+    ++TotalChunkCount;
+
+    if (Arch.Chunks[NewIdx]->Count < Arch.Chunks[NewIdx]->Capacity)
+    {
+        RegisterNonFullChunk(Arch, Group, NewIdx);
+    }
+
+    OutChunkIdx = NewIdx;
+    OutRow      = 0;
+    return true;
+}
+
+void CArchetypeStorage::RemoveRowSwapBack(FArchetype& Arch, std::size_t ChunkIdx, std::uint32_t Row)
+{
+    FChunk& Ch = *Arch.Chunks[ChunkIdx];
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+    auto* EntArr = reinterpret_cast<FEntity*>(Ch.Memory + DataStart);
+
+    const std::uint32_t LastRow = Ch.Count - 1u;
+    if (Row != LastRow)
+    {
+        const FEntity Moved = EntArr[LastRow];
+        EntArr[Row]         = Moved;
+        for (std::size_t Col = 0; Col < Arch.SortedTypes.size(); ++Col)
+        {
+            const std::uint32_t Sz = Arch.Sizes[Col];
+            if (Sz == 0) { continue; }
+            std::byte* Base = Ch.ColumnPtr(Col);
+            std::memcpy(Base + static_cast<std::size_t>(Row) * Sz,
+                        Base + static_cast<std::size_t>(LastRow) * Sz, Sz);
+        }
+        EntitySlots[Moved.Index].Row = Row;
+    }
+
+    --Ch.Count;
+    if (Ch.Count == 0)
+    {
+        const std::size_t LastChunkIdx = Arch.Chunks.size() - 1u;
+        if (ChunkIdx != LastChunkIdx)
+        {
+            Arch.Chunks[ChunkIdx] = std::move(Arch.Chunks[LastChunkIdx]);
+            FChunk& MovedChunk = *Arch.Chunks[ChunkIdx];
+            auto* MovedEnts    = reinterpret_cast<FEntity*>(MovedChunk.Memory + DataStart);
+            for (std::uint32_t R = 0; R < MovedChunk.Count; ++R)
+            {
+                EntitySlots[MovedEnts[R].Index].ChunkIndex = ChunkIdx;
+            }
+            if (MovedChunk.Count < MovedChunk.Capacity)
+            {
+                RegisterNonFullChunk(Arch, MovedChunk.ChunkGroup, ChunkIdx);
+            }
+        }
+        Arch.Chunks.pop_back();
+        --TotalChunkCount;
+    }
+    else if (Ch.Count == Ch.Capacity - 1u)
+    {
+        RegisterNonFullChunk(Arch, Ch.ChunkGroup, ChunkIdx);
+    }
+}
+
+void CArchetypeStorage::EmitEntityDestroyEvents(const FArchetype& Arch, FEntity Entity, FChunkGroupId Group)
+{
+    for (const void* TypeId : Arch.SortedTypes)
+    {
+        LifecycleRing.Push(EEcsLifecycleEventType::ComponentRemoved, Entity, TypeId, Group);
+    }
+    LifecycleRing.Push(EEcsLifecycleEventType::EntityDestroyed, Entity, nullptr, Group);
+}
+
+FEntity CArchetypeStorage::CreateEntity(FChunkGroupId ChunkGroup,
     std::span<const FComponentTypeDesc> Types,
     std::span<const void* const> InitialData)
 {
-    std::vector<std::pair<const void*, const void*>> Entries;
-    Entries.reserve(Types.size());
-
-    for (std::size_t Index = 0; Index < Types.size(); ++Index)
+    if (!InitialData.empty() && InitialData.size() != Types.size())
     {
-        if (!RegisterComponent(Types[Index]))
-        {
-            return KInvalidEntity;
-        }
-        const void* DataPtr = (Index < InitialData.size()) ? InitialData[Index] : nullptr;
-        Entries.emplace_back(Types[Index].TypeId, DataPtr);
+        return KInvalidEntity;
     }
-
-    std::sort(Entries.begin(), Entries.end(),
-        [](const auto& A, const auto& B) { return A.first < B.first; });
-
-    // Deduplicate: last value wins for duplicate type descriptors.
-    std::vector<const void*> SortedTypes;
-    std::vector<const void*> SortedData;
-    SortedTypes.reserve(Entries.size());
-    SortedData.reserve(Entries.size());
-    for (const auto& [TypeId, DataPtr] : Entries)
-    {
-        if (!SortedTypes.empty() && SortedTypes.back() == TypeId)
-        {
-            SortedData.back() = DataPtr;
-        }
-        else
-        {
-            SortedTypes.push_back(TypeId);
-            SortedData.push_back(DataPtr);
-        }
-    }
-
-    const std::uint32_t ArchId = GetOrCreateArchetype(SortedTypes);
-    if (ArchId == KNoArchetype)
+    if (Types.size() > KMaxArchetypeComponents)
     {
         return KInvalidEntity;
     }
 
-    std::uint32_t SlotIndex = 0;
-    if (!FreeSlots.empty())
+    std::vector<const void*> SortedTypes;
+    SortedTypes.reserve(Types.size());
+    std::unordered_map<const void*, const void*> InitMap;
+    for (std::size_t I = 0; I < Types.size(); ++I)
     {
-        SlotIndex = FreeSlots.back();
-        FreeSlots.pop_back();
+        if (!RegisterComponent(Types[I]))
+        {
+            return KInvalidEntity;
+        }
+        if (InitMap.find(Types[I].TypeId) != InitMap.end())
+        {
+            // Duplicate component in same CreateEntity call: reject cleanly.
+            return KInvalidEntity;
+        }
+        SortedTypes.push_back(Types[I].TypeId);
+        InitMap.emplace(Types[I].TypeId, InitialData.empty() ? nullptr : InitialData[I]);
+    }
+    std::sort(SortedTypes.begin(), SortedTypes.end());
+
+    const std::uint32_t ArchId = GetOrCreateArchetype(SortedTypes);
+    FArchetype&         Arch   = *Archetypes[ArchId];
+
+    std::size_t   ChunkIdx = 0;
+    std::uint32_t Row      = 0;
+    if (!AllocateRow(Arch, ChunkGroup, ChunkIdx, Row))
+    {
+        return KInvalidEntity;
+    }
+
+    std::uint32_t EntityIdx = 0;
+    if (!FreeEntityIndices.empty())
+    {
+        EntityIdx = FreeEntityIndices.back();
+        FreeEntityIndices.pop_back();
     }
     else
     {
-        SlotIndex = static_cast<std::uint32_t>(EntitySlots.size());
-        EntitySlots.push_back(FEntityLocation{});
+        EntityIdx = static_cast<std::uint32_t>(EntitySlots.size());
+        EntitySlots.emplace_back();
     }
 
-    FArchetype& Arch = *Archetypes[ArchId];
-    std::uint32_t ChunkIndex = 0;
-    const std::uint32_t RowIndex = AllocateRow(Arch, PartitionGroup, ChunkIndex);
+    FEntitySlot& Slot = EntitySlots[EntityIdx];
+    Slot.ArchetypeId  = ArchId;
+    Slot.ChunkIndex   = ChunkIdx;
+    Slot.Row          = Row;
+    Slot.bAlive       = true;
 
-    FEntityLocation& Loc = EntitySlots[SlotIndex];
-    if (Loc.Generation == 0)
+    const FEntity Entity{ EntityIdx, Slot.Generation };
+
+    FChunk&           Ch        = *Arch.Chunks[ChunkIdx];
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+    auto*             EntArr    = reinterpret_cast<FEntity*>(Ch.Memory + DataStart);
+    EntArr[Row]                 = Entity;
+
+    for (std::size_t Col = 0; Col < Arch.SortedTypes.size(); ++Col)
     {
-        Loc.Generation = 1;
-    }
-    Loc.ArchetypeId    = ArchId;
-    Loc.ChunkIndex     = ChunkIndex;
-    Loc.RowIndex       = RowIndex;
-    Loc.PartitionGroup = PartitionGroup;
-    Loc.bAlive         = true;
-
-    const FEntity Handle{ SlotIndex, Loc.Generation };
-    FChunk& Chunk = *Arch.Chunks[ChunkIndex];
-    ChunkEntities(Chunk, Arch)[RowIndex] = Handle;
-
-    for (std::size_t Col = 0; Col < Arch.Types.size(); ++Col)
-    {
-        const std::uint32_t Size = Arch.Sizes[Col];
-        if (Size == 0)
+        const std::uint32_t Sz = Arch.Sizes[Col];
+        if (Sz == 0) { continue; }
+        std::byte* Dst = Ch.ColumnPtr(Col) + static_cast<std::size_t>(Row) * Sz;
+        const void* Src = InitMap[Arch.SortedTypes[Col]];
+        if (Src != nullptr)
         {
-            continue;
-        }
-        std::byte* Dst = ChunkColumnBase(Chunk, Arch, Col) + static_cast<std::size_t>(RowIndex) * Size;
-        if (SortedData[Col] != nullptr)
-        {
-            std::memcpy(Dst, SortedData[Col], Size);
+            std::memcpy(Dst, Src, Sz);
         }
         else
         {
-            std::memset(Dst, 0, Size);
+            std::memset(Dst, 0, Sz);
         }
-        Chunk.Header()->LastWriteFrames[Col] = WriteVersion;
+        Ch.LastWriteFrames[Col] = CurrentFrame;
     }
 
     ++LiveEntityCount;
-    return Handle;
+    ++WriteVersion;
+    return Entity;
 }
 
-bool FArchetypeStorage::DestroyEntity(FEntity Entity)
+bool CArchetypeStorage::DestroyEntity(FEntity Entity)
 {
     if (!IsAlive(Entity))
     {
         return false;
     }
+    FEntitySlot&        Slot   = EntitySlots[Entity.Index];
+    FArchetype&         Arch   = *Archetypes[Slot.ArchetypeId];
+    const FChunkGroupId Group  = Arch.Chunks[Slot.ChunkIndex]->ChunkGroup;
 
-    FEntityLocation& Loc = EntitySlots[Entity.Index];
-    FArchetype& Arch     = *Archetypes[Loc.ArchetypeId];
-    SwapRemoveRow(Arch, Loc.ChunkIndex, Loc.RowIndex);
+    EmitEntityDestroyEvents(Arch, Entity, Group);
+    RemoveRowSwapBack(Arch, Slot.ChunkIndex, Slot.Row);
 
-    Loc.bAlive         = false;
-    Loc.ArchetypeId    = KNoArchetype;
-    Loc.PartitionGroup = KGlobalPartitionGroup;
-    ++Loc.Generation;
-    if (Loc.Generation == 0)
-    {
-        Loc.Generation = 1;
-    }
-    FreeSlots.push_back(Entity.Index);
+    Slot.bAlive = false;
+    ++Slot.Generation;
+    if (Slot.Generation == 0) { Slot.Generation = 1; }
+    FreeEntityIndices.push_back(Entity.Index);
+
     --LiveEntityCount;
+    ++WriteVersion;
     return true;
 }
 
-bool FArchetypeStorage::IsAlive(FEntity Entity) const noexcept
+bool CArchetypeStorage::IsAlive(FEntity Entity) const noexcept
 {
     if (!Entity.IsValid() || Entity.Index >= EntitySlots.size())
     {
         return false;
     }
-    const FEntityLocation& Loc = EntitySlots[Entity.Index];
-    return Loc.bAlive && Loc.Generation == Entity.Generation;
+    const FEntitySlot& Slot = EntitySlots[Entity.Index];
+    return Slot.bAlive && Slot.Generation == Entity.Generation;
 }
 
-void FArchetypeStorage::Clear()
+void CArchetypeStorage::Clear()
 {
-    for (std::unique_ptr<FArchetype>& Arch : Archetypes)
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+    for (auto& Arch : Archetypes)
     {
+        for (auto& Ch : Arch->Chunks)
+        {
+            const auto* EntArr = reinterpret_cast<const FEntity*>(Ch->Memory + DataStart);
+            for (std::uint32_t R = 0; R < Ch->Count; ++R)
+            {
+                EmitEntityDestroyEvents(*Arch, EntArr[R], Ch->ChunkGroup);
+            }
+        }
         Arch->Chunks.clear();
+        Arch->NonFullChunksByGroup.clear();
     }
-    for (std::uint32_t Index = 0; Index < EntitySlots.size(); ++Index)
+
+    for (std::uint32_t I = 0; I < EntitySlots.size(); ++I)
     {
-        FEntityLocation& Loc = EntitySlots[Index];
-        if (Loc.bAlive)
+        if (EntitySlots[I].bAlive)
         {
-            Loc.bAlive         = false;
-            Loc.ArchetypeId    = KNoArchetype;
-            Loc.PartitionGroup = KGlobalPartitionGroup;
-            ++Loc.Generation;
-            if (Loc.Generation == 0)
-            {
-                Loc.Generation = 1;
-            }
-            FreeSlots.push_back(Index);
+            EntitySlots[I].bAlive = false;
+            ++EntitySlots[I].Generation;
+            if (EntitySlots[I].Generation == 0) { EntitySlots[I].Generation = 1; }
+            FreeEntityIndices.push_back(I);
         }
     }
-    InactivePartitionGroups.clear();
+
+    InactiveGroups.clear();
+    Singletons.clear();
     LiveEntityCount = 0;
+    TotalChunkCount = 0;
+    ++WriteVersion;
 }
 
-void FArchetypeStorage::MigrateEntity(FEntity Entity, std::uint32_t TargetArchetypeId,
-    FPartitionGroupId TargetGroup, const void* AddedTypeId, const void* AddedData)
-{
-    FEntityLocation& Loc  = EntitySlots[Entity.Index];
-    FArchetype& SrcArch   = *Archetypes[Loc.ArchetypeId];
-    FArchetype& DstArch   = *Archetypes[TargetArchetypeId];
-    FChunk& SrcChunk      = *SrcArch.Chunks[Loc.ChunkIndex];
-    const std::uint32_t SrcRow   = Loc.RowIndex;
-    const std::uint32_t SrcChunkIdx = Loc.ChunkIndex;
-
-    std::uint32_t DstChunkIdx = 0;
-    const std::uint32_t DstRow = AllocateRow(DstArch, TargetGroup, DstChunkIdx);
-    FChunk& DstChunk = *DstArch.Chunks[DstChunkIdx];
-
-    ChunkEntities(DstChunk, DstArch)[DstRow] = Entity;
-
-    for (std::size_t DstCol = 0; DstCol < DstArch.Types.size(); ++DstCol)
-    {
-        const std::uint32_t Size = DstArch.Sizes[DstCol];
-        if (Size == 0)
-        {
-            continue;
-        }
-        const void* TypeId = DstArch.Types[DstCol];
-        std::byte* DstPtr  = ChunkColumnBase(DstChunk, DstArch, DstCol) + static_cast<std::size_t>(DstRow) * Size;
-
-        if (TypeId == AddedTypeId)
-        {
-            if (AddedData != nullptr)
-            {
-                std::memcpy(DstPtr, AddedData, Size);
-            }
-            else
-            {
-                std::memset(DstPtr, 0, Size);
-            }
-            DstChunk.Header()->LastWriteFrames[DstCol] = WriteVersion;
-        }
-        else
-        {
-            const std::size_t SrcCol = FindTypeIndex(SrcArch, TypeId);
-            if (SrcCol < SrcArch.Types.size())
-            {
-                const std::byte* SrcPtr =
-                    ChunkColumnBase(SrcChunk, SrcArch, SrcCol) + static_cast<std::size_t>(SrcRow) * Size;
-                std::memcpy(DstPtr, SrcPtr, Size);
-                DstChunk.Header()->LastWriteFrames[DstCol] =
-                    std::max(DstChunk.Header()->LastWriteFrames[DstCol], SrcChunk.Header()->LastWriteFrames[SrcCol]);
-            }
-            else
-            {
-                std::memset(DstPtr, 0, Size);
-            }
-        }
-    }
-
-    Loc.ArchetypeId    = TargetArchetypeId;
-    Loc.ChunkIndex     = DstChunkIdx;
-    Loc.RowIndex       = DstRow;
-    Loc.PartitionGroup = TargetGroup;
-
-    SwapRemoveRow(SrcArch, SrcChunkIdx, SrcRow);
-}
-
-bool FArchetypeStorage::AddComponent(FEntity Entity, const FComponentTypeDesc& Desc, const void* Data)
+bool CArchetypeStorage::AddComponent(FEntity Entity, const FComponentTypeDesc& Desc, const void* Data)
 {
     if (!IsAlive(Entity) || !RegisterComponent(Desc))
     {
         return false;
     }
 
-    FEntityLocation& Loc = EntitySlots[Entity.Index];
-    FArchetype& Arch     = *Archetypes[Loc.ArchetypeId];
+    FEntitySlot& Slot    = EntitySlots[Entity.Index];
+    FArchetype&  OldArch = *Archetypes[Slot.ArchetypeId];
 
-    const std::size_t ExistingCol = FindTypeIndex(Arch, Desc.TypeId);
-    if (ExistingCol < Arch.Types.size())
+    // If component already exists, overwrite in place.
+    const std::size_t ExistingCol = OldArch.FindColumn(Desc.TypeId);
+    if (ExistingCol != static_cast<std::size_t>(-1))
     {
-        const std::uint32_t Size = Arch.Sizes[ExistingCol];
-        if (Size > 0)
+        FChunk& Ch = *OldArch.Chunks[Slot.ChunkIndex];
+        if (OldArch.Sizes[ExistingCol] > 0 && Data != nullptr)
         {
-            FChunk& Chunk  = *Arch.Chunks[Loc.ChunkIndex];
-            std::byte* Dst = ChunkColumnBase(Chunk, Arch, ExistingCol)
-                + static_cast<std::size_t>(Loc.RowIndex) * Size;
-            if (Data != nullptr)
-            {
-                std::memcpy(Dst, Data, Size);
-            }
-            else
-            {
-                std::memset(Dst, 0, Size);
-            }
-            Chunk.Header()->LastWriteFrames[ExistingCol] = WriteVersion;
+            std::memcpy(Ch.ColumnPtr(ExistingCol) + static_cast<std::size_t>(Slot.Row) * OldArch.Sizes[ExistingCol],
+                Data, OldArch.Sizes[ExistingCol]);
         }
+        Ch.LastWriteFrames[ExistingCol] = CurrentFrame;
+        ++WriteVersion;
         return true;
     }
 
-    std::uint32_t TargetId = KNoArchetype;
-    const auto EdgeIt = Arch.AddEdges.find(Desc.TypeId);
-    if (EdgeIt != Arch.AddEdges.end())
+    if (OldArch.SortedTypes.size() >= KMaxArchetypeComponents)
     {
-        TargetId = EdgeIt->second;
-    }
-    else
-    {
-        std::vector<const void*> NextTypes = Arch.Types;
-        NextTypes.push_back(Desc.TypeId);
-        std::sort(NextTypes.begin(), NextTypes.end());
-        TargetId = GetOrCreateArchetype(NextTypes);
-        if (TargetId == KNoArchetype)
-        {
-            return false;
-        }
-        Archetypes[Loc.ArchetypeId]->AddEdges.emplace(Desc.TypeId, TargetId);
+        return false;
     }
 
-    MigrateEntity(Entity, TargetId, Loc.PartitionGroup, Desc.TypeId, Data);
+    std::vector<const void*> NewTypes = OldArch.SortedTypes;
+    NewTypes.push_back(Desc.TypeId);
+    std::sort(NewTypes.begin(), NewTypes.end());
+
+    const std::uint32_t NewArchId = GetOrCreateArchetype(NewTypes);
+    FArchetype&         NewArch   = *Archetypes[NewArchId];
+    FArchetype&         SrcArch   = *Archetypes[Slot.ArchetypeId];
+    const FChunkGroupId Group     = SrcArch.Chunks[Slot.ChunkIndex]->ChunkGroup;
+
+    std::size_t   NewChunkIdx = 0;
+    std::uint32_t NewRow      = 0;
+    if (!AllocateRow(NewArch, Group, NewChunkIdx, NewRow))
+    {
+        return false;
+    }
+
+    FChunk&           SrcChunk  = *SrcArch.Chunks[Slot.ChunkIndex];
+    FChunk&           DstChunk  = *NewArch.Chunks[NewChunkIdx];
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+    reinterpret_cast<FEntity*>(DstChunk.Memory + DataStart)[NewRow] = Entity;
+
+    for (std::size_t DstCol = 0; DstCol < NewArch.SortedTypes.size(); ++DstCol)
+    {
+        const std::uint32_t Sz = NewArch.Sizes[DstCol];
+        if (Sz == 0) { continue; }
+        std::byte* DstPtr = DstChunk.ColumnPtr(DstCol) + static_cast<std::size_t>(NewRow) * Sz;
+        const void* TypeId = NewArch.SortedTypes[DstCol];
+        if (TypeId == Desc.TypeId)
+        {
+            if (Data != nullptr) { std::memcpy(DstPtr, Data, Sz); }
+            else                 { std::memset(DstPtr, 0, Sz); }
+        }
+        else
+        {
+            const std::size_t SrcCol = SrcArch.FindColumn(TypeId);
+            std::memcpy(DstPtr, SrcChunk.ColumnPtr(SrcCol) + static_cast<std::size_t>(Slot.Row) * Sz, Sz);
+        }
+        DstChunk.LastWriteFrames[DstCol] = CurrentFrame;
+    }
+
+    RemoveRowSwapBack(SrcArch, Slot.ChunkIndex, Slot.Row);
+    Slot.ArchetypeId = NewArchId;
+    Slot.ChunkIndex  = NewChunkIdx;
+    Slot.Row         = NewRow;
+    ++WriteVersion;
     return true;
 }
 
-bool FArchetypeStorage::RemoveComponent(FEntity Entity, const void* TypeId)
+bool CArchetypeStorage::RemoveComponent(FEntity Entity, const void* TypeId)
 {
     if (!IsAlive(Entity) || TypeId == nullptr)
     {
         return false;
     }
 
-    FEntityLocation& Loc = EntitySlots[Entity.Index];
-    FArchetype& Arch     = *Archetypes[Loc.ArchetypeId];
-
-    const std::size_t ExistingCol = FindTypeIndex(Arch, TypeId);
-    if (ExistingCol >= Arch.Types.size())
+    FEntitySlot& Slot    = EntitySlots[Entity.Index];
+    FArchetype&  SrcArch = *Archetypes[Slot.ArchetypeId];
+    if (!SrcArch.HasType(TypeId))
     {
         return false;
     }
 
-    std::uint32_t TargetId = KNoArchetype;
-    const auto EdgeIt = Arch.RemoveEdges.find(TypeId);
-    if (EdgeIt != Arch.RemoveEdges.end())
+    std::vector<const void*> NewTypes;
+    NewTypes.reserve(SrcArch.SortedTypes.size() - 1u);
+    for (const void* T : SrcArch.SortedTypes)
     {
-        TargetId = EdgeIt->second;
-    }
-    else
-    {
-        std::vector<const void*> NextTypes;
-        NextTypes.reserve(Arch.Types.size() - 1);
-        for (const void* Id : Arch.Types)
-        {
-            if (Id != TypeId)
-            {
-                NextTypes.push_back(Id);
-            }
-        }
-        TargetId = GetOrCreateArchetype(NextTypes);
-        if (TargetId == KNoArchetype)
-        {
-            return false;
-        }
-        Archetypes[Loc.ArchetypeId]->RemoveEdges.emplace(TypeId, TargetId);
+        if (T != TypeId) { NewTypes.push_back(T); }
     }
 
-    MigrateEntity(Entity, TargetId, Loc.PartitionGroup, nullptr, nullptr);
+    const std::uint32_t NewArchId = GetOrCreateArchetype(NewTypes);
+    FArchetype&         NewArch   = *Archetypes[NewArchId];
+    FArchetype&         OldArch   = *Archetypes[Slot.ArchetypeId];
+    const FChunkGroupId Group     = OldArch.Chunks[Slot.ChunkIndex]->ChunkGroup;
+
+    std::size_t   NewChunkIdx = 0;
+    std::uint32_t NewRow      = 0;
+    if (!AllocateRow(NewArch, Group, NewChunkIdx, NewRow))
+    {
+        return false;
+    }
+
+    FChunk&           SrcChunk  = *OldArch.Chunks[Slot.ChunkIndex];
+    FChunk&           DstChunk  = *NewArch.Chunks[NewChunkIdx];
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+    reinterpret_cast<FEntity*>(DstChunk.Memory + DataStart)[NewRow] = Entity;
+
+    for (std::size_t DstCol = 0; DstCol < NewArch.SortedTypes.size(); ++DstCol)
+    {
+        const std::uint32_t Sz = NewArch.Sizes[DstCol];
+        if (Sz == 0) { continue; }
+        const std::size_t SrcCol = OldArch.FindColumn(NewArch.SortedTypes[DstCol]);
+        std::memcpy(DstChunk.ColumnPtr(DstCol) + static_cast<std::size_t>(NewRow) * Sz,
+                    SrcChunk.ColumnPtr(SrcCol) + static_cast<std::size_t>(Slot.Row) * Sz, Sz);
+        DstChunk.LastWriteFrames[DstCol] = CurrentFrame;
+    }
+
+    LifecycleRing.Push(EEcsLifecycleEventType::ComponentRemoved, Entity, TypeId, Group);
+    RemoveRowSwapBack(OldArch, Slot.ChunkIndex, Slot.Row);
+    Slot.ArchetypeId = NewArchId;
+    Slot.ChunkIndex  = NewChunkIdx;
+    Slot.Row         = NewRow;
+    ++WriteVersion;
     return true;
 }
 
-bool FArchetypeStorage::HasComponent(FEntity Entity, const void* TypeId) const noexcept
+bool CArchetypeStorage::HasComponent(FEntity Entity, const void* TypeId) const noexcept
 {
-    if (!IsAlive(Entity) || TypeId == nullptr)
-    {
-        return false;
-    }
-    const FEntityLocation& Loc = EntitySlots[Entity.Index];
-    const FArchetype& Arch     = *Archetypes[Loc.ArchetypeId];
-    return FindTypeIndex(Arch, TypeId) < Arch.Types.size();
+    if (!IsAlive(Entity) || TypeId == nullptr) { return false; }
+    return Archetypes[EntitySlots[Entity.Index].ArchetypeId]->HasType(TypeId);
 }
 
-void* FArchetypeStorage::GetComponent(FEntity Entity, const void* TypeId, bool bMarkWritten) noexcept
+void* CArchetypeStorage::GetComponent(FEntity Entity, const void* TypeId, bool bMarkWritten) noexcept
 {
-    if (!IsAlive(Entity) || TypeId == nullptr)
+    if (!IsAlive(Entity) || TypeId == nullptr) { return nullptr; }
+    const FEntitySlot& Slot = EntitySlots[Entity.Index];
+    FArchetype&        Arch = *Archetypes[Slot.ArchetypeId];
+    const std::size_t  Col  = Arch.FindColumn(TypeId);
+    if (Col == static_cast<std::size_t>(-1) || Arch.Sizes[Col] == 0)
     {
         return nullptr;
     }
-    const FEntityLocation& Loc = EntitySlots[Entity.Index];
-    FArchetype& Arch           = *Archetypes[Loc.ArchetypeId];
-    const std::size_t Col      = FindTypeIndex(Arch, TypeId);
-    if (Col >= Arch.Types.size() || Arch.Sizes[Col] == 0)
-    {
-        return nullptr;
-    }
-    FChunk& Chunk = *Arch.Chunks[Loc.ChunkIndex];
+    FChunk& Ch = *Arch.Chunks[Slot.ChunkIndex];
     if (bMarkWritten)
     {
-        Chunk.Header()->LastWriteFrames[Col] = WriteVersion;
+        Ch.LastWriteFrames[Col] = CurrentFrame;
+        ++WriteVersion;
     }
-    return ChunkColumnBase(Chunk, Arch, Col) + static_cast<std::size_t>(Loc.RowIndex) * Arch.Sizes[Col];
+    return Ch.ColumnPtr(Col) + static_cast<std::size_t>(Slot.Row) * Arch.Sizes[Col];
 }
 
-const void* FArchetypeStorage::GetComponentConst(FEntity Entity, const void* TypeId) const noexcept
+const void* CArchetypeStorage::GetComponentConst(FEntity Entity, const void* TypeId) const noexcept
 {
-    if (!IsAlive(Entity) || TypeId == nullptr)
+    if (!IsAlive(Entity) || TypeId == nullptr) { return nullptr; }
+    const FEntitySlot& Slot = EntitySlots[Entity.Index];
+    const FArchetype&  Arch = *Archetypes[Slot.ArchetypeId];
+    const std::size_t  Col  = Arch.FindColumn(TypeId);
+    if (Col == static_cast<std::size_t>(-1) || Arch.Sizes[Col] == 0)
     {
         return nullptr;
     }
-    const FEntityLocation& Loc = EntitySlots[Entity.Index];
-    const FArchetype& Arch     = *Archetypes[Loc.ArchetypeId];
-    const std::size_t Col      = FindTypeIndex(Arch, TypeId);
-    if (Col >= Arch.Types.size() || Arch.Sizes[Col] == 0)
-    {
-        return nullptr;
-    }
-    const FChunk& Chunk = *Arch.Chunks[Loc.ChunkIndex];
-    return Chunk.Storage + Arch.ColumnOffsets[Col] + static_cast<std::size_t>(Loc.RowIndex) * Arch.Sizes[Col];
+    const FChunk& Ch = *Arch.Chunks[Slot.ChunkIndex];
+    return Ch.ColumnPtr(Col) + static_cast<std::size_t>(Slot.Row) * Arch.Sizes[Col];
 }
 
-bool FArchetypeStorage::SetEntityPartitionGroup(FEntity Entity, FPartitionGroupId PartitionGroup)
+bool CArchetypeStorage::SetEntityChunkGroup(FEntity Entity, FChunkGroupId ChunkGroup)
 {
-    if (!IsAlive(Entity))
-    {
-        return false;
-    }
-    const FEntityLocation& Loc = EntitySlots[Entity.Index];
-    if (Loc.PartitionGroup == PartitionGroup)
+    if (!IsAlive(Entity)) { return false; }
+    FEntitySlot& Slot = EntitySlots[Entity.Index];
+    FArchetype&  Arch = *Archetypes[Slot.ArchetypeId];
+    FChunk&      Src  = *Arch.Chunks[Slot.ChunkIndex];
+    if (Src.ChunkGroup == ChunkGroup)
     {
         return true;
     }
-    MigrateEntity(Entity, Loc.ArchetypeId, PartitionGroup, nullptr, nullptr);
+
+    std::size_t   DstChunkIdx = 0;
+    std::uint32_t DstRow      = 0;
+    if (!AllocateRow(Arch, ChunkGroup, DstChunkIdx, DstRow))
+    {
+        return false;
+    }
+
+    FChunk&           SrcChunk  = *Arch.Chunks[Slot.ChunkIndex];
+    FChunk&           DstChunk  = *Arch.Chunks[DstChunkIdx];
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+    reinterpret_cast<FEntity*>(DstChunk.Memory + DataStart)[DstRow] = Entity;
+
+    for (std::size_t Col = 0; Col < Arch.SortedTypes.size(); ++Col)
+    {
+        const std::uint32_t Sz = Arch.Sizes[Col];
+        if (Sz == 0) { continue; }
+        std::memcpy(DstChunk.ColumnPtr(Col) + static_cast<std::size_t>(DstRow) * Sz,
+                    SrcChunk.ColumnPtr(Col) + static_cast<std::size_t>(Slot.Row) * Sz, Sz);
+        DstChunk.LastWriteFrames[Col] = CurrentFrame;
+    }
+
+    RemoveRowSwapBack(Arch, Slot.ChunkIndex, Slot.Row);
+    Slot.ChunkIndex = DstChunkIdx;
+    Slot.Row        = DstRow;
+    ++WriteVersion;
     return true;
 }
 
-FPartitionGroupId FArchetypeStorage::GetEntityPartitionGroup(FEntity Entity) const noexcept
+FChunkGroupId CArchetypeStorage::GetEntityChunkGroup(FEntity Entity) const noexcept
 {
-    if (!IsAlive(Entity))
-    {
-        return KGlobalPartitionGroup;
-    }
-    return EntitySlots[Entity.Index].PartitionGroup;
+    if (!IsAlive(Entity)) { return KGlobalChunkGroup; }
+    const FEntitySlot& Slot = EntitySlots[Entity.Index];
+    return Archetypes[Slot.ArchetypeId]->Chunks[Slot.ChunkIndex]->ChunkGroup;
 }
 
-void FArchetypeStorage::SetPartitionGroupActive(FPartitionGroupId PartitionGroup, bool bActive)
+void CArchetypeStorage::SetChunkGroupActive(FChunkGroupId ChunkGroup, bool bActive)
 {
-    if (bActive)
+    if (bActive) { InactiveGroups.erase(ChunkGroup); }
+    else         { InactiveGroups.insert(ChunkGroup); }
+
+    for (auto& Arch : Archetypes)
     {
-        InactivePartitionGroups.erase(PartitionGroup);
-    }
-    else
-    {
-        InactivePartitionGroups.insert(PartitionGroup);
-    }
-}
-
-bool FArchetypeStorage::IsPartitionGroupActive(FPartitionGroupId PartitionGroup) const noexcept
-{
-    return InactivePartitionGroups.find(PartitionGroup) == InactivePartitionGroups.end();
-}
-
-std::size_t FArchetypeStorage::DestroyPartitionGroup(FPartitionGroupId PartitionGroup)
-{
-    std::size_t Destroyed = 0;
-
-    for (std::unique_ptr<FArchetype>& ArchPtr : Archetypes)
-    {
-        FArchetype& Arch = *ArchPtr;
-        std::size_t WriteIdx = 0;
-
-        for (std::size_t ReadIdx = 0; ReadIdx < Arch.Chunks.size(); ++ReadIdx)
+        for (auto& Ch : Arch->Chunks)
         {
-            FChunk& Chunk        = *Arch.Chunks[ReadIdx];
-            FChunkHeader* Header = Chunk.Header();
-
-            if (Header->PartitionGroup == PartitionGroup)
+            if (Ch->ChunkGroup == ChunkGroup)
             {
-                const FEntity* Entities = ChunkEntities(Chunk, Arch);
-                for (std::uint32_t Row = 0; Row < Header->Count; ++Row)
-                {
-                    const std::uint32_t SlotIdx = Entities[Row].Index;
-                    FEntityLocation& Loc        = EntitySlots[SlotIdx];
-                    Loc.bAlive         = false;
-                    Loc.ArchetypeId    = KNoArchetype;
-                    Loc.PartitionGroup = KGlobalPartitionGroup;
-                    ++Loc.Generation;
-                    if (Loc.Generation == 0)
-                    {
-                        Loc.Generation = 1;
-                    }
-                    FreeSlots.push_back(SlotIdx);
-                    ++Destroyed;
-                }
+                Ch->bActive = bActive;
+            }
+        }
+    }
+    ++WriteVersion;
+}
+
+bool CArchetypeStorage::IsChunkGroupActive(FChunkGroupId ChunkGroup) const noexcept
+{
+    return InactiveGroups.find(ChunkGroup) == InactiveGroups.end();
+}
+
+std::size_t CArchetypeStorage::DestroyChunkGroup(FChunkGroupId ChunkGroup)
+{
+    std::size_t       Destroyed = 0;
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+
+    for (auto& Arch : Archetypes)
+    {
+        std::size_t Idx = 0;
+        while (Idx < Arch->Chunks.size())
+        {
+            FChunk& Ch = *Arch->Chunks[Idx];
+            if (Ch.ChunkGroup != ChunkGroup)
+            {
+                ++Idx;
                 continue;
             }
-
-            if (WriteIdx != ReadIdx)
+            const auto* EntArr = reinterpret_cast<const FEntity*>(Ch.Memory + DataStart);
+            for (std::uint32_t R = 0; R < Ch.Count; ++R)
             {
-                Arch.Chunks[WriteIdx] = std::move(Arch.Chunks[ReadIdx]);
-                FChunk& Relocated = *Arch.Chunks[WriteIdx];
-                const std::uint32_t Count = Relocated.Header()->Count;
-                const FEntity* Entities = ChunkEntities(Relocated, Arch);
-                for (std::uint32_t Row = 0; Row < Count; ++Row)
+                const FEntity E = EntArr[R];
+                EmitEntityDestroyEvents(*Arch, E, ChunkGroup);
+                FEntitySlot& Slot = EntitySlots[E.Index];
+                Slot.bAlive = false;
+                ++Slot.Generation;
+                if (Slot.Generation == 0) { Slot.Generation = 1; }
+                FreeEntityIndices.push_back(E.Index);
+                ++Destroyed;
+            }
+
+            const std::size_t LastIdx = Arch->Chunks.size() - 1u;
+            if (Idx != LastIdx)
+            {
+                Arch->Chunks[Idx] = std::move(Arch->Chunks[LastIdx]);
+                FChunk& Moved     = *Arch->Chunks[Idx];
+                const auto* MEnts = reinterpret_cast<const FEntity*>(Moved.Memory + DataStart);
+                for (std::uint32_t R = 0; R < Moved.Count; ++R)
                 {
-                    EntitySlots[Entities[Row].Index].ChunkIndex = static_cast<std::uint32_t>(WriteIdx);
+                    EntitySlots[MEnts[R].Index].ChunkIndex = Idx;
                 }
             }
-            ++WriteIdx;
+            Arch->Chunks.pop_back();
+            --TotalChunkCount;
         }
-        Arch.Chunks.resize(WriteIdx);
+        Arch->NonFullChunksByGroup.erase(ChunkGroup);
+        // Rebuild remaining non-full indices after swap-back compaction for this archetype.
+        for (auto& [Grp, List] : Arch->NonFullChunksByGroup)
+        {
+            List.clear();
+        }
+        for (std::size_t C = 0; C < Arch->Chunks.size(); ++C)
+        {
+            if (Arch->Chunks[C]->Count < Arch->Chunks[C]->Capacity)
+            {
+                Arch->NonFullChunksByGroup[Arch->Chunks[C]->ChunkGroup].push_back(C);
+            }
+        }
     }
 
-    InactivePartitionGroups.erase(PartitionGroup);
-    LiveEntityCount -= Destroyed;
+    InactiveGroups.erase(ChunkGroup);
+    if (Destroyed > 0)
+    {
+        LiveEntityCount -= Destroyed;
+        ++WriteVersion;
+    }
     return Destroyed;
 }
 
-std::size_t FArchetypeStorage::GetPartitionGroupEntityCount(FPartitionGroupId PartitionGroup) const noexcept
+std::size_t CArchetypeStorage::GetChunkGroupEntityCount(FChunkGroupId ChunkGroup) const noexcept
 {
-    std::size_t Count = 0;
-    for (const std::unique_ptr<FArchetype>& Arch : Archetypes)
+    std::size_t Total = 0;
+    for (const auto& Arch : Archetypes)
     {
-        for (const std::unique_ptr<FChunk>& Chunk : Arch->Chunks)
+        for (const auto& Ch : Arch->Chunks)
         {
-            const FChunkHeader* Header = Chunk->Header();
-            if (Header->PartitionGroup == PartitionGroup)
+            if (Ch->ChunkGroup == ChunkGroup)
             {
-                Count += Header->Count;
+                Total += Ch->Count;
             }
         }
     }
-    return Count;
+    return Total;
 }
 
-bool FArchetypeStorage::ArchetypeMatches(const FArchetype& Archetype, const FQueryKey& Key) noexcept
+bool CArchetypeStorage::SetSingleton(const FComponentTypeDesc& Desc, const void* Data)
 {
-    for (const void* TypeId : Key.WithAll)
+    if (Desc.TypeId == nullptr || Desc.Size == 0 || Data == nullptr)
     {
-        if (FindTypeIndex(Archetype, TypeId) >= Archetype.Types.size())
-        {
-            return false;
-        }
+        return false;
     }
-    for (const void* TypeId : Key.WithNone)
+    if (!RegisterComponent(Desc))
     {
-        if (FindTypeIndex(Archetype, TypeId) < Archetype.Types.size())
-        {
-            return false;
-        }
+        return false;
     }
-    if (!Key.WithAny.empty())
-    {
-        bool bMatchedAny = false;
-        for (const void* TypeId : Key.WithAny)
-        {
-            if (FindTypeIndex(Archetype, TypeId) < Archetype.Types.size())
-            {
-                bMatchedAny = true;
-                break;
-            }
-        }
-        if (!bMatchedAny)
-        {
-            return false;
-        }
-    }
+    FSingletonEntry& Entry = Singletons[Desc.TypeId];
+    Entry.Size             = Desc.Size;
+    Entry.Alignment        = (Desc.Alignment == 0u) ? 1u : Desc.Alignment;
+    Entry.Bytes.resize(Desc.Size);
+    std::memcpy(Entry.Bytes.data(), Data, Desc.Size);
+    ++WriteVersion;
     return true;
 }
 
-void FArchetypeStorage::InvalidateQueryCache()
+bool CArchetypeStorage::RemoveSingleton(const void* TypeId)
 {
-    QueryCache.clear();
+    if (TypeId == nullptr) { return false; }
+    const bool bErased = Singletons.erase(TypeId) > 0;
+    if (bErased) { ++WriteVersion; }
+    return bErased;
 }
 
-void FArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc,
-    std::vector<FEntityChunkView>& OutChunks)
+bool CArchetypeStorage::HasSingleton(const void* TypeId) const noexcept
+{
+    return TypeId != nullptr && Singletons.find(TypeId) != Singletons.end();
+}
+
+void* CArchetypeStorage::GetSingleton(const void* TypeId) noexcept
+{
+    if (TypeId == nullptr) { return nullptr; }
+    auto It = Singletons.find(TypeId);
+    return (It != Singletons.end()) ? static_cast<void*>(It->second.Bytes.data()) : nullptr;
+}
+
+const void* CArchetypeStorage::GetSingletonConst(const void* TypeId) const noexcept
+{
+    if (TypeId == nullptr) { return nullptr; }
+    const auto It = Singletons.find(TypeId);
+    return (It != Singletons.end()) ? static_cast<const void*>(It->second.Bytes.data()) : nullptr;
+}
+
+std::size_t CArchetypeStorage::ReadLifecycleEvents(std::uint64_t& InOutCursor,
+    std::vector<FEcsLifecycleEvent>& OutEvents,
+    const void* FilterComponentTypeId,
+    bool* OutOverflowed) const
+{
+    return LifecycleRing.ReadSince(InOutCursor, OutEvents, FilterComponentTypeId, OutOverflowed);
+}
+
+void CArchetypeStorage::MatchArchetypes(const FEntityQueryDesc& Desc, std::vector<std::uint32_t>& OutIds) const
+{
+    OutIds.clear();
+    for (const auto& Arch : Archetypes)
+    {
+        if (Arch->Chunks.empty()) { continue; }
+
+        bool bMatch = true;
+        for (const void* T : Desc.WithAll)
+        {
+            if (!Arch->HasType(T)) { bMatch = false; break; }
+        }
+        if (!bMatch) { continue; }
+
+        for (const void* T : Desc.WithNone)
+        {
+            if (Arch->HasType(T)) { bMatch = false; break; }
+        }
+        if (!bMatch) { continue; }
+
+        if (!Desc.WithAny.empty())
+        {
+            bool bAny = false;
+            for (const void* T : Desc.WithAny)
+            {
+                if (Arch->HasType(T)) { bAny = true; break; }
+            }
+            if (!bAny) { continue; }
+        }
+
+        OutIds.push_back(Arch->Id);
+    }
+}
+
+void CArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc, std::vector<FEntityChunkView>& OutChunks)
 {
     OutChunks.clear();
+    std::vector<std::uint32_t> Matched;
+    MatchArchetypes(Desc, Matched);
 
-    FQueryKey Key;
-    Key.WithAll  = CanonicalizeTypes(Desc.WithAll);
-    Key.WithNone = CanonicalizeTypes(Desc.WithNone);
-    Key.WithAny  = CanonicalizeTypes(Desc.WithAny);
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
 
-    auto Cached = QueryCache.find(Key);
-    if (Cached == QueryCache.end())
-    {
-        std::vector<std::uint32_t> MatchedIds;
-        for (const std::unique_ptr<FArchetype>& Arch : Archetypes)
-        {
-            if (ArchetypeMatches(*Arch, Key))
-            {
-                MatchedIds.push_back(Arch->Id);
-            }
-        }
-        Cached = QueryCache.emplace(std::move(Key), std::move(MatchedIds)).first;
-    }
-
-    for (const std::uint32_t ArchId : Cached->second)
+    for (const std::uint32_t ArchId : Matched)
     {
         FArchetype& Arch = *Archetypes[ArchId];
-        for (std::unique_ptr<FChunk>& ChunkPtr : Arch.Chunks)
+        for (auto& Ch : Arch.Chunks)
         {
-            FChunk& Chunk        = *ChunkPtr;
-            FChunkHeader* Header = Chunk.Header();
-            if (Header->Count == 0)
-            {
-                continue;
-            }
-            if (Desc.bFilterPartitionGroup && Header->PartitionGroup != Desc.PartitionGroup)
-            {
-                continue;
-            }
-            const bool bActive = IsPartitionGroupActive(Header->PartitionGroup);
-            if (!Desc.bIncludeInactive && !bActive)
-            {
-                continue;
-            }
+            if (Ch->Count == 0) { continue; }
+            if (!Desc.bIncludeInactive && !Ch->bActive) { continue; }
+            if (Desc.bFilterPartitionGroup && Ch->ChunkGroup != Desc.PartitionGroup) { continue; }
 
             bool bChangedOk = true;
-            for (const FChangeFilterDesc& Filter : Desc.ChangedFilters)
+            for (const FChangeFilterDesc& Cf : Desc.ChangedFilters)
             {
-                const std::size_t Col = FindTypeIndex(Arch, Filter.TypeId);
-                if (Col >= Arch.Types.size() || Header->LastWriteFrames[Col] <= Filter.SinceFrame)
+                const std::size_t Col = Arch.FindColumn(Cf.TypeId);
+                if (Col == static_cast<std::size_t>(-1) || Ch->LastWriteFrames[Col] <= Cf.SinceFrame)
                 {
                     bChangedOk = false;
                     break;
                 }
             }
-            if (!bChangedOk)
-            {
-                continue;
-            }
+            if (!bChangedOk) { continue; }
 
-            for (const void* WriteTypeId : Desc.WriteTypes)
+            for (const void* Wt : Desc.WriteTypes)
             {
-                const std::size_t Col = FindTypeIndex(Arch, WriteTypeId);
-                if (Col < Arch.Types.size())
+                const std::size_t Col = Arch.FindColumn(Wt);
+                if (Col != static_cast<std::size_t>(-1))
                 {
-                    Header->LastWriteFrames[Col] = WriteVersion;
+                    Ch->LastWriteFrames[Col] = CurrentFrame;
                 }
             }
 
             FEntityChunkView View{};
-            View.ChunkHandle     = &Chunk;
-            View.Entities        = ChunkEntities(Chunk, Arch);
-            View.EntityCount     = Header->Count;
+            View.ChunkHandle     = Ch->Memory;
+            View.Entities        = reinterpret_cast<const FEntity*>(Ch->Memory + DataStart);
+            View.EntityCount     = Ch->Count;
             View.ArchetypeId     = Arch.Id;
-            View.PartitionGroup  = Header->PartitionGroup;
-            View.bActive         = bActive;
-            View.GetColumnDataFn = &FArchetypeStorage::GetColumnDataCallback;
+            View.PartitionGroup  = Ch->ChunkGroup;
+            View.bActive         = Ch->bActive;
+            View.GetColumnDataFn = &CArchetypeStorage::GetColumnDataStatic;
+            OutChunks.push_back(View);
+        }
+    }
+    if (!Desc.WriteTypes.empty() && !OutChunks.empty())
+    {
+        ++WriteVersion;
+    }
+}
+
+void CArchetypeStorage::QueryChunksConst(const FEntityQueryDesc& Desc, std::vector<FEntityChunkView>& OutChunks) const
+{
+    OutChunks.clear();
+    std::vector<std::uint32_t> Matched;
+    MatchArchetypes(Desc, Matched);
+
+    const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+
+    for (const std::uint32_t ArchId : Matched)
+    {
+        const FArchetype& Arch = *Archetypes[ArchId];
+        for (const auto& Ch : Arch.Chunks)
+        {
+            if (Ch->Count == 0) { continue; }
+            if (!Desc.bIncludeInactive && !Ch->bActive) { continue; }
+            if (Desc.bFilterPartitionGroup && Ch->ChunkGroup != Desc.PartitionGroup) { continue; }
+
+            bool bChangedOk = true;
+            for (const FChangeFilterDesc& Cf : Desc.ChangedFilters)
+            {
+                const std::size_t Col = Arch.FindColumn(Cf.TypeId);
+                if (Col == static_cast<std::size_t>(-1) || Ch->LastWriteFrames[Col] <= Cf.SinceFrame)
+                {
+                    bChangedOk = false;
+                    break;
+                }
+            }
+            if (!bChangedOk) { continue; }
+
+            FEntityChunkView View{};
+            View.ChunkHandle     = Ch->Memory;
+            View.Entities        = reinterpret_cast<const FEntity*>(Ch->Memory + DataStart);
+            View.EntityCount     = Ch->Count;
+            View.ArchetypeId     = Arch.Id;
+            View.PartitionGroup  = Ch->ChunkGroup;
+            View.bActive         = Ch->bActive;
+            View.GetColumnDataFn = &CArchetypeStorage::GetColumnDataStatic;
             OutChunks.push_back(View);
         }
     }
 }
 
-} // namespace Maho::Detail
+void* CArchetypeStorage::GetColumnDataStatic(const void* ChunkHandle, const void* TypeId) noexcept
+{
+    if (ChunkHandle == nullptr || TypeId == nullptr) { return nullptr; }
+    const auto* Header = static_cast<const FChunkHeader*>(ChunkHandle);
+    if (Header->Archetype == nullptr || Header->Chunk == nullptr) { return nullptr; }
+    const std::size_t Col = Header->Archetype->FindColumn(TypeId);
+    if (Col == static_cast<std::size_t>(-1) || Header->Archetype->Sizes[Col] == 0)
+    {
+        return nullptr;
+    }
+    return Header->Chunk->ColumnPtr(Col);
+}
+
+} // namespace Maho::EcsDetail

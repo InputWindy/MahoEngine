@@ -1,5 +1,4 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
+// Copyright (c) 2026 Maho Engine contributors.
 #include <Core/Diagnostics/Fatal.h>
 #include <Core/Module/Module.h>
 #include <SpatialAccel/ISpatialAccel.h>
@@ -10,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace
@@ -21,12 +19,12 @@ class FSpatialAccelModule final : public Maho::IModule, public Maho::ISpatialAcc
 public:
     bool Startup(Maho::FModuleContext& Context) override
     {
-        bAccepting.store(true, std::memory_order_release);
         if (!Context.Services.Register<Maho::ISpatialAccelService>(static_cast<Maho::ISpatialAccelService*>(this)))
         {
             Maho::ReportError("SpatialAccel: failed to register ISpatialAccelService");
             return false;
         }
+        bAccepting.store(true, std::memory_order_release);
         return true;
     }
 
@@ -37,61 +35,67 @@ public:
 
     void Shutdown(Maho::FModuleContext& Context) override
     {
-        Context.Services.Unregister<Maho::ISpatialAccelService>(static_cast<Maho::ISpatialAccelService*>(this));
-        std::lock_guard Lock(Mutex);
-        Trees.clear();
-        NextId = 0;
+        try
+        {
+            bAccepting.store(false, std::memory_order_release);
+            Context.Services.Unregister<Maho::ISpatialAccelService>(static_cast<Maho::ISpatialAccelService*>(this));
+            std::lock_guard Lock(Mutex);
+            Indices.clear();
+            IndexCount.store(0, std::memory_order_release);
+            NextId = 0;
+        }
+        catch (...)
+        {
+            Maho::ReportError("SpatialAccel: unexpected exception during Shutdown");
+        }
     }
 
-    [[nodiscard]] Maho::ISpatialTree* CreateTree(Maho::ESpaceDimType Dimension,
-        const Maho::FSpatialFatAabbConfig& Config, std::string_view Name) override
+    [[nodiscard]] Maho::ISpatialIndex* CreateIndex(const Maho::FSpatialIndexDesc& Desc) override
     {
-        if (!bAccepting.load(std::memory_order_acquire))
-        {
-            return nullptr;
-        }
+        if (!bAccepting.load(std::memory_order_acquire)) { return nullptr; }
         std::lock_guard Lock(Mutex);
-        if (!bAccepting.load(std::memory_order_acquire))
+        if (!bAccepting.load(std::memory_order_acquire)) { return nullptr; }
+
+        std::string IdxName(Desc.Name);
+        if (IdxName.empty())
         {
-            return nullptr;
+            IdxName = "SpatialIndex#" + std::to_string(NextId++);
         }
-        std::string TreeName(Name);
-        if (TreeName.empty())
-        {
-            TreeName = "SpatialTree#" + std::to_string(NextId++);
-        }
-        auto Tree = std::make_unique<Maho::SpatialDetail::CDynamicFatAabbTree>(Dimension, Config, std::move(TreeName));
-        Maho::ISpatialTree* Handle = Tree.get();
-        Trees.push_back(std::move(Tree));
+
+        auto Index = std::make_unique<Maho::SpatialDetail::CDynamicFatAabbTree>(Desc, std::move(IdxName));
+        Maho::ISpatialIndex* Handle = Index.get();
+        Indices.push_back(std::move(Index));
+        IndexCount.store(Indices.size(), std::memory_order_release);
         return Handle;
     }
 
-    bool DestroyTree(Maho::ISpatialTree* Tree) override
+    bool DestroyIndex(Maho::ISpatialIndex* Index) override
     {
-        if (Tree == nullptr) { return false; }
+        if (Index == nullptr) { return false; }
         std::lock_guard Lock(Mutex);
-        for (auto It = Trees.begin(); It != Trees.end(); ++It)
+        for (auto It = Indices.begin(); It != Indices.end(); ++It)
         {
-            if (It->get() == Tree)
+            if (It->get() == Index)
             {
-                Trees.erase(It);
+                Indices.erase(It);
+                IndexCount.store(Indices.size(), std::memory_order_release);
                 return true;
             }
         }
         return false;
     }
 
-    [[nodiscard]] std::size_t GetTreeCount() const noexcept override
+    [[nodiscard]] std::size_t GetIndexCount() const noexcept override
     {
-        std::lock_guard Lock(Mutex);
-        return Trees.size();
+        return IndexCount.load(std::memory_order_acquire);
     }
 
 private:
-    mutable std::mutex                                                  Mutex;
-    std::atomic<bool>                                                   bAccepting{ false };
-    std::vector<std::unique_ptr<Maho::SpatialDetail::CDynamicFatAabbTree>> Trees;
-    std::size_t                                                         NextId = 0;
+    mutable std::mutex                                                    Mutex;
+    std::atomic<bool>                                                     bAccepting{ false };
+    std::atomic<std::size_t>                                              IndexCount{ 0 };
+    std::vector<std::unique_ptr<Maho::SpatialDetail::CDynamicFatAabbTree>> Indices;
+    std::size_t                                                           NextId = 0;
 };
 
 } // namespace

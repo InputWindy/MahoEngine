@@ -1,9 +1,7 @@
 // Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
-/// @brief Zero-macro C++20 fluent query builder for `IECSRegistry`, integrated with `Runtime/Async`
-///        (`FTaskSystem::ParallelFor` + automatic component `LedgerToken` RAW/WAW/WAR derivation)
-///        and chunk-level partition/active filtering.
+/// @brief Zero-macro C++20 fluent query builder for `IECSRegistry`, integrated with `Runtime/Async`.
 #pragma once
 
 #include <ECS/IECS.h>
@@ -26,44 +24,48 @@ namespace Detail
 {
 
 template <typename Fn>
-struct TCallableTraits : TCallableTraits<decltype(&Fn::operator())>
-{
-};
+struct TCallableTraits : TCallableTraits<decltype(&Fn::operator())> {};
 
 template <typename R, typename... A>
 struct TCallableTraits<R (*)(A...)>
 {
     using FArgs = std::tuple<A...>;
+    static constexpr bool bIsConstCallable = true;
 };
 
 template <typename R, typename... A>
 struct TCallableTraits<R(A...)>
 {
     using FArgs = std::tuple<A...>;
+    static constexpr bool bIsConstCallable = true;
 };
 
 template <typename C, typename R, typename... A>
 struct TCallableTraits<R (C::*)(A...)>
 {
     using FArgs = std::tuple<A...>;
+    static constexpr bool bIsConstCallable = false;
 };
 
 template <typename C, typename R, typename... A>
 struct TCallableTraits<R (C::*)(A...) const>
 {
     using FArgs = std::tuple<A...>;
+    static constexpr bool bIsConstCallable = true;
 };
 
 template <typename C, typename R, typename... A>
 struct TCallableTraits<R (C::*)(A...) noexcept>
 {
     using FArgs = std::tuple<A...>;
+    static constexpr bool bIsConstCallable = false;
 };
 
 template <typename C, typename R, typename... A>
 struct TCallableTraits<R (C::*)(A...) const noexcept>
 {
     using FArgs = std::tuple<A...>;
+    static constexpr bool bIsConstCallable = true;
 };
 
 template <typename TArg>
@@ -90,10 +92,7 @@ struct TArgResolver
 
     [[nodiscard]] static FColumn ResolveColumn(const FEntityChunkView& Chunk) noexcept
     {
-        if constexpr (bIsEntity)
-        {
-            return Chunk.Entities;
-        }
+        if constexpr (bIsEntity) { return Chunk.Entities; }
         else
         {
             void* Address = (Chunk.GetColumnDataFn != nullptr)
@@ -171,7 +170,6 @@ struct TAccessResolver<TRead<T>>
     {
         return Chunk.template ReadColumn<T>();
     }
-
     static void Append(std::vector<const void*>& InOutAll, std::vector<const void*>&)
     {
         PushUnique(InOutAll, TypeToken<T>());
@@ -185,7 +183,6 @@ struct TAccessResolver<TWrite<T>>
     {
         return Chunk.template WriteColumn<T>();
     }
-
     static void Append(std::vector<const void*>& InOutAll, std::vector<const void*>& InOutWrite)
     {
         PushUnique(InOutAll, TypeToken<T>());
@@ -194,7 +191,7 @@ struct TAccessResolver<TWrite<T>>
 };
 
 template <typename Fn, typename... TAccesses>
-void InvokeChunkWithSpans(Fn& Callable, const FEntityChunkView& Chunk)
+void InvokeChunkWithSpans(const Fn& Callable, const FEntityChunkView& Chunk)
 {
     Callable(Chunk, TAccessResolver<TAccesses>::MakeSpan(Chunk)...);
 }
@@ -205,19 +202,10 @@ inline void DeclareComponentClaims(FTaskBuilder& Builder, IECSRegistry& Registry
     for (const void* TypeId : AllTypes)
     {
         std::uint8_t* Token = Registry.GetOrCreateComponentLedgerTokenRaw(TypeId);
-        if (Token == nullptr)
-        {
-            continue;
-        }
+        if (Token == nullptr) { continue; }
         const bool bWritten = std::find(WriteTypes.begin(), WriteTypes.end(), TypeId) != WriteTypes.end();
-        if (bWritten)
-        {
-            (void)Builder.Write(*Token);
-        }
-        else
-        {
-            (void)Builder.Read(*Token);
-        }
+        if (bWritten) { (void)Builder.Write(*Token); }
+        else          { (void)Builder.Read(*Token); }
     }
 }
 
@@ -227,9 +215,10 @@ class FEntityQueryBuilder
 {
 public:
     explicit FEntityQueryBuilder(IECSRegistry& InRegistry) noexcept
-        : Registry(&InRegistry)
-    {
-    }
+        : Registry(&InRegistry), ConstRegistry(&InRegistry) {}
+
+    explicit FEntityQueryBuilder(const IECSRegistry& InRegistry) noexcept
+        : Registry(nullptr), ConstRegistry(&InRegistry) {}
 
     template <CComponent... Ts>
     FEntityQueryBuilder& WithAll()
@@ -260,15 +249,13 @@ public:
         return *this;
     }
 
-    /// @brief Restricts query to chunks belonging to a specific partition group.
-    FEntityQueryBuilder& WithPartitionGroup(FPartitionGroupId Group) noexcept
+    FEntityQueryBuilder& WithPartitionGroup(FChunkGroupId Group) noexcept
     {
         bFilterPartitionGroup = true;
         PartitionGroup        = Group;
         return *this;
     }
 
-    /// @brief Includes inactive (deactivated cell) chunks that are skipped by default.
     FEntityQueryBuilder& WithInactive(bool bInclude = true) noexcept
     {
         bIncludeInactive = bInclude;
@@ -287,10 +274,7 @@ public:
         std::vector<FEntityChunkView> Chunks;
         CollectChunks(Chunks);
         std::size_t Total = 0;
-        for (const FEntityChunkView& Chunk : Chunks)
-        {
-            Total += Chunk.EntityCount;
-        }
+        for (const FEntityChunkView& Chunk : Chunks) { Total += Chunk.EntityCount; }
         return Total;
     }
 
@@ -305,14 +289,13 @@ public:
     void ForEach(Fn&& Body) const
     {
         using FArgs = typename Detail::TCallableTraits<std::remove_cvref_t<Fn>>::FArgs;
-
         std::vector<const void*> AllTypes     = WithAllTypes;
         std::vector<const void*> WrittenTypes = WriteTypes;
         Detail::AppendReflectedSignature(static_cast<FArgs*>(nullptr), AllTypes, WrittenTypes);
+        if (Registry == nullptr && !WrittenTypes.empty()) { return; }
 
         std::vector<FEntityChunkView> Chunks;
         CollectChunks(AllTypes, WrittenTypes, Chunks);
-
         auto Callable = std::forward<Fn>(Body);
         for (const FEntityChunkView& Chunk : Chunks)
         {
@@ -323,20 +306,21 @@ public:
     template <typename Fn>
     FTaskHandle ScheduleParallel(FTaskSystem& Tasks, std::string_view Name, Fn&& Body) const
     {
-        using FArgs = typename Detail::TCallableTraits<std::remove_cvref_t<Fn>>::FArgs;
+        using FDecayFn = std::remove_cvref_t<Fn>;
+        using FTraits  = Detail::TCallableTraits<FDecayFn>;
+        static_assert(FTraits::bIsConstCallable,
+            "ScheduleParallel requires a const-invocable functor (do not use `mutable` lambdas across worker threads)");
+        if (Registry == nullptr) { return KInvalidTaskHandle; }
 
         std::vector<const void*> AllTypes     = WithAllTypes;
         std::vector<const void*> WrittenTypes = WriteTypes;
-        Detail::AppendReflectedSignature(static_cast<FArgs*>(nullptr), AllTypes, WrittenTypes);
+        Detail::AppendReflectedSignature(static_cast<typename FTraits::FArgs*>(nullptr), AllTypes, WrittenTypes);
 
         auto Chunks = std::make_shared<std::vector<FEntityChunkView>>();
         CollectChunks(AllTypes, WrittenTypes, *Chunks);
-        if (Chunks->empty())
-        {
-            return KInvalidTaskHandle;
-        }
+        if (Chunks->empty()) { return KInvalidTaskHandle; }
 
-        auto SharedBody = std::make_shared<std::remove_cvref_t<Fn>>(std::forward<Fn>(Body));
+        auto SharedBody = std::make_shared<const FDecayFn>(std::forward<Fn>(Body));
         IECSRegistry* const RegistryPtr = Registry;
 
         return Tasks.ParallelFor(Name, Chunks->size(), 1,
@@ -356,8 +340,11 @@ public:
     template <typename... TAccesses, typename Fn>
     FTaskHandle ScheduleChunk(FTaskSystem& Tasks, std::string_view Name, Fn&& Body) const
     {
-        static_assert(sizeof...(TAccesses) > 0,
-            "ScheduleChunk<TAccesses...> needs at least one TRead<T> / TWrite<T>");
+        static_assert(sizeof...(TAccesses) > 0, "ScheduleChunk<TAccesses...> needs at least one TRead/TWrite");
+        using FDecayFn = std::remove_cvref_t<Fn>;
+        static_assert(Detail::TCallableTraits<FDecayFn>::bIsConstCallable,
+            "ScheduleChunk requires a const-invocable functor");
+        if (Registry == nullptr) { return KInvalidTaskHandle; }
 
         std::vector<const void*> AllTypes     = WithAllTypes;
         std::vector<const void*> WrittenTypes = WriteTypes;
@@ -365,12 +352,9 @@ public:
 
         auto Chunks = std::make_shared<std::vector<FEntityChunkView>>();
         CollectChunks(AllTypes, WrittenTypes, *Chunks);
-        if (Chunks->empty())
-        {
-            return KInvalidTaskHandle;
-        }
+        if (Chunks->empty()) { return KInvalidTaskHandle; }
 
-        auto SharedBody = std::make_shared<std::remove_cvref_t<Fn>>(std::forward<Fn>(Body));
+        auto SharedBody = std::make_shared<const FDecayFn>(std::forward<Fn>(Body));
         IECSRegistry* const RegistryPtr = Registry;
 
         return Tasks.ParallelFor(Name, Chunks->size(), 1,
@@ -381,8 +365,7 @@ public:
                 {
                     for (std::size_t Index = Begin; Index < End; ++Index)
                     {
-                        Detail::InvokeChunkWithSpans<std::remove_cvref_t<Fn>, TAccesses...>(
-                            *SharedBody, (*Chunks)[Index]);
+                        Detail::InvokeChunkWithSpans<FDecayFn, TAccesses...>(*SharedBody, (*Chunks)[Index]);
                     }
                 };
             });
@@ -409,10 +392,12 @@ private:
         Desc.PartitionGroup        = PartitionGroup;
         Desc.bIncludeInactive      = bIncludeInactive;
 
-        Registry->QueryChunksRaw(Desc, OutChunks);
+        if (Registry != nullptr)            { Registry->QueryChunksRaw(Desc, OutChunks); }
+        else if (ConstRegistry != nullptr)  { ConstRegistry->QueryChunksConstRaw(Desc, OutChunks); }
     }
 
-    IECSRegistry*              Registry = nullptr;
+    IECSRegistry*              Registry      = nullptr;
+    const IECSRegistry*        ConstRegistry = nullptr;
     std::vector<const void*>   WithAllTypes;
     std::vector<const void*>   WithNoneTypes;
     std::vector<const void*>   WithAnyTypes;
@@ -420,13 +405,11 @@ private:
     std::vector<const void*>   ChangedTypes;
     std::vector<std::uint64_t> ChangedSince;
     bool                       bFilterPartitionGroup = false;
-    FPartitionGroupId          PartitionGroup        = KGlobalPartitionGroup;
+    FChunkGroupId              PartitionGroup        = KGlobalChunkGroup;
     bool                       bIncludeInactive      = false;
 };
 
-inline FEntityQueryBuilder IECSRegistry::Query()
-{
-    return FEntityQueryBuilder(*this);
-}
+inline FEntityQueryBuilder IECSRegistry::Query() { return FEntityQueryBuilder(*this); }
+inline FEntityQueryBuilder IECSRegistry::Query() const { return FEntityQueryBuilder(*this); }
 
 } // namespace Maho

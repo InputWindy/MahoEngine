@@ -1,372 +1,262 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
+// Copyright (c) 2026 Maho Engine contributors.
 #include "StreamingStateMachine.h"
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
-#include <limits>
-#include <set>
+#include <unordered_set>
 
 namespace Maho::WorldPartitionDetail
 {
 namespace
 {
 
-constexpr double KNoSourceDistance = std::numeric_limits<double>::infinity();
-constexpr double KDegreesPerRadian = 57.295779513082320876798154814105;
-
-[[nodiscard]] double AxisDistance(double Value, double MinV, double MaxV) noexcept
+[[nodiscard]] double DistanceSqToCell(const FGridDesc& Grid, const FBox3d& Bounds, const FVec3d& Pos) noexcept
 {
-    if (Value < MinV) { return MinV - Value; }
-    if (Value > MaxV) { return Value - MaxV; }
-    return 0.0;
-}
-
-[[nodiscard]] double DistanceSqToCell(const FGridDesc& Grid, const FBox3d& Bounds, const FVec3d& Point) noexcept
-{
-    const double Dx = AxisDistance(Point.X, Bounds.Min.X, Bounds.Max.X);
-    const double Dy = AxisDistance(Point.Y, Bounds.Min.Y, Bounds.Max.Y);
-    const double Dz = AxisDistance(Point.Z, Bounds.Min.Z, Bounds.Max.Z);
-
     switch (Grid.AxisPlane)
     {
     case EPartitionAxisPlaneType::X_Strip:
+    {
+        const double Dx = (Pos.X < Bounds.Min.X) ? (Bounds.Min.X - Pos.X)
+            : ((Pos.X > Bounds.Max.X) ? (Pos.X - Bounds.Max.X) : 0.0);
         return Dx * Dx;
+    }
     case EPartitionAxisPlaneType::XY_2D:
     case EPartitionAxisPlaneType::XY_Horizontal:
+    {
+        const double Dx = (Pos.X < Bounds.Min.X) ? (Bounds.Min.X - Pos.X)
+            : ((Pos.X > Bounds.Max.X) ? (Pos.X - Bounds.Max.X) : 0.0);
+        const double Dy = (Pos.Y < Bounds.Min.Y) ? (Bounds.Min.Y - Pos.Y)
+            : ((Pos.Y > Bounds.Max.Y) ? (Pos.Y - Bounds.Max.Y) : 0.0);
         return Dx * Dx + Dy * Dy;
+    }
     case EPartitionAxisPlaneType::XZ_Horizontal:
+    {
+        const double Dx = (Pos.X < Bounds.Min.X) ? (Bounds.Min.X - Pos.X)
+            : ((Pos.X > Bounds.Max.X) ? (Pos.X - Bounds.Max.X) : 0.0);
+        const double Dz = (Pos.Z < Bounds.Min.Z) ? (Bounds.Min.Z - Pos.Z)
+            : ((Pos.Z > Bounds.Max.Z) ? (Pos.Z - Bounds.Max.Z) : 0.0);
         return Dx * Dx + Dz * Dz;
+    }
     case EPartitionAxisPlaneType::XY_Floor:
     case EPartitionAxisPlaneType::XYZ_Volume:
-        return Dx * Dx + Dy * Dy + Dz * Dz;
+        return Bounds.DistanceSqTo(Pos);
     }
-    return Dx * Dx + Dy * Dy + Dz * Dz;
+    return Bounds.DistanceSqTo(Pos);
 }
 
-[[nodiscard]] double NormalizeDegrees(double Degrees) noexcept
+[[nodiscard]] bool SectorCoversCell(const FGridDesc& Grid, const FBox3d& Bounds,
+    const FVec3d& SourceLoc, double SectorAngleDeg, double FacingYawDeg) noexcept
 {
-    double Wrapped = std::fmod(Degrees, 360.0);
-    if (Wrapped > 180.0)       { Wrapped -= 360.0; }
-    else if (Wrapped <= -180.0) { Wrapped += 360.0; }
-    return Wrapped;
-}
-
-[[nodiscard]] bool SectorCoversCell(const FGridDesc& Grid, const FStreamingSourceDesc& Source,
-    const FVec3d& EffectiveLoc, const FBox3d& Bounds, double DistanceSq) noexcept
-{
-    if (!(DistanceSq > 0.0) || !(Source.SectorAngleDegrees < 180.0))
+    if (!std::isfinite(SectorAngleDeg) || SectorAngleDeg >= 360.0)
     {
         return true;
     }
-    const double HalfAngle = std::max(Source.SectorAngleDegrees, 0.0) * 0.5;
-    const FVec3d Center    = Bounds.Center();
+    if (SectorAngleDeg <= 0.0)
+    {
+        return false;
+    }
 
-    double Du = 0.0;
-    double Dv = 0.0;
+    // Closest point on cell bounds to source (never culls large cells overlapping the sector).
+    const FVec3d Closest{
+        std::clamp(SourceLoc.X, Bounds.Min.X, Bounds.Max.X),
+        std::clamp(SourceLoc.Y, Bounds.Min.Y, Bounds.Max.Y),
+        std::clamp(SourceLoc.Z, Bounds.Min.Z, Bounds.Max.Z)
+    };
+
+    double Dx = Closest.X - SourceLoc.X;
+    double Dy = 0.0;
     if (Grid.AxisPlane == EPartitionAxisPlaneType::XZ_Horizontal)
     {
-        Du = Center.X - EffectiveLoc.X;
-        Dv = Center.Z - EffectiveLoc.Z;
+        Dy = Closest.Z - SourceLoc.Z;
+    }
+    else if (Grid.AxisPlane == EPartitionAxisPlaneType::X_Strip)
+    {
+        Dy = 0.0;
     }
     else
     {
-        Du = Center.X - EffectiveLoc.X;
-        Dv = Center.Y - EffectiveLoc.Y;
+        Dy = Closest.Y - SourceLoc.Y;
     }
 
-    if (!(Du * Du + Dv * Dv > 0.0))
+    const double LenSq = Dx * Dx + Dy * Dy;
+    if (LenSq <= 1e-12)
     {
-        return true;
+        return true; // Source is inside/touching the cell.
     }
-    const double CellYaw = std::atan2(Dv, Du) * KDegreesPerRadian;
-    const double Delta   = NormalizeDegrees(CellYaw - Source.FacingYawDegrees);
-    return std::abs(Delta) <= HalfAngle;
+
+    const double YawRad    = FacingYawDeg * KDegToRadDouble;
+    const double FwdX      = std::cos(YawRad);
+    const double FwdY      = std::sin(YawRad);
+    const double InvLen    = 1.0 / std::sqrt(LenSq);
+    const double CosAngle  = (Dx * FwdX + Dy * FwdY) * InvLen;
+    const double HalfAngle = (SectorAngleDeg * 0.5) * KDegToRadDouble;
+    return CosAngle >= std::cos(HalfAngle) - 1e-9;
 }
 
-[[nodiscard]] bool BoxOverlapsCell(const FGridDesc& Grid, const FBox3d& CellBounds,
-    const FVec3d& Center, const FVec3d& HalfExtents, double ExtraMargin) noexcept
+[[nodiscard]] FBox3d SourceQueryBounds(const FGridDesc& Grid, const FStreamingSourceDesc& Source) noexcept
 {
-    const FVec3d E{
-        std::max(0.0, HalfExtents.X) + ExtraMargin,
-        std::max(0.0, HalfExtents.Y) + ExtraMargin,
-        std::max(0.0, HalfExtents.Z) + ExtraMargin
-    };
-    const FBox3d QueryBox{ Center - E, Center + E };
+    const FVec3d Loc = Source.Location + Source.Velocity * std::max(0.0, Source.LookAheadSeconds);
+    const double BaseRange = (Source.Radius > 0.0) ? Source.Radius : Grid.LoadingRange;
+    const double UnloadRange = UnloadRangeOf(BaseRange, Grid.UnloadHysteresisRatio);
 
-    switch (Grid.AxisPlane)
+    if (Source.ShapeType == EStreamingSourceShapeType::Box)
     {
-    case EPartitionAxisPlaneType::X_Strip:
-        return CellBounds.Min.X <= QueryBox.Max.X && CellBounds.Max.X >= QueryBox.Min.X;
-    case EPartitionAxisPlaneType::XY_2D:
-    case EPartitionAxisPlaneType::XY_Horizontal:
-        return CellBounds.Min.X <= QueryBox.Max.X && CellBounds.Max.X >= QueryBox.Min.X
-            && CellBounds.Min.Y <= QueryBox.Max.Y && CellBounds.Max.Y >= QueryBox.Min.Y;
-    case EPartitionAxisPlaneType::XZ_Horizontal:
-        return CellBounds.Min.X <= QueryBox.Max.X && CellBounds.Max.X >= QueryBox.Min.X
-            && CellBounds.Min.Z <= QueryBox.Max.Z && CellBounds.Max.Z >= QueryBox.Min.Z;
-    case EPartitionAxisPlaneType::XY_Floor:
-    case EPartitionAxisPlaneType::XYZ_Volume:
-        return CellBounds.Intersects(QueryBox);
-    }
-    return CellBounds.Intersects(QueryBox);
-}
-
-struct FNearestSourceInfo
-{
-    double NearestSq        = KNoSourceDistance;
-    double NearestInRangeSq = KNoSourceDistance;
-    bool   bInUnloadBand    = false;
-    bool   bWantsActivate   = true;
-
-    [[nodiscard]] double OfficialDistance() const noexcept
-    {
-        if (std::isfinite(NearestInRangeSq)) { return std::sqrt(NearestInRangeSq); }
-        return std::isfinite(NearestSq) ? std::sqrt(NearestSq) : KNoSourceDistance;
+        const double Extra = std::max(0.0, Grid.UnloadHysteresisRatio);
+        const double MarginX = std::max(std::abs(Source.BoxHalfExtents.X), Grid.CellSize) * Extra;
+        const double MarginY = std::max(std::abs(Source.BoxHalfExtents.Y), Grid.CellSize) * Extra;
+        const double BaseZ   = (Grid.CellSizeZ > 0.0) ? Grid.CellSizeZ : Grid.CellSize;
+        const double MarginZ = std::max(std::abs(Source.BoxHalfExtents.Z), BaseZ) * Extra;
+        const FVec3d Half{
+            std::abs(Source.BoxHalfExtents.X) + MarginX,
+            std::abs(Source.BoxHalfExtents.Y) + MarginY,
+            std::abs(Source.BoxHalfExtents.Z) + MarginZ
+        };
+        return FBox3d::FromCenterExtent(Loc, Half);
     }
 
-    [[nodiscard]] bool HasAnySource() const noexcept { return std::isfinite(NearestSq); }
-    [[nodiscard]] bool IsInRange() const noexcept { return std::isfinite(NearestInRangeSq); }
-};
-
-[[nodiscard]] FNearestSourceInfo QueryNearestSource(const FGridDesc& Grid, const FBox3d& Bounds,
-    std::span<const FStreamingSourceDesc> Sources, double DefaultRange, double HysteresisRatio) noexcept
-{
-    FNearestSourceInfo Info;
-    const double ExtraRatio = (HysteresisRatio > 0.0) ? HysteresisRatio : 0.0;
-
-    for (const FStreamingSourceDesc& Source : Sources)
-    {
-        const double LookAhead = (Source.LookAheadSeconds > 0.0 && Source.Velocity.IsFinite())
-            ? Source.LookAheadSeconds : 0.0;
-        const FVec3d EffectiveLoc = Source.Location + Source.Velocity * LookAhead;
-
-        const double DistSq = DistanceSqToCell(Grid, Bounds, EffectiveLoc);
-        if (Source.ShapeType == EStreamingSourceShapeType::Sector
-            && !SectorCoversCell(Grid, Source, EffectiveLoc, Bounds, DistSq))
-        {
-            continue;
-        }
-
-        Info.NearestSq = std::min(Info.NearestSq, DistSq);
-
-        if (Source.ShapeType == EStreamingSourceShapeType::Box)
-        {
-            const bool bInLoad = BoxOverlapsCell(Grid, Bounds, EffectiveLoc, Source.BoxHalfExtents, 0.0);
-            const double Margin = std::max({ Source.BoxHalfExtents.X, Source.BoxHalfExtents.Y,
-                                             Source.BoxHalfExtents.Z, Grid.CellSize }) * ExtraRatio;
-            const bool bInUnload = bInLoad
-                || BoxOverlapsCell(Grid, Bounds, EffectiveLoc, Source.BoxHalfExtents, Margin);
-
-            if (bInUnload)
-            {
-                Info.bInUnloadBand = true;
-            }
-            if (bInLoad && DistSq < Info.NearestInRangeSq)
-            {
-                Info.NearestInRangeSq = DistSq;
-                Info.bWantsActivate   = Source.bActivate;
-            }
-            continue;
-        }
-
-        const double Range       = (Source.Radius > 0.0) ? Source.Radius : DefaultRange;
-        const double UnloadRange = UnloadRangeOf(Range, HysteresisRatio);
-
-        if (DistSq <= UnloadRange * UnloadRange)
-        {
-            Info.bInUnloadBand = true;
-        }
-        if (DistSq <= Range * Range && DistSq < Info.NearestInRangeSq)
-        {
-            Info.NearestInRangeSq = DistSq;
-            Info.bWantsActivate   = Source.bActivate;
-        }
-    }
-
-    return Info;
-}
-
-[[nodiscard]] ECellStateType CapByDataLayer(ECellStateType Desired, EDataLayerStateType Cap) noexcept
-{
-    switch (Cap)
-    {
-    case EDataLayerStateType::Unloaded:
-        return ECellStateType::Unloaded;
-    case EDataLayerStateType::Loaded:
-        return (Desired == ECellStateType::Activated) ? ECellStateType::Loaded : Desired;
-    case EDataLayerStateType::Activated:
-        return Desired;
-    }
-    return Desired;
-}
-
-[[nodiscard]] ECellStateType ClampStateToDataLayer(ECellStateType Current, EDataLayerStateType Cap) noexcept
-{
-    return CapByDataLayer(Current, Cap);
+    return FBox3d::FromCenterExtent(Loc, { UnloadRange, UnloadRange, UnloadRange });
 }
 
 } // namespace
 
 void CStreamingStateMachine::Reset()
 {
-    Cells.clear();
-    ProxiedCells.clear();
+    Runtimes.clear();
+    NonUnloadedCells.clear();
+    AlwaysOrNonSpatialCells.clear();
+    ProxyToChildren.clear();
+    NextLoadGen = 1;
 }
 
-void CStreamingStateMachine::Clear()
+void CStreamingStateMachine::ClearCells()
 {
-    Cells.clear();
-    ProxiedCells.clear();
+    Runtimes.clear();
+    NonUnloadedCells.clear();
+    AlwaysOrNonSpatialCells.clear();
+    ProxyToChildren.clear();
 }
 
-void CStreamingStateMachine::DetachFromProxyIndex(const FCellDescriptor& Desc)
+void CStreamingStateMachine::RegisterCell(const FCellDescriptor& Desc)
 {
-    if (Desc.ProxyCellKey == Desc.Key)
-    {
-        return;
-    }
-    const auto It = ProxiedCells.find(Desc.ProxyCellKey);
-    if (It == ProxiedCells.end())
-    {
-        return;
-    }
-    auto& Vec = It->second;
-    Vec.erase(std::remove(Vec.begin(), Vec.end(), Desc.Key), Vec.end());
-    if (Vec.empty())
-    {
-        ProxiedCells.erase(It);
-    }
-}
+    FCellRuntime Rt{};
+    Rt.StateType    = ECellStateType::Unloaded;
+    Rt.Priority     = Desc.Priority;
+    Rt.bHlodProxy   = Desc.bHlodProxy;
+    Rt.ProxyCellKey = Desc.ProxyCellKey;
+    Runtimes[Desc.Key] = Rt;
 
-void CStreamingStateMachine::AttachToProxyIndex(const FCellDescriptor& Desc)
-{
-    if (Desc.ProxyCellKey == Desc.Key)
+    if (Desc.LoadType != ECellLoadType::Spatial)
     {
-        return;
+        AlwaysOrNonSpatialCells.push_back(Desc.Key);
     }
-    auto& Vec = ProxiedCells[Desc.ProxyCellKey];
-    const auto Pos = std::lower_bound(Vec.begin(), Vec.end(), Desc.Key);
-    if (Pos == Vec.end() || *Pos != Desc.Key)
+    if (Desc.HlodLayerIndex >= 0)
     {
-        Vec.insert(Pos, Desc.Key);
+        auto& Kids = ProxyToChildren[Desc.ProxyCellKey];
+        if (std::find(Kids.begin(), Kids.end(), Desc.Key) == Kids.end())
+        {
+            Kids.push_back(Desc.Key);
+        }
     }
 }
 
-bool CStreamingStateMachine::Register(const FCellDescriptor& Desc)
+void CStreamingStateMachine::UnregisterCell(const FCellKey& Key)
 {
-    if (Cells.find(Desc.Key) != Cells.end())
+    auto It = Runtimes.find(Key);
+    if (It != Runtimes.end())
+    {
+        const FCellKey ProxyKey = It->second.ProxyCellKey;
+        auto PIt = ProxyToChildren.find(ProxyKey);
+        if (PIt != ProxyToChildren.end())
+        {
+            auto& Kids = PIt->second;
+            Kids.erase(std::remove(Kids.begin(), Kids.end(), Key), Kids.end());
+            if (Kids.empty()) { ProxyToChildren.erase(PIt); }
+        }
+        Runtimes.erase(It);
+    }
+    NonUnloadedCells.erase(Key);
+    ProxyToChildren.erase(Key);
+    AlwaysOrNonSpatialCells.erase(
+        std::remove(AlwaysOrNonSpatialCells.begin(), AlwaysOrNonSpatialCells.end(), Key),
+        AlwaysOrNonSpatialCells.end());
+}
+
+ECellStateType CStreamingStateMachine::GetState(const FCellKey& Key) const noexcept
+{
+    const auto It = Runtimes.find(Key);
+    return (It != Runtimes.end()) ? It->second.StateType : ECellStateType::Unloaded;
+}
+
+std::uint64_t CStreamingStateMachine::GetLoadGeneration(const FCellKey& Key) const noexcept
+{
+    const auto It = Runtimes.find(Key);
+    return (It != Runtimes.end()) ? It->second.LoadGeneration : 0u;
+}
+
+std::uint64_t CStreamingStateMachine::BeginLoad(const FCellKey& Key)
+{
+    auto It = Runtimes.find(Key);
+    if (It == Runtimes.end()) { return 0; }
+    It->second.StateType      = ECellStateType::Loading;
+    It->second.LoadGeneration = NextLoadGen++;
+    NonUnloadedCells.insert(Key);
+    return It->second.LoadGeneration;
+}
+
+void CStreamingStateMachine::SetState(const FCellKey& Key, ECellStateType State)
+{
+    auto It = Runtimes.find(Key);
+    if (It == Runtimes.end()) { return; }
+    It->second.StateType = State;
+    if (State == ECellStateType::Unloaded)
+    {
+        NonUnloadedCells.erase(Key);
+    }
+    else
+    {
+        NonUnloadedCells.insert(Key);
+    }
+}
+
+bool CStreamingStateMachine::NotifyLoaded(const FCellKey& Key, std::uint64_t LoadGen)
+{
+    auto It = Runtimes.find(Key);
+    if (It == Runtimes.end() || It->second.StateType != ECellStateType::Loading)
     {
         return false;
     }
-    FCellRuntime Runtime;
-    Runtime.Desc      = Desc;
-    Runtime.StateType = ECellStateType::Unloaded;
-    Runtime.Distance  = KNoSourceDistance;
-    Cells.emplace(Desc.Key, std::move(Runtime));
-    AttachToProxyIndex(Desc);
-    return true;
-}
-
-bool CStreamingStateMachine::Unregister(const FCellKey& Key)
-{
-    const auto It = Cells.find(Key);
-    if (It == Cells.end())
-    {
-        return false;
-    }
-    DetachFromProxyIndex(It->second.Desc);
-    ProxiedCells.erase(Key);
-    Cells.erase(It);
-    return true;
-}
-
-bool CStreamingStateMachine::Contains(const FCellKey& Key) const
-{
-    return Cells.find(Key) != Cells.end();
-}
-
-const FCellDescriptor* CStreamingStateMachine::Find(const FCellKey& Key) const
-{
-    const auto It = Cells.find(Key);
-    return (It != Cells.end()) ? &It->second.Desc : nullptr;
-}
-
-ECellStateType CStreamingStateMachine::GetState(const FCellKey& Key) const
-{
-    const auto It = Cells.find(Key);
-    return (It != Cells.end()) ? It->second.StateType : ECellStateType::Unloaded;
-}
-
-bool CStreamingStateMachine::SetState(const FCellKey& Key, ECellStateType StateType)
-{
-    const auto It = Cells.find(Key);
-    if (It == Cells.end())
-    {
-        return false;
-    }
-    It->second.StateType = StateType;
-    return true;
-}
-
-bool CStreamingStateMachine::NotifyLoaded(const FCellKey& Key)
-{
-    const auto It = Cells.find(Key);
-    if (It == Cells.end() || It->second.StateType != ECellStateType::Loading)
+    if (LoadGen != 0 && It->second.LoadGeneration != LoadGen)
     {
         return false;
     }
     It->second.StateType = ECellStateType::Loaded;
+    NonUnloadedCells.insert(Key);
     return true;
 }
 
-bool CStreamingStateMachine::IsHlodProxy(const FCellKey& Key) const
+bool CStreamingStateMachine::NotifyLoadFailed(const FCellKey& Key, std::uint64_t LoadGen)
 {
-    const auto It = Cells.find(Key);
-    return (It != Cells.end()) && It->second.Desc.bHlodProxy;
-}
-
-std::size_t CStreamingStateMachine::GetHlodProxyCount() const noexcept
-{
-    std::size_t Count = 0;
-    for (const auto& [Key, Rt] : Cells)
-    {
-        if (Rt.Desc.bHlodProxy)
-        {
-            ++Count;
-        }
-    }
-    return Count;
-}
-
-const std::vector<FCellKey>* CStreamingStateMachine::FindProxiedCells(const FCellKey& ProxyKey) const
-{
-    const auto It = ProxiedCells.find(ProxyKey);
-    return (It != ProxiedCells.end()) ? &It->second : nullptr;
-}
-
-bool CStreamingStateMachine::MergeDataLayerMask(const FCellKey& Key, std::uint64_t Mask)
-{
-    const auto It = Cells.find(Key);
-    if (It == Cells.end())
+    auto It = Runtimes.find(Key);
+    if (It == Runtimes.end() || It->second.StateType != ECellStateType::Loading)
     {
         return false;
     }
-    It->second.Desc.DataLayerMask |= Mask;
+    if (LoadGen != 0 && It->second.LoadGeneration != LoadGen)
+    {
+        return false;
+    }
+    It->second.StateType = ECellStateType::Unloaded;
+    NonUnloadedCells.erase(Key);
     return true;
 }
 
-bool CStreamingStateMachine::HasVisibleDescendant(const FCellKey& ProxyKey) const
+bool CStreamingStateMachine::HasActivatedSourceChild(const FCellKey& ProxyKey, const CSpatialHash&) const noexcept
 {
-    const auto It = ProxiedCells.find(ProxyKey);
-    if (It == ProxiedCells.end())
+    const auto PIt = ProxyToChildren.find(ProxyKey);
+    if (PIt == ProxyToChildren.end()) { return false; }
+    for (const FCellKey& ChildKey : PIt->second)
     {
-        return false;
-    }
-    for (const FCellKey& Child : It->second)
-    {
-        if (GetState(Child) == ECellStateType::Activated || HasVisibleDescendant(Child))
+        if (GetState(ChildKey) == ECellStateType::Activated)
         {
             return true;
         }
@@ -374,244 +264,356 @@ bool CStreamingStateMachine::HasVisibleDescendant(const FCellKey& ProxyKey) cons
     return false;
 }
 
-void CStreamingStateMachine::Plan(const std::vector<FGridDesc>& Grids,
-    std::span<const FStreamingSourceDesc> Sources, const CDataLayerEvaluator& Layers,
-    std::span<const FHlodLayerDesc> HlodLayers, std::uint32_t MaxLoads,
-    std::uint32_t MaxActivations, std::uint32_t MaxUnloads,
-    double HysteresisRatio, FStreamingPlan& Out) const
+bool CStreamingStateMachine::AllSourceChildrenActivated(const FCellKey& ProxyKey, const CSpatialHash&) const noexcept
 {
-    Out.Clear();
-
-    std::vector<FActionCandidate> LoadCands;
-    std::vector<FActionCandidate> ActivateCands;
-    std::vector<FActionCandidate> DeactivateCands;
-    std::vector<FActionCandidate> UnloadCands;
-
-    // Track desired residency for HLOD proxy cells separately for Phase 2 visibility arbitration.
-    struct FHlodWant
+    const auto PIt = ProxyToChildren.find(ProxyKey);
+    if (PIt == ProxyToChildren.end() || PIt->second.empty()) { return false; }
+    for (const FCellKey& ChildKey : PIt->second)
     {
-        bool   bWantsVisible = false;
-        double Distance      = KNoSourceDistance;
-    };
-    std::map<FCellKey, FHlodWant> HlodWants;
+        if (GetState(ChildKey) != ECellStateType::Activated)
+        {
+            return false;
+        }
+    }
+    return true;
+}
 
-    for (const auto& [Key, Rt] : Cells)
+CStreamingStateMachine::FSourceEval CStreamingStateMachine::EvaluateCellAgainstSources(
+    const FCellDescriptor& Desc, const FGridDesc& Grid,
+    std::span<const FStreamingSourceDesc> Sources) const noexcept
+{
+    FSourceEval Out{};
+    if (Desc.LoadType != ECellLoadType::Spatial)
     {
-        if (Key.GridIndex >= Grids.size())
-        {
-            continue;
-        }
-        const FGridDesc& Grid = Grids[Key.GridIndex];
-        const EDataLayerStateType LayerCap = Layers.GetEffectiveStateForMask(Rt.Desc.DataLayerMask);
+        Out.bInLoadRange   = true;
+        Out.bInUnloadBand  = true;
+        Out.bWantsActivate = true;
+        Out.NearestDistSq  = 0.0;
+        return Out;
+    }
 
-        double EffectiveRange = Grid.LoadingRange;
-        std::int32_t PriorityBias = Grid.Priority + Rt.Desc.Priority;
-        if (Rt.Desc.bHlodProxy && Rt.Desc.HlodLayerIndex >= 0
-            && static_cast<std::size_t>(Rt.Desc.HlodLayerIndex) < HlodLayers.size())
-        {
-            const FHlodLayerDesc& Hlod = HlodLayers[static_cast<std::size_t>(Rt.Desc.HlodLayerIndex)];
-            EffectiveRange = Hlod.LoadingRange;
-            PriorityBias  += Hlod.Priority;
-        }
+    const double ExtraRatio = std::max(0.0, Grid.UnloadHysteresisRatio);
 
-        ECellStateType Desired = ECellStateType::Unloaded;
-        double Dist = 0.0;
-        bool bInHysteresis = false;
+    for (const FStreamingSourceDesc& Src : Sources)
+    {
+        const FVec3d EffLoc = Src.Location + Src.Velocity * std::max(0.0, Src.LookAheadSeconds);
+        const double DistSq = DistanceSqToCell(Grid, Desc.Bounds, EffLoc);
+        if (DistSq < Out.NearestDistSq) { Out.NearestDistSq = DistSq; }
 
-        if (Rt.Desc.LoadType == ECellLoadType::AlwaysLoaded)
+        bool bInLoad   = false;
+        bool bInUnload = false;
+
+        if (Src.ShapeType == EStreamingSourceShapeType::Box)
         {
-            Desired = CapByDataLayer(ECellStateType::Activated, LayerCap);
-        }
-        else if (Rt.Desc.LoadType == ECellLoadType::NonSpatial)
-        {
-            Desired = CapByDataLayer(ECellStateType::Activated, LayerCap);
+            const FVec3d LoadHalf{
+                std::abs(Src.BoxHalfExtents.X),
+                std::abs(Src.BoxHalfExtents.Y),
+                std::abs(Src.BoxHalfExtents.Z)
+            };
+            const FBox3d LoadBox = FBox3d::FromCenterExtent(EffLoc, LoadHalf);
+            bInLoad = Desc.Bounds.Intersects(LoadBox);
+
+            // Per-axis hysteresis margin (uses CellSizeZ on Z so 2.5D XY_Floor floors stay crisp).
+            const double BaseZ = (Grid.CellSizeZ > 0.0) ? Grid.CellSizeZ : Grid.CellSize;
+            const FVec3d UnloadHalf{
+                LoadHalf.X + std::max(LoadHalf.X, Grid.CellSize) * ExtraRatio,
+                LoadHalf.Y + std::max(LoadHalf.Y, Grid.CellSize) * ExtraRatio,
+                LoadHalf.Z + std::max(LoadHalf.Z, BaseZ) * ExtraRatio
+            };
+            const FBox3d UnloadBox = FBox3d::FromCenterExtent(EffLoc, UnloadHalf);
+            bInUnload = Desc.Bounds.Intersects(UnloadBox);
         }
         else
         {
-            const FNearestSourceInfo Info = QueryNearestSource(Grid, Rt.Desc.Bounds, Sources,
-                EffectiveRange, HysteresisRatio);
-            Dist = Info.OfficialDistance();
+            const double LoadRange   = (Src.Radius > 0.0) ? Src.Radius : Grid.LoadingRange;
+            const double UnloadRange = UnloadRangeOf(LoadRange, ExtraRatio);
+            const bool bRadiusLoad   = DistSq <= (LoadRange * LoadRange);
+            const bool bRadiusUnload = DistSq <= (UnloadRange * UnloadRange);
 
-            if (Info.IsInRange())
+            if (Src.ShapeType == EStreamingSourceShapeType::Sector)
             {
-                Desired = Info.bWantsActivate ? ECellStateType::Activated : ECellStateType::Loaded;
-                Desired = CapByDataLayer(Desired, LayerCap);
-            }
-            else if (Info.bInUnloadBand && Rt.StateType != ECellStateType::Unloaded)
-            {
-                // Inside hysteresis band: retain current residency unless DataLayer caps it lower.
-                Desired = ClampStateToDataLayer(Rt.StateType, LayerCap);
-                bInHysteresis = true;
+                const bool bSectorLoad = SectorCoversCell(Grid, Desc.Bounds, EffLoc,
+                    Src.SectorAngleDegrees, Src.FacingYawDegrees);
+                const bool bSectorUnload = SectorCoversCell(Grid, Desc.Bounds, EffLoc,
+                    std::min(360.0, Src.SectorAngleDegrees * (1.0 + ExtraRatio)), Src.FacingYawDegrees);
+                bInLoad   = bRadiusLoad && bSectorLoad;
+                bInUnload = bRadiusUnload && bSectorUnload;
             }
             else
             {
-                Desired = ECellStateType::Unloaded;
+                bInLoad   = bRadiusLoad;
+                bInUnload = bRadiusUnload;
             }
         }
 
-        if (bInHysteresis)
+        if (bInLoad)
         {
-            ++Out.HysteresisRetainedCount;
+            Out.bInLoadRange   = true;
+            Out.bInUnloadBand  = true;
+            // Logical OR across all in-range sources so a closer preload-only source never deactivates
+            // a cell needed by an active player camera.
+            Out.bWantsActivate = Out.bWantsActivate || Src.bActivate;
         }
-
-        if (Rt.Desc.bHlodProxy)
+        else if (bInUnload)
         {
-            HlodWants[Key] = FHlodWant{ Desired == ECellStateType::Activated, Dist };
+            Out.bInUnloadBand  = true;
+            Out.bWantsActivate = Out.bWantsActivate || Src.bActivate;
+        }
+    }
+    return Out;
+}
 
-            if (Desired == ECellStateType::Unloaded && Rt.StateType != ECellStateType::Unloaded)
+FStreamingPlan CStreamingStateMachine::Plan(const CSpatialHash& Hash,
+    const CDataLayerEvaluator& DataLayers,
+    std::span<const FStreamingSourceDesc> Sources,
+    std::uint32_t MaxLoadsPerFrame,
+    std::uint32_t MaxActivationsPerFrame,
+    std::uint32_t MaxUnloadsPerFrame) const
+{
+    FStreamingPlan Out{};
+    const auto Grids = Hash.GetGrids();
+
+    // 1. Gather ONLY candidate cells: active/loaded/loading cells + AlwaysLoaded/NonSpatial + SpatialHash hits.
+    std::unordered_set<FCellKey, FCellKeyHasher> Candidates;
+    Candidates.reserve(NonUnloadedCells.size() + AlwaysOrNonSpatialCells.size() + 64u);
+
+    for (const FCellKey& K : NonUnloadedCells)        { Candidates.insert(K); }
+    for (const FCellKey& K : AlwaysOrNonSpatialCells) { Candidates.insert(K); }
+
+    std::vector<FCellKey> SpatialHits;
+    for (std::uint32_t GIdx = 0; GIdx < Grids.size(); ++GIdx)
+    {
+        for (const FStreamingSourceDesc& Src : Sources)
+        {
+            SpatialHits.clear();
+            const FBox3d QBox = SourceQueryBounds(Grids[GIdx], Src);
+            Hash.QueryGridRegion(GIdx, QBox, SpatialHits);
+            for (const FCellKey& K : SpatialHits)
             {
-                UnloadCands.push_back({ Key, Dist, PriorityBias });
+                Candidates.insert(K);
             }
-            else if (Desired != ECellStateType::Unloaded && Rt.StateType == ECellStateType::Unloaded)
-            {
-                LoadCands.push_back({ Key, Dist, PriorityBias });
-            }
+        }
+    }
+
+    struct FCandidate
+    {
+        FCellKey     Key{};
+        std::int32_t GridPriority = 0;
+        std::int32_t CellPriority = 0;
+        double       DistSq       = 0.0;
+    };
+
+    std::vector<FCandidate> LoadCands;
+    std::vector<FCandidate> ActivateCands;
+    std::vector<FCandidate> DeactivateCands;
+    std::vector<FCandidate> UnloadCands;
+    std::vector<FCandidate> HlodActivateCands;
+    std::vector<FCandidate> HlodDeactivateCands;
+
+    std::unordered_set<FCellKey, FCellKeyHasher> ScheduledForUnload;
+
+    for (const FCellKey& Key : Candidates)
+    {
+        const FCellDescriptor* Desc = Hash.FindCell(Key);
+        const auto RtIt             = Runtimes.find(Key);
+        if (Desc == nullptr || RtIt == Runtimes.end() || Key.GridIndex >= Grids.size())
+        {
             continue;
         }
 
-        // Standard (source) cell transitions
+        const FGridDesc&    Grid = Grids[Key.GridIndex];
+        const FCellRuntime& Rt   = RtIt->second;
+
+        const EDataLayerStateType LayerState = DataLayers.EvaluateMask(Desc->DataLayerMask);
+        const FSourceEval         Eval       = EvaluateCellAgainstSources(*Desc, Grid, Sources);
+
+        ECellStateType Desired = ECellStateType::Unloaded;
+        if (LayerState != EDataLayerStateType::Unloaded)
+        {
+            const bool bCurrentlyLoaded = (Rt.StateType == ECellStateType::Loaded
+                || Rt.StateType == ECellStateType::Activated
+                || Rt.StateType == ECellStateType::Loading);
+
+            if (Eval.bInLoadRange)
+            {
+                if (LayerState == EDataLayerStateType::Activated && Eval.bWantsActivate)
+                {
+                    Desired = ECellStateType::Activated;
+                }
+                else
+                {
+                    Desired = ECellStateType::Loaded;
+                }
+            }
+            else if (bCurrentlyLoaded && Eval.bInUnloadBand)
+            {
+                ++Out.HysteresisRetained;
+                if (Rt.StateType == ECellStateType::Activated
+                    && LayerState == EDataLayerStateType::Activated
+                    && Eval.bWantsActivate)
+                {
+                    Desired = ECellStateType::Activated;
+                }
+                else
+                {
+                    Desired = ECellStateType::Loaded;
+                }
+            }
+        }
+
+        // HLOD proxy visibility: hidden when any source child is Activated.
+        const bool bProxyCoveredBySource = Desc->bHlodProxy && HasActivatedSourceChild(Key, Hash);
+
+        const FCandidate Cand{ Key, Grid.Priority, Desc->Priority, Eval.NearestDistSq };
+
         if (Desired == ECellStateType::Unloaded)
         {
             if (Rt.StateType == ECellStateType::Activated)
             {
-                DeactivateCands.push_back({ Key, Dist, PriorityBias });
+                // Properly deactivate BEFORE unload — never resurrect into Loaded afterward!
+                DeactivateCands.push_back(Cand);
+                UnloadCands.push_back(Cand);
+                ScheduledForUnload.insert(Key);
             }
             else if (Rt.StateType == ECellStateType::Loaded || Rt.StateType == ECellStateType::Loading)
             {
-                UnloadCands.push_back({ Key, Dist, PriorityBias });
+                UnloadCands.push_back(Cand);
+                ScheduledForUnload.insert(Key);
             }
         }
         else if (Desired == ECellStateType::Loaded)
         {
             if (Rt.StateType == ECellStateType::Unloaded)
             {
-                LoadCands.push_back({ Key, Dist, PriorityBias });
+                LoadCands.push_back(Cand);
             }
             else if (Rt.StateType == ECellStateType::Activated)
             {
-                DeactivateCands.push_back({ Key, Dist, PriorityBias });
+                DeactivateCands.push_back(Cand);
             }
         }
         else if (Desired == ECellStateType::Activated)
         {
             if (Rt.StateType == ECellStateType::Unloaded)
             {
-                LoadCands.push_back({ Key, Dist, PriorityBias });
+                LoadCands.push_back(Cand);
             }
             else if (Rt.StateType == ECellStateType::Loaded)
             {
-                ActivateCands.push_back({ Key, Dist, PriorityBias });
+                if (Desc->bHlodProxy)
+                {
+                    if (!bProxyCoveredBySource)
+                    {
+                        HlodActivateCands.push_back(Cand);
+                    }
+                }
+                else
+                {
+                    ActivateCands.push_back(Cand);
+                }
+            }
+            else if (Rt.StateType == ECellStateType::Activated && bProxyCoveredBySource)
+            {
+                HlodDeactivateCands.push_back(Cand);
             }
         }
     }
 
-    const auto AscComparator = [](const FActionCandidate& A, const FActionCandidate& B) noexcept
+    const auto SortNearestFirst = [](const FCandidate& A, const FCandidate& B) noexcept
     {
-        if (A.Distance != B.Distance) { return A.Distance < B.Distance; }
-        if (A.Priority != B.Priority) { return A.Priority < B.Priority; }
+        if (A.GridPriority != B.GridPriority) { return A.GridPriority < B.GridPriority; }
+        if (A.CellPriority != B.CellPriority) { return A.CellPriority < B.CellPriority; }
+        if (A.DistSq != B.DistSq)             { return A.DistSq < B.DistSq; }
         return A.Key < B.Key;
     };
 
-    const auto DescDistanceComparator = [](const FActionCandidate& A, const FActionCandidate& B) noexcept
+    const auto SortFarthestFirst = [](const FCandidate& A, const FCandidate& B) noexcept
     {
-        if (A.Distance != B.Distance) { return A.Distance > B.Distance; }
-        if (A.Priority != B.Priority) { return A.Priority > B.Priority; }
+        if (A.DistSq != B.DistSq) { return A.DistSq > B.DistSq; }
         return A.Key < B.Key;
     };
 
-    std::sort(LoadCands.begin(), LoadCands.end(), AscComparator);
-    std::sort(ActivateCands.begin(), ActivateCands.end(), AscComparator);
-    std::sort(DeactivateCands.begin(), DeactivateCands.end(), DescDistanceComparator);
-    std::sort(UnloadCands.begin(), UnloadCands.end(), DescDistanceComparator);
+    std::sort(LoadCands.begin(), LoadCands.end(), SortNearestFirst);
+    std::sort(ActivateCands.begin(), ActivateCands.end(), SortNearestFirst);
+    std::sort(HlodActivateCands.begin(), HlodActivateCands.end(), SortNearestFirst);
+    std::sort(DeactivateCands.begin(), DeactivateCands.end(), SortFarthestFirst);
+    std::sort(HlodDeactivateCands.begin(), HlodDeactivateCands.end(), SortFarthestFirst);
+    std::sort(UnloadCands.begin(), UnloadCands.end(), SortFarthestFirst);
 
-    const std::size_t LoadLimit = std::min<std::size_t>(LoadCands.size(), MaxLoads);
-    const std::size_t UnloadLimit = std::min<std::size_t>(UnloadCands.size(), MaxUnloads);
+    const std::uint32_t LoadCap   = (MaxLoadsPerFrame == 0) ? 0xFFFFFFFFu : MaxLoadsPerFrame;
+    const std::uint32_t ActCap    = (MaxActivationsPerFrame == 0) ? 0xFFFFFFFFu : MaxActivationsPerFrame;
+    const std::uint32_t UnloadCap = (MaxUnloadsPerFrame == 0) ? 0xFFFFFFFFu : MaxUnloadsPerFrame;
 
-    std::uint32_t RemainingVisBudget = MaxActivations;
-    const std::size_t DeactLimit = std::min<std::size_t>(DeactivateCands.size(), RemainingVisBudget);
-    RemainingVisBudget -= static_cast<std::uint32_t>(DeactLimit);
-    const std::size_t ActLimit = std::min<std::size_t>(ActivateCands.size(), RemainingVisBudget);
-
-    Out.PendingCount = static_cast<std::uint32_t>(
-        (LoadCands.size() - LoadLimit)
-        + (UnloadCands.size() - UnloadLimit)
-        + (DeactivateCands.size() - DeactLimit)
-        + (ActivateCands.size() - ActLimit));
-
-    Out.ToLoad.reserve(LoadLimit);
-    for (std::size_t I = 0; I < LoadLimit; ++I) { Out.ToLoad.push_back(LoadCands[I].Key); }
-
-    Out.ToUnload.reserve(UnloadLimit);
-    for (std::size_t I = 0; I < UnloadLimit; ++I) { Out.ToUnload.push_back(UnloadCands[I].Key); }
-
-    Out.ToDeactivate.reserve(DeactLimit);
-    std::set<FCellKey> PlannedDeactivate;
-    for (std::size_t I = 0; I < DeactLimit; ++I)
+    // Apply unload budget first; keep deactivate coupled for cells actually chosen to unload.
+    std::unordered_set<FCellKey, FCellKeyHasher> ChosenUnloads;
+    for (std::size_t I = 0; I < UnloadCands.size(); ++I)
     {
-        Out.ToDeactivate.push_back(DeactivateCands[I].Key);
-        PlannedDeactivate.insert(DeactivateCands[I].Key);
+        if (I < UnloadCap)
+        {
+            Out.ToUnload.push_back(UnloadCands[I].Key);
+            ChosenUnloads.insert(UnloadCands[I].Key);
+        }
+        else
+        {
+            ++Out.PendingCount;
+        }
     }
 
-    Out.ToActivate.reserve(ActLimit);
-    std::set<FCellKey> PlannedActivate;
-    for (std::size_t I = 0; I < ActLimit; ++I)
+    for (const FCandidate& C : DeactivateCands)
     {
-        Out.ToActivate.push_back(ActivateCands[I].Key);
-        PlannedActivate.insert(ActivateCands[I].Key);
+        if (ScheduledForUnload.count(C.Key) == 0 || ChosenUnloads.count(C.Key) > 0)
+        {
+            Out.ToDeactivate.push_back(C.Key);
+        }
     }
 
-    // ── Phase 2: HLOD mutual-exclusion compensation (zero ghosting, zero holes) ──────────────
-    if (!HlodWants.empty())
+    for (const FCandidate& C : HlodDeactivateCands)
     {
-        auto WillSourceBeVisible = [&](const FCellKey& Key) -> bool
+        if (ChosenUnloads.count(C.Key) == 0)
         {
-            if (PlannedActivate.count(Key) != 0)   { return true; }
-            if (PlannedDeactivate.count(Key) != 0) { return false; }
-            return GetState(Key) == ECellStateType::Activated;
-        };
+            Out.ToDeactivateHlod.push_back(C.Key);
+        }
+    }
 
-        std::function<bool(const FCellKey&)> WillHaveVisibleChild = [&](const FCellKey& ProxyKey) -> bool
+    for (std::size_t I = 0; I < LoadCands.size(); ++I)
+    {
+        if (I < LoadCap) { Out.ToLoad.push_back(LoadCands[I].Key); }
+        else             { ++Out.PendingCount; }
+    }
+
+    // Separate activation budget from deactivation so deactivations never starve activations.
+    std::uint32_t ActUsed = 0;
+    for (const FCandidate& C : ActivateCands)
+    {
+        if (ActUsed < ActCap) { Out.ToActivate.push_back(C.Key); ++ActUsed; }
+        else                  { ++Out.PendingCount; }
+    }
+    for (const FCandidate& C : HlodActivateCands)
+    {
+        if (ActUsed < ActCap) { Out.ToActivateHlod.push_back(C.Key); ++ActUsed; }
+        else                  { ++Out.PendingCount; }
+    }
+
+    return Out;
+}
+
+void CStreamingStateMachine::AccumulateStateCounts(FWorldPartitionStats& Stats) const noexcept
+{
+    for (const auto& [Key, Rt] : Runtimes)
+    {
+        switch (Rt.StateType)
         {
-            const auto* Children = FindProxiedCells(ProxyKey);
-            if (Children == nullptr)
-            {
-                return false;
-            }
-            for (const FCellKey& Child : *Children)
-            {
-                if (!IsHlodProxy(Child))
-                {
-                    if (WillSourceBeVisible(Child)) { return true; }
-                }
-                else
-                {
-                    const auto WantIt = HlodWants.find(Child);
-                    const bool bChildLoaded = GetState(Child) == ECellStateType::Loaded
-                        || GetState(Child) == ECellStateType::Activated;
-                    if (WillHaveVisibleChild(Child)) { return true; }
-                    if (WantIt != HlodWants.end() && WantIt->second.bWantsVisible && bChildLoaded)
-                    {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        };
-
-        for (const auto& [ProxyKey, Want] : HlodWants)
+        case ECellStateType::Unloaded:  ++Stats.UnloadedCount;  break;
+        case ECellStateType::Loading:   ++Stats.LoadingCount;   break;
+        case ECellStateType::Loaded:    ++Stats.LoadedCount;    break;
+        case ECellStateType::Activated: ++Stats.ActivatedCount; break;
+        case ECellStateType::Unloading: ++Stats.UnloadingCount; break;
+        }
+        if (Rt.bHlodProxy)
         {
-            const ECellStateType CurState = GetState(ProxyKey);
-            const bool bChildVisible      = WillHaveVisibleChild(ProxyKey);
-            const bool bShouldBeVisible   = Want.bWantsVisible && !bChildVisible;
-
-            if (CurState == ECellStateType::Activated && !bShouldBeVisible)
-            {
-                Out.ToDeactivateHlod.push_back(ProxyKey);
-            }
-            else if (CurState == ECellStateType::Loaded && bShouldBeVisible)
-            {
-                Out.ToActivateHlod.push_back(ProxyKey);
-            }
+            ++Stats.HlodProxyCellCount;
+            if (Rt.StateType == ECellStateType::Activated) { ++Stats.HlodProxyActivatedCount; }
+            else if (Rt.StateType == ECellStateType::Loaded) { ++Stats.HlodProxyLoadedCount; }
         }
     }
 }

@@ -1,14 +1,13 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
+// Copyright (c) 2026 Maho Engine contributors.
 #pragma once
 
-#include <WorldPartition/WorldPartitionTypes.h>
 #include "DataLayerEvaluator.h"
+#include "SpatialHash.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <span>
+#include <unordered_set>
 #include <vector>
 
 namespace Maho::WorldPartitionDetail
@@ -16,84 +15,74 @@ namespace Maho::WorldPartitionDetail
 
 struct FCellRuntime
 {
-    FCellDescriptor Desc;
-    ECellStateType  StateType  = ECellStateType::Unloaded;
-    double          Distance   = 0.0;
-    bool            bHasSource = false;
+    ECellStateType StateType        = ECellStateType::Unloaded;
+    std::uint64_t  LoadGeneration   = 0;
+    std::int32_t   Priority         = 0;
+    bool           bHlodProxy       = false;
+    FCellKey       ProxyCellKey{};
 };
 
 struct FStreamingPlan
 {
-    std::vector<FCellKey> ToLoad;
-    std::vector<FCellKey> ToActivate;
-    std::vector<FCellKey> ToDeactivate;
-    std::vector<FCellKey> ToUnload;
-    std::vector<FCellKey> ToDeactivateHlod;
-    std::vector<FCellKey> ToActivateHlod;
-
-    std::uint32_t HysteresisRetainedCount = 0;
-    std::uint32_t PendingCount            = 0;
-
-    [[nodiscard]] std::size_t TotalCount() const noexcept
-    {
-        return ToLoad.size() + ToActivate.size() + ToDeactivate.size() + ToUnload.size()
-            + ToDeactivateHlod.size() + ToActivateHlod.size();
-    }
-
-    void Clear()
-    {
-        ToLoad.clear();
-        ToActivate.clear();
-        ToDeactivate.clear();
-        ToUnload.clear();
-        ToDeactivateHlod.clear();
-        ToActivateHlod.clear();
-        HysteresisRetainedCount = 0;
-        PendingCount            = 0;
-    }
+    std::vector<FCellKey> ToDeactivate;     ///< Normal & HLOD cells transitioning Activated -> Loaded (before unload!)
+    std::vector<FCellKey> ToUnload;         ///< Cells transitioning Loaded/Loading -> Unloaded
+    std::vector<FCellKey> ToLoad;           ///< Cells transitioning Unloaded -> Loading
+    std::vector<FCellKey> ToActivate;       ///< Normal cells transitioning Loaded -> Activated
+    std::vector<FCellKey> ToActivateHlod;   ///< HLOD proxies transitioning Loaded -> Activated
+    std::vector<FCellKey> ToDeactivateHlod; ///< HLOD proxies hidden because source cells became Activated
+    std::uint32_t         HysteresisRetained = 0;
+    std::uint32_t         PendingCount       = 0;
 };
 
 class CStreamingStateMachine
 {
 public:
     void Reset();
-    [[nodiscard]] bool Register(const FCellDescriptor& Desc);
-    [[nodiscard]] bool Unregister(const FCellKey& Key);
-    [[nodiscard]] bool Contains(const FCellKey& Key) const;
-    [[nodiscard]] const FCellDescriptor* Find(const FCellKey& Key) const;
-    [[nodiscard]] ECellStateType GetState(const FCellKey& Key) const;
-    [[nodiscard]] bool SetState(const FCellKey& Key, ECellStateType StateType);
-    [[nodiscard]] bool NotifyLoaded(const FCellKey& Key);
+    void ClearCells();
 
-    [[nodiscard]] std::size_t GetCellCount() const noexcept { return Cells.size(); }
-    [[nodiscard]] const std::map<FCellKey, FCellRuntime>& GetCells() const noexcept { return Cells; }
+    void RegisterCell(const FCellDescriptor& Desc);
+    void UnregisterCell(const FCellKey& Key);
 
-    [[nodiscard]] bool IsHlodProxy(const FCellKey& Key) const;
-    [[nodiscard]] std::size_t GetHlodProxyCount() const noexcept;
-    [[nodiscard]] const std::vector<FCellKey>* FindProxiedCells(const FCellKey& ProxyKey) const;
-    [[nodiscard]] bool MergeDataLayerMask(const FCellKey& Key, std::uint64_t Mask);
-    [[nodiscard]] bool HasVisibleDescendant(const FCellKey& ProxyKey) const;
+    [[nodiscard]] ECellStateType GetState(const FCellKey& Key) const noexcept;
+    [[nodiscard]] std::uint64_t GetLoadGeneration(const FCellKey& Key) const noexcept;
+    std::uint64_t BeginLoad(const FCellKey& Key);
+    void SetState(const FCellKey& Key, ECellStateType State);
 
-    void Clear();
+    bool NotifyLoaded(const FCellKey& Key, std::uint64_t LoadGen);
+    bool NotifyLoadFailed(const FCellKey& Key, std::uint64_t LoadGen);
 
-    void Plan(const std::vector<FGridDesc>& Grids, std::span<const FStreamingSourceDesc> Sources,
-        const CDataLayerEvaluator& Layers, std::span<const FHlodLayerDesc> HlodLayers,
-        std::uint32_t MaxLoads, std::uint32_t MaxActivations, std::uint32_t MaxUnloads,
-        double HysteresisRatio, FStreamingPlan& Out) const;
+    /// @brief Plans one frame of streaming transitions using `CSpatialHash` candidate gathering
+    ///        (never linearly scans every unloaded cell in a 200 km world!).
+    FStreamingPlan Plan(const CSpatialHash& Hash,
+        const CDataLayerEvaluator& DataLayers,
+        std::span<const FStreamingSourceDesc> Sources,
+        std::uint32_t MaxLoadsPerFrame,
+        std::uint32_t MaxActivationsPerFrame,
+        std::uint32_t MaxUnloadsPerFrame) const;
+
+    [[nodiscard]] bool HasActivatedSourceChild(const FCellKey& ProxyKey, const CSpatialHash& Hash) const noexcept;
+    [[nodiscard]] bool AllSourceChildrenActivated(const FCellKey& ProxyKey, const CSpatialHash& Hash) const noexcept;
+
+    void AccumulateStateCounts(FWorldPartitionStats& Stats) const noexcept;
 
 private:
-    struct FActionCandidate
+    struct FSourceEval
     {
-        FCellKey     Key{};
-        double       Distance = 0.0;
-        std::int32_t Priority = 0;
+        bool   bInLoadRange    = false;
+        bool   bInUnloadBand   = false;
+        bool   bWantsActivate  = false;
+        double NearestDistSq   = 1e300;
     };
 
-    void DetachFromProxyIndex(const FCellDescriptor& Desc);
-    void AttachToProxyIndex(const FCellDescriptor& Desc);
+    [[nodiscard]] FSourceEval EvaluateCellAgainstSources(const FCellDescriptor& Desc,
+        const FGridDesc& Grid,
+        std::span<const FStreamingSourceDesc> Sources) const noexcept;
 
-    std::map<FCellKey, FCellRuntime>          Cells;
-    std::map<FCellKey, std::vector<FCellKey>> ProxiedCells;
+    std::map<FCellKey, FCellRuntime>        Runtimes;
+    std::unordered_set<FCellKey, FCellKeyHasher> NonUnloadedCells; ///< Cells currently Loading/Loaded/Activated
+    std::vector<FCellKey>                   AlwaysOrNonSpatialCells;
+    std::map<FCellKey, std::vector<FCellKey>> ProxyToChildren;
+    std::uint64_t                           NextLoadGen = 1;
 };
 
 } // namespace Maho::WorldPartitionDetail

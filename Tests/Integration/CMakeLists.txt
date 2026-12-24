@@ -150,20 +150,31 @@ maho_link_plugins(MahoMaterialTests Log Paths Config VFS Reflect Archive Window 
 add_test(NAME Integration.Material COMMAND MahoMaterialTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMaterialTests>")
 set_tests_properties(Integration.Material PROPERTIES TIMEOUT 90)
 
-# Gameplay foundation tests: Math, ECS, WorldPartition, SpatialAccel, and full 2D/2.5D/3D Scene E2E.
+# Math & WorldTypes foundation tests.
 add_executable(MahoMathTests MathTests.cpp)
 maho_configure_target(MahoMathTests)
-target_link_libraries(MahoMathTests PRIVATE Maho::Math)
+target_link_libraries(MahoMathTests PRIVATE Maho::Math Maho::WorldTypes)
 add_test(NAME Gameplay.Math COMMAND MahoMathTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMathTests>")
 set_tests_properties(Gameplay.Math PROPERTIES TIMEOUT 30)
 
+# Gameplay v2 build-time pruning verification: links ONLY ECS + Scene + SpatialAccel (ZERO WorldPartition/SpatialLease).
+add_executable(MahoGameplayPruned2DTests GameplayPruned2DTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoGameplayPruned2DTests)
+target_link_libraries(MahoGameplayPruned2DTests PRIVATE Maho::Runtime Maho::GameplayFramework)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoGameplayPruned2DTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoGameplayPruned2DTests Scene SpatialAccel ECS)
+add_test(NAME Gameplay.Pruned2D COMMAND MahoGameplayPruned2DTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayPruned2DTests>")
+set_tests_properties(Gameplay.Pruned2D PROPERTIES TIMEOUT 60)
+
+# Gameplay v2 full mechanism contract + concurrency + fault-injection + OpenWorld E2E tests.
 add_executable(MahoGameplayWorldTests GameplayWorldTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoGameplayWorldTests)
-target_link_libraries(MahoGameplayWorldTests PRIVATE
-    Maho::Runtime Maho::Math Maho::ECS Maho::WorldPartition Maho::SpatialAccel Maho::Scene)
+target_link_libraries(MahoGameplayWorldTests PRIVATE Maho::Runtime Maho::GameplayFramework)
 if(MAHO_PLATFORM STREQUAL "MacOS")
     target_sources(MahoGameplayWorldTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
-maho_link_plugins(MahoGameplayWorldTests Scene SpatialAccel WorldPartition ECS)
+maho_link_plugins(MahoGameplayWorldTests Scene SpatialAccel WorldPartition SpatialLease ECS)
 add_test(NAME Gameplay.WorldE2E COMMAND MahoGameplayWorldTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayWorldTests>")
 set_tests_properties(Gameplay.WorldE2E PROPERTIES TIMEOUT 60)

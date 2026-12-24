@@ -1,214 +1,398 @@
-// Adapted from Maho2 (73e19235e358), copyright (c) 2026 InputWindy.
-// MIT license, see LICENSE.Maho2.txt.
+// Copyright (c) 2026 Maho Engine contributors.
 #include "SpatialHash.h"
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 namespace Maho::WorldPartitionDetail
 {
 namespace
 {
 
-constexpr double KMaxQuantizeExtent = 1.0e15;
-constexpr double KMaxQuantizeIndex  = 4.0e15;
-constexpr double KUnboundedMin      = -1.0e9;
-constexpr double KUnboundedMax      =  1.0e9;
+inline constexpr double KUnboundedExtent   = 1e12;
+inline constexpr std::int64_t KMaxBucketsPerCell = 64;
 
-[[nodiscard]] std::int64_t QuantizeComponent(double Coordinate, double CellSize, double Origin) noexcept
+[[nodiscard]] std::int64_t QuantizeAxis(double Val, double Origin, double Size) noexcept
 {
-    if (!std::isfinite(Coordinate) || !(CellSize > 0.0))
+    if (!std::isfinite(Val) || !std::isfinite(Origin) || !(Size > 0.0))
     {
         return 0;
     }
-    const double Relative = std::clamp(Coordinate - Origin, -KMaxQuantizeExtent, KMaxQuantizeExtent);
-    const double Index    = std::floor(Relative / CellSize);
-    if (!std::isfinite(Index))
-    {
-        return 0;
-    }
-    return static_cast<std::int64_t>(std::clamp(Index, -KMaxQuantizeIndex, KMaxQuantizeIndex));
+    const double Q = std::floor((Val - Origin) / Size);
+    if (!std::isfinite(Q)) { return 0; }
+    return static_cast<std::int64_t>(Q);
 }
 
 } // namespace
 
-FCellCoord3 QuantizeToLevel(const FGridDesc& Grid, std::int32_t Level, const FVec3d& WorldPos) noexcept
-{
-    const double Size  = GridCellSizeAtLevel(Grid, Level);
-    const double SizeZ = GridCellSizeZAtLevel(Grid, Level);
-
-    switch (Grid.AxisPlane)
-    {
-    case EPartitionAxisPlaneType::X_Strip:
-        return { QuantizeComponent(WorldPos.X, Size, Grid.OriginX), 0, 0 };
-
-    case EPartitionAxisPlaneType::XY_2D:
-    case EPartitionAxisPlaneType::XY_Horizontal:
-        return {
-            QuantizeComponent(WorldPos.X, Size, Grid.OriginX),
-            QuantizeComponent(WorldPos.Y, Size, Grid.OriginY),
-            0
-        };
-
-    case EPartitionAxisPlaneType::XZ_Horizontal:
-        return {
-            QuantizeComponent(WorldPos.X, Size, Grid.OriginX),
-            QuantizeComponent(WorldPos.Z, Size, Grid.OriginZ),
-            0
-        };
-
-    case EPartitionAxisPlaneType::XY_Floor:
-    case EPartitionAxisPlaneType::XYZ_Volume:
-        return {
-            QuantizeComponent(WorldPos.X, Size, Grid.OriginX),
-            QuantizeComponent(WorldPos.Y, Size, Grid.OriginY),
-            QuantizeComponent(WorldPos.Z, SizeZ, Grid.OriginZ)
-        };
-    }
-    return {};
-}
-
-void QuantizeRangeToLevel(const FGridDesc& Grid, std::int32_t Level, const FBox3d& Region,
-    FCellCoord3& OutMin, FCellCoord3& OutMax) noexcept
-{
-    OutMin = QuantizeToLevel(Grid, Level, Region.Min);
-    OutMax = QuantizeToLevel(Grid, Level, Region.Max);
-    if (OutMax.X < OutMin.X) { std::swap(OutMin.X, OutMax.X); }
-    if (OutMax.Y < OutMin.Y) { std::swap(OutMin.Y, OutMax.Y); }
-    if (OutMax.Z < OutMin.Z) { std::swap(OutMin.Z, OutMax.Z); }
-}
-
-FBox3d CellBoundsOf(const FGridDesc& Grid, std::int32_t Level,
-    std::int64_t X, std::int64_t Y, std::int64_t Z) noexcept
-{
-    const double Size  = GridCellSizeAtLevel(Grid, Level);
-    const double SizeZ = GridCellSizeZAtLevel(Grid, Level);
-
-    switch (Grid.AxisPlane)
-    {
-    case EPartitionAxisPlaneType::X_Strip:
-    {
-        const double MinX = Grid.OriginX + static_cast<double>(X) * Size;
-        return { { MinX, KUnboundedMin, KUnboundedMin }, { MinX + Size, KUnboundedMax, KUnboundedMax } };
-    }
-    case EPartitionAxisPlaneType::XY_2D:
-    case EPartitionAxisPlaneType::XY_Horizontal:
-    {
-        const double MinX = Grid.OriginX + static_cast<double>(X) * Size;
-        const double MinY = Grid.OriginY + static_cast<double>(Y) * Size;
-        return { { MinX, MinY, KUnboundedMin }, { MinX + Size, MinY + Size, KUnboundedMax } };
-    }
-    case EPartitionAxisPlaneType::XZ_Horizontal:
-    {
-        const double MinX = Grid.OriginX + static_cast<double>(X) * Size;
-        const double MinZ = Grid.OriginZ + static_cast<double>(Y) * Size;
-        return { { MinX, KUnboundedMin, MinZ }, { MinX + Size, KUnboundedMax, MinZ + Size } };
-    }
-    case EPartitionAxisPlaneType::XY_Floor:
-    case EPartitionAxisPlaneType::XYZ_Volume:
-    {
-        const double MinX = Grid.OriginX + static_cast<double>(X) * Size;
-        const double MinY = Grid.OriginY + static_cast<double>(Y) * Size;
-        const double MinZ = Grid.OriginZ + static_cast<double>(Z) * SizeZ;
-        return { { MinX, MinY, MinZ }, { MinX + Size, MinY + Size, MinZ + SizeZ } };
-    }
-    }
-    return {};
-}
-
 void CSpatialHash::Reset()
 {
+    Grids.clear();
     Cells.clear();
+    Buckets.clear();
+    LargeCells.clear();
 }
 
-bool CSpatialHash::Insert(const FCellKey& Key, const FBox3d& Bounds)
+void CSpatialHash::ClearCells()
 {
-    if (!Bounds.IsValid())
+    Cells.clear();
+    Buckets.clear();
+    LargeCells.clear();
+}
+
+bool CSpatialHash::AddGrid(const FGridDesc& Desc)
+{
+    if (Desc.Name.empty()
+        || !std::isfinite(Desc.CellSize) || !(Desc.CellSize > 0.0)
+        || !std::isfinite(Desc.CellSizeZ) || Desc.CellSizeZ < 0.0
+        || !std::isfinite(Desc.LoadingRange) || !(Desc.LoadingRange > 0.0)
+        || !std::isfinite(Desc.UnloadHysteresisRatio) || Desc.UnloadHysteresisRatio < 0.0
+        || !std::isfinite(Desc.OriginX) || !std::isfinite(Desc.OriginY) || !std::isfinite(Desc.OriginZ)
+        || Desc.LevelCount < 1 || Desc.LevelCount > 32)
     {
         return false;
     }
-    return Cells.emplace(Key, Bounds).second;
+    if (FindGridIndex(Desc.Name) >= 0)
+    {
+        return false;
+    }
+    Grids.push_back(Desc);
+    return true;
 }
 
-bool CSpatialHash::Remove(const FCellKey& Key)
+std::int32_t CSpatialHash::FindGridIndex(std::string_view Name) const noexcept
 {
-    return Cells.erase(Key) != 0;
+    for (std::size_t I = 0; I < Grids.size(); ++I)
+    {
+        if (Grids[I].Name == Name) { return static_cast<std::int32_t>(I); }
+    }
+    return -1;
 }
 
-bool CSpatialHash::Contains(const FCellKey& Key) const
+FCellKey CSpatialHash::Quantize(std::uint32_t GridIndex, std::int32_t Level, const FVec3d& Position) const noexcept
 {
-    return Cells.find(Key) != Cells.end();
+    FCellKey Key{};
+    Key.GridIndex = GridIndex;
+    Key.Level     = Level;
+    if (GridIndex >= Grids.size()) { return Key; }
+
+    const FGridDesc& G     = Grids[GridIndex];
+    const double     Size  = GridCellSizeAtLevel(G, Level);
+    const double     SizeZ = GridCellSizeZAtLevel(G, Level);
+
+    switch (G.AxisPlane)
+    {
+    case EPartitionAxisPlaneType::X_Strip:
+        Key.CoordX = QuantizeAxis(Position.X, G.OriginX, Size);
+        break;
+    case EPartitionAxisPlaneType::XY_2D:
+    case EPartitionAxisPlaneType::XY_Horizontal:
+        Key.CoordX = QuantizeAxis(Position.X, G.OriginX, Size);
+        Key.CoordY = QuantizeAxis(Position.Y, G.OriginY, Size);
+        break;
+    case EPartitionAxisPlaneType::XZ_Horizontal:
+        Key.CoordX = QuantizeAxis(Position.X, G.OriginX, Size);
+        Key.CoordY = QuantizeAxis(Position.Z, G.OriginZ, Size);
+        break;
+    case EPartitionAxisPlaneType::XY_Floor:
+        Key.CoordX = QuantizeAxis(Position.X, G.OriginX, Size);
+        Key.CoordY = QuantizeAxis(Position.Y, G.OriginY, Size);
+        Key.CoordZ = QuantizeAxis(Position.Z, G.OriginZ, SizeZ);
+        break;
+    case EPartitionAxisPlaneType::XYZ_Volume:
+        Key.CoordX = QuantizeAxis(Position.X, G.OriginX, Size);
+        Key.CoordY = QuantizeAxis(Position.Y, G.OriginY, Size);
+        Key.CoordZ = QuantizeAxis(Position.Z, G.OriginZ, SizeZ);
+        break;
+    }
+    return Key;
 }
 
-const FBox3d* CSpatialHash::FindBounds(const FCellKey& Key) const
+FBox3d CSpatialHash::CellBoundsOf(const FCellKey& Key) const noexcept
+{
+    if (Key.GridIndex >= Grids.size()) { return FBox3d::Empty(); }
+    const FGridDesc& G     = Grids[Key.GridIndex];
+    const double     Size  = GridCellSizeAtLevel(G, Key.Level);
+    const double     SizeZ = GridCellSizeZAtLevel(G, Key.Level);
+
+    switch (G.AxisPlane)
+    {
+    case EPartitionAxisPlaneType::X_Strip:
+    {
+        const double X0 = G.OriginX + static_cast<double>(Key.CoordX) * Size;
+        return FBox3d{ { X0, -KUnboundedExtent, -KUnboundedExtent }, { X0 + Size, KUnboundedExtent, KUnboundedExtent } };
+    }
+    case EPartitionAxisPlaneType::XY_2D:
+    case EPartitionAxisPlaneType::XY_Horizontal:
+    {
+        const double X0 = G.OriginX + static_cast<double>(Key.CoordX) * Size;
+        const double Y0 = G.OriginY + static_cast<double>(Key.CoordY) * Size;
+        return FBox3d{ { X0, Y0, -KUnboundedExtent }, { X0 + Size, Y0 + Size, KUnboundedExtent } };
+    }
+    case EPartitionAxisPlaneType::XZ_Horizontal:
+    {
+        const double X0 = G.OriginX + static_cast<double>(Key.CoordX) * Size;
+        const double Z0 = G.OriginZ + static_cast<double>(Key.CoordY) * Size;
+        return FBox3d{ { X0, -KUnboundedExtent, Z0 }, { X0 + Size, KUnboundedExtent, Z0 + Size } };
+    }
+    case EPartitionAxisPlaneType::XY_Floor:
+    case EPartitionAxisPlaneType::XYZ_Volume:
+    {
+        const double X0 = G.OriginX + static_cast<double>(Key.CoordX) * Size;
+        const double Y0 = G.OriginY + static_cast<double>(Key.CoordY) * Size;
+        const double Z0 = G.OriginZ + static_cast<double>(Key.CoordZ) * SizeZ;
+        return FBox3d{ { X0, Y0, Z0 }, { X0 + Size, Y0 + Size, Z0 + SizeZ } };
+    }
+    }
+    return FBox3d::Empty();
+}
+
+CSpatialHash::FCoordRange CSpatialHash::ComputeBucketRange(const FGridDesc& G, std::int32_t Level,
+    const FBox3d& Region) const noexcept
+{
+    const double Size  = GridCellSizeAtLevel(G, Level);
+    const double SizeZ = GridCellSizeZAtLevel(G, Level);
+    FCoordRange R{};
+
+    switch (G.AxisPlane)
+    {
+    case EPartitionAxisPlaneType::X_Strip:
+        R.MinX = QuantizeAxis(Region.Min.X, G.OriginX, Size);
+        R.MaxX = QuantizeAxis(Region.Max.X, G.OriginX, Size);
+        break;
+    case EPartitionAxisPlaneType::XY_2D:
+    case EPartitionAxisPlaneType::XY_Horizontal:
+        R.MinX = QuantizeAxis(Region.Min.X, G.OriginX, Size);
+        R.MaxX = QuantizeAxis(Region.Max.X, G.OriginX, Size);
+        R.MinY = QuantizeAxis(Region.Min.Y, G.OriginY, Size);
+        R.MaxY = QuantizeAxis(Region.Max.Y, G.OriginY, Size);
+        break;
+    case EPartitionAxisPlaneType::XZ_Horizontal:
+        R.MinX = QuantizeAxis(Region.Min.X, G.OriginX, Size);
+        R.MaxX = QuantizeAxis(Region.Max.X, G.OriginX, Size);
+        R.MinY = QuantizeAxis(Region.Min.Z, G.OriginZ, Size);
+        R.MaxY = QuantizeAxis(Region.Max.Z, G.OriginZ, Size);
+        break;
+    case EPartitionAxisPlaneType::XY_Floor:
+    case EPartitionAxisPlaneType::XYZ_Volume:
+        R.MinX = QuantizeAxis(Region.Min.X, G.OriginX, Size);
+        R.MaxX = QuantizeAxis(Region.Max.X, G.OriginX, Size);
+        R.MinY = QuantizeAxis(Region.Min.Y, G.OriginY, Size);
+        R.MaxY = QuantizeAxis(Region.Max.Y, G.OriginY, Size);
+        R.MinZ = QuantizeAxis(Region.Min.Z, G.OriginZ, SizeZ);
+        R.MaxZ = QuantizeAxis(Region.Max.Z, G.OriginZ, SizeZ);
+        break;
+    }
+    return R;
+}
+
+bool CSpatialHash::InsertCell(const FCellDescriptor& Desc)
+{
+    if (Desc.Key.GridIndex >= Grids.size()) { return false; }
+    const FGridDesc& G = Grids[Desc.Key.GridIndex];
+    if (Desc.Key.Level < 0 || Desc.Key.Level >= G.LevelCount) { return false; }
+    if (Cells.find(Desc.Key) != Cells.end()) { return false; }
+
+    FCellDescriptor Stored = Desc;
+    if (Stored.LoadType == ECellLoadType::Spatial && !Stored.Bounds.IsValid())
+    {
+        return false;
+    }
+
+    Cells.emplace(Stored.Key, Stored);
+
+    if (Stored.Bounds.IsValid())
+    {
+        const FCoordRange R = ComputeBucketRange(G, Stored.Key.Level, Stored.Bounds);
+        const std::int64_t SpanX = R.MaxX - R.MinX + 1;
+        const std::int64_t SpanY = R.MaxY - R.MinY + 1;
+        const std::int64_t SpanZ = R.MaxZ - R.MinZ + 1;
+
+        if (SpanX > 0 && SpanY > 0 && SpanZ > 0
+            && SpanX <= KMaxBucketsPerCell && SpanY <= KMaxBucketsPerCell && SpanZ <= KMaxBucketsPerCell
+            && (SpanX * SpanY * SpanZ) <= KMaxBucketsPerCell)
+        {
+            for (std::int64_t Z = R.MinZ; Z <= R.MaxZ; ++Z)
+            {
+                for (std::int64_t Y = R.MinY; Y <= R.MaxY; ++Y)
+                {
+                    for (std::int64_t X = R.MinX; X <= R.MaxX; ++X)
+                    {
+                        const FCellKey BucketKey{ Stored.Key.GridIndex, Stored.Key.Level, X, Y, Z };
+                        Buckets[BucketKey].push_back(Stored.Key);
+                    }
+                }
+            }
+        }
+        else
+        {
+            LargeCells.push_back(Stored.Key);
+        }
+    }
+    return true;
+}
+
+bool CSpatialHash::RemoveCell(const FCellKey& Key)
+{
+    auto It = Cells.find(Key);
+    if (It == Cells.end()) { return false; }
+
+    const FCellDescriptor Desc = It->second;
+    Cells.erase(It);
+
+    if (Desc.Bounds.IsValid() && Key.GridIndex < Grids.size())
+    {
+        const FGridDesc& G = Grids[Key.GridIndex];
+        const FCoordRange R = ComputeBucketRange(G, Key.Level, Desc.Bounds);
+        const std::int64_t SpanX = R.MaxX - R.MinX + 1;
+        const std::int64_t SpanY = R.MaxY - R.MinY + 1;
+        const std::int64_t SpanZ = R.MaxZ - R.MinZ + 1;
+
+        if (SpanX > 0 && SpanY > 0 && SpanZ > 0
+            && SpanX <= KMaxBucketsPerCell && SpanY <= KMaxBucketsPerCell && SpanZ <= KMaxBucketsPerCell
+            && (SpanX * SpanY * SpanZ) <= KMaxBucketsPerCell)
+        {
+            for (std::int64_t Z = R.MinZ; Z <= R.MaxZ; ++Z)
+            {
+                for (std::int64_t Y = R.MinY; Y <= R.MaxY; ++Y)
+                {
+                    for (std::int64_t X = R.MinX; X <= R.MaxX; ++X)
+                    {
+                        const FCellKey BucketKey{ Key.GridIndex, Key.Level, X, Y, Z };
+                        auto BIt = Buckets.find(BucketKey);
+                        if (BIt != Buckets.end())
+                        {
+                            auto& Vec = BIt->second;
+                            Vec.erase(std::remove(Vec.begin(), Vec.end(), Key), Vec.end());
+                            if (Vec.empty()) { Buckets.erase(BIt); }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            LargeCells.erase(std::remove(LargeCells.begin(), LargeCells.end(), Key), LargeCells.end());
+        }
+    }
+    return true;
+}
+
+const FCellDescriptor* CSpatialHash::FindCell(const FCellKey& Key) const noexcept
 {
     const auto It = Cells.find(Key);
     return (It != Cells.end()) ? &It->second : nullptr;
 }
 
-void CSpatialHash::Query(const FBox3d& Region, const std::vector<FGridDesc>& Grids,
-    std::vector<FCellKey>& OutCells) const
+void CSpatialHash::QueryGridRegion(std::uint32_t GridIndex, const FBox3d& Region, std::vector<FCellKey>& OutKeys) const
 {
-    if (!Region.IsValid() || Cells.empty())
-    {
-        return;
-    }
+    if (GridIndex >= Grids.size() || !Region.IsValid()) { return; }
+    const FGridDesc& G = Grids[GridIndex];
 
-    for (std::uint32_t GridIndex = 0; GridIndex < static_cast<std::uint32_t>(Grids.size()); ++GridIndex)
+    std::unordered_set<FCellKey, FCellKeyHasher> Seen;
+
+    for (std::int32_t Level = 0; Level < G.LevelCount; ++Level)
     {
-        const FGridDesc& Grid = Grids[GridIndex];
-        if (!(Grid.CellSize > 0.0))
+        const FCoordRange R = ComputeBucketRange(G, Level, Region);
+        const std::int64_t SpanX = R.MaxX - R.MinX + 1;
+        const std::int64_t SpanY = R.MaxY - R.MinY + 1;
+        const std::int64_t SpanZ = R.MaxZ - R.MinZ + 1;
+
+        // If query region covers too many buckets, fall back to scanning registered cells in this grid.
+        if (SpanX <= 0 || SpanY <= 0 || SpanZ <= 0 || SpanX > 256 || SpanY > 256 || SpanZ > 256
+            || (SpanX * SpanY * SpanZ) > 4096)
         {
+            for (const auto& [K, D] : Cells)
+            {
+                if (K.GridIndex == GridIndex && K.Level == Level && D.Bounds.IsValid() && D.Bounds.Intersects(Region))
+                {
+                    if (Seen.insert(K).second) { OutKeys.push_back(K); }
+                }
+            }
             continue;
         }
-        const std::int32_t Levels = std::clamp(Grid.LevelCount, 1, 32);
-        for (std::int32_t Level = 0; Level < Levels; ++Level)
-        {
-            FCellCoord3 MinC{}, MaxC{};
-            QuantizeRangeToLevel(Grid, Level, Region, MinC, MaxC);
 
-            const FCellKey Lo{ GridIndex, Level, MinC.X, MinC.Y, MinC.Z };
-            const FCellKey Hi{ GridIndex, Level, MaxC.X, MaxC.Y, MaxC.Z };
-            for (auto It = Cells.lower_bound(Lo); It != Cells.end() && !(Hi < It->first); ++It)
+        for (std::int64_t Z = R.MinZ; Z <= R.MaxZ; ++Z)
+        {
+            for (std::int64_t Y = R.MinY; Y <= R.MaxY; ++Y)
             {
-                const FCellKey& K = It->first;
-                if (K.GridIndex != GridIndex || K.Level != Level)
+                for (std::int64_t X = R.MinX; X <= R.MaxX; ++X)
                 {
-                    break;
-                }
-                if (K.CoordX >= MinC.X && K.CoordX <= MaxC.X
-                    && K.CoordY >= MinC.Y && K.CoordY <= MaxC.Y
-                    && K.CoordZ >= MinC.Z && K.CoordZ <= MaxC.Z
-                    && It->second.Intersects(Region))
-                {
-                    OutCells.push_back(K);
+                    const FCellKey BucketKey{ GridIndex, Level, X, Y, Z };
+                    const auto BIt = Buckets.find(BucketKey);
+                    if (BIt == Buckets.end()) { continue; }
+                    for (const FCellKey& CellKey : BIt->second)
+                    {
+                        if (!Seen.insert(CellKey).second) { continue; }
+                        const auto CIt = Cells.find(CellKey);
+                        if (CIt != Cells.end() && CIt->second.Bounds.IsValid() && CIt->second.Bounds.Intersects(Region))
+                        {
+                            OutKeys.push_back(CellKey);
+                        }
+                    }
                 }
             }
         }
     }
+
+    for (const FCellKey& K : LargeCells)
+    {
+        if (K.GridIndex != GridIndex || !Seen.insert(K).second) { continue; }
+        const auto CIt = Cells.find(K);
+        if (CIt != Cells.end() && CIt->second.Bounds.IsValid() && CIt->second.Bounds.Intersects(Region))
+        {
+            OutKeys.push_back(K);
+        }
+    }
 }
 
-void CSpatialHash::QueryCoordsAt(const FVec3d& Position, const std::vector<FGridDesc>& Grids,
-    std::vector<FCellKey>& OutCells) const
+void CSpatialHash::QueryRegion(const FBox3d& Region, std::vector<FCellKey>& OutKeys) const
 {
-    if (!Position.IsFinite())
+    OutKeys.clear();
+    if (!Region.IsValid()) { return; }
+    for (std::uint32_t G = 0; G < Grids.size(); ++G)
     {
-        return;
+        QueryGridRegion(G, Region, OutKeys);
     }
-    for (std::uint32_t GridIndex = 0; GridIndex < static_cast<std::uint32_t>(Grids.size()); ++GridIndex)
+    std::sort(OutKeys.begin(), OutKeys.end());
+    OutKeys.erase(std::unique(OutKeys.begin(), OutKeys.end()), OutKeys.end());
+}
+
+void CSpatialHash::QueryAt(const FVec3d& Position, std::vector<FCellKey>& OutKeys) const
+{
+    OutKeys.clear();
+    if (!Position.IsFinite()) { return; }
+
+    std::unordered_set<FCellKey, FCellKeyHasher> Seen;
+    for (std::uint32_t G = 0; G < Grids.size(); ++G)
     {
-        const FGridDesc& Grid = Grids[GridIndex];
-        if (!(Grid.CellSize > 0.0))
+        for (std::int32_t L = 0; L < Grids[G].LevelCount; ++L)
         {
-            continue;
-        }
-        const std::int32_t Levels = std::clamp(Grid.LevelCount, 1, 32);
-        for (std::int32_t Level = 0; Level < Levels; ++Level)
-        {
-            const FCellCoord3 Coord = QuantizeToLevel(Grid, Level, Position);
-            OutCells.push_back(FCellKey{ GridIndex, Level, Coord.X, Coord.Y, Coord.Z });
+            const FCellKey BucketKey = Quantize(G, L, Position);
+            const auto BIt = Buckets.find(BucketKey);
+            if (BIt == Buckets.end()) { continue; }
+            for (const FCellKey& CellKey : BIt->second)
+            {
+                if (!Seen.insert(CellKey).second) { continue; }
+                const auto CIt = Cells.find(CellKey);
+                if (CIt != Cells.end() && CIt->second.Bounds.IsValid() && CIt->second.Bounds.Contains(Position))
+                {
+                    OutKeys.push_back(CellKey);
+                }
+            }
         }
     }
+    for (const FCellKey& K : LargeCells)
+    {
+        if (!Seen.insert(K).second) { continue; }
+        const auto CIt = Cells.find(K);
+        if (CIt != Cells.end() && CIt->second.Bounds.IsValid() && CIt->second.Bounds.Contains(Position))
+        {
+            OutKeys.push_back(K);
+        }
+    }
+    std::sort(OutKeys.begin(), OutKeys.end());
 }
 
 } // namespace Maho::WorldPartitionDetail
