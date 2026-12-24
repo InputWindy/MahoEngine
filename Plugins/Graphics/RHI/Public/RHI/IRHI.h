@@ -659,6 +659,10 @@ public:
 
 	// ── Explicit buffer synchronization / copies ───────────────────────────────────────────
 
+	/// @brief Emits an execution + memory barrier synchronizing prior writes/reads to aliased heap
+	///        memory before a newly placed resource reusing overlapping byte ranges is touched.
+	virtual void MemoryAliasingBarrier() = 0;
+
 	virtual void BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState OldState,
 		ERHIBufferState NewState) = 0;
 	virtual void CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst, std::uint64_t SizeBytes,
@@ -912,6 +916,15 @@ public:
 		std::uint64_t& OutAsyncEpoch) = 0;
 	virtual bool             IsAsyncComputeComplete(std::uint64_t AsyncEpoch) = 0;
 	virtual IRHICommandList* AcquireAsyncComputeCommandList(std::size_t Slot) = 0;
+	/// @brief Lock-free per-(Slot, ParallelWorkerSlot) async-compute command list acquisition for
+	///        parallel RDG command recording. Each `(Slot, Worker)` owns an isolated compute-family
+	///        `VkCommandPool` reset safely in `BeginFrameSlot(Slot)`.
+	virtual IRHICommandList* AcquireAsyncComputeCommandListForWorker(std::size_t Slot,
+		std::size_t ParallelWorkerSlot)
+	{
+		(void)ParallelWorkerSlot;
+		return AcquireAsyncComputeCommandList(Slot);
+	}
 
 	/// @brief Multi-queue frame submission with timeline-semaphore cross-queue synchronization.
 	///        Executes Graphics and AsyncCompute batches concurrently where dependencies allow,
@@ -927,6 +940,10 @@ public:
 		const FRHIBufferDesc& Desc) = 0;
 	[[nodiscard]] virtual FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
 		std::uint32_t MemoryTypeBits) = 0;
+	/// @brief Returns the actual single-bit memory type mask (`1u << memoryTypeIndex`) allocated for
+	///        `Heap`, or `0` if `Heap` is invalid/stale. Used by RDG to verify cross-frame heap reuse.
+	[[nodiscard]] virtual std::uint32_t          GetAliasingHeapMemoryTypeMask(
+		FRHIAliasingHeapHandle Heap) const noexcept = 0;
 	virtual void                                 DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) = 0;
 	[[nodiscard]] virtual FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
 		std::uint64_t HeapOffset, const FRHITextureDesc& Desc) = 0;

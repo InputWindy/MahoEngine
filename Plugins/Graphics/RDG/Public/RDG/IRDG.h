@@ -155,6 +155,90 @@ public:
 	/// @brief Marks this pass with `ERDGPassFlags` (e.g. `AsyncCompute`, `NeverCull`).
 	virtual void SetFlags(ERDGPassFlags Flags) noexcept = 0;
 
+	/// @brief Declares a CPU-side `FMemoryAccessLedger` claim for this pass's recording task.
+	///        Staged during Phase 1 (`AddPass`) and forwarded to `FTaskBuilder` only if the pass
+	///        survives dead-pass culling during `FRDGFrame::Submit()`.
+	/// @note  Prefer `ReadCpu` / `WriteCpu` / `ReadCpuSpan` / `WriteCpuSpan` for typed claims.
+	///        Callers submitting CPU producer tasks that this pass reads must submit those tasks
+	///        before `FRDGFrame::Submit()`, and any subsequent CPU writer overwriting the same
+	///        memory after `FRDGFrame::Submit()`.
+	virtual void AddCpuClaim(TUniqueFunction<void(FTaskBuilder&)> BindFn) = 0;
+
+	/// @brief Adds an explicit CPU predecessor `FTaskHandle` that this pass's recording task must
+	///        wait on (forwarded to `FTaskBuilder::DependsOn` only if the pass survives culling).
+	virtual void DependsOnCpuTask(FTaskHandle Predecessor) = 0;
+
+	/// @brief Typed helper: declares a CPU-side `TRead` dependency bridged into `FTaskSystem`.
+	template <typename TTag = void, typename T>
+	[[nodiscard]] TRead<std::remove_cvref_t<T>, TTag> ReadCpu(const T& Object)
+	{
+		using FValue = std::remove_cvref_t<T>;
+		TRead<FValue, TTag> Handle(Object);
+		const FValue* Ptr = Handle.Raw();
+		AddCpuClaim([Ptr](FTaskBuilder& Builder) { (void)Builder.Read<TTag>(*Ptr); });
+		return Handle;
+	}
+
+	template <typename TTag = void, typename T>
+	void ReadCpu(const T&&) = delete;
+
+	/// @brief Typed helper: declares a CPU-side `TWrite` dependency bridged into `FTaskSystem`.
+	template <typename TTag = void, typename T>
+	[[nodiscard]] TWrite<std::remove_cvref_t<T>, TTag> WriteCpu(T& Object)
+	{
+		using FValue = std::remove_cvref_t<T>;
+		TWrite<FValue, TTag> Handle(Object);
+		FValue* Ptr = Handle.Raw();
+		AddCpuClaim([Ptr](FTaskBuilder& Builder) { (void)Builder.Write<TTag>(*Ptr); });
+		return Handle;
+	}
+
+	/// @brief Typed helper: declares a CPU-side `TReadSpan` dependency bridged into `FTaskSystem`.
+	template <typename TTag = void, typename T, std::size_t Extent = std::dynamic_extent>
+	[[nodiscard]] TReadSpan<std::remove_cv_t<T>, TTag> ReadCpuSpan(std::span<T, Extent> Span)
+	{
+		auto Handle = ::Maho::ReadSpan<TTag>(Span);
+		std::span<const std::remove_cv_t<T>> DynamicSpan(Span.data(), Span.size());
+		AddCpuClaim([DynamicSpan](FTaskBuilder& Builder) { (void)Builder.ReadSpan<TTag>(DynamicSpan); });
+		return Handle;
+	}
+
+	template <typename TTag = void, typename TContainer>
+		requires requires(const TContainer& C) { std::data(C); std::size(C); }
+	[[nodiscard]] auto ReadCpuSpan(const TContainer& Container)
+	{
+		auto Handle = ::Maho::ReadSpan<TTag>(Container);
+		std::span<const std::remove_cv_t<std::remove_pointer_t<decltype(std::data(Container))>>> DynamicSpan(
+			std::data(Container), std::size(Container));
+		AddCpuClaim([DynamicSpan](FTaskBuilder& Builder) { (void)Builder.ReadSpan<TTag>(DynamicSpan); });
+		return Handle;
+	}
+
+	template <typename TTag = void, typename TContainer>
+		requires (!std::ranges::borrowed_range<TContainer>)
+	void ReadCpuSpan(const TContainer&&) = delete;
+
+	/// @brief Typed helper: declares a CPU-side `TWriteSpan` dependency bridged into `FTaskSystem`.
+	template <typename TTag = void, typename T, std::size_t Extent = std::dynamic_extent>
+	[[nodiscard]] TWriteSpan<T, TTag> WriteCpuSpan(std::span<T, Extent> Span)
+	{
+		auto Handle = ::Maho::WriteSpan<TTag>(Span);
+		std::span<T> DynamicSpan(Span.data(), Span.size());
+		AddCpuClaim([DynamicSpan](FTaskBuilder& Builder) { (void)Builder.WriteSpan<TTag>(DynamicSpan); });
+		return Handle;
+	}
+
+	template <typename TTag = void, typename TContainer>
+		requires requires(TContainer& C) { std::data(C); std::size(C); }
+	[[nodiscard]] auto WriteCpuSpan(TContainer& Container)
+	{
+		auto Handle = ::Maho::WriteSpan<TTag>(Container);
+		std::span<std::remove_pointer_t<decltype(std::data(Container))>> DynamicSpan(
+			std::data(Container), std::size(Container));
+		AddCpuClaim([DynamicSpan](FTaskBuilder& Builder) { (void)Builder.WriteSpan<TTag>(DynamicSpan); });
+		return Handle;
+	}
+
 	/// @brief True if any declaration in this pass failed (e.g. stale handle).
 	[[nodiscard]] virtual bool HasError() const noexcept = 0;
 };
@@ -173,7 +257,11 @@ public:
 
 	virtual FRDGTextureHandle CreateTransientTexture(const FRHITextureDesc& Desc) = 0;
 
-	[[nodiscard]] virtual FRDGTextureHandle ImportRenderTarget(std::string_view Name) = 0;
+	/// @brief Imports a named persistent render target for the current ring slot.
+	/// @param InitialState Defaults to `Undefined` (discard previous contents); pass the prior state
+	///                     (e.g. `ShaderRead` or `ColorAttachment`) to preserve cross-frame history.
+	[[nodiscard]] virtual FRDGTextureHandle ImportRenderTarget(std::string_view Name,
+		ERHITextureState InitialState = ERHITextureState::Undefined) = 0;
 	[[nodiscard]] virtual FRDGTextureHandle ImportExternalTexture(std::string_view Name,
 		FRHITextureHandle Texture, const FRHITextureDesc& Desc,
 		ERHITextureState InitialState = ERHITextureState::ShaderRead) = 0;

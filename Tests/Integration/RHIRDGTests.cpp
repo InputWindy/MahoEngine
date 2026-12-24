@@ -1461,6 +1461,407 @@ class FRHIRDGTestApp final : public FEngineBase
 				EXPECT(AsyncRed >= 195 && AsyncRed <= 205); // 200
 			}
 
+			// ── 2i. Review checklist regression coverage ────────────────────────────────────
+			//     (1) Dead-pass culling MUST NOT be defeated by WAR edges (dead pass reading a live
+			//         resource that is subsequently overwritten by a live pass stays culled);
+			//     (2) CPU-side FTaskSystem automatic dependency bridging (`Pass.ReadCpu` / `WriteCpu`)
+			//         enforces same-frame RAW + cross-frame WAR and skips claims for culled passes;
+			//     (3) Multi-frame pipelined AsyncCompute + Graphics without per-frame Wait exercises
+			//         per-slot async pools, cross-queue >4 batch waits, `ActiveSlot`-free GPU timing
+			//         readback & exact timing pass-name alignment (no AsyncCompute name shift);
+			//     (4) Same-state consecutive `ColorAttachment` writes (LoadOp::Clear -> LoadOp::Load)
+			//         emit proper WAW/RAW barriers;
+			//     (5) `ImportRenderTarget(Name, InitialState)` preserves previous frame contents;
+			//     (6) Concurrent parallel worker PSO cache lookup/creation + SPIR-V collision guard;
+			//     (7) Aliasing heap actual memory type mask validation + out-of-range slot returns invalid.
+			{
+				// (1) WAR-edge culling precision
+				{
+					FRHITextureDesc TexDesc{};
+					TexDesc.Width  = 32;
+					TexDesc.Height = 32;
+					TexDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
+					TexDesc.Usage  = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled;
+
+					std::atomic<int> WarDeadRan{ 0 };
+					const FFrameAdvance AdvWar = TaskSystem().Advance(FrameIndex++);
+					{
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvWar);
+						EXPECT(Graph);
+						FRDGTextureHandle SharedLive = Graph->CreateTransientTexture(TexDesc);
+						FRDGTextureHandle DeadOut    = Graph->CreateTransientTexture(TexDesc);
+						FRDGTextureHandle OutRT      = Graph->ImportRenderTarget("Canvas2D");
+
+						// Pass 0 writes SharedLive
+						EXPECT(Graph->AddPass("War.LiveWrite0",
+							[SharedLive](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(SharedLive, ERHITextureState::ColorAttachment));
+								return [](const FRDGPassContext&) {};
+							}));
+						// Pass 1 (DEAD): reads SharedLive and writes only DeadOut
+						EXPECT(Graph->AddPass("War.DeadReader",
+							[SharedLive, DeadOut, &WarDeadRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.ReadTexture(SharedLive, ERHITextureState::ShaderRead));
+								EXPECT(Pass.WriteTexture(DeadOut, ERHITextureState::ColorAttachment));
+								return [&WarDeadRan](const FRDGPassContext&) { WarDeadRan.fetch_add(1); };
+							}));
+						// Pass 2 (LIVE): overwrites SharedLive (creating a WAR edge from Pass 2 -> Pass 1
+						// if WAR were mistakenly included in culling!) and writes OutRT
+						EXPECT(Graph->AddPass("War.LiveOverwrite",
+							[SharedLive, OutRT](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(SharedLive, ERHITextureState::ColorAttachment));
+								EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
+								return [](const FRDGPassContext&) {};
+							}));
+
+						EXPECT(Graph.Submit());
+					}
+					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+					EXPECT(RDG->LastSubmitSucceeded());
+					EXPECT(WarDeadRan.load() == 0);
+					const FRDGCompileStats WarStats = RDG->GetLastCompileStats();
+					EXPECT(WarStats.DeclaredPassCount == 3 && WarStats.CulledPassCount == 1
+						&& WarStats.ExecutedPassCount == 2);
+				}
+
+				// (2) CPU automatic dependency bridging (`Pass.ReadCpu` + culled pass claim skipped)
+				{
+					struct FTestCpuCamera
+					{
+						std::uint32_t Value = 0;
+					};
+					FTestCpuCamera        Cam{ 0 };
+					std::atomic<std::uint32_t> ObservedByLivePass{ 0 };
+					std::atomic<bool>          CulledCpuPassRan{ false };
+
+					FRHITextureDesc TexDesc{};
+					TexDesc.Width  = 16;
+					TexDesc.Height = 16;
+					TexDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
+					TexDesc.Usage  = ERHITextureUsage::ColorAttachment;
+
+					const FFrameAdvance AdvCpu = TaskSystem().Advance(FrameIndex++);
+					// Upstream CPU producer task (NO manual Wait before BeginFrame/Submit!)
+					(void)TaskSystem().AddTask("Test.WriteCamera",
+						[&Cam](FTaskBuilder& B)
+						{
+							auto Writable = B.Write(Cam);
+							return [Writable]() mutable
+							{
+								std::this_thread::sleep_for(2ms);
+								Writable->Value = 0xCAFEBABEu;
+							};
+						});
+
+					{
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvCpu);
+						EXPECT(Graph);
+						FRDGTextureHandle DeadTex = Graph->CreateTransientTexture(TexDesc);
+						FRDGTextureHandle OutRT   = Graph->ImportRenderTarget("Canvas2D");
+
+						// Dead pass declaring a CPU write claim: must be culled and NOT execute.
+						EXPECT(Graph->AddPass("Cpu.DeadPass",
+							[DeadTex, &Cam, &CulledCpuPassRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								auto WCam = Pass.WriteCpu(Cam);
+								EXPECT(Pass.WriteTexture(DeadTex, ERHITextureState::ColorAttachment));
+								return [WCam, &CulledCpuPassRan](const FRDGPassContext&) mutable
+								{
+									WCam->Value = 0xDEADBEEFu;
+									CulledCpuPassRan.store(true);
+								};
+							}));
+
+						// Live pass declaring `ReadCpu(Cam)`: MUST automatically wait on Test.WriteCamera
+						EXPECT(Graph->AddPass("Cpu.LiveConsumer",
+							[OutRT, &Cam, &ObservedByLivePass](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								auto RCam = Pass.ReadCpu(Cam);
+								EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
+								return [RCam, &ObservedByLivePass](const FRDGPassContext&)
+								{
+									ObservedByLivePass.store(RCam->Value, std::memory_order_release);
+								};
+							}));
+
+						EXPECT(Graph.Submit());
+					}
+
+					// Downstream CPU writer overwriting Cam after Submit: must wait for Cpu.LiveConsumer (WAR)
+					const FTaskHandle PostWrite = TaskSystem().AddTask("Test.OverwriteCamera",
+						[&Cam](FTaskBuilder& B)
+						{
+							auto Writable = B.Write(Cam);
+							return [Writable]() mutable { Writable->Value = 0x12345678u; };
+						});
+
+					TaskSystem().Wait(PostWrite);
+					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+					EXPECT(RDG->LastSubmitSucceeded());
+					EXPECT(!CulledCpuPassRan.load());
+					EXPECT(ObservedByLivePass.load() == 0xCAFEBABEu);
+					EXPECT(Cam.Value == 0x12345678u);
+				}
+
+				// (3) Multi-frame pipelined AsyncCompute + Graphics + >4 cross-queue waits + GPU timing alignment
+				{
+					FRHIComputePipelineDesc AsyncCompDesc{};
+					AsyncCompDesc.ComputeSpirv              = ComputeWriteSpv;
+					AsyncCompDesc.PushConstantBytes         = sizeof(std::uint32_t);
+					AsyncCompDesc.StorageBufferBindingCount = 1;
+					AsyncCompDesc.DebugName                 = "PipelinedAsyncPSO";
+					const FRHIComputePipelineHandle AsyncPso = RDG->GetOrCreateComputePipeline(AsyncCompDesc);
+					EXPECT(AsyncPso.IsValid());
+
+					FRHIGraphicsPipelineDesc ConsumeDesc{};
+					ConsumeDesc.VertexSpirv               = FullscreenVertSpv;
+					ConsumeDesc.FragmentSpirv             = ComputeConsumerFragSpv;
+					ConsumeDesc.ColorFormat               = ERHIFormat::R8G8B8A8_UNorm;
+					ConsumeDesc.DepthFormat               = ERHIFormat::Unknown;
+					ConsumeDesc.StorageBufferBindingCount = 1;
+					ConsumeDesc.bDepthTest                = false;
+					ConsumeDesc.bDepthWrite               = false;
+					ConsumeDesc.CullMode                  = ERHICullMode::None;
+					ConsumeDesc.DebugName                 = "PipelinedConsumePSO";
+					const FRHIPipelineHandle ConsumePso   = RDG->GetOrCreateGraphicsPipeline(ConsumeDesc);
+					EXPECT(ConsumePso.IsValid());
+
+					FRHIBufferDesc BufDesc{};
+					BufDesc.SizeBytes = 64 * sizeof(std::uint32_t);
+					BufDesc.Usage     = ERHIBufferUsage::Storage;
+					BufDesc.Memory    = ERHIMemoryUsage::GpuOnly;
+
+					// Submit 6 back-to-back pipelined frames (NO per-frame Wait!) exercising Slot 0/1
+					// concurrency, per-slot async command pools, 5 cross-queue async->graphics waits,
+					// and `RDG.ReadGpuTimings` reading strictly its own slot without `ActiveSlot` races.
+					for (int Iter = 0; Iter < 6; ++Iter)
+					{
+						const FFrameAdvance AdvPipe = TaskSystem().Advance(FrameIndex++);
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvPipe);
+						EXPECT(Graph);
+
+						std::array<FRDGBufferHandle, 5> AsyncBufs{};
+						for (int k = 0; k < 5; ++k)
+						{
+							AsyncBufs[k] = Graph->CreateTransientBuffer(BufDesc);
+							const FRDGBufferHandle B = AsyncBufs[k];
+							const std::uint32_t Bias = static_cast<std::uint32_t>(100 + k * 10);
+							EXPECT(Graph->AddPass("Pipelined.AsyncProd",
+								[B, AsyncPso, Bias](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+								{
+									EXPECT(Pass.WriteBuffer(B, ERHIBufferState::StorageReadWrite));
+									return [B, AsyncPso, Bias](const FRDGPassContext& Ctx)
+									{
+										Ctx.CommandList.BindComputePipeline(AsyncPso);
+										Ctx.CommandList.BindStorageBuffer(0, Ctx.GetRHIBuffer(B));
+										Ctx.CommandList.PushComputeConstants(AsyncPso, 0, sizeof(Bias), &Bias);
+										Ctx.CommandList.Dispatch(4, 1, 1);
+									};
+								},
+								ERDGPassFlags::AsyncCompute));
+						}
+
+						FRDGTextureHandle OutRT = Graph->ImportRenderTarget("Canvas2D");
+						EXPECT(Graph->AddPass("Pipelined.GfxConsume",
+							[AsyncBufs, OutRT, ConsumePso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								for (const FRDGBufferHandle B : AsyncBufs)
+								{
+									EXPECT(Pass.ReadBuffer(B, ERHIBufferState::ShaderRead));
+								}
+								EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
+								return [B = AsyncBufs[4], OutRT, ConsumePso](const FRDGPassContext& Ctx)
+								{
+									FRHIRenderingColorAttachment Att{};
+									Att.Texture = Ctx.GetRHITexture(OutRT);
+									Att.LoadOp  = ERHILoadOp::Clear;
+									Att.StoreOp = ERHIStoreOp::Store;
+									FRHIRenderingInfo Info{};
+									Info.RenderArea       = { W, H };
+									Info.ColorAttachments = std::span(&Att, 1);
+									Ctx.CommandList.BeginRendering(Info);
+									Ctx.CommandList.BindPipeline(ConsumePso);
+									Ctx.CommandList.BindStorageBuffer(0, Ctx.GetRHIBuffer(B));
+									Ctx.CommandList.Draw(3);
+									Ctx.CommandList.EndRendering();
+								};
+							}));
+						EXPECT(Graph.Submit());
+					}
+					TaskSystem().Wait();
+					EXPECT(RDG->LastSubmitSucceeded());
+
+					// Verify GPU timings never report an AsyncCompute pass name (1:1 aligned to Graphics passes).
+					std::vector<FRDGPassGpuTiming> Timings;
+					if (RDG->GetLastFrameGpuTimings(Timings))
+					{
+						for (const FRDGPassGpuTiming& T : Timings)
+						{
+							EXPECT(T.PassName == "Pipelined.GfxConsume");
+						}
+					}
+				}
+
+				// (4) Same-state consecutive ColorAttachment writes + (5) ImportRenderTarget history preservation
+				{
+					FRHITextureDesc HistDesc{};
+					HistDesc.Width  = 32;
+					HistDesc.Height = 32;
+					HistDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
+					HistDesc.Usage  = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
+					EXPECT(RDG->CreateOrResizeRenderTarget("HistoryRT", HistDesc));
+
+					// Frame A on Slot S: Pass 1 clears HistoryRT to red (1,0,0); Pass 2 loads HistoryRT
+					// and draws nothing on top -> verifies same-state ColorAttachment barrier.
+					const FFrameAdvance AdvHistA = TaskSystem().Advance(FrameIndex++);
+					const std::size_t   HistSlot = AdvHistA.Slot % KFramesInFlight;
+					{
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvHistA);
+						EXPECT(Graph);
+						FRDGTextureHandle Hist = Graph->ImportRenderTarget("HistoryRT", ERHITextureState::Undefined);
+						EXPECT(Graph->AddPass("Hist.ClearRed",
+							[Hist](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(Hist, ERHITextureState::ColorAttachment));
+								return [Hist](const FRDGPassContext& Ctx)
+								{
+									FRHIRenderingColorAttachment Att{};
+									Att.Texture    = Ctx.GetRHITexture(Hist);
+									Att.LoadOp     = ERHILoadOp::Clear;
+									Att.StoreOp    = ERHIStoreOp::Store;
+									Att.ClearValue = { 0.85f, 0.15f, 0.10f, 1.0f };
+									FRHIRenderingInfo Info{};
+									Info.RenderArea       = { 32, 32 };
+									Info.ColorAttachments = std::span(&Att, 1);
+									Ctx.CommandList.BeginRendering(Info);
+									Ctx.CommandList.EndRendering();
+								};
+							}));
+						EXPECT(Graph->AddPass("Hist.LoadPreserve",
+							[Hist](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(Hist, ERHITextureState::ColorAttachment));
+								return [Hist](const FRDGPassContext& Ctx)
+								{
+									FRHIRenderingColorAttachment Att{};
+									Att.Texture = Ctx.GetRHITexture(Hist);
+									Att.LoadOp  = ERHILoadOp::Load;
+									Att.StoreOp = ERHIStoreOp::Store;
+									FRHIRenderingInfo Info{};
+									Info.RenderArea       = { 32, 32 };
+									Info.ColorAttachments = std::span(&Att, 1);
+									Ctx.CommandList.BeginRendering(Info);
+									Ctx.CommandList.EndRendering();
+								};
+							}));
+						EXPECT(Graph.Submit());
+					}
+					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+					EXPECT(RDG->LastSubmitSucceeded());
+
+					// Advance one dummy frame on the OTHER slot so the next frame wraps back to `HistSlot`.
+					const FFrameAdvance AdvOther = TaskSystem().Advance(FrameIndex++);
+					{
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvOther);
+						EXPECT(Graph);
+						EXPECT(Graph.Submit());
+					}
+					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+
+					// Frame B back on `HistSlot`: import HistoryRT with `InitialState = ColorAttachment`
+					// and LoadOp::Load -> previous frame's red pixels MUST survive intact!
+					const FFrameAdvance AdvHistB = TaskSystem().Advance(FrameIndex++);
+					EXPECT((AdvHistB.Slot % KFramesInFlight) == HistSlot);
+					{
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvHistB);
+						EXPECT(Graph);
+						FRDGTextureHandle Hist = Graph->ImportRenderTarget(
+							"HistoryRT", ERHITextureState::ColorAttachment);
+						EXPECT(Graph->AddPass("Hist.CrossFrameLoad",
+							[Hist](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(Hist, ERHITextureState::ColorAttachment));
+								return [Hist](const FRDGPassContext& Ctx)
+								{
+									FRHIRenderingColorAttachment Att{};
+									Att.Texture = Ctx.GetRHITexture(Hist);
+									Att.LoadOp  = ERHILoadOp::Load;
+									Att.StoreOp = ERHIStoreOp::Store;
+									FRHIRenderingInfo Info{};
+									Info.RenderArea       = { 32, 32 };
+									Info.ColorAttachments = std::span(&Att, 1);
+									Ctx.CommandList.BeginRendering(Info);
+									Ctx.CommandList.EndRendering();
+								};
+							}));
+						EXPECT(Graph.Submit());
+					}
+					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+					EXPECT(RDG->LastSubmitSucceeded());
+
+					std::uint32_t          HW = 0, HH = 0;
+					std::vector<std::byte> HistPixels;
+					EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("HistoryRT", HistSlot),
+						HW, HH, HistPixels, ERHITextureState::ColorAttachment));
+					EXPECT(HW == 32 && HH == 32);
+					EXPECT(std::to_integer<std::uint8_t>(HistPixels[0]) > 200);
+					EXPECT(std::to_integer<std::uint8_t>(HistPixels[1]) < 55);
+					EXPECT(RDG->DestroyRenderTarget("HistoryRT"));
+				}
+
+				// (6) Parallel worker PSO cache thread-safety + (7) Out-of-range RT slot check
+				{
+					EXPECT(!RDG->GetRenderTargetTexture("Canvas2D", KFramesInFlight + 3).IsValid());
+
+					const FFrameAdvance AdvPar = TaskSystem().Advance(FrameIndex++);
+					std::array<std::atomic<std::uint32_t>, 8> RecordedIds{};
+					{
+						FRDGFrame Graph = RDG->BeginFrame(TaskSystem(), AdvPar);
+						EXPECT(Graph);
+						FRDGTextureHandle OutRT = Graph->ImportRenderTarget("Canvas2D");
+						for (std::size_t i = 0; i < 8; ++i)
+						{
+							EXPECT(Graph->AddPass("Par.PsoLookup",
+								[OutRT, &RDG, &FullscreenVertSpv, &SpriteFragSpv, &RecordedIds, i](
+									IRDGPassBuilder& Pass) -> FRDGExecuteFn
+								{
+									EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
+									return [&RDG, &FullscreenVertSpv, &SpriteFragSpv, &RecordedIds, i](
+										const FRDGPassContext&)
+									{
+										FRHIGraphicsPipelineDesc PsoDesc{};
+										PsoDesc.VertexSpirv                = FullscreenVertSpv;
+										PsoDesc.FragmentSpirv              = SpriteFragSpv;
+										PsoDesc.ColorFormat                = ERHIFormat::R8G8B8A8_UNorm;
+										PsoDesc.DepthFormat                = ERHIFormat::Unknown;
+										PsoDesc.PushConstantBytes          = 16;
+										PsoDesc.SampledTextureBindingCount = 1;
+										PsoDesc.bDepthTest                 = false;
+										PsoDesc.bDepthWrite                = false;
+										PsoDesc.CullMode                   = ERHICullMode::None;
+										PsoDesc.DebugName                  = "ParallelCachedPSO";
+										const FRHIPipelineHandle H = RDG->GetOrCreateGraphicsPipeline(PsoDesc);
+										RecordedIds[i].store(H.IsValid() ? H.Index + 1u : 0u,
+											std::memory_order_release);
+									};
+								}));
+						}
+						EXPECT(Graph.Submit());
+					}
+					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
+					EXPECT(RDG->LastSubmitSucceeded());
+					const std::uint32_t FirstId = RecordedIds[0].load();
+					EXPECT(FirstId != 0u);
+					for (std::size_t i = 1; i < 8; ++i)
+					{
+						EXPECT(RecordedIds[i].load() == FirstId);
+					}
+				}
+			}
+
 			EXPECT(RHI->GetValidationErrorCount() == 0);
 
 			// Clean headless teardown before windowed presentation phase

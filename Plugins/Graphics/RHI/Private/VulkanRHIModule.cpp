@@ -197,6 +197,8 @@ public:
 		std::uint64_t& OutAsyncEpoch) override;
 	bool             IsAsyncComputeComplete(std::uint64_t AsyncEpoch) override;
 	IRHICommandList* AcquireAsyncComputeCommandList(std::size_t Slot) override;
+	IRHICommandList* AcquireAsyncComputeCommandListForWorker(std::size_t Slot,
+		std::size_t ParallelWorkerSlot) override;
 	bool             SubmitGraphBatches(std::size_t Slot,
 		std::span<const FRHISubmitBatch> Batches, FRHITextureHandle PresentSrcTexture) override;
 
@@ -206,6 +208,8 @@ public:
 	FRHIMemoryRequirements GetBufferMemoryRequirements(const FRHIBufferDesc& Desc) override;
 	FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
 		std::uint32_t MemoryTypeBits) override;
+	std::uint32_t          GetAliasingHeapMemoryTypeMask(
+		FRHIAliasingHeapHandle Heap) const noexcept override;
 	void                   DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) override;
 	FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
 		std::uint64_t HeapOffset, const FRHITextureDesc& Desc) override;
@@ -1429,8 +1433,26 @@ void FVulkanRHIModule::PollAsyncCompletionsOnServer() noexcept
 bool FVulkanRHIModule::IsAsyncComputeIdleOnServer() noexcept
 {
 	PollAsyncCompletionsOnServer();
-	return CompletedAsyncEpoch.load(std::memory_order_acquire)
-		>= CurrentAsyncEpoch.load(std::memory_order_acquire);
+	if (CompletedAsyncEpoch.load(std::memory_order_acquire)
+		< CurrentAsyncEpoch.load(std::memory_order_acquire))
+	{
+		return false;
+	}
+	if (GraphTimelineSemaphore != VK_NULL_HANDLE && GraphTimelineCounter > 0)
+	{
+		const auto GetCounterFn = Context.DynamicFunctions().GetSemaphoreCounterValue;
+		if (GetCounterFn == nullptr)
+		{
+			return false;
+		}
+		std::uint64_t CounterValue = 0;
+		if (GetCounterFn(Context.GetDevice(), GraphTimelineSemaphore, &CounterValue) != VK_SUCCESS
+			|| CounterValue < GraphTimelineCounter)
+		{
+			return false;
+		}
+	}
+	return true;
 }
 
 bool FVulkanRHIModule::SubmitAsyncComputeOnServer(FRHICommandListHandle CommandList,
@@ -1568,6 +1590,16 @@ IRHICommandList* FVulkanRHIModule::AcquireAsyncComputeCommandList(std::size_t Sl
 	});
 }
 
+IRHICommandList* FVulkanRHIModule::AcquireAsyncComputeCommandListForWorker(std::size_t Slot,
+	std::size_t ParallelWorkerSlot)
+{
+	if (!bInitialized.load(std::memory_order_acquire) || bStopping.load(std::memory_order_acquire))
+	{
+		return nullptr;
+	}
+	return CommandLists.AcquireAsyncForWorker(Slot, ParallelWorkerSlot);
+}
+
 // ── Transient aliasing heaps ───────────────────────────────────────────────────────────────
 
 FRHIMemoryRequirements FVulkanRHIModule::GetTextureMemoryRequirements(const FRHITextureDesc& Desc)
@@ -1599,6 +1631,16 @@ FRHIAliasingHeapHandle FVulkanRHIModule::CreateAliasingHeap(std::uint64_t SizeBy
 	{
 		return Resources.CreateAliasingHeap(SizeBytes, MemoryTypeBits);
 	});
+}
+
+std::uint32_t FVulkanRHIModule::GetAliasingHeapMemoryTypeMask(
+	FRHIAliasingHeapHandle Heap) const noexcept
+{
+	if (!Heap.IsValid() || !bInitialized.load(std::memory_order_acquire))
+	{
+		return 0u;
+	}
+	return Resources.GetAliasingHeapMemoryTypeMask(Heap);
 }
 
 void FVulkanRHIModule::DestroyAliasingHeap(FRHIAliasingHeapHandle Heap)
@@ -2989,7 +3031,16 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 		}
 		if (Batch.Queue == ERHIQueueType::AsyncCompute)
 		{
-			bAsyncPoolDirty = true;
+			// Only mark the standalone async pool dirty if any handle in this batch came from it
+			// (sentinel 0xFF). Per-slot worker async handles (0x80..0x8F) are reset in BeginFrameSlot.
+			for (const FRHICommandListHandle Handle : Batch.CommandLists)
+			{
+				if (((Handle.Index >> 24) & 0xFFu) == 0xFFu)
+				{
+					bAsyncPoolDirty = true;
+					break;
+				}
+			}
 		}
 	}
 

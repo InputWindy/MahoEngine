@@ -79,9 +79,12 @@ struct FRDGTextureNode
 	ERHITextureState  TrackedState  = ERHITextureState::Undefined;
 	bool              bLastWasWrite = false;
 	bool              bExternal     = false; ///< True for NamedTargets & External imports (never culled/aliased)
+	bool              bNamedTarget  = false; ///< True when created via ImportRenderTarget (disjoint from ImportExternalTexture)
 	bool              bAliased      = false;
+	bool              bNeedsAliasingBarrier = false; ///< True when this resource overlaps an earlier aliased resource's byte range
 	std::uint32_t     FirstPass     = UINT32_MAX;
 	std::uint32_t     LastPass      = 0;
+	std::uint32_t     QueueMask     = 0; ///< Bitmask of ERHIQueueType values touching this resource
 	std::uint64_t     HeapOffset    = 0;
 	std::uint64_t     MemoryBytes   = 0;
 	std::uint32_t     MemoryTypeBits = 0;
@@ -100,8 +103,10 @@ struct FRDGBufferNode
 	bool             bLastWasWrite = false;
 	bool             bExternal     = false;
 	bool             bAliased      = false;
+	bool             bNeedsAliasingBarrier = false; ///< True when this resource overlaps an earlier aliased resource's byte range
 	std::uint32_t    FirstPass     = UINT32_MAX;
 	std::uint32_t    LastPass      = 0;
+	std::uint32_t    QueueMask     = 0; ///< Bitmask of ERHIQueueType values touching this resource
 	std::uint64_t    HeapOffset    = 0;
 	std::uint64_t    MemoryBytes   = 0;
 	std::uint32_t    MemoryTypeBits = 0;
@@ -111,18 +116,22 @@ struct FRDGBufferNode
 
 struct FRDGPassNode
 {
-	std::string                    Name;
-	ERDGPassFlags                  Flags      = ERDGPassFlags::None;
-	ERHIQueueType                  Queue      = ERHIQueueType::Graphics;
-	FRDGExecuteFn                  Execute;
-	std::vector<FRDGTextureAccess> TextureAccesses;
-	std::vector<FRDGBufferAccess>  BufferAccesses;
-	std::vector<std::uint32_t>     Dependencies; ///< Indices of earlier passes this pass depends on
-	std::vector<FRDGImageBarrier>  ImageBarriers;
-	std::vector<FRDGBufferBarrier> BufferBarriers;
-	std::uint32_t                  ExecOrder = UINT32_MAX;
-	std::uint32_t                  BatchIndex = UINT32_MAX;
-	bool                           bAlive    = false;
+	std::string                                     Name;
+	ERDGPassFlags                                   Flags      = ERDGPassFlags::None;
+	ERHIQueueType                                   Queue      = ERHIQueueType::Graphics;
+	FRDGExecuteFn                                   Execute;
+	std::vector<FRDGTextureAccess>                  TextureAccesses;
+	std::vector<FRDGBufferAccess>                   BufferAccesses;
+	std::vector<TUniqueFunction<void(FTaskBuilder&)>> CpuClaimBinders;
+	std::vector<FTaskHandle>                        CpuPredecessors;
+	std::vector<std::uint32_t>                      CullDependencies; ///< Data dependencies (RAW/WAW) used for dead-pass culling
+	std::vector<std::uint32_t>                      Dependencies;     ///< Full execution-order dependencies (RAW/WAW/WAR + aliasing) for live passes
+	std::vector<FRDGImageBarrier>                   ImageBarriers;
+	std::vector<FRDGBufferBarrier>                  BufferBarriers;
+	bool                                            bNeedsAliasingBarrier = false;
+	std::uint32_t                                   ExecOrder  = UINT32_MAX;
+	std::uint32_t                                   BatchIndex = UINT32_MAX;
+	bool                                            bAlive     = false;
 };
 
 struct FRDGCompiledBatch
@@ -138,22 +147,24 @@ struct FRDGCompiledBatch
 struct FRDGAliasingHeapSlot
 {
 	FRHIAliasingHeapHandle Handle{};
-	std::uint64_t          CapacityBytes  = 0;
-	std::uint32_t          MemoryTypeBits = 0;
+	std::uint64_t          CapacityBytes        = 0;
+	std::uint32_t          ActualMemoryTypeMask = 0;
 };
 
 struct FRDGPooledTexture
 {
 	FRHITextureHandle Handle{};
 	FRHITextureDesc   Desc{};
-	bool              bInUse = false;
+	std::uint64_t     LastUsedFrame = 0;
+	bool              bInUse        = false;
 };
 
 struct FRDGPooledBuffer
 {
 	FRHIBufferHandle Handle{};
 	FRHIBufferDesc   Desc{};
-	bool             bInUse = false;
+	std::uint64_t    LastUsedFrame = 0;
+	bool             bInUse        = false;
 };
 
 struct FRDGSlotState
@@ -176,9 +187,9 @@ struct FRDGSlotState
 	std::vector<FRHICommandListHandle> ExecutedCommandHandles;
 	std::vector<FTaskHandle>           ExecutedTaskHandles;
 	std::vector<FRDGCompiledBatch>     CompiledBatches;
-	std::vector<std::string>           ExecutedPassNames;
-	std::vector<std::string>           LastPassNames;
-	std::uint32_t                      LastPassCount = 0;
+	std::vector<std::string>           TimedPassNames;     ///< Names of passes that actually wrote GPU timestamps this round
+	std::vector<std::string>           LastTimedPassNames; ///< Snapshot of previous round's `TimedPassNames` read by `RDG.ReadGpuTimings`
+	std::uint32_t                      LastTimedPassCount = 0;
 
 	std::uint32_t FrameGeneration = 1;
 	FRHIExtent2D  Extent{};
@@ -246,7 +257,8 @@ public:
 	///        aliasing, barrier derivation, multi-queue batching) and dispatches parallel recording
 	///        tasks onto `System`. Returns `false` if compilation failed.
 	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback,
-		std::atomic<bool>* SubmitSucceededFlag, FTaskHandle& OutSubmitTaskHandle);
+		std::atomic<bool>* SubmitSucceededFlag, std::atomic<std::uint32_t>* PendingAsyncCounter,
+		FTaskHandle& OutSubmitTaskHandle);
 
 	/// @brief Releases any frame-owned state when a frame is aborted before compilation.
 	void DiscardOpenFrame();
@@ -258,7 +270,8 @@ public:
 		ERDGPassFlags Flags = ERDGPassFlags::None) override;
 	FRDGTextureHandle CreateTransientTexture(const FRHITextureDesc& Desc) override;
 
-	[[nodiscard]] FRDGTextureHandle ImportRenderTarget(std::string_view Name) override;
+	[[nodiscard]] FRDGTextureHandle ImportRenderTarget(std::string_view Name,
+		ERHITextureState InitialState = ERHITextureState::Undefined) override;
 	[[nodiscard]] FRDGTextureHandle ImportExternalTexture(std::string_view Name,
 		FRHITextureHandle Texture, const FRHITextureDesc& Desc,
 		ERHITextureState InitialState = ERHITextureState::ShaderRead) override;
@@ -292,7 +305,7 @@ public:
 
 	[[nodiscard]] bool          IsGpuTimingEnabled() const noexcept { return bTimestampsEnabled; }
 	[[nodiscard]] std::uint32_t GetTimestampPassCapacity() const noexcept { return TimestampPassCapacity; }
-	bool                        CollectGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings);
+	bool                        CollectGpuTimings(std::size_t Slot, std::vector<FRDGPassGpuTiming>& OutTimings);
 
 private:
 	class FPassSetup final : public IRDGPassBuilder
@@ -309,6 +322,8 @@ private:
 		bool ReadBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState) override;
 		bool WriteBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState) override;
 		void SetFlags(ERDGPassFlags Flags) noexcept override;
+		void AddCpuClaim(TUniqueFunction<void(FTaskBuilder&)> BindFn) override;
+		void DependsOnCpuTask(FTaskHandle Predecessor) override;
 		[[nodiscard]] bool HasError() const noexcept override { return bError; }
 
 	private:
