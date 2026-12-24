@@ -5,7 +5,6 @@
 ///        - `FAssetKey` (128-bit persistent asset key)
 ///        - `FWorldOriginState`, `FWorldOriginRebaseEvent`, `FWorldOriginTracker` (LWC independent of streaming)
 ///        - `FSimulationClock` (frame number, variable dt, fixed dt, elapsed logical time)
-///        - `EGameplayStage` (standard composable frame pipeline stages)
 ///
 /// Red line: zero plugin dependencies (Core + Math + C++20 STL only).
 #pragma once
@@ -163,7 +162,7 @@ struct FInstanceAssetKeyHasher
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
-// Simulation Clock & Standard Frame Pipeline Stages
+// Simulation Clock
 // ══════════════════════════════════════════════════════════════════════════════════════════════════
 
 /// @brief Shared per-world simulation clock (stored as a world resource / ECS singleton).
@@ -174,17 +173,6 @@ struct FSimulationClock
     double        FixedDeltaTime = 1.0 / 60.0;
     double        ElapsedTime    = 0.0;
     std::uint32_t FixedStepCount = 0;
-};
-
-/// @brief Standard composable frame stages orchestrated by `FGameplayFramework<Dim, GameType>`.
-enum class EGameplayStage : std::uint8_t
-{
-    PreSimulation   = 0, ///< Origin tracking / streaming pump / input ingest
-    FixedSimulation = 1, ///< Deterministic fixed-step physics / lockstep / MOBA ticks
-    Simulation      = 2, ///< Variable-step gameplay, AI, Navigation, Animation logic
-    PostSimulation  = 3, ///< Project post-simulation systems (e.g. transform propagation & spatial sync)
-    Extraction      = 4, ///< Read-only snapshot extraction for Renderer / Audio / Net
-    Count           = 5,
 };
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════

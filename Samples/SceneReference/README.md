@@ -13,4 +13,4 @@ Maho 引擎的 `Plugins/World` 仅提供**无具体 ECS Component 绑定的纯�
 
 1. **直接拷贝改写（推荐）**：把本目录复制到你的游戏项目仓库，自由增删/替换 Component（例如改为定点数 Transform、加入骨骼挂点或脏标记增量更新）；
 2. **直接作为参考插件链接**：在项目 `CMakeLists.txt` 中 `add_subdirectory(.../Samples/SceneReference EXCLUDE_FROM_ALL)`，链接 `Maho::SceneReference`，并在 `maho_link_plugins` 中启用逻辑模块 `Scene`；
-3. **完全不用**：直接基于 `Maho::GameplayFramework` + `Maho::ECS` + `Maho::SpatialAccel` + `Maho::WorldPartition` 注册你自己的 ECS Component，并在 `FGameplayFramework` 的 `PostSimulation` / `Extraction` 阶段挂载自定义系统，配合泛型 `TSpatialSyncBridge<TBoundsComp, TExtractFn>` 和 `TPartitionStreamingBridge<TPayload>` 桥接空间索引与流送。
+3. **完全不用**：直接基于 `Maho::GameplayFramework` + `Maho::ECS` + `Maho::SpatialAccel` + `Maho::WorldPartition` 注册你自己的 ECS Component，通过实现 `IGameplayFeature` 并挂入 `TGameplayFramework`（配合 `FTaskSystem` 自动 DAG 编排）以及泛型 `TSpatialSyncBridge<TBoundsComp, TExtractFn>` 和 `FPartitionStreamingBridge` 桥接空间索引与流送。

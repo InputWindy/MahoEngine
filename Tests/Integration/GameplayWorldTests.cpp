@@ -16,7 +16,7 @@
 //      exact bounds + distinct counts.
 //   5. SpatialLease v2: Per-world isolation, atomic TryCommitWrite CAS under multithread contention,
 //      half-open boundary faces (no mutual lockout), ActorId auth, TTL expiry & stop-period admission closing.
-//   6. FGameplayFramework<Space3D, OpenWorld> full E2E: 200 km LWC + async streaming + fault injection
+//   6. TGameplayFramework<Space3D, OpenWorld> full E2E: 200 km LWC + async streaming + fault injection
 //      (failing/throwing cell loader) + CellScoped delta persistence + GlobalRoaming promotion + Frustum extract.
 #include <EntryPoint.h>
 #include <GameplayFramework/GameplayFramework.h>
@@ -561,9 +561,9 @@ bool TestSpatialLeaseV2()
     return true;
 }
 
-// ── 6. FGameplayFramework<Space3D, OpenWorld> Full E2E + Fault Injection ────────────────────────
-// Demonstrates how a project wires its own SceneReference plugin + custom components onto the
-// component-agnostic `FGameplayFramework` + `TSpatialSyncBridge` + `FPartitionStreamingBridge`.
+// ── 6. TGameplayFramework<Space3D, OpenWorld> Full E2E + Fault Injection ────────────────────────
+// Demonstrates how a project wires its own SceneReference plugin + custom components via
+// `IGameplayFeature` onto `TGameplayFramework` + `TSpatialSyncBridge` + `FPartitionStreamingBridge`.
 
 bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
 {
@@ -592,7 +592,36 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
         FVec3d        Position{};
     };
 
-    FGameplayFramework<ESpaceDimType::Space3D, EGameType::OpenWorld> OpenWorld;
+    class FOpenWorldSceneSyncFeature final : public IGameplayFeature
+    {
+    public:
+        FOpenWorldSceneSyncFeature(ISceneGraph& InScene, TSpatialSyncBridge<FSceneBoundsComponent>& InBridge)
+            : SceneRef(InScene), BridgeRef(InBridge)
+        {
+        }
+
+        std::string_view GetName() const noexcept override { return "OpenWorldSceneSync"; }
+        std::int32_t     GetOrder() const noexcept override { return 10; }
+
+        void OnTick(const FGameplayTickContext& Ctx) override
+        {
+            SceneRef.PropagateTransforms(Ctx.OriginTracker->GetState(), Ctx.Tasks);
+            if (Ctx.bOriginRebased && Ctx.bRebaseOverflowed)
+            {
+                BridgeRef.FullResync([](const FSceneBoundsComponent& B) noexcept { return B.RelativeWorldAabb; });
+            }
+            else
+            {
+                BridgeRef.SyncFromRegistry([](const FSceneBoundsComponent& B) noexcept { return B.RelativeWorldAabb; });
+            }
+        }
+
+    private:
+        ISceneGraph&                               SceneRef;
+        TSpatialSyncBridge<FSceneBoundsComponent>& BridgeRef;
+    };
+
+    TGameplayFramework<ESpaceDimType::Space3D, EGameType::OpenWorld> OpenWorld;
     FGameplayFrameworkDesc Desc{};
     Desc.WorldName          = "OpenWorld200km";
     Desc.LwcRebaseThreshold = 512.0;
@@ -616,18 +645,7 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
 
     std::map<FCellKey, std::vector<FProjectEntityDelta>> SavedDeltas;
 
-    OpenWorld.AddStageHook(EGameplayStage::PostSimulation, [&](const FGameplayStageContext& Ctx)
-    {
-        Scene->PropagateTransforms(Ctx.OriginTracker->GetState(), Ctx.Tasks);
-        if (Ctx.bOriginRebased && Ctx.bRebaseOverflowed)
-        {
-            SpatialBridge.FullResync([](const FSceneBoundsComponent& B) noexcept { return B.RelativeWorldAabb; });
-        }
-        else
-        {
-            SpatialBridge.SyncFromRegistry([](const FSceneBoundsComponent& B) noexcept { return B.RelativeWorldAabb; });
-        }
-    });
+    CHECK(OpenWorld.AddFeature<FOpenWorldSceneSyncFeature>(*Scene, SpatialBridge) != nullptr);
 
     FGridDesc Grid{};
     Grid.Name         = "Main";

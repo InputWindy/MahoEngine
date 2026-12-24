@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Composable Gameplay Framework scaffold (`FGameplayFramework<Dim, GameType>`).
+/// @brief Composable Gameplay Framework scaffold (`TGameplayFramework<Dim, GameType, TTraits>`).
 ///
 /// Architectural Model:
 ///   - Engine side provides:
@@ -8,30 +8,31 @@
 ///          `WorldPartition`, `SpatialLease`, plus reserved interfaces `Physics`, `Navigation`,
 ///          `AI`, `Animation`).
 ///       2. This header-only assembly scaffold (`TGameplayTraits<Dim, GameType>` +
-///          `FGameplayFramework<Dim, GameType>`) plus generic bridges (`TSpatialSyncBridge`,
-///          `FPartitionStreamingBridge`, `FCellAssetStreamer`).
+///          `TGameplayFramework<Dim, GameType, TTraits>` + `IGameplayFeature`) plus generic bridges
+///          (`TSpatialSyncBridge`, `FPartitionStreamingBridge`, `FCellAssetStreamer`).
 ///   - Project side owns ALL concrete ECS components (Transforms, Hierarchy, Bounds, Gameplay state)
-///     and wires them via stage hooks (`AddStageHook`) and bridge callbacks. See `Samples/SceneReference`
-///     for a ready-to-copy project-side reference Scene Graph plugin.
-///   - Project side specializes `TGameplayTraits<Dim, GameType>` (or subclasses/specializes
-///     `FGameplayFramework<Dim, GameType>`) using either built-in `EGameType` or ANY project-defined
-///     enum / tag value (via C++20 `auto GameType` non-type template parameter — zero engine edits!).
+///     and wires them via pluggable `IGameplayFeature` instances (symmetric to `IRenderFeature` in
+///     `TRenderFramework`). See `Samples/SceneReference` for a project-side reference Scene plugin.
+///   - Stage-free, DAG-driven scheduling:
+///     No hard-coded `EGameplayStage` enum. Features are ordered deterministically by `GetOrder()`
+///     and submit parallel work onto `FTaskSystem`, whose `FMemoryAccessLedger` automatically
+///     derives RAW / WAW / WAR dependencies across ECS components and CPU resources.
 ///   - Compile-time pruning aligns 1:1 with `maho_link_plugins(...)` (R1-12):
 ///     Unselected mechanisms are never acquired, instantiated, or linked into the binary.
 ///   - Strict RAII lifecycle (R0-3 / R1-9 / R1-10):
-///     `Shutdown()` tears down async bridges -> custom hooks -> mechanism instances -> `TServiceLease`s
-///     in exact reverse order, preventing UAF or blocked module unloads.
+///     `Shutdown()` detaches features in reverse attach order -> stops async bridges -> destroys
+///     mechanism instances -> releases `TServiceLease`s in exact reverse order.
 #pragma once
 
 #include <Core/Module/ServiceRegistry.h>
 #include <ECS/IECS.h>
+#include <GameplayFramework/IGameplayFeature.h>
 #include <GameplayFramework/PartitionStreamingBridge.h>
 #include <GameplayFramework/SceneSpatialBridge.h>
 #include <Math/IMath.h>
 #include <Math/SpaceTraits.h>
 #include <Runtime/Async/AsyncHost.h>
 #include <Runtime/Async/TaskSystem.h>
-#include <Runtime/Async/UniqueFunction.h>
 #include <SpatialAccel/ISpatialAccel.h>
 #include <SpatialLease/ISpatialLease.h>
 #include <WorldPartition/IWorldPartition.h>
@@ -42,7 +43,7 @@
 #include <Navigation/INavigation.h>
 #include <Physics/IPhysics.h>
 
-#include <array>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -51,13 +52,14 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace Maho
 {
 
 /// @brief Built-in common game archetypes. Projects may ALSO pass their own enum values to
-///        `FGameplayFramework<Dim, MyProject::EMyGameType::CardRoguelike>` without touching engine headers.
+///        `TGameplayFramework<Dim, MyProject::EMyGameType::CardRoguelike>` without touching engine headers.
 enum class EGameType : std::uint16_t
 {
     Generic      = 0,
@@ -159,6 +161,7 @@ struct FGameplayFrameworkDesc
     float         SpatialLookAhead       = 2.0f;
 };
 
+/// @brief Per-frame tick inputs passed to `TGameplayFramework::Tick`.
 struct FGameplayFrameParams
 {
     std::uint64_t                         FrameNumber = 1;
@@ -169,48 +172,84 @@ struct FGameplayFrameParams
     std::uint32_t                         MaxActivationsPerFrame = 8;
     std::uint32_t                         MaxUnloadsPerFrame     = 8;
     FTaskSystem*                          Tasks                  = nullptr;
+    void*                                 UserFrameData          = nullptr;
+    /// @brief When `Tasks != nullptr`, drains frame tasks at the end of `Tick()` so synchronous callers
+    ///        see finalized frame results immediately. Set `false` to overlap Gameplay tasks with
+    ///        downstream `TRenderFramework` RDG passes on the same `FTaskSystem` via `AccessLedger`!
+    bool                                  bWaitTasksAtFrameEnd   = true;
 };
 
-/// @brief Non-owning blackboard view passed to stage callbacks so systems access only enabled mechanisms.
-struct FGameplayStageContext
-{
-    const FSimulationClock* Clock          = nullptr;
-    IECSRegistry*           Registry       = nullptr;
-    ISpatialIndex*          SpatialIndex   = nullptr;
-    IWorldPartitionSession* Partition      = nullptr;
-    ISpatialLeaseSession*   LeaseSession   = nullptr;
-    IPhysicsWorld*          Physics        = nullptr;
-    INavWorld*              Navigation     = nullptr;
-    IAIWorld*               AI             = nullptr;
-    IAnimationWorld*        Animation      = nullptr;
-    FWorldOriginTracker*    OriginTracker  = nullptr;
-    FTaskSystem*            Tasks          = nullptr;
-    bool                    bOriginRebased = false;
-    bool                    bRebaseOverflowed = false;
-    FVec3d                  OriginRebaseDelta{};
-};
-
-using FGameplayStageCallback = TUniqueFunction<void(const FGameplayStageContext&)>;
-
-/// @brief Composable Gameplay Framework template specialized by `<Dim, GameType>`.
-///        Compiles away unselected mechanisms via `if constexpr` while guaranteeing R0-3/R1-10 teardown.
+/// @brief Composable, stage-free Gameplay Framework template specialized by `<Dim, GameType, TTraits>`.
+///        Compiles away unselected mechanisms via `if constexpr`, dispatches `IGameplayFeature`s onto
+///        `FTaskSystem` (`FMemoryAccessLedger`), and guarantees strict reverse-order teardown (R0-3/R1-10).
 template <ESpaceDimType Dim, auto GameType, typename TTraits = TGameplayTraits<Dim, GameType>>
-class FGameplayFramework
+class TGameplayFramework
 {
 public:
     using FTraits     = TTraits;
     using FSpace      = TSpaceTraits<Dim>;
     using FTransformT = typename FSpace::FTransform;
 
-    static_assert(FTraits::Dimension == Dim, "TGameplayTraits::Dimension must match FGameplayFramework Dim");
+    static_assert(FTraits::Dimension == Dim, "TGameplayTraits::Dimension must match TGameplayFramework Dim");
 
-    FGameplayFramework() = default;
-    ~FGameplayFramework() { Shutdown(); }
+    TGameplayFramework() = default;
+    ~TGameplayFramework() { Shutdown(); }
 
-    FGameplayFramework(const FGameplayFramework&) = delete;
-    FGameplayFramework& operator=(const FGameplayFramework&) = delete;
+    TGameplayFramework(const TGameplayFramework&) = delete;
+    TGameplayFramework& operator=(const TGameplayFramework&) = delete;
 
-    /// @brief Acquires ONLY the services enabled by `TTraits`, creates mechanism instances, and wires bridges.
+    /// @brief Registers an owned `IGameplayFeature` constructed in-place.
+    ///        Can be called before `Initialize()` (attached during `Initialize()`) or after `Initialize()`
+    ///        (attached immediately; returns `nullptr` if `OnAttach()` fails).
+    template <typename TFeature, typename... TArgs>
+        requires std::derived_from<TFeature, IGameplayFeature>
+    TFeature* AddFeature(TArgs&&... Args)
+    {
+        auto Owned = std::make_unique<TFeature>(std::forward<TArgs>(Args)...);
+        TFeature* Raw = Owned.get();
+        if (!AttachFeatureInternal(Raw, std::move(Owned)))
+        {
+            return nullptr;
+        }
+        return Raw;
+    }
+
+    /// @brief Attaches a non-owning external `IGameplayFeature*`. Caller keeps ownership and must keep
+    ///        the object alive until `DetachExternalFeature()` or `Shutdown()`.
+    bool AttachExternalFeature(IGameplayFeature* Feature)
+    {
+        if (Feature == nullptr) { return false; }
+        for (const FFeatureEntry& Entry : Features)
+        {
+            if (Entry.Feature == Feature) { return false; }
+        }
+        return AttachFeatureInternal(Feature, nullptr);
+    }
+
+    /// @brief Detaches a previously attached external feature immediately (invokes `OnDetach()` if attached).
+    bool DetachExternalFeature(IGameplayFeature* Feature) noexcept
+    {
+        if (Feature == nullptr) { return false; }
+        for (auto It = Features.begin(); It != Features.end(); ++It)
+        {
+            if (It->Feature == Feature && !It->Owned)
+            {
+                if (It->bAttached)
+                {
+                    const FGameplayContext Ctx = BuildContext();
+                    It->Feature->OnDetach(Ctx);
+                }
+                Features.erase(It);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::size_t GetFeatureCount() const noexcept { return Features.size(); }
+
+    /// @brief Acquires ONLY the services enabled by `TTraits`, creates mechanism instances, wires bridges,
+    ///        and attaches all registered `IGameplayFeature`s in deterministic `GetOrder()` sequence.
     bool Initialize(const FGameplayFrameworkDesc& InDesc = {},
         const FServiceRegistry& Services = GetServiceRegistry())
     {
@@ -321,19 +360,41 @@ public:
             if (AnimWorld == nullptr) { Shutdown(); return false; }
         }
 
+        // 7. Attach all pre-registered features in deterministic `GetOrder()` order.
+        SortFeatures();
+        const FGameplayContext Ctx = BuildContext();
+        for (FFeatureEntry& Entry : Features)
+        {
+            if (Entry.Feature == nullptr) { continue; }
+            if (!Entry.Feature->OnAttach(Ctx))
+            {
+                Shutdown();
+                return false;
+            }
+            Entry.bAttached = true;
+        }
+
         OriginCursor     = OriginTracker.GetLatestEventSequence();
         FixedAccumulator = 0.0;
         bInitialized     = true;
         return true;
     }
 
-    /// @brief Strict reverse-order teardown: clears stage hooks -> stops async streams -> destroys instances -> releases leases.
+    /// @brief Strict reverse-order teardown: detaches features in reverse order -> stops async streams
+    ///        -> destroys mechanism instances -> releases all `TServiceLease`s.
     void Shutdown() noexcept
     {
-        for (auto& StageList : CustomStageHooks)
+        // Detach all attached features in exact reverse order while services are still alive.
+        const FGameplayContext Ctx = BuildContext();
+        for (auto It = Features.rbegin(); It != Features.rend(); ++It)
         {
-            StageList.clear();
+            if (It->bAttached && It->Feature != nullptr)
+            {
+                It->Feature->OnDetach(Ctx);
+                It->bAttached = false;
+            }
         }
+        Features.clear();
 
         if constexpr (FTraits::bUseAnimation)
         {
@@ -395,17 +456,12 @@ public:
 
     [[nodiscard]] bool IsInitialized() const noexcept { return bInitialized; }
 
-    /// @brief Registers a project-defined callback into any pipeline stage.
-    void AddStageHook(EGameplayStage Stage, FGameplayStageCallback Callback)
-    {
-        const std::size_t Idx = static_cast<std::size_t>(Stage);
-        if (Idx < CustomStageHooks.size() && Callback)
-        {
-            CustomStageHooks[Idx].push_back(std::move(Callback));
-        }
-    }
-
-    /// @brief Executes one complete composable frame across all 5 standard stages.
+    /// @brief Executes one composable frame:
+    ///        1. Frame prologue (ECS BeginFrame, LWC origin tracking + rebase propagation, WorldPartition pump)
+    ///        2. Optional FixedStep accumulator loop (`PhysicsWorld->Step` + `IGameplayFeature::OnFixedTick`)
+    ///        3. VariableFrame tick (enabled AI/Nav/Anim + `IGameplayFeature::OnTick` submitting into `FTaskSystem`)
+    ///        4. Optional frame-end `Tasks->Wait()` (disable via `Params.bWaitTasksAtFrameEnd = false` to
+    ///           overlap Gameplay tasks with downstream Render/RDG tasks on the same `FTaskSystem`).
     void Tick(const FGameplayFrameParams& Params)
     {
         if (!bInitialized) { return; }
@@ -422,7 +478,7 @@ public:
 
         Registry->BeginFrame(Params.FrameNumber);
 
-        // ── Stage 0: PreSimulation (LWC Origin, Rebase propagation, WorldPartition streaming) ──
+        // ── 1. Frame Prologue (LWC Origin, Rebase propagation, WorldPartition streaming) ──────────
         if (OriginTracker.Update(Params.FocusWorldPos))
         {
             std::vector<FWorldOriginRebaseEvent> Events;
@@ -457,9 +513,8 @@ public:
                 Params.MaxActivationsPerFrame, Params.MaxUnloadsPerFrame);
             (void)StreamingBridge->PumpAsyncCellLoads();
         }
-        RunStageHooks(EGameplayStage::PreSimulation, Params.Tasks);
 
-        // ── Stage 1: FixedSimulation (deterministic fixed-step accumulator for FPS / MOBA / Physics) ──
+        // ── 2. Deterministic Fixed-Step Loop (only when bUseFixedStep || bUsePhysics) ─────────────
         if constexpr (FTraits::bUseFixedStep || FTraits::bUsePhysics)
         {
             FixedAccumulator += SafeDt;
@@ -467,79 +522,157 @@ public:
             constexpr std::uint32_t KMaxSubSteps = 8;
             while (FixedAccumulator + 1e-9 >= StepDt && Clock.FixedStepCount < KMaxSubSteps)
             {
+                const std::uint32_t SubStepIdx = Clock.FixedStepCount;
                 FixedAccumulator -= StepDt;
                 ++Clock.FixedStepCount;
                 (void)Registry->SetSingleton<FSimulationClock>(Clock);
+
                 if constexpr (FTraits::bUsePhysics)
                 {
                     PhysicsWorld->Step(StepDt);
                 }
-                RunStageHooks(EGameplayStage::FixedSimulation, Params.Tasks);
+
+                const FGameplayTickContext FixedCtx = BuildTickContext(
+                    Params.Tasks, Params.UserFrameData, StepDt, SubStepIdx);
+                for (const FFeatureEntry& Entry : Features)
+                {
+                    if (Entry.bAttached && Entry.Feature != nullptr)
+                    {
+                        Entry.Feature->OnFixedTick(FixedCtx);
+                    }
+                }
+                // Deterministic substep fence: ensures substep N+1 observes finalized substep N results.
+                if (Params.Tasks != nullptr)
+                {
+                    Params.Tasks->Wait();
+                }
             }
         }
-        else
-        {
-            RunStageHooks(EGameplayStage::FixedSimulation, Params.Tasks);
-        }
 
-        // ── Stage 2: Simulation (AI, Navigation, Animation, project gameplay systems) ───────────
+        // ── 3. Variable-Frame Tick (Engine sub-worlds + IGameplayFeature DAG submission) ──────────
         if constexpr (FTraits::bUseAI)         { AIWorld->Tick(Clock); }
         if constexpr (FTraits::bUseNavigation) { NavWorld->Update(SafeDt); }
         if constexpr (FTraits::bUseAnimation)  { AnimWorld->Evaluate(Clock); }
-        RunStageHooks(EGameplayStage::Simulation, Params.Tasks);
 
-        // ── Stage 3: PostSimulation (project transform propagation & spatial sync hooks) ────────
-        RunStageHooks(EGameplayStage::PostSimulation, Params.Tasks);
+        const FGameplayTickContext TickCtx = BuildTickContext(
+            Params.Tasks, Params.UserFrameData, SafeDt, 0u);
+        for (const FFeatureEntry& Entry : Features)
+        {
+            if (Entry.bAttached && Entry.Feature != nullptr)
+            {
+                Entry.Feature->OnTick(TickCtx);
+            }
+        }
 
-        // ── Stage 4: Extraction (read-only render/audio/net snapshot hooks) ─────────────────────
-        RunStageHooks(EGameplayStage::Extraction, Params.Tasks);
+        // ── 4. Optional frame-end convergence ─────────────────────────────────────────────────────
+        if (Params.Tasks != nullptr && Params.bWaitTasksAtFrameEnd)
+        {
+            Params.Tasks->Wait();
+        }
     }
 
-    // ── Direct Typed Accessors (available based on TTraits) ───────────────────────────────────
+    // ── Direct Typed Accessors (available based on TTraits) ───────────────────────────────────────
 
-    [[nodiscard]] IECSRegistry&              GetRegistry() noexcept { return *Registry; }
-    [[nodiscard]] const IECSRegistry&        GetRegistry() const noexcept { return *Registry; }
-    [[nodiscard]] FWorldOriginTracker&       GetOriginTracker() noexcept { return OriginTracker; }
-    [[nodiscard]] const FWorldOriginTracker& GetOriginTracker() const noexcept { return OriginTracker; }
-    [[nodiscard]] const FSimulationClock&    GetClock() const noexcept { return Clock; }
+    [[nodiscard]] IECSRegistry&                 GetRegistry() noexcept { return *Registry; }
+    [[nodiscard]] const IECSRegistry&           GetRegistry() const noexcept { return *Registry; }
+    [[nodiscard]] FWorldOriginTracker&          GetOriginTracker() noexcept { return OriginTracker; }
+    [[nodiscard]] const FWorldOriginTracker&    GetOriginTracker() const noexcept { return OriginTracker; }
+    [[nodiscard]] const FSimulationClock&       GetClock() const noexcept { return Clock; }
 
-    [[nodiscard]] ISpatialIndex*             GetSpatialIndex() noexcept { return SpatialIndex; }
-    [[nodiscard]] const ISpatialIndex*       GetSpatialIndex() const noexcept { return SpatialIndex; }
-    [[nodiscard]] IWorldPartitionSession*    GetPartition() noexcept { return Partition; }
+    [[nodiscard]] ISpatialIndex*                GetSpatialIndex() noexcept { return SpatialIndex; }
+    [[nodiscard]] const ISpatialIndex*          GetSpatialIndex() const noexcept { return SpatialIndex; }
+    [[nodiscard]] IWorldPartitionSession*       GetPartition() noexcept { return Partition; }
     [[nodiscard]] const IWorldPartitionSession* GetPartition() const noexcept { return Partition; }
-    [[nodiscard]] FPartitionStreamingBridge* GetStreamingBridge() noexcept { return StreamingBridge.get(); }
-    [[nodiscard]] ISpatialLeaseSession*      GetLeaseSession() noexcept { return LeaseSession; }
-    [[nodiscard]] IPhysicsWorld*             GetPhysics() noexcept { return PhysicsWorld; }
-    [[nodiscard]] INavWorld*                 GetNavigation() noexcept { return NavWorld; }
-    [[nodiscard]] IAIWorld*                  GetAI() noexcept { return AIWorld; }
-    [[nodiscard]] IAnimationWorld*           GetAnimation() noexcept { return AnimWorld; }
+    [[nodiscard]] FPartitionStreamingBridge*    GetStreamingBridge() noexcept { return StreamingBridge.get(); }
+    [[nodiscard]] ISpatialLeaseSession*         GetLeaseSession() noexcept { return LeaseSession; }
+    [[nodiscard]] IPhysicsWorld*                GetPhysics() noexcept { return PhysicsWorld; }
+    [[nodiscard]] INavWorld*                    GetNavigation() noexcept { return NavWorld; }
+    [[nodiscard]] IAIWorld*                     GetAI() noexcept { return AIWorld; }
+    [[nodiscard]] IAnimationWorld*              GetAnimation() noexcept { return AnimWorld; }
 
 private:
-    void RunStageHooks(EGameplayStage Stage, FTaskSystem* Tasks)
+    struct FFeatureEntry
     {
-        auto& List = CustomStageHooks[static_cast<std::size_t>(Stage)];
-        if (List.empty()) { return; }
+        IGameplayFeature*                 Feature         = nullptr;
+        std::unique_ptr<IGameplayFeature> Owned;
+        std::uint64_t                     RegistrationSeq = 0;
+        bool                              bAttached       = false;
+    };
 
-        FGameplayStageContext Ctx{};
+    bool AttachFeatureInternal(IGameplayFeature* Raw, std::unique_ptr<IGameplayFeature> Owned)
+    {
+        FFeatureEntry Entry{};
+        Entry.Feature         = Raw;
+        Entry.Owned           = std::move(Owned);
+        Entry.RegistrationSeq = NextFeatureSeq++;
+        Entry.bAttached       = false;
+
+        if (bInitialized)
+        {
+            const FGameplayContext Ctx = BuildContext();
+            if (!Entry.Feature->OnAttach(Ctx))
+            {
+                return false;
+            }
+            Entry.bAttached = true;
+        }
+
+        Features.push_back(std::move(Entry));
+        SortFeatures();
+        return true;
+    }
+
+    void SortFeatures() noexcept
+    {
+        std::stable_sort(Features.begin(), Features.end(),
+            [](const FFeatureEntry& A, const FFeatureEntry& B) noexcept
+            {
+                const std::int32_t OrderA = (A.Feature != nullptr) ? A.Feature->GetOrder() : 0;
+                const std::int32_t OrderB = (B.Feature != nullptr) ? B.Feature->GetOrder() : 0;
+                if (OrderA != OrderB) { return OrderA < OrderB; }
+                return A.RegistrationSeq < B.RegistrationSeq;
+            });
+    }
+
+    [[nodiscard]] FGameplayContext BuildContext() const noexcept
+    {
+        FGameplayContext Ctx{};
+        Ctx.Registry        = Registry;
+        Ctx.SpatialIndex    = SpatialIndex;
+        Ctx.Partition       = Partition;
+        Ctx.StreamingBridge = StreamingBridge.get();
+        Ctx.LeaseSession    = LeaseSession;
+        Ctx.Physics         = PhysicsWorld;
+        Ctx.Navigation      = NavWorld;
+        Ctx.AI              = AIWorld;
+        Ctx.Animation       = AnimWorld;
+        Ctx.OriginTracker   = const_cast<FWorldOriginTracker*>(&OriginTracker);
+        return Ctx;
+    }
+
+    [[nodiscard]] FGameplayTickContext BuildTickContext(
+        FTaskSystem* Tasks, void* UserFrameData, double StepDt, std::uint32_t SubStepIdx) const noexcept
+    {
+        FGameplayTickContext Ctx{};
         Ctx.Clock             = &Clock;
         Ctx.Registry          = Registry;
         Ctx.SpatialIndex      = SpatialIndex;
         Ctx.Partition         = Partition;
+        Ctx.StreamingBridge   = StreamingBridge.get();
         Ctx.LeaseSession      = LeaseSession;
         Ctx.Physics           = PhysicsWorld;
         Ctx.Navigation        = NavWorld;
         Ctx.AI                = AIWorld;
         Ctx.Animation         = AnimWorld;
-        Ctx.OriginTracker     = &OriginTracker;
+        Ctx.OriginTracker     = const_cast<FWorldOriginTracker*>(&OriginTracker);
         Ctx.Tasks             = Tasks;
+        Ctx.UserFrameData     = UserFrameData;
+        Ctx.StepDeltaTime     = StepDt;
+        Ctx.SubStepIndex      = SubStepIdx;
         Ctx.bOriginRebased    = bFrameOriginRebased;
         Ctx.bRebaseOverflowed = bFrameRebaseOverflowed;
         Ctx.OriginRebaseDelta = FrameRebaseDelta;
-
-        for (FGameplayStageCallback& Hook : List)
-        {
-            if (Hook) { Hook(Ctx); }
-        }
+        return Ctx;
     }
 
     FGameplayFrameworkDesc Desc{};
@@ -553,15 +686,15 @@ private:
     FVec3d                 FrameRebaseDelta{};
 
     // Leases held in strict dependency order; released in reverse order inside Shutdown().
-    TServiceLease<IECSService>             EcsLease;
-    TServiceLease<ISpatialAccelService>    SpatialLease;
-    TServiceLease<IWorldPartitionFactory>  PartitionLease;
-    TServiceLease<IAsyncRuntime>           AsyncLease;
-    TServiceLease<ISpatialLeaseService>    LeaseServiceLease;
-    TServiceLease<IPhysicsService>         PhysicsLease;
-    TServiceLease<INavigationService>      NavLease;
-    TServiceLease<IAIService>              AILease;
-    TServiceLease<IAnimationService>       AnimLease;
+    TServiceLease<IECSService>            EcsLease;
+    TServiceLease<ISpatialAccelService>   SpatialLease;
+    TServiceLease<IWorldPartitionFactory> PartitionLease;
+    TServiceLease<IAsyncRuntime>          AsyncLease;
+    TServiceLease<ISpatialLeaseService>   LeaseServiceLease;
+    TServiceLease<IPhysicsService>        PhysicsLease;
+    TServiceLease<INavigationService>     NavLease;
+    TServiceLease<IAIService>             AILease;
+    TServiceLease<IAnimationService>      AnimLease;
 
     IECSRegistry*                              Registry     = nullptr;
     ISpatialIndex*                             SpatialIndex = nullptr;
@@ -573,7 +706,8 @@ private:
     IAIWorld*                                  AIWorld      = nullptr;
     IAnimationWorld*                           AnimWorld    = nullptr;
 
-    std::array<std::vector<FGameplayStageCallback>, static_cast<std::size_t>(EGameplayStage::Count)> CustomStageHooks;
+    std::vector<FFeatureEntry> Features;
+    std::uint64_t              NextFeatureSeq = 0;
 };
 
 } // namespace Maho

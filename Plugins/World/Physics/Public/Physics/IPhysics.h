@@ -2,7 +2,7 @@
 /// @file
 /// @brief Parallel Physics mechanism contract (`Physics` logical module — interface reservation).
 ///        Zero coupling to Scene, SpatialAccel, WorldPartition, or Rendering; operates on pure math
-///        & `WorldTypes` and integrates with `FGameplayFramework<Dim, GameType>` via `FixedSimulation`.
+///        & `WorldTypes` and integrates with `TGameplayFramework<Dim, GameType>` via its fixed-step loop.
 #pragma once
 
 #include <Core/Module/ServiceRegistry.h>

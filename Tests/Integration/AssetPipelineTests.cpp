@@ -25,7 +25,7 @@
 ///   6. SkeletalMesh + automatic Skeleton dependency loading + AnimationClip keyframe verification.
 ///   7. Corrupt chunk hash detection (graceful `Failed` state), cancellation (`CancelLoad`),
 ///      refcount + LRU `SetMemoryBudgetBytes` / `CollectGarbage` eviction.
-///   8. WorldPartition (`FGameplayFramework<Space3D, OpenWorld>`) + `FCellAssetStreamer` integration:
+///   8. WorldPartition (`TGameplayFramework<Space3D, OpenWorld>`) + `FCellAssetStreamer` integration:
 ///      cell activation triggers `AssetIO` loads and cell unload releases handles cleanly.
 ///   9. Clean `FEngineBase` reverse-order shutdown (`RequestStop`/`PollStop` drains `AssetIO`).
 #include <Asset/AssetFormat.h>
