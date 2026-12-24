@@ -256,3 +256,30 @@ endif()
 maho_link_plugins(MahoInspectReplacementTests Inspect OVERRIDES Inspect=AlternativeInspectProvider)
 add_test(NAME Integration.InspectReplacement COMMAND MahoInspectReplacementTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoInspectReplacementTests>")
 set_tests_properties(Integration.InspectReplacement PROPERTIES TIMEOUT 45)
+
+# Script abstraction layer + default Lua 5.4 backend contract test (eval, 0-based marshalling,
+# bytecode, VFS require + hot-reload, host functions, object/closure handles, IReflect bridge,
+# strict sandbox, instruction & FMemory limits, multi-VM isolation).
+add_executable(MahoScriptTests ScriptTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoScriptTests)
+target_link_libraries(MahoScriptTests PRIVATE
+    Maho::Runtime Maho::Log Maho::VFS Maho::Reflect Maho::Script)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoScriptTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoScriptTests Log VFS Reflect Script)
+add_test(NAME Integration.Script COMMAND MahoScriptTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoScriptTests>")
+set_tests_properties(Integration.Script PROPERTIES TIMEOUT 60)
+
+# Script plugin build-time replacement contract test (R1-4: swap Lua54 for an alternative language backend).
+maho_add_plugin(NAME AlternativeScriptBackend MODULE Script SOURCES AlternativeScriptBackend.cpp
+                PRIVATE_DEPS Maho::Script)
+add_executable(MahoScriptReplacementTests ScriptReplacementTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoScriptReplacementTests)
+target_link_libraries(MahoScriptReplacementTests PRIVATE Maho::Runtime Maho::Script)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoScriptReplacementTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoScriptReplacementTests Script OVERRIDES Script=AlternativeScriptBackend)
+add_test(NAME Integration.ScriptReplacement COMMAND MahoScriptReplacementTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoScriptReplacementTests>")
+set_tests_properties(Integration.ScriptReplacement PROPERTIES TIMEOUT 45)
