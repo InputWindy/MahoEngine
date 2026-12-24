@@ -2,6 +2,7 @@
 #import <dispatch/dispatch.h>
 #include "../MahoMain.h"
 #include "Lifecycle.h"
+#include <Core/HAL/Detail/MobileWindow.h>
 #include <cstdlib>
 #include <exception>
 
@@ -38,7 +39,10 @@ FWindowMetrics Measure(UIWindow* window)
 void UpdateMetrics(UIWindow* window)
 {
     if (window && window == CurrentWindow)
+    {
         Life().Resize(Measure(window));
+        Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)window, Life().Snapshot().Active);
+    }
 }
 
 NSData* ReadState(NSUserActivity* activity)
@@ -55,6 +59,7 @@ void RunApplication()
 {
     @autoreleasepool {
         InMahoMain = true;
+        Maho::HAL::Detail::BindIOSWindowSource(true);
         int code = EXIT_FAILURE;
         try {
             code = MahoMain(LaunchArgc, LaunchArgv);
@@ -63,6 +68,7 @@ void RunApplication()
         } catch (...) {
             NSLog(@"MahoMain: unhandled exception");
         }
+        Maho::HAL::Detail::BindIOSWindowSource(false);
         InMahoMain = false;
         Maho::IOS::RequestExit();
         NSLog(@"MahoMain returned %d", code);
@@ -74,7 +80,11 @@ namespace Maho::IOS
 {
 FLifecycleState GetState() { return Life().Snapshot(); }
 bool IsExitRequested() { return GetState().ExitRequested; }
-void RequestExit() { Life().Notify(EEventType::ExitRequested); }
+void RequestExit()
+{
+    Maho::HAL::Detail::StopIOSWindow();
+    Life().Notify(EEventType::ExitRequested);
+}
 
 bool WaitEvent(FEvent& event, std::chrono::milliseconds timeout)
 {
@@ -155,6 +165,7 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
 - (void)applicationWillTerminate:(UIApplication*)application
 {
     // This callback is best-effort. Never join on the main queue.
+    Maho::HAL::Detail::StopIOSWindow();
     Life().Notify(EEventType::Terminating);
 }
 @end
@@ -163,6 +174,10 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
 @end
 
 @implementation MahoRootController
+- (BOOL)prefersPointerLocked
+{
+    return Maho::HAL::Detail::IOSPrefersPointerLocked();
+}
 - (void)viewDidLayoutSubviews
 {
     [super viewDidLayoutSubviews];
@@ -172,6 +187,18 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
 {
     [super viewSafeAreaInsetsDidChange];
     UpdateMetrics(self.view.window);
+}
+@end
+
+@interface MahoEventWindow : UIWindow
+@end
+
+@implementation MahoEventWindow
+- (void)sendEvent:(UIEvent*)event
+{
+    if (self == CurrentWindow)
+        Maho::HAL::Detail::ForwardIOSInput((__bridge void*)self, (__bridge void*)event);
+    [super sendEvent:event];
 }
 @end
 
@@ -187,7 +214,7 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
     if (![scene isKindOfClass:UIWindowScene.class])
         return;
 
-    UIWindow* window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
+    UIWindow* window = [[MahoEventWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
     self.window = window;
     MahoRootController* root = [MahoRootController new];
     root.view.backgroundColor = UIColor.systemBackgroundColor;
@@ -198,6 +225,7 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
     CurrentWindow = window;
     NSData* data = ReadState(session.stateRestorationActivity);
     Life().Connect(Measure(window), {static_cast<const std::byte*>(data.bytes), data.length});
+    Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)window, Life().Snapshot().Active);
 }
 
 - (BOOL)ownsScene:(UIScene*)scene
@@ -217,23 +245,31 @@ bool SetSavedState(std::span<const std::byte> bytes) { return Life().Publish(byt
     {
         UpdateMetrics(self.window);
         Life().Notify(EEventType::Active);
+        Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)self.window, true);
     }
 }
 - (void)sceneWillResignActive:(UIScene*)scene
 {
     if ([self ownsScene:scene])
+    {
         Life().Notify(EEventType::Inactive);
+        Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)self.window, false);
+    }
 }
 - (void)sceneDidEnterBackground:(UIScene*)scene
 {
     if ([self ownsScene:scene])
+    {
         Life().Notify(EEventType::Background);
+        Maho::HAL::Detail::UpdateIOSWindow((__bridge void*)self.window, false);
+    }
 }
 - (void)sceneDidDisconnect:(UIScene*)scene
 {
     // UIKit may already have detached the window from its UIWindowScene.
     if (self.window && self.window == CurrentWindow)
     {
+        Maho::HAL::Detail::UpdateIOSWindow(nullptr, false);
         CurrentWindow = nil;
         Life().Notify(EEventType::WindowDestroyed);
     }

@@ -25,6 +25,8 @@ cmake --build --preset macos-shipping-package
 
 ## iOS
 
+[打包模板](../cmake/Apple/iOS.plist.in) 声明间接指针和运动输入用途。根控制器转交指针锁定偏好，输入法和设备处理在 [Core HAL](HAL-MobileGaps.md) 内完成。
+
 真机和模拟器的最低部署版本均为 **iOS 15.0**。预设将 `CMAKE_OSX_DEPLOYMENT_TARGET` 设为 `15.0`，配置时可以提高版本。两个目标都使用 `MAHO_PLATFORM_IOS`，Core 和 Runtime 均静态集成。包内资源位于 `Assets`，Apple 两端均可通过 `CFBundleCopyResourceURL` 读取。
 
 ### 应用入口与事件
@@ -80,7 +82,7 @@ int FApplication::OnRun()
 
 ### 主线程与窗口
 
-[UIKit 操作](https://developer.apple.com/documentation/uikit/) 通过 `RunOnMainThread` 同步提交，在主线程调用时直接执行。`WithWindow` 也在主线程同步执行，回调参数为借用的 UIWindow 和根 UIView。无窗口、调度期间窗口代次变化或应用停止时返回 false。回调应短小，不能等待应用线程或保存指针供稍后使用。需要调用 UIKit 的部分可放在独立的 Objective-C++ 文件中，参考 [IOSStatus.mm](../Samples/MinimalApp/IOSStatus.mm)。
+[UIKit 操作](https://developer.apple.com/documentation/uikit/) 通过 `RunOnMainThread` 同步提交，在主线程调用时直接执行。`WithWindow` 也在主线程同步执行，回调参数为借用的 UIWindow 和根 UIView。无窗口、调度期间窗口代次变化或应用停止时返回 false。回调应短小，不能等待应用线程或保存指针供稍后使用。原有入口示例见 [IOSStatus.mm](../Samples/MinimalApp/IOSStatus.mm)。新增上层功能须按 [R0](../AGENTS.md) 使用公共接口，由 HAL 处理平台差异。
 
 ### 轻量状态恢复
 

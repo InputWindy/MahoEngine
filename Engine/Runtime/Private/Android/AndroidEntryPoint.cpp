@@ -1,6 +1,7 @@
 #include "../MahoMain.h"
 #include <Runtime/Platform/AndroidEntryPoint.h>
 #include <Core/HAL/Paths.h>
+#include <Core/HAL/Detail/MobileWindow.h>
 #include "Lifecycle.h"
 
 #include <android/log.h>
@@ -25,11 +26,14 @@ struct FHost
 
     ANativeActivity* const Activity;
     ALooper* const Looper;
+    std::shared_ptr<Maho::HAL::Detail::FAndroidWindowSource> Windows =
+        Maho::HAL::Detail::MakeAndroidWindowSource(Activity);
     Maho::Android::Detail::FLifecycle Lifecycle;
     std::thread Worker;
 
     void RequestExit()
     {
+        Maho::HAL::Detail::StopAndroidWindow(Windows.get());
         Lifecycle.Notify(EEventType::ExitRequested);
         ALooper_wake(Looper);
     }
@@ -37,6 +41,7 @@ struct FHost
     void Run()
     {
         Current = this;
+        Maho::HAL::Detail::BindAndroidWindowSource(Windows.get());
         int result = 1;
         try
         {
@@ -49,6 +54,7 @@ struct FHost
         {
             __android_log_print(ANDROID_LOG_ERROR, "Maho", "Unhandled exception in MahoMain");
         }
+        Maho::HAL::Detail::BindAndroidWindowSource(nullptr);
         Current = nullptr;
         __android_log_print(result ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO,
                             "Maho", "MahoMain exit=%d", result);
@@ -61,6 +67,10 @@ void OnCommand(android_app* app, int32_t command)
     auto& host = *static_cast<FHost*>(app->userData);
     auto& life = host.Lifecycle;
     using enum EEventType;
+    if (command == APP_CMD_TERM_WINDOW || command == APP_CMD_DESTROY)
+        Maho::HAL::Detail::UpdateAndroidWindow(host.Windows.get(), nullptr, false, nullptr);
+    if (command == APP_CMD_DESTROY)
+        Maho::HAL::Detail::StopAndroidWindow(host.Windows.get());
     switch (command)
     {
     case APP_CMD_START: life.Notify(Start); break;
@@ -92,6 +102,18 @@ void OnCommand(android_app* app, int32_t command)
         break;
     case APP_CMD_DESTROY: life.Notify(Destroy); break;
     default: break; // Glue attaches/detaches and drains the input queue.
+    }
+    switch (command)
+    {
+    case APP_CMD_INIT_WINDOW: case APP_CMD_CONTENT_RECT_CHANGED: case APP_CMD_WINDOW_RESIZED:
+    case APP_CMD_CONFIG_CHANGED: case APP_CMD_GAINED_FOCUS: case APP_CMD_LOST_FOCUS:
+    case APP_CMD_PAUSE: case APP_CMD_RESUME: case APP_CMD_STOP:
+    {
+        const auto state = life.Snapshot();
+        Maho::HAL::Detail::UpdateAndroidWindow(host.Windows.get(), state.HasWindow ? app->window : nullptr,
+            state.Focused && state.Resumed, app->config, command == APP_CMD_INIT_WINDOW);
+        break;
+    }
     }
 }
 } // namespace
@@ -144,6 +166,10 @@ extern "C" void android_main(android_app* app)
     FHost host(*app);
     app->userData = &host;
     app->onAppCmd = OnCommand;
+    app->onInputEvent = [](android_app* owner, AInputEvent* input) -> int32_t {
+        auto& current = *static_cast<FHost*>(owner->userData);
+        return Maho::HAL::Detail::ForwardAndroidInput(current.Windows.get(), input) ? 1 : 0;
+    };
     if (app->savedState && app->savedStateSize)
     {
         try
@@ -199,9 +225,12 @@ extern "C" void android_main(android_app* app)
 
     // A blocked WaitEvent must be signalled before joining. No detach: the
     // worker borrows the Activity's assets, which cease to exist after return.
+    Maho::HAL::Detail::UpdateAndroidWindow(host.Windows.get(), nullptr, false, nullptr);
+    Maho::HAL::Detail::StopAndroidWindow(host.Windows.get());
     host.Lifecycle.Notify(EEventType::Destroy);
     if (host.Worker.joinable())
         host.Worker.join();
     app->onAppCmd = nullptr;
+    app->onInputEvent = nullptr;
     app->userData = nullptr;
 }

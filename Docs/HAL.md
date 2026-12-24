@@ -1,6 +1,8 @@
-# Phase 2 · Core/HAL
+# Core HAL
 
 HAL 是 [MahoCore](../Engine/Core/CMakeLists.txt) 内部的平台适配代码。项目可包含 `<Maho.h>`，也可只包含用到的公共头文件。全部接口位于 `Maho::HAL`，使用 `CORE_API`，随 Core 一起静态或动态链接。平台头文件只在实现中使用。
+
+下表列出已提供的能力。五平台差异和实测范围见[窗口与输入](HAL-WindowInput.md)，移动端接线和待定范围见[移动端窗口与输入](HAL-MobileGaps.md)。
 
 ## 能力和边界
 
@@ -15,8 +17,10 @@ HAL 是 [MahoCore](../Engine/Core/CMakeLists.txt) 内部的平台适配代码。
 | P1 | [Process.h](../Engine/Core/Public/Core/HAL/Process.h) | 直接启动子进程、等待、超时、终止和回收。见[子进程与环境变量](HAL-Process.md) |
 | P1 | [MemoryMappedFile.h](../Engine/Core/Public/Core/HAL/MemoryMappedFile.h) | 映射已有普通文件，按只读或读写方式借用字节视图 |
 | P1 | [DirectoryWatcher.h](../Engine/Core/Public/Core/HAL/DirectoryWatcher.h) | 监听指定目录下的直接子项，报告增删和修改 |
+| 按需启用 | [Window.h](../Engine/Core/Public/Core/HAL/Window.h) | 驱动系统事件、查询显示器、管理原生窗口、短借窗口资源、对接系统输入法和键鼠、触点、笔与文件拖放事件 |
+| 按需启用 | [Input.h](../Engine/Core/Public/Core/HAL/Input.h) | 读取手柄、加速度和角速度，控制设备振动 |
 
-按 [R1](../AGENTS.md) 直接使用 C++20 的能力。路径运算、目录遍历和创建用 `std::filesystem`，普通文件读写用文件流，环境变量读取用 `std::getenv`，计时与休眠用 `std::chrono` 和 `std::this_thread`，并发用 `std::thread`、互斥锁、条件变量和原子操作。HAL 不管理资源挂载、项目路径别名、任务队列或游戏主循环。
+按 [R1](../AGENTS.md) 直接使用 C++20 的能力。路径运算、目录遍历和创建用 `std::filesystem`，普通文件读写用文件流，环境变量读取用 `std::getenv`，计时与休眠用 `std::chrono` 和 `std::this_thread`，同步用互斥锁、条件变量和原子操作。项目和插件的异步业务由 [Runtime/Async](Async.md) 管理。HAL 不管理资源挂载、项目路径别名、任务队列或游戏主循环。
 
 ## 使用约定
 

@@ -5,9 +5,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import org.maho.hal.MahoInput;
 
 /** Keep the NDK lifecycle and native state bundle owned by NativeActivity. */
 public final class MahoActivity extends NativeActivity {
+    public final MahoInput mahoInput = new MahoInput(this);
     private Runnable unregisterBack;
 
     @Override
@@ -19,7 +21,20 @@ public final class MahoActivity extends NativeActivity {
     }
 
     @Override
+    protected void onPause() {
+        mahoInput.pause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        mahoInput.resume();
+    }
+
+    @Override
     protected void onDestroy() {
+        mahoInput.close();
         if (unregisterBack != null) {
             unregisterBack.run();
             unregisterBack = null;
@@ -30,7 +45,7 @@ public final class MahoActivity extends NativeActivity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        finish();
+        if (!mahoInput.dismissText()) finish();
     }
 
     @Override
@@ -48,7 +63,7 @@ public final class MahoActivity extends NativeActivity {
     private static final class Api33 {
         static Runnable register(MahoActivity activity) {
             OnBackInvokedDispatcher dispatcher = activity.getOnBackInvokedDispatcher();
-            OnBackInvokedCallback callback = activity::finish;
+            OnBackInvokedCallback callback = activity::onBackPressed;
             dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
             return () -> dispatcher.unregisterOnBackInvokedCallback(callback);
         }

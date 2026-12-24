@@ -2,11 +2,13 @@
 
 Maho 是一个 C++20 应用程序框架。项目继承 `Maho::FEngineBase`，通过 `MAHO_IMPLEMENT_ENGINE` 绑定应用类型。CMake 负责选择 Windows、macOS、Linux、Android 或 iOS 的原生入口，编译并打包应用。
 
-**Phase 2.2 的 Engine 已冻结，覆盖 Core 和 Runtime。** `FEngineBase` 内置 [Runtime/Async](Docs/Async.md)，统一管理工作线程、专用线程和应用插件的生命周期。独立审查、回归结果和各平台待验项见[五端验收记录](Docs/EngineAcceptance.md)。
+**Phase 2.2 基线已包含窗口与设备 HAL，整个 Core 和 Runtime 均已冻结。** 当前范围见[协作准则](AGENTS.md)和[窗口与输入能力清单](Docs/HAL-WindowInput.md)。`FEngineBase` 内置 [Runtime/Async](Docs/Async.md)，统一管理工作线程、专用线程和应用插件的生命周期。原基线的独立审查、回归结果和各平台待验项见[五端验收记录](Docs/EngineAcceptance.md)。
 
 **Common 的八个插件已冻结**，应用仍可按需选用或零插件运行。参见[接口与依赖](Plugins/Common/README.md)和[冻结验收记录](Docs/CommonAcceptance.md)。
 
-[Phase 2 的 HAL](Docs/HAL.md) 随 Core 编译，提供动态库、调试与诊断、系统与线程、应用目录、子进程、环境变量修改、内存映射和目录变化监听。可按需包含 `<Core/HAL/...>` 或统一包含 `<Maho.h>`。
+**[Window 和 Input](Docs/WindowInput.md) 已作为通用应用插件冻结。** 桌面与移动应用、编辑器、工具和 2D、3D 引擎可独立选用。Window 处理窗口状态和原生事件，Input 支持多消费者快照、动作映射和无窗口回放。
+
+[HAL](Docs/HAL.md) 随 Core 编译，提供动态库、调试与诊断、系统与线程、应用目录、子进程、环境变量修改、内存映射、目录变化监听及按需启用的[窗口与输入](Docs/HAL-WindowInput.md)。可按需包含 `<Core/HAL/...>` 或统一包含 `<Maho.h>`。Linux 构建需系统 X11、XInput2 和 XRandR 开发包，支持 X11 与 XWayland。`FWindowSystem` 负责显示、输入法和原始窗口事件，`FInputDevices` 负责手柄、运动传感器和振动。Android、iOS 继续使用系统托管窗口，见[移动端窗口与输入](Docs/HAL-MobileGaps.md)。
 
 [Phase 2.1 的 Android Runtime](Docs/Android.md) 支持 API 26 起的设备。NDK App Glue 持续处理系统事件，应用在 `OnRun()` 中自行安排短任务或常驻循环。窗口、焦点、内存压力、状态恢复和退出接口见 [AndroidLifecycle.h](Engine/Runtime/Public/Runtime/Platform/AndroidLifecycle.h)。
 

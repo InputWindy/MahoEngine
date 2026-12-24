@@ -2,7 +2,7 @@
 
 Android 最低支持 **API 26**。应用包含 `<EntryPoint.h>`，用 `MAHO_IMPLEMENT_ENGINE` 绑定 `FEngineBase` 派生类。Runtime 使用 [NativeActivity](https://developer.android.com/reference/android/app/NativeActivity) 和 NDK 自带的 `android_native_app_glue`。CMake 把应用、入口、Core 和 C++ 运行库链接到同一个共享库。项目侧无需 Java 代码、Gradle 或单独的 Runtime 动态库。
 
-Runtime 内部的 [MahoActivity.java](../Engine/Runtime/Private/Android/MahoActivity.java) 继承 NativeActivity，仅适配[系统返回](https://developer.android.com/guide/navigation/custom-back/predictive-back-gesture)和[内存回收通知](https://developer.android.com/reference/android/content/ComponentCallbacks2)。原生生命周期、窗口及状态保存继续由 App Glue 处理。
+Runtime 内部的 [MahoActivity.java](../Engine/Runtime/Private/Android/MahoActivity.java) 继承 NativeActivity，适配[系统返回](https://developer.android.com/guide/navigation/custom-back/predictive-back-gesture)和[内存回收通知](https://developer.android.com/reference/android/content/ComponentCallbacks2)。Activity 向 [HAL 输入适配](../Engine/Core/Private/HAL/Android/MahoInput.java) 转交前后台与退出通知。打包脚本编译两处 Java 源码及内部类，清单声明振动权限。原生生命周期、窗口及状态保存继续由 App Glue 处理。详见[移动端窗口与输入](HAL-MobileGaps.md)。
 
 ## 准备
 
@@ -86,7 +86,7 @@ int FApplication::OnRun()
 
 **窗口只在 `WithWindow` 的同步回调期间有效。** 无可用窗口或正在退出时返回 false。窗口撤销会阻止新借用，并等待当前回调完成。回调必须短小，禁止保存指针、递归借用或等待生命周期事件。连续绘制的应用可在前台用 `PollEvent` 处理事件，在暂停或没有窗口时用 `WaitEvent` 休眠。绘制示例见 [AndroidLifecycle/Main.cpp](../Tests/E2E/AndroidLifecycle/Main.cpp)。
 
-**退出需要应用配合。** 系统返回会结束 Activity。不要在 `MahoMain` 中无限等待外部工作，否则正常销毁也会被阻塞。快速重开时不同 Activity 的入口可能短暂重叠，实例资源应由各自入口持有。系统直接回收进程时可能没有销毁回调。
+**退出需要应用配合。** 系统返回可先关闭软键盘或取消当前编辑会话。无编辑会话时返回会结束 Activity。不要在 `MahoMain` 中无限等待外部工作，否则正常销毁也会被阻塞。快速重开时不同 Activity 的入口可能短暂重叠，实例资源应由各自入口持有。系统直接回收进程时可能没有销毁回调。
 
 ## 保存与恢复
 

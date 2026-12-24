@@ -1,0 +1,8 @@
+if(NOT MAHO_MOBILE)
+    message(FATAL_ERROR "WindowInputDevice requires a system-hosted mobile window")
+endif()
+set(MAHO_BIN_DIR "${CMAKE_BINARY_DIR}/Binaries")
+set(MAHO_PACKAGE_DIR "${CMAKE_BINARY_DIR}/Packages")
+maho_add_application(NAME WindowInputDevice SOURCES Main.cpp IDENTIFIER org.maho.windowinput)
+target_link_libraries(WindowInputDevice PRIVATE Maho::Window Maho::Input)
+maho_link_plugins(WindowInputDevice Window Input)

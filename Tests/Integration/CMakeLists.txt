@@ -94,3 +94,27 @@ add_test(NAME Integration.EngineAsync COMMAND "${CMAKE_COMMAND}"
     "-DPROGRAM=$<TARGET_FILE:MahoEngineAsyncTests>" "-DLOGGING=$<CONFIG:Development>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckEngineAsync.cmake")
 set_tests_properties(Integration.EngineAsync PROPERTIES TIMEOUT 45)
+
+# The window and input protocols are independently selectable. Also exercise
+# their composition through the real application entry and its async owner.
+function(add_frontend_contract name)
+    set(host MahoPlugin${name}Tests)
+    add_executable(${host} ${name}Tests.cpp)
+    maho_configure_target(${host})
+    foreach(module IN LISTS ARGN)
+        target_link_libraries(${host} PRIVATE Maho::${module})
+    endforeach()
+    maho_link_plugins(${host} ${ARGN})
+    add_test(NAME Integration.${name} COMMAND ${host} WORKING_DIRECTORY "$<TARGET_FILE_DIR:${host}>")
+    set_tests_properties(Integration.${name} PROPERTIES TIMEOUT 40)
+endfunction()
+
+add_frontend_contract(Input Input)
+add_frontend_contract(InputFrames Input)
+add_frontend_contract(Window Window)
+add_frontend_contract(WindowInput Window Input)
+target_link_libraries(MahoPluginWindowInputTests PRIVATE Maho::Runtime)
+target_sources(MahoPluginWindowInputTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoPluginWindowInputTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()

@@ -25,12 +25,20 @@ file(MAKE_DIRECTORY "${OUTPUT}" "${STAGE}/lib/${ABI}" "${STAGE}/classes" "${STAG
 file(REMOVE "${apk}" "${unsigned}")
 
 set(activity "${CMAKE_CURRENT_LIST_DIR}/../../Engine/Runtime/Private/Android/MahoActivity.java")
+set(input "${CMAKE_CURRENT_LIST_DIR}/../../Engine/Core/Private/HAL/Android/MahoInput.java")
+# Collect only classes emitted for this build, including HAL view adapters.
+set(java_classes "${STAGE}/input-classes")
+file(MAKE_DIRECTORY "${java_classes}")
+file(GLOB_RECURSE old_classes "${java_classes}/*.class")
+if(old_classes)
+    file(REMOVE ${old_classes})
+endif()
 execute_process(COMMAND "${javac}" --release 8 -encoding UTF-8 -classpath "${android_jar}"
-    -d "${STAGE}/classes" "${activity}" COMMAND_ERROR_IS_FATAL ANY)
+    -d "${java_classes}" "${activity}" "${input}" COMMAND_ERROR_IS_FATAL ANY)
+file(GLOB_RECURSE compiled_classes "${java_classes}/*.class")
 execute_process(COMMAND "${java}" -cp "${d8}" com.android.tools.r8.D8
     --lib "${android_jar}" --min-api "${MIN_API}" --output "${STAGE}/dex"
-    "${STAGE}/classes/org/maho/runtime/MahoActivity.class"
-    "${STAGE}/classes/org/maho/runtime/MahoActivity$Api33.class"
+    ${compiled_classes}
     COMMAND_ERROR_IS_FATAL ANY)
 
 set(asset_args)
