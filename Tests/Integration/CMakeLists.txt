@@ -204,3 +204,31 @@ endif()
 maho_link_plugins(MahoAssetReplacementTests VFS Asset OVERRIDES Asset=AlternativeAssetProvider)
 add_test(NAME Integration.AssetReplacement COMMAND MahoAssetReplacementTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAssetReplacementTests>")
 set_tests_properties(Integration.AssetReplacement PROPERTIES TIMEOUT 45)
+
+# Agent-First Observability & Introspection E2E test (TaskGraph/ThreadedServer trace, CriticalPath,
+# Spike capture, ECS<->Reflect, Scene, WorldPartition, RHI/RDG/Material/Asset, PNG health, Live IPC).
+add_executable(MahoInspectTests InspectTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoInspectTests)
+target_link_libraries(MahoInspectTests PRIVATE
+    Maho::Runtime Maho::Log Maho::Reflect Maho::Inspect Maho::Asset
+    Maho::RHI Maho::RDG Maho::Material Maho::ECS Maho::Scene Maho::WorldPartition)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoInspectTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoInspectTests Log Paths Config VFS Name Reflect Archive
+    ShaderCompiler RHI RDG Material Asset ECS Scene SpatialAccel WorldPartition Inspect)
+add_test(NAME Integration.Inspect COMMAND MahoInspectTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoInspectTests>")
+set_tests_properties(Integration.Inspect PROPERTIES TIMEOUT 90)
+
+# Inspect plugin build-time replacement contract test (R1-4).
+maho_add_plugin(NAME AlternativeInspectProvider MODULE Inspect SOURCES AlternativeInspectProvider.cpp
+                PRIVATE_DEPS Maho::Inspect)
+add_executable(MahoInspectReplacementTests InspectReplacementTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoInspectReplacementTests)
+target_link_libraries(MahoInspectReplacementTests PRIVATE Maho::Runtime Maho::Inspect)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoInspectReplacementTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoInspectReplacementTests Inspect OVERRIDES Inspect=AlternativeInspectProvider)
+add_test(NAME Integration.InspectReplacement COMMAND MahoInspectReplacementTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoInspectReplacementTests>")
+set_tests_properties(Integration.InspectReplacement PROPERTIES TIMEOUT 45)

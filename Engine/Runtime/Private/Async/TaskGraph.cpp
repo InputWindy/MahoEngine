@@ -340,7 +340,7 @@ struct FTaskGraph::FImpl
 
 #if MAHO_WITH_TRACE
 			FTaskTrace& Trace   = GetTaskTrace();
-			const bool bTraceOn = Trace.IsEnabled();
+			const bool bTraceOn = Trace.IsCapturingTasks();
 			const std::int64_t StartUs = bTraceOn ? FTaskTrace::NowMicros() : 0;
 			char TraceNameCopy[KDebugNameBufSize]{};
 			if (bTraceOn)
@@ -392,7 +392,7 @@ struct FTaskGraph::FImpl
 				const std::int64_t EndUs = FTaskTrace::NowMicros();
 				try
 				{
-					Trace.RecordExecution(MyHandle, TraceNameCopy,
+					Trace.RecordGraphExecution(TraceGraph, MyHandle, TraceNameCopy,
 						static_cast<std::uint32_t>(Pool.GetCurrentParallelSlot()),
 						StartUs, EndUs - StartUs);
 				}
@@ -581,7 +581,7 @@ FTaskHandle FTaskGraph::Submit(FTaskCallable Body, std::span<const FTaskHandle> 
 	const FTaskHandle Handle{ Node->Index, LiveGen };
 
 #if MAHO_WITH_TRACE
-	if (GetTaskTrace().IsEnabled())
+	if (GetTaskTrace().IsCapturingTasks())
 	{
 		try
 		{

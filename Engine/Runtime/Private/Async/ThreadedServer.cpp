@@ -3,6 +3,7 @@
 #include <Runtime/Async/ThreadedServer.h>
 
 #include <Core/Diagnostics/Assertion.h>
+#include <Runtime/Async/TaskTrace.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -64,6 +65,11 @@ struct FThreadedServer::FImpl
 			}
 
 			auto& Task = Current.front();
+#if MAHO_WITH_TRACE
+			FTaskTrace& Trace   = GetTaskTrace();
+			const bool bTraceOn = Trace.HasServerTaskObserver();
+			const std::int64_t StartUs = bTraceOn ? FTaskTrace::NowMicros() : 0;
+#endif
 			try
 			{
 				if (Task)
@@ -82,6 +88,14 @@ struct FThreadedServer::FImpl
 
 			// Destroy captured objects BEFORE signalling Flush() waiters so resources can be freed safely.
 			Current.clear();
+
+#if MAHO_WITH_TRACE
+			if (bTraceOn)
+			{
+				const std::int64_t EndUs = FTaskTrace::NowMicros();
+				Trace.NotifyServerTaskExecution(Name, StartUs, EndUs - StartUs);
+			}
+#endif
 
 			{
 				std::lock_guard Lock(Mutex);

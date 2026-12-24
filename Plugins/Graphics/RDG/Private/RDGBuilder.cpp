@@ -1603,6 +1603,83 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 	DeriveBarriersAndBatches(State, AlivePasses, Stats);
 	LastCompileStats = Stats;
 
+	{
+		FRDGGraphInspectSnapshot Snap{};
+		Snap.FrameNumber = State.FrameNumber;
+		Snap.Slot        = ActiveSlot;
+		Snap.Extent      = State.Extent;
+		Snap.Stats       = Stats;
+		Snap.Passes.reserve(State.Passes.size());
+		for (std::uint32_t PIdx = 0; PIdx < State.Passes.size(); ++PIdx)
+		{
+			const FRDGPassNode& P = State.Passes[PIdx];
+			FRDGPassInspectInfo Info{};
+			Info.Name                  = P.Name;
+			Info.DeclaredIndex         = PIdx;
+			Info.ExecOrder             = P.ExecOrder;
+			Info.BatchIndex            = P.BatchIndex;
+			Info.Queue                 = P.Queue;
+			Info.Flags                 = P.Flags;
+			Info.bAlive                = P.bAlive;
+			Info.bNeedsAliasingBarrier = P.bNeedsAliasingBarrier;
+			Info.ImageBarrierCount     = static_cast<std::uint32_t>(P.ImageBarriers.size());
+			Info.BufferBarrierCount    = static_cast<std::uint32_t>(P.BufferBarriers.size());
+			Info.Dependencies          = P.Dependencies;
+			for (const FRDGTextureAccess& Acc : P.TextureAccesses)
+			{
+				const std::string& ResName = (Acc.ResourceIndex < State.Textures.size())
+					? State.Textures[Acc.ResourceIndex].Name
+					: std::string("(tex)");
+				if (Acc.bIsWrite) { Info.WriteResources.push_back(ResName); }
+				else { Info.ReadResources.push_back(ResName); }
+			}
+			for (const FRDGBufferAccess& Acc : P.BufferAccesses)
+			{
+				const std::string& ResName = (Acc.ResourceIndex < State.Buffers.size())
+					? State.Buffers[Acc.ResourceIndex].Name
+					: std::string("(buf)");
+				if (Acc.bIsWrite) { Info.WriteResources.push_back(ResName); }
+				else { Info.ReadResources.push_back(ResName); }
+			}
+			Snap.Passes.push_back(std::move(Info));
+		}
+		Snap.Resources.reserve(State.Textures.size() + State.Buffers.size());
+		for (const FRDGTextureNode& T : State.Textures)
+		{
+			FRDGResourceInspectInfo Info{};
+			Info.Name       = T.Name;
+			Info.bIsTexture = true;
+			Info.bExternal  = T.bExternal;
+			Info.bAliased   = T.bAliased;
+			Info.Width      = T.Desc.Width;
+			Info.Height     = T.Desc.Height;
+			Info.Format     = T.Desc.Format;
+			Info.SizeBytes  = T.MemoryBytes;
+			Info.FirstPass  = T.FirstPass;
+			Info.LastPass   = T.LastPass;
+			Info.HeapIndex  = T.HeapIndex;
+			Info.HeapOffset = T.HeapOffset;
+			Snap.Resources.push_back(std::move(Info));
+		}
+		for (const FRDGBufferNode& B : State.Buffers)
+		{
+			FRDGResourceInspectInfo Info{};
+			Info.Name       = B.Name;
+			Info.bIsTexture = false;
+			Info.bExternal  = B.bExternal;
+			Info.bAliased   = B.bAliased;
+			Info.SizeBytes  = (B.MemoryBytes > 0) ? B.MemoryBytes : B.Desc.SizeBytes;
+			Info.FirstPass  = B.FirstPass;
+			Info.LastPass   = B.LastPass;
+			Info.HeapIndex  = B.HeapIndex;
+			Info.HeapOffset = B.HeapOffset;
+			Snap.Resources.push_back(std::move(Info));
+		}
+		const std::lock_guard Lock(SnapshotMutex);
+		LastGraphSnapshot     = std::move(Snap);
+		bHasLastGraphSnapshot = true;
+	}
+
 	// Prepare per-executed-pass command-list output array (address-stable for the frame's tasks).
 	const std::size_t ExecCount = AlivePasses.size();
 	State.ExecutedCommandHandles.assign(ExecCount, FRHICommandListHandle{});
@@ -2017,6 +2094,18 @@ FRDGSlotState& FRDGBuilder::Active()
 const FRDGSlotState& FRDGBuilder::Active() const
 {
 	return Slots[ActiveSlot];
+}
+
+bool FRDGBuilder::GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const
+{
+	const std::lock_guard Lock(SnapshotMutex);
+	if (!bHasLastGraphSnapshot)
+	{
+		OutSnapshot = FRDGGraphInspectSnapshot{};
+		return false;
+	}
+	OutSnapshot = LastGraphSnapshot;
+	return true;
 }
 
 } // namespace Maho::RDG

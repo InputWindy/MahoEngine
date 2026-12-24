@@ -182,6 +182,29 @@ struct FDataLayerDesc
     EDataLayerStateType InitialStateType = EDataLayerStateType::Activated;
 };
 
+/// @brief Read-only runtime snapshot of one registered DataLayer for diagnostics/inspection.
+struct FDataLayerInspectInfo
+{
+    std::string         Name;
+    std::string         ParentName;
+    std::uint32_t       LayerBit       = 0;
+    EDataLayerStateType LocalState     = EDataLayerStateType::Activated;
+    EDataLayerStateType EffectiveState = EDataLayerStateType::Activated;
+};
+
+/// @brief Read-only runtime snapshot of one cell in `IWorldPartitionSession`.
+struct FCellInspectInfo
+{
+    FCellKey       Key{};
+    ECellStateType StateType      = ECellStateType::Unloaded;
+    std::uint64_t  LoadGeneration = 0;
+    std::int32_t   Priority       = 0;
+    std::uint64_t  DataLayerMask  = 0;
+    bool           bHlodProxy     = false;
+    bool           bAlwaysLoaded  = false;
+    bool           bSpatiallyLoaded = true;
+};
+
 struct FWorldPartitionStats
 {
     std::uint32_t GridCount               = 0;

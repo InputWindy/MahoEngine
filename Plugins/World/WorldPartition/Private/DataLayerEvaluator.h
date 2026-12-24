@@ -27,6 +27,7 @@ public:
     ///        Unregistered bits fail closed (`Unloaded`).
     ///        Multiple registered bits take the minimum (most restrictive) state.
     [[nodiscard]] EDataLayerStateType EvaluateMask(std::uint64_t Mask) const noexcept;
+    void Enumerate(std::vector<FDataLayerInspectInfo>& OutLayers) const;
 
 private:
     struct FEntry

@@ -434,6 +434,21 @@ public:
 
 	bool GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const override;
 	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept override { return Builder.GetLastCompileStats(); }
+	bool GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const override
+	{
+		return Builder.GetLastCompiledGraphSnapshot(OutSnapshot);
+	}
+	void EnumerateRenderTargets(std::vector<FRDGNamedTargetInspectInfo>& OutTargets) const override
+	{
+		const std::lock_guard Lock(TargetMutex);
+		OutTargets.clear();
+		OutTargets.reserve(RenderTargets.size());
+		for (const FNamedRenderTarget& Target : RenderTargets)
+		{
+			OutTargets.push_back(FRDGNamedTargetInspectInfo{
+				Target.Name, Target.Desc.Width, Target.Desc.Height, Target.Desc.Format });
+		}
+	}
 	[[nodiscard]] FTaskHandle      GetLastSubmitTaskHandle() const noexcept override { return LastSubmitTaskHandle; }
 	[[nodiscard]] bool         LastSubmitSucceeded() const noexcept override { return bLastSubmitSucceeded.load(std::memory_order_acquire); }
 	[[nodiscard]] bool         IsInitialized() const noexcept override { return bInitialized; }

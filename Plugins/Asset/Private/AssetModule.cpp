@@ -1168,6 +1168,33 @@ public:
 
     bool IsAsyncIOActive() const noexcept override { return bHasAsyncIO; }
 
+    void EnumerateLoadedSlots(std::vector<Maho::FAssetSlotInspectInfo>& OutSlots) const override
+    {
+        std::lock_guard Lock(Mutex);
+        OutSlots.clear();
+        for (std::size_t I = 0; I < Slots.size(); ++I)
+        {
+            const FSlot& Slot = Slots[I];
+            if (!Slot.bInUse) { continue; }
+            Maho::FAssetSlotInspectInfo Info{};
+            Info.Handle      = Maho::FAssetHandle{ static_cast<std::uint32_t>(I), Slot.Generation };
+            Info.Guid        = Slot.Guid;
+            Info.VirtualPath = Slot.VirtualPath;
+            Info.AssetType   = Slot.AssetType;
+            Info.State       = Slot.State;
+            Info.RefCount    = Slot.RefCount;
+            Info.LoadGen     = Slot.LoadGen;
+            Info.LastUseSeq  = Slot.LastUseSeq;
+            Info.LastError   = Slot.Error;
+            if (Slot.Asset)
+            {
+                Info.MemoryFootprintBytes = Slot.Asset->GetMemoryFootprintBytes();
+                Info.ResidentChunkCount   = static_cast<std::uint32_t>(Slot.Asset->GetResidentChunks().size());
+            }
+            OutSlots.push_back(std::move(Info));
+        }
+    }
+
 private:
     struct FSlot
     {

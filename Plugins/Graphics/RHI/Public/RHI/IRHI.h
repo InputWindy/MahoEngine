@@ -775,6 +775,29 @@ struct FRHIMemoryRequirements
 struct FRHIAliasingHeapTag {};
 using FRHIAliasingHeapHandle = TRHIHandle<FRHIAliasingHeapTag>;
 
+/// @brief Read-only snapshot of RHI resource pools, memory footprint, and deferred-destroy backlog.
+struct FRHIResourceInspectStats
+{
+	std::size_t   LiveBufferCount           = 0;
+	std::uint64_t LiveBufferBytes           = 0;
+	std::size_t   LiveTextureCount          = 0;
+	std::uint64_t LiveTextureEstBytes       = 0;
+	std::size_t   LiveGraphicsPsoCount      = 0;
+	std::size_t   LiveComputePsoCount       = 0;
+	std::size_t   LiveAliasingHeapCount     = 0;
+	std::uint64_t LiveAliasingHeapBytes     = 0;
+	std::size_t   DeferredDestroyPending    = 0;
+	std::size_t   DeferredDestroyQuarantine = 0;
+	std::size_t   BindlessOccupiedCount     = 0;
+};
+
+struct FRHIValidationMessage
+{
+	bool        bIsError = false;
+	std::string IdName;
+	std::string Message;
+};
+
 // ── Device service ──────────────────────────────────────────────────────────────────────────
 
 /// @brief Backend-agnostic RHI service.
@@ -895,6 +918,18 @@ public:
 	[[nodiscard]] virtual std::uint64_t           GetValidationWarningCount() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t           GetBlockingUploadCount() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t           GetReadbackCount() const noexcept = 0;
+
+	/// @brief Returns live resource counts, estimated GPU bytes, and deferred-destroy queue depth.
+	virtual void GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const
+	{
+		OutStats = FRHIResourceInspectStats{};
+	}
+
+	/// @brief Copies up to the most recent validation errors/warnings captured by the backend.
+	virtual void CopyRecentValidationMessages(std::vector<FRHIValidationMessage>& OutMessages) const
+	{
+		OutMessages.clear();
+	}
 
 	// ── Explicit frame-ordering epochs ─────────────────────────────────────────────────────
 

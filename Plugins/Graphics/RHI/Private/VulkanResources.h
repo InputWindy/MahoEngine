@@ -267,6 +267,27 @@ public:
 		return Slots.size() - FreeIndices.size();
 	}
 
+	template <typename TFn>
+	void ForEachLive(TFn&& Fn) const
+	{
+		std::shared_lock Lock(Mutex);
+		std::vector<bool> IsFree(Slots.size(), false);
+		for (const std::uint32_t FreeIdx : FreeIndices)
+		{
+			if (FreeIdx < IsFree.size())
+			{
+				IsFree[FreeIdx] = true;
+			}
+		}
+		for (std::size_t I = 0; I < Slots.size(); ++I)
+		{
+			if (!IsFree[I] && Slots[I].Generation != 0)
+			{
+				Fn(Slots[I].Entry);
+			}
+		}
+	}
+
 	/// @brief Detaches EVERY still-live entry (and clears the pool), handing ownership to the caller.
 	///
 	/// This is the shutdown-side leak reclaimer: an upper layer that forgot to destroy a resource must
@@ -556,6 +577,8 @@ public:
 	{
 		return BlockingReadbackCounter.load(std::memory_order_relaxed);
 	}
+
+	void GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const;
 
 private:
 	enum class EDeferredType : std::uint8_t

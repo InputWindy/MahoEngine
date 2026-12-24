@@ -105,6 +105,27 @@ EDataLayerStateType CDataLayerEvaluator::EvaluateMask(std::uint64_t Mask) const 
     return Result;
 }
 
+void CDataLayerEvaluator::Enumerate(std::vector<FDataLayerInspectInfo>& OutLayers) const
+{
+    OutLayers.clear();
+    OutLayers.reserve(Entries.size());
+    for (const auto& [Name, Entry] : Entries)
+    {
+        FDataLayerInspectInfo Info{};
+        Info.Name           = Entry.Desc.Name;
+        Info.ParentName     = Entry.Desc.ParentName;
+        Info.LayerBit       = Entry.Desc.LayerBit;
+        Info.LocalState     = Entry.LocalState;
+        Info.EffectiveState = Entry.EffectiveState;
+        OutLayers.push_back(std::move(Info));
+    }
+    std::sort(OutLayers.begin(), OutLayers.end(),
+        [](const FDataLayerInspectInfo& A, const FDataLayerInspectInfo& B)
+        {
+            return A.LayerBit < B.LayerBit;
+        });
+}
+
 void CDataLayerEvaluator::RecomputeEffectiveStates()
 {
     for (auto& [Name, Entry] : Entries)

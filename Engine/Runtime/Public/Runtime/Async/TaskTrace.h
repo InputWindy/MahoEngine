@@ -62,10 +62,45 @@ public:
 	/// @brief Monotonic timestamp in microseconds relative to process trace epoch.
 	[[nodiscard]] static RUNTIME_API std::int64_t NowMicros() noexcept;
 
+	/// @brief Optional lightweight observer invoked around `FThreadedServer` task executions
+	///        (zero overhead when null; compiled out when `MAHO_WITH_TRACE == 0`).
+	///        Implementations MUST be thread-safe, non-blocking, and noexcept; unregister (`nullptr`)
+	///        before unloading any plugin that owns the callback code (R0-3).
+	using FServerTaskObserverFn = void (*)(void* UserData, std::string_view ServerName,
+		std::int64_t StartUs, std::int64_t DurationUs) noexcept;
+
+	/// @brief Optional lightweight observers for `FTaskGraph` submit/execute events so external
+	///        profilers (e.g. `Plugins/Inspect`) can capture bounded ring traces + DAG edges
+	///        without enabling unbounded storage inside `FTaskTrace`.
+	using FTaskSubmitObserverFn = void (*)(void* UserData, std::uint64_t GraphId, FTaskHandle Handle,
+		std::uint64_t Frame, std::string_view Name,
+		const FTaskHandle* Predecessors, std::size_t PredCount) noexcept;
+	using FTaskExecObserverFn = void (*)(void* UserData, std::uint64_t GraphId, FTaskHandle Handle,
+		std::string_view Name, std::uint32_t ThreadSlot,
+		std::int64_t StartUs, std::int64_t DurationUs) noexcept;
+
+	/// @brief Sets or clears the process-wide `FThreadedServer` execution observer.
+	///        Clearing waits for any currently executing observer call to return so plugin unload
+	///        can never race an in-flight invocation (R0-3).
+	RUNTIME_API void SetServerTaskObserver(FServerTaskObserverFn Callback, void* UserData = nullptr) noexcept;
+
+	/// @brief Sets or clears the process-wide `FTaskGraph` submit/execution observers.
+	///        Clearing waits for any in-flight observer call to return (R0-3).
+	RUNTIME_API void SetTaskObservers(FTaskSubmitObserverFn SubmitCallback,
+		FTaskExecObserverFn ExecCallback, void* UserData = nullptr) noexcept;
+
+	[[nodiscard]] RUNTIME_API bool IsCapturingTasks() const noexcept;
+	[[nodiscard]] RUNTIME_API bool HasServerTaskObserver() const noexcept;
+
 private:
 	friend class FTaskGraph;
+	friend class FThreadedServer;
 	void RecordGraphSubmit(std::uint64_t Graph, FTaskHandle Handle, std::uint64_t Frame,
 		std::string_view Name, const FTaskHandle* Predecessors, std::size_t PredCount);
+	void RecordGraphExecution(std::uint64_t Graph, FTaskHandle Handle, std::string_view Name,
+		std::uint32_t ThreadSlot, std::int64_t StartUs, std::int64_t DurationUs);
+	void NotifyServerTaskExecution(std::string_view ServerName,
+		std::int64_t StartUs, std::int64_t DurationUs) noexcept;
 
 	struct FImpl;
 	std::unique_ptr<FImpl> Impl;

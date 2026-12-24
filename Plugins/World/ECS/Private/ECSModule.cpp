@@ -40,6 +40,32 @@ public:
     [[nodiscard]] std::size_t GetArchetypeCount() const noexcept override { return Storage.GetArchetypeCount(); }
     [[nodiscard]] std::size_t GetChunkCount() const noexcept override { return Storage.GetChunkCount(); }
 
+    void EnumerateRegisteredComponents(std::vector<Maho::FComponentTypeDesc>& OutDescs) const override
+    {
+        Storage.EnumerateRegisteredComponents(OutDescs);
+    }
+
+    void EnumerateArchetypes(std::vector<Maho::FArchetypeInspectInfo>& OutArchetypes) const override
+    {
+        Storage.EnumerateArchetypes(OutArchetypes);
+    }
+
+    void EnumerateSingletonTypes(std::vector<const void*>& OutTypeIds) const override
+    {
+        Storage.EnumerateSingletonTypes(OutTypeIds);
+    }
+
+    bool GetEntityComponentTypes(Maho::FEntity Entity, std::vector<const void*>& OutTypeIds) const override
+    {
+        return Storage.GetEntityComponentTypes(Entity, OutTypeIds);
+    }
+
+    [[nodiscard]] bool GetComponentDescriptorRaw(const void* TypeId,
+        Maho::FComponentTypeDesc& OutDesc) const noexcept override
+    {
+        return Storage.GetComponentDescriptor(TypeId, OutDesc);
+    }
+
     Maho::FEntity CreateEntityInPartitionRaw(Maho::FChunkGroupId ChunkGroup,
         std::span<const Maho::FComponentTypeDesc> Types,
         std::span<const void* const> InitialData) override

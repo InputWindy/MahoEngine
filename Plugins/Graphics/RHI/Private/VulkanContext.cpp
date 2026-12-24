@@ -1343,11 +1343,27 @@ VKAPI_ATTR VkBool32 VKAPI_CALL FVulkanContext::DebugCallback(
 	if ((Severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0)
 	{
 		Context->ValidationErrors.fetch_add(1, std::memory_order_relaxed);
+		{
+			const std::lock_guard Lock(Context->ValidationLogMutex);
+			if (Context->RecentValidationMessages.size() >= 64u)
+			{
+				Context->RecentValidationMessages.pop_front();
+			}
+			Context->RecentValidationMessages.push_back(FRHIValidationMessage{ true, IdName, Message });
+		}
 		MAHO_LOG_ERROR("RHI.Validation", "[{}] {}", IdName, Message);
 	}
 	else if ((Severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0)
 	{
 		Context->ValidationWarnings.fetch_add(1, std::memory_order_relaxed);
+		{
+			const std::lock_guard Lock(Context->ValidationLogMutex);
+			if (Context->RecentValidationMessages.size() >= 64u)
+			{
+				Context->RecentValidationMessages.pop_front();
+			}
+			Context->RecentValidationMessages.push_back(FRHIValidationMessage{ false, IdName, Message });
+		}
 		MAHO_LOG_WARN("RHI.Validation", "[{}] {}", IdName, Message);
 	}
 
@@ -1357,6 +1373,12 @@ VKAPI_ATTR VkBool32 VKAPI_CALL FVulkanContext::DebugCallback(
 	(void)IdName;
 #endif
 	return VK_FALSE;
+}
+
+void FVulkanContext::CopyRecentValidationMessages(std::vector<FRHIValidationMessage>& OutMessages) const
+{
+	const std::lock_guard Lock(ValidationLogMutex);
+	OutMessages.assign(RecentValidationMessages.begin(), RecentValidationMessages.end());
 }
 
 void FVulkanContext::Shutdown()

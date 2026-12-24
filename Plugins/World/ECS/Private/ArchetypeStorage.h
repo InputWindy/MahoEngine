@@ -196,6 +196,12 @@ public:
     [[nodiscard]] std::size_t GetChunkCount() const noexcept { return TotalChunkCount; }
     [[nodiscard]] std::size_t GetEntityCount() const noexcept { return LiveEntityCount; }
 
+    void EnumerateRegisteredComponents(std::vector<FComponentTypeDesc>& OutDescs) const;
+    void EnumerateArchetypes(std::vector<FArchetypeInspectInfo>& OutArchetypes) const;
+    void EnumerateSingletonTypes(std::vector<const void*>& OutTypeIds) const;
+    bool GetEntityComponentTypes(FEntity Entity, std::vector<const void*>& OutTypeIds) const;
+    [[nodiscard]] bool GetComponentDescriptor(const void* TypeId, FComponentTypeDesc& OutDesc) const noexcept;
+
     FEntity CreateEntity(FChunkGroupId ChunkGroup,
         std::span<const FComponentTypeDesc> Types,
         std::span<const void* const> InitialData);

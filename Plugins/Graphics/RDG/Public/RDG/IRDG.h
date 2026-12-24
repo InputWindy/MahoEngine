@@ -79,6 +79,61 @@ struct FRDGPassGpuTiming
 	double      DurationMs = 0.0;
 };
 
+/// @brief Read-only diagnostic snapshot of one compiled RDG pass (for Agent/Profiler inspection).
+struct FRDGPassInspectInfo
+{
+	std::string                Name;
+	std::uint32_t              DeclaredIndex      = 0;
+	std::uint32_t              ExecOrder          = UINT32_MAX;
+	std::uint32_t              BatchIndex         = UINT32_MAX;
+	ERHIQueueType              Queue              = ERHIQueueType::Graphics;
+	ERDGPassFlags              Flags              = ERDGPassFlags::None;
+	bool                       bAlive             = false;
+	bool                       bNeedsAliasingBarrier = false;
+	std::uint32_t              ImageBarrierCount  = 0;
+	std::uint32_t              BufferBarrierCount = 0;
+	std::vector<std::uint32_t> Dependencies;
+	std::vector<std::string>   ReadResources;
+	std::vector<std::string>   WriteResources;
+};
+
+/// @brief Read-only diagnostic snapshot of one RDG transient/imported resource.
+struct FRDGResourceInspectInfo
+{
+	std::string   Name;
+	bool          bIsTexture       = true;
+	bool          bExternal        = false;
+	bool          bAliased         = false;
+	std::uint32_t Width            = 0;
+	std::uint32_t Height           = 0;
+	ERHIFormat    Format           = ERHIFormat::Unknown;
+	std::uint64_t SizeBytes        = 0;
+	std::uint32_t FirstPass        = UINT32_MAX;
+	std::uint32_t LastPass         = 0;
+	std::uint32_t HeapIndex        = UINT32_MAX;
+	std::uint64_t HeapOffset       = 0;
+};
+
+/// @brief Complete read-only snapshot of the most recently compiled RDG frame.
+struct FRDGGraphInspectSnapshot
+{
+	std::uint64_t                        FrameNumber = 0;
+	std::size_t                          Slot        = 0;
+	FRHIExtent2D                         Extent{};
+	FRDGCompileStats                     Stats{};
+	std::vector<FRDGPassInspectInfo>     Passes;
+	std::vector<FRDGResourceInspectInfo> Resources;
+};
+
+/// @brief Named persistent render target descriptor for introspection.
+struct FRDGNamedTargetInspectInfo
+{
+	std::string  Name;
+	std::uint32_t Width  = 0;
+	std::uint32_t Height = 0;
+	ERHIFormat    Format = ERHIFormat::Unknown;
+};
+
 /// @brief Generation-checked RDG texture handle owned/tracked by the frame graph.
 struct FRDGTextureHandle
 {
@@ -436,6 +491,17 @@ public:
 
 	virtual bool                          GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const = 0;
 	[[nodiscard]] virtual FRDGCompileStats GetLastCompileStats() const noexcept = 0;
+	/// @brief Copies the compiled DAG snapshot (passes, culling, dependencies, barriers, aliasing) of the last submitted frame.
+	virtual bool GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const
+	{
+		OutSnapshot = FRDGGraphInspectSnapshot{};
+		return false;
+	}
+	/// @brief Enumerates named persistent render targets registered on this RDG service.
+	virtual void EnumerateRenderTargets(std::vector<FRDGNamedTargetInspectInfo>& OutTargets) const
+	{
+		OutTargets.clear();
+	}
 	[[nodiscard]] virtual FTaskHandle     GetLastSubmitTaskHandle() const noexcept = 0;
 	[[nodiscard]] virtual bool        LastSubmitSucceeded() const noexcept = 0;
 	[[nodiscard]] virtual bool        IsInitialized() const noexcept = 0;

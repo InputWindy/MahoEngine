@@ -115,6 +115,7 @@ public:
 	void Reset();
 
 	[[nodiscard]] std::vector<FMaterialShaderJob>& Jobs() noexcept { return JobList; }
+	[[nodiscard]] const std::vector<FMaterialShaderJob>& Jobs() const noexcept { return JobList; }
 
 private:
 	struct FHash128Hasher

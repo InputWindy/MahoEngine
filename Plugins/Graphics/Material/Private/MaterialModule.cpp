@@ -2207,6 +2207,45 @@ public:
 		return ShaderMap.HasComputePipeline(JobIdx, SubKey);
 	}
 
+	void GetInspectSnapshot(FMaterialServiceInspectSnapshot& OutSnapshot) const override
+	{
+		OutSnapshot = FMaterialServiceInspectSnapshot{};
+		const std::lock_guard Lock(Mutex);
+		for (const FMaterialRecord& M : Materials)
+		{
+			if (M.bAlive) { ++OutSnapshot.LiveMasterCount; }
+		}
+		for (const FInstanceRecord& I : Instances)
+		{
+			if (I.bAlive) { ++OutSnapshot.LiveInstanceCount; }
+		}
+		OutSnapshot.VertexFactoryCount = VertexFactories.size();
+		OutSnapshot.ShadingModelCount  = ShadingModels.size();
+		OutSnapshot.PassTemplateCount  = PassTemplates.size();
+		OutSnapshot.GraphicsPsoCount   = ShaderMap.GetGraphicsPipelineCount();
+		OutSnapshot.ComputePsoCount    = ShaderMap.GetComputePipelineCount();
+		const auto DdcCounters         = Ddc.GetCounters();
+		OutSnapshot.DdcHitCount        = DdcCounters.Hits;
+		OutSnapshot.DdcMissCount       = DdcCounters.Misses;
+
+		const auto& Jobs = ShaderMap.Jobs();
+		OutSnapshot.Jobs.reserve(Jobs.size());
+		for (const FMaterialShaderJob& J : Jobs)
+		{
+			if (J.State == EMaterialShaderJobState::Ready) { ++OutSnapshot.ReadyJobCount; }
+			else if (J.State == EMaterialShaderJobState::Failed) { ++OutSnapshot.FailedJobCount; }
+			else { ++OutSnapshot.PendingJobCount; }
+
+			FMaterialShaderJobInspectInfo Info{};
+			Info.DebugName         = J.DebugName;
+			Info.VertexFactoryName = J.VertexFactoryName;
+			Info.PassName          = J.PassName;
+			Info.StateCode         = static_cast<std::uint8_t>(J.State);
+			Info.Diagnostic        = J.Diagnostic;
+			OutSnapshot.Jobs.push_back(std::move(Info));
+		}
+	}
+
 private:
 	// ── Internal helpers (all called under `Mutex`) ────────────────────────────────────────
 

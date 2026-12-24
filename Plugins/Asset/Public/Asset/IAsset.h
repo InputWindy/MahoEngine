@@ -232,6 +232,12 @@ public:
 
     [[nodiscard]] virtual FAssetStreamingStats GetStats() const = 0;
     [[nodiscard]] virtual bool IsAsyncIOActive() const noexcept = 0;
+
+    /// @brief Enumerates live/loading/failed asset slots for runtime diagnostics & Agent inspection.
+    virtual void EnumerateLoadedSlots(std::vector<FAssetSlotInspectInfo>& OutSlots) const
+    {
+        OutSlots.clear();
+    }
 };
 
 [[nodiscard]] inline TServiceLease<IAssetService> GetAssetService(
