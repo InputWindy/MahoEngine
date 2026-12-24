@@ -124,6 +124,7 @@ public:
 		std::uint32_t GroupCountZ = 1) override;
 	void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) override;
 
+	void MemoryAliasingBarrier() override;
 	void BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState OldState,
 		ERHIBufferState NewState) override;
 	void CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst, std::uint64_t SizeBytes,
@@ -261,33 +262,38 @@ public:
 	// therefore needs a pool of its own, created for `Context::GetComputeFamily()`; that is the whole
 	// reason this bucket exists instead of reusing a frame bucket.
 
-	/// @brief Creates the async pool (for the compute family) + its first list. Idempotent.
+	/// @brief Creates the async pools (for the compute family) — one standalone bucket plus
+	///        `FramesInFlight` per-slot buckets so multi-frame RDG async compute never collides.
 	[[nodiscard]] bool InitializeAsync();
 	void               ShutdownAsync();
 
-	/// @brief Hands out the next async list, allocating one when the bucket has none left.
-	///
-	/// Deliberately does NOT reset the pool: only the module knows whether every in-flight async
-	/// submission finished, so recycling is `ResetAsyncPool()`'s job.
+	/// @brief Hands out the next standalone async list (`SubmitAsyncCompute` path).
 	[[nodiscard]] IRHICommandList* AcquireAsync();
 
-	/// @brief Resets the async pool and recycles every list it owns (bumps the async generation).
-	///
-	/// The caller MUST have made every async submission complete first: resetting a pool whose command
-	/// buffers are still pending is a validation error and would corrupt the recording.
+	/// @brief Lock-free per-`(Slot, ParallelWorkerSlot)` async list for parallel RDG recording.
+	[[nodiscard]] IRHICommandList* AcquireAsyncForWorker(std::size_t Slot,
+		std::size_t ParallelWorkerSlot);
+
+	/// @brief Resets the standalone async pool (caller must verify all standalone async fences idle).
 	void ResetAsyncPool();
 
-	/// @brief Resolves an async handle (encoded with the `0xFF` slot sentinel) to its command buffer.
+	/// @brief Resolves an async handle (either per-slot async or standalone `0xFF` sentinel) to its
+	///        command buffer.
 	[[nodiscard]] bool ResolveAsync(FRHICommandListHandle Handle,
 		VkCommandBuffer& OutCommandBuffer) const;
 
 	[[nodiscard]] VkCommandPool GetAsyncCommandPool() const noexcept
 	{
-		return AsyncBucket.CommandPool;
+		return !AsyncSlotBuckets.empty() ? AsyncSlotBuckets[0].CommandPool : AsyncBucket.CommandPool;
 	}
 	[[nodiscard]] std::size_t GetAsyncCommandListCount() const noexcept
 	{
-		return AsyncBucket.Lists.size();
+		std::size_t Total = AsyncBucket.Lists.size();
+		for (const FWorkerCommandBucket& Bucket : AsyncSlotBuckets)
+		{
+			Total += Bucket.Lists.size();
+		}
+		return Total;
 	}
 
 	[[nodiscard]] std::uint32_t GetSlotGeneration(std::size_t Slot) const noexcept
@@ -308,10 +314,12 @@ private:
 	std::vector<FWorkerCommandBucket> Buckets;
 	std::vector<std::uint32_t>        SlotGenerations;
 
-	/// @brief The async-compute bucket (Wave 2C / W2C.3): ONE pool for the compute queue family.
-	///
-	/// Fixed-size (not part of `Buckets`) because its submissions are ringed by the async FENCE ring, not
-	/// by the frame ring: several async submissions can be in flight without any frame slot being reused.
+	/// @brief Per-frame-slot async-compute buckets (reset safely on `BeginFrameSlot(Slot)` after both
+	///        `InFlightFences[Slot]` and `SlotAsyncTimelineValue[Slot]` have completed on the GPU).
+	std::vector<FWorkerCommandBucket> AsyncSlotBuckets;
+	std::vector<std::uint32_t>        AsyncSlotGenerations;
+
+	/// @brief Fallback standalone async-compute bucket (used if `FramesInFlight == 0`).
 	FWorkerCommandBucket AsyncBucket;
 	std::uint32_t        AsyncGeneration = 0;
 };

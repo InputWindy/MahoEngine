@@ -87,6 +87,8 @@ struct FVulkanAliasingHeap
 	VkDeviceSize  BaseOffset     = 0;
 	std::uint64_t SizeBytes      = 0;
 	std::uint32_t MemoryTypeBits = 0;
+	/// @brief Actual single-bit mask (`1u << Info.memoryType`) chosen by VMA for this heap.
+	std::uint32_t ActualMemoryTypeMask = 0;
 };
 
 /// @brief A live `VkBuffer` plus the data every recording thread needs (a value copy is enough).
@@ -461,6 +463,8 @@ public:
 	[[nodiscard]] FRHIMemoryRequirements GetBufferMemoryRequirements(const FRHIBufferDesc& Desc);
 	[[nodiscard]] FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
 		std::uint32_t MemoryTypeBits);
+	[[nodiscard]] std::uint32_t          GetAliasingHeapMemoryTypeMask(
+		FRHIAliasingHeapHandle Heap) const noexcept;
 	[[nodiscard]] bool                   DestroyAliasingHeap(FRHIAliasingHeapHandle Handle);
 	[[nodiscard]] FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
 		std::uint64_t HeapOffset, const FRHITextureDesc& Desc);

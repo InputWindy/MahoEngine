@@ -1063,11 +1063,15 @@ void FVulkanContext::ResolveDynamicFunctions()
 	{
 		DynFns.WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
 			vkGetDeviceProcAddr(Device, "vkWaitSemaphores"));
+		DynFns.GetSemaphoreCounterValue = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
+			vkGetDeviceProcAddr(Device, "vkGetSemaphoreCounterValue"));
 	}
 	else if (bUsingKhrTimeline)
 	{
 		DynFns.WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
 			vkGetDeviceProcAddr(Device, "vkWaitSemaphoresKHR"));
+		DynFns.GetSemaphoreCounterValue = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
+			vkGetDeviceProcAddr(Device, "vkGetSemaphoreCounterValueKHR"));
 	}
 }
 

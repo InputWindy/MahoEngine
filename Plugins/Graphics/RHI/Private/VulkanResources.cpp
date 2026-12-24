@@ -1427,12 +1427,24 @@ FRHIAliasingHeapHandle FVulkanResourceManager::CreateAliasingHeap(std::uint64_t 
 	}
 
 	FVulkanAliasingHeap Entry{};
-	Entry.Allocation     = Allocation;
-	Entry.Memory         = Info.deviceMemory;
-	Entry.BaseOffset     = Info.offset;
-	Entry.SizeBytes      = SizeBytes;
-	Entry.MemoryTypeBits = MemoryTypeBits;
+	Entry.Allocation           = Allocation;
+	Entry.Memory               = Info.deviceMemory;
+	Entry.BaseOffset           = Info.offset;
+	Entry.SizeBytes            = SizeBytes;
+	Entry.MemoryTypeBits       = MemoryTypeBits;
+	Entry.ActualMemoryTypeMask = (Info.memoryType < 32u) ? (1u << Info.memoryType) : 0u;
 	return AliasingHeaps.Add(Entry);
+}
+
+std::uint32_t FVulkanResourceManager::GetAliasingHeapMemoryTypeMask(
+	FRHIAliasingHeapHandle Heap) const noexcept
+{
+	FVulkanAliasingHeap Entry;
+	if (!Heap.IsValid() || !AliasingHeaps.Get(Heap, Entry))
+	{
+		return 0u;
+	}
+	return Entry.ActualMemoryTypeMask;
 }
 
 bool FVulkanResourceManager::DestroyAliasingHeap(FRHIAliasingHeapHandle Handle)

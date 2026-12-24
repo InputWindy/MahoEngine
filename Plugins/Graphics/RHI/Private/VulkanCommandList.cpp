@@ -28,10 +28,10 @@ constexpr std::uint32_t KSlotShift   = 24;
 constexpr std::uint32_t KWorkerShift = 12;
 constexpr std::uint32_t KLocalMask   = 0xFFFu;
 
-/// @brief Slot byte that marks an ASYNC-COMPUTE handle (`Resolve` and `ResolveAsync` are disjoint).
-///
-/// No frame slot can ever be `0xFF`: `IRHI::InitializeForPlatform` rejects `K > KMaxFramesInFlight` (16).
+/// @brief Slot byte that marks a standalone ASYNC-COMPUTE handle (`Resolve` and `ResolveAsync` are disjoint).
+///        Per-slot async handles use `KAsyncPerSlotBase + Slot` (`0x80..0x8F`), also disjoint from frame slots `0..15`.
 constexpr std::uint32_t KAsyncSlotSentinel = 0xFFu;
+constexpr std::uint32_t KAsyncPerSlotBase  = 0x80u;
 
 constexpr std::uint32_t KDescriptorSetsPerPool      = 256;
 constexpr std::uint32_t KUniformDescriptorsPerPool  = 1024;
@@ -991,6 +991,20 @@ void FVulkanCommandList::DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint6
 	vkCmdDispatchIndirect(CommandBuffer, Resolved.Buffer, Offset);
 }
 
+void FVulkanCommandList::MemoryAliasingBarrier()
+{
+	if (!bRecording)
+	{
+		return;
+	}
+	if (bRendering)
+	{
+		MAHO_LOG_ERROR("RHI.CommandList", "MemoryAliasingBarrier must be called outside a render pass");
+		return;
+	}
+	(void)RecordMemoryAliasingBarrier(CommandBuffer, bComputeOnlyQueue, &Context.DynamicFunctions());
+}
+
 void FVulkanCommandList::BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState OldState,
 	ERHIBufferState NewState)
 {
@@ -1771,6 +1785,36 @@ void FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
 		Bucket.RetiredPools.clear();
 		Bucket.NextFreeIndex = 0;
 	}
+
+	if (Slot < AsyncSlotGenerations.size())
+	{
+		++AsyncSlotGenerations[Slot];
+		if (AsyncSlotGenerations[Slot] == 0)
+		{
+			AsyncSlotGenerations[Slot] = 1;
+		}
+		for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
+		{
+			FWorkerCommandBucket& AsyncSlot = AsyncSlotBuckets[Slot * WorkerSlots + Worker];
+			if (AsyncSlot.CommandPool != VK_NULL_HANDLE)
+			{
+				(void)vkResetCommandPool(Device, AsyncSlot.CommandPool, 0);
+			}
+			if (AsyncSlot.DescriptorPool != VK_NULL_HANDLE)
+			{
+				(void)vkResetDescriptorPool(Device, AsyncSlot.DescriptorPool, 0);
+			}
+			for (VkDescriptorPool Pool : AsyncSlot.RetiredPools)
+			{
+				if (Pool != VK_NULL_HANDLE)
+				{
+					vkDestroyDescriptorPool(Device, Pool, nullptr);
+				}
+			}
+			AsyncSlot.RetiredPools.clear();
+			AsyncSlot.NextFreeIndex = 0;
+		}
+	}
 }
 
 IRHICommandList* FVulkanCommandListManager::Acquire(std::size_t Slot,
@@ -1916,9 +1960,29 @@ bool FVulkanCommandListManager::InitializeAsync()
 	AsyncGeneration = 1; // 0 is reserved for "invalid handle"
 	AsyncBucket.NextFreeIndex = 0;
 
+	AsyncSlotBuckets.resize(FramesInFlight * WorkerSlots);
+	AsyncSlotGenerations.assign(FramesInFlight, 1u);
+	for (std::size_t Slot = 0; Slot < FramesInFlight; ++Slot)
+	{
+		for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
+		{
+			FWorkerCommandBucket& Bucket = AsyncSlotBuckets[Slot * WorkerSlots + Worker];
+			if (vkCreateCommandPool(Device, &PoolInfo, nullptr, &Bucket.CommandPool) != VK_SUCCESS)
+			{
+				Bucket.CommandPool = VK_NULL_HANDLE;
+				MAHO_LOG_ERROR("RHI.CommandList",
+					"async-compute vkCreateCommandPool(slot {}, worker {}, family {}) failed", Slot, Worker,
+					Context->GetComputeFamily());
+				ShutdownAsync();
+				return false;
+			}
+			Bucket.NextFreeIndex = 0;
+		}
+	}
+
 	MAHO_LOG_INFO("RHI.CommandList",
-		"async-compute recording pool ready (queue family {}), used by SubmitAsyncCompute",
-		Context->GetComputeFamily());
+		"async-compute recording pools ready ({} slots x {} workers, queue family {})",
+		FramesInFlight, WorkerSlots, Context->GetComputeFamily());
 	return true;
 }
 
@@ -1927,27 +1991,37 @@ void FVulkanCommandListManager::ShutdownAsync()
 	if (Context != nullptr && Context->GetDevice() != VK_NULL_HANDLE)
 	{
 		const VkDevice Device = Context->GetDevice();
-		// The lists hold no `VkCommandBuffer` of their own: destroying the pool frees every buffer it
-		// allocated, so the list objects must go FIRST (their destructor must not touch the pool).
-		AsyncBucket.Lists.clear();
-		for (VkDescriptorPool Pool : AsyncBucket.RetiredPools)
+		const auto DestroyBucket = [Device](FWorkerCommandBucket& Bucket)
 		{
-			if (Pool != VK_NULL_HANDLE)
+			Bucket.Lists.clear();
+			for (VkDescriptorPool Pool : Bucket.RetiredPools)
 			{
-				vkDestroyDescriptorPool(Device, Pool, nullptr);
+				if (Pool != VK_NULL_HANDLE)
+				{
+					vkDestroyDescriptorPool(Device, Pool, nullptr);
+				}
 			}
-		}
-		AsyncBucket.RetiredPools.clear();
-		if (AsyncBucket.DescriptorPool != VK_NULL_HANDLE)
+			Bucket.RetiredPools.clear();
+			if (Bucket.DescriptorPool != VK_NULL_HANDLE)
+			{
+				vkDestroyDescriptorPool(Device, Bucket.DescriptorPool, nullptr);
+			}
+			Bucket.DescriptorPool = VK_NULL_HANDLE;
+			if (Bucket.CommandPool != VK_NULL_HANDLE)
+			{
+				vkDestroyCommandPool(Device, Bucket.CommandPool, nullptr);
+			}
+			Bucket.CommandPool = VK_NULL_HANDLE;
+			Bucket.NextFreeIndex = 0;
+		};
+		for (FWorkerCommandBucket& Bucket : AsyncSlotBuckets)
 		{
-			vkDestroyDescriptorPool(Device, AsyncBucket.DescriptorPool, nullptr);
+			DestroyBucket(Bucket);
 		}
-		AsyncBucket.DescriptorPool = VK_NULL_HANDLE;
-		if (AsyncBucket.CommandPool != VK_NULL_HANDLE)
-		{
-			vkDestroyCommandPool(Device, AsyncBucket.CommandPool, nullptr);
-		}
+		DestroyBucket(AsyncBucket);
 	}
+	AsyncSlotBuckets.clear();
+	AsyncSlotGenerations.clear();
 	AsyncBucket = FWorkerCommandBucket{};
 	AsyncGeneration = 0;
 }
@@ -1981,8 +2055,6 @@ IRHICommandList* FVulkanCommandListManager::AcquireAsync()
 			return nullptr;
 		}
 
-		// Slot byte 0xFF is the ASYNC SENTINEL: `Resolve()` (the frame path) rejects it, so an async handle
-		// can never be smuggled into `SubmitFrameAndPresent`, and `ResolveAsync()` rejects everything else.
 		const std::uint32_t EncodedIndex = (KAsyncSlotSentinel << KSlotShift)
 			| static_cast<std::uint32_t>(LocalIndex);
 		const FRHICommandListHandle Handle{ EncodedIndex, AsyncGeneration };
@@ -1996,17 +2068,82 @@ IRHICommandList* FVulkanCommandListManager::AcquireAsync()
 	return &Acquired;
 }
 
+IRHICommandList* FVulkanCommandListManager::AcquireAsyncForWorker(std::size_t Slot,
+	std::size_t ParallelWorkerSlot)
+{
+	if (Context == nullptr || Slot >= FramesInFlight || Slot >= AsyncSlotGenerations.size()
+		|| WorkerSlots == 0)
+	{
+		return nullptr;
+	}
+
+	const std::size_t Worker = (std::min)(ParallelWorkerSlot, WorkerSlots - 1);
+	FWorkerCommandBucket& Bucket = AsyncSlotBuckets[Slot * WorkerSlots + Worker];
+	const std::uint32_t   Gen    = AsyncSlotGenerations[Slot];
+	if (Bucket.CommandPool == VK_NULL_HANDLE || Gen == 0)
+	{
+		return nullptr;
+	}
+
+	if (Bucket.NextFreeIndex >= Bucket.Lists.size())
+	{
+		const std::size_t LocalIndex = Bucket.Lists.size();
+		if (LocalIndex > KLocalMask)
+		{
+			MAHO_LOG_ERROR("RHI.CommandList", "async worker bucket exceeded {} command lists", KLocalMask);
+			return nullptr;
+		}
+
+		VkCommandBufferAllocateInfo AllocateInfo{};
+		AllocateInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		AllocateInfo.commandPool        = Bucket.CommandPool;
+		AllocateInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		AllocateInfo.commandBufferCount = 1;
+
+		VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
+		if (vkAllocateCommandBuffers(Context->GetDevice(), &AllocateInfo, &CommandBuffer) != VK_SUCCESS)
+		{
+			MAHO_LOG_ERROR("RHI.CommandList", "async worker vkAllocateCommandBuffers failed");
+			return nullptr;
+		}
+
+		const std::uint32_t SlotByte = static_cast<std::uint32_t>(KAsyncPerSlotBase + Slot);
+		const std::uint32_t EncodedIndex = (SlotByte << KSlotShift)
+			| (static_cast<std::uint32_t>(Worker) << KWorkerShift)
+			| static_cast<std::uint32_t>(LocalIndex);
+		const FRHICommandListHandle Handle{ EncodedIndex, Gen };
+
+		Bucket.Lists.push_back(std::make_unique<FVulkanCommandList>(*Context, *Resources,
+			Bucket, CommandBuffer, Handle, Context->HasDedicatedComputeQueue()));
+	}
+
+	FVulkanCommandList& Acquired = *Bucket.Lists[Bucket.NextFreeIndex++];
+	Acquired.RefreshGeneration(Gen);
+	return &Acquired;
+}
+
 void FVulkanCommandListManager::ResetAsyncPool()
 {
 	if (Context == nullptr || AsyncBucket.CommandPool == VK_NULL_HANDLE)
 	{
 		return;
 	}
-	(void)vkResetCommandPool(Context->GetDevice(), AsyncBucket.CommandPool, 0);
+	const VkDevice Device = Context->GetDevice();
+	(void)vkResetCommandPool(Device, AsyncBucket.CommandPool, 0);
+	if (AsyncBucket.DescriptorPool != VK_NULL_HANDLE)
+	{
+		(void)vkResetDescriptorPool(Device, AsyncBucket.DescriptorPool, 0);
+	}
+	for (VkDescriptorPool Pool : AsyncBucket.RetiredPools)
+	{
+		if (Pool != VK_NULL_HANDLE)
+		{
+			vkDestroyDescriptorPool(Device, Pool, nullptr);
+		}
+	}
+	AsyncBucket.RetiredPools.clear();
 	AsyncBucket.NextFreeIndex = 0;
 
-	// Bumping the generation is what makes every handle handed out BEFORE the reset stale: a caller that
-	// kept one would otherwise submit a command buffer the pool has already recycled (validation error).
 	++AsyncGeneration;
 	if (AsyncGeneration == 0)
 	{
@@ -2018,25 +2155,45 @@ bool FVulkanCommandListManager::ResolveAsync(FRHICommandListHandle Handle,
 	VkCommandBuffer& OutCommandBuffer) const
 {
 	OutCommandBuffer = VK_NULL_HANDLE;
-	if (Context == nullptr || Handle.Generation == 0 || AsyncGeneration == 0
-		|| Handle.Generation != AsyncGeneration)
+	if (Context == nullptr || Handle.Generation == 0)
 	{
 		return false;
 	}
 
-	const std::uint32_t EncodedSlot = (Handle.Index >> KSlotShift) & 0xFFu;
-	if (EncodedSlot != KAsyncSlotSentinel)
+	const std::uint32_t EncodedSlot   = (Handle.Index >> KSlotShift) & 0xFFu;
+	const std::uint32_t EncodedWorker = (Handle.Index >> KWorkerShift) & 0xFFFu;
+	const std::uint32_t LocalIndex    = Handle.Index & KLocalMask;
+
+	if (EncodedSlot == KAsyncSlotSentinel)
 	{
-		return false; // a frame list, not an async one
-	}
-	const std::uint32_t LocalIndex = Handle.Index & KLocalMask;
-	if (LocalIndex >= AsyncBucket.Lists.size())
-	{
-		return false;
+		if (AsyncGeneration == 0 || Handle.Generation != AsyncGeneration
+			|| LocalIndex >= AsyncBucket.Lists.size())
+		{
+			return false;
+		}
+		OutCommandBuffer = AsyncBucket.Lists[LocalIndex]->GetNativeCommandBuffer();
+		return OutCommandBuffer != VK_NULL_HANDLE;
 	}
 
-	OutCommandBuffer = AsyncBucket.Lists[LocalIndex]->GetNativeCommandBuffer();
-	return OutCommandBuffer != VK_NULL_HANDLE;
+	if (EncodedSlot >= KAsyncPerSlotBase)
+	{
+		const std::size_t Slot = static_cast<std::size_t>(EncodedSlot - KAsyncPerSlotBase);
+		if (Slot >= FramesInFlight || Slot >= AsyncSlotGenerations.size()
+			|| EncodedWorker >= WorkerSlots
+			|| AsyncSlotGenerations[Slot] == 0 || Handle.Generation != AsyncSlotGenerations[Slot])
+		{
+			return false;
+		}
+		const FWorkerCommandBucket& Bucket = AsyncSlotBuckets[Slot * WorkerSlots + EncodedWorker];
+		if (LocalIndex >= Bucket.Lists.size())
+		{
+			return false;
+		}
+		OutCommandBuffer = Bucket.Lists[LocalIndex]->GetNativeCommandBuffer();
+		return OutCommandBuffer != VK_NULL_HANDLE;
+	}
+
+	return false;
 }
 
 } // namespace Maho::RHI

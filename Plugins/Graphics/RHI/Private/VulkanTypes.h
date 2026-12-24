@@ -684,13 +684,14 @@ inline constexpr VkPipelineStageFlags2 KComputeOnlyQueueStages =
 ///        Vulkan 1.3 Core, Vulkan 1.1/1.2 KHR extensions, and pure Vulkan 1.1 legacy fallback.
 struct FVulkanDynamicFunctions
 {
-	PFN_vkCmdBeginRendering    CmdBeginRendering    = nullptr;
-	PFN_vkCmdEndRendering      CmdEndRendering      = nullptr;
-	PFN_vkCmdPipelineBarrier2  CmdPipelineBarrier2  = nullptr;
-	PFN_vkQueueSubmit2         QueueSubmit2         = nullptr;
-	PFN_vkWaitSemaphores       WaitSemaphores       = nullptr;
-	bool                       bUseDynamicRendering = false;
-	bool                       bUseSync2            = false;
+	PFN_vkCmdBeginRendering       CmdBeginRendering       = nullptr;
+	PFN_vkCmdEndRendering         CmdEndRendering         = nullptr;
+	PFN_vkCmdPipelineBarrier2     CmdPipelineBarrier2     = nullptr;
+	PFN_vkQueueSubmit2            QueueSubmit2            = nullptr;
+	PFN_vkWaitSemaphores          WaitSemaphores          = nullptr;
+	PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue = nullptr;
+	bool                          bUseDynamicRendering    = false;
+	bool                          bUseSync2               = false;
 };
 
 [[nodiscard]] inline VkPipelineStageFlags ToLegacyPipelineStages(VkPipelineStageFlags2 Stages2) noexcept
@@ -960,6 +961,56 @@ inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
 		ToLegacyPipelineStages(SrcStage2),
 		ToLegacyPipelineStages(DstStage2),
 		0, 0, nullptr, 1, &Legacy, 0, nullptr);
+	return true;
+}
+
+/// @brief Records a global execution + memory barrier for intra-frame aliased VMA heap reuse.
+///        Flushes and invalidates prior writes across all valid stages on this queue before the
+///        new placed resource accesses overlapping memory bytes.
+inline bool RecordMemoryAliasingBarrier(VkCommandBuffer CommandBuffer, bool bComputeOnlyQueue = false,
+	const FVulkanDynamicFunctions* DynFns = nullptr)
+{
+	if (CommandBuffer == VK_NULL_HANDLE)
+	{
+		return false;
+	}
+
+	const VkPipelineStageFlags2 Stage2 = bComputeOnlyQueue
+		? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)
+		: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+	const VkAccessFlags2 SrcAccess2 = VK_ACCESS_2_MEMORY_WRITE_BIT;
+	const VkAccessFlags2 DstAccess2 = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+	if (DynFns != nullptr && DynFns->bUseSync2 && DynFns->CmdPipelineBarrier2 != nullptr)
+	{
+		VkMemoryBarrier2 Barrier{};
+		Barrier.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+		Barrier.pNext         = nullptr;
+		Barrier.srcStageMask  = Stage2;
+		Barrier.srcAccessMask = SrcAccess2;
+		Barrier.dstStageMask  = Stage2;
+		Barrier.dstAccessMask = DstAccess2;
+
+		VkDependencyInfo Dependency{};
+		Dependency.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+		Dependency.pNext              = nullptr;
+		Dependency.dependencyFlags    = 0;
+		Dependency.memoryBarrierCount = 1;
+		Dependency.pMemoryBarriers    = &Barrier;
+		DynFns->CmdPipelineBarrier2(CommandBuffer, &Dependency);
+		return true;
+	}
+
+	VkMemoryBarrier Legacy{};
+	Legacy.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	Legacy.pNext         = nullptr;
+	Legacy.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+	Legacy.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+
+	const VkPipelineStageFlags LegacyStage = bComputeOnlyQueue
+		? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+		: VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	vkCmdPipelineBarrier(CommandBuffer, LegacyStage, LegacyStage, 0, 1, &Legacy, 0, nullptr, 0, nullptr);
 	return true;
 }
 

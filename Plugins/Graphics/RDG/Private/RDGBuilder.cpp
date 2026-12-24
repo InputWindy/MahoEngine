@@ -27,6 +27,48 @@ namespace Maho::RDG
 namespace
 {
 
+struct FScopedAsyncTaskCounter
+{
+	std::atomic<std::uint32_t>* Counter = nullptr;
+
+	FScopedAsyncTaskCounter() noexcept = default;
+	explicit FScopedAsyncTaskCounter(std::atomic<std::uint32_t>* InCounter) noexcept
+		: Counter(InCounter)
+	{
+		if (Counter != nullptr)
+		{
+			Counter->fetch_add(1, std::memory_order_acq_rel);
+		}
+	}
+	FScopedAsyncTaskCounter(const FScopedAsyncTaskCounter&) = delete;
+	FScopedAsyncTaskCounter& operator=(const FScopedAsyncTaskCounter&) = delete;
+	FScopedAsyncTaskCounter(FScopedAsyncTaskCounter&& Other) noexcept
+		: Counter(Other.Counter)
+	{
+		Other.Counter = nullptr;
+	}
+	FScopedAsyncTaskCounter& operator=(FScopedAsyncTaskCounter&& Other) noexcept
+	{
+		if (this != &Other)
+		{
+			Release();
+			Counter       = Other.Counter;
+			Other.Counter = nullptr;
+		}
+		return *this;
+	}
+	~FScopedAsyncTaskCounter() noexcept { Release(); }
+
+	void Release() noexcept
+	{
+		if (Counter != nullptr)
+		{
+			Counter->fetch_sub(1, std::memory_order_acq_rel);
+			Counter = nullptr;
+		}
+	}
+};
+
 [[nodiscard]] constexpr std::uint64_t AlignUp(std::uint64_t Value, std::uint64_t Alignment) noexcept
 {
 	if (Alignment <= 1)
@@ -50,12 +92,46 @@ struct FAliasingSpan
 	std::uint64_t End       = 0;
 	std::uint32_t FirstPass = 0;
 	std::uint32_t LastPass  = 0;
+	std::uint32_t QueueMask = 0;
 };
+
+[[nodiscard]] constexpr std::uint32_t QueueBit(ERHIQueueType Queue) noexcept
+{
+	return 1u << static_cast<std::uint32_t>(Queue);
+}
+
+[[nodiscard]] constexpr bool IsSingleQueueMask(std::uint32_t Mask) noexcept
+{
+	return Mask != 0u && (Mask & (Mask - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr bool IsTextureWriteHazardState(ERHITextureState State) noexcept
+{
+	return State == ERHITextureState::StorageWrite
+		|| State == ERHITextureState::ColorAttachment
+		|| State == ERHITextureState::DepthStencilAttachment
+		|| State == ERHITextureState::TransferDst;
+}
+
+[[nodiscard]] constexpr bool IsBufferWriteHazardState(ERHIBufferState State) noexcept
+{
+	return State == ERHIBufferState::StorageReadWrite
+		|| State == ERHIBufferState::TransferDst;
+}
+
+/// @brief Idle frames before an unused fallback pooled texture/buffer is reclaimed.
+inline constexpr std::uint64_t KPooledResourceIdleRetireFrames = 64;
 
 [[nodiscard]] bool RangesOverlap(std::uint32_t A0, std::uint32_t A1, std::uint32_t B0,
 	std::uint32_t B1) noexcept
 {
 	return !(A1 < B0 || B1 < A0);
+}
+
+[[nodiscard]] bool ByteRangesOverlap(std::uint64_t A0, std::uint64_t A1, std::uint64_t B0,
+	std::uint64_t B1) noexcept
+{
+	return A0 < B1 && B0 < A1;
 }
 
 } // namespace
@@ -136,6 +212,22 @@ bool FRDGBuilder::FPassSetup::WriteBuffer(FRDGBufferHandle Handle, ERHIBufferSta
 void FRDGBuilder::FPassSetup::SetFlags(ERDGPassFlags Flags) noexcept
 {
 	Pass.Flags = Pass.Flags | Flags;
+}
+
+void FRDGBuilder::FPassSetup::AddCpuClaim(TUniqueFunction<void(FTaskBuilder&)> BindFn)
+{
+	if (BindFn)
+	{
+		Pass.CpuClaimBinders.push_back(std::move(BindFn));
+	}
+}
+
+void FRDGBuilder::FPassSetup::DependsOnCpuTask(FTaskHandle Predecessor)
+{
+	if (Predecessor.IsValid())
+	{
+		Pass.CpuPredecessors.push_back(Predecessor);
+	}
 }
 
 // ── Lifetime ───────────────────────────────────────────────────────────────────────────────
@@ -224,9 +316,9 @@ void FRDGBuilder::Shutdown()
 		State.ExecutedCommandHandles.clear();
 		State.ExecutedTaskHandles.clear();
 		State.CompiledBatches.clear();
-		State.ExecutedPassNames.clear();
-		State.LastPassNames.clear();
-		State.LastPassCount = 0;
+		State.TimedPassNames.clear();
+		State.LastTimedPassNames.clear();
+		State.LastTimedPassCount = 0;
 		State.Extent        = FRHIExtent2D{};
 		State.FrameNumber   = 0;
 		State.AdmissionHandle = {};
@@ -234,6 +326,7 @@ void FRDGBuilder::Shutdown()
 		State.bBuildError   = false;
 		State.bRecordFailed.store(false, std::memory_order_relaxed);
 		State.PresentSource = {};
+		State.DirectSwapchainTarget = {};
 	}
 
 	RHI                    = nullptr;
@@ -265,21 +358,42 @@ void FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 
 	FRDGSlotState& State = Slots[ActiveSlot];
 
-	// Wait for the previous frame on this ring slot to retire before recycling its transient resources
-	// (the RHI deferred-destroy quarantine guarantees safety even for aliased handles).
+	// Release previous round's aliased handles and reap aged unused fallback pooled resources.
+	// (The RHI deferred-destroy quarantine guarantees GPU safety even while the previous frame's
+	// GPU fence is still retiring inside `RDG.BeginFrameSlot`.)
 	ReleaseSlotFrameAliasedResources(State);
-	for (FRDGPooledTexture& Entry : State.PooledTextures)
+	for (auto It = State.PooledTextures.begin(); It != State.PooledTextures.end();)
 	{
-		Entry.bInUse = false;
+		It->bInUse = false;
+		if (RHI != nullptr && It->Handle.IsValid() && FrameNumber > It->LastUsedFrame
+			&& (FrameNumber - It->LastUsedFrame) >= KPooledResourceIdleRetireFrames)
+		{
+			RHI->DestroyTexture(It->Handle);
+			It = State.PooledTextures.erase(It);
+		}
+		else
+		{
+			++It;
+		}
 	}
-	for (FRDGPooledBuffer& Entry : State.PooledBuffers)
+	for (auto It = State.PooledBuffers.begin(); It != State.PooledBuffers.end();)
 	{
-		Entry.bInUse = false;
+		It->bInUse = false;
+		if (RHI != nullptr && It->Handle.IsValid() && FrameNumber > It->LastUsedFrame
+			&& (FrameNumber - It->LastUsedFrame) >= KPooledResourceIdleRetireFrames)
+		{
+			RHI->DestroyBuffer(It->Handle);
+			It = State.PooledBuffers.erase(It);
+		}
+		else
+		{
+			++It;
+		}
 	}
 
-	State.LastPassNames = std::move(State.ExecutedPassNames);
-	State.LastPassCount = static_cast<std::uint32_t>(State.LastPassNames.size());
-	State.ExecutedPassNames.clear();
+	State.LastTimedPassNames = std::move(State.TimedPassNames);
+	State.LastTimedPassCount = static_cast<std::uint32_t>(State.LastTimedPassNames.size());
+	State.TimedPassNames.clear();
 
 	++State.FrameGeneration;
 	if (State.FrameGeneration == 0)
@@ -323,13 +437,22 @@ void FRDGBuilder::DiscardOpenFrame()
 		RHI->ReleaseSwapchainTexture(ActiveSlot);
 		State.DirectSwapchainTarget = FRDGTextureHandle{};
 	}
+	ReleaseSlotFrameAliasedResources(State);
+	for (FRDGPooledTexture& Entry : State.PooledTextures)
+	{
+		Entry.bInUse = false;
+	}
+	for (FRDGPooledBuffer& Entry : State.PooledBuffers)
+	{
+		Entry.bInUse = false;
+	}
 	State.Passes.clear();
 	State.bActive = false;
 }
 
 // ── Named persistent targets & external imports ───────────────────────────────────────────
 
-FRDGTextureHandle FRDGBuilder::ImportRenderTarget(std::string_view Name)
+FRDGTextureHandle FRDGBuilder::ImportRenderTarget(std::string_view Name, ERHITextureState InitialState)
 {
 	FRDGSlotState& State = Slots[ActiveSlot];
 	if (RHI == nullptr || !State.bActive)
@@ -340,8 +463,15 @@ FRDGTextureHandle FRDGBuilder::ImportRenderTarget(std::string_view Name)
 
 	for (std::uint32_t Index = 0; Index < State.Textures.size(); ++Index)
 	{
-		if (State.Textures[Index].bExternal && State.Textures[Index].Name == Name)
+		if (State.Textures[Index].bNamedTarget && State.Textures[Index].Name == Name)
 		{
+			if (InitialState != ERHITextureState::Undefined
+				&& State.Textures[Index].InitialState == ERHITextureState::Undefined)
+			{
+				State.Textures[Index].InitialState  = InitialState;
+				State.Textures[Index].TrackedState  = InitialState;
+				State.Textures[Index].bLastWasWrite = IsTextureWriteHazardState(InitialState);
+			}
 			return FRDGTextureHandle{ Index, State.Textures[Index].Generation };
 		}
 	}
@@ -376,9 +506,11 @@ FRDGTextureHandle FRDGBuilder::ImportRenderTarget(std::string_view Name)
 	Node.Desc           = Resolved.Desc;
 	Node.Desc.DebugName = {};
 	Node.Generation     = State.FrameGeneration;
-	Node.InitialState   = ERHITextureState::Undefined;
-	Node.TrackedState   = ERHITextureState::Undefined;
+	Node.InitialState   = InitialState;
+	Node.TrackedState   = InitialState;
+	Node.bLastWasWrite  = IsTextureWriteHazardState(InitialState);
 	Node.bExternal      = true;
+	Node.bNamedTarget   = true;
 
 	const std::uint32_t Index = static_cast<std::uint32_t>(State.Textures.size());
 	State.Textures.push_back(std::move(Node));
@@ -404,6 +536,13 @@ FRDGTextureHandle FRDGBuilder::ImportExternalTexture(std::string_view Name,
 	{
 		if (State.Textures[Index].bExternal && State.Textures[Index].RHIHandle == Texture)
 		{
+			if (InitialState != ERHITextureState::Undefined
+				&& State.Textures[Index].InitialState == ERHITextureState::Undefined)
+			{
+				State.Textures[Index].InitialState  = InitialState;
+				State.Textures[Index].TrackedState  = InitialState;
+				State.Textures[Index].bLastWasWrite = IsTextureWriteHazardState(InitialState);
+			}
 			return FRDGTextureHandle{ Index, State.Textures[Index].Generation };
 		}
 	}
@@ -416,8 +555,9 @@ FRDGTextureHandle FRDGBuilder::ImportExternalTexture(std::string_view Name,
 	Node.Generation     = State.FrameGeneration;
 	Node.InitialState   = InitialState;
 	Node.TrackedState   = InitialState;
-	Node.bLastWasWrite  = (InitialState == ERHITextureState::StorageWrite);
+	Node.bLastWasWrite  = IsTextureWriteHazardState(InitialState);
 	Node.bExternal      = true;
+	Node.bNamedTarget   = false;
 
 	const std::uint32_t Index = static_cast<std::uint32_t>(State.Textures.size());
 	State.Textures.push_back(std::move(Node));
@@ -610,19 +750,24 @@ void FRDGBuilder::BuildDependenciesAndCull(FRDGSlotState& State,
 		return;
 	}
 
-	std::vector<std::uint32_t>              LastTexWriter(State.Textures.size(), UINT32_MAX);
-	std::vector<std::vector<std::uint32_t>> LastTexReaders(State.Textures.size());
-	std::vector<std::uint32_t>              LastBufWriter(State.Buffers.size(), UINT32_MAX);
-	std::vector<std::vector<std::uint32_t>> LastBufReaders(State.Buffers.size());
+	std::vector<std::uint32_t> LastTexWriter(State.Textures.size(), UINT32_MAX);
+	std::vector<std::uint32_t> LastBufWriter(State.Buffers.size(), UINT32_MAX);
 
-	// Track which passes are roots (side-effecting outputs that cannot be culled).
+	// Pass 1: Build data-only `CullDependencies` (RAW + WAW, excluding WAR!) and identify roots.
+	// WAR edges are execution-order constraints between live passes, NOT data dependencies — keeping
+	// them out of `CullDependencies` prevents a dead pass that merely reads a live resource from being
+	// revived when a later live pass overwrites that resource.
 	std::vector<bool> bRoot(PassCount, false);
 
 	for (std::uint32_t PassIdx = 0; PassIdx < PassCount; ++PassIdx)
 	{
 		FRDGPassNode& Pass = State.Passes[PassIdx];
+		Pass.CullDependencies.clear();
 		Pass.Dependencies.clear();
-		Pass.bAlive = false;
+		Pass.bNeedsAliasingBarrier = false;
+		Pass.ExecOrder             = UINT32_MAX;
+		Pass.BatchIndex            = UINT32_MAX;
+		Pass.bAlive                = false;
 
 		if (HasFlag(Pass.Flags, ERDGPassFlags::NeverCull))
 		{
@@ -630,8 +775,8 @@ void FRDGBuilder::BuildDependenciesAndCull(FRDGSlotState& State,
 		}
 		// A pass with no declared resource writes at all (e.g. an explicit debug/side-effect pass)
 		// is kept unless it writes exclusively to dead transient outputs.
-		bool bHasAnyWrite     = false;
-		bool bWritesExternal  = false;
+		bool bHasAnyWrite    = false;
+		bool bWritesExternal = false;
 
 		for (const FRDGTextureAccess& Acc : Pass.TextureAccesses)
 		{
@@ -650,9 +795,126 @@ void FRDGBuilder::BuildDependenciesAndCull(FRDGSlotState& State,
 				if (LastTexWriter[Acc.ResourceIndex] != UINT32_MAX
 					&& LastTexWriter[Acc.ResourceIndex] != PassIdx)
 				{
+					AppendUnique(Pass.CullDependencies, LastTexWriter[Acc.ResourceIndex]);
+				}
+				LastTexWriter[Acc.ResourceIndex] = PassIdx;
+			}
+			else
+			{
+				if (LastTexWriter[Acc.ResourceIndex] != UINT32_MAX
+					&& LastTexWriter[Acc.ResourceIndex] != PassIdx)
+				{
+					AppendUnique(Pass.CullDependencies, LastTexWriter[Acc.ResourceIndex]);
+				}
+			}
+		}
+
+		for (const FRDGBufferAccess& Acc : Pass.BufferAccesses)
+		{
+			if (Acc.ResourceIndex >= State.Buffers.size())
+			{
+				continue;
+			}
+			const FRDGBufferNode& Buf = State.Buffers[Acc.ResourceIndex];
+			if (Acc.bIsWrite)
+			{
+				bHasAnyWrite = true;
+				if (Buf.bExternal)
+				{
+					bWritesExternal = true;
+				}
+				if (LastBufWriter[Acc.ResourceIndex] != UINT32_MAX
+					&& LastBufWriter[Acc.ResourceIndex] != PassIdx)
+				{
+					AppendUnique(Pass.CullDependencies, LastBufWriter[Acc.ResourceIndex]);
+				}
+				LastBufWriter[Acc.ResourceIndex] = PassIdx;
+			}
+			else
+			{
+				if (LastBufWriter[Acc.ResourceIndex] != UINT32_MAX
+					&& LastBufWriter[Acc.ResourceIndex] != PassIdx)
+				{
+					AppendUnique(Pass.CullDependencies, LastBufWriter[Acc.ResourceIndex]);
+				}
+			}
+		}
+
+		if (bWritesExternal || !bHasAnyWrite)
+		{
+			bRoot[PassIdx] = true;
+		}
+	}
+
+	// If a transient texture is designated as PresentSource, its last writer is a root.
+	if (State.PresentSource.IsValid() && State.PresentSource.Index < LastTexWriter.size())
+	{
+		const std::uint32_t Writer = LastTexWriter[State.PresentSource.Index];
+		if (Writer != UINT32_MAX)
+		{
+			bRoot[Writer] = true;
+		}
+	}
+
+	// Reverse DFS from roots over `CullDependencies` (RAW + WAW only) to mark every live pass.
+	std::vector<std::uint32_t> Stack;
+	Stack.reserve(PassCount);
+	for (std::uint32_t PassIdx = 0; PassIdx < PassCount; ++PassIdx)
+	{
+		if (bRoot[PassIdx])
+		{
+			State.Passes[PassIdx].bAlive = true;
+			Stack.push_back(PassIdx);
+		}
+	}
+	while (!Stack.empty())
+	{
+		const std::uint32_t Cur = Stack.back();
+		Stack.pop_back();
+		for (std::uint32_t Dep : State.Passes[Cur].CullDependencies)
+		{
+			if (Dep < PassCount && !State.Passes[Dep].bAlive)
+			{
+				State.Passes[Dep].bAlive = true;
+				Stack.push_back(Dep);
+			}
+		}
+	}
+
+	OutAlivePasses.reserve(PassCount);
+	for (std::uint32_t PassIdx = 0; PassIdx < PassCount; ++PassIdx)
+	{
+		if (State.Passes[PassIdx].bAlive)
+		{
+			State.Passes[PassIdx].ExecOrder = static_cast<std::uint32_t>(OutAlivePasses.size());
+			OutAlivePasses.push_back(PassIdx);
+		}
+	}
+
+	// Pass 2: Build full execution-order `Dependencies` (RAW + WAW + WAR) strictly over live passes
+	// so cross-queue timeline batching & aliasing analysis never see culled passes.
+	std::fill(LastTexWriter.begin(), LastTexWriter.end(), UINT32_MAX);
+	std::fill(LastBufWriter.begin(), LastBufWriter.end(), UINT32_MAX);
+	std::vector<std::vector<std::uint32_t>> LastTexReaders(State.Textures.size());
+	std::vector<std::vector<std::uint32_t>> LastBufReaders(State.Buffers.size());
+
+	for (const std::uint32_t PassIdx : OutAlivePasses)
+	{
+		FRDGPassNode& Pass = State.Passes[PassIdx];
+		for (const FRDGTextureAccess& Acc : Pass.TextureAccesses)
+		{
+			if (Acc.ResourceIndex >= State.Textures.size())
+			{
+				continue;
+			}
+			if (Acc.bIsWrite)
+			{
+				if (LastTexWriter[Acc.ResourceIndex] != UINT32_MAX
+					&& LastTexWriter[Acc.ResourceIndex] != PassIdx)
+				{
 					AppendUnique(Pass.Dependencies, LastTexWriter[Acc.ResourceIndex]);
 				}
-				for (std::uint32_t Reader : LastTexReaders[Acc.ResourceIndex])
+				for (const std::uint32_t Reader : LastTexReaders[Acc.ResourceIndex])
 				{
 					if (Reader != PassIdx)
 					{
@@ -679,20 +941,14 @@ void FRDGBuilder::BuildDependenciesAndCull(FRDGSlotState& State,
 			{
 				continue;
 			}
-			const FRDGBufferNode& Buf = State.Buffers[Acc.ResourceIndex];
 			if (Acc.bIsWrite)
 			{
-				bHasAnyWrite = true;
-				if (Buf.bExternal)
-				{
-					bWritesExternal = true;
-				}
 				if (LastBufWriter[Acc.ResourceIndex] != UINT32_MAX
 					&& LastBufWriter[Acc.ResourceIndex] != PassIdx)
 				{
 					AppendUnique(Pass.Dependencies, LastBufWriter[Acc.ResourceIndex]);
 				}
-				for (std::uint32_t Reader : LastBufReaders[Acc.ResourceIndex])
+				for (const std::uint32_t Reader : LastBufReaders[Acc.ResourceIndex])
 				{
 					if (Reader != PassIdx)
 					{
@@ -712,56 +968,6 @@ void FRDGBuilder::BuildDependenciesAndCull(FRDGSlotState& State,
 				AppendUnique(LastBufReaders[Acc.ResourceIndex], PassIdx);
 			}
 		}
-
-		if (bWritesExternal || !bHasAnyWrite)
-		{
-			bRoot[PassIdx] = true;
-		}
-	}
-
-	// If a transient texture is designated as PresentSource, its last writer is a root.
-	if (State.PresentSource.IsValid() && State.PresentSource.Index < LastTexWriter.size())
-	{
-		const std::uint32_t Writer = LastTexWriter[State.PresentSource.Index];
-		if (Writer != UINT32_MAX)
-		{
-			bRoot[Writer] = true;
-		}
-	}
-
-	// Reverse BFS / DFS from roots over `Dependencies` to mark every live pass.
-	std::vector<std::uint32_t> Stack;
-	Stack.reserve(PassCount);
-	for (std::uint32_t PassIdx = 0; PassIdx < PassCount; ++PassIdx)
-	{
-		if (bRoot[PassIdx])
-		{
-			State.Passes[PassIdx].bAlive = true;
-			Stack.push_back(PassIdx);
-		}
-	}
-	while (!Stack.empty())
-	{
-		const std::uint32_t Cur = Stack.back();
-		Stack.pop_back();
-		for (std::uint32_t Dep : State.Passes[Cur].Dependencies)
-		{
-			if (Dep < PassCount && !State.Passes[Dep].bAlive)
-			{
-				State.Passes[Dep].bAlive = true;
-				Stack.push_back(Dep);
-			}
-		}
-	}
-
-	OutAlivePasses.reserve(PassCount);
-	for (std::uint32_t PassIdx = 0; PassIdx < PassCount; ++PassIdx)
-	{
-		if (State.Passes[PassIdx].bAlive)
-		{
-			State.Passes[PassIdx].ExecOrder = static_cast<std::uint32_t>(OutAlivePasses.size());
-			OutAlivePasses.push_back(PassIdx);
-		}
 	}
 }
 
@@ -770,42 +976,52 @@ void FRDGBuilder::BuildDependenciesAndCull(FRDGSlotState& State,
 bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 	std::span<const std::uint32_t> AlivePasses, FRDGCompileStats& OutStats)
 {
-	// Reset lifespans
+	// Reset lifespans & queue masks
 	for (FRDGTextureNode& Tex : State.Textures)
 	{
-		Tex.FirstPass = UINT32_MAX;
-		Tex.LastPass  = 0;
+		Tex.FirstPass             = UINT32_MAX;
+		Tex.LastPass              = 0;
+		Tex.QueueMask             = 0;
+		Tex.bAliased              = false;
+		Tex.bNeedsAliasingBarrier = false;
 	}
 	for (FRDGBufferNode& Buf : State.Buffers)
 	{
-		Buf.FirstPass = UINT32_MAX;
-		Buf.LastPass  = 0;
+		Buf.FirstPass             = UINT32_MAX;
+		Buf.LastPass              = 0;
+		Buf.QueueMask             = 0;
+		Buf.bAliased              = false;
+		Buf.bNeedsAliasingBarrier = false;
 	}
 
 	const std::uint32_t AliveCount = static_cast<std::uint32_t>(AlivePasses.size());
 	for (std::uint32_t ExecIdx = 0; ExecIdx < AliveCount; ++ExecIdx)
 	{
 		const FRDGPassNode& Pass = State.Passes[AlivePasses[ExecIdx]];
+		const std::uint32_t QBit = QueueBit(Pass.Queue);
 		for (const FRDGTextureAccess& Acc : Pass.TextureAccesses)
 		{
 			FRDGTextureNode& Tex = State.Textures[Acc.ResourceIndex];
 			Tex.FirstPass = (std::min)(Tex.FirstPass, ExecIdx);
 			Tex.LastPass  = (std::max)(Tex.LastPass, ExecIdx);
+			Tex.QueueMask |= QBit;
 		}
 		for (const FRDGBufferAccess& Acc : Pass.BufferAccesses)
 		{
 			FRDGBufferNode& Buf = State.Buffers[Acc.ResourceIndex];
 			Buf.FirstPass = (std::min)(Buf.FirstPass, ExecIdx);
 			Buf.LastPass  = (std::max)(Buf.LastPass, ExecIdx);
+			Buf.QueueMask |= QBit;
 		}
 	}
-	// PresentSource stays alive through the end of the frame (present blit).
+	// PresentSource stays alive through the end of the frame (present blit on Graphics queue).
 	if (State.PresentSource.IsValid() && State.PresentSource.Index < State.Textures.size())
 	{
 		FRDGTextureNode& Pres = State.Textures[State.PresentSource.Index];
 		if (Pres.FirstPass != UINT32_MAX)
 		{
 			Pres.LastPass = AliveCount;
+			Pres.QueueMask |= QueueBit(ERHIQueueType::Graphics);
 		}
 	}
 
@@ -816,14 +1032,16 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 		std::uint32_t Index          = 0;
 		std::uint32_t FirstPass      = 0;
 		std::uint32_t LastPass       = 0;
+		std::uint32_t QueueMask      = 0;
 		std::uint64_t SizeBytes      = 0;
 		std::uint64_t Alignment      = 256;
 		std::uint32_t MemoryTypeBits = 0;
 		std::uint64_t Offset         = 0;
 		std::uint32_t HeapSlot       = UINT32_MAX;
+		bool          bOverlappedPrior = false;
 	};
 
-	std::vector<FAliasItem> AliasCandidates;
+	std::vector<FAliasItem>    AliasCandidates;
 	std::vector<std::uint32_t> PooledTexCandidates;
 	std::vector<std::uint32_t> PooledBufCandidates;
 
@@ -853,8 +1071,8 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 			Tex.MemoryTypeBits = Reqs.MemoryTypeBits;
 			OutStats.UnaliasedTransientBytes += Reqs.SizeBytes;
 			AliasCandidates.push_back(FAliasItem{
-				false, Idx, Tex.FirstPass, Tex.LastPass,
-				Reqs.SizeBytes, Reqs.Alignment, Reqs.MemoryTypeBits, 0, UINT32_MAX });
+				false, Idx, Tex.FirstPass, Tex.LastPass, Tex.QueueMask,
+				Reqs.SizeBytes, Reqs.Alignment, Reqs.MemoryTypeBits, 0, UINT32_MAX, false });
 		}
 		else
 		{
@@ -881,8 +1099,8 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 				Buf.MemoryTypeBits = Reqs.MemoryTypeBits;
 				OutStats.UnaliasedTransientBytes += Reqs.SizeBytes;
 				AliasCandidates.push_back(FAliasItem{
-					true, Idx, Buf.FirstPass, Buf.LastPass,
-					Reqs.SizeBytes, Reqs.Alignment, Reqs.MemoryTypeBits, 0, UINT32_MAX });
+					true, Idx, Buf.FirstPass, Buf.LastPass, Buf.QueueMask,
+					Reqs.SizeBytes, Reqs.Alignment, Reqs.MemoryTypeBits, 0, UINT32_MAX, false });
 				continue;
 			}
 		}
@@ -894,11 +1112,11 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 	// first-fit interval overlap check, and grow per-slot VMA heaps on demand.
 	struct FHeapPlan
 	{
-		bool                        bIsBufferHeap  = false;
-		std::uint32_t               MemoryTypeBits = 0;
-		std::uint64_t               RequiredBytes  = 0;
-		std::vector<FAliasingSpan>  PlacedSpans;
-		std::vector<std::size_t>    ItemIndices;
+		bool                       bIsBufferHeap  = false;
+		std::uint32_t              MemoryTypeBits = 0;
+		std::uint64_t              RequiredBytes  = 0;
+		std::vector<FAliasingSpan> PlacedSpans;
+		std::vector<std::size_t>   ItemIndices;
 	};
 	std::vector<FHeapPlan> Plans;
 
@@ -938,11 +1156,18 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 		FHeapPlan& Plan = Plans[PlanIdx];
 		Plan.MemoryTypeBits &= Item.MemoryTypeBits;
 
-		// Collect byte ranges already occupied by lifespan-overlapping resources.
+		// Collect byte ranges that cannot be aliased with `Item`:
+		//   1. Any resource whose `[FirstPass, LastPass]` interval overlaps `Item`;
+		//   2. Any resource on a different or multi-queue mask — because `Graphics` and `AsyncCompute`
+		//      execute concurrently on the GPU, linear `ExecIdx` separation does NOT prove GPU temporal
+		//      separation across queues. Restricting memory aliasing to pairs strictly on the SAME
+		//      single queue guarantees Vulkan execution-order safety with a single queue aliasing barrier.
+		const bool bItemSingleQueue = IsSingleQueueMask(Item.QueueMask);
 		std::vector<std::pair<std::uint64_t, std::uint64_t>> Blocked;
 		for (const FAliasingSpan& Span : Plan.PlacedSpans)
 		{
-			if (RangesOverlap(Item.FirstPass, Item.LastPass, Span.FirstPass, Span.LastPass))
+			const bool bSameSingleQueue = bItemSingleQueue && (Span.QueueMask == Item.QueueMask);
+			if (!bSameSingleQueue || RangesOverlap(Item.FirstPass, Item.LastPass, Span.FirstPass, Span.LastPass))
 			{
 				Blocked.emplace_back(Span.Begin, Span.End);
 			}
@@ -968,12 +1193,43 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 		Item.Offset   = CandidateOffset;
 		Item.HeapSlot = static_cast<std::uint32_t>(PlanIdx);
 		const std::uint64_t EndOffset = CandidateOffset + Item.SizeBytes;
-		Plan.PlacedSpans.push_back(FAliasingSpan{ CandidateOffset, EndOffset, Item.FirstPass, Item.LastPass });
+		Plan.PlacedSpans.push_back(FAliasingSpan{
+			CandidateOffset, EndOffset, Item.FirstPass, Item.LastPass, Item.QueueMask });
 		Plan.RequiredBytes = (std::max)(Plan.RequiredBytes, EndOffset);
 		Plan.ItemIndices.push_back(ItemIdx);
 	}
 
+	// Mark any aliased resource whose byte range overlaps an earlier-lifetime resource in the same
+	// heap so `DeriveBarriersAndBatches` emits a proper Vulkan memory aliasing barrier before its
+	// first use.
+	for (const FHeapPlan& Plan : Plans)
+	{
+		for (const std::size_t IdxA : Plan.ItemIndices)
+		{
+			FAliasItem& Later = AliasCandidates[IdxA];
+			const std::uint64_t LaterBegin = Later.Offset;
+			const std::uint64_t LaterEnd   = Later.Offset + Later.SizeBytes;
+			for (const std::size_t IdxB : Plan.ItemIndices)
+			{
+				if (IdxA == IdxB)
+				{
+					continue;
+				}
+				const FAliasItem& Earlier = AliasCandidates[IdxB];
+				if (Earlier.LastPass < Later.FirstPass
+					&& ByteRangesOverlap(Earlier.Offset, Earlier.Offset + Earlier.SizeBytes,
+						LaterBegin, LaterEnd))
+				{
+					Later.bOverlappedPrior = true;
+					break;
+				}
+			}
+		}
+	}
+
 	// Ensure per-slot persistent VMA heaps cover every plan (reuse existing heaps across frames!).
+	// Verify compatibility against the heap's ACTUAL allocated memory type bit (`1u << memoryType`),
+	// not just the original requested `MemoryTypeBits` superset.
 	for (std::size_t PlanIdx = 0; PlanIdx < Plans.size(); ++PlanIdx)
 	{
 		const FHeapPlan& Plan = Plans[PlanIdx];
@@ -988,7 +1244,8 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 		FRDGAliasingHeapSlot& HeapSlot = State.AliasingHeaps[PlanIdx];
 		const bool bCompatible = HeapSlot.Handle.IsValid()
 			&& HeapSlot.CapacityBytes >= Plan.RequiredBytes
-			&& (HeapSlot.MemoryTypeBits & Plan.MemoryTypeBits) == Plan.MemoryTypeBits;
+			&& HeapSlot.ActualMemoryTypeMask != 0u
+			&& (Plan.MemoryTypeBits & HeapSlot.ActualMemoryTypeMask) != 0u;
 		if (!bCompatible)
 		{
 			if (HeapSlot.Handle.IsValid())
@@ -1004,8 +1261,8 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 				State.bBuildError = true;
 				return false;
 			}
-			HeapSlot.CapacityBytes  = AllocSize;
-			HeapSlot.MemoryTypeBits = Plan.MemoryTypeBits;
+			HeapSlot.CapacityBytes        = AllocSize;
+			HeapSlot.ActualMemoryTypeMask = RHI->GetAliasingHeapMemoryTypeMask(HeapSlot.Handle);
 		}
 		OutStats.AliasedHeapBytes += Plan.RequiredBytes;
 
@@ -1022,9 +1279,10 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 					State.bBuildError = true;
 					return false;
 				}
-				Buf.bAliased   = true;
-				Buf.HeapOffset = Item.Offset;
-				Buf.HeapIndex  = static_cast<std::uint32_t>(PlanIdx);
+				Buf.bAliased              = true;
+				Buf.bNeedsAliasingBarrier = Item.bOverlappedPrior;
+				Buf.HeapOffset            = Item.Offset;
+				Buf.HeapIndex             = static_cast<std::uint32_t>(PlanIdx);
 				State.FrameAliasedBuffers.push_back(Buf.RHIHandle);
 				if (bCompatible)
 				{
@@ -1044,9 +1302,10 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 					State.bBuildError = true;
 					return false;
 				}
-				Tex.bAliased   = true;
-				Tex.HeapOffset = Item.Offset;
-				Tex.HeapIndex  = static_cast<std::uint32_t>(PlanIdx);
+				Tex.bAliased              = true;
+				Tex.bNeedsAliasingBarrier = Item.bOverlappedPrior;
+				Tex.HeapOffset            = Item.Offset;
+				Tex.HeapIndex             = static_cast<std::uint32_t>(PlanIdx);
 				State.FrameAliasedTextures.push_back(Tex.RHIHandle);
 				if (bCompatible)
 				{
@@ -1060,7 +1319,7 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 		}
 	}
 
-	// Fallback pooled allocations (e.g. CpuToGpu / GpuToCpu transient buffers).
+	// Fallback pooled allocations (e.g. CpuToGpu / GpuToCpu transient buffers & TBDR Transient attachments).
 	for (const std::uint32_t Idx : PooledTexCandidates)
 	{
 		FRDGTextureNode& Tex = State.Textures[Idx];
@@ -1068,8 +1327,9 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 		{
 			if (!Entry.bInUse && Entry.Handle.IsValid() && SameTextureDesc(Entry.Desc, Tex.Desc))
 			{
-				Entry.bInUse  = true;
-				Tex.RHIHandle = Entry.Handle;
+				Entry.bInUse        = true;
+				Entry.LastUsedFrame = State.FrameNumber;
+				Tex.RHIHandle       = Entry.Handle;
 				++TransientReuses;
 				break;
 			}
@@ -1082,7 +1342,8 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 				State.bBuildError = true;
 				return false;
 			}
-			State.PooledTextures.push_back(FRDGPooledTexture{ Tex.RHIHandle, Tex.Desc, true });
+			State.PooledTextures.push_back(
+				FRDGPooledTexture{ Tex.RHIHandle, Tex.Desc, State.FrameNumber, true });
 			++TransientCreates;
 		}
 	}
@@ -1094,8 +1355,9 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 		{
 			if (!Entry.bInUse && Entry.Handle.IsValid() && SameBufferDesc(Entry.Desc, Buf.Desc))
 			{
-				Entry.bInUse  = true;
-				Buf.RHIHandle = Entry.Handle;
+				Entry.bInUse        = true;
+				Entry.LastUsedFrame = State.FrameNumber;
+				Buf.RHIHandle       = Entry.Handle;
 				++TransientBufferReuses;
 				break;
 			}
@@ -1108,7 +1370,8 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 				State.bBuildError = true;
 				return false;
 			}
-			State.PooledBuffers.push_back(FRDGPooledBuffer{ Buf.RHIHandle, Buf.Desc, true });
+			State.PooledBuffers.push_back(
+				FRDGPooledBuffer{ Buf.RHIHandle, Buf.Desc, State.FrameNumber, true });
 			++TransientBufferCreates;
 		}
 	}
@@ -1125,22 +1388,26 @@ void FRDGBuilder::DeriveBarriersAndBatches(FRDGSlotState& State,
 	for (FRDGTextureNode& Tex : State.Textures)
 	{
 		Tex.TrackedState  = Tex.InitialState;
-		Tex.bLastWasWrite = (Tex.InitialState == ERHITextureState::StorageWrite);
+		Tex.bLastWasWrite = IsTextureWriteHazardState(Tex.InitialState);
 	}
 	for (FRDGBufferNode& Buf : State.Buffers)
 	{
 		Buf.TrackedState  = Buf.InitialState;
-		Buf.bLastWasWrite = (Buf.InitialState == ERHIBufferState::StorageReadWrite
-			|| Buf.InitialState == ERHIBufferState::TransferDst);
+		Buf.bLastWasWrite = IsBufferWriteHazardState(Buf.InitialState);
 	}
 
 	State.CompiledBatches.clear();
+	// Track the latest batch index already waited on per queue so consecutive passes on the same
+	// queue don't re-wait older batches or silently drop waits beyond 4 entries.
+	std::array<std::uint32_t, 2> QueueMaxWaitedOtherBatch{
+		FRHISubmitBatch::KInvalidBatchIndex, FRHISubmitBatch::KInvalidBatchIndex };
 
 	for (std::uint32_t ExecIdx = 0; ExecIdx < AlivePasses.size(); ++ExecIdx)
 	{
 		FRDGPassNode& Pass = State.Passes[AlivePasses[ExecIdx]];
 		Pass.ImageBarriers.clear();
 		Pass.BufferBarriers.clear();
+		Pass.bNeedsAliasingBarrier = false;
 
 		for (const FRDGTextureAccess& Acc : Pass.TextureAccesses)
 		{
@@ -1149,6 +1416,11 @@ void FRDGBuilder::DeriveBarriersAndBatches(FRDGSlotState& State,
 			{
 				continue;
 			}
+			if (Tex.bNeedsAliasingBarrier && Tex.FirstPass == ExecIdx)
+			{
+				Pass.bNeedsAliasingBarrier = true;
+				Tex.bNeedsAliasingBarrier  = false;
+			}
 			if (Acc.DesiredState == ERHITextureState::Undefined)
 			{
 				Tex.bLastWasWrite = Acc.bIsWrite;
@@ -1156,7 +1428,11 @@ void FRDGBuilder::DeriveBarriersAndBatches(FRDGSlotState& State,
 			}
 
 			const bool bSameState = (Tex.TrackedState == Acc.DesiredState);
-			const bool bNeedsSameStateHazard = (Acc.DesiredState == ERHITextureState::StorageWrite)
+			// Consecutive accesses in the same writable layout (`StorageWrite`, `ColorAttachment`,
+			// `DepthStencilAttachment`, `TransferDst`) require a memory barrier whenever a write is
+			// involved (WAW / RAW / WAR across separate render/compute/transfer passes).
+			const bool bNeedsSameStateHazard = bSameState
+				&& IsTextureWriteHazardState(Acc.DesiredState)
 				&& (Acc.bIsWrite || Tex.bLastWasWrite);
 			if (!bSameState || bNeedsSameStateHazard)
 			{
@@ -1174,6 +1450,11 @@ void FRDGBuilder::DeriveBarriersAndBatches(FRDGSlotState& State,
 			{
 				continue;
 			}
+			if (Buf.bNeedsAliasingBarrier && Buf.FirstPass == ExecIdx)
+			{
+				Pass.bNeedsAliasingBarrier = true;
+				Buf.bNeedsAliasingBarrier  = false;
+			}
 			if (Acc.DesiredState == ERHIBufferState::Undefined)
 			{
 				Buf.bLastWasWrite = Acc.bIsWrite;
@@ -1181,8 +1462,8 @@ void FRDGBuilder::DeriveBarriersAndBatches(FRDGSlotState& State,
 			}
 
 			const bool bSameState = (Buf.TrackedState == Acc.DesiredState);
-			const bool bNeedsSameStateHazard = (Acc.DesiredState == ERHIBufferState::StorageReadWrite
-				|| Acc.DesiredState == ERHIBufferState::TransferDst)
+			const bool bNeedsSameStateHazard = bSameState
+				&& IsBufferWriteHazardState(Acc.DesiredState)
 				&& (Acc.bIsWrite || Buf.bLastWasWrite);
 			if (!bSameState || bNeedsSameStateHazard)
 			{
@@ -1199,16 +1480,11 @@ void FRDGBuilder::DeriveBarriersAndBatches(FRDGSlotState& State,
 		}
 
 		// Partition into contiguous per-queue batches with exact cross-queue timeline waits:
-		//   - Consecutive passes on the same queue merge into the current batch unless a dependency
-		//     requires waiting on a newer batch from the OTHER queue.
-		bool bNeedNewBatch = State.CompiledBatches.empty()
-			|| State.CompiledBatches.back().Queue != Pass.Queue;
-
-		std::array<std::uint32_t, 4> CrossQueueWaits{
-			FRHISubmitBatch::KInvalidBatchIndex, FRHISubmitBatch::KInvalidBatchIndex,
-			FRHISubmitBatch::KInvalidBatchIndex, FRHISubmitBatch::KInvalidBatchIndex };
-		std::uint32_t CrossWaitCount = 0;
-
+		//   - Because submissions on a given queue are strictly FIFO-ordered, waiting on the MAXIMUM
+		//     dependency `BatchIndex` from each other queue subsumes every earlier dependency from
+		//     that queue (never truncating at 4 waits!).
+		const std::size_t SelfQueueIdx = static_cast<std::size_t>(Pass.Queue);
+		std::uint32_t     RequiredOtherBatch = FRHISubmitBatch::KInvalidBatchIndex;
 		for (const std::uint32_t DepPassIdx : Pass.Dependencies)
 		{
 			const FRDGPassNode& DepPass = State.Passes[DepPassIdx];
@@ -1218,52 +1494,37 @@ void FRDGBuilder::DeriveBarriersAndBatches(FRDGSlotState& State,
 			}
 			if (DepPass.Queue != Pass.Queue)
 			{
-				bool bDuplicate = false;
-				for (std::uint32_t W = 0; W < CrossWaitCount; ++W)
+				if (RequiredOtherBatch == FRHISubmitBatch::KInvalidBatchIndex
+					|| DepPass.BatchIndex > RequiredOtherBatch)
 				{
-					if (CrossQueueWaits[W] == DepPass.BatchIndex)
-					{
-						bDuplicate = true;
-						break;
-					}
-				}
-				if (!bDuplicate && CrossWaitCount < CrossQueueWaits.size())
-				{
-					CrossQueueWaits[CrossWaitCount++] = DepPass.BatchIndex;
+					RequiredOtherBatch = DepPass.BatchIndex;
 				}
 			}
 		}
 
-		// If the current batch on the same queue already started before one of our cross-queue waits,
-		// open a fresh batch so earlier independent work in the previous batch isn't unnecessarily stalled.
-		if (!bNeedNewBatch && CrossWaitCount > 0)
+		bool bNeedNewBatch = State.CompiledBatches.empty()
+			|| State.CompiledBatches.back().Queue != Pass.Queue;
+
+		const std::uint32_t AlreadyWaited = QueueMaxWaitedOtherBatch[SelfQueueIdx];
+		const bool bHasNewCrossWait = (RequiredOtherBatch != FRHISubmitBatch::KInvalidBatchIndex)
+			&& (AlreadyWaited == FRHISubmitBatch::KInvalidBatchIndex
+				|| RequiredOtherBatch > AlreadyWaited);
+
+		if (!bNeedNewBatch && bHasNewCrossWait)
 		{
-			const FRDGCompiledBatch& Current = State.CompiledBatches.back();
-			for (std::uint32_t W = 0; W < CrossWaitCount; ++W)
-			{
-				bool bAlreadyWaited = false;
-				for (std::uint32_t EW = 0; EW < Current.WaitBatchCount; ++EW)
-				{
-					if (Current.WaitBatchIndices[EW] == CrossQueueWaits[W])
-					{
-						bAlreadyWaited = true;
-						break;
-					}
-				}
-				if (!bAlreadyWaited)
-				{
-					bNeedNewBatch = true;
-					break;
-				}
-			}
+			bNeedNewBatch = true;
 		}
 
 		if (bNeedNewBatch)
 		{
 			FRDGCompiledBatch Batch{};
-			Batch.Queue            = Pass.Queue;
-			Batch.WaitBatchIndices = CrossQueueWaits;
-			Batch.WaitBatchCount   = CrossWaitCount;
+			Batch.Queue = Pass.Queue;
+			if (bHasNewCrossWait)
+			{
+				Batch.WaitBatchIndices[0]              = RequiredOtherBatch;
+				Batch.WaitBatchCount                   = 1;
+				QueueMaxWaitedOtherBatch[SelfQueueIdx] = RequiredOtherBatch;
+			}
 			State.CompiledBatches.push_back(std::move(Batch));
 		}
 
@@ -1278,7 +1539,8 @@ void FRDGBuilder::DeriveBarriersAndBatches(FRDGSlotState& State,
 // ── Phase 2 compilation & parallel worker dispatch ─────────────────────────────────────────
 
 bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback,
-	std::atomic<bool>* SubmitSucceededFlag, FTaskHandle& OutSubmitTaskHandle)
+	std::atomic<bool>* SubmitSucceededFlag, std::atomic<std::uint32_t>* PendingAsyncCounter,
+	FTaskHandle& OutSubmitTaskHandle)
 {
 	OutSubmitTaskHandle = KInvalidTaskHandle;
 	FRDGSlotState& State = Slots[ActiveSlot];
@@ -1345,8 +1607,8 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 	const std::size_t ExecCount = AlivePasses.size();
 	State.ExecutedCommandHandles.assign(ExecCount, FRHICommandListHandle{});
 	State.ExecutedTaskHandles.assign(ExecCount, KInvalidTaskHandle);
-	State.ExecutedPassNames.clear();
-	State.ExecutedPassNames.reserve(ExecCount);
+	State.TimedPassNames.clear();
+	State.TimedPassNames.reserve(ExecCount);
 
 	const std::size_t   Slot          = ActiveSlot;
 	const std::uint64_t Frame         = State.FrameNumber;
@@ -1358,12 +1620,13 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 	const std::uint32_t QueryCapacity = TimestampQueryCapacity;
 
 	// Track which graphics pass index is the first timestamped pass (resets the slot's query pool).
+	// Only passes that actually write timestamps are appended to `State.TimedPassNames`, keeping
+	// pass names 1:1 aligned with `GraphicsTimestampIndex` even when AsyncCompute passes exist.
 	std::uint32_t GraphicsTimestampIndex = 0;
 
 	for (std::uint32_t ExecIdx = 0; ExecIdx < ExecCount; ++ExecIdx)
 	{
 		FRDGPassNode& Pass = State.Passes[AlivePasses[ExecIdx]];
-		State.ExecutedPassNames.push_back(Pass.Name);
 
 		const bool          bIsAsync       = (Pass.Queue == ERHIQueueType::AsyncCompute);
 		const bool          bTimestamped   = !bIsAsync && bTimestampsEnabled
@@ -1373,57 +1636,65 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 		const std::uint32_t EndQuery       = bTimestamped ? (2u * GraphicsTimestampIndex + 1u) : 0u;
 		if (bTimestamped)
 		{
+			State.TimedPassNames.push_back(Pass.Name);
 			++GraphicsTimestampIndex;
 		}
 
 		FRHICommandListHandle* OutSlot = &State.ExecutedCommandHandles[ExecIdx];
 
-		// Gather upstream executed task handles so worker recording respects any CPU-side pass ordering
-		// while independent passes execute completely in parallel across workers.
-		std::vector<FTaskHandle> DepTasks;
-		DepTasks.reserve(Pass.Dependencies.size());
-		for (std::uint32_t DepPassIdx : Pass.Dependencies)
-		{
-			const std::uint32_t DepExecIdx = State.Passes[DepPassIdx].ExecOrder;
-			if (DepExecIdx < ExecIdx && State.ExecutedTaskHandles[DepExecIdx].IsValid())
-			{
-				DepTasks.push_back(State.ExecutedTaskHandles[DepExecIdx]);
-			}
-		}
+		// GPU dependencies are enforced by barriers & queue submission order, NOT by serializing CPU
+		// command recording! Every live pass records into its own isolated per-(Slot, Worker) command
+		// buffer in parallel across worker threads, constrained only by `Admission` and any explicit
+		// CPU claims/predecessors declared via `IRDGPassBuilder`.
+		const bool bNeedsAliasingBarrier = Pass.bNeedsAliasingBarrier;
+		auto CpuClaimBinders = std::move(Pass.CpuClaimBinders);
+		auto CpuPredecessors = std::move(Pass.CpuPredecessors);
+		auto ImageBarriers   = std::move(Pass.ImageBarriers);
+		auto BufferBarriers  = std::move(Pass.BufferBarriers);
+		auto ExecuteFn       = std::move(Pass.Execute);
 
-		auto ImageBarriers  = std::move(Pass.ImageBarriers);
-		auto BufferBarriers = std::move(Pass.BufferBarriers);
-		auto ExecuteFn      = std::move(Pass.Execute);
-
+		FScopedAsyncTaskCounter PassCounter(PendingAsyncCounter);
 		const FTaskHandle TaskHandle = System.AddTask(Pass.Name,
 			[StatePtr, OutSlot, Slot, Frame, Extent, Admission, Rhi, WorkerPool, bIsAsync,
-				bTimestamped, bResetQueries, StartQuery, EndQuery, QueryCapacity,
-				DepTasks = std::move(DepTasks),
+				bTimestamped, bResetQueries, StartQuery, EndQuery, QueryCapacity, bNeedsAliasingBarrier,
+				PassCounter = std::move(PassCounter),
+				CpuClaimBinders = std::move(CpuClaimBinders),
+				CpuPredecessors = std::move(CpuPredecessors),
 				ImageBarriers = std::move(ImageBarriers),
 				BufferBarriers = std::move(BufferBarriers),
 				ExecuteFn = std::move(ExecuteFn)](FTaskBuilder& TaskBuilder) mutable
 			{
 				TaskBuilder.DependsOn(Admission);
-				for (const FTaskHandle Dep : DepTasks)
+				for (auto& Binder : CpuClaimBinders)
 				{
-					TaskBuilder.DependsOn(Dep);
+					if (Binder)
+					{
+						Binder(TaskBuilder);
+					}
+				}
+				for (const FTaskHandle Pred : CpuPredecessors)
+				{
+					TaskBuilder.DependsOn(Pred);
 				}
 
 				return FTaskCallable{
 					[StatePtr, OutSlot, Slot, Frame, Extent, Rhi, WorkerPool, bIsAsync,
 						bTimestamped, bResetQueries, StartQuery, EndQuery, QueryCapacity,
+						bNeedsAliasingBarrier,
+						PassCounter = std::move(PassCounter),
 						ImageBarriers = std::move(ImageBarriers),
 						BufferBarriers = std::move(BufferBarriers),
 						ExecuteFn = std::move(ExecuteFn)]() mutable
 					{
+						const std::size_t WorkerSlot = WorkerPool->GetCurrentParallelSlot();
 						IRHICommandList* CommandList = bIsAsync
-							? Rhi->AcquireAsyncComputeCommandList(Slot)
-							: Rhi->AcquireCommandList(Slot, WorkerPool->GetCurrentParallelSlot());
+							? Rhi->AcquireAsyncComputeCommandListForWorker(Slot, WorkerSlot)
+							: Rhi->AcquireCommandList(Slot, WorkerSlot);
 						if (CommandList == nullptr)
 						{
 							MAHO_LOG_ERROR("RDG",
 								"AcquireCommandList failed (slot={}, async={}, worker={})", Slot,
-								bIsAsync, WorkerPool->GetCurrentParallelSlot());
+								bIsAsync, WorkerSlot);
 							StatePtr->bRecordFailed.store(true, std::memory_order_release);
 							return;
 						}
@@ -1439,6 +1710,10 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 							CommandList->WriteTimestamp(StartQuery, false);
 						}
 
+						if (bNeedsAliasingBarrier)
+						{
+							CommandList->MemoryAliasingBarrier();
+						}
 						for (const FRDGImageBarrier& Barrier : ImageBarriers)
 						{
 							CommandList->TransitionTexture(Barrier.Texture, Barrier.OldState, Barrier.NewState);
@@ -1477,8 +1752,10 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 	std::vector<FTaskHandle> AllRecordTasks = State.ExecutedTaskHandles;
 	auto CompiledBatchesCopy                = State.CompiledBatches;
 
+	FScopedAsyncTaskCounter SubmitCounter(PendingAsyncCounter);
 	OutSubmitTaskHandle = System.AddTask("RDG.SubmitFrame",
 		[Rhi, Slot, StatePtr, PresentSrcTexture, Admission, TimingReadback, SubmitSucceededFlag,
+			SubmitCounter = std::move(SubmitCounter),
 			AllRecordTasks = std::move(AllRecordTasks),
 			CompiledBatchesCopy = std::move(CompiledBatchesCopy)](FTaskBuilder& TaskBuilder) mutable
 		{
@@ -1495,9 +1772,11 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 				}
 			}
 
-			return [Rhi, Slot, StatePtr, PresentSrcTexture, SubmitSucceededFlag,
-				CompiledBatchesCopy = std::move(CompiledBatchesCopy)]()
-			{
+			return FTaskCallable{
+				[Rhi, Slot, StatePtr, PresentSrcTexture, SubmitSucceededFlag,
+					SubmitCounter = std::move(SubmitCounter),
+					CompiledBatchesCopy = std::move(CompiledBatchesCopy)]()
+				{
 				if (StatePtr->bRecordFailed.load(std::memory_order_acquire))
 				{
 					MAHO_LOG_ERROR("RDG",
@@ -1549,7 +1828,7 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 					MAHO_LOG_ERROR("RDG", "SubmitGraphBatches failed (slot={}, batches={})", Slot,
 						RhiBatches.size());
 				}
-			};
+				} };
 		});
 
 	return OutSubmitTaskHandle.IsValid();
@@ -1557,22 +1836,24 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 
 // ── GPU timings & misc accessors ──────────────────────────────────────────────────────────
 
-bool FRDGBuilder::CollectGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings)
+bool FRDGBuilder::CollectGpuTimings(std::size_t Slot, std::vector<FRDGPassGpuTiming>& OutTimings)
 {
 	OutTimings.clear();
-	if (!bTimestampsEnabled || RHI == nullptr || TimestampQueryCapacity == 0)
+	if (!bTimestampsEnabled || RHI == nullptr || TimestampQueryCapacity == 0 || Slot >= FrameSlotCount)
 	{
 		return false;
 	}
 
-	const FRDGSlotState& State = Active();
-	if (State.LastPassCount == 0)
+	// Read strictly from the explicitly captured `Slot` (NEVER `ActiveSlot`, which the main thread
+	// advances for Frame N+1 while Frame N's `RDG.ReadGpuTimings` is still running!).
+	const FRDGSlotState& State = Slots[Slot];
+	if (State.LastTimedPassCount == 0)
 	{
 		return false;
 	}
 
 	std::vector<std::uint64_t> Ticks(TimestampQueryCapacity, 0);
-	const std::uint32_t        ReadCount = RHI->ReadFrameTimestamps(ActiveSlot,
+	const std::uint32_t        ReadCount = RHI->ReadFrameTimestamps(Slot,
 		std::span<std::uint64_t>(Ticks));
 	if (ReadCount == 0)
 	{
@@ -1585,7 +1866,7 @@ bool FRDGBuilder::CollectGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings)
 		return false;
 	}
 
-	const std::uint32_t TimedPasses = (std::min)(State.LastPassCount, TimestampPassCapacity);
+	const std::uint32_t TimedPasses = (std::min)(State.LastTimedPassCount, TimestampPassCapacity);
 	for (std::uint32_t PassIndex = 0; PassIndex < TimedPasses; ++PassIndex)
 	{
 		const std::uint32_t StartQuery = 2u * PassIndex;
@@ -1603,7 +1884,9 @@ bool FRDGBuilder::CollectGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings)
 		}
 
 		FRDGPassGpuTiming Timing{};
-		Timing.PassName   = (PassIndex < State.LastPassNames.size()) ? State.LastPassNames[PassIndex] : std::string{};
+		Timing.PassName = (PassIndex < State.LastTimedPassNames.size())
+			? State.LastTimedPassNames[PassIndex]
+			: std::string{};
 		Timing.DurationMs = static_cast<double>(EndTicks - StartTicks) * PeriodNs * 1e-6;
 		OutTimings.push_back(std::move(Timing));
 	}
