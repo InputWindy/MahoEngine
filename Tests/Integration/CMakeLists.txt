@@ -120,3 +120,6 @@ target_sources(MahoPluginWindowInputTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/P
 if(MAHO_PLATFORM STREQUAL "MacOS")
     target_sources(MahoPluginWindowInputTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
+
+add_frontend_contract(UI UI)
+target_link_libraries(MahoPluginUITests PRIVATE Threads::Threads)

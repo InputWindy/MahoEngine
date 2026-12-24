@@ -1,0 +1,537 @@
+#include <MahoPlugins.h>
+#include <UI/IUI.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+using namespace Maho;
+
+#define EXPECT(Expr) do { if (!(Expr)) throw std::runtime_error(#Expr); } while (false)
+
+bool Near(float A, float B, float Eps = 1.0e-3f) noexcept
+{
+	return std::fabs(A - B) <= Eps;
+}
+
+void CheckViewsAndEvents(IUIService& UI)
+{
+	EXPECT(UI.GetViewCount() == 0u);
+	EXPECT(!UI.RegisterView({}));
+
+	FUIViewDesc Hud;
+	Hud.Id          = "HUD";
+	Hud.Title       = "HUD";
+	Hud.RenderScope = "Game";
+	Hud.bOverlay    = true;
+	EXPECT(UI.RegisterView(Hud));
+	EXPECT(!UI.RegisterView(Hud)); // duplicate rejected without touching live view
+	EXPECT(UI.GetViewCount() == 1u);
+
+	FUIViewDesc GlobalOverlay;
+	GlobalOverlay.Id          = "Toast";
+	GlobalOverlay.Title       = "Toast";
+	GlobalOverlay.RenderScope = ""; // visible in every scope
+	EXPECT(UI.RegisterView(GlobalOverlay));
+	EXPECT(UI.GetViewCount() == 2u);
+
+	std::vector<FUINode> Nodes;
+	FUIBuilder           Builder(Nodes);
+	Builder.ColoredText("FPS 60", FUIVal4{ 1.0f, 0.9f, 0.4f, 1.0f });
+	Builder.Button("BtnPlay", "Play");
+	Builder.Checkbox("ChkVsync", "VSync", true);
+	Builder.SliderFloat("SldVol", "Volume", 0.5f, 0.0f, 1.0f);
+	Builder.DragFloat("DrgFov", "FOV", 75.0f, 0.5f, 30.0f, 120.0f);
+	Builder.DragFloat3("DrgPos", "Pos", FUIVal3{ 1.0f, 2.0f, 3.0f }, 0.1f);
+	Builder.ColorEdit4("ClrTint", "Tint", FUIVal4{ 0.2f, 0.4f, 0.6f, 1.0f });
+	Builder.Image("ImgPreview", FUITextureHandle{ 7u, 2u }, 128.0f, 64.0f, false);
+	Builder.InputText("TxtName", "Name", "Maho");
+	Builder.Selectable("SelA", "Item A", true);
+	Builder.Separator();
+	Builder.SameLine();
+	Builder.Spacing();
+	Builder.ProgressBar(0.75f, "75%");
+	FUINode& Header = Builder.AddCollapsingHeader("HdrStats", "Stats", true);
+	Builder.Sub(Header.Children).Text("Entities: 42");
+	EXPECT(UI.UpdateViewTree("HUD", Builder.TakeNodes()));
+	EXPECT(!UI.UpdateViewTree("Missing", {}));
+
+	std::vector<FUIViewSnapshot> GameScope;
+	UI.SnapshotViewsForScope("Game", GameScope);
+	EXPECT(GameScope.size() == 2u);
+
+	std::vector<FUIViewSnapshot> MenuScope;
+	UI.SnapshotViewsForScope("Menu", MenuScope);
+	EXPECT(MenuScope.size() == 1u && MenuScope[0].Desc.Id == "Toast");
+
+	std::vector<FUIViewSnapshot> AllScope;
+	UI.SnapshotViewsForScope("", AllScope);
+	EXPECT(AllScope.size() == 2u);
+
+	EXPECT(UI.SetViewVisible("HUD", false));
+	GameScope.clear();
+	UI.SnapshotViewsForScope("Game", GameScope);
+	EXPECT(GameScope.size() == 1u && GameScope[0].Desc.Id == "Toast");
+	EXPECT(UI.SetViewVisible("HUD", true));
+
+	// Event queueing before view registration and bounded backlog
+	FUIEvent PreEvent;
+	PreEvent.Type   = EUIEventType::Clicked;
+	PreEvent.ViewId = "FutureView";
+	PreEvent.NodeId = "Btn0";
+	UI.PushEvent(PreEvent);
+	std::vector<FUIEvent> Drained;
+	UI.DrainEvents("FutureView", Drained);
+	EXPECT(Drained.size() == 1u && Drained[0].NodeId == "Btn0");
+
+	// Overflow cap drops oldest
+	for (int I = 0; I < 4100; ++I)
+	{
+		FUIEvent Ev;
+		Ev.Type       = EUIEventType::FloatChanged;
+		Ev.ViewId     = "HUD";
+		Ev.NodeId     = "SldVol";
+		Ev.FloatValue = static_cast<float>(I);
+		UI.PushEvent(std::move(Ev));
+	}
+	Drained.clear();
+	UI.DrainEvents("HUD", Drained);
+	EXPECT(Drained.size() == 4096u);
+	EXPECT(Near(Drained.front().FloatValue, 4.0f));
+	EXPECT(Near(Drained.back().FloatValue, 4099.0f));
+
+	EXPECT(UI.UnregisterView("Toast"));
+	EXPECT(!UI.UnregisterView("Toast"));
+	EXPECT(UI.UnregisterView("HUD"));
+	EXPECT(UI.GetViewCount() == 0u);
+}
+
+void CheckRetainedLayoutAndMultiRoot(IUIService& UI)
+{
+	FUIViewDesc Desc;
+	Desc.Id = "LayoutView";
+	EXPECT(UI.RegisterView(Desc));
+
+	std::vector<FUINode> Nodes;
+	FUIBuilder           Root(Nodes);
+
+	// Root 1: full-screen VerticalBox with weighted children + retained panel
+	FUINode& VBox      = Root.AddVerticalBox("RootVBox", FUILayoutAnchor::Stretch());
+	VBox.Padding       = FUILayoutPadding{ 10.0f, 10.0f, 10.0f, 10.0f };
+	VBox.LayoutSpacing = 8.0f;
+	{
+		FUIBuilder V(VBox.Children);
+		FUINode&   Header = V.AddHorizontalBox("TopBar");
+		Header.Height     = 40.0f;
+		Header.bRetainToTarget = true;
+		{
+			FUIBuilder H(Header.Children);
+			FUINode&   Left  = H.Button("BtnLeft", "Left");
+			Left.LayoutWeight = 1.0f;
+			Left.bFocusable   = true;
+			FUINode&   Right = H.Button("BtnRight", "Right");
+			Right.LayoutWeight = 2.0f;
+			Right.bFocusable   = true;
+		}
+		FUINode& Body = V.AddGrid("InvGrid", 2u);
+		Body.LayoutWeight    = 1.0f;
+		Body.LayoutSpacing   = 4.0f;
+		Body.bRetainToTarget = true;
+		{
+			FUIBuilder G(Body.Children);
+			G.Button("Cell0", "A").bFocusable = true;
+			G.Button("Cell1", "B").bFocusable = true;
+			G.Button("Cell2", "C").bFocusable = true;
+			G.Button("Cell3", "D").bFocusable = true;
+		}
+		FUINode& Scroll     = V.AddScrollBox("LogScroll");
+		Scroll.Height       = 60.0f;
+		Scroll.ScrollOffsetY = 12.0f;
+		{
+			FUIBuilder S(Scroll.Children);
+			for (int I = 0; I < 6; ++I)
+			{
+				S.Text("Line " + std::to_string(I));
+			}
+		}
+	}
+
+	// Root 2: second top-level sibling anchored bottom-right (verifies multi-root traversal)
+	FUINode& Overlay = Root.AddOverlay("BadgeOverlay", FUILayoutAnchor::Point(0.5f, 0.5f));
+	Overlay.Width    = 80.0f;
+	Overlay.Height   = 30.0f;
+	{
+		FUIBuilder O(Overlay.Children);
+		O.Text("OK");
+	}
+
+	EXPECT(UI.UpdateViewTree("LayoutView", Root.TakeNodes()));
+
+	FUILayoutContext Ctx;
+	Ctx.ViewportWidth  = 800.0f;
+	Ctx.ViewportHeight = 600.0f;
+	EXPECT(UI.ComputeViewLayout("LayoutView", Ctx));  // first evaluation recomputes
+	EXPECT(!UI.ComputeViewLayout("LayoutView", Ctx)); // identical tree + viewport -> cache hit
+
+	FUIInvalidationCacheStats Stats;
+	EXPECT(UI.GetViewLayoutStats("LayoutView", Stats));
+	EXPECT(Stats.Evaluations == 2u && Stats.Recomputes == 1u && Stats.Hits == 1u);
+	EXPECT(Stats.RetainedPanels == 2u && Stats.DirtyRetainedPanels == 2u);
+
+	FUILayoutDocument Doc;
+	EXPECT(UI.CopyViewLayout("LayoutView", Doc));
+	EXPECT(Doc.bEvaluated);
+	const FUILayoutRecord* RootRec    = Doc.FindRecord("RootVBox");
+	const FUILayoutRecord* TopBarRec  = Doc.FindRecord("TopBar");
+	const FUILayoutRecord* ScrollRec  = Doc.FindRecord("LogScroll");
+	const FUILayoutRecord* OverlayRec = Doc.FindRecord("BadgeOverlay");
+	const FUILayoutRecord* Cell0Rec   = Doc.FindRecord("Cell0");
+	const FUILayoutRecord* Cell1Rec   = Doc.FindRecord("Cell1");
+	const FUILayoutRecord* Cell2Rec   = Doc.FindRecord("Cell2");
+	EXPECT(RootRec && TopBarRec && ScrollRec && OverlayRec && Cell0Rec && Cell1Rec && Cell2Rec);
+	EXPECT(Near(RootRec->Rect.Width, 800.0f) && Near(RootRec->Rect.Height, 600.0f));
+	EXPECT(Near(TopBarRec->Rect.X, 10.0f) && Near(TopBarRec->Rect.Y, 10.0f));
+	EXPECT(Near(TopBarRec->Rect.Width, 780.0f) && Near(TopBarRec->Rect.Height, 40.0f));
+	EXPECT(ScrollRec->ScrollContentHeight > 60.0f);
+	EXPECT(Near(OverlayRec->Rect.X, 400.0f) && Near(OverlayRec->Rect.Y, 300.0f));
+	EXPECT(Cell1Rec->Rect.X > Cell0Rec->Rect.X && Near(Cell1Rec->Rect.Y, Cell0Rec->Rect.Y));
+	EXPECT(Near(Cell2Rec->Rect.X, Cell0Rec->Rect.X) && Cell2Rec->Rect.Y > Cell0Rec->Rect.Y);
+
+	// Viewport resize invalidates cache
+	Ctx.ViewportWidth = 1024.0f;
+	EXPECT(UI.ComputeViewLayout("LayoutView", Ctx));
+	EXPECT(UI.CopyViewLayout("LayoutView", Doc));
+	EXPECT(Near(Doc.FindRecord("RootVBox")->Rect.Width, 1024.0f));
+
+	EXPECT(UI.InvalidateViewLayout("LayoutView"));
+	EXPECT(UI.ComputeViewLayout("LayoutView", Ctx));
+
+	EXPECT(UI.UnregisterView("LayoutView"));
+}
+
+void CheckFocusAndLayers(IUIService& UI)
+{
+	FUIViewDesc Desc;
+	Desc.Id = "Menu";
+	EXPECT(UI.RegisterView(Desc));
+
+	std::vector<FUINode> Nodes;
+	FUIBuilder           Root(Nodes);
+	FUINode&             Grid = Root.AddGrid("MenuGrid", 2u, FUILayoutAnchor::Stretch());
+	Grid.LayoutSpacing        = 16.0f;
+	{
+		FUIBuilder G(Grid.Children);
+		auto AddBtn = [&](const char* Id, const char* Label)
+		{
+			FUINode& Btn   = G.Button(Id, Label);
+			Btn.bFocusable = true;
+		};
+		AddBtn("TL", "TopLeft");
+		AddBtn("TR", "TopRight");
+		AddBtn("BL", "BotLeft");
+		AddBtn("BR", "BotRight");
+	}
+	EXPECT(UI.UpdateViewTree("Menu", Root.TakeNodes()));
+
+	FUILayoutContext Ctx;
+	Ctx.ViewportWidth  = 640.0f;
+	Ctx.ViewportHeight = 480.0f;
+	EXPECT(UI.ComputeViewLayout("Menu", Ctx));
+
+	// Initial navigation picks first focusable node
+	EXPECT(UI.GetFocusedNodeId("Menu").empty());
+	EXPECT(UI.NavigateFocus("Menu", EUINavDirectionType::Down));
+	EXPECT(UI.GetFocusedNodeId("Menu") == "TL");
+	EXPECT(UI.NavigateFocus("Menu", EUINavDirectionType::Right));
+	EXPECT(UI.GetFocusedNodeId("Menu") == "TR");
+	EXPECT(UI.NavigateFocus("Menu", EUINavDirectionType::Down));
+	EXPECT(UI.GetFocusedNodeId("Menu") == "BR");
+	EXPECT(UI.NavigateFocus("Menu", EUINavDirectionType::Left));
+	EXPECT(UI.GetFocusedNodeId("Menu") == "BL");
+	EXPECT(UI.NavigateFocus("Menu", EUINavDirectionType::Up));
+	EXPECT(UI.GetFocusedNodeId("Menu") == "TL");
+
+	// Confirm pushes Clicked event for focused node
+	EXPECT(UI.NavigateFocus("Menu", EUINavDirectionType::Confirm));
+	std::vector<FUIEvent> Events;
+	UI.DrainEvents("Menu", Events);
+	EXPECT(Events.size() == 1u && Events[0].Type == EUIEventType::Clicked && Events[0].NodeId == "TL");
+
+	// Activatable layer push clears focus; Back/Pop restores previous focus
+	EXPECT(UI.SetFocusedNodeId("Menu", "BR"));
+	EXPECT(UI.GetFocusedNodeId("Menu") == "BR");
+	EXPECT(UI.PushActivatableLayer("Menu", "PauseModal"));
+	EXPECT(UI.GetActivatableLayerDepth("Menu") == 1u);
+	EXPECT(UI.GetFocusedNodeId("Menu").empty());
+	EXPECT(UI.NavigateFocus("Menu", EUINavDirectionType::Down));
+	EXPECT(UI.GetFocusedNodeId("Menu") == "TL");
+	EXPECT(UI.NavigateFocus("Menu", EUINavDirectionType::Back));
+	EXPECT(UI.GetActivatableLayerDepth("Menu") == 0u);
+	EXPECT(UI.GetFocusedNodeId("Menu") == "BR");
+	EXPECT(!UI.NavigateFocus("Menu", EUINavDirectionType::Back)); // empty stack
+
+	EXPECT(UI.PushActivatableLayer("Menu", "ConfirmDialog"));
+	std::string Popped;
+	EXPECT(UI.PopActivatableLayer("Menu", Popped) && Popped == "ConfirmDialog");
+	EXPECT(UI.GetFocusedNodeId("Menu") == "BR");
+
+	EXPECT(UI.UnregisterView("Menu"));
+}
+
+void CheckPropertyBindings(IUIService& UI)
+{
+	FUIViewDesc Desc;
+	Desc.Id = "BoundHUD";
+	EXPECT(UI.RegisterView(Desc));
+
+	std::vector<FUINode> Nodes;
+	FUIBuilder           Root(Nodes);
+	FUINode&             HP = Root.ProgressBar(1.0f, "100 / 100");
+	HP.Id                   = "HpBar";
+	Root.ColoredText("Ready", FUIVal4{ 0.0f, 1.0f, 0.0f, 1.0f }).Id = "StatusText";
+	EXPECT(UI.UpdateViewTree("BoundHUD", Root.TakeNodes()));
+
+	EXPECT(UI.BindProperty("BoundHUD", FUIPropertyBinding{ "HpBar", "FloatValue", EUIBoundPropertyType::FloatValue }));
+	EXPECT(UI.BindProperty("BoundHUD", FUIPropertyBinding{ "HpBar", "Label", EUIBoundPropertyType::Label }));
+	EXPECT(UI.BindProperty("BoundHUD", FUIPropertyBinding{ "StatusText", "Vec4Value", EUIBoundPropertyType::Vec4Value }));
+	EXPECT(!UI.BindProperty("BoundHUD", FUIPropertyBinding{ "HpBar", "NoSuchProp", EUIBoundPropertyType::FloatValue }));
+
+	// Same-value update stays clean
+	EXPECT(!UI.UpdateBoundValue("BoundHUD", "HpBar", "FloatValue", FUIPropertyValue::MakeFloat(1.0f)));
+	// Changed values stage dirty
+	EXPECT(UI.UpdateBoundValue("BoundHUD", "HpBar", "FloatValue", FUIPropertyValue::MakeFloat(0.45f)));
+	EXPECT(UI.UpdateBoundValue("BoundHUD", "HpBar", "Label", FUIPropertyValue::MakeLabel("45 / 100")));
+	EXPECT(UI.UpdateBoundValue("BoundHUD", "StatusText", "Vec4Value",
+		FUIPropertyValue::MakeVec4(FUIVal4{ 1.0f, 0.2f, 0.2f, 1.0f })));
+
+	FUIBindingStats Stats;
+	EXPECT(UI.GetBindingStats("BoundHUD", Stats));
+	EXPECT(Stats.BoundProperties == 3u && Stats.DirtyProperties == 3u);
+
+	// Flush touches 2 distinct nodes (HpBar has 2 dirty props, counted once)
+	EXPECT(UI.FlushDirtyBindings("BoundHUD") == 2u);
+	EXPECT(UI.FlushDirtyBindings("BoundHUD") == 0u);
+	EXPECT(UI.GetBindingStats("BoundHUD", Stats));
+	EXPECT(Stats.DirtyProperties == 0u && Stats.FlushCount == 2u && Stats.NodesTouched == 2u);
+
+	std::vector<FUIViewSnapshot> Snap;
+	UI.SnapshotViewsForScope("", Snap);
+	EXPECT(Snap.size() == 1u && Snap[0].Children.size() == 2u);
+	EXPECT(Near(Snap[0].Children[0].FloatValue, 0.45f));
+	EXPECT(Snap[0].Children[0].Label == "45 / 100");
+	EXPECT(Near(Snap[0].Children[1].Vec4Value.X, 1.0f));
+
+	EXPECT(UI.UnbindProperty("BoundHUD", "HpBar", "Label"));
+	EXPECT(!UI.UnbindProperty("BoundHUD", "HpBar", "Label"));
+	EXPECT(UI.UnregisterView("BoundHUD"));
+}
+
+void CheckMsdfAndTypography(IUIService& UI)
+{
+	// UTF-8 round-trip, malformed rejection, grapheme cluster integrity
+	std::string Encoded;
+	UIAppendUtf8(Encoded, 'A');
+	UIAppendUtf8(Encoded, 0x4E16u);   // 世
+	UIAppendUtf8(Encoded, 0x1F600u);  // 😀
+	UIAppendUtf8(Encoded, 0xD800u);   // surrogate -> replacement
+	const auto C0 = UIDecodeUtf8(Encoded, 0u);
+	EXPECT(C0.bValid && C0.Codepoint == 'A' && C0.ByteLength == 1u);
+	const auto C1 = UIDecodeUtf8(Encoded, C0.ByteLength);
+	EXPECT(C1.bValid && C1.Codepoint == 0x4E16u && C1.ByteLength == 3u);
+	const auto C2 = UIDecodeUtf8(Encoded, C0.ByteLength + C1.ByteLength);
+	EXPECT(C2.bValid && C2.Codepoint == 0x1F600u && C2.ByteLength == 4u);
+	const auto C3 = UIDecodeUtf8(Encoded, C0.ByteLength + C1.ByteLength + C2.ByteLength);
+	EXPECT(C3.bValid && C3.Codepoint == KUIFontReplacementCodepoint);
+
+	// Combining mark stays inside one grapheme cluster: 'e' + U+0301
+	const std::string Accent = "e\xCC\x81x";
+	EXPECT(UIGetGraphemeClusterBytes(Accent, 0u) == 3u);
+
+	// Default 3-level fallback chain + MSDF atlas baking & sampling
+	const auto Faces = UI.GetFontFallbackFaces();
+	EXPECT(Faces.size() == 3u);
+	EXPECT(UIFindFaceIndex(Faces, 'M') == 0);
+	EXPECT(UIFindFaceIndex(Faces, 0x4E16u) == 1);
+	EXPECT(UIFindFaceIndex(Faces, 0x2192u) == 2);
+
+	FUIFontAtlas       Atlas;
+	FUIFontAtlasConfig Cfg;
+	Cfg.GlyphPixelSize  = 24.0f;
+	Cfg.PixelRange      = 4.0f;
+	Cfg.AtlasWidthCells = 16u;
+	Cfg.MaxGlyphs       = 128u;
+	EXPECT(Atlas.Build(Cfg, Faces));
+	EXPECT(Atlas.IsBuilt() && Atlas.GetMetrics().GlyphCount == 95u);
+
+	const FUIGlyphMetrics* GlyphA = Atlas.FindGlyph('A');
+	EXPECT(GlyphA != nullptr);
+	FUIVal4 Uv{};
+	EXPECT(GlyphA->GetUvRect(static_cast<float>(Atlas.GetMetrics().Width),
+		static_cast<float>(Atlas.GetMetrics().Height), Uv));
+	EXPECT(Uv.Z > Uv.X && Uv.W > Uv.Y);
+
+	const FUIGlyphMetrics* GlyphCjk = Atlas.EnsureGlyph(0x4E16u);
+	const FUIGlyphMetrics* GlyphSym = Atlas.EnsureGlyph(0x2192u);
+	EXPECT(GlyphCjk != nullptr && GlyphCjk->FaceIndex == 1u);
+	EXPECT(GlyphSym != nullptr && GlyphSym->FaceIndex == 2u);
+	EXPECT(Atlas.GetMetrics().GlyphCount == 97u);
+
+	// Analytic disc center is strictly inside (median > 0.5), corner is outside (median < 0.5)
+	FUIGlyphContourSet Disc;
+	EXPECT(UIBuildAnalyticShape(EUIGlyphShapeType::Disc, 32.0f, 4.0f, Disc));
+	std::vector<std::uint8_t> Rgb;
+	EXPECT(UIGenerateMsdfGlyph(32u, 32u, Disc, 4.0f, Rgb));
+	const auto SampleCenter = [&](std::uint32_t X, std::uint32_t Y)
+	{
+		const std::size_t Base = (static_cast<std::size_t>(Y) * 32u + X) * 3u;
+		return UIMsdfMedian3(Rgb[Base] / 255.0f, Rgb[Base + 1] / 255.0f, Rgb[Base + 2] / 255.0f);
+	};
+	EXPECT(SampleCenter(16u, 16u) > 0.8f);
+	EXPECT(SampleCenter(0u, 0u) < 0.2f);
+	EXPECT(UIMsdfCoverage(SampleCenter(16u, 16u), UIGetScreenPxRange(64.0f, 32.0f, 4.0f)) > 0.99f);
+	EXPECT(UIMsdfCoverage(SampleCenter(0u, 0u), UIGetScreenPxRange(64.0f, 32.0f, 4.0f)) < 0.01f);
+
+	// Line breaking handles ASCII words, CJK ideographs, and mandatory newlines
+	const auto Broken = UIBreakTextLines(Faces, "Hello world\n\xE4\xB8\x96\xE7\x95\x8C\xE4\xBD\xA0\xE5\xA5\xBD",
+		16.0f, 48.0f);
+	EXPECT(Broken.Lines.size() >= 3u);
+	EXPECT(Broken.Lines[0].bMandatoryBreak || Broken.Lines[1].bMandatoryBreak);
+}
+
+void CheckConcurrentSnapshots(IUIService& UI)
+{
+	FUIViewDesc Desc;
+	Desc.Id          = "Concurrent";
+	Desc.RenderScope = "Game";
+	Desc.Ownership   = EUIOwnership::CrossThread;
+	EXPECT(UI.RegisterView(Desc));
+
+	std::atomic<bool> Done{ false };
+	std::atomic<bool> Failed{ false };
+
+	std::thread Reader([&]
+	{
+		std::vector<FUIViewSnapshot> Snap;
+		while (!Done.load(std::memory_order_acquire))
+		{
+			Snap.clear();
+			UI.SnapshotViewsForScope("Game", Snap);
+			for (const FUIViewSnapshot& View : Snap)
+			{
+				if (View.Desc.Id == "Concurrent" && !View.Children.empty()
+					&& View.Children.size() != 4u)
+				{
+					Failed.store(true, std::memory_order_release);
+				}
+			}
+		}
+	});
+
+	for (int Frame = 0; Frame < 200; ++Frame)
+	{
+		std::vector<FUINode> Nodes;
+		FUIBuilder           B(Nodes);
+		B.Text("Frame " + std::to_string(Frame));
+		B.Button("B1", "One");
+		B.Button("B2", "Two");
+		B.ProgressBar(static_cast<float>(Frame % 100) / 100.0f, "Load");
+		EXPECT(UI.UpdateViewTree("Concurrent", B.TakeNodes()));
+	}
+
+	Done.store(true, std::memory_order_release);
+	Reader.join();
+	EXPECT(!Failed.load(std::memory_order_acquire));
+	EXPECT(UI.UnregisterView("Concurrent"));
+}
+
+void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry)
+{
+	EXPECT(!GetUIService(Registry) && !GetUIFeatureService(Registry));
+	const auto Directory = std::filesystem::current_path();
+	EXPECT(Manager.InstallBatch(Plugins, Directory));
+
+	auto UI = GetUIService(Registry);
+	EXPECT(UI && !GetUIService());            // isolated registry does not leak to global
+	EXPECT(!GetUIFeatureService(Registry));   // renderer backend intentionally absent
+
+	CheckViewsAndEvents(*UI);
+	CheckRetainedLayoutAndMultiRoot(*UI);
+	CheckFocusAndLayers(*UI);
+	CheckPropertyBindings(*UI);
+	CheckMsdfAndTypography(*UI);
+	CheckConcurrentSnapshots(*UI);
+
+	// Register a view and queue an event, then begin uninstall while lease is still held
+	FUIViewDesc Closing;
+	Closing.Id          = "Pinned";
+	Closing.RenderScope = "Game";
+	EXPECT(UI->RegisterView(Closing));
+	FUIEvent PendingEv;
+	PendingEv.Type   = EUIEventType::Clicked;
+	PendingEv.ViewId = "Pinned";
+	PendingEv.NodeId = "Ok";
+	UI->PushEvent(PendingEv);
+
+	EXPECT(Manager.BeginUninstall("UI").IsPending());
+	EXPECT(!GetUIService(Registry)); // new leases rejected after RequestStop
+	// Mutating calls are rejected during stop, while reads/drains remain safe for outstanding leases
+	EXPECT(!UI->RegisterView(FUIViewDesc{ "AfterStop", "X" }));
+	EXPECT(!UI->SetViewVisible("Pinned", false));
+	EXPECT(UI->GetViewCount() == 1u);
+	std::vector<FUIViewSnapshot> Snap;
+	UI->SnapshotViewsForScope("Game", Snap);
+	EXPECT(Snap.size() == 1u && Snap[0].Desc.Id == "Pinned");
+	std::vector<FUIEvent> Drained;
+	UI->DrainEvents("Pinned", Drained);
+	EXPECT(Drained.size() == 1u);
+
+	UI.Reset();
+	EXPECT(Manager.Wait() && Registry.Count() == 0u);
+
+	// Clean reinstall starts empty
+	EXPECT(Manager.InstallBatch(Plugins, Directory));
+	auto Fresh = GetUIService(Registry);
+	EXPECT(Fresh && Fresh->GetViewCount() == 0u);
+	Fresh.Reset();
+	EXPECT(Manager.UninstallAll() && Registry.Count() == 0u);
+}
+
+} // namespace
+
+int main()
+{
+	FServiceRegistry Registry;
+	FModuleManager   Manager(Registry);
+	bool             Passed = false;
+	try
+	{
+		CheckPlugin(Manager, Registry);
+		Passed = true;
+	}
+	catch (const std::exception& Error)
+	{
+		std::fprintf(stderr, "UI: %s\n", Error.what());
+	}
+	catch (...)
+	{
+		std::fprintf(stderr, "Unexpected error testing UI\n");
+	}
+	if (Manager.GetOperationStatus() == EModuleOperationStatus::Pending && !Manager.Wait())
+	{
+		Passed = false;
+	}
+	if (Manager.GetOperationStatus() == EModuleOperationStatus::Blocked || !Manager.UninstallAll())
+	{
+		std::fprintf(stderr, "Unable to safely unload UI\n");
+		std::_Exit(EXIT_FAILURE);
+	}
+	return Registry.Count() == 0u && Passed ? 0 : 1;
+}

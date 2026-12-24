@@ -17,6 +17,7 @@ add_subdirectory(Engine/Runtime)
 add_subdirectory(Plugins/Common EXCLUDE_FROM_ALL)
 add_subdirectory(Plugins/Window EXCLUDE_FROM_ALL)
 add_subdirectory(Plugins/Input EXCLUDE_FROM_ALL)
+add_subdirectory(Plugins/UI EXCLUDE_FROM_ALL)
 
 if(MAHO_APPLICATION_DIR)
     add_subdirectory("${MAHO_APPLICATION_DIR}" "${CMAKE_BINARY_DIR}/Application")
