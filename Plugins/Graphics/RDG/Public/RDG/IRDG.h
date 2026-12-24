@@ -192,7 +192,16 @@ public:
 	virtual bool                      SetPresentSource(FRDGTextureHandle Handle) noexcept = 0;
 	[[nodiscard]] virtual FRDGTextureHandle GetPresentSource() const noexcept = 0;
 
-	[[nodiscard]] virtual FRHIExtent2D GetSwapchainExtent() const noexcept = 0;
+	/// @brief Imports the acquired swapchain backbuffer directly into this frame's DAG so a pass can
+	///        render straight to it without an extra full-screen present blit (optimal on mobile TBDR & 2D).
+	/// @return A valid RDG texture handle (initial state `Undefined`, automatically transitioned to
+	///         `Present` at frame end), or an invalid handle if headless / minimized / unavailable.
+	///         Mutually exclusive with `SetPresentSource()` on the same frame.
+	[[nodiscard]] virtual FRDGTextureHandle ImportSwapchainTexture() = 0;
+
+	[[nodiscard]] virtual FRHIExtent2D      GetSwapchainExtent() const noexcept = 0;
+	[[nodiscard]] virtual ERHIFormat        GetSwapchainFormat() const noexcept = 0;
+	[[nodiscard]] virtual ERHISurfaceTransform GetSwapchainTransform() const noexcept = 0;
 
 	/// @brief True if any pass/barrier/budget fault occurred while building this frame.
 	///        When true, the frame submit is aborted rather than submitting a partial graph to the GPU.

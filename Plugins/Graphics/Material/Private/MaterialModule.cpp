@@ -402,10 +402,18 @@ public:
 		// optional dependency, so reverse-order module teardown can never deadlock).
 		auto  InitRhi = AcquireLiveRhi();
 		IRHI* RhiPtr  = InitRhi ? &*InitRhi : nullptr;
-		bGpuReady     = (RhiPtr != nullptr);
-		bBindless     = bGpuReady && RhiPtr->GetCapabilities().bBindless;
-		FeatureLevel  = bGpuReady ? static_cast<std::uint32_t>(RhiPtr->GetFeatureLevel()) : 0u;
-		EnvHash       = ComputeEnvironmentHash(FeatureLevel, bBindless);
+		bGpuReady            = (RhiPtr != nullptr);
+		bBindless            = bGpuReady && RhiPtr->GetCapabilities().bBindless;
+		ShaderCapabilityMask = 0u;
+		if (bGpuReady)
+		{
+			const FRHICapabilities& Caps = RhiPtr->GetCapabilities();
+			if (Caps.bBindless)                  ShaderCapabilityMask |= (1u << 0);
+			if (Caps.bBufferDeviceAddress)       ShaderCapabilityMask |= (1u << 1);
+			if (Caps.bShaderBufferInt64Atomics)  ShaderCapabilityMask |= (1u << 2);
+			if (Caps.bShaderImageInt64Atomics)   ShaderCapabilityMask |= (1u << 3);
+		}
+		EnvHash              = ComputeEnvironmentHash(ShaderCapabilityMask);
 
 		const std::size_t Frames = (Config.FramesInFlight > 0u)
 			? Config.FramesInFlight
@@ -3364,8 +3372,8 @@ private:
 	bool                          bGpuReady         = false;
 	bool                          bBindless         = false;
 	bool                          bRecordPsoRecipes = false;
-	bool                          bEnableAsyncPso   = false;
-	std::uint32_t                 FeatureLevel      = 0;
+	bool                          bEnableAsyncPso      = false;
+	std::uint32_t                 ShaderCapabilityMask = 0;
 	std::uint64_t                 SessionGeneration = 0;
 	std::uint32_t                 NextShadingBinId  = 1;
 	std::uint32_t                 AsyncPsoBuildsCount = 0;

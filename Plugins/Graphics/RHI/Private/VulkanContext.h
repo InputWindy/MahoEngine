@@ -26,11 +26,26 @@
 namespace Maho::RHI
 {
 
+/// @brief Capability override mask driven by `r.RHI.*` CVars for deterministic target-device testing
+///        (e.g. testing Android Vulkan 1.1 `VkRenderPass` + Legacy Sync fallback on a desktop Vulkan 1.3 GPU).
+struct FVulkanCapabilityMask
+{
+	bool bForceRenderPassFallback   = false;
+	bool bForceLegacySync           = false;
+	bool bDisableBindless           = false;
+	bool bDisableBufferDeviceAddress = false;
+	bool bDisableAsyncCompute       = false;
+	bool bDisableDrawIndirectCount  = false;
+	bool bDisableTimelineSemaphore  = false;
+};
+
 struct FVulkanDeviceSupport
 {
-	ERHIFeatureLevel HardwareLevel                = ERHIFeatureLevel::Desktop;
-	bool             bDynamicRendering            = false;
-	bool             bSynchronization2            = false;
+	bool             bCore13DynamicRendering      = false;
+	bool             bKhrDynamicRendering         = false;
+	bool             bCore13Synchronization2      = false;
+	bool             bKhrSynchronization2         = false;
+	bool             bPortabilitySubset           = false;
 	bool             bBindless                    = false;
 	bool             bBufferDeviceAddress         = false;
 	bool             bRayTracing                  = false;
@@ -49,11 +64,14 @@ struct FVulkanDeviceSupport
 	bool             bFillModeNonSolid            = false;
 	bool             bIndependentBlend            = false;
 	bool             bTimelineSemaphore           = false;
+	bool             bKhrTimelineSemaphore        = false;
+	bool             bLazilyAllocatedMemory       = false;
+	bool             bPreferTileBasedRendering    = false;
 	std::uint32_t    MaxColorAttachments          = 4;
 	std::uint32_t    SupportedSampleCountsMask    = 1u;
 	std::uint32_t    MaxPushConstantBytes         = 128;
 	std::uint32_t    MaxTextureDimension2D        = 4096;
-	std::uint32_t    ApiVersion                   = VK_API_VERSION_1_3;
+	std::uint32_t    ApiVersion                   = VK_API_VERSION_1_1;
 };
 
 class FVulkanContext
@@ -69,9 +87,10 @@ public:
 	/// @param bHeadless        When true, creates a pure compute/offscreen device without WSI extensions.
 	///                         When false, enables platform WSI instance extensions and VK_KHR_swapchain
 	///                         so presentation surfaces can be created/recreated dynamically.
+	/// @param CapabilityMask   Optional CVar overrides to disable capabilities or force fallback paths.
 	/// @param InitialNative    Optional initial native window handle (may be null even when !bHeadless,
 	///                         e.g. if the window is currently hidden/not yet presentable).
-	bool Initialize(bool bHeadless, ERHIFeatureLevel RequestedMaxLevel, bool bEnableValidation,
+	bool Initialize(bool bHeadless, const FVulkanCapabilityMask& CapabilityMask, bool bEnableValidation,
 		const HAL::FNativeWindow* InitialNative, std::size_t FramesInFlight);
 
 	void Shutdown();
@@ -102,9 +121,10 @@ public:
 	[[nodiscard]] bool                        IsHeadless() const noexcept { return bHeadless; }
 	[[nodiscard]] bool                        IsWsiEnabled() const noexcept { return bWsiEnabled; }
 	[[nodiscard]] bool                        IsValidationEnabled() const noexcept { return bValidationEnabled; }
-	[[nodiscard]] const FRHICapabilities&     Capabilities() const noexcept { return Caps; }
-	[[nodiscard]] const FVulkanDeviceSupport& Support() const noexcept { return HardwareSupport; }
-	[[nodiscard]] const std::string&          GetAdapterName() const noexcept { return AdapterName; }
+	[[nodiscard]] const FRHICapabilities&        Capabilities() const noexcept { return Caps; }
+	[[nodiscard]] const FVulkanDeviceSupport&    Support() const noexcept { return HardwareSupport; }
+	[[nodiscard]] const FVulkanDynamicFunctions& DynamicFunctions() const noexcept { return DynFns; }
+	[[nodiscard]] const std::string&             GetAdapterName() const noexcept { return AdapterName; }
 
 	[[nodiscard]] std::uint64_t ValidationErrorCount() const noexcept
 	{
@@ -121,7 +141,6 @@ public:
 private:
 	struct FProbeCandidate
 	{
-		ERHIFeatureLevel     HardwareLevel = ERHIFeatureLevel::Desktop;
 		FVulkanDeviceSupport Support{};
 		std::string          AdapterName;
 		std::uint32_t        VendorId   = 0;
@@ -151,15 +170,16 @@ private:
 	[[nodiscard]] bool                 DeviceHasExtension(VkPhysicalDevice Physical, const char* Name) const;
 
 	[[nodiscard]] bool LoaderInstanceVersion(std::uint32_t& OutVersion) const;
-	[[nodiscard]] bool CreateProbeInstance(VkInstance& OutInstance) const;
+	[[nodiscard]] bool CreateProbeInstance(VkInstance& OutInstance, std::uint32_t& OutProbeVersion) const;
 	[[nodiscard]] bool CreateInstance(bool bEnableValidation, const std::vector<const char*>& Extensions);
-	[[nodiscard]] bool PickPhysicalDevice(const FProbeCandidate& Preferred);
-	[[nodiscard]] bool CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel);
+	[[nodiscard]] bool PickPhysicalDevice(const FProbeCandidate& Preferred, const FVulkanCapabilityMask& Mask);
+	[[nodiscard]] bool CreateLogicalDevice(const FVulkanCapabilityMask& Mask);
+	void               ResolveDynamicFunctions();
 	[[nodiscard]] bool CreatePipelineCache();
 	void               DestroyPipelineCache();
 	[[nodiscard]] bool CreateAllocator();
 	void               DestroyValidationMessenger();
-	void               FillCapabilities(ERHIFeatureLevel EffectiveLevel);
+	void               FillCapabilities(const FVulkanCapabilityMask& Mask);
 
 	[[nodiscard]] bool HasInstanceExtension(const char* Name) const;
 	[[nodiscard]] bool HasValidationLayer() const;
@@ -192,6 +212,13 @@ private:
 	std::string                AdapterName;
 	FRHICapabilities           Caps{};
 	FVulkanDeviceSupport       HardwareSupport{};
+	FVulkanDynamicFunctions    DynFns{};
+	bool                       bUsingCore13DynamicRendering = false;
+	bool                       bUsingKhrDynamicRendering    = false;
+	bool                       bUsingCore13Sync2            = false;
+	bool                       bUsingKhrSync2               = false;
+	bool                       bUsingCore12Timeline         = false;
+	bool                       bUsingKhrTimeline            = false;
 	std::atomic<std::uint64_t> ValidationErrors{ 0 };
 	std::atomic<std::uint64_t> ValidationWarnings{ 0 };
 };

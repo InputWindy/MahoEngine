@@ -270,35 +270,102 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 	Support.bFillModeNonSolid            = CoreFeatures.fillModeNonSolid == VK_TRUE;
 	Support.bIndependentBlend            = CoreFeatures.independentBlend == VK_TRUE;
 
+	// Query memory properties for mobile TBDR LAZILY_ALLOCATED memory availability.
+	VkPhysicalDeviceMemoryProperties MemProps{};
+	vkGetPhysicalDeviceMemoryProperties(Physical, &MemProps);
+	for (std::uint32_t I = 0; I < MemProps.memoryTypeCount; ++I)
+	{
+		if ((MemProps.memoryTypes[I].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0)
+		{
+			Support.bLazilyAllocatedMemory = true;
+			break;
+		}
+	}
+	// Heuristic TBDR hint: lazily-allocated memory or known mobile TBDR vendor IDs (ARM/Qualcomm/ImgTec/Apple).
+	const bool bKnownMobileVendor = Properties.vendorID == 0x13B5u /* ARM Mali */
+		|| Properties.vendorID == 0x5143u /* Qualcomm Adreno */
+		|| Properties.vendorID == 0x1010u /* Imagination PowerVR */
+		|| Properties.vendorID == 0x106Bu /* Apple */;
+	Support.bPreferTileBasedRendering = Support.bLazilyAllocatedMemory || bKnownMobileVendor;
+
 	const bool bCanQuery12 = ApiCeiling >= VK_API_VERSION_1_2 && Properties.apiVersion >= VK_API_VERSION_1_2;
 	const bool bCanQuery13 = ApiCeiling >= VK_API_VERSION_1_3 && Properties.apiVersion >= VK_API_VERSION_1_3;
 
 	const bool bHasImageAtomicExtension =
 		DeviceHasExtension(Physical, "VK_EXT_shader_image_atomic_int64");
+	const bool bHasKhrDynamicRenderingExt =
+		DeviceHasExtension(Physical, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+	const bool bHasKhrSync2Ext =
+		DeviceHasExtension(Physical, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+	const bool bHasKhrTimelineExt =
+		DeviceHasExtension(Physical, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+	Support.bPortabilitySubset = DeviceHasExtension(Physical, "VK_KHR_portability_subset");
+
+	// Query Vulkan 1.1+ features via vkGetPhysicalDeviceFeatures2 (core in Vulkan 1.1).
+	VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT ImageAtomicFeatures{};
+	ImageAtomicFeatures.sType =
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+
+	VkPhysicalDeviceDynamicRenderingFeatures KhrDynFeatures{};
+	KhrDynFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+
+	VkPhysicalDeviceSynchronization2Features KhrSync2Features{};
+	KhrSync2Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+
+	VkPhysicalDeviceTimelineSemaphoreFeatures KhrTimelineFeatures{};
+	KhrTimelineFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+
+	VkPhysicalDeviceVulkan13Features Features13{};
+	Features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+
+	VkPhysicalDeviceVulkan12Features Features12{};
+	Features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+
+	VkPhysicalDeviceFeatures2 Features2{};
+	Features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+
+	void** ChainTail = &Features2.pNext;
+	const auto AppendChain = [&ChainTail](auto& Struct)
+	{
+		Struct.pNext = nullptr;
+		*ChainTail   = &Struct;
+		ChainTail    = &Struct.pNext;
+	};
 
 	if (bCanQuery12)
 	{
-		VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT ImageAtomicFeatures{};
-		ImageAtomicFeatures.sType =
-			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+		AppendChain(Features12);
+	}
+	else if (bHasKhrTimelineExt)
+	{
+		AppendChain(KhrTimelineFeatures);
+	}
 
-		VkPhysicalDeviceVulkan13Features Features13{};
-		Features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-		if (bHasImageAtomicExtension)
+	if (bCanQuery13)
+	{
+		AppendChain(Features13);
+	}
+	else
+	{
+		if (bHasKhrDynamicRenderingExt)
 		{
-			Features13.pNext = &ImageAtomicFeatures;
+			AppendChain(KhrDynFeatures);
 		}
+		if (bHasKhrSync2Ext)
+		{
+			AppendChain(KhrSync2Features);
+		}
+	}
 
-		VkPhysicalDeviceVulkan12Features Features12{};
-		Features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-		Features12.pNext = bCanQuery13 ? static_cast<void*>(&Features13)
-			: (bHasImageAtomicExtension ? static_cast<void*>(&ImageAtomicFeatures) : nullptr);
+	if (bHasImageAtomicExtension)
+	{
+		AppendChain(ImageAtomicFeatures);
+	}
 
-		VkPhysicalDeviceFeatures2 Features2{};
-		Features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-		Features2.pNext = &Features12;
-		vkGetPhysicalDeviceFeatures2(Physical, &Features2);
+	vkGetPhysicalDeviceFeatures2(Physical, &Features2);
 
+	if (bCanQuery12)
+	{
 		Support.bBindless = Features12.descriptorIndexing == VK_TRUE
 			&& Features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE
 			&& Features12.runtimeDescriptorArray == VK_TRUE
@@ -312,30 +379,35 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 		Support.bShaderImageInt64Atomics  = bHasImageAtomicExtension
 			&& ImageAtomicFeatures.shaderImageInt64Atomics == VK_TRUE
 			&& Support.bShaderBufferInt64Atomics;
+	}
+	else if (bHasKhrTimelineExt && KhrTimelineFeatures.timelineSemaphore == VK_TRUE)
+	{
+		Support.bTimelineSemaphore    = true;
+		Support.bKhrTimelineSemaphore = true;
+	}
 
-		if (bCanQuery13)
-		{
-			Support.bDynamicRendering = Features13.dynamicRendering == VK_TRUE;
-			Support.bSynchronization2 = Features13.synchronization2 == VK_TRUE;
-		}
+	if (bCanQuery13)
+	{
+		Support.bCore13DynamicRendering = Features13.dynamicRendering == VK_TRUE;
+		Support.bCore13Synchronization2 = Features13.synchronization2 == VK_TRUE;
+	}
+	else
+	{
+		Support.bKhrDynamicRendering = bHasKhrDynamicRenderingExt && KhrDynFeatures.dynamicRendering == VK_TRUE;
+		Support.bKhrSynchronization2 = bHasKhrSync2Ext && KhrSync2Features.synchronization2 == VK_TRUE;
 	}
 
 	Support.bRayTracing = DeviceHasExtension(Physical, "VK_KHR_acceleration_structure")
 		&& (DeviceHasExtension(Physical, "VK_KHR_ray_query")
 			|| DeviceHasExtension(Physical, "VK_KHR_ray_tracing_pipeline"));
 	Support.bMeshShaders = DeviceHasExtension(Physical, "VK_EXT_mesh_shader");
-
-	Support.HardwareLevel = ERHIFeatureLevel::Desktop;
-	if (Support.bBindless && Support.bBufferDeviceAddress)
-	{
-		Support.HardwareLevel = ERHIFeatureLevel::HighEnd;
-	}
 	return Support;
 }
 
-bool FVulkanContext::CreateProbeInstance(VkInstance& OutInstance) const
+bool FVulkanContext::CreateProbeInstance(VkInstance& OutInstance, std::uint32_t& OutProbeVersion) const
 {
-	OutInstance = VK_NULL_HANDLE;
+	OutInstance     = VK_NULL_HANDLE;
+	OutProbeVersion = VK_API_VERSION_1_1;
 
 	std::uint32_t LoaderVersion = VK_API_VERSION_1_0;
 	if (!LoaderInstanceVersion(LoaderVersion))
@@ -343,15 +415,16 @@ bool FVulkanContext::CreateProbeInstance(VkInstance& OutInstance) const
 		MAHO_LOG_ERROR("RHI", "vkEnumerateInstanceVersion failed; the Vulkan loader is unusable");
 		return false;
 	}
-	if (LoaderVersion < VK_API_VERSION_1_3)
+	if (LoaderVersion < VK_API_VERSION_1_1)
 	{
-		MAHO_LOG_ERROR("RHI", "Vulkan loader only supports {}.{}, RHI needs at least 1.3",
+		MAHO_LOG_ERROR("RHI", "Vulkan loader only supports {}.{}, RHI needs at least 1.1",
 			VK_API_VERSION_MAJOR(LoaderVersion), VK_API_VERSION_MINOR(LoaderVersion));
 		return false;
 	}
 
 	const std::uint32_t ProbeVersion = (std::min)(LoaderVersion,
 		static_cast<std::uint32_t>(VK_API_VERSION_1_3));
+	OutProbeVersion = ProbeVersion;
 
 	VkApplicationInfo ApplicationInfo{};
 	ApplicationInfo.sType              = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -361,9 +434,19 @@ bool FVulkanContext::CreateProbeInstance(VkInstance& OutInstance) const
 	ApplicationInfo.engineVersion      = 1;
 	ApplicationInfo.apiVersion         = ProbeVersion;
 
+	std::vector<const char*> ProbeExtensions;
 	VkInstanceCreateInfo CreateInfo{};
 	CreateInfo.sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 	CreateInfo.pApplicationInfo = &ApplicationInfo;
+#if defined(VK_KHR_portability_enumeration) && (MAHO_PLATFORM_MACOS || MAHO_PLATFORM_IOS)
+	if (HasInstanceExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+	{
+		ProbeExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+		CreateInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+	}
+#endif
+	CreateInfo.enabledExtensionCount   = static_cast<std::uint32_t>(ProbeExtensions.size());
+	CreateInfo.ppEnabledExtensionNames = ProbeExtensions.empty() ? nullptr : ProbeExtensions.data();
 
 	const VkResult Result = vkCreateInstance(&CreateInfo, nullptr, &OutInstance);
 	if (Result != VK_SUCCESS)
@@ -379,8 +462,9 @@ FVulkanContext::FProbeCandidate FVulkanContext::ProbeHardware() const
 {
 	FProbeCandidate Best{};
 
-	VkInstance Probe = VK_NULL_HANDLE;
-	if (!CreateProbeInstance(Probe))
+	VkInstance    Probe        = VK_NULL_HANDLE;
+	std::uint32_t ProbeVersion = VK_API_VERSION_1_1;
+	if (!CreateProbeInstance(Probe, ProbeVersion))
 	{
 		return Best;
 	}
@@ -399,10 +483,6 @@ FVulkanContext::FProbeCandidate FVulkanContext::ProbeHardware() const
 		return Best;
 	}
 
-	std::uint32_t ProbeVersion = VK_API_VERSION_1_3;
-	(void)LoaderInstanceVersion(ProbeVersion);
-	ProbeVersion = (std::min)(ProbeVersion, static_cast<std::uint32_t>(VK_API_VERSION_1_3));
-
 	for (VkPhysicalDevice Candidate : Devices)
 	{
 		if (FindGraphicsQueueFamily(Candidate) == UINT32_MAX)
@@ -413,40 +493,40 @@ FVulkanContext::FProbeCandidate FVulkanContext::ProbeHardware() const
 		VkPhysicalDeviceProperties Properties{};
 		vkGetPhysicalDeviceProperties(Candidate, &Properties);
 
-		const FVulkanDeviceSupport Support = QueryDeviceSupport(Candidate, ProbeVersion);
-		if (Properties.apiVersion < VK_API_VERSION_1_3 || !Support.bDynamicRendering
-			|| !Support.bSynchronization2)
+		if (Properties.apiVersion < VK_API_VERSION_1_1)
 		{
 			MAHO_LOG_ERROR("RHI",
-				"skipping adapter '{}' (api {}.{}): Vulkan 1.3 Core with Dynamic Rendering + "
-				"Synchronization2 is required",
+				"skipping adapter '{}' (api {}.{}): Vulkan 1.1+ is required",
 				Properties.deviceName, VK_API_VERSION_MAJOR(Properties.apiVersion),
 				VK_API_VERSION_MINOR(Properties.apiVersion));
 			continue;
 		}
+
+		const FVulkanDeviceSupport Support = QueryDeviceSupport(Candidate, ProbeVersion);
 		const std::int32_t Score = ScorePhysicalDevice(Properties);
 		if (Best.bFound && Score <= Best.Score)
 		{
 			continue;
 		}
 
-		Best.bFound        = true;
-		Best.Score         = Score;
-		Best.AdapterName   = Properties.deviceName;
-		Best.VendorId      = Properties.vendorID;
-		Best.DeviceId      = Properties.deviceID;
-		Best.ApiVersion    = Properties.apiVersion;
-		Best.Support       = Support;
-		Best.HardwareLevel = Support.HardwareLevel;
+		Best.bFound      = true;
+		Best.Score       = Score;
+		Best.AdapterName = Properties.deviceName;
+		Best.VendorId    = Properties.vendorID;
+		Best.DeviceId    = Properties.deviceID;
+		Best.ApiVersion  = (std::min)(Properties.apiVersion, ProbeVersion);
+		Best.Support     = Support;
 	}
 
 	vkDestroyInstance(Probe, nullptr);
 
 	if (Best.bFound)
 	{
-		MAHO_LOG_INFO("RHI", "probed adapter '{}' (api {}.{}, hardware tier {})",
+		MAHO_LOG_INFO("RHI", "probed adapter '{}' (api {}.{}, coreDyn={} khrDyn={} coreSync2={} khrSync2={})",
 			Best.AdapterName, VK_API_VERSION_MAJOR(Best.ApiVersion),
-			VK_API_VERSION_MINOR(Best.ApiVersion), ToString(Best.HardwareLevel));
+			VK_API_VERSION_MINOR(Best.ApiVersion),
+			Best.Support.bCore13DynamicRendering, Best.Support.bKhrDynamicRendering,
+			Best.Support.bCore13Synchronization2, Best.Support.bKhrSynchronization2);
 	}
 	return Best;
 }
@@ -638,7 +718,7 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 	return false;
 }
 
-bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred)
+bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred, const FVulkanCapabilityMask& Mask)
 {
 	std::uint32_t Count = 0;
 	if (vkEnumeratePhysicalDevices(Instance, &Count, nullptr) != VK_SUCCESS || Count == 0)
@@ -658,7 +738,7 @@ bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred)
 		VkPhysicalDeviceProperties Properties{};
 		vkGetPhysicalDeviceProperties(Candidate, &Properties);
 
-		if (ApiVersion >= VK_API_VERSION_1_3 && Properties.apiVersion < VK_API_VERSION_1_3)
+		if (Properties.apiVersion < VK_API_VERSION_1_1)
 		{
 			continue;
 		}
@@ -693,7 +773,7 @@ bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred)
 
 	if (Best.Device == VK_NULL_HANDLE)
 	{
-		MAHO_LOG_ERROR("RHI", "no physical device satisfies Vulkan 1.3 Core + {}",
+		MAHO_LOG_ERROR("RHI", "no physical device satisfies Vulkan 1.1+ + {}",
 			bWsiEnabled ? "swapchain present" : "headless compute");
 		return false;
 	}
@@ -703,8 +783,11 @@ bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred)
 	AdapterName    = Best.AdapterName;
 	VendorId       = Best.VendorId;
 	DeviceId       = Best.DeviceId;
+	ApiVersion     = (std::min)(ApiVersion, Best.ApiVersion);
 
-	const std::uint32_t Dedicated = FindDedicatedComputeQueueFamily(PhysicalDevice);
+	const std::uint32_t Dedicated = Mask.bDisableAsyncCompute
+		? UINT32_MAX
+		: FindDedicatedComputeQueueFamily(PhysicalDevice);
 	if (Dedicated != UINT32_MAX)
 	{
 		ComputeFamily          = Dedicated;
@@ -717,13 +800,13 @@ bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred)
 		ComputeFamily          = GraphicsFamily;
 		bDedicatedComputeQueue = false;
 		MAHO_LOG_INFO("RHI",
-			"no compute-only queue family on this device; async compute falls back to the main family {}",
-			GraphicsFamily);
+			"no dedicated async-compute queue active (masked={}); async compute shares main family {}",
+			Mask.bDisableAsyncCompute, GraphicsFamily);
 	}
 	return true;
 }
 
-bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
+bool FVulkanContext::CreateLogicalDevice(const FVulkanCapabilityMask& Mask)
 {
 	const float Priority = 1.0f;
 
@@ -749,67 +832,136 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 	{
 		DeviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 	}
+	if (HardwareSupport.bPortabilitySubset)
+	{
+		// MoltenVK / Vulkan Portability compliance (VUID-VkDeviceCreateInfo-pProperties-04451).
+		DeviceExtensions.push_back("VK_KHR_portability_subset");
+	}
+
+	bUsingCore13DynamicRendering = !Mask.bForceRenderPassFallback
+		&& ApiVersion >= VK_API_VERSION_1_3 && HardwareSupport.bCore13DynamicRendering;
+	bUsingKhrDynamicRendering    = !Mask.bForceRenderPassFallback
+		&& !bUsingCore13DynamicRendering && HardwareSupport.bKhrDynamicRendering;
+
+	bUsingCore13Sync2 = !Mask.bForceLegacySync
+		&& ApiVersion >= VK_API_VERSION_1_3 && HardwareSupport.bCore13Synchronization2;
+	bUsingKhrSync2    = !Mask.bForceLegacySync
+		&& !bUsingCore13Sync2 && HardwareSupport.bKhrSynchronization2;
+
+	const bool bEnableTimeline = !Mask.bDisableTimelineSemaphore && HardwareSupport.bTimelineSemaphore;
+	bUsingCore12Timeline = bEnableTimeline && ApiVersion >= VK_API_VERSION_1_2 && !HardwareSupport.bKhrTimelineSemaphore;
+	bUsingKhrTimeline    = bEnableTimeline && !bUsingCore12Timeline && HardwareSupport.bKhrTimelineSemaphore;
+
+	const bool bEnableBindless = !Mask.bDisableBindless && HardwareSupport.bBindless && ApiVersion >= VK_API_VERSION_1_2;
+	const bool bEnableBDA      = !Mask.bDisableBufferDeviceAddress && HardwareSupport.bBufferDeviceAddress && ApiVersion >= VK_API_VERSION_1_2;
+	const bool bEnableDrawIndirectCount = !Mask.bDisableDrawIndirectCount && HardwareSupport.bDrawIndirectCount && ApiVersion >= VK_API_VERSION_1_2;
 
 	VkPhysicalDeviceVulkan13Features Features13{};
 	Features13.sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-	Features13.dynamicRendering = VK_TRUE;
-	Features13.synchronization2 = VK_TRUE;
+	Features13.dynamicRendering = bUsingCore13DynamicRendering ? VK_TRUE : VK_FALSE;
+	Features13.synchronization2 = bUsingCore13Sync2 ? VK_TRUE : VK_FALSE;
+
+	VkPhysicalDeviceDynamicRenderingFeatures KhrDynFeatures{};
+	KhrDynFeatures.sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+	KhrDynFeatures.dynamicRendering = VK_TRUE;
+
+	VkPhysicalDeviceSynchronization2Features KhrSync2Features{};
+	KhrSync2Features.sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+	KhrSync2Features.synchronization2 = VK_TRUE;
+
+	VkPhysicalDeviceTimelineSemaphoreFeatures KhrTimelineFeatures{};
+	KhrTimelineFeatures.sType             = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+	KhrTimelineFeatures.timelineSemaphore = VK_TRUE;
 
 	VkPhysicalDeviceVulkan12Features Features12{};
 	Features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 
-	void* FeatureChain = &Features13;
-
 	VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT ImageAtomicFeatures{};
 	ImageAtomicFeatures.sType =
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+
+	void*  FeatureChain = nullptr;
+	void** ChainTail    = &FeatureChain;
+	const auto AppendChain = [&ChainTail](auto& Struct)
+	{
+		Struct.pNext = nullptr;
+		*ChainTail   = &Struct;
+		ChainTail    = &Struct.pNext;
+	};
+
+	if (bUsingCore13DynamicRendering || bUsingCore13Sync2)
+	{
+		AppendChain(Features13);
+	}
+	if (bUsingKhrDynamicRendering)
+	{
+		DeviceExtensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+		AppendChain(KhrDynFeatures);
+	}
+	if (bUsingKhrSync2)
+	{
+		DeviceExtensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+		AppendChain(KhrSync2Features);
+	}
+	if (bUsingKhrTimeline)
+	{
+		DeviceExtensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+		AppendChain(KhrTimelineFeatures);
+	}
+
 	const bool bEnableImageInt64Atomics = HardwareSupport.bShaderImageInt64Atomics
-		&& HardwareSupport.bShaderBufferInt64Atomics;
+		&& HardwareSupport.bShaderBufferInt64Atomics && ApiVersion >= VK_API_VERSION_1_2;
 	if (bEnableImageInt64Atomics)
 	{
 		ImageAtomicFeatures.shaderImageInt64Atomics = VK_TRUE;
 		DeviceExtensions.push_back("VK_EXT_shader_image_atomic_int64");
-		Features13.pNext = &ImageAtomicFeatures;
+		AppendChain(ImageAtomicFeatures);
 	}
 
 	bool bNeedFeatures12 = false;
-	if (HardwareSupport.bShaderBufferInt64Atomics)
+	if (ApiVersion >= VK_API_VERSION_1_2)
 	{
-		Features12.shaderBufferInt64Atomics = VK_TRUE;
-		bNeedFeatures12                     = true;
-	}
-	if (HardwareSupport.bDrawIndirectCount)
-	{
-		Features12.drawIndirectCount = VK_TRUE;
-		bNeedFeatures12              = true;
-	}
-	if (HardwareSupport.bTimelineSemaphore)
-	{
-		Features12.timelineSemaphore = VK_TRUE;
-		bNeedFeatures12              = true;
-	}
-	if (EffectiveLevel == ERHIFeatureLevel::HighEnd
-		&& HardwareSupport.bBindless && HardwareSupport.bBufferDeviceAddress)
-	{
-		Features12.descriptorIndexing                           = VK_TRUE;
-		Features12.shaderSampledImageArrayNonUniformIndexing    = VK_TRUE;
-		Features12.runtimeDescriptorArray                       = VK_TRUE;
-		Features12.descriptorBindingPartiallyBound              = VK_TRUE;
-		Features12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
-		Features12.bufferDeviceAddress                          = VK_TRUE;
-		bNeedFeatures12                                         = true;
+		if (HardwareSupport.bShaderBufferInt64Atomics)
+		{
+			Features12.shaderBufferInt64Atomics = VK_TRUE;
+			bNeedFeatures12                     = true;
+		}
+		if (bEnableDrawIndirectCount)
+		{
+			Features12.drawIndirectCount = VK_TRUE;
+			bNeedFeatures12              = true;
+		}
+		if (bUsingCore12Timeline)
+		{
+			Features12.timelineSemaphore = VK_TRUE;
+			bNeedFeatures12              = true;
+		}
+		if (bEnableBindless)
+		{
+			Features12.descriptorIndexing                           = VK_TRUE;
+			Features12.shaderSampledImageArrayNonUniformIndexing    = VK_TRUE;
+			Features12.runtimeDescriptorArray                       = VK_TRUE;
+			Features12.descriptorBindingPartiallyBound              = VK_TRUE;
+			Features12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+			bNeedFeatures12                                         = true;
+		}
+		if (bEnableBDA)
+		{
+			Features12.bufferDeviceAddress = VK_TRUE;
+			bNeedFeatures12                = true;
+		}
 	}
 	if (bNeedFeatures12)
 	{
-		Features12.pNext = &Features13;
-		FeatureChain     = &Features12;
+		AppendChain(Features12);
 	}
 
 	VkPhysicalDeviceFeatures CoreFeatures{};
 	CoreFeatures.samplerAnisotropy = HardwareSupport.bSamplerAnisotropy ? VK_TRUE : VK_FALSE;
 	CoreFeatures.shaderStorageImageExtendedFormats =
 		HardwareSupport.bExtendedStorageImageFormats ? VK_TRUE : VK_FALSE;
-	CoreFeatures.shaderInt64              = HardwareSupport.bShaderBufferInt64Atomics ? VK_TRUE : VK_FALSE;
+	CoreFeatures.shaderInt64              =
+		(HardwareSupport.bShaderBufferInt64Atomics && ApiVersion >= VK_API_VERSION_1_2) ? VK_TRUE : VK_FALSE;
 	CoreFeatures.textureCompressionBC     = HardwareSupport.bTextureCompressionBC ? VK_TRUE : VK_FALSE;
 	CoreFeatures.textureCompressionETC2   = HardwareSupport.bTextureCompressionETC2 ? VK_TRUE : VK_FALSE;
 	CoreFeatures.textureCompressionASTC_LDR = HardwareSupport.bTextureCompressionASTC ? VK_TRUE : VK_FALSE;
@@ -835,10 +987,11 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 	if (Result != VK_SUCCESS)
 	{
 		Device = VK_NULL_HANDLE;
-		MAHO_LOG_ERROR("RHI", "vkCreateDevice failed for tier {}: {}",
-			ToString(EffectiveLevel), VkResultToString(Result));
+		MAHO_LOG_ERROR("RHI", "vkCreateDevice failed: {}", VkResultToString(Result));
 		return false;
 	}
+
+	ResolveDynamicFunctions();
 
 	vkGetDeviceQueue(Device, GraphicsFamily, 0, &GraphicsQueue);
 	if (GraphicsQueue == VK_NULL_HANDLE)
@@ -864,6 +1017,58 @@ bool FVulkanContext::CreateLogicalDevice(ERHIFeatureLevel EffectiveLevel)
 		}
 	}
 	return true;
+}
+
+void FVulkanContext::ResolveDynamicFunctions()
+{
+	DynFns = FVulkanDynamicFunctions{};
+	if (Device == VK_NULL_HANDLE)
+	{
+		return;
+	}
+
+	if (bUsingCore13DynamicRendering)
+	{
+		DynFns.CmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
+			vkGetDeviceProcAddr(Device, "vkCmdBeginRendering"));
+		DynFns.CmdEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(
+			vkGetDeviceProcAddr(Device, "vkCmdEndRendering"));
+	}
+	else if (bUsingKhrDynamicRendering)
+	{
+		DynFns.CmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
+			vkGetDeviceProcAddr(Device, "vkCmdBeginRenderingKHR"));
+		DynFns.CmdEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(
+			vkGetDeviceProcAddr(Device, "vkCmdEndRenderingKHR"));
+	}
+	DynFns.bUseDynamicRendering = (DynFns.CmdBeginRendering != nullptr && DynFns.CmdEndRendering != nullptr);
+
+	if (bUsingCore13Sync2)
+	{
+		DynFns.CmdPipelineBarrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
+			vkGetDeviceProcAddr(Device, "vkCmdPipelineBarrier2"));
+		DynFns.QueueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(
+			vkGetDeviceProcAddr(Device, "vkQueueSubmit2"));
+	}
+	else if (bUsingKhrSync2)
+	{
+		DynFns.CmdPipelineBarrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(
+			vkGetDeviceProcAddr(Device, "vkCmdPipelineBarrier2KHR"));
+		DynFns.QueueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(
+			vkGetDeviceProcAddr(Device, "vkQueueSubmit2KHR"));
+	}
+	DynFns.bUseSync2 = (DynFns.CmdPipelineBarrier2 != nullptr && DynFns.QueueSubmit2 != nullptr);
+
+	if (bUsingCore12Timeline)
+	{
+		DynFns.WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
+			vkGetDeviceProcAddr(Device, "vkWaitSemaphores"));
+	}
+	else if (bUsingKhrTimeline)
+	{
+		DynFns.WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
+			vkGetDeviceProcAddr(Device, "vkWaitSemaphoresKHR"));
+	}
 }
 
 bool FVulkanContext::CreatePipelineCache()
@@ -920,21 +1125,22 @@ bool FVulkanContext::CreateAllocator()
 	return true;
 }
 
-void FVulkanContext::FillCapabilities(ERHIFeatureLevel EffectiveLevel)
+void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 {
 	Caps                                = FRHICapabilities{};
-	Caps.FeatureLevel                   = EffectiveLevel;
-	Caps.bDynamicRendering              = true;
-	Caps.bSynchronization2              = true;
-	Caps.bBindless                      = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bBindless;
-	Caps.bBufferDeviceAddress           = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bBufferDeviceAddress;
-	Caps.bRayTracing                    = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bRayTracing;
-	Caps.bMeshShaders                   = EffectiveLevel == ERHIFeatureLevel::HighEnd && HardwareSupport.bMeshShaders;
+	Caps.ApiVersion                     = ApiVersion;
+	Caps.bDynamicRendering              = DynFns.bUseDynamicRendering;
+	Caps.bUsingRenderPassFallback       = !DynFns.bUseDynamicRendering;
+	Caps.bSynchronization2              = DynFns.bUseSync2;
+	Caps.bBindless                      = !Mask.bDisableBindless && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBindless;
+	Caps.bBufferDeviceAddress           = !Mask.bDisableBufferDeviceAddress && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBufferDeviceAddress;
+	Caps.bRayTracing                    = HardwareSupport.bRayTracing;
+	Caps.bMeshShaders                   = HardwareSupport.bMeshShaders;
 	Caps.bExtendedStorageImageFormats   = HardwareSupport.bExtendedStorageImageFormats;
 	Caps.bMultiDrawIndirect             = HardwareSupport.bMultiDrawIndirect;
-	Caps.bDrawIndirectCount             = HardwareSupport.bDrawIndirectCount;
-	Caps.bShaderBufferInt64Atomics      = HardwareSupport.bShaderBufferInt64Atomics;
-	Caps.bShaderImageInt64Atomics       = HardwareSupport.bShaderImageInt64Atomics;
+	Caps.bDrawIndirectCount             = !Mask.bDisableDrawIndirectCount && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bDrawIndirectCount;
+	Caps.bShaderBufferInt64Atomics      = ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bShaderBufferInt64Atomics;
+	Caps.bShaderImageInt64Atomics       = ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bShaderImageInt64Atomics;
 	Caps.bTextureCompressionBC          = HardwareSupport.bTextureCompressionBC;
 	Caps.bTextureCompressionETC2        = HardwareSupport.bTextureCompressionETC2;
 	Caps.bTextureCompressionASTC        = HardwareSupport.bTextureCompressionASTC;
@@ -944,13 +1150,16 @@ void FVulkanContext::FillCapabilities(ERHIFeatureLevel EffectiveLevel)
 	Caps.MaxColorAttachments            = HardwareSupport.MaxColorAttachments;
 	Caps.SupportedSampleCountsMask      = HardwareSupport.SupportedSampleCountsMask;
 	Caps.bHasDedicatedAsyncComputeQueue = bDedicatedComputeQueue;
-	Caps.bTimelineSemaphore             = HardwareSupport.bTimelineSemaphore;
+	Caps.bTimelineSemaphore             = (bUsingCore12Timeline || bUsingKhrTimeline) && (DynFns.WaitSemaphores != nullptr);
 	Caps.MaxBindlessTextures            = Caps.bBindless ? KMaxBindlessTextures : 0u;
 	Caps.MaxPushConstantBytes           = HardwareSupport.MaxPushConstantBytes;
 	Caps.MaxTextureDimension2D          = HardwareSupport.MaxTextureDimension2D;
+	Caps.bSupportsLazilyAllocatedMemory = HardwareSupport.bLazilyAllocatedMemory;
+	Caps.bSupportsDirectSwapchainRender = true;
+	Caps.bPreferTileBasedRendering      = HardwareSupport.bPreferTileBasedRendering;
 }
 
-bool FVulkanContext::Initialize(bool bHeadlessMode, ERHIFeatureLevel RequestedMaxLevel,
+bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask& CapabilityMask,
 	bool bEnableValidation, const HAL::FNativeWindow* InitialNative, std::size_t InFramesInFlight)
 {
 	if (IsInitialized())
@@ -971,11 +1180,8 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, ERHIFeatureLevel RequestedMa
 	}
 	HardwareSupport = Probe.Support;
 
-	const ERHIFeatureLevel EffectiveLevel = static_cast<ERHIFeatureLevel>(
-		(std::min)(static_cast<std::uint8_t>(RequestedMaxLevel),
-			static_cast<std::uint8_t>(Probe.HardwareLevel)));
-
-	ApiVersion = static_cast<std::uint32_t>(VK_API_VERSION_1_3);
+	ApiVersion = (std::max)(static_cast<std::uint32_t>(VK_API_VERSION_1_1),
+		(std::min)(Probe.ApiVersion, static_cast<std::uint32_t>(VK_API_VERSION_1_3)));
 
 	bool bUseValidation = false;
 #if MAHO_DO_CHECK
@@ -1039,19 +1245,19 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, ERHIFeatureLevel RequestedMa
 		}
 	}
 
-	if (!PickPhysicalDevice(Probe))
+	if (!PickPhysicalDevice(Probe, CapabilityMask))
 	{
 		Shutdown();
 		return false;
 	}
 
 	HardwareSupport = QueryDeviceSupport(PhysicalDevice, ApiVersion);
-	if (!CreateLogicalDevice(EffectiveLevel))
+	if (!CreateLogicalDevice(CapabilityMask))
 	{
 		Shutdown();
 		return false;
 	}
-	FillCapabilities(EffectiveLevel);
+	FillCapabilities(CapabilityMask);
 
 	if (!CreatePipelineCache())
 	{
@@ -1063,15 +1269,15 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, ERHIFeatureLevel RequestedMa
 		return false;
 	}
 
-	MAHO_LOG_INFO("RHI", "device ready: '{}' tier={} api={}.{} wsi={} dynamicRendering={} sync2={} "
-		"bindless={} bda={} raytracing={} meshshaders={} validation={} "
-		"shaderBufferInt64Atomics={} shaderImageInt64Atomics={} textureCompressionBC={} "
-		"dedicatedAsyncCompute={}",
-		AdapterName, ToString(EffectiveLevel),
+	MAHO_LOG_INFO("RHI", "device ready: '{}' api={}.{} wsi={} dynamicRendering={} renderPassFallback={} "
+		"sync2={} timeline={} bindless={} bda={} raytracing={} meshshaders={} validation={} "
+		"lazilyAllocated={} tbdrHint={} dedicatedAsyncCompute={}",
+		AdapterName,
 		VK_API_VERSION_MAJOR(ApiVersion), VK_API_VERSION_MINOR(ApiVersion),
-		bWsiEnabled, Caps.bDynamicRendering, Caps.bSynchronization2, Caps.bBindless,
+		bWsiEnabled, Caps.bDynamicRendering, Caps.bUsingRenderPassFallback,
+		Caps.bSynchronization2, Caps.bTimelineSemaphore, Caps.bBindless,
 		Caps.bBufferDeviceAddress, Caps.bRayTracing, Caps.bMeshShaders, bValidationEnabled,
-		Caps.bShaderBufferInt64Atomics, Caps.bShaderImageInt64Atomics, Caps.bTextureCompressionBC,
+		Caps.bSupportsLazilyAllocatedMemory, Caps.bPreferTileBasedRendering,
 		Caps.bHasDedicatedAsyncComputeQueue);
 	return true;
 }
@@ -1190,6 +1396,13 @@ void FVulkanContext::Shutdown()
 	AdapterName.clear();
 	Caps                   = FRHICapabilities{};
 	HardwareSupport        = FVulkanDeviceSupport{};
+	DynFns                 = FVulkanDynamicFunctions{};
+	bUsingCore13DynamicRendering = false;
+	bUsingKhrDynamicRendering    = false;
+	bUsingCore13Sync2            = false;
+	bUsingKhrSync2               = false;
+	bUsingCore12Timeline         = false;
+	bUsingKhrTimeline            = false;
 }
 
 } // namespace Maho::RHI

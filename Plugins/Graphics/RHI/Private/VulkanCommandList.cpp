@@ -149,7 +149,8 @@ void FVulkanCommandList::TransitionTexture(FRHITextureHandle Texture, ERHITextur
 	}
 
 	RecordImageBarrier(CommandBuffer, Resolved.Image, Resolved.Aspect, OldState, NewState,
-		0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS, bComputeOnlyQueue);
+		0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS, bComputeOnlyQueue,
+		&Context.DynamicFunctions());
 }
 
 void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
@@ -161,6 +162,11 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 
 	std::uint32_t                                              ColorCount = 0;
 	std::array<VkRenderingAttachmentInfo, KMaxColorAttachments> ColorAttachments{};
+	std::array<VkFormat, KMaxColorAttachments>                 ColorFormats{};
+	std::array<VkImageView, KMaxColorAttachments>              ColorViews{};
+	std::array<VkImageView, KMaxColorAttachments>              ResolveViews{};
+	VkSampleCountFlagBits                                      PassSamples = VK_SAMPLE_COUNT_1_BIT;
+	bool                                                       bSamplesSet = false;
 
 	for (const FRHIRenderingColorAttachment& Attachment : Info.ColorAttachments)
 	{
@@ -186,6 +192,14 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 			return;
 		}
 
+		if (!bSamplesSet)
+		{
+			PassSamples = ToVkSampleCount(Resolved.SampleCount);
+			bSamplesSet = true;
+		}
+		ColorFormats[ColorCount] = Resolved.VkFormat;
+		ColorViews[ColorCount]   = AttachView;
+
 		VkRenderingAttachmentInfo& Out = ColorAttachments[ColorCount];
 		Out.sType         = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 		Out.imageView     = AttachView;
@@ -208,9 +222,10 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 					Attachment.ResolveMipLevel, Attachment.ResolveArrayLayer);
 				return;
 			}
-			Out.resolveMode        = VK_RESOLVE_MODE_AVERAGE_BIT;
-			Out.resolveImageView   = ResolveView;
-			Out.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			ResolveViews[ColorCount] = ResolveView;
+			Out.resolveMode          = VK_RESOLVE_MODE_AVERAGE_BIT;
+			Out.resolveImageView     = ResolveView;
+			Out.resolveImageLayout   = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		}
 		if (IsIntegerColorFormat(Resolved.Format))
 		{
@@ -229,6 +244,9 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 
 	bool                      bHasDepth       = false;
 	bool                      bHasStencil     = false;
+	VkFormat                  DepthFormat     = VK_FORMAT_UNDEFINED;
+	VkImageView               DepthAttachView = VK_NULL_HANDLE;
+	bool                      bDepthReadOnly  = false;
 	VkRenderingAttachmentInfo DepthAttachment{};
 	VkRenderingAttachmentInfo StencilAttachment{};
 
@@ -250,7 +268,16 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 			return;
 		}
 
-		const VkImageLayout DepthLayout = Info.DepthAttachment->bReadOnly
+		if (!bSamplesSet)
+		{
+			PassSamples = ToVkSampleCount(Resolved.SampleCount);
+			bSamplesSet = true;
+		}
+		DepthFormat     = Resolved.VkFormat;
+		DepthAttachView = DepthView;
+		bDepthReadOnly  = Info.DepthAttachment->bReadOnly;
+
+		const VkImageLayout DepthLayout = bDepthReadOnly
 			? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
 			: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
@@ -258,7 +285,7 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 		DepthAttachment.imageView     = DepthView;
 		DepthAttachment.imageLayout   = DepthLayout;
 		DepthAttachment.loadOp        = ToVkLoadOp(Info.DepthAttachment->LoadOp);
-		DepthAttachment.storeOp       = Info.DepthAttachment->bReadOnly ? VK_ATTACHMENT_STORE_OP_NONE
+		DepthAttachment.storeOp       = bDepthReadOnly ? VK_ATTACHMENT_STORE_OP_NONE
 			: ToVkStoreOp(Info.DepthAttachment->StoreOp);
 		DepthAttachment.clearValue.depthStencil = VkClearDepthStencilValue{
 			Info.DepthAttachment->ClearDepth, Info.DepthAttachment->ClearStencil };
@@ -270,7 +297,7 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 			StencilAttachment.imageView     = DepthView;
 			StencilAttachment.imageLayout   = DepthLayout;
 			StencilAttachment.loadOp        = ToVkLoadOp(Info.DepthAttachment->StencilLoadOp);
-			StencilAttachment.storeOp       = Info.DepthAttachment->bReadOnly ? VK_ATTACHMENT_STORE_OP_NONE
+			StencilAttachment.storeOp       = bDepthReadOnly ? VK_ATTACHMENT_STORE_OP_NONE
 				: ToVkStoreOp(Info.DepthAttachment->StencilStoreOp);
 			StencilAttachment.clearValue.depthStencil = VkClearDepthStencilValue{
 				Info.DepthAttachment->ClearDepth, Info.DepthAttachment->ClearStencil };
@@ -279,19 +306,93 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 	}
 
 	const VkExtent2D Area{ Info.RenderArea.Width, Info.RenderArea.Height };
+	const FVulkanDynamicFunctions& DynFns = Context.DynamicFunctions();
 
-	// Dynamic Rendering: no render pass, no framebuffer, no attachment objects at all.
-	VkRenderingInfo Rendering{};
-	Rendering.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO;
-	Rendering.renderArea           = VkRect2D{ VkOffset2D{ 0, 0 }, Area };
-	Rendering.layerCount           = 1;
-	Rendering.colorAttachmentCount = ColorCount;
-	Rendering.pColorAttachments    = ColorCount > 0 ? ColorAttachments.data() : nullptr;
-	Rendering.pDepthAttachment     = bHasDepth ? &DepthAttachment : nullptr;
-	Rendering.pStencilAttachment   = bHasStencil ? &StencilAttachment : nullptr;
+	if (DynFns.bUseDynamicRendering && DynFns.CmdBeginRendering != nullptr)
+	{
+		VkRenderingInfo Rendering{};
+		Rendering.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO;
+		Rendering.renderArea           = VkRect2D{ VkOffset2D{ 0, 0 }, Area };
+		Rendering.layerCount           = 1;
+		Rendering.colorAttachmentCount = ColorCount;
+		Rendering.pColorAttachments    = ColorCount > 0 ? ColorAttachments.data() : nullptr;
+		Rendering.pDepthAttachment     = bHasDepth ? &DepthAttachment : nullptr;
+		Rendering.pStencilAttachment   = bHasStencil ? &StencilAttachment : nullptr;
 
-	vkCmdBeginRendering(CommandBuffer, &Rendering);
-	bRendering = true;
+		DynFns.CmdBeginRendering(CommandBuffer, &Rendering);
+		bRendering = true;
+	}
+	else
+	{
+		// Transparent Vulkan 1.1 fallback: cached VkRenderPass + VkFramebuffer.
+		FVulkanRenderPassKey RPKey{};
+		RPKey.ColorCount     = ColorCount;
+		RPKey.DepthFormat    = bHasDepth ? DepthFormat : VK_FORMAT_UNDEFINED;
+		RPKey.DepthLoadOp    = bHasDepth ? DepthAttachment.loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		RPKey.DepthStoreOp   = (bHasDepth && !bDepthReadOnly) ? ToVkStoreOp(Info.DepthAttachment->StoreOp)
+			: VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		RPKey.StencilLoadOp  = bHasStencil ? StencilAttachment.loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		RPKey.StencilStoreOp = (bHasStencil && !bDepthReadOnly) ? ToVkStoreOp(Info.DepthAttachment->StencilStoreOp)
+			: VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		RPKey.Samples        = PassSamples;
+		RPKey.bDepthReadOnly = bDepthReadOnly;
+		RPKey.bHasStencil    = bHasStencil;
+
+		std::array<VkClearValue, KMaxColorAttachments * 2 + 1> ClearValues{};
+		std::uint32_t                                          ClearCount = 0;
+
+		FVulkanFramebufferKey FBKey{};
+		FBKey.Width  = Area.width;
+		FBKey.Height = Area.height;
+
+		for (std::uint32_t I = 0; I < ColorCount; ++I)
+		{
+			RPKey.ColorFormats[I]    = ColorFormats[I];
+			RPKey.ColorLoadOps[I]    = ColorAttachments[I].loadOp;
+			RPKey.ColorStoreOps[I]   = ColorAttachments[I].storeOp;
+			RPKey.ColorHasResolve[I] = (ResolveViews[I] != VK_NULL_HANDLE) ? 1u : 0u;
+			FBKey.Views[FBKey.ViewCount++] = ColorViews[I];
+			ClearValues[ClearCount++]      = ColorAttachments[I].clearValue;
+		}
+		for (std::uint32_t I = 0; I < ColorCount; ++I)
+		{
+			if (ResolveViews[I] != VK_NULL_HANDLE)
+			{
+				FBKey.Views[FBKey.ViewCount++] = ResolveViews[I];
+				ClearValues[ClearCount++]      = VkClearValue{};
+			}
+		}
+		if (bHasDepth)
+		{
+			FBKey.Views[FBKey.ViewCount++] = DepthAttachView;
+			ClearValues[ClearCount++]      = DepthAttachment.clearValue;
+		}
+
+		const VkRenderPass RP = Resources.GetOrCreateRenderPass(RPKey);
+		if (RP == VK_NULL_HANDLE)
+		{
+			MAHO_LOG_ERROR("RHI.CommandList", "BeginRendering fallback failed to obtain VkRenderPass");
+			return;
+		}
+		FBKey.RenderPass = RP;
+		const VkFramebuffer FB = Resources.GetOrCreateFramebuffer(FBKey);
+		if (FB == VK_NULL_HANDLE)
+		{
+			MAHO_LOG_ERROR("RHI.CommandList", "BeginRendering fallback failed to obtain VkFramebuffer");
+			return;
+		}
+
+		VkRenderPassBeginInfo RPBegin{};
+		RPBegin.sType           = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+		RPBegin.renderPass      = RP;
+		RPBegin.framebuffer     = FB;
+		RPBegin.renderArea      = VkRect2D{ VkOffset2D{ 0, 0 }, Area };
+		RPBegin.clearValueCount = ClearCount;
+		RPBegin.pClearValues    = (ClearCount > 0) ? ClearValues.data() : nullptr;
+
+		vkCmdBeginRenderPass(CommandBuffer, &RPBegin, VK_SUBPASS_CONTENTS_INLINE);
+		bRendering = true;
+	}
 
 	if (Area.width > 0 && Area.height > 0)
 	{
@@ -309,7 +410,15 @@ void FVulkanCommandList::EndRendering()
 		return;
 	}
 
-	vkCmdEndRendering(CommandBuffer);
+	const FVulkanDynamicFunctions& DynFns = Context.DynamicFunctions();
+	if (DynFns.bUseDynamicRendering && DynFns.CmdEndRendering != nullptr)
+	{
+		DynFns.CmdEndRendering(CommandBuffer);
+	}
+	else
+	{
+		vkCmdEndRenderPass(CommandBuffer);
+	}
 	bRendering = false;
 }
 
@@ -897,7 +1006,8 @@ void FVulkanCommandList::BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState 
 		return;
 	}
 
-	(void)RecordBufferBarrier(CommandBuffer, Resolved.Buffer, OldState, NewState, bComputeOnlyQueue);
+	(void)RecordBufferBarrier(CommandBuffer, Resolved.Buffer, OldState, NewState, bComputeOnlyQueue,
+		&Context.DynamicFunctions());
 }
 
 void FVulkanCommandList::CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst,
@@ -997,7 +1107,7 @@ void FVulkanCommandList::GenerateMipmaps(FRHITextureHandle Texture, ERHITextureS
 	// live there so the command-list path and the one-shot `IRHI::GenerateTextureMipmaps` path cannot
 	// drift apart.
 	(void)RecordMipmapChain(CommandBuffer, Resolved.Image, Resolved.Aspect, Resolved.Width,
-		Resolved.Height, Resolved.MipLevels, CurrentState, FinalState);
+		Resolved.Height, Resolved.MipLevels, CurrentState, FinalState, &Context.DynamicFunctions());
 }
 
 void FVulkanCommandList::BlitTexture(FRHITextureHandle Src, FRHITextureHandle Dst, bool bLinearFilter)

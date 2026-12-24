@@ -306,7 +306,8 @@ void FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 	State.bActive         = true;
 	State.bBuildError     = false;
 	State.bRecordFailed.store(false, std::memory_order_release);
-	State.PresentSource   = FRDGTextureHandle{};
+	State.PresentSource         = FRDGTextureHandle{};
+	State.DirectSwapchainTarget = FRDGTextureHandle{};
 }
 
 void FRDGBuilder::EndFrame()
@@ -317,6 +318,11 @@ void FRDGBuilder::EndFrame()
 void FRDGBuilder::DiscardOpenFrame()
 {
 	FRDGSlotState& State = Slots[ActiveSlot];
+	if (State.DirectSwapchainTarget.IsValid() && RHI != nullptr)
+	{
+		RHI->ReleaseSwapchainTexture(ActiveSlot);
+		State.DirectSwapchainTarget = FRDGTextureHandle{};
+	}
 	State.Passes.clear();
 	State.bActive = false;
 }
@@ -830,6 +836,15 @@ bool FRDGBuilder::AllocateTransientResources(FRDGSlotState& State,
 		}
 		++OutStats.TransientTextureCount;
 
+		// Mobile TBDR on-chip transient attachments (`ERHITextureUsage::Transient`) are backed by
+		// `LAZILY_ALLOCATED` memory when supported (zero physical DDR footprint) and therefore stay
+		// out of ordinary device-local aliasing heaps.
+		if (HasFlag(Tex.Desc.Usage, ERHITextureUsage::Transient))
+		{
+			PooledTexCandidates.push_back(Idx);
+			continue;
+		}
+
 		const FRHIMemoryRequirements Reqs = RHI->GetTextureMemoryRequirements(Tex.Desc);
 		if (Reqs.SizeBytes > 0 && Reqs.MemoryTypeBits != 0)
 		{
@@ -1272,9 +1287,27 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 		return false;
 	}
 
-	// If PresentSource was set, append a lightweight Present transition pass on the Graphics queue
-	// so PresentSource is guaranteed to be in `TransferSrc` before `SubmitGraphBatches` blits it.
-	if (State.PresentSource.IsValid())
+	// If DirectSwapchainTarget was imported, append a lightweight Present transition pass so the
+	// swapchain image transitions cleanly to `Present` after all passes finish writing to it.
+	// Otherwise, if PresentSource was set, transition it to `TransferSrc` for the present blit.
+	if (State.DirectSwapchainTarget.IsValid())
+	{
+		const FRDGTextureHandle SwapHandle = State.DirectSwapchainTarget;
+		if (!AddPass("RDG.DirectSwapchainPresentTransition",
+			[SwapHandle](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+			{
+				if (!Pass.ReadTexture(SwapHandle, ERHITextureState::Present))
+				{
+					return {};
+				}
+				return [](const FRDGPassContext&) {};
+			},
+			ERDGPassFlags::NeverCull))
+		{
+			return false;
+		}
+	}
+	else if (State.PresentSource.IsValid())
 	{
 		const FRDGTextureHandle PresentHandle = State.PresentSource;
 		if (!AddPass("RDG.PresentTransition",
@@ -1435,8 +1468,9 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 		State.ExecutedTaskHandles[ExecIdx] = TaskHandle;
 	}
 
-	// Resolve PresentSrcTexture RHI handle (now guaranteed allocated even if transient!).
-	const FRHITextureHandle PresentSrcTexture = State.PresentSource.IsValid()
+	// Resolve PresentSrcTexture RHI handle (empty when DirectSwapchainTarget is active).
+	const FRHITextureHandle PresentSrcTexture = (!State.DirectSwapchainTarget.IsValid()
+		&& State.PresentSource.IsValid())
 		? ResolveTexture(StatePtr, State.PresentSource)
 		: FRHITextureHandle{};
 
@@ -1583,6 +1617,11 @@ bool FRDGBuilder::SetPresentSource(FRDGTextureHandle Handle) noexcept
 		Active().PresentSource = {};
 		return true;
 	}
+	if (Active().DirectSwapchainTarget.IsValid())
+	{
+		MAHO_LOG_ERROR("RDG", "SetPresentSource cannot be combined with ImportSwapchainTexture on the same frame");
+		return false;
+	}
 	if (Active().ResolveTextureNode(Handle) == nullptr)
 	{
 		return false;
@@ -1596,9 +1635,73 @@ FRDGTextureHandle FRDGBuilder::GetPresentSource() const noexcept
 	return Active().PresentSource;
 }
 
+FRDGTextureHandle FRDGBuilder::ImportSwapchainTexture()
+{
+	FRDGSlotState& State = Slots[ActiveSlot];
+	if (RHI == nullptr || !State.bActive)
+	{
+		MAHO_LOG_ERROR("RDG", "ImportSwapchainTexture outside an open frame");
+		return {};
+	}
+	if (State.DirectSwapchainTarget.IsValid())
+	{
+		return State.DirectSwapchainTarget;
+	}
+	if (State.PresentSource.IsValid())
+	{
+		MAHO_LOG_ERROR("RDG", "ImportSwapchainTexture cannot be combined with SetPresentSource on the same frame");
+		return {};
+	}
+
+	// Ensure `RDG.BeginFrameSlot` has retired the previous frame on this slot before acquiring
+	// the swapchain image (guarantees `ImageAvailableSemaphores[Slot]` has no pending operations
+	// and avoids racing with `BeginFrameSlot`'s slot-reset housekeeping).
+	if (TaskSystem != nullptr && State.AdmissionHandle.IsValid())
+	{
+		TaskSystem->Wait(State.AdmissionHandle);
+	}
+
+	const FRHITextureHandle SwapRHI = RHI->AcquireSwapchainTexture(ActiveSlot);
+	if (!SwapRHI.IsValid())
+	{
+		return {};
+	}
+
+	const FRHIExtent2D SwapExtent = RHI->GetSwapchainExtent();
+	const ERHIFormat   SwapFormat = RHI->GetSwapchainFormat();
+	FRHITextureDesc SwapDesc{};
+	SwapDesc.Width  = SwapExtent.Width;
+	SwapDesc.Height = SwapExtent.Height;
+	SwapDesc.Format = SwapFormat;
+	SwapDesc.Usage  = ERHITextureUsage::ColorAttachment;
+	SwapDesc.DebugName = "RDG.SwapchainBackbuffer";
+
+	const FRDGTextureHandle Handle = ImportExternalTexture(
+		"RDG.SwapchainBackbuffer", SwapRHI, SwapDesc, ERHITextureState::Undefined);
+	if (!Handle.IsValid())
+	{
+		RHI->ReleaseSwapchainTexture(ActiveSlot);
+		return {};
+	}
+
+	State.DirectSwapchainTarget = Handle;
+	State.Extent                = SwapExtent;
+	return Handle;
+}
+
 FRHIExtent2D FRDGBuilder::GetSwapchainExtent() const noexcept
 {
 	return Active().Extent;
+}
+
+ERHIFormat FRDGBuilder::GetSwapchainFormat() const noexcept
+{
+	return (RHI != nullptr) ? RHI->GetSwapchainFormat() : ERHIFormat::Unknown;
+}
+
+ERHISurfaceTransform FRDGBuilder::GetSwapchainTransform() const noexcept
+{
+	return (RHI != nullptr) ? RHI->GetSwapchainTransform() : ERHISurfaceTransform::Identity;
 }
 
 FRHITextureHandle FRDGBuilder::ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept

@@ -20,6 +20,7 @@
 
 #include <EntryPoint.h>
 #include <Archive/IArchive.h>
+#include <Config/IConfig.h>
 #include <Log/ILog.h>
 #include <Material/IMaterial.h>
 #include <RDG/IRDG.h>
@@ -1583,6 +1584,163 @@ protected:
 			Rhi->DestroyTexture(RtGBuf0);
 			Rhi->DestroyTexture(RtGBuf1);
 			Rhi->DestroyTexture(DepthTex);
+			Rdg->Shutdown();
+			Rhi->ShutdownDevice();
+		}
+
+		// ═══════════════════════════════════════════════════════════════════════════════════════
+		// TEST 7: Material Mechanism running transparently on forced Vulkan 1.1 VkRenderPass +
+		//         Legacy Sync fallback (same Material API, 0 upper-layer changes, 0 Validation Errors)
+		// ═══════════════════════════════════════════════════════════════════════════════════════
+		{
+			auto CVars = GetCVarRegistry();
+			EXPECT(CVars);
+			IConsoleVariable* ForceRP   = CVars->Find("r.RHI.ForceRenderPassFallback");
+			IConsoleVariable* ForceSync = CVars->Find("r.RHI.ForceLegacySync");
+			IConsoleVariable* NoBind    = CVars->Find("r.RHI.DisableBindless");
+			EXPECT(ForceRP != nullptr && ForceSync != nullptr && NoBind != nullptr);
+			ForceRP->SetInt(1);
+			ForceSync->SetInt(1);
+			NoBind->SetInt(1);
+
+			FRHIInitDesc RhiDesc{};
+			RhiDesc.FramesInFlight      = 2;
+			RhiDesc.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
+			EXPECT(Rhi->Initialize(std::move(RhiDesc)));
+			EXPECT(Rhi->GetCapabilities().bUsingRenderPassFallback);
+			EXPECT(!Rhi->GetCapabilities().bDynamicRendering);
+			EXPECT(!Rhi->GetCapabilities().bSynchronization2);
+			EXPECT(!Rhi->GetCapabilities().bBindless);
+			EXPECT(Rdg->Initialize(WorkerPool(), 2));
+
+			FMaterialServiceConfig MatCfg{};
+			MatCfg.FramesInFlight        = 2;
+			MatCfg.bEnableAsyncCompile   = true;
+			MatCfg.bEnableAsyncPsoCreate = false;
+			MatCfg.DdcVirtualDirectory   = "/mem/mat_ddc_fallback";
+			EXPECT(Mat->Initialize(MatCfg));
+
+			EXPECT(Mat->RegisterVertexFactory(&SpriteVF));
+			EXPECT(Mat->RegisterPassTemplate(&SpritePass));
+
+			FRHIBufferDesc UboDesc{};
+			UboDesc.SizeBytes = sizeof(FMaterialGlobalConstants);
+			UboDesc.Usage     = ERHIBufferUsage::Uniform | ERHIBufferUsage::TransferDst;
+			UboDesc.Memory    = ERHIMemoryUsage::CpuToGpu;
+			const FRHIBufferHandle GlobalsUbo = Rhi->CreateBuffer(UboDesc);
+			EXPECT(GlobalsUbo.IsValid());
+
+			FMaterialAsset SpriteAsset{};
+			SpriteAsset.Name         = "M_FallbackSprite";
+			SpriteAsset.Guid         = { 0x3000000000000001ull, 0x4000000000000001ull };
+			SpriteAsset.Domain       = "Sprite2D";
+			SpriteAsset.ShadingModel = "Unlit";
+			SpriteAsset.bTwoSided    = true;
+			SpriteAsset.bDepthTest   = false;
+			SpriteAsset.bDepthWrite  = false;
+			SpriteAsset.UsageTags    = { "Sprite2D" };
+			SpriteAsset.Params       = {
+				{ "Tint", EMaterialParamType::Float4, EMaterialParamSpaceType::Uniform, { 0.30f, 0.70f, 0.90f, 1.0f } },
+			};
+			SpriteAsset.SetCodeBlock("Surface",
+				"vec4 t = PARAM_Tint;\n"
+				"surf.BaseColor = t.rgb;\n"
+				"surf.Opacity   = t.a;\n");
+			const FMaterialHandle MasterH = Mat->RegisterMaterial(SpriteAsset);
+			EXPECT(MasterH.IsValid());
+
+			FMaterialInstanceAsset InstDesc{};
+			InstDesc.Name           = "MI_FallbackSprite";
+			InstDesc.ParentMaterial = MasterH;
+			const FMaterialInstanceHandle InstH = Mat->CreateInstance(InstDesc);
+			EXPECT(InstH.IsValid());
+
+			WaitUntilPermutationReady(*Mat, InstH, "Sprite2D", "Sprite2D.Main", 0u);
+
+			const FMaterialGlobalConstants G = Mat->GetGlobalConstants();
+			EXPECT(Rhi->UploadBuffer(GlobalsUbo, std::as_bytes(std::span(&G, 1u)), 0u));
+
+			FMaterialPipelineTargetDesc UiTarget{};
+			UiTarget.ColorFormat    = ERHIFormat::R8G8B8A8_UNorm;
+			UiTarget.DepthFormat    = ERHIFormat::Unknown;
+			UiTarget.bOverrideDepth = true;
+			UiTarget.bDepthTest     = false;
+			UiTarget.bDepthWrite    = false;
+			const FRHIPipelineHandle Pso = Mat->GetOrFallbackGraphicsPipeline(
+				InstH, "Sprite2D", "Sprite2D.Main", UiTarget);
+			EXPECT(Pso.IsValid());
+
+			FRHITextureDesc RtDesc{};
+			RtDesc.Width  = 32;
+			RtDesc.Height = 32;
+			RtDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
+			RtDesc.Usage  = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
+			const FRHITextureHandle Rt = Rhi->CreateTexture(RtDesc);
+			EXPECT(Rt.IsValid());
+
+			const FFrameAdvance Adv  = TaskSystem().Advance(100);
+			const std::size_t   Slot = Adv.Slot % 2u;
+			Mat->PumpAsyncCompilations(Slot);
+			Mat->FlushDirtyParameters(Slot);
+			const FRHIBufferHandle ParamSsbo = Mat->GetMaterialParamSSBO(Slot);
+			const FTestMaterialPush Push{ Mat->GetInstanceIndex(InstH), {} };
+			const FRHITextureHandle DefWhite = Mat->GetDefaultWhiteTexture();
+			EXPECT(ParamSsbo.IsValid());
+
+			{
+				FRDGFrame Graph = Rdg->BeginFrame(TaskSystem(), Adv);
+				EXPECT(Graph);
+				FRDGTextureHandle Target = Graph->ImportExternalTexture("FallbackMatRT", Rt, RtDesc,
+					ERHITextureState::Undefined);
+				EXPECT(Graph->AddPass("Material.Fallback2D",
+					[Target, Pso, GlobalsUbo, ParamSsbo, DefWhite, Push](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					{
+						EXPECT(Pass.WriteTexture(Target, ERHITextureState::ColorAttachment));
+						return [Target, Pso, GlobalsUbo, ParamSsbo, DefWhite, Push](const FRDGPassContext& Ctx)
+						{
+							FRHIRenderingColorAttachment Att{};
+							Att.Texture    = Ctx.GetRHITexture(Target);
+							Att.LoadOp     = ERHILoadOp::Clear;
+							Att.StoreOp    = ERHIStoreOp::Store;
+							Att.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
+							FRHIRenderingInfo Info{};
+							Info.RenderArea       = { 32, 32 };
+							Info.ColorAttachments = std::span(&Att, 1);
+							Ctx.CommandList.BeginRendering(Info);
+							Ctx.CommandList.BindPipeline(Pso);
+							Ctx.CommandList.BindUniformBuffer(0, GlobalsUbo);
+							Ctx.CommandList.BindStorageBuffer(0, ParamSsbo);
+							for (std::uint32_t T = 0; T < 4u; ++T)
+							{
+								Ctx.CommandList.BindSampledTexture(T, DefWhite);
+							}
+							Ctx.CommandList.PushConstants(Pso, 0, sizeof(Push), &Push);
+							Ctx.CommandList.Draw(3);
+							Ctx.CommandList.EndRendering();
+						};
+					}));
+				EXPECT(Graph.Submit());
+			}
+			TaskSystem().Wait(Rdg->GetLastSubmitTaskHandle());
+			EXPECT(Rdg->LastSubmitSucceeded());
+
+			std::uint32_t W = 0, H = 0;
+			std::vector<std::byte> Pixels;
+			EXPECT(Rhi->ReadbackTexture(Rt, W, H, Pixels, ERHITextureState::ColorAttachment));
+			EXPECT(W == 32 && H == 32);
+			const std::size_t Mid = (16u * 32u + 16u) * 4u;
+			EXPECT(std::to_integer<int>(Pixels[Mid + 0]) > 55 && std::to_integer<int>(Pixels[Mid + 0]) < 105);
+			EXPECT(std::to_integer<int>(Pixels[Mid + 1]) > 155 && std::to_integer<int>(Pixels[Mid + 1]) < 205);
+			EXPECT(std::to_integer<int>(Pixels[Mid + 2]) > 205);
+
+			ForceRP->SetInt(0);
+			ForceSync->SetInt(0);
+			NoBind->SetInt(0);
+			EXPECT(Rhi->GetValidationErrorCount() == 0u);
+
+			Mat->Shutdown();
+			Rhi->DestroyBuffer(GlobalsUbo);
+			Rhi->DestroyTexture(Rt);
 			Rdg->Shutdown();
 			Rhi->ShutdownDevice();
 		}

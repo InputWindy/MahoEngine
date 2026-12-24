@@ -323,6 +323,19 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	{
 		Flags |= VK_IMAGE_USAGE_STORAGE_BIT;
 	}
+	// Vulkan spec VUID-VkImageCreateInfo-usage-00963: TRANSIENT_ATTACHMENT_BIT may only be combined
+	// with attachment usages (COLOR / DEPTH_STENCIL / INPUT). Silently strip it if caller also asked
+	// for Sampled / Transfer / Storage so callers don't trigger a validation error on fallback paths.
+	if ((Bits & static_cast<std::uint32_t>(ERHITextureUsage::Transient)) != 0)
+	{
+		constexpr VkImageUsageFlags KNonTransientMask = VK_IMAGE_USAGE_SAMPLED_BIT
+			| VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+		if ((Flags & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0
+			&& (Flags & KNonTransientMask) == 0)
+		{
+			Flags |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+		}
+	}
 	return Flags;
 }
 
@@ -667,11 +680,64 @@ inline constexpr VkPipelineStageFlags2 KComputeOnlyQueueStages =
 	return (Filtered != 0) ? Filtered : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 }
 
+/// @brief Dispatch table for dynamic-rendering / synchronization2 functions that differ between
+///        Vulkan 1.3 Core, Vulkan 1.1/1.2 KHR extensions, and pure Vulkan 1.1 legacy fallback.
+struct FVulkanDynamicFunctions
+{
+	PFN_vkCmdBeginRendering    CmdBeginRendering    = nullptr;
+	PFN_vkCmdEndRendering      CmdEndRendering      = nullptr;
+	PFN_vkCmdPipelineBarrier2  CmdPipelineBarrier2  = nullptr;
+	PFN_vkQueueSubmit2         QueueSubmit2         = nullptr;
+	PFN_vkWaitSemaphores       WaitSemaphores       = nullptr;
+	bool                       bUseDynamicRendering = false;
+	bool                       bUseSync2            = false;
+};
+
+[[nodiscard]] inline VkPipelineStageFlags ToLegacyPipelineStages(VkPipelineStageFlags2 Stages2) noexcept
+{
+	VkPipelineStageFlags Out = 0;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) != 0)              Out |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) != 0)            Out |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT) != 0)             Out |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) != 0)            Out |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) != 0)          Out |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT) != 0)     Out |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT) != 0)      Out |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) != 0)  Out |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) != 0)           Out |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if ((Stages2 & (VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT
+		| VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)) != 0)
+	{
+		Out |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+	}
+	if ((Stages2 & VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) != 0)           Out |= VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+	if ((Stages2 & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) != 0)             Out |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	return (Out != 0) ? Out : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+}
+
+[[nodiscard]] inline VkAccessFlags ToLegacyAccessFlags(VkAccessFlags2 Access2) noexcept
+{
+	VkAccessFlags Out = 0;
+	if ((Access2 & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) != 0)          Out |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+	if ((Access2 & VK_ACCESS_2_INDEX_READ_BIT) != 0)                     Out |= VK_ACCESS_INDEX_READ_BIT;
+	if ((Access2 & VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT) != 0)          Out |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+	if ((Access2 & VK_ACCESS_2_UNIFORM_READ_BIT) != 0)                   Out |= VK_ACCESS_UNIFORM_READ_BIT;
+	if ((Access2 & VK_ACCESS_2_SHADER_READ_BIT) != 0)                    Out |= VK_ACCESS_SHADER_READ_BIT;
+	if ((Access2 & VK_ACCESS_2_SHADER_WRITE_BIT) != 0)                   Out |= VK_ACCESS_SHADER_WRITE_BIT;
+	if ((Access2 & VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT) != 0)          Out |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+	if ((Access2 & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) != 0)         Out |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	if ((Access2 & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT) != 0)  Out |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+	if ((Access2 & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) != 0) Out |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	if ((Access2 & VK_ACCESS_2_TRANSFER_READ_BIT) != 0)                  Out |= VK_ACCESS_TRANSFER_READ_BIT;
+	if ((Access2 & VK_ACCESS_2_TRANSFER_WRITE_BIT) != 0)                 Out |= VK_ACCESS_TRANSFER_WRITE_BIT;
+	return Out;
+}
+
 inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageAspectFlags Aspect, ERHITextureState OldState, ERHITextureState NewState,
 	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS,
 	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS,
-	bool bComputeOnlyQueue = false)
+	bool bComputeOnlyQueue = false, const FVulkanDynamicFunctions* DynFns = nullptr)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE)
 	{
@@ -680,29 +746,54 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 
 	const FVulkanStateMapping Source      = MapTextureState(OldState);
 	const FVulkanStateMapping Destination = MapTextureState(NewState);
+	const VkPipelineStageFlags2 SrcStage2 = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
+	const VkPipelineStageFlags2 DstStage2 = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
 
-	VkImageMemoryBarrier2 Barrier{};
-	Barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-	Barrier.pNext               = nullptr;
-	Barrier.srcStageMask        = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
-	Barrier.srcAccessMask       = Source.Access2;
-	Barrier.dstStageMask        = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
-	Barrier.dstAccessMask       = Destination.Access2;
-	Barrier.oldLayout           = Source.Layout;
-	Barrier.newLayout           = Destination.Layout;
-	Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	Barrier.image               = Image;
-	Barrier.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount,
+	if (DynFns != nullptr && DynFns->bUseSync2 && DynFns->CmdPipelineBarrier2 != nullptr)
+	{
+		VkImageMemoryBarrier2 Barrier{};
+		Barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		Barrier.pNext               = nullptr;
+		Barrier.srcStageMask        = SrcStage2;
+		Barrier.srcAccessMask       = Source.Access2;
+		Barrier.dstStageMask        = DstStage2;
+		Barrier.dstAccessMask       = Destination.Access2;
+		Barrier.oldLayout           = Source.Layout;
+		Barrier.newLayout           = Destination.Layout;
+		Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		Barrier.image               = Image;
+		Barrier.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount,
+			BaseArrayLayer, LayerCount };
+
+		VkDependencyInfo Dependency{};
+		Dependency.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+		Dependency.pNext                   = nullptr;
+		Dependency.dependencyFlags         = 0;
+		Dependency.imageMemoryBarrierCount = 1;
+		Dependency.pImageMemoryBarriers    = &Barrier;
+		DynFns->CmdPipelineBarrier2(CommandBuffer, &Dependency);
+		return true;
+	}
+
+	// Vulkan 1.0 / 1.1 legacy barrier path (universal across all Android/iOS/Desktop drivers).
+	VkImageMemoryBarrier Legacy{};
+	Legacy.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	Legacy.pNext               = nullptr;
+	Legacy.srcAccessMask       = ToLegacyAccessFlags(Source.Access2);
+	Legacy.dstAccessMask       = ToLegacyAccessFlags(Destination.Access2);
+	Legacy.oldLayout           = Source.Layout;
+	Legacy.newLayout           = Destination.Layout;
+	Legacy.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	Legacy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	Legacy.image               = Image;
+	Legacy.subresourceRange    = VkImageSubresourceRange{ Aspect, BaseMipLevel, LevelCount,
 		BaseArrayLayer, LayerCount };
 
-	VkDependencyInfo Dependency{};
-	Dependency.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-	Dependency.pNext                   = nullptr;
-	Dependency.dependencyFlags         = 0;
-	Dependency.imageMemoryBarrierCount = 1;
-	Dependency.pImageMemoryBarriers    = &Barrier;
-	vkCmdPipelineBarrier2(CommandBuffer, &Dependency);
+	vkCmdPipelineBarrier(CommandBuffer,
+		ToLegacyPipelineStages(SrcStage2),
+		ToLegacyPipelineStages(DstStage2),
+		0, 0, nullptr, 0, nullptr, 1, &Legacy);
 	return true;
 }
 
@@ -718,7 +809,8 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 ///       covering both at once would be a layout mismatch.
 inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageAspectFlags Aspect, std::uint32_t Width, std::uint32_t Height, std::uint32_t MipLevels,
-	ERHITextureState CurrentState, ERHITextureState FinalState)
+	ERHITextureState CurrentState, ERHITextureState FinalState,
+	const FVulkanDynamicFunctions* DynFns = nullptr)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE || Width == 0 || Height == 0)
 	{
@@ -730,7 +822,8 @@ inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 	{
 		if (CurrentState != FinalState)
 		{
-			(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState, FinalState);
+			(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState, FinalState,
+				0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 		}
 		return true;
 	}
@@ -740,12 +833,12 @@ inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 	if (CurrentState != ERHITextureState::TransferDst)
 	{
 		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState,
-			ERHITextureState::TransferDst, 0, 1);
+			ERHITextureState::TransferDst, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 	}
 	for (std::uint32_t Mip = 1; Mip < Levels; ++Mip)
 	{
 		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::Undefined,
-			ERHITextureState::TransferDst, Mip, 1);
+			ERHITextureState::TransferDst, Mip, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 	}
 
 	for (std::uint32_t Mip = 1; Mip < Levels; ++Mip)
@@ -756,7 +849,7 @@ inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 		const std::uint32_t DestHeight   = (std::max)(1u, Height >> Mip);
 
 		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferDst,
-			ERHITextureState::TransferSrc, Mip - 1u, 1);
+			ERHITextureState::TransferSrc, Mip - 1u, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 
 		VkImageBlit Blit{};
 		Blit.srcSubresource = VkImageSubresourceLayers{ Aspect, Mip - 1u, 0, 1 };
@@ -772,12 +865,12 @@ inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
 
 		// mip i-1 is finished: nothing will read it as a transfer source again.
 		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferSrc, FinalState,
-			Mip - 1u, 1);
+			Mip - 1u, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 	}
 
 	// The last level was only ever a destination, and no source read follows it.
 	(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferDst, FinalState,
-		Levels - 1u, 1);
+		Levels - 1u, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 	return true;
 }
 
@@ -812,14 +905,10 @@ inline bool RecordTextureBlit(VkCommandBuffer CommandBuffer, VkImage Source, VkI
 	return true;
 }
 
-/// @brief Records one BUFFER stage/access dependency with Vulkan 1.3 Synchronization2.
-///
-/// The single difference to `RecordImageBarrier` is the struct and the missing layout: a buffer barrier
-/// only orders execution and makes writes visible, which is exactly what an SSBO -> `vkCmdCopyBuffer`
-/// hand-off needs. `Offset == 0 && Size == VK_WHOLE_SIZE` covers the whole buffer, so the caller never
-/// has to pass a size it may not know.
+/// @brief Records one BUFFER stage/access dependency (Synchronization2 or Vulkan 1.1 legacy fallback).
 inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
-	ERHIBufferState OldState, ERHIBufferState NewState, bool bComputeOnlyQueue = false)
+	ERHIBufferState OldState, ERHIBufferState NewState, bool bComputeOnlyQueue = false,
+	const FVulkanDynamicFunctions* DynFns = nullptr)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Buffer == VK_NULL_HANDLE)
 	{
@@ -828,27 +917,49 @@ inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
 
 	const FVulkanBufferStateMapping Source      = MapBufferState(OldState);
 	const FVulkanBufferStateMapping Destination = MapBufferState(NewState);
+	const VkPipelineStageFlags2     SrcStage2   = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
+	const VkPipelineStageFlags2     DstStage2   = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
 
-	VkBufferMemoryBarrier2 Barrier{};
-	Barrier.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-	Barrier.pNext               = nullptr;
-	Barrier.srcStageMask        = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
-	Barrier.srcAccessMask       = Source.Access2;
-	Barrier.dstStageMask        = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
-	Barrier.dstAccessMask       = Destination.Access2;
-	Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	Barrier.buffer              = Buffer;
-	Barrier.offset              = 0;
-	Barrier.size                = VK_WHOLE_SIZE;
+	if (DynFns != nullptr && DynFns->bUseSync2 && DynFns->CmdPipelineBarrier2 != nullptr)
+	{
+		VkBufferMemoryBarrier2 Barrier{};
+		Barrier.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+		Barrier.pNext               = nullptr;
+		Barrier.srcStageMask        = SrcStage2;
+		Barrier.srcAccessMask       = Source.Access2;
+		Barrier.dstStageMask        = DstStage2;
+		Barrier.dstAccessMask       = Destination.Access2;
+		Barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		Barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		Barrier.buffer              = Buffer;
+		Barrier.offset              = 0;
+		Barrier.size                = VK_WHOLE_SIZE;
 
-	VkDependencyInfo Dependency{};
-	Dependency.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-	Dependency.pNext                    = nullptr;
-	Dependency.dependencyFlags          = 0;
-	Dependency.bufferMemoryBarrierCount = 1;
-	Dependency.pBufferMemoryBarriers    = &Barrier;
-	vkCmdPipelineBarrier2(CommandBuffer, &Dependency);
+		VkDependencyInfo Dependency{};
+		Dependency.sType                    = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+		Dependency.pNext                    = nullptr;
+		Dependency.dependencyFlags          = 0;
+		Dependency.bufferMemoryBarrierCount = 1;
+		Dependency.pBufferMemoryBarriers    = &Barrier;
+		DynFns->CmdPipelineBarrier2(CommandBuffer, &Dependency);
+		return true;
+	}
+
+	VkBufferMemoryBarrier Legacy{};
+	Legacy.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+	Legacy.pNext               = nullptr;
+	Legacy.srcAccessMask       = ToLegacyAccessFlags(Source.Access2);
+	Legacy.dstAccessMask       = ToLegacyAccessFlags(Destination.Access2);
+	Legacy.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	Legacy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	Legacy.buffer              = Buffer;
+	Legacy.offset              = 0;
+	Legacy.size                = VK_WHOLE_SIZE;
+
+	vkCmdPipelineBarrier(CommandBuffer,
+		ToLegacyPipelineStages(SrcStage2),
+		ToLegacyPipelineStages(DstStage2),
+		0, 0, nullptr, 1, &Legacy, 0, nullptr);
 	return true;
 }
 

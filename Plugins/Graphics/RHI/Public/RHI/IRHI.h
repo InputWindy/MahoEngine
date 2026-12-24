@@ -61,35 +61,28 @@ static_assert(sizeof(FRHIBufferHandle) == 8 && sizeof(FRHITextureHandle) == 8
 static_assert(std::is_trivially_copyable_v<FRHIBufferHandle> && std::is_trivially_copyable_v<FRHITextureHandle>
 	&& std::is_trivially_copyable_v<FRHIComputePipelineHandle>);
 
-// ── Feature-level tiers, hardware capabilities and native interop ───────────────────────────
+// ── Hardware capabilities and native interop ────────────────────────────────────────────────
 
-/// @brief Hardware rendering capability tier.
-enum class ERHIFeatureLevel : std::uint8_t
+/// @brief Swapchain presentation pre-transform hint (relevant on mobile portrait/landscape rotation).
+enum class ERHISurfaceTransform : std::uint8_t
 {
-	/// @brief Vulkan 1.3 Core baseline: Dynamic Rendering + Synchronization2 + MDI + DrawIndirectCount.
-	Desktop = 0,
-
-	/// @brief Vulkan 1.3 Core + high-end extensions: Bindless / descriptor_indexing + BDA
-	///        (+ optional RayTracing / MeshShaders).
-	HighEnd = 1,
+	Identity  = 0,
+	Rotate90  = 1,
+	Rotate180 = 2,
+	Rotate270 = 3,
 };
 
-[[nodiscard]] constexpr const char* ToString(ERHIFeatureLevel Level) noexcept
-{
-	switch (Level)
-	{
-	case ERHIFeatureLevel::Desktop: return "Desktop";
-	case ERHIFeatureLevel::HighEnd: return "HighEnd";
-	}
-	return "Unknown";
-}
-
 /// @brief Effective device capabilities, resolved once at `IRHI::Initialize`.
+///
+/// RHI reports orthogonal hardware facts and backend execution paths rather than a single 1D tier
+/// ladder. Upper-layer renderers and material cookers query exact capabilities (and/or mask them
+/// via RHI CVars for target-device simulation).
 struct FRHICapabilities
 {
-	ERHIFeatureLevel FeatureLevel                  = ERHIFeatureLevel::Desktop;
-	bool             bDynamicRendering             = false;
-	bool             bSynchronization2             = false;
+	std::uint32_t    ApiVersion                    = 0;     ///< Effective Vulkan API version (VK_MAKE_API_VERSION)
+	bool             bDynamicRendering             = false; ///< True when Core 1.3 or KHR dynamic rendering is active
+	bool             bUsingRenderPassFallback      = false; ///< True when RHI transparently maps BeginRendering to cached VkRenderPass
+	bool             bSynchronization2             = false; ///< True when Core 1.3 or KHR synchronization2 is active
 	bool             bBindless                     = false;
 	bool             bBufferDeviceAddress          = false;
 	bool             bRayTracing                   = false;
@@ -112,6 +105,9 @@ struct FRHICapabilities
 	std::uint32_t    SupportedSampleCountsMask     = 1u; ///< Bitmask of supported sample counts (1, 2, 4, 8)
 	bool             bHasDedicatedAsyncComputeQueue = false;
 	bool             bTimelineSemaphore            = false;
+	bool             bSupportsLazilyAllocatedMemory = false; ///< True when LAZILY_ALLOCATED memory exists (mobile TBDR on-chip transient)
+	bool             bSupportsDirectSwapchainRender = true;  ///< True when swapchain images can be acquired and rendered directly
+	bool             bPreferTileBasedRendering      = false; ///< Heuristic hint (mobile TBDR / Apple / ARM / Qualcomm / PowerVR)
 };
 
 /// @brief Sentinel returned by `IRHI::RegisterBindlessTexture` when registration fails or Bindless is off.
@@ -233,6 +229,11 @@ enum class ERHITextureUsage : std::uint32_t
 	TransferSrc            = 1u << 3,
 	TransferDst            = 1u << 4,
 	Storage                = 1u << 5,
+	/// @brief On-chip transient attachment hint (Vulkan `TRANSIENT_ATTACHMENT` + `LAZILY_ALLOCATED`
+	///        memory when available on TBDR GPUs; silently falls back to device-local elsewhere).
+	///        Valid only when paired with `ColorAttachment` or `DepthStencilAttachment` and no other
+	///        non-attachment usage (`Sampled`/`Storage`/`Transfer*`).
+	Transient              = 1u << 6,
 };
 
 [[nodiscard]] constexpr ERHITextureUsage operator|(ERHITextureUsage Lhs, ERHITextureUsage Rhs) noexcept
@@ -862,6 +863,18 @@ public:
 
 	virtual void             BeginFrameSlot(std::size_t Slot) = 0;
 	virtual IRHICommandList* AcquireCommandList(std::size_t Slot, std::size_t ParallelWorkerSlot) = 0;
+
+	/// @brief Acquires the current swapchain backbuffer image for `Slot` so a pass can render directly
+	///        to it without an extra full-screen present blit (crucial for mobile TBDR & 2D pipelines).
+	/// @return A valid borrowed `FRHITextureHandle` representing the acquired swapchain image for this
+	///         frame (`ColorAttachment` usage, initial state `Undefined`), or an invalid handle if
+	///         headless / minimized / surface lost. The handle is automatically released on submit or
+	///         `ReleaseSwapchainTexture(Slot)` and MUST NOT be passed to `DestroyTexture`.
+	[[nodiscard]] virtual FRHITextureHandle AcquireSwapchainTexture(std::size_t Slot) = 0;
+
+	/// @brief Aborts an acquired swapchain image for `Slot` if the frame is abandoned before submit.
+	virtual void ReleaseSwapchainTexture(std::size_t Slot) = 0;
+
 	virtual bool             SubmitFrameAndPresent(std::size_t Slot,
 		std::span<const FRHICommandListHandle> CommandLists, FRHITextureHandle PresentSrcTexture) = 0;
 
@@ -871,7 +884,7 @@ public:
 	[[nodiscard]] virtual bool                    IsHeadless() const noexcept = 0;
 	[[nodiscard]] virtual ERHIFormat              GetSwapchainFormat() const noexcept = 0;
 	[[nodiscard]] virtual FRHIExtent2D            GetSwapchainExtent() const noexcept = 0;
-	[[nodiscard]] virtual ERHIFeatureLevel        GetFeatureLevel() const noexcept = 0;
+	[[nodiscard]] virtual ERHISurfaceTransform    GetSwapchainTransform() const noexcept = 0;
 	[[nodiscard]] virtual const FRHICapabilities& GetCapabilities() const noexcept = 0;
 	[[nodiscard]] virtual FRHINativeVulkanHandles GetNativeVulkanHandles() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t           GetValidationErrorCount() const noexcept = 0;

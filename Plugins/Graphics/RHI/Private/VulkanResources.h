@@ -124,6 +124,8 @@ struct FVulkanTexture
 	ERHITextureUsage  Usage       = ERHITextureUsage::None;
 	ERHISampleCount   SampleCount = ERHISampleCount::Count1;
 	bool              bAliased    = false;
+	/// @brief True for non-owning swapchain backbuffer wrappers (owned by `FVulkanSwapchain`, never destroyed here).
+	bool              bExternalSwapchain = false;
 
 	/// @brief Depth of a 3D image (`1` for every 2D / 2DArray / cube texture).
 	std::uint32_t     Depth       = 1;
@@ -314,6 +316,90 @@ private:
 	std::vector<std::uint32_t>  FreeIndices;
 };
 
+/// @brief Canonical render-pass signature used by the Vulkan 1.1 `VkRenderPass` fallback cache.
+struct FVulkanRenderPassKey
+{
+	std::uint32_t                                      ColorCount   = 0;
+	std::array<VkFormat, KMaxColorAttachments>         ColorFormats{};
+	std::array<VkAttachmentLoadOp, KMaxColorAttachments>  ColorLoadOps{};
+	std::array<VkAttachmentStoreOp, KMaxColorAttachments> ColorStoreOps{};
+	std::array<std::uint8_t, KMaxColorAttachments>     ColorHasResolve{};
+	VkFormat                                           DepthFormat    = VK_FORMAT_UNDEFINED;
+	VkAttachmentLoadOp                                 DepthLoadOp    = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	VkAttachmentStoreOp                                DepthStoreOp   = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	VkAttachmentLoadOp                                 StencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	VkAttachmentStoreOp                                StencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	VkSampleCountFlagBits                              Samples        = VK_SAMPLE_COUNT_1_BIT;
+	bool                                               bDepthReadOnly = false;
+	bool                                               bHasStencil    = false;
+
+	[[nodiscard]] bool operator==(const FVulkanRenderPassKey&) const noexcept = default;
+};
+
+struct FVulkanRenderPassKeyHash
+{
+	[[nodiscard]] std::size_t operator()(const FVulkanRenderPassKey& K) const noexcept
+	{
+		std::size_t H = 14695981039346656037ull;
+		const auto Mix = [&H](std::uint64_t V) noexcept
+		{
+			H ^= static_cast<std::size_t>(V);
+			H *= 1099511628211ull;
+		};
+		Mix(K.ColorCount);
+		for (std::uint32_t I = 0; I < K.ColorCount; ++I)
+		{
+			Mix(static_cast<std::uint64_t>(K.ColorFormats[I]));
+			Mix(static_cast<std::uint64_t>(K.ColorLoadOps[I]));
+			Mix(static_cast<std::uint64_t>(K.ColorStoreOps[I]));
+			Mix(static_cast<std::uint64_t>(K.ColorHasResolve[I]));
+		}
+		Mix(static_cast<std::uint64_t>(K.DepthFormat));
+		Mix(static_cast<std::uint64_t>(K.DepthLoadOp));
+		Mix(static_cast<std::uint64_t>(K.DepthStoreOp));
+		Mix(static_cast<std::uint64_t>(K.StencilLoadOp));
+		Mix(static_cast<std::uint64_t>(K.StencilStoreOp));
+		Mix(static_cast<std::uint64_t>(K.Samples));
+		Mix(static_cast<std::uint64_t>(K.bDepthReadOnly ? 1u : 0u));
+		Mix(static_cast<std::uint64_t>(K.bHasStencil ? 1u : 0u));
+		return H;
+	}
+};
+
+/// @brief Canonical framebuffer signature keyed on render pass + ordered attachment image views + extent.
+struct FVulkanFramebufferKey
+{
+	VkRenderPass                                            RenderPass = VK_NULL_HANDLE;
+	std::uint32_t                                           Width      = 0;
+	std::uint32_t                                           Height     = 0;
+	std::uint32_t                                           ViewCount  = 0;
+	std::array<VkImageView, KMaxColorAttachments * 2 + 1>   Views{};
+
+	[[nodiscard]] bool operator==(const FVulkanFramebufferKey&) const noexcept = default;
+};
+
+struct FVulkanFramebufferKeyHash
+{
+	[[nodiscard]] std::size_t operator()(const FVulkanFramebufferKey& K) const noexcept
+	{
+		std::size_t H = 14695981039346656037ull;
+		const auto Mix = [&H](std::uint64_t V) noexcept
+		{
+			H ^= static_cast<std::size_t>(V);
+			H *= 1099511628211ull;
+		};
+		Mix(reinterpret_cast<std::uintptr_t>(K.RenderPass));
+		Mix(K.Width);
+		Mix(K.Height);
+		Mix(K.ViewCount);
+		for (std::uint32_t I = 0; I < K.ViewCount; ++I)
+		{
+			Mix(reinterpret_cast<std::uintptr_t>(K.Views[I]));
+		}
+		return H;
+	}
+};
+
 class FVulkanResourceManager
 {
 public:
@@ -338,6 +424,18 @@ public:
 
 	[[nodiscard]] FRHITextureHandle  CreateTexture(const FRHITextureDesc& Desc);
 	[[nodiscard]] bool               DestroyTexture(FRHITextureHandle Handle);
+	/// @brief Registers a non-owning borrowed handle for an acquired swapchain image (direct swapchain render).
+	[[nodiscard]] FRHITextureHandle  RegisterExternalSwapchainTexture(VkImage Image, VkImageView View,
+		VkFormat Format, std::uint32_t Width, std::uint32_t Height);
+	/// @brief Immediately removes a borrowed swapchain handle without destroying its Vulkan image/view.
+	void                             UnregisterExternalSwapchainTexture(FRHITextureHandle Handle);
+	/// @brief Invalidates cached framebuffers referencing `View` (called before a swapchain or texture view dies).
+	void                             InvalidateFramebuffersForView(VkImageView View);
+
+	// ── Vulkan 1.1 VkRenderPass / VkFramebuffer transparent fallback cache ──────────────────
+
+	[[nodiscard]] VkRenderPass       GetOrCreateRenderPass(const FVulkanRenderPassKey& Key) const;
+	[[nodiscard]] VkFramebuffer      GetOrCreateFramebuffer(const FVulkanFramebufferKey& Key) const;
 	[[nodiscard]] bool               UploadTexture(FRHITextureHandle Handle,
 		std::span<const std::byte> PixelData, const FRHITextureCopyRegion& Region,
 		ERHITextureState FinalState);
@@ -529,6 +627,12 @@ private:
 	/// simply had no cell for — without pre-creating the 5^4 = 625 combinations nobody uses.
 	mutable std::mutex                                          SetLayoutMutex;
 	mutable std::unordered_map<std::uint64_t, VkDescriptorSetLayout> SetLayouts;
+
+	mutable std::mutex RenderPassCacheMutex;
+	mutable std::unordered_map<FVulkanRenderPassKey, VkRenderPass, FVulkanRenderPassKeyHash> RenderPassCache;
+
+	mutable std::mutex FramebufferCacheMutex;
+	mutable std::unordered_map<FVulkanFramebufferKey, VkFramebuffer, FVulkanFramebufferKeyHash> FramebufferCache;
 
 	/// @brief The built-in samplers, in `ERHISamplerType` order (the two anisotropic states included).
 	std::array<VkSampler, 6> Samplers{};

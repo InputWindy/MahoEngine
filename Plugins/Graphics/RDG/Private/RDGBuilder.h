@@ -188,6 +188,7 @@ struct FRDGSlotState
 	bool          bBuildError = false;
 	std::atomic<bool> bRecordFailed{ false };
 	FRDGTextureHandle PresentSource{};
+	FRDGTextureHandle DirectSwapchainTarget{};
 
 	[[nodiscard]] FRDGTextureNode* ResolveTextureNode(FRDGTextureHandle Handle) noexcept
 	{
@@ -270,10 +271,13 @@ public:
 		ERHIBufferState InitialState = ERHIBufferState::ShaderRead) override;
 	[[nodiscard]] std::uint64_t GetBufferSize(FRDGBufferHandle Handle) const noexcept override;
 
-	bool                            SetPresentSource(FRDGTextureHandle Handle) noexcept override;
-	[[nodiscard]] FRDGTextureHandle GetPresentSource() const noexcept override;
-	[[nodiscard]] FRHIExtent2D      GetSwapchainExtent() const noexcept override;
-	[[nodiscard]] bool              HasBuildError() const noexcept override { return Active().bBuildError; }
+	bool                               SetPresentSource(FRDGTextureHandle Handle) noexcept override;
+	[[nodiscard]] FRDGTextureHandle    GetPresentSource() const noexcept override;
+	[[nodiscard]] FRDGTextureHandle    ImportSwapchainTexture() override;
+	[[nodiscard]] FRHIExtent2D         GetSwapchainExtent() const noexcept override;
+	[[nodiscard]] ERHIFormat           GetSwapchainFormat() const noexcept override;
+	[[nodiscard]] ERHISurfaceTransform GetSwapchainTransform() const noexcept override;
+	[[nodiscard]] bool                 HasBuildError() const noexcept override { return Active().bBuildError; }
 
 	// ── Internal accessors ─────────────────────────────────────────────────────────────────
 

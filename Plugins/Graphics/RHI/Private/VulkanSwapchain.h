@@ -50,9 +50,11 @@ public:
 	[[nodiscard]] bool         IsMinimized() const noexcept { return bMinimized; }
 	[[nodiscard]] VkFormat     GetFormat() const noexcept { return Format; }
 	[[nodiscard]] VkExtent2D   GetExtent() const noexcept { return Extent; }
+	[[nodiscard]] ERHISurfaceTransform GetPreTransform() const noexcept { return PreTransform; }
 	[[nodiscard]] int          GetVSync() const noexcept { return ActiveVSync; }
 	[[nodiscard]] std::size_t  GetImageCount() const noexcept { return Images.size(); }
 	[[nodiscard]] VkImage      GetImage(std::uint32_t Index) const;
+	[[nodiscard]] VkImageView  GetImageView(std::uint32_t Index) const;
 	[[nodiscard]] VkSemaphore  GetRenderFinishedSemaphore(std::uint32_t Index) const;
 
 private:
@@ -67,6 +69,7 @@ private:
 	VkFormat       Format        = VK_FORMAT_UNDEFINED;
 	VkColorSpaceKHR ColorSpace   = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 	VkExtent2D     Extent{ 0, 0 };
+	ERHISurfaceTransform PreTransform = ERHISurfaceTransform::Identity;
 	int            ActiveVSync   = 1;
 	bool           bMinimized    = false;
 

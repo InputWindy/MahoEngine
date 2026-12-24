@@ -509,14 +509,13 @@ FMaterialHash128 ComputeStaticSwitchHash(
 	return H.Finalize128();
 }
 
-FMaterialHash128 ComputeEnvironmentHash(std::uint32_t FeatureLevel, bool bBindless)
+FMaterialHash128 ComputeEnvironmentHash(std::uint32_t ShaderCapabilityMask)
 {
 	FMaterialHasher H;
-	H.AppendText("MahoMaterialEnvV2");
+	H.AppendText("MahoMaterialEnvV3");
 	H.AppendU32(KMaterialCompilerVersion);
 	H.AppendU32(KMaterialCoordinateConvention);
-	H.AppendU32(FeatureLevel);
-	H.AppendBool(bBindless);
+	H.AppendU32(ShaderCapabilityMask);
 	return H.Finalize128();
 }
 

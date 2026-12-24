@@ -6,8 +6,9 @@
 /// @note PRIVATE to `RHI.dll`. A bucket is touched by exactly one worker thread at a time, so the whole
 ///       recording hot path takes no lock at all; the only synchronization is the per-slot GPU fence
 ///       that `BeginFrameSlot` waits on before resetting the pools.
-/// @note `BeginRendering` / `EndRendering` always use Dynamic Rendering (`vkCmdBeginRendering` /
-///       `vkCmdEndRendering`): there is no cached `VkRenderPass` / `VkFramebuffer` path.
+/// @note `BeginRendering` / `EndRendering` automatically use Vulkan 1.3 Core or KHR Dynamic Rendering
+///       when available, and transparently fall back to cached `VkRenderPass` + `VkFramebuffer` objects
+///       on Vulkan 1.1 mobile devices (or when `r.RHI.ForceRenderPassFallback=1`).
 #pragma once
 
 #include "VulkanResources.h"

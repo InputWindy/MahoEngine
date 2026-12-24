@@ -39,43 +39,17 @@ namespace Maho::RHI
 namespace
 {
 
-constexpr const char* KVSyncCVar        = "r.VSync";
-constexpr const char* KFeatureLevelCVar = "r.RHI.MaxFeatureLevel";
+constexpr const char* KVSyncCVar                     = "r.VSync";
+constexpr const char* KForceRenderPassFallbackCVar   = "r.RHI.ForceRenderPassFallback";
+constexpr const char* KForceLegacySyncCVar           = "r.RHI.ForceLegacySync";
+constexpr const char* KDisableBindlessCVar           = "r.RHI.DisableBindless";
+constexpr const char* KDisableBDACVar                = "r.RHI.DisableBufferDeviceAddress";
+constexpr const char* KDisableAsyncComputeCVar       = "r.RHI.DisableAsyncCompute";
+constexpr const char* KDisableDrawIndirectCountCVar  = "r.RHI.DisableDrawIndirectCount";
+constexpr const char* KDisableTimelineSemaphoreCVar  = "r.RHI.DisableTimelineSemaphore";
 #if MAHO_DO_CHECK
-constexpr const char* KValidationCVar   = "r.RHI.Validation";
+constexpr const char* KValidationCVar                = "r.RHI.Validation";
 #endif
-
-[[nodiscard]] bool EqualsIgnoreCase(std::string_view Lhs, std::string_view Rhs) noexcept
-{
-	if (Lhs.size() != Rhs.size())
-	{
-		return false;
-	}
-	for (std::size_t Index = 0; Index < Lhs.size(); ++Index)
-	{
-		const auto Left  = static_cast<unsigned char>(Lhs[Index]);
-		const auto Right = static_cast<unsigned char>(Rhs[Index]);
-		if (std::tolower(Left) != std::tolower(Right))
-		{
-			return false;
-		}
-	}
-	return true;
-}
-
-[[nodiscard]] ERHIFeatureLevel ParseFeatureLevel(std::string_view Text,
-	ERHIFeatureLevel Fallback) noexcept
-{
-	if (EqualsIgnoreCase(Text, "Desktop"))
-	{
-		return ERHIFeatureLevel::Desktop;
-	}
-	if (EqualsIgnoreCase(Text, "HighEnd") || EqualsIgnoreCase(Text, "High-End"))
-	{
-		return ERHIFeatureLevel::HighEnd;
-	}
-	return Fallback;
-}
 
 class FVulkanRHIModule final : public IModule, public IRHI
 {
@@ -142,9 +116,11 @@ public:
 
 	// ── IRHI frame execution ─────────────────────────────────────────────────────────────
 
-	void             BeginFrameSlot(std::size_t Slot) override;
-	IRHICommandList* AcquireCommandList(std::size_t Slot, std::size_t ParallelWorkerSlot) override;
-	bool             SubmitFrameAndPresent(std::size_t Slot,
+	void              BeginFrameSlot(std::size_t Slot) override;
+	IRHICommandList*  AcquireCommandList(std::size_t Slot, std::size_t ParallelWorkerSlot) override;
+	FRHITextureHandle AcquireSwapchainTexture(std::size_t Slot) override;
+	void              ReleaseSwapchainTexture(std::size_t Slot) override;
+	bool              SubmitFrameAndPresent(std::size_t Slot,
 		std::span<const FRHICommandListHandle> CommandLists, FRHITextureHandle PresentSrcTexture) override;
 
 	// ── IRHI read-only state ─────────────────────────────────────────────────────────────
@@ -153,10 +129,7 @@ public:
 	[[nodiscard]] bool          IsHeadless() const noexcept override { return bHeadless.load(std::memory_order_acquire); }
 	[[nodiscard]] ERHIFormat    GetSwapchainFormat() const noexcept override;
 	[[nodiscard]] FRHIExtent2D  GetSwapchainExtent() const noexcept override;
-	[[nodiscard]] ERHIFeatureLevel GetFeatureLevel() const noexcept override
-	{
-		return Context.Capabilities().FeatureLevel;
-	}
+	[[nodiscard]] ERHISurfaceTransform GetSwapchainTransform() const noexcept override;
 	[[nodiscard]] const FRHICapabilities& GetCapabilities() const noexcept override
 	{
 		return Context.Capabilities();
@@ -246,12 +219,16 @@ private:
 	}
 
 	[[nodiscard]] bool InitializeOnServer(std::size_t InFramesInFlight,
-		std::size_t ParallelWorkerSlots, ERHIFeatureLevel RequestedLevel, bool bEnableValidation,
+		std::size_t ParallelWorkerSlots, const FVulkanCapabilityMask& CapabilityMask, bool bEnableValidation,
 		HAL::FWindowSurface&& InSurface);
 	void ShutdownOnServer();
 
 	// Presentation surface management (RHI server thread only)
 	void DetachSurfaceOnServer();
+	void InvalidateSwapchainFramebuffersOnServer();
+	void ClearAcquiredSwapchainOnServer(std::size_t Slot);
+	void ClearAllAcquiredSwapchainsOnServer();
+	[[nodiscard]] FRHITextureHandle AcquireSwapchainTextureOnServer(std::size_t Slot);
 	[[nodiscard]] bool AttachSurfaceOnServer(HAL::FWindowSurface&& NewSurface);
 	[[nodiscard]] bool SyncPresentationSurfaceOnServer(int VSync, bool bAllowSwapchainCreate);
 	void ScheduleSurfaceWatchOnServer();
@@ -268,15 +245,16 @@ private:
 		const std::vector<VkCommandBuffer>& CommandBuffers);
 	void RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIndex,
 		FRHITextureHandle PresentSrcTexture);
+	void RecordDirectSwapchainPresentBarrier(std::size_t Slot, std::uint32_t ImageIndex);
 
 	[[nodiscard]] bool CreateTimestampQueryPools();
 	void               DestroyTimestampQueryPools();
 	void               CaptureTimestamps(std::size_t Slot, std::uint32_t UsedQueries);
 
-	[[nodiscard]] ERHIFeatureLevel ResolveRequestedFeatureLevel() const;
-	[[nodiscard]] bool             ReadValidationRequest() const;
-	[[nodiscard]] int              ReadVSyncRequest() const;
-	void                           PublishSwapchainState();
+	[[nodiscard]] FVulkanCapabilityMask ReadCapabilityMask() const;
+	[[nodiscard]] bool                  ReadValidationRequest() const;
+	[[nodiscard]] int                   ReadVSyncRequest() const;
+	void                                PublishSwapchainState();
 
 	void AdvanceSubmittedEpoch(std::size_t Slot) noexcept;
 	void PublishSlotCompletion(std::size_t Slot) noexcept;
@@ -325,6 +303,15 @@ private:
 	std::atomic<int>           CachedSwapchainFormat{ static_cast<int>(ERHIFormat::Unknown) };
 	std::atomic<std::uint32_t> CachedSwapchainWidth{ 0 };
 	std::atomic<std::uint32_t> CachedSwapchainHeight{ 0 };
+	std::atomic<int>           CachedSwapchainTransform{ static_cast<int>(ERHISurfaceTransform::Identity) };
+
+	struct FAcquiredSwapchainSlot
+	{
+		bool              bAcquired  = false;
+		std::uint32_t     ImageIndex = 0;
+		FRHITextureHandle Handle{};
+	};
+	std::array<FAcquiredSwapchainSlot, KMaxFramesInFlight> AcquiredSwapchainSlots{};
 
 	std::vector<VkFence>         InFlightFences;
 	std::vector<VkSemaphore>     ImageAvailableSemaphores;
@@ -370,8 +357,22 @@ bool FVulkanRHIModule::Startup(FModuleContext& ModuleContext)
 	{
 		(void)CVars->RegisterInt(KVSyncCVar, 1,
 			"0 = mailbox/immediate present (no vsync), 1 = FIFO vsync.", ECVarFlags::Shipping);
-		(void)CVars->RegisterString(KFeatureLevelCVar, "HighEnd",
-			"Highest allowed RHI feature level: Desktop | HighEnd.", ECVarFlags::Shipping);
+		(void)CVars->RegisterInt(KForceRenderPassFallbackCVar, 0,
+			"1 = force cached VkRenderPass/VkFramebuffer fallback instead of Dynamic Rendering.",
+			ECVarFlags::Shipping);
+		(void)CVars->RegisterInt(KForceLegacySyncCVar, 0,
+			"1 = force Vulkan 1.1 legacy pipeline barriers & queue submit instead of Synchronization2.",
+			ECVarFlags::Shipping);
+		(void)CVars->RegisterInt(KDisableBindlessCVar, 0,
+			"1 = mask out Set 1 Bindless descriptor indexing capability.", ECVarFlags::Shipping);
+		(void)CVars->RegisterInt(KDisableBDACVar, 0,
+			"1 = mask out Buffer Device Address capability.", ECVarFlags::Shipping);
+		(void)CVars->RegisterInt(KDisableAsyncComputeCVar, 0,
+			"1 = mask out dedicated AsyncCompute queue family.", ECVarFlags::Shipping);
+		(void)CVars->RegisterInt(KDisableDrawIndirectCountCVar, 0,
+			"1 = mask out DrawIndirectCount capability.", ECVarFlags::Shipping);
+		(void)CVars->RegisterInt(KDisableTimelineSemaphoreCVar, 0,
+			"1 = mask out Timeline Semaphore capability.", ECVarFlags::Shipping);
 #if MAHO_DO_CHECK
 		(void)CVars->RegisterInt(KValidationCVar, 1,
 			"1 = enable the Vulkan validation layer (Development only; Shipping never loads it).",
@@ -392,7 +393,7 @@ bool FVulkanRHIModule::Startup(FModuleContext& ModuleContext)
 		return false;
 	}
 
-	MAHO_LOG_INFO("RHI", "Vulkan 1.3 Core RHI plugin ready (dedicated 'RHI' submission thread)");
+	MAHO_LOG_INFO("RHI", "Vulkan 1.1+ RHI plugin ready (dedicated 'RHI' submission thread)");
 	return true;
 }
 
@@ -470,22 +471,34 @@ void FVulkanRHIModule::Shutdown(FModuleContext& ModuleContext)
 	}
 
 	Services = nullptr;
-	MAHO_LOG_INFO("RHI", "Vulkan 1.3 Core RHI plugin shut down");
+	MAHO_LOG_INFO("RHI", "Vulkan 1.1+ RHI plugin shut down");
 }
 
 // ── CVar queries ───────────────────────────────────────────────────────────────────────────
 
-ERHIFeatureLevel FVulkanRHIModule::ResolveRequestedFeatureLevel() const
+FVulkanCapabilityMask FVulkanRHIModule::ReadCapabilityMask() const
 {
+	FVulkanCapabilityMask Mask{};
 	const FServiceRegistry& Registry = Services ? *Services : GetServiceRegistry();
 	if (auto CVars = GetCVarRegistry(Registry))
 	{
-		if (IConsoleVariable* Variable = CVars->Find(KFeatureLevelCVar))
+		const auto ReadFlag = [&CVars](const char* Name) -> bool
 		{
-			return ParseFeatureLevel(Variable->GetString(), ERHIFeatureLevel::HighEnd);
-		}
+			if (IConsoleVariable* Var = CVars->Find(Name))
+			{
+				return Var->GetInt() != 0;
+			}
+			return false;
+		};
+		Mask.bForceRenderPassFallback    = ReadFlag(KForceRenderPassFallbackCVar);
+		Mask.bForceLegacySync            = ReadFlag(KForceLegacySyncCVar);
+		Mask.bDisableBindless            = ReadFlag(KDisableBindlessCVar);
+		Mask.bDisableBufferDeviceAddress = ReadFlag(KDisableBDACVar);
+		Mask.bDisableAsyncCompute        = ReadFlag(KDisableAsyncComputeCVar);
+		Mask.bDisableDrawIndirectCount   = ReadFlag(KDisableDrawIndirectCountCVar);
+		Mask.bDisableTimelineSemaphore   = ReadFlag(KDisableTimelineSemaphoreCVar);
 	}
-	return ERHIFeatureLevel::HighEnd;
+	return Mask;
 }
 
 bool FVulkanRHIModule::ReadValidationRequest() const
@@ -520,6 +533,41 @@ int FVulkanRHIModule::ReadVSyncRequest() const
 
 // ── Presentation surface lifecycle (RHI server thread only) ───────────────────────────────
 
+void FVulkanRHIModule::InvalidateSwapchainFramebuffersOnServer()
+{
+	const std::size_t Count = Swapchain.GetImageCount();
+	for (std::size_t I = 0; I < Count; ++I)
+	{
+		const VkImageView View = Swapchain.GetImageView(static_cast<std::uint32_t>(I));
+		if (View != VK_NULL_HANDLE)
+		{
+			Resources.InvalidateFramebuffersForView(View);
+		}
+	}
+}
+
+void FVulkanRHIModule::ClearAcquiredSwapchainOnServer(std::size_t Slot)
+{
+	if (Slot >= AcquiredSwapchainSlots.size())
+	{
+		return;
+	}
+	FAcquiredSwapchainSlot& Entry = AcquiredSwapchainSlots[Slot];
+	if (Entry.Handle.IsValid())
+	{
+		Resources.UnregisterExternalSwapchainTexture(Entry.Handle);
+	}
+	Entry = FAcquiredSwapchainSlot{};
+}
+
+void FVulkanRHIModule::ClearAllAcquiredSwapchainsOnServer()
+{
+	for (std::size_t Slot = 0; Slot < AcquiredSwapchainSlots.size(); ++Slot)
+	{
+		ClearAcquiredSwapchainOnServer(Slot);
+	}
+}
+
 void FVulkanRHIModule::DetachSurfaceOnServer()
 {
 	++SurfaceWatchEpoch;
@@ -527,6 +575,8 @@ void FVulkanRHIModule::DetachSurfaceOnServer()
 	{
 		Context.WaitDeviceIdle();
 	}
+	ClearAllAcquiredSwapchainsOnServer();
+	InvalidateSwapchainFramebuffersOnServer();
 	Swapchain.Shutdown();
 	Context.DestroySurface();
 	ActiveSurface.Reset();
@@ -684,6 +734,8 @@ bool FVulkanRHIModule::SyncPresentationSurfaceOnServer(int VSync, bool bAllowSwa
 		if (Swapchain.IsValid())
 		{
 			Context.WaitDeviceIdle();
+			ClearAllAcquiredSwapchainsOnServer();
+			InvalidateSwapchainFramebuffersOnServer();
 			(void)Swapchain.Recreate(0, 0, VSync);
 			PublishSwapchainState();
 		}
@@ -701,6 +753,8 @@ bool FVulkanRHIModule::SyncPresentationSurfaceOnServer(int VSync, bool bAllowSwa
 		else if (Swapchain.IsValid())
 		{
 			Context.WaitDeviceIdle();
+			ClearAllAcquiredSwapchainsOnServer();
+			InvalidateSwapchainFramebuffersOnServer();
 			(void)Swapchain.Recreate(0, 0, VSync);
 			PublishSwapchainState();
 		}
@@ -711,6 +765,8 @@ bool FVulkanRHIModule::SyncPresentationSurfaceOnServer(int VSync, bool bAllowSwa
 	if (Context.GetSurface() == VK_NULL_HANDLE || bGenerationChanged)
 	{
 		Context.WaitDeviceIdle();
+		ClearAllAcquiredSwapchainsOnServer();
+		InvalidateSwapchainFramebuffersOnServer();
 		Swapchain.Shutdown();
 		if (!Context.CreateSurfaceFromNative(Native))
 		{
@@ -765,30 +821,29 @@ bool FVulkanRHIModule::Initialize(FRHIInitDesc&& Desc)
 		return false;
 	}
 
-	const ERHIFeatureLevel RequestedLevel    = ResolveRequestedFeatureLevel();
-	const bool             bEnableValidation = ReadValidationRequest();
+	const FVulkanCapabilityMask CapabilityMask    = ReadCapabilityMask();
+	const bool                  bEnableValidation = ReadValidationRequest();
 
 	const bool bOk = Server.Invoke([this,
 		InFramesInFlight = Desc.FramesInFlight,
 		InWorkerSlots    = Desc.ParallelWorkerSlots,
-		RequestedLevel,
+		CapabilityMask,
 		bEnableValidation,
 		Surface          = std::move(Desc.Surface)]() mutable -> bool
 	{
-		return InitializeOnServer(InFramesInFlight, InWorkerSlots, RequestedLevel,
+		return InitializeOnServer(InFramesInFlight, InWorkerSlots, CapabilityMask,
 			bEnableValidation, std::move(Surface));
 	});
 
 	if (!bOk)
 	{
-		MAHO_LOG_ERROR("RHI", "device initialization failed (requested tier {})",
-			ToString(RequestedLevel));
+		MAHO_LOG_ERROR("RHI", "device initialization failed");
 	}
 	return bOk;
 }
 
 bool FVulkanRHIModule::InitializeOnServer(std::size_t InFramesInFlight,
-	std::size_t ParallelWorkerSlots, ERHIFeatureLevel RequestedLevel, bool bEnableValidation,
+	std::size_t ParallelWorkerSlots, const FVulkanCapabilityMask& CapabilityMask, bool bEnableValidation,
 	HAL::FWindowSurface&& InSurface)
 {
 	if (bInitialized.load(std::memory_order_acquire))
@@ -822,7 +877,7 @@ bool FVulkanRHIModule::InitializeOnServer(std::size_t InFramesInFlight,
 		}
 	}
 
-	if (!Context.Initialize(bHeadlessMode, RequestedLevel, bEnableValidation,
+	if (!Context.Initialize(bHeadlessMode, CapabilityMask, bEnableValidation,
 			bHasInitialNative ? &InitialNative : nullptr, FramesInFlight))
 	{
 		InSurface.Reset();
@@ -1650,6 +1705,8 @@ void FVulkanRHIModule::ShutdownOnServer()
 	Context.WaitDeviceIdle();
 	PublishAllEpochsComplete();
 
+	ClearAllAcquiredSwapchainsOnServer();
+	InvalidateSwapchainFramebuffersOnServer();
 	DestroyAsyncComputeObjects();
 	CommandLists.Shutdown();
 	Resources.Shutdown();
@@ -1738,6 +1795,8 @@ bool FVulkanRHIModule::Resize(std::uint32_t Width, std::uint32_t Height)
 		if (!State.CanPresent())
 		{
 			Context.WaitDeviceIdle();
+			ClearAllAcquiredSwapchainsOnServer();
+			InvalidateSwapchainFramebuffersOnServer();
 			const bool bOk = Swapchain.Recreate(0, 0, VSync);
 			PublishSwapchainState();
 			return bOk;
@@ -1757,6 +1816,8 @@ bool FVulkanRHIModule::Resize(std::uint32_t Width, std::uint32_t Height)
 		PendingHeight.store(Height, std::memory_order_release);
 
 		Context.WaitDeviceIdle();
+		ClearAllAcquiredSwapchainsOnServer();
+		InvalidateSwapchainFramebuffersOnServer();
 		const bool bOk = Swapchain.Recreate(Width, Height, VSync);
 		bResizeRequested.store(!bOk, std::memory_order_release);
 		PublishSwapchainState();
@@ -1983,17 +2044,18 @@ void FVulkanRHIModule::BeginFrameSlot(std::size_t Slot)
 			(void)vkWaitForFences(Device, 1, &InFlightFences[Slot], VK_TRUE, UINT64_MAX);
 		}
 		if (Slot < KMaxFramesInFlight && GraphTimelineSemaphore != VK_NULL_HANDLE
-			&& SlotAsyncTimelineValue[Slot] > 0)
+			&& SlotAsyncTimelineValue[Slot] > 0 && Context.DynamicFunctions().WaitSemaphores != nullptr)
 		{
 			VkSemaphoreWaitInfo WaitInfo{};
 			WaitInfo.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
 			WaitInfo.semaphoreCount = 1;
 			WaitInfo.pSemaphores    = &GraphTimelineSemaphore;
 			WaitInfo.pValues        = &SlotAsyncTimelineValue[Slot];
-			(void)vkWaitSemaphores(Device, &WaitInfo, UINT64_MAX);
+			(void)Context.DynamicFunctions().WaitSemaphores(Device, &WaitInfo, UINT64_MAX);
 			SlotAsyncTimelineValue[Slot] = 0;
 		}
 
+		ClearAcquiredSwapchainOnServer(Slot);
 		PublishSlotCompletion(Slot);
 
 		const std::uint32_t UsedQueries =
@@ -2028,6 +2090,215 @@ IRHICommandList* FVulkanRHIModule::AcquireCommandList(std::size_t Slot,
 		return nullptr;
 	}
 	return CommandLists.Acquire(Slot, ParallelWorkerSlot);
+}
+
+FRHITextureHandle FVulkanRHIModule::AcquireSwapchainTextureOnServer(std::size_t Slot)
+{
+	if (!Context.IsInitialized() || Slot >= ImageAvailableSemaphores.size()
+		|| Slot >= AcquiredSwapchainSlots.size())
+	{
+		return {};
+	}
+	if (AcquiredSwapchainSlots[Slot].bAcquired && AcquiredSwapchainSlots[Slot].Handle.IsValid())
+	{
+		return AcquiredSwapchainSlots[Slot].Handle;
+	}
+
+	if (bHeadless.load(std::memory_order_acquire) || !ActiveSurface
+		|| Context.GetSurface() == VK_NULL_HANDLE)
+	{
+		return {};
+	}
+
+	const int VSync = ReadVSyncRequest();
+	(void)SyncPresentationSurfaceOnServer(VSync, true);
+
+	if (!ActiveSurface)
+	{
+		return {};
+	}
+	const HAL::FWindowSurfaceState SurfaceState = ActiveSurface.GetState();
+	if (SurfaceState.Revoking || SurfaceState.Lost)
+	{
+		DetachSurfaceOnServer();
+		return {};
+	}
+	if (!SurfaceState.CanPresent())
+	{
+		if (Swapchain.IsValid())
+		{
+			Context.WaitDeviceIdle();
+			ClearAllAcquiredSwapchainsOnServer();
+			InvalidateSwapchainFramebuffersOnServer();
+			(void)Swapchain.Recreate(0, 0, VSync);
+			PublishSwapchainState();
+		}
+		return {};
+	}
+
+	const FRHIExtent2D Window{
+		static_cast<std::uint32_t>(std::max(0, SurfaceState.Metrics.PixelWidth)),
+		static_cast<std::uint32_t>(std::max(0, SurfaceState.Metrics.PixelHeight))
+	};
+	const bool bWindowMatchesSwapchain = Window.Width == Swapchain.GetExtent().width
+		&& Window.Height == Swapchain.GetExtent().height;
+	const bool bWindowStableSinceLastSubmit = Window.Width == LastSubmitWindowExtent.Width
+		&& Window.Height == LastSubmitWindowExtent.Height;
+	LastSubmitWindowExtent = Window;
+
+	const bool bSwapchainStale = !bWindowMatchesSwapchain
+		&& (bWindowStableSinceLastSubmit || !Swapchain.IsValid());
+	if (bResizeRequested.load(std::memory_order_acquire) || VSync != Swapchain.GetVSync()
+		|| bSwapchainStale)
+	{
+		Context.WaitDeviceIdle();
+		ClearAllAcquiredSwapchainsOnServer();
+		InvalidateSwapchainFramebuffersOnServer();
+		std::uint32_t RequestedWidth  = PendingWidth.exchange(0);
+		std::uint32_t RequestedHeight = PendingHeight.exchange(0);
+		if (RequestedWidth == 0 || RequestedHeight == 0)
+		{
+			RequestedWidth  = Window.Width;
+			RequestedHeight = Window.Height;
+		}
+		const bool bRebuilt = Swapchain.Recreate(RequestedWidth, RequestedHeight, VSync);
+		bResizeRequested.store(!bRebuilt, std::memory_order_release);
+		PublishSwapchainState();
+	}
+
+	if (!Swapchain.IsValid())
+	{
+		return {};
+	}
+
+	HAL::FNativeWindow NativeCheck{};
+	if (!ActiveSurface.TryGetNative(NativeCheck))
+	{
+		const HAL::FWindowSurfaceState After = ActiveSurface.GetState();
+		if (After.Revoking || After.Lost)
+		{
+			DetachSurfaceOnServer();
+		}
+		return {};
+	}
+
+	std::uint32_t  ImageIndex    = 0;
+	const VkResult AcquireResult = Swapchain.Acquire(ImageAvailableSemaphores[Slot], ImageIndex);
+	if (AcquireResult == VK_ERROR_SURFACE_LOST_KHR)
+	{
+		DetachSurfaceOnServer();
+		return {};
+	}
+	if (AcquireResult == VK_ERROR_OUT_OF_DATE_KHR)
+	{
+		Context.WaitDeviceIdle();
+		ClearAllAcquiredSwapchainsOnServer();
+		InvalidateSwapchainFramebuffersOnServer();
+		const HAL::FWindowSurfaceState Live = ActiveSurface ? ActiveSurface.GetState() : HAL::FWindowSurfaceState{};
+		if (Live.Revoking || Live.Lost)
+		{
+			DetachSurfaceOnServer();
+		}
+		else
+		{
+			const FRHIExtent2D LiveWindow{
+				static_cast<std::uint32_t>(std::max(0, Live.Metrics.PixelWidth)),
+				static_cast<std::uint32_t>(std::max(0, Live.Metrics.PixelHeight))
+			};
+			LastSubmitWindowExtent = LiveWindow;
+			const bool bRebuilt = Swapchain.Recreate(LiveWindow.Width, LiveWindow.Height, VSync);
+			bResizeRequested.store(!bRebuilt, std::memory_order_release);
+			PublishSwapchainState();
+		}
+		return {};
+	}
+	if (AcquireResult != VK_SUCCESS && AcquireResult != VK_SUBOPTIMAL_KHR)
+	{
+		MAHO_LOG_ERROR("RHI", "AcquireSwapchainTexture vkAcquireNextImageKHR failed: {}",
+			static_cast<int>(AcquireResult));
+		return {};
+	}
+	if (AcquireResult == VK_SUBOPTIMAL_KHR)
+	{
+		bResizeRequested.store(true, std::memory_order_release);
+	}
+
+	const FRHITextureHandle Handle = Resources.RegisterExternalSwapchainTexture(
+		Swapchain.GetImage(ImageIndex), Swapchain.GetImageView(ImageIndex),
+		Swapchain.GetFormat(), Swapchain.GetExtent().width, Swapchain.GetExtent().height);
+	if (!Handle.IsValid())
+	{
+		return {};
+	}
+
+	AcquiredSwapchainSlots[Slot].bAcquired  = true;
+	AcquiredSwapchainSlots[Slot].ImageIndex = ImageIndex;
+	AcquiredSwapchainSlots[Slot].Handle     = Handle;
+	return Handle;
+}
+
+FRHITextureHandle FVulkanRHIModule::AcquireSwapchainTexture(std::size_t Slot)
+{
+	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	{
+		return {};
+	}
+	return Server.Invoke([this, Slot]() -> FRHITextureHandle
+	{
+		return AcquireSwapchainTextureOnServer(Slot);
+	});
+}
+
+void FVulkanRHIModule::ReleaseSwapchainTexture(std::size_t Slot)
+{
+	if (!bInitialized.load(std::memory_order_acquire) || !Server.IsRunning())
+	{
+		return;
+	}
+	try
+	{
+		Server.Invoke([this, Slot]()
+		{
+			if (Slot >= AcquiredSwapchainSlots.size() || !AcquiredSwapchainSlots[Slot].bAcquired)
+			{
+				return;
+			}
+			// An acquired swapchain image whose semaphore was signalled by vkAcquireNextImageKHR
+			// must be consumed/presented or the swapchain recreated so the image & semaphore do not leak.
+			const std::uint32_t ImageIndex = AcquiredSwapchainSlots[Slot].ImageIndex;
+			ClearAcquiredSwapchainOnServer(Slot);
+			if (Swapchain.IsValid() && Slot < PresentCommandBuffers.size()
+				&& PresentCommandBuffers[Slot] != VK_NULL_HANDLE)
+			{
+				RecordDirectSwapchainPresentBarrier(Slot, ImageIndex);
+				const VkPipelineStageFlags WaitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+				VkSemaphore WaitSem   = ImageAvailableSemaphores[Slot];
+				VkSemaphore SignalSem = Swapchain.GetRenderFinishedSemaphore(ImageIndex);
+				VkSubmitInfo SubmitInfo{};
+				SubmitInfo.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+				SubmitInfo.waitSemaphoreCount   = 1;
+				SubmitInfo.pWaitSemaphores      = &WaitSem;
+				SubmitInfo.pWaitDstStageMask    = &WaitStage;
+				SubmitInfo.commandBufferCount   = 1;
+				SubmitInfo.pCommandBuffers      = &PresentCommandBuffers[Slot];
+				SubmitInfo.signalSemaphoreCount = 1;
+				SubmitInfo.pSignalSemaphores    = &SignalSem;
+				(void)vkResetFences(Context.GetDevice(), 1, &InFlightFences[Slot]);
+				if (vkQueueSubmit(Context.GetGraphicsQueue(), 1, &SubmitInfo, InFlightFences[Slot]) == VK_SUCCESS)
+				{
+					AdvanceSubmittedEpoch(Slot);
+					(void)Swapchain.Present(Context.GetGraphicsQueue(), ImageIndex);
+				}
+				else
+				{
+					(void)RecreateFenceSignalled(Slot);
+				}
+			}
+		});
+	}
+	catch (...)
+	{
+	}
 }
 
 bool FVulkanRHIModule::SubmitFrameAndPresent(std::size_t Slot,
@@ -2091,16 +2362,18 @@ void FVulkanRHIModule::RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIn
 		return;
 	}
 
-	const VkImage  SwapchainImage = Swapchain.GetImage(ImageIndex);
-	FVulkanTexture PresentTexture;
-	const bool     bBlit = PresentSrcTexture.IsValid()
+	const VkImage                  SwapchainImage = Swapchain.GetImage(ImageIndex);
+	const FVulkanDynamicFunctions* DynFns         = &Context.DynamicFunctions();
+	FVulkanTexture                 PresentTexture;
+	const bool                     bBlit = PresentSrcTexture.IsValid()
 		&& Resources.GetTexture(PresentSrcTexture, PresentTexture)
 		&& PresentTexture.Width > 0 && PresentTexture.Height > 0;
 
 	if (bBlit)
 	{
 		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
-			ERHITextureState::Undefined, ERHITextureState::TransferDst);
+			ERHITextureState::Undefined, ERHITextureState::TransferDst, 0, VK_REMAINING_MIP_LEVELS,
+			0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 
 		VkImageBlit Blit{};
 		Blit.srcSubresource = VkImageSubresourceLayers{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
@@ -2116,17 +2389,50 @@ void FVulkanRHIModule::RecordPresentBlit(std::size_t Slot, std::uint32_t ImageIn
 			SwapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Blit, VK_FILTER_LINEAR);
 
 		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
-			ERHITextureState::TransferDst, ERHITextureState::Present);
+			ERHITextureState::TransferDst, ERHITextureState::Present, 0, VK_REMAINING_MIP_LEVELS,
+			0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 	}
 	else
 	{
 		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
-			ERHITextureState::Undefined, ERHITextureState::Present);
+			ERHITextureState::Undefined, ERHITextureState::Present, 0, VK_REMAINING_MIP_LEVELS,
+			0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 	}
 
 	if (vkEndCommandBuffer(CommandBuffer) != VK_SUCCESS)
 	{
 		MAHO_LOG_ERROR("RHI", "present command buffer end failed");
+	}
+}
+
+void FVulkanRHIModule::RecordDirectSwapchainPresentBarrier(std::size_t Slot, std::uint32_t ImageIndex)
+{
+	if (Slot >= PresentCommandBuffers.size() || PresentCommandBuffers[Slot] == VK_NULL_HANDLE)
+	{
+		return;
+	}
+
+	const VkCommandBuffer CommandBuffer = PresentCommandBuffers[Slot];
+	VkCommandBufferBeginInfo BeginInfo{};
+	BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) != VK_SUCCESS)
+	{
+		MAHO_LOG_ERROR("RHI", "direct swapchain present command buffer begin failed");
+		return;
+	}
+
+	const VkImage SwapchainImage = Swapchain.GetImage(ImageIndex);
+	if (SwapchainImage != VK_NULL_HANDLE)
+	{
+		RecordImageBarrier(CommandBuffer, SwapchainImage, VK_IMAGE_ASPECT_COLOR_BIT,
+			ERHITextureState::Undefined, ERHITextureState::Present, 0, VK_REMAINING_MIP_LEVELS,
+			0, VK_REMAINING_ARRAY_LAYERS, false, &Context.DynamicFunctions());
+	}
+
+	if (vkEndCommandBuffer(CommandBuffer) != VK_SUCCESS)
+	{
+		MAHO_LOG_ERROR("RHI", "direct swapchain present command buffer end failed");
 	}
 }
 
@@ -2151,6 +2457,64 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 			return false;
 		}
 		CommandBuffers.push_back(CommandBuffer);
+	}
+
+	// Direct-swapchain presentation path: caller already acquired the backbuffer via
+	// `AcquireSwapchainTexture(Slot)`, rendered directly to it, and transitioned it to `Present`.
+	const bool bDirectSwapchain = (Slot < AcquiredSwapchainSlots.size())
+		&& AcquiredSwapchainSlots[Slot].bAcquired;
+	if (bDirectSwapchain)
+	{
+		const std::uint32_t DirectImageIndex = AcquiredSwapchainSlots[Slot].ImageIndex;
+		ClearAcquiredSwapchainOnServer(Slot);
+
+		if (!Swapchain.IsValid())
+		{
+			return SubmitWithoutPresent(Slot, CommandBuffers);
+		}
+
+		const VkDevice Device = Context.GetDevice();
+		const VkQueue  Queue  = Context.GetGraphicsQueue();
+
+		const VkPipelineStageFlags WaitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		VkSemaphore WaitSemaphore   = ImageAvailableSemaphores[Slot];
+		VkSemaphore SignalSemaphore = Swapchain.GetRenderFinishedSemaphore(DirectImageIndex);
+
+		VkSubmitInfo SubmitInfo{};
+		SubmitInfo.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		SubmitInfo.waitSemaphoreCount   = 1;
+		SubmitInfo.pWaitSemaphores      = &WaitSemaphore;
+		SubmitInfo.pWaitDstStageMask    = &WaitStage;
+		SubmitInfo.commandBufferCount   = static_cast<std::uint32_t>(CommandBuffers.size());
+		SubmitInfo.pCommandBuffers      = CommandBuffers.empty() ? nullptr : CommandBuffers.data();
+		SubmitInfo.signalSemaphoreCount = 1;
+		SubmitInfo.pSignalSemaphores    = &SignalSemaphore;
+
+		(void)vkResetFences(Device, 1, &InFlightFences[Slot]);
+		const VkResult SubmitResult = vkQueueSubmit(Queue, 1, &SubmitInfo, InFlightFences[Slot]);
+		if (SubmitResult != VK_SUCCESS)
+		{
+			MAHO_LOG_ERROR("RHI", "direct swapchain vkQueueSubmit failed: {}", static_cast<int>(SubmitResult));
+			(void)RecreateFenceSignalled(Slot);
+			return false;
+		}
+		AdvanceSubmittedEpoch(Slot);
+
+		const VkResult PresentResult = Swapchain.Present(Queue, DirectImageIndex);
+		if (PresentResult == VK_ERROR_SURFACE_LOST_KHR)
+		{
+			MAHO_LOG_WARN("RHI", "vkQueuePresentKHR reported VK_ERROR_SURFACE_LOST_KHR; detaching");
+			DetachSurfaceOnServer();
+		}
+		else if (PresentResult == VK_ERROR_OUT_OF_DATE_KHR || PresentResult == VK_SUBOPTIMAL_KHR)
+		{
+			bResizeRequested.store(true, std::memory_order_release);
+		}
+		else if (PresentResult != VK_SUCCESS)
+		{
+			MAHO_LOG_ERROR("RHI", "vkQueuePresentKHR failed: {}", static_cast<int>(PresentResult));
+		}
+		return true;
 	}
 
 	const int VSync = ReadVSyncRequest();
@@ -2180,6 +2544,8 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 		if (Swapchain.IsValid())
 		{
 			Context.WaitDeviceIdle();
+			ClearAllAcquiredSwapchainsOnServer();
+			InvalidateSwapchainFramebuffersOnServer();
 			(void)Swapchain.Recreate(0, 0, VSync);
 			PublishSwapchainState();
 		}
@@ -2203,6 +2569,8 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 		|| bSwapchainStale)
 	{
 		Context.WaitDeviceIdle();
+		ClearAllAcquiredSwapchainsOnServer();
+		InvalidateSwapchainFramebuffersOnServer();
 		std::uint32_t RequestedWidth  = PendingWidth.exchange(0);
 		std::uint32_t RequestedHeight = PendingHeight.exchange(0);
 		if (RequestedWidth == 0 || RequestedHeight == 0)
@@ -2247,6 +2615,8 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 	if (AcquireResult == VK_ERROR_OUT_OF_DATE_KHR)
 	{
 		Context.WaitDeviceIdle();
+		ClearAllAcquiredSwapchainsOnServer();
+		InvalidateSwapchainFramebuffersOnServer();
 		const HAL::FWindowSurfaceState Live = ActiveSurface ? ActiveSurface.GetState() : HAL::FWindowSurfaceState{};
 		if (Live.Revoking || Live.Lost)
 		{
@@ -2407,29 +2777,83 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 		std::span<const VkSemaphoreSubmitInfo> Waits, std::span<const VkSemaphoreSubmitInfo> Signals,
 		VkFence Fence) -> bool
 	{
-		std::vector<VkCommandBufferSubmitInfo> CmdInfos;
-		CmdInfos.reserve(Cmds.size());
-		for (VkCommandBuffer Cmd : Cmds)
+		const FVulkanDynamicFunctions& DynFns = Context.DynamicFunctions();
+		if (DynFns.bUseSync2 && DynFns.QueueSubmit2 != nullptr)
 		{
-			VkCommandBufferSubmitInfo Info{};
-			Info.sType         = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-			Info.commandBuffer = Cmd;
-			CmdInfos.push_back(Info);
+			std::vector<VkCommandBufferSubmitInfo> CmdInfos;
+			CmdInfos.reserve(Cmds.size());
+			for (VkCommandBuffer Cmd : Cmds)
+			{
+				VkCommandBufferSubmitInfo Info{};
+				Info.sType         = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+				Info.commandBuffer = Cmd;
+				CmdInfos.push_back(Info);
+			}
+
+			VkSubmitInfo2 Submit2{};
+			Submit2.sType                    = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+			Submit2.waitSemaphoreInfoCount   = static_cast<std::uint32_t>(Waits.size());
+			Submit2.pWaitSemaphoreInfos      = Waits.empty() ? nullptr : Waits.data();
+			Submit2.commandBufferInfoCount   = static_cast<std::uint32_t>(CmdInfos.size());
+			Submit2.pCommandBufferInfos      = CmdInfos.empty() ? nullptr : CmdInfos.data();
+			Submit2.signalSemaphoreInfoCount = static_cast<std::uint32_t>(Signals.size());
+			Submit2.pSignalSemaphoreInfos    = Signals.empty() ? nullptr : Signals.data();
+
+			const VkResult Res = DynFns.QueueSubmit2(Queue, 1, &Submit2, Fence);
+			if (Res != VK_SUCCESS)
+			{
+				MAHO_LOG_ERROR("RHI", "vkQueueSubmit2 failed: {}", static_cast<int>(Res));
+				return false;
+			}
+			return true;
 		}
 
-		VkSubmitInfo2 Submit2{};
-		Submit2.sType                    = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-		Submit2.waitSemaphoreInfoCount   = static_cast<std::uint32_t>(Waits.size());
-		Submit2.pWaitSemaphoreInfos      = Waits.empty() ? nullptr : Waits.data();
-		Submit2.commandBufferInfoCount   = static_cast<std::uint32_t>(CmdInfos.size());
-		Submit2.pCommandBufferInfos      = CmdInfos.empty() ? nullptr : CmdInfos.data();
-		Submit2.signalSemaphoreInfoCount = static_cast<std::uint32_t>(Signals.size());
-		Submit2.pSignalSemaphoreInfos    = Signals.empty() ? nullptr : Signals.data();
+		// Legacy Vulkan 1.1/1.2 vkQueueSubmit + VkTimelineSemaphoreSubmitInfo fallback.
+		std::vector<VkSemaphore>          WaitSems;
+		std::vector<VkPipelineStageFlags> WaitStages;
+		std::vector<std::uint64_t>        WaitValues;
+		WaitSems.reserve(Waits.size());
+		WaitStages.reserve(Waits.size());
+		WaitValues.reserve(Waits.size());
+		for (const VkSemaphoreSubmitInfo& W : Waits)
+		{
+			WaitSems.push_back(W.semaphore);
+			WaitStages.push_back(ToLegacyPipelineStages(W.stageMask));
+			WaitValues.push_back(W.value);
+		}
 
-		const VkResult Res = vkQueueSubmit2(Queue, 1, &Submit2, Fence);
+		std::vector<VkSemaphore>   SignalSems;
+		std::vector<std::uint64_t> SignalValues;
+		SignalSems.reserve(Signals.size());
+		SignalValues.reserve(Signals.size());
+		for (const VkSemaphoreSubmitInfo& S : Signals)
+		{
+			SignalSems.push_back(S.semaphore);
+			SignalValues.push_back(S.value);
+		}
+
+		VkTimelineSemaphoreSubmitInfo TimelineInfo{};
+		TimelineInfo.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+		TimelineInfo.waitSemaphoreValueCount   = static_cast<std::uint32_t>(WaitValues.size());
+		TimelineInfo.pWaitSemaphoreValues      = WaitValues.empty() ? nullptr : WaitValues.data();
+		TimelineInfo.signalSemaphoreValueCount = static_cast<std::uint32_t>(SignalValues.size());
+		TimelineInfo.pSignalSemaphoreValues    = SignalValues.empty() ? nullptr : SignalValues.data();
+
+		VkSubmitInfo LegacySubmit{};
+		LegacySubmit.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		LegacySubmit.pNext                = &TimelineInfo;
+		LegacySubmit.waitSemaphoreCount   = static_cast<std::uint32_t>(WaitSems.size());
+		LegacySubmit.pWaitSemaphores      = WaitSems.empty() ? nullptr : WaitSems.data();
+		LegacySubmit.pWaitDstStageMask    = WaitStages.empty() ? nullptr : WaitStages.data();
+		LegacySubmit.commandBufferCount   = static_cast<std::uint32_t>(Cmds.size());
+		LegacySubmit.pCommandBuffers      = Cmds.empty() ? nullptr : Cmds.data();
+		LegacySubmit.signalSemaphoreCount = static_cast<std::uint32_t>(SignalSems.size());
+		LegacySubmit.pSignalSemaphores    = SignalSems.empty() ? nullptr : SignalSems.data();
+
+		const VkResult Res = vkQueueSubmit(Queue, 1, &LegacySubmit, Fence);
 		if (Res != VK_SUCCESS)
 		{
-			MAHO_LOG_ERROR("RHI", "vkQueueSubmit2 failed: {}", static_cast<int>(Res));
+			MAHO_LOG_ERROR("RHI", "legacy timeline vkQueueSubmit failed: {}", static_cast<int>(Res));
 			return false;
 		}
 		return true;
@@ -2454,36 +2878,48 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 		}
 	};
 
-	// Determine whether we are presenting on this submit.
-	const int VSync = ReadVSyncRequest();
-	if (ActiveSurface)
-	{
-		(void)SyncPresentationSurfaceOnServer(VSync, true);
-	}
-	bool bDoPresent = PresentSrcTexture.IsValid()
-		&& !bHeadless.load(std::memory_order_acquire)
-		&& static_cast<bool>(ActiveSurface)
-		&& Context.GetSurface() != VK_NULL_HANDLE;
-
+	// Determine whether we are presenting on this submit (either direct swapchain or blit).
+	const bool bDirectSwapchain = (Slot < AcquiredSwapchainSlots.size())
+		&& AcquiredSwapchainSlots[Slot].bAcquired;
 	std::uint32_t PresentImageIndex = 0;
-	if (bDoPresent)
+	bool          bDoPresent        = false;
+	if (bDirectSwapchain)
 	{
-		const HAL::FWindowSurfaceState SurfaceState = ActiveSurface.GetState();
-		if (SurfaceState.Revoking || SurfaceState.Lost)
+		PresentImageIndex = AcquiredSwapchainSlots[Slot].ImageIndex;
+		ClearAcquiredSwapchainOnServer(Slot);
+		bDoPresent = Swapchain.IsValid();
+	}
+	else
+	{
+		const int VSync = ReadVSyncRequest();
+		if (ActiveSurface)
 		{
-			DetachSurfaceOnServer();
-			bDoPresent = false;
+			(void)SyncPresentationSurfaceOnServer(VSync, true);
 		}
-		else if (!SurfaceState.CanPresent() || !Swapchain.IsValid())
+		bDoPresent = PresentSrcTexture.IsValid()
+			&& !bHeadless.load(std::memory_order_acquire)
+			&& static_cast<bool>(ActiveSurface)
+			&& Context.GetSurface() != VK_NULL_HANDLE;
+
+		if (bDoPresent)
 		{
-			bDoPresent = false;
-		}
-		else
-		{
-			const VkResult AcquireRes = Swapchain.Acquire(ImageAvailableSemaphores[Slot], PresentImageIndex);
-			if (AcquireRes != VK_SUCCESS && AcquireRes != VK_SUBOPTIMAL_KHR)
+			const HAL::FWindowSurfaceState SurfaceState = ActiveSurface.GetState();
+			if (SurfaceState.Revoking || SurfaceState.Lost)
+			{
+				DetachSurfaceOnServer();
+				bDoPresent = false;
+			}
+			else if (!SurfaceState.CanPresent() || !Swapchain.IsValid())
 			{
 				bDoPresent = false;
+			}
+			else
+			{
+				const VkResult AcquireRes = Swapchain.Acquire(ImageAvailableSemaphores[Slot], PresentImageIndex);
+				if (AcquireRes != VK_SUCCESS && AcquireRes != VK_SUBOPTIMAL_KHR)
+				{
+					bDoPresent = false;
+				}
 			}
 		}
 	}
@@ -2517,10 +2953,13 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 		{
 			if (bDoPresent)
 			{
-				RecordPresentBlit(Slot, PresentImageIndex, PresentSrcTexture);
-				if (Slot < PresentCommandBuffers.size() && PresentCommandBuffers[Slot] != VK_NULL_HANDLE)
+				if (!bDirectSwapchain)
 				{
-					Cmds.push_back(PresentCommandBuffers[Slot]);
+					RecordPresentBlit(Slot, PresentImageIndex, PresentSrcTexture);
+					if (Slot < PresentCommandBuffers.size() && PresentCommandBuffers[Slot] != VK_NULL_HANDLE)
+					{
+						Cmds.push_back(PresentCommandBuffers[Slot]);
+					}
 				}
 				VkSemaphoreSubmitInfo ImgWait{};
 				ImgWait.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
@@ -2572,7 +3011,14 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 		std::vector<VkCommandBuffer>       TailCmds;
 		if (bDoPresent)
 		{
-			RecordPresentBlit(Slot, PresentImageIndex, PresentSrcTexture);
+			if (!bDirectSwapchain)
+			{
+				RecordPresentBlit(Slot, PresentImageIndex, PresentSrcTexture);
+			}
+			else
+			{
+				RecordDirectSwapchainPresentBarrier(Slot, PresentImageIndex);
+			}
 			if (Slot < PresentCommandBuffers.size() && PresentCommandBuffers[Slot] != VK_NULL_HANDLE)
 			{
 				TailCmds.push_back(PresentCommandBuffers[Slot]);
@@ -2580,7 +3026,8 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 			VkSemaphoreSubmitInfo ImgWait{};
 			ImgWait.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
 			ImgWait.semaphore = ImageAvailableSemaphores[Slot];
-			ImgWait.stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+			ImgWait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+				| VK_PIPELINE_STAGE_2_TRANSFER_BIT;
 			Waits.push_back(ImgWait);
 
 			VkSemaphoreSubmitInfo PresentSig{};
@@ -2627,6 +3074,8 @@ void FVulkanRHIModule::PublishSwapchainState()
 		CachedSwapchainFormat.store(static_cast<int>(ERHIFormat::Unknown), std::memory_order_release);
 		CachedSwapchainWidth.store(0, std::memory_order_release);
 		CachedSwapchainHeight.store(0, std::memory_order_release);
+		CachedSwapchainTransform.store(static_cast<int>(ERHISurfaceTransform::Identity),
+			std::memory_order_release);
 		return;
 	}
 
@@ -2634,6 +3083,8 @@ void FVulkanRHIModule::PublishSwapchainState()
 		std::memory_order_release);
 	CachedSwapchainWidth.store(Swapchain.GetExtent().width, std::memory_order_release);
 	CachedSwapchainHeight.store(Swapchain.GetExtent().height, std::memory_order_release);
+	CachedSwapchainTransform.store(static_cast<int>(Swapchain.GetPreTransform()),
+		std::memory_order_release);
 }
 
 ERHIFormat FVulkanRHIModule::GetSwapchainFormat() const noexcept
@@ -2647,6 +3098,11 @@ FRHIExtent2D FVulkanRHIModule::GetSwapchainExtent() const noexcept
 		CachedSwapchainWidth.load(std::memory_order_acquire),
 		CachedSwapchainHeight.load(std::memory_order_acquire),
 	};
+}
+
+ERHISurfaceTransform FVulkanRHIModule::GetSwapchainTransform() const noexcept
+{
+	return static_cast<ERHISurfaceTransform>(CachedSwapchainTransform.load(std::memory_order_acquire));
 }
 
 FRHINativeVulkanHandles FVulkanRHIModule::GetNativeVulkanHandles() const noexcept

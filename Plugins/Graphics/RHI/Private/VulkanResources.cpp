@@ -588,7 +588,7 @@ void FVulkanResourceManager::Shutdown()
 		std::vector<FVulkanTexture> Entries = Textures.DrainAll();
 		for (FVulkanTexture& Entry : Entries)
 		{
-			if (Entry.Image == VK_NULL_HANDLE && Entry.View == VK_NULL_HANDLE)
+			if ((Entry.Image == VK_NULL_HANDLE && Entry.View == VK_NULL_HANDLE) || Entry.bExternalSwapchain)
 			{
 				continue;
 			}
@@ -657,6 +657,30 @@ void FVulkanResourceManager::Shutdown()
 	if (Device != VK_NULL_HANDLE)
 	{
 		DestroyBindlessTable();
+		{
+			const std::lock_guard Lock(FramebufferCacheMutex);
+			for (const auto& [Key, FB] : FramebufferCache)
+			{
+				(void)Key;
+				if (FB != VK_NULL_HANDLE)
+				{
+					vkDestroyFramebuffer(Device, FB, nullptr);
+				}
+			}
+			FramebufferCache.clear();
+		}
+		{
+			const std::lock_guard Lock(RenderPassCacheMutex);
+			for (const auto& [Key, RP] : RenderPassCache)
+			{
+				(void)Key;
+				if (RP != VK_NULL_HANDLE)
+				{
+					vkDestroyRenderPass(Device, RP, nullptr);
+				}
+			}
+			RenderPassCache.clear();
+		}
 		{
 			const std::lock_guard Lock(SetLayoutMutex);
 			for (const auto& [Key, Layout] : SetLayouts)
@@ -1165,10 +1189,12 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 				// presented is already `TransferSrc`, so the first barrier is skipped in the common case —
 				// and when it is not skipped, recording `Current -> TransferSrc` twice would be an
 				// invalid (mismatched) transition.
+				const FVulkanDynamicFunctions* DynFns = (Context != nullptr) ? &Context->DynamicFunctions() : nullptr;
 				if (CurrentState != ERHITextureState::TransferSrc)
 				{
 					(void)RecordImageBarrier(CommandBuffer, Entry.Image, Entry.Aspect, CurrentState,
-						ERHITextureState::TransferSrc);
+						ERHITextureState::TransferSrc, 0, VK_REMAINING_MIP_LEVELS, 0,
+						VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 				}
 
 				VkBufferImageCopy Copy{};
@@ -1189,7 +1215,8 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 				if (CurrentState != ERHITextureState::TransferSrc)
 				{
 					(void)RecordImageBarrier(CommandBuffer, Entry.Image, Entry.Aspect,
-						ERHITextureState::TransferSrc, CurrentState);
+						ERHITextureState::TransferSrc, CurrentState, 0, VK_REMAINING_MIP_LEVELS, 0,
+						VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 				}
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
@@ -1658,9 +1685,21 @@ FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapH
 	}
 	else
 	{
-		const VmaAllocationCreateInfo AllocationInfo = MakeDeviceLocalAllocation();
-		const VkResult Result = vmaCreateImage(Allocator, &ImageInfo, &AllocationInfo, &Image,
-			&Allocation, nullptr);
+		VmaAllocationCreateInfo AllocationInfo = MakeDeviceLocalAllocation();
+		const bool bWantLazilyAllocated = ((ImageInfo.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0)
+			&& (Context != nullptr) && Context->Capabilities().bSupportsLazilyAllocatedMemory;
+		VkResult Result = VK_ERROR_INITIALIZATION_FAILED;
+		if (bWantLazilyAllocated)
+		{
+			VmaAllocationCreateInfo LazyInfo{};
+			LazyInfo.usage          = VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED;
+			LazyInfo.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+			Result = vmaCreateImage(Allocator, &ImageInfo, &LazyInfo, &Image, &Allocation, nullptr);
+		}
+		if (Result != VK_SUCCESS)
+		{
+			Result = vmaCreateImage(Allocator, &ImageInfo, &AllocationInfo, &Image, &Allocation, nullptr);
+		}
 		if (Result != VK_SUCCESS)
 		{
 			MAHO_LOG_ERROR("RHI.Resources", "vmaCreateImage({}x{}, format={}) failed: {}",
@@ -1879,12 +1918,240 @@ bool FVulkanResourceManager::DestroyTexture(FRHITextureHandle Handle)
 			Handle.Index, Handle.Generation);
 		return false;
 	}
+	if (Entry.bExternalSwapchain)
+	{
+		MAHO_LOG_WARN("RHI.Resources", "DestroyTexture ignored external swapchain handle ({}/{})",
+			Handle.Index, Handle.Generation);
+		return false;
+	}
 
 	FDeferredDelete Delete{};
 	Delete.Type    = EDeferredType::Texture;
 	Delete.Texture = Entry;
 	PushDeferred(std::move(Delete));
 	return true;
+}
+
+FRHITextureHandle FVulkanResourceManager::RegisterExternalSwapchainTexture(VkImage Image,
+	VkImageView View, VkFormat Format, std::uint32_t Width, std::uint32_t Height)
+{
+	if (Image == VK_NULL_HANDLE || View == VK_NULL_HANDLE || Width == 0 || Height == 0)
+	{
+		return {};
+	}
+	FVulkanTexture Entry{};
+	Entry.Image              = Image;
+	Entry.View               = View;
+	Entry.Width              = Width;
+	Entry.Height             = Height;
+	Entry.MipLevels          = 1;
+	Entry.Format             = FromVkFormat(Format);
+	Entry.VkFormat           = Format;
+	Entry.Aspect             = VK_IMAGE_ASPECT_COLOR_BIT;
+	Entry.Usage              = ERHITextureUsage::ColorAttachment;
+	Entry.SampleCount        = ERHISampleCount::Count1;
+	Entry.Dimension          = ERHITextureDimension::Texture2D;
+	Entry.bExternalSwapchain = true;
+	return Textures.Add(Entry);
+}
+
+void FVulkanResourceManager::UnregisterExternalSwapchainTexture(FRHITextureHandle Handle)
+{
+	if (!Handle.IsValid())
+	{
+		return;
+	}
+	FVulkanTexture Entry;
+	(void)Textures.Remove(Handle, Entry);
+}
+
+void FVulkanResourceManager::InvalidateFramebuffersForView(VkImageView View)
+{
+	if (View == VK_NULL_HANDLE || Device == VK_NULL_HANDLE)
+	{
+		return;
+	}
+	const std::lock_guard Lock(FramebufferCacheMutex);
+	for (auto It = FramebufferCache.begin(); It != FramebufferCache.end(); )
+	{
+		bool bUsesView = false;
+		for (std::uint32_t I = 0; I < It->first.ViewCount; ++I)
+		{
+			if (It->first.Views[I] == View)
+			{
+				bUsesView = true;
+				break;
+			}
+		}
+		if (bUsesView)
+		{
+			if (It->second != VK_NULL_HANDLE)
+			{
+				vkDestroyFramebuffer(Device, It->second, nullptr);
+			}
+			It = FramebufferCache.erase(It);
+		}
+		else
+		{
+			++It;
+		}
+	}
+}
+
+VkRenderPass FVulkanResourceManager::GetOrCreateRenderPass(const FVulkanRenderPassKey& Key) const
+{
+	if (Device == VK_NULL_HANDLE)
+	{
+		return VK_NULL_HANDLE;
+	}
+	{
+		const std::lock_guard Lock(RenderPassCacheMutex);
+		if (const auto It = RenderPassCache.find(Key); It != RenderPassCache.end())
+		{
+			return It->second;
+		}
+	}
+
+	std::array<VkAttachmentDescription, KMaxColorAttachments * 2 + 1> Attachments{};
+	std::array<VkAttachmentReference, KMaxColorAttachments>           ColorRefs{};
+	std::array<VkAttachmentReference, KMaxColorAttachments>           ResolveRefs{};
+	VkAttachmentReference                                             DepthRef{};
+	std::uint32_t                                                     AttCount   = 0;
+	bool                                                              bAnyResolve = false;
+
+	for (std::uint32_t I = 0; I < Key.ColorCount && I < KMaxColorAttachments; ++I)
+	{
+		VkAttachmentDescription& Desc = Attachments[AttCount];
+		Desc.format         = Key.ColorFormats[I];
+		Desc.samples        = Key.Samples;
+		Desc.loadOp         = Key.ColorLoadOps[I];
+		Desc.storeOp        = Key.ColorStoreOps[I];
+		Desc.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		Desc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		Desc.initialLayout  = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		Desc.finalLayout    = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		ColorRefs[I].attachment = AttCount;
+		ColorRefs[I].layout     = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		ResolveRefs[I].attachment = VK_ATTACHMENT_UNUSED;
+		ResolveRefs[I].layout     = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		++AttCount;
+	}
+
+	for (std::uint32_t I = 0; I < Key.ColorCount && I < KMaxColorAttachments; ++I)
+	{
+		if (Key.ColorHasResolve[I] != 0)
+		{
+			VkAttachmentDescription& RDesc = Attachments[AttCount];
+			RDesc.format         = Key.ColorFormats[I];
+			RDesc.samples        = VK_SAMPLE_COUNT_1_BIT;
+			RDesc.loadOp         = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			RDesc.storeOp        = VK_ATTACHMENT_STORE_OP_STORE;
+			RDesc.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			RDesc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+			RDesc.initialLayout  = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			RDesc.finalLayout    = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+			ResolveRefs[I].attachment = AttCount;
+			ResolveRefs[I].layout     = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			bAnyResolve               = true;
+			++AttCount;
+		}
+	}
+
+	const bool bHasDepth = (Key.DepthFormat != VK_FORMAT_UNDEFINED);
+	if (bHasDepth)
+	{
+		const VkImageLayout DepthLayout = Key.bDepthReadOnly
+			? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+			: VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+		VkAttachmentDescription& DDesc = Attachments[AttCount];
+		DDesc.format         = Key.DepthFormat;
+		DDesc.samples        = Key.Samples;
+		DDesc.loadOp         = Key.DepthLoadOp;
+		DDesc.storeOp        = Key.bDepthReadOnly ? VK_ATTACHMENT_STORE_OP_DONT_CARE : Key.DepthStoreOp;
+		DDesc.stencilLoadOp  = Key.bHasStencil ? Key.StencilLoadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		DDesc.stencilStoreOp = (Key.bHasStencil && !Key.bDepthReadOnly) ? Key.StencilStoreOp : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		DDesc.initialLayout  = DepthLayout;
+		DDesc.finalLayout    = DepthLayout;
+
+		DepthRef.attachment = AttCount;
+		DepthRef.layout     = DepthLayout;
+		++AttCount;
+	}
+
+	VkSubpassDescription Subpass{};
+	Subpass.pipelineBindPoint       = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	Subpass.colorAttachmentCount    = Key.ColorCount;
+	Subpass.pColorAttachments       = (Key.ColorCount > 0) ? ColorRefs.data() : nullptr;
+	Subpass.pResolveAttachments     = (Key.ColorCount > 0 && bAnyResolve) ? ResolveRefs.data() : nullptr;
+	Subpass.pDepthStencilAttachment = bHasDepth ? &DepthRef : nullptr;
+
+	VkRenderPassCreateInfo RPInfo{};
+	RPInfo.sType           = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	RPInfo.attachmentCount = AttCount;
+	RPInfo.pAttachments    = (AttCount > 0) ? Attachments.data() : nullptr;
+	RPInfo.subpassCount    = 1;
+	RPInfo.pSubpasses      = &Subpass;
+
+	VkRenderPass RenderPass = VK_NULL_HANDLE;
+	if (vkCreateRenderPass(Device, &RPInfo, nullptr, &RenderPass) != VK_SUCCESS)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "vkCreateRenderPass(fallback cache) failed (colors={}, depth={})",
+			Key.ColorCount, static_cast<int>(Key.DepthFormat));
+		return VK_NULL_HANDLE;
+	}
+
+	const std::lock_guard Lock(RenderPassCacheMutex);
+	const auto [It, bInserted] = RenderPassCache.emplace(Key, RenderPass);
+	if (!bInserted)
+	{
+		vkDestroyRenderPass(Device, RenderPass, nullptr);
+		return It->second;
+	}
+	return RenderPass;
+}
+
+VkFramebuffer FVulkanResourceManager::GetOrCreateFramebuffer(const FVulkanFramebufferKey& Key) const
+{
+	if (Device == VK_NULL_HANDLE || Key.RenderPass == VK_NULL_HANDLE || Key.Width == 0 || Key.Height == 0)
+	{
+		return VK_NULL_HANDLE;
+	}
+	{
+		const std::lock_guard Lock(FramebufferCacheMutex);
+		if (const auto It = FramebufferCache.find(Key); It != FramebufferCache.end())
+		{
+			return It->second;
+		}
+	}
+
+	VkFramebufferCreateInfo FBInfo{};
+	FBInfo.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+	FBInfo.renderPass      = Key.RenderPass;
+	FBInfo.attachmentCount = Key.ViewCount;
+	FBInfo.pAttachments    = (Key.ViewCount > 0) ? Key.Views.data() : nullptr;
+	FBInfo.width           = Key.Width;
+	FBInfo.height          = Key.Height;
+	FBInfo.layers          = 1;
+
+	VkFramebuffer Framebuffer = VK_NULL_HANDLE;
+	if (vkCreateFramebuffer(Device, &FBInfo, nullptr, &Framebuffer) != VK_SUCCESS)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "vkCreateFramebuffer(fallback cache) failed ({}x{}, views={})",
+			Key.Width, Key.Height, Key.ViewCount);
+		return VK_NULL_HANDLE;
+	}
+
+	const std::lock_guard Lock(FramebufferCacheMutex);
+	const auto [It, bInserted] = FramebufferCache.emplace(Key, Framebuffer);
+	if (!bInserted)
+	{
+		vkDestroyFramebuffer(Device, Framebuffer, nullptr);
+		return It->second;
+	}
+	return Framebuffer;
 }
 
 bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Destination,
@@ -1936,8 +2203,10 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 			{
 				// The image was created with `initialLayout = UNDEFINED` and nothing has recorded against
 				// it yet, so "discard whatever was there" is the correct source state.
+				const FVulkanDynamicFunctions* DynFns = (Context != nullptr) ? &Context->DynamicFunctions() : nullptr;
 				(void)RecordImageBarrier(CommandBuffer, Destination.Image, Destination.Aspect,
-					ERHITextureState::Undefined, ERHITextureState::TransferDst);
+					ERHITextureState::Undefined, ERHITextureState::TransferDst, 0, VK_REMAINING_MIP_LEVELS,
+					0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 
 				VkBufferImageCopy Copy{};
 				Copy.bufferOffset                    = 0;
@@ -1957,7 +2226,8 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Copy);
 
 				(void)RecordImageBarrier(CommandBuffer, Destination.Image, Destination.Aspect,
-					ERHITextureState::TransferDst, FinalState);
+					ERHITextureState::TransferDst, FinalState, 0, VK_REMAINING_MIP_LEVELS, 0,
+					VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 				{
@@ -2157,8 +2427,9 @@ bool FVulkanResourceManager::GenerateTextureMipmaps(FRHITextureHandle Handle,
 
 	if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
 	{
+		const FVulkanDynamicFunctions* DynFns = (Context != nullptr) ? &Context->DynamicFunctions() : nullptr;
 		(void)RecordMipmapChain(CommandBuffer, Entry.Image, Entry.Aspect, Entry.Width, Entry.Height,
-			Entry.MipLevels, CurrentState, FinalState);
+			Entry.MipLevels, CurrentState, FinalState, DynFns);
 
 		if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 		{
@@ -2767,13 +3038,49 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	PipelineInfo.pDynamicState       = &DynamicState;
 	PipelineInfo.layout              = PipelineLayout;
 
-	RenderingCreateInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-	RenderingCreateInfo.colorAttachmentCount    = ResolvedColorCount;
-	RenderingCreateInfo.pColorAttachmentFormats = bHasColor ? ColorFormatValues.data() : nullptr;
-	RenderingCreateInfo.depthAttachmentFormat   = DepthFormatValue;
-	RenderingCreateInfo.stencilAttachmentFormat = StencilFormatValue;
-	PipelineInfo.pNext                          = &RenderingCreateInfo;
-	PipelineInfo.renderPass                     = VK_NULL_HANDLE;
+	const bool bUseDynamicRendering = (Context != nullptr) && Context->DynamicFunctions().bUseDynamicRendering;
+	VkRenderPass CompatibleRenderPass = VK_NULL_HANDLE;
+	if (bUseDynamicRendering)
+	{
+		RenderingCreateInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+		RenderingCreateInfo.colorAttachmentCount    = ResolvedColorCount;
+		RenderingCreateInfo.pColorAttachmentFormats = bHasColor ? ColorFormatValues.data() : nullptr;
+		RenderingCreateInfo.depthAttachmentFormat   = DepthFormatValue;
+		RenderingCreateInfo.stencilAttachmentFormat = StencilFormatValue;
+		PipelineInfo.pNext                          = &RenderingCreateInfo;
+		PipelineInfo.renderPass                     = VK_NULL_HANDLE;
+	}
+	else
+	{
+		// Vulkan 1.1 compatible render pass: LoadOp/StoreOp/Resolve/ReadOnly do not affect Vulkan
+		// render-pass compatibility (spec section "Render Pass Compatibility"), so one canonical
+		// key per (ColorFormats, DepthFormat, SampleCount) serves all BeginRendering variants.
+		FVulkanRenderPassKey RPKey{};
+		RPKey.ColorCount = ResolvedColorCount;
+		for (std::uint32_t I = 0; I < ResolvedColorCount; ++I)
+		{
+			RPKey.ColorFormats[I]  = ColorFormatValues[I];
+			RPKey.ColorLoadOps[I]  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			RPKey.ColorStoreOps[I] = VK_ATTACHMENT_STORE_OP_STORE;
+		}
+		RPKey.DepthFormat    = DepthFormatValue;
+		RPKey.DepthLoadOp    = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		RPKey.DepthStoreOp   = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		RPKey.StencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		RPKey.StencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		RPKey.Samples        = ToVkSampleCount(Desc.SampleCount);
+		RPKey.bHasStencil    = bHasStencil;
+		CompatibleRenderPass = GetOrCreateRenderPass(RPKey);
+		if (CompatibleRenderPass == VK_NULL_HANDLE)
+		{
+			ReleaseModules();
+			vkDestroyPipelineLayout(Device, PipelineLayout, nullptr);
+			return {};
+		}
+		PipelineInfo.pNext      = nullptr;
+		PipelineInfo.renderPass = CompatibleRenderPass;
+		PipelineInfo.subpass    = 0;
+	}
 
 	VkPipeline Pipeline = VK_NULL_HANDLE;
 	// Wave 2C / W2C.3: the DEVICE-OWNED cache, never `VK_NULL_HANDLE`. The payload size is sampled first
@@ -3009,6 +3316,7 @@ void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
 			{
 				if (Sub != VK_NULL_HANDLE)
 				{
+					InvalidateFramebuffersForView(Sub);
 					vkDestroyImageView(Device, Sub, nullptr);
 				}
 			}
@@ -3016,10 +3324,12 @@ void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
 		}
 		if (Entry.Texture.SampledView != VK_NULL_HANDLE)
 		{
+			InvalidateFramebuffersForView(Entry.Texture.SampledView);
 			vkDestroyImageView(Device, Entry.Texture.SampledView, nullptr);
 		}
 		if (Entry.Texture.View != VK_NULL_HANDLE)
 		{
+			InvalidateFramebuffersForView(Entry.Texture.View);
 			vkDestroyImageView(Device, Entry.Texture.View, nullptr);
 		}
 		if (Entry.Texture.StorageMipViews)

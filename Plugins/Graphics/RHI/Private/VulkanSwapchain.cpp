@@ -264,6 +264,30 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 		ImageCount = Capabilities.maxImageCount;
 	}
 
+	VkSurfaceTransformFlagBitsKHR ChosenTransform = Capabilities.currentTransform;
+	ERHISurfaceTransform          ReportedTransform = ERHISurfaceTransform::Identity;
+	switch (Capabilities.currentTransform)
+	{
+	case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
+		ReportedTransform = ERHISurfaceTransform::Rotate90;
+		break;
+	case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
+		ReportedTransform = ERHISurfaceTransform::Rotate180;
+		break;
+	case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
+		ReportedTransform = ERHISurfaceTransform::Rotate270;
+		break;
+	default:
+		// Prefer IDENTITY when supported for non-90-degree / mirror transforms so upper-layer
+		// projection matrices stay standard unless the driver mandates a specific orientation.
+		if ((Capabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0)
+		{
+			ChosenTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+		}
+		ReportedTransform = ERHISurfaceTransform::Identity;
+		break;
+	}
+
 	VkSwapchainCreateInfoKHR CreateInfo{};
 	CreateInfo.sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
 	CreateInfo.surface          = Surface;
@@ -272,10 +296,15 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	CreateInfo.imageColorSpace  = NewColorSpace;
 	CreateInfo.imageExtent      = NewExtent;
 	CreateInfo.imageArrayLayers = 1;
-	// Present is a blit into the swapchain image, so TRANSFER_DST is mandatory.
-	CreateInfo.imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	// COLOR_ATTACHMENT supports direct rendering into the swapchain (mobile TBDR / 2D);
+	// TRANSFER_DST is requested when supported so offscreen present-blit keeps working seamlessly.
+	CreateInfo.imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	if ((Capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0)
+	{
+		CreateInfo.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	}
 	CreateInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	CreateInfo.preTransform     = Capabilities.currentTransform;
+	CreateInfo.preTransform     = ChosenTransform;
 	CreateInfo.compositeAlpha   = ChooseCompositeAlpha(Capabilities.supportedCompositeAlpha);
 	CreateInfo.presentMode      = PresentMode;
 	CreateInfo.clipped          = VK_TRUE;
@@ -362,11 +391,12 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 		}
 	}
 
-	Format      = NewFormat;
-	ColorSpace  = NewColorSpace;
-	Extent      = NewExtent;
-	ActiveVSync = VSync;
-	bMinimized  = false;
+	Format       = NewFormat;
+	ColorSpace   = NewColorSpace;
+	Extent       = NewExtent;
+	PreTransform = ReportedTransform;
+	ActiveVSync  = VSync;
+	bMinimized   = false;
 
 	MAHO_LOG_INFO("RHI.Swapchain", "created {}x{} ({} images, format={}, presentMode={}, vsync={})",
 		Extent.width, Extent.height, ActualCount, static_cast<int>(Format),
@@ -406,6 +436,7 @@ void FVulkanSwapchain::DestroyObjects()
 	Swapchain    = VK_NULL_HANDLE;
 	Format       = VK_FORMAT_UNDEFINED;
 	Extent       = VkExtent2D{ 0, 0 };
+	PreTransform = ERHISurfaceTransform::Identity;
 	ActiveVSync  = 1;
 	bMinimized   = false;
 }
@@ -445,6 +476,11 @@ VkResult FVulkanSwapchain::Present(VkQueue Queue, std::uint32_t ImageIndex)
 VkImage FVulkanSwapchain::GetImage(std::uint32_t Index) const
 {
 	return Index < Images.size() ? Images[Index] : VK_NULL_HANDLE;
+}
+
+VkImageView FVulkanSwapchain::GetImageView(std::uint32_t Index) const
+{
+	return Index < Views.size() ? Views[Index] : VK_NULL_HANDLE;
 }
 
 VkSemaphore FVulkanSwapchain::GetRenderFinishedSemaphore(std::uint32_t Index) const
