@@ -1,0 +1,45 @@
+# Adapted from Maho2 Material (73e19235e358), copyright (c) 2026 InputWindy.
+# MIT license, see LICENSE.Maho2.txt.
+#
+# Material plugin: pipeline-extensible typed Material IR, sandbox & `#line` diagnostics,
+# deterministic frozen GPU parameter layout, dynamic-capacity unified `MaterialParamSSBO`,
+# three-axis template registration (`IMaterialVertexFactory`, `IMaterialShadingModel`,
+# `IMaterialPassTemplate`), two-level SPIR-V DDC, and Runtime/Async compilation + hot-reload.
+#
+# Architectural guarantees:
+#   - Zero third-party dependencies (zero shaderc, zero Vulkan headers).
+#   - Pure-CPU half works cleanly without `RHI`, `RDG`, `ShaderCompiler`, `VFS`, `Reflect`, or `Archive`.
+#   - Decoupled from `RDG::IVertexFactory` (`RDG` keeps zero shader/material knowledge).
+
+add_library(MahoMaterialInterface INTERFACE)
+add_library(Maho::Material ALIAS MahoMaterialInterface)
+target_include_directories(MahoMaterialInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
+target_link_libraries(MahoMaterialInterface INTERFACE
+    Maho::Core
+    Maho::Math
+    Maho::RHI
+    Maho::RDG
+    Maho::ShaderCompiler
+)
+
+maho_add_plugin(
+    NAME MahoMaterial
+    MODULE Material
+    DEFAULT
+    SOURCES
+        Private/MaterialCodec.cpp
+        Private/MaterialDDC.cpp
+        Private/MaterialGlslEmitter.cpp
+        Private/MaterialModule.cpp
+        Private/MaterialParamBuffer.cpp
+        Private/MaterialShaderMap.cpp
+        Private/MaterialStaticAnalyzer.cpp
+        Private/MaterialTemplate.cpp
+    PRIVATE_DEPS
+        Maho::Material
+        Maho::Runtime
+        Maho::Log
+        Maho::Reflect
+        Maho::Archive
+        Maho::VFS
+)

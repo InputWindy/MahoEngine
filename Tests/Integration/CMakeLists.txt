@@ -137,6 +137,19 @@ maho_link_plugins(MahoRHIRDGTests RDG ShaderCompiler RHI Window Config Paths Log
 add_test(NAME Integration.RHIRDG COMMAND MahoRHIRDGTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIRDGTests>")
 set_tests_properties(Integration.RHIRDG PROPERTIES TIMEOUT 90)
 
+# Pipeline-extensible Material mechanism layer tests (pure-CPU + 2D/UI, 3D Forward, 3D MRT Deferred, Compute GPU).
+add_executable(MahoMaterialTests MaterialTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoMaterialTests)
+target_link_libraries(MahoMaterialTests PRIVATE
+    Maho::Runtime Maho::Log Maho::Paths Maho::Config Maho::VFS Maho::Reflect Maho::Archive
+    Maho::Math Maho::Window Maho::RHI Maho::ShaderCompiler Maho::RDG Maho::Material)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoMaterialTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoMaterialTests Log Paths Config VFS Reflect Archive Window RHI ShaderCompiler RDG Material)
+add_test(NAME Integration.Material COMMAND MahoMaterialTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMaterialTests>")
+set_tests_properties(Integration.Material PROPERTIES TIMEOUT 90)
+
 # Gameplay foundation tests: Math, ECS, WorldPartition, SpatialAccel, and full 2D/2.5D/3D Scene E2E.
 add_executable(MahoMathTests MathTests.cpp)
 maho_configure_target(MahoMathTests)
