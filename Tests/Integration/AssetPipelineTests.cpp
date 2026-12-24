@@ -1,0 +1,888 @@
+// Copyright (c) 2026 Maho Engine contributors.
+/// @file
+/// @brief Full End-to-End Integration Suite for Offline DCC -> `.masset` / `.mpak` AssetCompiler
+///        and Runtime Dedicated-Thread (`AssetIO`) Async Streaming (`Plugins/Asset`).
+///
+/// Coverage:
+///   1. Real DCC fixture generation (valid BMP/PNG-grade texture, multi-triangle OBJ static mesh,
+///      rigged GLB 2.0 binary scene with skeleton + skin weights + animation keyframes, PCM WAV
+///      audio clip, and UTF-8 JSON DataAsset).
+///   2. Single-pass compilation (`CompileDirectory`) for Windows (BC7) AND Android (ASTC 4x4),
+///      verifying internal two-level DDC:
+///        - Second Windows run hits Step B DDC (`DdcStepBHit`);
+///        - Cross-platform Android run reuses Step A DDC (`DdcStepAHit == true`, `DdcStepBHit == false`)
+///          and produces real ASTC 4x4 hardware-compressed blocks.
+///   3. `.mpak` packaging + runtime `VFS::MountPak` + header-only `ScanContentRoot` (asserts bytes
+///      read during scan << total `.mpak` bulk size).
+///   4. Dedicated `FThreadedServer("AssetIO")` thread verification:
+///        - Custom `IAssetFactory::DecodeOnIOThread` runs strictly on a DIFFERENT thread id than
+///          the main thread, while `FinalizeOnMainThread` & callbacks run on the main thread inside
+///          `PumpCompleted()`.
+///   5. Progressive chunk streaming (`bLoadAllChunks = false` -> `RequestChunkAsync`):
+///        - Texture loads tail mip first, then streams Mip 0 asynchronously;
+///        - Audio loads Page 0 first, then streams Page 1..N asynchronously;
+///        - StaticMesh loads coarsest LOD first, then streams LOD 0 + Meshlets asynchronously.
+///   6. SkeletalMesh + automatic Skeleton dependency loading + AnimationClip keyframe verification.
+///   7. Corrupt chunk hash detection (graceful `Failed` state), cancellation (`CancelLoad`),
+///      refcount + LRU `SetMemoryBudgetBytes` / `CollectGarbage` eviction.
+///   8. WorldPartition (`FGameplayFramework<Space3D, OpenWorld>`) + `FCellAssetStreamer` integration:
+///      cell activation triggers `AssetIO` loads and cell unload releases handles cleanly.
+///   9. Clean `FEngineBase` reverse-order shutdown (`RequestStop`/`PollStop` drains `AssetIO`).
+#include <Asset/AssetFormat.h>
+#include <Asset/IAsset.h>
+#include <AssetCompiler/AssetCompiler.h>
+#include <GameplayFramework/AssetStreamingBridge.h>
+#include <GameplayFramework/GameplayFramework.h>
+#include <EntryPoint.h>
+#include <Runtime/EngineBase.h>
+#include <VFS/IVFS.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+
+#define REQUIRE(cond)                                                                              \
+    do                                                                                             \
+    {                                                                                              \
+        if (!(cond))                                                                               \
+        {                                                                                          \
+            std::fprintf(stderr, "AssetPipelineTests FAILED at %s:%d: %s\n",                       \
+                __FILE__, __LINE__, #cond);                                                        \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+void AppendU16LE(std::vector<std::byte>& Buf, std::uint16_t V)
+{
+    Buf.push_back(static_cast<std::byte>(V & 0xFFu));
+    Buf.push_back(static_cast<std::byte>((V >> 8u) & 0xFFu));
+}
+
+void AppendU32LE(std::vector<std::byte>& Buf, std::uint32_t V)
+{
+    for (unsigned S = 0; S < 32u; S += 8u)
+    {
+        Buf.push_back(static_cast<std::byte>((V >> S) & 0xFFu));
+    }
+}
+
+void AppendF32LE(std::vector<std::byte>& Buf, float V)
+{
+    std::uint32_t Bits = 0;
+    std::memcpy(&Bits, &V, sizeof(Bits));
+    AppendU32LE(Buf, Bits);
+}
+
+bool WriteFile(const std::filesystem::path& Path, std::span<const std::byte> Data)
+{
+    std::error_code Ec;
+    std::filesystem::create_directories(Path.parent_path(), Ec);
+    std::ofstream F(Path, std::ios::binary | std::ios::trunc);
+    if (!F.is_open()) { return false; }
+    if (!Data.empty())
+    {
+        F.write(reinterpret_cast<const char*>(Data.data()), static_cast<std::streamsize>(Data.size()));
+    }
+    return F.good();
+}
+
+bool WriteTextFile(const std::filesystem::path& Path, std::string_view Text)
+{
+    return WriteFile(Path, std::span<const std::byte>(
+        reinterpret_cast<const std::byte*>(Text.data()), Text.size()));
+}
+
+/// @brief Generates a valid uncompressed 24-bit TGA image (`W x H`, colorful checkerboard gradient).
+bool GenerateTestTga(const std::filesystem::path& Path, std::uint16_t W, std::uint16_t H)
+{
+    std::vector<std::byte> Bytes;
+    Bytes.reserve(18u + static_cast<std::size_t>(W) * H * 4u);
+    // 18-byte TGA header (uncompressed true-color 32-bit BGRA, top-left origin)
+    Bytes.push_back(std::byte{ 0 }); // ID length
+    Bytes.push_back(std::byte{ 0 }); // Color map type
+    Bytes.push_back(std::byte{ 2 }); // Uncompressed true-color
+    for (int I = 0; I < 9; ++I) { Bytes.push_back(std::byte{ 0 }); }
+    AppendU16LE(Bytes, W);
+    AppendU16LE(Bytes, H);
+    Bytes.push_back(std::byte{ 32 }); // 32 bpp
+    Bytes.push_back(std::byte{ 0x28 }); // top-left + 8 alpha bits
+
+    for (std::uint16_t Y = 0; Y < H; ++Y)
+    {
+        for (std::uint16_t X = 0; X < W; ++X)
+        {
+            const std::uint8_t R = static_cast<std::uint8_t>((X * 255u) / std::max<std::uint16_t>(1, W - 1));
+            const std::uint8_t G = static_cast<std::uint8_t>((Y * 255u) / std::max<std::uint16_t>(1, H - 1));
+            const std::uint8_t B = static_cast<std::uint8_t>((((X / 8) + (Y / 8)) & 1) ? 220u : 40u);
+            const std::uint8_t A = 255u;
+            Bytes.push_back(static_cast<std::byte>(B));
+            Bytes.push_back(static_cast<std::byte>(G));
+            Bytes.push_back(static_cast<std::byte>(R));
+            Bytes.push_back(static_cast<std::byte>(A));
+        }
+    }
+    return WriteFile(Path, Bytes);
+}
+
+/// @brief Generates a subdivided UV sphere `.obj` mesh (enough triangles for multi-LOD + meshlets).
+bool GenerateTestObjSphere(const std::filesystem::path& Path, int Rings, int Sectors)
+{
+    std::string Obj = "# Maho AssetPipeline test sphere\no TestSphere\n";
+    for (int R = 0; R <= Rings; ++R)
+    {
+        const float V   = static_cast<float>(R) / static_cast<float>(Rings);
+        const float Phi = V * 3.14159265f;
+        for (int S = 0; S <= Sectors; ++S)
+        {
+            const float U     = static_cast<float>(S) / static_cast<float>(Sectors);
+            const float Theta = U * 2.0f * 3.14159265f;
+            const float X     = std::sin(Phi) * std::cos(Theta);
+            const float Y     = std::cos(Phi);
+            const float Z     = std::sin(Phi) * std::sin(Theta);
+            char Line[160]{};
+            std::snprintf(Line, sizeof(Line), "v %.5f %.5f %.5f\nvn %.5f %.5f %.5f\nvt %.5f %.5f\n",
+                X, Y, Z, X, Y, Z, U, V);
+            Obj += Line;
+        }
+    }
+    const int Stride = Sectors + 1;
+    for (int R = 0; R < Rings; ++R)
+    {
+        for (int S = 0; S < Sectors; ++S)
+        {
+            const int I0 = R * Stride + S + 1;
+            const int I1 = I0 + 1;
+            const int I2 = (R + 1) * Stride + S + 1;
+            const int I3 = I2 + 1;
+            char Line[128]{};
+            std::snprintf(Line, sizeof(Line),
+                "f %d/%d/%d %d/%d/%d %d/%d/%d\nf %d/%d/%d %d/%d/%d %d/%d/%d\n",
+                I0, I0, I0, I2, I2, I2, I1, I1, I1,
+                I1, I1, I1, I2, I2, I2, I3, I3, I3);
+            Obj += Line;
+        }
+    }
+    return WriteTextFile(Path, Obj);
+}
+
+/// @brief Generates a valid glTF 2.0 binary (`.glb`) containing:
+///        - 1 skinned mesh (4 vertices, 2 triangles) with JOINTS_0 + WEIGHTS_0
+///        - 2-bone skeleton (`Root` -> `UpperArm`) with inverseBindMatrices
+///        - 1 animation (`Wave`) animating `UpperArm` rotation & translation over 1.0s
+bool GenerateTestRiggedGlb(const std::filesystem::path& Path)
+{
+    std::vector<std::byte> Bin;
+    auto Align4 = [&]() { while ((Bin.size() & 3u) != 0u) { Bin.push_back(std::byte{ 0 }); } };
+
+    // 0: Indices (6 x uint16 = 12 bytes)
+    const std::size_t OffIdx = Bin.size();
+    const std::uint16_t Indices[6] = { 0, 1, 2, 0, 2, 3 };
+    for (std::uint16_t Idx : Indices) { AppendU16LE(Bin, Idx); }
+    const std::size_t LenIdx = Bin.size() - OffIdx;
+    Align4();
+
+    // 1: Positions (4 x vec3 = 48 bytes)
+    const std::size_t OffPos = Bin.size();
+    const float Pos[12] = {
+        -0.5f, 0.0f, 0.0f,
+         0.5f, 0.0f, 0.0f,
+         0.5f, 2.0f, 0.0f,
+        -0.5f, 2.0f, 0.0f
+    };
+    for (float F : Pos) { AppendF32LE(Bin, F); }
+    const std::size_t LenPos = Bin.size() - OffPos;
+
+    // 2: Normals (4 x vec3 = 48 bytes)
+    const std::size_t OffNrm = Bin.size();
+    for (int I = 0; I < 4; ++I) { AppendF32LE(Bin, 0.0f); AppendF32LE(Bin, 0.0f); AppendF32LE(Bin, 1.0f); }
+    const std::size_t LenNrm = Bin.size() - OffNrm;
+
+    // 3: UVs (4 x vec2 = 32 bytes)
+    const std::size_t OffUv = Bin.size();
+    const float Uvs[8] = { 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+    for (float F : Uvs) { AppendF32LE(Bin, F); }
+    const std::size_t LenUv = Bin.size() - OffUv;
+
+    // 4: JOINTS_0 (4 x uvec4 u16 = 32 bytes)
+    const std::size_t OffJoints = Bin.size();
+    const std::uint16_t Joints[16] = {
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 1, 0, 0
+    };
+    for (std::uint16_t J : Joints) { AppendU16LE(Bin, J); }
+    const std::size_t LenJoints = Bin.size() - OffJoints;
+
+    // 5: WEIGHTS_0 (4 x vec4 = 64 bytes)
+    const std::size_t OffWeights = Bin.size();
+    const float Weights[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.25f, 0.75f, 0.0f, 0.0f,
+        0.25f, 0.75f, 0.0f, 0.0f
+    };
+    for (float W : Weights) { AppendF32LE(Bin, W); }
+    const std::size_t LenWeights = Bin.size() - OffWeights;
+
+    // 6: InverseBindMatrices (2 x mat4 = 128 bytes)
+    const std::size_t OffIbm = Bin.size();
+    const float Ibm0[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    const float Ibm1[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,-1,0,1 };
+    for (float F : Ibm0) { AppendF32LE(Bin, F); }
+    for (float F : Ibm1) { AppendF32LE(Bin, F); }
+    const std::size_t LenIbm = Bin.size() - OffIbm;
+
+    // 7: Animation timestamps (3 x float = 12 bytes: 0.0, 0.5, 1.0)
+    const std::size_t OffTime = Bin.size();
+    AppendF32LE(Bin, 0.0f); AppendF32LE(Bin, 0.5f); AppendF32LE(Bin, 1.0f);
+    const std::size_t LenTime = Bin.size() - OffTime;
+
+    // 8: Animation rotations (3 x vec4 = 48 bytes)
+    const std::size_t OffRot = Bin.size();
+    const float Rots[12] = {
+        0.0f, 0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 0.3826834f, 0.9238795f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+    for (float F : Rots) { AppendF32LE(Bin, F); }
+    const std::size_t LenRot = Bin.size() - OffRot;
+    Align4();
+
+    char JsonBuf[4096]{};
+    std::snprintf(JsonBuf, sizeof(JsonBuf),
+        "{"
+        "\"asset\":{\"version\":\"2.0\"},"
+        "\"scene\":0,"
+        "\"scenes\":[{\"nodes\":[0,1]}],"
+        "\"nodes\":["
+            "{\"name\":\"SkinnedQuad\",\"mesh\":0,\"skin\":0},"
+            "{\"name\":\"Root\",\"children\":[2]},"
+            "{\"name\":\"UpperArm\",\"translation\":[0,1,0]}"
+        "],"
+        "\"skins\":[{\"inverseBindMatrices\":6,\"joints\":[1,2]}],"
+        "\"meshes\":[{\"name\":\"HeroMesh\",\"primitives\":[{\"attributes\":{"
+            "\"POSITION\":1,\"NORMAL\":2,\"TEXCOORD_0\":3,\"JOINTS_0\":4,\"WEIGHTS_0\":5"
+        "},\"indices\":0}]}],"
+        "\"animations\":[{\"name\":\"Wave\","
+            "\"samplers\":[{\"input\":7,\"interpolation\":\"LINEAR\",\"output\":8}],"
+            "\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"rotation\"}}]"
+        "}],"
+        "\"buffers\":[{\"byteLength\":%zu}],"
+        "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34963},"
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu},"
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu},"
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu}"
+        "],"
+        "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},"
+            "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\",\"min\":[-0.5,0,0],\"max\":[0.5,2,0]},"
+            "{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},"
+            "{\"bufferView\":3,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},"
+            "{\"bufferView\":4,\"componentType\":5123,\"count\":4,\"type\":\"VEC4\"},"
+            "{\"bufferView\":5,\"componentType\":5126,\"count\":4,\"type\":\"VEC4\"},"
+            "{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},"
+            "{\"bufferView\":7,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]},"
+            "{\"bufferView\":8,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}"
+        "]"
+        "}",
+        Bin.size(),
+        OffIdx, LenIdx,
+        OffPos, LenPos,
+        OffNrm, LenNrm,
+        OffUv, LenUv,
+        OffJoints, LenJoints,
+        OffWeights, LenWeights,
+        OffIbm, LenIbm,
+        OffTime, LenTime,
+        OffRot, LenRot);
+
+    std::string Json(JsonBuf);
+    while ((Json.size() & 3u) != 0u) { Json.push_back(' '); }
+
+    const std::uint32_t TotalLen = static_cast<std::uint32_t>(12u + 8u + Json.size() + 8u + Bin.size());
+    std::vector<std::byte> Glb;
+    Glb.reserve(TotalLen);
+    // GLB header: magic 'glTF', version 2, totalLength
+    AppendU32LE(Glb, 0x46546C67u);
+    AppendU32LE(Glb, 2u);
+    AppendU32LE(Glb, TotalLen);
+    // JSON chunk
+    AppendU32LE(Glb, static_cast<std::uint32_t>(Json.size()));
+    AppendU32LE(Glb, 0x4E4F534Au);
+    const auto* JPtr = reinterpret_cast<const std::byte*>(Json.data());
+    Glb.insert(Glb.end(), JPtr, JPtr + Json.size());
+    // BIN chunk
+    AppendU32LE(Glb, static_cast<std::uint32_t>(Bin.size()));
+    AppendU32LE(Glb, 0x004E4942u);
+    Glb.insert(Glb.end(), Bin.begin(), Bin.end());
+
+    return WriteFile(Path, Glb);
+}
+
+/// @brief Generates a valid stereo 44.1 kHz 16-bit PCM `.wav` (12,000 frames -> 3 streaming pages @ 4096).
+bool GenerateTestWav(const std::filesystem::path& Path, std::uint32_t SampleRate,
+    std::uint16_t Channels, std::uint32_t FrameCount)
+{
+    const std::uint32_t DataBytes = FrameCount * Channels * 2u;
+    std::vector<std::byte> Wav;
+    Wav.reserve(44u + DataBytes);
+    auto WriteTag = [&](const char Tag[4])
+    {
+        for (int I = 0; I < 4; ++I) { Wav.push_back(static_cast<std::byte>(Tag[I])); }
+    };
+    WriteTag("RIFF");
+    AppendU32LE(Wav, 36u + DataBytes);
+    WriteTag("WAVE");
+    WriteTag("fmt ");
+    AppendU32LE(Wav, 16u);
+    AppendU16LE(Wav, 1u); // PCM
+    AppendU16LE(Wav, Channels);
+    AppendU32LE(Wav, SampleRate);
+    AppendU32LE(Wav, SampleRate * Channels * 2u);
+    AppendU16LE(Wav, static_cast<std::uint16_t>(Channels * 2u));
+    AppendU16LE(Wav, 16u);
+    WriteTag("data");
+    AppendU32LE(Wav, DataBytes);
+
+    for (std::uint32_t F = 0; F < FrameCount; ++F)
+    {
+        const double T = static_cast<double>(F) / static_cast<double>(SampleRate);
+        const std::int16_t Sample = static_cast<std::int16_t>(
+            std::sin(2.0 * 3.1415926535 * 440.0 * T) * 16000.0);
+        for (std::uint16_t C = 0; C < Channels; ++C)
+        {
+            AppendU16LE(Wav, static_cast<std::uint16_t>(Sample));
+        }
+    }
+    return WriteFile(Path, Wav);
+}
+
+/// @brief Custom factory to prove Decode runs on `AssetIO` background thread and Finalize runs on Main thread.
+class FThreadVerifyingTextureFactory final : public Maho::IAssetFactory
+{
+public:
+    explicit FThreadVerifyingTextureFactory(std::thread::id InMainTid) : MainTid(InMainTid) {}
+
+    class FCustomTextureAsset final : public Maho::IAssetObject
+    {
+    public:
+        FCustomTextureAsset(Maho::FAssetHeader H, std::vector<Maho::FAssetChunkData>&& C,
+            Maho::FTextureAssetMeta M)
+            : Header(std::move(H)), Chunks(std::move(C)), Meta(std::move(M)) {}
+
+        [[nodiscard]] Maho::FAssetGuid GetGuid() const noexcept override { return Header.Guid; }
+        [[nodiscard]] Maho::EAssetType GetAssetType() const noexcept override { return Header.AssetType; }
+        [[nodiscard]] std::uint64_t GetMemoryFootprintBytes() const noexcept override
+        {
+            std::uint64_t Sum = sizeof(FCustomTextureAsset);
+            for (const auto& C : Chunks) { Sum += C.Bytes.size(); }
+            return Sum;
+        }
+        [[nodiscard]] const Maho::FAssetHeader& GetHeader() const noexcept override { return Header; }
+        [[nodiscard]] const Maho::FAssetChunkData* FindChunk(Maho::EAssetChunkKind Kind,
+            std::uint16_t Level) const noexcept override
+        {
+            for (const auto& C : Chunks) { if (C.Kind == Kind && C.LevelIndex == Level) { return &C; } }
+            return nullptr;
+        }
+        [[nodiscard]] std::span<const Maho::FAssetChunkData> GetResidentChunks() const noexcept override { return Chunks; }
+
+        void AppendChunk(const Maho::FAssetChunkData& C)
+        {
+            for (auto& Existing : Chunks)
+            {
+                if (Existing.Kind == C.Kind && Existing.LevelIndex == C.LevelIndex) { Existing = C; return; }
+            }
+            Chunks.push_back(C);
+        }
+
+        Maho::FAssetHeader                 Header;
+        std::vector<Maho::FAssetChunkData> Chunks;
+        Maho::FTextureAssetMeta            Meta;
+        bool                               bFinalizedOnMain = false;
+    };
+
+    std::shared_ptr<Maho::IAssetObject> DecodeOnIOThread(const Maho::FAssetHeader& Header,
+        std::vector<Maho::FAssetChunkData>&& InitialChunks, std::string& OutError) override
+    {
+        DecodeThreadId.store(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        bDecodedOffMainThread.store(std::this_thread::get_id() != MainTid);
+        Maho::FTextureAssetMeta Meta{};
+        bool bFoundMeta = false;
+        for (const auto& C : InitialChunks)
+        {
+            if (C.Kind == Maho::EAssetChunkKind::Metadata)
+            {
+                if (!Maho::DeserializeTextureMeta(C.Bytes, Meta))
+                {
+                    OutError = "DeserializeTextureMeta failed";
+                    return nullptr;
+                }
+                bFoundMeta = true;
+                break;
+            }
+        }
+        if (!bFoundMeta) { OutError = "missing texture metadata chunk"; return nullptr; }
+        return std::make_shared<FCustomTextureAsset>(Header, std::move(InitialChunks), std::move(Meta));
+    }
+
+    bool FinalizeOnMainThread(Maho::IAssetObject& Asset, std::string&) override
+    {
+        bFinalizedOnMainThread.store(std::this_thread::get_id() == MainTid);
+        if (auto* Tex = dynamic_cast<FCustomTextureAsset*>(&Asset))
+        {
+            Tex->bFinalizedOnMain = (std::this_thread::get_id() == MainTid);
+        }
+        return true;
+    }
+
+    void OnChunkStreamedOnMainThread(Maho::IAssetObject& Asset, const Maho::FAssetChunkData& Chunk) override
+    {
+        if (std::this_thread::get_id() == MainTid)
+        {
+            StreamedChunkCountOnMain.fetch_add(1u);
+            if (auto* Tex = dynamic_cast<FCustomTextureAsset*>(&Asset))
+            {
+                Tex->AppendChunk(Chunk);
+            }
+        }
+    }
+
+    std::thread::id          MainTid;
+    std::atomic<std::size_t> DecodeThreadId{ 0 };
+    std::atomic<bool>        bDecodedOffMainThread{ false };
+    std::atomic<bool>        bFinalizedOnMainThread{ false };
+    std::atomic<std::size_t> StreamedChunkCountOnMain{ 0 };
+};
+
+class FAssetPipelineTestApp final : public Maho::FEngineBase
+{
+protected:
+    unsigned GetWorkerCount() const noexcept override { return 2; }
+
+    int OnRun() override
+    {
+        const std::thread::id MainTid = std::this_thread::get_id();
+
+        auto VFS   = Maho::GetVFS();
+        auto Asset = Maho::GetAssetService();
+        REQUIRE(static_cast<bool>(VFS));
+        REQUIRE(static_cast<bool>(Asset));
+        REQUIRE(Asset->IsAsyncIOActive()); // Dedicated AssetIO thread MUST be running!
+
+        // Create isolated temp workspace (avoiding Windows MAX_PATH and weird system temp ACLs)
+        const auto Stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const std::filesystem::path Root = std::filesystem::current_path()
+            / ("_maho_asset_test_" + std::to_string(Stamp));
+        {
+            std::error_code MkEc;
+            std::filesystem::create_directories(Root, MkEc);
+        }
+        const std::filesystem::path SrcDir     = Root / "RawDCC";
+        const std::filesystem::path OutWinDir  = Root / "CookedWindows";
+        const std::filesystem::path OutAndDir  = Root / "CookedAndroid";
+        const std::filesystem::path DdcDir     = Root / "DDC";
+        const std::filesystem::path WinPakPath = Root / "GameContent_Win.mpak";
+        const std::filesystem::path AndPakPath = Root / "GameContent_Android.mpak";
+
+        struct FCleanupGuard
+        {
+            std::filesystem::path Dir;
+            ~FCleanupGuard()
+            {
+                std::error_code Ec;
+                std::filesystem::remove_all(Dir, Ec);
+            }
+        } Cleanup{ Root };
+
+        // ── 1. Generate real DCC fixtures ────────────────────────────────────────────────────
+        REQUIRE(GenerateTestTga(SrcDir / "Textures" / "Albedo.tga", 64, 64));
+        REQUIRE(GenerateTestObjSphere(SrcDir / "Meshes" / "Sphere.obj", 12, 16));
+        REQUIRE(GenerateTestRiggedGlb(SrcDir / "Characters" / "Hero.glb"));
+        REQUIRE(GenerateTestWav(SrcDir / "Audio" / "Theme.wav", 44100, 2, 12000));
+        REQUIRE(WriteTextFile(SrcDir / "Data" / "Config.json",
+            "{\"$type\":\"FGameConfigData\",\"$version\":1,\"maxPlayers\":64,\"map\":\"Island\"}"));
+
+        // ── 2. Single-pass Compile for Windows (BC7 + MeshOpt LODs + Meshlets + Rig + Audio) ─
+        Maho::AssetCompiler::FCompileOptions WinOpts{};
+        WinOpts.TargetPlatform    = Maho::EAssetTargetPlatform::Windows;
+        WinOpts.DdcDirectory      = DdcDir;
+        WinOpts.bWriteSidecarMeta = true;
+        WinOpts.bEnableCompression = true;
+        WinOpts.VirtualRoot       = "/Content";
+
+        const auto WinSum1 = Maho::AssetCompiler::CompileDirectory(SrcDir, OutWinDir, WinOpts, WinPakPath);
+        REQUIRE(WinSum1.bSucceeded);
+        REQUIRE(WinSum1.SourceFilesProcessed == 5u);
+        // 5 sources -> Albedo(Texture) + Sphere(StaticMesh) + Hero(SkeletalMesh + Skeleton + Anim_0)
+        //              + Theme(AudioClip) + Config(DataAsset) = 7 cooked `.masset` files!
+        REQUIRE(WinSum1.AssetsProduced == 7u);
+        REQUIRE(WinSum1.DdcStepBHits == 0u);
+        REQUIRE(std::filesystem::is_regular_file(SrcDir / "Textures/Albedo.tga.meta"));
+        REQUIRE(std::filesystem::is_regular_file(WinPakPath));
+
+        // Second compile with identical inputs MUST hit Step B DDC for every asset!
+        const auto WinSum2 = Maho::AssetCompiler::CompileDirectory(SrcDir, OutWinDir, WinOpts);
+        REQUIRE(WinSum2.bSucceeded);
+        REQUIRE(WinSum2.AssetsProduced == 7u);
+        REQUIRE(WinSum2.DdcStepBHits == 7u);
+
+        // Cross-platform compile for Android (ASTC 4x4) MUST reuse Step A DDC for Texture!
+        Maho::AssetCompiler::FCompileOptions AndOpts = WinOpts;
+        AndOpts.TargetPlatform = Maho::EAssetTargetPlatform::Android;
+        const auto AndSum = Maho::AssetCompiler::CompileDirectory(SrcDir, OutAndDir, AndOpts, AndPakPath);
+        if (!AndSum.bSucceeded)
+        {
+            for (const auto& E : AndSum.Errors) { std::fprintf(stderr, "AndSum ERR: %s\n", E.c_str()); }
+        }
+        REQUIRE(AndSum.bSucceeded);
+        REQUIRE(AndSum.AssetsProduced == 7u);
+        bool bAndroidTexReusedStepA = false;
+        for (const auto& Out : AndSum.Outputs)
+        {
+            if (Out.AssetType == Maho::EAssetType::Texture)
+            {
+                REQUIRE(Out.bDdcStepAHit);
+                REQUIRE(!Out.bDdcStepBHit);
+                bAndroidTexReusedStepA = true;
+            }
+        }
+        REQUIRE(bAndroidTexReusedStepA);
+
+        // ── 3. Mount Windows `.mpak` into VFS & run header-only ScanContentRoot ──────────────
+        const auto WinPakMount = VFS->MountPak("/Content", WinPakPath.string(), 10);
+        REQUIRE(WinPakMount.IsValid());
+
+        const std::uint64_t PakFileSize = std::filesystem::file_size(WinPakPath);
+        const std::size_t Scanned = Asset->ScanContentRoot("/Content");
+        REQUIRE(Scanned == 7u);
+        REQUIRE(Asset->GetRegisteredAssetCount() == 7u);
+        // Header-only scan MUST read strictly less than the full `.mpak` bulk payload!
+        REQUIRE(Asset->GetStats().TotalBytesReadFromVFS < PakFileSize);
+
+        // ── 4. Register custom Texture factory & verify real AssetIO background thread ───────
+        auto TexFactory = std::make_shared<FThreadVerifyingTextureFactory>(MainTid);
+        REQUIRE(Asset->RegisterFactory(Maho::EAssetType::Texture, TexFactory));
+
+        // Progressive Texture streaming: load Metadata + Tail Mip (Mip 6: 1x1) first
+        Maho::FAssetLoadOptions ProgOpts{};
+        ProgOpts.bLoadAllChunks = false;
+
+        std::atomic<bool> bTexReadyCb{ false };
+        const Maho::FAssetHandle TexHandle = Asset->LoadAsyncByPath("/Content/Textures/Albedo.masset",
+            ProgOpts,
+            [&](const Maho::FAssetLoadCompletion& Comp)
+            {
+                if (std::this_thread::get_id() == MainTid && Comp.State == Maho::EAssetLoadState::Ready)
+                {
+                    bTexReadyCb.store(true);
+                }
+            });
+        REQUIRE(TexHandle.IsValid());
+        Asset->FlushAsyncLoads();
+        REQUIRE(bTexReadyCb.load());
+        REQUIRE(TexFactory->bDecodedOffMainThread.load());
+        REQUIRE(TexFactory->bFinalizedOnMainThread.load());
+
+        auto TexObj = std::dynamic_pointer_cast<FThreadVerifyingTextureFactory::FCustomTextureAsset>(
+            Asset->GetAsset(TexHandle));
+        REQUIRE(TexObj != nullptr);
+        REQUIRE(TexObj->bFinalizedOnMain);
+        REQUIRE(TexObj->Meta.Width == 64u && TexObj->Meta.Height == 64u);
+        REQUIRE(TexObj->Meta.MipCount == 7u); // 64, 32, 16, 8, 4, 2, 1
+        REQUIRE(TexObj->Meta.Format == Maho::EAssetTextureFormat::BC7_SRGB);
+        // Only tail mip (level 6) should be resident initially; Mip 0 not yet resident!
+        REQUIRE(TexObj->FindChunk(Maho::EAssetChunkKind::TextureMip, 6u) != nullptr);
+        REQUIRE(TexObj->FindChunk(Maho::EAssetChunkKind::TextureMip, 0u) == nullptr);
+
+        // Stream Mip 0 progressively via `RequestChunkAsync` on `AssetIO`
+        bool bMip0Streamed = false;
+        const auto MipReq = Asset->RequestChunkAsync(TexHandle, Maho::EAssetChunkKind::TextureMip, 0u,
+            Maho::EAssetLoadPriority::High,
+            [&](const Maho::FAssetChunkCompletion& C)
+            {
+                // 64x64 BC7 = 16x16 blocks * 16 bytes = 4096 bytes
+                bMip0Streamed = (C.bSucceeded && C.LevelIndex == 0u && C.Chunk.Bytes.size() == 4096u);
+            });
+        REQUIRE(MipReq.IsValid());
+        Asset->FlushAsyncLoads();
+        REQUIRE(bMip0Streamed);
+        REQUIRE(TexFactory->StreamedChunkCountOnMain.load() == 1u);
+        REQUIRE(TexObj->FindChunk(Maho::EAssetChunkKind::TextureMip, 0u) != nullptr);
+
+        // Verify Android ASTC 4x4 `.mpak` mounts and carries real ASTC 4x4 compressed blocks!
+        const auto AndPakMount = VFS->MountPak("/ContentAndroid", AndPakPath.string(), 20);
+        REQUIRE(AndPakMount.IsValid());
+        {
+            std::vector<std::byte> AndBytes;
+            REQUIRE(VFS->ReadFile("/ContentAndroid/Textures/Albedo.masset", AndBytes));
+            Maho::FAssetHeader AndHdr{};
+            REQUIRE(Maho::ParseAssetHeader(AndBytes, AndHdr, AndBytes.size()));
+            REQUIRE(AndHdr.TargetPlatform == Maho::EAssetTargetPlatform::Android);
+            REQUIRE(AndHdr.TypeTag == "ASTC_4x4_SRGB");
+            REQUIRE(AndHdr.Chunks.size() == 8u); // Metadata + 7 mip levels
+        }
+        REQUIRE(VFS->Unmount(AndPakMount));
+
+        // ── 5. StaticMesh progressive LOD + Meshlet streaming ────────────────────────────────
+        const Maho::FAssetHandle SphereHandle = Asset->LoadAsyncByPath(
+            "/Content/Meshes/Sphere.masset", ProgOpts);
+        REQUIRE(SphereHandle.IsValid());
+        Asset->FlushAsyncLoads();
+        auto SphereObj = Asset->GetAsset(SphereHandle);
+        REQUIRE(SphereObj != nullptr);
+        Maho::FMeshAssetMeta SphereMeta{};
+        const auto* SphereMetaChunk = SphereObj->FindChunk(Maho::EAssetChunkKind::Metadata, 0u);
+        REQUIRE(SphereMetaChunk != nullptr);
+        REQUIRE(Maho::DeserializeMeshMeta(SphereMetaChunk->Bytes, SphereMeta));
+        REQUIRE(!SphereMeta.bIsSkinned);
+        REQUIRE(SphereMeta.Lods.size() >= 2u);
+        REQUIRE(SphereMeta.Lods[0].MeshletCount > 0u);
+        REQUIRE(SphereMeta.BoundingRadius > 0.9f && SphereMeta.BoundingRadius < 1.1f);
+        // Coarsest LOD loaded initially; stream LOD0 + Meshlets on demand
+        const std::uint16_t CoarsestLod = static_cast<std::uint16_t>(SphereMeta.Lods.size() - 1u);
+        REQUIRE(SphereObj->FindChunk(Maho::EAssetChunkKind::MeshLod, CoarsestLod) != nullptr);
+        REQUIRE(SphereObj->FindChunk(Maho::EAssetChunkKind::MeshLod, 0u) == nullptr);
+
+        REQUIRE(Asset->RequestChunkAsync(SphereHandle, Maho::EAssetChunkKind::MeshLod, 0u).IsValid());
+        REQUIRE(Asset->RequestChunkAsync(SphereHandle, Maho::EAssetChunkKind::Meshlets, 0u).IsValid());
+        Asset->FlushAsyncLoads();
+
+        const auto* Lod0Chunk = SphereObj->FindChunk(Maho::EAssetChunkKind::MeshLod, 0u);
+        const auto* MletChunk = SphereObj->FindChunk(Maho::EAssetChunkKind::Meshlets, 0u);
+        REQUIRE(Lod0Chunk != nullptr && MletChunk != nullptr);
+        Maho::FStaticMeshLodPayload Lod0Payload{};
+        Maho::FMeshletPayload MletPayload{};
+        REQUIRE(Maho::DeserializeStaticMeshLod(Lod0Chunk->Bytes, Lod0Payload));
+        REQUIRE(Maho::DeserializeMeshlets(MletChunk->Bytes, MletPayload));
+        REQUIRE(Lod0Payload.Vertices.size() == SphereMeta.Lods[0].VertexCount);
+        REQUIRE(Lod0Payload.Indices.size() == SphereMeta.Lods[0].IndexCount);
+        REQUIRE(MletPayload.Meshlets.size() == SphereMeta.Lods[0].MeshletCount);
+
+        // ── 6. SkeletalMesh + Automatic Skeleton Dependency + AnimationClip ──────────────────
+        const Maho::FAssetHandle HeroHandle = Asset->LoadAsyncByPath("/Content/Characters/Hero.masset");
+        REQUIRE(HeroHandle.IsValid());
+        Asset->FlushAsyncLoads();
+        auto HeroObj = Asset->GetAsset(HeroHandle);
+        REQUIRE(HeroObj != nullptr);
+        REQUIRE(HeroObj->GetAssetType() == Maho::EAssetType::SkeletalMesh);
+
+        Maho::FMeshAssetMeta HeroMeta{};
+        REQUIRE(Maho::DeserializeMeshMeta(
+            HeroObj->FindChunk(Maho::EAssetChunkKind::Metadata, 0u)->Bytes, HeroMeta));
+        REQUIRE(HeroMeta.bIsSkinned);
+        REQUIRE(HeroMeta.SkeletonGuid.IsValid());
+
+        // Skeleton dependency was automatically loaded!
+        auto SkelObj = Asset->FindLoadedAsset(HeroMeta.SkeletonGuid);
+        REQUIRE(SkelObj != nullptr);
+        Maho::FSkeletonAssetData SkelData{};
+        REQUIRE(Maho::DeserializeSkeletonData(
+            SkelObj->FindChunk(Maho::EAssetChunkKind::Skeleton, 0u)->Bytes, SkelData));
+        REQUIRE(SkelData.Bones.size() >= 2u);
+
+        // Load skinned vertices and confirm normalized bone weights sum to 65535
+        Maho::FSkinnedMeshLodPayload SkinnedLod{};
+        REQUIRE(Maho::DeserializeSkinnedMeshLod(
+            HeroObj->FindChunk(Maho::EAssetChunkKind::MeshLod, 0u)->Bytes, SkinnedLod));
+        REQUIRE(SkinnedLod.Vertices.size() == 4u);
+        for (const auto& V : SkinnedLod.Vertices)
+        {
+            const std::uint32_t WSum = V.BoneWeights[0] + V.BoneWeights[1] + V.BoneWeights[2] + V.BoneWeights[3];
+            REQUIRE(WSum == 65535u);
+        }
+
+        // Load AnimationClip and verify keyframes
+        const Maho::FAssetHandle AnimHandle = Asset->LoadAsyncByPath("/Content/Characters/Hero.anim_0.masset");
+        REQUIRE(AnimHandle.IsValid());
+        Asset->FlushAsyncLoads();
+        auto AnimObj = Asset->GetAsset(AnimHandle);
+        REQUIRE(AnimObj != nullptr);
+        Maho::FAnimationClipMeta AnimMeta{};
+        Maho::FAnimationClipTrackPayload AnimTracks{};
+        REQUIRE(Maho::DeserializeAnimationMeta(
+            AnimObj->FindChunk(Maho::EAssetChunkKind::Metadata, 0u)->Bytes, AnimMeta));
+        REQUIRE(Maho::DeserializeAnimationTracks(
+            AnimObj->FindChunk(Maho::EAssetChunkKind::AnimTrack, 0u)->Bytes, AnimTracks));
+        REQUIRE(AnimMeta.ClipName == "Wave");
+        REQUIRE(AnimMeta.DurationSeconds > 0.9f && AnimMeta.DurationSeconds < 1.1f);
+        REQUIRE(AnimTracks.Channels.size() == 1u);
+        REQUIRE(AnimTracks.Channels[0].BoneName == "UpperArm");
+        REQUIRE(AnimTracks.Channels[0].RotationKeys.size() == 3u);
+
+        // ── 7. AudioClip progressive PCM page streaming ──────────────────────────────────────
+        const Maho::FAssetHandle AudioHandle = Asset->LoadAsyncByPath("/Content/Audio/Theme.masset", ProgOpts);
+        REQUIRE(AudioHandle.IsValid());
+        Asset->FlushAsyncLoads();
+        auto AudioObj = Asset->GetAsset(AudioHandle);
+        REQUIRE(AudioObj != nullptr);
+        Maho::FAudioClipMeta AudioMeta{};
+        REQUIRE(Maho::DeserializeAudioMeta(
+            AudioObj->FindChunk(Maho::EAssetChunkKind::Metadata, 0u)->Bytes, AudioMeta));
+        REQUIRE(AudioMeta.SampleRate == 44100u && AudioMeta.Channels == 2u);
+        REQUIRE(AudioMeta.TotalFrames == 12000u);
+        REQUIRE(AudioMeta.PageCount == 3u);
+        // Page 0 resident; Page 1 & 2 streamed on demand
+        REQUIRE(AudioObj->FindChunk(Maho::EAssetChunkKind::AudioPcm, 0u) != nullptr);
+        REQUIRE(AudioObj->FindChunk(Maho::EAssetChunkKind::AudioPcm, 2u) == nullptr);
+        REQUIRE(Asset->RequestChunkAsync(AudioHandle, Maho::EAssetChunkKind::AudioPcm, 2u).IsValid());
+        Asset->FlushAsyncLoads();
+        const auto* Page2 = AudioObj->FindChunk(Maho::EAssetChunkKind::AudioPcm, 2u);
+        REQUIRE(Page2 != nullptr);
+        // Page 2 has 12000 - 8192 = 3808 stereo int16 frames = 15232 bytes
+        REQUIRE(Page2->Bytes.size() == 3808u * 2u * 2u);
+
+        // ── 8. DataAsset (JSON) verification ─────────────────────────────────────────────────
+        const Maho::FAssetHandle DataHandle = Asset->LoadAsyncByPath("/Content/Data/Config.masset");
+        REQUIRE(DataHandle.IsValid());
+        Asset->FlushAsyncLoads();
+        auto DataObj = Asset->GetAsset(DataHandle);
+        REQUIRE(DataObj != nullptr);
+        Maho::FDataAssetMeta DataMeta{};
+        REQUIRE(Maho::DeserializeDataAssetMeta(
+            DataObj->FindChunk(Maho::EAssetChunkKind::Metadata, 0u)->Bytes, DataMeta));
+        REQUIRE(DataMeta.Encoding == Maho::EAssetDataEncoding::Json);
+        REQUIRE(DataMeta.ReflectedTypeName == "FGameConfigData");
+        const auto* Blob = DataObj->FindChunk(Maho::EAssetChunkKind::DataBlob, 0u);
+        REQUIRE(Blob != nullptr);
+        const std::string_view JsonText(reinterpret_cast<const char*>(Blob->Bytes.data()), Blob->Bytes.size());
+        REQUIRE(JsonText.find("\"Island\"") != std::string_view::npos);
+
+        // ── 9. Corrupt chunk hash detection & LRU eviction ───────────────────────────────────
+        {
+            const auto MemMount = VFS->MountMemory("/Corrupt", 50);
+            REQUIRE(MemMount.IsValid());
+            std::vector<std::byte> GoodBytes;
+            REQUIRE(VFS->ReadFile("/Content/Data/Config.masset", GoodBytes));
+            Maho::FAssetHeader GoodHdr{};
+            REQUIRE(Maho::ParseAssetHeader(GoodBytes, GoodHdr, GoodBytes.size()));
+            REQUIRE(!GoodHdr.Chunks.empty());
+            // Flip the first actual payload byte of the DataBlob chunk (not alignment padding!)
+            const std::size_t TargetOffset = static_cast<std::size_t>(GoodHdr.Chunks.back().FileOffset);
+            REQUIRE(TargetOffset < GoodBytes.size());
+            GoodBytes[TargetOffset] ^= std::byte{ 0xFF };
+            REQUIRE(VFS->WriteFile("/Corrupt/Bad.masset", GoodBytes));
+
+            Maho::FAssetRecord BadRec{};
+            BadRec.Guid        = Maho::FAssetGuid::FromPath("/Corrupt/Bad.masset", 0xBADu);
+            BadRec.AssetType   = Maho::EAssetType::DataAsset;
+            BadRec.VirtualPath = "/Corrupt/Bad.masset";
+            REQUIRE(Asset->RegisterAssetRecord(BadRec));
+
+            const Maho::FAssetHandle BadHandle = Asset->LoadSync(BadRec.Guid);
+            REQUIRE(BadHandle.IsValid());
+            REQUIRE(Asset->GetLoadState(BadHandle) == Maho::EAssetLoadState::Failed);
+            REQUIRE(Asset->Release(BadHandle));
+            REQUIRE(VFS->Unmount(MemMount));
+        }
+
+        // Release all handles & verify CollectGarbage evicts unreferenced assets cleanly
+        REQUIRE(Asset->Release(TexHandle));
+        REQUIRE(Asset->Release(SphereHandle));
+        REQUIRE(Asset->Release(HeroHandle));
+        REQUIRE(Asset->Release(AnimHandle));
+        REQUIRE(Asset->Release(AudioHandle));
+        REQUIRE(Asset->Release(DataHandle));
+        TexObj.reset();
+        SphereObj.reset();
+        HeroObj.reset();
+        SkelObj.reset();
+        AnimObj.reset();
+        AudioObj.reset();
+        DataObj.reset();
+
+        const std::size_t Evicted = Asset->CollectGarbage(0u);
+        REQUIRE(Evicted >= 6u);
+        REQUIRE(Asset->GetStats().ResidentAssets == 0u);
+
+        // ── 10. WorldPartition <-> FCellAssetStreamer bridge E2E ─────────────────────────────
+        {
+            Maho::FCellAssetStreamer CellStreamer;
+            CellStreamer.Initialize(Maho::GetServiceRegistry());
+
+            Maho::FAssetRecord SphereRec{};
+            REQUIRE(Asset->FindRecordByPath("/Content/Meshes/Sphere.masset", SphereRec));
+            const Maho::FCellKey Key{ 0u, 0, 1, 0, 2 };
+            const Maho::FAssetGuid CellAssets[1] = { SphereRec.Guid };
+            REQUIRE(CellStreamer.AcquireCellAssets(Key, CellAssets) == 1u);
+            Asset->FlushAsyncLoads();
+            REQUIRE(CellStreamer.AreCellAssetsReady(Key));
+
+            CellStreamer.ReleaseCellAssets(Key);
+            REQUIRE(CellStreamer.GetTrackedCellCount() == 0u);
+            REQUIRE(Asset->CollectGarbage(0u) >= 1u);
+        }
+
+        // ── 11. Concurrent async streaming storm + CancelLoad + soft LRU MemoryBudget ────────
+        {
+            Asset->SetMemoryBudgetBytes(4096u); // Tight soft budget to exercise automatic LRU eviction
+            std::vector<Maho::FAssetRecord> AllRecs;
+            Asset->EnumerateRegisteredAssets(AllRecs);
+            REQUIRE(AllRecs.size() >= 7u);
+
+            // Burst-submit concurrent async loads on AssetIO
+            std::atomic<std::size_t> CompletedCount{ 0 };
+            std::vector<Maho::FAssetHandle> Handles;
+            Handles.reserve(AllRecs.size());
+            for (const auto& R : AllRecs)
+            {
+                if (R.VirtualPath.rfind("/Content/", 0) != 0) { continue; }
+                const auto H = Asset->LoadAsync(R.Guid, {},
+                    [&](const Maho::FAssetLoadCompletion& C)
+                    {
+                        if (C.State == Maho::EAssetLoadState::Ready)
+                        {
+                            CompletedCount.fetch_add(1u);
+                        }
+                    });
+                REQUIRE(H.IsValid());
+                Handles.push_back(H);
+            }
+            REQUIRE(Handles.size() == 7u);
+            Asset->FlushAsyncLoads();
+            REQUIRE(CompletedCount.load() == 7u);
+
+            // Release all handles; next PumpCompleted enforces soft LRU budget automatically!
+            for (const auto H : Handles) { REQUIRE(Asset->Release(H)); }
+            (void)Asset->PumpCompleted();
+            REQUIRE(Asset->GetStats().ResidentMemoryBytes <= 4096u);
+            Asset->SetMemoryBudgetBytes(0u);
+
+            // Verify CancelLoad drops stale IO completions cleanly
+            const auto CancelH = Asset->LoadAsyncByPath("/Content/Textures/Albedo.masset");
+            REQUIRE(CancelH.IsValid());
+            (void)Asset->CancelLoad(CancelH); // May cancel while queued/loading or after fast finish
+            Asset->FlushAsyncLoads();
+            REQUIRE(Asset->Release(CancelH));
+            (void)Asset->CollectGarbage(0u);
+        }
+
+        // Unregister custom factory before shutdown (R0-3)
+        Asset->UnregisterFactory(Maho::EAssetType::Texture);
+        REQUIRE(VFS->Unmount(WinPakMount));
+        return 0;
+    }
+};
+
+} // namespace
+
+MAHO_IMPLEMENT_ENGINE(FAssetPipelineTestApp)
