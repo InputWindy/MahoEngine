@@ -31,6 +31,8 @@ target_link_libraries(ClassicRTS PRIVATE
     Maho::Log
     Maho::Paths
     Maho::Config
+    Maho::VFS
+    Maho::Script
     Maho::Window
     Maho::Input
     Maho::UI
@@ -45,8 +47,16 @@ target_link_libraries(ClassicRTS PRIVATE
     Maho::GameplayFramework)
 
 maho_link_plugins(ClassicRTS
-    Log Paths Config
+    Log Paths Config VFS Script
     Window Input UI
     Audio
     ShaderCompiler RHI RDG UIRenderFeature
     ECS SpatialAccel)
+
+# Stage Lua static catalog scripts (`Data/*.lua`) alongside ClassicRTS executable for both
+# Development (dynamic) and Shipping (static) runs without hardcoding developer source paths.
+add_custom_command(TARGET ClassicRTS POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/Data"
+        "$<TARGET_FILE_DIR:ClassicRTS>/ClassicRTSData"
+    COMMENT "Staging ClassicRTS Lua catalog scripts")

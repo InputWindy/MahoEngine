@@ -219,12 +219,15 @@ protected:
             return 4;
         }
 
-        // 3. GameplayFramework specialization: 2.5D + ECS + SpatialAccel + 30 Hz FixedStep.
+        // 3. GameplayFramework specialization: 2.5D + ECS + SpatialAccel + 30 Hz FixedStep
+        //    + World-Scoped Lazy Submodules (Catalog, MapGrid, Fog, Economy, EventBus, CommandStream, AI).
         FRTSGameplayFramework Gameplay;
-        Gameplay.AddFeature<FRTSWorldStateFeature>();
-        Gameplay.AddFeature<FRTSCommandFeature>();
-        Gameplay.AddFeature<FRTSMovementFeature>();
-        Gameplay.AddFeature<FRTSCombatFogFeature>();
+        ClassicRTS::Detail::RegisterDefaultSubmodules(Gameplay);
+        Gameplay.AddFeature<FRTSWorldBootstrapFeature>();
+        Gameplay.AddFeature<FRTSCommandIngestFeature>();
+        Gameplay.AddFeature<FRTSLocomotionFeature>();
+        Gameplay.AddFeature<FRTSCombatFeature>();
+        Gameplay.AddFeature<FRTSLifecycleFlushFeature>();
         Gameplay.AddFeature<FRTSRenderExtractFeature>();
 
         FGameplayFrameworkDesc GpDesc{};
@@ -442,6 +445,14 @@ protected:
             GpInput.Camera          = Camera;
             GpInput.BuildRequest    = BuildReq;
             GpInput.OutRenderPacket = &RenderPacket;
+            GpInput.bShiftQueue     = KeyDown[static_cast<std::size_t>(HAL::EKey::LeftShift)]
+                                   || KeyDown[static_cast<std::size_t>(HAL::EKey::RightShift)];
+            if (!bUiCapturesMouse)
+            {
+                const FGridPoint HoverGp = Camera.ScreenToGrid(PointerX, PointerY);
+                GpInput.HoverGridX       = HoverGp.X;
+                GpInput.HoverGridY       = HoverGp.Y;
+            }
 
             if (!bUiCapturesMouse)
             {

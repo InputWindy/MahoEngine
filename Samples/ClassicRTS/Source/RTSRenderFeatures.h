@@ -469,13 +469,22 @@ private:
                     : FactionColor;
                 Batch.AddRect(Sp.X - Size, Sp.Y - Size * 0.7f, Size * 2.0f, Size * 1.4f, HullCol);
 
-                // Turret barrel along facing direction
-                if (E.Kind == ERTSUnitKind::LightTank)
+                // Turret barrel along independent turret facing direction
+                if (E.bHasTurret || E.Kind == ERTSUnitKind::LightTank || E.Kind == ERTSUnitKind::RocketBuggy)
                 {
-                    const float EndX = Sp.X + std::cos(E.Facing) * Size * 1.45f;
-                    const float EndY = Sp.Y + std::sin(E.Facing) * Size * 0.85f;
+                    const float TurretYaw = E.bHasTurret ? E.TurretFacing : E.Facing;
+                    const float EndX = Sp.X + std::cos(TurretYaw) * Size * 1.45f;
+                    const float EndY = Sp.Y + std::sin(TurretYaw) * Size * 0.85f;
                     Batch.AddLine(Sp.X, Sp.Y - 2.0f, EndX, EndY - 2.0f, 3.0f * Cam.Zoom,
                         { 0.92f, 0.94f, 0.98f, 1.0f });
+                }
+                // Veterancy rank chevrons (1 = silver Veteran, 2 = gold Elite)
+                if (E.VetRank > 0u)
+                {
+                    const RenderDetail::FColor4 StarCol = (E.VetRank >= 2u)
+                        ? RenderDetail::FColor4{ 1.0f, 0.86f, 0.18f, 1.0f }
+                        : RenderDetail::FColor4{ 0.85f, 0.90f, 0.96f, 1.0f };
+                    Batch.AddDiamond(Sp.X + Size * 0.9f, Sp.Y - Size * 0.9f, 3.5f * Cam.Zoom, 3.5f * Cam.Zoom, StarCol);
                 }
             }
 
