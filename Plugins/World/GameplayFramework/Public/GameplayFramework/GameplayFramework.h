@@ -248,6 +248,54 @@ public:
 
     [[nodiscard]] std::size_t GetFeatureCount() const noexcept { return Features.size(); }
 
+    // ── World-Scoped Lazy Submodule Registration & Access (Zero `static` Global Singletons) ──────
+
+    /// @brief Registers a lazy factory for a World-scoped submodule (`TInterface` deriving from
+    ///        `IGameplaySubmodule`). Never constructs `TInterface` until first `Require<TInterface>()`.
+    template <typename TInterface, typename TFactory>
+        requires std::derived_from<TInterface, IGameplaySubmodule>
+              && std::invocable<TFactory&>
+    bool RegisterLazySubmodule(TFactory&& Factory)
+    {
+        return SubmoduleHost.RegisterLazy<TInterface>(std::forward<TFactory>(Factory));
+    }
+
+    /// @brief Convenience overload registering a concrete `TImpl` for `TInterface` with captured args.
+    template <typename TInterface, typename TImpl = TInterface, typename... TArgs>
+        requires std::derived_from<TInterface, IGameplaySubmodule>
+              && std::derived_from<TImpl, TInterface>
+              && std::constructible_from<TImpl, std::decay_t<TArgs>...>
+    bool RegisterLazySubmoduleType(TArgs&&... Args)
+    {
+        return SubmoduleHost.RegisterLazyType<TInterface, TImpl>(std::forward<TArgs>(Args)...);
+    }
+
+    /// @brief Lazily materializes (on first access) and returns a registered World-scoped submodule.
+    template <typename TInterface>
+        requires std::derived_from<TInterface, IGameplaySubmodule>
+    [[nodiscard]] TInterface* RequireSubmodule()
+    {
+        return SubmoduleHost.Require<TInterface>();
+    }
+
+    /// @brief Non-triggering lookup for an already materialized World-scoped submodule.
+    template <typename TInterface>
+        requires std::derived_from<TInterface, IGameplaySubmodule>
+    [[nodiscard]] TInterface* TryGetSubmodule() noexcept
+    {
+        return SubmoduleHost.TryGet<TInterface>();
+    }
+
+    template <typename TInterface>
+        requires std::derived_from<TInterface, IGameplaySubmodule>
+    [[nodiscard]] const TInterface* TryGetSubmodule() const noexcept
+    {
+        return SubmoduleHost.TryGet<TInterface>();
+    }
+
+    [[nodiscard]] FGameplaySubmoduleHost&       GetSubmodules() noexcept { return SubmoduleHost; }
+    [[nodiscard]] const FGameplaySubmoduleHost& GetSubmodules() const noexcept { return SubmoduleHost; }
+
     /// @brief Acquires ONLY the services enabled by `TTraits`, creates mechanism instances, wires bridges,
     ///        and attaches all registered `IGameplayFeature`s in deterministic `GetOrder()` sequence.
     bool Initialize(const FGameplayFrameworkDesc& InDesc = {},
@@ -360,7 +408,10 @@ public:
             if (AnimWorld == nullptr) { Shutdown(); return false; }
         }
 
-        // 7. Attach all pre-registered features in deterministic `GetOrder()` order.
+        // 7. Bind World-scoped lazy submodule host so features & submodules can Require<T>() during OnAttach.
+        SubmoduleHost.BindContextBuilder([this]() noexcept { return BuildContext(); });
+
+        // 8. Attach all pre-registered features in deterministic `GetOrder()` order.
         SortFeatures();
         const FGameplayContext Ctx = BuildContext();
         for (FFeatureEntry& Entry : Features)
@@ -380,11 +431,12 @@ public:
         return true;
     }
 
-    /// @brief Strict reverse-order teardown: detaches features in reverse order -> stops async streams
+    /// @brief Strict reverse-order teardown: detaches features in reverse order -> shuts down & destroys
+    ///        materialized World-scoped submodules in exact reverse creation order -> stops async streams
     ///        -> destroys mechanism instances -> releases all `TServiceLease`s.
     void Shutdown() noexcept
     {
-        // Detach all attached features in exact reverse order while services are still alive.
+        // 1. Detach all attached features in exact reverse order while submodules & services are still live.
         const FGameplayContext Ctx = BuildContext();
         for (auto It = Features.rbegin(); It != Features.rend(); ++It)
         {
@@ -395,6 +447,10 @@ public:
             }
         }
         Features.clear();
+
+        // 2. Shut down and destroy all materialized World-scoped submodules in exact reverse creation order
+        //    while ECS / SpatialAccel / engine leases are still live (zero static global leakage).
+        SubmoduleHost.ShutdownMaterialized(Ctx);
 
         if constexpr (FTraits::bUseAnimation)
         {
@@ -647,6 +703,7 @@ private:
         Ctx.AI              = AIWorld;
         Ctx.Animation       = AnimWorld;
         Ctx.OriginTracker   = const_cast<FWorldOriginTracker*>(&OriginTracker);
+        Ctx.Submodules      = const_cast<FGameplaySubmoduleHost*>(&SubmoduleHost);
         return Ctx;
     }
 
@@ -665,6 +722,7 @@ private:
         Ctx.AI                = AIWorld;
         Ctx.Animation         = AnimWorld;
         Ctx.OriginTracker     = const_cast<FWorldOriginTracker*>(&OriginTracker);
+        Ctx.Submodules        = const_cast<FGameplaySubmoduleHost*>(&SubmoduleHost);
         Ctx.Tasks             = Tasks;
         Ctx.UserFrameData     = UserFrameData;
         Ctx.StepDeltaTime     = StepDt;
@@ -706,6 +764,7 @@ private:
     IAIWorld*                                  AIWorld      = nullptr;
     IAnimationWorld*                           AnimWorld    = nullptr;
 
+    FGameplaySubmoduleHost     SubmoduleHost;
     std::vector<FFeatureEntry> Features;
     std::uint64_t              NextFeatureSeq = 0;
 };

@@ -246,6 +246,7 @@ bool CArchetypeStorage::AllocateRow(FArchetype& Arch, FChunkGroupId Group,
     NewChunk->bActive       = (InactiveGroups.find(Group) == InactiveGroups.end());
     NewChunk->ColumnOffsets = Arch.ColumnOffsets;
     NewChunk->LastWriteFrames.assign(Arch.SortedTypes.size(), CurrentFrame);
+    NewChunk->LastWriteVersions.assign(Arch.SortedTypes.size(), WriteVersion + 1u);
 
     auto* Header      = reinterpret_cast<FChunkHeader*>(NewChunk->Memory);
     Header->Archetype = &Arch;
@@ -390,6 +391,7 @@ FEntity CArchetypeStorage::CreateEntity(FChunkGroupId ChunkGroup,
     auto*             EntArr    = reinterpret_cast<FEntity*>(Ch.Memory + DataStart);
     EntArr[Row]                 = Entity;
 
+    const std::uint64_t NextVer = ++WriteVersion;
     for (std::size_t Col = 0; Col < Arch.SortedTypes.size(); ++Col)
     {
         const std::uint32_t Sz = Arch.Sizes[Col];
@@ -404,11 +406,11 @@ FEntity CArchetypeStorage::CreateEntity(FChunkGroupId ChunkGroup,
         {
             std::memset(Dst, 0, Sz);
         }
-        Ch.LastWriteFrames[Col] = CurrentFrame;
+        Ch.LastWriteFrames[Col]   = CurrentFrame;
+        Ch.LastWriteVersions[Col] = NextVer;
     }
 
     ++LiveEntityCount;
-    ++WriteVersion;
     return Entity;
 }
 
@@ -500,8 +502,9 @@ bool CArchetypeStorage::AddComponent(FEntity Entity, const FComponentTypeDesc& D
             std::memcpy(Ch.ColumnPtr(ExistingCol) + static_cast<std::size_t>(Slot.Row) * OldArch.Sizes[ExistingCol],
                 Data, OldArch.Sizes[ExistingCol]);
         }
-        Ch.LastWriteFrames[ExistingCol] = CurrentFrame;
-        ++WriteVersion;
+        const std::uint64_t NextVer = ++WriteVersion;
+        Ch.LastWriteFrames[ExistingCol]   = CurrentFrame;
+        Ch.LastWriteVersions[ExistingCol] = NextVer;
         return true;
     }
 
@@ -531,6 +534,7 @@ bool CArchetypeStorage::AddComponent(FEntity Entity, const FComponentTypeDesc& D
     const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
     reinterpret_cast<FEntity*>(DstChunk.Memory + DataStart)[NewRow] = Entity;
 
+    const std::uint64_t NextVer = ++WriteVersion;
     for (std::size_t DstCol = 0; DstCol < NewArch.SortedTypes.size(); ++DstCol)
     {
         const std::uint32_t Sz = NewArch.Sizes[DstCol];
@@ -547,14 +551,14 @@ bool CArchetypeStorage::AddComponent(FEntity Entity, const FComponentTypeDesc& D
             const std::size_t SrcCol = SrcArch.FindColumn(TypeId);
             std::memcpy(DstPtr, SrcChunk.ColumnPtr(SrcCol) + static_cast<std::size_t>(Slot.Row) * Sz, Sz);
         }
-        DstChunk.LastWriteFrames[DstCol] = CurrentFrame;
+        DstChunk.LastWriteFrames[DstCol]   = CurrentFrame;
+        DstChunk.LastWriteVersions[DstCol] = NextVer;
     }
 
     RemoveRowSwapBack(SrcArch, Slot.ChunkIndex, Slot.Row);
     Slot.ArchetypeId = NewArchId;
     Slot.ChunkIndex  = NewChunkIdx;
     Slot.Row         = NewRow;
-    ++WriteVersion;
     return true;
 }
 
@@ -596,6 +600,7 @@ bool CArchetypeStorage::RemoveComponent(FEntity Entity, const void* TypeId)
     const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
     reinterpret_cast<FEntity*>(DstChunk.Memory + DataStart)[NewRow] = Entity;
 
+    const std::uint64_t NextVer = ++WriteVersion;
     for (std::size_t DstCol = 0; DstCol < NewArch.SortedTypes.size(); ++DstCol)
     {
         const std::uint32_t Sz = NewArch.Sizes[DstCol];
@@ -603,7 +608,8 @@ bool CArchetypeStorage::RemoveComponent(FEntity Entity, const void* TypeId)
         const std::size_t SrcCol = OldArch.FindColumn(NewArch.SortedTypes[DstCol]);
         std::memcpy(DstChunk.ColumnPtr(DstCol) + static_cast<std::size_t>(NewRow) * Sz,
                     SrcChunk.ColumnPtr(SrcCol) + static_cast<std::size_t>(Slot.Row) * Sz, Sz);
-        DstChunk.LastWriteFrames[DstCol] = CurrentFrame;
+        DstChunk.LastWriteFrames[DstCol]   = CurrentFrame;
+        DstChunk.LastWriteVersions[DstCol] = NextVer;
     }
 
     LifecycleRing.Push(EEcsLifecycleEventType::ComponentRemoved, Entity, TypeId, Group);
@@ -611,7 +617,6 @@ bool CArchetypeStorage::RemoveComponent(FEntity Entity, const void* TypeId)
     Slot.ArchetypeId = NewArchId;
     Slot.ChunkIndex  = NewChunkIdx;
     Slot.Row         = NewRow;
-    ++WriteVersion;
     return true;
 }
 
@@ -634,8 +639,9 @@ void* CArchetypeStorage::GetComponent(FEntity Entity, const void* TypeId, bool b
     FChunk& Ch = *Arch.Chunks[Slot.ChunkIndex];
     if (bMarkWritten)
     {
-        Ch.LastWriteFrames[Col] = CurrentFrame;
-        ++WriteVersion;
+        const std::uint64_t NextVer = ++WriteVersion;
+        Ch.LastWriteFrames[Col]   = CurrentFrame;
+        Ch.LastWriteVersions[Col] = NextVer;
     }
     return Ch.ColumnPtr(Col) + static_cast<std::size_t>(Slot.Row) * Arch.Sizes[Col];
 }
@@ -677,19 +683,20 @@ bool CArchetypeStorage::SetEntityChunkGroup(FEntity Entity, FChunkGroupId ChunkG
     const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
     reinterpret_cast<FEntity*>(DstChunk.Memory + DataStart)[DstRow] = Entity;
 
+    const std::uint64_t NextVer = ++WriteVersion;
     for (std::size_t Col = 0; Col < Arch.SortedTypes.size(); ++Col)
     {
         const std::uint32_t Sz = Arch.Sizes[Col];
         if (Sz == 0) { continue; }
         std::memcpy(DstChunk.ColumnPtr(Col) + static_cast<std::size_t>(DstRow) * Sz,
                     SrcChunk.ColumnPtr(Col) + static_cast<std::size_t>(Slot.Row) * Sz, Sz);
-        DstChunk.LastWriteFrames[Col] = CurrentFrame;
+        DstChunk.LastWriteFrames[Col]   = CurrentFrame;
+        DstChunk.LastWriteVersions[Col] = NextVer;
     }
 
     RemoveRowSwapBack(Arch, Slot.ChunkIndex, Slot.Row);
     Slot.ChunkIndex = DstChunkIdx;
     Slot.Row        = DstRow;
-    ++WriteVersion;
     return true;
 }
 
@@ -705,17 +712,26 @@ void CArchetypeStorage::SetChunkGroupActive(FChunkGroupId ChunkGroup, bool bActi
     if (bActive) { InactiveGroups.erase(ChunkGroup); }
     else         { InactiveGroups.insert(ChunkGroup); }
 
+    const std::uint64_t NextVer = ++WriteVersion;
     for (auto& Arch : Archetypes)
     {
         for (auto& Ch : Arch->Chunks)
         {
             if (Ch->ChunkGroup == ChunkGroup)
             {
+                const bool bReactivated = bActive && !Ch->bActive;
                 Ch->bActive = bActive;
+                if (bReactivated)
+                {
+                    for (std::size_t Col = 0; Col < Ch->LastWriteFrames.size(); ++Col)
+                    {
+                        Ch->LastWriteFrames[Col]   = CurrentFrame;
+                        Ch->LastWriteVersions[Col] = NextVer;
+                    }
+                }
             }
         }
     }
-    ++WriteVersion;
 }
 
 bool CArchetypeStorage::IsChunkGroupActive(FChunkGroupId ChunkGroup) const noexcept
@@ -902,6 +918,8 @@ void CArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc, std::vector<FE
 
     const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
 
+    const std::uint64_t PendingWriteVer = (!Desc.WriteTypes.empty()) ? (WriteVersion + 1u) : WriteVersion;
+
     for (const std::uint32_t ArchId : Matched)
     {
         FArchetype& Arch = *Archetypes[ArchId];
@@ -915,7 +933,13 @@ void CArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc, std::vector<FE
             for (const FChangeFilterDesc& Cf : Desc.ChangedFilters)
             {
                 const std::size_t Col = Arch.FindColumn(Cf.TypeId);
-                if (Col == static_cast<std::size_t>(-1) || Ch->LastWriteFrames[Col] <= Cf.SinceFrame)
+                if (Col == static_cast<std::size_t>(-1))
+                {
+                    bChangedOk = false;
+                    break;
+                }
+                const std::uint64_t Stamp = Cf.bUseVersion ? Ch->LastWriteVersions[Col] : Ch->LastWriteFrames[Col];
+                if (Stamp <= Cf.SinceFrame)
                 {
                     bChangedOk = false;
                     break;
@@ -928,7 +952,8 @@ void CArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc, std::vector<FE
                 const std::size_t Col = Arch.FindColumn(Wt);
                 if (Col != static_cast<std::size_t>(-1))
                 {
-                    Ch->LastWriteFrames[Col] = CurrentFrame;
+                    Ch->LastWriteFrames[Col]   = CurrentFrame;
+                    Ch->LastWriteVersions[Col] = PendingWriteVer;
                 }
             }
 
@@ -945,7 +970,7 @@ void CArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc, std::vector<FE
     }
     if (!Desc.WriteTypes.empty() && !OutChunks.empty())
     {
-        ++WriteVersion;
+        WriteVersion = PendingWriteVer;
     }
 }
 
@@ -970,7 +995,13 @@ void CArchetypeStorage::QueryChunksConst(const FEntityQueryDesc& Desc, std::vect
             for (const FChangeFilterDesc& Cf : Desc.ChangedFilters)
             {
                 const std::size_t Col = Arch.FindColumn(Cf.TypeId);
-                if (Col == static_cast<std::size_t>(-1) || Ch->LastWriteFrames[Col] <= Cf.SinceFrame)
+                if (Col == static_cast<std::size_t>(-1))
+                {
+                    bChangedOk = false;
+                    break;
+                }
+                const std::uint64_t Stamp = Cf.bUseVersion ? Ch->LastWriteVersions[Col] : Ch->LastWriteFrames[Col];
+                if (Stamp <= Cf.SinceFrame)
                 {
                     bChangedOk = false;
                     break;

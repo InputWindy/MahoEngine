@@ -19,6 +19,7 @@
 #include <AI/IAI.h>
 #include <Animation/IAnimation.h>
 #include <ECS/IECS.h>
+#include <GameplayFramework/GameplaySubmoduleHost.h>
 #include <Navigation/INavigation.h>
 #include <Physics/IPhysics.h>
 #include <Runtime/Async/TaskSystem.h>
@@ -35,7 +36,8 @@ namespace Maho
 
 class FPartitionStreamingBridge;
 
-/// @brief Non-owning view of enabled World mechanisms passed to `IGameplayFeature::OnAttach` / `OnDetach`.
+/// @brief Non-owning view of enabled World mechanisms passed to `IGameplayFeature::OnAttach` / `OnDetach`
+///        and `IGameplaySubmodule::OnInit` / `OnShutdown`.
 struct FGameplayContext
 {
     IECSRegistry*              Registry        = nullptr;
@@ -48,6 +50,23 @@ struct FGameplayContext
     IAIWorld*                  AI              = nullptr;
     IAnimationWorld*           Animation       = nullptr;
     FWorldOriginTracker*       OriginTracker   = nullptr;
+    FGameplaySubmoduleHost*    Submodules      = nullptr;
+
+    /// @brief Convenience shortcut: lazily materializes and returns a registered World-scoped submodule.
+    template <typename TInterface>
+        requires std::derived_from<TInterface, IGameplaySubmodule>
+    [[nodiscard]] TInterface* Require() const
+    {
+        return (Submodules != nullptr) ? Submodules->Require<TInterface>() : nullptr;
+    }
+
+    /// @brief Convenience shortcut: non-triggering lookup for an already materialized submodule.
+    template <typename TInterface>
+        requires std::derived_from<TInterface, IGameplaySubmodule>
+    [[nodiscard]] TInterface* TryGet() const noexcept
+    {
+        return (Submodules != nullptr) ? Submodules->TryGet<TInterface>() : nullptr;
+    }
 };
 
 /// @brief Per-frame / per-fixed-step execution context passed to `IGameplayFeature::OnFixedTick` / `OnTick`.
@@ -64,6 +83,7 @@ struct FGameplayTickContext
     IAIWorld*                  AI                = nullptr;
     IAnimationWorld*           Animation         = nullptr;
     FWorldOriginTracker*       OriginTracker     = nullptr;
+    FGameplaySubmoduleHost*    Submodules        = nullptr;
     FTaskSystem*               Tasks             = nullptr;
     void*                      UserFrameData     = nullptr;
     double                     StepDeltaTime     = 0.0; ///< `Clock->FixedDeltaTime` in `OnFixedTick`, `Clock->DeltaTime` in `OnTick`
@@ -71,6 +91,22 @@ struct FGameplayTickContext
     bool                       bOriginRebased    = false;
     bool                       bRebaseOverflowed = false;
     FVec3d                     OriginRebaseDelta{};
+
+    /// @brief Convenience shortcut: lazily materializes and returns a registered World-scoped submodule.
+    template <typename TInterface>
+        requires std::derived_from<TInterface, IGameplaySubmodule>
+    [[nodiscard]] TInterface* Require() const
+    {
+        return (Submodules != nullptr) ? Submodules->Require<TInterface>() : nullptr;
+    }
+
+    /// @brief Convenience shortcut: non-triggering lookup for an already materialized submodule.
+    template <typename TInterface>
+        requires std::derived_from<TInterface, IGameplaySubmodule>
+    [[nodiscard]] TInterface* TryGet() const noexcept
+    {
+        return (Submodules != nullptr) ? Submodules->TryGet<TInterface>() : nullptr;
+    }
 };
 
 /// @brief Sole pluggable extension contract for `TGameplayFramework<Dim, GameType, TTraits>`.
