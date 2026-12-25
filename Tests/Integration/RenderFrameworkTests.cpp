@@ -467,6 +467,203 @@ bool TestBuiltinPresetsHeadlessBringup(FTaskSystem& Tasks, const FWorkerPool& Po
     return true;
 }
 
+struct FInlineHookCounters
+{
+    std::uint32_t BeforeRecordCalls = 0;
+    std::uint32_t AfterRecordCalls  = 0;
+    std::uint32_t AfterSubmitCalls  = 0;
+    std::uint32_t ObservedPasses    = 0;
+};
+
+template <typename TBase>
+struct TInlineCountingHookMixin : TBase
+{
+    static constexpr bool bHasInlineFrameHooks = true;
+
+    static void OnBeforeRecordInline(FRenderFrameContext& Ctx)
+    {
+        if (auto* C = const_cast<FInlineHookCounters*>(static_cast<const FInlineHookCounters*>(Ctx.UserFrameData)))
+        {
+            ++C->BeforeRecordCalls;
+        }
+        Ctx.Blackboard->Emplace<std::uint64_t>(Ctx.FrameNumber);
+    }
+
+    static void OnAfterRecordInline(FRenderFrameContext& Ctx)
+    {
+        if (auto* C = const_cast<FInlineHookCounters*>(static_cast<const FInlineHookCounters*>(Ctx.UserFrameData)))
+        {
+            ++C->AfterRecordCalls;
+        }
+    }
+
+    static void OnAfterSubmitInline(const FRenderFrameContext& Ctx, const FRDGCompileStats& Stats)
+    {
+        if (auto* C = const_cast<FInlineHookCounters*>(static_cast<const FInlineHookCounters*>(Ctx.UserFrameData)))
+        {
+            ++C->AfterSubmitCalls;
+            C->ObservedPasses = Stats.ExecutedPassCount;
+        }
+    }
+};
+
+bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWorkerPool& Pool)
+{
+    // 1. Assemble a platform-specific policy via TComposeRenderPolicy (no preset TRenderTraits needed!).
+    //    Compile-time branch macro picks Mobile TBDR vs Desktop Deferred arch, then shadows surface/material pruning.
+#if MAHO_RENDER_TARGET_MOBILE
+    MAHO_COMPOSE_RENDER_POLICY(FProjectTargetPolicy,
+        RenderPolicyMixins::TMobileTBDRArch,
+        RenderPolicyMixins::THeadlessSurface,
+        RenderPolicyMixins::TPruneMaterial,
+        RenderPolicyMixins::TPruneShaderCompiler,
+        TInlineCountingHookMixin);
+#else
+    MAHO_COMPOSE_RENDER_POLICY(FProjectTargetPolicy,
+        RenderPolicyMixins::TDesktopDeferredArch,
+        RenderPolicyMixins::THeadlessSurface,
+        RenderPolicyMixins::TPruneMaterial,
+        RenderPolicyMixins::TPruneShaderCompiler,
+        TInlineCountingHookMixin);
+#endif
+
+    static_assert(!FProjectTargetPolicy::bUseWindowSurface);
+    static_assert(!FProjectTargetPolicy::bUseMaterial);
+    static_assert(!FProjectTargetPolicy::bUseShaderCompiler);
+    static_assert(FProjectTargetPolicy::bHasInlineFrameHooks);
+
+    // 2. Runtime OCF-style FRenderDeviceProfile overrides on the SAME compiled TRenderFrameworkWithPolicy!
+    FRHICapabilities SimulatedGpu{};
+    SimulatedGpu.SupportedSampleCountsMask = 1u | 2u | 4u;
+    SimulatedGpu.bBindless                 = true;
+    SimulatedGpu.bTimelineSemaphore        = true;
+    SimulatedGpu.bHasDedicatedAsyncComputeQueue = true;
+
+    FRenderDeviceProfile LowTier{};
+    LowTier.TierName            = "LowEnd";
+    LowTier.ColorFormat         = ERHIFormat::R8G8B8A8_UNorm;
+    LowTier.SampleCount         = ERHISampleCount::Count1;
+    LowTier.bUseGpuTimings      = false;
+    LowTier.bPreferBindless     = false;
+    LowTier.bPreferAsyncCompute = false;
+    LowTier.DisabledOptionalFeatures.insert("OptionalPostFX");
+
+    const FResolvedRenderCaps LowCaps = ResolveRenderCaps<FProjectTargetPolicy>(SimulatedGpu, false, LowTier);
+    CHECK(LowCaps.bHardwareSatisfiesRequirements);
+    CHECK(LowCaps.ActiveTierName == "LowEnd");
+    CHECK(LowCaps.ColorFormat == ERHIFormat::R8G8B8A8_UNorm);
+    CHECK(!LowCaps.bBindlessActive);
+    CHECK(!LowCaps.bAsyncComputeActive);
+    CHECK(!LowCaps.bUseGpuTimingsActive);
+
+    FRenderDeviceProfile HighTier{};
+    HighTier.TierName            = "HighEnd";
+    HighTier.ColorFormat         = ERHIFormat::R16G16B16A16_SFloat;
+    HighTier.SampleCount         = ERHISampleCount::Count4;
+    HighTier.bUseGpuTimings      = true;
+    HighTier.bPreferBindless     = true;
+    HighTier.bPreferAsyncCompute = true;
+
+    const FResolvedRenderCaps HighCaps = ResolveRenderCaps<FProjectTargetPolicy>(SimulatedGpu, false, HighTier);
+    CHECK(HighCaps.bHardwareSatisfiesRequirements);
+    CHECK(HighCaps.ActiveTierName == "HighEnd");
+    CHECK(HighCaps.ColorFormat == ERHIFormat::R16G16B16A16_SFloat);
+    CHECK(HighCaps.EffectiveSampleCount == ERHISampleCount::Count4);
+    CHECK(HighCaps.bBindlessActive);
+    CHECK(HighCaps.bAsyncComputeActive);
+    CHECK(HighCaps.bUseGpuTimingsActive);
+
+    // 3. Live execution of TRenderFrameworkWithPolicy + inline hooks + OCF optional feature defer & lazy enable!
+    class FOptionalPostFxFeature final : public IRenderFeature
+    {
+    public:
+        std::string_view GetName() const noexcept override { return "OptionalPostFX"; }
+        std::int32_t     GetOrder() const noexcept override { return 50; }
+        bool             IsRequired() const noexcept override { return false; }
+
+        bool OnAttach(const FRenderContext&) override { ++AttachCount; return true; }
+        void OnRecord(const FRenderFrameContext& Ctx) override
+        {
+            ++RecordCount;
+            // Verify inline OnBeforeRecordInline populated the blackboard before features ran!
+            const auto* SeenFrame = Ctx.Blackboard->Find<std::uint64_t>();
+            bSawInlineBlackboard = (SeenFrame != nullptr && *SeenFrame == Ctx.FrameNumber);
+        }
+        void OnDetach(const FRenderContext&) noexcept override { ++DetachCount; }
+
+        std::uint32_t AttachCount          = 0;
+        std::uint32_t RecordCount          = 0;
+        std::uint32_t DetachCount          = 0;
+        bool          bSawInlineBlackboard = false;
+    };
+
+    TRenderFrameworkWithPolicy<FProjectTargetPolicy> PolicyRenderer;
+    auto* PostFx = PolicyRenderer.AddFeature<FOptionalPostFxFeature>();
+    CHECK(PostFx != nullptr);
+
+    FRenderFrameworkDesc Desc{};
+    Desc.DebugName     = "MacroPolicyRenderer";
+    Desc.InitialExtent = { 32u, 32u };
+    Desc.DeviceProfile = LowTier;
+    CHECK(PolicyRenderer.Initialize(Pool, std::move(Desc)));
+    CHECK(PolicyRenderer.GetMaterial() == nullptr);
+    CHECK(PolicyRenderer.GetShaderCompiler() == nullptr);
+    CHECK(PolicyRenderer.GetResolvedCaps().ActiveTierName == "LowEnd");
+    CHECK(PolicyRenderer.GetResolvedCaps().ColorFormat == ERHIFormat::R8G8B8A8_UNorm);
+    // OptionalPostFX was disabled by LowTier DeviceProfile -> ZERO OnAttach cost!
+    CHECK(PostFx->AttachCount == 0u);
+    CHECK(PolicyRenderer.GetActiveFeatureCount() == 0u);
+    CHECK(!PolicyRenderer.IsFeatureEnabled("OptionalPostFX"));
+
+    FInlineHookCounters Counters{};
+    {
+        const FFrameAdvance Adv = Tasks.Advance(20);
+        FRenderFrameParams RfParams{};
+        RfParams.UserFrameData = &Counters;
+        CHECK(PolicyRenderer.RenderFrame(Tasks, Adv, RfParams));
+        Tasks.Wait();
+        CHECK(Counters.BeforeRecordCalls == 1u);
+        CHECK(Counters.AfterRecordCalls == 1u);
+        CHECK(Counters.AfterSubmitCalls == 1u);
+        CHECK(PostFx->RecordCount == 0u);
+    }
+
+    // Dynamically enable OptionalPostFX at runtime (OCF lazy attach + record)!
+    CHECK(PolicyRenderer.SetFeatureEnabled("OptionalPostFX", true));
+    CHECK(PostFx->AttachCount == 1u);
+    CHECK(PolicyRenderer.GetActiveFeatureCount() == 1u);
+    CHECK(PolicyRenderer.IsFeatureEnabled("OptionalPostFX"));
+
+    {
+        const FFrameAdvance Adv = Tasks.Advance(21);
+        FRenderFrameParams RfParams{};
+        RfParams.UserFrameData = &Counters;
+        CHECK(PolicyRenderer.RenderFrame(Tasks, Adv, RfParams));
+        Tasks.Wait();
+        CHECK(Counters.BeforeRecordCalls == 2u);
+        CHECK(Counters.AfterRecordCalls == 2u);
+        CHECK(Counters.AfterSubmitCalls == 2u);
+        CHECK(PostFx->RecordCount == 1u);
+        CHECK(PostFx->bSawInlineBlackboard);
+    }
+
+    // Dynamically disable OptionalPostFX -> stops recording cleanly, still detaches once on Shutdown!
+    CHECK(PolicyRenderer.SetFeatureEnabled("OptionalPostFX", false));
+    CHECK(PolicyRenderer.GetActiveFeatureCount() == 0u);
+    {
+        const FFrameAdvance Adv = Tasks.Advance(22);
+        FRenderFrameParams RfParams{};
+        RfParams.UserFrameData = &Counters;
+        CHECK(PolicyRenderer.RenderFrame(Tasks, Adv, RfParams));
+        Tasks.Wait();
+        CHECK(PostFx->RecordCount == 1u);
+    }
+
+    PolicyRenderer.Shutdown();
+    CHECK(PostFx->DetachCount == 1u);
+    return true;
+}
+
 class FRenderFrameworkTestApp final : public Maho::FEngineBase
 {
 protected:
@@ -476,6 +673,7 @@ protected:
         if (!TestRequiredFeatureRollbackAndRecovery(WorkerPool())) { return 1; }
         if (!TestSymmetricGameplayAndRenderFrameworks(TaskSystem(), WorkerPool())) { return 1; }
         if (!TestBuiltinPresetsHeadlessBringup(TaskSystem(), WorkerPool())) { return 1; }
+        if (!TestMacroAssembledPolicyAndRuntimeDeviceTiers(TaskSystem(), WorkerPool())) { return 1; }
         std::printf("MahoRenderFrameworkTests: ALL PASSED\n");
         return 0;
     }

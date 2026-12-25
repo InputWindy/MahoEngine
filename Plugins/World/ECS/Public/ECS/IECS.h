@@ -175,8 +175,11 @@ struct FEntityChunkView
 
 struct FChangeFilterDesc
 {
-    const void*   TypeId     = nullptr;
-    std::uint64_t SinceFrame = 0;
+    const void*   TypeId       = nullptr;
+    std::uint64_t SinceFrame   = 0;
+    /// @brief When `true`, compares `SinceFrame` against the monotonic chunk `LastWriteVersions`
+    ///        instead of `CurrentFrame` (handles mutations between ticks or multiple syncs in the same frame).
+    bool          bUseVersion  = false;
 };
 
 struct FEntityQueryDesc

@@ -46,7 +46,7 @@ namespace Maho
 struct FRenderFrameworkDesc
 {
     std::string            DebugName        = "Renderer";
-    /// @brief Frame ring depth (`0` = use `TTraits::DefaultFramesInFlight`).
+    /// @brief Frame ring depth (`0` = use `DeviceProfile.FramesInFlight` or `TTraits::DefaultFramesInFlight`).
     std::size_t            FramesInFlight   = 0;
     /// @brief Initial target extent for off-screen / headless rendering (overridden by swapchain when windowed).
     FRHIExtent2D           InitialExtent    = { 1280u, 720u };
@@ -54,6 +54,9 @@ struct FRenderFrameworkDesc
     HAL::FWindowSurface    Surface{};
     /// @brief Material service configuration (used ONLY when `TTraits::bUseMaterial == true`).
     FMaterialServiceConfig MaterialConfig{};
+    /// @brief Optional runtime device-tier / quality profile (VCLib Vertical / OCF analogue).
+    ///        Unset fields automatically inherit from the compile-time `TPolicy` (zero-config R1-3).
+    FRenderDeviceProfile   DeviceProfile{};
     /// @brief If true, skips `IRHI::Initialize` / `IRHI::ShutdownDevice` when caller already manages a shared device.
     bool                   bBorrowInitializedRHI = false;
 };
@@ -142,9 +145,64 @@ public:
         std::size_t Count = 0;
         for (const FFeatureEntry& Entry : Features)
         {
-            if (Entry.bAttached) { ++Count; }
+            if (Entry.bAttached && Entry.bEnabled) { ++Count; }
         }
         return Count;
+    }
+
+    /// @brief Runtime OCF-style toggle for an optional `IRenderFeature` by name.
+    ///        Required features (`IsRequired() == true`) cannot be disabled.
+    ///        Disabling an attached optional feature suppresses `OnRecord()` with zero pass cost;
+    ///        re-enabling restores recording immediately (attaching lazily if it was deferred by
+    ///        `DeviceProfile.DisabledOptionalFeatures` and is hardware-compatible).
+    bool SetFeatureEnabled(std::string_view FeatureName, bool bEnabled)
+    {
+        for (FFeatureEntry& Entry : Features)
+        {
+            if (Entry.Feature == nullptr || Entry.Feature->GetName() != FeatureName) { continue; }
+            if (!bEnabled && Entry.Feature->IsRequired())
+            {
+                LastError = "Cannot disable required IRenderFeature: ";
+                LastError += FeatureName;
+                return false;
+            }
+            if (Entry.bEnabled == bEnabled) { return true; }
+
+            Entry.bEnabled = bEnabled;
+            if (bInitialized && bEnabled && !Entry.bAttached)
+            {
+                if (!Entry.Feature->IsCompatible(ResolvedCaps))
+                {
+                    Entry.bCompatible = false;
+                    Entry.bEnabled    = false;
+                    return false;
+                }
+                Entry.bCompatible = true;
+                const FRenderContext Ctx = BuildContext();
+                if (!Entry.Feature->OnAttach(Ctx))
+                {
+                    Entry.bEnabled = false;
+                    LastError = "IRenderFeature::OnAttach failed during lazy enable: ";
+                    LastError += FeatureName;
+                    return false;
+                }
+                Entry.bAttached = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool IsFeatureEnabled(std::string_view FeatureName) const noexcept
+    {
+        for (const FFeatureEntry& Entry : Features)
+        {
+            if (Entry.Feature != nullptr && Entry.Feature->GetName() == FeatureName)
+            {
+                return Entry.bEnabled && Entry.bCompatible;
+            }
+        }
+        return false;
     }
 
     /// @brief Acquires ONLY services enabled by `TTraits`, negotiates `FResolvedRenderCaps`, initializes
@@ -162,13 +220,15 @@ public:
         LastCompileStats = {};
         LastGpuTimings.clear();
         DebugName              = std::move(InDesc.DebugName);
+        ActiveDeviceProfile    = std::move(InDesc.DeviceProfile);
         bOwnsRHIDeviceLifetime = false;
         bOwnsRDGLifetime       = false;
         bOwnsMaterialLifetime  = false;
 
+        const std::size_t ProfileFrames   = ActiveDeviceProfile.FramesInFlight.value_or(FTraits::DefaultFramesInFlight);
         const std::size_t RequestedFrames = (InDesc.FramesInFlight > 0)
             ? InDesc.FramesInFlight
-            : ((FTraits::DefaultFramesInFlight > 0) ? FTraits::DefaultFramesInFlight : std::size_t{ 2 });
+            : ((ProfileFrames > 0) ? ProfileFrames : std::size_t{ 2 });
 
         // 1. Optional runtime ShaderCompiler lease (compile-time pruned when bUseShaderCompiler == false).
         if constexpr (FTraits::bUseShaderCompiler)
@@ -209,9 +269,9 @@ public:
             bOwnsRHIDeviceLifetime = true;
         }
 
-        // 3. Intersect compile-time TTraits with runtime FRHICapabilities (fail-fast on bRequire*).
+        // 3. Intersect compile-time TTraits x runtime FRenderDeviceProfile x live FRHICapabilities.
         ResolvedCaps = ResolveRenderCaps<FTraits>(
-            RhiLease->GetCapabilities(), RhiLease->HasPresentationSurface());
+            RhiLease->GetCapabilities(), RhiLease->HasPresentationSurface(), ActiveDeviceProfile);
         if (!ResolvedCaps.bHardwareSatisfiesRequirements)
         {
             LastError = ResolvedCaps.FailureReason;
@@ -281,7 +341,7 @@ public:
             bOwnsMaterialLifetime = true;
         }
 
-        // 6. Filter compatibility and attach all pre-registered features in deterministic `GetOrder()` order.
+        // 6. Filter compatibility, apply OCF DeviceProfile optional-feature toggles, and attach in GetOrder() order.
         SortFeatures();
         const FRenderContext Ctx = BuildContext();
         for (FFeatureEntry& Entry : Features)
@@ -297,10 +357,22 @@ public:
                     return false;
                 }
                 Entry.bCompatible = false;
+                Entry.bEnabled    = false;
                 Entry.bAttached   = false;
                 continue;
             }
             Entry.bCompatible = true;
+            if (!Entry.Feature->IsRequired() && ActiveDeviceProfile.IsFeatureDisabledByProfile(Entry.Feature->GetName()))
+            {
+                Entry.bEnabled  = false;
+                Entry.bAttached = false;
+                continue;
+            }
+            if (!Entry.bEnabled)
+            {
+                Entry.bAttached = false;
+                continue;
+            }
             if (!Entry.Feature->OnAttach(Ctx))
             {
                 LastError = "IRenderFeature::OnAttach failed: ";
@@ -416,6 +488,8 @@ public:
         }
 
         // 3. Open RAII RDG frame and record all active features into the unified DAG.
+        //    Compile-time policy inline hooks (`bHasInlineFrameHooks == true`) compile directly into
+        //    the hot frame orchestration loop with zero virtual dispatch.
         FRDGFrame Frame = RdgLease->BeginFrame(Tasks, Adv);
         if (!Frame)
         {
@@ -440,9 +514,25 @@ public:
         FrameCtx.UserFrameData = Params.UserFrameData;
         FrameCtx.bRequestAbort = &bAbortRequested;
 
+        if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)
+        {
+            if constexpr (requires { FTraits::OnBeforeRecordInline(FrameCtx); })
+            {
+                FTraits::OnBeforeRecordInline(FrameCtx);
+                if (bAbortRequested || Frame->HasBuildError())
+                {
+                    Frame.Abort();
+                    LastError = bAbortRequested
+                        ? "Frame aborted by inline render policy hook"
+                        : "IRDGBuilder reported a build error during inline policy pre-record";
+                    return false;
+                }
+            }
+        }
+
         for (const FFeatureEntry& Entry : Features)
         {
-            if (!Entry.bAttached || Entry.Feature == nullptr) { continue; }
+            if (!Entry.bAttached || !Entry.bEnabled || Entry.Feature == nullptr) { continue; }
             Entry.Feature->OnRecord(FrameCtx);
             if (bAbortRequested || Frame->HasBuildError())
             {
@@ -454,6 +544,22 @@ public:
             }
         }
 
+        if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)
+        {
+            if constexpr (requires { FTraits::OnAfterRecordInline(FrameCtx); })
+            {
+                FTraits::OnAfterRecordInline(FrameCtx);
+                if (bAbortRequested || Frame->HasBuildError())
+                {
+                    Frame.Abort();
+                    LastError = bAbortRequested
+                        ? "Frame aborted by inline render policy post-record hook"
+                        : "IRDGBuilder reported a build error during inline policy post-record";
+                    return false;
+                }
+            }
+        }
+
         // 4. Compile & submit the DAG.
         if (!Frame.Submit())
         {
@@ -462,9 +568,17 @@ public:
         }
 
         LastCompileStats = RdgLease->GetLastCompileStats();
-        if constexpr (FTraits::bUseGpuTimings)
+        if (ResolvedCaps.bUseGpuTimingsActive)
         {
             (void)RdgLease->GetLastFrameGpuTimings(LastGpuTimings);
+        }
+
+        if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)
+        {
+            if constexpr (requires { FTraits::OnAfterSubmitInline(FrameCtx, LastCompileStats); })
+            {
+                FTraits::OnAfterSubmitInline(FrameCtx, LastCompileStats);
+            }
         }
         return true;
     }
@@ -500,6 +614,7 @@ public:
     }
 
     [[nodiscard]] const FResolvedRenderCaps&            GetResolvedCaps() const noexcept { return ResolvedCaps; }
+    [[nodiscard]] const FRenderDeviceProfile&           GetDeviceProfile() const noexcept { return ActiveDeviceProfile; }
     [[nodiscard]] FRHIExtent2D                          GetCurrentExtent() const noexcept { return CurrentExtent; }
     [[nodiscard]] const FRDGCompileStats&               GetLastCompileStats() const noexcept { return LastCompileStats; }
     [[nodiscard]] const std::vector<FRDGPassGpuTiming>& GetLastGpuTimings() const noexcept { return LastGpuTimings; }
@@ -520,6 +635,7 @@ private:
         std::unique_ptr<IRenderFeature> Owned;
         std::uint64_t                   RegistrationSeq = 0;
         bool                            bCompatible     = true;
+        bool                            bEnabled        = true;
         bool                            bAttached       = false;
     };
 
@@ -530,6 +646,7 @@ private:
         Entry.Owned           = std::move(Owned);
         Entry.RegistrationSeq = NextFeatureSeq++;
         Entry.bCompatible     = true;
+        Entry.bEnabled        = true;
         Entry.bAttached       = false;
 
         if (bInitialized)
@@ -537,12 +654,22 @@ private:
             if (!Entry.Feature->IsCompatible(ResolvedCaps))
             {
                 Entry.bCompatible = false;
+                Entry.bEnabled    = false;
                 if (Entry.Feature->IsRequired())
                 {
                     LastError = "Required IRenderFeature incompatible with resolved GPU capabilities: ";
                     LastError += Entry.Feature->GetName();
                     return false;
                 }
+                Features.push_back(std::move(Entry));
+                SortFeatures();
+                return true;
+            }
+
+            if (!Entry.Feature->IsRequired() && ActiveDeviceProfile.IsFeatureDisabledByProfile(Entry.Feature->GetName()))
+            {
+                Entry.bEnabled  = false;
+                Entry.bAttached = false;
                 Features.push_back(std::move(Entry));
                 SortFeatures();
                 return true;
@@ -653,6 +780,7 @@ private:
     }
 
     std::string                  DebugName              = "Renderer";
+    FRenderDeviceProfile         ActiveDeviceProfile{};
     bool                         bInitialized           = false;
     bool                         bOwnsRHIDeviceLifetime = false;
     bool                         bOwnsRDGLifetime       = false;
@@ -673,5 +801,10 @@ private:
     std::vector<FFeatureEntry> Features;
     std::uint64_t              NextFeatureSeq = 0;
 };
+
+/// @brief Direct policy-driven alias for projects assembling platform/target render policies via
+///        `TComposeRenderPolicy<...>` / `MAHO_COMPOSE_RENDER_POLICY(...)` under `#if` build macros.
+template <typename TPolicy>
+using TRenderFrameworkWithPolicy = TRenderFramework<ERenderProfile::CustomPolicy, TPolicy>;
 
 } // namespace Maho

@@ -35,6 +35,7 @@ struct FChunk
     bool                       bActive        = true;
     std::vector<std::size_t>   ColumnOffsets;
     std::vector<std::uint64_t> LastWriteFrames;
+    std::vector<std::uint64_t> LastWriteVersions;
 
     FChunk() = default;
     ~FChunk();

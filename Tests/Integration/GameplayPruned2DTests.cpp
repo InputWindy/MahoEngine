@@ -172,7 +172,9 @@ public:
         EventLog.push_back("Detach:ArenaSpatialSync");
     }
 
-    [[nodiscard]] std::size_t GetTrackedProxyCount() const noexcept { return Bridge.GetTrackedProxyCount(); }
+    std::size_t GetTrackedProxyCount() const noexcept { return Bridge.GetTrackedProxyCount(); }
+    std::size_t GetLastVisitedEntityCount() const noexcept { return Bridge.GetLastVisitedEntityCount(); }
+    bool        WasLastSyncSparse() const noexcept { return Bridge.WasLastSyncSparse(); }
 
 private:
     Maho::TSpatialSyncBridge<FProjectBounds> Bridge;
@@ -338,6 +340,50 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         CHECK(SyncFeat->GetTrackedProxyCount() == 2u);
         CHECK(!Game.GetSpatialIndex()->QueryRay2D(FRay2{ { 0.0f, 0.0f }, { 1.0f, 0.0f }, 0.0f, 50.0f }, Hit, KTriggerLayer));
 
+        // 3b. Verify TSpatialSyncBridge sparse WithChanged<TBoundsComp> scanning & static/dynamic separation:
+        //     Create 60 static buildings (separate archetype without FVel2D) and 1 moving unit.
+        //     Frame 1 syncs all entities; Frame 2 modifies ONLY the moving unit -> sparse sync MUST skip static chunks!
+        {
+            struct FStaticBuildingTag {};
+            std::vector<FEntity> StaticBuildings;
+            for (int B = 0; B < 60; ++B)
+            {
+                const float X = 100.0f + static_cast<float>(B) * 5.0f;
+                const FEntity E = Game.GetRegistry().CreateEntity(
+                    FPos2D{ static_cast<double>(X), 50.0 },
+                    FProjectBounds{ FAabb3{ { X - 1.0f, 49.0f, -0.5f }, { X + 1.0f, 51.0f, 0.5f } } },
+                    FStaticBuildingTag{});
+                CHECK(E.IsValid());
+                StaticBuildings.push_back(E);
+            }
+
+            // Frame 3: full/dirty catch-up picks up newly created static buildings + existing moving bullet.
+            Params.FrameNumber = 3;
+            Params.DeltaTime   = 1.0 / 60.0;
+            Game.Tick(Params);
+            CHECK(SyncFeat->GetTrackedProxyCount() == 62u);
+
+            // Frame 4: ONLY Bullet moves (1 fixed step); static building archetype chunk is NEVER written!
+            Params.FrameNumber = 4;
+            Params.DeltaTime   = 1.0 / 60.0;
+            Game.Tick(Params);
+            CHECK(SyncFeat->WasLastSyncSparse());
+            // Static building chunk (60 entities) was completely skipped; only the dynamic archetype chunk was visited!
+            CHECK(SyncFeat->GetLastVisitedEntityCount() < 10u);
+
+            // Frame 5: zero movement (DeltaTime = 0) -> zero bounds chunks dirty -> visited count == 0!
+            Params.FrameNumber = 5;
+            Params.DeltaTime   = 0.0;
+            Game.Tick(Params);
+            CHECK(SyncFeat->WasLastSyncSparse());
+            CHECK(SyncFeat->GetLastVisitedEntityCount() == 0u);
+
+            // Verify static buildings are still spatially queryable despite 0 visits on Frame 5!
+            std::vector<std::uint64_t> StaticHits;
+            Game.GetSpatialIndex()->QueryAabb(FAabb3{ { 98.0f, 48.0f, -1.0f }, { 102.0f, 52.0f, 1.0f } }, StaticHits);
+            CHECK(StaticHits.size() == 1u && FEntity::Unpack(StaticHits[0]) == StaticBuildings[0]);
+        }
+
         Game.Shutdown();
         CHECK(!Game.IsInitialized());
 
@@ -345,6 +391,230 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         CHECK(EventLog.size() == 4u);
         CHECK(EventLog[2] == "Detach:ArenaSpatialSync");
         CHECK(EventLog[3] == "Detach:ArenaPhysics");
+    }
+
+    // 1b. World-Scoped Lazy Submodule Host (Zero static globals, lazy materialization, cycle detection,
+    //     multi-world isolation, and strict reverse teardown: Features detach -> Submodules shutdown -> Services release)
+    {
+        struct IMapStateSubmodule : public IGameplaySubmodule
+        {
+            virtual int  GetSeed() const noexcept = 0;
+            virtual void SetSeed(int InSeed) noexcept = 0;
+        };
+
+        struct IEconomySubmodule : public IGameplaySubmodule
+        {
+            virtual int  GetCredits() const noexcept = 0;
+            virtual void AddCredits(int Delta) noexcept = 0;
+        };
+
+        struct IUnusedAISubmodule : public IGameplaySubmodule
+        {
+            virtual int GetDifficulty() const noexcept = 0;
+        };
+
+        struct ICyclicASubmodule : public IGameplaySubmodule {};
+        struct ICyclicBSubmodule : public IGameplaySubmodule {};
+
+        class FMapStateSubmodule final : public IMapStateSubmodule
+        {
+        public:
+            FMapStateSubmodule(int InSeed, std::vector<std::string>& InLog)
+                : Seed(InSeed), Log(InLog) {}
+
+            std::string_view GetName() const noexcept override { return "MapState"; }
+            bool OnInit(const FGameplayContext& Ctx) override
+            {
+                bRegistryAliveAtInit = (Ctx.Registry != nullptr);
+                Log.push_back("Init:MapState");
+                return bRegistryAliveAtInit;
+            }
+            void OnShutdown(const FGameplayContext& Ctx) noexcept override
+            {
+                bRegistryAliveAtShutdown = (Ctx.Registry != nullptr);
+                Log.push_back("Shutdown:MapState");
+            }
+            int  GetSeed() const noexcept override { return Seed; }
+            void SetSeed(int InSeed) noexcept override { Seed = InSeed; }
+
+            bool bRegistryAliveAtInit     = false;
+            bool bRegistryAliveAtShutdown = false;
+
+        private:
+            int                       Seed = 0;
+            std::vector<std::string>& Log;
+        };
+
+        class FEconomySubmodule final : public IEconomySubmodule
+        {
+        public:
+            explicit FEconomySubmodule(std::vector<std::string>& InLog) : Log(InLog) {}
+
+            std::string_view GetName() const noexcept override { return "Economy"; }
+            bool OnInit(const FGameplayContext& Ctx) override
+            {
+                // Transitive lazy dependency: Economy requires MapState -> MapState MUST initialize first!
+                auto* Map = Ctx.Require<IMapStateSubmodule>();
+                if (Map == nullptr) { return false; }
+                Credits = Map->GetSeed() * 100;
+                Log.push_back("Init:Economy");
+                return true;
+            }
+            void OnShutdown(const FGameplayContext&) noexcept override
+            {
+                Log.push_back("Shutdown:Economy");
+            }
+            int  GetCredits() const noexcept override { return Credits; }
+            void AddCredits(int Delta) noexcept override { Credits += Delta; }
+
+        private:
+            int                       Credits = 0;
+            std::vector<std::string>& Log;
+        };
+
+        class FUnusedAISubmodule final : public IUnusedAISubmodule
+        {
+        public:
+            explicit FUnusedAISubmodule(std::atomic<int>& InCtorCount) : CtorCount(InCtorCount)
+            {
+                CtorCount.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::string_view GetName() const noexcept override { return "UnusedAI"; }
+            int GetDifficulty() const noexcept override { return 3; }
+
+        private:
+            std::atomic<int>& CtorCount;
+        };
+
+        class FCyclicASubmodule final : public ICyclicASubmodule
+        {
+        public:
+            std::string_view GetName() const noexcept override { return "CyclicA"; }
+            bool OnInit(const FGameplayContext& Ctx) override
+            {
+                return Ctx.Require<ICyclicBSubmodule>() != nullptr;
+            }
+        };
+
+        class FCyclicBSubmodule final : public ICyclicBSubmodule
+        {
+        public:
+            std::string_view GetName() const noexcept override { return "CyclicB"; }
+            bool OnInit(const FGameplayContext& Ctx) override
+            {
+                return Ctx.Require<ICyclicASubmodule>() != nullptr;
+            }
+        };
+
+        class FEconomyConsumerFeature final : public IGameplayFeature
+        {
+        public:
+            explicit FEconomyConsumerFeature(std::vector<std::string>& InLog) : Log(InLog) {}
+
+            std::string_view GetName() const noexcept override { return "EconomyConsumer"; }
+            std::int32_t     GetOrder() const noexcept override { return 10; }
+
+            bool OnAttach(const FGameplayContext& Ctx) override
+            {
+                Log.push_back("Attach:EconomyConsumer");
+                // Trigger lazy construction of Economy -> transitively constructs MapState first!
+                auto* Econ = Ctx.Require<IEconomySubmodule>();
+                return Econ != nullptr && Econ->GetCredits() == 700;
+            }
+            void OnTick(const FGameplayTickContext& Ctx) override
+            {
+                if (auto* Econ = Ctx.TryGet<IEconomySubmodule>())
+                {
+                    Econ->AddCredits(50);
+                }
+            }
+            void OnDetach(const FGameplayContext& Ctx) noexcept override
+            {
+                // Submodules MUST still be alive during feature OnDetach!
+                bSubmoduleAliveOnDetach = (Ctx.TryGet<IEconomySubmodule>() != nullptr);
+                Log.push_back("Detach:EconomyConsumer");
+            }
+
+            bool bSubmoduleAliveOnDetach = false;
+
+        private:
+            std::vector<std::string>& Log;
+        };
+
+        std::vector<std::string> LogA;
+        std::vector<std::string> LogB;
+        std::atomic<int> UnusedAICtorCount{ 0 };
+
+        // Two completely independent GameplayFramework instances running concurrently in same process!
+        TGameplayFramework<ESpaceDimType::Space2D, EMyProjectGameType::CardRoguelike> WorldA;
+        TGameplayFramework<ESpaceDimType::Space2D, EMyProjectGameType::CardRoguelike> WorldB;
+
+        CHECK(WorldA.RegisterLazySubmodule<IMapStateSubmodule>([&]() { return std::make_unique<FMapStateSubmodule>(7, LogA); }));
+        CHECK(!WorldA.RegisterLazySubmodule<IMapStateSubmodule>([&]() { return std::make_unique<FMapStateSubmodule>(99, LogA); })); // Duplicate rejected
+        CHECK(WorldA.RegisterLazySubmodule<IEconomySubmodule>([&]() { return std::make_unique<FEconomySubmodule>(LogA); }));
+        CHECK(WorldA.RegisterLazySubmodule<IUnusedAISubmodule>([&]() { return std::make_unique<FUnusedAISubmodule>(UnusedAICtorCount); }));
+        CHECK((WorldA.RegisterLazySubmoduleType<ICyclicASubmodule, FCyclicASubmodule>()));
+        CHECK((WorldA.RegisterLazySubmoduleType<ICyclicBSubmodule, FCyclicBSubmodule>()));
+
+        CHECK(WorldB.RegisterLazySubmodule<IMapStateSubmodule>([&]() { return std::make_unique<FMapStateSubmodule>(12, LogB); }));
+        CHECK(WorldB.RegisterLazySubmodule<IEconomySubmodule>([&]() { return std::make_unique<FEconomySubmodule>(LogB); }));
+
+        // Before Initialize / Require: ZERO submodules constructed!
+        CHECK(WorldA.GetSubmodules().GetRegisteredCount() == 5u);
+        CHECK(WorldA.GetSubmodules().GetMaterializedCount() == 0u);
+        CHECK(WorldA.TryGetSubmodule<IMapStateSubmodule>() == nullptr);
+        CHECK(UnusedAICtorCount.load() == 0);
+
+        auto* FeatA = WorldA.AddFeature<FEconomyConsumerFeature>(LogA);
+        CHECK(FeatA != nullptr);
+        CHECK(WorldA.Initialize({ "WorldA" }));
+        CHECK(WorldB.Initialize({ "WorldB" }));
+
+        // UnusedAI was never Require'd -> 0 constructions, 0 memory!
+        CHECK(UnusedAICtorCount.load() == 0);
+        CHECK(!WorldA.GetSubmodules().IsMaterialized<IUnusedAISubmodule>());
+        CHECK(WorldA.GetSubmodules().GetMaterializedCount() == 2u); // MapState + Economy
+
+        // Cyclic OnInit detection fails cleanly without stack overflow or dangling instances!
+        CHECK(WorldA.RequireSubmodule<ICyclicASubmodule>() == nullptr);
+        CHECK(!WorldA.GetSubmodules().IsMaterialized<ICyclicASubmodule>());
+        CHECK(!WorldA.GetSubmodules().IsMaterialized<ICyclicBSubmodule>());
+
+        // Multi-world isolation: WorldA (seed=7 -> credits=700) vs WorldB (seed=12 -> credits=1200)
+        auto* EconA = WorldA.TryGetSubmodule<IEconomySubmodule>();
+        auto* EconB = WorldB.RequireSubmodule<IEconomySubmodule>();
+        CHECK(EconA != nullptr && EconB != nullptr && EconA != EconB);
+        CHECK(EconA->GetCredits() == 700);
+        CHECK(EconB->GetCredits() == 1200);
+
+        FGameplayFrameParams TickA{};
+        TickA.FrameNumber = 1;
+        TickA.DeltaTime   = 1.0 / 60.0;
+        WorldA.Tick(TickA);
+        CHECK(EconA->GetCredits() == 750);
+        CHECK(EconB->GetCredits() == 1200); // Completely isolated!
+
+        WorldA.Shutdown();
+        CHECK(FeatA->bSubmoduleAliveOnDetach);
+        CHECK(WorldA.GetSubmodules().GetMaterializedCount() == 0u);
+        CHECK(UnusedAICtorCount.load() == 0);
+
+        // Exact lifecycle sequence:
+        // Attach:EconomyConsumer -> Init:MapState -> Init:Economy -> Detach:EconomyConsumer -> Shutdown:Economy -> Shutdown:MapState
+        CHECK(LogA.size() == 6u);
+        CHECK(LogA[0] == "Attach:EconomyConsumer");
+        CHECK(LogA[1] == "Init:MapState");
+        CHECK(LogA[2] == "Init:Economy");
+        CHECK(LogA[3] == "Detach:EconomyConsumer");
+        CHECK(LogA[4] == "Shutdown:Economy");
+        CHECK(LogA[5] == "Shutdown:MapState");
+
+        WorldB.Shutdown();
+        CHECK(LogB.size() == 4u);
+        CHECK(LogB[0] == "Init:MapState");
+        CHECK(LogB[1] == "Init:Economy");
+        CHECK(LogB[2] == "Shutdown:Economy");
+        CHECK(LogB[3] == "Shutdown:MapState");
     }
 
     // 2. Canonical (2.5D, MOBA) preset: 30 Hz fixed step + SpatialAccel(2.5D) + external feature attachment

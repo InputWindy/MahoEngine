@@ -244,8 +244,18 @@ public:
     template <CComponent T>
     FEntityQueryBuilder& WithChanged(std::uint64_t SinceFrame)
     {
-        ChangedTypes.push_back(TypeToken<T>());
-        ChangedSince.push_back(SinceFrame);
+        ChangedFilters.push_back(FChangeFilterDesc{ TypeToken<T>(), SinceFrame, false });
+        return *this;
+    }
+
+    /// @brief Filters chunks whose component column `T` was mutated after `SinceWriteVersion`
+    ///        (monotonic `IECSRegistry::GetWriteVersion()`). Unlike frame-based `WithChanged`,
+    ///        this accurately catches mutations occurring between `BeginFrame()` calls or multiple
+    ///        sync passes inside the same frame.
+    template <CComponent T>
+    FEntityQueryBuilder& WithChangedSinceVersion(std::uint64_t SinceWriteVersion)
+    {
+        ChangedFilters.push_back(FChangeFilterDesc{ TypeToken<T>(), SinceWriteVersion, true });
         return *this;
     }
 
@@ -375,18 +385,11 @@ private:
     void CollectChunks(std::vector<const void*>& AllTypes, std::vector<const void*>& WrittenTypes,
         std::vector<FEntityChunkView>& OutChunks) const
     {
-        std::vector<FChangeFilterDesc> Changed;
-        Changed.reserve(ChangedTypes.size());
-        for (std::size_t Index = 0; Index < ChangedTypes.size(); ++Index)
-        {
-            Changed.push_back(FChangeFilterDesc{ ChangedTypes[Index], ChangedSince[Index] });
-        }
-
         FEntityQueryDesc Desc{};
         Desc.WithAll               = AllTypes;
         Desc.WithNone              = WithNoneTypes;
         Desc.WithAny               = WithAnyTypes;
-        Desc.ChangedFilters        = Changed;
+        Desc.ChangedFilters        = ChangedFilters;
         Desc.WriteTypes            = WrittenTypes;
         Desc.bFilterPartitionGroup = bFilterPartitionGroup;
         Desc.PartitionGroup        = PartitionGroup;
@@ -396,17 +399,16 @@ private:
         else if (ConstRegistry != nullptr)  { ConstRegistry->QueryChunksConstRaw(Desc, OutChunks); }
     }
 
-    IECSRegistry*              Registry      = nullptr;
-    const IECSRegistry*        ConstRegistry = nullptr;
-    std::vector<const void*>   WithAllTypes;
-    std::vector<const void*>   WithNoneTypes;
-    std::vector<const void*>   WithAnyTypes;
-    std::vector<const void*>   WriteTypes;
-    std::vector<const void*>   ChangedTypes;
-    std::vector<std::uint64_t> ChangedSince;
-    bool                       bFilterPartitionGroup = false;
-    FChunkGroupId              PartitionGroup        = KGlobalChunkGroup;
-    bool                       bIncludeInactive      = false;
+    IECSRegistry*                  Registry      = nullptr;
+    const IECSRegistry*            ConstRegistry = nullptr;
+    std::vector<const void*>       WithAllTypes;
+    std::vector<const void*>       WithNoneTypes;
+    std::vector<const void*>       WithAnyTypes;
+    std::vector<const void*>       WriteTypes;
+    std::vector<FChangeFilterDesc> ChangedFilters;
+    bool                           bFilterPartitionGroup = false;
+    FChunkGroupId                  PartitionGroup        = KGlobalChunkGroup;
+    bool                           bIncludeInactive      = false;
 };
 
 inline FEntityQueryBuilder IECSRegistry::Query() { return FEntityQueryBuilder(*this); }
