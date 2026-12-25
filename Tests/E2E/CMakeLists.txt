@@ -9,9 +9,7 @@ if(WIN32 OR MAHO_PLATFORM STREQUAL "Linux")
 endif()
 
 if(TARGET ClassicRTS)
-    add_test(NAME E2E.ClassicRTS.Headless COMMAND ClassicRTS --headless-frames 15
-        WORKING_DIRECTORY "$<TARGET_FILE_DIR:ClassicRTS>")
-    set_tests_properties(E2E.ClassicRTS.Headless PROPERTIES
-        PASS_REGULAR_EXPRESSION "ClassicRTS headless run: frames=15.*rhiValErrors=0"
-        TIMEOUT 60)
+    add_test(NAME E2E.ClassicRTS.Baseline COMMAND "${CMAKE_COMMAND}"
+        "-DAPP=$<TARGET_FILE:ClassicRTS>" -P "${CMAKE_CURRENT_SOURCE_DIR}/ClassicRTSBaseline.cmake")
+    set_tests_properties(E2E.ClassicRTS.Baseline PROPERTIES TIMEOUT 30)
 endif()

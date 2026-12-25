@@ -307,23 +307,20 @@ maho_link_plugins(MahoUIRenderFeatureTests Log Paths Config UI ShaderCompiler RH
 add_test(NAME Integration.UIRenderFeature COMMAND MahoUIRenderFeatureTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoUIRenderFeatureTests>")
 set_tests_properties(Integration.UIRenderFeature PROPERTIES TIMEOUT 60)
 
-# ClassicRTS Phase 1 (M2) integration test: Lua 5.4.7 Catalog baking, 5 World-Scoped lazy submodules,
-# static/mobile POD ECS Archetype split + sparse BVH sync, unified Layer 4 FCommandStream + WhatAction,
-# and 3-tier Weapon -> Projectile -> Warhead[Verses] combat + ECB flush.
-add_executable(MahoClassicRTSM2Tests ClassicRTSM2Tests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
-maho_configure_target(MahoClassicRTSM2Tests)
-target_include_directories(MahoClassicRTSM2Tests PRIVATE "${MAHO_ROOT}/Samples/ClassicRTS/Source")
-target_link_libraries(MahoClassicRTSM2Tests PRIVATE
-    Maho::Runtime Maho::Log Maho::Paths Maho::VFS Maho::Script
-    Maho::ECS Maho::SpatialAccel Maho::GameplayFramework Maho::RenderFramework)
-if(MAHO_PLATFORM STREQUAL "MacOS")
-    target_sources(MahoClassicRTSM2Tests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
-endif()
-maho_link_plugins(MahoClassicRTSM2Tests Log Paths VFS Script ECS SpatialAccel)
-add_custom_command(TARGET MahoClassicRTSM2Tests POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
-        "${MAHO_ROOT}/Samples/ClassicRTS/Data"
-        "$<TARGET_FILE_DIR:MahoClassicRTSM2Tests>/ClassicRTSData"
-    COMMENT "Staging ClassicRTS Lua catalog scripts for MahoClassicRTSM2Tests")
-add_test(NAME Integration.ClassicRTS.M2 COMMAND MahoClassicRTSM2Tests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoClassicRTSM2Tests>")
-set_tests_properties(Integration.ClassicRTS.M2 PROPERTIES TIMEOUT 60)
+# Keep the optional local asset checks out of the default, installation-free suite.
+add_executable(MahoClassicRTSFormatsTests ClassicRTSFormatsTests.cpp)
+add_executable(MahoClassicRTSAssetChecks EXCLUDE_FROM_ALL ClassicRTSAssetChecks.cpp)
+foreach(target IN ITEMS MahoClassicRTSFormatsTests MahoClassicRTSAssetChecks)
+    maho_configure_target(${target})
+    target_sources(${target} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(${target} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    target_include_directories(${target} PRIVATE "${MAHO_ROOT}/Samples/ClassicRTS/Source")
+    target_link_libraries(${target} PRIVATE Maho::Runtime)
+    maho_link_plugins(${target})
+endforeach()
+target_link_libraries(MahoClassicRTSFormatsTests PRIVATE Maho::VFS)
+add_test(NAME Integration.ClassicRTS.Formats COMMAND MahoClassicRTSFormatsTests
+    WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoClassicRTSFormatsTests>")
+set_tests_properties(Integration.ClassicRTS.Formats PROPERTIES TIMEOUT 30)
