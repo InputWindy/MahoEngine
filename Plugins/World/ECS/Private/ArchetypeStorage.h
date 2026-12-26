@@ -87,7 +87,7 @@ struct FArchetype
 
 struct FEntitySlot
 {
-    std::uint32_t Generation  = 1;
+    std::uint32_t Generation  = 0;
     std::uint32_t ArchetypeId = 0;
     std::size_t   ChunkIndex  = 0;
     std::uint32_t Row         = 0;
@@ -266,6 +266,7 @@ private:
 
     std::unordered_map<const void*, FComponentRecord> Components;
     std::vector<std::unique_ptr<FArchetype>>          Archetypes;
+    std::uint32_t                                     CurrentGeneration = 0;
     std::vector<FEntitySlot>                          EntitySlots;
     std::vector<std::uint32_t>                        FreeEntityIndices;
     std::unordered_set<FChunkGroupId>                 InactiveGroups;

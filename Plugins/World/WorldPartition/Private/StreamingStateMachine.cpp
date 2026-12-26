@@ -125,7 +125,7 @@ void CStreamingStateMachine::Reset()
     NonUnloadedCells.clear();
     AlwaysOrNonSpatialCells.clear();
     ProxyToChildren.clear();
-    NextLoadGen = 1;
+    // Keep the sequence across Reset. Completions from the previous world can still arrive.
 }
 
 void CStreamingStateMachine::ClearCells()
@@ -198,6 +198,7 @@ std::uint64_t CStreamingStateMachine::BeginLoad(const FCellKey& Key)
     auto It = Runtimes.find(Key);
     if (It == Runtimes.end()) { return 0; }
     It->second.StateType      = ECellStateType::Loading;
+    if (NextLoadGen == 0) { ++NextLoadGen; } // zero is the wildcard, never a ticket
     It->second.LoadGeneration = NextLoadGen++;
     NonUnloadedCells.insert(Key);
     return It->second.LoadGeneration;

@@ -39,6 +39,9 @@ inline constexpr FChunkGroupId KGlobalChunkGroup = 0;
 using FPartitionGroupId = FChunkGroupId;
 inline constexpr FPartitionGroupId KGlobalPartitionGroup = KGlobalChunkGroup;
 
+/// Runtime identity within the loaded ECS implementation. Registries draw distinct
+/// generations from a shared 32-bit sequence. Never persist handles across module reloads
+/// or generation wraparound. Use stable application GUIDs for saved world references.
 struct FEntity
 {
     std::uint32_t Index      = 0;
