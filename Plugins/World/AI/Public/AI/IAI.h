@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Parallel AI Decision / Behavior / Perception mechanism contract (`AI` logical module — interface reservation).
+/// @brief Parallel AI Decision / Behavior / Perception mechanism contract (`AI` logical module).
 #pragma once
 
 #include <Core/Module/ServiceRegistry.h>
@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace Maho
@@ -18,8 +19,9 @@ struct FAIAgentHandle
 {
     std::uint32_t Index      = 0;
     std::uint32_t Generation = 0;
+    std::uint64_t World      = 0;
 
-    [[nodiscard]] constexpr bool IsValid() const noexcept { return Generation != 0; }
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return Generation != 0 && World != 0; }
     [[nodiscard]] constexpr bool operator==(const FAIAgentHandle&) const noexcept = default;
     [[nodiscard]] constexpr bool operator!=(const FAIAgentHandle&) const noexcept = default;
 };
@@ -32,7 +34,56 @@ struct FAIWorldDesc
     std::uint32_t    MaxAgents    = 1024;
     double           ThinkBudgetMs = 2.0;
     std::string_view Name;
+    /// Zero disables the corresponding limit. For deterministic scheduling set ThinkBudgetMs to 0.
+    std::uint32_t MaxDecisionsPerTick = 0;
 };
+
+/// Rules are evaluated in author order. State indices are local to the program.
+/// Facts and action IDs belong to the project. The backend never owns gameplay callbacks.
+struct FAITransition
+{
+    std::uint32_t NextState = 0;
+    std::uint64_t RequiredFacts = 0;
+    std::uint64_t ForbiddenFacts = 0;
+    double MinimumStateSeconds = 0;
+};
+
+struct FAIStateDesc
+{
+    std::uint32_t Action = 0;
+    std::span<const FAITransition> Transitions{};
+};
+
+struct FAIProgramHandle
+{
+    std::uint64_t World = 0;
+    std::uint64_t Id = 0;
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return World && Id; }
+    [[nodiscard]] constexpr bool operator==(const FAIProgramHandle&) const noexcept = default;
+};
+
+struct FAIDecision
+{
+    std::uint32_t State = 0;
+    std::uint32_t Action = 0;
+    std::uint64_t Revision = 0;
+};
+
+struct FAITickStats
+{
+    std::uint32_t Evaluated = 0;
+    std::uint32_t Changed = 0;
+    std::uint32_t Pending = 0;
+    bool BudgetExhausted = false;
+    bool InvalidClock = false;
+};
+
+/// Each world is single-driver. Distinct worlds may run concurrently. Descriptors are copied.
+/// During stop existing borrowers can query, remove agents/programs and destroy worlds. New work
+/// is refused. No exceptions cross these calls. Invalid/stale handles leave the world unchanged.
+/// A tick uses nonnegative finite DeltaTime. One transition per agent per tick, FIFO admission.
+/// Newly created agents publish their initial action immediately. Changes increment Revision.
+
 
 class IAIWorld
 {
@@ -42,17 +93,28 @@ public:
     [[nodiscard]] virtual std::string_view GetName() const noexcept = 0;
     [[nodiscard]] virtual ESpaceDimType    GetDimension() const noexcept = 0;
 
-    virtual void Tick(const FSimulationClock& Clock) = 0;
+    [[nodiscard]] virtual FAIProgramHandle CreateProgram(std::span<const FAIStateDesc> States) noexcept = 0;
+    /// Refused while agents reference the program. Handles are scoped to the service lifetime.
+    virtual bool DestroyProgram(FAIProgramHandle Program) noexcept = 0;
+    [[nodiscard]] virtual FAIAgentHandle CreateAgent(FAIProgramHandle Program,
+        std::uint64_t Facts = 0, std::uint32_t InitialState = 0) noexcept = 0;
+    virtual bool DestroyAgent(FAIAgentHandle Agent) noexcept = 0;
+    virtual bool SetFacts(FAIAgentHandle Agent, std::uint64_t Facts) noexcept = 0;
+    [[nodiscard]] virtual bool GetDecision(FAIAgentHandle Agent, FAIDecision& Out) const noexcept = 0;
+    [[nodiscard]] virtual FAITickStats GetLastTickStats() const noexcept = 0;
+    virtual void Tick(const FSimulationClock& Clock) noexcept = 0;
     [[nodiscard]] virtual std::size_t GetActiveAgentCount() const noexcept = 0;
 };
 
+/// Concurrent service. Borrow for the entire world lifetime. Only destroy a live world from this
+/// service, after its driver has stopped. No retained pointer may outlive DestroyWorld.
 class IAIService
 {
 public:
     virtual ~IAIService() = default;
 
-    [[nodiscard]] virtual IAIWorld* CreateWorld(const FAIWorldDesc& Desc) = 0;
-    virtual bool DestroyWorld(IAIWorld* World) = 0;
+    [[nodiscard]] virtual IAIWorld* CreateWorld(const FAIWorldDesc& Desc) noexcept = 0;
+    virtual bool DestroyWorld(IAIWorld* World) noexcept = 0;
     [[nodiscard]] virtual std::size_t GetWorldCount() const noexcept = 0;
 };
 

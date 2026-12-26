@@ -4,3 +4,7 @@ add_library(MahoAIInterface INTERFACE)
 add_library(Maho::AI ALIAS MahoAIInterface)
 target_include_directories(MahoAIInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
 target_link_libraries(MahoAIInterface INTERFACE Maho::Core Maho::Math Maho::WorldTypes)
+
+maho_add_plugin(NAME MahoAI MODULE AI DEFAULT
+                SOURCES Private/AIModule.cpp
+                PRIVATE_DEPS Maho::AI)
