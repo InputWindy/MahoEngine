@@ -145,7 +145,8 @@ public:
         {
             return 0;
         }
-        if (InOutCursor > 0 && (InOutCursor + 1u) < OldestSeq)
+        // A reader bound to a fresh registry starts at zero and can miss its first batch.
+        if (InOutCursor + 1u < OldestSeq)
         {
             if (OutOverflowed != nullptr) { *OutOverflowed = true; }
         }

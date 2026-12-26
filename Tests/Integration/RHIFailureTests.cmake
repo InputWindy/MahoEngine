@@ -18,3 +18,18 @@ target_link_libraries(MahoRHIStopTests PRIVATE Maho::Runtime Maho::RHI)
 maho_link_plugins(MahoRHIStopTests RHI Config Paths Log)
 add_test(NAME Integration.RHIStop COMMAND MahoRHIStopTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIStopTests>")
 set_tests_properties(Integration.RHIStop PROPERTIES TIMEOUT 45)
+
+# Only the parameter upload probe runs in this host. Production Material uses
+# the same IRHI interface with a single injected, recoverable upload failure.
+add_executable(MahoMaterialUploadRetryTests MaterialTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoMaterialUploadRetryTests)
+target_compile_definitions(MahoMaterialUploadRetryTests PRIVATE MAHO_TEST_MATERIAL_UPLOAD_RETRY=1)
+target_link_libraries(MahoMaterialUploadRetryTests PRIVATE Maho::Runtime Maho::Material Maho::RHI)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoMaterialUploadRetryTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoMaterialUploadRetryTests RHI Config Paths Log Material OVERRIDES RHI=MahoRHIFaultTest)
+add_test(NAME Integration.RHIFailure.UploadBuffer COMMAND MahoMaterialUploadRetryTests
+    WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMaterialUploadRetryTests>")
+set_tests_properties(Integration.RHIFailure.UploadBuffer PROPERTIES
+    TIMEOUT 45 ENVIRONMENT "MAHO_TEST_RHI_FAILURE=UploadBuffer")

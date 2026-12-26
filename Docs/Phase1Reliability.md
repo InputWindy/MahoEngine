@@ -2,6 +2,8 @@
 
 代码基于 `709716e`，集成验收版本为 `c83c428`。应用的插件清单、模块借用和销毁协议不变。Engine、HAL、Runtime、Common、Window、Input 均未修改。公共接口有变动，已有项目和替代实现要同步重新编译。
 
+后续接口变动、故障复现和量化结果见[渲染和 Gameplay 压测报告](GraphicsGameplayStress.md)。
+
 ## 如何接入世界后端
 
 用 `maho_link_plugins` 选择需要的逻辑模块，在项目 Traits 中打开对应开关。四个开关默认关闭。只使用某一个世界服务时可直接取得服务借用并创建世界，无需装载 GameplayFramework 或其他三个后端。通过框架装配时，框架管理世界与借用。示例见[四后端联合测试](../Tests/Integration/WorldBackendsTests.cpp)。

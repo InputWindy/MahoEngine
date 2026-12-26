@@ -34,6 +34,10 @@
 namespace Maho
 {
 
+/// Ready also covers a clean slot or a CPU-only service. SlotBusy can be retried after
+/// render slot admission. Failed preserves pending uploads for the next attempt.
+enum class EMaterialFlushResult : std::uint8_t { Ready, SlotBusy, Failed };
+
 class IMaterialService
 {
 protected:
@@ -144,10 +148,11 @@ public:
 
 	/// @brief Starts / harvests asynchronous SPIR-V compile jobs (bounded by `MaxCompilesPerPump`)
 	///        and flushes epoch-completed deferred GPU destructions.
-	virtual void PumpAsyncCompilations(std::size_t FrameSlot) = 0;
+	virtual void PumpAsyncCompilations() = 0;
 
 	/// @brief Uploads coalesced dirty byte ranges of the unified `MaterialParamSSBO` for `FrameSlot`.
-	virtual void FlushDirtyParameters(std::size_t FrameSlot) = 0;
+	/// Caller must finish prior CPU recording for this slot before attempting upload.
+	[[nodiscard]] virtual EMaterialFlushResult TryFlushDirtyParameters(std::size_t FrameSlot) = 0;
 
 	/// @brief Returns the graphics PSO for `(Instance, VFName, PassName, TargetDesc)`.
 	///        While compiling for the first time, returns a valid fallback PSO; during hot-reload,

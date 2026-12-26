@@ -51,7 +51,6 @@ struct Maho::TRenderTraits<EUiTestProfile::OffscreenUi>
     static constexpr ERHISampleCount SampleCount               = ERHISampleCount::Count1;
     static constexpr bool            bUseGpuTimings            = false;
     static constexpr bool            bRequireBindless          = false;
-    static constexpr bool            bRequireTimelineSemaphore = false;
     static constexpr bool            bRequireAsyncCompute      = false;
     static constexpr bool            bRequireMultiDrawIndirect = false;
     static constexpr bool            bRequireMeshShaders       = false;
@@ -71,6 +70,10 @@ namespace
 class FBgClearFeature final : public IRenderFeature
 {
 public:
+    std::size_t LastSlot = 0;
+    FRDGTextureHandle LastTarget{};
+    bool bPublishStaleTarget = false;
+
     std::string_view GetName() const noexcept override { return "TestBgClear"; }
     std::int32_t     GetOrder() const noexcept override { return 10; }
 
@@ -88,7 +91,9 @@ public:
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
         const FRDGTextureHandle Rt = Ctx.Builder->ImportRenderTarget("SceneColor");
-        Ctx.Blackboard->SetTexture("SceneColor", Rt);
+        LastSlot = Ctx.Slot;
+        Ctx.Blackboard->SetTexture("SceneColor", bPublishStaleTarget ? LastTarget : Rt);
+        LastTarget = Rt;
         const FRHIExtent2D Ext = Ctx.Builder->GetTextureExtent(Rt);
         (void)Ctx.Builder->AddPass("ClearSceneColor",
             [Rt, Ext](IRDGPassBuilder& Pass) -> FRDGExecuteFn
@@ -122,7 +127,10 @@ public:
 class FUIRenderFeatureTestApp final : public Maho::FEngineBase
 {
 protected:
-    int OnRun() override
+    int OnRun() override { return RunTests() ? 0 : 1; }
+
+private:
+    bool RunTests()
     {
         auto UiSvc       = GetUIService();
         auto UiFeatSvc   = GetUIFeatureService();
@@ -170,7 +178,8 @@ protected:
 
         // Initialize RenderFramework and attach UIRenderFeature.
         TRenderFramework<EUiTestProfile::OffscreenUi> Renderer;
-        Renderer.AddFeature<FBgClearFeature>();
+        auto* Background = Renderer.AddFeature<FBgClearFeature>();
+        CHECK(Background);
         FUIRenderFeatureConfig Cfg{};
         Cfg.TargetBlackboardKey  = "SceneColor";
         Cfg.RenderOrder          = 900;
@@ -191,10 +200,10 @@ protected:
         // Simulate a click right on the button (View origin=(10,10), Title=26, Pad=6 -> button y=42..82).
         UiProvider->UpdatePointer(FUIPointerInput{ 60.0f, 55.0f, true, true, false });
 
-        const FFrameAdvance Adv = TaskSystem().Advance(1u);
-        CHECK(Renderer.RenderFrame(TaskSystem(), Adv));
+        TaskSystem().Advance(1u);
+        CHECK(Renderer.RenderFrame(TaskSystem()));
         TaskSystem().Wait();
-        Renderer.GetRHI()->WaitIdle();
+        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
 
         // Check stats, capture state, click event round-trip, and GPU pixels.
         const FUIRenderStats Stats = UiProvider->GetLastFrameStats();
@@ -209,7 +218,9 @@ protected:
         CHECK(Events.size() == 1u);
         CHECK(Events[0].Type == EUIEventType::Clicked && Events[0].NodeId == "build_btn");
 
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("SceneColor", Adv.Slot);
+        CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetFramesInFlight() != 0);
+        const auto Slot = Background->LastSlot;
+        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("SceneColor", Slot);
         CHECK(OutTex.IsValid());
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
@@ -224,13 +235,55 @@ protected:
         CHECK((R + G + B) > 30);
         CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
 
+        // No window or no visible UI must keep the background submission intact.
+        Cfg.TargetBlackboardKey = "Missing";
+        Cfg.bFallbackToSwapchain = true;
+        UiProvider->SetConfig(Cfg);
+        UiProvider->UpdatePointer(FUIPointerInput{ 60.0f, 55.0f, true, true, false });
+        TaskSystem().Advance(2u);
+        CHECK(Renderer.RenderFrame(TaskSystem()));
+        CHECK(Renderer.WaitForSubmissions());
+        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1u);
+        CHECK(UiProvider->GetLastFrameStats().ViewsRendered == 0u && !UiFeatSvc->WantCaptureMouse());
+        CHECK(Renderer.GetRHI()->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
+
+        Cfg.TargetBlackboardKey = "SceneColor";
+        UiProvider->SetConfig(Cfg);
+        UiFeatSvc->SetRenderScope("Empty");
+        TaskSystem().Advance(3u);
+        CHECK(Renderer.RenderFrame(TaskSystem()));
+        CHECK(Renderer.WaitForSubmissions());
+        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1u);
+        CHECK(UiProvider->GetLastFrameStats().TotalIndexCount == 0u);
+
+        // A stale published target is an error even when optional fallback is enabled.
+        UiFeatSvc->SetRenderScope("Default");
+        Background->bPublishStaleTarget = true;
+        UiProvider->UpdatePointer(FUIPointerInput{ 60.0f, 55.0f, true, true, false });
+        const auto Epoch = Renderer.GetRHI()->GetCurrentFrameEpoch();
+        TaskSystem().Advance(4u);
+        CHECK(!Renderer.RenderFrame(TaskSystem()));
+        CHECK(!Renderer.GetLastError().empty());
+        CHECK(Renderer.GetRHI()->GetCurrentFrameEpoch() == Epoch);
+
+        Background->bPublishStaleTarget = false;
+        TaskSystem().Advance(5u);
+        CHECK(Renderer.RenderFrame(TaskSystem()));
+        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 2u);
+        CHECK(UiProvider->GetLastFrameStats().GlyphQuadCount > 0u);
+        Events.clear();
+        UiSvc->DrainEvents("TestHud", Events);
+        CHECK(Events.empty());
+        CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
+
         // Strict reverse teardown.
         CHECK(Renderer.DetachExternalFeature(UiProvider->GetRenderFeature()));
         Renderer.Shutdown();
         CHECK(UiSvc->UnregisterView("TestHud"));
 
         std::printf("MahoUIRenderFeatureTests: ALL PASSED\n");
-        return 0;
+        return true;
     }
 };
 

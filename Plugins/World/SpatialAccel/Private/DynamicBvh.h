@@ -343,8 +343,8 @@ public:
         {
             return;
         }
-        const float RadiusSq = Radius * Radius;
-        if (!std::isfinite(RadiusSq)) { return; }
+        // Widen before squaring so finite float radii and distances retain their range.
+        const double RadiusSq = static_cast<double>(Radius) * Radius;
 
         TSmallStack<std::uint32_t> Stack;
         Stack.Push(Root);
@@ -658,12 +658,12 @@ private:
         return Box.HalfSurfaceArea();
     }
 
-    [[nodiscard]] float BoxDistanceSqToPoint(const FAabb3& Box, const FVec3& P) const noexcept
+    [[nodiscard]] double BoxDistanceSqToPoint(const FAabb3& Box, const FVec3& P) const noexcept
     {
-        const float Dx = (P.X < Box.Min.X) ? (Box.Min.X - P.X) : ((P.X > Box.Max.X) ? (P.X - Box.Max.X) : 0.0f);
-        const float Dy = (P.Y < Box.Min.Y) ? (Box.Min.Y - P.Y) : ((P.Y > Box.Max.Y) ? (P.Y - Box.Max.Y) : 0.0f);
+        const double Dx = static_cast<double>(P.X) - std::clamp(P.X, Box.Min.X, Box.Max.X);
+        const double Dy = static_cast<double>(P.Y) - std::clamp(P.Y, Box.Min.Y, Box.Max.Y);
         if (Dimension == ESpaceDimType::Space2D) { return Dx * Dx + Dy * Dy; }
-        const float Dz = (P.Z < Box.Min.Z) ? (Box.Min.Z - P.Z) : ((P.Z > Box.Max.Z) ? (P.Z - Box.Max.Z) : 0.0f);
+        const double Dz = static_cast<double>(P.Z) - std::clamp(P.Z, Box.Min.Z, Box.Max.Z);
         return Dx * Dx + Dy * Dy + Dz * Dz;
     }
 

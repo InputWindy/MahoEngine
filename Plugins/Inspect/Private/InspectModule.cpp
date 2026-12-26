@@ -1631,9 +1631,8 @@ private:
 			<< ",\"sync2\":" << (Caps.bFineGrainedBarriers ? "true" : "false")
 			<< ",\"bindless\":" << (Caps.bBindless ? "true" : "false")
 			<< ",\"bda\":" << (Caps.bBufferDeviceAddress ? "true" : "false")
-			<< ",\"asyncCompute\":" << (Caps.bHasDedicatedAsyncComputeQueue ? "true" : "false")
-			<< ",\"timelineSemaphore\":" << (Caps.bTimelineSemaphore ? "true" : "false")
-			<< ",\"tileBased\":" << (Caps.bPreferTileBasedRendering ? "true" : "false") << "}"
+			<< ",\"asyncCompute\":" << (Caps.bSupportsAsyncComputeBatches ? "true" : "false")
+			<< ",\"lazyAllocation\":" << (Caps.bSupportsLazilyAllocatedMemory ? "true" : "false") << "}"
 			<< ",\"resources\":{\"liveBuffers\":" << ResStats.LiveBufferCount
 			<< ",\"liveBufferBytes\":" << ResStats.LiveBufferBytes
 			<< ",\"liveTextures\":" << ResStats.LiveTextureCount

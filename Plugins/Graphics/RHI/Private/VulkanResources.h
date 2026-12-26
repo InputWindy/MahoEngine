@@ -1,17 +1,13 @@
 // Adapted from Maho2 RHI (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
-/// @brief Generation-checked handle pools, Set 0 layout cache, per-slot deferred destruction and
+/// @brief Generation-checked handle pools, Set 0 layout cache, fence-based deferred destruction and
 ///        buffer/texture/pipeline creation for `RHI.dll` (`FVulkanResourceManager`).
 /// @note PRIVATE to `RHI.dll`. Nothing here crosses the DLL boundary: the upper layer only ever holds
 ///       an 8-byte `{Index, Generation}` value handle, so no module can `delete` another module's GPU
 ///       object.
-/// @note Deferred destruction is the core dangling-reference defence. A destroyed resource is removed
-///       from its pool IMMEDIATELY (its generation bumps, so new recordings cannot resolve the stale
-///       handle) while the underlying `Vk*` object waits two full ring cycles before it is freed.
-///       Two cycles are required, not one: the pending entry is pushed into the CURRENT slot's queue,
-///       so only after that slot has been fenced twice has every other slot also been fenced at least
-///       once — i.e. every submit that could still reference the object has provably completed.
+/// @note Removal immediately invalidates the public handle. The native resource remains owned
+///       until recording references are gone and the relevant graphics and async work has completed.
 #pragma once
 
 #if defined(_MSC_VER)
@@ -24,6 +20,7 @@
 
 #include "VulkanTypes.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -33,6 +30,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -79,9 +77,15 @@ struct FVulkanAttachmentSubViews
 	}
 };
 
+// The last token releases no Vulkan objects itself. Only the RHI server can destroy
+// a retired entry once command recordings and any placed children have let go.
+struct FResourceLifetime {};
+using FResourcePin = std::shared_ptr<FResourceLifetime>;
+
 /// @brief A VMA-backed transient aliasing memory heap (placed buffers & images bind to offsets inside it).
 struct FVulkanAliasingHeap
 {
+	FResourcePin Lifetime;
 	VmaAllocation Allocation     = VK_NULL_HANDLE;
 	VkDeviceMemory Memory        = VK_NULL_HANDLE;
 	VkDeviceSize  BaseOffset     = 0;
@@ -94,6 +98,8 @@ struct FVulkanAliasingHeap
 /// @brief A live `VkBuffer` plus the data every recording thread needs (a value copy is enough).
 struct FVulkanBuffer
 {
+	FResourcePin Lifetime;
+	FResourcePin HeapLifetime;
 	VkBuffer          Buffer     = VK_NULL_HANDLE;
 	VmaAllocation     Allocation = VK_NULL_HANDLE; ///< `VK_NULL_HANDLE` for placed/aliased buffers
 	void*             MappedData = nullptr;
@@ -111,6 +117,8 @@ struct FVulkanBuffer
 
 struct FVulkanTexture
 {
+	FResourcePin Lifetime;
+	FResourcePin HeapLifetime;
 	VkImage           Image      = VK_NULL_HANDLE;
 	VkImageView       View       = VK_NULL_HANDLE;
 	/// @brief Depth-only sampled view for combined depth-stencil formats (sampling D24S8 in shaders requires
@@ -171,6 +179,7 @@ struct FVulkanTexture
 
 struct FVulkanPipeline
 {
+	FResourcePin Lifetime;
 	VkPipeline       Pipeline            = VK_NULL_HANDLE;
 	VkPipelineLayout Layout              = VK_NULL_HANDLE;
 	/// @brief The Set 0 layout the pipeline was created with (bound by every Set 0 flush).
@@ -195,6 +204,7 @@ public:
 
 	[[nodiscard]] FHandle Add(TEntry Entry)
 	{
+		Entry.Lifetime = std::make_shared<FResourceLifetime>();
 		std::unique_lock Lock(Mutex);
 
 		std::uint32_t Index = 0;
@@ -207,16 +217,20 @@ public:
 		else
 		{
 			Index = static_cast<std::uint32_t>(Slots.size());
+			// A later Remove cannot fail while returning this index.
+			if (FreeIndices.capacity() <= Slots.size())
+			{
+				FreeIndices.reserve((std::max)(std::size_t{16}, Slots.size() * 2));
+			}
 			Slots.emplace_back();
 			Slots.back().Entry = std::move(Entry);
-			Slots.back().Generation = 1;
 		}
 
 		FSlot& Slot = Slots[Index];
-		if (Slot.Generation == 0)
-		{
-			Slot.Generation = 1; // 0 is reserved for "invalid handle".
-		}
+		// Share a generation across distinct indices, advancing only when one
+		// from that batch is reused. The sequence survives device recreation.
+		if (Slot.Generation == Generation) { AdvanceGeneration(); }
+		Slot.Generation = Generation;
 		return FHandle{ Index, Slot.Generation };
 	}
 
@@ -228,7 +242,7 @@ public:
 			return false;
 		}
 		const FSlot& Slot = Slots[Handle.Index];
-		if (Slot.Generation == 0 || Slot.Generation != Handle.Generation)
+		if (!Slot.Entry.Lifetime || Slot.Generation != Handle.Generation)
 		{
 			return false;
 		}
@@ -237,7 +251,7 @@ public:
 	}
 
 	/// @brief Invalidates the slot and hands the entry back for deferred destruction.
-	[[nodiscard]] bool Remove(FHandle Handle, TEntry& Out)
+	[[nodiscard]] bool Remove(FHandle Handle, TEntry& Out, [[maybe_unused]] bool External = false)
 	{
 		std::unique_lock Lock(Mutex);
 		if (Handle.Index >= Slots.size())
@@ -245,19 +259,18 @@ public:
 			return false;
 		}
 		FSlot& Slot = Slots[Handle.Index];
-		if (Slot.Generation == 0 || Slot.Generation != Handle.Generation)
+		if (!Slot.Entry.Lifetime || Slot.Generation != Handle.Generation)
 		{
 			return false;
 		}
 
-		Out = Slot.Entry;
-		++Slot.Generation;
-		if (Slot.Generation == 0)
+		if constexpr (std::is_same_v<TEntry, FVulkanTexture>)
 		{
-			Slot.Generation = 1;
+			if (Slot.Entry.bExternalSwapchain != External) { return false; }
 		}
-		Slot.Entry = TEntry{};
 		FreeIndices.push_back(Handle.Index);
+		Out = std::move(Slot.Entry);
+		Slot.Entry = {};
 		return true;
 	}
 
@@ -271,20 +284,9 @@ public:
 	void ForEachLive(TFn&& Fn) const
 	{
 		std::shared_lock Lock(Mutex);
-		std::vector<bool> IsFree(Slots.size(), false);
-		for (const std::uint32_t FreeIdx : FreeIndices)
+		for (const FSlot& Slot : Slots)
 		{
-			if (FreeIdx < IsFree.size())
-			{
-				IsFree[FreeIdx] = true;
-			}
-		}
-		for (std::size_t I = 0; I < Slots.size(); ++I)
-		{
-			if (!IsFree[I] && Slots[I].Generation != 0)
-			{
-				Fn(Slots[I].Entry);
-			}
+			if (Slot.Entry.Lifetime) { Fn(Slot.Entry); }
 		}
 	}
 
@@ -302,19 +304,9 @@ public:
 		Drained.reserve(Slots.size() - FreeIndices.size());
 		for (FSlot& Slot : Slots)
 		{
-			if (Slot.Generation == 0)
-			{
-				continue;
-			}
-			Drained.push_back(Slot.Entry);
-			Slot.Entry = TEntry{};
-			++Slot.Generation;
-			if (Slot.Generation == 0)
-			{
-				Slot.Generation = 1;
-			}
+			if (Slot.Entry.Lifetime) { Drained.push_back(std::move(Slot.Entry)); }
 		}
-
+		AdvanceGeneration();
 		Slots.clear();
 		FreeIndices.clear();
 		return Drained;
@@ -323,11 +315,17 @@ public:
 	void Clear()
 	{
 		std::unique_lock Lock(Mutex);
+		AdvanceGeneration();
 		Slots.clear();
 		FreeIndices.clear();
 	}
 
 private:
+	void AdvanceGeneration() noexcept
+	{
+		if (++Generation == 0) { ++Generation; }
+	}
+	std::uint32_t Generation = 1;
 	struct FSlot
 	{
 		TEntry        Entry{};
@@ -555,8 +553,12 @@ public:
 
 	// ── Deferred destruction ─────────────────────────────────────────────────────────────
 
-	void SetActiveSlot(std::size_t Slot);
-	void FlushDeferredDeletes(std::size_t Slot);
+	void SetSubmittedEpochs(std::uint64_t Frame, std::uint64_t Async) noexcept
+	{
+		SubmittedFrame = Frame;
+		SubmittedAsync = Async;
+	}
+	void FlushDeferredDeletes(std::uint64_t CompletedFrame, std::uint64_t CompletedAsync);
 	void FlushAllDeferredDeletes();
 
 	[[nodiscard]] std::size_t GetPendingDeleteCount() const;
@@ -592,13 +594,49 @@ private:
 
 	struct FDeferredDelete
 	{
+		std::uint64_t       Frame = 0;
+		std::uint64_t       Async = 0;
 		EDeferredType       Type = EDeferredType::Buffer;
 		FVulkanBuffer       Buffer{};
 		FVulkanTexture      Texture{};
 		FVulkanPipeline     Pipeline{};
 		FVulkanAliasingHeap AliasingHeap{};
+
+		bool Pinned() const noexcept
+		{
+			switch (Type)
+			{
+			case EDeferredType::Buffer: return Buffer.Lifetime.use_count() > 1;
+			case EDeferredType::Texture: return Texture.Lifetime.use_count() > 1;
+			case EDeferredType::AliasingHeap: return AliasingHeap.Lifetime.use_count() > 1;
+			default: return Pipeline.Lifetime.use_count() > 1;
+			}
+		}
 	};
 
+	// Native creation precedes publication. Roll back if either the lifetime
+	// token or a handle-pool allocation cannot be obtained.
+	template<class TEntry, class TTag>
+	TRHIHandle<TTag> Publish(TVulkanHandlePool<TEntry, TTag>& Pool, TEntry& Entry, EDeferredType Type)
+	{
+		try { return Pool.Add(Entry); }
+		catch (...)
+		{
+			FDeferredDelete Failed{};
+			Failed.Type = Type;
+			if constexpr (std::is_same_v<TEntry, FVulkanTexture>)
+			{
+				if (Entry.bExternalSwapchain) { return {}; }
+				Failed.Texture = std::move(Entry);
+			}
+			else if constexpr (std::is_same_v<TEntry, FVulkanBuffer>) { Failed.Buffer = std::move(Entry); }
+			else if constexpr (std::is_same_v<TEntry, FVulkanPipeline>) { Failed.Pipeline = std::move(Entry); }
+			else { Failed.AliasingHeap = std::move(Entry); }
+			ReleaseDeferred(Failed);
+			return {};
+		}
+	}
+	bool ReserveRetirement() noexcept;
 	void PushDeferred(FDeferredDelete&& Entry);
 	void ReleaseDeferred(FDeferredDelete& Entry);
 	/// @brief `vkGetPipelineCacheData` size in bytes (`0` when there is no cache / the query failed).
@@ -609,21 +647,10 @@ private:
 	/// @brief Publishes the "a PSO was created through the cache" counters (`Before` = payload bytes).
 	void NotePipelineCreated(std::uint64_t CacheBytesBefore) noexcept;
 
-	/// @brief Queue-family sharing recipe for a resource the ASYNC COMPUTE queue may also touch.
-	///
-	/// Wave 2C / W2C.3. On a device with a dedicated compute-only family, a resource created
-	/// `VK_SHARING_MODE_EXCLUSIVE` belongs to one family and touching it from the other one REQUIRES a
-	/// release/acquire ownership transfer on every hand-off — bookkeeping the RHI deliberately does not
-	/// keep. Declaring both families CONCURRENT is the only form that is correct without it, so that is
-	/// what happens here.
-	///
-	/// @param OutFamilies         Receives `{graphics, compute}` when the recipe is CONCURRENT.
-	/// @param bComputeCapableUse  `false` for a resource the compute family cannot legally use at all (a
-	///        colour / depth ATTACHMENT, or a depth image): those stay EXCLUSIVE, because declaring a
-	///        compute-only family on an image with `COLOR_ATTACHMENT` usage is `VUID-VkImageCreateInfo-
-	///        pQueueFamilyIndices-07701`-class illegal.
-	/// @return The number of families to declare: `0` == `VK_SHARING_MODE_EXCLUSIVE` (the historical
-	///         behaviour, and the only behaviour on a single-family device), `2` == CONCURRENT.
+	/// @brief Use both queue families for buffers and images that can also be accessed on compute.
+	/// Attachment-only images stay exclusive. Additional sampling, storage or transfer use
+	/// can cross families even when the image is also a colour or depth attachment.
+	/// @return 0 for exclusive sharing or 2 for distinct graphics and compute families.
 	[[nodiscard]] std::uint32_t GetSharedQueueFamilies(std::array<std::uint32_t, 2>& OutFamilies,
 		bool bComputeCapableUse) const noexcept;
 
@@ -673,25 +700,24 @@ private:
 	std::vector<std::uint32_t>  BindlessFreeList;
 	std::uint32_t               BindlessNextSlot      = 0;
 
-	/// @brief Slots released THIS frame, per ring slot, waiting out the two-cycle quarantine.
-	/// A released slot must NOT return to `BindlessFreeList` immediately: a frame still in flight may have a
-	/// descriptor bound that points at it, and re-writing that descriptor would make the in-flight draw
-	/// sample the NEW texture. These two vectors mirror `Pending` / `Quarantine` exactly, so a slot becomes
-	/// reusable only after every ring slot has been fenced at least once since the release — the same
-	/// guarantee every other GPU resource here gets.
-	std::vector<std::vector<std::uint32_t>> PendingBindless;
-	std::vector<std::vector<std::uint32_t>> QuarantineBindless;
+	// A bindless index carries no generation. Do not overwrite it until all
+	// queues that could have consumed its old descriptor have completed.
+	struct FRetiredDescriptor
+	{
+		std::uint32_t Index;
+		std::uint64_t Frame;
+		std::uint64_t Async;
+	};
+	std::vector<FResourcePin> BindlessPins;
+	std::vector<FRetiredDescriptor> RetiredDescriptors;
 
-	// One-shot upload machinery (only used by GpuOnly `UploadBuffer` / `UploadTexture`, always on the
-	// RHI thread). The single fence serialises one-shot transfers against each other, never against a
-	// frame submit.
 	VkCommandPool UploadCommandPool = VK_NULL_HANDLE;
 	VkFence       UploadFence       = VK_NULL_HANDLE;
 	// A failed wait cannot prove retirement. The command pool and this staging allocation
 	// survive until the module has drained the device or confirmed device loss.
 	VkBuffer      PendingStaging = VK_NULL_HANDLE;
 	VmaAllocation PendingAllocation = VK_NULL_HANDLE;
-	bool SubmitTransfer(const VkSubmitInfo& Submit, VkBuffer Staging, VmaAllocation Allocation);
+	bool SubmitTransfer(const VkSubmitInfo& Submit, VkBuffer Staging, VmaAllocation Allocation, bool Readback = false);
 
 	/// @brief The two blocking-operation counters (see the accessors above).
 	std::atomic<std::uint64_t> BlockingUploadCounter{ 0 };
@@ -715,9 +741,12 @@ private:
 	TVulkanHandlePool<FVulkanAliasingHeap, FRHIAliasingHeapTag> AliasingHeaps;
 
 	mutable std::mutex                    DeferredMutex;
-	std::vector<std::vector<FDeferredDelete>> Pending;
-	std::vector<std::vector<FDeferredDelete>> Quarantine;
-	std::size_t                           ActiveSlot = 0;
+	std::vector<FDeferredDelete> Pending;
+	std::size_t Quarantined = 0;
+	std::uint64_t SubmittedFrame = 0;
+	std::uint64_t SubmittedAsync = 0;
+	std::uint64_t FinishedFrame = 0;
+	std::uint64_t FinishedAsync = 0;
 };
 
 } // namespace Maho::RHI

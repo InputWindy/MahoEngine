@@ -465,36 +465,50 @@ public:
             // Clear edge flags after sampling once per frame.
             Pointer.bLeftPressed  = false;
             Pointer.bLeftReleased = false;
+            LastStats = {};
+            bWantCaptureMouse.store(false, std::memory_order_release);
+            bWantCaptureKeyboard.store(false, std::memory_order_release);
         }
 
         Maho::FRDGTextureHandle TargetHandle{};
-        bool bTargetHasPriorContent = true;
         if (Ctx.Blackboard != nullptr && !LocalConfig.TargetBlackboardKey.empty())
         {
             TargetHandle = Ctx.Blackboard->FindTexture(LocalConfig.TargetBlackboardKey);
         }
-        if (!TargetHandle.IsValid() && LocalConfig.bFallbackToSwapchain)
-        {
-            TargetHandle           = Ctx.Builder->ImportSwapchainTexture();
-            bTargetHasPriorContent = false;
-        }
-        if (!TargetHandle.IsValid())
+        const bool bTargetHasPriorContent = TargetHandle.IsValid();
+        if (!bTargetHasPriorContent && (!LocalConfig.bFallbackToSwapchain
+            || Ctx.Builder->GetPresentSource().IsValid() || !Ctx.RHI->HasPresentationSurface()
+            || !Ctx.RHI->GetCapabilities().bSupportsDirectSwapchainRender))
         {
             return;
         }
 
-        const Maho::FRHIExtent2D TargetExtent = Ctx.Builder->GetTextureExtent(TargetHandle);
-        const Maho::ERHIFormat   TargetFormat = Ctx.Builder->GetTextureFormat(TargetHandle);
-        if (TargetExtent.Width == 0u || TargetExtent.Height == 0u
-            || TargetFormat == Maho::ERHIFormat::Unknown)
-        {
-            return;
-        }
-
-        // Snapshot all visible views in scope and build CPU geometry batches.
         std::vector<Maho::FUIViewSnapshot> Views;
         UiService->SnapshotViewsForScope(LocalScope, Views);
+        if (std::none_of(Views.begin(), Views.end(), [](const auto& View) { return View.Desc.bVisible; }))
+        {
+            return;
+        }
 
+        // Admission may recreate the swapchain. Use its current metadata to lay out
+        // UI, but defer acquiring an image until the entire draw is ready.
+        if (!bTargetHasPriorContent && !Ctx.Builder->WaitForSlot())
+        {
+            Ctx.RequestAbort();
+            return;
+        }
+        const auto TargetExtent = bTargetHasPriorContent
+            ? Ctx.Builder->GetTextureExtent(TargetHandle) : Ctx.RHI->GetSwapchainExtent();
+        const auto TargetFormat = bTargetHasPriorContent
+            ? Ctx.Builder->GetTextureFormat(TargetHandle) : Ctx.Builder->GetSwapchainFormat();
+        if (!TargetExtent.Width || !TargetExtent.Height || TargetFormat == Maho::ERHIFormat::Unknown)
+        {
+            // A missing surface is optional. A stale published target is a frame error.
+            if (bTargetHasPriorContent) { Ctx.RequestAbort(); }
+            return;
+        }
+
+        std::vector<Maho::FUIEvent> Events;
         std::vector<FUiVertex>      Vertices;
         std::vector<std::uint32_t>  Indices;
         std::vector<FUiDrawBatch>   Batches;
@@ -503,25 +517,6 @@ public:
 
         {
             std::lock_guard<std::mutex> Lock(Mutex);
-
-            // Lazily create/refresh graphics PSO matching target color format.
-            if (!Pipeline.IsValid() || CachedPipelineFormat != TargetFormat)
-            {
-                Pipeline             = CreateUiPipelineLocked(Ctx.RDG, TargetFormat);
-                CachedPipelineFormat = TargetFormat;
-            }
-            FrameStats.bPipelineReady = Pipeline.IsValid();
-            if (!Pipeline.IsValid())
-            {
-                LastStats = FrameStats;
-                return;
-            }
-
-            if (bAtlasDirty)
-            {
-                (void)UploadAtlasTextureLocked(Ctx.RHI);
-            }
-            FrameStats.bAtlasUploaded = AtlasTexture.IsValid();
 
             const FUiThemePalette Palette = GetThemePalette(LocalTheme);
 
@@ -670,7 +665,7 @@ public:
                             Ev.PosX     = LocalPointer.X;
                             Ev.PosY     = LocalPointer.Y;
                             Ev.bHovered = true;
-                            UiService->PushEvent(std::move(Ev));
+                            Events.push_back(std::move(Ev));
                         }
                         break;
                     }
@@ -701,7 +696,7 @@ public:
                             Ev.NodeId    = Node.Id;
                             Ev.BoolValue = !Node.BoolValue;
                             Ev.bHovered  = true;
-                            UiService->PushEvent(std::move(Ev));
+                            Events.push_back(std::move(Ev));
                         }
                         break;
                     }
@@ -768,34 +763,53 @@ public:
                 }
             }
 
-            if (bAtlasDirty)
+            if (Vertices.empty() || Indices.empty()) { return; }
+
+            if (!Pipeline.IsValid() || CachedPipelineFormat != TargetFormat)
             {
-                (void)UploadAtlasTextureLocked(Ctx.RHI);
+                Pipeline             = CreateUiPipelineLocked(Ctx.RDG, TargetFormat);
+                CachedPipelineFormat = TargetFormat;
             }
-
-            bWantCaptureMouse.store(bHoverAnyView, std::memory_order_release);
-            bWantCaptureKeyboard.store(false, std::memory_order_release);
-
-            FrameStats.TotalVertexCount = static_cast<std::uint32_t>(Vertices.size());
-            FrameStats.TotalIndexCount  = static_cast<std::uint32_t>(Indices.size());
-            LastStats                   = FrameStats;
-
-            if (Vertices.empty() || Indices.empty() || SlotBuffers.empty())
+            if (!Pipeline.IsValid() || (bAtlasDirty && !UploadAtlasTextureLocked(Ctx.RHI)))
             {
+                Ctx.RequestAbort();
                 return;
             }
 
-            // Clamp to dynamic buffer capacity and upload for current frame ring slot.
-            const std::size_t Slot = Ctx.Slot % SlotBuffers.size();
-            FSlotBufferPair& Pair  = SlotBuffers[Slot];
-            const std::size_t UploadVertCount = (std::min)(Vertices.size(), KMaxVerticesPerFrame);
-            const std::size_t UploadIdxCount  = (std::min)(Indices.size(), KMaxIndicesPerFrame);
-            if (!Ctx.RHI->UploadBuffer(Pair.VertexBuffer,
-                    std::as_bytes(std::span<const FUiVertex>(Vertices.data(), UploadVertCount)))
-                || !Ctx.RHI->UploadBuffer(Pair.IndexBuffer,
-                    std::as_bytes(std::span<const std::uint32_t>(Indices.data(), UploadIdxCount))))
+            const std::size_t Slot = Ctx.Slot;
+            if (Slot >= SlotBuffers.size() || (!Ctx.RHI->IsSlotComplete(Slot) && !Ctx.Builder->WaitForSlot()))
             {
+                Ctx.RequestAbort();
                 return;
+            }
+            // AppendQuad checks both buffer capacities before emitting a complete quad.
+            const auto& Pair = SlotBuffers[Slot];
+            if (!Ctx.RHI->UploadBuffer(Pair.VertexBuffer, std::as_bytes(std::span(Vertices)))
+                || !Ctx.RHI->UploadBuffer(Pair.IndexBuffer, std::as_bytes(std::span(Indices))))
+            {
+                Ctx.RequestAbort();
+                return;
+            }
+
+            if (!bTargetHasPriorContent)
+            {
+                TargetHandle = Ctx.Builder->ImportSwapchainTexture();
+                if (!TargetHandle.IsValid())
+                {
+                    if (Ctx.Builder->HasBuildError() || Ctx.RHI->GetDeviceFault() != Maho::ERHIDeviceFault::None)
+                    {
+                        Ctx.RequestAbort();
+                    }
+                    return;
+                }
+                if (Ctx.Builder->GetTextureExtent(TargetHandle) != TargetExtent
+                    || Ctx.Builder->GetTextureFormat(TargetHandle) != TargetFormat)
+                {
+                    // A resize between layout and acquire invalidates this draw. RDG
+                    // releases the acquired image when the framework aborts the frame.
+                    Ctx.RequestAbort();
+                    return;
+                }
             }
 
             const Maho::FRHIPipelineHandle PassPipeline = Pipeline;
@@ -804,12 +818,12 @@ public:
             const Maho::FRHITextureHandle  PassWhite    = WhiteTexture;
             const Maho::FRHITextureHandle  PassAtlas    = AtlasTexture;
 
-            (void)Ctx.Builder->AddPass("UI.Render",
+            const bool bAdded = Ctx.Builder->AddPass("UI.Render",
                 [TargetHandle, TargetExtent, bTargetHasPriorContent, PassPipeline, PassVb, PassIb,
                  PassWhite, PassAtlas, DrawBatches = std::move(Batches)](Maho::IRDGPassBuilder& Pass) mutable
                     -> Maho::FRDGExecuteFn
                 {
-                    (void)Pass.WriteTexture(TargetHandle, Maho::ERHITextureState::ColorAttachment);
+                    if (!Pass.WriteTexture(TargetHandle, Maho::ERHITextureState::ColorAttachment)) { return {}; }
                     return [TargetHandle, TargetExtent, bTargetHasPriorContent, PassPipeline, PassVb, PassIb,
                             PassWhite, PassAtlas, Batches = std::move(DrawBatches)](const Maho::FRDGPassContext& PassCtx)
                     {
@@ -859,7 +873,20 @@ public:
                         PassCtx.CommandList.EndRendering();
                     };
                 });
+            if (!bAdded)
+            {
+                Ctx.RequestAbort();
+                return;
+            }
+
+            FrameStats.bPipelineReady   = true;
+            FrameStats.bAtlasUploaded   = AtlasTexture.IsValid();
+            FrameStats.TotalVertexCount = static_cast<std::uint32_t>(Vertices.size());
+            FrameStats.TotalIndexCount  = static_cast<std::uint32_t>(Indices.size());
+            LastStats                   = FrameStats;
+            bWantCaptureMouse.store(bHoverAnyView, std::memory_order_release);
         }
+        for (auto& Event : Events) { UiService->PushEvent(std::move(Event)); }
     }
 
     void OnDetach(const Maho::FRenderContext& Ctx) noexcept override

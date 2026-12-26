@@ -50,13 +50,61 @@ struct FWorkerCommandBucket
 	std::vector<std::unique_ptr<class FVulkanCommandList>> Lists;
 };
 
+// Capture the lifetime token in the same lookup that produces the native object.
+// The common working set stays inline. A list reuses any spill capacity.
+struct FRecordedResources
+{
+	explicit FRecordedResources(FVulkanResourceManager& In) noexcept : Owner(In) {}
+
+	FVulkanResourceManager& Owner;
+	mutable std::array<FResourcePin, 16> Inline{};
+	mutable std::size_t Count = 0;
+	mutable std::vector<FResourcePin> Spill;
+
+	bool Retain(const FResourcePin& Pin) const noexcept
+	{
+		for (auto I = Count; I != 0; --I)
+		{
+			if (Inline[I - 1] == Pin) { return true; }
+		}
+		if (Count != Inline.size()) { Inline[Count++] = Pin; return true; }
+		if (!Spill.empty() && Spill.back() == Pin) { return true; }
+		try { Spill.push_back(Pin); }
+		catch (...) { return false; }
+		return true;
+	}
+
+	void Release() noexcept
+	{
+		while (Count) { Inline[--Count].reset(); }
+		Spill.clear();
+	}
+
+	bool GetBuffer(FRHIBufferHandle H, FVulkanBuffer& Out) const
+	{
+		return Owner.GetBuffer(H, Out) && Retain(Out.Lifetime);
+	}
+	bool GetTexture(FRHITextureHandle H, FVulkanTexture& Out) const
+	{
+		return Owner.GetTexture(H, Out) && Retain(Out.Lifetime);
+	}
+	bool GetPipeline(FRHIPipelineHandle H, FVulkanPipeline& Out) const
+	{
+		return Owner.GetPipeline(H, Out) && Retain(Out.Lifetime);
+	}
+	bool GetComputePipeline(FRHIComputePipelineHandle H, FVulkanPipeline& Out) const
+	{
+		return Owner.GetComputePipeline(H, Out) && Retain(Out.Lifetime);
+	}
+};
+
 class FVulkanCommandList final : public IRHICommandList
 {
 public:
 	FVulkanCommandList(FVulkanContext& InContext, FVulkanResourceManager& InResources,
 		FWorkerCommandBucket& InBucket,
 		VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle,
-		bool bInComputeOnlyQueue = false);
+		bool bInComputeOnlyQueue = false, std::atomic<bool>* InFailedStandalone = nullptr);
 	~FVulkanCommandList() override = default;
 
 	FVulkanCommandList(const FVulkanCommandList&)            = delete;
@@ -217,17 +265,37 @@ private:
 	/// @brief Writes every bound uniform + sampled texture + SSBO + storage image into one transient
 	///        Set 0 and binds it on the CURRENT bind point (graphics or compute).
 	void               FlushPendingDescriptors();
-	void               ResetPendingBindings();
+	void               ResetPendingBindings() noexcept;
 	[[nodiscard]] bool EnsureDescriptorPool();
 
 	FVulkanContext&         Context;
-	FVulkanResourceManager& Resources;
+	FRecordedResources      Resources;
 	FWorkerCommandBucket&   Bucket;
 
 	VkCommandBuffer       CommandBuffer     = VK_NULL_HANDLE;
 	FRHICommandListHandle Handle{};
 	ERHIRecordingError    RecordingError    = ERHIRecordingError::None;
 	friend class FCommandListSubmission;
+	friend class FVulkanCommandListManager;
+	void ReleaseReferences() noexcept
+	{
+		Resources.Release();
+		ResetPendingBindings();
+		BoundPipeline = {};
+	}
+	// A failed End requests automatic recycling. A valid unsubmitted list
+	// remains available until explicitly discarded or accepted by the queue.
+	void FinalizeFailure() noexcept
+	{
+		if (FailedStandalone && !bConsumed)
+		{
+			ReleaseReferences();
+			bFailedStandalone.store(true, std::memory_order_release);
+			FailedStandalone->store(true, std::memory_order_release);
+		}
+	}
+	std::atomic<bool>* const FailedStandalone;
+	std::atomic<bool> bFailedStandalone{false};
 	FVulkanCommandList*    NextReserved      = nullptr;
 	bool                  bConsumed         = false;
 	bool                  bEnded            = false;
@@ -301,15 +369,8 @@ public:
 	[[nodiscard]] bool Resolve(FRHICommandListHandle Handle, std::size_t Slot,
 		VkCommandBuffer& OutCommandBuffer, FCommandListSubmission& Submission) const;
 
-	// ── Dedicated async-compute recording bucket (Wave 2C / W2C.3) ─────────────────────────
-	//
-	// A command buffer may only be submitted to a queue of the family its POOL was created for, and the
-	// async compute queue is a DIFFERENT family on a device that has a compute-only one. The async list
-	// therefore needs a pool of its own, created for `Context::GetComputeFamily()`; that is the whole
-	// reason this bucket exists instead of reusing a frame bucket.
-
-	/// @brief Creates the async pools (for the compute family) — one standalone bucket plus
-	///        `FramesInFlight` per-slot buckets so multi-frame RDG async compute never collides.
+	/// @brief Independent lists are allocated lazily. Frame worker pools are
+	///        only needed when the device can execute async compute batches.
 	[[nodiscard]] bool InitializeAsync();
 	void               ShutdownAsync();
 
@@ -320,28 +381,16 @@ public:
 	[[nodiscard]] IRHICommandList* AcquireAsyncForWorker(std::size_t Slot,
 		std::size_t ParallelWorkerSlot);
 
-	/// @brief Resets the standalone async pool (caller must verify all standalone async fences idle).
-	[[nodiscard]] VkResult ResetAsyncPool();
+	/// @brief Server only. Discard never touches a reserved or submitted recording.
+	[[nodiscard]] bool DiscardAsync(FRHICommandListHandle Handle) noexcept;
+	void CompleteAsync(FRHICommandListHandle Handle) noexcept;
+	void ReleaseSlotReferences(std::size_t Slot) noexcept;
 
 	/// @brief Resolves an async handle (either per-slot async or standalone `0xFF` sentinel) to its
 	///        command buffer.
 	[[nodiscard]] bool ResolveAsync(FRHICommandListHandle Handle,
 		VkCommandBuffer& OutCommandBuffer, FCommandListSubmission& Submission,
 		std::size_t ExpectedSlot = SIZE_MAX) const;
-
-	[[nodiscard]] VkCommandPool GetAsyncCommandPool() const noexcept
-	{
-		return !AsyncSlotBuckets.empty() ? AsyncSlotBuckets[0].CommandPool : AsyncBucket.CommandPool;
-	}
-	[[nodiscard]] std::size_t GetAsyncCommandListCount() const noexcept
-	{
-		std::size_t Total = AsyncBucket.Lists.size();
-		for (const FWorkerCommandBucket& Bucket : AsyncSlotBuckets)
-		{
-			Total += Bucket.Lists.size();
-		}
-		return Total;
-	}
 
 	[[nodiscard]] std::uint32_t GetSlotGeneration(std::size_t Slot) const noexcept
 	{
@@ -361,14 +410,21 @@ private:
 	std::vector<FWorkerCommandBucket> Buckets;
 	std::vector<std::uint32_t>        SlotGenerations;
 
-	/// @brief Per-frame-slot async-compute buckets (reset safely on `BeginFrameSlot(Slot)` after both
-	///        `InFlightFences[Slot]` and `SlotAsyncTimelineValue[Slot]` have completed on the GPU).
+	/// @brief Optional compute buckets covered by the final frame fence.
 	std::vector<FWorkerCommandBucket> AsyncSlotBuckets;
 	std::vector<std::uint32_t>        AsyncSlotGenerations;
 
-	/// @brief Fallback standalone async-compute bucket (used if `FramesInFlight == 0`).
-	FWorkerCommandBucket AsyncBucket;
-	std::uint32_t        AsyncGeneration = 0;
+	// One pool per concurrently outstanding standalone list. A completed
+	// submission can recycle independently of every other live recording.
+	std::vector<std::unique_ptr<FWorkerCommandBucket>> Standalone;
+	std::vector<std::uint32_t> FreeStandalone;
+	std::atomic<bool> FailedStandalone{false};
+	std::uint32_t Generation = 0;
+	std::uint32_t NextGeneration() noexcept
+	{
+		if (++Generation == 0) { ++Generation; }
+		return Generation;
+	}
 };
 
 } // namespace Maho::RHI

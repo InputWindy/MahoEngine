@@ -43,7 +43,8 @@ bool FMaterialParamBuffer::Initialize(IRHI* Rhi, std::size_t FramesInFlight,
 {
 	Shutdown(Rhi);
 
-	SlotCount           = std::clamp<std::size_t>(FramesInFlight == 0 ? 1u : FramesInFlight, 1u, KMaxRingSlots);
+	if (FramesInFlight == 0 || FramesInFlight > KMaxRingSlots) return false;
+	SlotCount           = FramesInFlight;
 	MaxInstancesValue   = std::max<std::uint32_t>(InitialMaxInstances, 16u);
 	MaxParamVec4Value   = std::max<std::uint32_t>(InitialMaxParamVec4, 64u);
 	MaxTextureRefsValue = std::max<std::uint32_t>(InitialMaxTextureRefs, 64u);
@@ -439,25 +440,11 @@ void FMaterialParamBuffer::MarkDirtySlot(std::size_t Slot, std::uint64_t OffsetB
 	Ranges.push_back(FMaterialDirtyRange{ OffsetBytes, SizeBytes });
 }
 
-std::uint32_t FMaterialParamBuffer::FlushDirty(IRHI* Rhi, std::size_t Slot)
+bool FMaterialParamBuffer::FlushDirty(IRHI& Rhi, std::size_t Slot)
 {
-	if (SlotCount == 0u)
-	{
-		return 0u;
-	}
-	const std::size_t SafeSlot = Slot % SlotCount;
-	auto&             Ranges   = PerSlotDirty[SafeSlot];
-	if (Ranges.empty())
-	{
-		return 0u;
-	}
-
-	if (Rhi == nullptr || !Rhi->IsInitialized() || SafeSlot >= Buffers.size() || !Buffers[SafeSlot].IsValid())
-	{
-		const auto Count = static_cast<std::uint32_t>(Ranges.size());
-		Ranges.clear();
-		return Count;
-	}
+	if (Slot >= Buffers.size() || !Buffers[Slot].IsValid() || !HasSlot(Slot)) return false;
+	auto& Ranges = PerSlotDirty[Slot];
+	if (Ranges.empty()) return true;
 
 	// Sort and coalesce overlapping/adjacent ranges before upload.
 	std::sort(Ranges.begin(), Ranges.end(),
@@ -466,25 +453,14 @@ std::uint32_t FMaterialParamBuffer::FlushDirty(IRHI* Rhi, std::size_t Slot)
 			return A.OffsetBytes < B.OffsetBytes;
 		});
 
-	std::uint32_t Uploaded = 0;
 	std::uint64_t CurStart = Ranges[0].OffsetBytes;
 	std::uint64_t CurEnd   = Ranges[0].OffsetBytes + Ranges[0].SizeBytes;
 
-	auto Commit = [&](std::uint64_t Start, std::uint64_t End)
+	const auto Commit = [&](std::uint64_t Start, std::uint64_t End)
 	{
-		if (End > BufferBytes)
-		{
-			End = BufferBytes;
-		}
-		if (End <= Start)
-		{
-			return;
-		}
+		if (End > BufferBytes || End <= Start) return false;
 		const std::span<const std::byte> Slice(Shadow.data() + Start, static_cast<std::size_t>(End - Start));
-		if (Rhi->UploadBuffer(Buffers[SafeSlot], Slice, Start))
-		{
-			++Uploaded;
-		}
+		return Rhi.UploadBuffer(Buffers[Slot], Slice, Start);
 	};
 
 	for (std::size_t I = 1; I < Ranges.size(); ++I)
@@ -497,23 +473,23 @@ std::uint32_t FMaterialParamBuffer::FlushDirty(IRHI* Rhi, std::size_t Slot)
 		}
 		else
 		{
-			Commit(CurStart, CurEnd);
+			if (!Commit(CurStart, CurEnd)) return false;
 			CurStart = NextStart;
 			CurEnd   = NextEnd;
 		}
 	}
-	Commit(CurStart, CurEnd);
+	if (!Commit(CurStart, CurEnd)) return false;
 	Ranges.clear();
-	return Uploaded;
+	return true;
 }
 
 FRHIBufferHandle FMaterialParamBuffer::GetBuffer(std::size_t Slot) const noexcept
 {
-	if (Buffers.empty() || SlotCount == 0u)
+	if (Slot >= Buffers.size())
 	{
 		return {};
 	}
-	return Buffers[Slot % SlotCount];
+	return Buffers[Slot];
 }
 
 FMaterialGlobalConstants FMaterialParamBuffer::MakeGlobalConstants() const noexcept

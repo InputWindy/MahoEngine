@@ -81,7 +81,6 @@ struct FEmptyRenderPolicy
 
     // ── Default hardware capability gates & preferences ───────────────────────────────────────────
     static constexpr bool bRequireBindless          = false;
-    static constexpr bool bRequireTimelineSemaphore = false;
     static constexpr bool bRequireAsyncCompute      = false;
     static constexpr bool bRequireMultiDrawIndirect = false;
     static constexpr bool bRequireMeshShaders       = false;
@@ -337,7 +336,6 @@ struct FRenderDeviceProfile
 
     // Runtime hard requirements & soft preferences (override compile-time policy defaults when set).
     std::optional<bool> bRequireBindless;
-    std::optional<bool> bRequireTimelineSemaphore;
     std::optional<bool> bRequireAsyncCompute;
     std::optional<bool> bRequireMultiDrawIndirect;
     std::optional<bool> bRequireMeshShaders;
@@ -375,7 +373,6 @@ struct FRenderDeviceProfile
         P.SampleCount               = TTraits::SampleCount;
         P.bUseGpuTimings            = TTraits::bUseGpuTimings;
         P.bRequireBindless          = TTraits::bRequireBindless;
-        P.bRequireTimelineSemaphore = TTraits::bRequireTimelineSemaphore;
         P.bRequireAsyncCompute      = TTraits::bRequireAsyncCompute;
         P.bRequireMultiDrawIndirect = TTraits::bRequireMultiDrawIndirect;
         P.bRequireMeshShaders       = TTraits::bRequireMeshShaders;
@@ -400,6 +397,7 @@ struct FResolvedRenderCaps
     std::string     ActiveTierName                 = "Default";
     bool            bHardwareSatisfiesRequirements = true;
     bool            bBindlessActive                = false;
+    /// @brief Limits RDG queue assignment for every frame driven by this framework.
     bool            bAsyncComputeActive            = false;
     bool            bDirectSwapchainActive         = false;
     bool            bTileTransientActive           = false;
@@ -422,7 +420,6 @@ template <typename TTraits>
     const FRenderDeviceProfile& DeviceProfile = {})
 {
     const bool bReqBindless          = DeviceProfile.bRequireBindless.value_or(TTraits::bRequireBindless);
-    const bool bReqTimeline          = DeviceProfile.bRequireTimelineSemaphore.value_or(TTraits::bRequireTimelineSemaphore);
     const bool bReqAsyncCompute      = DeviceProfile.bRequireAsyncCompute.value_or(TTraits::bRequireAsyncCompute);
     const bool bReqMDI               = DeviceProfile.bRequireMultiDrawIndirect.value_or(TTraits::bRequireMultiDrawIndirect);
     const bool bReqMeshShaders       = DeviceProfile.bRequireMeshShaders.value_or(TTraits::bRequireMeshShaders);
@@ -459,13 +456,9 @@ template <typename TTraits>
     {
         AppendFailure("Bindless");
     }
-    if (bReqTimeline && !DeviceCaps.bTimelineSemaphore)
+    if (bReqAsyncCompute && !DeviceCaps.bSupportsAsyncComputeBatches)
     {
-        AppendFailure("TimelineSemaphore");
-    }
-    if (bReqAsyncCompute && !DeviceCaps.bHasDedicatedAsyncComputeQueue)
-    {
-        AppendFailure("DedicatedAsyncComputeQueue");
+        AppendFailure("AsyncComputeBatches");
     }
     if (bReqMDI && !DeviceCaps.bMultiDrawIndirect)
     {
@@ -482,12 +475,10 @@ template <typename TTraits>
 
     // Effective active paths: enabled when either required or preferred AND supported by the live GPU.
     Out.bBindlessActive          = (bReqBindless || bPrefBindless) && DeviceCaps.bBindless;
-    Out.bAsyncComputeActive      = (bReqAsyncCompute || bPrefAsyncCompute)
-        && DeviceCaps.bHasDedicatedAsyncComputeQueue && DeviceCaps.bTimelineSemaphore;
+    Out.bAsyncComputeActive      = (bReqAsyncCompute || bPrefAsyncCompute) && DeviceCaps.bSupportsAsyncComputeBatches;
     Out.bDirectSwapchainActive   = TTraits::bUseWindowSurface && bPrefDirectSwapchain
         && bHasPresentationSurface && DeviceCaps.bSupportsDirectSwapchainRender;
-    Out.bTileTransientActive     = bPrefTileTransient
-        && (DeviceCaps.bSupportsLazilyAllocatedMemory || DeviceCaps.bPreferTileBasedRendering);
+    Out.bTileTransientActive     = bPrefTileTransient && DeviceCaps.bSupportsLazilyAllocatedMemory;
     Out.bMultiDrawIndirectActive = (bReqMDI || bPrefMDI) && DeviceCaps.bMultiDrawIndirect;
     Out.bMeshShadersActive       = (bReqMeshShaders || bPrefMeshShaders) && DeviceCaps.bMeshShaders;
     Out.bRayTracingActive        = (bReqRayTracing || bPrefRayTracing) && DeviceCaps.bRayTracing;

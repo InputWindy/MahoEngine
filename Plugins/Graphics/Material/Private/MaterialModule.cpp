@@ -415,9 +415,7 @@ public:
 		}
 		EnvHash              = ComputeEnvironmentHash(ShaderCapabilityMask);
 
-		const std::size_t Frames = (Config.FramesInFlight > 0u)
-			? Config.FramesInFlight
-			: (bGpuReady ? RhiPtr->GetFramesInFlight() : 1u);
+		const std::size_t Frames = bGpuReady ? RhiPtr->GetFramesInFlight() : 1u;
 
 		if (!ParamBuffer.Initialize(RhiPtr, Frames,
 				Config.InitialMaxInstances, Config.InitialMaxParamVec4,
@@ -1248,7 +1246,7 @@ public:
 
 	// ── IMaterialService: 6. Per-Frame Runtime & Pipeline Retrieval ────────────────────────
 
-	void PumpAsyncCompilations(std::size_t) override
+	void PumpAsyncCompilations() override
 	{
 		// 1. Harvest finished async SPIR-V compile results & async PSO creation results first.
 		std::vector<FAsyncCompileResult>  Completed;
@@ -1516,20 +1514,17 @@ public:
 		}
 	}
 
-	void FlushDirtyParameters(std::size_t FrameSlot) override
+	EMaterialFlushResult TryFlushDirtyParameters(std::size_t FrameSlot) override
 	{
 		const std::lock_guard Lock(Mutex);
-		if (!bInitialized)
-		{
-			return;
-		}
-		auto  RhiLeaseLocal = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
-		IRHI* RhiPtr        = RhiLeaseLocal ? &*RhiLeaseLocal : nullptr;
-		(void)ParamBuffer.FlushDirty(RhiPtr, FrameSlot);
-		if (RhiPtr != nullptr)
-		{
-			(void)DeferredDestroy.Flush(*RhiPtr);
-		}
+		if (!bInitialized || !ParamBuffer.HasSlot(FrameSlot)) return EMaterialFlushResult::Failed;
+		if (!bGpuReady || !ParamBuffer.IsDirty(FrameSlot)) return EMaterialFlushResult::Ready;
+
+		auto Rhi = AcquireLiveRhi();
+		if (!Rhi) return EMaterialFlushResult::Failed;
+		if (!Rhi->IsSlotComplete(FrameSlot)) return EMaterialFlushResult::SlotBusy;
+		return ParamBuffer.FlushDirty(*Rhi, FrameSlot)
+			? EMaterialFlushResult::Ready : EMaterialFlushResult::Failed;
 	}
 
 	FRHIPipelineHandle GetOrFallbackGraphicsPipeline(

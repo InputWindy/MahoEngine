@@ -148,11 +148,11 @@ struct FRHICapabilities
 	bool             bIndependentBlend             = false; ///< Required when MRT attachments use different blend modes.
 	std::uint32_t    MaxColorAttachments           = 4;
 	std::uint32_t    SupportedSampleCountsMask     = 1u; ///< Bitmask of supported sample counts (1, 2, 4, 8)
-	bool             bHasDedicatedAsyncComputeQueue = false;
-	bool             bTimelineSemaphore            = false;
+	/// Independent frame compute queue with ordered cross-queue batch waits. Standalone
+	/// compute submissions do not require this capability.
+	bool             bSupportsAsyncComputeBatches = false;
 	bool             bSupportsLazilyAllocatedMemory = false; ///< True when LAZILY_ALLOCATED memory exists (mobile TBDR on-chip transient)
 	bool             bSupportsDirectSwapchainRender = false; ///< Device path enabled. Actual acquisition can still fail.
-	bool             bPreferTileBasedRendering      = false; ///< Heuristic hint (mobile TBDR / Apple / ARM / Qualcomm / PowerVR)
 };
 
 /// @brief Sentinel returned by `IRHI::RegisterBindlessTexture` when registration fails or Bindless is off.
@@ -249,7 +249,6 @@ enum class ERHIStencilOp : std::uint8_t
 	DecrementAndWrap  = 7,
 };
 
-/// @brief Logical queue selector for RDG passes and multi-queue submission.
 /// The first execution failure is sticky until ShutdownDevice and a successful Initialize.
 enum class ERHIDeviceFault : std::uint8_t
 {
@@ -270,6 +269,7 @@ enum class ERHIPresentationResult : std::uint8_t
 	Failed,
 };
 
+/// Logical queue selector for command recording and submission.
 enum class ERHIQueueType : std::uint8_t
 {
 	Graphics     = 0,
@@ -817,21 +817,36 @@ struct FRHIPipelineCacheStats
 	bool          bLoadedFromBytes    = false;
 };
 
-/// @brief One queue batch inside a multi-queue RDG submission (`IRHI::SubmitGraphBatches`).
+/// Explicit output operation on the final graphics batch, after its command lists.
+/// Direct requires the exact acquired image in Present state. Blit requests a
+/// full-surface linear blit from a single-sample TransferSrc color texture.
+/// None never acquires or presents an image.
+enum class ERHIPresentMode : std::uint8_t
+{
+	None,
+	Direct,
+	Blit,
+};
+
+struct FRHIPresentRequest
+{
+	ERHIPresentMode    Mode = ERHIPresentMode::None;
+	FRHITextureHandle Texture{};
+};
+
+/// @brief One queue batch inside a multi-queue submission (`IRHI::SubmitBatches`).
 ///
-/// Batches execute in array order with exact timeline-semaphore dependencies:
-///   - `WaitBatchIndex` (if `!= KInvalidBatchIndex`) waits on that earlier batch's timeline signal
-///     before executing this batch on `Queue`.
+/// Each of the two queues preserves submission order. WaitBatchIndex identifies the latest
+/// required batch on the other queue, strictly earlier in the input span. Its completion
+/// covers all earlier work on that queue. Resource state transitions remain explicit.
 struct FRHISubmitBatch
 {
 	static constexpr std::uint32_t KInvalidBatchIndex = 0xFFFFFFFFu;
 
-	ERHIQueueType                          Queue          = ERHIQueueType::Graphics;
-	std::span<const FRHICommandListHandle> CommandLists;
-	/// @brief Optional dependency indices into the same `Batches` span (up to 4 cross-queue waits).
-	std::array<std::uint32_t, 4>           WaitBatchIndices{
-		KInvalidBatchIndex, KInvalidBatchIndex, KInvalidBatchIndex, KInvalidBatchIndex };
-	std::uint32_t                          WaitBatchCount = 0;
+	ERHIQueueType                           Queue = ERHIQueueType::Graphics;
+	std::span<const FRHICommandListHandle> CommandLists{};
+	std::uint32_t                          WaitBatchIndex = KInvalidBatchIndex;
+	FRHIPresentRequest                     Present{};
 };
 
 /// @brief Memory size & alignment returned by `IRHI::GetTextureMemoryRequirements` /
@@ -969,7 +984,10 @@ public:
 
 	/// On failure no command list may be recorded for this slot. Check GetDeviceFault before retry.
 	virtual bool             BeginFrameSlot(std::size_t Slot) = 0;
-	virtual IRHICommandList* AcquireCommandList(std::size_t Slot, std::size_t ParallelWorkerSlot) = 0;
+	/// @brief One caller per slot/worker/queue during an admitted frame. Unsupported queues
+	///        return null. Submit only through the matching queue of the same frame slot.
+	virtual IRHICommandList* AcquireCommandList(std::size_t Slot, std::size_t ParallelWorkerSlot,
+		ERHIQueueType Queue = ERHIQueueType::Graphics) = 0;
 
 	/// @brief Acquires the current swapchain backbuffer image for `Slot` so a pass can render directly
 	///        to it without an extra full-screen present blit (crucial for mobile TBDR & 2D pipelines).
@@ -979,11 +997,9 @@ public:
 	///         `ReleaseSwapchainTexture(Slot)` and MUST NOT be passed to `DestroyTexture`.
 	[[nodiscard]] virtual FRHITextureHandle AcquireSwapchainTexture(std::size_t Slot) = 0;
 
-	/// @brief Aborts an acquired swapchain image for `Slot` if the frame is abandoned before submit.
+	/// @brief Abandon the acquired image and close this slot without presenting it.
+	/// This may retire the swapchain. Use only when abandoning a frame before submit.
 	virtual void ReleaseSwapchainTexture(std::size_t Slot) = 0;
-
-	virtual bool             SubmitFrameAndPresent(std::size_t Slot,
-		std::span<const FRHICommandListHandle> CommandLists, FRHITextureHandle PresentSrcTexture) = 0;
 
 	// ── Read-only state / validation diagnostics ───────────────────────────────────────────
 
@@ -1024,23 +1040,27 @@ public:
 	virtual bool SavePipelineCacheBytes(std::vector<std::byte>& OutCacheBytes) = 0;
 	virtual void GetPipelineCacheStats(FRHIPipelineCacheStats& OutStats) = 0;
 
-	// ── Dedicated async-compute queue ──────────────────────────────────────────────────────
+	// ── Standalone compute ──────────────────────────────────────────────────────────────
 
+	/// @brief Serialize acquisition, recording, result inspection and submit/discard on one
+	/// driver. Release the pointer before the next acquisition once End fails, or immediately
+	/// after submit or discard succeeds. A rejected submission leaves a valid list retryable.
+	virtual IRHICommandList* AcquireAsyncComputeCommandList() = 0;
+	/// @brief Abandon an unsubmitted standalone recording after all pointer access has stopped.
+	/// Neither frame command lists nor previously submitted work can be discarded here.
+	virtual bool             DiscardAsyncComputeCommandList(FRHICommandListHandle CommandList) = 0;
 	virtual bool             SubmitAsyncCompute(FRHICommandListHandle CommandList,
 		std::uint64_t& OutAsyncEpoch) = 0;
 	virtual bool             IsAsyncComputeComplete(std::uint64_t AsyncEpoch) = 0;
-	virtual IRHICommandList* AcquireAsyncComputeCommandList(std::size_t Slot) = 0;
-	/// @brief Lock-free per-(Slot, ParallelWorkerSlot) async-compute command list acquisition for
-	///        parallel RDG command recording. Each `(Slot, Worker)` owns an isolated compute-family
-	///        command pool reset safely in `BeginFrameSlot(Slot)`.
-	virtual IRHICommandList* AcquireAsyncComputeCommandListForWorker(std::size_t Slot,
-		std::size_t ParallelWorkerSlot) = 0;
 
-	/// @brief Multi-queue frame submission with timeline-semaphore cross-queue synchronization.
-	///        Executes Graphics and AsyncCompute batches concurrently where dependencies allow,
-	///        presents `PresentSrcTexture` after the final Graphics batch, and signals the slot fence.
-	virtual bool             SubmitGraphBatches(std::size_t Slot,
-		std::span<const FRHISubmitBatch> Batches, FRHITextureHandle PresentSrcTexture) = 0;
+	/// @brief Submit an admitted frame. A graphics-only or empty frame uses this same path.
+	/// Explicit async batches require bSupportsAsyncComputeBatches. Slot completion includes
+	/// every queue. At most the last graphics batch may request presentation. The caller
+	/// declares all dependencies and final texture states. CPU validation failure leaves
+	/// executable lists retryable within the admitted slot. After backend failure, check
+	/// GetDeviceFault and GetLastPresentationResult before starting another frame.
+	virtual bool             SubmitBatches(std::size_t Slot,
+		std::span<const FRHISubmitBatch> Batches) = 0;
 
 	// ── Intra-frame transient aliasing heaps (placed resources) ─────────────────
 
@@ -1051,7 +1071,7 @@ public:
 	[[nodiscard]] virtual FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
 		std::uint32_t MemoryTypeBits) = 0;
 	/// @brief Returns the actual single-bit memory type mask (`1u << memoryTypeIndex`) allocated for
-	///        `Heap`, or `0` if `Heap` is invalid/stale. Used by RDG to verify cross-frame heap reuse.
+	///        `Heap`, or `0` if `Heap` is invalid/stale.
 	[[nodiscard]] virtual std::uint32_t          GetAliasingHeapMemoryTypeMask(
 		FRHIAliasingHeapHandle Heap) const noexcept = 0;
 	virtual void                                 DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) = 0;

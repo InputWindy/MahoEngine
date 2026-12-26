@@ -337,8 +337,6 @@ struct FMaterialServiceConfig
 	std::uint32_t InitialMaxParamVec4   = 1024u;
 	/// @brief Initial texture-reference pool capacity in the SSBO (grows dynamically if needed).
 	std::uint32_t InitialMaxTextureRefs = 512u;
-	/// @brief Frame ring depth (`0` = query `IRHI::GetFramesInFlight()`, or `1` in CPU-only mode).
-	std::size_t   FramesInFlight        = 0u;
 	/// @brief Virtual directory for disk SPIR-V DDC (degrades to memory-only if VFS has no writable mount).
 	std::string   DdcVirtualDirectory   = "/Saved/MaterialDDC";
 	/// @brief Max SPIR-V compile jobs started/advanced per `PumpAsyncCompilations` call (`0` = unlimited).

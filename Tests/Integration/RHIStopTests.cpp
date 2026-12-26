@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include <MahoPlugins.h>
 #include <RHI/IRHI.h>
+#include <array>
 #include <Runtime/Async/AsyncHost.h>
 
 #include <chrono>
@@ -29,7 +30,7 @@ void StopWithRecordedCommands()
     auto Rhi = GetRHI(Registry);
     CHECK_RHI(Rhi && Rhi->Initialize({}));
     CHECK_RHI(Rhi->BeginFrameSlot(0));
-    CHECK_RHI(Rhi->SubmitFrameAndPresent(0, {}, {}));
+    CHECK_RHI(Rhi->SubmitBatches(0, {}));
     CHECK_RHI(Rhi->BeginFrameSlot(1));
     auto* List = Rhi->AcquireCommandList(1, 0);
     CHECK_RHI(List);
@@ -50,7 +51,7 @@ void StopWithRecordedCommands()
     CHECK_RHI(Rhi->IsInitialized());
     List->End();
     CHECK_RHI(List->IsExecutable() && List->GetHandle() == Handle);
-    CHECK_RHI(!Rhi->SubmitFrameAndPresent(1, {&Handle, 1}, {}));
+    CHECK_RHI(!Rhi->SubmitBatches(1, std::array{ FRHISubmitBatch{ ERHIQueueType::Graphics, {&Handle, 1} } }));
     CHECK_RHI(!Rhi->GetValidationErrorCount());
     Rhi.Reset();
     CHECK_RHI(Manager.WaitFor(10s));

@@ -1,8 +1,7 @@
 // Adapted from Maho2 RHI (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
-/// @brief Resource creation, Set 0 descriptor-set layout cache, and the two-cycle deferred-destruction
-///        ring that keeps the GPU from ever touching a freed `VkBuffer` / `VkImage` / `VkPipeline`.
+/// @brief Resource creation, Set 0 descriptor-set layouts and retirement after recording and GPU use.
 
 #include "VulkanResources.h"
 
@@ -25,6 +24,12 @@ namespace Maho::RHI
 
 namespace
 {
+
+[[nodiscard]] constexpr bool CanUseOnCompute(ERHITextureUsage Usage) noexcept
+{
+	return HasFlag(Usage, ERHITextureUsage::Sampled) || HasFlag(Usage, ERHITextureUsage::Storage)
+		|| HasFlag(Usage, ERHITextureUsage::TransferSrc) || HasFlag(Usage, ERHITextureUsage::TransferDst);
+}
 
 [[nodiscard]] bool IsValidSampleCount(ERHISampleCount Samples, const FRHICapabilities& Caps)
 {
@@ -224,10 +229,9 @@ void FVulkanResourceManager::Initialize(FVulkanContext& InContext, std::size_t F
 	Device          = InContext.GetDevice();
 	Allocator       = InContext.GetAllocator();
 
-	const std::size_t Slots = (std::max)(std::size_t{ 1 }, FramesInFlight);
-	Pending.assign(Slots, {});
-	Quarantine.assign(Slots, {});
-	ActiveSlot = 0;
+	(void)FramesInFlight;
+	SubmittedFrame = SubmittedAsync = FinishedFrame = FinishedAsync = 0;
+	Quarantined = 0;
 
 	// The Set 0 layouts are created LAZILY (on the first pipeline that declares a shape), so there is
 	// nothing to pre-create here; the samplers and the one-shot upload machinery still are.
@@ -520,6 +524,9 @@ bool FVulkanResourceManager::CreateBindlessTable()
 	{
 		const std::lock_guard Lock(BindlessMutex);
 		BindlessOccupied.assign(KMaxBindlessTextures, false);
+		BindlessPins.resize(KMaxBindlessTextures);
+		RetiredDescriptors.reserve(KMaxBindlessTextures);
+		BindlessFreeList.reserve(KMaxBindlessTextures);
 		BindlessFreeList.clear();
 		BindlessNextSlot = 0;
 	}
@@ -547,6 +554,8 @@ void FVulkanResourceManager::DestroyBindlessTable()
 	{
 		const std::lock_guard Lock(BindlessMutex);
 		BindlessOccupied.clear();
+		BindlessPins.clear();
+		RetiredDescriptors.clear();
 		BindlessFreeList.clear();
 		BindlessNextSlot = 0;
 	}
@@ -591,6 +600,7 @@ std::uint32_t FVulkanResourceManager::RegisterBindlessTexture(FRHITextureHandle 
 		if (SlotIndex < BindlessOccupied.size())
 		{
 			BindlessOccupied[SlotIndex] = true;
+			BindlessPins[SlotIndex] = Texture.Lifetime;
 		}
 	}
 
@@ -624,37 +634,23 @@ void FVulkanResourceManager::UnregisterBindlessTexture(std::uint32_t BindlessInd
 	{
 		return;
 	}
-	// The slot is marked free IMMEDIATELY (a second `Unregister` of the same index is a no-op), but it goes
-	// onto this frame's RETIRE list rather than straight onto the reusable free list: a frame still in
-	// flight may be sampling through that descriptor, and writing a new view into it would make that draw
-	// sample the wrong texture. `FlushDeferredDeletes` hands it back to `BindlessFreeList` only after the
-	// two-cycle quarantine, i.e. once every ring slot has been fenced since the release.
 	const std::lock_guard Lock(BindlessMutex);
 	if (BindlessIndex >= BindlessOccupied.size() || !BindlessOccupied[BindlessIndex])
 	{
 		return;
 	}
 	BindlessOccupied[BindlessIndex] = false;
-
-	const std::size_t SlotCount = (std::max)(std::size_t{ 1 }, Pending.size());
-	if (PendingBindless.size() < SlotCount)
+	if (SubmittedFrame <= FinishedFrame && SubmittedAsync <= FinishedAsync)
 	{
-		PendingBindless.resize(SlotCount);
+		BindlessPins[BindlessIndex].reset();
+		BindlessFreeList.push_back(BindlessIndex);
+		return;
 	}
-	// BOTH rings must exist before a retire is recorded: `FlushDeferredDeletes` only swaps a slot when
-	// `QuarantineBindless.size() > Slot`, so an un-sized quarantine silently turns the whole mechanism into
-	// a no-op and every released slot leaks for the lifetime of the process.
-	if (QuarantineBindless.size() < SlotCount)
-	{
-		QuarantineBindless.resize(SlotCount);
-	}
-	const std::size_t Slot = (std::min)(ActiveSlot, SlotCount - 1u);
-	PendingBindless[Slot].push_back(BindlessIndex);
+	RetiredDescriptors.push_back({BindlessIndex, SubmittedFrame, SubmittedAsync});
 }
 
 void FVulkanResourceManager::Shutdown()
 {
-	FlushAllDeferredDeletes();
 
 	// Leak reclaimer: whoever still holds a live handle at this point WILL stop holding it (the pool is
 	// about to die), so the underlying `Vk*` objects are released here through the normal deferred
@@ -742,6 +738,9 @@ void FVulkanResourceManager::Shutdown()
 			ReleaseDeferred(Delete);
 		}
 	}
+	// Pending heaps can still have placed resources in the live pools.
+	// Release both live and retired children before any backing allocation.
+	FlushAllDeferredDeletes();
 	{
 		std::vector<FVulkanAliasingHeap> Entries = AliasingHeaps.DrainAll();
 		for (FVulkanAliasingHeap& Entry : Entries)
@@ -830,7 +829,7 @@ void FVulkanResourceManager::Shutdown()
 	UploadCommandPool = VK_NULL_HANDLE;
 
 	Pending.clear();
-	Quarantine.clear();
+	Quarantined = 0;
 
 	Context         = nullptr;
 	Device          = VK_NULL_HANDLE;
@@ -933,7 +932,7 @@ FRHIBufferHandle FVulkanResourceManager::CreateBuffer(const FRHIBufferDesc& Desc
 		AddressInfo.buffer = Buffer;
 		Entry.DeviceAddress = vkGetBufferDeviceAddress(Device, &AddressInfo);
 	}
-	return Buffers.Add(Entry);
+	return Publish(Buffers, Entry, EDeferredType::Buffer);
 }
 
 std::uint64_t FVulkanResourceManager::GetBufferDeviceAddress(FRHIBufferHandle Handle) const noexcept
@@ -949,6 +948,7 @@ std::uint64_t FVulkanResourceManager::GetBufferDeviceAddress(FRHIBufferHandle Ha
 bool FVulkanResourceManager::DestroyBuffer(FRHIBufferHandle Handle)
 {
 	FVulkanBuffer Entry;
+	if (!ReserveRetirement()) { return false; }
 	if (!Buffers.Remove(Handle, Entry))
 	{
 		MAHO_LOG_WARN("RHI.Resources", "DestroyBuffer ignored a stale handle ({}/{})",
@@ -958,13 +958,13 @@ bool FVulkanResourceManager::DestroyBuffer(FRHIBufferHandle Handle)
 
 	FDeferredDelete Delete{};
 	Delete.Type   = EDeferredType::Buffer;
-	Delete.Buffer = Entry;
+	Delete.Buffer = std::move(Entry);
 	PushDeferred(std::move(Delete));
 	return true;
 }
 
 bool FVulkanResourceManager::SubmitTransfer(const VkSubmitInfo& Submit, VkBuffer Staging,
-	VmaAllocation Allocation)
+	VmaAllocation Allocation, bool Readback)
 {
 	if (Context->GetFault() != ERHIDeviceFault::None || !UploadFence)
 	{
@@ -974,6 +974,11 @@ bool FVulkanResourceManager::SubmitTransfer(const VkSubmitInfo& Submit, VkBuffer
 		|| !Context->CheckExecution(vkQueueSubmit(Context->GetGraphicsQueue(), 1, &Submit, UploadFence)))
 	{
 		return false;
+	}
+	// Count the actual synchronization, never a rejected transfer or a mapped write.
+	if (Staging)
+	{
+		(Readback ? BlockingReadbackCounter : BlockingUploadCounter).fetch_add(1, std::memory_order_relaxed);
 	}
 	if (!Context->CheckExecution(vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)))
 	{
@@ -991,11 +996,8 @@ bool FVulkanResourceManager::CopyThroughStaging(FVulkanBuffer& Destination,
 	{
 		return false;
 	}
-	// G1 ("steady state never synchronizes"): this path stages through host-visible memory, submits and
-	// WAITS a fence, so it is exactly the stall a per-frame writer must avoid. Counted here so a
-	// regression can prove the counter does not move across a steady-state frame window.
-	BlockingUploadCounter.fetch_add(1, std::memory_order_relaxed);
-	if (DestinationOffset + Data.size() > Destination.Size)
+	if (!HasFlag(Destination.Usage, ERHIBufferUsage::TransferDst)) { return false; }
+	if (DestinationOffset > Destination.Size || Data.size() > Destination.Size - DestinationOffset)
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer overflow ({} + {} > {})",
 			DestinationOffset, Data.size(), Destination.Size);
@@ -1098,7 +1100,7 @@ bool FVulkanResourceManager::UploadBuffer(FRHIBufferHandle Handle, std::span<con
 			MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer requires a persistently mapped allocation");
 			return false;
 		}
-		if (DestinationOffset + Data.size() > Entry.Size)
+		if (DestinationOffset > Entry.Size || Data.size() > Entry.Size - DestinationOffset)
 		{
 			MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer overflow ({} + {} > {})",
 				DestinationOffset, Data.size(), Entry.Size);
@@ -1120,9 +1122,7 @@ bool FVulkanResourceManager::CopyBackThroughStaging(const FVulkanBuffer& Source,
 	{
 		return false;
 	}
-	// G1 companion: a staging readback waits for the device, so it must never happen in a steady-state
-	// frame (statistics belong on a delayed counter history, not on a stall).
-	BlockingReadbackCounter.fetch_add(1, std::memory_order_relaxed);
+	if (!HasFlag(Source.Usage, ERHIBufferUsage::TransferSrc)) { return false; }
 
 	VkBufferCreateInfo StagingInfo{};
 	StagingInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1173,7 +1173,7 @@ bool FVulkanResourceManager::CopyBackThroughStaging(const FVulkanBuffer& Source,
 					SubmitInfo.commandBufferCount = 1;
 					SubmitInfo.pCommandBuffers    = &CommandBuffer;
 
-					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation))
+					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation, true))
 					{
 						vmaInvalidateAllocation(Allocator, StagingAllocation, 0, OutData.size());
 						std::memcpy(OutData.data(), StagingDetails.pMappedData, OutData.size());
@@ -1212,7 +1212,7 @@ bool FVulkanResourceManager::ReadbackBuffer(FRHIBufferHandle Handle, std::span<s
 	{
 		return true;
 	}
-	if (SourceOffset + OutData.size() > Entry.Size)
+	if (SourceOffset > Entry.Size || OutData.size() > Entry.Size - SourceOffset)
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "ReadbackBuffer overflow ({} + {} > {})", SourceOffset,
 			OutData.size(), Entry.Size);
@@ -1272,7 +1272,6 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 
 	// This copy is submitted on graphics after its producer and waited by its own fence.
 	// Standalone compute producers must have completed before a graphics readback.
-	BlockingReadbackCounter.fetch_add(1, std::memory_order_relaxed);
 
 	const std::uint64_t ByteCount =
 		static_cast<std::uint64_t>(Entry.Width) * Entry.Height * 4ull;
@@ -1355,7 +1354,7 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 					SubmitInfo.commandBufferCount = 1;
 					SubmitInfo.pCommandBuffers    = &CommandBuffer;
 
-					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation))
+					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation, true))
 					{
 						vmaInvalidateAllocation(Allocator, StagingAllocation, 0, ByteCount);
 
@@ -1440,9 +1439,7 @@ FRHIMemoryRequirements FVulkanResourceManager::GetTextureMemoryRequirements(cons
 	ImageInfo.usage         = ToVkImageUsage(Desc.Usage);
 	ImageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
 	std::array<std::uint32_t, 2> SharedFamilies{};
-	const bool bComputeCapableUse = !HasFlag(Desc.Usage, ERHITextureUsage::ColorAttachment)
-		&& !HasFlag(Desc.Usage, ERHITextureUsage::DepthStencilAttachment);
-	const std::uint32_t SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, bComputeCapableUse);
+	const auto SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, CanUseOnCompute(Desc.Usage));
 	if (SharedFamilyCount > 1)
 	{
 		ImageInfo.sharingMode           = VK_SHARING_MODE_CONCURRENT;
@@ -1553,7 +1550,7 @@ FRHIAliasingHeapHandle FVulkanResourceManager::CreateAliasingHeap(std::uint64_t 
 	Entry.SizeBytes            = SizeBytes;
 	Entry.MemoryTypeBits       = MemoryTypeBits;
 	Entry.ActualMemoryTypeMask = (Info.memoryType < 32u) ? (1u << Info.memoryType) : 0u;
-	return AliasingHeaps.Add(Entry);
+	return Publish(AliasingHeaps, Entry, EDeferredType::AliasingHeap);
 }
 
 std::uint32_t FVulkanResourceManager::GetAliasingHeapMemoryTypeMask(
@@ -1570,13 +1567,14 @@ std::uint32_t FVulkanResourceManager::GetAliasingHeapMemoryTypeMask(
 bool FVulkanResourceManager::DestroyAliasingHeap(FRHIAliasingHeapHandle Handle)
 {
 	FVulkanAliasingHeap Entry;
+	if (!ReserveRetirement()) { return false; }
 	if (!AliasingHeaps.Remove(Handle, Entry))
 	{
 		return false;
 	}
 	FDeferredDelete Delete{};
 	Delete.Type         = EDeferredType::AliasingHeap;
-	Delete.AliasingHeap = Entry;
+	Delete.AliasingHeap = std::move(Entry);
 	PushDeferred(std::move(Delete));
 	return true;
 }
@@ -1584,10 +1582,7 @@ bool FVulkanResourceManager::DestroyAliasingHeap(FRHIAliasingHeapHandle Handle)
 FRHIBufferHandle FVulkanResourceManager::CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
 	std::uint64_t HeapOffset, const FRHIBufferDesc& Desc)
 {
-	if (!Heap.IsValid())
-	{
-		return CreateBuffer(Desc);
-	}
+	if (!Heap.IsValid()) { return {}; }
 	if (Device == VK_NULL_HANDLE || Allocator == VK_NULL_HANDLE || !IsValidBuffer(Desc)
 		|| Desc.Memory != ERHIMemoryUsage::GpuOnly)
 	{
@@ -1656,6 +1651,7 @@ FRHIBufferHandle FVulkanResourceManager::CreateAliasedBuffer(FRHIAliasingHeapHan
 	Entry.Usage      = Desc.Usage;
 	Entry.Memory     = ERHIMemoryUsage::GpuOnly;
 	Entry.bAliased   = true;
+	Entry.HeapLifetime = HeapEntry.Lifetime;
 	if (bDeviceAddress)
 	{
 		VkBufferDeviceAddressInfo AddressInfo{};
@@ -1663,7 +1659,7 @@ FRHIBufferHandle FVulkanResourceManager::CreateAliasedBuffer(FRHIAliasingHeapHan
 		AddressInfo.buffer = Buffer;
 		Entry.DeviceAddress = vkGetBufferDeviceAddress(Device, &AddressInfo);
 	}
-	return Buffers.Add(Entry);
+	return Publish(Buffers, Entry, EDeferredType::Buffer);
 }
 
 FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
@@ -1693,9 +1689,7 @@ FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapH
 	ImageInfo.usage         = ToVkImageUsage(Desc.Usage);
 	ImageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
 	std::array<std::uint32_t, 2> SharedFamilies{};
-	const bool bComputeCapableUse = !HasFlag(Desc.Usage, ERHITextureUsage::ColorAttachment)
-		&& !HasFlag(Desc.Usage, ERHITextureUsage::DepthStencilAttachment);
-	const std::uint32_t SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, bComputeCapableUse);
+	const auto SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, CanUseOnCompute(Desc.Usage));
 	if (SharedFamilyCount > 1)
 	{
 		ImageInfo.sharingMode           = VK_SHARING_MODE_CONCURRENT;
@@ -1708,9 +1702,9 @@ FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapH
 	VkImage       Image      = VK_NULL_HANDLE;
 	VmaAllocation Allocation = VK_NULL_HANDLE;
 	bool          bAliased   = false;
+	FVulkanAliasingHeap HeapEntry;
 	if (Heap.IsValid())
 	{
-		FVulkanAliasingHeap HeapEntry;
 		if (!AliasingHeaps.Get(Heap, HeapEntry) || HeapEntry.Allocation == VK_NULL_HANDLE)
 		{
 			MAHO_LOG_ERROR("RHI.Resources", "CreateAliasedTexture got stale aliasing heap ({}/{})",
@@ -1851,6 +1845,7 @@ FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapH
 	Entry.Usage       = Desc.Usage;
 	Entry.SampleCount = Desc.SampleCount;
 	Entry.bAliased    = bAliased;
+	Entry.HeapLifetime = HeapEntry.Lifetime;
 
 	const auto CleanupOnError = [this, &Entry, DestroyCreatedImage]()
 	{
@@ -1966,28 +1961,23 @@ FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapH
 		Entry.AttachmentSubViews = std::move(SubViews);
 	}
 
-	return Textures.Add(Entry);
+	return Publish(Textures, Entry, EDeferredType::Texture);
 }
 
 bool FVulkanResourceManager::DestroyTexture(FRHITextureHandle Handle)
 {
 	FVulkanTexture Entry;
+	if (!ReserveRetirement()) { return false; }
 	if (!Textures.Remove(Handle, Entry))
 	{
-		MAHO_LOG_WARN("RHI.Resources", "DestroyTexture ignored a stale handle ({}/{})",
-			Handle.Index, Handle.Generation);
-		return false;
-	}
-	if (Entry.bExternalSwapchain)
-	{
-		MAHO_LOG_WARN("RHI.Resources", "DestroyTexture ignored external swapchain handle ({}/{})",
+		MAHO_LOG_WARN("RHI.Resources", "DestroyTexture ignored a stale or external swapchain handle ({}/{})",
 			Handle.Index, Handle.Generation);
 		return false;
 	}
 
 	FDeferredDelete Delete{};
 	Delete.Type    = EDeferredType::Texture;
-	Delete.Texture = Entry;
+	Delete.Texture = std::move(Entry);
 	PushDeferred(std::move(Delete));
 	return true;
 }
@@ -2012,7 +2002,7 @@ FRHITextureHandle FVulkanResourceManager::RegisterExternalSwapchainTexture(VkIma
 	Entry.SampleCount        = ERHISampleCount::Count1;
 	Entry.Dimension          = ERHITextureDimension::Texture2D;
 	Entry.bExternalSwapchain = true;
-	return Textures.Add(Entry);
+	return Publish(Textures, Entry, EDeferredType::Texture);
 }
 
 void FVulkanResourceManager::UnregisterExternalSwapchainTexture(FRHITextureHandle Handle)
@@ -2022,7 +2012,7 @@ void FVulkanResourceManager::UnregisterExternalSwapchainTexture(FRHITextureHandl
 		return;
 	}
 	FVulkanTexture Entry;
-	(void)Textures.Remove(Handle, Entry);
+	(void)Textures.Remove(Handle, Entry, true);
 }
 
 void FVulkanResourceManager::InvalidateFramebuffersForView(VkImageView View)
@@ -2337,6 +2327,7 @@ bool FVulkanResourceManager::UploadTexture(FRHITextureHandle Handle,
 		return true; // nothing to upload is not an error (an empty texture stays as created)
 	}
 
+	if (!HasFlag(Entry.Usage, ERHITextureUsage::TransferDst)) { return false; }
 	const std::uint32_t TexelBlockBytes = GetFormatTexelBlockBytes(Entry.Format);
 	if (TexelBlockBytes == 0)
 	{
@@ -3188,7 +3179,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	Entry.PushConstantBytes          = Desc.PushConstantBytes;
 	Entry.bUseBindlessSet1           = Desc.bUseBindlessSet1;
 	Entry.bCompute                   = false;
-	return Pipelines.Add(Entry);
+	return Publish(Pipelines, Entry, EDeferredType::Pipeline);
 }
 
 FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
@@ -3300,12 +3291,13 @@ FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
 	Entry.PushConstantBytes          = Desc.PushConstantBytes;
 	Entry.bUseBindlessSet1           = Desc.bUseBindlessSet1;
 	Entry.bCompute                   = true;
-	return ComputePipelines.Add(Entry);
+	return Publish(ComputePipelines, Entry, EDeferredType::ComputePipeline);
 }
 
 bool FVulkanResourceManager::DestroyComputePipeline(FRHIComputePipelineHandle Handle)
 {
 	FVulkanPipeline Entry;
+	if (!ReserveRetirement()) { return false; }
 	if (!ComputePipelines.Remove(Handle, Entry))
 	{
 		MAHO_LOG_WARN("RHI.Resources", "DestroyComputePipeline ignored a stale handle ({}/{})",
@@ -3315,7 +3307,7 @@ bool FVulkanResourceManager::DestroyComputePipeline(FRHIComputePipelineHandle Ha
 
 	FDeferredDelete Delete{};
 	Delete.Type     = EDeferredType::ComputePipeline;
-	Delete.Pipeline = Entry;
+	Delete.Pipeline = std::move(Entry);
 	PushDeferred(std::move(Delete));
 	return true;
 }
@@ -3329,6 +3321,7 @@ bool FVulkanResourceManager::GetComputePipeline(FRHIComputePipelineHandle Handle
 bool FVulkanResourceManager::DestroyPipeline(FRHIPipelineHandle Handle)
 {
 	FVulkanPipeline Entry;
+	if (!ReserveRetirement()) { return false; }
 	if (!Pipelines.Remove(Handle, Entry))
 	{
 		MAHO_LOG_WARN("RHI.Resources", "DestroyPipeline ignored a stale handle ({}/{})",
@@ -3338,25 +3331,48 @@ bool FVulkanResourceManager::DestroyPipeline(FRHIPipelineHandle Handle)
 
 	FDeferredDelete Delete{};
 	Delete.Type     = EDeferredType::Pipeline;
-	Delete.Pipeline = Entry;
+	Delete.Pipeline = std::move(Entry);
 	PushDeferred(std::move(Delete));
 	return true;
 }
 
-void FVulkanResourceManager::SetActiveSlot(std::size_t Slot)
+bool FVulkanResourceManager::ReserveRetirement() noexcept
 {
-	ActiveSlot = (Slot < Pending.size()) ? Slot : 0;
+	// The RHI thread is the only writer. Reserve before invalidating the
+	// handle, so allocation failure leaves ownership in the live pool.
+	if (Pending.size() < Pending.capacity()) { return true; }
+	try
+	{
+		std::lock_guard Lock(DeferredMutex);
+		Pending.reserve((std::max)(std::size_t{32}, Pending.capacity() * 2));
+		return true;
+	}
+	catch (...)
+	{
+		if (Context) { (void)Context->CheckExecution(VK_ERROR_OUT_OF_HOST_MEMORY); }
+		try
+		{
+			MAHO_LOG_ERROR("RHI.Resources",
+				"Cannot reserve deferred destruction storage, resource retained until device shutdown");
+		}
+		catch (...) {} // Even diagnostics can run out of host memory.
+		return false;
+	}
 }
 
 void FVulkanResourceManager::PushDeferred(FDeferredDelete&& Entry)
 {
-	std::lock_guard Lock(DeferredMutex);
-	if (Pending.empty())
+	// Admission is serialized with submission. Explicit recording pins cover lists
+	// that have not yet been submitted, and the epoch pair covers indirect GPU uses.
+	Entry.Frame = SubmittedFrame;
+	Entry.Async = SubmittedAsync;
+	if (Entry.Frame <= FinishedFrame && Entry.Async <= FinishedAsync && !Entry.Pinned())
 	{
 		ReleaseDeferred(Entry);
 		return;
 	}
-	Pending[ActiveSlot].push_back(std::move(Entry));
+	std::lock_guard Lock(DeferredMutex);
+	Pending.push_back(std::move(Entry));
 }
 
 void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
@@ -3461,100 +3477,71 @@ void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
 	}
 }
 
-void FVulkanResourceManager::FlushDeferredDeletes(std::size_t Slot)
+void FVulkanResourceManager::FlushDeferredDeletes(std::uint64_t CompletedFrame, std::uint64_t CompletedAsync)
 {
-	if (Pending.empty() || Slot >= Pending.size())
-	{
-		return;
-	}
-
-	std::vector<FDeferredDelete> ToRelease;
-	std::vector<std::uint32_t>   BindlessToFree;
-	{
-		std::lock_guard Lock(DeferredMutex);
-		// Two-cycle ring: what was pushed two BeginFrameSlot calls ago is released now, because by then
-		// every slot in the ring has been fenced at least once since the push.
-		ToRelease.swap(Quarantine[Slot]);
-		Quarantine[Slot] = std::move(Pending[Slot]);
-		Pending[Slot].clear();
-	}
-
-	// The bindless table uses the same two-cycle quarantine: a slot released K frames ago only becomes
-	// reusable now, so no in-flight descriptor can still be pointing at it.
+	FinishedFrame = CompletedFrame;
+	FinishedAsync = CompletedAsync;
+	if (!RetiredDescriptors.empty())
 	{
 		std::lock_guard Lock(BindlessMutex);
-		if (QuarantineBindless.size() > Slot)
+		std::erase_if(RetiredDescriptors, [this](const FRetiredDescriptor& Descriptor)
 		{
-			BindlessToFree.swap(QuarantineBindless[Slot]);
-			if (PendingBindless.size() > Slot)
-			{
-				QuarantineBindless[Slot] = std::move(PendingBindless[Slot]);
-			}
-			BindlessFreeList.insert(BindlessFreeList.end(), BindlessToFree.begin(), BindlessToFree.end());
-		}
+			if (Descriptor.Frame > FinishedFrame || Descriptor.Async > FinishedAsync) { return false; }
+			BindlessPins[Descriptor.Index].reset();
+			BindlessFreeList.push_back(Descriptor.Index);
+			return true;
+		});
 	}
 
-	for (FDeferredDelete& Entry : ToRelease)
+	if (Pending.empty()) { return; }
+	std::lock_guard Lock(DeferredMutex);
+	// Only visit retired entries. Placed children hold the allocation until the
+	// native resource has been destroyed, even if the heap was retired first.
+	const auto Drain = [this](bool Heaps)
 	{
-		ReleaseDeferred(Entry);
-	}
+		std::size_t Retained = 0;
+		for (auto& Entry : Pending)
+		{
+			if ((Entry.Type == EDeferredType::AliasingHeap) == Heaps && Entry.Frame <= FinishedFrame
+				&& Entry.Async <= FinishedAsync && !Entry.Pinned())
+			{
+				ReleaseDeferred(Entry);
+				Entry.Buffer.HeapLifetime.reset();
+				Entry.Texture.HeapLifetime.reset();
+			}
+			else
+			{
+				if (&Entry != &Pending[Retained]) { Pending[Retained] = std::move(Entry); }
+				++Retained;
+			}
+		}
+		Pending.resize(Retained);
+	};
+	Drain(false);
+	Drain(true);
+	Quarantined = Pending.size();
 }
 
 void FVulkanResourceManager::FlushAllDeferredDeletes()
 {
-	std::vector<FDeferredDelete> ToRelease;
+	// Only called after a full device drain (or device loss) and command pool shutdown.
+	std::lock_guard Lock(DeferredMutex);
+	for (auto& Entry : Pending)
 	{
-		std::lock_guard Lock(DeferredMutex);
-		for (std::size_t Slot = 0; Slot < Pending.size(); ++Slot)
-		{
-			for (FDeferredDelete& Entry : Pending[Slot])
-			{
-				ToRelease.push_back(std::move(Entry));
-			}
-			Pending[Slot].clear();
-			for (FDeferredDelete& Entry : Quarantine[Slot])
-			{
-				ToRelease.push_back(std::move(Entry));
-			}
-			Quarantine[Slot].clear();
-		}
+		if (Entry.Type != EDeferredType::AliasingHeap) { ReleaseDeferred(Entry); }
 	}
-
-	for (FDeferredDelete& Entry : ToRelease)
+	for (auto& Entry : Pending)
 	{
-		ReleaseDeferred(Entry);
+		if (Entry.Type == EDeferredType::AliasingHeap) { ReleaseDeferred(Entry); }
 	}
-
-	// The table is being torn down with the device, so every retired slot is simply returned: there is no
-	// in-flight frame left to alias it.
-	{
-		std::lock_guard Lock(BindlessMutex);
-		for (std::vector<std::uint32_t>& Retired : PendingBindless)
-		{
-			BindlessFreeList.insert(BindlessFreeList.end(), Retired.begin(), Retired.end());
-			Retired.clear();
-		}
-		for (std::vector<std::uint32_t>& Retired : QuarantineBindless)
-		{
-			BindlessFreeList.insert(BindlessFreeList.end(), Retired.begin(), Retired.end());
-			Retired.clear();
-		}
-	}
+	Pending.clear();
+	Quarantined = 0;
 }
 
 std::size_t FVulkanResourceManager::GetPendingDeleteCount() const
 {
 	std::lock_guard Lock(DeferredMutex);
-	std::size_t Count = 0;
-	for (const std::vector<FDeferredDelete>& Slot : Pending)
-	{
-		Count += Slot.size();
-	}
-	for (const std::vector<FDeferredDelete>& Slot : Quarantine)
-	{
-		Count += Slot.size();
-	}
-	return Count;
+	return Pending.size();
 }
 
 void FVulkanResourceManager::GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const
@@ -3597,14 +3584,8 @@ void FVulkanResourceManager::GetResourceInspectStats(FRHIResourceInspectStats& O
 
 	{
 		std::lock_guard Lock(DeferredMutex);
-		for (const std::vector<FDeferredDelete>& Slot : Pending)
-		{
-			OutStats.DeferredDestroyPending += Slot.size();
-		}
-		for (const std::vector<FDeferredDelete>& Slot : Quarantine)
-		{
-			OutStats.DeferredDestroyQuarantine += Slot.size();
-		}
+		OutStats.DeferredDestroyPending = Pending.size() - Quarantined;
+		OutStats.DeferredDestroyQuarantine = Quarantined;
 	}
 
 	{

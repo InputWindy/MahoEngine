@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <span>
 #include <string>
@@ -33,8 +34,6 @@ namespace
 {
 
 inline constexpr std::size_t   KMaxRenderSlots       = KMaxRDGFrameSlots;
-inline constexpr std::uint32_t KFallbackTargetWidth  = 960;
-inline constexpr std::uint32_t KFallbackTargetHeight = 540;
 
 // Only cache misses take a copy. The lookup key includes the binary language even if
 // two stages have identical bytes, and never assumes alignment or a word-sized payload.
@@ -320,14 +319,6 @@ struct FComputePipelineCacheEntry
 	return Hash;
 }
 
-[[nodiscard]] bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept
-{
-	return Lhs.Width == Rhs.Width && Lhs.Height == Rhs.Height && Lhs.Depth == Rhs.Depth
-		&& Lhs.ArrayLayers == Rhs.ArrayLayers && Lhs.MipLevels == Rhs.MipLevels
-		&& Lhs.Format == Rhs.Format && Lhs.Usage == Rhs.Usage
-		&& Lhs.Dimension == Rhs.Dimension && Lhs.SampleCount == Rhs.SampleCount;
-}
-
 struct FScopedModuleAsyncCounter
 {
 	std::atomic<std::uint32_t>* Counter = nullptr;
@@ -372,7 +363,6 @@ struct FScopedModuleAsyncCounter
 
 struct FNamedRenderTarget
 {
-	std::string                                    Name;
 	FRHITextureDesc                                Desc{};
 	std::array<FRHITextureHandle, KMaxRenderSlots> Textures{};
 };
@@ -392,10 +382,10 @@ public:
 
 	// ── IRDGService: lifetime ──────────────────────────────────────────────────────────────
 
-	bool Initialize(const FWorkerPool& InPool, std::size_t InFramesInFlight) override;
+	bool Initialize(const FWorkerPool& InPool) override;
 	void Shutdown() override;
 
-	[[nodiscard]] FRDGFrame BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv) override;
+	[[nodiscard]] FRDGFrame BeginFrame(FTaskSystem& System, ERDGQueuePolicy QueuePolicy) override;
 
 	// ── IRDGService: geometry pool ─────────────────────────────────────────────────────────
 
@@ -460,10 +450,10 @@ public:
 		const std::lock_guard Lock(TargetMutex);
 		OutTargets.clear();
 		OutTargets.reserve(RenderTargets.size());
-		for (const FNamedRenderTarget& Target : RenderTargets)
+		for (const auto& [Name, Target] : RenderTargets)
 		{
 			OutTargets.push_back(FRDGNamedTargetInspectInfo{
-				Target.Name, Target.Desc.Width, Target.Desc.Height, Target.Desc.Format });
+				Name, Target.Desc.Width, Target.Desc.Height, Target.Desc.Format });
 		}
 	}
 	[[nodiscard]] FTaskHandle      GetLastSubmitTaskHandle() const noexcept override { return LastSubmitTaskHandle; }
@@ -495,6 +485,7 @@ private:
 	struct FOpenFrameState
 	{
 		bool                       bOpen = false;
+		bool                       bClosing = false;
 		FTaskSystem*               System = nullptr;
 		std::size_t                Slot = 0;
 		std::uint64_t              Frame = 0;
@@ -508,19 +499,19 @@ private:
 		FTaskSystem* System = nullptr;
 		FTaskHandle  Handle{};
 		std::atomic<bool> Succeeded{ false };
+		std::vector<FRHITextureHandle> Retired;
 	};
 
 	void RetireSubmission(FSlotInFlightTask& Task) noexcept;
 	void DrainAndCloseOpenFrame() noexcept;
-	[[nodiscard]] FRHIExtent2D ResolveSwapchainExtent();
-	[[nodiscard]] std::vector<FRDGNamedTarget> SnapshotNamedTargets(std::size_t Slot) const;
 	static bool ResolveNamedTargetCallback(const void* UserData, std::string_view Name,
 		FRDGNamedTarget& OutTarget);
 	[[nodiscard]] bool ResolveNamedTargetForSlot(std::size_t Slot, std::string_view Name,
 		FRDGNamedTarget& OutTarget) const;
 	void ReleasePipelineCache();
 	void ReleaseNamedTargets();
-	void ReapRetiredTextures(std::uint64_t CurrentFrame);
+	void ReleaseRetiredTextures();
+	void RetireTarget(const FNamedRenderTarget& Target);
 	[[nodiscard]] FTaskHandle AddTimingReadbackTask(FTaskSystem& System, std::size_t Slot,
 		FTaskHandle Admission);
 	void PublishGpuTimings(std::vector<FRDGPassGpuTiming>&& Timings);
@@ -529,11 +520,8 @@ private:
 	// Lifetime-protected lease on IRHI held for the duration of Initialize..Shutdown.
 	TServiceLease<IRHI>     RHILease;
 	const FWorkerPool*      Pool           = nullptr;
-	std::size_t             FramesInFlight = 0;
 	std::size_t             FrameSlotCount = 0;
-	FRHIExtent2D            LastSwapchainExtent{};
 	FRHIExtent2D            FrameExtent{};
-	std::uint64_t           FrameNumber = 0;
 
 	mutable std::mutex                                              MeshMutex;
 	std::vector<FMeshGeometry>                                      Meshes;
@@ -552,9 +540,9 @@ private:
 	mutable std::mutex             TimingMutex;
 	std::vector<FRDGPassGpuTiming> LastFrameGpuTimings;
 
-	mutable std::mutex                                       TargetMutex;
-	std::vector<FNamedRenderTarget>                          RenderTargets;
-	std::vector<std::pair<FRHITextureHandle, std::uint64_t>> RetiredTextures;
+	mutable std::mutex                                    TargetMutex;
+	std::map<std::string, FNamedRenderTarget, std::less<>> RenderTargets;
+	std::vector<FRHITextureHandle>                        RetiredTextures;
 
 	FRDGBuilder                                      Builder;
 	FOpenFrameState                                  OpenFrame{};
@@ -563,6 +551,7 @@ private:
 	std::atomic<std::uint32_t>                       PendingAsyncTaskCount{ 0 };
 	std::atomic<std::size_t>                         LastSubmitSlot{ KMaxRenderSlots };
 	FSlotInFlightTask*                               SubmitTail = nullptr;
+	FSlotInFlightTask*                               PresentationTail = nullptr;
 	bool                                             bRetiredFailure = false;
 	std::atomic<bool>                                bStopping{ false };
 	bool                                             bInitialized = false;
@@ -607,16 +596,11 @@ void FRDGModule::Shutdown(FModuleContext& ModuleContext)
 
 // ── Service lifetime ───────────────────────────────────────────────────────────────────────
 
-bool FRDGModule::Initialize(const FWorkerPool& InPool, std::size_t InFramesInFlight)
+bool FRDGModule::Initialize(const FWorkerPool& InPool)
 {
-	if (bInitialized)
-	{
-		return true;
-	}
-	if (bStopping.load(std::memory_order_acquire))
-	{
-		return false;
-	}
+	if (bStopping.load(std::memory_order_acquire)) return false;
+	if (bInitialized) return Pool == &InPool && RHILease->IsInitialized()
+		&& FrameSlotCount == RHILease->GetFramesInFlight();
 
 	const FServiceRegistry& Registry = Services ? *Services : GetServiceRegistry();
 	auto AcquiredRHI = GetRHI(Registry);
@@ -626,12 +610,11 @@ bool FRDGModule::Initialize(const FWorkerPool& InPool, std::size_t InFramesInFli
 		return false;
 	}
 
+	const auto InFramesInFlight = AcquiredRHI->GetFramesInFlight();
+	if (!Builder.Initialize(*AcquiredRHI, InPool, InFramesInFlight)) return false;
 	RHILease       = std::move(AcquiredRHI);
 	Pool           = &InPool;
-	FramesInFlight = (InFramesInFlight == 0) ? 1 : InFramesInFlight;
-	FrameSlotCount = (FramesInFlight > KMaxRenderSlots) ? KMaxRenderSlots : FramesInFlight;
-
-	(void)Builder.Initialize(*RHILease, InPool, FrameSlotCount);
+	FrameSlotCount = InFramesInFlight;
 	bInitialized = true;
 
 	MAHO_LOG_INFO("RDG", "initialized: {} ring slots", FrameSlotCount);
@@ -642,8 +625,13 @@ void FRDGModule::RetireSubmission(FSlotInFlightTask& Task) noexcept
 {
 	if (Task.System == nullptr) return;
 	Task.System->Wait(Task.Handle);
+	// The submit task joins previous submits, including all their record tasks.
+	// RHI owns GPU-side deferred destruction from this point on.
+	for (auto Texture : Task.Retired) RHILease->DestroyTexture(Texture);
+	Task.Retired.clear();
 	bRetiredFailure |= !Task.Succeeded.load(std::memory_order_acquire);
 	if (SubmitTail == &Task) SubmitTail = nullptr;
+	if (PresentationTail == &Task) PresentationTail = nullptr;
 	Task.System = nullptr;
 	Task.Handle = {};
 }
@@ -651,6 +639,7 @@ void FRDGModule::RetireSubmission(FSlotInFlightTask& Task) noexcept
 bool FRDGModule::WaitForSubmissions() noexcept
 {
 	for (auto& Task : SlotInFlightTasks) RetireSubmission(Task);
+	if (!OpenFrame.bOpen) ReleaseRetiredTextures();
 	return !std::exchange(bRetiredFailure, false);
 }
 
@@ -661,6 +650,13 @@ void FRDGModule::Shutdown()
 		return;
 	}
 
+	if (OpenFrame.bClosing)
+	{
+		// CPU claim callbacks must not tear down the arrays captured by recording tasks.
+		Builder.RejectFrame();
+		return;
+	}
+	InvalidateFrame();
 	if (OpenFrame.bOpen)
 	{
 		MAHO_LOG_WARN("RDG", "Shutdown called with an open frame; aborting and draining slot");
@@ -726,9 +722,7 @@ void FRDGModule::Shutdown()
 	}
 
 	Pool                = nullptr;
-	FramesInFlight      = 0;
 	FrameSlotCount      = 0;
-	LastSwapchainExtent = FRHIExtent2D{};
 	FrameExtent         = FRHIExtent2D{};
 	bInitialized        = false;
 }
@@ -750,152 +744,90 @@ bool FRDGModule::CreateOrResizeRenderTarget(std::string_view Name, const FRHITex
 
 	const std::lock_guard Lock(TargetMutex);
 
-	FNamedRenderTarget* Existing = nullptr;
-	for (FNamedRenderTarget& Target : RenderTargets)
-	{
-		if (Target.Name == Name)
-		{
-			Existing = &Target;
-			break;
-		}
-	}
+	auto It = RenderTargets.find(Name);
+	if (It != RenderTargets.end() && SameTextureDesc(It->second.Desc, Desc)) return true;
 
-	if (Existing != nullptr && SameTextureDesc(Existing->Desc, Desc))
+	FNamedRenderTarget Created{};
+	Created.Desc = Desc;
+	Created.Desc.DebugName = {};
+	try
 	{
-		bool bAllValid = true;
 		for (std::size_t Slot = 0; Slot < FrameSlotCount; ++Slot)
 		{
-			bAllValid = bAllValid && Existing->Textures[Slot].IsValid();
+			Created.Textures[Slot] = RHILease->CreateTexture(Desc);
+			if (!Created.Textures[Slot].IsValid()) break;
 		}
-		if (bAllValid)
+		if (Created.Textures[FrameSlotCount - 1].IsValid())
 		{
+			if (It == RenderTargets.end())
+			{
+				RenderTargets.emplace(std::string(Name), Created);
+			}
+			else
+			{
+				RetireTarget(It->second);
+				It->second = Created;
+			}
 			return true;
 		}
 	}
-
-	std::array<FRHITextureHandle, KMaxRenderSlots> NewTextures{};
-	for (std::size_t Slot = 0; Slot < FrameSlotCount; ++Slot)
+	catch (...)
 	{
-		NewTextures[Slot] = RHILease->CreateTexture(Desc);
-		if (!NewTextures[Slot].IsValid())
-		{
-			for (std::size_t Rollback = 0; Rollback <= Slot; ++Rollback)
-			{
-				if (NewTextures[Rollback].IsValid())
-				{
-					RHILease->DestroyTexture(NewTextures[Rollback]);
-				}
-			}
-			MAHO_LOG_ERROR("RDG", "render target '{}' creation failed ({}x{})", Name, Desc.Width,
-				Desc.Height);
-			return false;
-		}
+		// Keep the old definition intact if staging its replacement failed.
 	}
-
-	FNamedRenderTarget Created{};
-	Created.Name           = std::string(Name);
-	Created.Desc           = Desc;
-	Created.Desc.DebugName = {};
-	Created.Textures       = NewTextures;
-
-	if (Existing != nullptr)
+	for (auto Texture : Created.Textures)
 	{
-		for (std::size_t Slot = 0; Slot < KMaxRenderSlots; ++Slot)
-		{
-			if (Existing->Textures[Slot].IsValid())
-			{
-				RetiredTextures.emplace_back(Existing->Textures[Slot], FrameNumber);
-			}
-		}
-		*Existing = std::move(Created);
-		return true;
+		if (Texture.IsValid()) RHILease->DestroyTexture(Texture);
 	}
+	return false;
+}
 
-	RenderTargets.push_back(std::move(Created));
-	return true;
+void FRDGModule::RetireTarget(const FNamedRenderTarget& Target)
+{
+	// Called under TargetMutex. Keep the entire ring alive through CPU recording, even
+	// when another task system takes over or the caller skips arbitrary frame numbers.
+	RetiredTextures.insert(RetiredTextures.end(), Target.Textures.begin(),
+		Target.Textures.begin() + FrameSlotCount);
 }
 
 bool FRDGModule::DestroyRenderTarget(std::string_view Name)
 {
 	const std::lock_guard Lock(TargetMutex);
-	for (auto It = RenderTargets.begin(); It != RenderTargets.end(); ++It)
-	{
-		if (It->Name != Name)
-		{
-			continue;
-		}
-		if (RHILease)
-		{
-			for (FRHITextureHandle& Texture : It->Textures)
-			{
-				if (Texture.IsValid())
-				{
-					RetiredTextures.emplace_back(Texture, FrameNumber);
-					Texture = {};
-				}
-			}
-		}
-		RenderTargets.erase(It);
-		return true;
-	}
-	return false;
+	const auto It = RenderTargets.find(Name);
+	if (It == RenderTargets.end()) return false;
+	RetireTarget(It->second);
+	RenderTargets.erase(It);
+	return true;
 }
 
 bool FRDGModule::HasRenderTarget(std::string_view Name) const noexcept
 {
 	const std::lock_guard Lock(TargetMutex);
-	for (const FNamedRenderTarget& Target : RenderTargets)
-	{
-		if (Target.Name == Name)
-		{
-			return true;
-		}
-	}
-	return false;
+	return RenderTargets.contains(Name);
 }
 
 FRHIExtent2D FRDGModule::GetRenderTargetExtent(std::string_view Name) const noexcept
 {
 	const std::lock_guard Lock(TargetMutex);
-	for (const FNamedRenderTarget& Target : RenderTargets)
-	{
-		if (Target.Name == Name)
-		{
-			return FRHIExtent2D{ Target.Desc.Width, Target.Desc.Height };
-		}
-	}
-	return FRHIExtent2D{};
+	const auto It = RenderTargets.find(Name);
+	if (It == RenderTargets.end()) return {};
+	return { It->second.Desc.Width, It->second.Desc.Height };
 }
 
 ERHIFormat FRDGModule::GetRenderTargetFormat(std::string_view Name) const noexcept
 {
 	const std::lock_guard Lock(TargetMutex);
-	for (const FNamedRenderTarget& Target : RenderTargets)
-	{
-		if (Target.Name == Name)
-		{
-			return Target.Desc.Format;
-		}
-	}
-	return ERHIFormat::Unknown;
+	const auto It = RenderTargets.find(Name);
+	return It == RenderTargets.end() ? ERHIFormat::Unknown : It->second.Desc.Format;
 }
 
 FRHITextureHandle FRDGModule::GetRenderTargetTexture(std::string_view Name,
 	std::size_t Slot) const noexcept
 {
 	const std::lock_guard Lock(TargetMutex);
-	if (Slot >= FrameSlotCount || Slot >= KMaxRenderSlots)
-	{
-		return {};
-	}
-	for (const FNamedRenderTarget& Target : RenderTargets)
-	{
-		if (Target.Name == Name)
-		{
-			return Target.Textures[Slot];
-		}
-	}
-	return {};
+	const auto It = RenderTargets.find(Name);
+	if (It == RenderTargets.end() || Slot >= FrameSlotCount) return {};
+	return It->second.Textures[Slot];
 }
 
 std::size_t FRDGModule::GetRenderTargetCount() const noexcept
@@ -904,58 +836,26 @@ std::size_t FRDGModule::GetRenderTargetCount() const noexcept
 	return RenderTargets.size();
 }
 
-void FRDGModule::ReapRetiredTextures(std::uint64_t CurrentFrame)
+void FRDGModule::ReleaseRetiredTextures()
 {
-	const std::lock_guard Lock(TargetMutex);
-	if (!RHILease)
+	std::vector<FRHITextureHandle> Ready;
 	{
-		RetiredTextures.clear();
-		return;
+		const std::lock_guard Lock(TargetMutex);
+		Ready.swap(RetiredTextures);
 	}
-	const std::uint64_t DelayFrames = (std::max)(std::uint64_t{ 1 },
-		static_cast<std::uint64_t>(FrameSlotCount));
-	for (auto It = RetiredTextures.begin(); It != RetiredTextures.end();)
-	{
-		if (CurrentFrame >= It->second + DelayFrames)
-		{
-			if (It->first.IsValid())
-			{
-				RHILease->DestroyTexture(It->first);
-			}
-			It = RetiredTextures.erase(It);
-		}
-		else
-		{
-			++It;
-		}
-	}
+	for (auto Texture : Ready) RHILease->DestroyTexture(Texture);
 }
 
 void FRDGModule::ReleaseNamedTargets()
 {
 	const std::lock_guard Lock(TargetMutex);
-	if (RHILease)
+	for (auto& Item : RenderTargets)
 	{
-		for (FNamedRenderTarget& Target : RenderTargets)
+		for (auto Texture : Item.second.Textures)
 		{
-			for (FRHITextureHandle& Texture : Target.Textures)
-			{
-				if (Texture.IsValid())
-				{
-					RHILease->DestroyTexture(Texture);
-					Texture = {};
-				}
-			}
-		}
-		for (const auto& Retired : RetiredTextures)
-		{
-			if (Retired.first.IsValid())
-			{
-				RHILease->DestroyTexture(Retired.first);
-			}
+			if (Texture.IsValid()) RHILease->DestroyTexture(Texture);
 		}
 	}
-	RetiredTextures.clear();
 	RenderTargets.clear();
 }
 
@@ -974,36 +874,11 @@ bool FRDGModule::ResolveNamedTargetForSlot(std::size_t Slot, std::string_view Na
 	FRDGNamedTarget& OutTarget) const
 {
 	const std::lock_guard Lock(TargetMutex);
-	const std::size_t     Index = (Slot < KMaxRenderSlots) ? Slot : 0;
-	for (const FNamedRenderTarget& Target : RenderTargets)
-	{
-		if (Target.Name != Name || !Target.Textures[Index].IsValid())
-		{
-			continue;
-		}
-		OutTarget.Name    = Target.Name;
-		OutTarget.Texture = Target.Textures[Index];
-		OutTarget.Desc    = Target.Desc;
-		return true;
-	}
-	return false;
-}
-
-std::vector<FRDGNamedTarget> FRDGModule::SnapshotNamedTargets(std::size_t Slot) const
-{
-	const std::lock_guard        Lock(TargetMutex);
-	const std::size_t            Index = (Slot < KMaxRenderSlots) ? Slot : 0;
-	std::vector<FRDGNamedTarget> Snapshot;
-	Snapshot.reserve(RenderTargets.size());
-	for (const FNamedRenderTarget& Target : RenderTargets)
-	{
-		FRDGNamedTarget Entry{};
-		Entry.Name    = Target.Name;
-		Entry.Texture = Target.Textures[Index];
-		Entry.Desc    = Target.Desc;
-		Snapshot.push_back(std::move(Entry));
-	}
-	return Snapshot;
+	const auto It = RenderTargets.find(Name);
+	if (It == RenderTargets.end() || Slot >= FrameSlotCount) return false;
+	OutTarget.Texture = It->second.Textures[Slot];
+	OutTarget.Desc    = It->second.Desc;
+	return true;
 }
 
 // ── Mesh geometry pool ─────────────────────────────────────────────────────────────────────
@@ -1445,30 +1320,7 @@ void FRDGModule::PublishGpuTimings(std::vector<FRDGPassGpuTiming>&& Timings)
 
 // ── Frame construction ─────────────────────────────────────────────────────────────────────
 
-FRHIExtent2D FRDGModule::ResolveSwapchainExtent()
-{
-	const FRHIExtent2D Fallback{ KFallbackTargetWidth, KFallbackTargetHeight };
-	if (!RHILease)
-	{
-		return Fallback;
-	}
-
-	const FRHIExtent2D SwapchainExtent = RHILease->GetSwapchainExtent();
-	if (SwapchainExtent.Width > 0 && SwapchainExtent.Height > 0)
-	{
-		LastSwapchainExtent = SwapchainExtent;
-		return SwapchainExtent;
-	}
-
-	if (LastSwapchainExtent.Width > 0 && LastSwapchainExtent.Height > 0)
-	{
-		return LastSwapchainExtent;
-	}
-	LastSwapchainExtent = Fallback;
-	return LastSwapchainExtent;
-}
-
-FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
+FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, ERDGQueuePolicy QueuePolicy)
 {
 	if (!bInitialized || !RHILease || FrameSlotCount == 0
 		|| bStopping.load(std::memory_order_acquire))
@@ -1482,10 +1334,12 @@ FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 		return {};
 	}
 
+	if (Builder.IsInSetup() || System.Frame() == 0) return {};
+
 	LastSubmitSlot.store(KMaxRenderSlots, std::memory_order_release);
 	LastSubmitTaskHandle = KInvalidTaskHandle;
 
-	const std::size_t Slot = Adv.Slot % FrameSlotCount;
+	const std::size_t Slot = static_cast<std::size_t>(System.Frame() % FrameSlotCount);
 
 	// Guarantee the previous round on this ring slot has finished its CPU submit/timing tasks
 	// before `Builder.BeginFrame` mutates `Slots[Slot]` (even if `System.FramesInFlight()` differs
@@ -1500,10 +1354,9 @@ FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 	// An aborted or failed frame never submitted its timestamp queries.
 	const bool bHasGpuResults = SlotInFlightTasks[Slot].Succeeded.exchange(false, std::memory_order_acq_rel);
 
-	FrameNumber = Adv.Frame;
-	FrameExtent = ResolveSwapchainExtent();
+	FrameExtent = RHILease->GetSwapchainExtent();
 
-	ReapRetiredTextures(FrameNumber);
+	if (!SubmitTail) ReleaseRetiredTextures();
 
 	IRHI* const               Rhi = &*RHILease;
 	auto* const Admitted = Builder.PrepareAdmission(Slot);
@@ -1519,25 +1372,32 @@ FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 		});
 
 	if (!Admission.IsValid()) return {};
-	std::vector<FRDGNamedTarget> NamedTargets = SnapshotNamedTargets(Slot);
 
 	OpenFrame.bOpen          = true;
 	OpenFrame.System         = &System;
 	OpenFrame.Slot           = Slot;
-	OpenFrame.Frame          = Adv.Frame;
+	OpenFrame.Frame          = System.Frame();
 	OpenFrame.Admission      = Admission;
 	OpenFrame.ResolveContext = FNamedTargetResolveContext{ this, Slot };
 
 	FRDGFrameDesc FrameDesc{};
+	FrameDesc.QueuePolicy         = QueuePolicy;
+	FrameDesc.PreviousOutput      = PresentationTail ? PresentationTail->Handle : KInvalidTaskHandle;
 	FrameDesc.SwapchainExtent     = FrameExtent;
-	FrameDesc.NamedTargets        = NamedTargets;
 	FrameDesc.NamedTargetUserData = &OpenFrame.ResolveContext;
 	FrameDesc.ResolveNamedTarget  = &FRDGModule::ResolveNamedTargetCallback;
 
-	Builder.BeginFrame(System, Slot, FrameDesc, Admission, Adv.Frame);
-	OpenFrame.TimingReadback = bHasGpuResults ? AddTimingReadbackTask(System, Slot, Admission) : KInvalidTaskHandle;
-
-	return MakeFrame(this, &Builder);
+	try
+	{
+		Builder.BeginFrame(System, Slot, FrameDesc, Admission, System.Frame());
+		if (bHasGpuResults) OpenFrame.TimingReadback = AddTimingReadbackTask(System, Slot, Admission);
+		return MakeFrame(this, &Builder);
+	}
+	catch (...)
+	{
+		DrainAndCloseOpenFrame();
+		return {};
+	}
 }
 
 void FRDGModule::DrainAndCloseOpenFrame() noexcept
@@ -1551,6 +1411,7 @@ void FRDGModule::DrainAndCloseOpenFrame() noexcept
 	const FTaskHandle  Admission      = OpenFrame.Admission;
 	const FTaskHandle  TimingReadback = OpenFrame.TimingReadback;
 
+	OpenFrame.bClosing = true;
 	Builder.DiscardOpenFrame();
 	OpenFrame = FOpenFrameState{};
 
@@ -1580,7 +1441,8 @@ bool FRDGModule::SubmitOpenFrame() noexcept
 		return false;
 	}
 
-	if (Builder.HasBuildError())
+	OpenFrame.bClosing = true;
+	if (Builder.IsInSetup() || Builder.HasBuildError() || OpenFrame.System->Frame() != OpenFrame.Frame)
 	{
 		MAHO_LOG_ERROR("RDG", "aborting frame {} submit: build errors occurred during pass setup",
 			OpenFrame.Frame);
@@ -1606,6 +1468,11 @@ bool FRDGModule::SubmitOpenFrame() noexcept
 		SlotTask.System = &System;
 		SlotTask.Handle = SubmitHandle;
 		SubmitTail = &SlotTask;
+		if (Builder.HasPresentation()) PresentationTail = &SlotTask;
+		{
+			const std::lock_guard Lock(TargetMutex);
+			SlotTask.Retired.swap(RetiredTextures);
+		}
 		LastSubmitSlot.store(Slot, std::memory_order_release);
 		Builder.EndFrame();
 		OpenFrame = FOpenFrameState{};

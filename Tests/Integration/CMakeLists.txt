@@ -138,8 +138,44 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     endif()
     maho_link_plugins(MahoRHIRDGTests RDG ShaderCompiler RHI Window Config Paths Log)
     add_test(NAME Integration.RHIRDG COMMAND MahoRHIRDGTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIRDGTests>")
-    set_tests_properties(Integration.RHIRDG PROPERTIES TIMEOUT 90)
+    set_tests_properties(Integration.RHIRDG PROPERTIES TIMEOUT 90
+        ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
     include(RHIFailureTests.cmake)
+
+    add_executable(MahoRHILifetimeStress RHILifetimeStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoRHILifetimeStress)
+    target_link_libraries(MahoRHILifetimeStress PRIVATE Maho::Runtime Maho::RHI)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoRHILifetimeStress PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoRHILifetimeStress RHI Config Paths Log)
+    add_test(NAME Integration.RHILifetimeStress COMMAND MahoRHILifetimeStress
+             WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHILifetimeStress>")
+    set_tests_properties(Integration.RHILifetimeStress PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+    add_executable(MahoRDGQueueStress RDGQueueStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoRDGQueueStress)
+    target_link_libraries(MahoRDGQueueStress PRIVATE
+        Maho::Runtime Maho::Log Maho::Paths Maho::Config Maho::Window
+        Maho::RHI Maho::ShaderCompiler Maho::RDG)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoRDGQueueStress PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoRDGQueueStress RDG ShaderCompiler RHI Window Config Paths Log)
+    add_test(NAME Integration.RDGQueueStress COMMAND MahoRDGQueueStress WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRDGQueueStress>")
+    set_tests_properties(Integration.RDGQueueStress PROPERTIES TIMEOUT 75
+        ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
+
+    add_executable(MahoRDGGraphStress RDGGraphStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoRDGGraphStress)
+    target_link_libraries(MahoRDGGraphStress PRIVATE Maho::Runtime Maho::RHI Maho::RDG)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoRDGGraphStress PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoRDGGraphStress RDG RHI Config Paths Log)
+    add_test(NAME Integration.RDGGraphStress COMMAND MahoRDGGraphStress
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRDGGraphStress>")
+    set_tests_properties(Integration.RDGGraphStress PROPERTIES TIMEOUT 90)
 
     # Pipeline-extensible Material mechanism layer tests (pure-CPU + 2D/UI, 3D Forward, 3D MRT Deferred, Compute GPU).
     add_executable(MahoMaterialTests MaterialTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
@@ -213,6 +249,17 @@ endif()
 maho_link_plugins(MahoGameplayWorldTests Scene SpatialAccel WorldPartition SpatialLease ECS)
 add_test(NAME Gameplay.WorldE2E COMMAND MahoGameplayWorldTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayWorldTests>")
 set_tests_properties(Gameplay.WorldE2E PROPERTIES TIMEOUT 60)
+
+add_executable(MahoGameplayStress GameplayStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoGameplayStress)
+target_link_libraries(MahoGameplayStress PRIVATE Maho::Runtime Maho::GameplayFramework Maho::SceneReference)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoGameplayStress PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoGameplayStress Scene SpatialAccel WorldPartition SpatialLease ECS)
+add_test(NAME Gameplay.Stress COMMAND MahoGameplayStress WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayStress>")
+add_test(NAME Gameplay.StressBoundaries COMMAND MahoGameplayStress --boundaries WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayStress>")
+set_tests_properties(Gameplay.Stress Gameplay.StressBoundaries PROPERTIES TIMEOUT 180)
 
 if(MAHO_TEST_EXTERNAL_PROVIDERS)
     add_executable(MahoWorldAssetTests WorldAssetTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")

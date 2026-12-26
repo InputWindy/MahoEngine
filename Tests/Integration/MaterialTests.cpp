@@ -19,15 +19,17 @@
 //        (g) Vulkan Validation Layer == 0 errors + clean reverse-order module shutdown.
 
 #include <EntryPoint.h>
+#include <Material/IMaterial.h>
+#include <RHI/IRHI.h>
+#if !defined(MAHO_TEST_MATERIAL_UPLOAD_RETRY)
 #include <Archive/IArchive.h>
 #include <Config/IConfig.h>
 #include <Log/ILog.h>
-#include <Material/IMaterial.h>
 #include <RDG/IRDG.h>
 #include <Reflect/IReflect.h>
-#include <RHI/IRHI.h>
 #include <ShaderCompiler/IShaderCompiler.h>
 #include <VFS/IVFS.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -37,6 +39,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -57,6 +60,61 @@ using namespace std::chrono_literals;
 			throw std::runtime_error(#expr);                                                       \
 		}                                                                                          \
 	} while (false)
+
+#if defined(MAHO_TEST_MATERIAL_UPLOAD_RETRY)
+// Dedicated fault-injection host. No renderer or shader compilation can consume
+// the one failing UploadBuffer before the material parameter buffer does.
+class FMaterialTestEngine final : public FEngineBase
+{
+	int OnRun() override
+	{
+		auto Rhi = GetRHI();
+		auto Mat = GetMaterialService();
+		EXPECT(Rhi && Mat && Rhi->Initialize({}));
+		FMaterialServiceConfig Config{};
+		Config.bEnableAsyncCompile = Config.bEnableAsyncPsoCreate = false;
+		EXPECT(Mat->Initialize(Config) && Mat->IsGpuReady());
+
+		FMaterialAsset Master{};
+		Master.Name = "M_UploadRetry";
+		Master.SetCodeBlock("Surface", "surf.BaseColor = vec3(1.0);");
+		FMaterialInstanceAsset Desc{};
+		Desc.Name = "MI_UploadRetry";
+		Desc.ParentMaterial = Mat->RegisterMaterial(Master);
+		EXPECT(Desc.ParentMaterial.IsValid());
+		const auto Instance = Mat->CreateInstance(Desc);
+		EXPECT(Instance.IsValid());
+		const FVec4 Expected{ 1.25f, -2.5f, 4.0f, 8.5f };
+		EXPECT(Mat->SetInstanceCustomData(Instance, Expected, {}, {}, {}));
+
+		EXPECT(Rhi->BeginFrameSlot(0));
+		EXPECT(Mat->TryFlushDirtyParameters(0) == EMaterialFlushResult::Failed);
+		EXPECT(Rhi->GetDeviceFault() == ERHIDeviceFault::None);
+		// A clean slot would report Ready here. No parameter edit is allowed
+		// between the failed attempt and the retry.
+		EXPECT(Rhi->SubmitBatches(0, {}));
+		EXPECT(Mat->TryFlushDirtyParameters(0) == EMaterialFlushResult::SlotBusy);
+		EXPECT(Rhi->BeginFrameSlot(0));
+		EXPECT(Mat->TryFlushDirtyParameters(0) == EMaterialFlushResult::Ready);
+		const auto Index = Mat->GetInstanceIndex(Instance);
+		const auto Layout = Mat->GetGlobalConstants();
+		EXPECT(Index < Layout.MaxInstances);
+		const auto Offset = Layout.CustomDataOffsetWords * sizeof(std::uint32_t)
+			+ Index * KMaterialCustomDataVec4Count * sizeof(FVec4);
+		FVec4 Actual{};
+		EXPECT(Rhi->ReadbackBuffer(Mat->GetMaterialParamSSBO(0),
+			std::as_writable_bytes(std::span(&Actual, 1)), Offset));
+		EXPECT(Actual == Expected);
+		EXPECT(Rhi->SubmitBatches(0, {}));
+		EXPECT(Mat->TryFlushDirtyParameters(0) == EMaterialFlushResult::Ready);
+		EXPECT(Rhi->WaitIdle());
+		Mat->Shutdown();
+		EXPECT(Rhi->GetValidationErrorCount() == 0);
+		Rhi->ShutdownDevice();
+		return 0;
+	}
+};
+#else
 
 // ── Decoupled RDG::IVertexFactory (zero GLSL) ───────────────────────────────────────────────
 
@@ -615,12 +673,12 @@ public:
 // ── Test Engine Host ────────────────────────────────────────────────────────────────────────
 
 void WaitUntilPermutationReady(IMaterialService& Mat, FMaterialInstanceHandle Inst,
-	std::string_view Vf, std::string_view Pass, std::size_t Slot)
+	std::string_view Vf, std::string_view Pass)
 {
 	const auto Deadline = std::chrono::steady_clock::now() + 10s;
 	while (!Mat.IsPermutationReady(Inst, Vf, Pass))
 	{
-		Mat.PumpAsyncCompilations(Slot);
+		Mat.PumpAsyncCompilations();
 		if (std::chrono::steady_clock::now() > Deadline)
 		{
 			throw std::runtime_error("Timed out waiting for material permutation compilation");
@@ -935,7 +993,7 @@ protected:
 			RhiInit.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
 			EXPECT(Rhi->Initialize(std::move(RhiInit)));
 			EXPECT(Rhi->IsInitialized());
-			EXPECT(Rdg->Initialize(WorkerPool(), Rhi->GetFramesInFlight()));
+			EXPECT(Rdg->Initialize(WorkerPool()));
 
 			FMaterialServiceConfig GpuCfg{};
 			GpuCfg.InitialMaxInstances   = 32;
@@ -946,6 +1004,15 @@ protected:
 			GpuCfg.bRecordPsoRecipes     = true;
 			EXPECT(Mat->Initialize(GpuCfg));
 			EXPECT(Mat->IsGpuReady());
+			EXPECT(Mat->TryFlushDirtyParameters(Rhi->GetFramesInFlight()) == EMaterialFlushResult::Failed);
+			EXPECT(!Mat->GetMaterialParamSSBO(Rhi->GetFramesInFlight()).IsValid());
+			EXPECT(Rhi->BeginFrameSlot(1) && Rhi->SubmitBatches(1, {}));
+			EXPECT(Mat->TryFlushDirtyParameters(1) == EMaterialFlushResult::SlotBusy);
+			EXPECT(Rhi->BeginFrameSlot(1));
+			EXPECT(Mat->TryFlushDirtyParameters(1) == EMaterialFlushResult::Ready);
+			EXPECT(Rhi->SubmitBatches(1, {}));
+			EXPECT(Mat->TryFlushDirtyParameters(1) == EMaterialFlushResult::Ready); // clean, no wait
+			EXPECT(Rhi->WaitIdle());
 			EXPECT(Mat->IsPsoRecordingEnabled());
 			EXPECT(Mat->GetDefaultWhiteTexture().IsValid());
 			EXPECT(Mat->GetDefaultBlackTexture().IsValid());
@@ -1076,10 +1143,10 @@ protected:
 			EXPECT(SurfInst.IsValid());
 
 			// Wait for async compilation of all 4 permutations (1 Sprite2D + 3 Surface3D passes).
-			WaitUntilPermutationReady(*Mat, SpriteInst, "Sprite2D", "Sprite2D.Main", 0u);
-			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Forward3D.Main", 0u);
-			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Deferred3D.GBuffer", 0u);
-			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Compute.Shade", 0u);
+			WaitUntilPermutationReady(*Mat, SpriteInst, "Sprite2D", "Sprite2D.Main");
+			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Forward3D.Main");
+			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Deferred3D.GBuffer");
+			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Compute.Shade");
 
 			// Verify pruning: SpriteMat must NOT produce a Forward3D PSO; Translucent must NOT produce GBuffer.
 			{
@@ -1124,8 +1191,7 @@ protected:
 			auto RenderAllFourPipelines = [&](FMaterialInstanceHandle ActiveSurfInst)
 			{
 				const std::size_t Slot = static_cast<std::size_t>(FrameCounter % Rhi->GetFramesInFlight());
-				Mat->PumpAsyncCompilations(Slot);
-				Mat->FlushDirtyParameters(Slot);
+				Mat->PumpAsyncCompilations();
 				SyncGlobalsUbo();
 
 				const FRHIBufferHandle MatSsbo = Mat->GetMaterialParamSSBO(Slot);
@@ -1166,10 +1232,11 @@ protected:
 				const FRHITextureHandle DefWhite = Mat->GetDefaultWhiteTexture();
 				const bool              bBindlessDev = Rhi->GetCapabilities().bBindless;
 
-				const FFrameAdvance Adv = TaskSystem().Advance(FrameCounter++);
+				(void)TaskSystem().Advance(FrameCounter++);
 				{
-					FRDGFrame Graph = Rdg->BeginFrame(TaskSystem(), Adv);
-					EXPECT(Graph.IsValid());
+					FRDGFrame Graph = Rdg->BeginFrame(TaskSystem());
+					EXPECT(Graph.IsValid() && Graph->WaitForSlot());
+					EXPECT(Mat->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready);
 
 					FRHITextureDesc ColorRtDesc{};
 					ColorRtDesc.Width  = 32;
@@ -1386,9 +1453,9 @@ protected:
 			BoostDesc.Bools          = { { "BoostMode", true } };
 			FMaterialInstanceHandle BoostInst = Mat->CreateInstance(BoostDesc);
 			EXPECT(BoostInst.IsValid());
-			WaitUntilPermutationReady(*Mat, BoostInst, "Mesh3D", "Forward3D.Main", 0u);
-			WaitUntilPermutationReady(*Mat, BoostInst, "Mesh3D", "Deferred3D.GBuffer", 0u);
-			WaitUntilPermutationReady(*Mat, BoostInst, "Mesh3D", "Compute.Shade", 0u);
+			WaitUntilPermutationReady(*Mat, BoostInst, "Mesh3D", "Forward3D.Main");
+			WaitUntilPermutationReady(*Mat, BoostInst, "Mesh3D", "Deferred3D.GBuffer");
+			WaitUntilPermutationReady(*Mat, BoostInst, "Mesh3D", "Compute.Shade");
 			EXPECT(Mat->GetStats().ShaderCompileCount > CompilesBeforeEdit);
 
 			RenderAllFourPipelines(BoostInst);
@@ -1403,9 +1470,9 @@ protected:
 			TierDesc.Ints           = { { "QualityTier", 2 } };
 			FMaterialInstanceHandle TierInst = Mat->CreateInstance(TierDesc);
 			EXPECT(TierInst.IsValid());
-			WaitUntilPermutationReady(*Mat, TierInst, "Mesh3D", "Forward3D.Main", 0u);
-			WaitUntilPermutationReady(*Mat, TierInst, "Mesh3D", "Deferred3D.GBuffer", 0u);
-			WaitUntilPermutationReady(*Mat, TierInst, "Mesh3D", "Compute.Shade", 0u);
+			WaitUntilPermutationReady(*Mat, TierInst, "Mesh3D", "Forward3D.Main");
+			WaitUntilPermutationReady(*Mat, TierInst, "Mesh3D", "Deferred3D.GBuffer");
+			WaitUntilPermutationReady(*Mat, TierInst, "Mesh3D", "Compute.Shade");
 			EXPECT(Mat->GetStats().ShaderCompileCount > CompilesBeforeTier);
 
 			RenderAllFourPipelines(TierInst);
@@ -1432,9 +1499,9 @@ protected:
 				SurfInst, "Mesh3D", "Forward3D.Main", FwdTarget);
 			EXPECT(PsoDuringHotReload == PsoBeforeHotReload);
 
-			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Forward3D.Main", 0u);
-			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Deferred3D.GBuffer", 0u);
-			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Compute.Shade", 0u);
+			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Forward3D.Main");
+			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Deferred3D.GBuffer");
+			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Compute.Shade");
 
 			RenderAllFourPipelines(SurfInst);
 			const auto PxAfterReload = ReadCenterPixel(RtForward);
@@ -1508,7 +1575,7 @@ protected:
 				while (!Prog.IsFinished())
 				{
 					EXPECT(std::chrono::steady_clock::now() < Deadline);
-					Mat->PumpAsyncCompilations(0u);
+					Mat->PumpAsyncCompilations();
 					Prog = Mat->GetPrewarmProgress();
 					if (!Prog.IsFinished())
 					{
@@ -1557,7 +1624,7 @@ protected:
 				while (!Mat->IsGraphicsPipelineReady(ReloadSurfInst, "Mesh3D", "Forward3D.Main", UnrecordedTarget))
 				{
 					EXPECT(std::chrono::steady_clock::now() < Deadline);
-					Mat->PumpAsyncCompilations(0u);
+					Mat->PumpAsyncCompilations();
 					std::this_thread::sleep_for(2ms);
 				}
 			}
@@ -1610,10 +1677,9 @@ protected:
 			EXPECT(!Rhi->GetCapabilities().bNativeRenderingScopes);
 			EXPECT(!Rhi->GetCapabilities().bFineGrainedBarriers);
 			EXPECT(!Rhi->GetCapabilities().bBindless);
-			EXPECT(Rdg->Initialize(WorkerPool(), 2));
+			EXPECT(Rdg->Initialize(WorkerPool()));
 
 			FMaterialServiceConfig MatCfg{};
-			MatCfg.FramesInFlight        = 2;
 			MatCfg.bEnableAsyncCompile   = true;
 			MatCfg.bEnableAsyncPsoCreate = false;
 			MatCfg.DdcVirtualDirectory   = "/mem/mat_ddc_fallback";
@@ -1654,7 +1720,7 @@ protected:
 			const FMaterialInstanceHandle InstH = Mat->CreateInstance(InstDesc);
 			EXPECT(InstH.IsValid());
 
-			WaitUntilPermutationReady(*Mat, InstH, "Sprite2D", "Sprite2D.Main", 0u);
+			WaitUntilPermutationReady(*Mat, InstH, "Sprite2D", "Sprite2D.Main");
 
 			const FMaterialGlobalConstants G = Mat->GetGlobalConstants();
 			EXPECT(Rhi->UploadBuffer(GlobalsUbo, std::as_bytes(std::span(&G, 1u)), 0u));
@@ -1677,18 +1743,18 @@ protected:
 			const FRHITextureHandle Rt = Rhi->CreateTexture(RtDesc);
 			EXPECT(Rt.IsValid());
 
-			const FFrameAdvance Adv  = TaskSystem().Advance(100);
-			const std::size_t   Slot = Adv.Slot % 2u;
-			Mat->PumpAsyncCompilations(Slot);
-			Mat->FlushDirtyParameters(Slot);
-			const FRHIBufferHandle ParamSsbo = Mat->GetMaterialParamSSBO(Slot);
+			(void)TaskSystem().Advance(100);
+			Mat->PumpAsyncCompilations();
 			const FTestMaterialPush Push{ Mat->GetInstanceIndex(InstH), {} };
 			const FRHITextureHandle DefWhite = Mat->GetDefaultWhiteTexture();
-			EXPECT(ParamSsbo.IsValid());
 
 			{
-				FRDGFrame Graph = Rdg->BeginFrame(TaskSystem(), Adv);
-				EXPECT(Graph);
+				FRDGFrame Graph = Rdg->BeginFrame(TaskSystem());
+				EXPECT(Graph && Graph->WaitForSlot());
+				const auto Slot = Graph->GetFrameSlot();
+				const FRHIBufferHandle ParamSsbo = Mat->GetMaterialParamSSBO(Slot);
+				EXPECT(ParamSsbo.IsValid());
+				EXPECT(Mat->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready);
 				FRDGTextureHandle Target = Graph->ImportExternalTexture("FallbackMatRT", Rt, RtDesc,
 					ERHITextureState::Undefined);
 				EXPECT(Graph->AddPass("Material.Fallback2D",
@@ -1749,6 +1815,8 @@ protected:
 		return 0;
 	}
 };
+
+#endif
 
 } // namespace
 

@@ -42,12 +42,14 @@ constexpr std::uint32_t KStorageDescriptorsPerPool  = 1024;
 
 FVulkanCommandList::FVulkanCommandList(FVulkanContext& InContext, FVulkanResourceManager& InResources,
 	FWorkerCommandBucket& InBucket,
-	VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle, bool bInComputeOnlyQueue)
+	VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle, bool bInComputeOnlyQueue,
+	std::atomic<bool>* InFailedStandalone)
 	: Context(InContext)
 	, Resources(InResources)
 	, Bucket(InBucket)
 	, CommandBuffer(InCommandBuffer)
 	, Handle(InHandle)
+	, FailedStandalone(InFailedStandalone)
 	, bComputeOnlyQueue(bInComputeOnlyQueue)
 {
 }
@@ -96,7 +98,7 @@ void FVulkanCommandList::Begin()
 	ResetPendingBindings();
 }
 
-void FVulkanCommandList::ResetPendingBindings()
+void FVulkanCommandList::ResetPendingBindings() noexcept
 {
 	bDescriptorsDirty = false;
 	for (FPendingUniform& Pending : PendingUniforms)
@@ -121,12 +123,15 @@ void FVulkanCommandList::End()
 {
 	if (!bRecording)
 	{
-		return Fail(ERHIRecordingError::InvalidState);
+		Fail(ERHIRecordingError::InvalidState);
+		FinalizeFailure();
+		return;
 	}
 
 	if (RecordingError != ERHIRecordingError::None)
 	{
 		bRecording = false;
+		FinalizeFailure();
 		return;
 	}
 	if (bRendering)
@@ -140,6 +145,7 @@ void FVulkanCommandList::End()
 	}
 	bEnded = RecordingError == ERHIRecordingError::None;
 	bRecording = false;
+	if (!bEnded) { FinalizeFailure(); }
 }
 
 void FVulkanCommandList::TransitionTexture(FRHITextureHandle Texture, ERHITextureState OldState,
@@ -160,7 +166,8 @@ void FVulkanCommandList::TransitionTexture(FRHITextureHandle Texture, ERHITextur
 		|| NewState == ERHITextureState::Undefined) return Fail();
 	RecordImageBarrier(CommandBuffer, Resolved.Image, Resolved.Aspect, OldState, NewState,
 		0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS, bComputeOnlyQueue,
-		&Context.DynamicFunctions());
+		&Context.DynamicFunctions(), Resolved.bExternalSwapchain && OldState == ERHITextureState::Undefined
+			? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : 0);
 }
 
 void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
@@ -400,14 +407,14 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 			ClearValues[ClearCount++]      = DepthAttachment.clearValue;
 		}
 
-		const VkRenderPass RP = Resources.GetOrCreateRenderPass(RPKey);
+		const VkRenderPass RP = Resources.Owner.GetOrCreateRenderPass(RPKey);
 		if (RP == VK_NULL_HANDLE)
 		{
 			MAHO_LOG_ERROR("RHI.CommandList", "BeginRendering fallback failed to obtain VkRenderPass");
 			return Fail(ERHIRecordingError::BackendFailure);
 		}
 		FBKey.RenderPass = RP;
-		const VkFramebuffer FB = Resources.GetOrCreateFramebuffer(FBKey);
+		const VkFramebuffer FB = Resources.Owner.GetOrCreateFramebuffer(FBKey);
 		if (FB == VK_NULL_HANDLE)
 		{
 			MAHO_LOG_ERROR("RHI.CommandList", "BeginRendering fallback failed to obtain VkFramebuffer");
@@ -513,7 +520,7 @@ void FVulkanCommandList::BindPipeline(FRHIPipelineHandle Pipeline)
 	vkCmdBindPipeline(CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, BoundPipeline.Pipeline);
 	if (BoundPipeline.bUseBindlessSet1)
 	{
-		const VkDescriptorSet BindlessSet = Resources.GetBindlessDescriptorSet();
+		const VkDescriptorSet BindlessSet = Resources.Owner.GetBindlessDescriptorSet();
 		if (BindlessSet == VK_NULL_HANDLE) return Fail(ERHIRecordingError::BackendFailure);
 		vkCmdBindDescriptorSets(CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
 			BoundPipeline.Layout, 1, 1, &BindlessSet, 0, nullptr);
@@ -543,7 +550,7 @@ void FVulkanCommandList::BindComputePipeline(FRHIComputePipelineHandle Pipeline)
 	vkCmdBindPipeline(CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, BoundPipeline.Pipeline);
 	if (BoundPipeline.bUseBindlessSet1)
 	{
-		const VkDescriptorSet BindlessSet = Resources.GetBindlessDescriptorSet();
+		const VkDescriptorSet BindlessSet = Resources.Owner.GetBindlessDescriptorSet();
 		if (BindlessSet == VK_NULL_HANDLE) return Fail(ERHIRecordingError::BackendFailure);
 		vkCmdBindDescriptorSets(CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
 			BoundPipeline.Layout, 1, 1, &BindlessSet, 0, nullptr);
@@ -653,7 +660,7 @@ void FVulkanCommandList::BindSampledTexture(std::uint32_t Binding, FRHITextureHa
 	}
 
 	PendingSampledTextures[Binding].Texture = Resolved;
-	PendingSampledTextures[Binding].Sampler = Resources.GetSampler(Sampler);
+	PendingSampledTextures[Binding].Sampler = Resources.Owner.GetSampler(Sampler);
 	if (PendingSampledTextures[Binding].Sampler == VK_NULL_HANDLE)
 		return Fail(ERHIRecordingError::Unsupported);
 	PendingSampledTextures[Binding].bBound  = true;
@@ -1836,6 +1843,24 @@ void FVulkanCommandListManager::Shutdown()
 	WorkerSlots     = 0;
 }
 
+void FVulkanCommandListManager::ReleaseSlotReferences(std::size_t Slot) noexcept
+{
+	if (Slot >= FramesInFlight) { return; }
+	const auto Release = [](FWorkerCommandBucket& Bucket)
+	{
+		for (std::size_t I = 0; I < Bucket.NextFreeIndex; ++I)
+		{
+			Bucket.Lists[I]->ReleaseReferences();
+		}
+	};
+	for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
+	{
+		const auto Index = Slot * WorkerSlots + Worker;
+		Release(Buckets[Index]);
+		if (Index < AsyncSlotBuckets.size()) { Release(AsyncSlotBuckets[Index]); }
+	}
+}
+
 VkResult FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
 {
 	if (Context == nullptr || Slot >= FramesInFlight)
@@ -1843,11 +1868,8 @@ VkResult FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
-	++SlotGenerations[Slot];
-	if (SlotGenerations[Slot] == 0)
-	{
-		SlotGenerations[Slot] = 1; // 0 means "invalid handle".
-	}
+	ReleaseSlotReferences(Slot);
+	SlotGenerations[Slot] = NextGeneration();
 
 	const VkDevice Device = Context->GetDevice();
 
@@ -1876,11 +1898,7 @@ VkResult FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
 
 	if (Slot < AsyncSlotGenerations.size())
 	{
-		++AsyncSlotGenerations[Slot];
-		if (AsyncSlotGenerations[Slot] == 0)
-		{
-			AsyncSlotGenerations[Slot] = 1;
-		}
+		AsyncSlotGenerations[Slot] = SlotGenerations[Slot];
 		for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
 		{
 			FWorkerCommandBucket& AsyncSlot = AsyncSlotBuckets[Slot * WorkerSlots + Worker];
@@ -1950,8 +1968,16 @@ IRHICommandList* FVulkanCommandListManager::Acquire(std::size_t Slot,
 			| static_cast<std::uint32_t>(LocalIndex);
 		const FRHICommandListHandle Handle{ EncodedIndex, SlotGenerations[Slot] };
 
-		Bucket.Lists.push_back(std::make_unique<FVulkanCommandList>(*Context, *Resources,
-			Bucket, CommandBuffer, Handle));
+		try
+		{
+			Bucket.Lists.push_back(std::make_unique<FVulkanCommandList>(*Context, *Resources,
+				Bucket, CommandBuffer, Handle));
+		}
+		catch (...)
+		{
+			vkFreeCommandBuffers(Context->GetDevice(), Bucket.CommandPool, 1, &CommandBuffer);
+			return nullptr;
+		}
 	}
 
 	FVulkanCommandList& Acquired = *Bucket.Lists[Bucket.NextFreeIndex++];
@@ -2041,7 +2067,7 @@ bool FVulkanCommandListManager::InitializeAsync()
 	{
 		return false;
 	}
-	if (AsyncBucket.CommandPool != VK_NULL_HANDLE)
+	if (!AsyncSlotBuckets.empty())
 	{
 		return true; // idempotent: the pool is created once for the device's lifetime
 	}
@@ -2052,26 +2078,18 @@ bool FVulkanCommandListManager::InitializeAsync()
 		return false;
 	}
 
-	// THE family decision of this whole feature: the pool is created for the COMPUTE family, because a
-	// command buffer is only submittable to a queue of its own pool's family. On the fallback path
-	// (`bHasDedicatedAsyncComputeQueue == false`) that family IS the graphics one, so nothing changes.
+	// Standalone submission is independent of frame batch support.
+	try { FreeStandalone.reserve(KLocalMask + 1u); }
+	catch (...) { return false; }
+	FailedStandalone.store(false, std::memory_order_relaxed);
+	if (!Context->Capabilities().bSupportsAsyncComputeBatches) { return true; }
+
 	VkCommandPoolCreateInfo PoolInfo{};
 	PoolInfo.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 	PoolInfo.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	PoolInfo.queueFamilyIndex = Context->GetComputeFamily();
-	if (vkCreateCommandPool(Device, &PoolInfo, nullptr, &AsyncBucket.CommandPool) != VK_SUCCESS)
-	{
-		AsyncBucket.CommandPool = VK_NULL_HANDLE;
-		MAHO_LOG_ERROR("RHI.CommandList", "async-compute vkCreateCommandPool(family {}) failed",
-			Context->GetComputeFamily());
-		return false;
-	}
-
-	AsyncGeneration = 1; // 0 is reserved for "invalid handle"
-	AsyncBucket.NextFreeIndex = 0;
-
 	AsyncSlotBuckets.resize(FramesInFlight * WorkerSlots);
-	AsyncSlotGenerations.assign(FramesInFlight, 1u);
+	AsyncSlotGenerations.assign(FramesInFlight, 0u);
 	for (std::size_t Slot = 0; Slot < FramesInFlight; ++Slot)
 	{
 		for (std::size_t Worker = 0; Worker < WorkerSlots; ++Worker)
@@ -2128,54 +2146,114 @@ void FVulkanCommandListManager::ShutdownAsync()
 		{
 			DestroyBucket(Bucket);
 		}
-		DestroyBucket(AsyncBucket);
+		for (auto& Bucket : Standalone) { DestroyBucket(*Bucket); }
 	}
 	AsyncSlotBuckets.clear();
 	AsyncSlotGenerations.clear();
-	AsyncBucket = FWorkerCommandBucket{};
-	AsyncGeneration = 0;
+	Standalone.clear();
+	FreeStandalone.clear();
+}
+
+bool FVulkanCommandListManager::DiscardAsync(FRHICommandListHandle Handle) noexcept
+{
+	const auto Index = Handle.Index & KLocalMask;
+	if (Index >= Standalone.size()) { return false; }
+	const auto& Bucket = *Standalone[Index];
+	const auto& List = *Bucket.Lists.front();
+	// The full handle comparison includes the standalone tag, worker and generation.
+	// Reserve marks a list consumed even while submission preflight is in progress.
+	if (!Bucket.NextFreeIndex || List.GetHandle() != Handle || List.bConsumed) { return false; }
+	CompleteAsync(Handle);
+	return true;
+}
+
+void FVulkanCommandListManager::CompleteAsync(FRHICommandListHandle Handle) noexcept
+{
+	const auto Index = Handle.Index & KLocalMask;
+	if (Index >= Standalone.size()) { return; }
+	auto& Bucket = *Standalone[Index];
+	auto& List = *Bucket.Lists.front();
+	if (!Bucket.NextFreeIndex || List.GetHandle() != Handle) { return; }
+
+	// Reset the native pool at the next acquisition. A discarded recording has
+	// never been submitted, so no fence, End or device wait is needed here.
+	List.ReleaseReferences();
+	List.bFailedStandalone.store(false, std::memory_order_relaxed);
+	List.bConsumed = true;
+	List.bRecording = List.bRendering = List.bEnded = false;
+	Bucket.NextFreeIndex = 0;
+	FreeStandalone.push_back(Index); // reserved through the full encoded limit
 }
 
 IRHICommandList* FVulkanCommandListManager::AcquireAsync()
 {
-	if (Context == nullptr || AsyncBucket.CommandPool == VK_NULL_HANDLE || AsyncGeneration == 0)
+	if (!Context || !Resources) { return nullptr; }
+	if (FailedStandalone.exchange(false, std::memory_order_acquire))
 	{
-		return nullptr;
+		// Only failed recording needs a search. Normal completion is O(1).
+		for (auto& Bucket : Standalone)
+		{
+			auto& Cmd = *Bucket->Lists.front();
+			if (Cmd.bFailedStandalone.exchange(false, std::memory_order_acquire))
+			{
+				CompleteAsync(Cmd.GetHandle());
+			}
+		}
 	}
 
-	if (AsyncBucket.NextFreeIndex >= AsyncBucket.Lists.size())
+	const auto Device = Context->GetDevice();
+	const bool Reuse = !FreeStandalone.empty();
+	const auto Index = Reuse ? FreeStandalone.back() : static_cast<std::uint32_t>(Standalone.size());
+	if (Index > KLocalMask) { return nullptr; }
+	const FRHICommandListHandle Handle{(KAsyncSlotSentinel << KSlotShift) | Index, NextGeneration()};
+	if (!Reuse)
 	{
-		const std::size_t LocalIndex = AsyncBucket.Lists.size();
-		if (LocalIndex > KLocalMask)
+		std::unique_ptr<FWorkerCommandBucket> Bucket;
+		try { Bucket = std::make_unique<FWorkerCommandBucket>(); }
+		catch (...) { return nullptr; }
+		VkCommandPoolCreateInfo Pool{};
+		Pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+		Pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+		Pool.queueFamilyIndex = Context->GetComputeFamily();
+		if (vkCreateCommandPool(Device, &Pool, nullptr, &Bucket->CommandPool) != VK_SUCCESS) { return nullptr; }
+		VkCommandBufferAllocateInfo Info{};
+		Info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		Info.commandPool = Bucket->CommandPool;
+		Info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		Info.commandBufferCount = 1;
+		VkCommandBuffer Native{};
+		if (vkAllocateCommandBuffers(Device, &Info, &Native) != VK_SUCCESS)
 		{
-			MAHO_LOG_ERROR("RHI.CommandList", "async bucket exceeded {} command lists", KLocalMask);
+			vkDestroyCommandPool(Device, Bucket->CommandPool, nullptr);
 			return nullptr;
 		}
-
-		VkCommandBufferAllocateInfo AllocateInfo{};
-		AllocateInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-		AllocateInfo.commandPool        = AsyncBucket.CommandPool;
-		AllocateInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-		AllocateInfo.commandBufferCount = 1;
-
-		VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
-		if (vkAllocateCommandBuffers(Context->GetDevice(), &AllocateInfo, &CommandBuffer) != VK_SUCCESS)
+		try
 		{
-			MAHO_LOG_ERROR("RHI.CommandList", "async vkAllocateCommandBuffers failed");
+			Bucket->Lists.push_back(std::make_unique<FVulkanCommandList>(*Context, *Resources,
+				*Bucket, Native, Handle, Context->HasDedicatedComputeQueue(), &FailedStandalone));
+			Standalone.push_back(std::move(Bucket));
+		}
+		catch (...)
+		{
+			vkDestroyCommandPool(Device, Info.commandPool, nullptr);
 			return nullptr;
 		}
-
-		const std::uint32_t EncodedIndex = (KAsyncSlotSentinel << KSlotShift)
-			| static_cast<std::uint32_t>(LocalIndex);
-		const FRHICommandListHandle Handle{ EncodedIndex, AsyncGeneration };
-
-		AsyncBucket.Lists.push_back(std::make_unique<FVulkanCommandList>(*Context, *Resources,
-			AsyncBucket, CommandBuffer, Handle, Context->HasDedicatedComputeQueue()));
 	}
-
-	FVulkanCommandList& Acquired = *AsyncBucket.Lists[AsyncBucket.NextFreeIndex++];
-	Acquired.RefreshGeneration(AsyncGeneration);
-	return &Acquired;
+	else
+	{
+		auto& Bucket = *Standalone[Index];
+		if (!Context->CheckExecution(vkResetCommandPool(Device, Bucket.CommandPool, 0))) { return nullptr; }
+		if (Bucket.DescriptorPool &&
+			!Context->CheckExecution(vkResetDescriptorPool(Device, Bucket.DescriptorPool, 0))) { return nullptr; }
+		for (auto Pool : Bucket.RetiredPools) { vkDestroyDescriptorPool(Device, Pool, nullptr); }
+		Bucket.RetiredPools.clear();
+		FreeStandalone.pop_back();
+	}
+	auto& Bucket = *Standalone[Index];
+	Bucket.NextFreeIndex = 1;
+	auto& List = *Bucket.Lists.front();
+	List.RefreshGeneration(Handle.Generation);
+	return &List;
 }
 
 IRHICommandList* FVulkanCommandListManager::AcquireAsyncForWorker(std::size_t Slot,
@@ -2223,43 +2301,21 @@ IRHICommandList* FVulkanCommandListManager::AcquireAsyncForWorker(std::size_t Sl
 			| static_cast<std::uint32_t>(LocalIndex);
 		const FRHICommandListHandle Handle{ EncodedIndex, Gen };
 
-		Bucket.Lists.push_back(std::make_unique<FVulkanCommandList>(*Context, *Resources,
-			Bucket, CommandBuffer, Handle, Context->HasDedicatedComputeQueue()));
+		try
+		{
+			Bucket.Lists.push_back(std::make_unique<FVulkanCommandList>(*Context, *Resources,
+				Bucket, CommandBuffer, Handle, Context->HasDedicatedComputeQueue()));
+		}
+		catch (...)
+		{
+			vkFreeCommandBuffers(Context->GetDevice(), Bucket.CommandPool, 1, &CommandBuffer);
+			return nullptr;
+		}
 	}
 
 	FVulkanCommandList& Acquired = *Bucket.Lists[Bucket.NextFreeIndex++];
 	Acquired.RefreshGeneration(Gen);
 	return &Acquired;
-}
-
-VkResult FVulkanCommandListManager::ResetAsyncPool()
-{
-	if (Context == nullptr || AsyncBucket.CommandPool == VK_NULL_HANDLE)
-	{
-		return VK_ERROR_INITIALIZATION_FAILED;
-	}
-	const VkDevice Device = Context->GetDevice();
-	if (const VkResult Result = vkResetCommandPool(Device, AsyncBucket.CommandPool, 0); Result != VK_SUCCESS)	{		return Result;	}
-	if (AsyncBucket.DescriptorPool != VK_NULL_HANDLE)
-	{
-		if (const VkResult Result = vkResetDescriptorPool(Device, AsyncBucket.DescriptorPool, 0); Result != VK_SUCCESS)		{			return Result;		}
-	}
-	for (VkDescriptorPool Pool : AsyncBucket.RetiredPools)
-	{
-		if (Pool != VK_NULL_HANDLE)
-		{
-			vkDestroyDescriptorPool(Device, Pool, nullptr);
-		}
-	}
-	AsyncBucket.RetiredPools.clear();
-	AsyncBucket.NextFreeIndex = 0;
-
-	++AsyncGeneration;
-	if (AsyncGeneration == 0)
-	{
-		AsyncGeneration = 1;
-	}
-	return VK_SUCCESS;
 }
 
 bool FVulkanCommandListManager::ResolveAsync(FRHICommandListHandle Handle,
@@ -2277,12 +2333,10 @@ bool FVulkanCommandListManager::ResolveAsync(FRHICommandListHandle Handle,
 
 	if (EncodedSlot == KAsyncSlotSentinel)
 	{
-		if (ExpectedSlot != SIZE_MAX || EncodedWorker != 0 || AsyncGeneration == 0 || Handle.Generation != AsyncGeneration
-			|| LocalIndex >= AsyncBucket.NextFreeIndex)
-		{
-			return false;
-		}
-		OutCommandBuffer = Submission.Reserve(*AsyncBucket.Lists[LocalIndex]);
+		if (ExpectedSlot != SIZE_MAX || EncodedWorker != 0 || LocalIndex >= Standalone.size()) { return false; }
+		const auto& Bucket = *Standalone[LocalIndex];
+		if (!Bucket.NextFreeIndex || Bucket.Lists.front()->GetHandle() != Handle) { return false; }
+		OutCommandBuffer = Submission.Reserve(*Bucket.Lists.front());
 		return OutCommandBuffer != VK_NULL_HANDLE;
 	}
 

@@ -23,11 +23,13 @@
 #include <RenderFramework/RenderFramework.h>
 #include <Runtime/EngineBase.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <memory>
 #include <semaphore>
+#include <span>
 #include <stdexcept>
 #include <cstddef>
 #include <cstdint>
@@ -75,7 +77,6 @@ struct Maho::TRenderTraits<EMyRenderProfile::StylizedToon>
     static constexpr ERHISampleCount SampleCount               = ERHISampleCount::Count4;
     static constexpr bool            bUseGpuTimings            = true;
     static constexpr bool            bRequireBindless          = false;
-    static constexpr bool            bRequireTimelineSemaphore = false;
     static constexpr bool            bRequireAsyncCompute      = false;
     static constexpr bool            bRequireMultiDrawIndirect = false;
     static constexpr bool            bRequireMeshShaders       = false;
@@ -103,7 +104,6 @@ struct Maho::TRenderTraits<EMyRenderProfile::ImpossibleHardReq>
     static constexpr ERHISampleCount SampleCount               = ERHISampleCount::Count8;
     static constexpr bool            bUseGpuTimings            = false;
     static constexpr bool            bRequireBindless          = true;
-    static constexpr bool            bRequireTimelineSemaphore = true;
     static constexpr bool            bRequireAsyncCompute      = true;
     static constexpr bool            bRequireMultiDrawIndirect = true;
     static constexpr bool            bRequireMeshShaders       = true;
@@ -198,6 +198,8 @@ public:
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
         ++RecordCount;
+        LastFrame = Ctx.FrameNumber;
+        LastSlot = Ctx.Slot;
         if (bForceAbort)
         {
             Ctx.RequestAbort();
@@ -261,6 +263,8 @@ public:
     std::atomic<unsigned> Consumed{0};
     std::uint32_t ResizeCount            = 0;
     std::uint32_t RecordCount            = 0;
+    std::uint64_t LastFrame              = 0;
+    std::size_t   LastSlot               = 0;
 
 private:
     std::vector<std::string>& Log;
@@ -309,13 +313,14 @@ bool TestPureCapabilityNegotiation()
     FRHICapabilities LowEnd{};
     LowEnd.SupportedSampleCountsMask      = 1u | 2u;
     LowEnd.bSupportsDirectSwapchainRender = true;
-    LowEnd.bPreferTileBasedRendering      = true;
+    LowEnd.bSupportsLazilyAllocatedMemory = true;
 
     // DesktopDeferred only *prefers* Bindless & AsyncCompute -> MUST succeed & gracefully fall back!
     const FResolvedRenderCaps DesktopOnLow = ResolveRenderCaps<TRenderTraits<ERenderProfile::DesktopDeferred>>(LowEnd, true);
     CHECK(DesktopOnLow.bHardwareSatisfiesRequirements);
     CHECK(!DesktopOnLow.bBindlessActive);
     CHECK(!DesktopOnLow.bAsyncComputeActive);
+    CHECK(!DesktopOnLow.Raw.bSupportsAsyncComputeBatches && DesktopOnLow.FailureReason.empty());
     CHECK(!DesktopOnLow.bMultiDrawIndirectActive);
     CHECK(DesktopOnLow.ColorFormat == ERHIFormat::R16G16B16A16_SFloat);
     CHECK(DesktopOnLow.bReverseZ);
@@ -331,17 +336,40 @@ bool TestPureCapabilityNegotiation()
     CHECK(ToonOnLow.bHardwareSatisfiesRequirements);
     CHECK(ToonOnLow.EffectiveSampleCount == ERHISampleCount::Count2);
 
-    // ImpossibleHardReq requires Bindless + Timeline + AsyncCompute + MDI + Mesh + RT -> MUST fail with diagnostics!
+    // A hard requirement alone must fail on a graphics-only device, even with preference disabled.
+    using FDesktop = TRenderTraits<ERenderProfile::DesktopDeferred>;
+    auto Strict = FRenderDeviceProfile::FromTraits<FDesktop>();
+    Strict.bRequireAsyncCompute = true;
+    Strict.bPreferAsyncCompute = false;
+    const auto Unsupported = ResolveRenderCaps<FDesktop>(LowEnd, false, Strict);
+    CHECK(!Unsupported.bHardwareSatisfiesRequirements && !Unsupported.bAsyncComputeActive);
+    CHECK(Unsupported.FailureReason.find("AsyncComputeBatches") != std::string::npos);
+    auto Capable = LowEnd;
+    Capable.bSupportsAsyncComputeBatches = true;
+    const auto Supported = ResolveRenderCaps<FDesktop>(Capable, false, Strict);
+    CHECK(Supported.bHardwareSatisfiesRequirements && Supported.bAsyncComputeActive);
+    CHECK(Supported.FailureReason.empty());
+
+    // Multiple missing requirements must each have a diagnostic.
     const FResolvedRenderCaps Failed = ResolveRenderCaps<TRenderTraits<EMyRenderProfile::ImpossibleHardReq>>(LowEnd, false);
     CHECK(!Failed.bHardwareSatisfiesRequirements);
     CHECK(!Failed.FailureReason.empty());
     CHECK(Failed.FailureReason.find("RayTracing") != std::string::npos);
     CHECK(Failed.FailureReason.find("Bindless") != std::string::npos);
+    CHECK(Failed.FailureReason.find("AsyncComputeBatches") != std::string::npos);
     return true;
 }
 
 bool TestRequiredFeatureRollbackAndRecovery(const FWorkerPool& Pool)
 {
+    {
+        TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
+        FRenderFrameworkDesc ZeroDepth{};
+        ZeroDepth.DeviceProfile.FramesInFlight = 0;
+        CHECK(!Renderer.Initialize(Pool, std::move(ZeroDepth)));
+        CHECK(Renderer.GetLastError().find("FramesInFlight") != std::string_view::npos);
+        CHECK(!Renderer.GetRHI() && !Renderer.GetRDG());
+    }
     std::vector<std::string> Log;
     {
         TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
@@ -389,10 +417,14 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
     FRenderFrameworkDesc RenderDesc{};
     RenderDesc.DebugName     = "StylizedToonRenderer";
     RenderDesc.InitialExtent = { 64u, 64u };
+    // Force a task slot and render slot mismatch on frame one.
+    RenderDesc.FramesInFlight = 1;
     CHECK(Renderer.Initialize(Pool, std::move(RenderDesc)));
     CHECK(Renderer.IsInitialized());
     CHECK(Renderer.GetRHI() != nullptr);
-    CHECK(Renderer.GetRDG() != nullptr);
+    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetFramesInFlight() == 1);
+    CHECK(Renderer.GetMaterial() && Renderer.GetMaterial()->GetMaterialParamSSBO(0).IsValid());
+    CHECK(!Renderer.GetMaterial()->GetMaterialParamSSBO(1).IsValid());
     CHECK(Renderer.GetMaterial() != nullptr && Renderer.GetMaterial()->IsInitialized());
     CHECK(Renderer.GetShaderCompiler() != nullptr);
     CHECK(Renderer.GetFeatureCount() == 2u);
@@ -402,27 +434,29 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
 
     // 3. Frame 1: Gameplay extracts FProjectRenderPacket -> RenderFramework executes RDG clear -> GPU readback!
     {
-        const FFrameAdvance Adv = Tasks.Advance(1);
+        Tasks.Advance(1);
+        CHECK(Tasks.Slot() != 0);
 
         FProjectRenderPacket FramePacket{};
         FGameplayFrameParams GpParams{};
-        GpParams.FrameNumber   = Adv.Frame;
+        GpParams.FrameNumber   = Tasks.Frame();
         GpParams.DeltaTime     = 1.0 / 60.0;
         GpParams.Tasks         = &Tasks;
         GpParams.UserFrameData = &FramePacket;
-        Gameplay.Tick(GpParams);
+        CHECK(Gameplay.Tick(GpParams) == EGameplayTickResult::Success);
 
         FRenderFrameParams RfParams{};
         RfParams.UserFrameData = &FramePacket;
-        CHECK(Renderer.RenderFrame(Tasks, Adv, RfParams));
+        CHECK(Renderer.RenderFrame(Tasks, RfParams));
         Tasks.Wait();
-        Renderer.GetRHI()->WaitIdle();
+        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
 
         CHECK(!OptSkip->bRecordCalled);
         CHECK(ClearFeat.RecordCount == 1u);
+        CHECK(ClearFeat.LastFrame == Tasks.Frame() && ClearFeat.LastSlot == 0);
         CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1u);
 
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("ToonOutRT", Adv.Slot);
+        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("ToonOutRT", ClearFeat.LastSlot);
         CHECK(OutTex.IsValid());
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
@@ -438,9 +472,9 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
 
     // 4. Frame 2: Feature-requested abort must cleanly abort FRDGFrame without corrupting RHI/RDG!
     {
-        const FFrameAdvance Adv = Tasks.Advance(2);
+        Tasks.Advance(2);
         ClearFeat.bForceAbort = true;
-        CHECK(!Renderer.RenderFrame(Tasks, Adv));
+        CHECK(!Renderer.RenderFrame(Tasks));
         CHECK(!Renderer.GetLastError().empty());
         ClearFeat.bForceAbort = false;
     }
@@ -449,13 +483,14 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
     {
         CHECK(Renderer.NotifyResize({ 96u, 48u }));
         CHECK(ClearFeat.ResizeCount == 1u);
-        const FFrameAdvance Adv = Tasks.Advance(3);
+        Tasks.Advance(3);
         FProjectRenderPacket FramePacket{ 0.50f, 0.25f, 0.75f };
         FRenderFrameParams RfParams{};
         RfParams.UserFrameData = &FramePacket;
-        CHECK(Renderer.RenderFrame(Tasks, Adv, RfParams));
+        CHECK(Renderer.RenderFrame(Tasks, RfParams));
         Tasks.Wait();
-        Renderer.GetRHI()->WaitIdle();
+        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+        CHECK(ClearFeat.LastFrame == Tasks.Frame() && ClearFeat.LastSlot == 0);
     }
 
     CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
@@ -482,8 +517,8 @@ bool TestBuiltinPresetsHeadlessBringup(FTaskSystem& Tasks, const FWorkerPool& Po
         CHECK(Canvas.GetMaterial() != nullptr);
         CHECK(Canvas.GetShaderCompiler() == nullptr); // Canvas2D prunes runtime ShaderCompiler!
         CHECK(Canvas.GetResolvedCaps().DepthFormat == ERHIFormat::Unknown);
-        const FFrameAdvance Adv = Tasks.Advance(10);
-        CHECK(Canvas.RenderFrame(Tasks, Adv));
+        Tasks.Advance(10);
+        CHECK(Canvas.RenderFrame(Tasks));
         Tasks.Wait();
         Canvas.Shutdown();
     }
@@ -495,8 +530,8 @@ bool TestBuiltinPresetsHeadlessBringup(FTaskSystem& Tasks, const FWorkerPool& Po
         CHECK(Deferred.Initialize(Pool, std::move(Desc)));
         CHECK(Deferred.GetResolvedCaps().ColorFormat == ERHIFormat::R16G16B16A16_SFloat);
         CHECK(Deferred.GetResolvedCaps().bReverseZ);
-        const FFrameAdvance Adv = Tasks.Advance(11);
-        CHECK(Deferred.RenderFrame(Tasks, Adv));
+        Tasks.Advance(11);
+        CHECK(Deferred.RenderFrame(Tasks));
         Tasks.Wait();
         Deferred.Shutdown();
     }
@@ -572,8 +607,7 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     FRHICapabilities SimulatedGpu{};
     SimulatedGpu.SupportedSampleCountsMask = 1u | 2u | 4u;
     SimulatedGpu.bBindless                 = true;
-    SimulatedGpu.bTimelineSemaphore        = true;
-    SimulatedGpu.bHasDedicatedAsyncComputeQueue = true;
+    SimulatedGpu.bSupportsAsyncComputeBatches = true;
 
     FRenderDeviceProfile LowTier{};
     LowTier.TierName            = "LowEnd";
@@ -589,7 +623,7 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     CHECK(LowCaps.ActiveTierName == "LowEnd");
     CHECK(LowCaps.ColorFormat == ERHIFormat::R8G8B8A8_UNorm);
     CHECK(!LowCaps.bBindlessActive);
-    CHECK(!LowCaps.bAsyncComputeActive);
+    CHECK(LowCaps.Raw.bSupportsAsyncComputeBatches && !LowCaps.bAsyncComputeActive);
     CHECK(!LowCaps.bUseGpuTimingsActive);
 
     FRenderDeviceProfile HighTier{};
@@ -654,10 +688,10 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
 
     FInlineHookCounters Counters{};
     {
-        const FFrameAdvance Adv = Tasks.Advance(20);
+        Tasks.Advance(20);
         FRenderFrameParams RfParams{};
         RfParams.UserFrameData = &Counters;
-        CHECK(PolicyRenderer.RenderFrame(Tasks, Adv, RfParams));
+        CHECK(PolicyRenderer.RenderFrame(Tasks, RfParams));
         Tasks.Wait();
         CHECK(Counters.BeforeRecordCalls == 1u);
         CHECK(Counters.AfterRecordCalls == 1u);
@@ -672,10 +706,10 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     CHECK(PolicyRenderer.IsFeatureEnabled("OptionalPostFX"));
 
     {
-        const FFrameAdvance Adv = Tasks.Advance(21);
+        Tasks.Advance(21);
         FRenderFrameParams RfParams{};
         RfParams.UserFrameData = &Counters;
-        CHECK(PolicyRenderer.RenderFrame(Tasks, Adv, RfParams));
+        CHECK(PolicyRenderer.RenderFrame(Tasks, RfParams));
         Tasks.Wait();
         CHECK(Counters.BeforeRecordCalls == 2u);
         CHECK(Counters.AfterRecordCalls == 2u);
@@ -688,10 +722,10 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     CHECK(PolicyRenderer.SetFeatureEnabled("OptionalPostFX", false));
     CHECK(PolicyRenderer.GetActiveFeatureCount() == 0u);
     {
-        const FFrameAdvance Adv = Tasks.Advance(22);
+        Tasks.Advance(22);
         FRenderFrameParams RfParams{};
         RfParams.UserFrameData = &Counters;
-        CHECK(PolicyRenderer.RenderFrame(Tasks, Adv, RfParams));
+        CHECK(PolicyRenderer.RenderFrame(Tasks, RfParams));
         Tasks.Wait();
         CHECK(PostFx->RecordCount == 1u);
     }
@@ -725,13 +759,13 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     Desc.InitialExtent = { 32u, 32u };
     Desc.FramesInFlight = Packets.size();
     CHECK(Renderer.Initialize(Pool, std::move(Desc)));
-    CHECK(Renderer.GetRDG()->GetFramesInFlight() == Packets.size());
+    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetFramesInFlight() == Packets.size());
 
     std::uint64_t Frame = 22;
     auto Schedule = [&]() -> bool
     {
-        const auto Adv = Tasks.Advance(++Frame);
-        auto& Packet = Packets[Adv.Slot];
+        Tasks.Advance(++Frame);
+        auto& Packet = Packets[Tasks.Slot()];
         Packet.Frame = UINT64_MAX; // Any early read sees poison, including the very first frame.
         auto* Color = Gameplay.GetRegistry().GetComponent<FColorStateComp>(Palette);
         CHECK(Color);
@@ -742,11 +776,11 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
         Gp.Tasks = &Tasks;
         Gp.UserFrameData = &Packet;
         Gp.bWaitTasksAtFrameEnd = false;
-        Gameplay.Tick(Gp);
+        CHECK(Gameplay.Tick(Gp) == EGameplayTickResult::Success);
         CHECK(Extract->Producer.IsValid());
         FRenderFrameParams Rp{};
         Rp.UserFrameData = &Packet;
-        return Renderer.RenderFrame(Tasks, Adv, Rp);
+        return Renderer.RenderFrame(Tasks, Rp);
     };
 
     // Explicitly hold the first producer through the next frame's declaration.
@@ -763,7 +797,7 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(Renderer.WaitForSubmissions());
     CHECK(Renderer.GetRDG()->LastSubmitSucceeded());
     CHECK(Clear.Consumed == Count + 2 && Clear.StalePackets == 0);
-    Renderer.GetRHI()->WaitIdle();
+    CHECK(Renderer.GetRHI()->WaitIdle());
     const auto Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start);
     std::printf("Async packets: %u frames, %zu slots, %.3f ms including final GPU drain\n",
                 Count, Packets.size(), Ms.count());
@@ -801,6 +835,110 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     return true;
 }
 
+// Deliberately request async compute without consulting Frame.Caps. The frame policy must
+// constrain flags supplied in AddPass and flags added by the pass setup callback alike.
+class FQueuePolicyFeature final : public IRenderFeature
+{
+public:
+    std::string_view GetName() const noexcept override { return "QueuePolicy"; }
+
+    bool OnAttach(const FRenderContext& Ctx) override
+    {
+        Desc.SizeBytes = 3 * sizeof(std::uint32_t);
+        Desc.Usage = ERHIBufferUsage::TransferSrc | ERHIBufferUsage::TransferDst;
+        Output = Ctx.RHI->CreateBuffer(Desc);
+        return Output.IsValid();
+    }
+
+    void OnDetach(const FRenderContext& Ctx) noexcept override { Ctx.RHI->DestroyBuffer(Output); }
+
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        if (!Record(*Ctx.Builder)) { Ctx.RequestAbort(); }
+    }
+
+    bool Record(IRDGBuilder& Builder) const
+    {
+        const auto Buffer = Builder.ImportExternalBuffer("PolicyOutput", Output, Desc, ERHIBufferState::Undefined);
+        CHECK(Buffer.IsValid());
+        constexpr const char* Names[] = {"InitialFlags", "SetupFlags", "Graphics"};
+        for (std::uint32_t I = 0; I < 3; ++I)
+        {
+            const auto Flags = I == 0 ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None;
+            CHECK(Builder.AddPass(Names[I], [Buffer, I](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+            {
+                if (I == 1) { Pass.SetFlags(ERDGPassFlags::AsyncCompute); }
+                if (!Pass.WriteBuffer(Buffer, ERHIBufferState::TransferDst)) { return {}; }
+                return [Buffer, I](const FRDGPassContext& Exec)
+                {
+                    Exec.CommandList.FillBuffer(Exec.GetRHIBuffer(Buffer), I * sizeof(std::uint32_t),
+                        sizeof(std::uint32_t), static_cast<std::uint32_t>(Exec.FrameNumber) + I);
+                };
+            }, Flags | ERDGPassFlags::NeverCull));
+        }
+        return true;
+    }
+
+    FRHIBufferDesc Desc{};
+    FRHIBufferHandle Output{};
+};
+
+bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
+{
+    for (bool PreferAsync : {false, true})
+    {
+        TRenderFramework<ERenderProfile::HeadlessCompute> Renderer;
+        auto* Feature = Renderer.AddFeature<FQueuePolicyFeature>();
+        CHECK(Feature);
+        FRenderFrameworkDesc Desc{};
+        Desc.FramesInFlight = 1;
+        Desc.DeviceProfile.bPreferAsyncCompute = PreferAsync;
+        CHECK(Renderer.Initialize(Pool, std::move(Desc)));
+        auto* Device = Renderer.GetRHI();
+        auto* Graph = Renderer.GetRDG();
+        CHECK(Device && Graph && Graph->GetFramesInFlight() == 1);
+        const bool Supported = Device->GetCapabilities().bSupportsAsyncComputeBatches;
+        CHECK(Renderer.GetResolvedCaps().bAsyncComputeActive == (PreferAsync && Supported));
+
+        // Alternate framework and direct RDG frames on a single slot to expose sticky state.
+        enum class EPath { Framework, GraphicsOnly, Default };
+        for (auto Path : {EPath::Framework, EPath::GraphicsOnly, EPath::Default, EPath::Framework})
+        {
+            Tasks.Advance(Tasks.Frame() + 1);
+            if (Path == EPath::Framework)
+            {
+                CHECK(Renderer.RenderFrame(Tasks));
+            }
+            else
+            {
+                auto Frame = Path == EPath::Default ? Graph->BeginFrame(Tasks)
+                    : Graph->BeginFrame(Tasks, ERDGQueuePolicy::GraphicsOnly);
+                CHECK(Frame && Feature->Record(*Frame) && Frame.Submit());
+            }
+            CHECK(Renderer.WaitForSubmissions() && Graph->LastSubmitSucceeded() && Device->WaitIdle());
+            FRDGGraphInspectSnapshot Snapshot;
+            CHECK(Graph->GetLastCompiledGraphSnapshot(Snapshot));
+            CHECK(Snapshot.FrameNumber == Tasks.Frame() && Snapshot.Slot == 0);
+            CHECK(Snapshot.Passes.size() == 3 && Snapshot.Stats.ExecutedPassCount == 3);
+            const bool Async = Supported && (Path == EPath::Default || (Path == EPath::Framework && PreferAsync));
+            CHECK(Snapshot.Stats.AsyncComputePassCount == (Async ? 2u : 0u));
+            CHECK(Snapshot.Stats.SubmitBatchCount == (Async ? 2u : 1u));
+            std::array<std::uint32_t, 3> Values{};
+            CHECK(Device->ReadbackBuffer(Feature->Output, std::as_writable_bytes(std::span(Values))));
+            for (std::size_t I = 0; I < Values.size(); ++I)
+            {
+                const auto& Pass = Snapshot.Passes[I];
+                CHECK(HasFlag(Pass.Flags, ERDGPassFlags::AsyncCompute) == (I < 2));
+                CHECK(Pass.Queue == (I < 2 && Async ? ERHIQueueType::AsyncCompute : ERHIQueueType::Graphics));
+                CHECK(Values[I] == Tasks.Frame() + I);
+            }
+            CHECK(Device->GetValidationErrorCount() == 0);
+        }
+        std::printf("Frame queue policy: supported=%d preferred=%d\n", int(Supported), int(PreferAsync));
+    }
+    return true;
+}
+
 class FRenderFrameworkTestApp final : public Maho::FEngineBase
 {
 protected:
@@ -812,6 +950,7 @@ protected:
         if (!TestBuiltinPresetsHeadlessBringup(TaskSystem(), WorkerPool())) { return 1; }
         if (!TestMacroAssembledPolicyAndRuntimeDeviceTiers(TaskSystem(), WorkerPool())) { return 1; }
         if (!TestAsyncPackets(TaskSystem(), WorkerPool())) { return 1; }
+        if (!TestFrameQueuePolicy(TaskSystem(), WorkerPool())) { return 1; }
         std::printf("MahoRenderFrameworkTests: ALL PASSED\n");
         return 0;
     }

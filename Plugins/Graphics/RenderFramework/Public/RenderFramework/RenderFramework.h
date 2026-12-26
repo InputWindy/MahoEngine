@@ -52,7 +52,7 @@ struct FRenderFrameworkDesc
     FRHIExtent2D           InitialExtent    = { 1280u, 720u };
     /// @brief Optional window presentation surface lease (used ONLY when `TTraits::bUseWindowSurface == true`).
     HAL::FWindowSurface    Surface{};
-    /// @brief Material service configuration (used ONLY when `TTraits::bUseMaterial == true`).
+    /// @brief Material uses the RDG frame ring. A nonzero explicit depth must match the device.
     FMaterialServiceConfig MaterialConfig{};
     /// @brief Optional runtime device-tier / quality profile (VCLib Vertical / OCF analogue).
     ///        Unset fields automatically inherit from the compile-time `TPolicy` (zero-config R1-3).
@@ -66,8 +66,8 @@ struct FRenderFrameParams
 {
     /// @brief Target extent for this frame (`{0, 0}` = use live swapchain extent or current extent).
     FRHIExtent2D TargetExtent{};
-    /// @brief Optional project-owned read-only frame extraction packet forwarded to every `IRenderFeature`.
-    /// @brief Borrowed project packet. Publish one stable object per Tasks.Advance().Slot.
+    /// @brief Borrowed project packet. Publish one stable object per Tasks.Slot(), independently
+    ///        of the render slot reported to features, which wraps at the RDG ring depth.
     ///        If a task produces it, declare PB.ReadCpu(*Packet) during pass setup and
     ///        dereference the read handle only in the recording callback. Recycle after
     ///        that slot retires or all producers and recording tasks have completed.
@@ -231,11 +231,6 @@ public:
         bOwnsRDGLifetime       = false;
         bOwnsMaterialLifetime  = false;
 
-        const std::size_t ProfileFrames   = ActiveDeviceProfile.FramesInFlight.value_or(FTraits::DefaultFramesInFlight);
-        const std::size_t RequestedFrames = (InDesc.FramesInFlight > 0)
-            ? InDesc.FramesInFlight
-            : ((ProfileFrames > 0) ? ProfileFrames : std::size_t{ 2 });
-
         // 1. Optional runtime ShaderCompiler lease (compile-time pruned when bUseShaderCompiler == false).
         if constexpr (FTraits::bUseShaderCompiler)
         {
@@ -260,7 +255,14 @@ public:
         if (!InDesc.bBorrowInitializedRHI || !RhiLease->IsInitialized())
         {
             FRHIInitDesc RhiDesc{};
-            RhiDesc.FramesInFlight      = RequestedFrames;
+            RhiDesc.FramesInFlight = InDesc.FramesInFlight != 0 ? InDesc.FramesInFlight
+                : ActiveDeviceProfile.FramesInFlight.value_or(FTraits::DefaultFramesInFlight);
+            if (RhiDesc.FramesInFlight == 0)
+            {
+                LastError = "FramesInFlight must be nonzero";
+                RollbackInitialize();
+                return false;
+            }
             RhiDesc.ParallelWorkerSlots = Pool.GetParallelSlotCount();
             if constexpr (FTraits::bUseWindowSurface)
             {
@@ -305,8 +307,6 @@ public:
             CurrentExtent = InDesc.InitialExtent;
         }
 
-        const std::size_t EffectiveFrames = RhiLease->GetFramesInFlight();
-
         // 4. Acquire and initialize IRDGService.
         RdgLease = Services.Acquire<IRDGService>();
         if (!RdgLease)
@@ -315,13 +315,20 @@ public:
             RollbackInitialize();
             return false;
         }
-        if (!RdgLease->Initialize(Pool, EffectiveFrames))
+        if (!RdgLease->Initialize(Pool))
         {
             LastError = "IRDGService::Initialize failed";
             RollbackInitialize();
             return false;
         }
         bOwnsRDGLifetime = true;
+        const std::size_t RenderSlots = RdgLease->GetFramesInFlight();
+        if (RenderSlots == 0 || RenderSlots != RhiLease->GetFramesInFlight())
+        {
+            LastError = "RDG requires the same nonzero frame count as RHI";
+            RollbackInitialize();
+            return false;
+        }
 
         // 5. Optional IMaterialService (compile-time pruned when bUseMaterial == false).
         if constexpr (FTraits::bUseMaterial)
@@ -333,12 +340,7 @@ public:
                 RollbackInitialize();
                 return false;
             }
-            FMaterialServiceConfig MatCfg = InDesc.MaterialConfig;
-            if (MatCfg.FramesInFlight == 0u)
-            {
-                MatCfg.FramesInFlight = EffectiveFrames;
-            }
-            if (!MaterialLease->Initialize(MatCfg))
+            if (!MaterialLease->Initialize(InDesc.MaterialConfig))
             {
                 LastError = "IMaterialService::Initialize failed";
                 RollbackInitialize();
@@ -459,16 +461,22 @@ public:
 
     /// @brief Executes one full RDG-compiled render frame:
     ///        1. Detects target/swapchain extent change and dispatches `OnResize`.
-    ///        2. Optionally pumps `IMaterialService` async compilations & dirty parameter uploads.
-    ///        3. Opens RAII `FRDGFrame`, clears `FRenderBlackboard`, invokes active `IRenderFeature::OnRecord`
+    ///        2. Opens the RDG frame and optionally pumps material compilations and parameter uploads.
+    ///        3. Clears `FRenderBlackboard`, invokes active `IRenderFeature::OnRecord`
     ///           in deterministic `GetOrder()` sequence.
     ///        4. Calls `FRDGFrame::Submit()` (or cleanly aborts if any feature requested abort or errored).
     ///        5. Caches `FRDGCompileStats` and (if `bUseGpuTimings`) GPU pass timings.
-    bool RenderFrame(FTaskSystem& Tasks, const FFrameAdvance& Adv, const FRenderFrameParams& Params = {})
+    bool RenderFrame(FTaskSystem& Tasks, const FRenderFrameParams& Params = {})
     {
         if (!bInitialized || !RdgLease || !RhiLease)
         {
             LastError = "TRenderFramework::RenderFrame called while uninitialized";
+            return false;
+        }
+        const std::size_t RenderSlots = RdgLease->GetFramesInFlight();
+        if (RenderSlots == 0 || Tasks.Frame() == 0)
+        {
+            LastError = "RenderFrame requires an advanced task frame and a nonzero RDG frame count";
             return false;
         }
 
@@ -496,26 +504,37 @@ public:
             DispatchResize(EffectiveExtent);
         }
 
-        // 2. Material per-frame pump (compile-time pruned when bUseMaterial == false).
-        if constexpr (FTraits::bUseMaterial)
-        {
-            if (MaterialLease && Params.bPumpMaterial)
-            {
-                MaterialLease->PumpAsyncCompilations(Adv.Slot);
-                MaterialLease->FlushDirtyParameters(Adv.Slot);
-            }
-        }
-
-        // 3. Open RAII RDG frame and record all active features into the unified DAG.
-        //    Compile-time policy inline hooks (`bHasInlineFrameHooks == true`) compile directly into
-        //    the hot frame orchestration loop with zero virtual dispatch.
-        FRDGFrame Frame = RdgLease->BeginFrame(Tasks, Adv);
+        // 2. Retire the previous submission on this RDG slot before touching its material data.
+        const auto QueuePolicy = ResolvedCaps.bAsyncComputeActive
+            ? ERDGQueuePolicy::AllowAsyncCompute : ERDGQueuePolicy::GraphicsOnly;
+        FRDGFrame Frame = RdgLease->BeginFrame(Tasks, QueuePolicy);
         if (!Frame)
         {
             LastError = "IRDGService::BeginFrame failed";
             return false;
         }
+        const std::size_t RenderSlot = Frame->GetFrameSlot();
+        if constexpr (FTraits::bUseMaterial)
+        {
+            if (MaterialLease && Params.bPumpMaterial)
+            {
+                MaterialLease->PumpAsyncCompilations();
+                auto Status = MaterialLease->TryFlushDirtyParameters(RenderSlot);
+                if (Status == EMaterialFlushResult::SlotBusy && Frame->WaitForSlot())
+                {
+                    Status = MaterialLease->TryFlushDirtyParameters(RenderSlot);
+                }
+                if (Status != EMaterialFlushResult::Ready)
+                {
+                    LastError = "Material slot admission or upload failed";
+                    return false;
+                }
+            }
+        }
 
+        // 3. Record all active features into the unified DAG.
+        //    Compile-time policy inline hooks (`bHasInlineFrameHooks == true`) compile directly into
+        //    the hot frame orchestration loop with zero virtual dispatch.
         Blackboard.Clear();
         bool bAbortRequested = false;
 
@@ -528,8 +547,8 @@ public:
         FrameCtx.Blackboard    = &Blackboard;
         FrameCtx.Caps          = &ResolvedCaps;
         FrameCtx.TargetExtent  = CurrentExtent;
-        FrameCtx.FrameNumber   = Adv.Frame;
-        FrameCtx.Slot          = Adv.Slot;
+        FrameCtx.FrameNumber   = Tasks.Frame();
+        FrameCtx.Slot          = RenderSlot;
         FrameCtx.UserFrameData = Params.UserFrameData;
         FrameCtx.bRequestAbort = &bAbortRequested;
 

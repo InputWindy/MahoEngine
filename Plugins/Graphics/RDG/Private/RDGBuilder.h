@@ -2,8 +2,8 @@
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
 /// @brief Two-phase compiled RDG builder: dynamically-sized frame DAG collection, dead-pass culling,
-///        intra-frame VMA transient memory aliasing, exact Synchronization2 barrier derivation,
-///        multi-queue (Graphics / AsyncCompute) timeline-semaphore batching, and parallel worker
+///        intra-frame transient memory aliasing, exact resource barrier derivation,
+///        multi-queue (Graphics / AsyncCompute) cross-queue batching, and parallel worker
 ///        command recording.
 #pragma once
 
@@ -24,9 +24,10 @@ namespace Maho::RDG
 
 inline constexpr std::size_t KMaxRDGFrameSlots = 16;
 
+[[nodiscard]] bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept;
+
 struct FRDGNamedTarget
 {
-	std::string       Name;
 	FRHITextureHandle Texture{};
 	FRHITextureDesc   Desc{};
 };
@@ -36,8 +37,9 @@ using FRDGNamedTargetResolver = bool (*)(const void* UserData, std::string_view 
 
 struct FRDGFrameDesc
 {
+	FTaskHandle                      PreviousOutput{};
+	ERDGQueuePolicy                  QueuePolicy         = ERDGQueuePolicy::AllowAsyncCompute;
 	FRHIExtent2D                     SwapchainExtent{};
-	std::span<const FRDGNamedTarget> NamedTargets;
 	const void*                      NamedTargetUserData = nullptr;
 	FRDGNamedTargetResolver          ResolveNamedTarget  = nullptr;
 };
@@ -75,12 +77,11 @@ struct FRDGTextureNode
 	std::string       Name;
 	FRHITextureHandle RHIHandle{};
 	FRHITextureDesc   Desc{};
-	std::uint32_t     Generation    = 1;
 	ERHITextureState  InitialState  = ERHITextureState::Undefined;
 	ERHITextureState  TrackedState  = ERHITextureState::Undefined;
 	bool              bLastWasWrite = false;
 	bool              bExternal     = false; ///< True for NamedTargets & External imports (never culled/aliased)
-	bool              bNamedTarget  = false; ///< True when created via ImportRenderTarget (disjoint from ImportExternalTexture)
+	bool              bNamedTarget  = false; ///< First import pins this name to the resolved physical texture
 	bool              bAliased      = false;
 	bool              bNeedsAliasingBarrier = false; ///< True when this resource overlaps an earlier aliased resource's byte range
 	std::uint32_t     FirstPass     = UINT32_MAX;
@@ -98,7 +99,6 @@ struct FRDGBufferNode
 	std::string      Name;
 	FRHIBufferHandle RHIHandle{};
 	FRHIBufferDesc   Desc{};
-	std::uint32_t    Generation    = 1;
 	ERHIBufferState  InitialState  = ERHIBufferState::Undefined;
 	ERHIBufferState  TrackedState  = ERHIBufferState::Undefined;
 	bool             bLastWasWrite = false;
@@ -125,7 +125,6 @@ struct FRDGPassNode
 	std::vector<FRDGBufferAccess>                   BufferAccesses;
 	std::vector<TUniqueFunction<void(FTaskBuilder&)>> CpuClaimBinders;
 	std::vector<FTaskHandle>                        CpuPredecessors;
-	std::vector<std::uint32_t>                      CullDependencies; ///< Data dependencies (RAW/WAW) used for dead-pass culling
 	std::vector<std::uint32_t>                      Dependencies;     ///< Full execution-order dependencies (RAW/WAW/WAR + aliasing) for live passes
 	std::vector<FRDGImageBarrier>                   ImageBarriers;
 	std::vector<FRDGBufferBarrier>                  BufferBarriers;
@@ -133,16 +132,6 @@ struct FRDGPassNode
 	std::uint32_t                                   ExecOrder  = UINT32_MAX;
 	std::uint32_t                                   BatchIndex = UINT32_MAX;
 	bool                                            bAlive     = false;
-};
-
-struct FRDGCompiledBatch
-{
-	ERHIQueueType                 Queue = ERHIQueueType::Graphics;
-	std::vector<std::uint32_t>    ExecPassIndices; ///< Indices into `Active().ExecutedCommandHandles`
-	std::array<std::uint32_t, 4>  WaitBatchIndices{
-		FRHISubmitBatch::KInvalidBatchIndex, FRHISubmitBatch::KInvalidBatchIndex,
-		FRHISubmitBatch::KInvalidBatchIndex, FRHISubmitBatch::KInvalidBatchIndex };
-	std::uint32_t                 WaitBatchCount = 0;
 };
 
 struct FRDGAliasingHeapSlot
@@ -172,7 +161,6 @@ struct FRDGSlotState
 {
 	std::vector<FRDGTextureNode>     Textures;
 	std::vector<FRDGBufferNode>      Buffers;
-	std::vector<FRDGNamedTarget>     NamedTargets;
 	std::vector<FRDGPassNode>        Passes;
 
 	// Resources created specifically for the current compiled frame (destroyed next time this slot runs).
@@ -187,15 +175,17 @@ struct FRDGSlotState
 	// Compiled execution outputs (populated during `CompileAndDispatch` and read by `RDG.SubmitFrame`).
 	std::vector<FRHICommandListHandle> ExecutedCommandHandles;
 	std::vector<FTaskHandle>           ExecutedTaskHandles;
-	std::vector<FRDGCompiledBatch>     CompiledBatches;
+	std::vector<FRHISubmitBatch>        CompiledBatches;
+	std::vector<std::size_t>            BatchCursors;
 	std::vector<std::string>           TimedPassNames;     ///< Names of passes that actually wrote GPU timestamps this round
 	std::vector<std::string>           LastTimedPassNames; ///< Snapshot of previous round's `TimedPassNames` read by `RDG.ReadGpuTimings`
 	std::uint32_t                      LastTimedPassCount = 0;
 
-	std::uint32_t FrameGeneration = 1;
+	std::uint64_t FrameGeneration = 0;
 	FRHIExtent2D  Extent{};
 	std::uint64_t FrameNumber = 0;
 	FTaskHandle   AdmissionHandle{};
+	bool          bAllowAsyncCompute = false;
 	bool          bActive     = false;
 	bool          bBuildError = false;
 	std::atomic<bool> bRecordFailed{ false };
@@ -210,7 +200,7 @@ struct FRDGSlotState
 			return nullptr;
 		}
 		FRDGTextureNode& Node = Textures[Handle.Index];
-		return (Node.Generation == Handle.Generation) ? &Node : nullptr;
+		return (FrameGeneration == Handle.Generation) ? &Node : nullptr;
 	}
 
 	[[nodiscard]] const FRDGTextureNode* ResolveTextureNode(FRDGTextureHandle Handle) const noexcept
@@ -225,7 +215,7 @@ struct FRDGSlotState
 			return nullptr;
 		}
 		FRDGBufferNode& Node = Buffers[Handle.Index];
-		return (Node.Generation == Handle.Generation) ? &Node : nullptr;
+		return (FrameGeneration == Handle.Generation) ? &Node : nullptr;
 	}
 
 	[[nodiscard]] const FRDGBufferNode* ResolveBufferNode(FRDGBufferHandle Handle) const noexcept
@@ -261,8 +251,10 @@ public:
 	void BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFrameDesc& FrameDesc,
 		FTaskHandle AdmissionHandle, std::uint64_t FrameNumber);
 	void EndFrame();
+	bool WaitForSlot() override;
+	std::size_t GetFrameSlot() const noexcept override { return ActiveSlot; }
 
-	/// @brief Phase 2: compiles the declared DAG (dead-pass culling, VMA intra-frame transient memory
+	/// @brief Phase 2: compiles the declared DAG (dead-pass culling, intra-frame transient memory
 	///        aliasing, barrier derivation, multi-queue batching) and dispatches parallel recording
 	///        tasks onto `System`. Returns `false` if compilation failed.
 	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
@@ -271,6 +263,12 @@ public:
 
 	/// @brief Releases any frame-owned state when a frame is aborted before compilation.
 	void DiscardOpenFrame();
+	[[nodiscard]] bool IsInSetup() const noexcept { return bInSetup; }
+	[[nodiscard]] bool HasPresentation() const noexcept
+	{
+		return Active().DirectSwapchainTarget.IsValid() || Active().PresentSource.IsValid();
+	}
+	void RejectFrame() noexcept { Active().bBuildError = true; }
 
 	// ── IRDGBuilder ────────────────────────────────────────────────────────────────────────
 
@@ -307,7 +305,11 @@ public:
 	[[nodiscard]] std::size_t      GetTransientReuseCount() const noexcept { return TransientReuses; }
 	[[nodiscard]] std::size_t      GetTransientBufferCreateCount() const noexcept { return TransientBufferCreates; }
 	[[nodiscard]] std::size_t      GetTransientBufferReuseCount() const noexcept { return TransientBufferReuses; }
-	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept { return LastCompileStats; }
+	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept
+	{
+		const std::lock_guard Lock(SnapshotMutex);
+		return LastGraphSnapshot.Stats;
+	}
 	bool GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const;
 
 	static FRHITextureHandle ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept;
@@ -342,7 +344,6 @@ private:
 		bool           bError = false;
 	};
 
-	[[nodiscard]] static bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept;
 	[[nodiscard]] static bool SameBufferDesc(const FRHIBufferDesc& Lhs, const FRHIBufferDesc& Rhs) noexcept;
 
 	void ReleaseSlotFrameAliasedResources(FRDGSlotState& State);
@@ -358,10 +359,13 @@ private:
 	IRHI*                   RHI                    = nullptr;
 	const FWorkerPool*      Pool                   = nullptr;
 	FTaskSystem*            TaskSystem             = nullptr;
+	FTaskHandle             PreviousOutput{};
 	const void*             NamedTargetUserData    = nullptr;
 	FRDGNamedTargetResolver NamedTargetResolver    = nullptr;
 	std::size_t             FrameSlotCount         = 0;
 	std::size_t             ActiveSlot             = 0;
+	// One sequence for every slot, retained across service Shutdown / Initialize.
+	std::uint64_t           LastGeneration         = 0;
 	std::size_t             TransientCreates       = 0;
 	std::size_t             TransientReuses        = 0;
 	std::size_t             TransientBufferCreates = 0;
@@ -369,10 +373,16 @@ private:
 	std::uint32_t           TimestampQueryCapacity = 0;
 	std::uint32_t           TimestampPassCapacity  = 0;
 	bool                    bTimestampsEnabled     = false;
-	FRDGCompileStats        LastCompileStats{};
+	bool                    bInSetup              = false;
 	mutable std::mutex      SnapshotMutex;
+	struct FInspectAccess
+	{
+		std::uint32_t Pass;
+		std::size_t Resource;
+		bool bWrite;
+	};
 	FRDGGraphInspectSnapshot LastGraphSnapshot{};
-	bool                    bHasLastGraphSnapshot  = false;
+	std::vector<FInspectAccess> LastInspectAccesses;
 
 	std::array<FRDGSlotState, KMaxRDGFrameSlots> Slots{};
 };

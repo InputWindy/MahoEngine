@@ -280,11 +280,11 @@ protected:
 		auto Rhi = GetRHI();
 		auto Rdg = GetRDGService();
 		FRHIInitDesc RhiDesc{};
-		RhiDesc.FramesInFlight      = 2;
+		RhiDesc.FramesInFlight      = 3; // Deliberately different from the CPU task ring.
 		RhiDesc.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
 		if (Rhi && Rdg && Rhi->Initialize(std::move(RhiDesc)))
 		{
-			MAHO_VERIFY(Rdg->Initialize(WorkerPool(), 2));
+			MAHO_VERIFY(Rdg->Initialize(WorkerPool()));
 			FRHITextureDesc RtDesc{};
 			RtDesc.Width  = 16;
 			RtDesc.Height = 16;
@@ -292,11 +292,14 @@ protected:
 			RtDesc.Usage  = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc | ERHITextureUsage::Sampled;
 			MAHO_VERIFY(Rdg->CreateOrResizeRenderTarget("InspectColor", RtDesc));
 
-			const FFrameAdvance Adv = Tasks.Advance(2);
+			(void)Tasks.Advance(2);
+			std::size_t RenderSlot = 0;
 			{
-				FRDGFrame Frame = Rdg->BeginFrame(Tasks, Adv);
+				FRDGFrame Frame = Rdg->BeginFrame(Tasks);
 				MAHO_VERIFY(static_cast<bool>(Frame));
 				auto& B = *Frame;
+				RenderSlot = B.GetFrameSlot();
+				MAHO_VERIFY(RenderSlot == 2);
 				const FRDGTextureHandle ColorH = B.ImportRenderTarget("InspectColor", ERHITextureState::Undefined);
 				MAHO_VERIFY(ColorH.IsValid());
 
@@ -360,6 +363,8 @@ protected:
 
 			const auto RhiRes = Inspect->QueryPath("/render/rhi");
 			MAHO_VERIFY(RhiRes.bOk);
+			MAHO_VERIFY(RhiRes.PayloadJson.find("\"asyncCompute\":") != std::string::npos);
+			MAHO_VERIFY(RhiRes.PayloadJson.find("\"lazyAllocation\":") != std::string::npos);
 			MAHO_VERIFY(RhiRes.PayloadJson.find("\"initialized\":true") != std::string::npos);
 
 			const auto RdgRes = Inspect->QueryPath("/render/rdg");
@@ -370,7 +375,7 @@ protected:
 
 			const auto PngPath = TempRoot / "inspect_color.png";
 			const auto RtRes = Inspect->QueryPath("/render/rdg/rt/InspectColor?slot="
-				+ std::to_string(Adv.Slot) + "&out=" + PngPath.generic_string());
+				+ std::to_string(RenderSlot) + "&out=" + PngPath.generic_string());
 			MAHO_VERIFY(RtRes.bOk);
 			MAHO_VERIFY(RtRes.PayloadJson.find("\"isAllBlack\":false") != std::string::npos);
 			MAHO_VERIFY(std::filesystem::exists(PngPath));

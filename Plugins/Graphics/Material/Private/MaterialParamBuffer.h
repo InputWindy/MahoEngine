@@ -154,7 +154,9 @@ public:
 	void WriteTextureRef(std::uint32_t TextureRefIndex, FMaterialTextureRef Reference);
 	void WriteCustomData(std::uint32_t InstanceIndex, std::span<const FVec4> Values);
 
-	std::uint32_t FlushDirty(IRHI* Rhi, std::size_t Slot);
+	[[nodiscard]] bool HasSlot(std::size_t Slot) const noexcept { return Slot < PerSlotDirty.size(); }
+	[[nodiscard]] bool IsDirty(std::size_t Slot) const noexcept { return HasSlot(Slot) && !PerSlotDirty[Slot].empty(); }
+	[[nodiscard]] bool FlushDirty(IRHI& Rhi, std::size_t Slot);
 
 	[[nodiscard]] FRHIBufferHandle         GetBuffer(std::size_t Slot) const noexcept;
 	[[nodiscard]] FMaterialGlobalConstants MakeGlobalConstants() const noexcept;

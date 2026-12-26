@@ -36,7 +36,7 @@ class FRHIFailureTests final : public FEngineBase
         CHECK_GPU(Device->BeginFrameSlot(0));
         if (Point == "Partial")
         {
-            if (!Device->GetCapabilities().bTimelineSemaphore) { return 77; }
+            if (!Device->GetCapabilities().bSupportsAsyncComputeBatches) { return 77; }
             std::array<FRHISubmitBatch, 2> Batches{};
             auto* First = Device->AcquireCommandList(0, 0);
             CHECK_GPU(First);
@@ -45,18 +45,18 @@ class FRHIFailureTests final : public FEngineBase
             const auto Handle = First->GetHandle();
             Batches[0].CommandLists = {&Handle, 1};
             Batches[1].Queue = ERHIQueueType::AsyncCompute;
-            CHECK_GPU(!Device->SubmitGraphBatches(0, Batches, {}));
+            CHECK_GPU(!Device->SubmitBatches(0, Batches));
             CHECK_GPU(!Device->IsSlotComplete(0));
             CHECK_GPU(Device->GetCurrentFrameEpoch() == 0);
         }
         else if (Point == "Submit")
         {
-            CHECK_GPU(!Device->SubmitFrameAndPresent(0, {}, {}));
+            CHECK_GPU(!Device->SubmitBatches(0, {}));
             CHECK_GPU(Device->GetCurrentFrameEpoch() == 0);
         }
         else
         {
-            CHECK_GPU(Device->SubmitFrameAndPresent(0, {}, {}));
+            CHECK_GPU(Device->SubmitBatches(0, {}));
             CHECK_GPU(Device->GetCurrentFrameEpoch() == 1);
             if (Point == "Fence") { CHECK_GPU(!Device->BeginFrameSlot(0)); }
             else { CHECK_GPU(Point == "Idle" && !Device->WaitIdle()); }
@@ -65,12 +65,12 @@ class FRHIFailureTests final : public FEngineBase
         CHECK_GPU(Device->GetDeviceFault() == ((Point == "Fence" || Point == "Submit")
             ? ERHIDeviceFault::DeviceLost : ERHIDeviceFault::ExecutionFailed));
         CHECK_GPU(!Device->BeginFrameSlot(0) && !Device->AcquireCommandList(0, 0));
-        CHECK_GPU(!Device->WaitIdle() && !Device->SubmitFrameAndPresent(0, {}, {}));
+        CHECK_GPU(!Device->WaitIdle() && !Device->SubmitBatches(0, {}));
         CHECK_GPU(Device->GetCompletedFrameEpoch() == 0 && Device->GetValidationErrorCount() == 0);
         Device->ShutdownDevice();
         CHECK_GPU(!Device->IsInitialized() && Device->Initialize({}));
         CHECK_GPU(Device->GetDeviceFault() == ERHIDeviceFault::None && Device->BeginFrameSlot(0));
-        CHECK_GPU(Device->SubmitFrameAndPresent(0, {}, {}) && Device->WaitIdle());
+        CHECK_GPU(Device->SubmitBatches(0, {}) && Device->WaitIdle());
         CHECK_GPU(Device->GetCompletedFrameEpoch() == 1 && Device->GetValidationErrorCount() == 0);
         return 0;
     }

@@ -215,10 +215,13 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(Renderer.Initialize(Pool, std::move(Desc)));
     CHECK(Renderer.IsInitialized());
     CHECK(Renderer.GetRHI() != nullptr && Renderer.GetRHI()->IsHeadless());
-    CHECK(Renderer.GetRDG() != nullptr);
+    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetFramesInFlight() != 0);
+    const auto RenderSlots = Renderer.GetRDG()->GetFramesInFlight();
     CHECK(Renderer.GetMaterial() == nullptr);
     CHECK(Renderer.GetShaderCompiler() == nullptr);
     CHECK(Renderer.GetActiveFeatureCount() == 2u);
+    CHECK(Tasks.Frame() == 0 && !Renderer.RenderFrame(Tasks));
+    CHECK(!Renderer.GetLastError().empty());
 
     // Ascending order attach: HeadlessClear (10) -> HeadlessBlitOutput (20)
     CHECK(EventLog.size() == 2u);
@@ -227,22 +230,22 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
 
     // Frame 1: clear to (0.25, 0.50, 0.75, 1.0) -> blit to HeadlessOutputRT -> GPU readback check!
     {
-        const FFrameAdvance Adv = Tasks.Advance(1);
+        Tasks.Advance(1);
         FFrameTintPayload Payload{};
         Payload.ClearColor = { 0.25f, 0.50f, 0.75f, 1.0f };
 
         FRenderFrameParams Params{};
         Params.UserFrameData = &Payload;
-        CHECK(Renderer.RenderFrame(Tasks, Adv, Params));
+        CHECK(Renderer.RenderFrame(Tasks, Params));
         Tasks.Wait();
-        Renderer.GetRHI()->WaitIdle();
+        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
 
         CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 2u);
         CHECK(EventLog.size() == 4u);
         CHECK(EventLog[2] == "Record:HeadlessClear");
         CHECK(EventLog[3] == "Record:HeadlessBlitOutput");
 
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Adv.Slot);
+        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Tasks.Frame() % RenderSlots);
         CHECK(OutTex.IsValid());
 
         std::uint32_t W = 0, H = 0;
@@ -262,22 +265,22 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
 
     // Frame 2: dynamic TargetExtent change triggers OnResize automatically!
     {
-        const FFrameAdvance Adv = Tasks.Advance(2);
+        Tasks.Advance(2);
         FFrameTintPayload Payload{};
         Payload.ClearColor = { 0.80f, 0.20f, 0.10f, 1.0f };
 
         FRenderFrameParams Params{};
         Params.TargetExtent  = { 128u, 96u };
         Params.UserFrameData = &Payload;
-        CHECK(Renderer.RenderFrame(Tasks, Adv, Params));
+        CHECK(Renderer.RenderFrame(Tasks, Params));
         Tasks.Wait();
-        Renderer.GetRHI()->WaitIdle();
+        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
 
         CHECK(BlitFeat->ResizeCount == 1u);
         CHECK(BlitFeat->LastResizeExtent.Width == 128u && BlitFeat->LastResizeExtent.Height == 96u);
         CHECK(Renderer.GetCurrentExtent().Width == 128u && Renderer.GetCurrentExtent().Height == 96u);
 
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Adv.Slot);
+        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Tasks.Frame() % RenderSlots);
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
         CHECK(Renderer.GetRHI()->ReadbackTexture(OutTex, W, H, Pixels, ERHITextureState::TransferDst));

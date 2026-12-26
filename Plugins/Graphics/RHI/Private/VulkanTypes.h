@@ -586,9 +586,9 @@ struct FVulkanStateMapping
 		Mapping.Layout       = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 		break;
 	case ERHITextureState::StorageWrite:
-		// A storage image is ALWAYS in GENERAL: a shader may read what it just wrote, so the access mask
-		// has to carry READ too, and the stage is the compute (and fragment) shader that touches it.
-		Mapping.Stage2       = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+		// A storage image in GENERAL can also be read through the same descriptor.
+		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_GENERAL;
 		break;
@@ -628,7 +628,7 @@ struct FVulkanBufferStateMapping
 		break;
 	case ERHIBufferState::StorageReadWrite:
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
-			| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 		break;
 	case ERHIBufferState::VertexInput:
@@ -652,16 +652,11 @@ struct FVulkanBufferStateMapping
 	return Mapping;
 }
 
-/// @brief Records one image layout transition with Vulkan 1.3 Synchronization2.
-///
-/// @param BaseMipLevel / LevelCount The subresource the barrier covers. They default to "every mip"
-///        (the right thing for a whole-texture transition), and a mip-chain builder passes EXACTLY one
-///        level because mip `i-1` is a transfer source while mip `i` is a transfer destination in the
-///        same blit.
 /// @brief Mask of Synchronization2 pipeline stages legal on a compute-only queue family.
 inline constexpr VkPipelineStageFlags2 KComputeOnlyQueueStages =
 	VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
 	| VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT
+	| VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
 	| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
 	| VK_PIPELINE_STAGE_2_TRANSFER_BIT
 	| VK_PIPELINE_STAGE_2_COPY_BIT
@@ -669,15 +664,26 @@ inline constexpr VkPipelineStageFlags2 KComputeOnlyQueueStages =
 	| VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
 	| VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 
-[[nodiscard]] inline VkPipelineStageFlags2 FilterStagesForQueue(VkPipelineStageFlags2 Stages,
-	bool bComputeOnlyQueue) noexcept
+// The timeline wait carries visibility from the producer queue. A local
+// barrier must keep the image layout but cannot name graphics-only accesses
+// on a compute family. Mixed scopes (e.g. depth sampling) retain shader reads.
+template <typename TMapping>
+[[nodiscard]] inline TMapping ScopeForQueue(TMapping Mapping, bool bComputeOnlyQueue) noexcept
 {
-	if (!bComputeOnlyQueue)
+	if (bComputeOnlyQueue)
 	{
-		return Stages;
+		Mapping.Stage2 &= KComputeOnlyQueueStages;
+		Mapping.Access2 &= ~(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+			| VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+			| VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT);
+		if (Mapping.Stage2 == 0)
+		{
+			// Execution scope only for a layout owned by a graphics access.
+			Mapping.Stage2  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+			Mapping.Access2 = 0;
+		}
 	}
-	const VkPipelineStageFlags2 Filtered = Stages & KComputeOnlyQueueStages;
-	return (Filtered != 0) ? Filtered : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	return Mapping;
 }
 
 /// @brief Dispatch table for dynamic-rendering / synchronization2 functions that differ between
@@ -688,8 +694,6 @@ struct FVulkanDynamicFunctions
 	PFN_vkCmdEndRendering         CmdEndRendering         = nullptr;
 	PFN_vkCmdPipelineBarrier2     CmdPipelineBarrier2     = nullptr;
 	PFN_vkQueueSubmit2            QueueSubmit2            = nullptr;
-	PFN_vkWaitSemaphores          WaitSemaphores          = nullptr;
-	PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue = nullptr;
 	bool                          bUseDynamicRendering    = false;
 	bool                          bUseSync2               = false;
 };
@@ -734,21 +738,30 @@ struct FVulkanDynamicFunctions
 	return Out;
 }
 
+/// @brief Records one image layout transition with Vulkan 1.3 Synchronization2.
+///
+/// @param BaseMipLevel / LevelCount The subresource the barrier covers. They default to "every mip"
+///        (the right thing for a whole-texture transition), and a mip-chain builder passes EXACTLY one
+///        level because mip `i-1` is a transfer source while mip `i` is a transfer destination in the
+///        same blit.
 inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageAspectFlags Aspect, ERHITextureState OldState, ERHITextureState NewState,
 	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS,
 	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS,
-	bool bComputeOnlyQueue = false, const FVulkanDynamicFunctions* DynFns = nullptr)
+	bool bComputeOnlyQueue = false, const FVulkanDynamicFunctions* DynFns = nullptr,
+	VkPipelineStageFlags2 AcquireStage = 0)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE)
 	{
 		return false;
 	}
 
-	const FVulkanStateMapping Source      = MapTextureState(OldState);
-	const FVulkanStateMapping Destination = MapTextureState(NewState);
-	const VkPipelineStageFlags2 SrcStage2 = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
-	const VkPipelineStageFlags2 DstStage2 = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
+	const auto Source      = ScopeForQueue(MapTextureState(OldState), bComputeOnlyQueue);
+	const auto Destination = ScopeForQueue(MapTextureState(NewState), bComputeOnlyQueue);
+	// Chain the initial layout transition to the WSI semaphore wait. A
+	// TOP_OF_PIPE source alone would not intersect a later, narrow wait.
+	const VkPipelineStageFlags2 SrcStage2 = Source.Stage2 | AcquireStage;
+	const VkPipelineStageFlags2 DstStage2 = Destination.Stage2;
 
 	if (DynFns != nullptr && DynFns->bUseSync2 && DynFns->CmdPipelineBarrier2 != nullptr)
 	{
@@ -916,10 +929,10 @@ inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
 		return false;
 	}
 
-	const FVulkanBufferStateMapping Source      = MapBufferState(OldState);
-	const FVulkanBufferStateMapping Destination = MapBufferState(NewState);
-	const VkPipelineStageFlags2     SrcStage2   = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
-	const VkPipelineStageFlags2     DstStage2   = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
+	const auto Source      = ScopeForQueue(MapBufferState(OldState), bComputeOnlyQueue);
+	const auto Destination = ScopeForQueue(MapBufferState(NewState), bComputeOnlyQueue);
+	const VkPipelineStageFlags2 SrcStage2 = Source.Stage2;
+	const VkPipelineStageFlags2 DstStage2 = Destination.Stage2;
 
 	if (DynFns != nullptr && DynFns->bUseSync2 && DynFns->CmdPipelineBarrier2 != nullptr)
 	{
@@ -976,7 +989,8 @@ inline bool RecordMemoryAliasingBarrier(VkCommandBuffer CommandBuffer, bool bCom
 	}
 
 	const VkPipelineStageFlags2 Stage2 = bComputeOnlyQueue
-		? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)
+		? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT
+			| VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)
 		: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 	const VkAccessFlags2 SrcAccess2 = VK_ACCESS_2_MEMORY_WRITE_BIT;
 	const VkAccessFlags2 DstAccess2 = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -1007,9 +1021,7 @@ inline bool RecordMemoryAliasingBarrier(VkCommandBuffer CommandBuffer, bool bCom
 	Legacy.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 	Legacy.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 
-	const VkPipelineStageFlags LegacyStage = bComputeOnlyQueue
-		? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
-		: VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const VkPipelineStageFlags LegacyStage = ToLegacyPipelineStages(Stage2);
 	vkCmdPipelineBarrier(CommandBuffer, LegacyStage, LegacyStage, 0, 1, &Legacy, 0, nullptr, 0, nullptr);
 	return true;
 }

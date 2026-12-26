@@ -351,10 +351,11 @@ std::size_t CSceneGraph::ReconcileDeletedEntities()
         {
             if (!Registry->IsAlive(It->first))
             {
+                // Advance before pruning this entry. As in the event path, detach surviving
+                // children and keep a GUID that already belongs to a replacement entity.
                 const FEntity Dead = It->first;
-                GuidToEntity.erase(It->second);
-                It = EntityToGuid.erase(It);
-                ChildrenByParent.erase(Dead);
+                ++It;
+                PruneEntityFromIndexes(Dead);
                 ++Pruned;
             }
             else

@@ -293,12 +293,6 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 			break;
 		}
 	}
-	// Heuristic TBDR hint: lazily-allocated memory or known mobile TBDR vendor IDs (ARM/Qualcomm/ImgTec/Apple).
-	const bool bKnownMobileVendor = Properties.vendorID == 0x13B5u /* ARM Mali */
-		|| Properties.vendorID == 0x5143u /* Qualcomm Adreno */
-		|| Properties.vendorID == 0x1010u /* Imagination PowerVR */
-		|| Properties.vendorID == 0x106Bu /* Apple */;
-	Support.bPreferTileBasedRendering = Support.bLazilyAllocatedMemory || bKnownMobileVendor;
 
 	const bool bCanQuery12 = ApiCeiling >= VK_API_VERSION_1_2 && Properties.apiVersion >= VK_API_VERSION_1_2;
 	const bool bCanQuery13 = ApiCeiling >= VK_API_VERSION_1_3 && Properties.apiVersion >= VK_API_VERSION_1_3;
@@ -1068,20 +1062,6 @@ void FVulkanContext::ResolveDynamicFunctions()
 	}
 	DynFns.bUseSync2 = (DynFns.CmdPipelineBarrier2 != nullptr && DynFns.QueueSubmit2 != nullptr);
 
-	if (bUsingCore12Timeline)
-	{
-		DynFns.WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
-			vkGetDeviceProcAddr(Device, "vkWaitSemaphores"));
-		DynFns.GetSemaphoreCounterValue = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
-			vkGetDeviceProcAddr(Device, "vkGetSemaphoreCounterValue"));
-	}
-	else if (bUsingKhrTimeline)
-	{
-		DynFns.WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
-			vkGetDeviceProcAddr(Device, "vkWaitSemaphoresKHR"));
-		DynFns.GetSemaphoreCounterValue = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
-			vkGetDeviceProcAddr(Device, "vkGetSemaphoreCounterValueKHR"));
-	}
 }
 
 bool FVulkanContext::CreatePipelineCache()
@@ -1166,14 +1146,13 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 	Caps.bIndependentBlend              = HardwareSupport.bIndependentBlend;
 	Caps.MaxColorAttachments            = HardwareSupport.MaxColorAttachments;
 	Caps.SupportedSampleCountsMask      = HardwareSupport.SupportedSampleCountsMask;
-	Caps.bHasDedicatedAsyncComputeQueue = bDedicatedComputeQueue;
-	Caps.bTimelineSemaphore             = (bUsingCore12Timeline || bUsingKhrTimeline) && (DynFns.WaitSemaphores != nullptr);
+	Caps.bSupportsAsyncComputeBatches = bDedicatedComputeQueue
+		&& (bUsingCore12Timeline || bUsingKhrTimeline);
 	Caps.MaxBindlessTextures            = Caps.bBindless ? KMaxBindlessTextures : 0u;
 	Caps.MaxPushConstantBytes           = HardwareSupport.MaxPushConstantBytes;
 	Caps.MaxTextureDimension2D          = HardwareSupport.MaxTextureDimension2D;
 	Caps.bSupportsLazilyAllocatedMemory = HardwareSupport.bLazilyAllocatedMemory;
 	Caps.bSupportsDirectSwapchainRender = bWsiEnabled;
-	Caps.bPreferTileBasedRendering      = HardwareSupport.bPreferTileBasedRendering;
 }
 
 bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask& CapabilityMask,
@@ -1288,15 +1267,15 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 	}
 
 	MAHO_LOG_INFO("RHI", "device ready: '{}' api={}.{} wsi={} dynamicRendering={} renderPassFallback={} "
-		"sync2={} timeline={} bindless={} bda={} raytracing={} meshshaders={} validation={} "
-		"lazilyAllocated={} tbdrHint={} dedicatedAsyncCompute={}",
+		"sync2={} asyncBatches={} bindless={} bda={} raytracing={} meshshaders={} validation={} "
+		"lazilyAllocated={} dedicatedAsyncCompute={}",
 		AdapterName,
 		VK_API_VERSION_MAJOR(ApiVersion), VK_API_VERSION_MINOR(ApiVersion),
 		bWsiEnabled, Caps.bNativeRenderingScopes, !Caps.bNativeRenderingScopes,
-		Caps.bFineGrainedBarriers, Caps.bTimelineSemaphore, Caps.bBindless,
+		Caps.bFineGrainedBarriers, Caps.bSupportsAsyncComputeBatches, Caps.bBindless,
 		Caps.bBufferDeviceAddress, Caps.bRayTracing, Caps.bMeshShaders, bValidationEnabled,
-		Caps.bSupportsLazilyAllocatedMemory, Caps.bPreferTileBasedRendering,
-		Caps.bHasDedicatedAsyncComputeQueue);
+		Caps.bSupportsLazilyAllocatedMemory,
+		bDedicatedComputeQueue);
 	return true;
 }
 
