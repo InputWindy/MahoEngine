@@ -126,6 +126,15 @@ endif()
 add_frontend_contract(UI UI)
 target_link_libraries(MahoPluginUITests PRIVATE Threads::Threads)
 
+# Exercise RDG's private cache publication and rollback without a GPU or a
+# global allocator override. Only the value-type handles come from the RHI API.
+add_executable(MahoRDGPipelineCacheTests RDGPipelineCacheTests.cpp)
+maho_configure_target(MahoRDGPipelineCacheTests)
+target_include_directories(MahoRDGPipelineCacheTests PRIVATE "${MAHO_ROOT}/Plugins/Graphics/RDG/Private")
+target_link_libraries(MahoRDGPipelineCacheTests PRIVATE Maho::Core Maho::RHI)
+add_test(NAME Integration.RDGPipelineCache COMMAND MahoRDGPipelineCacheTests)
+set_tests_properties(Integration.RDGPipelineCache PROPERTIES TIMEOUT 15)
+
 if(MAHO_TEST_EXTERNAL_PROVIDERS)
     # Full RHI (Vulkan 1.3 Core + VMA) + ShaderCompiler (shaderc) + RDG integration suite.
     add_executable(MahoRHIRDGTests RHIRDGTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")

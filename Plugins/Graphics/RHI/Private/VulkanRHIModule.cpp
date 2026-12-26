@@ -132,7 +132,7 @@ public:
 		std::uint64_t SrcOffset) override;
 	bool                      ReadbackTexture(FRHITextureHandle Texture, std::uint32_t& OutWidth,
 		std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8,
-		ERHITextureState CurrentState) override;
+		ERHITextureState CurrentState, FRHIQueuePoint WaitFor) override;
 
 	[[nodiscard]] std::uint32_t GetMaxGpuIntervalsPerSlot() const noexcept override
 	{
@@ -213,6 +213,7 @@ public:
 			>= SlotSubmittedEpoch[Slot].load(std::memory_order_acquire);
 	}
 	[[nodiscard]] std::size_t GetFramesInFlight() const noexcept override { return FramesInFlight; }
+	[[nodiscard]] std::size_t GetParallelWorkerSlots() const noexcept override { return WorkerSlots; }
 
 	// ── IRHI persistent pipeline cache ───────────────────────────────────────────────────
 
@@ -433,6 +434,18 @@ private:
 	};
 	std::array<FQueueProgress, 2> QueueProgress{};
 	std::uint64_t QueueDeviceId = 0;
+
+	// Queue progress and the device generation are owned by the RHI server.
+	[[nodiscard]] bool IsValidQueueWait(FRHIQueuePoint Point) const noexcept
+	{
+		if (!Point.Value && !Point.DeviceId && Point.Queue == ERHIQueueType::Graphics) return true;
+		if (!Point.IsValid() || Point.DeviceId != QueueDeviceId) return false;
+		const auto Source = static_cast<std::size_t>(Point.Queue);
+		// The low bit tags the issuing queue. Only exported, already accepted
+		// points are legal. No operation can wait for itself or a future submit.
+		const auto Ordinal = Point.Value >> 1;
+		return (Point.Value & 1u) == Source && Ordinal && Ordinal <= QueueProgress[Source].PublishedValue;
+	}
 };
 
 // ── Module lifecycle ───────────────────────────────────────────────────────────────────────
@@ -2105,7 +2118,8 @@ bool FVulkanRHIModule::ReadbackBuffer(FRHIBufferHandle Buffer, std::span<std::by
 }
 
 bool FVulkanRHIModule::ReadbackTexture(FRHITextureHandle Texture, std::uint32_t& OutWidth,
-	std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8, ERHITextureState CurrentState)
+	std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8, ERHITextureState CurrentState,
+	FRHIQueuePoint WaitFor)
 {
 	OutWidth  = 0;
 	OutHeight = 0;
@@ -2115,9 +2129,13 @@ bool FVulkanRHIModule::ReadbackTexture(FRHITextureHandle Texture, std::uint32_t&
 	{
 		return false;
 	}
-	return InvokeLive([this, Texture, &OutWidth, &OutHeight, &OutRgba8, CurrentState]()
+	return InvokeLive([this, Texture, &OutWidth, &OutHeight, &OutRgba8, CurrentState, WaitFor]()
 	{
-		return Resources.ReadbackTexture(Texture, OutWidth, OutHeight, OutRgba8, CurrentState);
+		if (!IsValidQueueWait(WaitFor)) return false;
+		const VkSemaphore Wait = WaitFor.Queue == ERHIQueueType::AsyncCompute
+			? QueueProgress[static_cast<std::size_t>(WaitFor.Queue)].Published : VK_NULL_HANDLE;
+		return Resources.ReadbackTexture(Texture, OutWidth, OutHeight, OutRgba8, CurrentState,
+			Wait, WaitFor.Value >> 1);
 	});
 }
 
@@ -2696,18 +2714,8 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 		}
 		else return false;
 
-		const auto& Point = Batch.WaitFor;
-		if (Point.Value || Point.DeviceId || Point.Queue != ERHIQueueType::Graphics)
-		{
-			if (!Point.IsValid() || Point.DeviceId != QueueDeviceId) return false;
-			const auto Source = static_cast<std::size_t>(Point.Queue);
-			// The low bit tags the issuing queue. Only exported, already accepted
-			// points are legal. No batch can wait for itself or a future submit.
-			const auto Ordinal = Point.Value >> 1;
-			if ((Point.Value & 1u) != Source || !Ordinal || Ordinal > QueueProgress[Source].PublishedValue)
-				return false;
-			if (Point.Queue != Batch.Queue) UseTimelines = true;
-		}
+		if (!IsValidQueueWait(Batch.WaitFor)) return false;
+		if (Batch.WaitFor.IsValid() && Batch.WaitFor.Queue != Batch.Queue) UseTimelines = true;
 		if (Batch.Signal) ++OutputCount;
 	}
 	if (OutputCount) UseTimelines = true;

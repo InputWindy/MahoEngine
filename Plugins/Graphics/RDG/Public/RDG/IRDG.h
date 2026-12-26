@@ -193,24 +193,35 @@ struct FRDGBufferHandle
 /// rejects the graph even if the callback ignores the error.
 struct FRDGPassContext
 {
-	IRHICommandList& CommandList;
-	FRHIExtent2D     ViewportExtent{};
-	std::size_t      Slot    = 0;
-	std::uint64_t    GraphId = 0;
+	IRHIPassCommands& CommandList;
+	FRHIExtent2D ViewportExtent;
+	std::size_t Slot;
+	std::uint64_t GraphId;
 
-	FRHITextureHandle (*ResolveTexture)(const void* UserData, FRDGTextureHandle Handle) = nullptr;
-	const void*         ResolveUserData                                                 = nullptr;
-	FRHIBufferHandle  (*ResolveBuffer)(const void* UserData, FRDGBufferHandle Handle)   = nullptr;
+	using FTextureResolver = FRHITextureHandle (*)(const void*, FRDGTextureHandle);
+	using FBufferResolver = FRHIBufferHandle (*)(const void*, FRDGBufferHandle);
+
+	FRDGPassContext(IRHIPassCommands& Commands, FRHIExtent2D Extent, std::size_t Index,
+		std::uint64_t Id, FTextureResolver Texture, const void* Bindings, FBufferResolver Buffer) noexcept
+		: CommandList(Commands), ViewportExtent(Extent), Slot(Index), GraphId(Id),
+		  ResolveTexture(Texture), ResolveBuffer(Buffer), Data(Bindings) {}
+	FRDGPassContext(const FRDGPassContext&) = delete;
+	FRDGPassContext& operator=(const FRDGPassContext&) = delete;
 
 	[[nodiscard]] FRHITextureHandle GetRHITexture(FRDGTextureHandle Handle) const noexcept
 	{
-		return (ResolveTexture != nullptr) ? ResolveTexture(ResolveUserData, Handle) : FRHITextureHandle{};
+		return ResolveTexture(Data, Handle);
 	}
 
 	[[nodiscard]] FRHIBufferHandle GetRHIBuffer(FRDGBufferHandle Handle) const noexcept
 	{
-		return (ResolveBuffer != nullptr) ? ResolveBuffer(ResolveUserData, Handle) : FRHIBufferHandle{};
+		return ResolveBuffer(Data, Handle);
 	}
+
+private:
+	FTextureResolver ResolveTexture;
+	FBufferResolver ResolveBuffer;
+	const void* Data;
 };
 
 /// Recording may overlap any other live pass. Freeze all CPU inputs before
@@ -218,7 +229,8 @@ struct FRDGPassContext
 /// recording finishes. References, pointer targets and globals must obey the
 /// same rule. No inter-pass CPU communication, waits or application writes.
 /// The callback may write only its command list and private scratch data.
-/// A throwing callback rejects the entire submission.
+/// Return void. Throwing rejects the entire submission. A missing recorder
+/// rejects setup. For a transition-only pass return an explicit no-op lambda.
 class FRDGExecuteFn final
 {
 public:
@@ -227,7 +239,8 @@ public:
 
 	template<class F>
 		requires (!std::is_same_v<std::decay_t<F>, FRDGExecuteFn>
-			&& std::is_invocable_v<const std::decay_t<F>&, const FRDGPassContext&>)
+			&& std::is_invocable_v<const std::decay_t<F>&, const FRDGPassContext&>
+			&& std::is_void_v<std::invoke_result_t<const std::decay_t<F>&, const FRDGPassContext&>>)
 	FRDGExecuteFn(F&& Fn)
 	{
 		if constexpr (std::is_pointer_v<std::decay_t<F>> || std::is_member_pointer_v<std::decay_t<F>>)
@@ -250,7 +263,9 @@ private:
 /// A pass must use one concrete state per resource. Duplicate declarations in that
 /// state merge after resolving write defaults. Both read and write intent survive,
 /// along with the first access (e.g. a present source must be written before use).
-/// A stale handle, invalid access or conflicting state fails setup and the graph.
+/// A stale handle, incompatible usage, attachment format, queue or conflicting
+/// state fails setup and the graph. ShaderRead on buffers requires Storage.
+/// Use UniformRead for uniform buffers.
 /// Use separate passes for state changes. RDG emits barriers only between passes.
 class IRDGPassBuilder
 {
@@ -335,6 +350,25 @@ class IRDGService;
 
 enum class ERDGSubmitStatus : std::uint8_t { Invalid, Pending, Accepted, Failed };
 
+enum class ERDGFailureStage : std::uint8_t { None, Admission, Dependency, Recording, Upload, Submission };
+
+struct FRDGFailure
+{
+	ERDGFailureStage Stage = ERDGFailureStage::None;
+	/// Declaration index of the first observed recording failure, or UINT32_MAX.
+	std::uint32_t PassIndex = UINT32_MAX;
+	ERHIRecordingError RecordingError = ERHIRecordingError::None;
+};
+
+namespace Detail
+{
+struct FRDGSubmission
+{
+	std::atomic<ERDGSubmitStatus> Status{ERDGSubmitStatus::Pending};
+	FRDGFailure Failure{}; // Published by the release-store of Failed.
+};
+}
+
 /// @brief A valid Task joins this graph's CPU recording and submission only.
 /// Wait it on the same task system. GPU completion and presentation are separate.
 struct FRDGExecution
@@ -342,42 +376,41 @@ struct FRDGExecution
 	FTaskHandle Task{};
 	std::uint64_t GraphId = 0;
 	std::size_t Slot = SIZE_MAX;
-	std::shared_ptr<const std::atomic<ERDGSubmitStatus>> Submission;
+
+	FRDGExecution() = default;
+	FRDGExecution(FTaskHandle Handle, std::uint64_t Id, std::size_t Index,
+		std::shared_ptr<const Detail::FRDGSubmission> Result) noexcept
+		: Task(Handle), GraphId(Id), Slot(Index), Submission(std::move(Result)) {}
 	/// Independent of later graph executions and slot reuse. Keep the service
 	/// lease while retaining execution results. Accepted does not mean GPU complete.
 	[[nodiscard]] ERDGSubmitStatus GetStatus() const noexcept
 	{
-		return Submission ? Submission->load(std::memory_order_acquire) : ERDGSubmitStatus::Invalid;
+		return Submission ? Submission->Status.load(std::memory_order_acquire) : ERDGSubmitStatus::Invalid;
+	}
+	[[nodiscard]] FRDGFailure GetFailure() const noexcept
+	{
+		return GetStatus() == ERDGSubmitStatus::Failed ? Submission->Failure : FRDGFailure{};
 	}
 	[[nodiscard]] operator bool() const noexcept { return Task.IsValid(); }
+
+private:
+	std::shared_ptr<const Detail::FRDGSubmission> Submission;
 };
 
-/// @brief Each builder has its own declaration storage. Separate builders can be
-/// constructed in parallel, even for the same logical slot. Mutate each builder
-/// from one thread at a time. Hand it to the driver for execution in dependency
-/// order. Hold the service lease until all builders and their captures are gone.
-/// Join declarations before service shutdown. Destruction discards unused work.
-class FRDGBuilder final
+/// Borrowed declaration access for features. Only the owning builder can consume
+/// or cancel a graph. Never retain this reference outside the declaration call.
+class FRDGGraphView
 {
-public:
-	explicit FRDGBuilder(IRDGService& Owner, FRDGGraphOptions Options = {});
-	FRDGBuilder() noexcept = default;
-	FRDGBuilder(const FRDGBuilder&) = delete;
-	FRDGBuilder& operator=(const FRDGBuilder&) = delete;
-	FRDGBuilder(FRDGBuilder&&) noexcept = default;
-	FRDGBuilder& operator=(FRDGBuilder&& Other) noexcept;
-	~FRDGBuilder() noexcept { Abort(); }
+	friend class FRDGBuilder;
+	FRDGGraphView() noexcept = default;
+	explicit FRDGGraphView(std::shared_ptr<Detail::IRDGRecording> Current) noexcept
+		: Recording(std::move(Current)) {}
+	FRDGGraphView(FRDGGraphView&&) noexcept = default;
+	~FRDGGraphView() = default;
 
+public:
 	[[nodiscard]] explicit operator bool() const noexcept { return IsValid(); }
 	[[nodiscard]] bool IsValid() const noexcept { return Recording && Recording->IsOpen(); }
-
-	/// Consumes this declaration once. Tasks must have been advanced at least
-	/// once and must outlive all submissions. RDG never advances it.
-	[[nodiscard]] FRDGExecution Execute(FTaskSystem& Tasks) noexcept;
-	void Abort() noexcept
-	{
-		if (auto Current = std::move(Recording)) Current->Cancel();
-	}
 
 	/// Construct one immutable CPU snapshot on the declaration thread. The returned
 	/// pointer is borrowed by this graph only. Capture it by value in any number
@@ -554,15 +587,81 @@ public:
 	}
 
 private:
-	IRDGService* Service = nullptr;
 	std::shared_ptr<Detail::IRDGRecording> Recording;
+};
+
+/// @brief Each builder has its own declaration storage. Separate builders can be
+/// constructed in parallel, even for the same logical slot. Mutate each builder
+/// from one thread at a time. Hand it to the driver for execution in dependency
+/// order. Hold the service lease until all builders and their captures are gone.
+/// Join declarations before service shutdown. Destruction discards unused work.
+class FRDGBuilder final : private FRDGGraphView
+{
+public:
+	[[nodiscard]] FRDGGraphView& View() noexcept { return *this; }
+
+	using FRDGGraphView::operator bool;
+	using FRDGGraphView::IsValid;
+	using FRDGGraphView::HasBuildError;
+	using FRDGGraphView::GetGraphId;
+	using FRDGGraphView::GetSlot;
+	using FRDGGraphView::AllocObject;
+	using FRDGGraphView::OnSlotReady;
+	using FRDGGraphView::AddPass;
+	using FRDGGraphView::CreateTransientTexture;
+	using FRDGGraphView::CreateTransientBuffer;
+	using FRDGGraphView::ImportRenderTarget;
+	using FRDGGraphView::ImportExternalTexture;
+	using FRDGGraphView::ImportExternalBuffer;
+	using FRDGGraphView::GetTextureExtent;
+	using FRDGGraphView::GetTextureFormat;
+	using FRDGGraphView::GetBufferSize;
+	using FRDGGraphView::ImportSwapchainTexture;
+	using FRDGGraphView::GetSwapchainExtent;
+	using FRDGGraphView::GetSwapchainFormat;
+	using FRDGGraphView::GetSwapchainTransform;
+	using FRDGGraphView::SetPresentSource;
+	using FRDGGraphView::GetPresentSource;
+
+	explicit FRDGBuilder(IRDGService& Owner, FRDGGraphOptions Options = {});
+	FRDGBuilder() noexcept = default;
+	FRDGBuilder(const FRDGBuilder&) = delete;
+	FRDGBuilder& operator=(const FRDGBuilder&) = delete;
+	FRDGBuilder(FRDGBuilder&&) noexcept = default;
+	FRDGBuilder& operator=(FRDGBuilder&& Other) noexcept;
+	~FRDGBuilder() noexcept { Abort(); }
+
+	/// Consumes this declaration once. Tasks must have been advanced at least
+	/// once and must outlive all submissions. RDG never advances it.
+	[[nodiscard]] FRDGExecution Execute(FTaskSystem& Tasks) noexcept;
+	void Abort() noexcept
+	{
+		if (auto Current = std::move(Recording)) Current->Cancel();
+	}
+
+private:
+	IRDGService* Service = nullptr;
+};
+
+/// Borrowed during feature declaration. Does not grant access to graph execution,
+/// service lifetime, readback or resource retirement.
+class IRDGPipelineCache
+{
+protected:
+	~IRDGPipelineCache() = default;
+public:
+	/// Both caches own the pipelines until shutdown. Failures return invalid handles.
+	[[nodiscard]] virtual FRHIPipelineHandle GetOrCreateGraphicsPipeline(
+		const FRHIGraphicsPipelineDesc& Desc) = 0;
+	[[nodiscard]] virtual FRHIComputePipelineHandle GetOrCreateComputePipeline(
+		const FRHIComputePipelineDesc& Desc) = 0;
 };
 
 /// @brief Construction and graph declaration are independent. The driver
 /// serializes Execute, waits, target mutation, initialization and shutdown.
 /// Switching task systems joins the previous CPU submission chain.
 /// Callbacks must not re-enter execution or shutdown.
-class IRDGService
+class IRDGService : private IRDGPipelineCache
 {
 protected:
 	friend class FRDGBuilder;
@@ -571,10 +670,17 @@ protected:
 	virtual FRDGExecution ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem& Tasks) noexcept = 0;
 
 public:
+	[[nodiscard]] IRDGPipelineCache& Pipelines() noexcept { return *this; }
+
+	using IRDGPipelineCache::GetOrCreateGraphicsPipeline;
+	using IRDGPipelineCache::GetOrCreateComputePipeline;
+
 	// ── Lifetime ───────────────────────────────────────────────────────────────────────────
 
 	/// @brief Initializes RDG against the installed `IRHI` service.
 	/// @param Pool           The driving `FWorkerPool` (e.g. `Engine.WorkerPool()` or module pool).
+	///        Tasks must use this physical pool. Configure the device with at least
+	///        Pool.GetParallelSlotCount() slots, including the assisting driver.
 	///        The installed device is the sole source of the render ring depth.
 	virtual bool Initialize(const FWorkerPool& Pool) = 0;
 	virtual void Shutdown() = 0;
@@ -587,16 +693,19 @@ public:
 	[[nodiscard]] virtual bool        HasRenderTarget(std::string_view Name) const noexcept = 0;
 	[[nodiscard]] virtual FRHIExtent2D GetRenderTargetExtent(std::string_view Name) const noexcept = 0;
 	[[nodiscard]] virtual ERHIFormat  GetRenderTargetFormat(std::string_view Name) const noexcept = 0;
-	[[nodiscard]] virtual FRHITextureHandle GetRenderTargetTexture(std::string_view Name,
-		std::size_t Slot) const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetRenderTargetCount() const noexcept = 0;
+
+	/// Synchronous diagnostic capture on the driver, outside graph execution.
+	/// Reads the current named version at mip/layer zero in its tracked state.
+	/// Joins its last CPU submission without consuming WaitForSubmissions errors.
+	/// Requires single-sample TransferSrc storage and a device-readable RGBA8/BGRA8
+	/// format. Missing history, an unaccepted access or readback failure returns
+	/// false with empty outputs. Only the copy waits on the last compute access.
+	[[nodiscard]] virtual bool ReadbackRenderTarget(std::string_view Name, std::size_t Slot,
+		std::uint32_t& OutWidth, std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8) noexcept = 0;
 
 	// ── Content-hashed PSO cache ───────────────────────────────────────────────────────────
 
-	[[nodiscard]] virtual FRHIPipelineHandle GetOrCreateGraphicsPipeline(
-		const FRHIGraphicsPipelineDesc& Desc) = 0;
-	[[nodiscard]] virtual FRHIComputePipelineHandle GetOrCreateComputePipeline(
-		const FRHIComputePipelineDesc& Desc) = 0;
 	[[nodiscard]] virtual std::size_t GetCachedPipelineCount() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetCachedComputePipelineCount() const noexcept = 0;
 
@@ -617,17 +726,12 @@ public:
 	{
 		OutTargets.clear();
 	}
-	/// Diagnostic for the latest scheduled graph after waiting its Task.
-	[[nodiscard]] virtual bool        LastSubmitSucceeded() const noexcept = 0;
 	[[nodiscard]] virtual bool        IsInitialized() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetSlotCount() const noexcept = 0;
 	/// Thread-safe copy since Initialize, including allocations during failed builds.
 	/// Excludes imports, swapchain images and persistent render targets.
 	[[nodiscard]] virtual FRDGTransientStats GetTransientStats() const noexcept = 0;
-	[[nodiscard]] std::uint64_t GetTransientTextureCreateCount() const noexcept { return GetTransientStats().TextureCreates; }
-	[[nodiscard]] std::uint64_t GetTransientTextureReuseCount() const noexcept { return GetTransientStats().TextureReuses; }
-	[[nodiscard]] std::uint64_t GetTransientBufferCreateCount() const noexcept { return GetTransientStats().BufferCreates; }
-	[[nodiscard]] std::uint64_t GetTransientBufferReuseCount() const noexcept { return GetTransientStats().BufferReuses; }
+
 	/// @brief Driver-thread barrier for submitted CPU recording/submission jobs,
 	/// not a GPU idle wait. Returns false if any async submission failed since
 	/// the previous drain, including slots already recycled. Do not call from
@@ -636,7 +740,7 @@ public:
 };
 
 inline FRDGBuilder::FRDGBuilder(IRDGService& Owner, FRDGGraphOptions Options)
-	: Service(&Owner), Recording(Owner.OpenGraph(Options))
+	: FRDGGraphView(Owner.OpenGraph(Options)), Service(&Owner)
 {
 }
 

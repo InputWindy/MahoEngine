@@ -23,10 +23,14 @@
 
 ## 录制和提交
 
+`IRHI::GetParallelWorkerSlots()` 返回设备初始化后的实际录制容量。接入 RDG 时至少配置 `Pool.GetParallelSlotCount()` 个槽，包含协助执行的驱动线程。列表持有方通过 `PassCommands()` 借出受限命令接口，Pass 不能从该接口取得列表控制权。
+
+`ReadbackTexture` 只接受可复制的单采样颜色纹理。独立计算队列仍可能访问资源时，传入最近的有效队列完成点，或由调用方先确认相关访问完成。图形队列的复制命令在执行布局转换前等待该点，完成后恢复原布局。具名目标的状态和完成点由 `RDG.ReadbackRenderTarget` 管理。
+
 1. 同一设备只允许成功初始化一次，重复调用会失败。显式停机后可以重新初始化。驱动方开始帧槽后，按各自工作槽单独取得命令列表。先 `Begin`，按需绑定管线，再设置管线使用的描述符，最后 `End`。管线切换会清空待绑定项。单一工作槽不可并发录制。
 2. `GetRecordingError()` 保存首个检测到的录制错误，后续命令不再执行。仅 `End` 成功且无错误的列表可通过 `IsExecutable()` 检查。失败后重新取得列表再录制，禁止继续提交部分结果。调用方仍需保证资源寿命、同步、着色器使用及 GPU 产生的间接参数合法。
 3. 绘制与计时都必须显式闭合。`ResetGpuIntervals(N)` 后按图形命令提交顺序连续录制 N 对 `WriteGpuTimestamp`。未写满、缺项和乱序会拒绝提交。槽重开后用 `ReadGpuIntervals` 读取纳秒数和可用标记。
-4. `GetSwapchainInfo()` 一次返回同一版本的尺寸、格式和旋转。普通帧、逐帧异步计算和独立异步计算的句柄不能混用。帧槽、工作槽、代次和有效录制都须匹配。RDG 遇到录制失败会中止整张图的提交，等待提交任务后读取 `LastSubmitSucceeded()`。
+4. `GetSwapchainInfo()` 一次返回同一版本的尺寸、格式和旋转。普通帧、逐帧异步计算和独立异步计算的句柄不能混用。帧槽、工作槽、代次和有效录制都须匹配。RDG 遇到录制失败会中止整张图的提交，等待该图的 CPU 任务后读取 `FRDGExecution::GetStatus()` 和 `GetFailure()`。
 5. 相关正反例见 [RHIRDGTests.cpp](../../../Tests/Integration/RHIRDGTests.cpp)。公共虚函数和管线描述已变化，所有消费者及实现需同步重新构建。
 
 ### 命令列表的有效期

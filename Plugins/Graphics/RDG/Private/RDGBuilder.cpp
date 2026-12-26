@@ -35,6 +35,7 @@ struct FPassBindings
 {
 	FRDGSlotState& State;
 	const FRDGPassNode& Pass;
+	mutable bool bInvalidBinding = false;
 
 	template<typename TAccess, typename TNode, typename THandle>
 	[[nodiscard]] auto Resolve(const std::vector<TAccess>& Declared, const std::vector<TNode>& Nodes,
@@ -45,7 +46,7 @@ struct FPassBindings
 		{
 			return Nodes[Handle.Index].RHIHandle;
 		}
-		State.bRecordFailed.store(true, std::memory_order_release);
+		bInvalidBinding = true;
 		return {};
 	}
 };
@@ -131,6 +132,46 @@ inline constexpr std::uint64_t KPooledResourceIdleRetireGraphs = 64;
 
 namespace
 {
+// State describes the whole resource. Validate declared usages even on dead
+// passes, before a transition can reach a command list.
+constexpr bool SupportsAccess(const FRHITextureDesc& Desc, ERHITextureState State, bool Swapchain)
+{
+	using T = ERHITextureState;
+	using U = ERHITextureUsage;
+	if (Swapchain) return State == T::ColorAttachment || State == T::Present;
+	if (Desc.Format == ERHIFormat::Unknown) return false;
+	const bool Depth = IsDepthTextureFormat(Desc.Format);
+	switch (State)
+	{
+	case T::ColorAttachment:        return !Depth && HasFlag(Desc.Usage, U::ColorAttachment);
+	case T::DepthStencilAttachment:
+	case T::DepthReadOnly:          return Depth && HasFlag(Desc.Usage, U::DepthStencilAttachment);
+	case T::ShaderRead:             return HasFlag(Desc.Usage, U::Sampled);
+	case T::StorageWrite:           return !Depth && HasFlag(Desc.Usage, U::Storage);
+	case T::TransferSrc:            return HasFlag(Desc.Usage, U::TransferSrc);
+	case T::TransferDst:            return HasFlag(Desc.Usage, U::TransferDst);
+	default:                        return false;
+	}
+}
+
+constexpr bool SupportsAccess(ERHIBufferUsage Usage, ERHIBufferState State)
+{
+	using B = ERHIBufferState;
+	using U = ERHIBufferUsage;
+	switch (State)
+	{
+	case B::ShaderRead:
+	case B::StorageReadWrite: return HasFlag(Usage, U::Storage);
+	case B::VertexInput:      return HasFlag(Usage, U::Vertex);
+	case B::IndexInput:       return HasFlag(Usage, U::Index);
+	case B::UniformRead:      return HasFlag(Usage, U::Uniform);
+	case B::IndirectRead:     return HasFlag(Usage, U::Indirect);
+	case B::TransferSrc:      return HasFlag(Usage, U::TransferSrc);
+	case B::TransferDst:      return HasFlag(Usage, U::TransferDst);
+	default:                  return false;
+	}
+}
+
 template <typename TState>
 bool MergeAccess(std::vector<TRDGAccess<TState>>& Accesses, FRDGDeclaration& Last,
 	std::uint32_t PassIndex, std::uint32_t ResourceIndex, TState Desired, bool bWrite)
@@ -168,9 +209,8 @@ bool FGraphRecording::FPassSetup::DeclareTexture(FRDGTextureHandle Handle, ERHIT
 	{
 		Desired = IsDepthTextureFormat(Node->Desc.Format) ? T::DepthStencilAttachment : T::ColorAttachment;
 	}
-	const bool bAllowed = bWrite ? IsTextureWriteHazardState(Desired)
-		: Desired > T::Undefined && Desired <= T::StorageWrite && Desired != T::TransferDst
-			&& (Desired != T::Present || Handle == State.DirectSwapchainTarget);
+	const bool bAllowed = SupportsAccess(Node->Desc, Desired, Handle == State.DirectSwapchainTarget)
+		&& (bWrite ? IsTextureWriteHazardState(Desired) : Desired != T::TransferDst);
 	if (!bAllowed || !MergeAccess(Pass.TextureAccesses, Node->Declaration,
 		static_cast<std::uint32_t>(State.Passes.size()), Handle.Index, Desired, bWrite))
 	{
@@ -186,8 +226,8 @@ bool FGraphRecording::FPassSetup::DeclareBuffer(FRDGBufferHandle Handle, ERHIBuf
 
 	using B = ERHIBufferState;
 	if (bWrite && Desired == B::Undefined) Desired = B::StorageReadWrite;
-	const bool bAllowed = bWrite ? IsBufferWriteHazardState(Desired)
-		: Desired > B::Undefined && Desired <= B::IndirectRead && Desired != B::TransferDst;
+	const bool bAllowed = SupportsAccess(Node->Desc.Usage, Desired)
+		&& (bWrite ? IsBufferWriteHazardState(Desired) : Desired != B::TransferDst);
 	if (!bAllowed || !MergeAccess(Pass.BufferAccesses, Node->Declaration,
 		static_cast<std::uint32_t>(State.Passes.size()), Handle.Index, Desired, bWrite))
 	{
@@ -408,7 +448,7 @@ void FGraphCompiler::DiscardGraph()
 	if (State.Publication)
 	{
 		auto Expected = ESubmitStatus::Pending;
-		if (!State.Publication->compare_exchange_strong(Expected, ESubmitStatus::Failed))
+		if (!State.Publication->Status.compare_exchange_strong(Expected, ESubmitStatus::Failed))
 		{
 			State.Passes.clear();
 			ReleasePins(ActiveSlot);
@@ -715,15 +755,32 @@ bool FGraphRecording::AddPass(std::string_view Name,
 		{
 			FRDGPassNode Node{};
 			Node.Name  = Name;
+			Node.DeclaredIndex = static_cast<std::uint32_t>(State.Passes.size());
 			Node.Flags = Flags;
 			FPassSetup SetupView(State, Node);
 			Node.Execute = Setup(SetupView);
 			if (!State.bActive) return false;
-			if (!SetupView.HasError() && !State.bBuildError)
+			if (Node.Execute && !SetupView.HasError() && !State.bBuildError)
 			{
 				// Preserve both sources of requested flags for inspection. Queue records the actual choice.
 				if (State.bAllowAsyncCompute && HasFlag(Node.Flags, ERDGPassFlags::AsyncCompute))
 				{
+					// SetFlags can be called after the declarations. Check the final queue.
+					using T = ERHITextureState;
+					using B = ERHIBufferState;
+					if (std::ranges::any_of(Node.TextureAccesses, [](const auto& A)
+						{
+							return A.DesiredState == T::ColorAttachment || A.DesiredState == T::DepthStencilAttachment
+								|| A.DesiredState == T::DepthReadOnly || A.DesiredState == T::Present;
+						})
+						|| std::ranges::any_of(Node.BufferAccesses, [](const auto& A)
+						{
+							return A.DesiredState == B::VertexInput || A.DesiredState == B::IndexInput;
+						}))
+					{
+						State.bBuildError = true;
+						return false;
+					}
 					Node.Queue = ERHIQueueType::AsyncCompute;
 				}
 				State.Passes.push_back(std::move(Node));
@@ -741,36 +798,67 @@ bool FGraphRecording::AddPass(std::string_view Name,
 
 // ── Phase 2 compilation: dependencies + dead-pass culling ──────────────────────────────────
 
-// Keep the last accepted state plus speculative versions of outstanding
-// submissions. Failed submissions never change the actual GPU state.
+// Ordered submission bounds the history to one accepted baseline plus at
+// most one speculative version per slot. A failed reader contributes no
+// queue point and cannot erase an earlier successful reader on that queue.
 void FRDGResourceHistory::Resolve(std::uint32_t Current)
 {
 	if (Generation != Current)
 	{
 		Versions.clear();
+		bLastAccessFailed = false;
 		Generation = Current;
 		return;
 	}
-	std::erase_if(Versions, [](const auto& Version)
+	std::size_t Kept = 0;
+	bool Pending = false;
+	for (std::size_t I = 0; I < Versions.size(); ++I)
 	{
-		return Version.Status->load(std::memory_order_acquire) == ESubmitStatus::Failed;
-	});
-	for (std::size_t I = Versions.size(); I > 1; --I)
-	{
-		if (Versions[I - 1].Status->load(std::memory_order_acquire) == ESubmitStatus::Accepted)
+		auto& V = Versions[I];
+		const auto Status = V.Submission->Status.load(std::memory_order_acquire);
+		if (Status == ESubmitStatus::Failed)
 		{
-			Versions.erase(Versions.begin(), Versions.begin() + (I - 1));
-			break;
+			if (I + 1 == Versions.size()) bLastAccessFailed = true;
+			continue;
 		}
+		// A submit can finish while scanning. Only fold a confirmed prefix.
+		Pending |= Status != ESubmitStatus::Accepted;
+		if (!Pending && Kept)
+		{
+			const auto& Base = Versions.front();
+			for (std::size_t Q = 0; Q < V.LastAccess.size(); ++Q)
+			{
+				if (!(V.TouchedQueues & (1u << Q)))
+				{
+					V.BufferStates[Q] = Base.BufferStates[Q];
+					V.Writes[Q] = Base.Writes[Q];
+				}
+				if (V.Producer != V.Submission && !V.LastAccess[Q]) V.LastAccess[Q] = Base.LastAccess[Q];
+			}
+			V.TouchedQueues |= Base.TouchedQueues;
+			Versions.front() = std::move(V);
+			continue;
+		}
+		if (I != Kept) Versions[Kept] = std::move(V);
+		++Kept;
 	}
+	Versions.resize(Kept);
 }
 
-FRDGResourceVersion& FRDGResourceHistory::Edit(const FSubmitStatus& Status)
+FRDGResourceVersion& FRDGResourceHistory::Edit(const FSubmission& Status)
 {
-	if (Versions.empty()) Versions.emplace_back();
-	else if (Versions.back().Status != Status) Versions.push_back(Versions.back());
-	Versions.back().Status = Status;
-	return Versions.back();
+	if (!Versions.empty() && Versions.back().Submission == Status) return Versions.back();
+	auto& V = Versions.emplace_back();
+	bLastAccessFailed = false;
+	V.Submission = Status;
+	if (Versions.size() > 1)
+	{
+		const auto& Prior = Versions[Versions.size() - 2];
+		V.Layout = Prior.Layout;
+		V.Producer = Prior.Producer;
+		V.LastWriter = Prior.LastWriter;
+	}
+	return V;
 }
 
 void FGraphCompiler::ImportHistory(FRDGSlotState& State)
@@ -786,6 +874,11 @@ void FGraphCompiler::ImportHistory(FRDGSlotState& State)
 		History.Resolve(Node.RHIHandle.Generation);
 		Node.History = &History;
 		if (!History.Versions.empty()) Node.InitialState = History.Versions.back().Layout;
+		else if (Node.InitialState != ERHITextureState::Undefined && !SupportsAccess(Node.Desc, Node.InitialState, false))
+		{
+			State.bBuildError = true;
+			return;
+		}
 	}
 	for (auto& Node : State.Buffers)
 	{
@@ -793,6 +886,16 @@ void FGraphCompiler::ImportHistory(FRDGSlotState& State)
 		auto& History = BufferHistory[Node.RHIHandle.Index];
 		History.Resolve(Node.RHIHandle.Generation);
 		Node.History = &History;
+		if (!History.Versions.empty()) Node.InitialState = History.InitialBufferState;
+		else
+		{
+			if (Node.InitialState != ERHIBufferState::Undefined && !SupportsAccess(Node.Desc.Usage, Node.InitialState))
+			{
+				State.bBuildError = true;
+				return;
+			}
+			History.InitialBufferState = Node.InitialState;
+		}
 	}
 }
 
@@ -808,27 +911,45 @@ void FGraphCompiler::PublishAccesses(FRDGSlotState& State, std::span<const std::
 		const auto Batch = Pass.BatchIndex;
 		auto Edit = [&](FRDGResourceHistory& History) -> FRDGResourceVersion&
 		{
-			if (!History.Versions.empty())
+			if (!History.Versions.empty() && History.Versions.back().Submission != State.Publication)
 			{
-				const auto& Prior = History.Versions.back().Status;
-				if (Prior != State.Publication && Prior->load(std::memory_order_acquire) != ESubmitStatus::Accepted)
+				const auto& Prior = History.Versions.back().Producer;
+				if (Prior && Prior->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted)
 					State.Prerequisites.push_back(Prior);
 			}
 			return History.Edit(State.Publication);
 		};
-		auto Access = [&](FRDGResourceVersion& Version, bool Write)
+		auto Access = [&](FRDGResourceHistory& History, FRDGResourceVersion& Version, bool Write)
 		{
+			Version.TouchedQueues |= QueueBit(Pass.Queue);
+			const bool JoinReaders = Write && Version.Producer != State.Publication;
+			if (Write) Version.Producer = State.Publication;
 			if (!MultiQueue) return;
-			// A new write joins outstanding readers. A read only needs the
-			// preceding writer. Layout transitions also serialize readers.
-			const auto& Source = Write ? Version.LastAccess[Other] : Version.LastWriter[Other];
-			if (Source && Source->Status != State.Publication)
-				State.Waits.push_back({Batch, Source});
+			// A new writer joins the most recent successful remote reader.
+			// Until submission, any speculative reader could be that reader.
+			// The preceding writer has already joined all earlier accesses.
+			if (JoinReaders)
+			{
+				for (std::size_t I = History.Versions.size() - 1; I > 0; --I)
+				{
+					const auto& Prior = History.Versions[I - 1];
+					const bool Reader = Prior.Producer != Prior.Submission;
+					if (const auto& Source = Prior.LastAccess[Other])
+						State.Waits.push_back({Batch, Source, Reader});
+					if (!Reader) break;
+				}
+			}
+			else if (!Write)
+			{
+				const auto& Source = Version.LastWriter[Other];
+				if (Source && Source->Submission != State.Publication)
+					State.Waits.push_back({Batch, Source});
+			}
 			auto& Signal = State.Signals[Batch];
 			if (!Signal)
 			{
 				Signal = std::make_shared<FRDGQueueSignal>();
-				Signal->Status = State.Publication;
+				Signal->Submission = State.Publication;
 				State.CompiledBatches[Batch].Signal = &Signal->Point;
 			}
 			if (Write)
@@ -846,18 +967,18 @@ void FGraphCompiler::PublishAccesses(FRDGSlotState& State, std::span<const std::
 			const bool First = T.History->Versions.empty();
 			auto& Version = Edit(*T.History);
 			if (First) Version.Layout = T.InitialState;
-			Access(Version, A.bIsWrite || Version.Layout != A.DesiredState);
+			Access(*T.History, Version, A.bIsWrite || Version.Layout != A.DesiredState);
 			Version.Layout = A.DesiredState;
-			Version.Writes = T.LastWrite;
+			Version.Writes[Queue] = A.bIsWrite;
 		}
 		for (const auto& A : Pass.BufferAccesses)
 		{
 			auto& B = State.Buffers[A.ResourceIndex];
 			if (!B.History) continue;
 			auto& Version = Edit(*B.History);
-			Access(Version, A.bIsWrite);
-			Version.BufferStates = B.TrackedStates;
-			Version.Writes = B.LastWrite;
+			Access(*B.History, Version, A.bIsWrite);
+			Version.BufferStates[Queue] = A.DesiredState;
+			Version.Writes[Queue] = A.bIsWrite;
 		}
 	}
 }
@@ -867,11 +988,13 @@ bool FRDGSlotState::ResolveWaits() noexcept
 	// Submit tasks are CPU ordered. At this point the precise GPU points of
 	// prior accepted submissions exist. A failed producer invalidates dependent
 	// plans, without withholding unrelated work or waiting for the device.
-	for (const auto& Status : Prerequisites)
-		if (Status->load(std::memory_order_acquire) != ESubmitStatus::Accepted) return false;
+	for (const auto& Required : Prerequisites)
+		if (Required->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted) return false;
 	for (const auto& Wait : Waits)
 	{
-		if (Wait.Source->Status->load(std::memory_order_acquire) != ESubmitStatus::Accepted) return false;
+		const auto Status = Wait.Source->Submission->Status.load(std::memory_order_acquire);
+		if (Wait.bReader && Status == ESubmitStatus::Failed) continue;
+		if (Status != ESubmitStatus::Accepted) return false;
 		const auto& Point = Wait.Source->Point;
 		auto& Batch = CompiledBatches[Wait.Batch];
 		if (!Point.IsValid() || Point.Queue == Batch.Queue) return false;
@@ -919,7 +1042,6 @@ void FGraphCompiler::BuildDependenciesAndCull(FRDGSlotState& State,
 	{
 		if (State.Passes[PassIdx].bAlive)
 		{
-			State.Passes[PassIdx].ExecOrder = static_cast<std::uint32_t>(OutAlivePasses.size());
 			OutAlivePasses.push_back(PassIdx);
 		}
 	}
@@ -1327,20 +1449,40 @@ void FGraphCompiler::DeriveBarriersAndBatches(FRDGSlotState& State,
 	for (FRDGTextureNode& Tex : State.Textures)
 	{
 		Tex.TrackedState = Tex.InitialState;
-		if (Tex.History && !Tex.History->Versions.empty()) Tex.LastWrite = Tex.History->Versions.back().Writes;
-		else Tex.LastWrite.fill(IsTextureWriteHazardState(Tex.InitialState));
+		Tex.LastWrite.fill(IsTextureWriteHazardState(Tex.InitialState));
+		if (!Tex.History) continue;
+		for (const auto& V : Tex.History->Versions)
+		{
+			// A speculative reader may never execute its same-layout barrier.
+			if (V.Producer != V.Submission && V.Submission->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted)
+				continue;
+			for (std::size_t Q = 0; Q < Tex.LastWrite.size(); ++Q)
+				if (V.TouchedQueues & (1u << Q)) Tex.LastWrite[Q] = V.Writes[Q];
+		}
 	}
 	for (FRDGBufferNode& Buf : State.Buffers)
 	{
-		if (Buf.History && !Buf.History->Versions.empty())
+		Buf.TrackedStates.fill(Buf.InitialState);
+		Buf.LastWrite.fill(IsBufferWriteHazardState(Buf.InitialState));
+		if (!Buf.History) continue;
+		for (const auto& V : Buf.History->Versions)
 		{
-			Buf.TrackedStates = Buf.History->Versions.back().BufferStates;
-			Buf.LastWrite = Buf.History->Versions.back().Writes;
-		}
-		else
-		{
-			Buf.TrackedStates.fill(Buf.InitialState);
-			Buf.LastWrite.fill(IsBufferWriteHazardState(Buf.InitialState));
+			const bool Optional = V.Producer != V.Submission
+				&& V.Submission->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted;
+			for (std::size_t Q = 0; Q < Buf.TrackedStates.size(); ++Q)
+			{
+				if (!(V.TouchedQueues & (1u << Q))) continue;
+				if (Optional)
+				{
+					// Buffer states are access scopes, not layouts. Keep the
+					// previous source too in case this reader fails to submit.
+					Buf.PendingReadScopes[Q] |= 1u << static_cast<unsigned>(V.BufferStates[Q]);
+					continue;
+				}
+				Buf.PendingReadScopes[Q] = 0;
+				Buf.TrackedStates[Q] = V.BufferStates[Q];
+				Buf.LastWrite[Q] = V.Writes[Q];
+			}
 		}
 	}
 
@@ -1400,6 +1542,14 @@ void FGraphCompiler::DeriveBarriersAndBatches(FRDGSlotState& State,
 			}
 			auto& LastWrite = Buf.LastWrite[SelfQueueIdx];
 			auto& TrackedState = Buf.TrackedStates[SelfQueueIdx];
+			auto Readers = std::exchange(Buf.PendingReadScopes[SelfQueueIdx], 0u);
+			while (Readers)
+			{
+				const auto Source = static_cast<ERHIBufferState>(std::countr_zero(Readers));
+				Readers &= Readers - 1;
+				if (Source != TrackedState && (Source != Acc.DesiredState || Acc.bIsWrite))
+					Pass.BufferBarriers.push_back({ Buf.RHIHandle, Source, Acc.DesiredState });
+			}
 			if (TrackedState != Acc.DesiredState
 				|| (IsBufferWriteHazardState(Acc.DesiredState) && (Acc.bIsWrite || LastWrite)))
 			{
@@ -1476,10 +1626,18 @@ FRHICommandListHandle RecordPass(IRHI& Rhi, FRDGSlotState& State, const FRDGPass
 {
 	IRHICommandList* List = nullptr;
 	bool Open = false;
+	const auto Fail = [&](ERHIRecordingError Error) noexcept
+	{
+		// The join covers all chunks. Exactly one recorder writes the details,
+		// and the result is invisible to consumers until the submit task publishes it.
+		if (!State.bRecordFailed.exchange(true, std::memory_order_relaxed))
+			State.Publication->Failure = {ERDGFailureStage::Recording, Pass.DeclaredIndex, Error};
+		return FRHICommandListHandle{};
+	};
 	try
 	{
 		List = Rhi.AcquireCommandList(Slot, WorkerSlot, Pass.Queue);
-		if (!List) return {};
+		if (!List) return Fail(ERHIRecordingError::BackendFailure);
 		List->Begin();
 		Open = true;
 
@@ -1492,18 +1650,17 @@ FRHICommandListHandle RecordPass(IRHI& Rhi, FRDGSlotState& State, const FRDGPass
 		for (const auto& Barrier : Pass.BufferBarriers)
 			List->BufferBarrier(Barrier.Buffer, Barrier.OldState, Barrier.NewState);
 
-		if (Pass.Execute)
-		{
-			const FPassBindings Bindings{State, Pass};
-			Pass.Execute({*List, State.Output.Extent, Slot, State.GraphId,
-				&FGraphCompiler::ResolveTexture, &Bindings, &FGraphCompiler::ResolveBuffer});
-		}
+		const FPassBindings Bindings{State, Pass};
+		Pass.Execute({List->PassCommands(), State.Output.Extent, Slot, State.GraphId,
+			&FGraphCompiler::ResolveTexture, &Bindings, &FGraphCompiler::ResolveBuffer});
 
 		if (Pass.Interval != UINT32_MAX)
 			List->WriteGpuTimestamp(Pass.Interval, ERHITimestampPoint::End);
 		Open = false;
 		List->End();
+		if (Bindings.bInvalidBinding) return Fail(ERHIRecordingError::InvalidArgument);
 		if (List->IsExecutable()) return List->GetHandle();
+		return Fail(List->GetRecordingError());
 	}
 	catch (...)
 	{
@@ -1514,12 +1671,12 @@ FRHICommandListHandle RecordPass(IRHI& Rhi, FRDGSlotState& State, const FRDGPass
 			catch (...) {}
 		}
 	}
-	return {};
+	return Fail(List ? List->GetRecordingError() : ERHIRecordingError::BackendFailure);
 }
 } // namespace
 
 bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
-	const FSubmitStatus& Status, std::atomic<std::uint32_t>* PendingAsyncCounter,
+	const FSubmission& Status, std::atomic<std::uint32_t>* PendingAsyncCounter,
 	FTaskHandle& OutSubmitTaskHandle)
 {
 	OutSubmitTaskHandle = KInvalidTaskHandle;
@@ -1537,6 +1694,7 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 
 	std::vector<std::uint32_t> AlivePasses;
 	ImportHistory(State);
+	if (State.bBuildError) return false;
 	BuildDependenciesAndCull(State, AlivePasses);
 	if (State.bBuildError) return false;
 	Stats.ExecutedPassCount = static_cast<std::uint32_t>(AlivePasses.size());
@@ -1573,13 +1731,14 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 	Snap.Extent      = State.Output.Extent;
 	Snap.Stats       = Stats;
 	Snap.Passes.reserve(State.Passes.size());
+	std::uint32_t ExecOrder = 0;
 	for (std::uint32_t PIdx = 0; PIdx < State.Passes.size(); ++PIdx)
 	{
 		auto& P = State.Passes[PIdx];
 		FRDGPassInspectInfo Info{};
-		Info.Name                  = P.Name;
+		Info.Name                  = std::move(P.Name);
 		Info.DeclaredIndex         = PIdx;
-		Info.ExecOrder             = P.ExecOrder;
+		Info.ExecOrder             = P.bAlive ? ExecOrder++ : UINT32_MAX;
 		Info.BatchIndex            = P.BatchIndex;
 		Info.Queue                 = P.Queue;
 		Info.Flags                 = P.Flags;
@@ -1599,10 +1758,10 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 		Snap.Passes.push_back(std::move(Info));
 	}
 	Snap.Resources.reserve(State.Textures.size() + State.Buffers.size());
-	for (const FRDGTextureNode& T : State.Textures)
+	for (FRDGTextureNode& T : State.Textures)
 	{
 		FRDGResourceInspectInfo Info{};
-		Info.Name       = T.Name;
+		Info.Name       = std::move(T.Name);
 		Info.bIsTexture = true;
 		Info.bExternal  = T.bExternal;
 		Info.bAliased   = T.bAliased;
@@ -1616,10 +1775,10 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 		Info.HeapOffset = T.HeapOffset;
 		Snap.Resources.push_back(std::move(Info));
 	}
-	for (const FRDGBufferNode& B : State.Buffers)
+	for (FRDGBufferNode& B : State.Buffers)
 	{
 		FRDGResourceInspectInfo Info{};
-		Info.Name       = B.Name;
+		Info.Name       = std::move(B.Name);
 		Info.bIsTexture = false;
 		Info.bExternal  = B.bExternal;
 		Info.bAliased   = B.bAliased;
@@ -1661,7 +1820,7 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 		if (Pass.Queue == ERHIQueueType::Graphics && State.TimedPassNames.size() < IntervalCount)
 		{
 			Pass.Interval = static_cast<std::uint32_t>(State.TimedPassNames.size());
-			State.TimedPassNames.push_back(Pass.Name);
+			State.TimedPassNames.push_back(Snap.Passes[Pass.DeclaredIndex].Name);
 		}
 		std::ranges::sort(Pass.TextureAccesses, {}, &FRDGTextureAccess::ResourceIndex);
 		std::ranges::sort(Pass.BufferAccesses, {}, &FRDGBufferAccess::ResourceIndex);
@@ -1719,39 +1878,50 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 				// A failed recording, missing task result or failed host write cancels
 				// the entire graph. Never submit a subset with incomplete transitions.
 				const auto& RhiBatches = StatePtr->CompiledBatches;
-				bool bOk = StatePtr->bAdmitted.load(std::memory_order_acquire)
-					&& StatePtr->ResolveWaits()
-					&& !StatePtr->bRecordFailed.load(std::memory_order_acquire)
-					&& std::all_of(StatePtr->ExecutedCommandHandles.begin(), StatePtr->ExecutedCommandHandles.end(),
-						[](FRHICommandListHandle H) { return H.IsValid(); });
-				try
+				auto& Result = *StatePtr->Publication;
+				using Stage = ERDGFailureStage;
+				auto& Failure = Result.Failure;
+				if (!StatePtr->bAdmitted.load(std::memory_order_acquire))
+					Failure.Stage = Stage::Admission;
+				else if (Failure.Stage == Stage::None && !StatePtr->ResolveWaits())
+					Failure.Stage = Stage::Dependency;
+				else if (Failure.Stage == Stage::None && std::ranges::any_of(StatePtr->ExecutedCommandHandles,
+					[](FRHICommandListHandle H) { return !H.IsValid(); }))
+					Failure.Stage = Stage::Recording;
+
+				if (Failure.Stage == Stage::None)
 				{
-					if (bOk)
+					try
 					{
+						Failure.Stage = Stage::Upload;
+						bool Uploaded = true;
 						for (const auto& Upload : Uploads)
 						{
 							const auto& Node = StatePtr->Buffers[Upload.Index];
 							if (Node.FirstPass == UINT32_MAX) continue;
 							if (!Rhi->WriteHostBuffer(Node.RHIHandle, Upload.Data))
 							{
-								bOk = false;
+								Uploaded = false;
 								break;
 							}
 						}
+						if (Uploaded)
+						{
+							Failure.Stage = Stage::Submission;
+							if (Rhi->SubmitBatches(Slot, RhiBatches)) Failure.Stage = Stage::None;
+						}
 					}
-					if (bOk) bOk = Rhi->SubmitBatches(Slot, RhiBatches);
+					catch (...) {} // The active stage identifies the failing device call.
 				}
-				catch (...)
-				{
-					bOk = false;
-				}
-				StatePtr->Publication->store(bOk ? ESubmitStatus::Accepted : ESubmitStatus::Failed,
+				const bool Accepted = Failure.Stage == Stage::None;
+				Result.Status.store(Accepted ? ESubmitStatus::Accepted : ESubmitStatus::Failed,
 					std::memory_order_release);
-				if (!bOk)
+				if (!Accepted)
 				{
 					if (StatePtr->DirectSwapchainTarget.IsValid()) { Rhi->ReleaseSwapchainTexture(Slot); }
-					MAHO_LOG_ERROR("RDG", "recording, upload or submission failed (slot={}, batches={})", Slot,
-						RhiBatches.size());
+					MAHO_LOG_ERROR("RDG", "Graph {} failed (stage={}, pass={}, recordingError={}, slot={})",
+						StatePtr->GraphId, static_cast<unsigned>(Failure.Stage), Failure.PassIndex,
+						static_cast<unsigned>(Failure.RecordingError), Slot);
 				}
 				} };
 		});
@@ -1917,6 +2087,13 @@ bool FGraphCompiler::GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutS
 		if (Access.bWrite) Pass.WriteResources.push_back(Name);
 	}
 	return true;
+}
+
+FRDGResourceHistory* FGraphCompiler::FindTextureHistory(FRHITextureHandle Texture) noexcept
+{
+	const auto It = TextureHistory.find(Texture.Index);
+	if (It == TextureHistory.end() || It->second.Generation != Texture.Generation) return nullptr;
+	return &It->second;
 }
 
 } // namespace Maho::RDG

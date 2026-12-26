@@ -12,6 +12,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -124,7 +126,7 @@ struct FRun
 		REQUIRE(Execution);
 		Tasks.Wait(Execution.Task);
 		REQUIRE(Execution.GraphId == GraphId && Execution.Slot == Slot && !Graph);
-		REQUIRE(RDG.WaitForSubmissions() && RDG.LastSubmitSucceeded());
+		REQUIRE(RDG.WaitForSubmissions() && Execution.GetStatus() == ERDGSubmitStatus::Accepted);
 		REQUIRE(Device.WaitIdle());
 		FRDGGraphInspectSnapshot Snapshot;
 		REQUIRE(RDG.GetLastCompiledGraphSnapshot(Snapshot) && Snapshot.GraphId == GraphId);
@@ -265,6 +267,7 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		FDrain Drain{RDG};
 		const auto Epoch = Device.GetCurrentFrameEpoch();
 		const auto Start = Clock::now();
+		FRDGExecution Last;
 		for (unsigned N = 0; N < Count; ++N)
 		{
 			if (!(N % 3)) (void)Tasks.Advance(Tick++);
@@ -288,10 +291,11 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 					C.CommandList.FillBuffer(C.GetRHIBuffer(Dst), N * Bytes, Bytes, 0x6000u + N);
 				};
 			}));
-			REQUIRE(G.Execute(Tasks));
+			Last = G.Execute(Tasks);
+			REQUIRE(Last);
 		}
 		const bool Reported = !RDG.WaitForSubmissions();
-		REQUIRE(Reported && RDG.LastSubmitSucceeded() && RDG.WaitForSubmissions());
+		REQUIRE(Reported && Last.GetStatus() == ERDGSubmitStatus::Accepted && RDG.WaitForSubmissions());
 		REQUIRE(Device.GetCurrentFrameEpoch() == Epoch + Count);
 		// All successful writes were on graphics, ordered before this readback.
 		const auto Bad = Dest.Mismatches([](unsigned I) { return 0x6000u + I / Words; });
@@ -311,8 +315,33 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		Desc.Width = Desc.Height = Edge;
 		Desc.Usage = TUsage::TransferSrc | TUsage::TransferDst;
 		REQUIRE(RDG.CreateOrResizeRenderTarget("Capture", Desc, ERDGTargetStorage::Shared));
-		const auto Target = RDG.GetRenderTargetTexture("Capture", 0);
-		REQUIRE(Target.IsValid() && Target == RDG.GetRenderTargetTexture("Capture", RDG.GetSlotCount() - 1));
+		const auto DeclareWrite = [&](FRDGBuilder& Graph, unsigned Value)
+		{
+			const auto Image = Graph.ImportRenderTarget("Capture");
+			const auto Pixels = Graph.CreateTransientBuffer(Result.Desc);
+			Fill(Graph, Pixels, Value, Bits::AsyncCompute);
+			REQUIRE(Graph.AddPass("Capture.Write", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				REQUIRE(P.ReadBuffer(Pixels, Buf::TransferSrc) && P.WriteTexture(Image, Tex::TransferDst));
+				return [=](const FRDGPassContext& C)
+				{
+					C.CommandList.CopyBufferToTexture(C.GetRHIBuffer(Pixels), C.GetRHITexture(Image));
+				};
+			}, Bits::AsyncCompute));
+			return Image;
+		};
+		// One physical write must be visible through every logical slot.
+		FRDGBuilder Prime(RDG);
+		DeclareWrite(Prime, 0x42424242u);
+		REQUIRE(Prime.Execute(Tasks) && RDG.WaitForSubmissions());
+		std::vector<std::byte> Data;
+		std::uint32_t Width{}, Height{};
+		for (std::size_t Slot = 0; Slot < RDG.GetSlotCount(); ++Slot)
+		{
+			REQUIRE(RDG.ReadbackRenderTarget("Capture", Slot, Width, Height, Data));
+			REQUIRE(Width == Edge && Height == Edge && Data.size() == Bytes);
+			REQUIRE(std::ranges::all_of(Data, [](auto V) { return V == std::byte{0x42}; }));
+		}
 
 		// Declare the reader first. A resize while graphs are open must not redirect
 		// either one to a different generation of the target.
@@ -328,17 +357,8 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 			};
 		}));
 		FRDGBuilder Capture(RDG);
-		const auto Image = Capture.ImportRenderTarget("Capture");
-		const auto Pixels = Capture.CreateTransientBuffer(Result.Desc);
-		Fill(Capture, Pixels, 0x6b9c2207u, Bits::AsyncCompute);
-		REQUIRE(Capture.AddPass("Capture.Write", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
-		{
-			REQUIRE(P.ReadBuffer(Pixels, Buf::TransferSrc) && P.WriteTexture(Image, Tex::TransferDst));
-			return [=](const FRDGPassContext& C)
-			{
-				C.CommandList.CopyBufferToTexture(C.GetRHIBuffer(Pixels), C.GetRHITexture(Image));
-			};
-		}, Bits::AsyncCompute));
+		const auto Image = DeclareWrite(Capture, 0x6b9c2207u);
+		REQUIRE(Capture.GetSlot() != Main.GetSlot());
 
 		FRDGBuilder Fault(RDG);
 		const auto Broken = Fault.ImportRenderTarget("Capture");
@@ -350,7 +370,13 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 
 		Desc.Width *= 2;
 		REQUIRE(RDG.CreateOrResizeRenderTarget("Capture", Desc, ERDGTargetStorage::Shared));
-		REQUIRE(Target != RDG.GetRenderTargetTexture("Capture", 0) && Main.ImportRenderTarget("Capture") == Src);
+		FRDGBuilder Fresh(RDG);
+		const auto NewImage = Fresh.ImportRenderTarget("Capture");
+		REQUIRE(Fresh.GetTextureExtent(NewImage).Width == 2 * Edge && Fresh.GetTextureExtent(Src).Width == 0);
+		REQUIRE(!RDG.ReadbackRenderTarget("Capture", Fresh.GetSlot(), Width, Height, Data) && Data.empty());
+		REQUIRE(Main.ImportRenderTarget("Capture") == Src && Main.GetTextureExtent(Src).Width == Edge);
+		REQUIRE(Capture.ImportRenderTarget("Capture") == Image && Capture.GetTextureExtent(Image).Width == Edge);
+		Fresh.Abort();
 		REQUIRE(RDG.DestroyRenderTarget("Capture"));
 		const auto Producer = Capture.Execute(Tasks);
 		const auto Rejected = Fault.Execute(Tasks);
@@ -366,6 +392,145 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		REQUIRE(Bad == 0 && Device.GetValidationErrorCount() == Errors);
 		std::printf("case=shared-capture producer=%zu consumer=%zu rollback=1 words=%u mismatches=%u\n",
 			Producer.Slot, Consumer.Slot, Words, Bad);
+	}
+
+	void ReaderIsolation(const FWorkerPool& Pool)
+	{
+		// Pause the workers, not the pass callbacks. All graphs in the group
+		// must compile against pending publications, even on a single worker.
+		struct FGate
+		{
+			std::counting_semaphore<> Entered{0}, Resume{0};
+			std::atomic<bool> TimedOut{false};
+		};
+		struct FRelease
+		{
+			FGate& Gate;
+			std::ptrdiff_t Count;
+			~FRelease() { if (Count) Gate.Resume.release(Count); }
+		};
+		enum class ECase { SameQueue, OtherQueue, Overwrite, FailedWrite, FailedLayout };
+		FOutput Input(Device), BufferResult(Device), TextureResult(Device);
+		FDrain Drain{ RDG };
+		FRHITextureDesc Desc{};
+		Desc.Width = Desc.Height = Edge;
+		Desc.Usage = TUsage::TransferSrc | TUsage::TransferDst;
+		REQUIRE(RDG.CreateOrResizeRenderTarget("Readers", Desc, ERDGTargetStorage::Shared));
+		const bool Triple = RDG.GetSlotCount() >= 3;
+		for (const auto Kind : { ECase::SameQueue, ECase::OtherQueue, ECase::Overwrite,
+			ECase::FailedWrite, ECase::FailedLayout })
+		{
+			const bool Reject = Kind == ECase::FailedWrite || Kind == ECase::FailedLayout;
+			const bool Overwrite = Kind == ECase::Overwrite;
+			const auto First = Kind == ECase::SameQueue ? Bits::None : Bits::AsyncCompute;
+			auto Seed = Begin();
+			Fill(Seed, Input.Import(Seed, "Input"), 97, Bits::None);
+			Fill(Seed, BufferResult.Import(Seed, "BufferResult"), 42, Bits::None);
+			Fill(Seed, TextureResult.Import(Seed, "TextureResult"), 42, Bits::None);
+			const auto Pixels = Seed.CreateTransientBuffer(Input.Desc);
+			const auto Image = Seed.ImportRenderTarget("Readers");
+			Fill(Seed, Pixels, 98, First);
+			REQUIRE(Seed.AddPass("SeedImage", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				REQUIRE(P.ReadBuffer(Pixels, Buf::TransferSrc) && P.WriteTexture(Image, Tex::TransferDst));
+				return [=](const FRDGPassContext& C)
+				{
+					C.CommandList.CopyBufferToTexture(C.GetRHIBuffer(Pixels), C.GetRHITexture(Image));
+				};
+			}, First));
+			if (Kind != ECase::FailedLayout)
+			{
+				REQUIRE(Seed.AddPass("ReadyToRead", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+				{
+					REQUIRE(P.ReadTexture(Image, Tex::TransferSrc));
+					return [](const FRDGPassContext&) {};
+				}, Bits::NeverCull | First));
+			}
+			REQUIRE(Seed.Execute(Tasks) && RDG.WaitForSubmissions());
+
+			FRDGBuilder A(RDG), B(RDG);
+			const auto SrcA = Input.Import(A, "Input");
+			const auto TexA = A.ImportRenderTarget("Readers");
+			REQUIRE(A.AddPass("InjectedFailure", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				if (Kind == ECase::FailedWrite) REQUIRE(P.WriteBuffer(SrcA, Buf::TransferDst));
+				else REQUIRE(P.ReadBuffer(SrcA, Buf::TransferSrc));
+				REQUIRE(P.ReadTexture(TexA, Tex::TransferSrc));
+				return [](const FRDGPassContext&) { throw std::runtime_error("injected failure"); };
+			}, Bits::NeverCull | First));
+			const auto SrcB = Input.Import(B, "Input");
+			if (Overwrite) Fill(B, SrcB, 101, Bits::None);
+			else
+			{
+				Copy(B, SrcB, BufferResult.Import(B, "BufferResult"), 0, Bits::None);
+				const auto TexB = B.ImportRenderTarget("Readers");
+				const auto Dst = TextureResult.Import(B, "TextureResult");
+				REQUIRE(B.AddPass("ReadImage", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+				{
+					REQUIRE(P.ReadTexture(TexB, Tex::TransferSrc) && P.WriteBuffer(Dst, Buf::TransferDst));
+					return [=](const FRDGPassContext& C)
+					{
+						C.CommandList.CopyTextureToBuffer(C.GetRHITexture(TexB), C.GetRHIBuffer(Dst), {}, 0);
+					};
+				}));
+			}
+			FRDGBuilder Tail;
+			if (Triple)
+			{
+				// Join readers on both queues, or inherit the producer through B.
+				Tail = FRDGBuilder(RDG);
+				const auto Src = Input.Import(Tail, "Input");
+				if (!Reject) Fill(Tail, Src, 102, Bits::AsyncCompute);
+				else
+				{
+					const auto TexC = Tail.ImportRenderTarget("Readers");
+					REQUIRE(Tail.AddPass("IndirectDependency", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+					{
+						REQUIRE(P.ReadBuffer(Src, Buf::TransferSrc) && P.ReadTexture(TexC, Tex::TransferSrc));
+						return [](const FRDGPassContext&) {};
+					}, Bits::NeverCull | Bits::AsyncCompute));
+				}
+			}
+			FRDGExecution Failed, Survivor, Followup;
+			const auto Workers = Pool.GetWorkerCount();
+			auto Gate = std::make_shared<FGate>();
+			{
+				FRelease Release{ *Gate, static_cast<std::ptrdiff_t>(Workers) };
+				const auto Deadline = Clock::now() + std::chrono::seconds(10);
+				for (unsigned I = 0; I < Workers; ++I)
+				{
+					REQUIRE(Tasks.AddTask("PauseWorker", [=](FTaskBuilder&)
+					{
+						return [Gate, Deadline]
+						{
+							Gate->Entered.release();
+							if (!Gate->Resume.try_acquire_until(Deadline)) Gate->TimedOut = true;
+						};
+					}).IsValid());
+				}
+				for (unsigned I = 0; I < Workers; ++I) REQUIRE(Gate->Entered.try_acquire_until(Deadline));
+				Failed = A.Execute(Tasks);
+				Survivor = B.Execute(Tasks);
+				if (Triple) Followup = Tail.Execute(Tasks);
+				REQUIRE(Failed && Survivor && (!Triple || Followup));
+				REQUIRE(Failed.GetStatus() == ERDGSubmitStatus::Pending);
+			}
+			Tasks.Wait();
+			REQUIRE(!Gate->TimedOut && !RDG.WaitForSubmissions() && RDG.WaitForSubmissions());
+			REQUIRE(Failed.GetStatus() == ERDGSubmitStatus::Failed);
+			const auto Expected = Reject ? ERDGSubmitStatus::Failed : ERDGSubmitStatus::Accepted;
+			REQUIRE(Survivor.GetStatus() == Expected && (!Triple || Followup.GetStatus() == Expected));
+			REQUIRE(Failed.GetFailure().Stage == ERDGFailureStage::Recording);
+			REQUIRE(Survivor.GetFailure().Stage == (Reject ? ERDGFailureStage::Dependency : ERDGFailureStage::None));
+			REQUIRE(Device.WaitIdle());
+			const unsigned Result = Reject ? 97u : Triple ? 102u : Overwrite ? 101u : 97u;
+			REQUIRE(!Input.Mismatches([=](unsigned) { return Result; }));
+			REQUIRE(!BufferResult.Mismatches([=](unsigned) { return Reject || Overwrite ? 42u : 97u; }));
+			REQUIRE(!TextureResult.Mismatches([=](unsigned) { return Reject || Overwrite ? 42u : 98u; }));
+			REQUIRE(Device.GetValidationErrorCount() == Errors);
+		}
+		REQUIRE(RDG.DestroyRenderTarget("Readers"));
+		std::printf("case=reader-isolation slots=%zu readers=2 overwrite=1 producers=2 mismatches=0\n", RDG.GetSlotCount());
 	}
 
 	void CrossGraphs()
@@ -830,7 +995,7 @@ class FQueueStressApp final : public FEngineBase
 			Serial->SetInt(Mode == 2);
 			NoTimeline->SetInt(Mode == 3);
 			FRHIInitDesc Init{};
-			Init.FramesInFlight = 2;
+			Init.FramesInFlight = Mode == 1 || Mode == 2 ? 3u : 2u;
 			Init.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
 			REQUIRE(Rhi->Initialize(std::move(Init)) && Rhi->IsHeadless());
 			REQUIRE(RDG->Initialize(WorkerPool()));
@@ -848,6 +1013,7 @@ class FQueueStressApp final : public FEngineBase
 				Run.ChainAndFanout(*Compiler);
 				Run.CrossGraphs();
 				Run.SharedCapture();
+				Run.ReaderIsolation(WorkerPool());
 				Run.RecycledFailure();
 				Run.Aliasing();
 				for (int I = 0; I != 3; ++I)

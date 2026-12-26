@@ -46,11 +46,8 @@ struct FRenderContext
 struct FRenderFrameContext
 {
     /// Borrow only while declaring passes. The framework owns execution and cancellation.
-    FRDGBuilder&               Builder;
-    IRHI*                      RHI           = nullptr;
-    IRDGService*               RDG           = nullptr;
-    IMaterialService*          Material      = nullptr;
-    IShaderCompiler*           ShaderCompiler = nullptr;
+    FRDGGraphView&             Builder;
+    IRDGPipelineCache&         Pipelines;
     FRenderBlackboard*         Blackboard    = nullptr;
     const FResolvedRenderCaps* Caps          = nullptr;
     FRHIExtent2D               TargetExtent{};

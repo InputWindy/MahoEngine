@@ -60,7 +60,8 @@ class FRHIFailureTests final : public FEngineBase
                 CHECK_GPU(Execution && Execution.Task.IsValid() && Execution.Slot == 0);
                 Tasks.Wait(Execution.Task);
                 CHECK_GPU(RDG->WaitForSubmissions() == (Frame != 2));
-                CHECK_GPU(RDG->LastSubmitSucceeded() == (Frame != 2));
+                CHECK_GPU(Execution.GetStatus() == (Frame == 2 ? ERDGSubmitStatus::Failed : ERDGSubmitStatus::Accepted));
+                CHECK_GPU(Execution.GetFailure().Stage == (Frame == 2 ? ERDGFailureStage::Upload : ERDGFailureStage::None));
                 CHECK_GPU(Device->GetCurrentFrameEpoch() == (Frame == 3 ? 2u : 1u));
             }
             RDG->Shutdown();

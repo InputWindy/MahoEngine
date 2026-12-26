@@ -59,6 +59,26 @@ concept HasCpuScheduling = requires(T& Pass, int& Data) { Pass.ReadCpu(Data); }
 	|| requires(T& Pass, FTaskHandle Task) { Pass.DependsOnCpuTask(Task); };
 
 static_assert(!HasCpuScheduling<IRDGPassBuilder>);
+template<class T>
+concept CanDriveGraph = requires(T& Graph, FTaskSystem& Tasks) { Graph.Execute(Tasks); }
+	|| requires(T& Graph) { Graph.Abort(); };
+template<class T>
+concept CanControlList = requires(T& Cmd) { Cmd.Begin(); }
+	|| requires(T& Cmd) { Cmd.End(); }
+	|| requires(T& Cmd) { Cmd.MemoryAliasingBarrier(); }
+	|| requires(T& Cmd) { Cmd.ResetGpuIntervals(1); }
+	|| requires(T& Cmd) { Cmd.TransitionTexture({}, {}, {}); }
+	|| requires(T& Cmd) { Cmd.GenerateMipmaps({}); };
+template<class T, class Owner>
+concept CanRecoverOwner = requires(T& View) { static_cast<Owner&>(View); };
+static_assert(!CanRecoverOwner<FRDGGraphView, FRDGBuilder>);
+static_assert(!CanRecoverOwner<IRDGPipelineCache, IRDGService>);
+static_assert(!CanRecoverOwner<IRHIPassCommands, IRHICommandList>);
+static_assert(CanDriveGraph<FRDGBuilder> && !CanDriveGraph<FRDGGraphView>);
+static_assert(!std::is_move_constructible_v<FRDGGraphView>);
+static_assert(CanControlList<IRHICommandList> && !CanControlList<decltype(FRDGPassContext::CommandList)>);
+static_assert(!std::is_constructible_v<FRDGExecuteFn,
+	decltype([](const FRDGPassContext&) { return false; })>);
 static_assert(std::is_constructible_v<FRDGExecuteFn,
 	decltype([Data = std::unique_ptr<const int>{}](const FRDGPassContext&) { (void)Data; })>);
 static_assert(!std::is_constructible_v<FRDGExecuteFn,
@@ -779,6 +799,7 @@ class FRHIRDGTestApp final : public FEngineBase
 		{
 			const auto Execution = ExecuteGraph(Graph);
 			TaskSystem().Wait(Execution.Task);
+			EXPECT(Execution.GetStatus() == ERDGSubmitStatus::Accepted);
 		};
 		{
 			FRHIInitDesc InitDesc{};
@@ -1106,13 +1127,11 @@ class FRHIRDGTestApp final : public FEngineBase
 
 					ExecuteAndWait(Graph);
 				}
-				EXPECT(RDG->LastSubmitSucceeded());
 
 				// Read back Canvas2D and verify left pixel == red, right pixel == blended red+green
 				std::uint32_t          OutW = 0, OutH = 0;
 				std::vector<std::byte> Pixels;
-				const FRHITextureHandle RT = RDG->GetRenderTargetTexture("Canvas2D", RenderSlot);
-				EXPECT(RHI->ReadbackTexture(RT, OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(RDG->ReadbackRenderTarget("Canvas2D", RenderSlot, OutW, OutH, Pixels));
 				EXPECT(OutW == W && OutH == H && Pixels.size() == W * H * 4);
 				const auto PixelAt = [&](std::uint32_t X, std::uint32_t Y)
 				{
@@ -1172,7 +1191,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					EXPECT(Color.IsValid() && Depth.IsValid());
 
 					Tests::FTriangleBuffers Inputs{};
-					EXPECT(Tests::AddTriangleUpload(Graph, Inputs));
+					EXPECT(Tests::AddTriangleUpload(Graph.View(), Inputs));
 					EXPECT(Graph.AddPass("Forward3D.Draw",
 						[Color, Depth, FwdPso, Inputs, Factory](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
@@ -1210,12 +1229,10 @@ class FRHIRDGTestApp final : public FEngineBase
 
 					ExecuteAndWait(Graph);
 				}
-				EXPECT(RDG->LastSubmitSucceeded());
 
 				std::uint32_t          OutW = 0, OutH = 0;
 				std::vector<std::byte> Pixels;
-				const FRHITextureHandle RT = RDG->GetRenderTargetTexture("Canvas2D", RenderSlot);
-				EXPECT(RHI->ReadbackTexture(RT, OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(RDG->ReadbackRenderTarget("Canvas2D", RenderSlot, OutW, OutH, Pixels));
 				EXPECT(std::to_integer<std::uint8_t>(Pixels[0]) < 10
 					&& std::to_integer<std::uint8_t>(Pixels[1]) < 10
 					&& std::to_integer<std::uint8_t>(Pixels[2]) > 240);
@@ -1252,7 +1269,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					EXPECT(ArgBuf.IsValid() && CntBuf.IsValid());
 
 					Tests::FTriangleBuffers Inputs{};
-					EXPECT(Tests::AddTriangleUpload(Graph, Inputs));
+					EXPECT(Tests::AddTriangleUpload(Graph.View(), Inputs));
 
 					// Compute writes indirect command + draw count
 					EXPECT(Graph.AddPass("GPUDriven.Cull",
@@ -1320,10 +1337,8 @@ class FRHIRDGTestApp final : public FEngineBase
 
 					ExecuteAndWait(Graph);
 				}
-				EXPECT(RDG->LastSubmitSucceeded());
 
-				const FRHITextureHandle RT2 = RDG->GetRenderTargetTexture("Canvas2D", RenderSlot2);
-				EXPECT(RHI->ReadbackTexture(RT2, OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(RDG->ReadbackRenderTarget("Canvas2D", RenderSlot2, OutW, OutH, Pixels));
 				EXPECT(std::to_integer<std::uint8_t>(Pixels[0]) < 10
 					&& std::to_integer<std::uint8_t>(Pixels[1]) > 240
 					&& std::to_integer<std::uint8_t>(Pixels[2]) < 10);
@@ -1415,15 +1430,13 @@ class FRHIRDGTestApp final : public FEngineBase
 
 						ExecuteAndWait(Graph);
 					}
-					EXPECT(RDG->LastSubmitSucceeded());
 				}
 
-				EXPECT(RDG->GetTransientTextureReuseCount() >= 1);
+				EXPECT(RDG->GetTransientStats().TextureReuses >= 1);
 
 				std::uint32_t          OutW = 0, OutH = 0;
 				std::vector<std::byte> Pixels;
-				const FRHITextureHandle UavRT = RDG->GetRenderTargetTexture("UavTarget", UavSlot);
-				EXPECT(RHI->ReadbackTexture(UavRT, OutW, OutH, Pixels, ERHITextureState::StorageWrite));
+				EXPECT(RDG->ReadbackRenderTarget("UavTarget", UavSlot, OutW, OutH, Pixels));
 				const std::uint8_t Red = std::to_integer<std::uint8_t>(Pixels[0]);
 				EXPECT(Red >= 180 && Red <= 205); // ~0.75 * 255 = 191
 			}
@@ -1444,7 +1457,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					EXPECT(First.Task != Second.Task && First.GraphId > Second.GraphId);
 					TaskSystem().Wait(Second.Task);
 					TaskSystem().Wait(First.Task);
-					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded());
+					EXPECT(RDG->WaitForSubmissions());
 				}
 
 				// Cancellation consumes a logical slot but neither advances Tasks nor submits work.
@@ -1465,7 +1478,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					EXPECT(Next.GetSlot() == (AbortedSlot + 1) % RDG->GetSlotCount());
 					ExecuteAndWait(Next);
 					EXPECT(TaskSystem().Frame() == CpuTick && RHI->GetCurrentFrameEpoch() == Before + 1);
-					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded());
+					EXPECT(RDG->WaitForSubmissions());
 				}
 
 				// Scope exit without Execute() must auto-abort so the next graph succeeds.
@@ -1477,8 +1490,12 @@ class FRHIRDGTestApp final : public FEngineBase
 						Pass.SetFlags(ERDGPassFlags::NeverCull);
 						return [](const FRDGPassContext& Context) { Context.CommandList.Draw(3); };
 					}));
-					ExecuteAndWait(Invalid);
-					EXPECT(!RDG->LastSubmitSucceeded());
+					const auto Failed = ExecuteGraph(Invalid);
+					TaskSystem().Wait(Failed.Task);
+					EXPECT(Failed.GetFailure().Stage == ERDGFailureStage::Recording);
+					EXPECT(Failed.GetFailure().PassIndex == 0);
+					EXPECT(Failed.GetFailure().RecordingError != ERHIRecordingError::None);
+					EXPECT(Failed.GetStatus() == ERDGSubmitStatus::Failed);
 					EXPECT(!RDG->WaitForSubmissions());
 
 					(void)TaskSystem().Advance(FrameIndex++);
@@ -1492,12 +1509,11 @@ class FRHIRDGTestApp final : public FEngineBase
 							}));
 						// Intentionally leave scope without calling Execute().
 					}
-					EXPECT(!RDG->LastSubmitSucceeded());
+					EXPECT(Failed.GetStatus() == ERDGSubmitStatus::Failed);
 
 					(void)TaskSystem().Advance(FrameIndex++);
 					FRDGBuilder FollowUp(*RDG);
 					ExecuteAndWait(FollowUp);
-					EXPECT(RDG->LastSubmitSucceeded());
 				}
 
 				// Stale handle inside pass setup must fault the frame and abort submit
@@ -1611,15 +1627,12 @@ class FRHIRDGTestApp final : public FEngineBase
 						}));
 					ExecuteAndWait(Graph);
 				}
-				EXPECT(RDG->LastSubmitSucceeded());
 
 				std::uint32_t OutW = 0, OutH = 0;
 				std::vector<std::byte> Pixels;
-				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("MrtRT0", RenderSlotMrt),
-					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(RDG->ReadbackRenderTarget("MrtRT0", RenderSlotMrt, OutW, OutH, Pixels));
 				EXPECT(std::to_integer<std::uint8_t>(Pixels[0]) > 240 && std::to_integer<std::uint8_t>(Pixels[1]) < 10);
-				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("MrtRT1", RenderSlotMrt),
-					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(RDG->ReadbackRenderTarget("MrtRT1", RenderSlotMrt, OutW, OutH, Pixels));
 				EXPECT(std::to_integer<std::uint8_t>(Pixels[1]) > 110 && std::to_integer<std::uint8_t>(Pixels[1]) < 145
 					&& std::to_integer<std::uint8_t>(Pixels[2]) > 110 && std::to_integer<std::uint8_t>(Pixels[2]) < 145);
 
@@ -1701,9 +1714,7 @@ class FRHIRDGTestApp final : public FEngineBase
 						}));
 					ExecuteAndWait(Graph);
 				}
-				EXPECT(RDG->LastSubmitSucceeded());
-				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("Canvas2D", RenderSlotArr),
-					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(RDG->ReadbackRenderTarget("Canvas2D", RenderSlotArr, OutW, OutH, Pixels));
 				EXPECT(std::to_integer<std::uint8_t>(Pixels[0]) < 10
 					&& std::to_integer<std::uint8_t>(Pixels[1]) > 240
 					&& std::to_integer<std::uint8_t>(Pixels[2]) > 240);
@@ -1796,9 +1807,7 @@ class FRHIRDGTestApp final : public FEngineBase
 						}));
 					ExecuteAndWait(Graph);
 				}
-				EXPECT(RDG->LastSubmitSucceeded());
-				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("Canvas2D", RenderSlotDs),
-					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(RDG->ReadbackRenderTarget("Canvas2D", RenderSlotDs, OutW, OutH, Pixels));
 				const std::uint8_t DepthGray = std::to_integer<std::uint8_t>(Pixels[0]);
 				if (!(DepthGray >= 115 && DepthGray <= 140))
 				{
@@ -1820,6 +1829,18 @@ class FRHIRDGTestApp final : public FEngineBase
 					MsaaDesc.Format      = ERHIFormat::R8G8B8A8_UNorm;
 					MsaaDesc.Usage       = ERHITextureUsage::ColorAttachment;
 					MsaaDesc.SampleCount = ERHISampleCount::Count4;
+
+					// Even a TransferSrc image must be resolved before a staging read.
+					auto UnresolvedDesc = MsaaDesc;
+					UnresolvedDesc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
+					const auto Unresolved = RHI->CreateTexture(UnresolvedDesc);
+					if (Unresolved.IsValid())
+					{
+						const auto Reads = RHI->GetReadbackCount();
+						EXPECT(!RHI->ReadbackTexture(Unresolved, OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+						EXPECT(!OutW && !OutH && Pixels.empty() && RHI->GetReadbackCount() == Reads);
+						RHI->DestroyTexture(Unresolved);
+					}
 
 					FRHIGraphicsPipelineDesc MsaaPsoDesc{};
 					MsaaPsoDesc.VertexShader      = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
@@ -1877,9 +1898,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							}));
 						ExecuteAndWait(Graph);
 					}
-					EXPECT(RDG->LastSubmitSucceeded());
-					EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("Canvas2D", RenderSlotMsaa),
-						OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+					EXPECT(RDG->ReadbackRenderTarget("Canvas2D", RenderSlotMsaa, OutW, OutH, Pixels));
 					EXPECT(std::to_integer<std::uint8_t>(Pixels[0]) > 240
 						&& std::to_integer<std::uint8_t>(Pixels[1]) > 240
 						&& std::to_integer<std::uint8_t>(Pixels[2]) < 10);
@@ -1970,7 +1989,6 @@ class FRHIRDGTestApp final : public FEngineBase
 
 					ExecuteAndWait(Graph);
 				}
-				EXPECT(RDG->LastSubmitSucceeded());
 				EXPECT(DeadPassRan.load() == 0);
 				const FRDGCompileStats OptStats = RDG->GetLastCompileStats();
 				EXPECT(OptStats.DeclaredPassCount == 8 && OptStats.CulledPassCount == 3
@@ -1995,7 +2013,6 @@ class FRHIRDGTestApp final : public FEngineBase
 					}
 					ExecuteAndWait(Graph);
 				}
-				EXPECT(RDG->LastSubmitSucceeded());
 				EXPECT(RDG->GetLastCompileStats().ExecutedPassCount == 80);
 
 				// (iii) RDG AsyncCompute pass -> timeline-synced Graphics consumer pass -> pixel readback
@@ -2074,7 +2091,6 @@ class FRHIRDGTestApp final : public FEngineBase
 
 					ExecuteAndWait(Graph);
 				}
-				EXPECT(RDG->LastSubmitSucceeded());
 				const FRDGCompileStats AsyncStats = RDG->GetLastCompileStats();
 				if (RHI->GetCapabilities().bSupportsAsyncComputeBatches)
 				{
@@ -2083,8 +2099,7 @@ class FRHIRDGTestApp final : public FEngineBase
 
 				std::uint32_t          OutW = 0, OutH = 0;
 				std::vector<std::byte> Pixels;
-				EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("Canvas2D", RenderSlotAsync),
-					OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
+				EXPECT(RDG->ReadbackRenderTarget("Canvas2D", RenderSlotAsync, OutW, OutH, Pixels));
 				const std::uint8_t AsyncRed = std::to_integer<std::uint8_t>(Pixels[0]);
 				EXPECT(AsyncRed >= 195 && AsyncRed <= 205); // 200
 			}
@@ -2146,7 +2161,6 @@ class FRHIRDGTestApp final : public FEngineBase
 
 						ExecuteAndWait(Graph);
 					}
-					EXPECT(RDG->LastSubmitSucceeded());
 					EXPECT(WarDeadRan.load() == 0);
 					const FRDGCompileStats WarStats = RDG->GetLastCompileStats();
 					EXPECT(WarStats.DeclaredPassCount == 3 && WarStats.CulledPassCount == 1
@@ -2209,7 +2223,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					Source.fill(0xDEADBEEFu);
 					(void)TaskSystem().Advance(FrameIndex++);
 					ExecuteAndWait(Graph);
-					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded());
+					EXPECT(RDG->WaitForSubmissions());
 					const auto Stats = RDG->GetLastCompileStats();
 					EXPECT(Stats.CulledPassCount == 1 && Stats.ExecutedPassCount == Source.size());
 					FPacket Readback{};
@@ -2305,7 +2319,7 @@ class FRHIRDGTestApp final : public FEngineBase
 						Execution = ExecuteGraph(Graph);
 					}
 					for (const auto& Execution : Executions) TaskSystem().Wait(Execution.Task);
-					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded());
+					EXPECT(RDG->WaitForSubmissions());
 
 					// Verify GPU timings never report an AsyncCompute pass name (1:1 aligned to Graphics passes).
 					std::vector<FRDGPassGpuTiming> Timings;
@@ -2373,7 +2387,6 @@ class FRHIRDGTestApp final : public FEngineBase
 							}));
 						ExecuteAndWait(Graph);
 					}
-					EXPECT(RDG->LastSubmitSucceeded());
 
 					// Advance one dummy frame on the OTHER slot so the next frame wraps back to `HistSlot`.
 					(void)TaskSystem().Advance(FrameIndex++);
@@ -2411,12 +2424,10 @@ class FRHIRDGTestApp final : public FEngineBase
 							}));
 						ExecuteAndWait(Graph);
 					}
-					EXPECT(RDG->LastSubmitSucceeded());
 
 					std::uint32_t          HW = 0, HH = 0;
 					std::vector<std::byte> HistPixels;
-					EXPECT(RHI->ReadbackTexture(RDG->GetRenderTargetTexture("HistoryRT", HistSlot),
-						HW, HH, HistPixels, ERHITextureState::ColorAttachment));
+					EXPECT(RDG->ReadbackRenderTarget("HistoryRT", HistSlot, HW, HH, HistPixels));
 					EXPECT(HW == 32 && HH == 32);
 					EXPECT(std::to_integer<std::uint8_t>(HistPixels[0]) > 200);
 					EXPECT(std::to_integer<std::uint8_t>(HistPixels[1]) < 55);
@@ -2425,7 +2436,10 @@ class FRHIRDGTestApp final : public FEngineBase
 
 				// (6) Parallel worker PSO cache thread-safety + (7) Out-of-range RT slot check
 				{
-					EXPECT(!RDG->GetRenderTargetTexture("Canvas2D", KFramesInFlight + 3).IsValid());
+					std::uint32_t InvalidW = 1, InvalidH = 1;
+					std::vector<std::byte> InvalidPixels(1);
+					EXPECT(!RDG->ReadbackRenderTarget("Canvas2D", KFramesInFlight + 3, InvalidW, InvalidH, InvalidPixels));
+					EXPECT(!InvalidW && !InvalidH && InvalidPixels.empty());
 
 					(void)TaskSystem().Advance(FrameIndex++);
 					std::array<std::atomic<std::uint32_t>, 8> RecordedIds{};
@@ -2462,7 +2476,6 @@ class FRHIRDGTestApp final : public FEngineBase
 						}
 						ExecuteAndWait(Graph);
 					}
-					EXPECT(RDG->LastSubmitSucceeded());
 					const std::uint32_t FirstId = RecordedIds[0].load();
 					EXPECT(FirstId != 0u);
 					for (std::size_t i = 1; i < 8; ++i)
@@ -2662,13 +2675,15 @@ class FRHIRDGTestApp final : public FEngineBase
 					// aliases with a persistent image while a logical direct target exists.
 					FRDGBuilder Conflict(*RDG);
 					EXPECT(Conflict && Conflict.ImportSwapchainTexture().IsValid());
-					const auto Physical = RDG->GetRenderTargetTexture("SwapSrc", Conflict.GetSlot());
+					const auto Physical = RHI->CreateTexture(PresentRT);
 					EXPECT(Physical.IsValid() && Conflict.ImportRenderTarget("SwapSrc").IsValid());
+					EXPECT(Conflict.ImportExternalTexture("Original", Physical, PresentRT, ERHITextureState::Undefined).IsValid());
 					auto Different = PresentRT;
 					++Different.Width;
 					EXPECT(!Conflict.ImportExternalTexture("Conflict", Physical, Different,
 						ERHITextureState::Undefined).IsValid() && Conflict.HasBuildError());
 					EXPECT(!Conflict.Execute(TaskSystem()));
+					RHI->DestroyTexture(Physical);
 					EXPECT(LiveTextures() == Baseline && RHI->GetCurrentFrameEpoch() == Epoch);
 					EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
 					FRDGBuilder Retry(*RDG);
@@ -2727,7 +2742,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					if (!bOverlap)
 					{
 						TaskSystem().Wait(Execution.Task);
-						EXPECT(RDG->LastSubmitSucceeded());
+						EXPECT(Execution.GetStatus() == ERDGSubmitStatus::Accepted);
 					}
 					return Execution;
 				};
@@ -2783,7 +2798,6 @@ class FRHIRDGTestApp final : public FEngineBase
 						EXPECT(Graph);
 						RecordDirect(Graph, R, G, B);
 						ExecuteAndWait(Graph);
-						EXPECT(RDG->LastSubmitSucceeded());
 					};
 					// A following direct frame must not overtake an earlier blit still being recorded.
 					const auto Blit = RenderOneWindowedFrame(0.3f, 0.1f, 0.6f, true);
@@ -2843,7 +2857,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							|| (I == 0 && Result == ERHIPresentationResult::TimedOut));
 						if (Result == ERHIPresentationResult::Presented) ++Presented;
 					}
-					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded());
+					EXPECT(RDG->WaitForSubmissions());
 					EXPECT(TaskSystem().Frame() == CpuTick);
 					EXPECT(RHI->GetCurrentFrameEpoch() == Before + KDirectGraphs + 1);
 					const auto LastResult = RHI->GetLastPresentationResult();
@@ -3064,19 +3078,16 @@ class FRHIRDGTestApp final : public FEngineBase
 
 				ExecuteAndWait(Graph);
 			}
-			EXPECT(RDG->LastSubmitSucceeded());
 
-			const FRHITextureHandle Tex0 = RDG->GetRenderTargetTexture("FallbackOut0", RenderSlot);
-			const FRHITextureHandle Tex1 = RDG->GetRenderTargetTexture("FallbackOut1", RenderSlot);
 			std::uint32_t W = 0, H = 0;
 			std::vector<std::byte> Pixels;
-			EXPECT(RHI->ReadbackTexture(Tex0, W, H, Pixels, ERHITextureState::ColorAttachment));
+			EXPECT(RDG->ReadbackRenderTarget("FallbackOut0", RenderSlot, W, H, Pixels));
 			EXPECT(W == 64 && H == 64 && Pixels.size() == 64u * 64u * 4u);
 			const std::size_t Mid = (32u * 64u + 32u) * 4u;
 			EXPECT(std::to_integer<int>(Pixels[Mid + 0]) > 210); // ~0.90 R
 			EXPECT(std::to_integer<int>(Pixels[Mid + 1]) < 45);  // ~0.10 G
 
-			EXPECT(RHI->ReadbackTexture(Tex1, W, H, Pixels, ERHITextureState::ColorAttachment));
+			EXPECT(RDG->ReadbackRenderTarget("FallbackOut1", RenderSlot, W, H, Pixels));
 			EXPECT(std::to_integer<int>(Pixels[Mid + 1]) > 185); // ~0.80 G
 			EXPECT(std::to_integer<int>(Pixels[Mid + 2]) > 55);  // ~0.30 B
 

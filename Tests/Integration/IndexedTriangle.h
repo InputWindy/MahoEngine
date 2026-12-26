@@ -48,7 +48,7 @@ struct FTriangleBuffers
 	}
 };
 
-[[nodiscard]] inline bool AddTriangleUpload(FRDGBuilder& Graph, FTriangleBuffers& Out)
+[[nodiscard]] inline bool AddTriangleUpload(FRDGGraphView& Graph, FTriangleBuffers& Out)
 {
 	const FTriangleData Data{};
 	const auto Src = Graph.CreateTransientBuffer(
@@ -113,7 +113,7 @@ public:
 		return true;
 	}
 
-	bool BindStreams(IRHICommandList& Cmd, const FMeshGeometry& Mesh,
+	bool BindStreams(IRHIPassCommands& Cmd, const FMeshGeometry& Mesh,
 		EVertexFactoryPassType Pass = EVertexFactoryPassType::Default) const override
 	{
 		if (!SupportsGeometry(Mesh, Pass)) return false;

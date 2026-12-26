@@ -1195,7 +1195,8 @@ bool FVulkanResourceManager::ReadbackBuffer(FRHIBufferHandle Handle, std::span<s
 }
 
 bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint32_t& OutWidth,
-	std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8, ERHITextureState CurrentState)
+	std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8, ERHITextureState CurrentState,
+	VkSemaphore Wait, std::uint64_t WaitValue)
 {
 	OutWidth  = 0;
 	OutHeight = 0;
@@ -1212,6 +1213,12 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 		|| UploadCommandPool == VK_NULL_HANDLE)
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "ReadbackTexture rejected an empty texture / missing pool");
+		return false;
+	}
+
+	if (Entry.SampleCount != ERHISampleCount::Count1)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "ReadbackTexture requires a single-sample texture");
 		return false;
 	}
 
@@ -1232,13 +1239,19 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 		return false;
 	}
 
-	// This copy is submitted on graphics after its producer and waited by its own fence.
-	// Standalone compute producers must have completed before a graphics readback.
+	// The graphics staging submission joins the requested compute access.
+	// Only the copy's own fence needs a host wait.
 
 	const std::uint64_t ByteCount =
 		static_cast<std::uint64_t>(Entry.Width) * Entry.Height * 4ull;
 
-	// A `GpuToCpu` staging buffer: transfer-destination only, persistently mapped, host-visible.
+	// Finish the only potentially allocating output operation before acquiring
+	// staging objects. The resize after a successful transfer stays in capacity.
+	if (ByteCount > OutRgba8.max_size()) return false;
+	try { OutRgba8.reserve(static_cast<std::size_t>(ByteCount)); }
+	catch (...) { return false; }
+
+	// A persistently mapped transfer destination.
 	VkBufferCreateInfo StagingInfo{};
 	StagingInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	StagingInfo.size        = ByteCount;
@@ -1310,16 +1323,26 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 				{
-
 					VkSubmitInfo SubmitInfo{};
 					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 					SubmitInfo.commandBufferCount = 1;
 					SubmitInfo.pCommandBuffers    = &CommandBuffer;
+					VkTimelineSemaphoreSubmitInfo Timeline{};
+					constexpr VkPipelineStageFlags WaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+					if (Wait)
+					{
+						Timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+						Timeline.waitSemaphoreValueCount = 1;
+						Timeline.pWaitSemaphoreValues = &WaitValue;
+						SubmitInfo.pNext = &Timeline;
+						SubmitInfo.waitSemaphoreCount = 1;
+						SubmitInfo.pWaitSemaphores = &Wait;
+						SubmitInfo.pWaitDstStageMask = &WaitStage;
+					}
 
 					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation, true)
 						&& Context->CheckExecution(vmaInvalidateAllocation(Allocator, StagingAllocation, 0, ByteCount)))
 					{
-
 						OutRgba8.resize(static_cast<std::size_t>(ByteCount));
 						std::memcpy(OutRgba8.data(), StagingDetails.pMappedData,
 							static_cast<std::size_t>(ByteCount));

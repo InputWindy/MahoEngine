@@ -673,22 +673,14 @@ struct FRHIGpuInterval
 	bool bAvailable = false;
 };
 
-/// @brief One acquisition, one Begin/End recording. First failure is sticky until the next
-/// acquisition. An unfinished or failed list invalidates the entire submission.
-class IRHICommandList
+/// Non-owning recording access for one pass. List lifetime, barriers, layout
+/// changes and timing belong to the caller that owns the command list.
+class IRHIPassCommands
 {
+protected:
+	~IRHIPassCommands() = default;
+
 public:
-	virtual ~IRHICommandList() = default;
-	[[nodiscard]] virtual ERHIRecordingError GetRecordingError() const noexcept = 0;
-	[[nodiscard]] virtual bool IsExecutable() const noexcept = 0;
-
-	[[nodiscard]] virtual FRHICommandListHandle GetHandle() const noexcept = 0;
-
-	virtual void Begin() = 0;
-	virtual void End()   = 0;
-
-	virtual void TransitionTexture(FRHITextureHandle Texture, ERHITextureState OldState, ERHITextureState NewState) = 0;
-
 	virtual void BeginRendering(const FRHIRenderingInfo& Info) = 0;
 	virtual void EndRendering()                                = 0;
 
@@ -735,6 +727,68 @@ public:
 		std::uint32_t GroupCountZ = 1) = 0;
 	virtual void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) = 0;
 
+	virtual void CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst, std::uint64_t SizeBytes,
+		std::uint64_t SrcOffset = 0, std::uint64_t DstOffset = 0) = 0;
+	virtual void FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset, std::uint64_t SizeBytes,
+		std::uint32_t Data) = 0;
+	virtual void BlitTexture(FRHITextureHandle Src, FRHITextureHandle Dst, bool bLinearFilter = true) = 0;
+
+	// ── Asynchronous frame-recorded texture transfers ──────────────────────────────────────
+
+	/// Record outside rendering. The caller supplies a single-sample color texture
+	/// in TransferDst for upload or TransferSrc for readback, with matching usages.
+	virtual void CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHandle Dst,
+		const FRHITextureCopyRegion& Region = {}, std::uint64_t SrcBufferOffset = 0) = 0;
+	virtual void CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHandle Dst,
+		const FRHITextureCopyRegion& Region = {}, std::uint64_t DstBufferOffset = 0) = 0;
+};
+
+/// @brief One acquisition, one Begin/End recording. First failure is sticky until the next
+/// acquisition. An unfinished or failed list invalidates the entire submission.
+class IRHICommandList : private IRHIPassCommands
+{
+public:
+	[[nodiscard]] IRHIPassCommands& PassCommands() noexcept { return *this; }
+
+	using IRHIPassCommands::BeginRendering;
+	using IRHIPassCommands::EndRendering;
+	using IRHIPassCommands::SetViewport;
+	using IRHIPassCommands::SetScissor;
+	using IRHIPassCommands::SetStencilReference;
+	using IRHIPassCommands::BindPipeline;
+	using IRHIPassCommands::BindVertexBuffer;
+	using IRHIPassCommands::BindIndexBuffer;
+	using IRHIPassCommands::BindUniformBuffer;
+	using IRHIPassCommands::BindSampledTexture;
+	using IRHIPassCommands::PushConstants;
+	using IRHIPassCommands::Draw;
+	using IRHIPassCommands::DrawIndexed;
+	using IRHIPassCommands::DrawIndexedIndirect;
+	using IRHIPassCommands::DrawIndexedIndirectCount;
+	using IRHIPassCommands::BindComputePipeline;
+	using IRHIPassCommands::BindStorageBuffer;
+	using IRHIPassCommands::BindStorageTexture;
+	using IRHIPassCommands::BindStorageTextureMip;
+	using IRHIPassCommands::PushComputeConstants;
+	using IRHIPassCommands::Dispatch;
+	using IRHIPassCommands::DispatchIndirect;
+	using IRHIPassCommands::CopyBuffer;
+	using IRHIPassCommands::FillBuffer;
+	using IRHIPassCommands::BlitTexture;
+	using IRHIPassCommands::CopyBufferToTexture;
+	using IRHIPassCommands::CopyTextureToBuffer;
+
+	virtual ~IRHICommandList() = default;
+	[[nodiscard]] virtual ERHIRecordingError GetRecordingError() const noexcept = 0;
+	[[nodiscard]] virtual bool IsExecutable() const noexcept = 0;
+
+	[[nodiscard]] virtual FRHICommandListHandle GetHandle() const noexcept = 0;
+
+	virtual void Begin() = 0;
+	virtual void End()   = 0;
+
+	virtual void TransitionTexture(FRHITextureHandle Texture, ERHITextureState OldState, ERHITextureState NewState) = 0;
+
 	// ── Explicit buffer synchronization / copies ───────────────────────────────────────────
 
 	/// @brief Emits an execution + memory barrier synchronizing prior writes/reads to aliased heap
@@ -743,10 +797,6 @@ public:
 
 	virtual void BufferBarrier(FRHIBufferHandle Buffer, ERHIBufferState OldState,
 		ERHIBufferState NewState) = 0;
-	virtual void CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst, std::uint64_t SizeBytes,
-		std::uint64_t SrcOffset = 0, std::uint64_t DstOffset = 0) = 0;
-	virtual void FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset, std::uint64_t SizeBytes,
-		std::uint32_t Data) = 0;
 
 	// ── Texture mip chain / blit ───────────────────────────────────────────────────────────
 
@@ -757,7 +807,6 @@ public:
 	virtual void GenerateMipmaps(FRHITextureHandle Texture,
 		ERHITextureState CurrentState = ERHITextureState::TransferDst,
 		ERHITextureState FinalState   = ERHITextureState::ShaderRead) = 0;
-	virtual void BlitTexture(FRHITextureHandle Src, FRHITextureHandle Dst, bool bLinearFilter = true) = 0;
 
 	// ── GPU timestamps ─────────────────────────────────────────────────────────────────────
 
@@ -766,15 +815,6 @@ public:
 	/// one list, outside rendering scopes. A rejected recording has no results.
 	virtual void ResetGpuIntervals(std::uint32_t Count) = 0;
 	virtual void WriteGpuTimestamp(std::uint32_t Interval, ERHITimestampPoint Point) = 0;
-
-	// ── Asynchronous frame-recorded texture transfers ──────────────────────────────────────
-
-	/// Record outside rendering. The caller supplies a single-sample color texture
-	/// in TransferDst for upload or TransferSrc for readback, with matching usages.
-	virtual void CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHandle Dst,
-		const FRHITextureCopyRegion& Region = {}, std::uint64_t SrcBufferOffset = 0) = 0;
-	virtual void CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHandle Dst,
-		const FRHITextureCopyRegion& Region = {}, std::uint64_t DstBufferOffset = 0) = 0;
 };
 
 /// Device-lifetime counters. Sizes describe the most recent successful operations
@@ -1007,10 +1047,14 @@ public:
 	/// and a synchronous staging copy. For asynchronous transfers record CopyBuffer.
 	virtual bool                      ReadbackBuffer(FRHIBufferHandle Buffer, std::span<std::byte> OutData,
 		std::uint64_t SrcOffset = 0) = 0;
-	/// Synchronous staging read. For async readback record CopyTextureToBuffer.
+	/// Synchronous graphics staging read of a single-sample TransferSrc color texture.
+	/// Restores CurrentState after the copy.
+	/// WaitFor follows FRHISubmitBatch::WaitFor. Supply the latest independent
+	/// compute access, or ensure it has completed. The GPU waits on that point
+	/// before the first transition. For async readback record CopyTextureToBuffer.
 	virtual bool                      ReadbackTexture(FRHITextureHandle Texture, std::uint32_t& OutWidth,
 		std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8,
-		ERHITextureState CurrentState = ERHITextureState::TransferSrc) = 0;
+		ERHITextureState CurrentState = ERHITextureState::TransferSrc, FRHIQueuePoint WaitFor = {}) = 0;
 
 	// ── GPU timestamps ─────────────────────────────────────────────────────────────────────
 
@@ -1078,6 +1122,8 @@ public:
 	[[nodiscard]] virtual bool          IsFrameEpochComplete(std::uint64_t Epoch) const noexcept = 0;
 	[[nodiscard]] virtual bool          IsSlotComplete(std::size_t Slot) const noexcept = 0;
 	[[nodiscard]] virtual std::size_t   GetFramesInFlight() const noexcept = 0;
+	/// Valid recording indices are [0, GetParallelWorkerSlots()) on the initialized device.
+	[[nodiscard]] virtual std::size_t   GetParallelWorkerSlots() const noexcept = 0;
 
 	// ── Persistent pipeline cache ──────────────────────────────────────────────────────────
 

@@ -450,8 +450,7 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
         RfParams.UserFrameData = &FramePacket;
         CHECK(Renderer.RenderFrame(Tasks, RfParams));
         FramePacket = { 1.f, 0.f, 1.f, UINT64_MAX };
-        Tasks.Wait();
-        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+        CHECK(Renderer.WaitForSubmissions());
         CHECK(ClearFeat.StalePackets == 0 && ClearFeat.LastPacket.expired());
 
         CHECK(!OptSkip->bRecordCalled);
@@ -459,11 +458,9 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
         CHECK(ClearFeat.LastFrame == Tasks.Frame() && ClearFeat.LastSlot == 0);
         CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1u);
 
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("ToonOutRT", ClearFeat.LastSlot);
-        CHECK(OutTex.IsValid());
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
-        CHECK(Renderer.GetRHI()->ReadbackTexture(OutTex, W, H, Pixels, ERHITextureState::ColorAttachment));
+        CHECK(Renderer.GetRDG()->ReadbackRenderTarget("ToonOutRT", ClearFeat.LastSlot, W, H, Pixels));
         CHECK(W == 64u && H == 64u);
         const int R = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[0]));
         const int G = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[1]));
@@ -545,7 +542,7 @@ struct FInlineHookCounters
 {
     std::uint32_t BeforeRecordCalls = 0;
     std::uint32_t AfterRecordCalls  = 0;
-    std::uint32_t AfterSubmitCalls  = 0;
+    std::uint32_t AfterScheduleCalls  = 0;
     std::uint32_t ObservedPasses    = 0;
 };
 
@@ -570,11 +567,11 @@ struct TInlineCountingHookMixin : TBase
         }
     }
 
-    static void OnAfterSubmitInline(const FRenderFrameContext& Ctx, const FRDGCompileStats& Stats)
+    static void OnAfterScheduleInline(const FRenderFrameContext& Ctx, const FRDGCompileStats& Stats)
     {
         if (auto* C = Ctx.Blackboard->Find<FInlineHookCounters>())
         {
-            ++C->AfterSubmitCalls;
+            ++C->AfterScheduleCalls;
             C->ObservedPasses = Stats.ExecutedPassCount;
         }
     }
@@ -691,7 +688,7 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     const auto HooksRanOnce = [&]
     {
         const auto* C = PolicyRenderer.GetBlackboard().Find<FInlineHookCounters>();
-        return C && C->BeforeRecordCalls == 1 && C->AfterRecordCalls == 1 && C->AfterSubmitCalls == 1
+        return C && C->BeforeRecordCalls == 1 && C->AfterRecordCalls == 1 && C->AfterScheduleCalls == 1
             && C->ObservedPasses == PolicyRenderer.GetLastCompileStats().ExecutedPassCount;
     };
     {
@@ -774,6 +771,9 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     // One scratch packet serves all frames while earlier render slots can still be recording.
     std::vector<std::uint64_t> OutputFrames(Renderer.GetRDG()->GetSlotCount());
     std::uint64_t Frame = Warmup;
+    static_assert(!std::is_move_constructible_v<std::remove_reference_t<decltype(FRenderFrameContext::Builder)>>);
+    static_assert(!std::is_convertible_v<decltype(FRenderFrameContext::Pipelines), IRDGService&>);
+    FRDGExecution Latest;
     auto Schedule = [&]() -> bool
     {
         Tasks.Advance(++Frame);
@@ -794,7 +794,8 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
         CHECK(Packet.Frame == Frame && Packet.ClearR == ExpectedRed);
         FRenderFrameParams Rp{};
         Rp.UserFrameData = &Packet;
-        CHECK(Renderer.RenderFrame(Tasks, Rp));
+        Latest = Renderer.RenderFrame(Tasks, Rp);
+        CHECK(Latest);
         Packet = { 1.f, 0.f, 1.f, UINT64_MAX };
         CHECK(Clear.LastFrame == Frame && Clear.LastSlot < OutputFrames.size());
         OutputFrames[Clear.LastSlot] = Frame;
@@ -804,7 +805,7 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     const auto Start = std::chrono::steady_clock::now();
     for (unsigned I = 0; I < Count; ++I) CHECK(Schedule());
     CHECK(Renderer.WaitForSubmissions());
-    CHECK(Renderer.GetRDG()->LastSubmitSucceeded());
+    CHECK(Latest.GetStatus() == ERDGSubmitStatus::Accepted);
     CHECK(Clear.Consumed == Slots + Count && Clear.StalePackets == 0 && Clear.LastPacket.expired());
     CHECK(Renderer.GetRHI()->WaitIdle());
     const auto Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start);
@@ -812,10 +813,9 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
                 Count, Slots, Ms.count());
     for (std::size_t Slot = 0; Slot < OutputFrames.size(); ++Slot)
     {
-        const auto Tex = Renderer.GetRDG()->GetRenderTargetTexture("ToonOutRT", Slot);
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
-        CHECK(Renderer.GetRHI()->ReadbackTexture(Tex, W, H, Pixels, ERHITextureState::ColorAttachment));
+        CHECK(Renderer.GetRDG()->ReadbackRenderTarget("ToonOutRT", Slot, W, H, Pixels));
         CHECK(W == 32 && H == 32 && Pixels.size() >= 4);
         CHECK(OutputFrames[Slot] && std::abs(std::to_integer<int>(Pixels[0]) - static_cast<int>(OutputFrames[Slot] % 256)) <= 1);
     }
@@ -823,13 +823,14 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     // Report an old failure once even after enough successful frames to reuse its slot.
     Clear.bFailRecording = true;
     CHECK(Schedule());
+    const auto Failure = Latest;
     const auto FailedPacket = Clear.LastPacket;
     Clear.bFailRecording = false;
     for (std::size_t I = 0; I < Slots; ++I) CHECK(Schedule());
     CHECK(!Renderer.WaitForSubmissions());
-    CHECK(FailedPacket.expired());
+    CHECK(FailedPacket.expired() && Failure.GetStatus() == ERDGSubmitStatus::Failed);
     CHECK(!Renderer.GetLastError().empty());
-    CHECK(Renderer.GetRDG()->LastSubmitSucceeded());
+    CHECK(Latest.GetStatus() == ERDGSubmitStatus::Accepted);
     CHECK(Renderer.WaitForSubmissions());
 
     // No explicit join here. The framework must retire recordings before releasing feature storage.
@@ -868,7 +869,7 @@ public:
         if (!Record(Ctx.Builder)) { Ctx.RequestAbort(); }
     }
 
-    bool Record(FRDGBuilder& Builder) const
+    bool Record(FRDGGraphView& Builder) const
     {
         const auto Buffer = Builder.ImportExternalBuffer("PolicyOutput", Output, Desc, ERHIBufferState::Undefined);
         CHECK(Buffer.IsValid());
@@ -916,7 +917,7 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
         // Keep a declaration alive while the framework reuses its only physical slot twice.
         // Graph IDs reflect declaration order, GPU timing sources reflect execution order.
         FRDGBuilder Deferred(*Rdg, { ERDGQueuePolicy::GraphicsOnly, true });
-        CHECK(Deferred && Deferred.GetSlot() == 0 && Feature->Record(Deferred));
+        CHECK(Deferred && Deferred.GetSlot() == 0 && Feature->Record(Deferred.View()));
         const auto DeferredId = Deferred.GetGraphId();
         const auto AppFrame = Tasks.Frame() + 1;
         CHECK(Tasks.Advance(AppFrame).Frame == AppFrame);
@@ -935,12 +936,12 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
             else
             {
                 auto Graph = Path == EPath::Default ? FRDGBuilder(*Rdg) : std::move(Deferred);
-                CHECK(Graph && (Path != EPath::Default || Feature->Record(Graph)));
+                CHECK(Graph && (Path != EPath::Default || Feature->Record(Graph.View())));
                 const auto Id = Graph.GetGraphId();
                 const auto Execution = Graph.Execute(Tasks);
                 CHECK(Execution && Execution.Task.IsValid() && Execution.GraphId == Id && Execution.Slot == 0);
             }
-            CHECK(Renderer.WaitForSubmissions() && Rdg->LastSubmitSucceeded() && Device->WaitIdle());
+            CHECK(Renderer.WaitForSubmissions() && Device->WaitIdle());
             FRDGGraphInspectSnapshot Snapshot;
             CHECK(Rdg->GetLastCompiledGraphSnapshot(Snapshot));
             CHECK(Tasks.Frame() == AppFrame && Snapshot.Slot == 0);

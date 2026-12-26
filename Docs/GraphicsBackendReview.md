@@ -27,6 +27,36 @@
 5. UI 图片登记使用黑板键。发布者在同一图内导入或生成图片后发布 RDG 纹理。UI 按实际批次声明白纹理、字体图集和图片，顶点与索引交给 RDG 管理。图集按设备槽持有，需改写时才为该槽等待。未登记、未发布或自采样会中止该图。
 6. 图形管线统一使用 `ColorAttachmentCount`、`ColorFormats`、`ColorBlendModes`，零个颜色附件表示深度路径。各类资源绑定按逻辑槽编号。后端缓存以不透明字节保存。Material 的备用 PSO 按着色器作业与管线条件隔离，正式管线就绪后按原延迟销毁协议回收备用对象。
 
+## 基线 c01676c 的六项修复与验证
+
+本次变更限于插件、测试和文档。公共虚函数表发生变化，必须一起重编 RDG、RHI、Inspect、UIRenderFeature 及其他消费者，不能混用旧模块。单图通过 `FRDGExecution` 查询状态和错误，结果不随槽复用而改变。示例与调用时序见[使用指南](../Plugins/Graphics/RDG/README.md)。
+
+| 问题 | 现在保证的行为 | 回归 |
+|---|---|---|
+| 抓图猜测布局 | 具名纹理由 RDG 读回，按物理版本同步、复制和恢复布局。取消了裸句柄查询、手选布局和抓图前的全设备等待 | [Inspect](../Tests/Integration/InspectTests.cpp) 覆盖三种最终布局、跨槽计算写入、提交失败后再裁剪、同名换代和无效等待点 |
+| 只读失败扩散 | 写入及布局变化决定结果依赖。无布局变化的独立读者可各自成功或失败，覆盖写保留对已提交读者的等待 | [队列压力](../Tests/Integration/RDGQueueStress.cpp) 在双槽、三槽下制造悬而未决的提交，核对每张图的状态和回读字节 |
+| 并行录制槽不足 | 初始化时核对包括驱动线程在内的物理池容量，拒绝不足的设备 | [图压力](../Tests/Integration/RDGGraphStress.cpp) 验证容量不足、重试和并行录制 |
+| 资源声明不合法 | 声明期检查用途、格式、读写方向和队列，执行时对无历史的导入检查初态。直接 RHI 读回也拒绝未经 Resolve 的多采样图像 | [RHIRDG](../Tests/Integration/RHIRDGTests.cpp) 及图压力正反例 |
+| 空回调或返回值被丢弃 | 空录制使构图失败，录制函数只能以 const 方式调用并返回 void。Feature 只能经声明视图和管线缓存接口工作，Pass 无列表生命周期与屏障权限 | RHIRDG 的编译期断言、[RenderFramework](../Tests/Integration/RenderFrameworkTests.cpp) 的异步失败和逐图诊断 |
+| 管线缓存插入异常 | 单容器发布键和句柄，失败、异常或竞争落败时归还新句柄，关机逐项取出释放 | [管线缓存测试](../Tests/Integration/RDGPipelineCacheTests.cpp) 用模拟设备和可控分配器覆盖复制、插入、哈希冲突和竞争。两类句柄合计 40,000 次命中无表分配和着色器复制。未制造整机显存耗尽 |
+
+### 本轮 Windows x64 验收
+
+Development 和 Shipping 全量各 85/85。两种配置分别重复 3 轮 RHIRDG、RHIFailure.GraphUpload、RDGPipelineCache、RDGQueueStress、RDGGraphStress、RenderFramework、RenderFrameworkPruned、Inspect、UIRenderFeature，合计 54/54。Development 覆盖 Vulkan 同步验证。另将两项压力测试在临时测试宿主中分别指定为 1、2、4、16 个工作线程，共 8 次通过。其他系统和不同显卡拓扑待验。
+
+隔离的 Development ASan 构建对 RHIRDG、RDGPipelineCache、RDGGraphStress、RDGQueueStress、RenderFramework、Inspect 和 UIRenderFeature 各运行两次，最终 14/14 通过。一次增量构建复用了接口变更前的 Inspect 和 UIRenderFeature 目标文件，导致虚调用错位，ASan 报告非法写入。比对编译日志和目标文件时间后，仅重新编译这两个调用方，源码不变，错误消失。更新接口时要核对所有使用方均已重编。
+
+### 同机 Shipping 交替对照
+
+以改动前后的 `MahoRDGGraphStress` 独立进程交替运行。丢弃首对预热，再跑 14 对，前后顺序各占一半。8 个工作线程、2 个槽，每图 1,024 个临时缓冲、2,048 个 Pass。每组预热 2 张图，连续送 8 张图，按进程计算单图平均值，再对 14 次运行取中位数。单位为毫秒。
+
+| 资源生存期 | Execute 原版 | Execute 本轮 | 含收尾原版 | 含收尾本轮 |
+|---|---:|---:|---:|---:|
+| 全部重叠，独立放置 | 5.040 | 5.058 | 8.055 | 7.804 |
+| 互不重叠，1,023 个别名屏障 | 10.284 | 10.262 | 16.126 | 16.272 |
+
+`Execute` 包含同槽上次 CPU 提交等待，不含应用的 `Advance`。含收尾一列从声明开始，计入最后的任务和 GPU 收回及一次批量读回，再除以 8。两种场景的 `Execute` 中位数变化均小于 0.5%。含收尾耗时变化分别约为 −3.1% 和 +0.9%，未观察到一致方向的加速。两组预热后每轮均命中 8 次放置方案、复用 8,192 个缓冲，临时资源创建、销毁、放置探测和回读错误均为零。该结果只代表固定布局下的压力图。
+
 ## GraphBuilder 的图内只读快照
 
 从 `b5d752d` 继续。[AllocObject 使用说明](../Plugins/Graphics/RDG/README.md#图内共享快照)列出类型、借用和析构要求。对象由声明端构造，图接管唯一所有权。每个 Pass 只需捕获 `const T*`。录制完成后，提交任务在访问上传数据前释放快照。提前取消或失败时先清理相关闭包，再逆序释放对象。无需等待设备空闲。

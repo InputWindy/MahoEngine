@@ -79,38 +79,45 @@ struct FRDGDeclaration
 // A point is written only by the ordered submit task. Other graphs can
 // compile and record against this reference before its native value exists.
 using ESubmitStatus = ERDGSubmitStatus;
-using FSubmitStatus = std::shared_ptr<std::atomic<ESubmitStatus>>;
+using FSubmission = std::shared_ptr<::Maho::Detail::FRDGSubmission>;
 
 struct FRDGQueueSignal
 {
 	FRHIQueuePoint Point{};
-	FSubmitStatus Status;
+	FSubmission Submission;
 };
 
 struct FRDGResourceVersion
 {
-	// Images have a single physical layout. Buffer scopes are queue-local.
+	// Layout and its producer are inherited. Access scopes and access points
+	// describe this submission only until the driver folds accepted versions.
 	ERHITextureState Layout = ERHITextureState::Undefined;
+	std::uint32_t TouchedQueues = 0;
 	std::array<ERHIBufferState, 2> BufferStates{};
 	std::array<bool, 2> Writes{};
 	std::array<std::shared_ptr<FRDGQueueSignal>, 2> LastAccess;
 	std::array<std::shared_ptr<FRDGQueueSignal>, 2> LastWriter;
-	FSubmitStatus Status;
+	FSubmission Submission;
+	FSubmission Producer; // Last content write or image layout transition.
 };
 
 struct FRDGResourceHistory
 {
 	std::uint32_t Generation = 0;
+	ERHIBufferState InitialBufferState = ERHIBufferState::Undefined;
+	// Folding speculative state must not make an old image capturable again.
+	bool bLastAccessFailed = false;
 	std::vector<FRDGResourceVersion> Versions;
 
 	void Resolve(std::uint32_t Current);
-	FRDGResourceVersion& Edit(const FSubmitStatus& Status);
+	FRDGResourceVersion& Edit(const FSubmission& Status);
 };
 
 struct FRDGQueueWait
 {
 	std::uint32_t Batch;
 	std::shared_ptr<FRDGQueueSignal> Source;
+	bool bReader = false;
 };
 
 struct FRDGTextureNode
@@ -146,6 +153,7 @@ struct FRDGBufferNode
 	FRHIBufferDesc   Desc{};
 	ERHIBufferState  InitialState  = ERHIBufferState::Undefined;
 	std::array<ERHIBufferState, 2> TrackedStates{};
+	std::array<std::uint32_t, 2> PendingReadScopes{};
 	std::array<bool, 2> LastWrite{};
 	FRDGDeclaration  Declaration{};
 	bool             bExternal     = false;
@@ -171,7 +179,7 @@ struct FRDGPassNode
 	std::vector<FRDGImageBarrier>                   ImageBarriers;
 	std::vector<FRDGBufferBarrier>                  BufferBarriers;
 	bool                                            bNeedsAliasingBarrier = false;
-	std::uint32_t                                   ExecOrder  = UINT32_MAX;
+	std::uint32_t                                   DeclaredIndex = UINT32_MAX;
 	std::uint32_t                                   BatchIndex = UINT32_MAX;
 	std::size_t                                     CommandIndex = 0;
 	std::uint32_t                                   Interval   = UINT32_MAX;
@@ -335,10 +343,10 @@ struct FRDGSlotState : FRDGGraphData
 	FTaskHandle                        RecordingDone{};
 	std::vector<FRHISubmitBatch>        CompiledBatches;
 	std::vector<std::size_t>            BatchCursors;
-	FSubmitStatus Publication;
+	FSubmission Publication;
 	std::vector<std::shared_ptr<FRDGQueueSignal>> Signals;
 	std::vector<FRDGQueueWait> Waits;
-	std::vector<FSubmitStatus> Prerequisites;
+	std::vector<FSubmission> Prerequisites;
 
 	[[nodiscard]] bool ResolveWaits() noexcept;
 	std::vector<std::string>           TimedPassNames;     ///< Names of passes that actually wrote GPU timestamps this round
@@ -501,7 +509,7 @@ public:
 	///        aliasing, barrier derivation, multi-queue batching) and dispatches parallel recording
 	///        tasks onto `System`. Returns `false` if compilation failed.
 	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
-		const FSubmitStatus& Status, std::atomic<std::uint32_t>* PendingAsyncCounter,
+		const FSubmission& Status, std::atomic<std::uint32_t>* PendingAsyncCounter,
 		FTaskHandle& OutSubmitTaskHandle);
 
 	/// @brief Releases any graph-owned state when a graph is aborted before compilation.
@@ -530,6 +538,8 @@ public:
 	static FRHIBufferHandle  ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept;
 
 	void CollectGpuTimings(std::size_t Slot, std::uint64_t Source, std::vector<FRDGPassGpuTiming>& OutTimings);
+	/// Driver only. An unseen or replaced texture has no state available for capture.
+	[[nodiscard]] FRDGResourceHistory* FindTextureHistory(FRHITextureHandle Texture) noexcept;
 
 private:
 	void RetireObjects(FRDGObjectPool& PoolToTrim, std::uint64_t Order, bool All);

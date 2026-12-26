@@ -136,7 +136,7 @@ public:
 		Out.Attributes.clear();
 		return true;
 	}
-	bool BindStreams(IRHICommandList&, const FMeshGeometry&, EVertexFactoryPassType) const override { return true; }
+	bool BindStreams(IRHIPassCommands&, const FMeshGeometry&, EVertexFactoryPassType) const override { return true; }
 };
 
 using Tests::FRdgMesh3DVF;
@@ -1265,7 +1265,7 @@ protected:
 							EXPECT(B.WriteTexture(hSprite, ERHITextureState::ColorAttachment));
 							return [=](const FRDGPassContext& Ctx)
 							{
-								IRHICommandList& Cmd = Ctx.CommandList;
+								IRHIPassCommands& Cmd = Ctx.CommandList;
 								FRHIRenderingColorAttachment CA{};
 								CA.Texture = RtSprite; CA.LoadOp = ERHILoadOp::Clear; CA.StoreOp = ERHIStoreOp::Store;
 								FRHIRenderingInfo Info{};
@@ -1286,7 +1286,7 @@ protected:
 						}));
 
 					Tests::FTriangleBuffers Inputs{};
-					EXPECT(Tests::AddTriangleUpload(Graph, Inputs));
+					EXPECT(Tests::AddTriangleUpload(Graph.View(), Inputs));
 
 					// 3D Forward (Color + Depth)
 					EXPECT(Graph.AddPass("Mat.Forward3D",
@@ -1297,7 +1297,7 @@ protected:
 							EXPECT(B.WriteTexture(hDepth, ERHITextureState::DepthStencilAttachment));
 							return [=](const FRDGPassContext& Ctx)
 							{
-								IRHICommandList& Cmd = Ctx.CommandList;
+								IRHIPassCommands& Cmd = Ctx.CommandList;
 								FRHIRenderingColorAttachment CA{};
 								CA.Texture = RtForward; CA.LoadOp = ERHILoadOp::Clear; CA.StoreOp = ERHIStoreOp::Store;
 								FRHIRenderingDepthAttachment DA{};
@@ -1333,7 +1333,7 @@ protected:
 							EXPECT(B.WriteTexture(hDepth, ERHITextureState::DepthStencilAttachment));
 							return [=](const FRDGPassContext& Ctx)
 							{
-								IRHICommandList& Cmd = Ctx.CommandList;
+								IRHIPassCommands& Cmd = Ctx.CommandList;
 								FRHIRenderingColorAttachment CAs[2]{};
 								CAs[0].Texture = RtGBuf0; CAs[0].LoadOp = ERHILoadOp::Clear; CAs[0].StoreOp = ERHIStoreOp::Store;
 								CAs[1].Texture = RtGBuf1; CAs[1].LoadOp = ERHILoadOp::Clear; CAs[1].StoreOp = ERHIStoreOp::Store;
@@ -1367,7 +1367,7 @@ protected:
 							EXPECT(B.WriteBuffer(hComp, ERHIBufferState::StorageReadWrite));
 							return [=](const FRDGPassContext& Ctx)
 							{
-								IRHICommandList& Cmd = Ctx.CommandList;
+								IRHIPassCommands& Cmd = Ctx.CommandList;
 								Cmd.BindComputePipeline(PsoCompute);
 								Cmd.BindUniformBuffer(0, GlobalsUbo);
 								Cmd.BindStorageBuffer(0, CompOutBuf);
@@ -1832,7 +1832,6 @@ protected:
 				EXPECT(Graph.Execute(Tasks) && !Mat->HasDirtyParameters(Slot));
 			}
 			EXPECT(Rdg->WaitForSubmissions());
-			EXPECT(Rdg->LastSubmitSucceeded());
 
 			std::uint32_t W = 0, H = 0;
 			std::vector<std::byte> Pixels;

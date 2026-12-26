@@ -10,6 +10,7 @@
 #include <RHI/IRHI.h>
 
 #include "RDGBuilder.h"
+#include "RDGPipelineCache.h"
 
 #include <algorithm>
 #include <array>
@@ -42,10 +43,9 @@ struct FCachedShader
 	ERHIShaderFormat Format = ERHIShaderFormat::Unknown;
 	std::vector<std::byte> Bytes;
 
-	void Assign(FRHIShaderBytecode Shader)
+	explicit FCachedShader(FRHIShaderBytecode Shader)
+		: Format(Shader.Format), Bytes(Shader.Bytes.begin(), Shader.Bytes.end())
 	{
-		Format = Shader.Format;
-		Bytes.assign(Shader.Bytes.begin(), Shader.Bytes.end());
 	}
 
 	[[nodiscard]] bool Matches(FRHIShaderBytecode Shader) const noexcept
@@ -72,7 +72,6 @@ void MixShader(FRHIShaderBytecode Shader, const auto& Mix) noexcept
 
 struct FPipelineCacheEntry
 {
-	std::uint64_t                                          Hash                       = 0;
 	FCachedShader VertexShader;
 	FCachedShader FragmentShader;
 	std::vector<FRHIVertexBinding>                         VertexBindings;
@@ -103,6 +102,42 @@ struct FPipelineCacheEntry
 	float                                                  DepthBiasSlope             = 0.0f;
 	ERHISampleCount                                        SampleCount                = ERHISampleCount::Count1;
 	FRHIPipelineHandle                                     Handle{};
+
+	FPipelineCacheEntry(const FRHIGraphicsPipelineDesc& Desc, FRHIPipelineHandle InHandle)
+		: VertexShader(Desc.VertexShader),
+		  FragmentShader(Desc.FragmentShader),
+		  VertexBindings(Desc.VertexBindings.begin(), Desc.VertexBindings.end()),
+		  VertexAttributes(Desc.VertexAttributes.begin(), Desc.VertexAttributes.end()),
+		  ColorFormats(Desc.ColorFormats),
+		  ColorAttachmentCount(Desc.ColorAttachmentCount),
+		  ColorBlendModes(Desc.ColorBlendModes),
+		  DepthFormat(Desc.DepthFormat),
+		  PushConstantBytes(Desc.PushConstantBytes),
+		  UniformBindingCount(Desc.UniformBindingCount),
+		  SampledTextureBindingCount(Desc.SampledTextureBindingCount),
+		  StorageBufferBindingCount(Desc.StorageBufferBindingCount),
+		  StorageImageBindingCount(Desc.StorageImageBindingCount),
+		  bUseBindless(Desc.bUseBindless),
+		  bDepthTest(Desc.bDepthTest),
+		  bDepthWrite(Desc.bDepthWrite),
+		  DepthCompareOp(Desc.DepthCompareOp),
+		  bStencilTest(Desc.bStencilTest),
+		  StencilFront(Desc.StencilFront),
+		  StencilBack(Desc.StencilBack),
+		  Topology(Desc.Topology),
+		  PolygonMode(Desc.PolygonMode),
+		  CullMode(Desc.CullMode),
+		  FrontFace(Desc.FrontFace),
+		  bDepthClamp(Desc.bDepthClamp),
+		  bDepthBias(Desc.bDepthBias),
+		  DepthBiasConstant(Desc.DepthBiasConstant),
+		  DepthBiasSlope(Desc.DepthBiasSlope),
+		  SampleCount(Desc.SampleCount),
+		  Handle(InHandle)
+	{
+	}
+
+	[[nodiscard]] bool Matches(const FRHIGraphicsPipelineDesc& Desc) const noexcept;
 };
 
 [[nodiscard]] bool SameVertexBindings(const std::vector<FRHIVertexBinding>& A,
@@ -148,36 +183,34 @@ struct FPipelineCacheEntry
 		&& A.WriteMask == B.WriteMask && A.Reference == B.Reference;
 }
 
-[[nodiscard]] bool MatchesGraphicsPipeline(const FPipelineCacheEntry& Entry,
-	const FRHIGraphicsPipelineDesc& Desc, std::uint64_t Hash) noexcept
+bool FPipelineCacheEntry::Matches(const FRHIGraphicsPipelineDesc& Desc) const noexcept
 {
-	return Entry.Hash == Hash && Entry.Handle.IsValid()
-		&& Entry.ColorAttachmentCount == Desc.ColorAttachmentCount
-		&& Entry.ColorFormats == Desc.ColorFormats
-		&& Entry.ColorBlendModes == Desc.ColorBlendModes
-		&& Entry.DepthFormat == Desc.DepthFormat
-		&& Entry.PushConstantBytes == Desc.PushConstantBytes
-		&& Entry.UniformBindingCount == Desc.UniformBindingCount
-		&& Entry.SampledTextureBindingCount == Desc.SampledTextureBindingCount
-		&& Entry.StorageBufferBindingCount == Desc.StorageBufferBindingCount
-		&& Entry.StorageImageBindingCount == Desc.StorageImageBindingCount
-		&& Entry.bUseBindless == Desc.bUseBindless
-		&& Entry.bDepthTest == Desc.bDepthTest && Entry.bDepthWrite == Desc.bDepthWrite
-		&& Entry.DepthCompareOp == Desc.DepthCompareOp
-		&& Entry.bStencilTest == Desc.bStencilTest
-		&& SameStencilFace(Entry.StencilFront, Desc.StencilFront)
-		&& SameStencilFace(Entry.StencilBack, Desc.StencilBack)
-		&& Entry.Topology == Desc.Topology && Entry.PolygonMode == Desc.PolygonMode
-		&& Entry.CullMode == Desc.CullMode
-		&& Entry.FrontFace == Desc.FrontFace && Entry.bDepthClamp == Desc.bDepthClamp
-		&& Entry.bDepthBias == Desc.bDepthBias
-		&& Entry.DepthBiasConstant == Desc.DepthBiasConstant
-		&& Entry.DepthBiasSlope == Desc.DepthBiasSlope
-		&& Entry.SampleCount == Desc.SampleCount
-		&& SameVertexBindings(Entry.VertexBindings, Desc.VertexBindings)
-		&& SameVertexAttributes(Entry.VertexAttributes, Desc.VertexAttributes)
-		&& Entry.VertexShader.Matches(Desc.VertexShader)
-		&& Entry.FragmentShader.Matches(Desc.FragmentShader);
+	return ColorAttachmentCount == Desc.ColorAttachmentCount
+		&& ColorFormats == Desc.ColorFormats
+		&& ColorBlendModes == Desc.ColorBlendModes
+		&& DepthFormat == Desc.DepthFormat
+		&& PushConstantBytes == Desc.PushConstantBytes
+		&& UniformBindingCount == Desc.UniformBindingCount
+		&& SampledTextureBindingCount == Desc.SampledTextureBindingCount
+		&& StorageBufferBindingCount == Desc.StorageBufferBindingCount
+		&& StorageImageBindingCount == Desc.StorageImageBindingCount
+		&& bUseBindless == Desc.bUseBindless
+		&& bDepthTest == Desc.bDepthTest && bDepthWrite == Desc.bDepthWrite
+		&& DepthCompareOp == Desc.DepthCompareOp
+		&& bStencilTest == Desc.bStencilTest
+		&& SameStencilFace(StencilFront, Desc.StencilFront)
+		&& SameStencilFace(StencilBack, Desc.StencilBack)
+		&& Topology == Desc.Topology && PolygonMode == Desc.PolygonMode
+		&& CullMode == Desc.CullMode
+		&& FrontFace == Desc.FrontFace && bDepthClamp == Desc.bDepthClamp
+		&& bDepthBias == Desc.bDepthBias
+		&& DepthBiasConstant == Desc.DepthBiasConstant
+		&& DepthBiasSlope == Desc.DepthBiasSlope
+		&& SampleCount == Desc.SampleCount
+		&& SameVertexBindings(VertexBindings, Desc.VertexBindings)
+		&& SameVertexAttributes(VertexAttributes, Desc.VertexAttributes)
+		&& VertexShader.Matches(Desc.VertexShader)
+		&& FragmentShader.Matches(Desc.FragmentShader);
 }
 
 [[nodiscard]] std::uint64_t HashPipelineDesc(const FRHIGraphicsPipelineDesc& Desc) noexcept
@@ -259,7 +292,6 @@ struct FPipelineCacheEntry
 
 struct FComputePipelineCacheEntry
 {
-	std::uint64_t              Hash                       = 0;
 	FCachedShader ComputeShader;
 	std::uint32_t              PushConstantBytes          = 0;
 	std::uint32_t              UniformBindingCount        = 0;
@@ -268,19 +300,31 @@ struct FComputePipelineCacheEntry
 	std::uint32_t              StorageImageBindingCount   = 0;
 	bool                       bUseBindless               = false;
 	FRHIComputePipelineHandle  Handle{};
+
+	FComputePipelineCacheEntry(const FRHIComputePipelineDesc& Desc, FRHIComputePipelineHandle InHandle)
+		: ComputeShader(Desc.ComputeShader),
+		  PushConstantBytes(Desc.PushConstantBytes),
+		  UniformBindingCount(Desc.UniformBindingCount),
+		  SampledTextureBindingCount(Desc.SampledTextureBindingCount),
+		  StorageBufferBindingCount(Desc.StorageBufferBindingCount),
+		  StorageImageBindingCount(Desc.StorageImageBindingCount),
+		  bUseBindless(Desc.bUseBindless),
+		  Handle(InHandle)
+	{
+	}
+
+	[[nodiscard]] bool Matches(const FRHIComputePipelineDesc& Desc) const noexcept;
 };
 
-[[nodiscard]] bool MatchesComputePipeline(const FComputePipelineCacheEntry& Entry,
-	const FRHIComputePipelineDesc& Desc, std::uint64_t Hash) noexcept
+bool FComputePipelineCacheEntry::Matches(const FRHIComputePipelineDesc& Desc) const noexcept
 {
-	return Entry.Hash == Hash && Entry.Handle.IsValid()
-		&& Entry.PushConstantBytes == Desc.PushConstantBytes
-		&& Entry.UniformBindingCount == Desc.UniformBindingCount
-		&& Entry.SampledTextureBindingCount == Desc.SampledTextureBindingCount
-		&& Entry.StorageBufferBindingCount == Desc.StorageBufferBindingCount
-		&& Entry.StorageImageBindingCount == Desc.StorageImageBindingCount
-		&& Entry.bUseBindless == Desc.bUseBindless
-		&& Entry.ComputeShader.Matches(Desc.ComputeShader);
+	return PushConstantBytes == Desc.PushConstantBytes
+		&& UniformBindingCount == Desc.UniformBindingCount
+		&& SampledTextureBindingCount == Desc.SampledTextureBindingCount
+		&& StorageBufferBindingCount == Desc.StorageBufferBindingCount
+		&& StorageImageBindingCount == Desc.StorageImageBindingCount
+		&& bUseBindless == Desc.bUseBindless
+		&& ComputeShader.Matches(Desc.ComputeShader);
 }
 
 [[nodiscard]] std::uint64_t HashComputePipelineDesc(const FRHIComputePipelineDesc& Desc) noexcept
@@ -384,9 +428,9 @@ public:
 	[[nodiscard]] bool HasRenderTarget(std::string_view Name) const noexcept override;
 	[[nodiscard]] FRHIExtent2D GetRenderTargetExtent(std::string_view Name) const noexcept override;
 	[[nodiscard]] ERHIFormat   GetRenderTargetFormat(std::string_view Name) const noexcept override;
-	[[nodiscard]] FRHITextureHandle GetRenderTargetTexture(std::string_view Name,
-		std::size_t Slot) const noexcept override;
 	[[nodiscard]] std::size_t GetRenderTargetCount() const noexcept override;
+	[[nodiscard]] bool ReadbackRenderTarget(std::string_view Name, std::size_t Slot,
+		std::uint32_t& OutWidth, std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8) noexcept override;
 
 	// ── IRDGService: PSO cache ─────────────────────────────────────────────────────────────
 
@@ -425,11 +469,6 @@ public:
 				Name, Target.Desc.Width, Target.Desc.Height, Target.Desc.Format });
 		}
 	}
-	[[nodiscard]] bool LastSubmitSucceeded() const noexcept override
-	{
-		const auto Status = LastSubmit.load(std::memory_order_acquire);
-		return Status && Status->load(std::memory_order_acquire) == ESubmitStatus::Accepted;
-	}
 	[[nodiscard]] bool WaitForSubmissions() noexcept override;
 	[[nodiscard]] bool         IsInitialized() const noexcept override { return bInitialized; }
 	[[nodiscard]] std::size_t  GetSlotCount() const noexcept override { return SlotCount; }
@@ -457,7 +496,7 @@ private:
 	{
 		FTaskSystem* System = nullptr;
 		FTaskHandle  Handle{};
-		FSubmitStatus Status;
+		FSubmission Submission;
 		std::uint64_t Order = 0;
 	};
 
@@ -480,11 +519,9 @@ private:
 	const FWorkerPool*           Pool = nullptr;
 	std::size_t                  SlotCount = 0;
 
-	mutable std::mutex                                              PipelineMutex;
-	std::vector<FPipelineCacheEntry>                                PipelineCache;
-	std::unordered_multimap<std::uint64_t, std::size_t>             PipelineHashIndex;
-	std::vector<FComputePipelineCacheEntry>                         ComputePipelineCache;
-	std::unordered_multimap<std::uint64_t, std::size_t>             ComputePipelineHashIndex;
+	mutable std::mutex PipelineMutex;
+	std::unordered_multimap<std::uint64_t, FPipelineCacheEntry> PipelineCache;
+	std::unordered_multimap<std::uint64_t, FComputePipelineCacheEntry> ComputePipelineCache;
 
 	mutable std::mutex             TimingMutex;
 	std::vector<FRDGPassGpuTiming> LastGraphGpuTimings;
@@ -498,7 +535,7 @@ private:
 	FGraphCompiler                                   Builder;
 	std::array<FSlotInFlightTask, KMaxRenderSlots>   SlotInFlightTasks{};
 	std::atomic<std::uint32_t>                       PendingAsyncTaskCount{ 0 };
-	std::atomic<FSubmitStatus>                      LastSubmit;
+
 	FSlotInFlightTask*                               SubmitTail = nullptr;
 	FSlotInFlightTask*                               PresentationTail = nullptr;
 	bool                                             bRetiredFailure = false;
@@ -549,7 +586,8 @@ bool FRDGModule::Initialize(const FWorkerPool& InPool)
 {
 	if (bDriving || bStopping.load(std::memory_order_acquire)) return false;
 	if (bInitialized) return Pool == &InPool && RHILease->IsInitialized()
-		&& SlotCount == RHILease->GetFramesInFlight();
+		&& SlotCount == RHILease->GetFramesInFlight()
+		&& RHILease->GetParallelWorkerSlots() >= InPool.GetParallelSlotCount();
 
 	const FServiceRegistry& Registry = Services ? *Services : GetServiceRegistry();
 	auto AcquiredRHI = GetRHI(Registry);
@@ -559,6 +597,12 @@ bool FRDGModule::Initialize(const FWorkerPool& InPool)
 		return false;
 	}
 
+	if (AcquiredRHI->GetParallelWorkerSlots() < InPool.GetParallelSlotCount())
+	{
+		MAHO_LOG_ERROR("RDG", "Recording requires {} parallel slots, device has {}",
+			InPool.GetParallelSlotCount(), AcquiredRHI->GetParallelWorkerSlots());
+		return false;
+	}
 	const auto InSlotCount = AcquiredRHI->GetFramesInFlight();
 	if (!Builder.Initialize(*AcquiredRHI, InPool, InSlotCount)) return false;
 	RHILease       = std::move(AcquiredRHI);
@@ -577,7 +621,7 @@ void FRDGModule::RetireSubmission(FSlotInFlightTask& Task) noexcept
 	// The submit task joins previous submits, including all their record tasks.
 	// RHI owns GPU-side deferred destruction from this point on.
 	Builder.ReleasePins(static_cast<std::size_t>(&Task - SlotInFlightTasks.data()));
-	bRetiredFailure |= Task.Status->load(std::memory_order_acquire) != ESubmitStatus::Accepted;
+	bRetiredFailure |= Task.Submission->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted;
 	if (SubmitTail == &Task)
 	{
 		SubmitTail = nullptr;
@@ -648,7 +692,7 @@ void FRDGModule::Shutdown()
 		bGpuTimingsEnabled = false;
 	}
 	Builder.Shutdown();
-	LastSubmit.store({}, std::memory_order_release);
+
 	for (auto& Task : SlotInFlightTasks) Task = {};
 
 	if (RHILease)
@@ -758,19 +802,56 @@ ERHIFormat FRDGModule::GetRenderTargetFormat(std::string_view Name) const noexce
 	return It == RenderTargets.end() ? ERHIFormat::Unknown : It->second.Desc.Format;
 }
 
-FRHITextureHandle FRDGModule::GetRenderTargetTexture(std::string_view Name,
-	std::size_t Slot) const noexcept
-{
-	const std::lock_guard Lock(TargetMutex);
-	const auto It = RenderTargets.find(Name);
-	if (It == RenderTargets.end() || Slot >= SlotCount) return {};
-	return It->second.Get(Slot);
-}
-
 std::size_t FRDGModule::GetRenderTargetCount() const noexcept
 {
 	const std::lock_guard Lock(TargetMutex);
 	return RenderTargets.size();
+}
+
+bool FRDGModule::ReadbackRenderTarget(std::string_view Name, std::size_t Slot,
+	std::uint32_t& OutWidth, std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8) noexcept
+{
+	OutWidth = OutHeight = 0;
+	OutRgba8.clear();
+	if (!bInitialized || !RHILease || bStopping.load(std::memory_order_acquire)
+		|| std::exchange(bDriving, true)) return false;
+	const FDriverScope Scope{bDriving};
+	try
+	{
+		FRDGNamedTarget Target{};
+		if (!ResolveNamedTargetForSlot(Slot, Name, Target)
+			|| !HasFlag(Target.Desc.Usage, ERHITextureUsage::TransferSrc)
+			|| Target.Desc.SampleCount != ERHISampleCount::Count1) return false;
+
+		auto* History = Builder.FindTextureHistory(Target.Texture);
+		if (!History || History->bLastAccessFailed || History->Versions.empty()) return false;
+		// Match the physical version, not the requested slot. Shared targets may
+		// have been written by a different slot. Leave retirement to the driver.
+		const auto Latest = History->Versions.back().Submission;
+		for (const auto& Task : SlotInFlightTasks)
+		{
+			if (Task.System && Task.Submission == Latest)
+			{
+				Task.System->Wait(Task.Handle);
+				break;
+			}
+		}
+		if (!Latest || Latest->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted) return false;
+		History->Resolve(Target.Texture.Generation);
+		const auto& Version = History->Versions.back();
+		if (Version.Layout == ERHITextureState::Undefined) return false;
+
+		// Readback temporarily changes layout. Join even a compute reader.
+		constexpr auto Compute = static_cast<std::size_t>(ERHIQueueType::AsyncCompute);
+		const auto& Access = Version.LastAccess[Compute];
+		if (Access && (!Access->Point.IsValid() || Access->Point.Queue != ERHIQueueType::AsyncCompute)) return false;
+		if (RHILease->ReadbackTexture(Target.Texture, OutWidth, OutHeight, OutRgba8, Version.Layout,
+			Access ? Access->Point : FRHIQueuePoint{})) return true;
+	}
+	catch (...) {}
+	OutWidth = OutHeight = 0;
+	OutRgba8.clear();
+	return false;
 }
 
 void FRDGModule::ReleaseRetiredTextures()
@@ -859,83 +940,9 @@ FRHIPipelineHandle FRDGModule::GetOrCreateGraphicsPipeline(const FRHIGraphicsPip
 	{
 		Desc.StencilFront = Desc.StencilBack = {};
 	}
-	const std::uint64_t Hash = HashPipelineDesc(Desc);
-	{
-		const std::lock_guard Lock(PipelineMutex);
-		const auto [Begin, End] = PipelineHashIndex.equal_range(Hash);
-		for (auto It = Begin; It != End; ++It)
-		{
-			if (MatchesGraphicsPipeline(PipelineCache[It->second], Desc, Hash))
-			{
-				return PipelineCache[It->second].Handle;
-			}
-		}
-	}
-
-	const FRHIPipelineHandle Created = RHILease->CreateGraphicsPipeline(Desc);
-	if (!Created.IsValid())
-	{
-		MAHO_LOG_ERROR("RDG", "graphics pipeline creation failed ('{}')", Desc.DebugName);
-		return {};
-	}
-
-	FRHIPipelineHandle ExistingHandle{};
-	{
-		const std::lock_guard Lock(PipelineMutex);
-		const auto [Begin, End] = PipelineHashIndex.equal_range(Hash);
-		for (auto It = Begin; It != End; ++It)
-		{
-			if (MatchesGraphicsPipeline(PipelineCache[It->second], Desc, Hash))
-			{
-				ExistingHandle = PipelineCache[It->second].Handle;
-				break;
-			}
-		}
-
-		if (!ExistingHandle.IsValid())
-		{
-			FPipelineCacheEntry Entry{};
-			Entry.Hash = Hash;
-			Entry.VertexShader.Assign(Desc.VertexShader);
-			Entry.FragmentShader.Assign(Desc.FragmentShader);
-			Entry.VertexBindings.assign(Desc.VertexBindings.begin(), Desc.VertexBindings.end());
-			Entry.VertexAttributes.assign(Desc.VertexAttributes.begin(), Desc.VertexAttributes.end());
-			Entry.ColorAttachmentCount       = Desc.ColorAttachmentCount;
-			Entry.ColorFormats               = Desc.ColorFormats;
-			Entry.ColorBlendModes            = Desc.ColorBlendModes;
-			Entry.DepthFormat                = Desc.DepthFormat;
-			Entry.PushConstantBytes          = Desc.PushConstantBytes;
-			Entry.UniformBindingCount        = Desc.UniformBindingCount;
-			Entry.SampledTextureBindingCount = Desc.SampledTextureBindingCount;
-			Entry.StorageBufferBindingCount  = Desc.StorageBufferBindingCount;
-			Entry.StorageImageBindingCount   = Desc.StorageImageBindingCount;
-			Entry.bUseBindless               = Desc.bUseBindless;
-			Entry.bDepthTest                 = Desc.bDepthTest;
-			Entry.bDepthWrite                = Desc.bDepthWrite;
-			Entry.DepthCompareOp             = Desc.DepthCompareOp;
-			Entry.bStencilTest               = Desc.bStencilTest;
-			Entry.StencilFront               = Desc.StencilFront;
-			Entry.StencilBack                = Desc.StencilBack;
-			Entry.Topology                   = Desc.Topology;
-			Entry.PolygonMode                = Desc.PolygonMode;
-			Entry.CullMode                   = Desc.CullMode;
-			Entry.FrontFace                  = Desc.FrontFace;
-			Entry.bDepthClamp                = Desc.bDepthClamp;
-			Entry.bDepthBias                 = Desc.bDepthBias;
-			Entry.DepthBiasConstant          = Desc.DepthBiasConstant;
-			Entry.DepthBiasSlope             = Desc.DepthBiasSlope;
-			Entry.SampleCount                = Desc.SampleCount;
-			Entry.Handle                     = Created;
-			const std::size_t EntryIdx       = PipelineCache.size();
-			PipelineCache.push_back(std::move(Entry));
-			PipelineHashIndex.emplace(Hash, EntryIdx);
-			return Created;
-		}
-	}
-
-	// Another worker thread beat us to inserting the identical PSO; release our duplicate cleanly.
-	RHILease->DestroyPipeline(Created);
-	return ExistingHandle;
+	return FindOrCreatePipeline(PipelineMutex, PipelineCache, HashPipelineDesc(Desc), Desc,
+		[this](const auto& D) { return RHILease->CreateGraphicsPipeline(D); },
+		[this](auto Handle) { RHILease->DestroyPipeline(Handle); });
 }
 
 FRHIComputePipelineHandle FRDGModule::GetOrCreateComputePipeline(const FRHIComputePipelineDesc& Desc)
@@ -946,92 +953,15 @@ FRHIComputePipelineHandle FRDGModule::GetOrCreateComputePipeline(const FRHICompu
 	}
 
 	if (!Desc.ComputeShader.HasValidStorage()) return {};
-	const std::uint64_t Hash = HashComputePipelineDesc(Desc);
-	{
-		const std::lock_guard Lock(PipelineMutex);
-		const auto [Begin, End] = ComputePipelineHashIndex.equal_range(Hash);
-		for (auto It = Begin; It != End; ++It)
-		{
-			if (MatchesComputePipeline(ComputePipelineCache[It->second], Desc, Hash))
-			{
-				return ComputePipelineCache[It->second].Handle;
-			}
-		}
-	}
-
-	const FRHIComputePipelineHandle Created = RHILease->CreateComputePipeline(Desc);
-	if (!Created.IsValid())
-	{
-		MAHO_LOG_ERROR("RDG", "compute pipeline creation failed ('{}')", Desc.DebugName);
-		return {};
-	}
-
-	FRHIComputePipelineHandle ExistingHandle{};
-	{
-		const std::lock_guard Lock(PipelineMutex);
-		const auto [Begin, End] = ComputePipelineHashIndex.equal_range(Hash);
-		for (auto It = Begin; It != End; ++It)
-		{
-			if (MatchesComputePipeline(ComputePipelineCache[It->second], Desc, Hash))
-			{
-				ExistingHandle = ComputePipelineCache[It->second].Handle;
-				break;
-			}
-		}
-
-		if (!ExistingHandle.IsValid())
-		{
-			FComputePipelineCacheEntry Entry{};
-			Entry.Hash = Hash;
-			Entry.ComputeShader.Assign(Desc.ComputeShader);
-			Entry.PushConstantBytes          = Desc.PushConstantBytes;
-			Entry.UniformBindingCount        = Desc.UniformBindingCount;
-			Entry.SampledTextureBindingCount = Desc.SampledTextureBindingCount;
-			Entry.StorageBufferBindingCount  = Desc.StorageBufferBindingCount;
-			Entry.StorageImageBindingCount   = Desc.StorageImageBindingCount;
-			Entry.bUseBindless               = Desc.bUseBindless;
-			Entry.Handle                     = Created;
-			const std::size_t EntryIdx       = ComputePipelineCache.size();
-			ComputePipelineCache.push_back(std::move(Entry));
-			ComputePipelineHashIndex.emplace(Hash, EntryIdx);
-			return Created;
-		}
-	}
-
-	RHILease->DestroyComputePipeline(Created);
-	return ExistingHandle;
+	return FindOrCreatePipeline(PipelineMutex, ComputePipelineCache, HashComputePipelineDesc(Desc), Desc,
+		[this](const auto& D) { return RHILease->CreateComputePipeline(D); },
+		[this](auto Handle) { RHILease->DestroyComputePipeline(Handle); });
 }
 
 void FRDGModule::ReleasePipelineCache()
 {
-	std::vector<FPipelineCacheEntry>        OldGraphics;
-	std::vector<FComputePipelineCacheEntry> OldCompute;
-	{
-		const std::lock_guard Lock(PipelineMutex);
-		OldGraphics = std::move(PipelineCache);
-		OldCompute  = std::move(ComputePipelineCache);
-		PipelineCache.clear();
-		PipelineHashIndex.clear();
-		ComputePipelineCache.clear();
-		ComputePipelineHashIndex.clear();
-	}
-	if (RHILease)
-	{
-		for (FPipelineCacheEntry& Entry : OldGraphics)
-		{
-			if (Entry.Handle.IsValid())
-			{
-				RHILease->DestroyPipeline(Entry.Handle);
-			}
-		}
-		for (FComputePipelineCacheEntry& Entry : OldCompute)
-		{
-			if (Entry.Handle.IsValid())
-			{
-				RHILease->DestroyComputePipeline(Entry.Handle);
-			}
-		}
-	}
+	DrainPipelineCache(PipelineMutex, PipelineCache, [this](auto H) { RHILease->DestroyPipeline(H); });
+	DrainPipelineCache(PipelineMutex, ComputePipelineCache, [this](auto H) { RHILease->DestroyComputePipeline(H); });
 }
 
 // ── GPU timings ────────────────────────────────────────────────────────────────────────────
@@ -1128,8 +1058,8 @@ FRDGExecution FRDGModule::ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem
 			});
 		if (!Admission.IsValid()) return {};
 		const auto PreviousOrder = SlotTask.Order;
-		const auto Prior = std::move(SlotTask.Status);
-		const bool bHadResults = Prior && Prior->load(std::memory_order_acquire) == ESubmitStatus::Accepted;
+		const auto Prior = std::move(SlotTask.Submission);
+		const bool bHadResults = Prior && Prior->Status.load(std::memory_order_acquire) == ESubmitStatus::Accepted;
 		const auto Order = ++LastOrder;
 		const auto Source = Builder.BeginGraph(System, Draft, Admission, Order);
 		bCompiling = true;
@@ -1169,7 +1099,7 @@ FRDGExecution FRDGModule::ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem
 				return Abort();
 		}
 
-		auto Status = std::make_shared<std::atomic<ESubmitStatus>>(ESubmitStatus::Pending);
+		auto Status = std::make_shared<::Maho::Detail::FRDGSubmission>();
 		FTaskHandle Submit{};
 		if (!Builder.CompileAndDispatch(System, TimingReadback,
 			SubmitTail ? SubmitTail->Handle : KInvalidTaskHandle, Status,
@@ -1179,8 +1109,8 @@ FRDGExecution FRDGModule::ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem
 		SlotTask.Order = Order;
 		SubmitTail = &SlotTask;
 		if (Builder.HasPresentation()) PresentationTail = &SlotTask;
-		SlotTask.Status = Status;
-		LastSubmit.store(Status, std::memory_order_release);
+		SlotTask.Submission = Status;
+
 		Builder.EndGraph();
 		bCompiling = false;
 		return {Submit, Id, Slot, std::move(Status)};

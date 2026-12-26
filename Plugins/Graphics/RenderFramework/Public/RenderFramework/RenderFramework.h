@@ -492,17 +492,17 @@ public:
     ///           in deterministic `GetOrder()` sequence.
     ///        4. Schedules dirty material writes and executes the graph on Tasks unless recording failed.
     ///        5. Caches `FRDGCompileStats` and (if `bUseGpuTimings`) GPU pass timings.
-    bool RenderFrame(FTaskSystem& Tasks, const FRenderFrameParams& Params = {})
+    [[nodiscard]] FRDGExecution RenderFrame(FTaskSystem& Tasks, const FRenderFrameParams& Params = {})
     {
         if (!bInitialized || !RdgLease || !RhiLease)
         {
             LastError = "TRenderFramework::RenderFrame called while uninitialized";
-            return false;
+            return {};
         }
         if (Tasks.Frame() == 0)
         {
             LastError = "RenderFrame requires an advanced task frame";
-            return false;
+            return {};
         }
 
         // 1. Resolve active frame extent & dispatch resize callbacks when changed.
@@ -524,7 +524,7 @@ public:
 
         if (EffectiveExtent != CurrentExtent && EffectiveExtent.Width > 0u && EffectiveExtent.Height > 0u)
         {
-            if (!WaitForSubmissions() || !RhiLease->WaitIdle()) { bAsyncFailure = true; return false; }
+            if (!WaitForSubmissions() || !RhiLease->WaitIdle()) { bAsyncFailure = true; return {}; }
             CurrentExtent = EffectiveExtent;
             DispatchResize(EffectiveExtent);
         }
@@ -536,7 +536,7 @@ public:
         if (!Graph)
         {
             LastError = "Failed to open render graph";
-            return false;
+            return {};
         }
         if constexpr (FTraits::bUseMaterial)
         {
@@ -549,11 +549,7 @@ public:
         Blackboard.Clear();
         bool bAbortRequested = false;
 
-        FRenderFrameContext FrameCtx{ Graph };
-        FrameCtx.RHI            = LeasePtr(RhiLease);
-        FrameCtx.RDG            = LeasePtr(RdgLease);
-        FrameCtx.Material       = GetMaterial();
-        FrameCtx.ShaderCompiler = GetShaderCompiler();
+        FRenderFrameContext FrameCtx{ Graph.View(), RdgLease->Pipelines() };
         FrameCtx.Blackboard    = &Blackboard;
         FrameCtx.Caps          = &ResolvedCaps;
         FrameCtx.TargetExtent  = CurrentExtent;
@@ -572,7 +568,7 @@ public:
                     LastError = bAbortRequested
                         ? "Frame aborted by inline render policy hook"
                         : "FRDGBuilder reported a build error during inline policy pre-record";
-                    return false;
+                    return {};
                 }
             }
         }
@@ -587,7 +583,7 @@ public:
                 LastError = bAbortRequested
                     ? "Frame aborted by IRenderFeature"
                     : "FRDGBuilder reported a build error during feature recording";
-                return false;
+                return {};
             }
         }
 
@@ -602,7 +598,7 @@ public:
                     LastError = bAbortRequested
                         ? "Frame aborted by inline render policy post-record hook"
                         : "FRDGBuilder reported a build error during inline policy post-record";
-                    return false;
+                    return {};
                 }
             }
         }
@@ -620,14 +616,15 @@ public:
                     }))
                 {
                     LastError = "Failed to schedule material uploads";
-                    return false;
+                    return {};
                 }
             }
         }
-        if (!Graph.Execute(Tasks))
+        const auto Execution = Graph.Execute(Tasks);
+        if (!Execution)
         {
             LastError = "FRDGBuilder::Execute failed";
-            return false;
+            return {};
         }
 
         LastCompileStats = RdgLease->GetLastCompileStats();
@@ -638,12 +635,12 @@ public:
 
         if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)
         {
-            if constexpr (requires { FTraits::OnAfterSubmitInline(FrameCtx, LastCompileStats); })
+            if constexpr (requires { FTraits::OnAfterScheduleInline(FrameCtx, LastCompileStats); })
             {
-                FTraits::OnAfterSubmitInline(FrameCtx, LastCompileStats);
+                FTraits::OnAfterScheduleInline(FrameCtx, LastCompileStats);
             }
         }
-        return true;
+        return Execution;
     }
 
     // ── Direct Typed Accessors ────────────────────────────────────────────────────────────────────

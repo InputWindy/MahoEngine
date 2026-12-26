@@ -487,7 +487,8 @@ public:
 	/// the two B8G8R8A8 formats. The texture is left EXACTLY in `CurrentState`, so the render graph's own
 	/// layout tracking is never disturbed by a capture.
 	[[nodiscard]] bool ReadbackTexture(FRHITextureHandle Handle, std::uint32_t& OutWidth,
-		std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8, ERHITextureState CurrentState);
+		std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8, ERHITextureState CurrentState,
+		VkSemaphore Wait, std::uint64_t WaitValue);
 
 	/// The context owns the cache. All cache access is serialized on the RHI server.
 	[[nodiscard]] bool LoadPipelineCacheBytes(std::span<const std::byte> CacheBytes);

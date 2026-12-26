@@ -112,7 +112,7 @@ struct FGraphStress
 		Check(!Graph && !Graph.IsValid() && !Graph.GetGraphId() && Graph.GetSlot() == SIZE_MAX,
 			"Execute must release the graph identity and slot");
 		const bool Ok = Rdg.WaitForSubmissions();
-		return Scheduled && Ok && Rdg.LastSubmitSucceeded();
+		return Scheduled && Ok && Scheduled.GetStatus() == ERDGSubmitStatus::Accepted;
 	}
 
 	FRDGGraphInspectSnapshot Snapshot()
@@ -167,7 +167,7 @@ struct FGraphStress
 
 	void SetupFailures()
 	{
-		for (unsigned Kind = 0; Kind < 4; ++Kind)
+		for (unsigned Kind = 0; Kind < 5; ++Kind)
 		{
 			std::atomic<int> Recorded{0};
 			auto Graph = Begin();
@@ -186,6 +186,7 @@ struct FGraphStress
 						if (Kind == 1) throw std::runtime_error("injected setup error");
 						if (Kind == 2) (void)P.WriteTexture({});
 						if (Kind == 3) (void)P.WriteBuffer({UINT32_MAX, 1});
+						if (Kind == 4) return {};
 						return [](const FRDGPassContext&) {};
 					}, Keep);
 			}
@@ -201,45 +202,76 @@ struct FGraphStress
 
 	void Imports()
 	{
-		for (int Reverse = 0; Reverse < 2; ++Reverse)
+		struct FExternal
+		{
+			IRHI& Device;
+			FRHITextureHandle Handle;
+			~FExternal() { if (Handle.IsValid()) Device.DestroyTexture(Handle); }
+		} External{ Rhi, Rhi.CreateTexture(Texture()) };
+		Require(External.Handle.IsValid(), "external texture");
+		for (unsigned Case = 0; Case < 3; ++Case)
 		{
 			auto Graph = Begin();
-			const auto RhiTarget = Rdg.GetRenderTargetTexture("Target", Slot);
-			Require(RhiTarget.IsValid(), "named target");
-			const auto External = [&] { return Graph.ImportExternalTexture("Aliased", RhiTarget,
-				Texture(), ERHITextureState::Undefined); };
-			const auto Named = [&] { return Graph.ImportRenderTarget("Target"); };
-			const auto A = Reverse ? External() : Named();
-			const auto B = Reverse ? Named() : External();
-			Require(A.IsValid() && B.IsValid(), "imports");
-			Require(Graph.AddPass("Write", [A](IRDGPassBuilder& P) -> FRDGExecuteFn
+			const bool Named = Case == 2;
+			const auto Import = [&](const char* Name)
 			{
-				(void)P.WriteTexture(A);
-				return [](const FRDGPassContext&) {};
+				if (Named) return Graph.ImportRenderTarget("Target");
+				return Graph.ImportExternalTexture(Name, External.Handle, Texture(),
+					Case == 0 ? ERHITextureState::Undefined : ERHITextureState::ShaderRead);
+			};
+			const auto A = Import(Case == 1 ? "B" : "A");
+			const auto B = Import(Case == 1 ? "A" : "B");
+			Require(A.IsValid() && B.IsValid(), "imports");
+			Require(Graph.AddPass("Write", [A, Case](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				Require(P.WriteTexture(A), "declare alias write");
+				return [A, Case](const FRDGPassContext& C)
+				{
+					FRHIRenderingColorAttachment Color{};
+					Color.Texture = C.GetRHITexture(A);
+					Color.LoadOp = ERHILoadOp::Clear;
+					Color.StoreOp = ERHIStoreOp::Store;
+					Color.ClearValue = { Case == 0 ? 1.f : 0.f, Case == 1 ? 1.f : 0.f, Case == 2 ? 1.f : 0.f, 1.f };
+					FRHIRenderingInfo Info{};
+					Info.RenderArea = {8, 8};
+					Info.ColorAttachments = std::span{ &Color, 1u };
+					C.CommandList.BeginRendering(Info);
+					C.CommandList.EndRendering();
+				};
 			}), "import write");
 			Require(Graph.AddPass("Read", [B](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
-				(void)P.ReadTexture(B);
+				Require(P.ReadTexture(B), "declare alias read");
 				return [](const FRDGPassContext&) {};
 			}, Keep), "import read");
 			Require(ExecuteAndDrain(Graph), "import submit");
 			const auto S = Snapshot();
 			Require(S.Passes.size() == 2, "import passes");
-			std::printf("RDG alias externalFirst=%d nodes=%zu same=%d rawEdges=%zu\n",
-				Reverse, S.Resources.size(), A == B, S.Passes[1].Dependencies.size());
+			std::printf("RDG alias case=%u nodes=%zu same=%d rawEdges=%zu\n",
+				Case, S.Resources.size(), A == B, S.Passes[1].Dependencies.size());
 			Check(A == B && S.Resources.size() == 1 &&
 				  S.Passes[1].Dependencies == std::vector<std::uint32_t>{0},
 				  "one physical texture requires one graph node and a RAW edge in either import order");
+			std::vector<std::byte> Pixels;
+			std::uint32_t Width{}, Height{};
+			Require(Named ? Rdg.ReadbackRenderTarget("Target", Slot, Width, Height, Pixels)
+				: Rhi.ReadbackTexture(External.Handle, Width, Height, Pixels, ERHITextureState::ShaderRead),
+				"alias readback");
+			Require(Width == 8 && Height == 8 && Pixels.size() == 8 * 8 * 4, "alias dimensions");
+			for (std::size_t I = 0; I < Pixels.size(); ++I)
+				Require(Pixels[I] == ((I % 4 == Case || I % 4 == 3) ? std::byte{255} : std::byte{0}), "alias pixel");
 		}
-		auto Graph = Begin();
-		const auto RhiTarget = Rdg.GetRenderTargetTexture("Target", Slot);
-		const auto A = Graph.ImportExternalTexture("A", RhiTarget, Texture(), ERHITextureState::ShaderRead);
-		const auto B = Graph.ImportExternalTexture("B", RhiTarget, Texture(), ERHITextureState::ShaderRead);
-		Check(A.IsValid() && A == B, "consistent texture import deduplication");
-		const auto Bad = Graph.ImportExternalTexture("C", RhiTarget, Texture(16), ERHITextureState::ColorAttachment);
-		std::printf("RDG conflict texture accepted=%d fault=%d\n", Bad.IsValid(), Graph.HasBuildError());
-		Check(!Bad.IsValid() && Graph.HasBuildError(), "contradictory texture descriptor and state");
-		Graph.Abort();
+		for (const bool Descriptor : {false, true})
+		{
+			auto Graph = Begin();
+			const auto A = Graph.ImportExternalTexture("A", External.Handle, Texture(), ERHITextureState::ShaderRead);
+			const auto B = Graph.ImportExternalTexture("B", External.Handle, Texture(), ERHITextureState::ShaderRead);
+			Check(A.IsValid() && A == B, "consistent texture import deduplication");
+			const auto Bad = Graph.ImportExternalTexture("C", External.Handle, Descriptor ? Texture(16) : Texture(),
+				Descriptor ? ERHITextureState::ShaderRead : ERHITextureState::ColorAttachment);
+			Check(!Bad.IsValid() && Graph.HasBuildError(), "contradictory texture descriptor or state");
+			Graph.Abort();
+		}
 
 		const auto Raw = Rhi.CreateBuffer(Buffer());
 		Require(Raw.IsValid(), "external buffer");
@@ -252,6 +284,24 @@ struct FGraphStress
 		Check(!BadB.IsValid() && Next.HasBuildError(), "contradictory buffer descriptor and state");
 		Next.Abort();
 		Rhi.DestroyBuffer(Raw);
+
+		// Initial state matters only on first contact. Once accepted, history
+		// determines the old state even if the importer passed a different hint.
+		Require(Rdg.CreateOrResizeRenderTarget("Initial", FRHITextureDesc{}, ERDGTargetStorage::Shared),
+			"initial-state target");
+		for (int Round = 0; Round < 3; ++Round)
+		{
+			auto Imported = Begin();
+			const auto H = Imported.ImportRenderTarget("Initial", Round == 1
+				? ERHITextureState::Undefined : ERHITextureState::TransferSrc);
+			Require(Imported.AddPass("Initial.Write", [H](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				Require(P.WriteTexture(H), "write color attachment");
+				return [](const FRDGPassContext&) {};
+			}), "initial-state pass");
+			Check(ExecuteAndDrain(Imported) == (Round != 0), "incompatible initial layout or lost prior state");
+		}
+		Require(Rdg.DestroyRenderTarget("Initial"), "initial target cleanup");
 	}
 
 	void Restart(const FWorkerPool& Pool)
@@ -478,7 +528,7 @@ struct FGraphStress
 			Check(Snapshot().Passes.front().BufferBarrierCount > 0, "missing external buffer barrier");
 		}
 		// Readback synchronizes the final graphics copy. No device-wide wait is needed.
-		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded(), "graph copy completion");
+		Require(Rdg.WaitForSubmissions(), "graph copy completion");
 		const auto Result = Mirror.Handle.IsValid() ? Mirror.Handle : Dest.Handle;
 		Require(Rhi.ReadbackBuffer(Result, std::as_writable_bytes(std::span(Actual))), "graph copy readback");
 		Check(Recorded == Count && !Wrong && Actual == Expected, "cross-graph data or identity mismatch");
@@ -803,9 +853,12 @@ struct FGraphStress
 			Tasks.Wait(Consumer);
 			Check(Probe->Joined.load(), "completion published before final status or capture cleanup");
 			const bool Drained = Rdg.WaitForSubmissions();
-			Check(Drained == !Fail && Rdg.LastSubmitSucceeded() == !Fail && Execution.GetStatus() == Status,
+			Check(Drained == !Fail && Execution.GetStatus() == Status,
 				"recording result disagrees with submission status");
 			Check(Rdg.GetLastCompileStats().ExecutedPassCount == Count, "recording pressure was culled");
+			const auto Error = Execution.GetFailure();
+			Check(Fail ? Error.Stage == ERDGFailureStage::Recording && Error.PassIndex == Fault
+				: Error.Stage == ERDGFailureStage::None, "wrong per-graph failure location");
 			if (Fail) Check(Rhi.GetCurrentFrameEpoch() == Epoch && Probe->Calls[Fault] == 1,
 				"failed middle pass was skipped or partially submitted");
 			for (const auto& Calls : Probe->Calls)
@@ -897,7 +950,7 @@ struct FGraphStress
 
 	FPoolSample DrainPool()
 	{
-		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded() && Rhi.WaitIdle(), "transient pool drain");
+		Require(Rdg.WaitForSubmissions() && Rhi.WaitIdle(), "transient pool drain");
 		FPoolSample Sample{};
 		Rhi.GetResourceInspectStats(Sample.Device);
 		Sample.Pool = Rdg.GetTransientStats();
@@ -974,7 +1027,7 @@ struct FGraphStress
 		Require(Dest.Handle.IsValid(), "initial data output");
 		std::vector<std::uint32_t> Expected;
 		Expected.reserve(WordCount);
-		const auto Allocations = [&] { return Rdg.GetTransientBufferCreateCount() + Rdg.GetTransientBufferReuseCount(); };
+		const auto Allocations = [&] { const auto Stats = Rdg.GetTransientStats(); return Stats.BufferCreates + Stats.BufferReuses; };
 		const auto Before = Allocations();
 		const auto Warm = static_cast<unsigned>(Rdg.GetSlotCount());
 		Require(Warm + 8 <= Rounds, "enough standalone reuse rounds");
@@ -1288,11 +1341,15 @@ struct FGraphStress
 	{
 		using T = ERHITextureState;
 		using B = ERHIBufferState;
-		for (unsigned Kind = 0; Kind < 10; ++Kind)
+		for (unsigned Kind = 0; Kind < 19; ++Kind)
 		{
 			auto Graph = Begin();
 			const auto Tex = Graph.CreateTransientTexture(Texture());
 			const auto Buf = Graph.CreateTransientBuffer(Buffer());
+			auto Sampled = Texture();
+			Sampled.Usage = ERHITextureUsage::Sampled;
+			const auto OnlySampled = Graph.CreateTransientTexture(Sampled);
+			const auto OnlyColor = Graph.CreateTransientTexture(FRHITextureDesc{});
 			bool Accepted = false, Failed = false;
 			const bool Added = Graph.AddPass("Conflict", [&](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
@@ -1308,6 +1365,15 @@ struct FGraphStress
 				case 7: Accepted = P.ReadBuffer(Buf, B::TransferDst); break;
 				case 8: Accepted = P.ReadTexture(Tex, static_cast<T>(255)); break;
 				case 9: Accepted = P.WriteBuffer(Buf, static_cast<B>(255)); break;
+				case 10: Accepted = P.ReadTexture(OnlyColor, T::TransferSrc); break;
+				case 11: Accepted = P.WriteTexture(OnlySampled); break;
+				case 12: Accepted = P.WriteBuffer(Buf, B::TransferDst); break;
+				case 13: Accepted = P.ReadBuffer(Buf, B::UniformRead); break;
+				case 14: Accepted = P.ReadBuffer(Buf, B::VertexInput); break;
+				case 15: Accepted = P.ReadBuffer(Buf, B::IndexInput); break;
+				case 16: Accepted = P.ReadBuffer(Buf, B::IndirectRead); break;
+				case 17: Accepted = P.ReadTexture(OnlyColor, T::DepthReadOnly); break;
+				case 18: Accepted = P.WriteTexture(OnlySampled, T::StorageWrite); break;
 				}
 				Failed = P.HasError();
 				return [](const FRDGPassContext&) {};
@@ -1319,6 +1385,28 @@ struct FGraphStress
 			std::printf("RDG conflict kind=%u accepted=%d error=%d added=%d fault=%d\n",
 				Kind, Accepted, Failed, Added, Fault);
 			Check(!Accepted && Failed && !Added && Fault, "conflicting or invalid pass access");
+		}
+		{
+			auto Present = Begin();
+			const auto Color = Present.CreateTransientTexture(FRHITextureDesc{});
+			Require(Present.SetPresentSource(Color), "declare presentation");
+			Require(Present.AddPass("ColorOnly", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				Require(P.WriteTexture(Color), "color");
+				return [](const FRDGPassContext&) {};
+			}), "color pass");
+			Check(!Present.Execute(Tasks), "present must require transfer source usage");
+		}
+		if (Rhi.GetCapabilities().bSupportsAsyncComputeBatches)
+		{
+			auto Compute = Begin();
+			const auto Target = Compute.CreateTransientTexture(Texture());
+			Check(!Compute.AddPass("WrongQueue", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				Require(P.WriteTexture(Target), "color");
+				P.SetFlags(ERDGPassFlags::AsyncCompute);
+				return [](const FRDGPassContext&) {};
+			}) && Compute.HasBuildError(), "late queue flag accepted a graphics attachment");
 		}
 		{
 			auto FirstRead = Begin();
@@ -1409,7 +1497,7 @@ struct FGraphStress
 			}, Keep), "undeclared lookup");
 			Require(Graph.Execute(Tasks), "schedule undeclared lookup");
 			const auto Submitted = Rdg.WaitForSubmissions();
-			Check(!Submitted && !Rdg.LastSubmitSucceeded() && Resolved == 3
+			Check(!Submitted && Resolved == 3
 				&& Rhi.GetCurrentFrameEpoch() == Before, "undeclared resource escaped its pass");
 		}
 	}
@@ -1819,6 +1907,17 @@ class FRDGGraphStressApp final : public FEngineBase
 		auto Rhi = GetRHI();
 		auto Rdg = GetRDGService();
 		if (!Rhi || !Rdg) return 1;
+		// Default device width is valid for a standalone RHI client, but RDG also
+		// needs a recording slot for the driver helping the worker pool.
+		if (WorkerPool().GetParallelSlotCount() > 1)
+		{
+			if (!Rhi->Initialize(FRHIInitDesc{})) return 1;
+			const bool Rejected = Rhi->GetParallelWorkerSlots() == 1 && !Rdg->Initialize(WorkerPool())
+				&& !Rdg->IsInitialized() && Rhi->IsInitialized();
+			if (Rdg->IsInitialized()) Rdg->Shutdown();
+			Rhi->ShutdownDevice();
+			if (!Rejected) return 1;
+		}
 		FRHIInitDesc Desc{};
 		Desc.FramesInFlight = 2;
 		Desc.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();

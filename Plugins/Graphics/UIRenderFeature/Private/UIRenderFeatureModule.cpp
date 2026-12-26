@@ -404,15 +404,11 @@ public:
 
     void OnRecord(const Maho::FRenderFrameContext& Ctx) override
     {
-        if (bStopping.load(std::memory_order_acquire) || !Ctx.Builder
-            || Ctx.RHI == nullptr || Ctx.RDG == nullptr)
-        {
-            return;
-        }
-
-        if (Services == nullptr) { return; }
+        if (bStopping.load(std::memory_order_acquire) || !Ctx.Builder || !Services) { return; }
         auto UiService = Services->Acquire<Maho::IUIService>();
         if (!UiService) { return; }
+        auto Device = Services->Acquire<Maho::IRHI>();
+        if (!Device) { Ctx.RequestAbort(); return; }
 
         // Resolve target RDG texture from blackboard or fallback swapchain.
         Maho::FUIRenderFeatureConfig LocalConfig;
@@ -440,8 +436,8 @@ public:
         }
         const bool bTargetHasPriorContent = TargetHandle.IsValid();
         if (!bTargetHasPriorContent && (!LocalConfig.bFallbackToSwapchain
-            || Ctx.Builder.GetPresentSource().IsValid() || !Ctx.RHI->HasPresentationSurface()
-            || !Ctx.RHI->GetCapabilities().bSupportsDirectSwapchainRender))
+            || Ctx.Builder.GetPresentSource().IsValid() || !Device->HasPresentationSurface()
+            || !Device->GetCapabilities().bSupportsDirectSwapchainRender))
         {
             return;
         }
@@ -725,7 +721,7 @@ public:
 
             if (!Pipeline.IsValid() || CachedPipelineFormat != TargetFormat)
             {
-                Pipeline             = CreateUiPipelineLocked(Ctx.RDG, TargetFormat);
+                Pipeline             = CreateUiPipelineLocked(Ctx.Pipelines, TargetFormat);
                 CachedPipelineFormat = TargetFormat;
             }
             if (!Pipeline.IsValid())
@@ -747,7 +743,7 @@ public:
                 TargetHandle = Ctx.Builder.ImportSwapchainTexture();
                 if (!TargetHandle.IsValid())
                 {
-                    if (Ctx.Builder.HasBuildError() || Ctx.RHI->GetDeviceFault() != Maho::ERHIDeviceFault::None)
+                    if (Ctx.Builder.HasBuildError() || Device->GetDeviceFault() != Maho::ERHIDeviceFault::None)
                     {
                         Ctx.RequestAbort();
                     }
@@ -779,7 +775,7 @@ public:
                 {
                     if (!Atlas.IsValid())
                     {
-                        if (!PrepareAtlasLocked(Ctx.Builder, Ctx.RHI, Slot))
+                        if (!PrepareAtlasLocked(Ctx.Builder, std::move(Device), Slot))
                         {
                             Ctx.RequestAbort();
                             return;
@@ -912,11 +908,11 @@ private:
         return FontAtlas.Build(AtlasCfg, FontFaces);
     }
 
-    bool PrepareAtlasLocked(Maho::FRDGBuilder& Graph, Maho::IRHI* RHI, std::size_t SlotIndex)
+    bool PrepareAtlasLocked(Maho::FRDGGraphView& Graph, Maho::TServiceLease<Maho::IRHI> RHI, std::size_t SlotIndex)
     {
         auto& Slot = FrameSlots[SlotIndex];
         if (Slot.UploadedRevision == AtlasRevision) { return Slot.AtlasTexture.IsValid(); }
-        if (RHI == nullptr || !FontAtlas.IsBuilt()) { return false; }
+        if (!RHI || !FontAtlas.IsBuilt()) { return false; }
 
         const Maho::FUIFontAtlasMetrics& M = FontAtlas.GetMetrics();
         const std::vector<std::uint8_t>& Rgb = FontAtlas.GetMsdfPixels();
@@ -954,7 +950,7 @@ private:
         }
 
         // Own the pixels used by this geometry. A later font edit must remain dirty.
-        return Graph.OnSlotReady([this, RHI, SlotIndex, Texture = AtlasTexture, Revision = AtlasRevision,
+        return Graph.OnSlotReady([this, RHI = std::move(RHI), SlotIndex, Texture = AtlasTexture, Revision = AtlasRevision,
                                   Pixels = std::move(Rgba)]
         {
             if (bStopping.load(std::memory_order_acquire)
@@ -970,9 +966,9 @@ private:
         });
     }
 
-    Maho::FRHIPipelineHandle CreateUiPipelineLocked(Maho::IRDGService* RDG, Maho::ERHIFormat ColorFormat)
+    Maho::FRHIPipelineHandle CreateUiPipelineLocked(Maho::IRDGPipelineCache& Pipelines, Maho::ERHIFormat ColorFormat)
     {
-        if (RDG == nullptr || VertSpirv.empty() || FragSpirv.empty()) { return {}; }
+        if (VertSpirv.empty() || FragSpirv.empty()) { return {}; }
 
         const std::array<Maho::FRHIVertexBinding, 1> Bindings = {
             Maho::FRHIVertexBinding{ 0u, sizeof(FUiVertex), false }
@@ -997,7 +993,7 @@ private:
         PsoDesc.bDepthWrite                = false;
         PsoDesc.CullMode                   = Maho::ERHICullMode::None;
         PsoDesc.DebugName                  = "MahoUIRenderFeaturePSO";
-        return RDG->GetOrCreateGraphicsPipeline(PsoDesc);
+        return Pipelines.GetOrCreateGraphicsPipeline(PsoDesc);
     }
 
     void ReleaseGpuResourcesLocked(Maho::IRHI* RHI) noexcept

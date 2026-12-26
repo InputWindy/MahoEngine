@@ -1695,7 +1695,6 @@ private:
 		std::ostringstream Out;
 		Out << "{\"available\":true"
 			<< ",\"initialized\":" << (Rdg->IsInitialized() ? "true" : "false")
-			<< ",\"lastSubmitSucceeded\":" << (Rdg->LastSubmitSucceeded() ? "true" : "false")
 			<< ",\"cachedGraphicsPsos\":" << Rdg->GetCachedPipelineCount()
 			<< ",\"cachedComputePsos\":" << Rdg->GetCachedComputePipelineCount()
 			<< ",\"compileStats\":{\"declaredPasses\":" << Stats.DeclaredPassCount
@@ -1818,10 +1817,9 @@ private:
 	{
 		if (Services == nullptr) { return MakeErrorResponse(503, "Services unavailable"); }
 		auto Rdg = Services->Acquire<IRDGService>();
-		auto Rhi = Services->Acquire<IRHI>();
-		if (!Rdg || !Rhi || !Rhi->IsInitialized())
+		if (!Rdg || !Rdg->IsInitialized())
 		{
-			return MakeErrorResponse(503, "RHI/RDG services are not initialized");
+			return MakeErrorResponse(503, "RDG service is not initialized");
 		}
 		const std::string_view Prefix = "/render/rdg/rt/";
 		std::string TargetName;
@@ -1837,22 +1835,17 @@ private:
 		{
 			return MakeErrorResponse(404, "Named render target not found: " + TargetName);
 		}
-		const std::size_t Slot = static_cast<std::size_t>(Query.GetParamU64("slot", 0u));
-		const FRHITextureHandle Tex = Rdg->GetRenderTargetTexture(TargetName, Slot);
-		if (!Tex.IsValid())
+		const auto Slot = Query.GetParamU64("slot", 0u);
+		if (Slot >= Rdg->GetSlotCount())
 		{
-			return MakeErrorResponse(404, "Render target has no valid texture handle on requested slot");
+			return MakeErrorResponse(404, "Render target slot is out of range");
 		}
 
-		if (!Rhi->WaitIdle()) { return MakeErrorResponse(503, "GPU synchronization failed"); }
 		std::uint32_t W = 0u, H = 0u;
 		std::vector<std::byte> Pixels;
-		const ERHITextureState State = Query.GetParamBool("shaderRead", false)
-			? ERHITextureState::ShaderRead
-			: ERHITextureState::TransferSrc;
-		if (!Rhi->ReadbackTexture(Tex, W, H, Pixels, State))
+		if (!Rdg->ReadbackRenderTarget(TargetName, static_cast<std::size_t>(Slot), W, H, Pixels))
 		{
-			return MakeErrorResponse(500, "RHI::ReadbackTexture failed for target: " + TargetName);
+			return MakeErrorResponse(503, "RDG render target is unavailable for capture: " + TargetName);
 		}
 
 		std::filesystem::path PngPath;

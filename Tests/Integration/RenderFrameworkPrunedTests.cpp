@@ -236,11 +236,9 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
 
     const auto CheckOutput = [&](std::size_t Slot, std::uint32_t Width, std::uint32_t Height, int R, int G, int B)
     {
-        const auto OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Slot);
-        CHECK(OutTex.IsValid());
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
-        CHECK(Renderer.GetRHI()->ReadbackTexture(OutTex, W, H, Pixels, ERHITextureState::TransferDst));
+        CHECK(Renderer.GetRDG()->ReadbackRenderTarget("HeadlessOutputRT", Slot, W, H, Pixels));
         CHECK(W == Width && H == Height && Pixels.size() == W * H * 4u);
         CHECK(std::abs(std::to_integer<int>(Pixels[0]) - R) <= 2);
         CHECK(std::abs(std::to_integer<int>(Pixels[1]) - G) <= 2);
@@ -263,7 +261,7 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(Renderer.RenderFrame(Tasks, Render));
     CHECK(Tasks.Frame() == 1 && BlitFeat->LastFrame == 1);
     CHECK(BlitFeat->LastGraphId > FirstId && BlitFeat->LastSlot < 2 && BlitFeat->LastSlot != FirstSlot);
-    CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+    CHECK(Renderer.WaitForSubmissions());
     FRDGGraphInspectSnapshot Snapshot{};
     CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
     CHECK(Snapshot.GraphId == BlitFeat->LastGraphId && Snapshot.Slot == BlitFeat->LastSlot);
@@ -284,7 +282,7 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
         Params.TargetExtent  = { 128u, 96u };
         Params.UserFrameData = &Payload;
         CHECK(Renderer.RenderFrame(Tasks, Params));
-        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+        CHECK(Renderer.WaitForSubmissions());
 
         CHECK(BlitFeat->ResizeCount == 1u);
         CHECK(BlitFeat->LastResizeExtent.Width == 128u && BlitFeat->LastResizeExtent.Height == 96u);

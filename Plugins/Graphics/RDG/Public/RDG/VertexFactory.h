@@ -175,7 +175,7 @@ public:
 		EVertexFactoryPassType PassType = EVertexFactoryPassType::Default) const noexcept = 0;
 	[[nodiscard]] virtual bool BuildInputLayout(const FMeshGeometry& Geometry,
 		EVertexFactoryPassType PassType, FVertexInputLayout& OutLayout) const = 0;
-	virtual bool BindStreams(IRHICommandList& Commands, const FMeshGeometry& Geometry,
+	virtual bool BindStreams(IRHIPassCommands& Commands, const FMeshGeometry& Geometry,
 		EVertexFactoryPassType PassType = EVertexFactoryPassType::Default) const = 0;
 };
 

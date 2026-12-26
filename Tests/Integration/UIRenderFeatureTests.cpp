@@ -109,7 +109,7 @@ public:
         }
     }
 
-    static bool Clear(FRDGBuilder& Graph, std::string_view Name, FRDGTextureHandle Rt, float Red)
+    static bool Clear(FRDGGraphView& Graph, std::string_view Name, FRDGTextureHandle Rt, float Red)
     {
         const auto Ext = Graph.GetTextureExtent(Rt);
         return Graph.AddPass(Name,
@@ -219,8 +219,7 @@ private:
 
         TaskSystem().Advance(1u);
         CHECK(Renderer.RenderFrame(TaskSystem()));
-        TaskSystem().Wait();
-        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+        CHECK(Renderer.WaitForSubmissions());
 
         // Check stats, capture state, click event round-trip, and GPU pixels.
         const FUIRenderStats Stats = UiProvider->GetLastFrameStats();
@@ -252,11 +251,9 @@ private:
 
         CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == 2);
         const auto Slot = Background->LastSlot;
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("SceneColor", Slot);
-        CHECK(OutTex.IsValid());
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
-        CHECK(Renderer.GetRHI()->ReadbackTexture(OutTex, W, H, Pixels, ERHITextureState::ColorAttachment));
+        CHECK(Renderer.GetRDG()->ReadbackRenderTarget("SceneColor", Slot, W, H, Pixels));
         CHECK(W == 256u && H == 256u);
 
         // Pixel inside panel/button area should be non-black (UI rendered over black background).
@@ -339,7 +336,7 @@ private:
         Background->bPublishImage = true;
         TaskSystem().Advance(7u);
         CHECK(Renderer.RenderFrame(TaskSystem()));
-        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+        CHECK(Renderer.WaitForSubmissions());
         CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
         CHECK(Snapshot.Passes.size() == 3 && Snapshot.Stats.ExecutedPassCount == 3);
         CHECK(Snapshot.Resources.size() == 4 && Snapshot.Passes[1].Name == "ProduceImage");
@@ -347,8 +344,7 @@ private:
         const std::vector<std::uint32_t> ImageDeps{ 0, 1 };
         CHECK(Snapshot.Passes.back().ReadResources == ImageReads);
         CHECK(Snapshot.Passes.back().Dependencies == ImageDeps);
-        const auto ImageOutput = Renderer.GetRDG()->GetRenderTargetTexture("SceneColor", Background->LastSlot);
-        CHECK(Renderer.GetRHI()->ReadbackTexture(ImageOutput, W, H, Pixels, ERHITextureState::ColorAttachment));
+        CHECK(Renderer.GetRDG()->ReadbackRenderTarget("SceneColor", Background->LastSlot, W, H, Pixels));
         const auto IconPixel = (32u * W + 32u) * 4u;
         CHECK(Pixels[IconPixel] == std::byte{255} && Pixels[IconPixel + 1] == std::byte{}
             && Pixels[IconPixel + 2] == std::byte{});

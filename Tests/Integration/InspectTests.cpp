@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -101,6 +102,137 @@ void CheckTransientCounters(std::string_view Object, const auto& Stats)
 	CheckCounter(Object, "heapCreates", Stats.HeapCreates);
 	CheckCounter(Object, "heapReuses", Stats.HeapReuses);
 	CheckCounter(Object, "heapDestroys", Stats.HeapDestroys);
+}
+
+void VerifySharedCapture(FTaskSystem& Tasks, IRDGService& Rdg, IRHI& Rhi, IInspectService& Inspect, FRHITextureDesc Desc)
+{
+	using State = ERHITextureState;
+	constexpr auto Name = "SharedCapture";
+	constexpr auto Shared = ERDGTargetStorage::Shared;
+	Desc.Usage = Desc.Usage | ERHITextureUsage::TransferDst;
+	MAHO_VERIFY(Rdg.CreateOrResizeRenderTarget(Name, Desc, Shared));
+	const auto Capture = [&] { return Inspect.QueryPath("/render/rdg/rt/SharedCapture?savePng=false"); };
+	MAHO_VERIFY(!Capture().bOk); // No accepted state for this generation.
+
+	const auto Draw = [&](State Final, bool Fail = false)
+	{
+		FRDGBuilder Graph(Rdg);
+		const auto Target = Graph.ImportRenderTarget(Name);
+		MAHO_VERIFY(Target.IsValid());
+		MAHO_VERIFY(Graph.AddPass("Capture.Clear", [=](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			if (!Pass.WriteTexture(Target)) return {};
+			return [=](const FRDGPassContext& Context)
+			{
+				if (Fail) throw std::runtime_error("intentional capture recording failure");
+				FRHIRenderingColorAttachment Color{};
+				Color.Texture = Context.GetRHITexture(Target);
+				Color.LoadOp = ERHILoadOp::Clear;
+				Color.StoreOp = ERHIStoreOp::Store;
+				Color.ClearValue = FRHIClearColor{1.f, 0.f, 0.f, 1.f};
+				FRHIRenderingInfo Info{};
+				Info.RenderArea = FRHIExtent2D{Desc.Width, Desc.Height};
+				Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>(&Color, 1);
+				Context.CommandList.BeginRendering(Info);
+				Context.CommandList.EndRendering();
+			};
+		}));
+		if (Final != State::ColorAttachment)
+		{
+			const auto Flags = Final == State::ShaderRead
+				? ERDGPassFlags::AsyncCompute | ERDGPassFlags::NeverCull : ERDGPassFlags::NeverCull;
+			MAHO_VERIFY(Graph.AddPass("Capture.Read", [=](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+			{
+				if (!Pass.ReadTexture(Target, Final)) return {};
+				return [](const FRDGPassContext&) {};
+			}, Flags));
+		}
+		auto Result = Graph.Execute(Tasks);
+		MAHO_VERIFY(Result);
+		return Result;
+	};
+
+	// Each graph can address a different slot. The shared image must be
+	// readable via slot zero, with no externally supplied layout or CPU wait.
+	for (const auto Final : {State::ShaderRead, State::TransferSrc, State::ColorAttachment})
+	{
+		const auto Graph = Draw(Final);
+		const auto Result = Capture();
+		MAHO_VERIFY(Result.bOk && Graph.GetStatus() == ERDGSubmitStatus::Accepted);
+		MAHO_VERIFY(Result.PayloadJson.find("\"isAllBlack\":false") != std::string::npos);
+	}
+	const auto Failed = Draw(State::ColorAttachment, true);
+	MAHO_VERIFY(!Capture().bOk && Failed.GetStatus() == ERDGSubmitStatus::Failed);
+	MAHO_VERIFY(!Rdg.WaitForSubmissions()); // Capture must not consume the failure.
+	// Resolving history for an unused import or a culled reader cannot
+	// turn the prior accepted image into a successful capture of the failed graph.
+	for (bool DeclareRead : {false, true})
+	{
+		FRDGBuilder Unused(Rdg);
+		const auto Target = Unused.ImportRenderTarget(Name);
+		MAHO_VERIFY(Target.IsValid());
+		if (DeclareRead)
+		{
+			MAHO_VERIFY(Unused.AddPass("Unused.Read", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				if (!P.ReadTexture(Target)) return {};
+				return [](const FRDGPassContext&) {};
+			}));
+		}
+		MAHO_VERIFY(Unused.Execute(Tasks) && Rdg.WaitForSubmissions());
+		MAHO_VERIFY(!Capture().bOk);
+	}
+	const auto Recovery = Draw(State::ColorAttachment);
+	std::uint32_t Width = 0, Height = 0;
+	std::vector<std::byte> Pixels;
+	MAHO_VERIFY(Rdg.ReadbackRenderTarget(Name, 0, Width, Height, Pixels));
+	MAHO_VERIFY(Recovery.GetStatus() == ERDGSubmitStatus::Accepted && Rdg.WaitForSubmissions());
+	MAHO_VERIFY(Width == Desc.Width && Height == Desc.Height && Pixels.size() == Width * Height * 4u);
+	MAHO_VERIFY(Pixels[0] == std::byte{255} && Pixels[1] == std::byte{0} && Pixels[2] == std::byte{0});
+
+	// Each copy changes the bytes on compute. Capture through a different logical
+	// slot before retiring the graph. The graphics readback joins that exact point.
+	const bool Async = Rhi.GetCapabilities().bSupportsAsyncComputeBatches;
+	const auto Before = Rhi.GetReadbackCount();
+	for (unsigned I = 0; I < 6; ++I)
+	{
+		FRDGBuilder Graph(Rdg);
+		const auto Target = Graph.ImportRenderTarget(Name);
+		const std::vector<std::byte> Expected(Pixels.size(), static_cast<std::byte>(I + 1u));
+		const auto Input = Graph.CreateTransientBuffer({Expected.size(), ERHIBufferUsage::TransferSrc,
+			ERHIMemoryUsage::CpuToGpu, "Capture.Input"}, Expected);
+		MAHO_VERIFY(Graph.AddPass("Capture.Upload", [=](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+		{
+			if (!Pass.ReadBuffer(Input, ERHIBufferState::TransferSrc)
+				|| !Pass.WriteTexture(Target, State::TransferDst)) return {};
+			return [=](const FRDGPassContext& Context)
+			{
+				Context.CommandList.CopyBufferToTexture(Context.GetRHIBuffer(Input), Context.GetRHITexture(Target));
+			};
+		}, ERDGPassFlags::AsyncCompute));
+		const auto Execution = Graph.Execute(Tasks);
+		MAHO_VERIFY(Execution && Rdg.GetLastCompileStats().AsyncComputePassCount == (Async ? 1u : 0u));
+		MAHO_VERIFY(Rdg.ReadbackRenderTarget(Name, (Execution.Slot + 1) % Rdg.GetSlotCount(), Width, Height, Pixels));
+		MAHO_VERIFY(Execution.GetStatus() == ERDGSubmitStatus::Accepted && Pixels == Expected);
+	}
+	MAHO_VERIFY(Rdg.WaitForSubmissions() && Rhi.GetReadbackCount() == Before + 6);
+	// Check the RHI contract on our own uploaded image, outside RDG ownership.
+	const auto Standalone = Rhi.CreateTexture(Desc);
+	MAHO_VERIFY(Standalone.IsValid() && Rhi.UploadTextureBlocking(Standalone, Pixels));
+	const FRHIQueuePoint Invalid{ERHIQueueType::AsyncCompute, 1, UINT64_MAX};
+	const bool Accepted = Rhi.ReadbackTexture(Standalone, Width, Height, Pixels, State::ShaderRead, Invalid);
+	Rhi.DestroyTexture(Standalone);
+	MAHO_VERIFY(!Accepted);
+	MAHO_VERIFY(!Width && !Height && Pixels.empty() && Rhi.GetReadbackCount() == Before + 6);
+
+	// A same-name replacement cannot inherit the old physical image's layout.
+	++Desc.Width;
+	MAHO_VERIFY(Rdg.CreateOrResizeRenderTarget(Name, Desc, Shared));
+	Width = Height = 1;
+	Pixels.assign(4, std::byte{1});
+	MAHO_VERIFY(!Rdg.ReadbackRenderTarget(Name, 0, Width, Height, Pixels));
+	MAHO_VERIFY(!Width && !Height && Pixels.empty());
+	MAHO_VERIFY(Rdg.DestroyRenderTarget(Name));
 }
 
 class FInspectIntegrationApp final : public FEngineBase
@@ -320,6 +452,7 @@ protected:
 		if (Rhi && Rdg && Rhi->Initialize(std::move(RhiDesc)))
 		{
 			MAHO_VERIFY(Rdg->Initialize(WorkerPool()));
+			const auto ValidationErrors = Rhi->GetValidationErrorCount();
 			FRHITextureDesc RtDesc{};
 			RtDesc.Width  = 16;
 			RtDesc.Height = 16;
@@ -382,19 +515,6 @@ protected:
 					MAHO_VERIFY(bAdded1);
 				}
 
-				// Transition to TransferSrc for readback
-				{
-					const bool bAdded2 = Graph.AddPass("PrepareReadback",
-						[ColorH](IRDGPassBuilder& P) -> FRDGExecuteFn
-						{
-							const bool bOk = P.ReadTexture(ColorH, ERHITextureState::TransferSrc);
-							MAHO_VERIFY(bOk);
-							return [](const FRDGPassContext&) {};
-						},
-						ERDGPassFlags::NeverCull);
-					MAHO_VERIFY(bAdded2);
-				}
-
 				// Dead pass to prove culled passes appear in RDG inspect snapshot
 				{
 					FRHITextureDesc DeadDesc = RtDesc;
@@ -413,9 +533,12 @@ protected:
 				const auto Execution = Graph.Execute(Tasks);
 				MAHO_VERIFY(Execution && Execution.Task.IsValid());
 				MAHO_VERIFY(Execution.GraphId == GraphId && Execution.Slot == RenderSlot);
-				Tasks.Wait(Execution.Task);
+				// Leave the image in ColorAttachment and request it immediately.
+				const auto First = Inspect->QueryPath("/render/rdg/rt/InspectColor?savePng=false&slot="
+					+ std::to_string(RenderSlot));
+				MAHO_VERIFY(First.bOk && Execution.GetStatus() == ERDGSubmitStatus::Accepted);
+				MAHO_VERIFY(!Inspect->QueryPath("/render/rdg/rt/InspectColor?savePng=false&slot=0").bOk);
 			}
-			MAHO_VERIFY(Rdg->LastSubmitSucceeded() && Rhi->WaitIdle());
 
 			const auto CheckRhiCounters = [&](std::string_view Json)
 			{
@@ -501,7 +624,10 @@ protected:
 				Inspect->CopyRecentFrameSummaries(1, Observed);
 				MAHO_VERIFY(Observed.size() == 1 && Observed.back().GpuPassCount == 0);
 			}
+			VerifySharedCapture(Tasks, *Rdg, *Rhi, *Inspect, RtDesc);
+			MAHO_VERIFY(Rhi->GetValidationErrorCount() == ValidationErrors);
 			Rdg->Shutdown();
+			MAHO_VERIFY(!Inspect->QueryPath("/render/rdg/rt/InspectColor?savePng=false").bOk);
 			MAHO_VERIFY(Rhi->WaitIdle());
 			const auto RetiredRes = Inspect->QueryPath("/render/rhi");
 			MAHO_VERIFY(RetiredRes.bOk);
