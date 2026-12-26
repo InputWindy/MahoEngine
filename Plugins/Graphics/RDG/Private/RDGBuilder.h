@@ -257,7 +257,7 @@ public:
 	/// @brief Phase 2: compiles the declared DAG (dead-pass culling, VMA intra-frame transient memory
 	///        aliasing, barrier derivation, multi-queue batching) and dispatches parallel recording
 	///        tasks onto `System`. Returns `false` if compilation failed.
-	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback,
+	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
 		std::atomic<bool>* SubmitSucceededFlag, std::atomic<std::uint32_t>* PendingAsyncCounter,
 		FTaskHandle& OutSubmitTaskHandle);
 

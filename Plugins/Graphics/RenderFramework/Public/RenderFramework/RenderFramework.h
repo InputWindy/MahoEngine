@@ -13,7 +13,7 @@
 ///     exchanging RDG handles and typed per-frame data via `FRenderBlackboard`, while `IRDGBuilder`
 ///     handles all DAG compilation, barriers, VMA transient aliasing, and dead-pass culling.
 ///   - Strict reverse-order teardown (R0-3 / R1-9 / R1-10):
-///     `Shutdown()` waits GPU idle (if initialized) -> detaches features in reverse attach order
+///     `Shutdown()` drains CPU submissions and waits GPU idle (if initialized) -> detaches features in reverse attach order
 ///     -> `Material->Shutdown()` & lease reset -> `RDG->Shutdown()` & lease reset
 ///     -> `RHI->ShutdownDevice()` & lease reset -> `ShaderCompiler` lease reset.
 #pragma once
@@ -67,6 +67,10 @@ struct FRenderFrameParams
     /// @brief Target extent for this frame (`{0, 0}` = use live swapchain extent or current extent).
     FRHIExtent2D TargetExtent{};
     /// @brief Optional project-owned read-only frame extraction packet forwarded to every `IRenderFeature`.
+    /// @brief Borrowed project packet. Publish one stable object per Tasks.Advance().Slot.
+    ///        If a task produces it, declare PB.ReadCpu(*Packet) during pass setup and
+    ///        dereference the read handle only in the recording callback. Recycle after
+    ///        that slot retires or all producers and recording tasks have completed.
     const void*  UserFrameData          = nullptr;
     /// @brief Automatically calls `Material->PumpAsyncCompilations` + `FlushDirtyParameters` when Material is enabled.
     bool         bPumpMaterial          = true;
@@ -126,6 +130,7 @@ public:
                 {
                     if (RhiLease && RhiLease->IsInitialized())
                     {
+                        if (RdgLease && !RdgLease->WaitForSubmissions()) { bAsyncFailure = true; }
                         RhiLease->WaitIdle();
                     }
                     const FRenderContext Ctx = BuildContext();
@@ -217,6 +222,7 @@ public:
             return false;
         }
         LastError.clear();
+        bAsyncFailure = false;
         LastCompileStats = {};
         LastGpuTimings.clear();
         DebugName              = std::move(InDesc.DebugName);
@@ -387,10 +393,21 @@ public:
         return true;
     }
 
-    /// @brief Strict reverse-order teardown: wait GPU idle -> reverse `OnDetach()` -> shutdown Material
+    /// @brief Driver-thread checkpoint for all CPU recording and submission jobs since
+    ///        the last checkpoint, including retired slots. Does not wait for GPU idle
+    ///        or unrelated gameplay work. RenderFrame() reports scheduling only.
+    [[nodiscard]] bool WaitForSubmissions() noexcept
+    {
+        if (!bInitialized || !RdgLease) { return false; }
+        bAsyncFailure = !RdgLease->WaitForSubmissions();
+        return !bAsyncFailure;
+    }
+
+    /// @brief Strict reverse-order teardown: drain CPU submissions -> wait GPU idle -> reverse `OnDetach()` -> shutdown Material
     ///        -> shutdown RDG -> shutdown RHI -> release all `TServiceLease`s.
     void Shutdown() noexcept
     {
+        if (RdgLease && !RdgLease->WaitForSubmissions()) { bAsyncFailure = true; }
         if (RhiLease && RhiLease->IsInitialized())
         {
             RhiLease->WaitIdle();
@@ -421,6 +438,8 @@ public:
     {
         if (!bInitialized) { return false; }
         if (NewExtent == CurrentExtent) { return true; }
+        if (!WaitForSubmissions()) { return false; }
+        RhiLease->WaitIdle();
 
         if constexpr (FTraits::bUseWindowSurface)
         {
@@ -473,6 +492,8 @@ public:
 
         if (EffectiveExtent != CurrentExtent && EffectiveExtent.Width > 0u && EffectiveExtent.Height > 0u)
         {
+            if (!WaitForSubmissions()) { return false; }
+            RhiLease->WaitIdle();
             CurrentExtent = EffectiveExtent;
             DispatchResize(EffectiveExtent);
         }
@@ -619,7 +640,11 @@ public:
     [[nodiscard]] const FRDGCompileStats&               GetLastCompileStats() const noexcept { return LastCompileStats; }
     [[nodiscard]] const std::vector<FRDGPassGpuTiming>& GetLastGpuTimings() const noexcept { return LastGpuTimings; }
     [[nodiscard]] const FRenderBlackboard&              GetBlackboard() const noexcept { return Blackboard; }
-    [[nodiscard]] std::string_view                      GetLastError() const noexcept { return LastError; }
+    [[nodiscard]] std::string_view GetLastError() const noexcept
+    {
+        if (bAsyncFailure) { return "Asynchronous RDG recording or submission failed"; }
+        return LastError;
+    }
     [[nodiscard]] std::string_view                      GetDebugName() const noexcept { return DebugName; }
 
 private:
@@ -791,6 +816,7 @@ private:
     std::vector<FRDGPassGpuTiming> LastGpuTimings;
     FRenderBlackboard            Blackboard;
     std::string                  LastError;
+    bool                         bAsyncFailure = false;
 
     // Leases held in strict dependency order; released in reverse order inside TeardownServices().
     TServiceLease<IShaderCompiler>  ShaderCompilerLease;
