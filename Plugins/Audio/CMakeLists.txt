@@ -9,11 +9,6 @@
 include(MahoThirdParty)
 maho_ensure_miniaudio()
 
-add_library(MahoAudioInterface INTERFACE)
-add_library(Maho::Audio ALIAS MahoAudioInterface)
-target_include_directories(MahoAudioInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
-target_link_libraries(MahoAudioInterface INTERFACE Maho::Core Maho::Asset)
-
 maho_add_plugin(
     NAME MahoAudio
     MODULE Audio

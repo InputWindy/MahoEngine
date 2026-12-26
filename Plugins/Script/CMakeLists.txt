@@ -14,4 +14,4 @@ add_library(Maho::Script ALIAS MahoScriptInterface)
 target_include_directories(MahoScriptInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
 target_link_libraries(MahoScriptInterface INTERFACE Maho::Core)
 
-add_subdirectory(Backends/Lua54)
+maho_defer_default(Script MahoScriptLua54 Backends/Lua54)

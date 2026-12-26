@@ -1,6 +1,6 @@
 # Graphics hardware abstraction, shader compilation, render dependency graph, material mechanism, render framework, and UI render feature.
-add_subdirectory(RHI)
-add_subdirectory(ShaderCompiler)
+maho_optional_plugin(RHI RHI)
+maho_optional_plugin(ShaderCompiler ShaderCompiler)
 add_subdirectory(RDG)
 add_subdirectory(Material)
 add_subdirectory(RenderFramework)

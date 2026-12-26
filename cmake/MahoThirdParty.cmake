@@ -61,6 +61,9 @@ function(maho_ensure_lz4)
     if(NOT maho_lz4_POPULATED)
         FetchContent_Populate(maho_lz4)
     endif()
+    if(NOT EXISTS "${maho_lz4_SOURCE_DIR}/lib/lz4.h")
+        message(FATAL_ERROR "Selected lz4 dependency is missing lib/lz4.h. Check MAHO_DEPS_CACHE_DIR or FETCHCONTENT_SOURCE_DIR_MAHO_LZ4.")
+    endif()
 
     add_library(maho_lz4_static STATIC
         "${maho_lz4_SOURCE_DIR}/lib/lz4.c"
@@ -86,6 +89,9 @@ function(maho_ensure_lua54)
     FetchContent_GetProperties(maho_lua54)
     if(NOT maho_lua54_POPULATED)
         FetchContent_Populate(maho_lua54)
+    endif()
+    if(NOT EXISTS "${maho_lua54_SOURCE_DIR}/lua.h")
+        message(FATAL_ERROR "Selected lua54 dependency is missing lua.h. Check MAHO_DEPS_CACHE_DIR or FETCHCONTENT_SOURCE_DIR_MAHO_LUA54.")
     endif()
 
     set(_lua_core_sources
@@ -155,6 +161,9 @@ function(maho_ensure_miniaudio)
     FetchContent_GetProperties(maho_miniaudio)
     if(NOT maho_miniaudio_POPULATED)
         FetchContent_Populate(maho_miniaudio)
+    endif()
+    if(NOT EXISTS "${maho_miniaudio_SOURCE_DIR}/miniaudio.h")
+        message(FATAL_ERROR "Selected miniaudio dependency is missing miniaudio.h. Check MAHO_DEPS_CACHE_DIR or FETCHCONTENT_SOURCE_DIR_MAHO_MINIAUDIO.")
     endif()
 
     add_library(maho_miniaudio_iface INTERFACE)

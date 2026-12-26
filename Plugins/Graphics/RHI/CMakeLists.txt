@@ -9,11 +9,6 @@
 #   - `Vulkan::Vulkan` is linked PRIVATE to `MahoRHI` only;
 #   - `vulkan/vulkan.h`, `vma/vk_mem_alloc.h` and platform WSI headers appear only under Private/.
 
-add_library(MahoRHIInterface INTERFACE)
-add_library(Maho::RHI ALIAS MahoRHIInterface)
-target_include_directories(MahoRHIInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
-target_link_libraries(MahoRHIInterface INTERFACE Maho::Core)
-
 find_package(Vulkan REQUIRED)
 
 maho_add_plugin(

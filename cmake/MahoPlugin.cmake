@@ -1,5 +1,28 @@
 include_guard(GLOBAL)
 
+# Record the default without running its CMakeLists. An OVERRIDES consumer
+# must not discover, download or configure the implementation it replaced.
+function(maho_defer_default module provider directory)
+    get_property(previous GLOBAL PROPERTY "MAHO_PLUGIN_DEFAULT_${module}")
+    if(DEFINED previous)
+        message(FATAL_ERROR "Multiple defaults for ${module}: ${previous} and ${provider}")
+    endif()
+    set_property(GLOBAL PROPERTY "MAHO_PLUGIN_DEFAULT_${module}" "${provider}")
+    set_property(GLOBAL PROPERTY "MAHO_PROVIDER_DIR_${provider}" "${CMAKE_CURRENT_SOURCE_DIR}/${directory}")
+    set_property(GLOBAL PROPERTY "MAHO_PROVIDER_BIN_${provider}" "${CMAKE_CURRENT_BINARY_DIR}/${directory}")
+endfunction()
+
+# The contract is always available, including to plugins which only borrow
+# an optional service. Only the default implementation needs an external SDK.
+function(maho_optional_plugin module directory)
+    set(contract "Maho${module}Interface")
+    add_library(${contract} INTERFACE)
+    add_library(Maho::${module} ALIAS ${contract})
+    target_include_directories(${contract} INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/${directory}/Public")
+    target_link_libraries(${contract} INTERFACE Maho::Core ${ARGN})
+    maho_defer_default(${module} Maho${module} "${directory}")
+endfunction()
+
 # NAME identifies the build target. MODULE identifies the service provider in
 # dependency declarations and host manifests, independently of the link mode.
 function(maho_add_plugin)
@@ -81,10 +104,20 @@ function(maho_link_plugins host)
             message(FATAL_ERROR "Duplicate logical module ${module} in ${host}")
         endif()
         list(APPEND selected "${module}")
+        get_property(default GLOBAL PROPERTY "MAHO_PLUGIN_DEFAULT_${module}")
         if(module IN_LIST overridden)
             set(plugin "${override_${module}}")
         else()
-            get_property(plugin GLOBAL PROPERTY "MAHO_PLUGIN_DEFAULT_${module}")
+            set(plugin "${default}")
+        endif()
+        get_property(source_dir GLOBAL PROPERTY "MAHO_PROVIDER_DIR_${plugin}")
+        if(source_dir AND plugin STREQUAL default)
+            get_property(binary_dir GLOBAL PROPERTY "MAHO_PROVIDER_BIN_${plugin}")
+            # Materialize once, using the same duplicate/default checks as
+            # eagerly defined implementations, even with multiple hosts.
+            set_property(GLOBAL PROPERTY "MAHO_PROVIDER_DIR_${plugin}")
+            set_property(GLOBAL PROPERTY "MAHO_PLUGIN_DEFAULT_${module}")
+            add_subdirectory("${source_dir}" "${binary_dir}" EXCLUDE_FROM_ALL)
         endif()
         if(NOT TARGET "${plugin}")
             message(FATAL_ERROR "No valid implementation '${plugin}' for ${module} in ${host}")

@@ -7,17 +7,12 @@
 # Note on CRT matching: in Maho, both `Development` (RelWithDebInfo) and `Shipping` (Release)
 # use the release CRT (`/MD` on MSVC), matching `shaderc_combined.lib`.
 
-add_library(MahoShaderCompilerInterface INTERFACE)
-add_library(Maho::ShaderCompiler ALIAS MahoShaderCompilerInterface)
-target_include_directories(MahoShaderCompilerInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
-target_link_libraries(MahoShaderCompilerInterface INTERFACE Maho::Core)
-
 find_package(Vulkan REQUIRED)
 get_filename_component(_maho_vk_root "${Vulkan_INCLUDE_DIRS}" DIRECTORY)
 
-set(_maho_shaderc_lib "")
 set(_maho_shaderc_dll "")
 if(WIN32)
+    set(_maho_shaderc_lib "")
     # Prefer shaderc_shared.lib (C ABI import library -> shaderc_shared.dll):
     # shaderc_combined.lib is built with a specific MSVC STL minor version (e.g. 14.44+)
     # whose internal vectorized helpers (__std_search_1, __std_remove_8, ...) fail to link
@@ -40,9 +35,10 @@ else()
         HINTS "${_maho_vk_root}/lib" "${_maho_vk_root}/Lib" "$ENV{VULKAN_SDK}/lib")
 endif()
 
-if(NOT _maho_shaderc_lib)
+find_path(_maho_shaderc_include shaderc/shaderc.hpp HINTS ${Vulkan_INCLUDE_DIRS} "$ENV{VULKAN_SDK}/Include" NO_CACHE)
+if(NOT _maho_shaderc_include OR NOT _maho_shaderc_lib OR NOT EXISTS "${_maho_shaderc_lib}")
     message(FATAL_ERROR
-        "MahoShaderCompiler requires shaderc_shared or shaderc_combined (from the Vulkan SDK). "
+        "Selected ShaderCompiler provider requires shaderc headers and a target shaderc library. "
         "Checked '${_maho_vk_root}/Lib' and VULKAN_SDK.")
 endif()
 
@@ -57,7 +53,7 @@ maho_add_plugin(
         Maho::Log
 )
 
-target_include_directories(MahoShaderCompiler PRIVATE "${Vulkan_INCLUDE_DIRS}")
+target_include_directories(MahoShaderCompiler PRIVATE "${_maho_shaderc_include}")
 target_link_libraries(MahoShaderCompiler PRIVATE "${_maho_shaderc_lib}")
 
 if(_maho_shaderc_dll)
