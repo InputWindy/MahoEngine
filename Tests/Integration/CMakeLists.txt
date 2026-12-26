@@ -177,6 +177,8 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     set_tests_properties(Integration.RenderFramework PROPERTIES TIMEOUT 90)
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/PhysicsTests.cmake")
+
 # Math & WorldTypes foundation tests.
 add_executable(MahoMathTests MathTests.cpp)
 maho_configure_target(MahoMathTests)
