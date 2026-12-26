@@ -118,9 +118,14 @@ struct FAudioStats
 /// Threading & lifecycle contract:
 ///   - All public methods are thread-safe (protected internally against concurrent calls and the
 ///     OS audio render callback thread).
-///   - `RequestStop` immediately closes new mutations and stops the hardware output stream so no
-///     in-flight audio callback can observe destroyed module state (R0-3 / R1-9).
-///   - Existing leases may continue read-only queries (`IsInitialized`, `GetStats`) safely during stop.
+///   - Initialize and user Shutdown serialize device transitions and can block. Callers must
+///     hold the service lease throughout. Shutdown invalidates handles. Without Runtime/Async,
+///     use headless mode or allow null fallback. A hardware-only request then fails.
+///   - Module RequestStop seals new mutations immediately. Already admitted work may finish.
+///     The Runtime-owned retirement task closes hardware and drains callbacks before PollStop
+///     reports Ready. User Shutdown is then a no-op and Initialize cannot reopen the device.
+///   - Existing leases remain safe during stop. IsInitialized reports false, MixFrames returns
+///     zero, and GetStats remains a snapshot (device closure may still be in progress).
 class IAudioService
 {
 protected:

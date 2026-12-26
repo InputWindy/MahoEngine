@@ -7,6 +7,11 @@
 #include <EntryPoint.h>
 #include <Runtime/EngineBase.h>
 
+#include <Runtime/Async/ThreadedServer.h>
+
+#include <array>
+#include <barrier>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -208,6 +213,68 @@ bool TestHeadlessMixerAndFeatures()
     return true;
 }
 
+bool TestConcurrentRestartAndMix()
+{
+    auto Audio = GetAudioService();
+    CHECK(Audio);
+    FAudioDeviceDesc Desc{};
+    Desc.bHeadless = true;
+    const std::array<float, 128> Silence{};
+    CHECK(Audio->Initialize(Desc));
+    const auto OldClip = Audio->CreateClipFromFloat32(Silence, 48000, 1);
+    const auto OldVoice = Audio->Play(OldClip);
+    CHECK(OldClip.IsValid() && OldVoice.IsValid());
+    CHECK(Audio->Initialize(Desc));
+    const auto Clip = Audio->CreateClipFromFloat32(Silence, 48000, 1);
+    const auto Voice = Audio->Play(Clip);
+    CHECK(Clip.IsValid() && Voice.IsValid());
+    CHECK(!Audio->IsClipValid(OldClip) && !Audio->IsVoicePlaying(OldVoice));
+
+    constexpr int Rounds = 256;
+    std::barrier Sync(2);
+    FThreadedServer Other("AudioTest");
+    CHECK(Other.Initialize());
+    bool OK = true;
+    CHECK(Other.TryPost([&] {
+        std::array<float, 256> Output{};
+        for (int I = 0; I < Rounds; ++I)
+        {
+            Sync.arrive_and_wait();
+            if (I % 3 == 0) { Audio->Shutdown(); }
+            else if (I % 3 == 1) { OK &= Audio->Initialize(Desc); }
+            else
+            {
+                const auto Frames = Audio->MixFrames(Output, 128);
+                OK &= Frames == 0 || Frames == 128;
+            }
+        }
+    }));
+    bool Opened = true;
+    for (int I = 0; I < Rounds; ++I)
+    {
+        Sync.arrive_and_wait();
+        Opened &= Audio->Initialize(Desc);
+    }
+    Other.Flush();
+    CHECK(OK && Opened);
+
+    CHECK(Audio->Initialize(Desc));
+    const auto Loop = Audio->CreateClipFromFloat32(Silence, 48000, 1);
+    FAudioPlayParams Params{};
+    Params.bLoop = true;
+    for (int I = 0; I < 8; ++I) { CHECK(Audio->Play(Loop, Params).IsValid()); }
+    std::array<float, 512> Buffer{};
+    constexpr int Blocks = 512;
+    const auto Start = std::chrono::steady_clock::now();
+    for (int I = 0; I < Blocks; ++I) { CHECK(Audio->MixFrames(Buffer, 256) == 256); }
+    const auto Time = std::chrono::steady_clock::now() - Start;
+    CHECK(Audio->GetStats().TotalMixedFrames == Blocks * 256);
+    std::printf("Audio 8 voices, %d frames, %.3f ms\n", Blocks * 256,
+        std::chrono::duration<double, std::milli>(Time).count());
+    Audio->Shutdown();
+    return true;
+}
+
 bool TestLiveDeviceOrNullFallback()
 {
     auto Audio = GetAudioService();
@@ -223,7 +290,9 @@ bool TestLiveDeviceOrNullFallback()
     CHECK(Audio->Initialize(Desc));
     const FAudioStats Stats = Audio->GetStats();
     CHECK(!Stats.BackendName.empty());
-    Audio->Shutdown();
+    CHECK(Stats.bDeviceActive != Stats.bHeadless);
+    std::printf("Audio auto teardown backend %s\n", Stats.BackendName.c_str());
+    // Leave the activated device to the normal FEngineBase module shutdown path.
     return true;
 }
 
@@ -233,7 +302,8 @@ protected:
     int OnRun() override
     {
         if (!TestHeadlessMixerAndFeatures()) { return 1; }
-        if (!TestLiveDeviceOrNullFallback()) { return 2; }
+        if (!TestConcurrentRestartAndMix()) { return 2; }
+        if (!TestLiveDeviceOrNullFallback()) { return 3; }
         std::printf("MahoAudioTests: ALL PASSED\n");
         return 0;
     }
