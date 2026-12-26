@@ -173,6 +173,8 @@ struct FRHIInitDesc
 	///        On success, the RHI takes ownership of the lease and monitors revocation / loss / resize.
 	///        On failure, the lease is NOT retained (or is reset cleanly).
 	HAL::FWindowSurface Surface{};
+	/// Finite image acquisition budget in milliseconds. Set to zero to poll.
+	std::uint32_t AcquireTimeoutMs = 16;
 };
 
 // ── Formats, usage bitmasks and render states ───────────────────────────────────────────────
@@ -248,6 +250,26 @@ enum class ERHIStencilOp : std::uint8_t
 };
 
 /// @brief Logical queue selector for RDG passes and multi-queue submission.
+/// The first execution failure is sticky until ShutdownDevice and a successful Initialize.
+enum class ERHIDeviceFault : std::uint8_t
+{
+	None,
+	ExecutionFailed,
+	DeviceLost,
+};
+
+/// Last submission's presentation outcome, independently from GPU submission success.
+enum class ERHIPresentationResult : std::uint8_t
+{
+	NotRequested,
+	Presented,
+	Suspended,
+	SurfaceLost,
+	ResizeNeeded,
+	TimedOut,
+	Failed,
+};
+
 enum class ERHIQueueType : std::uint8_t
 {
 	Graphics     = 0,
@@ -859,10 +881,11 @@ struct FRHIValidationMessage
 ///   - Epoch queries (`GetCurrentFrameEpoch`, `GetCompletedFrameEpoch`, `IsFrameEpochComplete`,
 ///     `IsSlotComplete`) and cached swapchain/state queries are lock-free and safe from any thread.
 ///   - Presentation uses `HAL::FWindowSurface`. When the surface reports `Revoking` or `Lost` (including
-///     while idle), the RHI waits GPU idle, destroys its swapchain and native graphics surface, and resets
+///     while idle), the RHI drains the presentation queue, destroys its swapchain and native graphics surface, and resets
 ///     the `FWindowSurface` lease without requiring another frame or a window-service call.
-///   - During `RequestStop`, new work is rejected and teardown is driven asynchronously on the RHI thread;
-///     `PollStop` remains `Pending` until GPU drain, resource teardown, and surface release complete.
+///   - RequestStop rejects new work and drives watcher shutdown and GPU drain asynchronously.
+///     Borrowers must finish recording and release all references. Only final Shutdown after the
+///     last lease destroys the pools, device and surface. Explicit ShutdownDevice requires quiescence.
 class IRHI
 {
 protected:
@@ -877,6 +900,7 @@ public:
 	virtual bool Initialize(FRHIInitDesc&& Desc) = 0;
 
 	/// @brief Shuts down the GPU device, releases all GPU objects, and resets any held `FWindowSurface`.
+	/// Only the device owner may call this. First join every recording task and release all lists.
 	virtual void ShutdownDevice() = 0;
 
 	/// @brief Attaches or replaces the presentation surface on a live device (for example after
@@ -884,7 +908,7 @@ public:
 	///        presentation and switches to off-screen mode cleanly.
 	virtual bool AttachSurface(HAL::FWindowSurface&& Surface) = 0;
 
-	/// @brief Explicitly detaches the presentation surface: waits GPU idle, destroys the swapchain
+	/// @brief Explicitly detaches the presentation surface: drains the presentation queue, destroys the swapchain
 	///        and native surface object, and resets the `HAL::FWindowSurface` lease.
 	virtual void DetachSurface() = 0;
 
@@ -895,7 +919,11 @@ public:
 	virtual bool Resize(std::uint32_t Width, std::uint32_t Height) = 0;
 
 	/// @brief Waits until all queued GPU work on every queue has completed.
-	virtual void WaitIdle() = 0;
+	/// Returns false on failure. Only success permits releasing in-flight resources.
+	virtual bool WaitIdle() = 0;
+	[[nodiscard]] virtual ERHIDeviceFault GetDeviceFault() const noexcept = 0;
+	/// Read after the submit task. A successful offscreen submission may skip presentation.
+	[[nodiscard]] virtual ERHIPresentationResult GetLastPresentationResult() const noexcept = 0;
 
 	// ── Resources ──────────────────────────────────────────────────────────────────────────
 
@@ -923,6 +951,7 @@ public:
 	virtual FRHIComputePipelineHandle CreateComputePipeline(const FRHIComputePipelineDesc& Desc) = 0;
 	virtual void                      DestroyComputePipeline(FRHIComputePipelineHandle Pipeline) = 0;
 
+	/// Synchronous staging reads. Finish independent compute writers before calling.
 	virtual bool                      ReadbackBuffer(FRHIBufferHandle Buffer, std::span<std::byte> OutData,
 		std::uint64_t SrcOffset = 0) = 0;
 	virtual bool                      ReadbackTexture(FRHITextureHandle Texture, std::uint32_t& OutWidth,
@@ -938,7 +967,8 @@ public:
 
 	// ── Frame execution / parallel recording ───────────────────────────────────────────────
 
-	virtual void             BeginFrameSlot(std::size_t Slot) = 0;
+	/// On failure no command list may be recorded for this slot. Check GetDeviceFault before retry.
+	virtual bool             BeginFrameSlot(std::size_t Slot) = 0;
 	virtual IRHICommandList* AcquireCommandList(std::size_t Slot, std::size_t ParallelWorkerSlot) = 0;
 
 	/// @brief Acquires the current swapchain backbuffer image for `Slot` so a pass can render directly

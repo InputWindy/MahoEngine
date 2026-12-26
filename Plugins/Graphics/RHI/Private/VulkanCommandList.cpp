@@ -1836,11 +1836,11 @@ void FVulkanCommandListManager::Shutdown()
 	WorkerSlots     = 0;
 }
 
-void FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
+VkResult FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
 {
 	if (Context == nullptr || Slot >= FramesInFlight)
 	{
-		return;
+		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
 	++SlotGenerations[Slot];
@@ -1856,12 +1856,12 @@ void FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
 		FWorkerCommandBucket& Bucket = Buckets[Slot * WorkerSlots + Worker];
 		if (Bucket.CommandPool != VK_NULL_HANDLE)
 		{
-			(void)vkResetCommandPool(Device, Bucket.CommandPool, 0);
+			if (const VkResult Result = vkResetCommandPool(Device, Bucket.CommandPool, 0); Result != VK_SUCCESS)			{				return Result;			}
 		}
 
 		if (Bucket.DescriptorPool != VK_NULL_HANDLE)
 		{
-			(void)vkResetDescriptorPool(Device, Bucket.DescriptorPool, 0);
+			if (const VkResult Result = vkResetDescriptorPool(Device, Bucket.DescriptorPool, 0); Result != VK_SUCCESS)			{				return Result;			}
 		}
 		for (VkDescriptorPool Pool : Bucket.RetiredPools)
 		{
@@ -1886,11 +1886,11 @@ void FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
 			FWorkerCommandBucket& AsyncSlot = AsyncSlotBuckets[Slot * WorkerSlots + Worker];
 			if (AsyncSlot.CommandPool != VK_NULL_HANDLE)
 			{
-				(void)vkResetCommandPool(Device, AsyncSlot.CommandPool, 0);
+				if (const VkResult Result = vkResetCommandPool(Device, AsyncSlot.CommandPool, 0); Result != VK_SUCCESS)				{					return Result;				}
 			}
 			if (AsyncSlot.DescriptorPool != VK_NULL_HANDLE)
 			{
-				(void)vkResetDescriptorPool(Device, AsyncSlot.DescriptorPool, 0);
+				if (const VkResult Result = vkResetDescriptorPool(Device, AsyncSlot.DescriptorPool, 0); Result != VK_SUCCESS)				{					return Result;				}
 			}
 			for (VkDescriptorPool Pool : AsyncSlot.RetiredPools)
 			{
@@ -1903,6 +1903,7 @@ void FVulkanCommandListManager::BeginFrameSlot(std::size_t Slot)
 			AsyncSlot.NextFreeIndex = 0;
 		}
 	}
+	return VK_SUCCESS;
 }
 
 IRHICommandList* FVulkanCommandListManager::Acquire(std::size_t Slot,
@@ -2231,17 +2232,17 @@ IRHICommandList* FVulkanCommandListManager::AcquireAsyncForWorker(std::size_t Sl
 	return &Acquired;
 }
 
-void FVulkanCommandListManager::ResetAsyncPool()
+VkResult FVulkanCommandListManager::ResetAsyncPool()
 {
 	if (Context == nullptr || AsyncBucket.CommandPool == VK_NULL_HANDLE)
 	{
-		return;
+		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 	const VkDevice Device = Context->GetDevice();
-	(void)vkResetCommandPool(Device, AsyncBucket.CommandPool, 0);
+	if (const VkResult Result = vkResetCommandPool(Device, AsyncBucket.CommandPool, 0); Result != VK_SUCCESS)	{		return Result;	}
 	if (AsyncBucket.DescriptorPool != VK_NULL_HANDLE)
 	{
-		(void)vkResetDescriptorPool(Device, AsyncBucket.DescriptorPool, 0);
+		if (const VkResult Result = vkResetDescriptorPool(Device, AsyncBucket.DescriptorPool, 0); Result != VK_SUCCESS)		{			return Result;		}
 	}
 	for (VkDescriptorPool Pool : AsyncBucket.RetiredPools)
 	{
@@ -2258,6 +2259,7 @@ void FVulkanCommandListManager::ResetAsyncPool()
 	{
 		AsyncGeneration = 1;
 	}
+	return VK_SUCCESS;
 }
 
 bool FVulkanCommandListManager::ResolveAsync(FRHICommandListHandle Handle,

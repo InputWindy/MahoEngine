@@ -143,7 +143,12 @@ public:
 
 	void CopyRecentValidationMessages(std::vector<FRHIValidationMessage>& OutMessages) const;
 
-	void WaitDeviceIdle() const;
+	[[nodiscard]] VkResult WaitDeviceIdle() const;
+	[[nodiscard]] bool CheckExecution(VkResult Result) const noexcept;
+	[[nodiscard]] ERHIDeviceFault GetFault() const noexcept { return Fault.load(std::memory_order_acquire); }
+
+private:
+	mutable std::atomic<ERHIDeviceFault> Fault{ ERHIDeviceFault::None };
 
 private:
 	struct FProbeCandidate

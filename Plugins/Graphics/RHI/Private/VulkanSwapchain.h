@@ -43,7 +43,7 @@ public:
 	/// @return true when the swapchain is either valid again or legitimately minimized.
 	bool Recreate(std::uint32_t Width, std::uint32_t Height, int VSync);
 
-	[[nodiscard]] VkResult Acquire(VkSemaphore Semaphore, std::uint32_t& OutImageIndex);
+	[[nodiscard]] VkResult Acquire(VkSemaphore Semaphore, std::uint32_t& OutImageIndex, std::uint64_t TimeoutNs);
 	[[nodiscard]] VkResult Present(VkQueue Queue, std::uint32_t ImageIndex);
 
 	[[nodiscard]] bool         IsValid() const noexcept { return Swapchain != VK_NULL_HANDLE && !bMinimized; }

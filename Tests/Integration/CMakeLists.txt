@@ -139,6 +139,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     maho_link_plugins(MahoRHIRDGTests RDG ShaderCompiler RHI Window Config Paths Log)
     add_test(NAME Integration.RHIRDG COMMAND MahoRHIRDGTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIRDGTests>")
     set_tests_properties(Integration.RHIRDG PROPERTIES TIMEOUT 90)
+    include(RHIFailureTests.cmake)
 
     # Pipeline-extensible Material mechanism layer tests (pure-CPU + 2D/UI, 3D Forward, 3D MRT Deferred, Compute GPU).
     add_executable(MahoMaterialTests MaterialTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
