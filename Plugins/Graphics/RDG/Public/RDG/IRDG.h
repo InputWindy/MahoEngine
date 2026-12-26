@@ -286,12 +286,18 @@ public:
 
 namespace Detail
 {
+// Construction and deletion stay in the module that knows the concrete type.
+using FRDGObject = std::unique_ptr<const void, void (*)(const void*) noexcept>;
+
 // Contract implemented by the selected RDG backend. Only FRDGBuilder owns a recording.
 class IRDGRecording
 {
 public:
 	[[nodiscard]] virtual bool IsOpen() const noexcept = 0;
 	virtual void Cancel() noexcept = 0;
+	// Invoke the factory synchronously at most once. Retain ownership until all
+	// recording callbacks and captures are gone. Failure faults the declaration.
+	[[nodiscard]] virtual const void* AllocObject(TUniqueFunction<FRDGObject()> Construct) noexcept = 0;
 	virtual bool OnSlotReady(TUniqueFunction<bool()> Prepare) = 0;
 	[[nodiscard]] virtual std::uint64_t GetGraphId() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetSlot() const noexcept = 0;
@@ -371,6 +377,31 @@ public:
 	void Abort() noexcept
 	{
 		if (auto Current = std::move(Recording)) Current->Cancel();
+	}
+
+	/// Construct one immutable CPU snapshot on the declaration thread. The returned
+	/// pointer is borrowed by this graph only. Capture it by value in any number
+	/// of passes, never delete it or use it after handing off the builder.
+	/// Keep indirect data immutable and alive. Snapshots are destroyed in reverse
+	/// construction order after the graph's callbacks and their captures, by CPU
+	/// completion or cancellation. Destructors must be safe on a recording worker.
+	/// Keep the defining module loaded and do not re-enter RDG from construction
+	/// or destruction. No GPU lifetime is implied. Invalid/faulted builders return
+	/// nullptr. Allocation or constructor failure returns nullptr and faults the graph.
+	template<class T, class... Args>
+		requires (std::is_object_v<T> && !std::is_array_v<T> && !std::is_volatile_v<T>
+			&& std::is_constructible_v<T, Args...> && std::is_nothrow_destructible_v<T>)
+	[[nodiscard]] const T* AllocObject(Args&&... Arguments) noexcept
+	{
+		auto Current = Recording;
+		if (!Current || !Current->IsOpen() || Current->HasBuildError()) return nullptr;
+		auto Construct = [&]() -> Detail::FRDGObject
+		{
+			auto Object = std::make_unique<const T>(std::forward<Args>(Arguments)...);
+			return {Object.release(), [](const void* Value) noexcept { delete static_cast<const T*>(Value); }};
+		};
+		// Borrow the stack factory so even a long argument list fits inline.
+		return static_cast<const T*>(Current->AllocObject(std::ref(Construct)));
 	}
 
 	/// Register a synchronous driver callback only for CPU writes to slot-owned

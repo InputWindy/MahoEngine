@@ -41,10 +41,15 @@ return Consumer && Submitted;
 
 `AddPass` 的声明函数可以整理数据。它返回的 `FRDGExecuteFn` 必须能以 const 方式调用。录制期间只能读取已冻结的输入，使用私有临时变量和自己的命令列表。禁止在回调间传递 CPU 结果、写回游戏对象、调度下游工作或等待其他录制任务。分块大小、线程和回调顺序都没有保证。需要 CPU 计算时，在图外用项目的任务系统先组织它们。多个生产者可以并行，等待最后一个必要的生产者即可。
 
-小数据按值捕获，单个 Pass 的大数据可以移动到闭包中。多个 Pass 共用同一份数据时，可以像 [冻结输入测试](../../../Tests/Integration/RHIRDGTests.cpp) 那样按值捕获 `std::shared_ptr<const T>`。下面的 `Output` 是本图已经导入的目标缓冲，`Values` 是生产者已填好的数组。
+小数据按值捕获，单个 Pass 的大数据可以移动到闭包中。跨图共享时，调用方可按值捕获 `std::shared_ptr<const T>`。同一张图的多个 Pass 共用只读数据时可以用 `AllocObject<T>`。
+
+### 图内共享快照
+
+`Graph.AllocObject<T>(args...)` 在声明线程上原地构造一个对象，返回地址稳定的 `const T*`。如同 [冻结输入测试](../../../Tests/Integration/RHIRDGTests.cpp)，只把指针按值捕获到各个录制回调中。下面的 `Output` 是本图已经导入的目标缓冲，`Values` 是生产者已填好的数组。
 
 ```cpp
-const auto Packet = std::make_shared<const std::array<std::uint32_t, 32>>(Values);
+const auto* Packet = Graph.AllocObject<std::array<std::uint32_t, 32>>(Values);
+if (!Packet) return false;
 for (std::size_t Index = 0; Index < Packet->size(); ++Index)
 {
     if (!Graph.AddPass("Fill", [Output, Packet, Index](IRDGPassBuilder& Pass) -> FRDGExecuteFn
@@ -60,6 +65,11 @@ for (std::size_t Index = 0; Index < Packet->size(); ++Index)
 }
 ```
 
+- 构造参数可以移动。对象本身无需支持复制或移动，须可无异常析构。支持超额对齐和非平凡析构。可在声明 Pass 前或在 setup 内分配。不要在构造或析构时重入 RDG。
+- 构造、分配或登记失败会返回空指针并使本图构建失败，已有对象仍会统一清理。失效或已有错误的 Builder 不再构造对象。移动 Builder 会转移它的图和对象，移动赋值还会先取消目标的旧图。
+- 只能在本图内借用指针。交给 `Execute` 后，外部不要再访问指针，禁止跨图、手动释放或作为 GPU 地址使用。取消、构建失败和服务关闭都会回收对象。已调度的图在录制及其闭包清理后、提交任务完成前逆序析构对象，包含空图、全部裁剪及录制失败。无需等渲染槽再次使用或 GPU 空闲。
+- 析构可能在声明线程、驱动线程或工作线程执行。析构不得阻塞、依赖线程亲和性或要求已卸载的模块。定义快照类型和删除函数的模块须保活到图取消或 CPU 提交任务完成。
+- 使用标准 C++ 的唯一所有权。每个对象单独分配，图维护持有者列表，Pass 捕获指针不增减对象引用计数。这里的 CPU 存储与 RDG 临时 GPU 资源池互相独立。
 - C++ 的 const 可调用约束会拒绝仅能以可变方式调用的录制闭包。指针、引用、`span`、`string_view` 以及对象内部的间接引用仍须由使用者保证只读和有效。把指针复制进闭包不会冻结它指向的数据。
 - 从外部借用的快照要保活到本次 CPU 录制结束，可以用 `Tasks.Wait(Result.Task)` 或 `WaitForSubmissions()` 确认。图未执行时须保活到取消或销毁。GPU 资源遵守下文更长的使用期限。
 - 分块只改变 CPU 任务的数量。每个存活 Pass 仍有独立命令列表和确定的提交位置。任一录制失败会拒绝整张图，已派发的工作仍须收回。外部不可依赖录制回调必然执行。

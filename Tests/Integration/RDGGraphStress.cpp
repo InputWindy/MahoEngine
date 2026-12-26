@@ -540,13 +540,14 @@ struct FGraphStress
 						Require(Local.IsValid(), "parallel builder");
 						const auto Id = Local.GetGraphId();
 						const auto Index = Local.GetSlot();
-						const auto Offset = N * sizeof(FMarker);
 						const bool Throw = N % 8 == 7;
 						const FMarker Data{ static_cast<std::uint32_t>(Id), static_cast<std::uint32_t>(Id >> 32),
 							static_cast<std::uint32_t>(Index), static_cast<std::uint32_t>(N) };
 						Expected[N] = Data;
 						if (N % 4 == 3) Expected[N].fill(Sentinel);
-						const auto Src = Local.CreateTransientBuffer(Desc, std::as_bytes(std::span(Data)));
+						const auto* Marker = Local.AllocObject<FMarker>(Data);
+						Require(Marker != nullptr, "parallel graph snapshot");
+						const auto Src = Local.CreateTransientBuffer(Desc, std::as_bytes(std::span(*Marker)));
 						const auto Out = Local.ImportExternalBuffer("Parallel", Dest.Handle, Output);
 						const bool Added = Local.AddPass("ParallelCopy", [=, &Recorded, &Wrong](IRDGPassBuilder& P) -> FRDGExecuteFn
 						{
@@ -555,9 +556,15 @@ struct FGraphStress
 							if (Throw) throw std::runtime_error("parallel setup failure");
 							return [=, &Recorded, &Wrong](const FRDGPassContext& C)
 							{
-								if (Id != C.GraphId || Index != C.Slot) ++Wrong;
+								const auto SavedId = (*Marker)[0] | (static_cast<std::uint64_t>((*Marker)[1]) << 32);
+								if (SavedId != C.GraphId || (*Marker)[2] != C.Slot || (*Marker)[3] != N)
+								{
+									++Wrong;
+									return;
+								}
 								++Recorded;
-								C.CommandList.CopyBuffer(C.GetRHIBuffer(Src), C.GetRHIBuffer(Out), sizeof(FMarker), 0, Offset);
+								C.CommandList.CopyBuffer(C.GetRHIBuffer(Src), C.GetRHIBuffer(Out), sizeof(FMarker), 0,
+									(*Marker)[3] * sizeof(FMarker));
 							};
 						}, N % 2 ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None);
 						if (Added == Throw || Local.HasBuildError() != Throw) ++Wrong;
@@ -690,7 +697,26 @@ struct FGraphStress
 		{
 			std::array<std::weak_ptr<const FInput>, Count> Inputs{};
 			std::array<std::atomic<unsigned>, Count> Calls{};
+			std::atomic<unsigned> Finished{0}, Released{0};
+			std::atomic<bool> EarlyRelease{false};
 			std::atomic<bool> Joined{false};
+		};
+		struct FSnapshot
+		{
+			FWords Words;
+			std::shared_ptr<FProbe> Probe;
+			FSnapshot(const FWords& In, const std::shared_ptr<FProbe>& Observer) : Words(In), Probe(Observer) {}
+			FSnapshot(const FSnapshot&) = delete;
+			~FSnapshot() noexcept
+			{
+				if (Probe->Finished.load() != Words.size()) Probe->EarlyRelease.store(true);
+				++Probe->Released;
+			}
+		};
+		struct FFinish
+		{
+			FProbe& Probe;
+			~FFinish() { ++Probe.Finished; }
 		};
 		auto Desc = Buffer(sizeof(FWords));
 		Desc.Usage = ERHIBufferUsage::TransferSrc | ERHIBufferUsage::TransferDst;
@@ -701,9 +727,10 @@ struct FGraphStress
 		const auto TargetSlot = ExpectedSlot;
 		// Each failed graph attempts to overwrite a known-good image of the entire buffer.
 		// Fault positions refer to pass indices only. No chunk size or callback order is assumed.
-		for (unsigned Round = 0; Round < 5; ++Round)
+		for (unsigned Round = 0; Round < 10; ++Round)
 		{
-			const unsigned Fault = Round == 1 ? Count / 2 : Round == 3 ? Count / 3 : Count;
+			const bool Owned = Round >= 5;
+			const unsigned Fault = Round % 5 == 1 ? Count / 2 : Round % 5 == 3 ? Count / 3 : Count;
 			const bool Fail = Fault < Count;
 			if (Round) SkipOtherSlots();
 			FWords Source{};
@@ -724,24 +751,37 @@ struct FGraphStress
 			Check(Slot == TargetSlot, "recovery moved to another physical slot");
 			const auto Out = Graph.ImportExternalBuffer("Frozen", Dest.Handle, Desc, ERHIBufferState::Undefined);
 			auto Probe = std::make_shared<FProbe>();
+			const auto* Frozen = Owned ? Graph.AllocObject<FSnapshot>(Source, Probe) : nullptr;
+			Require(!Owned || Frozen, "immutable graph input");
 			for (unsigned I = 0; I < Count; ++I)
 			{
-				const auto Input = std::make_shared<const FInput>(FInput{I, Source[I], I == Fault});
-				Probe->Inputs[I] = Input;
-				Require(Graph.AddPass("Frozen.Fill", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+				const auto Declare = [&](auto Read)
 				{
-					if (!P.WriteBuffer(Out, ERHIBufferState::TransferDst)) return {};
-					return [=](const FRDGPassContext& C)
+					Require(Graph.AddPass("Frozen.Fill", [&](IRDGPassBuilder& P) -> FRDGExecuteFn
 					{
-						++Probe->Calls[Input->Index];
-						C.CommandList.FillBuffer(C.GetRHIBuffer(Out), Input->Index * sizeof(Input->Word),
-							sizeof(Input->Word), Input->Word);
-						if (Input->Fail) throw std::runtime_error("injected recording failure");
-					};
-				}, Keep), "declare frozen pass");
+						if (!P.WriteBuffer(Out, ERHIBufferState::TransferDst)) return {};
+						return [=](const FRDGPassContext& C)
+						{
+							FFinish Finish{*Probe};
+							const auto Input = Read();
+							++Probe->Calls[Input.Index];
+							C.CommandList.FillBuffer(C.GetRHIBuffer(Out), Input.Index * sizeof(Input.Word),
+								sizeof(Input.Word), Input.Word);
+							if (Input.Fail) throw std::runtime_error("injected recording failure");
+						};
+					}, Keep), "declare frozen pass");
+				};
+				if (Owned) Declare([=] { return FInput{I, Frozen->Words[I], I == Fault}; });
+				else
+				{
+					auto Input = std::make_shared<const FInput>(FInput{I, Source[I], I == Fault});
+					Probe->Inputs[I] = Input;
+					Declare([Input] { return *Input; });
+				}
 			}
 			Source.fill(0xdeadbeefu);
-			Check(std::none_of(Probe->Inputs.begin(), Probe->Inputs.end(), [](const auto& P) { return P.expired(); }),
+			Check(Owned ? Probe->Released == 0 :
+				std::none_of(Probe->Inputs.begin(), Probe->Inputs.end(), [](const auto& P) { return P.expired(); }),
 				"recording lost an immutable input before dispatch");
 			const auto Epoch = Rhi.GetCurrentFrameEpoch();
 			const auto Execution = Graph.Execute(Tasks);
@@ -754,8 +794,9 @@ struct FGraphStress
 				B.DependsOn(Execution.Task);
 				return [=]
 				{
-					Probe->Joined.store(Execution.GetStatus() == Status && std::all_of(Probe->Inputs.begin(),
-						Probe->Inputs.end(), [](const auto& P) { return P.expired(); }));
+					const bool Released = Owned ? Probe->Released == 1 && !Probe->EarlyRelease
+						: std::all_of(Probe->Inputs.begin(), Probe->Inputs.end(), [](const auto& P) { return P.expired(); });
+					Probe->Joined.store(Execution.GetStatus() == Status && Probe->Finished == Count && Released);
 				};
 			});
 			Require(Consumer.IsValid(), "schedule recording observer");
@@ -774,7 +815,7 @@ struct FGraphStress
 			Check(Actual == Expected, "mutable source leaked, partial submission or stale slot contents");
 		}
 		Check(Tasks.Frame() == Tick, "recording failure advanced the application tick");
-		std::printf("RDG frozen passes=%u workers=%u failures_injected=2 recovery_slot=%zu\n",
+		std::printf("RDG frozen passes=%u workers=%u failures_injected=4 recovery_slot=%zu shared=5 graph_owned=5\n",
 			Count, Pool.GetWorkerCount(), TargetSlot);
 	}
 
@@ -789,10 +830,13 @@ struct FGraphStress
 		FRDGTextureHandle Old{};
 		for (unsigned N = 0; N < 24; ++N)
 		{
-			std::weak_ptr<const int> Token;
+			std::weak_ptr<const int> Token, ObjectToken;
 			{
 				FRDGBuilder Candidate(Rdg);
 				Observe(Candidate);
+				const auto* Object = Candidate.AllocObject<std::shared_ptr<const int>>(std::make_shared<const int>(42));
+				Require(Object != nullptr, "cancellable graph object");
+				ObjectToken = *Object;
 				auto Probe = std::make_shared<const int>(0);
 				Token = Probe;
 				const auto T = Candidate.CreateTransientTexture(Texture());
@@ -810,15 +854,17 @@ struct FGraphStress
 				FRDGBuilder Owner;
 				Owner = std::move(Moved);
 				Check(!Moved && Owner && Owner.GetGraphId() == GraphId && Owner.GetSlot() == Slot
-					&& Owner.GetTextureExtent(T).Width == 8 && !Token.expired(), "move lost graph or captures");
+					&& Owner.GetTextureExtent(T).Width == 8 && !Token.expired() && !ObjectToken.expired(),
+					"move lost graph or captures");
 				if (N % 3)
 				{
 					Owner.Abort();
+					Check(ObjectToken.expired() && !Owner.AllocObject<int>(1), "abort did not close and release graph objects");
 					Owner.Abort();
 					Check(!Owner && !Owner.Execute(Tasks), "abort did not consume graph");
 				}
 			}
-			Check(Token.expired(), "cancelled graph retained a closure");
+			Check(Token.expired() && ObjectToken.expired(), "cancelled graph retained a closure or an object");
 		}
 		FRDGGraphInspectSnapshot Last{};
 		Check(Rhi.GetCurrentFrameEpoch() == Epoch && Rdg.GetLastCompiledGraphSnapshot(Last)
@@ -1556,18 +1602,22 @@ struct FGraphStress
 		FRDGBuilder First(Rdg);
 		Observe(First);
 		const auto FirstSlot = Slot;
+		const auto* FrozenCount = First.AllocObject<std::shared_ptr<const unsigned>>(std::make_shared<const unsigned>(PassCount));
+		Require(FrozenCount != nullptr, "driver graph input");
+		std::weak_ptr<const unsigned> Input = *FrozenCount;
 		for (unsigned I = 0; I < PassCount; ++I)
 		{
 			Require(First.AddPass("DriverRecord", [&](IRDGPassBuilder&) -> FRDGExecuteFn
 			{
-				return [Helped, &Pool](const FRDGPassContext&)
+				return [Helped, FrozenCount, I, &Pool](const FRDGPassContext&)
 				{
-					if (Pool.GetCurrentWorkerIndex() < 0) ++*Helped;
+					if (Pool.GetCurrentWorkerIndex() < 0 && I < **FrozenCount) ++*Helped;
 				};
 			}, Keep), "driver pass");
 		}
 		const auto FirstRun = First.Execute(Tasks);
 		Require(FirstRun && FirstRun.Task.IsValid(), "driver graph");
+		Check(!Input.expired() && !First.AllocObject<unsigned>(0), "pending execution lost input or allowed allocation");
 		std::vector<FRDGBuilder> Pending;
 		for (std::size_t N = 0; N < Rdg.GetSlotCount(); ++N)
 		{
@@ -1579,8 +1629,84 @@ struct FGraphStress
 		if (Next) Tasks.Wait(Next.Task);
 		Gate->Exit.release(Workers);
 		Tasks.Wait();
-		Check(Next && Rdg.WaitForSubmissions() && !Gate->TimedOut && Helped->load() == PassCount,
+		Check(Next && Rdg.WaitForSubmissions() && !Gate->TimedOut && Helped->load() == PassCount && Input.expired(),
 			"driver failed to help slot reuse while workers were occupied");
+	}
+
+	// Both modes copy one packet per graph. Setup borrows it synchronously and only
+	// the returned recorders capture it by value. No dispatch or device work here.
+	void CompareSnapshotOwnership()
+	{
+		struct FPacket
+		{
+			FRDGBufferHandle Target;
+			std::array<std::uint32_t, 64> Words;
+		};
+		FPacket Packet{};
+		std::iota(Packet.Words.begin(), Packet.Words.end(), 0x12340000u);
+		const auto Epoch = Rhi.GetCurrentFrameEpoch();
+		constexpr unsigned Warmup = 2, Samples = 12;
+		using FTimes = std::array<double, Samples>;
+		const auto Median = [](FTimes Values)
+		{
+			std::sort(Values.begin(), Values.end());
+			return (Values[Samples / 2 - 1] + Values[Samples / 2]) * 0.5;
+		};
+		for (const unsigned Fanout : {1u, 16u, 128u, 1024u})
+		{
+			const auto Batch = std::clamp(1024u / Fanout, 1u, 64u);
+			std::vector<FRDGBuilder> Drafts(Batch);
+			std::array<FTimes, 2> Build{}, Cleanup{};
+			auto Desc = Buffer(Fanout * sizeof(std::uint32_t));
+			Desc.Usage = ERHIBufferUsage::TransferDst;
+			for (unsigned Round = 0; Round < Warmup + Samples; ++Round)
+			{
+				for (unsigned Step = 0; Step < 2; ++Step)
+				{
+					const unsigned Mode = (Round + Step) % 2;
+					const auto Start = FClock::now();
+					for (auto& Graph : Drafts)
+					{
+						Graph = FRDGBuilder(Rdg, {ERDGQueuePolicy::GraphicsOnly, false});
+						Packet.Target = Graph.CreateTransientBuffer(Desc);
+						Require(Packet.Target.IsValid(), "snapshot benchmark target");
+						const auto Declare = [&](auto Input)
+						{
+							Require(Input != nullptr, "snapshot benchmark allocation");
+							for (unsigned I = 0; I < Fanout; ++I)
+							{
+								Require(Graph.AddPass("Snapshot.Fill", [&](IRDGPassBuilder& P) -> FRDGExecuteFn
+								{
+									if (!P.WriteBuffer(Input->Target, ERHIBufferState::TransferDst)) return {};
+									return [Input, I](const FRDGPassContext& C)
+									{
+										C.CommandList.FillBuffer(C.GetRHIBuffer(Input->Target), I * sizeof(std::uint32_t),
+											sizeof(std::uint32_t), Input->Words[I % Input->Words.size()]);
+									};
+								}, Keep), "snapshot benchmark declaration");
+							}
+						};
+						if (Mode) Declare(Graph.AllocObject<FPacket>(Packet));
+						else Declare(std::make_shared<const FPacket>(Packet));
+					}
+					const auto Built = FClock::now();
+					for (const auto& Graph : Drafts) Observe(Graph);
+					const auto BeforeAbort = FClock::now();
+					for (auto& Graph : Drafts) Graph.Abort();
+					const auto Done = FClock::now();
+					if (Round >= Warmup)
+					{
+						Build[Mode][Round - Warmup] = Ms(Start, Built) * 1000 / Batch;
+						Cleanup[Mode][Round - Warmup] = Ms(BeforeAbort, Done) * 1000 / Batch;
+					}
+				}
+			}
+			std::printf("RDG snapshot fanout=%u bytes=%zu graphs_per_sample=%u samples=%u "
+				"shared_build_us=%.3f graph_build_us=%.3f shared_abort_us=%.3f graph_abort_us=%.3f\n",
+				Fanout, sizeof(FPacket), Batch, Samples, Median(Build[0]), Median(Build[1]),
+				Median(Cleanup[0]), Median(Cleanup[1]));
+		}
+		Check(Rhi.GetCurrentFrameEpoch() == Epoch, "snapshot declaration benchmark submitted device work");
 	}
 
 	// Hold the GPU command stream and submission order constant. Measure only CPU
@@ -1682,6 +1808,7 @@ struct FGraphStress
 		SlotPreparation(Pool);
 		Reentrancy(Pool);
 		DriverWait(Pool);
+		CompareSnapshotOwnership();
 	}
 };
 

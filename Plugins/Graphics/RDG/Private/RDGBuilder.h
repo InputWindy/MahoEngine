@@ -269,6 +269,15 @@ struct FRDGBufferUpload
 
 struct FRDGGraphData
 {
+	std::vector<Detail::FRDGObject> Objects;
+
+	// Later snapshots can refer to earlier ones. Never rely on container
+	// destruction order or move the pointed-to objects during growth.
+	void ReleaseObjects() noexcept
+	{
+		while (!Objects.empty()) Objects.pop_back();
+	}
+
 	std::vector<FRDGBufferUpload>    PendingUploads;
 	std::vector<FRDGTextureNode>     Textures;
 	std::vector<FRDGBufferNode>      Buffers;
@@ -369,7 +378,9 @@ public:
 		Data.Buffers.clear();
 		Data.PendingUploads.clear();
 		Preparations.clear();
+		if (!bInSetup && !bConstructing) Data.ReleaseObjects();
 	}
+	const void* AllocObject(TUniqueFunction<Detail::FRDGObject()> Construct) noexcept override;
 	bool OnSlotReady(TUniqueFunction<bool()> Prepare) override
 	{
 		if (!Prepare) return false;
@@ -411,6 +422,20 @@ public:
 
 private:
 	bool bInSetup = false;
+	bool bConstructing = false;
+	// A user constructor or setup can abort its builder. Its local captures
+	// may still need the snapshots until the outermost call unwinds.
+	struct FDeclarationScope
+	{
+		FGraphRecording& Graph;
+		bool& Active;
+		~FDeclarationScope()
+		{
+			Active = false;
+			if (!Graph.Data.bActive && !Graph.bInSetup && !Graph.bConstructing)
+				Graph.Data.ReleaseObjects();
+		}
+	};
 	FRDGGraphData& Active() noexcept { return Data; }
 	const FRDGGraphData& Active() const noexcept { return Data; }
 	class FPassSetup final : public IRDGPassBuilder

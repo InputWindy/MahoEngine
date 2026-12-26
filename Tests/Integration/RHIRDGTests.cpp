@@ -529,6 +529,193 @@ void TestTextureTransfers(IRHI& RHI)
 	for (const auto Texture : { Single, Mips, Integer, Layers }) RHI.DestroyTexture(Texture);
 }
 
+// A snapshot owns its inputs. The probe observes lifetime without accessing a freed object.
+struct FObjectProbe
+{
+	std::atomic<unsigned> Attempts{}, Live{}, Prepared{}, Recorded{};
+	std::atomic<bool> BadOrder{};
+	std::weak_ptr<const unsigned> PrepareCapture, PassCapture;
+
+	bool Released(unsigned Expected) const
+	{
+		return Attempts == Expected && Live == 0 && !BadOrder && PrepareCapture.expired() && PassCapture.expired();
+	}
+};
+
+struct alignas(256) FAlignedInput
+{
+	std::array<std::byte, 256> Bytes{};
+};
+
+struct FGraphInput
+{
+	const std::shared_ptr<FObjectProbe> Probe;
+	const std::unique_ptr<const unsigned> Ordinal;
+	const FGraphInput* const Address = this;
+
+	FGraphInput(std::shared_ptr<FObjectProbe> Observer, std::unique_ptr<const unsigned> Value)
+		: Probe(std::move(Observer)), Ordinal(std::move(Value))
+	{
+		++Probe->Attempts;
+		if (!Ordinal) throw std::runtime_error("injected graph input construction failure");
+		++Probe->Live;
+	}
+
+	FGraphInput(const FGraphInput&) = delete;
+	FGraphInput(FGraphInput&&) = delete;
+	~FGraphInput() noexcept
+	{
+		const auto Last = Probe->Live.fetch_sub(1);
+		if (Address != this || !Ordinal || Last != *Ordinal
+			|| !Probe->PrepareCapture.expired() || !Probe->PassCapture.expired())
+			Probe->BadOrder = true;
+	}
+};
+
+struct FThrowingDestructor { ~FThrowingDestructor() noexcept(false) {} };
+
+template<class T, class... Args>
+concept CanAllocObject = requires(FRDGBuilder& Graph, Args&&... Values)
+{
+	Graph.AllocObject<T>(std::forward<Args>(Values)...);
+};
+
+static_assert(CanAllocObject<FGraphInput, std::shared_ptr<FObjectProbe>, std::unique_ptr<const unsigned>>);
+static_assert(!CanAllocObject<FGraphInput> && !CanAllocObject<FThrowingDestructor>);
+static_assert(!CanAllocObject<void> && !CanAllocObject<int[2]> && !CanAllocObject<int&, int&>);
+static_assert(std::is_same_v<decltype(std::declval<FRDGBuilder&>().AllocObject<int>(1)), const int*>);
+static_assert(noexcept(std::declval<FRDGBuilder&>().AllocObject<int>(1)));
+
+void CheckGraphObjects(IRDGService& RDG, FTaskSystem& Tasks)
+{
+	// Moving over a live builder cancels its old graph. Growth must preserve
+	// all earlier addresses, and cancellation unwinds in reverse construction order.
+	{
+		const auto Old = std::make_shared<FObjectProbe>();
+		const auto New = std::make_shared<FObjectProbe>();
+		FRDGBuilder Destination(RDG), Source(RDG);
+		EXPECT(Destination.AllocObject<FGraphInput>(Old, std::make_unique<const unsigned>(1u)));
+		const auto* Aligned = Source.AllocObject<FAlignedInput>();
+		EXPECT(Aligned && reinterpret_cast<std::uintptr_t>(Aligned) % alignof(FAlignedInput) == 0);
+		std::array<const FGraphInput*, 257> Objects{};
+		for (unsigned I = 0; I < Objects.size(); ++I)
+		{
+			auto Arg = std::make_unique<const unsigned>(I + 1);
+			Objects[I] = Source.AllocObject<FGraphInput>(New, std::move(Arg));
+			EXPECT(!Arg && Objects[I]);
+		}
+		Destination = std::move(Source);
+		EXPECT(!Source && Destination && Old->Released(1) && New->Live == Objects.size());
+		EXPECT(Aligned->Bytes.back() == std::byte{});
+		auto Unused = std::make_unique<const unsigned>(1u);
+		EXPECT(!Source.AllocObject<FGraphInput>(New, std::move(Unused)) && Unused);
+		for (unsigned I = 0; I < Objects.size(); ++I)
+			EXPECT(Objects[I] == Objects[I]->Address && *Objects[I]->Ordinal == I + 1);
+		Destination.Abort();
+		Destination.Abort();
+		EXPECT(!Destination.AllocObject<FGraphInput>(New, std::move(Unused)) && Unused);
+		EXPECT(New->Released(static_cast<unsigned>(Objects.size())));
+	}
+	{
+		const auto Probe = std::make_shared<FObjectProbe>();
+		FRDGBuilder Graph(RDG);
+		EXPECT(Graph.AllocObject<FGraphInput>(Probe, std::make_unique<const unsigned>(1u)));
+		EXPECT(!Graph.AllocObject<FGraphInput>(Probe, std::unique_ptr<const unsigned>{}));
+		EXPECT(Graph.HasBuildError() && Probe->Attempts == 2);
+		auto Unused = std::make_unique<const unsigned>(2u);
+		EXPECT(!Graph.AllocObject<FGraphInput>(Probe, std::move(Unused)) && Unused);
+		EXPECT(!Graph.Execute(Tasks) && Probe->Released(2));
+	}
+
+	// An invalid re-entrant cancellation cannot invalidate objects still needed
+	// by the setup closure or the constructor's partially published result.
+	{
+		FRDGBuilder Graph(RDG);
+		const auto Probe = std::make_shared<FObjectProbe>();
+		EXPECT(Graph.AllocObject<FGraphInput>(Probe, std::make_unique<const unsigned>(1u)));
+		struct FSetupCapture
+		{
+			std::shared_ptr<FObjectProbe> Observer;
+			explicit FSetupCapture(std::shared_ptr<FObjectProbe> In) : Observer(std::move(In)) {}
+			~FSetupCapture() { if (Observer->Live != 1) Observer->BadOrder = true; }
+		};
+		EXPECT(!Graph.AddPass("CancelDuringSetup",
+			[&Graph, Watch = std::make_unique<FSetupCapture>(Probe)](IRDGPassBuilder&) -> FRDGExecuteFn
+			{
+				Graph.Abort();
+				if (Watch->Observer->Live != 1) Watch->Observer->BadOrder = true;
+				return {};
+			}));
+		EXPECT(!Graph && Probe->Released(1));
+	}
+	{
+		FRDGBuilder Graph(RDG);
+		const auto Probe = std::make_shared<FObjectProbe>();
+		EXPECT(Graph.AllocObject<FGraphInput>(Probe, std::make_unique<const unsigned>(1u)));
+		struct FAbortDuringConstruction
+		{
+			FAbortDuringConstruction(FRDGBuilder& Owner, FObjectProbe& Observer) : Probe(Observer)
+			{
+				Owner.Abort();
+			}
+			~FAbortDuringConstruction() { if (Probe.Live != 1) Probe.BadOrder = true; }
+			FObjectProbe& Probe;
+		};
+		EXPECT(!Graph.AllocObject<FAbortDuringConstruction>(Graph, *Probe));
+		EXPECT(!Graph && Probe->Released(1));
+	}
+	enum class EPath { Empty, Abort, PrepareFailure, Culled, RecordFailure, Success };
+	for (auto Path : {EPath::Empty, EPath::Abort, EPath::PrepareFailure, EPath::Culled, EPath::RecordFailure, EPath::Success})
+	{
+		const auto Probe = std::make_shared<FObjectProbe>();
+		FRDGBuilder Graph(RDG);
+		const auto* Input = Graph.AllocObject<FGraphInput>(Probe, std::make_unique<const unsigned>(1u));
+		EXPECT(Input);
+		if (Path != EPath::Empty)
+		{
+			const auto Prepare = std::make_shared<const unsigned>(1u);
+			const auto Record = std::make_shared<const unsigned>(1u);
+			Probe->PrepareCapture = Prepare;
+			Probe->PassCapture = Record;
+			EXPECT(Graph.OnSlotReady([=]
+			{
+				++Probe->Prepared;
+				if (!Probe->Live || *Input->Ordinal != *Prepare) Probe->BadOrder = true;
+				return Path != EPath::PrepareFailure;
+			}));
+			EXPECT(Graph.AddPass("Snapshot.Read", [=](IRDGPassBuilder&) -> FRDGExecuteFn
+			{
+				return [=](const FRDGPassContext&)
+				{
+					++Probe->Recorded;
+					if (!Probe->Live || *Input->Ordinal != *Record) Probe->BadOrder = true;
+					if (Path == EPath::RecordFailure) throw std::runtime_error("injected snapshot recording failure");
+				};
+			}, Path == EPath::Culled ? ERDGPassFlags::None : ERDGPassFlags::NeverCull));
+		}
+		if (Path == EPath::Abort) Graph.Abort();
+		else
+		{
+			const auto Run = Graph.Execute(Tasks);
+			if (Path == EPath::PrepareFailure) EXPECT(!Run);
+			else
+			{
+				EXPECT(Run);
+				Tasks.Wait(Run.Task);
+				EXPECT(Probe->Released(1)); // Completion alone must suffice, before draining or reusing a slot.
+				const bool Failed = Path == EPath::RecordFailure;
+				EXPECT(Run.GetStatus() == (Failed ? ERDGSubmitStatus::Failed : ERDGSubmitStatus::Accepted));
+				EXPECT(RDG.WaitForSubmissions() == !Failed);
+				if (Path == EPath::Culled) EXPECT(RDG.GetLastCompileStats().CulledPassCount == 1);
+			}
+		}
+		EXPECT(!Graph && !Graph.AllocObject<FGraphInput>(Probe, std::make_unique<const unsigned>(2u)));
+		EXPECT(Probe->Prepared == unsigned(Path != EPath::Abort && Path != EPath::Empty));
+		EXPECT(Probe->Recorded == unsigned(Path == EPath::Success || Path == EPath::RecordFailure));
+		EXPECT(Probe->Released(1));
+	}
+}
+
 class FRHIRDGTestApp final : public FEngineBase
 {
 	int OnRun() override
@@ -1998,35 +2185,31 @@ class FRHIRDGTestApp final : public FEngineBase
 					EXPECT(Graph);
 					const auto Dst = Graph.ImportExternalBuffer("Frozen", Output.Buffer, Desc, ERHIBufferState::Undefined);
 					const auto Dead = Graph.CreateTransientBuffer(Desc);
-					std::weak_ptr<const FPacket> Lifetime;
+					const auto* Packet = Graph.AllocObject<FPacket>(Source);
+					EXPECT(Packet && Packet != &Source);
+					EXPECT(Graph.AddPass("Frozen.Dead", [Dead](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 					{
-						const auto Packet = std::make_shared<const FPacket>(Source);
-						Lifetime = Packet;
-						EXPECT(Graph.AddPass("Frozen.Dead", [Dead](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						EXPECT(Pass.WriteBuffer(Dead, ERHIBufferState::TransferDst));
+						return [](const FRDGPassContext&) { throw std::runtime_error("culled pass recorded"); };
+					}));
+					for (std::size_t I = 0; I < Packet->size(); ++I)
+					{
+						EXPECT(Graph.AddPass("Frozen.Read", [Dst, Packet, I](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
-							EXPECT(Pass.WriteBuffer(Dead, ERHIBufferState::TransferDst));
-							return [](const FRDGPassContext&) { throw std::runtime_error("culled pass recorded"); };
-						}));
-						for (std::size_t I = 0; I < Packet->size(); ++I)
-						{
-							EXPECT(Graph.AddPass("Frozen.Read", [Dst, Packet, I](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							EXPECT(Pass.WriteBuffer(Dst, ERHIBufferState::TransferDst));
+							return [Dst, Packet, I](const FRDGPassContext& Ctx)
 							{
-								EXPECT(Pass.WriteBuffer(Dst, ERHIBufferState::TransferDst));
-								return [Dst, Packet, I](const FRDGPassContext& Ctx)
-								{
-									Ctx.CommandList.FillBuffer(Ctx.GetRHIBuffer(Dst), I * sizeof(std::uint32_t),
-										sizeof(std::uint32_t), (*Packet)[I]);
-								};
-							}));
-						}
+								Ctx.CommandList.FillBuffer(Ctx.GetRHIBuffer(Dst), I * sizeof(std::uint32_t),
+									sizeof(std::uint32_t), (*Packet)[I]);
+							};
+						}));
 					}
 
 					// Only the graph owns the immutable packet when the simulation moves on.
 					Source.fill(0xDEADBEEFu);
 					(void)TaskSystem().Advance(FrameIndex++);
-					EXPECT(!Lifetime.expired());
 					ExecuteAndWait(Graph);
-					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded() && Lifetime.expired());
+					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded());
 					const auto Stats = RDG->GetLastCompileStats();
 					EXPECT(Stats.CulledPassCount == 1 && Stats.ExecutedPassCount == Source.size());
 					FPacket Readback{};
@@ -2291,8 +2474,18 @@ class FRHIRDGTestApp final : public FEngineBase
 
 			EXPECT(RHI->GetValidationErrorCount() == 0);
 
-			// Clean headless teardown before windowed presentation phase
-			RDG->Shutdown();
+			CheckGraphObjects(*RDG, TaskSystem());
+			// An outstanding declaration is cancelled by service shutdown, even
+			// when the caller still owns its closed builder.
+			{
+				const auto Probe = std::make_shared<FObjectProbe>();
+				FRDGBuilder Pending(*RDG);
+				EXPECT(Pending.AllocObject<FGraphInput>(Probe, std::make_unique<const unsigned>(1u)));
+				RDG->Shutdown();
+				EXPECT(!Pending && !Pending.AllocObject<FGraphInput>(Probe, std::make_unique<const unsigned>(2u)));
+				EXPECT(Probe->Released(1));
+			}
+			EXPECT(RHI->GetValidationErrorCount() == 0);
 			RHI->ShutdownDevice();
 			EXPECT(!RDG->IsInitialized() && !RHI->IsInitialized());
 		}

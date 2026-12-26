@@ -324,6 +324,7 @@ void FGraphCompiler::Shutdown()
 		State.Buffers.clear();
 		State.PendingUploads.clear();
 		State.Passes.clear();
+		State.ReleaseObjects();
 		State.ExecutedCommandHandles.clear();
 		State.RecordingDone = {};
 		State.CompiledBatches.clear();
@@ -427,6 +428,7 @@ void FGraphCompiler::DiscardGraph()
 	// physical objects remain pooled and are handed out only on the next use.
 	ReleasePins(ActiveSlot);
 	State.Passes.clear();
+	State.ReleaseObjects();
 }
 
 // ── Named persistent targets & external imports ───────────────────────────────────────────
@@ -663,6 +665,31 @@ FRDGBufferHandle FGraphRecording::CreateTransientBuffer(const FRHIBufferDesc& De
 
 // ── Phase 1 pass declaration ───────────────────────────────────────────────────────────────
 
+const void* FGraphRecording::AllocObject(TUniqueFunction<Detail::FRDGObject()> Construct) noexcept
+{
+	if (!Data.bActive || Data.bBuildError) return nullptr;
+	if (bConstructing)
+	{
+		Data.bBuildError = true;
+		return nullptr;
+	}
+
+	FDeclarationScope Guard{*this, bConstructing};
+	bConstructing = true;
+	try
+	{
+		auto Object = Construct();
+		if (!Data.bActive || Data.bBuildError) return nullptr;
+		if (Object) return Data.Objects.emplace_back(std::move(Object)).get();
+	}
+	catch (...)
+	{
+		// The local owner also covers insertion failure after construction.
+	}
+	Data.bBuildError = true;
+	return nullptr;
+}
+
 bool FGraphRecording::AddPass(std::string_view Name,
 	TUniqueFunction<FRDGExecuteFn(IRDGPassBuilder&)> SetupFn, ERDGPassFlags Flags)
 {
@@ -673,26 +700,24 @@ bool FGraphRecording::AddPass(std::string_view Name,
 		return false;
 	}
 
-	if (bInSetup)
+	if (bInSetup || bConstructing)
 	{
 		State.bBuildError = true;
 		return false;
 	}
-	struct FSetupGuard
-	{
-		bool& Active;
-		~FSetupGuard() { Active = false; }
-	} Guard{ bInSetup };
+	FDeclarationScope Guard{*this, bInSetup};
 	bInSetup = true;
+	// Destroy the setup capture before the scope releases snapshots on cancellation.
+	auto Setup = std::move(SetupFn);
 	try
 	{
-		if (SetupFn && !State.bBuildError)
+		if (Setup && !State.bBuildError)
 		{
 			FRDGPassNode Node{};
 			Node.Name  = Name;
 			Node.Flags = Flags;
 			FPassSetup SetupView(State, Node);
-			Node.Execute = SetupFn(SetupView);
+			Node.Execute = Setup(SetupView);
 			if (!State.bActive) return false;
 			if (!SetupView.HasError() && !State.bBuildError)
 			{
@@ -1688,6 +1713,9 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 				[Rhi, Slot, StatePtr, Uploads = std::move(Uploads),
 					SubmitCounter = std::move(SubmitCounter)]()
 				{
+				// The recording join covers every chunk and its captured pass list.
+				// Empty graphs take the same path. GPU work never dereferences snapshots.
+				StatePtr->ReleaseObjects();
 				// A failed recording, missing task result or failed host write cancels
 				// the entire graph. Never submit a subset with incomplete transitions.
 				const auto& RhiBatches = StatePtr->CompiledBatches;
@@ -1813,7 +1841,7 @@ ERHISurfaceTransform FGraphRecording::GetSwapchainTransform() const noexcept { r
 
 bool FGraphRecording::Finalize()
 {
-	if (!IsOpen() || bInSetup || HasBuildError()) return false;
+	if (!IsOpen() || bInSetup || bConstructing || HasBuildError()) return false;
 	auto& State = Data;
 	const bool bDirect = State.DirectSwapchainTarget.IsValid();
 	const auto Present = bDirect ? State.DirectSwapchainTarget : State.PresentSource;

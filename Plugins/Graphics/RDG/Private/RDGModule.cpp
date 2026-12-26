@@ -1135,6 +1135,7 @@ FRDGExecution FRDGModule::ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem
 		bCompiling = true;
 		auto Abort = [&]() -> FRDGExecution
 		{
+			Draft.Preparations.clear();
 			Builder.DiscardGraph();
 			System.Wait(Admission);
 			if (TimingReadback.IsValid()) System.Wait(TimingReadback);
@@ -1163,6 +1164,7 @@ FRDGExecution FRDGModule::ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem
 			if (!Admitted->load(std::memory_order_acquire)) return Abort();
 			for (auto& Prepare : Draft.Preparations)
 				if (!Prepare()) return Abort();
+			Draft.Preparations.clear();
 			if (!Builder.AcquireOutput(PresentationTail ? PresentationTail->Handle : KInvalidTaskHandle))
 				return Abort();
 		}
@@ -1185,7 +1187,11 @@ FRDGExecution FRDGModule::ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem
 	}
 	catch (...)
 	{
-		if (bCompiling) Builder.DiscardGraph();
+		if (bCompiling)
+		{
+			Draft.Preparations.clear();
+			Builder.DiscardGraph();
+		}
 		if (Admission.IsValid()) System.Wait(Admission);
 		if (TimingReadback.IsValid()) System.Wait(TimingReadback);
 		bCompiling = false;
