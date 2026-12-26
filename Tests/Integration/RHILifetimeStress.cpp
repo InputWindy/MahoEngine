@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <span>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -73,18 +75,18 @@ struct FProbes
         if (Compute)
         {
             Compute->Begin();
-            Compute->End();
-            REQUIRE(Compute->IsExecutable() && !R.DiscardAsyncComputeCommandList(Compute->GetHandle()));
+            const auto ComputeResult = Compute->End();
+            REQUIRE(ComputeResult.Executable && !R.DiscardAsyncComputeCommandList(ComputeResult.Handle));
         }
         auto* Cmd = R.AcquireCommandList(0, 0);
         REQUIRE(Cmd);
         Cmd->Begin();
-        Cmd->End();
-        const auto H = Cmd->GetHandle();
+        const auto CmdResult = Cmd->End();
+        const auto H = CmdResult.Handle;
         REQUIRE(!R.DiscardAsyncComputeCommandList(H));
         const std::array Duplicate{H, H};
         REQUIRE(!SubmitGraphics(R, 0, Duplicate));
-        REQUIRE(Cmd->IsExecutable() && R.GetCurrentFrameEpoch() == 0);
+        REQUIRE(Cmd->GetRecordingResult().Executable && R.GetCurrentFrameEpoch() == 0);
         REQUIRE(SubmitGraphics(R, 0, {&H, 1}));
         const bool ClosedGraphics = R.AcquireCommandList(0, 0) != nullptr;
         const bool ClosedCompute = R.AcquireCommandList(0, 0, ERHIQueueType::AsyncCompute) != nullptr;
@@ -94,9 +96,9 @@ struct FProbes
         auto* Fresh = R.AcquireCommandList(0, 0);
         REQUIRE(Fresh);
         Fresh->Begin();
-        Fresh->End();
+        const auto FreshResult = Fresh->End();
         REQUIRE(!SubmitGraphics(R, 0, {&H, 1}));
-        const auto NewH = Fresh->GetHandle();
+        const auto NewH = FreshResult.Handle;
         REQUIRE(NewH != H && SubmitGraphics(R, 0, {&NewH, 1}));
         return R.WaitIdle();
     }
@@ -114,7 +116,7 @@ struct FProbes
         Cmd->FillBuffer(Original, 0, KBuffer.SizeBytes, 17);
         REQUIRE(R.BeginFrameSlot(1));
         R.DestroyBuffer(Original);
-        Cmd->End();
+        const auto CmdResult = Cmd->End();
         const auto AfterDestroy = Snapshot(R);
         const auto Replacement = R.CreateBuffer(KBuffer);
         REQUIRE(Replacement.IsValid() && Replacement != Original);
@@ -123,17 +125,17 @@ struct FProbes
         REQUIRE(R.BeginFrameSlot(1));
         const auto Twice = Snapshot(R);
         std::printf("recorded pending=%zu once=%zu twice=%zu executable=%d sameIndex=%d\n",
-            Backlog(AfterDestroy), Backlog(Once), Backlog(Twice), Cmd->IsExecutable(),
+            Backlog(AfterDestroy), Backlog(Once), Backlog(Twice), CmdResult.Executable,
             Original.Index == Replacement.Index);
-        Expect(!Cmd->IsExecutable() || Backlog(Twice) > 0, "recorded-resource-retained-or-invalidated");
+        Expect(!Cmd->GetRecordingResult().Executable || Backlog(Twice) > 0, "recorded-resource-retained-or-invalidated");
         REQUIRE(R.BeginFrameSlot(0));
         auto* Stale = R.AcquireCommandList(0, 0);
         REQUIRE(Stale);
         Stale->Begin();
         Stale->FillBuffer(Original, 0, 4, 1);
-        Stale->End();
-        REQUIRE(!Stale->IsExecutable() && Stale->GetRecordingError() != ERHIRecordingError::None);
-        const auto Bad = Stale->GetHandle();
+        const auto StaleResult = Stale->End();
+        REQUIRE(!StaleResult.Executable && StaleResult.Error != ERHIRecordingError::None);
+        const auto Bad = StaleResult.Handle;
         REQUIRE(!SubmitGraphics(R, 0, {&Bad, 1}));
         R.DestroyBuffer(Original);
         REQUIRE(Snapshot(R).LiveBufferCount == 1);
@@ -153,9 +155,9 @@ struct FProbes
         Cmd->BufferBarrier(Src, ERHIBufferState::TransferDst, ERHIBufferState::TransferSrc);
         Cmd->CopyBuffer(Src, Dst, KBuffer.SizeBytes);
         Cmd->BufferBarrier(Dst, ERHIBufferState::TransferDst, ERHIBufferState::TransferSrc);
-        Cmd->End();
-        REQUIRE(Cmd->IsExecutable() && R.BeginFrameSlot(1));
-        const auto Handle = Cmd->GetHandle();
+        const auto CmdResult = Cmd->End();
+        REQUIRE(CmdResult.Executable && R.BeginFrameSlot(1));
+        const auto Handle = CmdResult.Handle;
         R.DestroyBuffer(Src);
         REQUIRE(R.BeginFrameSlot(1) && R.BeginFrameSlot(1));
         // Never submit if the guard reports that the recorded resource was reclaimed.
@@ -186,8 +188,8 @@ struct FProbes
         };
         FRHIComputePipelineDesc Desc{};
         Desc.ComputeShader = FRHIShaderBytecode::FromSpirV(Shader);
-        Desc.UniformBindingCount = Desc.SampledTextureBindingCount = 1;
-        Desc.StorageBufferBindingCount = Desc.StorageImageBindingCount = 1;
+        Desc.Layout.UniformBindingCount = Desc.Layout.SampledTextureBindingCount = 1;
+        Desc.Layout.StorageBufferBindingCount = Desc.Layout.StorageImageBindingCount = 1;
         FRHITextureDesc Image{};
         Image.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Storage | ERHITextureUsage::Sampled;
         auto Placed = KBuffer;
@@ -211,15 +213,15 @@ struct FProbes
             Cmd->BindStorageBuffer(0, Buffer);
             Cmd->BindSampledTexture(0, Texture);
             Cmd->BindStorageTexture(0, Texture);
-            REQUIRE(Cmd->GetRecordingError() == ERHIRecordingError::None);
+            REQUIRE(Cmd->GetRecordingResult().Error == ERHIRecordingError::None);
             // Exercise pending bindings without dispatching work that reads uninitialized data.
             if (Fail) { Cmd->BindStorageBuffer(KMaxStorageBufferBindings, Buffer); }
-            Cmd->End();
-            REQUIRE(Cmd->IsExecutable() == !Fail);
+            const auto CmdResult = Cmd->End();
+            REQUIRE(CmdResult.Executable == !Fail);
             if (!Fail)
             {
-                std::uint64_t Epoch = 0;
-                REQUIRE(R.SubmitAsyncCompute(Cmd->GetHandle(), Epoch));
+                FRHIQueuePoint Point{};
+                REQUIRE(R.SubmitAsyncCompute(CmdResult.Handle, Point));
             }
             R.DestroyAliasingHeap(Heap);
             R.DestroyAliasingHeap(ImageHeap);
@@ -238,8 +240,8 @@ struct FProbes
         constexpr unsigned Frames = 192;
         constexpr unsigned PerFrame = 16;
         const auto First = R.GetCurrentFrameEpoch();
-        const auto Uploads = R.GetBlockingUploadCount();
-        const auto Reads = R.GetReadbackCount();
+        const auto Uploads = R.GetCounters().BlockingUploads;
+        const auto Reads = R.GetCounters().Readbacks;
         std::size_t HighWater = 0;
         std::size_t Reuses = 0;
         std::size_t InFlight = 0;
@@ -261,9 +263,9 @@ struct FProbes
                 Cmd->FillBuffer(B, 0, KBuffer.SizeBytes, I + 1);
             }
             Cmd->BufferBarrier(Buffers.front(), ERHIBufferState::TransferDst, ERHIBufferState::TransferSrc);
-            Cmd->End();
-            REQUIRE(Cmd->IsExecutable());
-            const auto Handle = Cmd->GetHandle();
+            const auto CmdResult = Cmd->End();
+            REQUIRE(CmdResult.Executable);
+            const auto Handle = CmdResult.Handle;
             REQUIRE(SubmitGraphics(R, Slot, {&Handle, 1}));
             REQUIRE(R.GetCurrentFrameEpoch() == First + I + 1);
             InFlight += !R.IsSlotComplete((Slot + KSlots - 1) % KSlots);
@@ -285,11 +287,11 @@ struct FProbes
         std::printf("frames=%u buffers=%u reused=%zu crossSlotOutstanding=%zu pendingPeak=%zu idlePending=%zu "
                     "drained=%zu blockingUploads=%llu readbacks=%llu elapsedMs=%.3f\n",
             Frames, Frames * PerFrame, Reuses, InFlight, HighWater, Backlog(Idle), Backlog(Snapshot(R)),
-            static_cast<unsigned long long>(R.GetBlockingUploadCount() - Uploads),
-            static_cast<unsigned long long>(R.GetReadbackCount() - Reads),
+            static_cast<unsigned long long>(R.GetCounters().BlockingUploads - Uploads),
+            static_cast<unsigned long long>(R.GetCounters().Readbacks - Reads),
             std::chrono::duration<double, std::milli>(FTimer::now() - Start).count());
         REQUIRE(R.GetCompletedFrameEpoch() == First + Frames && !Backlog(Idle));
-        REQUIRE(R.GetBlockingUploadCount() == Uploads && !Backlog(Snapshot(R)));
+        REQUIRE(R.GetCounters().BlockingUploads == Uploads && !Backlog(Snapshot(R)));
         return true;
     }
 
@@ -304,8 +306,8 @@ struct FProbes
         Cmd->Begin();
         Cmd->FillBuffer(Marker, 0, KBuffer.SizeBytes, 39);
         Cmd->BufferBarrier(Marker, ERHIBufferState::TransferDst, ERHIBufferState::TransferSrc);
-        Cmd->End();
-        const auto Frame = Cmd->GetHandle();
+        const auto CmdResult = Cmd->End();
+        const auto Frame = CmdResult.Handle;
         REQUIRE(SubmitGraphics(R, 0, {&Frame, 1}));
         std::array<std::uint32_t, 64> Words{};
         REQUIRE(R.ReadbackBuffer(Marker, std::as_writable_bytes(std::span(Words))) && Words[0] == 39);
@@ -317,19 +319,154 @@ struct FProbes
             REQUIRE(Standalone && Work.IsValid());
             Standalone->Begin();
             Standalone->FillBuffer(Work, 0, KBuffer.SizeBytes, I);
-            Standalone->End();
-            std::uint64_t Epoch = 0;
-            REQUIRE(R.SubmitAsyncCompute(Standalone->GetHandle(), Epoch));
+            const auto StandaloneResult = Standalone->End();
+            FRHIQueuePoint Point{};
+            REQUIRE(R.SubmitAsyncCompute(StandaloneResult.Handle, Point));
             R.DestroyBuffer(Work);
             const auto Deadline = FTimer::now() + std::chrono::seconds(5);
-            while (!R.IsAsyncComputeComplete(Epoch))
+            while (!R.IsQueuePointComplete(Point))
             {
                 REQUIRE(R.GetDeviceFault() == ERHIDeviceFault::None && FTimer::now() < Deadline);
             }
-            REQUIRE(!Backlog(Snapshot(R)));
+            // A timeline signal can precede its fence. Acquisition drives server-side
+            // reclamation without relying on an additional graphics submission.
+            do
+            {
+                auto* Next = R.AcquireAsyncComputeCommandList();
+                REQUIRE(Next);
+                Next->Begin();
+                const auto Cancel = Next->End();
+                REQUIRE(Cancel.Executable && R.DiscardAsyncComputeCommandList(Cancel.Handle));
+                REQUIRE(FTimer::now() < Deadline);
+            }
+            while (Backlog(Snapshot(R)));
         }
         std::printf("asyncOnly rounds=32 pending=%zu\n", Backlog(Snapshot(R)));
         return true;
+    }
+
+    bool CheckLiveProgress(IRHI& R, FTaskSystem& Tasks, unsigned Workers, unsigned Mode, ERHIQueueType& NativeQueue)
+    {
+        // After this submission no further device action is needed for observation.
+        REQUIRE(R.BeginFrameSlot(0));
+        const auto One = R.SubmitBatches(0, {});
+        REQUIRE(One && One.Frame.IsValid());
+        const auto Deadline = FTimer::now() + std::chrono::seconds(5);
+        while (!R.IsSlotComplete(0) || !R.IsFrameEpochComplete(One.Frame))
+            REQUIRE(R.GetDeviceFault() == ERHIDeviceFault::None && FTimer::now() < Deadline);
+
+        // Publish immutable point pairs. Keep readers running until submissions finish.
+        // Count samples after wrap while more submissions remain. Every eight
+        // rounds, all readers must observe that generation before the driver continues.
+        constexpr unsigned Iterations = 128;
+        constexpr unsigned MaxReaders = 4;
+        const unsigned Readers = (std::min)(MaxReaders, Workers);
+        REQUIRE(Readers);
+        std::array<FRHIFramePoint, Iterations + 1> Frames{One.Frame};
+        std::array<FRHIQueuePoint, Iterations + 1> Points{};
+        std::array<std::atomic<unsigned>, MaxReaders> Seen{};
+        std::atomic<unsigned> Published{0}, Overlap{0};
+        std::atomic<bool> Failed{false}, Stop{false};
+        const auto Probe = Tasks.ParallelFor("RHI.Completion", Readers, 1, [&](FTaskBuilder&)
+        {
+            return [&](std::size_t First, std::size_t End)
+            {
+                for (auto I = First; I < End; ++I)
+                {
+                    auto Previous = One.Frame.Epoch;
+                    while (!Stop.load(std::memory_order_acquire))
+                    {
+                        const auto Index = Published.load(std::memory_order_acquire);
+                        (void)R.IsSlotComplete(0);
+                        const auto Now = R.GetCompletedFramePoint();
+                        if (Now.DeviceId != One.Frame.DeviceId || Now.Epoch < Previous
+                            || Now.Epoch > R.GetCurrentFrameEpoch() || !R.IsFrameEpochComplete(One.Frame)
+                            || R.IsFrameEpochComplete({Now.DeviceId, One.Frame.Epoch + Iterations + 1})
+                            || (Now.Epoch >= Frames[Index].Epoch && !R.IsFrameEpochComplete(Frames[Index])))
+                            Failed.store(true, std::memory_order_relaxed);
+                        Previous = Now.Epoch;
+                        if (Index)
+                        {
+                            const auto Point = Points[Index];
+                            if ((R.IsQueuePointComplete(Point) && !R.IsQueuePointComplete(Point))
+                                || R.IsQueuePointComplete({Point.Queue, Point.Value, Point.DeviceId + 1})
+                                || R.IsQueuePointComplete({Point.Queue, UINT64_MAX, Point.DeviceId}))
+                                Failed.store(true, std::memory_order_relaxed);
+                            if (Index > 8 && Index < Iterations)
+                                Overlap.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        Seen[I].store(Index + 1, std::memory_order_release);
+                    }
+                }
+            };
+        });
+        REQUIRE(Probe.IsValid());
+        const auto Drive = [&]()
+        {
+            const auto Until = FTimer::now() + std::chrono::seconds(10);
+            const auto WaitForReaders = [&](unsigned Index)
+            {
+                for (unsigned I = 0; I < Readers; ++I)
+                    while (Seen[I].load(std::memory_order_acquire) <= Index)
+                    {
+                        REQUIRE(!Failed.load() && FTimer::now() < Until);
+                        std::this_thread::yield();
+                    }
+                return true;
+            };
+            REQUIRE(WaitForReaders(0));
+            for (unsigned N = 1; N <= Iterations; ++N)
+            {
+                REQUIRE(R.BeginFrameSlot(0));
+                auto* List = R.AcquireAsyncComputeCommandList();
+                REQUIRE(List);
+                List->Begin();
+                const auto Recorded = List->End();
+                REQUIRE(Recorded.Executable);
+                while (!R.SubmitAsyncCompute(Recorded.Handle, Points[N]))
+                {
+                    REQUIRE(R.GetDeviceFault() == ERHIDeviceFault::None && FTimer::now() < Until);
+                    std::this_thread::yield();
+                }
+                const auto Frame = R.SubmitBatches(0, {});
+                REQUIRE(Frame && Frame.Frame.Epoch == One.Frame.Epoch + N && Points[N].IsValid());
+                Frames[N] = Frame.Frame;
+                Published.store(N, std::memory_order_release);
+                if (N % 8 == 0) REQUIRE(WaitForReaders(N));
+            }
+            return true;
+        };
+        bool Driven = false;
+        try { Driven = Drive(); }
+        catch (...) { Failed.store(true); }
+        Stop.store(true, std::memory_order_release);
+        Tasks.Wait(Probe);
+        REQUIRE(Driven && !Failed.load() && Overlap.load() > 0);
+        const auto Until = FTimer::now() + std::chrono::seconds(5);
+        while (!R.IsFrameEpochComplete(Frames.back()) || !R.IsQueuePointComplete(Points.back()))
+            REQUIRE(R.GetDeviceFault() == ERHIDeviceFault::None && FTimer::now() < Until);
+        if (Mode == 0)
+        {
+            NativeQueue = Points[1].Queue;
+            if (R.GetCapabilities().bSupportsAsyncComputeBatches)
+                REQUIRE(NativeQueue == ERHIQueueType::AsyncCompute);
+        }
+        if (Mode == 3 && NativeQueue != ERHIQueueType::AsyncCompute)
+            std::puts("completion mode=3 skipped dedicated-queue assertion: device has only the shared queue");
+        const auto Expected = Mode == 2 ? ERHIQueueType::Graphics : NativeQueue;
+        for (unsigned N = 1; N <= Iterations; ++N)
+            REQUIRE(Points[N].Queue == Expected && R.IsFrameEpochComplete(Frames[N]) && R.IsQueuePointComplete(Points[N]));
+        REQUIRE(R.IsSlotComplete(0));
+        constexpr unsigned Count = 100000;
+        const auto Start = FTimer::now();
+        for (unsigned I = 0; I < Count; ++I)
+            REQUIRE(R.IsSlotComplete(0) && R.IsFrameEpochComplete(Frames.back()));
+        const auto Elapsed = std::chrono::duration<double, std::nano>(FTimer::now() - Start).count();
+        std::printf("completion mode=%u timeline=%d queue=%u submissions=%u readers=%u "
+            "overlappingAfterWrap=%u cachedPairs=%u nsPerPair=%.2f\n",
+            Mode, R.GetCapabilities().bSupportsAsyncComputeBatches, static_cast<unsigned>(Points.back().Queue),
+            Iterations, Readers, Overlap.load(), Count, Elapsed / Count);
+        return R.WaitIdle() && R.GetDeviceFault() == ERHIDeviceFault::None;
     }
 
     bool CheckAsyncPool(IRHI& R)
@@ -343,31 +480,31 @@ struct FProbes
             auto* Held = R.AcquireAsyncComputeCommandList();
             REQUIRE(First && Held && First != Held);
             First->Begin();
-            First->End();
+            const auto FirstResult = First->End();
             Held->Begin();
-            Held->End();
-            const auto A = First->GetHandle();
-            const auto B = Held->GetHandle();
-            std::uint64_t Epoch = 0;
-            REQUIRE(R.SubmitAsyncCompute(A, Epoch) && Epoch > 0);
+            const auto HeldResult = Held->End();
+            const auto A = FirstResult.Handle;
+            const auto B = HeldResult.Handle;
+            FRHIQueuePoint Point{};
+            REQUIRE(R.SubmitAsyncCompute(A, Point) && Point.IsValid());
             REQUIRE(!R.DiscardAsyncComputeCommandList(A));
-            REQUIRE(R.WaitIdle() && R.IsAsyncComputeComplete(Epoch));
+            REQUIRE(R.WaitIdle() && R.IsQueuePointComplete(Point));
             REQUIRE(!R.DiscardAsyncComputeCommandList(A));
             auto* Third = R.AcquireAsyncComputeCommandList();
             REQUIRE(Third);
             Third->Begin();
-            Third->End();
-            const auto C = Third->GetHandle();
+            const auto ThirdResult = Third->End();
+            const auto C = ThirdResult.Handle;
             Recycled += C.Index == A.Index;
             REQUIRE(C != A);
-            if (!I) { REQUIRE(!R.SubmitAsyncCompute(A, Epoch) && !Epoch); }
+            if (!I) { REQUIRE(!R.SubmitAsyncCompute(A, Point) && !Point.IsValid()); }
             // Use saved value handles, never stale command-list pointers.
-            if (!R.SubmitAsyncCompute(B, Epoch))
+            if (!R.SubmitAsyncCompute(B, Point))
             {
-                REQUIRE(Epoch == 0 && R.GetDeviceFault() == ERHIDeviceFault::None);
+                REQUIRE(!Point.IsValid() && R.GetDeviceFault() == ERHIDeviceFault::None);
                 ++Lost;
             }
-            REQUIRE(R.SubmitAsyncCompute(C, Epoch) && R.WaitIdle());
+            REQUIRE(R.SubmitAsyncCompute(C, Point) && R.WaitIdle());
         }
         std::printf("standalone rounds=%d heldLost=%u poolReuses=%u\n", Rounds, Lost, Recycled);
         Expect(Lost == 0, "unsubmitted-standalone-preserved");
@@ -385,34 +522,34 @@ struct FProbes
             const auto B = R.CreateBuffer(KBuffer);
             auto* Cmd = R.AcquireAsyncComputeCommandList();
             REQUIRE(B.IsValid() && Cmd);
-            const auto H = Cmd->GetHandle();
+            const auto H = Cmd->GetRecordingResult().Handle;
             Cmd->Begin();
             Cmd->FillBuffer(B, 0, KBuffer.SizeBytes, 11);
             if (EndFirst)
             {
-                Cmd->End();
-                REQUIRE(Cmd->IsExecutable());
+                const auto CmdResult = Cmd->End();
+                REQUIRE(CmdResult.Executable);
             }
             R.DestroyBuffer(B);
             REQUIRE(R.WaitIdle() && Backlog(Snapshot(R)) == 1);
             REQUIRE(R.DiscardAsyncComputeCommandList(H));
             REQUIRE(!Backlog(Snapshot(R)) && !R.DiscardAsyncComputeCommandList(H));
-            std::uint64_t Epoch = 0;
-            REQUIRE(!R.SubmitAsyncCompute(H, Epoch) && !Epoch);
+            FRHIQueuePoint Point{};
+            REQUIRE(!R.SubmitAsyncCompute(H, Point) && !Point.IsValid());
         }
 
         // A discarded failure must not be returned to the free list a second time
         // when the next acquisition observes the pending failed-recording scan.
         auto* Failed = R.AcquireAsyncComputeCommandList();
         REQUIRE(Failed);
-        const auto FailedHandle = Failed->GetHandle();
-        Failed->End();
-        REQUIRE(!Failed->IsExecutable() && R.DiscardAsyncComputeCommandList(FailedHandle));
+        const auto FailedHandle = Failed->GetRecordingResult().Handle;
+        const auto FailedResult = Failed->End();
+        REQUIRE(!FailedResult.Executable && R.DiscardAsyncComputeCommandList(FailedHandle));
         auto* Held = R.AcquireAsyncComputeCommandList();
         REQUIRE(Held);
         Held->Begin();
-        Held->End();
-        const auto HeldHandle = Held->GetHandle();
+        const auto HeldResult = Held->End();
+        const auto HeldHandle = HeldResult.Handle;
         REQUIRE(HeldHandle != FailedHandle && !R.DiscardAsyncComputeCommandList(FailedHandle));
 
         constexpr unsigned Rounds = 4097;
@@ -422,22 +559,22 @@ struct FProbes
         {
             auto* List = R.AcquireAsyncComputeCommandList();
             REQUIRE(List && List != Held);
-            const auto Handle = List->GetHandle();
+            const auto Handle = List->GetRecordingResult().Handle;
             REQUIRE(Handle != Previous && !R.DiscardAsyncComputeCommandList(Previous));
             // Alternate between an untouched list, open recording and executable list.
             if (I % 3 != 0) { List->Begin(); }
             if (I % 3 == 2)
             {
-                List->End();
-                REQUIRE(List->IsExecutable());
+                const auto ListResult = List->End();
+                REQUIRE(ListResult.Executable);
             }
             REQUIRE(R.DiscardAsyncComputeCommandList(Handle) && !R.DiscardAsyncComputeCommandList(Handle));
             Previous = Handle;
         }
         std::printf("discard rounds=%u elapsedMs=%.3f\n", Rounds,
             std::chrono::duration<double, std::milli>(FTimer::now() - Start).count());
-        std::uint64_t Epoch = 0;
-        REQUIRE(R.SubmitAsyncCompute(HeldHandle, Epoch) && Epoch);
+        FRHIQueuePoint Point{};
+        REQUIRE(R.SubmitAsyncCompute(HeldHandle, Point) && Point.IsValid());
         return R.WaitIdle() && !Backlog(Snapshot(R));
     }
 
@@ -452,8 +589,8 @@ struct FProbes
         {
             auto* Cmd = R.AcquireAsyncComputeCommandList();
             if (!Cmd) { break; }
-            Cmd->End();
-            REQUIRE(!Cmd->IsExecutable() && Cmd->GetRecordingError() == ERHIRecordingError::InvalidState);
+            const auto CmdResult = Cmd->End();
+            REQUIRE(!CmdResult.Executable && CmdResult.Error == ERHIRecordingError::InvalidState);
         }
         REQUIRE(R.WaitIdle());
         auto* Fresh = R.AcquireAsyncComputeCommandList();
@@ -463,16 +600,16 @@ struct FProbes
         if (Fresh)
         {
             Fresh->Begin();
-            Fresh->End();
-            std::uint64_t Epoch = 0;
-            REQUIRE(R.SubmitAsyncCompute(Fresh->GetHandle(), Epoch) && R.WaitIdle());
+            const auto FreshResult = Fresh->End();
+            FRHIQueuePoint Point{};
+            REQUIRE(R.SubmitAsyncCompute(FreshResult.Handle, Point) && R.WaitIdle());
         }
         return true;
     }
 
     bool CheckTextureSupport(IRHI& R, FRHIAliasingHeapHandle Heap)
     {
-        const auto Errors = R.GetValidationErrorCount();
+        const auto Errors = R.GetCounters().ValidationErrors;
         const auto Before = Snapshot(R);
         const auto Reject = [&](const FRHITextureDesc& D)
         {
@@ -533,7 +670,7 @@ struct FProbes
         D.Format = ERHIFormat::R8G8B8A8_SRGB;
         D.Usage = ERHITextureUsage::Sampled | ERHITextureUsage::Storage;
         REQUIRE(Check(D, false)); // Combined usage support is device-dependent.
-        REQUIRE(R.GetValidationErrorCount() == Errors);
+        REQUIRE(R.GetCounters().ValidationErrors == Errors);
         return true;
     }
 
@@ -654,6 +791,65 @@ struct FProbes
         return true;
     }
 
+    bool CheckHostWriteBatches(IRHI& R)
+    {
+        // Fixed total payload. Measure only host transfers. The readback and all
+        // GPU synchronization used to verify their contents are outside samples.
+        constexpr std::size_t Bytes = 4096;
+        const auto Host = R.CreateBuffer({Bytes, ERHIBufferUsage::TransferSrc, ERHIMemoryUsage::CpuToGpu});
+        REQUIRE(Host.IsValid());
+        std::array<std::byte, Bytes> Input{}, Actual{};
+        for (std::size_t I = 0; I < Bytes; ++I) Input[I] = static_cast<std::byte>((I % 251) + 1);
+        const auto Before = R.GetCounters().BlockingUploads;
+        const auto Epoch = R.GetCurrentFrameEpoch();
+        for (const auto Count : {0u, 1u, 16u, 256u})
+        {
+            std::vector<FRHIHostBufferWrite> Writes;
+            for (unsigned I = 0; I < Count; ++I)
+            {
+                const auto Offset = I * (Bytes / Count);
+                Writes.push_back({Host, std::span(Input).subspan(Offset, Bytes / Count), Offset});
+            }
+            for (const bool Batched : {false, true})
+            {
+                Actual.fill(std::byte{});
+                REQUIRE(R.WriteHostBuffer(Host, Actual));
+                std::array<double, 100> Samples{};
+                for (auto& Sample : Samples)
+                {
+                    const auto Start = FTimer::now();
+                    if (Batched)
+                    {
+                        REQUIRE(R.WriteHostBuffers(Writes));
+                    }
+                    else
+                    {
+                        for (const auto& Write : Writes)
+                            REQUIRE(R.WriteHostBuffer(Write.Buffer, Write.Data, Write.Offset));
+                    }
+                    Sample = std::chrono::duration<double, std::micro>(FTimer::now() - Start).count();
+                }
+                std::sort(Samples.begin(), Samples.end());
+                std::printf("hostWrites=%u batched=%d bytes=%u samples=100 us p50=%.3f p95=%.3f p99=%.3f\n",
+                    Count, Batched, Count ? static_cast<unsigned>(Bytes) : 0u, Samples[49], Samples[94], Samples[98]);
+                REQUIRE(R.ReadbackBuffer(Host, Actual));
+                REQUIRE(Count ? Actual == Input : std::ranges::all_of(Actual, [](auto B) { return B == std::byte{}; }));
+            }
+        }
+        // Ordered overlapping writes. An invalid third item must preserve the
+        // successful prefix and stop the fourth item from clobbering it.
+        const auto Data = std::span(Input);
+        const std::array<FRHIHostBufferWrite, 4> Broken{{
+            {Host, Data.subspan(4, 4), 0}, {Host, Data.subspan(8, 2), 1},
+            {Host, Data.first(1), Bytes}, {Host, Data.first(4), 0}}};
+        REQUIRE(!R.WriteHostBuffers(Broken) && R.ReadbackBuffer(Host, Actual));
+        REQUIRE(Actual[0] == Input[4] && Actual[1] == Input[8]
+            && Actual[2] == Input[9] && Actual[3] == Input[7]);
+        REQUIRE(R.GetCounters().BlockingUploads == Before && R.GetCurrentFrameEpoch() == Epoch);
+        R.DestroyBuffer(Host);
+        return true;
+    }
+
     bool CheckTransfers(IRHI& R)
     {
         constexpr unsigned Samples = 32;
@@ -666,7 +862,7 @@ struct FProbes
         FRHITextureDesc Desc{};
         Desc.Width = Desc.Height = 8;
         Desc.Usage = ERHITextureUsage::TransferDst | ERHITextureUsage::Sampled;
-        const auto Before = R.GetBlockingUploadCount();
+        const auto Before = R.GetCounters().BlockingUploads;
         auto Wrong = KBuffer;
         Wrong.Usage = ERHIBufferUsage::Storage;
         const auto NoTransfer = R.CreateBuffer(Wrong);
@@ -675,7 +871,7 @@ struct FProbes
         REQUIRE(!R.WriteHostBuffer(Mapped, {}, UINT64_MAX));
         REQUIRE(!R.WriteHostBuffer(NoTransfer, Bytes) && !R.ReadbackBuffer(NoTransfer, Bytes));
         R.DestroyBuffer(NoTransfer);
-        REQUIRE(R.GetBlockingUploadCount() == Before);
+        REQUIRE(R.GetCounters().BlockingUploads == Before);
         if (R.GetCapabilities().bBindless)
         {
             const auto Tex = R.CreateTexture(Desc);
@@ -697,16 +893,16 @@ struct FProbes
             REQUIRE(R.WaitIdle() && !Backlog(Snapshot(R)));
         }
         for (unsigned I = 0; I < Samples; ++I) { REQUIRE(R.WriteHostBuffer(Mapped, Bytes)); }
-        const auto AfterHost = R.GetBlockingUploadCount();
+        const auto AfterHost = R.GetCounters().BlockingUploads;
         for (unsigned I = 0; I < Samples; ++I) { REQUIRE(!R.WriteHostBuffer(GPU, Bytes)); }
-        const auto AfterGPU = R.GetBlockingUploadCount();
+        const auto AfterGPU = R.GetCounters().BlockingUploads;
         for (unsigned I = 0; I < Samples; ++I)
         {
             const auto Texture = R.CreateTexture(Desc);
             REQUIRE(Texture.IsValid() && R.UploadTextureBlocking(Texture, Bytes));
             R.DestroyTexture(Texture);
         }
-        const auto AfterTexture = R.GetBlockingUploadCount();
+        const auto AfterTexture = R.GetCounters().BlockingUploads;
         std::printf("upload samples=%u blockingMapped=%llu blockingGpuBuffer=%llu blockingTexture=%llu\n",
             Samples, static_cast<unsigned long long>(AfterHost - Before),
             static_cast<unsigned long long>(AfterGPU - AfterHost),
@@ -734,9 +930,9 @@ struct FProbes
             }
             REQUIRE(Lists[I]);
             Lists[I]->Begin();
-            Lists[I]->End();
-            REQUIRE(Lists[I]->IsExecutable());
-            Handles[I] = Lists[I]->GetHandle();
+            const auto ListsResult = Lists[I]->End();
+            REQUIRE(ListsResult.Executable);
+            Handles[I] = ListsResult.Handle;
         }
         return true;
     }
@@ -751,17 +947,17 @@ struct FProbes
         Scope->Begin();
         Scope->TransitionTexture(Target, ERHITextureState::Undefined, ERHITextureState::ColorAttachment);
         Scope->BeginRendering({{1, 1}, Colors});
-        REQUIRE(Scope->GetRecordingError() == ERHIRecordingError::None);
-        Scope->End();
-        REQUIRE(!Scope->IsExecutable() && Scope->GetRecordingError() == ERHIRecordingError::InvalidState);
+        REQUIRE(Scope->GetRecordingResult().Error == ERHIRecordingError::None);
+        const auto ScopeResult = Scope->End();
+        REQUIRE(!ScopeResult.Executable && ScopeResult.Error == ERHIRecordingError::InvalidState);
         R.DestroyTexture(Target);
         REQUIRE(R.BeginFrameSlot(1));
         auto* Compute = R.AcquireAsyncComputeCommandList();
         REQUIRE(Compute);
         Compute->Begin();
         Compute->SetViewport(0, 0, 1, 1);
-        Compute->End();
-        REQUIRE(!Compute->IsExecutable());
+        const auto ComputeResult = Compute->End();
+        REQUIRE(!ComputeResult.Executable);
         std::array<FRHIGpuInterval, 3> Results{};
         REQUIRE(!R.ReadGpuIntervals(KSlots, Results));
         if (R.GetMaxGpuIntervalsPerSlot() < 2) { return true; }
@@ -776,15 +972,15 @@ struct FProbes
         A->Begin();
         A->ResetGpuIntervals(2);
         Write(*A, 0);
-        A->End();
+        const auto AResult = A->End();
         B->Begin();
         Write(*B, 1);
-        B->End();
-        std::array Handles{A->GetHandle(), B->GetHandle()};
+        const auto BResult = B->End();
+        std::array Handles{AResult.Handle, BResult.Handle};
         REQUIRE(!SubmitGraphics(R, 1, {&Handles[0], 1}));
         REQUIRE(!SubmitGraphics(R, 1, {&Handles[1], 1}));
         REQUIRE(!SubmitGraphics(R, 1, std::array{Handles[1], Handles[0]}));
-        REQUIRE(A->IsExecutable() && B->IsExecutable());
+        REQUIRE(A->GetRecordingResult().Executable && B->GetRecordingResult().Executable);
         REQUIRE(SubmitGraphics(R, 1, Handles) && R.BeginFrameSlot(1));
         REQUIRE(R.ReadGpuIntervals(1, Results) == 2 && Results[0].bAvailable && Results[1].bAvailable);
         REQUIRE(Results[0].Nanoseconds >= 0 && Results[1].Nanoseconds >= 0);
@@ -798,8 +994,8 @@ struct FProbes
             if (Trial == 2) { Write(*Bad, UINT32_MAX); }
             if (Trial == 3) { Bad->WriteGpuTimestamp(0, ERHITimestampPoint::End); }
             if (Trial == 4) { Write(*Bad, 0); } // Discard a valid recording, too.
-            Bad->End();
-            REQUIRE(Bad->IsExecutable() == (Trial == 4));
+            const auto BadResult = Bad->End();
+            REQUIRE(BadResult.Executable == (Trial == 4));
             REQUIRE(R.BeginFrameSlot(1) && !R.ReadGpuIntervals(1, Results));
         }
         std::printf("GPU intervals ordered=2 discard=5 stale=0\n");
@@ -811,46 +1007,68 @@ struct FProbes
         using Queue = ERHIQueueType;
         using Buffer = ERHIBufferState;
         using Texture = ERHITextureState;
+        auto* Standalone = R.AcquireAsyncComputeCommandList();
+        REQUIRE(Standalone);
+        Standalone->Begin();
+        const auto Recorded = Standalone->End();
+        FRHIQueuePoint Direct{};
+        REQUIRE(Recorded.Executable && R.SubmitAsyncCompute(Recorded.Handle, Direct) && Direct.IsValid());
+        REQUIRE(R.BeginFrameSlot(0));
+        FRHISubmitBatch WaitDirect{};
+        WaitDirect.WaitFor = Direct;
+        if (R.GetCapabilities().bSupportsAsyncComputeBatches || Direct.Queue == Queue::Graphics)
+        {
+            REQUIRE(R.SubmitBatches(0, {&WaitDirect, 1}));
+        }
+        else
+        {
+            REQUIRE(!R.SubmitBatches(0, {&WaitDirect, 1}));
+        }
+        const auto Until = FTimer::now() + std::chrono::seconds(5);
+        while (!R.IsQueuePointComplete(Direct))
+            REQUIRE(R.GetDeviceFault() == ERHIDeviceFault::None && FTimer::now() < Until);
+        REQUIRE(!R.IsQueuePointComplete({}) && R.IsQueuePointComplete(Direct));
+
         FRHIQueuePoint First{};
         FRHISubmitBatch Seed{};
-        Seed.Signal = &First;
+        Seed.bExportPoint = true;
         REQUIRE(!First.IsValid() && R.BeginFrameSlot(0));
         const auto& Caps = R.GetCapabilities();
         std::printf("queue-points fine=%d async=%d\n", Caps.bFineGrainedBarriers, Caps.bSupportsAsyncComputeBatches);
         if (!Caps.bSupportsAsyncComputeBatches)
         {
-            REQUIRE(!R.SubmitBatches(0, {&Seed, 1}) && !First.IsValid());
-            Seed.Signal = nullptr;
-            Seed.WaitFor = {Queue::Graphics, 2, 1};
-            REQUIRE(!R.SubmitBatches(0, {&Seed, 1}));
+            REQUIRE(!R.SubmitBatches(0, {&Seed, 1}, {&First, 1}) && !First.IsValid());
+            Seed.bExportPoint = false;
+            Seed.WaitFor = {Queue::Graphics, 2, UINT64_MAX};
+            REQUIRE(!R.SubmitBatches(0, {&Seed, 1}, {&First, 1}));
             REQUIRE(R.SubmitBatches(0, {}) && R.BeginFrameSlot(0));
-            return !R.GetValidationErrorCount() && R.GetDeviceFault() == ERHIDeviceFault::None;
+            return !R.GetCounters().ValidationErrors && R.GetDeviceFault() == ERHIDeviceFault::None;
         }
-        REQUIRE(R.SubmitBatches(0, {&Seed, 1}) && First.IsValid() && First.Queue == Queue::Graphics);
+        REQUIRE(R.SubmitBatches(0, {&Seed, 1}, {&First, 1}) && First.IsValid() && First.Queue == Queue::Graphics);
         REQUIRE(R.BeginFrameSlot(1));
         const auto Attachment = R.CreateTexture({});
         auto* Invalid = R.AcquireCommandList(1, 0, Queue::AsyncCompute);
         REQUIRE(Attachment.IsValid() && Invalid);
         Invalid->Begin();
         Invalid->TransitionTexture(Attachment, Texture::Undefined, Texture::ColorAttachment);
-        Invalid->End();
-        REQUIRE(!Invalid->IsExecutable() && Invalid->GetRecordingError() == ERHIRecordingError::InvalidState);
+        const auto InvalidResult = Invalid->End();
+        REQUIRE(!InvalidResult.Executable && InvalidResult.Error == ERHIRecordingError::InvalidState);
         R.DestroyTexture(Attachment);
         REQUIRE(R.BeginFrameSlot(1));
         auto* Probe = R.AcquireCommandList(1, 0, Queue::AsyncCompute);
         REQUIRE(Probe);
         Probe->Begin();
-        Probe->End();
-        REQUIRE(Probe->IsExecutable());
-        const auto H = Probe->GetHandle();
+        const auto ProbeResult = Probe->End();
+        REQUIRE(ProbeResult.Executable);
+        const auto H = ProbeResult.Handle;
         auto Output = First;
         FRHISubmitBatch Batch{Queue::AsyncCompute, {&H, 1}};
-        Batch.Signal = &Output;
+        Batch.bExportPoint = true;
         const auto Before = R.GetCurrentFrameEpoch();
         auto Reject = [&](FRHIQueuePoint Point)
         {
             Batch.WaitFor = Point;
-            return !R.SubmitBatches(1, {&Batch, 1}) && Probe->IsExecutable()
+            return !R.SubmitBatches(1, {&Batch, 1}, {&Output, 1}) && Probe->GetRecordingResult().Executable
                 && R.GetCurrentFrameEpoch() == Before && Output.Value == First.Value
                 && Output.DeviceId == First.DeviceId && Output.Queue == First.Queue;
         };
@@ -869,9 +1087,9 @@ struct FProbes
         PreviousDevice = First;
         Batch.WaitFor = First;
         auto Duplicate = std::array{Seed, Batch};
-        Duplicate[0].Signal = &Output;
-        REQUIRE(!R.SubmitBatches(1, Duplicate) && Probe->IsExecutable() && Output.Value == First.Value);
-        REQUIRE(R.SubmitBatches(1, {&Batch, 1}) && Output.IsValid() && Output.Queue == Queue::AsyncCompute);
+        // A span shorter than the input must be rejected before consuming either list.
+        REQUIRE(!R.SubmitBatches(1, Duplicate, {&Output, 1}) && Probe->GetRecordingResult().Executable && Output.Value == First.Value);
+        REQUIRE(R.SubmitBatches(1, {&Batch, 1}, {&Output, 1}) && Output.IsValid() && Output.Queue == Queue::AsyncCompute);
 
         // Three separate submissions per round. No CPU handoff at the image or buffer edge.
         constexpr std::uint32_t Edge = 256, Rounds = 32;
@@ -916,13 +1134,13 @@ struct FProbes
                 G->BeginRendering(Info);
                 G->EndRendering();
             }
-            G->End();
-            const auto GH = G->GetHandle();
+            const auto GResult = G->End();
+            const auto GH = GResult.Handle;
             FRHIQueuePoint Written{};
             FRHISubmitBatch Write{Queue::Graphics, {&GH, 1}};
             Write.WaitFor = Last;
-            Write.Signal = &Written;
-            REQUIRE(R.SubmitBatches(0, {&Write, 1}) && Written.IsValid() && Written.Value > Last.Value);
+            Write.bExportPoint = true;
+            REQUIRE(R.SubmitBatches(0, {&Write, 1}, {&Written, 1}) && Written.IsValid() && Written.Value > Last.Value);
 
             REQUIRE(R.BeginFrameSlot(1));
             auto* C = R.AcquireCommandList(1, 0, Queue::AsyncCompute);
@@ -936,18 +1154,21 @@ struct FProbes
             else C->TransitionTexture(Image, Texture::TransferDst, Texture::TransferSrc);
             if (I) C->BufferBarrier(Tmp, Buffer::TransferSrc, Buffer::TransferDst);
             C->CopyTextureToBuffer(Image, Tmp);
-            C->End();
-            const auto CH = C->GetHandle();
-            FRHIQueuePoint Bridge{}, Copied{};
+            const auto CResult = C->End();
+            const auto CH = CResult.Handle;
+            std::array<FRHIQueuePoint, 2> Points{};
+            const auto& Bridge = Points[0];
+            const auto& Copied = Points[1];
             std::array<FRHISubmitBatch, 2> Copy{};
             Copy[1].Queue = Queue::AsyncCompute;
             Copy[1].CommandLists = {&CH, 1};
             Copy[1].WaitFor = Written;
-            Copy[1].Signal = &Copied;
+            Copy[1].bExportPoint = true;
             // Check both a local-only signal and an exported signal that subsume the older wait.
             if (I % 2) Copy[1].WaitBatchIndex = 0;
-            if (I % 4 == 3) Copy[0].Signal = &Bridge;
-            REQUIRE(R.SubmitBatches(1, std::span{Copy}.subspan(I % 2 ? 0 : 1)));
+            Copy[0].bExportPoint = I % 4 == 3;
+            const auto Offset = I % 2 ? 0 : 1;
+            REQUIRE(R.SubmitBatches(1, std::span{Copy}.subspan(Offset), std::span{Points}.subspan(Offset)));
             REQUIRE(Copied.IsValid() && Copied.Queue == Queue::AsyncCompute && Copied.DeviceId == Written.DeviceId);
             REQUIRE(Bridge.IsValid() == (I % 4 == 3));
             if (Bridge.IsValid()) REQUIRE(Bridge.Value > Written.Value);
@@ -958,14 +1179,16 @@ struct FProbes
             Read->Begin();
             Read->BufferBarrier(Tmp, Buffer::TransferDst, Buffer::TransferSrc);
             Read->CopyBuffer(Tmp, Dst, Bytes, 0, I * Bytes);
-            Read->End();
-            const auto RH = Read->GetHandle();
+            const auto ReadResult = Read->End();
+            const auto RH = ReadResult.Handle;
             FRHISubmitBatch Finish{Queue::Graphics, {&RH, 1}};
             Finish.WaitFor = Copied;
-            Finish.Signal = &Last;
-            REQUIRE(R.SubmitBatches(2, {&Finish, 1}) && Last.Queue == Queue::Graphics && Last.Value > Written.Value);
+            Finish.bExportPoint = true;
+            REQUIRE(R.SubmitBatches(2, {&Finish, 1}, {&Last, 1}) && Last.Queue == Queue::Graphics && Last.Value > Written.Value);
         }
         REQUIRE(R.GetCurrentFrameEpoch() == Epoch + 3 * Rounds && R.BeginFrameSlot(2));
+        REQUIRE(R.IsQueuePointComplete(First) && R.IsQueuePointComplete(Output)
+            && R.IsQueuePointComplete(Last));
         std::vector<std::uint32_t> Words(Edge * Edge);
         for (std::uint32_t I = 0; I < Rounds; ++I)
         {
@@ -978,7 +1201,7 @@ struct FProbes
         R.DestroyBuffer(Tmp);
         R.DestroyBuffer(Dst);
         R.DestroyTexture(Image);
-        return !R.GetValidationErrorCount() && R.GetDeviceFault() == ERHIDeviceFault::None;
+        return !R.GetCounters().ValidationErrors && R.GetDeviceFault() == ERHIDeviceFault::None;
     }
 
     bool CheckQueueRetirement(IRHI& R)
@@ -997,6 +1220,7 @@ struct FProbes
         std::vector<std::uint32_t> Data(Bytes / sizeof(std::uint32_t));
         const auto Start = FTimer::now();
         const auto InitialEpoch = R.GetCurrentFrameEpoch();
+        FRHIFramePoint Tail{};
         for (unsigned N = 0; N < Rounds; ++N)
         {
             // Independent compute, graphics, and mixed work. Reverse the mixed
@@ -1016,12 +1240,14 @@ struct FProbes
                     Cmd->Begin();
                     Cmd->FillBuffer(Results[Slot + I], 0, Bytes,
                         1u + N * 4u + static_cast<unsigned>(Slot) + I);
-                    Cmd->End();
-                    REQUIRE(Cmd->IsExecutable());
-                    Lists[I] = Cmd->GetHandle();
+                    const auto CmdResult = Cmd->End();
+                    REQUIRE(CmdResult.Executable);
+                    Lists[I] = CmdResult.Handle;
                     Batches[I] = {Q, {&Lists[I], 1}};
                 }
-                REQUIRE(R.SubmitBatches(Slot, std::span{Batches}.first(Count)));
+                const auto Submitted = R.SubmitBatches(Slot, std::span{Batches}.first(Count));
+                REQUIRE(Submitted && Submitted.Frame.IsValid());
+                Tail = Submitted.Frame;
             }
             const auto End = InitialEpoch + (N + 1) * KSlots;
             REQUIRE(R.GetCurrentFrameEpoch() == End);
@@ -1033,10 +1259,11 @@ struct FProbes
                 {
                     if (!R.IsSlotComplete(I)) { Through = End - KSlots + I; break; }
                 }
-                REQUIRE(R.GetCompletedFrameEpoch() == Through);
-                REQUIRE(Through == End || !R.IsFrameEpochComplete(Through + 1));
+                const auto Now = R.GetCompletedFramePoint();
+                REQUIRE(Now.DeviceId == Tail.DeviceId && Now.Epoch >= Through && Now.Epoch <= End);
+                REQUIRE(!R.IsFrameEpochComplete({Tail.DeviceId, End + 1}));
             }
-            REQUIRE(R.IsFrameEpochComplete(End));
+            REQUIRE(Tail.Epoch == End && R.IsFrameEpochComplete(Tail));
             for (unsigned I = 0; I < Results.size(); ++I)
             {
                 REQUIRE(R.ReadbackBuffer(Results[I], std::as_writable_bytes(std::span(Data))));
@@ -1047,35 +1274,39 @@ struct FProbes
         std::printf("independent-queues submits=%zu checkedBytes=%zu elapsed_ms=%.3f\n",
             KSlots * Rounds, Results.size() * Bytes * Rounds,
             std::chrono::duration<double, std::milli>(FTimer::now() - Start).count());
-        return R.WaitIdle() && !R.GetValidationErrorCount() && !Backlog(Snapshot(R));
+        return R.WaitIdle() && !R.GetCounters().ValidationErrors && !Backlog(Snapshot(R));
     }
 
-    bool CheckQueueModes(IRHI& R)
+    bool CheckQueueModes(IRHI& R, FTaskSystem& Tasks, unsigned Workers)
     {
         auto CVars = GetCVarRegistry();
         REQUIRE(CVars);
         auto* Legacy = CVars->Find("r.RHI.ForceLegacySync");
         auto* Disabled = CVars->Find("r.RHI.DisableAsyncCompute");
-        REQUIRE(Legacy && Disabled);
-        const auto OldLegacy = Legacy->GetInt(), OldDisabled = Disabled->GetInt();
+        auto* NoTimeline = CVars->Find("r.RHI.DisableTimelineSemaphore");
+        REQUIRE(Legacy && Disabled && NoTimeline);
+        const auto OldLegacy = Legacy->GetInt(), OldDisabled = Disabled->GetInt(), OldNoTimeline = NoTimeline->GetInt();
         FRHIQueuePoint Previous{};
-        for (unsigned Mode = 0; Mode < 3; ++Mode)
+        ERHIQueueType NativeQueue{};
+        // Native, legacy synchronization, shared queue, dedicated queue without timelines.
+        for (unsigned Mode = 0; Mode < 4; ++Mode)
         {
-            REQUIRE(!R.GetValidationErrorCount());
+            REQUIRE(!R.GetCounters().ValidationErrors);
             R.ShutdownDevice();
-            REQUIRE(Legacy->SetInt(Mode == 1) && Disabled->SetInt(Mode == 2));
+            REQUIRE(Legacy->SetInt(Mode == 1) && Disabled->SetInt(Mode == 2) && NoTimeline->SetInt(Mode == 3));
             REQUIRE(Initialize(R));
             if (Mode == 1) REQUIRE(!R.GetCapabilities().bFineGrainedBarriers);
-            if (Mode == 2) REQUIRE(!R.GetCapabilities().bSupportsAsyncComputeBatches);
+            if (Mode >= 2) REQUIRE(!R.GetCapabilities().bSupportsAsyncComputeBatches);
             REQUIRE(CheckQueuePoints(R, Previous));
             REQUIRE(CheckQueueRetirement(R));
+            REQUIRE(CheckLiveProgress(R, Tasks, Workers, Mode, NativeQueue));
         }
-        return Legacy->SetInt(OldLegacy) && Disabled->SetInt(OldDisabled);
+        return Legacy->SetInt(OldLegacy) && Disabled->SetInt(OldDisabled) && NoTimeline->SetInt(OldNoTimeline);
     }
 
     bool CheckPoolLimits(IRHI& R)
     {
-        REQUIRE(R.WaitIdle() && !R.GetValidationErrorCount());
+        REQUIRE(R.WaitIdle() && !R.GetCounters().ValidationErrors);
         R.ShutdownDevice();
         FRHIInitDesc Init{};
         Init.FramesInFlight = 16;
@@ -1091,21 +1322,21 @@ struct FProbes
         if (Compute)
         {
             Compute->Begin();
-            Compute->End();
-            REQUIRE(Compute->IsExecutable() && Compute->GetHandle() != Graphics->GetHandle());
+            const auto ComputeResult = Compute->End();
+            REQUIRE(ComputeResult.Executable && ComputeResult.Handle != Graphics->GetRecordingResult().Handle);
         }
         Graphics->Begin();
-        Graphics->End();
-        const auto Handle = Graphics->GetHandle();
+        const auto GraphicsResult = Graphics->End();
+        const auto Handle = GraphicsResult.Handle;
         REQUIRE(SubmitGraphics(R, 15, {&Handle, 1}) && R.BeginFrameSlot(15));
         REQUIRE(!SubmitGraphics(R, 15, {&Handle, 1}));
         std::printf("sparse slots=16 workers=4096 empty=128 empty_ms=%.3f\n", EmptyMs);
-        return R.WaitIdle() && !R.GetValidationErrorCount();
+        return R.WaitIdle() && !R.GetCounters().ValidationErrors;
     }
 
     bool CheckRestart(IRHI& R)
     {
-        REQUIRE(R.WaitIdle() && !R.GetValidationErrorCount());
+        REQUIRE(R.WaitIdle() && !R.GetCounters().ValidationErrors);
         R.ShutdownDevice();
         REQUIRE(Initialize(R));
         const auto Old = R.CreateBuffer(KBuffer);
@@ -1114,9 +1345,12 @@ struct FProbes
         FHandles Previous{}, Current{};
         const auto OldPlacement = R.GetBufferMemoryRequirements(KBuffer);
         REQUIRE(RecordForRestart(R, Previous));
+        const auto OldFrame = R.SubmitBatches(0, {});
+        FRHIQueuePoint OldPoint{};
+        REQUIRE(OldFrame && R.SubmitAsyncCompute(Previous[1], OldPoint));
         R.DestroyBuffer(Old);
         R.DestroyTexture(Tex);
-        REQUIRE(R.WaitIdle() && !R.GetValidationErrorCount());
+        REQUIRE(R.WaitIdle() && !R.GetCounters().ValidationErrors);
         R.ShutdownDevice();
         REQUIRE(Initialize(R));
         const auto Fresh = R.CreateBuffer(KBuffer);
@@ -1131,15 +1365,17 @@ struct FProbes
         REQUIRE(Previous[0] != Current[0] && Previous[1] != Current[1]);
         if (R.GetCapabilities().bSupportsAsyncComputeBatches) { REQUIRE(Previous[2] != Current[2]); }
         REQUIRE(!R.DiscardAsyncComputeCommandList(Previous[1]));
-        std::uint64_t Epoch = 0;
+        FRHIQueuePoint Point{};
         REQUIRE(!SubmitGraphics(R, 0, {&Previous[0], 1}));
-        REQUIRE(!R.SubmitAsyncCompute(Previous[1], Epoch) && !Epoch);
+        REQUIRE(!R.SubmitAsyncCompute(Previous[1], Point) && !Point.IsValid());
         if (R.GetCapabilities().bSupportsAsyncComputeBatches)
         {
-            REQUIRE(!R.SubmitAsyncCompute(Current[2], Epoch) && !Epoch);
+            REQUIRE(!R.SubmitAsyncCompute(Current[2], Point) && !Point.IsValid());
         }
         REQUIRE(SubmitGraphics(R, 0, {&Current[0], 1}));
-        REQUIRE(R.SubmitAsyncCompute(Current[1], Epoch) && Epoch);
+        REQUIRE(R.SubmitAsyncCompute(Current[1], Point) && Point.IsValid());
+        REQUIRE(R.WaitIdle() && R.IsQueuePointComplete(Point));
+        REQUIRE(!R.IsQueuePointComplete(OldPoint) && !R.IsFrameEpochComplete(OldFrame.Frame));
         std::printf("restart generations graphics=%u/%u standalone=%u/%u worker=%u/%u\n",
             Previous[0].Generation, Current[0].Generation, Previous[1].Generation, Current[1].Generation,
             Previous[2].Generation, Current[2].Generation);
@@ -1159,21 +1395,24 @@ class FRHILifetimeStress final : public FEngineBase
         if (!Initialize(R)) { std::printf("No headless Vulkan device\n"); return 77; }
         const auto Caps = R.GetCapabilities();
         std::printf("headless=%d API=%u asyncBatches=%d slots=%zu\n",
-            R.IsHeadless(), Caps.ApiVersion, Caps.bSupportsAsyncComputeBatches, R.GetFramesInFlight());
+            R.GetSwapchainInfo().Surface == ERHISurfaceStatus::Unsupported, Caps.ApiVersion, Caps.bSupportsAsyncComputeBatches, R.GetFramesInFlight());
         FProbes Test;
+        (void)TaskSystem().Advance(1);
         const bool Ok = Test.CheckAdmission(R) && Test.CheckRecordedLifetime(R) &&
             Test.CheckLateSubmit(R) && Test.CheckBindings(R) && Test.CheckFrameRing(R) &&
-            Test.CheckAliasing(R) && Test.CheckTransfers(R) && Test.CheckAsyncOnlyProgress(R) &&
+            Test.CheckAliasing(R) && Test.CheckTransfers(R) && Test.CheckHostWriteBatches(R) &&
+            Test.CheckAsyncOnlyProgress(R) &&
             Test.CheckAsyncPool(R) && Test.CheckDiscard(R) && Test.CheckFailedPool(R) &&
             Test.CheckIntervals(R);
-        const auto Errors = R.GetValidationErrorCount();
-        const auto Warnings = R.GetValidationWarningCount();
-        const bool Restarted = Ok && !Errors && Test.CheckRestart(R) && Test.CheckQueueModes(R) && Test.CheckPoolLimits(R);
+        const auto Errors = R.GetCounters().ValidationErrors;
+        const auto Warnings = R.GetCounters().ValidationWarnings;
+        const bool Restarted = Ok && !Errors && Test.CheckRestart(R) &&
+            Test.CheckQueueModes(R, TaskSystem(), WorkerPool().GetWorkerCount()) && Test.CheckPoolLimits(R);
         std::printf("validationErrors=%llu validationWarnings=%llu failures=%d completed=%d\n",
-            static_cast<unsigned long long>(Errors + (Restarted ? R.GetValidationErrorCount() : 0)),
-            static_cast<unsigned long long>(Warnings + (Restarted ? R.GetValidationWarningCount() : 0)),
+            static_cast<unsigned long long>(Errors + (Restarted ? R.GetCounters().ValidationErrors : 0)),
+            static_cast<unsigned long long>(Warnings + (Restarted ? R.GetCounters().ValidationWarnings : 0)),
             Test.Failures, Restarted);
-        return Restarted && !Test.Failures && !R.GetValidationErrorCount() ? 0 : 1;
+        return Restarted && !Test.Failures && !R.GetCounters().ValidationErrors ? 0 : 1;
     }
 };
 } // namespace

@@ -39,12 +39,14 @@ struct FPassBindings
 
 	template<typename TAccess, typename TNode, typename THandle>
 	[[nodiscard]] auto Resolve(const std::vector<TAccess>& Declared, const std::vector<TNode>& Nodes,
-		THandle Handle) const noexcept -> decltype(TNode::RHIHandle)
+		THandle Handle, decltype(TAccess::DesiredState) Expected = {}) const noexcept -> decltype(TNode::RHIHandle)
 	{
-		if (Handle.Generation == State.GraphId && Handle.Index < Nodes.size()
-			&& std::ranges::binary_search(Declared, Handle.Index, {}, &TAccess::ResourceIndex))
+		if (Handle.Generation == State.GraphId && Handle.Index < Nodes.size())
 		{
-			return Nodes[Handle.Index].RHIHandle;
+			const auto Entry = std::ranges::lower_bound(Declared, Handle.Index, {}, &TAccess::ResourceIndex);
+			if (Entry != Declared.end() && Entry->ResourceIndex == Handle.Index
+				&& (Expected == decltype(Expected){} || Entry->DesiredState == Expected))
+				return Nodes[Handle.Index].RHIHandle;
 		}
 		bInvalidBinding = true;
 		return {};
@@ -179,7 +181,19 @@ bool MergeAccess(std::vector<TRDGAccess<TState>>& Accesses, FRDGDeclaration& Las
 	if (Last.PassIndex == PassIndex)
 	{
 		auto& Prior = Accesses[Last.AccessIndex];
-		if (Prior.DesiredState != Desired) return false;
+		if (Prior.DesiredState != Desired)
+		{
+			// Both read usages have already passed independent format/usage validation.
+			// DepthReadOnly includes sampling and attachment reads in either declaration order.
+			if constexpr (std::is_same_v<TState, ERHITextureState>)
+			{
+				if (Prior.bIsWrite || bWrite
+					|| !((Prior.DesiredState == TState::DepthReadOnly && Desired == TState::ShaderRead)
+						|| (Prior.DesiredState == TState::ShaderRead && Desired == TState::DepthReadOnly))) return false;
+				Prior.DesiredState = TState::DepthReadOnly;
+			}
+			else return false;
+		}
 		Prior.bIsWrite |= bWrite;
 		Prior.bIsRead |= !bWrite;
 		return true;
@@ -717,7 +731,19 @@ const void* FGraphRecording::AllocObject(TUniqueFunction<Detail::FRDGObject()> C
 	{
 		auto Object = Construct();
 		if (!Data.bActive || Data.bBuildError) return nullptr;
-		if (Object) return Data.Objects.emplace_back(std::move(Object)).get();
+		if (Object)
+		{
+			const auto* Address = Data.Objects.emplace_back(std::move(Object)).get();
+			if (ObjectIndex) ObjectIndex->insert(Address);
+			else if (Data.Objects.size() > LinearLookupLimit)
+			{
+				auto Index = std::make_unique<std::unordered_set<const void*>>();
+				Index->reserve(Data.Objects.size() * 2);
+				for (const auto& Entry : Data.Objects) Index->insert(Entry.get());
+				ObjectIndex = std::move(Index);
+			}
+			return Address;
+		}
 	}
 	catch (...)
 	{
@@ -947,7 +973,7 @@ void FGraphCompiler::PublishAccesses(FRDGSlotState& State, std::span<const std::
 			{
 				Signal = std::make_shared<FRDGQueueSignal>();
 				Signal->Submission = State.Publication;
-				State.CompiledBatches[Batch].Signal = &Signal->Point;
+				State.CompiledBatches[Batch].bExportPoint = true;
 			}
 			if (Write)
 			{
@@ -1336,7 +1362,7 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 			auto& Entry = Buckets[{0, ResourceKey(Node.Desc)}].Take(State.Order);
 			if (!Entry.Handle.IsValid())
 			{
-				Entry.Handle = (RHI->*Create)(Node.Desc);
+				Entry.Handle = (RHI->ResourceAccess().*Create)(Node.Desc);
 				if (!Entry.Handle.IsValid()) return false;
 				++Creates;
 			}
@@ -1654,21 +1680,21 @@ FRHICommandListHandle RecordPass(IRHI& Rhi, FRDGSlotState& State, const FRDGPass
 		if (Pass.Interval != UINT32_MAX)
 			List->WriteGpuTimestamp(Pass.Interval, ERHITimestampPoint::End);
 		Open = false;
-		List->End();
+		const auto Result = List->End();
 		if (Bindings.bInvalidBinding) return Fail(ERHIRecordingError::InvalidArgument);
-		if (List->IsExecutable()) return List->GetHandle();
-		return Fail(List->GetRecordingError());
+		return Result.Executable ? Result.Handle : Fail(Result.Error);
 	}
 	catch (...)
 	{
 		// A failed callback must leave the list closed before this slot can be recycled.
 		if (Open)
 		{
-			try { List->End(); }
+			try { (void)List->End(); }
 			catch (...) {}
 		}
 	}
-	return Fail(List ? List->GetRecordingError() : ERHIRecordingError::BackendFailure);
+	const auto Error = List ? List->GetRecordingResult().Error : ERHIRecordingError::BackendFailure;
+	return Fail(Error == ERHIRecordingError::None ? ERHIRecordingError::BackendFailure : Error);
 }
 } // namespace
 
@@ -1696,6 +1722,18 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 	if (State.bBuildError) return false;
 	Stats.ExecutedPassCount = static_cast<std::uint32_t>(AlivePasses.size());
 	Stats.CulledPassCount   = Stats.DeclaredPassCount - Stats.ExecutedPassCount;
+
+	// The driver specializes only surviving raster passes. No pipeline creation
+	// or cache access from graph construction or the recording workers.
+	for (const auto Index : AlivePasses)
+	{
+		auto& Pass = State.Passes[Index];
+		if (!Pass.Execute.PrepareForRecording())
+		{
+			MAHO_RDG_LOG(ELogLevel::Error, "Cannot prepare graphics pipeline for pass '" << Pass.Name << "'");
+			return false;
+		}
+	}
 
 	if (!AllocateTransientResources(State, AlivePasses, Stats))
 	{
@@ -1891,24 +1929,30 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 					try
 					{
 						Failure.Stage = Stage::Upload;
-						bool Uploaded = true;
+						auto& Writes = StatePtr->HostWrites;
+						Writes.reserve(Uploads.size());
 						for (const auto& Upload : Uploads)
 						{
 							const auto& Node = StatePtr->Buffers[Upload.Index];
-							if (Node.FirstPass == UINT32_MAX) continue;
-							if (!Rhi->WriteHostBuffer(Node.RHIHandle, Upload.Data))
-							{
-								Uploaded = false;
-								break;
-							}
+							if (Node.FirstPass != UINT32_MAX) Writes.push_back({Node.RHIHandle, Upload.Data});
 						}
-						if (Uploaded)
+						if (Writes.empty() || Rhi->WriteHostBuffers(Writes))
 						{
 							Failure.Stage = Stage::Submission;
-							if (Rhi->SubmitBatches(Slot, RhiBatches)) Failure.Stage = Stage::None;
+							auto& Points = StatePtr->ExportedPoints;
+							Points.resize(std::ranges::any_of(RhiBatches, &FRHISubmitBatch::bExportPoint)
+								? RhiBatches.size() : 0);
+							Result.DeviceResult = Rhi->SubmitBatches(Slot, RhiBatches, Points);
+							if (Result.DeviceResult)
+							{
+								for (std::size_t I = 0; I < Points.size(); ++I)
+									if (const auto& Signal = StatePtr->Signals[I]) Signal->Point = Points[I];
+								Failure.Stage = Stage::None;
+							}
 						}
 					}
 					catch (...) {} // The active stage identifies the failing device call.
+					StatePtr->HostWrites.clear();
 				}
 				const bool Accepted = Failure.Stage == Stage::None;
 				Result.Status.store(Accepted ? ESubmitStatus::Accepted : ESubmitStatus::Failed,
@@ -2052,11 +2096,11 @@ FRHITextureHandle FGraphCompiler::ResolveTexture(const void* UserData, FRDGTextu
 	return Local.Resolve(Local.Pass.TextureAccesses, Local.State.Textures, Handle);
 }
 
-FRHIBufferHandle FGraphCompiler::ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept
+FRHIBufferHandle FGraphCompiler::ResolveBuffer(const void* UserData, FRDGBufferHandle Handle, ERHIBufferState Expected) noexcept
 {
 	if (!UserData) return {};
 	const auto& Local = *static_cast<const FPassBindings*>(UserData);
-	return Local.Resolve(Local.Pass.BufferAccesses, Local.State.Buffers, Handle);
+	return Local.Resolve(Local.Pass.BufferAccesses, Local.State.Buffers, Handle, Expected);
 }
 
 FRDGSlotState& FGraphCompiler::Active()

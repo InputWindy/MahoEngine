@@ -9,6 +9,7 @@
 
 #include <Core/Module/ServiceRegistry.h>
 #include <RHI/IRHI.h>
+#include <RDG/PassParameters.h>
 #include <Runtime/Async/TaskSystem.h>
 #include <Runtime/Async/UniqueFunction.h>
 
@@ -167,27 +168,10 @@ struct FRDGNamedTargetInspectInfo
 	ERHIFormat    Format = ERHIFormat::Unknown;
 };
 
-/// @brief Generation-checked RDG texture handle owned/tracked by the graph.
-struct FRDGTextureHandle
-{
-	std::uint32_t Index      = 0;
-	std::uint64_t Generation = 0;
-
-	[[nodiscard]] constexpr bool IsValid() const noexcept { return Generation != 0; }
-	[[nodiscard]] constexpr bool operator==(const FRDGTextureHandle&) const noexcept = default;
-	[[nodiscard]] constexpr bool operator!=(const FRDGTextureHandle&) const noexcept = default;
-};
-
-/// @brief Generation-checked RDG buffer handle owned/tracked by the graph.
-struct FRDGBufferHandle
-{
-	std::uint32_t Index      = 0;
-	std::uint64_t Generation = 0;
-
-	[[nodiscard]] constexpr bool IsValid() const noexcept { return Generation != 0; }
-	[[nodiscard]] constexpr bool operator==(const FRDGBufferHandle&) const noexcept = default;
-	[[nodiscard]] constexpr bool operator!=(const FRDGBufferHandle&) const noexcept = default;
-};
+class IRDGPipelineCache;
+template<class S, bool Compute> class TShaderPipeline;
+template<class S> using TComputePipeline = TShaderPipeline<S, true>;
+template<class S> using TGraphicsPipeline = TShaderPipeline<S, false>;
 
 /// @brief Valid only during the execute callback. Resolve only handles declared
 /// by this pass. A stale or undeclared lookup returns an invalid handle and
@@ -195,12 +179,14 @@ struct FRDGBufferHandle
 struct FRDGPassContext
 {
 	IRHIPassCommands& CommandList;
+	/// Attachment mip extent for slot-based rendering. Explicit passes receive
+	/// the graph output extent (empty for headless graphs).
 	FRHIExtent2D ViewportExtent;
 	std::size_t Slot;
 	std::uint64_t GraphId;
 
 	using FTextureResolver = FRHITextureHandle (*)(const void*, FRDGTextureHandle);
-	using FBufferResolver = FRHIBufferHandle (*)(const void*, FRDGBufferHandle);
+	using FBufferResolver = FRHIBufferHandle (*)(const void*, FRDGBufferHandle, ERHIBufferState);
 
 	FRDGPassContext(IRHIPassCommands& Commands, FRHIExtent2D Extent, std::size_t Index,
 		std::uint64_t Id, FTextureResolver Texture, const void* Bindings, FBufferResolver Buffer) noexcept
@@ -214,12 +200,19 @@ struct FRDGPassContext
 		return ResolveTexture(Data, Handle);
 	}
 
-	[[nodiscard]] FRHIBufferHandle GetRHIBuffer(FRDGBufferHandle Handle) const noexcept
+	[[nodiscard]] FRHIBufferHandle GetRHIBuffer(FRDGBufferHandle Handle,
+		ERHIBufferState Expected = ERHIBufferState::Undefined) const noexcept
 	{
-		return ResolveBuffer(Data, Handle);
+		return ResolveBuffer(Data, Handle, Expected);
 	}
 
 private:
+	friend class FRDGGraphView;
+	[[nodiscard]] FRDGPassContext WithViewport(FRHIExtent2D Extent) const noexcept
+	{
+		return {CommandList, Extent, Slot, GraphId, ResolveTexture, Data, ResolveBuffer};
+	}
+
 	FTextureResolver ResolveTexture;
 	FBufferResolver ResolveBuffer;
 	const void* Data;
@@ -246,18 +239,24 @@ public:
 	{
 		if constexpr (std::is_pointer_v<std::decay_t<F>> || std::is_member_pointer_v<std::decay_t<F>>)
 			if (Fn == nullptr) return;
-		Record = [Callback = std::forward<F>(Fn)](const FRDGPassContext& Context)
+		Record = [Callback = std::forward<F>(Fn)](const FRDGPassContext* Context)
 		{
-			std::invoke(Callback, Context);
+			if (Context) std::invoke(Callback, *Context);
+			return true;
 		};
 	}
 
 	[[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(Record); }
-	void operator()(const FRDGPassContext& Context) const { Record(Context); }
+	/// RDG implementations call this on live passes only, on the driver after
+	/// culling and before parallel recording. Ordinary callbacks never run here.
+	[[nodiscard]] bool PrepareForRecording() { return Record && Record(nullptr); }
+	void operator()(const FRDGPassContext& Context) const { (void)Record(&Context); }
 
 private:
-	// The erased call operator is non-const. Its target above invokes only the const overload.
-	mutable TUniqueFunction<void(const FRDGPassContext&)> Record;
+	friend class FRDGGraphView;
+	// Keep setup and recording in one owned closure. A null context is the
+	// internal preparation request and is never forwarded to user code.
+	mutable TUniqueFunction<bool(const FRDGPassContext*)> Record;
 };
 
 /// @brief Setup-time view of one pass: declares RDG resource reads/writes and pass flags.
@@ -314,6 +313,9 @@ public:
 	// Invoke the factory synchronously at most once. Retain ownership until all
 	// recording callbacks and captures are gone. Failure faults the declaration.
 	[[nodiscard]] virtual const void* AllocObject(TUniqueFunction<FRDGObject()> Construct) noexcept = 0;
+	[[nodiscard]] virtual bool OwnsObject(const void* Address) const noexcept = 0;
+	IRDGPipelineCache* PipelineOwner = nullptr;
+	std::uint64_t PipelineGeneration = 0;
 	virtual bool OnSlotReady(TUniqueFunction<bool()> Prepare) = 0;
 	[[nodiscard]] virtual std::uint64_t GetGraphId() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetSlot() const noexcept = 0;
@@ -346,6 +348,7 @@ protected:
 };
 } // namespace Detail
 
+template<class S> class TCompiledShader;
 class IRDGService;
 
 enum class ERDGSubmitStatus : std::uint8_t { Invalid, Pending, Accepted, Failed };
@@ -365,6 +368,7 @@ namespace Detail
 struct FRDGSubmission
 {
 	std::atomic<ERDGSubmitStatus> Status{ERDGSubmitStatus::Pending};
+	FRHISubmitResult DeviceResult{}; // Published with Status, independent of slot reuse.
 	FRDGFailure Failure{}; // Published by the release-store of Failed.
 };
 }
@@ -386,6 +390,14 @@ struct FRDGExecution
 	[[nodiscard]] ERDGSubmitStatus GetStatus() const noexcept
 	{
 		return Submission ? Submission->Status.load(std::memory_order_acquire) : ERDGSubmitStatus::Invalid;
+	}
+	/// Before publication, or if the graph failed before submitting, Status is NotSubmitted.
+	/// The presentation result belongs to this graph, including after subsequent submissions.
+	[[nodiscard]] FRHISubmitResult GetSubmitResult() const noexcept
+	{
+		const auto Status = GetStatus();
+		return Status == ERDGSubmitStatus::Accepted || Status == ERDGSubmitStatus::Failed
+			? Submission->DeviceResult : FRHISubmitResult{};
 	}
 	[[nodiscard]] FRDGFailure GetFailure() const noexcept
 	{
@@ -457,6 +469,23 @@ public:
 		if (!IsValid()) return SIZE_MAX;
 		return Recording->GetSlot();
 	}
+
+	/// Derive the same compatibility key for material requests outside a pass.
+	/// No registration, cache insertion or device work. Invalid bindings return nullopt.
+	[[nodiscard]] std::optional<FRHIRenderTargetLayout> GetRenderTargetLayout(
+		const FRDGRenderTargetBindingSlots& Targets) const noexcept;
+
+	/// Dynamic material passes use the same validation, access declarations and
+	/// rendering scope as typed shaders. Setup declares only non-attachment resources.
+	[[nodiscard]] bool AddPass(std::string_view Name, FRDGRenderTargetBindingSlots Targets,
+		TUniqueFunction<FRDGExecuteFn(IRDGPassBuilder&, const FRHIRenderTargetLayout&)> SetupFn,
+		ERDGPassFlags Flags = ERDGPassFlags::None);
+
+	/// Parameters (and all draws) are frozen by value. The pipeline must belong
+	/// to this service. Invalid declarations reject the whole graph before recording.
+	template<class S, bool Compute, class P = typename S::FParameters, class F>
+	[[nodiscard]] bool AddPass(std::string_view Name, const TShaderPipeline<S, Compute>& Pipeline,
+		P Parameters, F&& Record, ERDGPassFlags Flags = ERDGPassFlags::None);
 
 	/// @brief Declares one render or compute pass in the DAG.
 	///        Setup runs inline on the declaring thread. Return a const-invocable recorder
@@ -619,6 +648,7 @@ public:
 	using FRDGGraphView::ImportRenderTarget;
 	using FRDGGraphView::ImportExternalTexture;
 	using FRDGGraphView::ImportExternalBuffer;
+	using FRDGGraphView::GetRenderTargetLayout;
 	using FRDGGraphView::GetTextureExtent;
 	using FRDGGraphView::GetTextureFormat;
 	using FRDGGraphView::GetBufferSize;
@@ -655,7 +685,18 @@ class IRDGPipelineCache
 {
 protected:
 	~IRDGPipelineCache() = default;
+	void BeginPipelineLifetime() noexcept { ++PipelineGeneration; }
+	std::uint64_t PipelineGeneration = 0;
 public:
+	template<class S>
+	[[nodiscard]] TComputePipeline<S> GetOrCreateComputePipeline(const TCompiledShader<S>& Shader);
+	/// Copies vertex inputs and compiled bytes once. The physical variant is
+	/// requested only after the pass has supplied its attachment slots.
+	template<class S, class State = FRHIGraphicsPipelineState>
+		requires std::is_same_v<State, FRHIGraphicsPipelineState>
+	[[nodiscard]] TGraphicsPipeline<S> PrepareGraphicsPipeline(const TCompiledShader<S>& Shader,
+		const State& Raster = {});
+
 	/// Both caches own the pipelines until shutdown. Failures return invalid handles.
 	[[nodiscard]] virtual FRHIPipelineHandle GetOrCreateGraphicsPipeline(
 		const FRHIGraphicsPipelineDesc& Desc) = 0;
@@ -663,11 +704,32 @@ public:
 		const FRHIComputePipelineDesc& Desc) = 0;
 };
 
+/// Borrowed only for feature attachment, resize and synchronous detach.
+/// The device and graph owner alone drive submission, waits and shutdown.
+class IRDGTargets
+{
+protected:
+	~IRDGTargets() = default;
+public:
+	// ── Named persistent render targets ────────────────────────────────────────────────────
+
+	virtual bool                      CreateOrResizeRenderTarget(std::string_view Name,
+		const FRHITextureDesc& Desc, ERDGTargetStorage Storage = ERDGTargetStorage::PerSlot) = 0;
+	virtual bool                      DestroyRenderTarget(std::string_view Name) = 0;
+	[[nodiscard]] virtual bool        HasRenderTarget(std::string_view Name) const noexcept = 0;
+	[[nodiscard]] virtual FRHIExtent2D GetRenderTargetExtent(std::string_view Name) const noexcept = 0;
+	[[nodiscard]] virtual ERHIFormat  GetRenderTargetFormat(std::string_view Name) const noexcept = 0;
+	[[nodiscard]] virtual std::size_t GetRenderTargetCount() const noexcept = 0;
+
+	[[nodiscard]] virtual bool        IsInitialized() const noexcept = 0;
+	[[nodiscard]] virtual std::size_t GetSlotCount() const noexcept = 0;
+};
+
 /// @brief Construction and graph declaration are independent. The driver
 /// serializes Execute, waits, target mutation, initialization and shutdown.
 /// Switching task systems joins the previous CPU submission chain.
 /// Callbacks must not re-enter execution or shutdown.
-class IRDGService : private IRDGPipelineCache
+class IRDGService : private IRDGPipelineCache, private IRDGTargets
 {
 protected:
 	friend class FRDGBuilder;
@@ -676,8 +738,22 @@ protected:
 	virtual FRDGExecution ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem& Tasks) noexcept = 0;
 
 public:
+	[[nodiscard]] IRDGTargets& Targets() noexcept { return *this; }
+	using IRDGTargets::IsInitialized;
+	using IRDGTargets::GetSlotCount;
+	using IRDGTargets::CreateOrResizeRenderTarget;
+	using IRDGTargets::DestroyRenderTarget;
+	using IRDGTargets::HasRenderTarget;
+	using IRDGTargets::GetRenderTargetExtent;
+	using IRDGTargets::GetRenderTargetFormat;
+	using IRDGTargets::GetRenderTargetCount;
+
 	[[nodiscard]] IRDGPipelineCache& Pipelines() noexcept { return *this; }
 
+	protected:
+	using IRDGPipelineCache::BeginPipelineLifetime;
+	using IRDGPipelineCache::PipelineGeneration;
+public:
 	using IRDGPipelineCache::GetOrCreateGraphicsPipeline;
 	using IRDGPipelineCache::GetOrCreateComputePipeline;
 
@@ -690,16 +766,6 @@ public:
 	///        The installed device is the sole source of the render ring depth.
 	virtual bool Initialize(const FWorkerPool& Pool) = 0;
 	virtual void Shutdown() = 0;
-
-	// ── Named persistent render targets ────────────────────────────────────────────────────
-
-	virtual bool                      CreateOrResizeRenderTarget(std::string_view Name,
-		const FRHITextureDesc& Desc, ERDGTargetStorage Storage = ERDGTargetStorage::PerSlot) = 0;
-	virtual bool                      DestroyRenderTarget(std::string_view Name) = 0;
-	[[nodiscard]] virtual bool        HasRenderTarget(std::string_view Name) const noexcept = 0;
-	[[nodiscard]] virtual FRHIExtent2D GetRenderTargetExtent(std::string_view Name) const noexcept = 0;
-	[[nodiscard]] virtual ERHIFormat  GetRenderTargetFormat(std::string_view Name) const noexcept = 0;
-	[[nodiscard]] virtual std::size_t GetRenderTargetCount() const noexcept = 0;
 
 	/// Synchronous diagnostic capture on the driver, outside graph execution.
 	/// Reads the current named version at mip/layer zero in its tracked state.
@@ -732,8 +798,6 @@ public:
 	{
 		OutTargets.clear();
 	}
-	[[nodiscard]] virtual bool        IsInitialized() const noexcept = 0;
-	[[nodiscard]] virtual std::size_t GetSlotCount() const noexcept = 0;
 	/// Thread-safe copy since Initialize, including allocations during failed builds.
 	/// Excludes imports, swapchain images and persistent render targets.
 	[[nodiscard]] virtual FRDGTransientStats GetTransientStats() const noexcept = 0;
@@ -778,3 +842,5 @@ inline FRDGExecution FRDGBuilder::Execute(FTaskSystem& Tasks) noexcept
 }
 
 } // namespace Maho
+
+#include <RDG/ShaderPass.h>

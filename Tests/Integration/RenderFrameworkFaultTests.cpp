@@ -162,7 +162,7 @@ bool Run(FTaskSystem& Tasks, const FWorkerPool& Pool)
         CHECK(Renderer.GetLastError() == Error);
     }
 
-    CHECK(!RHI->IsInitialized() && !RHI->GetValidationErrorCount());
+    CHECK(!RHI->IsInitialized() && !RHI->GetCounters().ValidationErrors);
     std::printf("RenderFramework fault cleanup passed (%s device)\n", Borrow ? "borrowed" : "owned");
     return true;
 }

@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -50,7 +51,7 @@ struct FDeferredDestroyEntry
 	std::uint32_t                Index      = 0;
 	std::uint32_t                Generation = 0; ///< `0` == invalid handle (released immediately)
 	std::uint64_t                SubmitEpoch = 0; ///< the epoch the caller observed when it retired it
-	std::uint64_t                WaitEpoch   = 0; ///< release once `IsFrameEpochComplete(WaitEpoch)`
+	std::uint64_t                WaitEpoch   = 0; ///< release once `GetCompletedFrameEpoch() >= WaitEpoch`
 };
 
 static_assert(std::is_trivially_copyable_v<FDeferredDestroyEntry>
@@ -91,6 +92,16 @@ public:
 
 	// ── Enqueue (explicit epoch context) ───────────────────────────────────────────────────
 
+	/// Prepare a sequence of retirements before releasing ownership. To rely on
+	/// allocation-free enqueue, serialize the sequence with other producers and
+	/// FlushAllAfterWaitIdle. Ordinary Flush retains the allocated capacity.
+	void ReserveAdditional(std::size_t Count)
+	{
+		if (!Count) return;
+		const std::lock_guard Lock(Mutex);
+		ReserveAdditionalLocked(Count);
+	}
+
 	/// @brief Retires `Handle` after the submission that last used it.
 	/// @param SubmitEpoch The epoch the caller saw when it issued that work
 	///                    (`IRHI::GetCurrentFrameEpoch()`, or the value it stored earlier).
@@ -103,6 +114,19 @@ public:
 	void EnqueueBuffer(FRHIBufferHandle Handle, std::uint64_t SubmitEpoch, const IRHI& RHI)
 	{
 		Enqueue(EDeferredDestroyResourceType::Buffer, Handle.Index, Handle.Generation, SubmitEpoch, RHI);
+	}
+
+	/// Retire a complete allocation ring or none of it. Allocation failure
+	/// leaves all handles with the caller, including when other producers race.
+	void EnqueueBuffers(std::span<const FRHIBufferHandle> Buffers, std::uint64_t SubmitEpoch, const IRHI& RHI)
+	{
+		const auto Base = SubmitEpoch ? SubmitEpoch : RHI.GetCurrentFrameEpoch();
+		const std::lock_guard Lock(Mutex);
+		ReserveAdditionalLocked(Buffers.size());
+		const auto Wait = Base > UINT64_MAX - DelayFrames ? UINT64_MAX : Base + DelayFrames;
+		for (const auto Buffer : Buffers)
+			if (Buffer.IsValid())
+				Entries.push_back({EDeferredDestroyResourceType::Buffer, Buffer.Index, Buffer.Generation, Base, Wait});
 	}
 
 	void EnqueueTexture(FRHITextureHandle Handle, std::uint64_t SubmitEpoch, const IRHI& RHI)
@@ -120,37 +144,6 @@ public:
 	{
 		Enqueue(EDeferredDestroyResourceType::ComputePipeline, Handle.Index, Handle.Generation,
 			SubmitEpoch, RHI);
-	}
-
-	// ── Enqueue (ambient RHI, for header-only call sites) ──────────────────────────────────
-	//
-	// The two-argument forms resolve `Maho::GetRHI()` internally, so a feature's `Public/` header can
-	// retire a handle without threading an `IRHI&` through its whole call chain. When no RHI is installed
-	// the entry is still recorded with the supplied epoch. Always drain on the same device
-	// that created the handle, before shutting it down. Delay arithmetic saturates at UINT64_MAX.
-
-	void EnqueueBuffer(FRHIBufferHandle Handle, std::uint64_t SubmitEpoch)
-	{
-		EnqueueWithAmbientRHI(EDeferredDestroyResourceType::Buffer, Handle.Index, Handle.Generation,
-			SubmitEpoch);
-	}
-
-	void EnqueueTexture(FRHITextureHandle Handle, std::uint64_t SubmitEpoch)
-	{
-		EnqueueWithAmbientRHI(EDeferredDestroyResourceType::Texture, Handle.Index, Handle.Generation,
-			SubmitEpoch);
-	}
-
-	void EnqueuePipeline(FRHIPipelineHandle Handle, std::uint64_t SubmitEpoch)
-	{
-		EnqueueWithAmbientRHI(EDeferredDestroyResourceType::Pipeline, Handle.Index, Handle.Generation,
-			SubmitEpoch);
-	}
-
-	void EnqueueComputePipeline(FRHIComputePipelineHandle Handle, std::uint64_t SubmitEpoch)
-	{
-		EnqueueWithAmbientRHI(EDeferredDestroyResourceType::ComputePipeline, Handle.Index,
-			Handle.Generation, SubmitEpoch);
 	}
 
 	// ── Draining ───────────────────────────────────────────────────────────────────────────
@@ -222,6 +215,17 @@ public:
 private:
 	// ── Internals ──────────────────────────────────────────────────────────────────────────
 
+	void ReserveAdditionalLocked(std::size_t Count)
+	{
+		const auto Limit = Entries.max_size();
+		if (Count > Limit - Entries.size()) throw std::length_error("RHI retirement queue overflow");
+		const auto Required = Entries.size() + Count;
+		const auto Capacity = Entries.capacity();
+		if (Required <= Capacity) return;
+		const auto Growth = Capacity > Limit / 2 ? Limit : Capacity * 2;
+		Entries.reserve(Required > Growth ? Required : Growth);
+	}
+
 	void Enqueue(EDeferredDestroyResourceType Type, std::uint32_t Index, std::uint32_t Generation,
 		std::uint64_t SubmitEpoch, const IRHI& RHI)
 	{
@@ -235,24 +239,7 @@ private:
 		}
 
 		const std::lock_guard Lock(Mutex);
-		Entries.push_back(FDeferredDestroyEntry{ Type, Index, Generation, SubmitEpoch,
-			Base > UINT64_MAX - DelayFrames ? UINT64_MAX : Base + DelayFrames });
-	}
-
-	void EnqueueWithAmbientRHI(EDeferredDestroyResourceType Type, std::uint32_t Index,
-		std::uint32_t Generation, std::uint64_t SubmitEpoch)
-	{
-		if (Generation == 0)
-		{
-			return;
-		}
-
-		const auto RHI = GetRHI();
-		const std::uint64_t Base = ((SubmitEpoch > 0) ? SubmitEpoch
-			: (RHI ? RHI->GetCurrentFrameEpoch() : 0));
-
-		const std::lock_guard Lock(Mutex);
-		Entries.push_back(FDeferredDestroyEntry{ Type, Index, Generation, SubmitEpoch,
+		Entries.push_back(FDeferredDestroyEntry{ Type, Index, Generation, Base,
 			Base > UINT64_MAX - DelayFrames ? UINT64_MAX : Base + DelayFrames });
 	}
 

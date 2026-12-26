@@ -3,6 +3,10 @@
 #include <RHI/IRHI.h>
 #include <RDG/IRDG.h>
 #include <Runtime/EngineBase.h>
+#include <Window/IWindow.h>
+#include <chrono>
+#include <thread>
+#include <vector>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +37,72 @@ class FRHIFailureTests final : public FEngineBase
         FRHIInitDesc Bad{};
         Bad.ParallelWorkerSlots = 4097;
         CHECK_GPU(!Device->Initialize(std::move(Bad)));
+        if (Point == "Present" || Point == "AttachSyncException" || Point == "AttachWatchException")
+        {
+            auto Window = GetWindow();
+            CHECK_GPU(Window);
+            std::error_code Error;
+            FWindowDesc Desc{};
+            Desc.Title = "RHI present fault";
+            Desc.Width = 240;
+            Desc.Height = 160;
+            Desc.bVisible = true;
+            const auto Id = Window->CreateWindow(Desc, Error);
+            if (!Id) return 77; // No display in a headless test environment.
+            FRHIInitDesc Init{};
+            CHECK_GPU(Window->AcquireSurface(Id, Init.Surface, Error));
+            std::vector<HAL::FWindowEvent> Events;
+            const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!Init.Surface.GetState().CanPresent())
+            {
+                CHECK_GPU(Window->PollEvents(Events, Error) && std::chrono::steady_clock::now() < Deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            CHECK_GPU(Device->Initialize(std::move(Init)) && Device->BeginFrameSlot(0));
+            if (Point != "Present")
+            {
+                CHECK_GPU(Device->DetachSurface() == ERHISurfaceStatus::Detached);
+                HAL::FWindowSurface Candidate;
+                CHECK_GPU(Window->AcquireSurface(Id, Candidate, Error));
+                CHECK_GPU(!Device->AttachSurface(std::move(Candidate)) && !Candidate);
+                CHECK_GPU(Device->GetSwapchainInfo().Surface == ERHISurfaceStatus::Detached);
+                CHECK_GPU(!Device->GetSwapchainExtent().Width && !Device->AcquireSwapchainTexture(0).IsValid());
+                CHECK_GPU(Window->DestroyWindow(Id, Error) && !Error);
+
+                // Rollback must leave the same device and watcher reusable.
+                const auto Retry = Window->CreateWindow(Desc, Error);
+                CHECK_GPU(Retry && Window->AcquireSurface(Retry, Candidate, Error));
+                CHECK_GPU(Device->AttachSurface(std::move(Candidate)) && Device->HasPresentationSurface());
+                CHECK_GPU(Device->DetachSurface() == ERHISurfaceStatus::Detached);
+                CHECK_GPU(Window->DestroyWindow(Retry, Error) && !Error);
+                CHECK_GPU(Device->BeginFrameSlot(0) && Device->SubmitBatches(0, {}) && Device->WaitIdle());
+                Device->ShutdownDevice();
+                CHECK_GPU(!Device->IsInitialized() && !Device->GetCounters().ValidationErrors);
+                return 0;
+            }
+            const auto Image = Device->AcquireSwapchainTexture(0);
+            auto* Cmd = Device->AcquireCommandList(0, 0);
+            CHECK_GPU(Cmd && Image.IsValid());
+            Cmd->Begin();
+            Cmd->TransitionTexture(Image, ERHITextureState::Undefined, ERHITextureState::ColorAttachment);
+            Cmd->TransitionTexture(Image, ERHITextureState::ColorAttachment, ERHITextureState::Present);
+            const auto Recording = Cmd->End();
+            CHECK_GPU(Recording.Executable);
+            FRHISubmitBatch Batch{ERHIQueueType::Graphics, {&Recording.Handle, 1}};
+            Batch.Present = {ERHIPresentMode::Direct, Image};
+            Batch.bExportPoint = Device->GetCapabilities().bSupportsAsyncComputeBatches;
+            FRHIQueuePoint Output{};
+            const auto Failed = Device->SubmitBatches(0, {&Batch, 1}, {&Output, 1});
+            CHECK_GPU(!Failed && Failed.Status == ERHISubmitStatus::PresentationFailed);
+            CHECK_GPU(Failed.Presentation == ERHIPresentationResult::Failed && !Output.IsValid());
+            CHECK_GPU(Failed.Frame.IsValid() && Failed.Frame.Epoch == 1 && Device->GetCurrentFrameEpoch() == 1);
+            CHECK_GPU(Device->GetDeviceFault() == ERHIDeviceFault::ExecutionFailed);
+            CHECK_GPU(!Device->BeginFrameSlot(0) && !Device->SubmitBatches(0, {}));
+            Device->ShutdownDevice();
+            CHECK_GPU(!Device->IsInitialized() && !Device->GetCounters().ValidationErrors);
+            CHECK_GPU(Window->DestroyWindow(Id, Error));
+            return 0;
+        }
         if (Point == "TextureException")
         {
             CHECK_GPU(Device->Initialize({}));
@@ -47,15 +117,15 @@ class FRHIFailureTests final : public FEngineBase
             Device->DestroyTexture(Retry);
             CHECK_GPU(Device->WaitIdle());
             Device->ShutdownDevice();
-            CHECK_GPU(!Device->IsInitialized() && !Device->GetValidationErrorCount());
+            CHECK_GPU(!Device->IsInitialized() && !Device->GetCounters().ValidationErrors);
             return 0;
         }
         if (Point == "InitResources" || Point == "InitException")
         {
             CHECK_GPU(!Device->Initialize({}));
-            CHECK_GPU(!Device->IsInitialized() && Device->IsHeadless() && !Device->HasPresentationSurface());
+            CHECK_GPU(!Device->IsInitialized() && Device->GetSwapchainInfo().Surface == ERHISurfaceStatus::Unsupported);
             CHECK_GPU(!Device->GetFramesInFlight() && !Device->GetParallelWorkerSlots() && !Device->IsSlotComplete(0));
-            CHECK_GPU(Device->GetValidationErrorCount() == 0);
+            CHECK_GPU(Device->GetCounters().ValidationErrors == 0);
             CHECK_GPU(Device->Initialize({}) && Device->BeginFrameSlot(0));
             CHECK_GPU(Device->SubmitBatches(0, {}) && Device->WaitIdle());
             // Exercise device teardown with live objects and a retired heap.
@@ -70,7 +140,7 @@ class FRHIFailureTests final : public FEngineBase
                 Device->DestroyAliasingHeap(Heap);
             }
             Device->ShutdownDevice();
-            CHECK_GPU(!Device->IsInitialized() && !Device->GetValidationErrorCount());
+            CHECK_GPU(!Device->IsInitialized() && !Device->GetCounters().ValidationErrors);
             CHECK_GPU(!Device->GetFramesInFlight() && !Device->GetParallelWorkerSlots() && !Device->IsSlotComplete(0));
             return 0;
         }
@@ -102,11 +172,13 @@ class FRHIFailureTests final : public FEngineBase
                 Tasks.Wait(Execution.Task);
                 CHECK_GPU(RDG->WaitForSubmissions() == (Frame != 2));
                 CHECK_GPU(Execution.GetStatus() == (Frame == 2 ? ERDGSubmitStatus::Failed : ERDGSubmitStatus::Accepted));
+                CHECK_GPU(Execution.GetSubmitResult().Status == (Frame == 2
+                    ? ERHISubmitStatus::NotSubmitted : ERHISubmitStatus::Accepted));
                 CHECK_GPU(Execution.GetFailure().Stage == (Frame == 2 ? ERDGFailureStage::Upload : ERDGFailureStage::None));
                 CHECK_GPU(Device->GetCurrentFrameEpoch() == (Frame == 3 ? 2u : 1u));
             }
             RDG->Shutdown();
-            CHECK_GPU(Device->GetDeviceFault() == ERHIDeviceFault::None && !Device->GetValidationErrorCount());
+            CHECK_GPU(Device->GetDeviceFault() == ERHIDeviceFault::None && !Device->GetCounters().ValidationErrors);
             Device->ShutdownDevice();
             return 0;
         }
@@ -119,17 +191,22 @@ class FRHIFailureTests final : public FEngineBase
             auto* First = Device->AcquireCommandList(0, 0);
             CHECK_GPU(First);
             First->Begin();
-            First->End();
-            const auto Handle = First->GetHandle();
+            const auto FirstResult = First->End();
+            const auto Handle = FirstResult.Handle;
             Batches[0].CommandLists = {&Handle, 1};
             Batches[1].Queue = ERHIQueueType::AsyncCompute;
-            CHECK_GPU(!Device->SubmitBatches(0, Batches));
+            std::array<FRHIQueuePoint, 2> Points{};
+            Batches[0].bExportPoint = true;
+            const auto Partial = Device->SubmitBatches(0, Batches, Points);
+            CHECK_GPU(!Partial && Partial.Status == ERHISubmitStatus::Partial);
+            CHECK_GPU(!Partial.Frame.IsValid() && !Points[0].IsValid());
             CHECK_GPU(!Device->IsSlotComplete(0));
             CHECK_GPU(Device->GetCurrentFrameEpoch() == 0);
         }
         else if (Point == "Submit")
         {
-            CHECK_GPU(!Device->SubmitBatches(0, {}));
+            const auto Failed = Device->SubmitBatches(0, {});
+            CHECK_GPU(!Failed && Failed.Status == ERHISubmitStatus::Failed && !Failed.Frame.IsValid());
             CHECK_GPU(Device->GetCurrentFrameEpoch() == 0);
         }
         else
@@ -144,12 +221,12 @@ class FRHIFailureTests final : public FEngineBase
             ? ERHIDeviceFault::DeviceLost : ERHIDeviceFault::ExecutionFailed));
         CHECK_GPU(!Device->BeginFrameSlot(0) && !Device->AcquireCommandList(0, 0));
         CHECK_GPU(!Device->WaitIdle() && !Device->SubmitBatches(0, {}));
-        CHECK_GPU(Device->GetCompletedFrameEpoch() == 0 && Device->GetValidationErrorCount() == 0);
+        CHECK_GPU(Device->GetCompletedFrameEpoch() == 0 && Device->GetCounters().ValidationErrors == 0);
         Device->ShutdownDevice();
         CHECK_GPU(!Device->IsInitialized() && Device->Initialize({}));
         CHECK_GPU(Device->GetDeviceFault() == ERHIDeviceFault::None && Device->BeginFrameSlot(0));
         CHECK_GPU(Device->SubmitBatches(0, {}) && Device->WaitIdle());
-        CHECK_GPU(Device->GetCompletedFrameEpoch() == 1 && Device->GetValidationErrorCount() == 0);
+        CHECK_GPU(Device->GetCompletedFrameEpoch() == 1 && Device->GetCounters().ValidationErrors == 0);
         return 0;
     }
 };

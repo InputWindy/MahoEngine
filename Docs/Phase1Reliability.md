@@ -6,16 +6,16 @@
 
 ## 如何接入世界后端
 
-用 `maho_link_plugins` 选择需要的逻辑模块，在项目 Traits 中打开对应开关。四个开关默认关闭。只使用某一个世界服务时可直接取得服务借用并创建世界，无需装载 GameplayFramework 或其他三个后端。通过框架装配时，框架管理世界与借用。示例见[四后端联合测试](../Tests/Integration/WorldBackendsTests.cpp)。
+[Gameplay](../Plugins/Gameplay/README.md) 通过 `maho_link_plugins` 选择 ECS 和所需的后端。框架按世界运行显式挂载的 Feature，各 Feature 获取和归还自己的服务借用。工具可只装配一个后端，直接借用该服务并创建世界。示例见[四后端联合测试](../Tests/Integration/WorldBackendsTests.cpp)。
 
-| 模块与开关 | 默认实现 | 已知边界 |
+| 后端与接入类 | 默认实现 | 已知边界 |
 |---|---|---|
-| [Physics](Physics.md) · `bUsePhysics` | 固定步与子步，圆或球、旋转盒、摩擦、冲量、传感器、碰撞层和最近射线 | 离散检测，每对一个接触点，射线线性扫描。未实现连续碰撞、网格、关节、休眠 |
-| [Navigation](Navigation.md) · `bUseNavigation` | 三角面连通、区域权重、显式跨层链接、可替换搜索策略、障碍和查询预算 | 需要可行走三角面。障碍整面阻挡，未做体素烘焙、避让、飞行体积或平滑 |
-| [Animation](Animation.md) · `bUseAnimation` | 精灵帧、骨骼轨道、双时钟混合、局部姿态和层级矩阵 | 未做动画图、蒙太奇、IK、根运动提取或 GPU 蒙皮 |
-| [AI](AI.md) · `bUseAI` | 共享状态表、按事实变化与时间条件评估、按实例发布动作、预算和公平调度 | 项目提供事实和执行动作，未实现完整行为树编辑器、感知或环境查询 |
+| [Physics](Physics.md) · `FPhysicsFeature` | 固定步与子步，圆或球、旋转盒、摩擦、冲量、传感器、碰撞层和最近射线 | 离散检测，每对一个接触点，射线线性扫描。未实现连续碰撞、网格、关节、休眠 |
+| [Navigation](Navigation.md) · `FNavigationFeature` | 三角面连通、区域权重、显式跨层链接、可替换搜索策略、障碍和查询预算 | 需要可行走三角面。障碍整面阻挡，未做体素烘焙、避让、飞行体积或平滑 |
+| [Animation](Animation.md) · `FAnimationFeature` | 精灵帧、骨骼轨道、双时钟混合、局部姿态和层级矩阵 | 未做动画图、蒙太奇、IK、根运动提取或 GPU 蒙皮 |
+| [AI](AI.md) · `FAIFeature` | 共享状态表、按事实变化与时间条件评估、按实例发布动作、预算和公平调度 | 项目提供事实和执行动作，未实现完整行为树编辑器、感知或环境查询 |
 
-[GameplayFramework](../Plugins/World/GameplayFramework/Public/GameplayFramework/GameplayFramework.h) 的 `Tick` 返回 `EGameplayTickResult`。遇到步进或重基失败时立即检查结果。框架保留已完成的子步，停止当前世界后续推进。跨后端的原点变动不能作为一个整体回滚，处理方法是停止使用该世界、清理后重建。另一个世界可以继续运行。保存数据须用持久标识，运行时句柄不能跨服务卸载和代次回绕继续使用。
+[GameplayFramework](../Plugins/Gameplay/GameplayFramework/Public/GameplayFramework/GameplayFramework.h) 的 `Tick` 返回 `EGameplayTickResult`。遇到步进或重基失败时立即检查结果。框架保留已完成的子步，停止当前世界后续推进。跨后端的原点变动不能作为一个整体回滚，处理方法是停止使用该世界、清理后重建。另一个世界可以继续运行。保存数据须用持久标识，运行时句柄不能跨服务卸载和代次回绕继续使用。
 
 ## 图形故障与同步
 
@@ -23,7 +23,7 @@
 2. 不支持的能力和无效录制在预检阶段失败。单次录制不可在同一批、跨批或成功提交后重用。重复项预检失败会撤回本轮预留。录制回调抛异常时停止该帧提交，不能只提交成功的一部分。
 3. 图形队列和计算队列各自递增信号，多个依赖按来源队列取最大值。最后一个图形批次没有覆盖计算尾部时，在 GPU 上补一次汇合。帧槽栅栏覆盖两个队列，复用时不再额外从 CPU 等计算时间线。顺序约束参考 [Vulkan 同步规范](https://docs.vulkan.org/spec/latest/chapters/synchronization.html)。
 4. 设备等待、命令池重置或提交失败时，`GetDeviceFault()` 保留故障。部分提交的槽位保持未完成。失败不会创建一个已发信号的栅栏来替代原栅栏。调用方应停止录制，收回工作和引用，由设备所有者执行 `ShutdownDevice`，确认关闭后重新初始化。参见 [vkWaitForFences 返回值](https://docs.vulkan.org/refpages/latest/refpages/source/vkWaitForFences.html)和[设备丢失规范](https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-lost-device)。
-5. 启用窗口时由 Runtime 专用线程等待表面变化。只有实际变化才回到 RHI 提交线程。旧图像在提交和呈现前再次检查活动状态、撤销与代次。呈现需区分提交是否成功与 `GetLastPresentationResult()` 的结果。后者是设备最近一次的快照，需要在后续提交覆盖之前读取。只支持显式可识别的 SDR 格式。无法满足关闭垂直同步的请求时返回失败。
+5. 启用窗口时由 Runtime 专用线程等待表面变化。只有实际变化才回到 RHI 提交线程。旧图像在提交和呈现前再次检查活动状态、撤销与代次。呈现需分别检查本次 `FRHISubmitResult` 的 `Status` 与 `Presentation`，结果随提交返回。只支持显式可识别的 SDR 格式。无法满足关闭垂直同步的请求时返回失败。
 6. 模块停止时封闭入口并排空 GPU。管理器确认旧借用归还后才销毁命令池和设备。现有借用可以结束正在录制的列表，不能提交新的 GPU 工作。独立测试覆盖 [RHI 停机](../Tests/Integration/RHIStopTests.cpp)和[故障注入](../Tests/Integration/RHIFailureTests.cpp)。故障注入仅存在于测试目标，未人为使真实 GPU 掉线。
 
 ### 仍会发生等待的路径

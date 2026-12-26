@@ -4,7 +4,9 @@
 
 ## 接入与所有权
 
-应用链接公共接口 `Maho::Navigation`，在现有的 `maho_link_plugins` 清单中加入逻辑模块 `Navigation`。插件无其他必需服务，默认实现为 `MahoNavigation`。启用 `TGameplayFramework` 的 `bUseNavigation` 时，框架管理世界的创建、平移、更新和销毁。特性使用上下文里的 `Navigation`，无需另建世界。
+应用链接公共接口 `Maho::Navigation`，在现有的 `maho_link_plugins` 清单中加入逻辑模块 `Navigation`。插件无其他必需服务，默认实现为 `MahoNavigation`。项目可通过 `OVERRIDES Navigation=MyNavigation` 选择实现。各实现遵守 [INavigation.h](../Plugins/Gameplay/Features/NavigationFeature/Backends/Navigation/Public/Navigation/INavigation.h) 的同一契约。
+
+游戏项目链接 `Maho::NavigationFeature`，在插件清单中列出 `ECS Navigation`。通过 `Game.AddFeature<FNavigationFeature>()` 显式挂载，检查返回值和世界初始化结果。Feature 按世界管理服务借用、原点迁移、更新和销毁。通过 `GetWorld()` 发布局部可行走面。组件请求、绝对坐标路线和缓存失效规则见 [NavigationFeature](../Plugins/Gameplay/Features/NavigationFeature/README.md)。
 
 独立工具可直接调用服务。下面两面拼成单位正方形，区域编号 0 对应掩码的最低位。
 
@@ -31,7 +33,7 @@ bool Route(Maho::FNavPathResult& Out)
 }
 ```
 
-服务拥有世界。保留服务借用直至所有访问和异步任务结束，再调用 `DestroyWorld`。禁止在销毁世界时并行查询该世界。停止阶段关闭新建世界，旧借用仍可操作和销毁已有世界。调用方可用 `Runtime/Async` 并发发起查询，每次使用独立输出。只读查询共享锁，修改操作独占发布。项目按顺序提交依赖前一版本坐标的写操作。成功发布即生效，`Update` 无需推进查询。每次成功修改均递增世界的 `Revision`，结果携带查询所见版本。
+服务拥有世界。保留服务借用直至所有访问和异步任务结束，再调用 `DestroyWorld`。禁止在销毁世界时并行查询该世界。停止阶段关闭新建世界，旧借用仍可操作和销毁已有世界。调用方可用 `Runtime/Async` 并发发起查询，每次使用独立输出。只读查询共享锁，修改操作独占发布。项目按顺序提交依赖前一版本坐标的写操作。成功发布即生效，`Update` 无需推进查询。每次成功替换表面、障碍或平移原点都会递增 `GetRevision()` 返回的版本，路径的 `Revision` 记录查询时所见版本。
 
 ## 几何与连通
 

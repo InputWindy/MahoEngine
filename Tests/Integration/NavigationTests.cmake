@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Maho Engine contributors.
 # A second implementation using uniform-cost search shares the public contract.
 maho_add_plugin(NAME AlternativeNavigationProvider MODULE Navigation
-    SOURCES "${MAHO_ROOT}/Plugins/World/Navigation/Private/NavigationModule.cpp"
+    SOURCES "${MAHO_ROOT}/Plugins/Gameplay/Features/NavigationFeature/Backends/Navigation/Private/NavigationModule.cpp"
     PRIVATE_DEPS Maho::Navigation)
 target_compile_definitions(AlternativeNavigationProvider PRIVATE MAHO_NAVIGATION_UNIFORM_COST=1)
 

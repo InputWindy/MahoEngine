@@ -173,7 +173,8 @@ struct TEnableShaderCompiler : TBase
     static constexpr bool bUseShaderCompiler = true;
 };
 
-/// @brief Compiles out runtime `IShaderCompiler` (typically Shipping precompiled shader builds).
+/// Removes the framework's compiler lease. Material and features that compile
+/// shaders at runtime still require the compiler in the application manifest.
 template <typename TBase>
 struct TPruneShaderCompiler : TBase
 {
@@ -205,9 +206,9 @@ struct TMobileTBDRArch : TBase
     static constexpr bool        bPreferMultiDrawIndirect = false;
 };
 
-/// @brief Desktop Deferred / GPU-driven architectural defaults (HDR FP16, Bindless, AsyncCompute, MDI).
+/// @brief GPU-driven architectural defaults (HDR FP16, Bindless, AsyncCompute, MDI).
 template <typename TBase>
-struct TDesktopDeferredArch : TBase
+struct TGPUDrivenArch : TBase
 {
     static constexpr std::size_t DefaultFramesInFlight    = 2;
     static constexpr bool        bUseReverseZ             = true;
@@ -222,13 +223,13 @@ struct TDesktopDeferredArch : TBase
 };
 
 /// @brief Macro-selected platform architecture mixin:
-///        expands to `TMobileTBDRArch` on Android/iOS and `TDesktopDeferredArch` on Windows/macOS/Linux.
+///        expands to `TMobileTBDRArch` on Android/iOS and `TGPUDrivenArch` on Windows/macOS/Linux.
 #if MAHO_RENDER_TARGET_MOBILE
 template <typename TBase>
 using TPlatformDefaultArch = TMobileTBDRArch<TBase>;
 #else
 template <typename TBase>
-using TPlatformDefaultArch = TDesktopDeferredArch<TBase>;
+using TPlatformDefaultArch = TGPUDrivenArch<TBase>;
 #endif
 
 /// @brief Macro-selected shader compiler policy:
@@ -256,7 +257,7 @@ enum class ERenderProfile : std::uint16_t
     HeadlessCompute = 0, ///< RHI + RDG only (no WindowSurface, no Material, no ShaderCompiler)
     Canvas2D        = 1, ///< RHI + RDG + Material; 2D / UI oriented, no depth, prefers direct swapchain
     MobileForward3D = 2, ///< RHI + RDG + Material; Reverse-Z Forward 3D, prefers TBDR transient & direct swapchain
-    DesktopDeferred = 3, ///< RHI + RDG + Material; HDR FP16 + Reverse-Z, prefers Bindless & AsyncCompute
+    GPUDriven       = 3, ///< RHI + RDG + Material; HDR FP16 + Reverse-Z, prefers Bindless & AsyncCompute
     CustomPolicy    = 0xFFFF, ///< Sentinel profile used by `TRenderFrameworkWithPolicy<TPolicy>`
 };
 
@@ -286,7 +287,7 @@ struct TRenderTraits<ERenderProfile::Canvas2D>
     : TComposeRenderPolicy<
           RenderPolicyMixins::TWindowedSurface,
           RenderPolicyMixins::TEnableMaterial,
-          RenderPolicyMixins::TPruneShaderCompiler,
+          RenderPolicyMixins::TEnableShaderCompiler,
           RenderPolicyMixins::TCanvas2DDefaults>
 {
     static constexpr bool bPreferDirectSwapchain = true;
@@ -299,19 +300,19 @@ struct TRenderTraits<ERenderProfile::MobileForward3D>
     : TComposeRenderPolicy<
           RenderPolicyMixins::TWindowedSurface,
           RenderPolicyMixins::TEnableMaterial,
-          RenderPolicyMixins::TPruneShaderCompiler,
+          RenderPolicyMixins::TEnableShaderCompiler,
           RenderPolicyMixins::TMobileTBDRArch>
 {
 };
 
-/// @brief Desktop Deferred / GPU-driven 3D profile: HDR FP16 + Reverse-Z, prefers Bindless, AsyncCompute & MDI.
+/// @brief GPU-driven 3D profile: HDR FP16 + Reverse-Z, prefers Bindless, AsyncCompute & MDI.
 template <>
-struct TRenderTraits<ERenderProfile::DesktopDeferred>
+struct TRenderTraits<ERenderProfile::GPUDriven>
     : TComposeRenderPolicy<
           RenderPolicyMixins::TWindowedSurface,
           RenderPolicyMixins::TEnableMaterial,
-          RenderPolicyMixins::TPruneShaderCompiler,
-          RenderPolicyMixins::TDesktopDeferredArch>
+          RenderPolicyMixins::TEnableShaderCompiler,
+          RenderPolicyMixins::TGPUDrivenArch>
 {
 };
 

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include <Animation/IAnimation.h>
 #if defined(MAHO_ANIMATION_GAMEPLAY)
+#include <AnimationFeature/AnimationFeature.h>
 #include <GameplayFramework/GameplayFramework.h>
 #endif
 #include <MahoPlugins.h>
@@ -293,22 +294,17 @@ bool Benchmark(IAnimationService& Service)
 }
 
 #if defined(MAHO_ANIMATION_GAMEPLAY)
-struct FAnimatedTraits : TGameplayTraits<D2, EGameType::Generic>
-{
-    static constexpr bool bUseSpatialAccel = false;
-    static constexpr bool bUseAnimation = true;
-};
-
 bool TestFramework(FServiceRegistry& Registry, IAnimationService& Service)
 {
-    TGameplayFramework<D2, EGameType::Generic, FAnimatedTraits> Game;
-    CHECK(Game.Initialize({"Animated"}, Registry));
-    auto* World = Game.GetAnimation();
+    TGameplayFramework<D2> Game;
+    auto* Feature = Game.AddFeature<FAnimationFeature>();
+    CHECK(Feature && Game.Initialize({"Animated"}, Registry));
+    auto* World = Feature->GetWorld();
     CHECK(World && World->GetDimension() == D2 && World->GetName() == "Animated.Animation");
     const auto H = World->CreateInstance(World->RegisterClip({1, {}, {}, Frames}));
     FGameplayFrameParams Frame{};
     Frame.DeltaTime = 0.25;
-    Game.Tick(Frame);
+    CHECK(Game.Tick(Frame) == EGameplayTickResult::Success);
     FAnimPlaybackState State{};
     CHECK(World->GetPlayback(H, State) && State.SpriteFrame == 22);
     Game.Shutdown();

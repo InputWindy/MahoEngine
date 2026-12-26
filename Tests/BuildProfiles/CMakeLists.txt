@@ -9,7 +9,7 @@ function(add_host name source)
     maho_configure_target(${name})
     target_link_libraries(${name} PRIVATE Maho::Runtime ${ARGN})
 endfunction()
-add_host(Server GameplayPruned2DTests.cpp Maho::GameplayFramework Maho::Inspect)
+add_host(Server GameplayPruned2DTests.cpp Maho::GameplayFramework Maho::SceneSpatialBridge Maho::Inspect)
 maho_link_plugins(Server ECS SpatialAccel)
 maho_add_plugin(NAME TestScript MODULE Script
     SOURCES "${integration}/AlternativeScriptBackend.cpp" PRIVATE_DEPS Maho::Script)

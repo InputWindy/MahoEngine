@@ -14,8 +14,8 @@ namespace Maho
 
 struct FUIRenderFeatureConfig
 {
-    /// A previously written, loadable 2D color attachment. Its extent and sample
-    /// count are taken from this graph, independently of the renderer profile.
+    /// A previously written, loadable 2D color attachment. UI projects clips to
+    /// its extent. RDG selects the pipeline for its format and sample count.
     std::string  TargetBlackboardKey = "SceneColor";
     std::int32_t RenderOrder = 900; ///< Set before attachment.
     /// If no target was published, clear and draw directly to the swapchain when available.

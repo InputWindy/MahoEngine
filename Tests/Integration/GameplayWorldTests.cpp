@@ -3,9 +3,8 @@
 // Gameplay / World v2 parallel mechanisms:
 //   1. ECS v2: FMemory 16KB chunks, ChunkGroup O(Chunk) ops, Singletons, Lifecycle Tombstone streams,
 //      thread-safe external-slot ECB, parallel const queries + LedgerToken RAW/WAW/WAR, 2k+ entity stress.
-//   2. Scene v2: Pure ECS-only SceneGraph (2D/2.5D/3D), reparenting subtree depth updates, cycle rejection,
-//      DestroySubtree vs DetachChildren, exact rotated/scaled OBB->AABB, parallel propagation race-free,
-//      automatic tombstone reconciliation.
+//   2. Gameplay scene feature: dimensional attachment, reparenting, cycle rejection, detach and rollback,
+//      DestroySubtree vs DetachChildren, rotated/scaled OBB->AABB, same-tick task writes and spatial sync.
 //   3. SpatialAccel v2: Generational handle ABA protection, 2D/3D BVH balance at 500+ nodes, QuerySphere,
 //      QueryFrustum, QueryRay (negative TMin, NaN, zero-dir), QueryRayAll, QuerySelfPairs, LayerMask,
 //      double-precision ShiftOrigin.
@@ -16,13 +15,13 @@
 //      exact bounds + distinct counts.
 //   5. SpatialLease v2: Per-world isolation, atomic TryCommitWrite CAS under multithread contention,
 //      half-open boundary faces (no mutual lockout), ActorId auth, TTL expiry & stop-period admission closing.
-//   6. TGameplayFramework<Space3D, OpenWorld> full E2E: 200 km LWC + async streaming + fault injection
+//   6. TGameplayFramework<Space3D> full E2E: 200 km LWC + async streaming + fault injection
 //      (failing/throwing cell loader) + CellScoped delta persistence + GlobalRoaming promotion + Frustum extract.
 #include <EntryPoint.h>
 #include <GameplayFramework/GameplayFramework.h>
 #include <Runtime/Async/AsyncHost.h>
 #include <Runtime/EngineBase.h>
-#include <Scene/IScene.h>
+#include <SceneFeature/SceneFeature.h>
 #include <WorldPartition/LevelInstancePacker.h>
 
 #include <atomic>
@@ -31,6 +30,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -60,10 +60,20 @@ struct alignas(32) FAligned32Comp { float Data[8]{}; };
 bool TestEcsV2(Maho::FTaskSystem& Tasks, const Maho::FWorkerPool& Pool)
 {
     using namespace Maho;
-    auto EcsSvc = GetECSService();
+    auto EcsSvc = GetService<IECSRegistryFactory>();
     CHECK(EcsSvc);
     IECSRegistry* Reg = EcsSvc->CreateRegistry("EcsV2Test");
     CHECK(Reg != nullptr);
+
+    // Registering task access before a type exists must not reserve a fake layout.
+    const auto Token = Reg->GetComponentLedgerToken<FPositionComp>();
+    CHECK(Token && !Reg->IsComponentRegistered<FPositionComp>());
+    struct alignas(64) FAlignedState { std::uint64_t Value = 0; std::uint64_t Padding[7]{}; };
+    CHECK(Reg->SetSingleton(FAlignedState{91}));
+    auto* Aligned = Reg->GetSingleton<FAlignedState>();
+    CHECK(Aligned && reinterpret_cast<std::uintptr_t>(Aligned) % alignof(FAlignedState) == 0);
+    CHECK(Reg->SetSingleton(*Aligned) && Aligned->Value == 91);
+    CHECK(Reg->RemoveSingleton<FAlignedState>());
 
     // Singletons
     CHECK(!Reg->HasSingleton<FSimulationClock>());
@@ -85,6 +95,7 @@ bool TestEcsV2(Maho::FTaskSystem& Tasks, const Maho::FWorkerPool& Pool)
         TempName = "XXXXXXXXXXXXXXXXX";
     }
     CHECK(Reg->IsComponentRegistered<FPositionComp>());
+    CHECK(Reg->GetComponentLedgerToken<FPositionComp>() == Token);
     CHECK(Reg->GetComponentNameRaw(TypeToken<FPositionComp>()) == "TransientNameComp");
 
     // 2,500 entities across chunks (tests O(1) NonFullChunksByGroup + FMemory 16KB allocation)
@@ -159,34 +170,45 @@ bool TestEcsV2(Maho::FTaskSystem& Tasks, const Maho::FWorkerPool& Pool)
     return true;
 }
 
-// ── 2. Scene v2: Hierarchy Reparenting, Subtree Depth, OBB->AABB, Parallel Race-Free ────────────
+// ── 2. Gameplay scene feature ───────────────────────────────────────────────────────────────────
 
-bool TestSceneV2(Maho::FTaskSystem& Tasks)
+bool TestSceneFeature(Maho::FTaskSystem& Tasks)
 {
     using namespace Maho;
-    auto EcsSvc   = GetECSService();
-    auto SceneSvc = GetSceneService();
-    CHECK(EcsSvc && SceneSvc);
+    class FMoveRoots final : public IGameplayFeature
+    {
+    public:
+        std::string_view GetName() const noexcept override { return "MoveRoots"; }
 
-    IECSRegistry* Reg = EcsSvc->CreateRegistry("SceneV2Ecs");
-    CHECK(Reg != nullptr);
+        void OnTick(const FGameplayTickContext& Context) override
+        {
+            if (!Context.Registry || !Context.Tasks) { return; }
+            Context.Registry->Query().ScheduleParallel(*Context.Tasks, "MoveRoots",
+                [](const FHierarchyComponent& H, FLocalTransform3DComponent& Local)
+                {
+                    if (!H.Parent.IsValid()) { Local.Value.Position.X += 2.0; }
+                });
+        }
+    };
 
-    FSceneGraphDesc Desc{};
-    Desc.Name                = "Scene3D";
-    Desc.Dimension           = ESpaceDimType::Space3D;
-    Desc.ParentDestroyPolicy = EParentDestroyPolicy::DestroySubtree;
-    ISceneGraph* Scene = SceneSvc->CreateGraph(*Reg, Desc);
+    TGameplayFramework<ESpaceDimType::Space3D> Game;
+    auto* Scene = Game.AddFeature<TSceneFeature<ESpaceDimType::Space3D>>(
+        FSceneFeatureDesc{.bSpatialIndex = true, .ParentDestroyPolicy = EParentDestroyPolicy::DestroySubtree});
     CHECK(Scene != nullptr);
+    CHECK(Game.AddFeature<FMoveRoots>() != nullptr);
+    CHECK(Game.Initialize());
+    IECSRegistry* Reg = &Game.GetRegistry();
 
-    const FEntity A = Scene->SpawnNode3D(FEntityGuid::FromName("A"),
-        FTransform3D{ { 10.0, 0.0, 0.0 }, FQuat::FromAxisAngle({ 0.0f, 1.0f, 0.0f }, KPi * 0.5f), { 1.0f, 2.0f, 1.0f } },
+    const FEntity A = Scene->SpawnNode(FEntityGuid::FromName("A"),
+        FTransform3D{ { 8.0, 0.0, 0.0 }, FQuat::FromAxisAngle({ 0.0f, 1.0f, 0.0f }, KPi * 0.5f), { 1.0f, 2.0f, 1.0f } },
         { 4.0f, 1.0f, 0.5f });
-    const FEntity B = Scene->SpawnNode3D(FEntityGuid::FromName("B"),
+    const FEntity B = Scene->SpawnNode(FEntityGuid::FromName("B"),
         FTransform3D{ { 5.0, 0.0, 0.0 }, FQuat::Identity(), { 1.0f, 1.0f, 1.0f } });
-    const FEntity C = Scene->SpawnNode3D(FEntityGuid::FromName("C"),
+    const FEntity C = Scene->SpawnNode(FEntityGuid::FromName("C"),
         FTransform3D{ { 2.0, 0.0, 0.0 }, FQuat::Identity(), { 1.0f, 1.0f, 1.0f } });
-    const FEntity D = Scene->SpawnNode3D(FEntityGuid::FromName("D"),
+    const FEntity D = Scene->SpawnNode(FEntityGuid::FromName("D"),
         FTransform3D{ { 1.0, 0.0, 0.0 }, FQuat::Identity(), { 1.0f, 1.0f, 1.0f } });
+    CHECK(A.IsValid() && B.IsValid() && C.IsValid() && D.IsValid());
 
     // Attach C->B first (C.Depth=1), then reparent B->A: C MUST update to Depth=2!
     CHECK(Scene->SetParent(C, B));
@@ -200,10 +222,13 @@ bool TestSceneV2(Maho::FTaskSystem& Tasks)
     // Cycle rejection: A cannot become child of D.
     CHECK(!Scene->SetParent(A, D));
 
-    // Parallel propagation across 4 depth levels
-    Tasks.Advance(2);
-    FWorldOriginState Origin{};
-    Scene->PropagateTransforms(Origin, &Tasks);
+    // The earlier feature submits its local write without waiting. All four levels see it this tick.
+    FGameplayFrameParams Step{};
+    Step.FrameNumber = 2;
+    Step.Tasks = &Tasks;
+    Tasks.Advance(Step.FrameNumber);
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(Scene->GetSpatialIndex() && Scene->GetSpatialIndex()->GetStats().LiveCount == 4);
 
     // A rotates +X -> -Z (90 deg around +Y), so B(+5,0,0), C(+2,0,0), D(+1,0,0) accumulate along -Z!
     const auto* DW = Reg->GetComponentConst<FWorldTransform3DComponent>(D);
@@ -218,14 +243,188 @@ bool TestSceneV2(Maho::FTaskSystem& Tasks)
     CHECK(Near(AB->RelativeWorldAabb.HalfExtent().Y, 2.0f, 1e-2f));
     CHECK(Near(AB->RelativeWorldAabb.HalfExtent().Z, 4.0f, 1e-2f));
 
+    // Removing bounds excludes B from both extraction paths, without breaking C and D's transforms.
+    CHECK(Reg->RemoveComponent<FSceneBoundsComponent>(B));
+    Tasks.Advance(++Step.FrameNumber);
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(Scene->GetSpatialIndex()->GetStats().LiveCount == 3);
+    const auto* Updated = Reg->GetComponentConst<FWorldTransform3DComponent>(D);
+    CHECK(Updated && NearD(Updated->Absolute.Position.X, 12.0, 1e-2) && NearD(Updated->Absolute.Position.Z, -8.0, 1e-2));
+    std::vector<FSceneSnapshotItem> Visible;
+    const FEntity Candidates[]{ B, D };
+    Scene->ExtractSnapshotForEntities(Candidates, Visible);
+    CHECK(Visible.size() == 1 && Visible.front().Entity == D);
+    Scene->ExtractSnapshotInBox({ { -100, -100, -100 }, { 100, 100, 100 } }, Visible);
+    CHECK(Visible.size() == 3);
+    for (const auto& Item : Visible) { CHECK(Item.Entity != B); }
+
     // DestroySubtree removes B, C, D and cleans GUID map
     CHECK(Scene->DestroyNode(B));
     CHECK(!Reg->IsAlive(B) && !Reg->IsAlive(C) && !Reg->IsAlive(D));
     CHECK(Reg->IsAlive(A));
     CHECK(!Scene->FindEntityByGuid(FEntityGuid::FromName("C")).IsValid());
 
-    CHECK(SceneSvc->DestroyGraph(Scene));
-    CHECK(EcsSvc->DestroyRegistry(Reg));
+    Tasks.Advance(++Step.FrameNumber);
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(Scene->GetSpatialIndex()->GetStats().LiveCount == 1);
+
+    // Breadth and depth boundaries exercise both subtree removal and rejected edits.
+    FEntity Deepest = A;
+    for (std::uint32_t Depth = 1; Depth <= 128; ++Depth)
+    {
+        const auto Next = Scene->SpawnNode({}, {});
+        CHECK(Next.IsValid() && Scene->SetParent(Next, Deepest));
+        Deepest = Next;
+    }
+    const auto Overflow = Scene->SpawnNode({}, {});
+    CHECK(Overflow.IsValid() && !Scene->SetParent(Overflow, Deepest));
+    CHECK(!Scene->GetParent(Overflow).IsValid() && !Scene->SetParent(A, Overflow));
+    for (std::size_t I = 0; I < 2048; ++I)
+    {
+        const auto Sibling = Scene->SpawnNode({}, {});
+        CHECK(Sibling.IsValid() && Scene->SetParent(Sibling, A));
+    }
+    CHECK(Scene->DestroyNode(A) && !Reg->IsAlive(Deepest));
+    CHECK(Reg->GetEntityCount() == 1 && Reg->IsAlive(Overflow));
+    return true;
+}
+
+bool TestSceneReattach()
+{
+    using namespace Maho;
+    constexpr auto Dim = ESpaceDimType::Space2_5D;
+    TSceneFeature<Dim> Scene({.bSpatialIndex = true, .bEditingLeases = true});
+    TGameplayFramework<Dim> Game;
+    CHECK(Game.Initialize());
+    CHECK(Game.AttachExternalFeature(&Scene));
+    auto* Index = Scene.GetSpatialIndex();
+    CHECK(Index);
+    auto Foreign = Index->Insert({ { -2, -2, -2 }, { -1, -1, -1 } }, 41u);
+    CHECK(Foreign.IsValid() && Scene.GetLeaseSession());
+    CHECK(!Game.AddFeature<TSceneFeature<Dim>>());
+    CHECK(Game.GetFeatureCount() == 1);
+
+    const auto Guid = FEntityGuid::FromName("Balcony");
+    const auto Parent = Scene.SpawnNode(FEntityGuid::FromName("Tower"),
+        FTransform2_5D{ { 10, 20 }, 3, KPi * 0.5f, { 2, 1, 3 }, 4 });
+    const auto Child = Scene.SpawnNode(Guid, FTransform2_5D{ { 5, 0 }, 1, 0, { 1, 1, 1 }, 2 });
+    CHECK(Parent.IsValid() && Child.IsValid() && Scene.SetParent(Child, Parent));
+    CHECK(!Scene.SpawnNode(Guid, {}).IsValid());
+    FGameplayFrameParams Step{};
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(Index->IsValid(Foreign) && Index->GetStats().LiveCount == 3);
+    const FEntity Candidates[]{ Child };
+    std::vector<FSceneSnapshotItem> Snapshot;
+    Scene.ExtractSnapshotForEntities(Candidates, Snapshot);
+    CHECK(Snapshot.size() == 1 && Snapshot[0].SortingLayer == 6);
+    CHECK(Near(Snapshot[0].RelativePosition.X, 10) && Near(Snapshot[0].RelativePosition.Y, 30)
+        && Near(Snapshot[0].RelativePosition.Z, 6));
+
+    CHECK(Game.DetachExternalFeature(&Scene));
+    CHECK(!Scene.GetSpatialIndex() && !Scene.GetLeaseSession());
+    CHECK(GetSpatialAccelService()->GetIndexCount() == 0);
+    CHECK(Game.GetRegistry().IsAlive(Parent) && Game.GetRegistry().IsAlive(Child));
+    CHECK(Game.GetRegistry().AddComponent(Child, FRenderSortComponent{ 7, 42 }));
+    CHECK(Game.AttachExternalFeature(&Scene));
+    CHECK(Scene.FindEntityByGuid(Guid) == Child && Scene.GetParent(Child) == Parent);
+    Index = Scene.GetSpatialIndex();
+    CHECK(Index && Scene.GetLeaseSession());
+    Foreign = Index->Insert({ { -2, -2, -2 }, { -1, -1, -1 } }, 41u);
+    CHECK(Foreign.IsValid());
+    std::vector<FEntity> Children;
+    Scene.GetChildren(Parent, Children);
+    CHECK(Children.size() == 1 && Children.front() == Child);
+    ++Step.FrameNumber;
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(Index->IsValid(Foreign) && Index->GetStats().LiveCount == 3);
+    Scene.ExtractSnapshotForEntities(Candidates, Snapshot);
+    CHECK(Snapshot.size() == 1 && Snapshot[0].SortingLayer == 7 && Snapshot[0].OrderInLayer == 42);
+    CHECK(Scene.DestroyNode(Parent));
+    ++Step.FrameNumber;
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(!Scene.GetParent(Child).IsValid() && Scene.FindEntityByGuid(Guid) == Child);
+    CHECK(Index->IsValid(Foreign) && Index->GetStats().LiveCount == 2);
+    Scene.ExtractSnapshotForEntities(Candidates, Snapshot);
+    CHECK(Snapshot.size() == 1 && Near(Snapshot[0].RelativePosition.X, 5) && Near(Snapshot[0].RelativePosition.Z, 1));
+
+    // Detach, retire a parent via ECS and reuse its slot. The old generation must not regain a child.
+    auto& Reg = Game.GetRegistry();
+    const auto Root = Scene.SpawnNode({}, {});
+    CHECK(Root.IsValid() && Scene.SetParent(Child, Root));
+    CHECK(Game.DetachExternalFeature(&Scene) && Reg.DestroyEntity(Root));
+    FSceneBoundsComponent Unrelated{};
+    Unrelated.RelativeWorldAabb = {{0, 0, 0}, {1, 1, 1}};
+    CHECK(Reg.CreateEntity(Unrelated).IsValid());
+    CHECK(Game.AttachExternalFeature(&Scene) && !Scene.GetParent(Child).IsValid());
+    Index = Scene.GetSpatialIndex();
+    CHECK(Index && Scene.GetLeaseSession());
+    Foreign = Index->Insert({ { -2, -2, -2 }, { -1, -1, -1 } }, 41u);
+    CHECK(Foreign.IsValid());
+    CHECK(Reg.GetComponentConst<FHierarchyComponent>(Child)->Depth == 0);
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(Index->IsValid(Foreign) && Index->GetStats().LiveCount == 2);
+    const auto Updates = Scene.GetStats().PropagationCount;
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(Scene.GetStats().PropagationCount == Updates && Scene.GetStats().LastUpdatedNodeCount == 0);
+    CHECK(Reg.RemoveComponent<FLocalTransform2_5DComponent>(Child));
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(Index->IsValid(Foreign) && Index->GetStats().LiveCount == 1 && !Scene.FindEntityByGuid(Guid).IsValid());
+    Reg.Clear();
+    CHECK(!Game.AddFeature<TSceneFeature<Dim>>());
+    CHECK(Game.GetFeatureCount() == 1 && Scene.SpawnNode(Guid, {}).IsValid());
+    CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
+    CHECK(Index->IsValid(Foreign) && Index->GetStats().LiveCount == 2);
+    return true;
+}
+
+bool TestSceneWithoutSpatialIndex()
+{
+    using namespace Maho;
+    TSceneFeature<ESpaceDimType::Space2D> Scene;
+    TSceneFeature<ESpaceDimType::Space3D> Wrong;
+    TGameplayFramework<ESpaceDimType::Space2D> Game;
+    // A dimension mismatch must roll back the first feature even without an index to inspect.
+    CHECK(Game.AttachExternalFeature(&Scene));
+    CHECK(Game.AttachExternalFeature(&Wrong));
+    CHECK(!Game.Initialize());
+    CHECK(!Game.IsInitialized() && Game.GetFeatureCount() == 0);
+    CHECK(Game.Initialize() && !Scene.GetSpatialIndex());
+    CHECK(!Game.AttachExternalFeature(&Wrong));
+    CHECK(Game.AttachExternalFeature(&Scene));
+    auto& Registry = Game.GetRegistry();
+    const auto RootGuid = FEntityGuid::FromName("Root");
+    const auto Root = Registry.CreateEntity(FEntityGuidComponent{ RootGuid }, FHierarchyComponent{},
+        FLocalTransform2DComponent{ FTransform2D{ { 20, 0 } } }, FWorldTransform2DComponent{});
+    CHECK(Root.IsValid() && Scene.TrackExistingEntity(Root) && Scene.FindEntityByGuid(RootGuid) == Root);
+    const auto Node = Scene.SpawnNode(FEntityGuid::FromName("Sprite"), FTransform2D{ { 1, 2 } });
+    CHECK(Node.IsValid() && Scene.SetParent(Node, Root));
+    auto* Local = Registry.GetComponent<FLocalTransform2DComponent>(Node);
+    CHECK(Local);
+    Local->Value.Position.X = 80;
+    CHECK(Game.Tick({}) == EGameplayTickResult::Success);
+    std::vector<FSceneSnapshotItem> Snapshot;
+    Scene.ExtractSnapshotInBox({ { 99, 1, 5 }, { 101, 3, 6 } }, Snapshot);
+    CHECK(Snapshot.size() == 1 && Snapshot[0].Entity == Node && Near(Snapshot[0].RelativePosition.X, 100));
+
+    // A sleeping parent still supplies the pose of its active child, without reactivating its group.
+    CHECK(Registry.SetEntityPartitionGroup(Root, 77));
+    Registry.SetPartitionGroupActive(77, false);
+    CHECK(Game.Tick({}) == EGameplayTickResult::Success);
+    CHECK(Registry.GetEntityPartitionGroup(Root) == 77);
+    auto* ParentLocal = Registry.GetComponent<FLocalTransform2DComponent>(Root);
+    CHECK(ParentLocal);
+    ParentLocal->Value.Position.X = 70;
+    CHECK(Game.Tick({}) == EGameplayTickResult::Success);
+    CHECK(!Registry.IsPartitionGroupActive(77));
+    CHECK(Registry.GetComponentConst<FWorldTransform2DComponent>(Node));
+    CHECK(Registry.GetComponentConst<FWorldTransform2DComponent>(Node)->Absolute.Position.X == 150.0);
+    Scene.ExtractSnapshotInBox({ { 69, -1, -1 }, { 151, 3, 1 } }, Snapshot);
+    CHECK(Snapshot.size() == 1 && Snapshot.front().Entity == Node);
+    Registry.SetPartitionGroupActive(77, true);
+    CHECK(Game.Tick({}) == EGameplayTickResult::Success);
+    Scene.ExtractSnapshotInBox({ { 69, -1, -1 }, { 151, 3, 1 } }, Snapshot);
+    // The hand-authored root has no bounds and does not participate in spatial extraction.
+    CHECK(Snapshot.size() == 1 && Snapshot.front().Entity == Node);
     return true;
 }
 
@@ -584,9 +783,8 @@ bool TestSpatialLeaseV2()
     return true;
 }
 
-// ── 6. TGameplayFramework<Space3D, OpenWorld> Full E2E + Fault Injection ────────────────────────
-// Demonstrates how a project wires its own SceneReference plugin + custom components via
-// `IGameplayFeature` onto `TGameplayFramework` + `TSpatialSyncBridge` + `FPartitionStreamingBridge`.
+// ── 6. TGameplayFramework<Space3D> Full E2E + Fault Injection ────────────────────────
+// The gameplay framework drives scene synchronization. Cell persistence stays project-specific.
 
 bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
 {
@@ -615,82 +813,42 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
         FVec3d        Position{};
     };
 
-    class FOpenWorldSceneSyncFeature final : public IGameplayFeature
-    {
-    public:
-        FOpenWorldSceneSyncFeature(ISceneGraph& InScene, TSpatialSyncBridge<FSceneBoundsComponent>& InBridge)
-            : SceneRef(InScene), BridgeRef(InBridge)
-        {
-        }
-
-        std::string_view GetName() const noexcept override { return "OpenWorldSceneSync"; }
-        std::int32_t     GetOrder() const noexcept override { return 10; }
-
-        void OnTick(const FGameplayTickContext& Ctx) override
-        {
-            SceneRef.PropagateTransforms(Ctx.OriginTracker->GetState(), Ctx.Tasks);
-            if (Ctx.bOriginRebased && Ctx.bRebaseOverflowed)
-            {
-                BridgeRef.FullResync([](const FSceneBoundsComponent& B) noexcept { return B.RelativeWorldAabb; });
-            }
-            else
-            {
-                BridgeRef.SyncFromRegistry([](const FSceneBoundsComponent& B) noexcept { return B.RelativeWorldAabb; });
-            }
-        }
-
-    private:
-        ISceneGraph&                               SceneRef;
-        TSpatialSyncBridge<FSceneBoundsComponent>& BridgeRef;
-    };
-
-    TGameplayFramework<ESpaceDimType::Space3D, EGameType::OpenWorld> OpenWorld;
-    FGameplayFrameworkDesc Desc{};
-    Desc.WorldName          = "OpenWorld200km";
-    Desc.LwcRebaseThreshold = 512.0;
-    Desc.LwcSnapCellSize    = 256.0;
-    CHECK(OpenWorld.Initialize(Desc));
-    CHECK(OpenWorld.GetSpatialIndex() != nullptr);
-    CHECK(OpenWorld.GetPartition() != nullptr);
-    CHECK(OpenWorld.GetStreamingBridge() != nullptr);
-
-    // Project-side reference Scene plugin attached externally to Framework's ECS registry.
-    auto SceneSvc = GetSceneService();
-    CHECK(SceneSvc);
-    FSceneGraphDesc SceneDesc{};
-    SceneDesc.Name      = "OpenWorld200km.Scene";
-    SceneDesc.Dimension = ESpaceDimType::Space3D;
-    ISceneGraph* Scene  = SceneSvc->CreateGraph(OpenWorld.GetRegistry(), SceneDesc);
-    CHECK(Scene != nullptr);
-
-    TSpatialSyncBridge<FSceneBoundsComponent> SpatialBridge;
-    SpatialBridge.Bind(OpenWorld.GetRegistry(), *OpenWorld.GetSpatialIndex());
-
+    // Callback captures outlive the framework, including early returns from failed checks.
     std::map<FCellKey, std::vector<FProjectEntityDelta>> SavedDeltas;
+    std::atomic<int> LoadAttempts{ 0 };
+    TGameplayFramework<ESpaceDimType::Space3D> OpenWorld;
+    FSceneFeatureDesc Config{};
+    Config.bSpatialIndex = true;
+    Config.bWorldPartition = true;
+    Config.OriginPolicy = ELwcPolicyType::TileRebase;
+    Config.LwcRebaseThreshold = 512.0;
+    auto* Scene = OpenWorld.AddFeature<TSceneFeature<ESpaceDimType::Space3D>>(Config);
+    CHECK(Scene && OpenWorld.Initialize({"OpenWorld200km"}));
+    CHECK(Scene->GetSpatialIndex() != nullptr);
+    CHECK(Scene->GetPartition() != nullptr);
+    CHECK(Scene->GetStreamingBridge() != nullptr);
 
-    CHECK(OpenWorld.AddFeature<FOpenWorldSceneSyncFeature>(*Scene, SpatialBridge) != nullptr);
 
     FGridDesc Grid{};
     Grid.Name         = "Main";
     Grid.AxisPlane    = EPartitionAxisPlaneType::XZ_Horizontal;
     Grid.CellSize     = 256.0;
     Grid.LoadingRange = 400.0;
-    CHECK(OpenWorld.GetPartition()->RegisterGrid(Grid));
+    CHECK(Scene->GetPartition()->RegisterGrid(Grid));
 
     // Register a far-away cell at ~200 km (X = 200000..200256)
     const FCellKey FarKey{ 0, 0, 781, 0, 0 }; // 781 * 256 = 199936 .. 200192
     FCellDescriptor FarCell{};
     FarCell.Key    = FarKey;
     FarCell.Bounds = { { 199936.0, -50.0, 0.0 }, { 200192.0, 50.0, 256.0 } };
-    CHECK(OpenWorld.GetPartition()->RegisterCell(FarCell));
+    CHECK(Scene->GetPartition()->RegisterCell(FarCell));
 
     const FEntityGuid ChestGuid = FEntityGuid::FromName("FarChest");
     const FEntityGuid NpcGuid   = FEntityGuid::FromName("RoamingNpc");
 
     // Fault injection: first load attempt throws an exception -> MUST recover to Unloaded and succeed on retry!
-    std::atomic<int> LoadAttempts{ 0 };
-    OpenWorld.GetStreamingBridge()->SetCellLoader(
-        [&](const FCellKey& Key, const FCellDescriptor&, FCellLoadedPayload& Out) -> bool
+    Scene->GetStreamingBridge()->SetCellLoader(
+        [ChestGuid, NpcGuid, &LoadAttempts](const FCellKey& Key, const FCellDescriptor&, FCellLoadedPayload& Out) -> bool
         {
             const int Attempt = LoadAttempts.fetch_add(1, std::memory_order_acq_rel);
             if (Attempt == 0)
@@ -719,8 +877,8 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
             return true;
         });
 
-    OpenWorld.GetStreamingBridge()->SetCellMaterializer(
-        [&](const FCellKey& Key, FChunkGroupId GroupId, IECSRegistry& Reg, const FCellLoadedPayload& Payload)
+    Scene->GetStreamingBridge()->SetCellMaterializer(
+        [Scene, &SavedDeltas](const FCellKey& Key, FChunkGroupId GroupId, IECSRegistry& Reg, const FCellLoadedPayload& Payload)
         {
             const auto* Bps = std::any_cast<std::vector<FProjectCellBlueprint>>(&Payload.UserData);
             if (Bps == nullptr) { return; }
@@ -747,7 +905,7 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
                         }
                     }
                 }
-                const FEntity E = Scene->SpawnNode3D(Bp.Guid, Xform, Bp.LocalHalfExtents, GroupId);
+                const FEntity E = Scene->SpawnNode(Bp.Guid, Xform, Bp.LocalHalfExtents, GroupId);
                 if (E.IsValid())
                 {
                     (void)Reg.AddComponent(E, FProjectStreamRole{ Bp.bCellScoped, bRestored, State });
@@ -755,8 +913,8 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
             }
         });
 
-    OpenWorld.GetStreamingBridge()->SetCellBeforeUnloadCallback(
-        [&](const FCellKey& Key, FChunkGroupId GroupId, IECSRegistry& Reg)
+    Scene->GetStreamingBridge()->SetCellBeforeUnloadCallback(
+        [&SavedDeltas](const FCellKey& Key, FChunkGroupId GroupId, IECSRegistry& Reg)
         {
             std::vector<FProjectEntityDelta> List;
             const IECSRegistry& ConstReg = Reg;
@@ -781,12 +939,6 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
             }
         });
 
-    OpenWorld.GetStreamingBridge()->SetCellAfterUnloadCallback(
-        [&](const FCellKey&, FChunkGroupId, IECSRegistry&)
-        {
-            (void)Scene->ReconcileDeletedEntities();
-        });
-
     FStreamingSourceDesc Player{};
     Player.Name      = "Hero";
     Player.Location  = { 200000.0, 2.0, 20.0 };
@@ -794,28 +946,28 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
 
     FGameplayFrameParams Params{};
     Params.FocusWorldPos    = Player.Location;
-    Params.StreamingSources = { &Player, 1 };
+    Scene->GetPartition()->SetStreamingSources({ &Player, 1 });
     Params.Tasks            = &Tasks;
 
     // Frame 10: LWC rebases to ~200 km + triggers attempt 0 (which throws).
     Params.FrameNumber = 10;
     Tasks.Advance(10);
-    OpenWorld.Tick(Params);
-    OpenWorld.GetStreamingBridge()->FlushAsyncCellLoads();
-    CHECK(OpenWorld.GetOriginTracker().GetState().RebaseCount >= 1u);
-    CHECK(OpenWorld.GetPartition()->GetCellState(FarKey) == ECellStateType::Unloaded); // Recovered!
+    CHECK(OpenWorld.Tick(Params) == EGameplayTickResult::Success);
+    Scene->GetStreamingBridge()->FlushAsyncCellLoads();
+    CHECK(Scene->GetOriginTracker().GetState().RebaseCount >= 1u);
+    CHECK(Scene->GetPartition()->GetCellState(FarKey) == ECellStateType::Unloaded); // Recovered!
 
     // Frame 11 + Flush + Frame 12: Attempt 1 succeeds -> materializes & activates FarCell.
     Params.FrameNumber = 11;
     Tasks.Advance(11);
-    OpenWorld.Tick(Params);
-    OpenWorld.GetStreamingBridge()->FlushAsyncCellLoads();
-    CHECK(OpenWorld.GetPartition()->GetCellState(FarKey) == ECellStateType::Loaded);
+    CHECK(OpenWorld.Tick(Params) == EGameplayTickResult::Success);
+    Scene->GetStreamingBridge()->FlushAsyncCellLoads();
+    CHECK(Scene->GetPartition()->GetCellState(FarKey) == ECellStateType::Loaded);
 
     Params.FrameNumber = 12;
     Tasks.Advance(12);
-    OpenWorld.Tick(Params);
-    CHECK(OpenWorld.GetPartition()->GetCellState(FarKey) == ECellStateType::Activated);
+    CHECK(OpenWorld.Tick(Params) == EGameplayTickResult::Success);
+    CHECK(Scene->GetPartition()->GetCellState(FarKey) == ECellStateType::Activated);
 
     const FEntity ChestE = Scene->FindEntityByGuid(ChestGuid);
     const FEntity NpcE   = Scene->FindEntityByGuid(NpcGuid);
@@ -831,7 +983,7 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
     {
         R->bCellScoped = false;
     }
-    CHECK(OpenWorld.GetStreamingBridge()->PromoteToGlobalGroup(NpcE));
+    CHECK(Scene->GetStreamingBridge()->PromoteToGlobalGroup(NpcE));
 
     // Verify D2 relative coordinate precision at 200 km + Frustum extraction via SpatialAccel -> Scene!
     const auto* ChestW = OpenWorld.GetRegistry().GetComponentConst<FWorldTransform3DComponent>(ChestE);
@@ -841,7 +993,7 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
         ChestW->RelativePosition, { 0, 1, 0 });
     const FMat4 Proj = FMat4::Perspective(KPi * 0.5f, 1.0f, 0.5f, 100.0f, EClipDepthRangeType::ReverseZeroToOne);
     std::vector<std::uint64_t> RawHits;
-    OpenWorld.GetSpatialIndex()->QueryFrustum(
+    Scene->GetSpatialIndex()->QueryFrustum(
         FFrustum::FromViewProjection(Proj * View, EClipDepthRangeType::ReverseZeroToOne), RawHits);
     std::vector<FEntity> Candidates;
     for (const std::uint64_t P : RawHits) { Candidates.push_back(FEntity::Unpack(P)); }
@@ -852,34 +1004,35 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
     // Teleport away to unload FarCell: Chest saves delta & unloads, NPC survives!
     Player.Location      = { 0.0, 2.0, 0.0 };
     Params.FocusWorldPos = Player.Location;
+    Scene->GetPartition()->SetStreamingSources({ &Player, 1 });
     Params.FrameNumber   = 13;
     Tasks.Advance(13);
-    OpenWorld.Tick(Params);
-    CHECK(OpenWorld.GetPartition()->GetCellState(FarKey) == ECellStateType::Unloaded);
+    CHECK(OpenWorld.Tick(Params) == EGameplayTickResult::Success);
+    CHECK(Scene->GetPartition()->GetCellState(FarKey) == ECellStateType::Unloaded);
     CHECK(!Scene->FindEntityByGuid(ChestGuid).IsValid());
     CHECK(Scene->FindEntityByGuid(NpcGuid).IsValid()); // Survived!
+    CHECK(Scene->GetStats().TrackedGuidCount == 1 && Scene->GetSpatialIndex()->GetStats().LiveCount == 1);
     CHECK(SavedDeltas.size() == 1u);
 
     // Return to 200 km: Chest restores StateWord == 0xCAFEu, NPC is NOT duplicated!
     Player.Location      = { 200000.0, 2.0, 20.0 };
     Params.FocusWorldPos = Player.Location;
+    Scene->GetPartition()->SetStreamingSources({ &Player, 1 });
     Params.FrameNumber   = 14;
     Tasks.Advance(14);
-    OpenWorld.Tick(Params);
-    OpenWorld.GetStreamingBridge()->FlushAsyncCellLoads();
+    CHECK(OpenWorld.Tick(Params) == EGameplayTickResult::Success);
+    Scene->GetStreamingBridge()->FlushAsyncCellLoads();
     Params.FrameNumber = 15;
     Tasks.Advance(15);
-    OpenWorld.Tick(Params);
+    CHECK(OpenWorld.Tick(Params) == EGameplayTickResult::Success);
 
     const FEntity ReloadedChest = Scene->FindEntityByGuid(ChestGuid);
-    CHECK(ReloadedChest.IsValid());
+    CHECK(ReloadedChest.IsValid() && ReloadedChest != ChestE);
+    CHECK(Scene->FindEntityByGuid(NpcGuid) == NpcE);
+    CHECK(Scene->GetStats().TrackedGuidCount == 2 && Scene->GetSpatialIndex()->GetStats().LiveCount == 2);
     const auto* Role = OpenWorld.GetRegistry().GetComponentConst<FProjectStreamRole>(ReloadedChest);
     CHECK(Role != nullptr && Role->StateWord == 0xCAFEu);
 
-    SpatialBridge.Unbind();
-    OpenWorld.GetStreamingBridge()->Shutdown();
-    CHECK(SceneSvc->DestroyGraph(Scene));
-    SceneSvc.Reset();
     OpenWorld.Shutdown();
     return true;
 }
@@ -890,7 +1043,9 @@ protected:
     int OnRun() override
     {
         if (!TestEcsV2(TaskSystem(), WorkerPool()))   { return 1; }
-        if (!TestSceneV2(TaskSystem()))               { return 1; }
+        if (!TestSceneFeature(TaskSystem()))          { return 1; }
+        if (!TestSceneReattach())                     { return 1; }
+        if (!TestSceneWithoutSpatialIndex())          { return 1; }
         if (!TestSpatialAccelV2())                    { return 1; }
         if (!TestWorldPartitionV2())                  { return 1; }
         if (!TestSpatialLeaseV2())                    { return 1; }

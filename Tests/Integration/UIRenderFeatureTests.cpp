@@ -18,6 +18,15 @@
 
 namespace
 {
+bool WaitForTestDevice()
+{
+    const auto Device = Maho::GetRHI();
+    return Device && Device->WaitIdle();
+}
+}
+
+namespace
+{
 using namespace Maho;
 
 #define CHECK(Expr) do { if (!(Expr)) { \
@@ -50,12 +59,17 @@ public:
     std::string_view GetName() const noexcept override { return "Test.Background"; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
+        return SetTargetFormat(*Ctx.RDG, ERHIFormat::R8G8B8A8_UNorm);
+    }
+    static bool SetTargetFormat(IRDGTargets& Targets, ERHIFormat Format)
+    {
         FRHITextureDesc Desc{};
         Desc.Width = Extent.Width;
         Desc.Height = Extent.Height;
+        Desc.Format = Format;
         Desc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc | ERHITextureUsage::Sampled;
         Desc.DebugName = "SceneColor";
-        return Ctx.RDG->CreateOrResizeRenderTarget("SceneColor", Desc);
+        return Targets.CreateOrResizeRenderTarget("SceneColor", Desc);
     }
     void OnDetach(const FRenderContext& Ctx) noexcept override
     {
@@ -232,10 +246,11 @@ private:
         auto& Tasks = TaskSystem();
         CHECK(RDG.GetSlotCount() == 2);
         const auto Render = [&] { return Renderer.RenderFrame(Tasks); };
-        const auto InitialUploads = Device.GetBlockingUploadCount();
+        const auto InitialUploads = Device.GetCounters().BlockingUploads;
         Tasks.Advance(1);
         CHECK(Render() && Renderer.WaitForSubmissions()); // No published UI tick.
         CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1);
+        const auto InitialPipelines = RDG.GetCachedPipelineCount();
 
         CHECK(UI->RegisterView(Overlay("HUD", 128, 96)));
         std::vector<FUINode> Hud;
@@ -256,7 +271,8 @@ private:
         Post->Cancel = true;
         CHECK(!Render() && Provider->GetLastFrameStats().DrawCalls > 0);
         Post->Cancel = false;
-        CHECK(Device.GetBlockingUploadCount() == InitialUploads && Device.GetCurrentFrameEpoch() == Epoch);
+        CHECK(Device.GetCounters().BlockingUploads == InitialUploads && Device.GetCurrentFrameEpoch() == Epoch);
+        CHECK(RDG.GetCachedPipelineCount() == InitialPipelines);
         const auto CancelledSlot = Background->Slot;
 
         // Several outstanding graphs consume one frozen packet, rotating physical
@@ -271,9 +287,10 @@ private:
             CHECK(Stats.TotalVertexCount == Packet->Vertices.size() && Stats.TotalIndexCount == Packet->Indices.size());
             CHECK(Stats.DrawCalls && !Stats.ImageDrawCalls && Stats.AtlasUploads == (I < 2 ? 1u : 0u));
         }
-        CHECK(Device.GetBlockingUploadCount() == InitialUploads + 2 && UI->GetDrawPacket() == Packet);
+        CHECK(Device.GetCounters().BlockingUploads == InitialUploads + 2 && UI->GetDrawPacket() == Packet);
         FCapture Capture;
         CHECK(Capture.Read(Renderer, Background->Slot));
+        CHECK(RDG.GetCachedPipelineCount() == InitialPipelines + 1);
         FRDGGraphInspectSnapshot Snapshot{};
         CHECK(RDG.GetLastCompiledGraphSnapshot(Snapshot) && Snapshot.Passes.size() == 2);
         CHECK(Snapshot.Passes.back().Name == "UI.Render" && Snapshot.Stats.TransientBufferCount == 2);
@@ -290,9 +307,10 @@ private:
         auto Config = Provider->GetConfig();
         Config.TargetBlackboardKey = "Absent";
         Provider->SetConfig(Config);
-        CHECK(Render() && Renderer.WaitForSubmissions());
+        const auto NoTarget = Render();
+        CHECK(NoTarget && Renderer.WaitForSubmissions());
         CHECK(!Provider->GetLastFrameStats().DrawCalls && Renderer.GetLastCompileStats().ExecutedPassCount == 1);
-        CHECK(Device.GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
+        CHECK(NoTarget.GetSubmitResult().Presentation == ERHIPresentationResult::NotRequested);
         Config.TargetBlackboardKey = "SceneColor";
         Provider->SetConfig(Config);
         Background->Stale = true;
@@ -317,16 +335,16 @@ private:
         CHECK(NewPacket && NewPacket->Revision > Packet->Revision && !NewPacket->Atlases.empty());
         CHECK(NewPacket->Atlases[0]->Revision > Packet->Atlases[0]->Revision);
         CHECK(!Packet->Atlases[0]->RGBA.empty());
-        const auto Before = Device.GetBlockingUploadCount();
+        const auto Before = Device.GetCounters().BlockingUploads;
         Post->Cancel = true;
-        CHECK(!Render() && Device.GetBlockingUploadCount() == Before);
+        CHECK(!Render() && Device.GetCounters().BlockingUploads == Before);
         Post->Cancel = false;
         for (unsigned I = 0; I != 6; ++I)
         {
             CHECK(Render());
             CHECK(Provider->GetLastFrameStats().AtlasUploads == (I < 2 ? 1u : 0u));
         }
-        CHECK(Renderer.WaitForSubmissions() && !Device.GetValidationErrorCount());
+        CHECK(Renderer.WaitForSubmissions() && !Device.GetCounters().ValidationErrors);
 
         // An 88-unit image is clipped by a smaller view and drawn at 2x. Test a
         // transient producer, generation-sensitive binding, UV, RGB tint and alpha.
@@ -361,6 +379,18 @@ private:
         CHECK(Capture.Pixel(112, 112, 128, 64, 32));
         CHECK(Capture.Pixel(170, 24, 0, 0, 0) && Capture.Pixel(24, 170, 0, 0, 0));
 
+        // Keep the UI packet and provider attached. A half-intensity red pixel
+        // encodes to 188 on sRGB, then back to 128 on the original UNorm target.
+        CHECK(RDG.GetCachedPipelineCount() == InitialPipelines + 1);
+        CHECK(FProducer::SetTargetFormat(RDG.Targets(), ERHIFormat::R8G8B8A8_SRGB));
+        CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+        CHECK(Capture.Pixel(24, 24, 188, 0, 0));
+        CHECK(RDG.GetCachedPipelineCount() == InitialPipelines + 2);
+        CHECK(FProducer::SetTargetFormat(RDG.Targets(), ERHIFormat::R8G8B8A8_UNorm));
+        CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+        CHECK(Capture.Pixel(24, 24, 128, 0, 0));
+        CHECK(RDG.GetCachedPipelineCount() == InitialPipelines + 2);
+
         // Actual attachment samples can differ from the single-sample profile.
         // Resolve after UI, then reuse the same provider on a single-sample target.
         const auto Mask = Device.GetCapabilities().SupportedSampleCountsMask;
@@ -371,13 +401,14 @@ private:
             Background->Samples = Multi;
             CHECK(Render() && Capture.Read(Renderer, Background->Slot));
             CHECK(Capture.Pixel(24, 24, 128, 0, 0) && Capture.Pixel(112, 24, 0, 64, 0));
-            CHECK(RDG.GetCachedPipelineCount() >= 2);
+            CHECK(RDG.GetCachedPipelineCount() == InitialPipelines + 3);
             Background->Samples = ERHISampleCount::Count1;
             Background->IconSamples = Multi;
             CHECK(!Render()); // A sampler2D cannot read a multisampled texture.
             Background->IconSamples = ERHISampleCount::Count1;
             CHECK(Render() && Capture.Read(Renderer, Background->Slot));
             CHECK(Capture.Pixel(24, 112, 0, 0, 32));
+            CHECK(RDG.GetCachedPipelineCount() == InitialPipelines + 3);
         }
         else std::printf("UIRenderFeatureTests: multisampling unavailable on this device\n");
 
@@ -420,7 +451,7 @@ private:
         CHECK(Renderer.AttachExternalFeature(Provider->GetRenderFeature()));
         CHECK(Render() && Capture.Read(Renderer, Background->Slot));
         CHECK(Provider->GetLastFrameStats().AtlasUploads > 0 && Capture.Pixel(225, 169, 255, 0, 0));
-        CHECK(Device.WaitIdle() && Device.GetValidationErrorCount() == 0);
+        CHECK(WaitForTestDevice() && Device.GetCounters().ValidationErrors == 0);
         CHECK(Renderer.DetachExternalFeature(Provider->GetRenderFeature()));
         Renderer.Shutdown();
         CHECK(UI->UnregisterView("Large") && UI->UnregisterView("Icons") && UI->UnregisterView("HUD"));

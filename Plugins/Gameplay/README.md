@@ -1,0 +1,96 @@
+# Gameplay
+
+[项目规范](../../AGENTS.md)要求把实体存储、世界执行、领域数据和后端分开。项目可以只使用其中一部分。
+
+| 需要的能力 | 编译目标 | 宿主选择的逻辑模块 |
+|---|---|---|
+| 只保存实体句柄、持久标识 | [Maho::EntityTypes](ECS/Types/ECS/Entity.h) | 无 |
+| 只使用预设组件 | `Maho::<领域>Component` | 无 |
+| 工具独立创建 Registry | [Maho::ECS](ECS/Public/ECS/IECS.h) | `ECS` |
+| 运行一个空世界 | [Maho::GameplayFramework](GameplayFramework/Public/GameplayFramework/GameplayFramework.h) | `ECS` |
+| 使用场景变换和层级 | [Maho::SceneFeature](Features/SceneFeature/Public/SceneFeature/SceneFeature.h) | `ECS` |
+| 工具独立运行一个物理世界 | [Maho::Physics](Features/PhysicsFeature/Backends/Physics/Public/Physics/IPhysics.h) | `Physics` |
+| 用实体组件驱动物理 | [Maho::PhysicsFeature](Features/PhysicsFeature/README.md) | `ECS Physics` |
+
+## 依赖方向
+
+- [ECS](ECS/) 是独立、可替换的存储插件。它提供实体、组件列、分区组、查询、变更版本和任务访问声明。ECS 不引用 GameplayFramework、预设组件或领域后端。
+- [GameplayFramework](GameplayFramework/) 提供编译期模板。每个世界通过自己的服务表借用 [IECSRegistryFactory](ECS/Public/ECS/IECSRegistryFactory.h)，创建独立 Registry。驱动线程退出世界时先结束在途任务、解绑 Feature、关闭延迟子模块，再归还 Registry 和工厂借用。独立工具只需要工厂和 Registry，见[独立 ECS 宿主](../../Tests/Integration/ECSStandalone.cpp)。
+- [Components](Components/) 保存可平凡复制的数据。需要表示父子关系时使用 [FEntity](ECS/Types/ECS/Entity.h)。保存跨加载引用时使用 [FEntityGuid](ECS/Types/ECS/EntityGuid.h)。资产使用 `FAssetGuid`。组件不引用 Registry 或 Feature，不拥有后端对象。
+- [Features](Features/) 组织领域行为，通过 `Context.Registry` 读写自己声明的组件，通过 `Context.Services` 借用后端。世界时钟由[框架](GameplayFramework/Types/GameplayFramework/SimulationClock.h)管理，原点状态属于[场景组件](Components/SceneComponent/Public/SceneComponent/WorldOrigin.h)，重基、索引、分区流送和编辑租约由场景 Feature 按需组合。
+- 后端位于各 Feature 目录的 `Backends/` 下。宿主只链接公共接口，通过 `maho_link_plugins` 选用实现。例如 `maho_link_plugins(MyApp ECS Physics OVERRIDES Physics=MyPhysics)`。替代实现仍发布同一服务，绑定到同一逻辑名。选择替代 ECS 时使用 `OVERRIDES ECS=MyStorage`。
+
+## 例子
+
+下面是只需要空间索引的三维宿主。独立使用物理、流送、编辑租约和渲染的配置互不影响。
+
+```cmake
+target_link_libraries(MyApp PRIVATE Maho::SceneFeature)
+maho_link_plugins(MyApp ECS SpatialAccel)
+```
+
+```cpp
+#include <GameplayFramework/GameplayFramework.h>
+#include <SceneFeature/SceneFeature.h>
+
+bool RunWorld()
+{
+    using namespace Maho;
+    constexpr auto Dim = ESpaceDimType::Space3D;
+    TGameplayFramework<Dim> Game;
+    auto* Scene = Game.AddFeature<TSceneFeature<Dim>>(FSceneFeatureDesc{.bSpatialIndex = true});
+    if (!Scene || !Game.Initialize({"Demo"})) { return false; }
+
+    const auto Root = Scene->SpawnNode(FEntityGuid::FromName("Root"), FTransform3D{});
+    if (!Root.IsValid()) { return false; }
+    return Game.Tick({}) == EGameplayTickResult::Success;
+}
+```
+
+`Game` 析构会执行清理。显式 `Shutdown()` 也可重复调用。若需要大型世界，按需启用 `bWorldPartition`、`bEditingLeases` 和 `OriginPolicy`，在清单加入对应的 `WorldPartition`、`SpatialLease`。流送源通过 `Scene->GetPartition()->SetStreamingSources(...)` 更新。组一旦分配给流送格即由该格独占。卸载或解绑时回收该组，需要长期保留的实体要先提升到全局组。完整例子见[大世界测试](../../Tests/Integration/GameplayWorldTests.cpp)。
+
+## 七组预设
+
+| 领域 | 主要组件 | 按世界挂载的行为 |
+|---|---|---|
+| [Scene](Components/SceneComponent/Public/SceneComponent/SceneComponents.h) | 局部和世界变换、层级、包围盒、GUID、排序 | `TSceneFeature<Dim>` 处理父子关系、坐标和快照。可组合空间索引、流送和编辑租约 |
+| [Physics](Features/PhysicsFeature/README.md) | `FRigidBodyComponent`、`FColliderComponent` | `FPhysicsFeature` 同步根实体、推进固定步并写回位姿 |
+| [Navigation](Features/NavigationFeature/README.md) | `FNavAgentComponent` | `FNavigationFeature` 查询路径并缓存结果，项目决定如何移动 |
+| [AI](../../Docs/AI.md) | `FAIAgentComponent` | `FAIFeature` 注册程序、输入事实、发布状态与动作 |
+| [Animation](../../Docs/Animation.md) | `FAnimationComponent` | `FAnimationFeature` 管理片段、播放和混合，按需复制姿态 |
+| [Audio](Features/AudioFeature/README.md) | `FAudioSourceComponent`、`FAudioListenerComponent` | `FAudioFeature` 在宿主初始化的设备上管理当前世界的片段和声部。支持非空间播放及 2D 空间衰减 |
+| [Script](Features/ScriptFeature/README.md) | `FScriptComponent` | `FScriptFeature` 按世界管理 VM 和实体脚本实例，默认 Lua 5.4 |
+
+## 执行和失败
+
+1. `Initialize` 按 `GetOrder()` 稳定挂载。初始化失败时逆序解绑已成功挂载的实例，失败者自行清理部分状态。运行期间可以显式挂载、解绑外部 Feature。外部实例须活到解绑完成。关闭时按实际挂载逆序清理。
+2. `Tick` 先收回上次延后等待的任务，再处理原点变更、帧开始、固定步和普通更新。固定步由项目 Traits 或 Feature 申请，默认步长为 1/60 秒，每轮最多 8 步。失败后用 `GetLastTickResult()` 和 `GetFailedFeatureName()` 诊断。失败会阻止继续推进，先关闭世界再重建。
+3. 由驱动线程声明任务和写入权限。同步访问前用 `Context.Synchronize<T...>()` 等待冲突组件任务。结构变更、分区销毁、延迟创建可能修改 ECS 的子模块前，先结束所有在途访问。若选择 `bWaitTasksAtFrameEnd = false`，调用方要保证任务系统和捕获对象活到下一次回收。
+4. 只在生命周期内使用 Feature 提供的后端视图，不手动销毁或重复推进。分区失活或实体移除会触发绑定回收。显式请求比同一轮中间的删加历史更可靠，重复播放或重新创建使用各组件的请求号。
+5. 冻结渲染输入时提取自有快照，渲染任务不保留 ECS 列、后端指针或借用外的视图。
+
+## 验证
+
+[组件编译检查](../../Tests/Integration/GameplayComponentContracts.cpp)、[独立存储](../../Tests/Integration/GameplayStorageCases.h)、[空世界与实现替换](../../Tests/Integration/GameplayIsolationTests.cpp)、[裁剪世界](../../Tests/Integration/GameplayPruned2DTests.cpp)、[多后端](../../Tests/Integration/WorldBackendsTests.cpp)、[运动](../../Tests/Integration/MotionFeatureTests.cpp)、[决策与动画](../../Tests/Integration/DecisionFeatureTests.cpp)、[音频与脚本](../../Tests/Integration/MediaFeatureTests.cpp)和[场景压测](../../Tests/Integration/GameplayStress.cpp)覆盖不同组合。测试中的组件与 Feature 不会自动挂载到 [OpenWorld](../../Samples/OpenWorld/README.md)。
+
+### 独立 ECS 与组件化验收
+
+本轮实测 Windows x64 的 Development 动态链接与 Shipping 静态链接。两个配置各通过 114 项完整测试。另将 Gameplay、OpenWorld、资产流水线、Inspect、脚本与音频相关的 30 项在每种配置下各重复 5 次，均通过。同时在独立源码副本使用 MSVC 19.38 的 Development AddressSanitizer，六项场景与隔离测试各运行两次，四项再各运行十次，共 52 次通过。未开启泄漏检测。其余平台本轮未执行。
+
+- `Gameplay.ECSStandalone` 只装载 ECS。编译时禁止看见框架和场景组件。反向检查由 `MahoGameplayComponentContracts` 完成，七组组件在无 Registry、无框架、无场景 Feature 头文件的条件下一起编译。
+- `Gameplay.Isolation` 和 `Gameplay.IsolationReplacement` 对默认 ECS 与重新构建的替代提供方运行同一套契约，覆盖空世界、访问权限、挂载失败回滚、迟挂载逆序清理以及连续 256 次延后等待。ECS 与音频的替换测试验证构建选择，采用同一套算法重新编译。脚本接口另有独立替代实现测试。
+- `Gameplay.WorldE2E` 和 `Gameplay.StressBoundaries` 覆盖跨组迁移时的块压缩、跨分区层级、句柄失效、原点重基和流送失败。容量与布局用例验证无法放下一行的 16 KiB 数据块会被拒绝，已有实体和数据保持有效。
+- `Integration.AssetPipeline` 验证流送跳过已有实体组与预先失活的组，慢速加载期间可以投递另一格，解绑只回收自己管理的分区。
+
+### Shipping 场景测量
+
+在 8,192 个独立节点中，每次只修改一个节点的局部位置。运行 `Gameplay.Stress`，优化前后各三轮，每轮 64 次，表中是单轮平均耗时的中位数。测量包括 `Advance`、世界 Tick 和空间索引计数，不包含渲染。
+
+| 场景 | 原来每次更新的节点 | 现在每次更新的节点 | 原平均耗时中位数 | 新平均耗时中位数 |
+|---|---:|---:|---:|---:|
+| 2D | 8,192 | 113 | 757.794 µs | 16.061 µs |
+| 3D | 8,192 | 81 | 681.286 µs | 12.622 µs |
+
+变更追踪粒度为数据块。局部变换更新会覆盖同块节点和受影响的后代，跨块的子节点也会更新。层级变更、原点重基和密集修改仍可能触发整场景传播。结果是这台机器上的合成场景数据，不能外推到每帧全员移动的负载。
+
+其他单次 Shipping 样本中，1,024 个物理和导航实体的编辑、步进及路径查询平均每 Tick 696.5 µs。4,096 个决策和动画实体的活动 Tick 中位数为 301.7 µs，空闲为 7.6 µs。256 个音频与脚本实体的活动 Tick 均值为 33.3 µs，分区失活后为 0.22 µs，不含设备回调和实际混音。

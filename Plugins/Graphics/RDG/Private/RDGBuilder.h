@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Maho::RDG
@@ -342,6 +343,8 @@ struct FRDGSlotState : FRDGGraphData
 	std::vector<FRHICommandListHandle> ExecutedCommandHandles;
 	FTaskHandle                        RecordingDone{};
 	std::vector<FRHISubmitBatch>        CompiledBatches;
+	std::vector<FRHIQueuePoint>         ExportedPoints;
+	std::vector<FRHIHostBufferWrite>    HostWrites;
 	std::vector<std::size_t>            BatchCursors;
 	FSubmission Publication;
 	std::vector<std::shared_ptr<FRDGQueueSignal>> Signals;
@@ -388,7 +391,18 @@ public:
 		Preparations.clear();
 		if (!bInSetup && !bConstructing) Data.ReleaseObjects();
 	}
+	// Keep small graphs allocation-free for lookups. Larger graphs index snapshots
+	// on the builder only, without retaining the index through GPU submission.
+	static constexpr std::size_t LinearLookupLimit = 16;
+	std::unique_ptr<std::unordered_set<const void*>> ObjectIndex;
 	const void* AllocObject(TUniqueFunction<Detail::FRDGObject()> Construct) noexcept override;
+	bool OwnsObject(const void* Address) const noexcept override
+	{
+		if (ObjectIndex) return ObjectIndex->contains(Address);
+		for (const auto& Object : Data.Objects)
+			if (Object.get() == Address) return true;
+		return false;
+	}
 	bool OnSlotReady(TUniqueFunction<bool()> Prepare) override
 	{
 		if (!Prepare) return false;
@@ -534,7 +548,7 @@ public:
 	bool GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const;
 
 	static FRHITextureHandle ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept;
-	static FRHIBufferHandle  ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept;
+	static FRHIBufferHandle  ResolveBuffer(const void* UserData, FRDGBufferHandle Handle, ERHIBufferState Expected) noexcept;
 
 	void CollectGpuTimings(std::size_t Slot, std::uint64_t Source, std::vector<FRDGPassGpuTiming>& OutTimings);
 	/// Driver only. An unseen or replaced texture has no state available for capture.

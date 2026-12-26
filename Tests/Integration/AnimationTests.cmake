@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Maho Engine contributors.
 # Same consumer and logical module, alternative sequential key lookup for short tracks.
 maho_add_plugin(NAME TestAnimationLinear MODULE Animation
-                SOURCES "${MAHO_ROOT}/Plugins/World/Animation/Private/AnimationModule.cpp"
+                SOURCES "${MAHO_ROOT}/Plugins/Gameplay/Features/AnimationFeature/Backends/Animation/Private/AnimationModule.cpp"
                 PRIVATE_DEPS Maho::Animation)
 target_compile_definitions(TestAnimationLinear PRIVATE MAHO_ANIMATION_LINEAR_SEARCH=1)
 
@@ -21,4 +21,4 @@ maho_animation_contract(MahoAnimationReplacementTests Gameplay.Animation.Alterna
 # Exercise the opt-in gameplay trait without linking Asset or graphics services.
 maho_animation_contract(MahoAnimationGameplayTests Gameplay.Animation.Framework ECS)
 target_compile_definitions(MahoAnimationGameplayTests PRIVATE MAHO_ANIMATION_GAMEPLAY=1)
-target_link_libraries(MahoAnimationGameplayTests PRIVATE Maho::GameplayFramework)
+target_link_libraries(MahoAnimationGameplayTests PRIVATE Maho::AnimationFeature)

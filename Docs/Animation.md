@@ -1,6 +1,6 @@
 # Animation 使用与验收
 
-[公共接口](../Plugins/World/Animation/Public/Animation/IAnimation.h)提供按世界隔离的片段、播放实例、精灵帧和骨骼姿态。应用通过 `maho_link_plugins(MyApp Animation)` 选用逻辑模块，消费者只链接 `Maho::Animation`。插件运行时无其他插件依赖。`Maho::Asset` 提供 [AssetFormat 值类型](../Plugins/Asset/Public/Asset/AssetFormat.h)，项目自行决定如何读取资源。默认实现完全使用 Maho 和标准 C++，没有平台分支、图形设备或常驻工作线程。
+[公共接口](../Plugins/Gameplay/Features/AnimationFeature/Backends/Animation/Public/Animation/IAnimation.h)提供按世界隔离的片段、播放实例、精灵帧和骨骼姿态。应用通过 `maho_link_plugins(MyApp Animation)` 选用逻辑模块，消费者只链接 `Maho::Animation`。插件运行时无其他插件依赖。`Maho::Asset` 提供 [AssetFormat 值类型](../Plugins/Asset/Public/Asset/AssetFormat.h)，项目自行决定如何读取资源。默认实现完全使用 Maho 和标准 C++，没有平台分支、图形设备或常驻工作线程。
 
 ## 从一个精灵开始
 
@@ -29,7 +29,7 @@ bool SampleSprite(std::uint32_t& Frame)
 }
 ```
 
-`TGameplayFramework` 在项目特化的 `TGameplayTraits` 开启 `bUseAnimation` 后负责创建、逐帧推进和销毁动画世界。项目通过 `GetAnimation()` 访问它。在该世界上每帧只需由框架调用一次 `Evaluate`。实际接入测试使用 `ECS` 与 `Animation` 两个模块，关闭空间索引。帧号到纹理区域的对应关系由项目或渲染插件处理。
+接入玩法世界时，链接 `Maho::AnimationFeature`，通过 `maho_link_plugins(MyApp ECS Animation)` 选用两个模块。用 `Game.AddFeature<FAnimationFeature>()` 挂载，初始化世界后注册片段并设置 `FAnimationComponent`。Feature 负责每次 Tick 的求值，通过 `GetWorld()` 可访问所属世界。帧号到纹理区域的对应关系由项目或渲染插件处理。用例见[组件与决策联合测试](../Tests/Integration/DecisionFeatureTests.cpp)。
 
 ## 资源与姿态
 

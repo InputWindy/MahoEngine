@@ -4,7 +4,7 @@
 #include <GameplayFramework/GameplayFramework.h>
 #include <Runtime/Async/AsyncHost.h>
 #include <Runtime/EngineBase.h>
-#include <Scene/IScene.h>
+#include <SceneFeature/SceneFeature.h>
 
 #include <algorithm>
 #include <chrono>
@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <memory>
 #include <random>
 #include <string_view>
 #include <utility>
@@ -39,8 +38,28 @@ double Millis(FTime::time_point Start)
 }
 
 template <bool Is2D>
-using TGame = TGameplayFramework<Is2D ? ESpaceDimType::Space2D : ESpaceDimType::Space3D,
-    Is2D ? EGameType::FPS : EGameType::OpenWorld>;
+constexpr auto KDim = Is2D ? ESpaceDimType::Space2D : ESpaceDimType::Space3D;
+
+template <bool Is2D>
+struct TStressTraits : TGameplayTraits<KDim<Is2D>>
+{
+    static constexpr bool bUseFixedStep = Is2D;
+};
+
+template <bool Is2D>
+using TGame = TGameplayFramework<KDim<Is2D>, TStressTraits<Is2D>>;
+
+template <bool Is2D>
+auto* AddScene(TGame<Is2D>& Game, std::uint32_t Capacity = 256)
+{
+    FSceneFeatureDesc Desc{};
+    Desc.bSpatialIndex = true;
+    Desc.bWorldPartition = !Is2D;
+    Desc.OriginPolicy = Is2D ? ELwcPolicyType::Disabled : ELwcPolicyType::TileRebase;
+    Desc.LwcRebaseThreshold = 512;
+    Desc.SpatialInitialCapacity = Capacity;
+    return Game.template AddFeature<TSceneFeature<KDim<Is2D>>>(Desc);
+}
 
 struct FKey { std::uint32_t Id; };
 struct FBounds { FAabb3 Box; std::uint64_t Layer; };
@@ -105,11 +124,12 @@ bool StressRegistry(FTaskSystem& Tasks, std::uint64_t& Frame)
     const auto Start = FTime::now();
     TGame<Is2D> Game;
     FGameplayFrameworkDesc Desc{};
-    Desc.SpatialInitialCapacity = 1;
+    auto* Scene = AddScene<Is2D>(Game, 1);
+    CHECK(Scene);
     CHECK(Game.Initialize(Desc));
     auto& Reg = Game.GetRegistry();
-    CHECK(Game.GetSpatialIndex());
-    auto& Index = *Game.GetSpatialIndex();
+    CHECK(Scene->GetSpatialIndex());
+    auto& Index = *Scene->GetSpatialIndex();
     TSpatialSyncBridge<FBounds> Bridge;
     Bridge.Bind(Reg, Index);
     std::mt19937 Rng(KSeed);
@@ -130,6 +150,24 @@ bool StressRegistry(FTaskSystem& Tasks, std::uint64_t& Frame)
     Sync(Bridge);
     CHECK(Bridge.GetTrackedProxyCount() == KCount);
     const double InitMs = Millis(Start);
+    const auto IdleStart = FTime::now();
+    constexpr int KIdleTicks = 256;
+    for (int I = 0; I != KIdleTicks; ++I)
+    {
+        CHECK(Reg.SetSingleton(FSimulationClock{static_cast<std::uint64_t>(I)}));
+        Sync(Bridge);
+        CHECK(Bridge.GetLastVisitedEntityCount() == 0 && Bridge.GetTrackedProxyCount() == KCount);
+    }
+    std::printf("idle dim=%d entities=%u ticks=%d us_per_sync=%.3f bounds_visited=0\n",
+        Is2D ? 2 : 3, KCount, KIdleTicks, Millis(IdleStart) * 1000 / KIdleTicks);
+
+    // Removing a tracked proxy and inserting a foreign one does not change the live count.
+    CHECK(Index.Remove(Bridge.FindProxy(Model.front().Entity)));
+    const auto Foreign = Index.Insert(Model.front().Bounds.Box, 0xCAFE);
+    CHECK(Foreign.IsValid() && Index.GetStats().LiveCount == KCount);
+    Sync(Bridge);
+    CHECK(Index.IsValid(Foreign) && Index.IsValid(Bridge.FindProxy(Model.front().Entity)));
+    CHECK(Index.GetStats().LiveCount == KCount + 1 && Index.Remove(Foreign));
     double TaskMs = 0, ChurnMs = 0, QueryMs = 0;
     std::uint32_t Overflows = 0;
     std::vector<std::pair<FEntity, FSpatialProxyHandle>> Retired;
@@ -219,7 +257,26 @@ bool StressRegistry(FTaskSystem& Tasks, std::uint64_t& Frame)
     CHECK(Spawn(0));
     Sync(Bridge);
     CHECK(!Reg.IsAlive(Old) && !Index.IsValid(Proxy) && Index.GetStats().LiveCount == 1);
+    const auto Other = Index.Insert({{-5, -5, -5}, {-4, -4, -4}}, 123);
+    CHECK(Other.IsValid());
+    Bridge.FullResync([](const FBounds& B) { return B.Box; });
+    CHECK(Index.IsValid(Other) && Index.GetStats().LiveCount == 2);
+    auto* Bounds = Reg.template GetComponent<FBounds>(Model[0].Entity);
+    CHECK(Bounds);
+    Bounds->Box = FAabb3::Empty();
+    Sync(Bridge);
+    CHECK(!Bridge.FindProxy(Model[0].Entity).IsValid() && Index.GetStats().LiveCount == 1);
+    CHECK(Reg.AddComponent(Model[0].Entity, Model[0].Bounds));
+    Sync(Bridge);
+    CHECK(Index.IsValid(Other) && Index.GetStats().LiveCount == 2);
+    Bridge.Bind(Reg, Index);
+    CHECK(Index.IsValid(Other) && Index.GetStats().LiveCount == 1);
+    Sync(Bridge);
+    Index.Clear();
+    Sync(Bridge);
+    CHECK(Index.IsValid(Bridge.FindProxy(Model[0].Entity)) && Index.GetStats().LiveCount == 1);
     Bridge.Unbind();
+    CHECK(Index.GetStats().LiveCount == 0);
     Game.Shutdown();
     std::printf("registry dim=%d live=%u rounds=%u retired=%u overflow=%u queries=%u depth=%u "
         "init_ms=%.2f tasks_ms=%.2f sync_churn_ms=%.2f query_ms=%.2f total_ms=%.2f\n",
@@ -232,24 +289,24 @@ template <bool Is2D>
 bool StressWorld()
 {
     const auto Start = FTime::now();
-    auto Ecs = GetECSService();
+    auto Ecs = GetService<IECSRegistryFactory>();
     auto Spatial = GetSpatialAccelService();
     auto Partition = GetWorldPartitionFactory();
     CHECK(Ecs && Spatial && Partition);
     const FServiceRegistry Empty;
     FGameplayFrameworkDesc Desc{};
-    Desc.LwcRebaseThreshold = 512;
     TGame<Is2D> Game;
     for (std::uint32_t Cycle = 0; Cycle < KCycles; ++Cycle)
     {
         FGameplayFrameParams Params{};
         CHECK(Game.Tick(Params) == EGameplayTickResult::NotInitialized);
         CHECK(!Game.Initialize(Desc, Empty));
-        CHECK(Game.Initialize(Desc) && !Game.Initialize(Desc));
-        CHECK(Game.GetSpatialIndex() && Game.GetClock().ElapsedTime == 0);
+        auto* Scene = AddScene<Is2D>(Game);
+        CHECK(Scene && Game.Initialize(Desc) && !Game.Initialize(Desc));
+        CHECK(Scene->GetSpatialIndex() && Game.GetClock().ElapsedTime == 0);
         CHECK(Ecs->GetRegistryCount() == 1 && Spatial->GetIndexCount() == 1);
         CHECK(Partition->GetSessionCount() == (Is2D ? 0u : 1u));
-        CHECK(Game.GetOriginTracker().GetState().Origin == FVec3d{});
+        CHECK(Scene->GetOriginTracker().GetState().Origin == FVec3d{});
         for (double Dt : {-1.0, std::numeric_limits<double>::quiet_NaN(),
                           std::numeric_limits<double>::infinity(), 0.5})
         {
@@ -263,25 +320,38 @@ bool StressWorld()
         }
         if constexpr (!Is2D)
         {
-            auto& Index = *Game.GetSpatialIndex();
+            auto& Index = *Scene->GetSpatialIndex();
             const auto H = Index.Insert({{3, 4, 5}, {7, 8, 9}}, 11);
             CHECK(Index.IsValid(H));
-            for (int I = 1; I <= 128; ++I)
+            constexpr int ShiftCount = 128;
+            constexpr double ShiftDistance = 8192.0;
+            const auto E = Scene->SpawnNode({KSeed, Cycle}, FTransform3D{{ShiftCount * ShiftDistance + 2, 0, 0}});
+            CHECK(E.IsValid());
+            CHECK(Game.Tick(Params) == EGameplayTickResult::Success);
+            CHECK(Index.GetStats().LiveCount == 2);
+            ++Params.FrameNumber;
+            for (int I = 1; I <= ShiftCount; ++I)
             {
-                Params.FocusWorldPos.X = I * 8192.0;
-                CHECK(Game.GetOriginTracker().Update(Params.FocusWorldPos));
+                Params.FocusWorldPos.X = I * ShiftDistance;
+                CHECK(Scene->GetOriginTracker().Update(Params.FocusWorldPos));
             }
             CHECK(Game.Tick(Params) == EGameplayTickResult::Success);
             const auto* Origin = std::as_const(Game.GetRegistry()).template GetSingleton<FWorldOriginState>();
-            CHECK(Origin && Origin->RebaseCount == 128 && Origin->Origin == Params.FocusWorldPos);
+            CHECK(Origin && Origin->RebaseCount == ShiftCount && Origin->Origin == Params.FocusWorldPos);
             FAabb3 Shifted{};
             CHECK(Index.GetBounds(H, Shifted) && Shifted.Min.X == 3 - Params.FocusWorldPos.X);
+            // Overflow of the origin history must preserve unrelated proxies and shift this one once.
+            std::vector<std::uint64_t> Hits;
+            Index.QueryAabb({{1, -1, -1}, {3, 1, 1}}, Hits);
+            CHECK(Hits.size() == 1 && Hits[0] == E.Pack());
             const auto Snapshot = Game.GetClock();
             ++Params.FrameNumber;
             Params.FocusWorldPos.X = 1.0e40;
-            CHECK(Game.Tick(Params) == EGameplayTickResult::SpatialShiftFailed);
+            CHECK(Game.Tick(Params) == EGameplayTickResult::OriginShiftFailed);
+            CHECK(Game.GetFailedFeatureName() == "Scene");
             Params.FocusWorldPos = {};
-            CHECK(Game.Tick(Params) == EGameplayTickResult::SpatialShiftFailed);
+            CHECK(Game.Tick(Params) == EGameplayTickResult::OriginShiftFailed);
+            CHECK(Game.GetFailedFeatureName() == "Scene");
             CHECK(Game.GetClock().FrameNumber == Snapshot.FrameNumber);
             FAabb3 AfterFailure{};
             CHECK(Index.GetBounds(H, AfterFailure) && AfterFailure.Min == Shifted.Min && AfterFailure.Max == Shifted.Max);
@@ -304,20 +374,12 @@ bool StressSnapshots(FTaskSystem& Tasks, std::uint64_t& Frame)
     const auto Start = FTime::now();
     constexpr std::uint32_t Nodes = 8192;
     constexpr double Anchor = Is2D ? 0 : 1048576;
-    auto Scenes = GetSceneService();
-    CHECK(Scenes && Scenes->GetGraphCount() == 0);
     TGame<Is2D> Game;
+    auto* Scene = AddScene<Is2D>(Game);
+    CHECK(Scene);
     FGameplayFrameworkDesc Desc{};
-    Desc.LwcRebaseThreshold = 512;
     CHECK(Game.Initialize(Desc));
     auto& Reg = Game.GetRegistry();
-    FSceneGraphDesc GraphDesc{};
-    GraphDesc.Name = "Stress";
-    GraphDesc.Dimension = Is2D ? ESpaceDimType::Space2D : ESpaceDimType::Space3D;
-    bool Released = false;
-    const auto Release = [&](ISceneGraph* G) { Released = Scenes->DestroyGraph(G); };
-    std::unique_ptr<ISceneGraph, decltype(Release)> Scene(Scenes->CreateGraph(Reg, GraphDesc), Release);
-    CHECK(Scene);
     std::vector<FEntity> Candidates;
     for (std::uint32_t I = 0; I < Nodes; ++I)
     {
@@ -327,21 +389,62 @@ bool StressSnapshots(FTaskSystem& Tasks, std::uint64_t& Frame)
         FEntity E;
         if constexpr (Is2D)
         {
-            E = Scene->SpawnNode2D(Guid, FTransform2D{{X, 0}}, {0.5f, 0.5f}, Group);
+            E = Scene->SpawnNode(Guid, FTransform2D{{X, 0}}, {0.5f, 0.5f}, Group);
         }
         else
         {
-            E = Scene->SpawnNode3D(Guid, FTransform3D{{X, 0, 0}}, {0.5f, 0.5f, 0.5f}, Group);
+            E = Scene->SpawnNode(Guid, FTransform3D{{X, 0, 0}}, {0.5f, 0.5f, 0.5f}, Group);
         }
         CHECK(E.IsValid());
         Candidates.push_back(E);
     }
     FGameplayFrameParams Params{};
-    Params.FrameNumber = ++Frame;
     Params.FocusWorldPos.X = Anchor;
-    Tasks.Advance(Frame);
-    CHECK(Game.Tick(Params) == EGameplayTickResult::Success);
-    Scene->PropagateTransforms(&Tasks);
+    Params.Tasks = &Tasks;
+    const auto TickAndCount = [&](std::uint32_t Expected)
+    {
+        Params.FrameNumber = ++Frame;
+        Tasks.Advance(Frame);
+        return Game.Tick(Params) == EGameplayTickResult::Success && Scene->GetSpatialIndex()
+            && Scene->GetSpatialIndex()->GetStats().LiveCount == Expected;
+    };
+    CHECK(TickAndCount(Nodes));
+    const auto IdleStart = FTime::now();
+    constexpr std::uint32_t Samples = 64;
+    for (auto I = 0u; I < Samples; ++I)
+    {
+        CHECK(TickAndCount(Nodes) && Scene->GetStats().LastUpdatedNodeCount == 0);
+    }
+    const double IdleUs = Millis(IdleStart) * 1000 / Samples;
+    const auto SparseStart = FTime::now();
+    std::size_t Updated = 0;
+    for (auto I = 0u; I < Samples; ++I)
+    {
+        const auto E = Candidates[Nodes / 2];
+        auto* Local = Reg.template GetComponent<TLocalTransformComponent<KDim<Is2D>>>(E);
+        CHECK(Local);
+        Local->Value.Position.X += (I % 2 == 0 ? 1 : -1);
+        CHECK(TickAndCount(Nodes));
+        Updated += Scene->GetStats().LastUpdatedNodeCount;
+        const auto* World = Reg.template GetComponentConst<TWorldTransformComponent<KDim<Is2D>>>(E);
+        CHECK(World && World->Absolute.Position.X == Local->Value.Position.X);
+    }
+    std::printf("scene dim=%d entities=%u samples=%u idle_us=%.3f one_move_us=%.3f updated=%zu\n",
+        Is2D ? 2 : 3, Nodes, Samples, IdleUs, Millis(SparseStart) * 1000 / Samples, Updated / Samples);
+    CHECK(Updated > 0 && Updated < Nodes * Samples / 4);
+    // A descendant in another partition and chunk must move even if its local column is clean.
+    const auto SparseParent = Candidates.front();
+    const auto SparseChild = Candidates.back();
+    CHECK(Scene->SetParent(SparseChild, SparseParent) && TickAndCount(Nodes));
+    const auto BeforeX = Reg.template GetComponentConst<TWorldTransformComponent<KDim<Is2D>>>(SparseChild)->Absolute.Position.X;
+    auto* ParentLocal = Reg.template GetComponent<TLocalTransformComponent<KDim<Is2D>>>(SparseParent);
+    CHECK(ParentLocal);
+    ParentLocal->Value.Position.X += 3;
+    CHECK(TickAndCount(Nodes) && Scene->GetStats().LastUpdatedNodeCount < Nodes / 4);
+    CHECK(Reg.template GetComponentConst<TWorldTransformComponent<KDim<Is2D>>>(SparseChild)->Absolute.Position.X == BeforeX + 3);
+    CHECK(Scene->SetParent(SparseChild, KInvalidEntity));
+    Reg.template GetComponent<TLocalTransformComponent<KDim<Is2D>>>(SparseParent)->Value.Position.X -= 3;
+    CHECK(TickAndCount(Nodes));
     const FAabb3 Region{{-1, -1, -1}, {float(Nodes), 1, 1}};
     std::vector<FSceneSnapshotItem> Snapshot, Filtered;
     Scene->ExtractSnapshotInBox(Region, Snapshot);
@@ -350,12 +453,15 @@ bool StressSnapshots(FTaskSystem& Tasks, std::uint64_t& Frame)
     Scene->ExtractSnapshotForEntities(Candidates, Filtered);
     CHECK(Filtered.size() == Nodes / 2);
     for (const auto& Item : Filtered) { CHECK(Item.Guid.Low % 2 == 1); }
+    CHECK(TickAndCount(Nodes / 2));
     Reg.SetPartitionGroupActive(1, true);
+    CHECK(TickAndCount(Nodes));
     CHECK(Reg.DestroyPartitionGroup(1) == Nodes / 2);
     const auto PruneStart = FTime::now();
     const auto Pruned = Scene->ReconcileDeletedEntities();
     const double PruneMs = Millis(PruneStart);
     const auto Remaining = Scene->GetStats().TrackedGuidCount;
+    CHECK(TickAndCount(Nodes / 2));
     Scene->ExtractSnapshotForEntities(Candidates, Filtered);
     CHECK(Filtered.size() == Nodes / 2);
     for (const auto& Item : Filtered) { CHECK(Item.Guid.Low % 2 == 1); }
@@ -365,8 +471,8 @@ bool StressSnapshots(FTaskSystem& Tasks, std::uint64_t& Frame)
         const FEntityGuid Guid{KSeed + 1, Extra};
         const auto SpawnParent = [&]()
         {
-            if constexpr (Is2D) { return Scene->SpawnNode2D(Guid, {}, {1, 1}, 3); }
-            else { return Scene->SpawnNode3D(Guid, {}, {1, 1, 1}, 3); }
+            if constexpr (Is2D) { return Scene->SpawnNode(Guid, {}, {1, 1}, 3); }
+            else { return Scene->SpawnNode(Guid, {}, {1, 1, 1}, 3); }
         };
         const auto Parent = SpawnParent();
         CHECK(Parent.IsValid() && Scene->SetParent(Candidates[1], Parent));
@@ -387,10 +493,9 @@ bool StressSnapshots(FTaskSystem& Tasks, std::uint64_t& Frame)
         CHECK(Found && !Child->Parent.IsValid() && Child->Depth == 0 && Grandchild->Depth == 1);
         CHECK(Scene->DestroyNode(Replacement));
     }
-    Scene.reset();
-    CHECK(Released && Scenes->GetGraphCount() == 0);
     Game.Shutdown();
-    // Snapshots are values. No borrowed component, graph or registry is read after shutdown.
+    CHECK(Game.GetFeatureCount() == 0);
+    // Snapshots are values. No borrowed component, feature or registry is read after shutdown.
     for (std::size_t I = 0; I < Snapshot.size(); ++I)
     {
         const auto& Item = Snapshot[I];
@@ -411,10 +516,11 @@ template <bool Is2D>
 bool RemovalBursts(std::uint32_t Count)
 {
     TGame<Is2D> Game;
-    CHECK(Game.Initialize());
+    auto* Scene = AddScene<Is2D>(Game);
+    CHECK(Scene && Game.Initialize());
     auto& Reg = Game.GetRegistry();
-    CHECK(Game.GetSpatialIndex());
-    auto& Index = *Game.GetSpatialIndex();
+    CHECK(Scene->GetSpatialIndex());
+    auto& Index = *Scene->GetSpatialIndex();
     TSpatialSyncBridge<FBounds> Bridge;
     Bridge.Bind(Reg, Index);
     std::vector<FEntity> Entities;
@@ -463,8 +569,9 @@ template <bool Is2D>
 bool ExtremeRadius()
 {
     TGame<Is2D> Game;
-    CHECK(Game.Initialize() && Game.GetSpatialIndex());
-    auto& Index = *Game.GetSpatialIndex();
+    auto* Scene = AddScene<Is2D>(Game);
+    CHECK(Scene && Game.Initialize() && Scene->GetSpatialIndex());
+    auto& Index = *Scene->GetSpatialIndex();
     CHECK(Index.IsValid(Index.Insert({{-1, -1, 0}, {1, 1, 0}}, 42)));
     CHECK(Index.IsValid(Index.Insert({{3e19f, 0, 0}, {4e19f, 1, 0}}, 99)));
     std::vector<std::uint64_t> Hits;
@@ -485,6 +592,14 @@ bool ExtremeRadius()
     }
     Index.QuerySphere({}, 1.0e-24f, Hits);
     CHECK(Hits.size() == 1 && Hits.front() == 11);
+    const auto Proxy = Index.Insert({{1, 1, 0}, {2, 2, 1}}, 999);
+    CHECK(Proxy.IsValid());
+    const FAabb3 TooFar{{1.25e38f, 1, 0}, {1.25e38f, 2, 1}};
+    CHECK(Index.Update(Proxy, TooFar) == ESpatialUpdateResult::InvalidHandleOrBounds);
+    FAabb3 Original{};
+    CHECK(Index.GetBounds(Proxy, Original) && Original.Min.X == 1 && Original.Max.X == 2);
+    Index.QueryAabb(Original, Hits);
+    CHECK(Hits.size() == 1 && Hits[0] == 999);
     std::printf("radius dim=%d finite_large=ok finite_small=ok tangent=ok invalid=ok\n", Is2D ? 2 : 3);
     return true;
 }

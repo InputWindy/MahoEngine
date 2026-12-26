@@ -274,10 +274,10 @@ void CheckRhiRequestValidation(IRHI& RHI, IRDGService& RDG, const FRHIComputePip
 	Bad.ComputeShader.Bytes = std::span<const std::byte>(Unaligned).subspan(1);
 	EXPECT(!RDG.GetOrCreateComputePipeline(Bad).IsValid());
 	Bad = Valid;
-	Bad.StorageBufferBindingCount = KMaxStorageBufferBindings + 1;
+	Bad.Layout.StorageBufferBindingCount = KMaxStorageBufferBindings + 1;
 	EXPECT(!RHI.CreateComputePipeline(Bad).IsValid());
 	Bad = Valid;
-	Bad.PushConstantBytes = 3;
+	Bad.Layout.PushConstantBytes = 3;
 	EXPECT(!RHI.CreateComputePipeline(Bad).IsValid());
 	EXPECT(RDG.GetCachedComputePipelineCount() == 1);
 
@@ -296,51 +296,51 @@ void CheckRhiRequestValidation(IRHI& RHI, IRDGService& RDG, const FRHIComputePip
 	EXPECT(RHI.AcquireCommandList(0, SIZE_MAX) == nullptr);
 	EXPECT(RHI.AcquireCommandList(0, SIZE_MAX, ERHIQueueType::AsyncCompute) == nullptr);
 	auto* List = RHI.AcquireCommandList(0, 0);
-	EXPECT(List && !List->IsExecutable());
+	EXPECT(List && !List->GetRecordingResult().Executable);
 	List->Begin();
 	List->BindUniformBuffer(KMaxUniformBindings, {});
 	List->Draw(3); // preserve the first error even after another invalid command
-	List->End();
-	EXPECT(!List->IsExecutable() && List->GetRecordingError() == ERHIRecordingError::InvalidArgument);
-	const auto InvalidHandle = List->GetHandle();
+	const auto ListResult = List->End();
+	EXPECT(!ListResult.Executable && ListResult.Error == ERHIRecordingError::InvalidArgument);
+	const auto InvalidHandle = ListResult.Handle;
 	EXPECT(!RHI.SubmitBatches(0, std::array{ FRHISubmitBatch{ ERHIQueueType::Graphics, { &InvalidHandle, 1 } } }));
 
 	EXPECT(RHI.BeginFrameSlot(0));
 	auto* Next = RHI.AcquireCommandList(0, 0);
-	EXPECT(Next && Next->GetRecordingError() == ERHIRecordingError::None);
+	EXPECT(Next && Next->GetRecordingResult().Error == ERHIRecordingError::None);
 	Next->Begin();
-	Next->End();
-	EXPECT(Next->IsExecutable());
+	const auto NextResult = Next->End();
+	EXPECT(NextResult.Executable);
 	auto* PerSlot = RHI.AcquireCommandList(0, 0, ERHIQueueType::AsyncCompute);
 	EXPECT((PerSlot != nullptr) == Caps.bSupportsAsyncComputeBatches);
-	const auto Gfx = Next->GetHandle();
-	std::uint64_t Epoch = 0;
+	const auto Gfx = NextResult.Handle;
+	FRHIQueuePoint ComputePoint{};
 	const auto Before = RHI.GetCurrentFrameEpoch();
 	std::array<FRHICommandListHandle, 2> Duplicates{ Gfx, Gfx };
 	EXPECT(!RHI.SubmitBatches(0, std::array{ FRHISubmitBatch{ ERHIQueueType::Graphics, Duplicates } }));
-	EXPECT(Next->IsExecutable() && RHI.GetCurrentFrameEpoch() == Before);
+	EXPECT(Next->GetRecordingResult().Executable && RHI.GetCurrentFrameEpoch() == Before);
 	std::array<FRHISubmitBatch, 3> Batches{};
 	Batches[0].CommandLists = { &Gfx, 1 };
 	Batches[1].CommandLists = { &Gfx, 1 };
 	EXPECT(!RHI.SubmitBatches(0, Batches));
-	EXPECT(Next->IsExecutable() && RHI.GetCurrentFrameEpoch() == Before);
+	EXPECT(Next->GetRecordingResult().Executable && RHI.GetCurrentFrameEpoch() == Before);
 	if (PerSlot)
 	{
 		PerSlot->Begin();
-		PerSlot->End();
-		const auto Compute = PerSlot->GetHandle();
-		EXPECT(!RHI.SubmitAsyncCompute(Compute, Epoch));
+		const auto PerSlotResult = PerSlot->End();
+		const auto Compute = PerSlotResult.Handle;
+		EXPECT(!RHI.SubmitAsyncCompute(Compute, ComputePoint));
 		Batches[1].Queue = ERHIQueueType::AsyncCompute;
 		Batches[1].CommandLists = { &Compute, 1 };
 		Batches[2] = Batches[1];
 		EXPECT(!RHI.SubmitBatches(0, Batches));
-		EXPECT(Next->IsExecutable() && PerSlot->IsExecutable() && RHI.GetCurrentFrameEpoch() == Before);
+		EXPECT(Next->GetRecordingResult().Executable && PerSlot->GetRecordingResult().Executable && RHI.GetCurrentFrameEpoch() == Before);
 		Batches[1] = Batches[0];
 		Batches[0] = Batches[2];
 		Batches[1].WaitBatchIndex = 0;
 		EXPECT(RHI.SubmitBatches(0, { Batches.data(), 2 }));
 		EXPECT(RHI.WaitIdle());
-		EXPECT(!PerSlot->IsExecutable());
+		EXPECT(!PerSlot->GetRecordingResult().Executable);
 		EXPECT(!RHI.SubmitBatches(0, { Batches.data(), 1 }));
 	}
 	else
@@ -348,19 +348,18 @@ void CheckRhiRequestValidation(IRHI& RHI, IRDGService& RDG, const FRHIComputePip
 		EXPECT(RHI.SubmitBatches(0, std::array{ FRHISubmitBatch{ ERHIQueueType::Graphics, { &Gfx, 1 } } }));
 		EXPECT(RHI.WaitIdle());
 	}
-	EXPECT(!Next->IsExecutable() && RHI.GetCurrentFrameEpoch() == Before + 1);
+	EXPECT(!Next->GetRecordingResult().Executable && RHI.GetCurrentFrameEpoch() == Before + 1);
 	EXPECT(!RHI.SubmitBatches(0, std::array{ FRHISubmitBatch{ ERHIQueueType::Graphics, { &Gfx, 1 } } }));
 
 	auto* Standalone = RHI.AcquireAsyncComputeCommandList();
 	EXPECT(Standalone);
 	Standalone->Begin();
-	Standalone->End();
-	const auto AsyncHandle = Standalone->GetHandle();
-	EXPECT(RHI.SubmitAsyncCompute(AsyncHandle, Epoch) && Epoch > 0);
-	EXPECT(!Standalone->IsExecutable());
-	EXPECT(!RHI.SubmitAsyncCompute(AsyncHandle, Epoch) && Epoch == 0);
+	const auto StandaloneResult = Standalone->End();
+	const auto AsyncHandle = StandaloneResult.Handle;
+	EXPECT(RHI.SubmitAsyncCompute(AsyncHandle, ComputePoint) && ComputePoint.IsValid());
+	EXPECT(!RHI.SubmitAsyncCompute(AsyncHandle, ComputePoint) && !ComputePoint.IsValid());
 	EXPECT(RHI.WaitIdle());
-	EXPECT(!RHI.SubmitAsyncCompute(AsyncHandle, Epoch) && Epoch == 0);
+	EXPECT(!RHI.SubmitAsyncCompute(AsyncHandle, ComputePoint) && !ComputePoint.IsValid());
 }
 
 void TestTextureTransfers(IRHI& RHI)
@@ -386,14 +385,14 @@ void TestTextureTransfers(IRHI& RHI)
 	std::fill_n(Pixels.begin(), 64, std::byte{ 0x7D });
 	for (std::size_t I = 64; I < Pixels.size(); ++I) Pixels[I] = static_cast<std::byte>(I);
 	const auto Base = std::span(Pixels).first(64);
-	const auto Before = RHI.GetBlockingUploadCount();
+	const auto Before = RHI.GetCounters().BlockingUploads;
 	EXPECT(!RHI.UploadTextureBlocking(Single, {}));
 	EXPECT(!RHI.UploadTextureBlocking(Single, Base.first(63)));
 	EXPECT(!RHI.UploadTextureBlocking(Single, std::span(Pixels).first(65)));
 	EXPECT(!RHI.UploadTextureBlocking(Mips, Base));
 	EXPECT(!RHI.UploadTextureBlocking(Layers, Base));
 	EXPECT(!RHI.UploadTextureBlocking(Layers, Pixels));
-	EXPECT(RHI.GetBlockingUploadCount() == Before);
+	EXPECT(RHI.GetCounters().BlockingUploads == Before);
 
 	using State = ERHITextureState;
 	using Error = ERHIRecordingError;
@@ -405,8 +404,8 @@ void TestTextureTransfers(IRHI& RHI)
 		EXPECT(Cmd);
 		Cmd->Begin();
 		Cmd->GenerateMipmaps(Texture, From, To);
-		Cmd->End();
-		EXPECT(!Cmd->IsExecutable() && Cmd->GetRecordingError() == Expected);
+		const auto CmdResult = Cmd->End();
+		EXPECT(!CmdResult.Executable && CmdResult.Error == Expected);
 	};
 	Reject(Single, State::TransferDst, State::ShaderRead, Error::InvalidArgument);
 	Reject(Layers, State::TransferDst, State::ShaderRead, Error::InvalidArgument);
@@ -439,8 +438,8 @@ void TestTextureTransfers(IRHI& RHI)
 			List->Begin();
 			if (ToTexture) List->CopyBufferToTexture(Upload, Texture, Region, Offset);
 			else List->CopyTextureToBuffer(Texture, Readback, Region, Offset);
-			List->End();
-			EXPECT(!List->IsExecutable() && List->GetRecordingError() == Error::InvalidArgument);
+			const auto ListResult = List->End();
+			EXPECT(!ListResult.Executable && ListResult.Error == Error::InvalidArgument);
 		}
 	};
 	RejectCopy(Layers, { .LayerCount = 0 });
@@ -475,7 +474,7 @@ void TestTextureTransfers(IRHI& RHI)
 		Tail.Extent = { 3, 3, 1 }; // A partial block at the right and bottom edges is legal.
 	}
 
-	const auto ReadsBefore = RHI.GetReadbackCount();
+	const auto ReadsBefore = RHI.GetCounters().Readbacks;
 	EXPECT(RHI.BeginFrameSlot(0));
 	auto* Cmd = RHI.AcquireCommandList(0, 0);
 	EXPECT(Cmd);
@@ -523,12 +522,12 @@ void TestTextureTransfers(IRHI& RHI)
 	}
 	for (Pair.MipLevel = 0; Pair.MipLevel < Offsets.size(); ++Pair.MipLevel)
 		Cmd->CopyTextureToBuffer(Layers, Readback, Pair, Offsets[Pair.MipLevel]);
-	Cmd->End();
-	EXPECT(Cmd->IsExecutable());
-	const auto Handle = Cmd->GetHandle();
+	const auto CmdResult = Cmd->End();
+	EXPECT(CmdResult.Executable);
+	const auto Handle = CmdResult.Handle;
 	EXPECT(RHI.SubmitBatches(0, std::array{ FRHISubmitBatch{ ERHIQueueType::Graphics, { &Handle, 1 } } }));
 	EXPECT(RHI.WaitIdle() && RHI.ReadbackBuffer(Readback, Result));
-	EXPECT(RHI.GetReadbackCount() == ReadsBefore && RHI.GetBlockingUploadCount() == Before);
+	EXPECT(RHI.GetCounters().Readbacks == ReadsBefore && RHI.GetCounters().BlockingUploads == Before);
 	auto Expected = Pixels;
 	std::copy_n(Pixels.begin() + 128, 4, Expected.begin() + 64 + (1 * 4 + 2) * 4);
 	EXPECT(std::equal(Expected.begin(), Expected.end(), Result.begin()));
@@ -543,7 +542,7 @@ void TestTextureTransfers(IRHI& RHI)
 		RHI.DestroyTexture(TailWritten);
 		RHI.DestroyTexture(Compressed);
 	}
-	EXPECT(RHI.GetValidationErrorCount() == 0);
+	EXPECT(RHI.GetCounters().ValidationErrors == 0);
 	RHI.DestroyBuffer(Readback);
 	RHI.DestroyBuffer(Upload);
 	for (const auto Texture : { Single, Mips, Integer, Layers }) RHI.DestroyTexture(Texture);
@@ -649,6 +648,7 @@ void CheckGraphObjects(IRDGService& RDG, FTaskSystem& Tasks)
 
 	// An invalid re-entrant cancellation cannot invalidate objects still needed
 	// by the setup closure or the constructor's partially published result.
+	for (bool WithTargets : {false, true})
 	{
 		FRDGBuilder Graph(RDG);
 		const auto Probe = std::make_shared<FObjectProbe>();
@@ -659,13 +659,23 @@ void CheckGraphObjects(IRDGService& RDG, FTaskSystem& Tasks)
 			explicit FSetupCapture(std::shared_ptr<FObjectProbe> In) : Observer(std::move(In)) {}
 			~FSetupCapture() { if (Observer->Live != 1) Observer->BadOrder = true; }
 		};
-		EXPECT(!Graph.AddPass("CancelDuringSetup",
-			[&Graph, Watch = std::make_unique<FSetupCapture>(Probe)](IRDGPassBuilder&) -> FRDGExecuteFn
-			{
-				Graph.Abort();
-				if (Watch->Observer->Live != 1) Watch->Observer->BadOrder = true;
-				return {};
-			}));
+		auto Cancel = [&Graph, Watch = std::make_unique<FSetupCapture>(Probe)]
+			(IRDGPassBuilder&, const auto&...) -> FRDGExecuteFn
+		{
+			Graph.Abort();
+			if (Watch->Observer->Live != 1) Watch->Observer->BadOrder = true;
+			return {};
+		};
+		if (WithTargets)
+		{
+			FRDGRenderTargetBindingSlots Slots{};
+			Slots[0] = {Graph.CreateTransientTexture({}), ERHILoadOp::Clear};
+			EXPECT(!Graph.AddPass("CancelDuringRasterSetup", Slots, std::move(Cancel)));
+		}
+		else
+		{
+			EXPECT(!Graph.AddPass("CancelDuringSetup", std::move(Cancel)));
+		}
 		EXPECT(!Graph && Probe->Released(1));
 	}
 	{
@@ -806,7 +816,7 @@ class FRHIRDGTestApp final : public FEngineBase
 			InitDesc.FramesInFlight      = KFramesInFlight;
 			InitDesc.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
 			EXPECT(RHI->Initialize(std::move(InitDesc)));
-			EXPECT(RHI->IsInitialized() && RHI->IsHeadless() && !RHI->HasPresentationSurface());
+			EXPECT(RHI->IsInitialized() && RHI->GetSwapchainInfo().Surface == ERHISurfaceStatus::Unsupported && !RHI->HasPresentationSurface());
 			EXPECT(!RHI->GetCapabilities().bSupportsDirectSwapchainRender);
 			EXPECT(RHI->GetFramesInFlight() == KFramesInFlight);
 			// Initialize establishes ownership once. A second owner must never be told
@@ -817,7 +827,7 @@ class FRHIRDGTestApp final : public FEngineBase
 				Duplicate.FramesInFlight = Requested;
 				Duplicate.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
 				EXPECT(!RHI->Initialize(std::move(Duplicate)));
-				EXPECT(RHI->IsInitialized() && RHI->IsHeadless());
+				EXPECT(RHI->IsInitialized() && RHI->GetSwapchainInfo().Surface == ERHISurfaceStatus::Unsupported);
 				EXPECT(RHI->GetFramesInFlight() == KFramesInFlight);
 				EXPECT(RHI->GetCurrentFrameEpoch() == 0);
 			}
@@ -835,10 +845,11 @@ class FRHIRDGTestApp final : public FEngineBase
 				}
 				Batches[3].WaitBatchIndex = 2;
 				Batches[1].WaitBatchIndex = 2; // future producer
-				EXPECT(!RHI->SubmitBatches(0, Batches));
+				const auto InvalidDependency = RHI->SubmitBatches(0, Batches);
+				EXPECT(InvalidDependency.Status == ERHISubmitStatus::Rejected);
 				Batches[1].WaitBatchIndex = 0;
 				EXPECT(RHI->GetCurrentFrameEpoch() == 0);
-				EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
+				EXPECT(InvalidDependency.Presentation == ERHIPresentationResult::NotRequested);
 				if (RHI->GetCapabilities().bSupportsAsyncComputeBatches)
 				{
 					for (std::size_t I = 0; I < 64; ++I)
@@ -852,7 +863,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					EXPECT(RHI->GetCompletedFrameEpoch() == RHI->GetCurrentFrameEpoch());
 				}
 				EXPECT(RHI->WaitIdle());
-				EXPECT(RHI->GetValidationErrorCount() == 0);
+				EXPECT(RHI->GetCounters().ValidationErrors == 0);
 			}
 
 			TestTextureTransfers(*RHI);
@@ -871,8 +882,8 @@ class FRHIRDGTestApp final : public FEngineBase
 
 				FRHIComputePipelineDesc CompDesc{};
 				CompDesc.ComputeShader             = FRHIShaderBytecode::FromSpirV(ComputeWriteSpv);
-				CompDesc.PushConstantBytes         = sizeof(std::uint32_t);
-				CompDesc.StorageBufferBindingCount = 1;
+				CompDesc.Layout.PushConstantBytes         = sizeof(std::uint32_t);
+				CompDesc.Layout.StorageBufferBindingCount = 1;
 				CompDesc.DebugName                 = "CompWritePSO";
 				FRHIComputePipelineHandle CompPso  = RDG->GetOrCreateComputePipeline(CompDesc);
 				EXPECT(CompPso.IsValid());
@@ -910,15 +921,15 @@ class FRHIRDGTestApp final : public FEngineBase
 				AsyncCmd->BindComputePipeline(CompPso);
 				AsyncCmd->BindStorageBuffer(0, OutBuf);
 				const std::uint32_t Bias = 7u;
-				AsyncCmd->PushComputeConstants(CompPso, 0, sizeof(Bias), &Bias);
+				AsyncCmd->PushConstants(0, std::as_bytes(std::span(&Bias, 1)));
 				AsyncCmd->Dispatch(4, 1, 1);
-				AsyncCmd->End();
+				const auto AsyncCmdResult = AsyncCmd->End();
 
-				std::uint64_t AsyncEpoch = 0;
-				EXPECT(RHI->SubmitAsyncCompute(AsyncCmd->GetHandle(), AsyncEpoch));
-				EXPECT(AsyncEpoch > 0);
+				FRHIQueuePoint AsyncPoint{};
+				EXPECT(RHI->SubmitAsyncCompute(AsyncCmdResult.Handle, AsyncPoint));
+				EXPECT(AsyncPoint.IsValid());
 				const auto WaitStart = std::chrono::steady_clock::now();
-				while (!RHI->IsAsyncComputeComplete(AsyncEpoch))
+				while (!RHI->IsQueuePointComplete(AsyncPoint))
 				{
 					EXPECT(std::chrono::steady_clock::now() - WaitStart < 5s);
 					std::this_thread::sleep_for(1ms);
@@ -967,10 +978,9 @@ class FRHIRDGTestApp final : public FEngineBase
 			FRHIGraphicsPipelineDesc SpritePsoDesc{};
 			SpritePsoDesc.VertexShader               = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 			SpritePsoDesc.FragmentShader             = FRHIShaderBytecode::FromSpirV(SpriteFragSpv);
-			SpritePsoDesc.ColorFormats[0]            = ERHIFormat::R8G8B8A8_UNorm;
-			SpritePsoDesc.DepthFormat                = ERHIFormat::Unknown;
-			SpritePsoDesc.PushConstantBytes          = 16;
-			SpritePsoDesc.SampledTextureBindingCount = 1;
+			SpritePsoDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::Unknown};
+			SpritePsoDesc.Layout.PushConstantBytes          = 16;
+			SpritePsoDesc.Layout.SampledTextureBindingCount = 1;
 			SpritePsoDesc.ColorBlendModes[0]         = ERHIBlendModeType::AlphaBlend;
 			SpritePsoDesc.bDepthTest                 = false;
 			SpritePsoDesc.bDepthWrite                = false;
@@ -990,11 +1000,11 @@ class FRHIRDGTestApp final : public FEngineBase
 				for (unsigned N = 1; N <= Variations; ++N)
 				{
 					auto Equivalent = SpritePsoDesc;
-					Equivalent.StencilFront.Reference = N;
+					Equivalent.StencilFront.CompareMask = N;
 					Equivalent.StencilBack.WriteMask = N;
 					Equivalent.DepthBiasConstant = static_cast<float>(N);
 					Equivalent.DepthBiasSlope = -static_cast<float>(N);
-					Equivalent.ColorFormats.back() = ERHIFormat::R16G16B16A16_SFloat;
+					Equivalent.Targets.ColorFormats.back() = ERHIFormat::R16G16B16A16_SFloat;
 					Equivalent.ColorBlendModes.back() = ERHIBlendModeType::Additive;
 					Hits += RDG->GetOrCreateGraphicsPipeline(Equivalent) == SpritePso;
 				}
@@ -1010,7 +1020,7 @@ class FRHIRDGTestApp final : public FEngineBase
 				EXPECT(Opaque.IsValid() && Opaque != SpritePso);
 				Distinct.bDepthBias = true;
 				EXPECT(RDG->GetOrCreateGraphicsPipeline(Distinct) == Opaque); // no depth attachment
-				Distinct.DepthFormat = ERHIFormat::D32_SFloat;
+				Distinct.Targets.DepthFormat = ERHIFormat::D32_SFloat;
 				Distinct.bDepthTest = true;
 				Distinct.DepthBiasConstant = 1.0f;
 				const auto Biased = RDG->GetOrCreateGraphicsPipeline(Distinct);
@@ -1026,12 +1036,12 @@ class FRHIRDGTestApp final : public FEngineBase
 				Distinct.DepthCompareOp = static_cast<ERHICompareOp>(0xFF);
 				EXPECT(!RDG->GetOrCreateGraphicsPipeline(Distinct).IsValid());
 				Distinct = SpritePsoDesc;
-				Distinct.ColorFormats[0] = ERHIFormat::R32_UInt;
+				Distinct.Targets.ColorFormats[0] = ERHIFormat::R32_UInt;
 				EXPECT(!RDG->GetOrCreateGraphicsPipeline(Distinct).IsValid()); // integer blend
-				Distinct.ColorFormats[0] = ERHIFormat::Unknown;
+				Distinct.Targets.ColorFormats[0] = ERHIFormat::Unknown;
 				EXPECT(!RDG->GetOrCreateGraphicsPipeline(Distinct).IsValid());
 				Distinct = SpritePsoDesc;
-				Distinct.ColorAttachmentCount = KMaxRHIColorAttachments + 1;
+				Distinct.Targets.ColorAttachmentCount = KMaxRHIColorAttachments + 1;
 				EXPECT(!RDG->GetOrCreateGraphicsPipeline(Distinct).IsValid());
 				EXPECT(RDG->GetCachedPipelineCount() == Before + 3);
 				RHI->GetPipelineCacheStats(Stats);
@@ -1039,20 +1049,21 @@ class FRHIRDGTestApp final : public FEngineBase
 
 				FRHIGraphicsPipelineDesc DepthOnly{};
 				DepthOnly.VertexShader = SpritePsoDesc.VertexShader;
+				DepthOnly.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::D32_SFloat};
 				EXPECT(!RDG->GetOrCreateGraphicsPipeline(DepthOnly).IsValid()); // missing fragment
-				DepthOnly.ColorAttachmentCount = 0;
+				DepthOnly.Targets.ColorAttachmentCount = 0;
 				const auto DepthPso = RDG->GetOrCreateGraphicsPipeline(DepthOnly);
 				EXPECT(DepthPso.IsValid());
-				DepthOnly.ColorFormats[0] = ERHIFormat::Unknown;
+				DepthOnly.Targets.ColorFormats[0] = ERHIFormat::Unknown;
 				DepthOnly.ColorBlendModes[0] = ERHIBlendModeType::Additive;
 				EXPECT(RDG->GetOrCreateGraphicsPipeline(DepthOnly) == DepthPso);
-				DepthOnly.DepthFormat = ERHIFormat::Unknown;
+				DepthOnly.Targets.DepthFormat = ERHIFormat::Unknown;
 				EXPECT(!RDG->GetOrCreateGraphicsPipeline(DepthOnly).IsValid());
 			}
 
 			FRHIGraphicsPipelineDesc UIOverlayPsoDesc = SpritePsoDesc;
 			UIOverlayPsoDesc.FragmentShader             = FRHIShaderBytecode::FromSpirV(SolidFragSpv);
-			UIOverlayPsoDesc.SampledTextureBindingCount = 0;
+			UIOverlayPsoDesc.Layout.SampledTextureBindingCount = 0;
 			UIOverlayPsoDesc.DebugName                  = "UIOverlay";
 			FRHIPipelineHandle UIOverlayPso             = RDG->GetOrCreateGraphicsPipeline(UIOverlayPsoDesc);
 			EXPECT(UIOverlayPso.IsValid());
@@ -1094,7 +1105,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.BindSampledTexture(0, Ctx.GetRHITexture(ExtSprite),
 									ERHISamplerType::NearestClamp);
 								const float Tint[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
-								Ctx.CommandList.PushConstants(SpritePso, 0, sizeof(Tint), Tint);
+								Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Tint, 1)));
 								Ctx.CommandList.Draw(3);
 								Ctx.CommandList.EndRendering();
 							};
@@ -1119,7 +1130,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.SetScissor(int(W / 2), 0, W / 2, H);
 								Ctx.CommandList.BindPipeline(UIOverlayPso);
 								const float UiColor[4] = { 0.0f, 1.0f, 0.0f, 0.5f };
-								Ctx.CommandList.PushConstants(UIOverlayPso, 0, sizeof(UiColor), UiColor);
+								Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&UiColor, 1)));
 								Ctx.CommandList.Draw(3);
 								Ctx.CommandList.EndRendering();
 							};
@@ -1152,7 +1163,7 @@ class FRHIRDGTestApp final : public FEngineBase
 
 			// ── 2c. Mobile-style 3D Forward (Color + Depth, VertexFactory, no Bindless/Indirect)
 			{
-				const auto BlockingUploads = RHI->GetBlockingUploadCount();
+				const auto BlockingUploads = RHI->GetCounters().BlockingUploads;
 				const Tests::FRdgMesh3DVF Factory;
 				FVertexInputLayout Layout{};
 				EXPECT(Factory.BuildInputLayout({}, EVertexFactoryPassType::Default, Layout));
@@ -1162,9 +1173,8 @@ class FRHIRDGTestApp final : public FEngineBase
 				FwdDesc.FragmentShader    = FRHIShaderBytecode::FromSpirV(Mesh3DFragSpv);
 				FwdDesc.VertexBindings    = Layout.Bindings;
 				FwdDesc.VertexAttributes  = Layout.Attributes;
-				FwdDesc.ColorFormats[0]   = ERHIFormat::R8G8B8A8_UNorm;
-				FwdDesc.DepthFormat       = ERHIFormat::D32_SFloat;
-				FwdDesc.PushConstantBytes = 16;
+				FwdDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::D32_SFloat};
+				FwdDesc.Layout.PushConstantBytes = 16;
 				FwdDesc.bDepthTest        = true;
 				FwdDesc.bDepthWrite       = true;
 				FwdDesc.DepthCompareOp    = ERHICompareOp::Greater; // Reverse-Z
@@ -1221,7 +1231,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								const auto Geom = Inputs.Resolve(Ctx);
 								EXPECT(Factory.BindStreams(Ctx.CommandList, Geom));
 								const float Blue[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
-								Ctx.CommandList.PushConstants(FwdPso, 0, sizeof(Blue), Blue);
+								Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Blue, 1)));
 								Ctx.CommandList.DrawIndexed(Geom.IndexCount);
 								Ctx.CommandList.EndRendering();
 							};
@@ -1240,7 +1250,7 @@ class FRHIRDGTestApp final : public FEngineBase
 				// ── 2d. PC GPU-Driven contract: Compute Cull -> IndirectRead -> DrawIndexedIndirect(Count)
 				FRHIComputePipelineDesc CullDesc{};
 				CullDesc.ComputeShader             = FRHIShaderBytecode::FromSpirV(GpuCullSpv);
-				CullDesc.StorageBufferBindingCount = 2;
+				CullDesc.Layout.StorageBufferBindingCount = 2;
 				CullDesc.DebugName                 = "GpuCullPSO";
 				FRHIComputePipelineHandle CullPso  = RDG->GetOrCreateComputePipeline(CullDesc);
 				EXPECT(CullPso.IsValid());
@@ -1321,7 +1331,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								const auto Geom = Inputs.Resolve(Ctx);
 								EXPECT(Factory.BindStreams(Ctx.CommandList, Geom));
 								const float Green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
-								Ctx.CommandList.PushConstants(FwdPso, 0, sizeof(Green), Green);
+								Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Green, 1)));
 								if (bIndirectCount)
 								{
 									Ctx.CommandList.DrawIndexedIndirectCount(
@@ -1343,15 +1353,15 @@ class FRHIRDGTestApp final : public FEngineBase
 					&& std::to_integer<std::uint8_t>(Pixels[1]) > 240
 					&& std::to_integer<std::uint8_t>(Pixels[2]) < 10);
 
-				EXPECT(RHI->GetBlockingUploadCount() == BlockingUploads);
+				EXPECT(RHI->GetCounters().BlockingUploads == BlockingUploads);
 			}
 
 			// ── 2e. Same-state consecutive StorageWrite WAW barrier & transient reuse ───────
 			{
 				FRHIComputePipelineDesc ImgCompDesc{};
 				ImgCompDesc.ComputeShader            = FRHIShaderBytecode::FromSpirV(StorageImgSpv);
-				ImgCompDesc.PushConstantBytes        = 16;
-				ImgCompDesc.StorageImageBindingCount = 1;
+				ImgCompDesc.Layout.PushConstantBytes        = 16;
+				ImgCompDesc.Layout.StorageImageBindingCount = 1;
 				ImgCompDesc.DebugName                = "StorageImgAdd";
 				FRHIComputePipelineHandle ImgPso     = RDG->GetOrCreateComputePipeline(ImgCompDesc);
 				EXPECT(ImgPso.IsValid());
@@ -1409,7 +1419,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									Ctx.CommandList.BindComputePipeline(ImgPso);
 									Ctx.CommandList.BindStorageTexture(0, Ctx.GetRHITexture(Target));
 									const float Delta[4] = { 0.25f, 0.0f, 0.0f, 0.0f };
-									Ctx.CommandList.PushComputeConstants(ImgPso, 0, sizeof(Delta), Delta);
+									Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Delta, 1)));
 									Ctx.CommandList.Dispatch(W / 8, H / 8, 1);
 								};
 							}));
@@ -1423,7 +1433,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									Ctx.CommandList.BindComputePipeline(ImgPso);
 									Ctx.CommandList.BindStorageTexture(0, Ctx.GetRHITexture(Target));
 									const float Delta[4] = { 0.50f, 0.0f, 0.0f, 0.0f };
-									Ctx.CommandList.PushComputeConstants(ImgPso, 0, sizeof(Delta), Delta);
+									Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Delta, 1)));
 									Ctx.CommandList.Dispatch(W / 8, H / 8, 1);
 								};
 							}));
@@ -1551,13 +1561,13 @@ class FRHIRDGTestApp final : public FEngineBase
 				FRHIGraphicsPipelineDesc MrtPsoDesc{};
 				MrtPsoDesc.VertexShader          = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 				MrtPsoDesc.FragmentShader        = FRHIShaderBytecode::FromSpirV(Mrt2FragSpv);
-				MrtPsoDesc.ColorAttachmentCount  = 2;
-				MrtPsoDesc.ColorFormats[0]       = ERHIFormat::R8G8B8A8_UNorm;
-				MrtPsoDesc.ColorFormats[1]       = ERHIFormat::R8G8B8A8_UNorm;
+				MrtPsoDesc.Targets.ColorAttachmentCount  = 2;
+				MrtPsoDesc.Targets.ColorFormats[0]       = ERHIFormat::R8G8B8A8_UNorm;
+				MrtPsoDesc.Targets.ColorFormats[1]       = ERHIFormat::R8G8B8A8_UNorm;
 				MrtPsoDesc.ColorBlendModes[0]    = ERHIBlendModeType::Opaque;
 				MrtPsoDesc.ColorBlendModes[1]    = ERHIBlendModeType::AlphaBlend;
-				MrtPsoDesc.DepthFormat           = ERHIFormat::Unknown;
-				MrtPsoDesc.PushConstantBytes     = 32;
+				MrtPsoDesc.Targets.DepthFormat           = ERHIFormat::Unknown;
+				MrtPsoDesc.Layout.PushConstantBytes     = 32;
 				MrtPsoDesc.bDepthTest            = false;
 				MrtPsoDesc.bDepthWrite           = false;
 				MrtPsoDesc.CullMode              = ERHICullMode::None;
@@ -1620,7 +1630,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									1.0f, 0.0f, 0.0f, 1.0f, // RT0: red (opaque)
 									0.0f, 1.0f, 0.0f, 0.5f, // RT1: 50% green over blue
 								};
-								Ctx.CommandList.PushConstants(MrtPso, 0, sizeof(Colors), Colors);
+								Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Colors, 1)));
 								Ctx.CommandList.Draw(3);
 								Ctx.CommandList.EndRendering();
 							};
@@ -1649,10 +1659,9 @@ class FRHIRDGTestApp final : public FEngineBase
 				FRHIGraphicsPipelineDesc ArrSamplePsoDesc{};
 				ArrSamplePsoDesc.VertexShader               = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 				ArrSamplePsoDesc.FragmentShader             = FRHIShaderBytecode::FromSpirV(ArrayFragSpv);
-				ArrSamplePsoDesc.ColorFormats[0]            = ERHIFormat::R8G8B8A8_UNorm;
-				ArrSamplePsoDesc.DepthFormat                = ERHIFormat::Unknown;
-				ArrSamplePsoDesc.PushConstantBytes          = 16;
-				ArrSamplePsoDesc.SampledTextureBindingCount = 1;
+				ArrSamplePsoDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::Unknown};
+				ArrSamplePsoDesc.Layout.PushConstantBytes          = 16;
+				ArrSamplePsoDesc.Layout.SampledTextureBindingCount = 1;
 				ArrSamplePsoDesc.bDepthTest                 = false;
 				ArrSamplePsoDesc.bDepthWrite                = false;
 				ArrSamplePsoDesc.CullMode                   = ERHICullMode::None;
@@ -1707,7 +1716,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.BindSampledTexture(0, Ctx.GetRHITexture(ArrTex),
 									ERHISamplerType::NearestClamp);
 								const float Pc[4] = { 2.0f, 1.0f, 0.0f, 0.0f };
-								Ctx.CommandList.PushConstants(ArrSamplePso, 0, sizeof(Pc), Pc);
+								Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Pc, 1)));
 								Ctx.CommandList.Draw(3);
 								Ctx.CommandList.EndRendering();
 							};
@@ -1730,9 +1739,8 @@ class FRHIRDGTestApp final : public FEngineBase
 				FRHIGraphicsPipelineDesc DepthReadPsoDesc{};
 				DepthReadPsoDesc.VertexShader               = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 				DepthReadPsoDesc.FragmentShader             = FRHIShaderBytecode::FromSpirV(DepthReadFragSpv);
-				DepthReadPsoDesc.ColorFormats[0]            = ERHIFormat::R8G8B8A8_UNorm;
-				DepthReadPsoDesc.DepthFormat                = ERHIFormat::D24_UNorm_S8_UInt;
-				DepthReadPsoDesc.SampledTextureBindingCount = 1;
+				DepthReadPsoDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::D24_UNorm_S8_UInt};
+				DepthReadPsoDesc.Layout.SampledTextureBindingCount = 1;
 				DepthReadPsoDesc.bDepthTest                 = true;
 				DepthReadPsoDesc.bDepthWrite                = false;
 				DepthReadPsoDesc.DepthCompareOp             = ERHICompareOp::Always;
@@ -1836,29 +1844,28 @@ class FRHIRDGTestApp final : public FEngineBase
 					const auto Unresolved = RHI->CreateTexture(UnresolvedDesc);
 					if (Unresolved.IsValid())
 					{
-						const auto Reads = RHI->GetReadbackCount();
+						const auto Reads = RHI->GetCounters().Readbacks;
 						EXPECT(!RHI->ReadbackTexture(Unresolved, OutW, OutH, Pixels, ERHITextureState::ColorAttachment));
-						EXPECT(!OutW && !OutH && Pixels.empty() && RHI->GetReadbackCount() == Reads);
+						EXPECT(!OutW && !OutH && Pixels.empty() && RHI->GetCounters().Readbacks == Reads);
 						RHI->DestroyTexture(Unresolved);
 					}
 
 					FRHIGraphicsPipelineDesc MsaaPsoDesc{};
 					MsaaPsoDesc.VertexShader      = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 					MsaaPsoDesc.FragmentShader    = FRHIShaderBytecode::FromSpirV(SolidFragSpv);
-					MsaaPsoDesc.ColorFormats[0]   = ERHIFormat::R8G8B8A8_UNorm;
-					MsaaPsoDesc.DepthFormat       = ERHIFormat::Unknown;
-					MsaaPsoDesc.PushConstantBytes = 16;
+					MsaaPsoDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::Unknown};
+					MsaaPsoDesc.Layout.PushConstantBytes = 16;
 					MsaaPsoDesc.bDepthTest        = false;
 					MsaaPsoDesc.bDepthWrite       = false;
 					MsaaPsoDesc.CullMode          = ERHICullMode::None;
-					MsaaPsoDesc.SampleCount       = ERHISampleCount::Count4;
+					MsaaPsoDesc.Targets.SampleCount       = ERHISampleCount::Count4;
 					MsaaPsoDesc.bDepthClamp       = RHI->GetCapabilities().bDepthClamp;
 					MsaaPsoDesc.DebugName         = "Msaa4xPSO";
 					FRHIPipelineHandle MsaaPso    = RDG->GetOrCreateGraphicsPipeline(MsaaPsoDesc);
 					EXPECT(MsaaPso.IsValid());
 
 					FRHIGraphicsPipelineDesc LinePsoDesc = MsaaPsoDesc;
-					LinePsoDesc.SampleCount              = ERHISampleCount::Count1;
+					LinePsoDesc.Targets.SampleCount              = ERHISampleCount::Count1;
 					LinePsoDesc.Topology                 = ERHIPrimitiveTopology::LineList;
 					LinePsoDesc.PolygonMode              = ERHIPolygonMode::Wireframe;
 					LinePsoDesc.DebugName                = "LineWirePSO";
@@ -1891,7 +1898,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									Ctx.CommandList.BeginRendering(Info);
 									Ctx.CommandList.BindPipeline(MsaaPso);
 									const float Yellow[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
-									Ctx.CommandList.PushConstants(MsaaPso, 0, sizeof(Yellow), Yellow);
+									Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Yellow, 1)));
 									Ctx.CommandList.Draw(3);
 									Ctx.CommandList.EndRendering();
 								};
@@ -2018,8 +2025,8 @@ class FRHIRDGTestApp final : public FEngineBase
 				// (iii) RDG AsyncCompute pass -> timeline-synced Graphics consumer pass -> pixel readback
 				FRHIComputePipelineDesc AsyncCompDesc{};
 				AsyncCompDesc.ComputeShader             = FRHIShaderBytecode::FromSpirV(ComputeWriteSpv);
-				AsyncCompDesc.PushConstantBytes         = sizeof(std::uint32_t);
-				AsyncCompDesc.StorageBufferBindingCount = 1;
+				AsyncCompDesc.Layout.PushConstantBytes         = sizeof(std::uint32_t);
+				AsyncCompDesc.Layout.StorageBufferBindingCount = 1;
 				AsyncCompDesc.DebugName                 = "RDGAsyncCompPSO";
 				FRHIComputePipelineHandle AsyncCompPso  = RDG->GetOrCreateComputePipeline(AsyncCompDesc);
 				EXPECT(AsyncCompPso.IsValid());
@@ -2027,9 +2034,8 @@ class FRHIRDGTestApp final : public FEngineBase
 				FRHIGraphicsPipelineDesc ConsumePsoDesc{};
 				ConsumePsoDesc.VertexShader              = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 				ConsumePsoDesc.FragmentShader            = FRHIShaderBytecode::FromSpirV(ComputeConsumerFragSpv);
-				ConsumePsoDesc.ColorFormats[0]           = ERHIFormat::R8G8B8A8_UNorm;
-				ConsumePsoDesc.DepthFormat               = ERHIFormat::Unknown;
-				ConsumePsoDesc.StorageBufferBindingCount = 1;
+				ConsumePsoDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::Unknown};
+				ConsumePsoDesc.Layout.StorageBufferBindingCount = 1;
 				ConsumePsoDesc.bDepthTest                = false;
 				ConsumePsoDesc.bDepthWrite               = false;
 				ConsumePsoDesc.CullMode                  = ERHICullMode::None;
@@ -2061,7 +2067,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.BindComputePipeline(AsyncCompPso);
 								Ctx.CommandList.BindStorageBuffer(0, Ctx.GetRHIBuffer(AsyncBuf));
 								const std::uint32_t Bias = 170u;
-								Ctx.CommandList.PushComputeConstants(AsyncCompPso, 0, sizeof(Bias), &Bias);
+								Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Bias, 1)));
 								Ctx.CommandList.Dispatch(4, 1, 1);
 							};
 						},
@@ -2236,8 +2242,8 @@ class FRHIRDGTestApp final : public FEngineBase
 				{
 					FRHIComputePipelineDesc AsyncCompDesc{};
 					AsyncCompDesc.ComputeShader             = FRHIShaderBytecode::FromSpirV(ComputeWriteSpv);
-					AsyncCompDesc.PushConstantBytes         = sizeof(std::uint32_t);
-					AsyncCompDesc.StorageBufferBindingCount = 1;
+					AsyncCompDesc.Layout.PushConstantBytes         = sizeof(std::uint32_t);
+					AsyncCompDesc.Layout.StorageBufferBindingCount = 1;
 					AsyncCompDesc.DebugName                 = "PipelinedAsyncPSO";
 					const FRHIComputePipelineHandle AsyncPso = RDG->GetOrCreateComputePipeline(AsyncCompDesc);
 					EXPECT(AsyncPso.IsValid());
@@ -2245,9 +2251,8 @@ class FRHIRDGTestApp final : public FEngineBase
 					FRHIGraphicsPipelineDesc ConsumeDesc{};
 					ConsumeDesc.VertexShader              = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 					ConsumeDesc.FragmentShader            = FRHIShaderBytecode::FromSpirV(ComputeConsumerFragSpv);
-					ConsumeDesc.ColorFormats[0]           = ERHIFormat::R8G8B8A8_UNorm;
-					ConsumeDesc.DepthFormat               = ERHIFormat::Unknown;
-					ConsumeDesc.StorageBufferBindingCount = 1;
+					ConsumeDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::Unknown};
+					ConsumeDesc.Layout.StorageBufferBindingCount = 1;
 					ConsumeDesc.bDepthTest                = false;
 					ConsumeDesc.bDepthWrite               = false;
 					ConsumeDesc.CullMode                  = ERHICullMode::None;
@@ -2284,7 +2289,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									{
 										Ctx.CommandList.BindComputePipeline(AsyncPso);
 										Ctx.CommandList.BindStorageBuffer(0, Ctx.GetRHIBuffer(B));
-										Ctx.CommandList.PushComputeConstants(AsyncPso, 0, sizeof(Bias), &Bias);
+										Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Bias, 1)));
 										Ctx.CommandList.Dispatch(4, 1, 1);
 									};
 								},
@@ -2460,10 +2465,9 @@ class FRHIRDGTestApp final : public FEngineBase
 										FRHIGraphicsPipelineDesc PsoDesc{};
 										PsoDesc.VertexShader               = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 										PsoDesc.FragmentShader             = FRHIShaderBytecode::FromSpirV(SpriteFragSpv);
-										PsoDesc.ColorFormats[0]            = ERHIFormat::R8G8B8A8_UNorm;
-										PsoDesc.DepthFormat                = ERHIFormat::Unknown;
-										PsoDesc.PushConstantBytes          = 16;
-										PsoDesc.SampledTextureBindingCount = 1;
+										PsoDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::Unknown};
+										PsoDesc.Layout.PushConstantBytes          = 16;
+										PsoDesc.Layout.SampledTextureBindingCount = 1;
 										PsoDesc.bDepthTest                 = false;
 										PsoDesc.bDepthWrite                = false;
 										PsoDesc.CullMode                   = ERHICullMode::None;
@@ -2485,7 +2489,7 @@ class FRHIRDGTestApp final : public FEngineBase
 				}
 			}
 
-			EXPECT(RHI->GetValidationErrorCount() == 0);
+			EXPECT(RHI->GetCounters().ValidationErrors == 0);
 
 			CheckGraphObjects(*RDG, TaskSystem());
 			// An outstanding declaration is cancelled by service shutdown, even
@@ -2498,7 +2502,7 @@ class FRHIRDGTestApp final : public FEngineBase
 				EXPECT(!Pending && !Pending.AllocObject<FGraphInput>(Probe, std::make_unique<const unsigned>(2u)));
 				EXPECT(Probe->Released(1));
 			}
-			EXPECT(RHI->GetValidationErrorCount() == 0);
+			EXPECT(RHI->GetCounters().ValidationErrors == 0);
 			RHI->ShutdownDevice();
 			EXPECT(!RDG->IsInitialized() && !RHI->IsInitialized());
 		}
@@ -2526,7 +2530,7 @@ class FRHIRDGTestApp final : public FEngineBase
 				WinInit.Surface             = std::move(Surface);
 				EXPECT(!Surface); // ownership transferred to RHI
 				EXPECT(RHI->Initialize(std::move(WinInit)));
-				EXPECT(RHI->IsInitialized() && !RHI->IsHeadless() && RHI->HasPresentationSurface());
+				EXPECT(RHI->IsInitialized() && RHI->HasPresentationSurface());
 				EXPECT(RHI->GetSwapchainExtent().Width > 0 && RHI->GetSwapchainExtent().Height > 0);
 
 				// Measure actual owner-thread round trips, without acquire, submit, GPU work or vsync.
@@ -2557,25 +2561,27 @@ class FRHIRDGTestApp final : public FEngineBase
 				auto* RetryList = RHI->AcquireCommandList(0, 0);
 				EXPECT(RetryList);
 				RetryList->Begin();
-				RetryList->End();
-				const auto RetryHandle = RetryList->GetHandle();
+				const auto RetryListResult = RetryList->End();
+				const auto RetryHandle = RetryListResult.Handle;
 				std::array<FRHISubmitBatch, 2> Output{};
 				Output[0].CommandLists = { &RetryHandle, 1 };
 				Output[0].Present = { ERHIPresentMode::Blit, InvalidSource };
 				const auto BeforeRetry = RHI->GetCurrentFrameEpoch();
 				EXPECT(!RHI->SubmitBatches(0, Output)); // A graphics batch follows the output.
 				const auto One = std::span{ Output }.first(1);
-				EXPECT(!RHI->SubmitBatches(0, One)); // Missing TransferSrc.
-				EXPECT(RetryList->IsExecutable() && RHI->GetCurrentFrameEpoch() == BeforeRetry);
-				EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::Failed);
+				const auto BadBlit = RHI->SubmitBatches(0, One); // Missing TransferSrc.
+				EXPECT(BadBlit.Status == ERHISubmitStatus::Rejected && !BadBlit.Frame.IsValid());
+				EXPECT(RetryList->GetRecordingResult().Executable && RHI->GetCurrentFrameEpoch() == BeforeRetry);
+				EXPECT(BadBlit.Presentation == ERHIPresentationResult::Failed);
 				EXPECT(RHI->GetDeviceFault() == ERHIDeviceFault::None);
 				Output[0].Present = { ERHIPresentMode::Direct, InvalidSource };
 				EXPECT(!RHI->SubmitBatches(0, One));
 				Output[0].Present = { ERHIPresentMode::None, InvalidSource };
 				EXPECT(!RHI->SubmitBatches(0, One));
 				Output[0].Present = {};
-				EXPECT(RHI->SubmitBatches(0, One));
-				EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
+				const auto Retried = RHI->SubmitBatches(0, One);
+				EXPECT(Retried && Retried.Presentation == ERHIPresentationResult::NotRequested);
+				EXPECT(Retried.Frame.IsValid() && Retried.Frame.Epoch == BeforeRetry + 1);
 				EXPECT(RHI->GetCurrentFrameEpoch() == BeforeRetry + 1);
 
 				// Acquisition alone never requests output. Discard consumes the
@@ -2588,9 +2594,9 @@ class FRHIRDGTestApp final : public FEngineBase
 					EXPECT(!RHI->SubmitBatches(0, {}));
 					FRHISubmitBatch NoDraw{};
 					NoDraw.Present = { ERHIPresentMode::Direct, Swap };
-					EXPECT(!RHI->SubmitBatches(0, { &NoDraw, 1 }));
+					const auto EmptyDirect = RHI->SubmitBatches(0, { &NoDraw, 1 });
 					RHI->ReleaseSwapchainTexture(0);
-					EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
+					EXPECT(!EmptyDirect && EmptyDirect.Presentation == ERHIPresentationResult::Failed);
 					EXPECT(!RHI->SubmitBatches(0, {}));
 					EXPECT(!RHI->AcquireCommandList(0, 0));
 				}
@@ -2613,15 +2619,15 @@ class FRHIRDGTestApp final : public FEngineBase
 					RHI->ReleaseSwapchainTexture(Slot);
 					EXPECT(RHI->Resize(CancelExtent.Width, CancelExtent.Height));
 					EXPECT(RHI->GetSwapchainExtent() == CancelExtent);
-					EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
+					EXPECT(RHI->IsFrameEpochComplete(Retried.Frame));
 					EXPECT(RHI->GetDeviceFault() == ERHIDeviceFault::None);
 				}
 				std::printf("RHI discarded plus same-size resize frames=%zu elapsed_ms=%.3f\n",
 					KCancelledFrames, std::chrono::duration<double, std::milli>(
 						std::chrono::steady_clock::now() - CancelStart).count());
-				EXPECT(RHI->GetValidationErrorCount() == 0);
+				EXPECT(RHI->GetCounters().ValidationErrors == 0);
 				EXPECT(!RHI->Initialize({}));
-				EXPECT(RHI->IsInitialized() && RHI->HasPresentationSurface() && !RHI->IsHeadless());
+				EXPECT(RHI->IsInitialized() && RHI->HasPresentationSurface());
 				RHI->DestroyTexture(InvalidSource);
 
 				EXPECT(RDG->Initialize(WorkerPool()));
@@ -2666,10 +2672,10 @@ class FRHIRDGTestApp final : public FEngineBase
 					FRDGBuilder Unused(*RDG);
 					const auto Slot = Unused.GetSlot();
 					EXPECT(Unused && Unused.ImportSwapchainTexture().IsValid());
-					EXPECT(!Unused.Execute(TaskSystem()));
+					const auto UnusedExecution = Unused.Execute(TaskSystem());
+					EXPECT(!UnusedExecution && UnusedExecution.GetSubmitResult().Status == ERHISubmitStatus::NotSubmitted);
 					EXPECT(!RHI->AcquireSwapchainTexture(Slot).IsValid());
 					EXPECT(LiveTextures() == Baseline && RHI->GetCurrentFrameEpoch() == Epoch);
-					EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
 
 					// The physical image is unavailable at declaration. Exercise conflicting
 					// aliases with a persistent image while a logical direct target exists.
@@ -2682,10 +2688,10 @@ class FRHIRDGTestApp final : public FEngineBase
 					++Different.Width;
 					EXPECT(!Conflict.ImportExternalTexture("Conflict", Physical, Different,
 						ERHITextureState::Undefined).IsValid() && Conflict.HasBuildError());
-					EXPECT(!Conflict.Execute(TaskSystem()));
+					const auto ConflictExecution = Conflict.Execute(TaskSystem());
+					EXPECT(!ConflictExecution && ConflictExecution.GetSubmitResult().Status == ERHISubmitStatus::NotSubmitted);
 					RHI->DestroyTexture(Physical);
 					EXPECT(LiveTextures() == Baseline && RHI->GetCurrentFrameEpoch() == Epoch);
-					EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
 					FRDGBuilder Retry(*RDG);
 					EXPECT(Retry && Retry.GetSlot() == Slot && Retry.ImportSwapchainTexture().IsValid());
 					Retry.Abort();
@@ -2817,12 +2823,6 @@ class FRHIRDGTestApp final : public FEngineBase
 					auto PriorId = Initial.GraphId;
 					auto PriorSlot = Initial.Slot;
 					constexpr std::size_t KDirectGraphs = 8;
-					struct FPreviousPresentation
-					{
-						std::uint64_t Epoch = 0;
-						ERHIPresentationResult Result = ERHIPresentationResult::NotRequested;
-					};
-					const auto Observed = std::make_shared<std::array<FPreviousPresentation, KDirectGraphs>>();
 					std::array<FRDGBuilder, KDirectGraphs> Graphs{};
 					for (std::size_t I = 0; I < KDirectGraphs; ++I)
 					{
@@ -2836,37 +2836,42 @@ class FRHIRDGTestApp final : public FEngineBase
 						// Recording starts after acquire, before this graph can submit. Observing on
 						// the driver after Execute instead would race this graph's submission.
 						EXPECT(Graph.AddPass("ObservePriorPresentation",
-							[Observed, I, Device = &*RHI](IRDGPassBuilder&) -> FRDGExecuteFn
+							[Expected = Before + I + 1, Device = &*RHI](IRDGPassBuilder&) -> FRDGExecuteFn
 							{
-								return [Observed, I, Device](const FRDGPassContext&)
+								return [Expected, Device](const FRDGPassContext&)
 								{
-									(*Observed)[I] = { Device->GetCurrentFrameEpoch(), Device->GetLastPresentationResult() };
+									EXPECT(Device->GetCurrentFrameEpoch() == Expected);
 								};
 							}, ERDGPassFlags::NeverCull));
 					}
 					std::array<FRDGExecution, KDirectGraphs> Executions{};
 					for (std::size_t I = 0; I < KDirectGraphs; ++I) Executions[I] = ExecuteGraph(Graphs[I]);
 					TaskSystem().Wait(SlowBlit.Task);
+					for (const auto& Execution : Executions) TaskSystem().Wait(Execution.Task);
+					EXPECT(RDG->WaitForSubmissions());
+					EXPECT(TaskSystem().Frame() == CpuTick);
+					EXPECT(RHI->GetCurrentFrameEpoch() == Before + KDirectGraphs + 1);
+
+					// A later offscreen submission and a rejection must not change per-graph results.
+					FRDGBuilder Offscreen(*RDG);
+					const auto Later = ExecuteGraph(Offscreen);
+					TaskSystem().Wait(Later.Task);
+					EXPECT(Later.GetSubmitResult() && Later.GetSubmitResult().Presentation == ERHIPresentationResult::NotRequested);
+					EXPECT(RHI->SubmitBatches(KFramesInFlight, {}).Status == ERHISubmitStatus::Rejected);
 					std::size_t Presented = 0;
-					for (std::size_t I = 0; I < KDirectGraphs; ++I)
+					for (std::size_t I = KDirectGraphs + 1; I-- > 0; )
 					{
-						TaskSystem().Wait(Executions[I].Task);
-						EXPECT((*Observed)[I].Epoch == Before + I + 1);
-						const auto Result = (*Observed)[I].Result;
+						const auto Outcome = (I ? Executions[I - 1] : SlowBlit).GetSubmitResult();
+						EXPECT(Outcome && Outcome.Frame.IsValid() && Outcome.Frame.Epoch == Before + I + 1);
+						const auto Result = Outcome.Presentation;
 						EXPECT(Result == ERHIPresentationResult::Presented || Result == ERHIPresentationResult::ResizeNeeded
 							|| (I == 0 && Result == ERHIPresentationResult::TimedOut));
 						if (Result == ERHIPresentationResult::Presented) ++Presented;
 					}
-					EXPECT(RDG->WaitForSubmissions());
-					EXPECT(TaskSystem().Frame() == CpuTick);
-					EXPECT(RHI->GetCurrentFrameEpoch() == Before + KDirectGraphs + 1);
-					const auto LastResult = RHI->GetLastPresentationResult();
-					EXPECT(LastResult == ERHIPresentationResult::Presented || LastResult == ERHIPresentationResult::ResizeNeeded);
-					if (LastResult == ERHIPresentationResult::Presented) ++Presented;
 					std::printf("RDG window graphs=%zu presented=%zu cpu_tick=%llu\n",
 						KDirectGraphs + 1, Presented, static_cast<unsigned long long>(CpuTick));
 					EXPECT(Presented > 0 && RHI->GetDeviceFault() == ERHIDeviceFault::None);
-					EXPECT(RHI->GetValidationErrorCount() == 0);
+					EXPECT(RHI->GetCounters().ValidationErrors == 0);
 				}
 
 				// Resize window and verify swapchain tracks new dimensions cleanly
@@ -2884,8 +2889,8 @@ class FRHIRDGTestApp final : public FEngineBase
 				// Hide window (pauses present without failing submit)
 				EXPECT(Window->SetVisible(WinId, false, Ec));
 				EXPECT(PumpWindowUntil(*Window, [&]() { return !RHI->GetSwapchainExtent().Width; }));
-				RenderOneWindowedFrame(0.5f, 0.2f, 0.2f);
-				EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::Suspended);
+				const auto Hidden = RenderOneWindowedFrame(0.5f, 0.2f, 0.2f);
+				EXPECT(Hidden.GetSubmitResult().Presentation == ERHIPresentationResult::Suspended);
 
 				// Re-show and present again
 				EXPECT(Window->SetVisible(WinId, true, Ec));
@@ -2907,7 +2912,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					EXPECT(Window->DestroyWindow(WinId, Ec) && !Ec);
 				}
 				EXPECT(!RHI->HasPresentationSurface());
-				EXPECT(RHI->GetValidationErrorCount() == 0);
+				EXPECT(RHI->GetCounters().ValidationErrors == 0);
 
 				RDG->Shutdown();
 				RHI->ShutdownDevice();
@@ -2955,9 +2960,12 @@ class FRHIRDGTestApp final : public FEngineBase
 			RHI->GetPipelineCacheStats(ResetStats);
 			EXPECT(ResetStats.CreatedPipelineCount == 0 && ResetStats.RejectedLoadCount == 0);
 			EXPECT(ResetStats.LastLoadedBytes == 0 && ResetStats.LastSavedBytes == 0);
-			Unavailable.bUseBindless = true;
+			Unavailable.Layout.bUseBindless = true;
 			EXPECT(!RHI->CreateComputePipeline(Unavailable).IsValid());
 			EXPECT(!Caps.bBufferDeviceAddress);
+			const FRHIBufferDesc Addressed{256, ERHIBufferUsage::Storage | ERHIBufferUsage::DeviceAddress};
+			EXPECT(!RHI->CreateBuffer(Addressed).IsValid());
+			EXPECT(!RHI->GetBufferMemoryRequirements(Addressed).SizeBytes);
 			EXPECT(!Caps.bSupportsAsyncComputeBatches);
 
 			EXPECT(RDG->Initialize(WorkerPool()));
@@ -2966,9 +2974,8 @@ class FRHIRDGTestApp final : public FEngineBase
 			FRHIGraphicsPipelineDesc SolidPipeDesc{};
 			SolidPipeDesc.VertexShader  = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 			SolidPipeDesc.FragmentShader= FRHIShaderBytecode::FromSpirV(SolidFragSpv);
-			SolidPipeDesc.ColorFormats[0] = ERHIFormat::R8G8B8A8_UNorm;
-			SolidPipeDesc.DepthFormat   = ERHIFormat::D32_SFloat;
-			SolidPipeDesc.PushConstantBytes = 16;
+			SolidPipeDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::D32_SFloat};
+			SolidPipeDesc.Layout.PushConstantBytes = 16;
 			SolidPipeDesc.bDepthTest    = true;
 			SolidPipeDesc.bDepthWrite   = true;
 			SolidPipeDesc.DepthCompareOp = ERHICompareOp::Always;
@@ -2979,11 +2986,11 @@ class FRHIRDGTestApp final : public FEngineBase
 			FRHIGraphicsPipelineDesc MrtPipeDesc{};
 			MrtPipeDesc.VertexShader         = FRHIShaderBytecode::FromSpirV(FullscreenVertSpv);
 			MrtPipeDesc.FragmentShader       = FRHIShaderBytecode::FromSpirV(Mrt2FragSpv);
-			MrtPipeDesc.ColorAttachmentCount = 2;
-			MrtPipeDesc.ColorFormats[0]      = ERHIFormat::R8G8B8A8_UNorm;
-			MrtPipeDesc.ColorFormats[1]      = ERHIFormat::R8G8B8A8_UNorm;
-			MrtPipeDesc.DepthFormat          = ERHIFormat::Unknown;
-			MrtPipeDesc.PushConstantBytes    = 32;
+			MrtPipeDesc.Targets.ColorAttachmentCount = 2;
+			MrtPipeDesc.Targets.ColorFormats[0]      = ERHIFormat::R8G8B8A8_UNorm;
+			MrtPipeDesc.Targets.ColorFormats[1]      = ERHIFormat::R8G8B8A8_UNorm;
+			MrtPipeDesc.Targets.DepthFormat          = ERHIFormat::Unknown;
+			MrtPipeDesc.Layout.PushConstantBytes    = 32;
 			MrtPipeDesc.bDepthTest           = false;
 			MrtPipeDesc.bDepthWrite          = false;
 			MrtPipeDesc.CullMode             = ERHICullMode::None;
@@ -3043,7 +3050,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							Ctx.CommandList.BeginRendering(Info);
 							Ctx.CommandList.BindPipeline(FallbackSolidPipe);
 							const float Color[4] = { 0.25f, 0.50f, 0.75f, 1.0f };
-							Ctx.CommandList.PushConstants(FallbackSolidPipe, 0, sizeof(Color), Color);
+							Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Color, 1)));
 							Ctx.CommandList.Draw(3);
 							Ctx.CommandList.EndRendering();
 						};
@@ -3070,7 +3077,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							Ctx.CommandList.BeginRendering(Info);
 							Ctx.CommandList.BindPipeline(FallbackMrtPipe);
 							const float Colors[8] = { 0.90f, 0.10f, 0.20f, 1.0f, 0.10f, 0.80f, 0.30f, 1.0f };
-							Ctx.CommandList.PushConstants(FallbackMrtPipe, 0, sizeof(Colors), Colors);
+							Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Colors, 1)));
 							Ctx.CommandList.Draw(3);
 							Ctx.CommandList.EndRendering();
 						};
@@ -3098,7 +3105,7 @@ class FRHIRDGTestApp final : public FEngineBase
 			NoBda->SetInt(0);
 			NoAsync->SetInt(0);
 
-			EXPECT(RHI->GetValidationErrorCount() == 0);
+			EXPECT(RHI->GetCounters().ValidationErrors == 0);
 			RDG->Shutdown();
 			RHI->ShutdownDevice();
 		}

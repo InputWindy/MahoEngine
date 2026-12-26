@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Maho Engine contributors.
-// Integration tests for `Plugins/Audio` (`IAudioService` — multi-bus software mixer, 2D spatial
+// Integration tests for `Plugins/Gameplay/Features/AudioFeature/Backends` (`IAudioService` — multi-bus software mixer, 2D spatial
 // attenuation, priority voice stealing, pause/resume/bus-mute, `.masset` AudioClip ingestion,
 // and real miniaudio/null-fallback device bring-up).
 #include <Asset/AssetFormat.h>

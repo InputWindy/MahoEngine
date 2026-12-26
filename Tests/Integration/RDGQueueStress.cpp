@@ -155,7 +155,7 @@ struct FRun
 				std::puts("");
 			}
 		}
-		const auto Now = Device.GetValidationErrorCount();
+		const auto Now = Device.GetCounters().ValidationErrors;
 		std::printf("case=%s executed=%u/%u async=%u batches=%u edges=%u I/B/A=%u/%u/%u heap=%llu/%llu "
 			"mismatches=%u errors=%llu elapsed=%.2fms\n", Name, Stats.ExecutedPassCount, Stats.DeclaredPassCount,
 			Stats.AsyncComputePassCount, Stats.SubmitBatchCount, Edges, Image, Buffer, Alias,
@@ -191,8 +191,8 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		REQUIRE(Compiler.CompileGlslStageToSpirv(Source, EShaderStageType::Compute, "Accum", Code));
 		FRHIComputePipelineDesc PSO{};
 		PSO.ComputeShader = FRHIShaderBytecode::FromSpirV(Code);
-		PSO.PushConstantBytes = 4;
-		PSO.StorageBufferBindingCount = 1;
+		PSO.Layout.PushConstantBytes = 4;
+		PSO.Layout.StorageBufferBindingCount = 1;
 		const auto Pipeline = RDG.GetOrCreateComputePipeline(PSO);
 		REQUIRE(Pipeline.IsValid());
 
@@ -222,7 +222,7 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 					REQUIRE(C.GraphId == GraphId);
 					C.CommandList.BindComputePipeline(Pipeline);
 					C.CommandList.BindStorageBuffer(0, C.GetRHIBuffer(Scratch));
-					C.CommandList.PushComputeConstants(Pipeline, 0, sizeof(I), &I);
+					C.CommandList.PushConstants(0, std::as_bytes(std::span(&I, 1)));
 					C.CommandList.Dispatch(Words / 64, 1, 1);
 					Ran.fetch_add(1, std::memory_order_relaxed);
 				};
@@ -299,7 +299,7 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		REQUIRE(Device.GetCurrentFrameEpoch() == Epoch + Count);
 		// All successful writes were on graphics, ordered before this readback.
 		const auto Bad = Dest.Mismatches([](unsigned I) { return 0x6000u + I / Words; });
-		const auto Now = Device.GetValidationErrorCount();
+		const auto Now = Device.GetCounters().ValidationErrors;
 		Failures += Bad + (Now - Errors);
 		Errors = Now;
 		std::printf("case=recycled-failure injected=2 survivors=%u reported=%d mismatches=%u elapsed_ms=%.3f\n",
@@ -389,7 +389,7 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 			&& Consumer.GetStatus() == ERDGSubmitStatus::Accepted);
 		REQUIRE(Device.WaitIdle());
 		const auto Bad = Result.Mismatches([](unsigned) { return 0x6b9c2207u; });
-		REQUIRE(Bad == 0 && Device.GetValidationErrorCount() == Errors);
+		REQUIRE(Bad == 0 && Device.GetCounters().ValidationErrors == Errors);
 		std::printf("case=shared-capture producer=%zu consumer=%zu rollback=1 words=%u mismatches=%u\n",
 			Producer.Slot, Consumer.Slot, Words, Bad);
 	}
@@ -527,7 +527,7 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 			REQUIRE(!Input.Mismatches([=](unsigned) { return Result; }));
 			REQUIRE(!BufferResult.Mismatches([=](unsigned) { return Reject || Overwrite ? 42u : 97u; }));
 			REQUIRE(!TextureResult.Mismatches([=](unsigned) { return Reject || Overwrite ? 42u : 98u; }));
-			REQUIRE(Device.GetValidationErrorCount() == Errors);
+			REQUIRE(Device.GetCounters().ValidationErrors == Errors);
 		}
 		REQUIRE(RDG.DestroyRenderTarget("Readers"));
 		std::printf("case=reader-isolation slots=%zu readers=2 overwrite=1 producers=2 mismatches=0\n", RDG.GetSlotCount());
@@ -633,7 +633,7 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		};
 		const auto Bad = Before.Mismatches([&](unsigned I) { return Match(0x12000000u, I); })
 			+ After.Mismatches([&](unsigned I) { return Match(0x56000000u, I); });
-		const auto Now = Device.GetValidationErrorCount();
+		const auto Now = Device.GetCounters().ValidationErrors;
 		std::printf("case=cross-graph-raw-war-waw graphs=%u app_epochs=%llu async=%u words=%u mismatches=%u "
 			"errors=%llu schedule_ms=%.3f drain_read_ms=%.3f\n", Graphs,
 			static_cast<unsigned long long>(Tick - Epoch), Compute, Rounds * 4 * Words, Bad,
@@ -800,7 +800,7 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 			static_cast<unsigned long long>(After.TextureDestroys - Before.TextureDestroys),
 			static_cast<unsigned long long>(After.PlacementProbes - Before.PlacementProbes),
 			Elapsed, Graphs * Images * Words, Bad);
-		REQUIRE(!Bad && Device.GetValidationErrorCount() == Errors);
+		REQUIRE(!Bad && Device.GetCounters().ValidationErrors == Errors);
 	}
 
 	void Aliasing()
@@ -997,7 +997,7 @@ class FQueueStressApp final : public FEngineBase
 			FRHIInitDesc Init{};
 			Init.FramesInFlight = Mode == 1 || Mode == 2 ? 3u : 2u;
 			Init.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
-			REQUIRE(Rhi->Initialize(std::move(Init)) && Rhi->IsHeadless());
+			REQUIRE(Rhi->Initialize(std::move(Init)) && Rhi->GetSwapchainInfo().Surface == ERHISurfaceStatus::Unsupported);
 			REQUIRE(RDG->Initialize(WorkerPool()));
 			const auto& Caps = Rhi->GetCapabilities();
 			std::printf("mode=%d sync2=%d asyncBatches=%d\n", Mode, Caps.bFineGrainedBarriers,
@@ -1032,7 +1032,7 @@ class FQueueStressApp final : public FEngineBase
 			}
 			RDG->Shutdown();
 			Rhi->ShutdownDevice();
-			Failed |= Run.Failures != 0 || Rhi->GetValidationErrorCount() != 0;
+			Failed |= Run.Failures != 0 || Rhi->GetCounters().ValidationErrors != 0;
 		}
 		Legacy->SetInt(0);
 		Serial->SetInt(0);

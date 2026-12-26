@@ -20,7 +20,7 @@ namespace Maho
 // ── Version & ABI constants ─────────────────────────────────────────────────────────────────
 
 inline constexpr std::uint32_t KMaterialAssetVersion         = 1u;
-inline constexpr std::uint32_t KMaterialCompilerVersion      = 4u; ///< bumped on emitter/ABI change
+inline constexpr std::uint32_t KMaterialCompilerVersion      = 5u; ///< bumped on emitter/ABI change
 inline constexpr std::uint32_t KMaterialCoordinateConvention = 1u; ///< RH, +Y up, -Z forward, Reverse-Z, col-major
 inline constexpr std::uint32_t KMaterialLayoutMagic          = 0x4D415448u; ///< "MATH"
 inline constexpr std::uint32_t KMaterialInvalidSlot          = 0xFFFFFFFFu;
@@ -289,24 +289,12 @@ enum class EMaterialCodecFormat : std::uint8_t
 ///        topology, wireframe, and depth clamp.
 struct FMaterialPipelineTargetDesc
 {
-	/// @brief Legacy single-target color format. Ignored when `ColorAttachmentCount > 0`.
-	ERHIFormat                                             ColorFormat            = ERHIFormat::R8G8B8A8_UNorm;
-	std::array<ERHIFormat, KMaxRHIColorAttachments>        ColorFormats{};
-	std::uint32_t                                          ColorAttachmentCount   = 0;
+	/// Use the layout supplied by RDG during raster pass setup. Offline cooks
+	/// and prewarm requests without a graph supply the same layout explicitly.
+	FRHIRenderTargetLayout                                 Targets{};
 	std::array<ERHIBlendModeType, KMaxRHIColorAttachments> ColorBlendModes{};
 	bool                                                   bUsePerAttachmentBlend = false;
 
-	[[nodiscard]] constexpr std::uint32_t EffectiveColorCount() const noexcept
-	{
-		return ColorAttachmentCount == 0 && ColorFormat != ERHIFormat::Unknown ? 1u : ColorAttachmentCount;
-	}
-
-	[[nodiscard]] constexpr ERHIFormat EffectiveColorFormat(std::uint32_t Index) const noexcept
-	{
-		return ColorAttachmentCount == 0 && Index == 0 ? ColorFormat : ColorFormats[Index];
-	}
-
-	ERHIFormat            DepthFormat       = ERHIFormat::Unknown;
 	bool                  bOverrideDepth    = false;
 	bool                  bDepthTest        = false;
 	bool                  bDepthWrite       = false;
@@ -328,15 +316,6 @@ struct FMaterialPipelineTargetDesc
 	bool                  bDepthBias        = false;
 	float                 DepthBiasConstant = 0.0f;
 	float                 DepthBiasSlope    = 0.0f;
-	ERHISampleCount       SampleCount       = ERHISampleCount::Count1;
-
-	/// @brief Push-constant bytes for this pass (`0` = use template default).
-	std::uint32_t         PushConstantBytes          = 0;
-	/// @brief Extra resource bindings beyond what the pass template declares (`0` = template default).
-	std::uint32_t         UniformBindingCount        = 0;
-	std::uint32_t         SampledTextureBindingCount = 0;
-	std::uint32_t         StorageBufferBindingCount  = 0;
-	std::uint32_t         StorageImageBindingCount   = 0;
 };
 
 struct FMaterialServiceConfig
@@ -356,11 +335,11 @@ struct FMaterialServiceConfig
 	/// @brief Requires a Runtime/Async server for SPIR-V jobs. Initialization fails if unavailable.
 	bool          bEnableAsyncCompile   = true;
 	/// @brief Requires a separate Runtime/Async server. Uncached graphics/compute PSOs requested at
-	///        runtime are created asynchronously on worker threads while serving the fallback / previous PSO.
+	///        runtime are created asynchronously. Substitution requires an explicit AllowFallback request.
 	///        Default `false` keeps immediate synchronous PSO creation for callers that expect a ready PSO
 	///        immediately after `IsPermutationReady() == true`.
 	bool          bEnableAsyncPsoCreate = false;
-	/// @brief When true, every graphics/compute PSO requested through `GetOrFallback*Pipeline` is
+	/// @brief When true, every graphics/compute PSO requested through `Get*Pipeline` is
 	///        automatically recorded into the in-memory PSO recipe log for export (`ExportRecordedPsoCollection`).
 	bool          bRecordPsoRecipes     = false;
 	/// @brief Whether to register built-in minimal presets (`Unlit` shading model).

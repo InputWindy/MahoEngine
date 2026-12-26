@@ -5,6 +5,7 @@
 #pragma once
 
 #include <Material/MaterialShaderABI.h>
+#include <Material/MaterialTemplates.h>
 #include <Material/MaterialTypes.h>
 #include <RHI/IRHI.h>
 #include <RHI/RHIDeferredDestroy.h>
@@ -37,7 +38,7 @@ struct FMaterialShaderJob
 	std::string                  VertexFactoryName;
 	std::string                  PassName;
 	std::string                  DebugName;
-	bool                         bBindless = false;
+	FMaterialPassBindingLayout    Bindings{};
 	std::vector<EShaderStageType> RequiredStages;
 	std::vector<std::pair<std::string, std::int32_t>> StaticSwitches;
 
@@ -79,7 +80,7 @@ class FMaterialShaderMapRegistry
 public:
 	std::size_t RegisterOrFindJob(const FMaterialShaderKey& Key,
 		std::string VertexFactoryName, std::string PassName,
-		bool bBindless, std::vector<EShaderStageType> RequiredStages,
+		FMaterialPassBindingLayout&& Bindings, std::vector<EShaderStageType> RequiredStages,
 		std::vector<std::pair<std::string, std::int32_t>> StaticSwitches,
 		std::string DebugName);
 
@@ -111,6 +112,10 @@ public:
 	[[nodiscard]] std::size_t GetGraphicsPipelineCount() const noexcept;
 	[[nodiscard]] std::size_t GetComputePipelineCount() const noexcept;
 
+	/// Under the material lock, prepare for a batch of releases before detaching
+	/// any bindings. The same lock serializes all producers of this queue.
+	void ReserveRetirements(FRHIDeferredDestroyQueue& Deferred) const;
+
 	/// @brief Retires pipelines of one job via epoch-gated deferred destruction (used during hot-reload cleanup).
 	void RetireJobPipelines(std::size_t JobIndex, IRHI* Rhi, FRHIDeferredDestroyQueue* DeferredQueue);
 
@@ -138,6 +143,7 @@ private:
 	std::unordered_map<std::size_t, std::vector<FMaterialPipelineEntry>>      GraphicsPipelines;
 	std::unordered_map<std::size_t, std::vector<FMaterialComputePipelineEntry>> ComputePipelines;
 
+	std::size_t CachedPipelineCount = 0; // Includes fallback graphics PSOs, unlike public stats.
 	std::uint32_t CompileAttempts   = 0;
 	std::uint32_t PipelineCacheHits = 0;
 };

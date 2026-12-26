@@ -57,7 +57,7 @@ UI->DrainEvents("Tools", EventsForTools);
 ## 图形接入与寿命
 
 1. 取得 `GetUIRenderFeatureProvider()` 借用后检查有效性。挂载前设置 `FUIRenderFeatureConfig`，使用 `Renderer.AttachExternalFeature(Provider->GetRenderFeature())`，检查结果。维持借用直到成功拆下或框架完成退出。
-2. 上游在黑板发布已写入、可加载的二维颜色附件，默认键为 `SceneColor`。特性读取当前图实际格式、分辨率和采样数，支持多采样目标在 UI 后解析。未提供目标时仅在 `bFallbackToSwapchain` 允许且可用时直接清屏绘入交换链。需要保留底图时务必发布目标。
+2. 上游在黑板发布已写入、可加载的二维颜色附件，默认键为 `SceneColor`。特性按目标尺寸设置绘制区域，通过 `RenderTargets[0]` 绑定目标。RDG 按实际格式和采样数选择管线，支持多采样目标在 UI 后解析。未提供目标时仅在 `bFallbackToSwapchain` 允许且可用时直接清屏绘入交换链。需要保留底图时务必发布目标。
 3. `RegisterImageTexture(Handle, Key)` 关联生成号和黑板键，每张使用该图像的图都要发布可线性采样、单采样的二维颜色纹理。缺失绑定、无效纹理或资源准备失败会放弃该图。空包无需 UI Pass。绘制失败不会回滚已经完成的 UI 逻辑。
 4. `GetDrawPacket()` 返回只读顶点、32 位索引、剪裁命令和字形页。更新会发布新包，旧包可继续读。所有包、图集及其弱引用必须在 UI 服务借用期内释放。UI 停止后拒绝新更新，存量借用仍可读和取走事件。
 5. 几何数据交给 RDG 临时缓冲。字形页按槽和版本复用，每槽首次使用、字号改变或出现新字形时可能执行同步上传。稳定版本不重复上传。`GetLastFrameStats()` 统计建图和实际上传次数，GPU 完成由提交与回读结果确认。

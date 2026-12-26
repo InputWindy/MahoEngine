@@ -29,13 +29,13 @@ constexpr std::string_view VertexShader = R"(#version 450
 layout(location = 0) in vec2 inPos;
 layout(location = 1) in vec2 inUV;
 layout(location = 2) in uint inColor;
-layout(push_constant) uniform PC { vec2 Size; vec2 Rotation; } pc;
+#include <Maho/Parameters.glsl>
 layout(location = 0) out vec2 UV;
 layout(location = 1) out vec4 Color;
 void main()
 {
-    vec2 ndc = (inPos / pc.Size) * 2.0 - 1.0;
-    vec2 rotated = ndc.x * pc.Rotation + ndc.y * vec2(-pc.Rotation.y, pc.Rotation.x);
+    vec2 ndc = (inPos / Params.Projection.xy) * 2.0 - 1.0;
+    vec2 rotated = ndc.x * Params.Projection.zw + ndc.y * vec2(-Params.Projection.w, Params.Projection.z);
     gl_Position = vec4(rotated, 0.0, 1.0);
     UV = inUV;
     Color = unpackUnorm4x8(inColor);
@@ -43,7 +43,7 @@ void main()
 )";
 
 constexpr std::string_view FragmentShader = R"(#version 450
-layout(set = 0, binding = 4) uniform sampler2D Image;
+#include <Maho/Parameters.glsl>
 layout(location = 0) in vec2 UV;
 layout(location = 1) in vec4 Color;
 layout(location = 0) out vec4 outColor;
@@ -102,9 +102,7 @@ bool IsColor2D(const FRHITextureDesc& D)
 {
     return D.Dimension == ERHITextureDimension::Texture2D && D.ArrayLayers == 1 && D.Depth == 1
         && D.Width && D.Height && D.Width <= INT32_MAX && D.Height <= INT32_MAX
-        && D.Format != ERHIFormat::Unknown && D.Format != ERHIFormat::D32_SFloat
-        && D.Format != ERHIFormat::D24_UNorm_S8_UInt && D.Format != ERHIFormat::R32_UInt
-        && D.Format != ERHIFormat::R32G32_UInt;
+        && D.Format != ERHIFormat::Unknown && !IsDepthFormat(D.Format) && !IsIntegerColorFormat(D.Format);
 }
 
 std::uint64_t ImageKey(FUITextureHandle H) noexcept
@@ -112,85 +110,51 @@ std::uint64_t ImageKey(FUITextureHandle H) noexcept
     return (static_cast<std::uint64_t>(H.Generation) << 32) | H.Index;
 }
 
-struct FBatch
-{
-    FRDGTextureHandle Texture;
+MAHO_BEGIN_SHADER_PARAMETERS(FBatch)
+    MAHO_SAMPLED_TEXTURE_2D(Image, LinearClamp)
     FScissor Scissor;
     std::uint32_t FirstIndex, IndexCount;
-};
+MAHO_END_SHADER_PARAMETERS()
 
-struct FDrawPass
+MAHO_BEGIN_PASS_PARAMETERS(FDrawPass)
+    MAHO_RENDER_TARGET_BINDING_SLOTS()
+    MAHO_VERTEX_BUFFER(0, Vertices)
+    MAHO_INDEX_BUFFER(Indices)
+    MAHO_SHADER_VALUE(FShaderFloat4, Projection)
+    MAHO_DRAW_LIST(FBatch, Batches)
+MAHO_END_PASS_PARAMETERS()
+
+struct FUIShader
 {
-    FRDGTextureHandle Target;
-    FRHIExtent2D Extent;
-    FProjection Projection;
-    bool Load;
-    FRHIPipelineHandle Pipeline{};
-    FRDGBufferHandle Vertices{}, Indices{};
-    std::vector<FBatch> Batches;
-
-    bool Declare(IRDGPassBuilder& Pass) const
-    {
-        constexpr auto Color = ERHITextureState::ColorAttachment;
-        if ((Load && !Pass.ReadTexture(Target, Color)) || !Pass.WriteTexture(Target, Color)
-            || !Pass.ReadBuffer(Vertices, ERHIBufferState::VertexInput)
-            || !Pass.ReadBuffer(Indices, ERHIBufferState::IndexInput)) return false;
-        for (const auto& Batch : Batches)
-            if (!Pass.ReadTexture(Batch.Texture)) return false;
-        return true;
-    }
-
-    void operator()(const FRDGPassContext& Pass) const
-    {
-        FRHIRenderingColorAttachment Color{};
-        Color.Texture = Pass.GetRHITexture(Target);
-        Color.LoadOp = Load ? ERHILoadOp::Load : ERHILoadOp::Clear;
-        Color.StoreOp = ERHIStoreOp::Store;
-        Color.ClearValue = {0.05f, 0.06f, 0.08f, 1.0f};
-        FRHIRenderingInfo Info{};
-        Info.RenderArea = Extent;
-        Info.ColorAttachments = std::span(&Color, 1);
-
-        auto& List = Pass.CommandList;
-        List.BeginRendering(Info);
-        List.SetViewport(0, 0, static_cast<float>(Extent.Width), static_cast<float>(Extent.Height));
-        List.BindPipeline(Pipeline);
-        List.BindVertexBuffer(0, Pass.GetRHIBuffer(Vertices));
-        List.BindIndexBuffer(Pass.GetRHIBuffer(Indices), 0, true);
-        List.PushConstants(Pipeline, 0, sizeof(Projection), &Projection);
-
-        FRDGTextureHandle Bound{};
-        FScissor Clip{};
-        for (const auto& Batch : Batches)
-        {
-            if (Batch.Texture != Bound)
-            {
-                Bound = Batch.Texture;
-                List.BindSampledTexture(0, Pass.GetRHITexture(Bound), ERHISamplerType::LinearClamp);
-            }
-            if (Batch.Scissor != Clip)
-            {
-                Clip = Batch.Scissor;
-                List.SetScissor(static_cast<std::int32_t>(Clip.X), static_cast<std::int32_t>(Clip.Y),
-                    Clip.Width, Clip.Height);
-            }
-            List.DrawIndexed(Batch.IndexCount, 1, Batch.FirstIndex);
-        }
-        List.EndRendering();
-    }
+    using FParameters = FDrawPass;
+    static constexpr auto VertexSource = VertexShader;
+    static constexpr auto FragmentSource = FragmentShader;
 };
 
-// Each attachment owns the device lease until after all its slot resources.
-// A replacement is provisional until OnSlotReady. Cancellation drops only the
-// never-submitted replacement, preserving the old slot even on a resize.
+void DrawUI(FGraphicsPassContext& Cmd, const FDrawPass& Pass)
+{
+    FScissor Clip{};
+    for (const auto& Batch : Pass.Batches)
+    {
+        Cmd.BindDrawParameters(Batch);
+        if (Batch.Scissor != Clip)
+        {
+            Clip = Batch.Scissor;
+            Cmd.SetScissor(static_cast<std::int32_t>(Clip.X), static_cast<std::int32_t>(Clip.Y),
+                Clip.Width, Clip.Height);
+        }
+        Cmd.DrawIndexed(Batch.IndexCount, 1, Batch.FirstIndex);
+    }
+}
+
 struct FAtlasTexture
 {
-    IRHI& Device;
+    IRHIResources& Device;
     FRHITextureDesc Desc{};
     FRHITextureHandle Handle{};
     std::uint64_t Revision = 0;
 
-    FAtlasTexture(IRHI& Rhi, const FUIDrawAtlas& Atlas) : Device(Rhi)
+    FAtlasTexture(IRHIResources& Rhi, const FUIDrawAtlas& Atlas) : Device(Rhi)
     {
         Desc.Width = Atlas.Width;
         Desc.Height = Atlas.Height;
@@ -225,7 +189,7 @@ struct FAtlasBindings
     std::vector<FRDGTextureHandle> Imported;
     std::vector<FUpload> Uploads;
 
-    FRDGTextureHandle Bind(FRDGGraphView& Graph, IRHI& Device, FSlot& Slot,
+    FRDGTextureHandle Bind(FRDGGraphView& Graph, IRHIResources& Device, FSlot& Slot,
         const FUIDrawPacket& Packet, std::uint32_t Index)
     {
         if (Index >= Packet.Atlases.size() || !Packet.Atlases[Index]) return {};
@@ -302,17 +266,15 @@ public:
         try
         {
             if (Device || Stopping.load() || !Ctx.RDG || !Ctx.RDG->GetSlotCount()) return false;
-            auto Rhi = Services.Acquire<IRHI>();
+            auto Rhi = Services.Acquire<IRHIResources>();
             if (!Rhi || &*Rhi != Ctx.RHI || !Rhi->IsInitialized()
                 || Rhi->GetCapabilities().ShaderFormat != ERHIShaderFormat::SpirV) return false;
 
             auto Compiler = Services.Acquire<IShaderCompiler>();
             if (!Compiler) return false;
             std::string Error;
-            if (!Compiler->CompileGlslStageToSpirvWithDiagnostics(VertexShader,
-                    EShaderStageType::Vertex, "MahoUI", VertexCode, Error)
-                || !Compiler->CompileGlslStageToSpirvWithDiagnostics(FragmentShader,
-                    EShaderStageType::Fragment, "MahoUI", FragmentCode, Error))
+            auto Compiled = Compiler->Compile<FUIShader>(Error);
+            if (!Compiled)
             {
 #if MAHO_WITH_LOGGING
                 if (auto Log = Services.Acquire<ILog>())
@@ -321,6 +283,7 @@ public:
                 return false;
             }
             Slots = std::vector<FSlot>(Ctx.RDG->GetSlotCount());
+            PendingShader = std::move(Compiled);
             Device = std::move(Rhi);
             return true;
         }
@@ -373,15 +336,14 @@ private:
         Device.Reset();
         Pipeline = {};
         ValidatedRevision = 0;
-        VertexCode.clear();
-        FragmentCode.clear();
+        PendingShader = {};
         const std::lock_guard Lock(Mutex);
         LastStats = {};
     }
 
-    bool SelectPipeline(IRDGPipelineCache& Cache, const FRHITextureDesc& Target)
+    bool PreparePipeline(IRDGPipelineCache& Cache)
     {
-        if (Pipeline.IsValid() && Format == Target.Format && Samples == Target.SampleCount) return true;
+        if (Pipeline.IsValid()) return true;
 
         constexpr std::array Bindings{FRHIVertexBinding{0, sizeof(FUIDrawVertex), false}};
         constexpr std::array Attributes{
@@ -389,24 +351,17 @@ private:
             FRHIVertexAttribute{1, 0, ERHIVertexFormat::Float2, offsetof(FUIDrawVertex, U)},
             FRHIVertexAttribute{2, 0, ERHIVertexFormat::UInt32, offsetof(FUIDrawVertex, Color)},
         };
-        FRHIGraphicsPipelineDesc Pso{};
-        Pso.VertexShader = FRHIShaderBytecode::FromSpirV(VertexCode);
-        Pso.FragmentShader = FRHIShaderBytecode::FromSpirV(FragmentCode);
-        Pso.VertexBindings = Bindings;
-        Pso.VertexAttributes = Attributes;
-        Pso.ColorFormats[0] = Target.Format;
-        Pso.SampleCount = Target.SampleCount;
-        Pso.DepthFormat = ERHIFormat::Unknown;
-        Pso.PushConstantBytes = sizeof(FProjection);
-        Pso.SampledTextureBindingCount = 1;
-        Pso.ColorBlendModes[0] = ERHIBlendModeType::AlphaBlend;
-        Pso.bDepthTest = Pso.bDepthWrite = false;
-        Pso.CullMode = ERHICullMode::None;
-        Pso.DebugName = "UI.Pipeline";
-        Pipeline = Cache.GetOrCreateGraphicsPipeline(Pso);
-        Format = Target.Format;
-        Samples = Target.SampleCount;
-        return Pipeline.IsValid();
+        FRHIGraphicsPipelineState State{};
+        State.VertexBindings = Bindings;
+        State.VertexAttributes = Attributes;
+        State.ColorBlendModes[0] = ERHIBlendModeType::AlphaBlend;
+        State.bDepthTest = State.bDepthWrite = false;
+        State.CullMode = ERHICullMode::None;
+        State.DebugName = "UI.Pipeline";
+        Pipeline = Cache.PrepareGraphicsPipeline(PendingShader, State);
+        if (!Pipeline.IsValid()) return false;
+        PendingShader = {}; // RDG owns the program for all attachment variants.
+        return true;
     }
 
     FRDGTextureHandle ResolveImage(const FRenderFrameContext& Ctx, FUITextureHandle Image) const
@@ -470,28 +425,27 @@ private:
         FRDGTextureHandle Target{};
         if (Ctx.Blackboard) Target = Ctx.Blackboard->FindTexture(Config.TargetBlackboardKey);
         const bool Load = Target.IsValid();
-        FRHITextureDesc Desc{};
+        FRHIExtent2D Extent{};
         if (Load)
         {
             const auto Published = Graph.GetTextureDesc(Target);
             if (!Published || !IsColor2D(*Published) || !HasFlag(Published->Usage, ERHITextureUsage::ColorAttachment)
                 || HasFlag(Published->Usage, ERHITextureUsage::Transient)) return false;
-            Desc = *Published;
+            Extent = {Published->Width, Published->Height};
         }
         else
         {
-            const auto Extent = Graph.GetSwapchainExtent();
+            Extent = Graph.GetSwapchainExtent();
             if (!Config.bFallbackToSwapchain || Graph.GetPresentSource().IsValid()
                 || !Device->HasPresentationSurface() || !Device->GetCapabilities().bSupportsDirectSwapchainRender
                 || !Extent.Width || !Extent.Height || Graph.GetSwapchainFormat() == ERHIFormat::Unknown) return true;
-            Desc.Width = Extent.Width;
-            Desc.Height = Extent.Height;
-            Desc.Format = Graph.GetSwapchainFormat();
         }
 
         const auto Transform = (!Load || Target == Graph.GetPresentSource())
             ? Graph.GetSwapchainTransform() : ERHISurfaceTransform::Identity;
-        FDrawPass Draw{Target, {Desc.Width, Desc.Height}, FProjection(Packet, Transform), Load, {}, {}, {}, {}};
+        const FProjection Projection(Packet, Transform);
+        FDrawPass Draw{};
+        Draw.Projection = {Projection.Width, Projection.Height, Projection.Cos, Projection.Sin};
         FUIRenderStats Stats{};
         FAtlasBindings Textures;
         Draw.Batches.reserve(Packet.Commands.size());
@@ -501,7 +455,7 @@ private:
             if (Cmd.FirstIndex > Packet.Indices.size() || Cmd.IndexCount > Packet.Indices.size() - Cmd.FirstIndex
                 || Cmd.IndexCount % 3 || !std::isfinite(Cmd.Left) || !std::isfinite(Cmd.Top)
                 || !std::isfinite(Cmd.Right) || !std::isfinite(Cmd.Bottom)) return false;
-            const auto Clip = ProjectClip(Cmd, Draw.Projection, Draw.Extent);
+            const auto Clip = ProjectClip(Cmd, Projection, Extent);
             if (!Clip.Width || !Clip.Height) continue;
 
             const bool Image = Cmd.Image.IsValid();
@@ -511,7 +465,7 @@ private:
             if (!Draw.Batches.empty())
             {
                 auto& Last = Draw.Batches.back();
-                if (Last.Texture == Texture && Last.Scissor == Clip
+                if (Last.Image == Texture && Last.Scissor == Clip
                     && Last.FirstIndex + Last.IndexCount == Cmd.FirstIndex)
                 {
                     Last.IndexCount += Cmd.IndexCount;
@@ -534,9 +488,10 @@ private:
             ValidatedRevision = Packet.Revision;
         }
 
-        if (!Load) Draw.Target = Graph.ImportSwapchainTexture();
-        if (!Draw.Target.IsValid() || !SelectPipeline(Ctx.Pipelines, Desc)) return false;
-        Draw.Pipeline = Pipeline;
+        if (!Load) Target = Graph.ImportSwapchainTexture();
+        if (!Target.IsValid() || !PreparePipeline(Ctx.Pipelines)) return false;
+        Draw.RenderTargets[0] = {Target, Load ? ERHILoadOp::Load : ERHILoadOp::Clear, ERHIStoreOp::Store,
+            {0.05f, 0.06f, 0.08f, 1.0f}};
         Draw.Vertices = Geometry(Graph, std::as_bytes(std::span(Packet.Vertices)), ERHIBufferUsage::Vertex, "UI.Vertices");
         Draw.Indices = Geometry(Graph, std::as_bytes(std::span(Packet.Indices)), ERHIBufferUsage::Index, "UI.Indices");
         if (!Draw.Vertices.IsValid() || !Draw.Indices.IsValid()) return false;
@@ -548,11 +503,7 @@ private:
         Stats.TotalIndexCount = static_cast<std::uint32_t>(Packet.Indices.size());
         Stats.DrawCalls = static_cast<std::uint32_t>(Draw.Batches.size());
         if (!PrepareSlot(Graph, Source, std::move(Textures.Uploads))) return false;
-        if (!Graph.AddPass("UI.Render", [Pass = std::move(Draw)](IRDGPassBuilder& Builder) mutable -> FRDGExecuteFn
-        {
-            if (!Pass.Declare(Builder)) return {};
-            return std::move(Pass);
-        })) return false;
+        if (!Graph.AddPass("UI.Render", Pipeline, std::move(Draw), &DrawUI)) return false;
 
         LastStats = Stats;
         return true;
@@ -566,13 +517,11 @@ private:
     std::unordered_map<std::uint64_t, std::string> Images;
     FUIRenderStats LastStats{};
 
-    TServiceLease<IRHI> Device;
+    TServiceLease<IRHIResources> Device;
     std::vector<FSlot> Slots;
     std::uint64_t ValidatedRevision = 0;
-    std::vector<std::uint32_t> VertexCode, FragmentCode;
-    FRHIPipelineHandle Pipeline{};
-    ERHIFormat Format = ERHIFormat::Unknown;
-    ERHISampleCount Samples = ERHISampleCount::Count1;
+    TCompiledShader<FUIShader> PendingShader;
+    TGraphicsPipeline<FUIShader> Pipeline;
 };
 
 class FUIRenderFeatureModule final : public IModule

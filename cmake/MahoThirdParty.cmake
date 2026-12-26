@@ -3,9 +3,9 @@
 #
 # Isolation guarantees (R0-1):
 #   - `maho_ensure_lua54()`: pure ANSI C Lua 5.4.7 VM (MIT), approved strictly as the PRIVATE
-#     implementation dependency of the default `Plugins/Script/Backends/Lua54` backend.
+#     implementation dependency of the default `Plugins/Gameplay/Features/ScriptFeature/Backends/Lua54` backend.
 #   - `maho_ensure_miniaudio()`: single-header C audio playback library (MIT-0 / Public Domain),
-#     approved strictly for `Plugins/Audio` private device backend (analogous to Vulkan in RHI).
+#     approved strictly for `Plugins/Gameplay/Features/AudioFeature/Backends` private device backend (analogous to Vulkan in RHI).
 #   - `maho_ensure_lz4()`: tiny C library (BSD-2-Clause), permitted in both runtime (`MahoAsset`)
 #     and offline `Tools/AssetCompiler` for streaming chunk decompression/compression.
 #   - `maho_ensure_offline_dcc_deps()`: strictly offline-only (`Tools/AssetCompiler`), NEVER linked

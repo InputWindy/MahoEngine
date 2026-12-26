@@ -1,15 +1,17 @@
-# MahoEngine 运行时音频、UI 与 ClassicRTS 文件读取基线
+# MahoEngine · OpenWorld 与 ClassicRTS 模板
+
+`OpenWorld` 从 `phase1/rdg-integration` 建立。[OpenWorld](Samples/OpenWorld/README.md) 由同一宿主驱动三维开放世界模拟和 `GPUDriven` 渲染框架。当前只推进一次空模拟并提交离屏空图。模板与 ClassicRTS 分开构建。
 
 `feat/classic_rts` 在 `gameengine` 基础上提供运行时音频、UI 绘制和 [ClassicRTS 文件读取示例](Samples/ClassicRTS/README.md)。示例当前没有可玩的对局。
 
 > **分支地图（面向人类开发者与 AI 代理）**
 > - **`master`**：已冻结的通用微内核基线（`Engine/Core` + `Engine/Runtime` + `Common` 8 插件 + `Window` + `Input`）。
 > - **`gameengine`**：完整模块化游戏引擎主干（RHI/RDG/Material/`TRenderFramework`、ECS/SpatialAccel/WorldPartition/`TGameplayFramework`、`UI`、`Asset`、`Inspect`、语言无关 `Script` + Lua 5.4.7 默认后端）。
-> - **`feat/classic_rts`（当前分支）**：在 `gameengine` 之上新增：
->   1. **运行时音频插件 `Plugins/Audio`**（多总线混音、2D 空间衰减、`.masset` `AudioClip`、`miniaudio` 私有隔离 + 无设备 Null 回退）；
+> - **`feat/classic_rts`** 在 `gameengine` 之上新增以下内容。
+>   1. **运行时音频插件 `Plugins/Gameplay/Features/AudioFeature/Backends`**（多总线混音、2D 空间衰减、`.masset` `AudioClip`、`miniaudio` 私有隔离 + 无设备 Null 回退）；
 >   2. **图形 UI 渲染插件 `Plugins/Graphics/UIRenderFeature`**（消费声明式 UI 生成的只读绘制包，输入与交互由 UI 的默认 ImGui 实现处理）；
 >   3. **`Samples/ClassicRTS`** 的最小宿主、地图和配置解析、资源格式解码。
->   4. **目录收拢**：将原 `Samples/SceneReference` 收进 `Samples/MinimalApp/SceneReference`（保持 `Maho::SceneReference` 别名与 `MinimalApp` 零插件契约不变）。
+> - **`OpenWorld`** 将 Gameplay 框架、ECS、预设组件与可选 Feature 集中到 [Plugins/Gameplay](Plugins/Gameplay/README.md)。
 
 ---
 
@@ -19,9 +21,9 @@
 2. **ClassicRTS** 将项目代码留在样本目录内，不将商业游戏资产放入仓库。宿主无游戏插件，不执行模拟、AI、渲染或音频播放。
 3. **本分支核心入口文件**
    - [宿主](Samples/ClassicRTS/Source/Main.cpp)、[配置与地图](Samples/ClassicRTS/Source/RA2Data/)、[资源解码](Samples/ClassicRTS/Source/RA2Assets/README.md)
-   - 运行时音频契约：[Plugins/Audio/Public/Audio/IAudio.h](Plugins/Audio/Public/Audio/IAudio.h)
+   - 运行时音频契约：[Plugins/Gameplay/Features/AudioFeature/Backends/Public/Audio/IAudio.h](Plugins/Gameplay/Features/AudioFeature/Backends/Public/Audio/IAudio.h)
    - 图形 UI 绘制契约：[Plugins/Graphics/UIRenderFeature/Public/UIRenderFeature/IUIRenderFeature.h](Plugins/Graphics/UIRenderFeature/Public/UIRenderFeature/IUIRenderFeature.h)
-   - 脚本扩展能力（已从 `gameengine` 继承）：[Plugins/Script/Public/Script/IScript.h](Plugins/Script/Public/Script/IScript.h)
+   - 脚本扩展能力（已从 `gameengine` 继承）：[Plugins/Gameplay/Features/ScriptFeature/Backends/Public/Script/IScript.h](Plugins/Gameplay/Features/ScriptFeature/Backends/Public/Script/IScript.h)
 4. **验收** 在 Windows 上分别构建 `windows-development` 和 `windows-shipping` 并运行 CTest。ClassicRTS 的测试范围是文件读取与启动行为。
 
 ---
@@ -29,14 +31,18 @@
 ## 2. 本分支增量目录结构
 
 ```text
-Maho/ (feat/classic_rts)
+Maho/ (OpenWorld)
 ├── Plugins/
-│   ├── Audio/                       # [新增] 运行时音频插件（Audio 逻辑模块，miniaudio PRIVATE 隔离）
-│   ├── Graphics/
-│   │   └── UIRenderFeature/         # 通用 UI 绘制特性，支持多图与多采样目标
-│   └── Script/                      # [继承自 gameengine] 语言无关脚本抽象层 + Lua 5.4.7 默认后端
+│   ├── Gameplay/
+│   │   ├── ECS/                     # 独立的实体存储和查询插件
+│   │   ├── GameplayFramework/       # 世界生命周期与 Feature 编排
+│   │   ├── Components/              # 可独立引用的值类型
+│   │   └── Features/                # 每个领域的行为和 Backends/
+│   └── Graphics/
+│       └── UIRenderFeature/         # 通用 UI 绘制特性，支持多图与多采样目标
 ├── Samples/
-│   ├── MinimalApp/                  # 零插件最小示例（内收 SceneReference/ 参考插件）
+│   ├── OpenWorld/                   # 3D 模拟和 GPUDriven 框架宿主
+│   ├── MinimalApp/                  # 零插件最小示例
 │   └── ClassicRTS/                  # 最小宿主与纯文件读取
 │       ├── CMakeLists.txt
 │       ├── README.md
@@ -101,10 +107,12 @@ ctest --test-dir Build/pruned -C Development -R '^(Build[.]ProviderSelection|E2E
 | 文档 | 说明 |
 |---|---|
 | [第一阶段可靠性验收](Docs/Phase1Reliability.md) | 实测、故障处理、已知边界和复测命令 |
+| [图形冻结与验收](Docs/GraphicsAcceptance.md) | [PC 2D 和 3D Forward 样例](Samples/GraphicsPC/README.md)、材质热更新、性能数据和限制 |
+| [通用 Shader 参数](Docs/ShaderParameters.md) | C++ 声明、着色器、RDG Pass、材质和 UI 绘制 |
 | [RHI 公共契约](Plugins/Graphics/RHI/README.md) | 能力、录制、提交、呈现与停止语义 |
 | [Physics](Docs/Physics.md) / [Navigation](Docs/Navigation.md) / [Animation](Docs/Animation.md) / [AI](Docs/AI.md) | 2D、2.5D 和 3D 世界的独立默认后端 |
 | [Samples/ClassicRTS/README.md](Samples/ClassicRTS/README.md) | ClassicRTS 文件读取和启动验证 |
-| [Samples/MinimalApp/SceneReference/README.md](Samples/MinimalApp/SceneReference/README.md) | 收拢后的项目侧参考 Scene 插件说明 |
+| [Gameplay](Plugins/Gameplay/README.md) | 独立 ECS、GameplayFramework 和七组组件、Feature 与可替换后端 |
 | [AGENTS.md](AGENTS.md) | 冻结范围、R0 强制开发约束与 R1 全局架构原则 |
 | [Docs/Modules.md](Docs/Modules.md) / [Docs/Async.md](Docs/Async.md) | 模块装卸替换协议与异步 DAG 调度文档 |
 | [Docs/UI.md](Docs/UI.md) | 声明式 UI、默认 ImGui 实现、输入会话与图形接入 |

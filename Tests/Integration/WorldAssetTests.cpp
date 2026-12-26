@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include <EntryPoint.h>
 #include <Asset/AssetFormat.h>
-#include <GameplayFramework/AssetStreamingBridge.h>
+#include <SceneFeature/AssetStreamingBridge.h>
 #include <GameplayFramework/GameplayFramework.h>
-#include <GameplayFramework/SceneSpatialBridge.h>
+#include <SceneFeature/SceneFeature.h>
+#include <SceneFeature/SceneSpatialBridge.h>
 #include <Runtime/EngineBase.h>
 #include <VFS/IVFS.h>
 
@@ -22,9 +23,13 @@ using FClock = std::chrono::steady_clock;
 
 bool TestIndependentWorlds()
 {
-    TGameplayFramework<ESpaceDimType::Space2D, EGameType::FPS> A;
-    TGameplayFramework<ESpaceDimType::Space2_5D, EGameType::MOBA> B;
+    TGameplayFramework<ESpaceDimType::Space2D> A;
+    TGameplayFramework<ESpaceDimType::Space2_5D> B;
+    auto* Scene = B.AddFeature<TSceneFeature<ESpaceDimType::Space2_5D>>(
+        FSceneFeatureDesc{ .bSpatialIndex = true });
+    CHECK(Scene);
     CHECK(A.Initialize({ "A" }) && B.Initialize({ "B" }));
+    CHECK(Scene->GetSpatialIndex() && !Scene->GetPartition() && !Scene->GetLeaseSession());
     auto& First = A.GetRegistry();
     auto& Second = B.GetRegistry();
     const FEntity Left = First.CreateEntity();
@@ -60,8 +65,7 @@ bool TestIndependentWorlds()
 
     struct FBounds { FAabb3 Box; };
     TSpatialSyncBridge<FBounds> Bridge;
-    CHECK(B.GetSpatialIndex());
-    Bridge.Bind(Second, *B.GetSpatialIndex());
+    Bridge.Bind(Second, *Scene->GetSpatialIndex());
     const auto Extract = [](const FBounds& Value) { return Value.Box; };
     for (int I = 0; I < Batch; ++I)
     {

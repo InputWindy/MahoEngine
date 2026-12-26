@@ -2,7 +2,7 @@
 // Build-time pruning verification test for `TRenderFramework<ERenderProfile::HeadlessCompute>`:
 //   - Links ONLY `Log + Config + RHI + RDG` (ZERO `Material`, ZERO `ShaderCompiler`, ZERO `Window`!).
 //   - Proves `TRenderFramework` is a pure, stage-free, shader-free mechanism scaffold:
-//       * `GetMaterial() == nullptr`, `GetShaderCompiler() == nullptr`, `GetRHI()->IsHeadless() == true`
+//       * `GetMaterial() == nullptr`, `GetShaderCompiler() == nullptr`, `!GetRHI()->HasPresentationSurface()`
 //       * Two `IRenderFeature`s collaborate via `FRenderBlackboard` (named RDG handles + typed struct)
 //         while `FRDGBuilder` compiles the GPU DAG, derives exact image barriers, and executes real
 //         Vulkan clear + copy/blit + GPU pixel readback with 0 validation errors
@@ -189,7 +189,7 @@ public:
     FRHIExtent2D  LastResizeExtent{};
 
 private:
-    bool CreateOrResizeOutput(IRDGService& Rdg, FRHIExtent2D Extent, ERHIFormat Format)
+    bool CreateOrResizeOutput(IRDGTargets& Rdg, FRHIExtent2D Extent, ERHIFormat Format)
     {
         FRHITextureDesc Desc{};
         Desc.Width     = Extent.Width;
@@ -235,7 +235,7 @@ public:
     void OnResize(const FRenderContext& Ctx, FRHIExtent2D Extent) override
     {
         if (Throw) throw FResizeFailure{};
-        if (Ctx.CurrentExtent == Extent) ++Resizes;
+        if (Ctx.CurrentExtent == Extent) { ++Resizes; LastResize = Extent; }
     }
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
@@ -256,6 +256,7 @@ public:
     bool Throw = false;
     bool Reject = false;
     unsigned Resizes = 0;
+    FRHIExtent2D LastResize{};
 
 private:
     FHistory& History;
@@ -332,10 +333,24 @@ bool RunLifecycleTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     try { (void)Renderer.NotifyResize(Next); }
     catch (const FResizeFailure&) { Caught = true; }
     CHECK(Caught && Renderer.GetCurrentExtent() == Previous && !F.Resizes);
-    B.Throw = false;
-    CHECK(Renderer.NotifyResize(Next) && F.Resizes == 1 && Renderer.GetCurrentExtent() == Next);
-
     Tasks.Advance(3);
+    CHECK(A.LastResize == Next && !Renderer.RenderFrame(Tasks) && Events.Records.empty());
+    CHECK(!Renderer.GetLastError().empty());
+    B.Throw = false;
+    // A resized and F did not. Even a request for the old size must notify everyone.
+    CHECK(Renderer.NotifyResize(Previous));
+    CHECK(A.LastResize == Previous && F.LastResize == Previous && A.Resizes == 2 && F.Resizes == 1);
+    B.Throw = true;
+    FRenderFrameParams ResizeParams{};
+    ResizeParams.TargetExtent = Next;
+    Caught = false;
+    try { (void)Renderer.RenderFrame(Tasks, ResizeParams); }
+    catch (const FResizeFailure&) { Caught = true; }
+    CHECK(Caught && !Renderer.RenderFrame(Tasks) && Events.Records.empty());
+    B.Throw = false;
+    CHECK(Renderer.NotifyResize(Next) && F.Resizes == 2 && Renderer.GetCurrentExtent() == Next);
+    CHECK(Renderer.GetLastError().empty());
+
     CHECK(Renderer.RenderFrame(Tasks) && Events.Records == "CEGABDF");
     CHECK(!Events.BlackboardEntry.expired());
     CHECK(Renderer.DetachExternalFeature(&B) && !Renderer.DetachExternalFeature(&B));
@@ -352,7 +367,7 @@ bool RunLifecycleTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     Renderer.Shutdown();
     CHECK(Events.Lifetime == "begfdac" && Events.CleanAtDetach && Events.BlackboardEntry.expired());
     CHECK(!Renderer.GetRHI() && !Renderer.GetRDG() && !Renderer.GetFeatureCount());
-    CHECK(!RDG->IsInitialized() && Device->IsInitialized() && !Device->GetValidationErrorCount());
+    CHECK(!RDG->IsInitialized() && Device->IsInitialized() && !Device->GetCounters().ValidationErrors);
 
     // Reallocate both the ordered list and the lifetime list repeatedly. Every
     // new feature records first and must be the first to detach until it is gone.
@@ -399,7 +414,7 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     Desc.FramesInFlight = 2;
     CHECK(Renderer.Initialize(Pool, std::move(Desc)));
     CHECK(Renderer.IsInitialized());
-    CHECK(Renderer.GetRHI() != nullptr && Renderer.GetRHI()->IsHeadless());
+    CHECK(Renderer.GetRHI() != nullptr && !Renderer.GetRHI()->HasPresentationSurface());
     CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == 2);
     CHECK(Renderer.GetMaterial() == nullptr);
     CHECK(Renderer.GetShaderCompiler() == nullptr);
@@ -470,7 +485,7 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
         CHECK(CheckOutput(BlitFeat->LastSlot, 128, 96, 204, 51, 26));
     }
 
-    CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
+    CHECK(Renderer.GetRHI()->GetCounters().ValidationErrors == 0u);
 
     Renderer.Shutdown();
     CHECK(!Renderer.IsInitialized());

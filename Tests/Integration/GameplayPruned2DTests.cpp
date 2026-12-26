@@ -1,33 +1,72 @@
 // Copyright (c) 2026 Maho Engine contributors.
-// Build-time pruning & symmetric IGameplayFeature + FTaskSystem DAG verification test:
-//   - Links ONLY `ECS` + `SpatialAccel` (ZERO `WorldPartition`, ZERO `SpatialLease`, ZERO `Scene`!).
-//   - Proves engine GameplayFramework owns ZERO hard-coded ECS components and ZERO fixed EGameplayStage enum:
-//     every component below is defined purely on the project side and wired via `IGameplayFeature` +
-//     `FTaskSystem` (`FMemoryAccessLedger` automatic RAW/WAW/WAR dependency derivation) + `TSpatialSyncBridge`.
-//   - Instantiates `TGameplayFramework<ESpaceDimType::Space2D, EGameType::FPS>`,
-//     `TGameplayFramework<ESpaceDimType::Space2_5D, EGameType::MOBA>`, and a project-defined
-//     custom enum archetype `EMyProjectGameType::CardRoguelike` (without touching engine headers).
+// The manifest contains only ECS and SpatialAccel. All components,
+// fixed-step policy and index ownership come from this host's feature list.
+#include <Core/Diagnostics/Fatal.h>
 #include <EntryPoint.h>
 #include <GameplayFramework/GameplayFramework.h>
-#include <Runtime/Async/AsyncHost.h>
+#include <MahoPlugins.h>
 #include <Runtime/EngineBase.h>
+#include <SceneFeature/SceneSpatialBridge.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <string>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
 {
 
-enum class EMyProjectGameType : std::uint8_t
+struct FMobaTraits : Maho::TGameplayTraits<Maho::ESpaceDimType::Space2_5D>
 {
-    CardRoguelike = 1,
+    static constexpr bool bUseFixedStep = true;
+    static constexpr double DefaultFixedDt = 1.0 / 30.0;
 };
 
-// Project-owned ECS components (engine never hard-codes these!).
+// This host needs only a spatial index. Consumers borrow it between attach and detach.
+class FProjectIndexFeature final : public Maho::IGameplayFeature
+{
+public:
+    std::string_view GetName() const noexcept override { return "ProjectIndex"; }
+    std::int32_t GetOrder() const noexcept override { return -10; }
+
+    bool OnAttach(const Maho::FGameplayContext& Ctx) override
+    {
+        if (Index || !Ctx.Services) { return false; }
+        auto Lease = Ctx.Services->Acquire<Maho::ISpatialAccelService>();
+        if (!Lease) { return false; }
+        Maho::FSpatialIndexDesc Desc{};
+        Desc.Dimension = Ctx.Dimension;
+        Desc.Name = Ctx.WorldName;
+        Index = Lease->CreateIndex(Desc);
+        if (!Index) { return false; }
+        Service = std::move(Lease);
+        return true;
+    }
+
+    void OnDetach(const Maho::FGameplayContext&) noexcept override
+    {
+        try
+        {
+            if (!Service->DestroyIndex(Index)) { Maho::ReportError("Failed to destroy project index"); }
+        }
+        catch (...) { Maho::ReportError("Exception destroying project index"); }
+        Index = nullptr;
+        Service.Reset();
+    }
+
+    Maho::ISpatialIndex* GetIndex() const noexcept { return Index; }
+
+private:
+    Maho::TServiceLease<Maho::ISpatialAccelService> Service;
+    Maho::ISpatialIndex* Index = nullptr;
+};
+
 struct FPos2D
 {
     double X = 0.0;
@@ -66,30 +105,6 @@ struct FSummaryComp
     float Score = 0.0f;
 };
 
-} // namespace
-
-// Project-side specialization without modifying any engine header!
-template <>
-struct Maho::TGameplayTraits<Maho::ESpaceDimType::Space2D, EMyProjectGameType::CardRoguelike>
-{
-    static constexpr Maho::ESpaceDimType           Dimension          = Maho::ESpaceDimType::Space2D;
-    static constexpr bool                          bUseSpatialAccel   = false; // Even SpatialAccel pruned!
-    static constexpr bool                          bUseWorldPartition = false;
-    static constexpr bool                          bUseSpatialLease   = false;
-    static constexpr bool                          bUsePhysics        = false;
-    static constexpr bool                          bUseNavigation     = false;
-    static constexpr bool                          bUseAI             = false;
-    static constexpr bool                          bUseAnimation      = false;
-    static constexpr Maho::ELwcPolicyType          DefaultLwcPolicy   = Maho::ELwcPolicyType::Disabled;
-    static constexpr Maho::ERebaseAxisMaskType     DefaultRebaseAxes  = Maho::ERebaseAxisMaskType::None;
-    static constexpr Maho::EPartitionAxisPlaneType DefaultAxisPlane   = Maho::EPartitionAxisPlaneType::XY_2D;
-    static constexpr double                        DefaultFixedDt     = 1.0 / 60.0;
-    static constexpr bool                          bUseFixedStep      = false;
-};
-
-namespace
-{
-
 #define CHECK(Expr)                                                                                    \
     do                                                                                                 \
     {                                                                                                  \
@@ -106,10 +121,12 @@ bool Near(float A, float B, float Eps = 1e-3f) noexcept { return std::abs(A - B)
 class FArenaPhysicsFeature final : public Maho::IGameplayFeature
 {
 public:
-    explicit FArenaPhysicsFeature(std::vector<std::string>& InEventLog) : EventLog(InEventLog) {}
+    explicit FArenaPhysicsFeature(std::vector<std::string_view>& InEventLog) : EventLog(InEventLog) {}
 
     std::string_view GetName() const noexcept override { return "ArenaPhysics"; }
     std::int32_t     GetOrder() const noexcept override { return 10; }
+
+    bool RequiresFixedStep() const noexcept override { return true; }
 
     bool OnAttach(const Maho::FGameplayContext&) override
     {
@@ -119,6 +136,7 @@ public:
 
     void OnFixedTick(const Maho::FGameplayTickContext& Ctx) override
     {
+        if (!Ctx.Synchronize<FPos2D, FVel2D, FProjectBounds>()) { Ctx.Fail(); return; }
         ++FixedTicks;
         Ctx.Registry->Query().ForEach([&](FPos2D& Pos, const FVel2D& Vel, FProjectBounds& B)
         {
@@ -135,15 +153,16 @@ public:
         EventLog.push_back("Detach:ArenaPhysics");
     }
 
-    std::uint32_t             FixedTicks = 0;
-    std::vector<std::string>& EventLog;
+    std::uint32_t FixedTicks = 0;
+    std::vector<std::string_view>& EventLog;
 };
 
 // Project-defined IGameplayFeature: syncs project-owned FProjectBounds into engine SpatialAccel.
 class FArenaSpatialSyncFeature final : public Maho::IGameplayFeature
 {
 public:
-    explicit FArenaSpatialSyncFeature(std::vector<std::string>& InEventLog) : EventLog(InEventLog) {}
+    FArenaSpatialSyncFeature(const FProjectIndexFeature& Index, std::vector<std::string_view>& InEventLog)
+        : Owner(Index), EventLog(InEventLog) {}
 
     std::string_view GetName() const noexcept override { return "ArenaSpatialSync"; }
     std::int32_t     GetOrder() const noexcept override { return 20; }
@@ -151,19 +170,22 @@ public:
     bool OnAttach(const Maho::FGameplayContext& Ctx) override
     {
         EventLog.push_back("Attach:ArenaSpatialSync");
-        Bridge.Bind(*Ctx.Registry, *Ctx.SpatialIndex);
+        if (!Owner.GetIndex()) { return false; }
+        Bridge.Bind(*Ctx.Registry, *Owner.GetIndex());
         return true;
     }
 
-    void OnTick(const Maho::FGameplayTickContext&) override
+    void OnTick(const Maho::FGameplayTickContext& Ctx) override
     {
-        Bridge.SyncFromRegistry(
+        if (!Ctx.Synchronize<FProjectBounds, FProjectLayer>()) { Ctx.Fail(); return; }
+        const bool Complete = Bridge.SyncFromRegistry(
             [](const FProjectBounds& B) noexcept { return B.WorldAabb; },
             [](const Maho::IECSRegistry& Reg, Maho::FEntity E, const FProjectBounds&) noexcept -> std::uint64_t
             {
                 if (const auto* L = Reg.GetComponentConst<FProjectLayer>(E)) { return L->LayerBits; }
                 return 1ull;
             });
+        if (!Complete) { Ctx.Fail(); }
     }
 
     void OnDetach(const Maho::FGameplayContext&) noexcept override
@@ -177,33 +199,42 @@ public:
     bool        WasLastSyncSparse() const noexcept { return Bridge.WasLastSyncSparse(); }
 
 private:
+    const FProjectIndexFeature& Owner;
     Maho::TSpatialSyncBridge<FProjectBounds> Bridge;
-    std::vector<std::string>&                EventLog;
+    std::vector<std::string_view>& EventLog;
 };
 
 // Project-defined IGameplayFeature for MOBA fixed step + spatial sync.
 class FMobaTickFeature final : public Maho::IGameplayFeature
 {
 public:
+    explicit FMobaTickFeature(const FProjectIndexFeature& Index) : Owner(Index) {}
+
     std::string_view GetName() const noexcept override { return "MobaTick"; }
     std::int32_t     GetOrder() const noexcept override { return 0; }
 
     bool OnAttach(const Maho::FGameplayContext& Ctx) override
     {
-        Bridge.Bind(*Ctx.Registry, *Ctx.SpatialIndex);
+        if (!Owner.GetIndex()) { return false; }
+        Bridge.Bind(*Ctx.Registry, *Owner.GetIndex());
         return true;
     }
 
     void OnFixedTick(const Maho::FGameplayTickContext&) override { ++Steps; }
 
-    void OnTick(const Maho::FGameplayTickContext&) override
+    void OnTick(const Maho::FGameplayTickContext& Ctx) override
     {
-        Bridge.SyncFromRegistry([](const FProjectBounds& B) noexcept { return B.WorldAabb; });
+        if (!Ctx.Synchronize<FProjectBounds>()) { Ctx.Fail(); return; }
+        if (!Bridge.SyncFromRegistry([](const FProjectBounds& B) noexcept { return B.WorldAabb; }))
+        {
+            Ctx.Fail();
+        }
     }
 
     void OnDetach(const Maho::FGameplayContext&) noexcept override { Bridge.Unbind(); }
 
-    std::uint32_t                            Steps = 0;
+    std::uint32_t Steps = 0;
+    const FProjectIndexFeature& Owner;
     Maho::TSpatialSyncBridge<FProjectBounds> Bridge;
 };
 
@@ -222,12 +253,13 @@ public:
     {
         if (Ctx.Tasks != nullptr)
         {
-            (void)Ctx.Registry->Query().ScheduleParallel(*Ctx.Tasks, "MovePos2D",
+            const auto Task = Ctx.Registry->Query().ScheduleParallel(*Ctx.Tasks, "MovePos2D",
                 [](FPos2D& Pos, const FVel2D& Vel)
                 {
                     Pos.X += static_cast<double>(Vel.Vx);
                     Pos.Y += static_cast<double>(Vel.Vy);
                 });
+            if (!Task.IsValid()) { Ctx.Fail(); }
         }
     }
 };
@@ -242,11 +274,12 @@ public:
     {
         if (Ctx.Tasks != nullptr)
         {
-            (void)Ctx.Registry->Query().ScheduleParallel(*Ctx.Tasks, "RegenHealth",
+            const auto Task = Ctx.Registry->Query().ScheduleParallel(*Ctx.Tasks, "RegenHealth",
                 [](FHealthComp& H)
                 {
                     H.Hp += 5;
                 });
+            if (!Task.IsValid()) { Ctx.Fail(); }
         }
     }
 };
@@ -261,40 +294,148 @@ public:
     {
         if (Ctx.Tasks != nullptr)
         {
-            (void)Ctx.Registry->Query().ScheduleParallel(*Ctx.Tasks, "ComputeSummary",
+            const auto Task = Ctx.Registry->Query().ScheduleParallel(*Ctx.Tasks, "ComputeSummary",
                 [](const FPos2D& Pos, const FHealthComp& H, FSummaryComp& Out)
                 {
                     Out.Score = static_cast<float>(Pos.X) + static_cast<float>(H.Hp);
                 });
+            if (!Task.IsValid()) { Ctx.Fail(); }
         }
     }
 };
+
+template <std::size_t Id>
+class TDependency final : public Maho::IGameplaySubmodule
+{
+public:
+    std::string_view GetName() const noexcept override { return "Dependency"; }
+};
+
+template <std::size_t... Ids>
+bool RegisterDependencies(Maho::FGameplaySubmoduleHost& Host, std::index_sequence<Ids...>)
+{
+    return (Host.RegisterLazyType<TDependency<Ids>>() && ...);
+}
+
+struct FRetryProbe
+{
+    int Calls = 0;
+    int Initialized = 0;
+    int Stopped = 0;
+    int Destroyed = 0;
+    bool Valid = true;
+};
+
+class FRetryModule final : public Maho::IGameplaySubmodule
+{
+public:
+    explicit FRetryModule(FRetryProbe& InProbe) : Probe(InProbe) {}
+    ~FRetryModule() override { ++Probe.Destroyed; }
+    std::string_view GetName() const noexcept override { return "Retry"; }
+
+    bool OnInit(const Maho::FGameplayContext& Ctx) override
+    {
+        auto& Host = *Ctx.Submodules;
+        if (!Host.IsInitializing() || Ctx.Require<FRetryModule>() || Host.ClearFactories()) { return false; }
+        if (++Probe.Initialized == 1)
+        {
+            if (!RegisterDependencies(Host, std::make_index_sequence<16>{})) { Probe.Valid = false; }
+            throw std::runtime_error("OnInit failure");
+        }
+        if (Probe.Initialized == 2) { return false; }
+        return Ctx.Require<TDependency<0>>() && Ctx.Require<TDependency<15>>()
+            && Host.IsInitializing() && !Host.RegisterLazyType<TDependency<0>>();
+    }
+
+    void OnShutdown(const Maho::FGameplayContext& Ctx) noexcept override
+    {
+        ++Probe.Stopped;
+        if (!Ctx.Registry || !Ctx.TryGet<TDependency<0>>() || !Ctx.TryGet<TDependency<15>>()
+            || Ctx.Require<FRetryModule>() || Ctx.Submodules->RegisterLazyType<TDependency<17>>())
+        {
+            Probe.Valid = false;
+        }
+    }
+private:
+    FRetryProbe& Probe;
+};
+
+template <typename TGame>
+concept CAcceptsWrongModule = requires(TGame& Game)
+{
+    Game.template RegisterLazySubmodule<FRetryModule>([] { return std::make_unique<TDependency<0>>(); });
+};
+
+bool TestLateRegistration()
+{
+    using namespace Maho;
+    FRetryProbe Probe;
+    TGameplayFramework<ESpaceDimType::Space2D> Game;
+    static_assert(!CAcceptsWrongModule<decltype(Game)>);
+    CHECK(Game.Initialize());
+    auto& Host = Game.GetSubmodules();
+    CHECK(!Game.RegisterLazySubmodule<FRetryModule>(std::function<std::unique_ptr<FRetryModule>()>{}));
+    CHECK(Game.RegisterLazySubmodule<FRetryModule>([&]()
+    {
+        if (++Probe.Calls == 1)
+        {
+            Game.Shutdown(); // Reentry during a factory must not destroy the running world.
+            if (!Game.IsInitialized() || !Host.IsInitializing()
+                || !Game.RegisterLazySubmoduleType<TDependency<16>>()) { Probe.Valid = false; }
+            throw std::runtime_error("Factory failure");
+        }
+        return std::make_unique<FRetryModule>(Probe);
+    }));
+    // A factory exception, an OnInit exception after nested registration and an explicit
+    // rejection all leave the original registration available for a later retry.
+    for (int I = 0; I < 3; ++I)
+    {
+        CHECK(!Game.RequireSubmodule<FRetryModule>() && !Host.IsInitializing());
+        CHECK(Probe.Valid && Probe.Destroyed == I && Probe.Stopped == 0 && !Host.GetMaterializedCount());
+    }
+    for (int Round = 1; Round <= 2; ++Round)
+    {
+        if (Round > 1) { CHECK(Game.Initialize()); }
+        const auto* Module = Game.RequireSubmodule<FRetryModule>();
+        CHECK(Module && Game.RequireSubmodule<FRetryModule>() == Module && !Host.IsInitializing());
+        CHECK(Host.GetMaterializedCount() == 3 && !Host.ClearFactories());
+        Game.Shutdown();
+        CHECK(Probe.Valid && Probe.Stopped == Round && Probe.Destroyed == Round + 2);
+        CHECK(!Host.GetMaterializedCount() && !Game.RequireSubmodule<FRetryModule>());
+    }
+    CHECK(Host.ClearFactories() && !Host.GetRegisteredCount());
+    return true;
+}
 
 bool RunPrunedTests(Maho::FTaskSystem& Tasks)
 {
     using namespace Maho;
 
-    // Verify WorldPartition & SpatialLease are NOT installed in this binary at all!
-    CHECK(!GetWorldPartitionFactory());
-    CHECK(!GetSpatialLeaseService());
+    // No dependency on scene management, partitioning or editing services.
+    static_assert(Plugins.size() == 2);
+    auto Spatial = GetSpatialAccelService();
+    CHECK(Spatial && Spatial->GetIndexCount() == 0 && GetService<IECSRegistryFactory>());
+    CHECK(TestLateRegistration());
 
-    // 1. Canonical (2D, FPS) preset: ECS + SpatialAccel(2D) + FixedStep + reverse-order IGameplayFeature lifecycle
+    // 1. The 2D physics feature requests fixed steps. The index outlives its consumers.
     {
-        std::vector<std::string> EventLog;
-        TGameplayFramework<ESpaceDimType::Space2D, EGameType::FPS> Game;
+        std::vector<std::string_view> EventLog;
+        EventLog.reserve(4);
+        TGameplayFramework<ESpaceDimType::Space2D> Game;
+        auto* Owner = Game.AddFeature<FProjectIndexFeature>();
+        CHECK(Owner);
 
         // Register intentionally out of order (Order 20 before Order 10) to verify deterministic GetOrder() sorting.
-        auto* SyncFeat = Game.AddFeature<FArenaSpatialSyncFeature>(EventLog);
+        auto* SyncFeat = Game.AddFeature<FArenaSpatialSyncFeature>(*Owner, EventLog);
         auto* PhysFeat = Game.AddFeature<FArenaPhysicsFeature>(EventLog);
         CHECK(SyncFeat != nullptr && PhysFeat != nullptr);
-        CHECK(Game.GetFeatureCount() == 2u);
+        CHECK(Game.GetFeatureCount() == 3u);
 
         FGameplayFrameworkDesc Desc{};
         Desc.WorldName = "Arena2DFPS";
         CHECK(Game.Initialize(Desc));
-        CHECK(Game.GetSpatialIndex() != nullptr);
-        CHECK(Game.GetPartition() == nullptr);
-        CHECK(Game.GetStreamingBridge() == nullptr);
+        CHECK(Owner->GetIndex() != nullptr);
+        CHECK(Spatial->GetIndexCount() == 1);
 
         // Verify ascending Order attach sequence: ArenaPhysics (10) -> ArenaSpatialSync (20)
         CHECK(EventLog.size() == 2u);
@@ -321,7 +462,7 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         FGameplayFrameParams Params{};
         Params.FrameNumber = 1;
         Params.DeltaTime   = 2.0 / 60.0; // Should run 2 fixed steps -> Bullet X = 2.0
-        Game.Tick(Params);
+        CHECK(Game.Tick(Params) == EGameplayTickResult::Success);
 
         CHECK(PhysFeat->FixedTicks == 2u);
         const auto* BP = Game.GetRegistry().GetComponentConst<FPos2D>(Bullet);
@@ -329,16 +470,16 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
 
         // Raycast filtering: hitting ONLY KWallLayer ignores closer Trigger!
         FSpatialHit Hit{};
-        CHECK(Game.GetSpatialIndex()->QueryRay2D(FRay2{ { 0.0f, 0.0f }, { 1.0f, 0.0f }, 0.0f, 50.0f }, Hit, KWallLayer));
+        CHECK(Owner->GetIndex()->QueryRay2D(FRay2{ { 0.0f, 0.0f }, { 1.0f, 0.0f }, 0.0f, 50.0f }, Hit, KWallLayer));
         CHECK(FEntity::Unpack(Hit.UserData) == Wall);
 
         // Destroying Trigger via ECS directly -> Generic TSpatialSyncBridge reclaims spatial proxy via tombstone!
         CHECK(Game.GetRegistry().DestroyEntity(Trigger));
         Params.FrameNumber = 2;
         Params.DeltaTime   = 0.0;
-        Game.Tick(Params);
+        CHECK(Game.Tick(Params) == EGameplayTickResult::Success);
         CHECK(SyncFeat->GetTrackedProxyCount() == 2u);
-        CHECK(!Game.GetSpatialIndex()->QueryRay2D(FRay2{ { 0.0f, 0.0f }, { 1.0f, 0.0f }, 0.0f, 50.0f }, Hit, KTriggerLayer));
+        CHECK(!Owner->GetIndex()->QueryRay2D(FRay2{ { 0.0f, 0.0f }, { 1.0f, 0.0f }, 0.0f, 50.0f }, Hit, KTriggerLayer));
 
         // 3b. Verify TSpatialSyncBridge sparse WithChanged<TBoundsComp> scanning & static/dynamic separation:
         //     Create 60 static buildings (separate archetype without FVel2D) and 1 moving unit.
@@ -360,13 +501,13 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
             // Frame 3: full/dirty catch-up picks up newly created static buildings + existing moving bullet.
             Params.FrameNumber = 3;
             Params.DeltaTime   = 1.0 / 60.0;
-            Game.Tick(Params);
+            CHECK(Game.Tick(Params) == EGameplayTickResult::Success);
             CHECK(SyncFeat->GetTrackedProxyCount() == 62u);
 
             // Frame 4: ONLY Bullet moves (1 fixed step); static building archetype chunk is NEVER written!
             Params.FrameNumber = 4;
             Params.DeltaTime   = 1.0 / 60.0;
-            Game.Tick(Params);
+            CHECK(Game.Tick(Params) == EGameplayTickResult::Success);
             CHECK(SyncFeat->WasLastSyncSparse());
             // Static building chunk (60 entities) was completely skipped; only the dynamic archetype chunk was visited!
             CHECK(SyncFeat->GetLastVisitedEntityCount() < 10u);
@@ -374,18 +515,18 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
             // Frame 5: zero movement (DeltaTime = 0) -> zero bounds chunks dirty -> visited count == 0!
             Params.FrameNumber = 5;
             Params.DeltaTime   = 0.0;
-            Game.Tick(Params);
+            CHECK(Game.Tick(Params) == EGameplayTickResult::Success);
             CHECK(SyncFeat->WasLastSyncSparse());
             CHECK(SyncFeat->GetLastVisitedEntityCount() == 0u);
 
             // Verify static buildings are still spatially queryable despite 0 visits on Frame 5!
             std::vector<std::uint64_t> StaticHits;
-            Game.GetSpatialIndex()->QueryAabb(FAabb3{ { 98.0f, 48.0f, -1.0f }, { 102.0f, 52.0f, 1.0f } }, StaticHits);
+            Owner->GetIndex()->QueryAabb(FAabb3{ { 98.0f, 48.0f, -1.0f }, { 102.0f, 52.0f, 1.0f } }, StaticHits);
             CHECK(StaticHits.size() == 1u && FEntity::Unpack(StaticHits[0]) == StaticBuildings[0]);
         }
 
         Game.Shutdown();
-        CHECK(!Game.IsInitialized());
+        CHECK(!Game.IsInitialized() && Spatial->GetIndexCount() == 0);
 
         // Verify exact reverse-order detach: ArenaSpatialSync (20) -> ArenaPhysics (10)
         CHECK(EventLog.size() == 4u);
@@ -419,7 +560,7 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         class FMapStateSubmodule final : public IMapStateSubmodule
         {
         public:
-            FMapStateSubmodule(int InSeed, std::vector<std::string>& InLog)
+            FMapStateSubmodule(int InSeed, std::vector<std::string_view>& InLog)
                 : Seed(InSeed), Log(InLog) {}
 
             std::string_view GetName() const noexcept override { return "MapState"; }
@@ -442,13 +583,13 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
 
         private:
             int                       Seed = 0;
-            std::vector<std::string>& Log;
+            std::vector<std::string_view>& Log;
         };
 
         class FEconomySubmodule final : public IEconomySubmodule
         {
         public:
-            explicit FEconomySubmodule(std::vector<std::string>& InLog) : Log(InLog) {}
+            explicit FEconomySubmodule(std::vector<std::string_view>& InLog) : Log(InLog) {}
 
             std::string_view GetName() const noexcept override { return "Economy"; }
             bool OnInit(const FGameplayContext& Ctx) override
@@ -469,7 +610,7 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
 
         private:
             int                       Credits = 0;
-            std::vector<std::string>& Log;
+            std::vector<std::string_view>& Log;
         };
 
         class FUnusedAISubmodule final : public IUnusedAISubmodule
@@ -509,7 +650,7 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         class FEconomyConsumerFeature final : public IGameplayFeature
         {
         public:
-            explicit FEconomyConsumerFeature(std::vector<std::string>& InLog) : Log(InLog) {}
+            explicit FEconomyConsumerFeature(std::vector<std::string_view>& InLog) : Log(InLog) {}
 
             std::string_view GetName() const noexcept override { return "EconomyConsumer"; }
             std::int32_t     GetOrder() const noexcept override { return 10; }
@@ -538,16 +679,19 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
             bool bSubmoduleAliveOnDetach = false;
 
         private:
-            std::vector<std::string>& Log;
+            std::vector<std::string_view>& Log;
         };
 
-        std::vector<std::string> LogA;
-        std::vector<std::string> LogB;
+        std::vector<std::string_view> LogA;
+        std::vector<std::string_view> LogB;
         std::atomic<int> UnusedAICtorCount{ 0 };
 
-        // Two completely independent GameplayFramework instances running concurrently in same process!
-        TGameplayFramework<ESpaceDimType::Space2D, EMyProjectGameType::CardRoguelike> WorldA;
-        TGameplayFramework<ESpaceDimType::Space2D, EMyProjectGameType::CardRoguelike> WorldB;
+        LogA.reserve(6);
+        LogB.reserve(4);
+        FEconomyConsumerFeature FeatureA(LogA); // Observe its detach after shutdown.
+        // Two independent worlds within the same process.
+        TGameplayFramework<ESpaceDimType::Space2D> WorldA;
+        TGameplayFramework<ESpaceDimType::Space2D> WorldB;
 
         CHECK(WorldA.RegisterLazySubmodule<IMapStateSubmodule>([&]() { return std::make_unique<FMapStateSubmodule>(7, LogA); }));
         CHECK(!WorldA.RegisterLazySubmodule<IMapStateSubmodule>([&]() { return std::make_unique<FMapStateSubmodule>(99, LogA); })); // Duplicate rejected
@@ -565,8 +709,7 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         CHECK(WorldA.TryGetSubmodule<IMapStateSubmodule>() == nullptr);
         CHECK(UnusedAICtorCount.load() == 0);
 
-        auto* FeatA = WorldA.AddFeature<FEconomyConsumerFeature>(LogA);
-        CHECK(FeatA != nullptr);
+        CHECK(WorldA.AttachExternalFeature(&FeatureA));
         CHECK(WorldA.Initialize({ "WorldA" }));
         CHECK(WorldB.Initialize({ "WorldB" }));
 
@@ -590,12 +733,12 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         FGameplayFrameParams TickA{};
         TickA.FrameNumber = 1;
         TickA.DeltaTime   = 1.0 / 60.0;
-        WorldA.Tick(TickA);
+        CHECK(WorldA.Tick(TickA) == EGameplayTickResult::Success);
         CHECK(EconA->GetCredits() == 750);
         CHECK(EconB->GetCredits() == 1200); // Completely isolated!
 
         WorldA.Shutdown();
-        CHECK(FeatA->bSubmoduleAliveOnDetach);
+        CHECK(FeatureA.bSubmoduleAliveOnDetach);
         CHECK(WorldA.GetSubmodules().GetMaterializedCount() == 0u);
         CHECK(UnusedAICtorCount.load() == 0);
 
@@ -617,15 +760,16 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         CHECK(LogB[3] == "Shutdown:MapState");
     }
 
-    // 2. Canonical (2.5D, MOBA) preset: 30 Hz fixed step + SpatialAccel(2.5D) + external feature attachment
+    // 2. Project traits select a 30 Hz fixed step for a 2.5D world with external features.
     {
-        TGameplayFramework<ESpaceDimType::Space2_5D, EGameType::MOBA> Moba;
+        FProjectIndexFeature Owner;
+        FMobaTickFeature MobaFeature(Owner);
+        TGameplayFramework<ESpaceDimType::Space2_5D, FMobaTraits> Moba;
+        CHECK(Moba.AttachExternalFeature(&Owner));
         CHECK(Moba.Initialize({ "MobaMap" }));
-        CHECK(Moba.GetSpatialIndex() != nullptr);
-        CHECK(Moba.GetSpatialIndex()->GetDimension() == ESpaceDimType::Space2_5D);
-        CHECK(Moba.GetPartition() == nullptr);
-
-        FMobaTickFeature MobaFeature;
+        CHECK(Owner.GetIndex() != nullptr);
+        CHECK(Owner.GetIndex()->GetDimension() == ESpaceDimType::Space2_5D);
+        CHECK(Spatial->GetIndexCount() == 1);
         CHECK(Moba.AttachExternalFeature(&MobaFeature));
 
         const FEntity Tower = Moba.GetRegistry().CreateEntity(
@@ -635,28 +779,28 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         FGameplayFrameParams Params{};
         Params.FrameNumber = 1;
         Params.DeltaTime   = 1.0 / 15.0; // 2x 30Hz ticks
-        Moba.Tick(Params);
+        CHECK(Moba.Tick(Params) == EGameplayTickResult::Success);
         CHECK(MobaFeature.Steps == 2u);
 
         std::vector<std::uint64_t> Hits;
-        Moba.GetSpatialIndex()->QueryAabb(FAabb3{ { 45.0f, 45.0f, 0.0f }, { 55.0f, 55.0f, 10.0f } }, Hits);
+        Owner.GetIndex()->QueryAabb(FAabb3{ { 45.0f, 45.0f, 0.0f }, { 55.0f, 55.0f, 10.0f } }, Hits);
         CHECK(Hits.size() == 1u && FEntity::Unpack(Hits[0]) == Tower);
 
         CHECK(Moba.DetachExternalFeature(&MobaFeature));
         Moba.Shutdown();
+        CHECK(!Owner.GetIndex() && Spatial->GetIndexCount() == 0);
     }
 
-    // 3. Project-defined custom archetype <Space2D, EMyProjectGameType::CardRoguelike> (ECS-only, NO SpatialAccel!)
+    // 3. A 2D project without an index feature
     //    + FTaskSystem & FMemoryAccessLedger automatic DAG derivation across 3 IGameplayFeatures!
     {
-        TGameplayFramework<ESpaceDimType::Space2D, EMyProjectGameType::CardRoguelike> Roguelike;
+        TGameplayFramework<ESpaceDimType::Space2D> Roguelike;
         // Register out of order (30, 20, 10) to prove deterministic submission ordering + automatic RAW edges.
         CHECK(Roguelike.AddFeature<FParallelSummaryFeature>() != nullptr);
         CHECK(Roguelike.AddFeature<FParallelHealthFeature>() != nullptr);
         CHECK(Roguelike.AddFeature<FParallelMoveFeature>() != nullptr);
         CHECK(Roguelike.Initialize({ "CardRun" }));
-        CHECK(Roguelike.GetSpatialIndex() == nullptr);
-        CHECK(Roguelike.GetPartition() == nullptr);
+        CHECK(Spatial->GetIndexCount() == 0);
 
         std::vector<FEntity> Units;
         Units.reserve(128);
@@ -682,7 +826,7 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
             Params.DeltaTime            = 1.0 / 60.0;
             Params.Tasks                = &Tasks;
             Params.bWaitTasksAtFrameEnd = true;
-            Roguelike.Tick(Params);
+            CHECK(Roguelike.Tick(Params) == EGameplayTickResult::Success);
         }
 
         for (int I = 0; I < 128; ++I)

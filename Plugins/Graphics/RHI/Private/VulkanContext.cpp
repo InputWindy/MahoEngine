@@ -258,7 +258,6 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 	Support.Limits                = Properties.limits;
 	Support.MaxPushConstantBytes  = Properties.limits.maxPushConstantsSize;
 	Support.MaxTextureDimension2D = Properties.limits.maxImageDimension2D;
-	Support.MaxIndirectDrawCount  = Properties.limits.maxDrawIndirectCount;
 	Support.MaxColorAttachments   = (std::min)(Properties.limits.maxColorAttachments, KMaxColorAttachments);
 	const VkSampleCountFlags CombinedSamples =
 		Properties.limits.framebufferColorSampleCounts & Properties.limits.framebufferDepthSampleCounts;
@@ -1147,7 +1146,15 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 	Caps.bNativeRenderingScopes         = DynFns.bUseDynamicRendering;
 	Caps.ShaderFormat                   = ERHIShaderFormat::SpirV;
 	Caps.bSamplerAnisotropy             = HardwareSupport.bSamplerAnisotropy;
-	Caps.MaxIndirectDrawCount           = HardwareSupport.MaxIndirectDrawCount;
+	const auto& Limits                  = HardwareSupport.Limits;
+	Caps.MaxIndirectDrawCount           = HardwareSupport.bMultiDrawIndirect ? Limits.maxDrawIndirectCount : 1u;
+	Caps.MaxUniformBufferRange          = Limits.maxUniformBufferRange;
+	Caps.MinUniformBufferOffsetAlignment = Limits.minUniformBufferOffsetAlignment;
+	Caps.MaxStorageBufferRange          = Limits.maxStorageBufferRange;
+	Caps.MinStorageBufferOffsetAlignment = Limits.minStorageBufferOffsetAlignment;
+	Caps.MaxComputeWorkGroupCount       = std::to_array(Limits.maxComputeWorkGroupCount);
+	Caps.MaxComputeWorkGroupSize        = std::to_array(Limits.maxComputeWorkGroupSize);
+	Caps.MaxComputeWorkGroupInvocations = Limits.maxComputeWorkGroupInvocations;
 	Caps.bFineGrainedBarriers           = DynFns.bUseSync2;
 	Caps.bBindless                      = !Mask.bDisableBindless && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBindless;
 	Caps.bBufferDeviceAddress           = !Mask.bDisableBufferDeviceAddress && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBufferDeviceAddress;

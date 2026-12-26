@@ -28,6 +28,7 @@
 #endif
 
 #include <RHI/IRHI.h>
+#include <RHI/SpirVBindings.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -38,12 +39,6 @@ namespace Maho::RHI
 
 // Private shader layout. Public callers address zero-based slots per resource class.
 inline constexpr std::uint32_t KMaxBindlessTextures = 4096;
-inline constexpr std::uint32_t KStorageBufferBindingBase =
-	KMaxUniformBindings + KMaxSampledTextureBindings;
-inline constexpr std::uint32_t KStorageImageBindingBase =
-	KStorageBufferBindingBase + KMaxStorageBufferBindings;
-inline constexpr std::uint32_t KSet0BindingCount =
-	KStorageImageBindingBase + KMaxStorageImageBindings;
 
 /// @brief Color attachments a single `BeginRendering` may bind (mirrors `KMaxRHIColorAttachments`).
 inline constexpr std::uint32_t KMaxColorAttachments = KMaxRHIColorAttachments;
@@ -124,21 +119,6 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	default:                            break;
 	}
 	return ERHIFormat::Unknown;
-}
-
-/// @brief True for the two UNSIGNED INTEGER colour formats (`R32_UInt` / `R32G32_UInt`).
-///
-/// Two rules hang off this predicate and nowhere else, which is exactly why it lives next to the format
-/// table instead of being re-derived at each call site:
-///   - a Vulkan colour attachment with an integer format may NOT be blended, so `CreateGraphicsPipeline`
-///     forces `blendEnable = VK_FALSE` regardless of what the caller asked for;
-///   - its clear value is the UNION's `uint32` arm, not the `float32` one (see `BeginRendering`).
-///
-/// @note Deliberately NOT "a format whose components are integers": `D24_UNorm_S8_UInt` is a depth
-///       format, and a UNORM format is filtered / blended like a float one.
-[[nodiscard]] inline bool IsIntegerColorFormat(ERHIFormat Format) noexcept
-{
-	return Format == ERHIFormat::R32_UInt || Format == ERHIFormat::R32G32_UInt;
 }
 
 /// @brief Bytes per pixel of the colour formats a CPU-side pixel copy can address (`0` == this format
@@ -294,12 +274,6 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	return GetFormatBytesPerPixel(Format);
 }
 
-/// @brief True for the two depth formats the RHI exposes.
-[[nodiscard]] inline bool IsDepthFormat(ERHIFormat Format) noexcept
-{
-	return Format == ERHIFormat::D32_SFloat || Format == ERHIFormat::D24_UNorm_S8_UInt;
-}
-
 /// @brief Aspect mask for barriers / image views: depth formats carry the depth aspect, and the
 ///        combined depth-stencil format carries BOTH (a barrier must cover every aspect it owns).
 [[nodiscard]] inline VkImageAspectFlags GetAspectFlags(ERHIFormat Format) noexcept
@@ -348,19 +322,7 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	{
 		Flags |= VK_IMAGE_USAGE_STORAGE_BIT;
 	}
-	// Vulkan spec VUID-VkImageCreateInfo-usage-00963: TRANSIENT_ATTACHMENT_BIT may only be combined
-	// with attachment usages (COLOR / DEPTH_STENCIL / INPUT). Silently strip it if caller also asked
-	// for Sampled / Transfer / Storage so callers don't trigger a validation error on fallback paths.
-	if ((Bits & static_cast<std::uint32_t>(ERHITextureUsage::Transient)) != 0)
-	{
-		constexpr VkImageUsageFlags KNonTransientMask = VK_IMAGE_USAGE_SAMPLED_BIT
-			| VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-		if ((Flags & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0
-			&& (Flags & KNonTransientMask) == 0)
-		{
-			Flags |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
-		}
-	}
+	if (HasFlag(Usage, ERHITextureUsage::Transient)) Flags |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	return Flags;
 }
 
@@ -395,6 +357,10 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	if ((Bits & static_cast<std::uint32_t>(ERHIBufferUsage::Indirect)) != 0)
 	{
 		Flags |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+	}
+	if (HasFlag(Usage, ERHIBufferUsage::DeviceAddress))
+	{
+		Flags |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	}
 	return Flags;
 }
@@ -440,7 +406,6 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	Out.compareOp   = ToVkCompareOp(Face.CompareOp);
 	Out.compareMask = Face.CompareMask;
 	Out.writeMask   = Face.WriteMask;
-	Out.reference   = Face.Reference;
 	return Out;
 }
 
@@ -877,6 +842,18 @@ inline bool RecordTextureBlit(VkCommandBuffer CommandBuffer, VkImage Source, VkI
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Blit,
 		bLinearFilter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 	return true;
+}
+
+// Batch host visibility once at the end of a list that wrote readback memory.
+// The caller separately waits for completion and invalidates non-coherent mappings.
+inline void RecordHostReadBarrier(VkCommandBuffer Commands, VkPipelineStageFlags Writers) noexcept
+{
+	VkMemoryBarrier Barrier{};
+	Barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	if (Writers & VK_PIPELINE_STAGE_TRANSFER_BIT) Barrier.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+	if (Writers & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) Barrier.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+	Barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	vkCmdPipelineBarrier(Commands, Writers, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &Barrier, 0, nullptr, 0, nullptr);
 }
 
 /// @brief Records one BUFFER stage/access dependency (Synchronization2 or Vulkan 1.1 legacy fallback).

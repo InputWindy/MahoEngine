@@ -9,6 +9,7 @@
 ///       eight-byte index + generation handles.
 #pragma once
 
+#include <RHI/ShaderLayout.h>
 #include <Core/HAL/Window.h>
 #include <Core/Module/ServiceRegistry.h>
 
@@ -126,7 +127,18 @@ struct FRHICapabilities
 	bool             bNativeRenderingScopes        = false; ///< Attachment lists executed without a cached render pass.
 	bool             bFineGrainedBarriers          = false; ///< Per-barrier source/destination stages.
 	bool             bSamplerAnisotropy            = false; ///< Required by both Aniso samplers.
-	std::uint32_t    MaxIndirectDrawCount          = 1;
+	std::uint32_t    MaxIndirectDrawCount          = 1; ///< Per call, including counts produced on the GPU.
+	/// Byte limits for one binding, independent of total buffer size. Offsets
+	/// are multiples of the matching alignment. Range = 0 binds the remainder.
+	std::uint64_t    MaxUniformBufferRange         = 0;
+	std::uint64_t    MinUniformBufferOffsetAlignment = 1;
+	std::uint64_t    MaxStorageBufferRange         = 0;
+	std::uint64_t    MinStorageBufferOffsetAlignment = 1;
+	/// XYZ group counts for direct/indirect dispatch. The shader's local size
+	/// must also fit each workgroup axis and the product limit per group.
+	std::array<std::uint32_t, 3> MaxComputeWorkGroupCount{};
+	std::array<std::uint32_t, 3> MaxComputeWorkGroupSize{};
+	std::uint32_t    MaxComputeWorkGroupInvocations = 0;
 	bool             bBindless                     = false;
 	bool             bBufferDeviceAddress          = false;
 	bool             bRayTracing                   = false;
@@ -172,6 +184,8 @@ struct FRHIInitDesc
 	HAL::FWindowSurface Surface{};
 	/// Finite image acquisition budget in milliseconds. Set to zero to poll.
 	std::uint32_t AcquireTimeoutMs = 16;
+	/// Requested by the host. Subsequent changes take effect on the next presentation.
+	bool bVSync = true;
 };
 
 // ── Formats, usage bitmasks and render states ───────────────────────────────────────────────
@@ -206,6 +220,8 @@ enum class ERHIFormat : std::uint8_t
 
 /// @brief Maximum color attachments in a single rendering scope (MRT).
 inline constexpr std::uint32_t KMaxRHIColorAttachments = 8;
+/// Upper bound on the binding index range [0, count). Devices may support fewer.
+inline constexpr std::uint32_t KMaxVertexBindings = 64;
 
 /// @brief MSAA sample count for textures and graphics pipelines.
 enum class ERHISampleCount : std::uint8_t
@@ -254,7 +270,7 @@ enum class ERHIDeviceFault : std::uint8_t
 	DeviceLost,
 };
 
-/// Last submission's presentation outcome, independently from GPU submission success.
+/// This submission's presentation outcome, independently from GPU submission success.
 enum class ERHIPresentationResult : std::uint8_t
 {
 	NotRequested,
@@ -309,6 +325,8 @@ enum class ERHIBufferUsage : std::uint32_t
 	TransferSrc = 1u << 4,
 	TransferDst = 1u << 5,
 	Indirect    = 1u << 6,
+	/// Request a shader-visible address. Creation fails when the device lacks support.
+	DeviceAddress = 1u << 7,
 };
 
 [[nodiscard]] constexpr ERHIBufferUsage operator|(ERHIBufferUsage Lhs, ERHIBufferUsage Rhs) noexcept
@@ -412,7 +430,8 @@ struct FRHIStencilFaceState
 	ERHICompareOp CompareOp   = ERHICompareOp::Always;
 	std::uint32_t CompareMask = 0xFFu;
 	std::uint32_t WriteMask   = 0xFFu;
-	std::uint32_t Reference   = 0u;
+
+	[[nodiscard]] constexpr bool operator==(const FRHIStencilFaceState&) const noexcept = default;
 };
 
 enum class ERHIVertexFormat : std::uint8_t
@@ -446,12 +465,19 @@ struct FRHIExtent2D
 	[[nodiscard]] constexpr bool operator!=(const FRHIExtent2D&) const noexcept = default;
 };
 
+/// Attachment differs from visibility. An attached surface can have zero extent.
+enum class ERHISurfaceStatus : std::uint8_t
+{
+	Unsupported, Detached, Attached, Detaching
+};
+
 /// One published swapchain configuration. The default describes no swapchain.
 struct FRHISwapchainInfo
 {
 	FRHIExtent2D         Extent{};
 	ERHIFormat           Format    = ERHIFormat::Unknown;
 	ERHISurfaceTransform Transform = ERHISurfaceTransform::Identity;
+	ERHISurfaceStatus    Surface = ERHISurfaceStatus::Unsupported;
 };
 
 struct FRHIExtent3D
@@ -500,6 +526,11 @@ enum class ERHITextureDimension : std::uint8_t
 	Texture2DArray = 3,
 };
 
+[[nodiscard]] constexpr bool IsDepthFormat(ERHIFormat Format) noexcept
+{
+	return Format == ERHIFormat::D32_SFloat || Format == ERHIFormat::D24_UNorm_S8_UInt;
+}
+
 struct FRHITextureDesc
 {
 	std::uint32_t        Width       = 1;
@@ -512,6 +543,21 @@ struct FRHITextureDesc
 	std::uint32_t        ArrayLayers = 1;
 	ERHITextureDimension Dimension   = ERHITextureDimension::Texture2D;
 	ERHISampleCount      SampleCount = ERHISampleCount::Count1;
+
+	/// Device-independent usage rules. Device limits and format features are
+	/// checked by the selected backend when the physical image is requested.
+	[[nodiscard]] constexpr bool HasValidUsage() const noexcept
+	{
+		using U = ERHITextureUsage;
+		constexpr auto Mask = static_cast<std::uint32_t>(U::ColorAttachment | U::DepthStencilAttachment
+			| U::Sampled | U::TransferSrc | U::TransferDst | U::Storage | U::Transient);
+		if (Usage == U::None || (static_cast<std::uint32_t>(Usage) & ~Mask)) return false;
+		const bool bDepthFormat = IsDepthFormat(Format);
+		if (HasFlag(Usage, U::Transient))
+			return Usage == (U::Transient | (bDepthFormat ? U::DepthStencilAttachment : U::ColorAttachment));
+		return bDepthFormat ? !HasFlag(Usage, U::ColorAttachment) && !HasFlag(Usage, U::Storage)
+			: !HasFlag(Usage, U::DepthStencilAttachment);
+	}
 };
 
 struct FRHIVertexAttribute
@@ -529,32 +575,48 @@ struct FRHIVertexBinding
 	bool          bPerInstance = false;
 };
 
-/// Logical slots start at zero in each resource class. Shader binding locations are backend-specific.
-inline constexpr std::uint32_t KMaxUniformBindings        = 4;
-inline constexpr std::uint32_t KMaxSampledTextureBindings = 8;
-inline constexpr std::uint32_t KMaxStorageBufferBindings  = 8;
-inline constexpr std::uint32_t KMaxStorageImageBindings   = 4;
-
-/// Creating a pipeline rejects incompatible stages, binding counts exceeding the public
-/// limits, and unavailable features. Callers select an alternative using GetCapabilities().
-struct FRHIGraphicsPipelineDesc
+/// Attachment compatibility only. No handles, subresources, load/store or clear
+/// values participate in the physical pipeline key. Inactive slots are ignored.
+struct FRHIRenderTargetLayout
 {
-	FRHIShaderBytecode                   VertexShader{};
-	FRHIShaderBytecode                   FragmentShader{};
-	std::span<const FRHIVertexBinding>   VertexBindings;
-	std::span<const FRHIVertexAttribute> VertexAttributes;
-	/// One RGBA8 target by default. Zero means depth-only and requires a depth format.
-	/// Only indices below ColorAttachmentCount participate. Each active format is
-	/// required. Independent blend support is needed only if the modes differ.
-	std::uint32_t                        ColorAttachmentCount       = 1;
-	std::array<ERHIFormat, KMaxRHIColorAttachments> ColorFormats{ ERHIFormat::R8G8B8A8_UNorm };
+	std::uint32_t ColorAttachmentCount = 0;
+	std::array<ERHIFormat, KMaxRHIColorAttachments> ColorFormats{};
+	ERHIFormat DepthFormat = ERHIFormat::Unknown;
+	ERHISampleCount SampleCount = ERHISampleCount::Count1;
+
+	[[nodiscard]] constexpr bool IsValid() const noexcept
+	{
+		using F = ERHIFormat;
+		using S = ERHISampleCount;
+		if (ColorAttachmentCount > KMaxRHIColorAttachments
+			|| (!ColorAttachmentCount && DepthFormat == F::Unknown)
+			|| (DepthFormat != F::Unknown && !IsDepthFormat(DepthFormat))
+			|| (SampleCount != S::Count1 && SampleCount != S::Count2
+				&& SampleCount != S::Count4 && SampleCount != S::Count8)) return false;
+		for (std::uint32_t I = 0; I < ColorAttachmentCount; ++I)
+		{
+			const auto Format = ColorFormats[I];
+			if (Format == F::Unknown || IsDepthFormat(Format) || Format >= F::BC1_UNorm) return false;
+		}
+		return true;
+	}
+
+	[[nodiscard]] constexpr bool operator==(const FRHIRenderTargetLayout& Other) const noexcept
+	{
+		if (ColorAttachmentCount != Other.ColorAttachmentCount || DepthFormat != Other.DepthFormat
+			|| SampleCount != Other.SampleCount) return false;
+		for (std::uint32_t I = 0; I < ColorAttachmentCount && I < KMaxRHIColorAttachments; ++I)
+			if (ColorFormats[I] != Other.ColorFormats[I]) return false;
+		return true;
+	}
+};
+
+/// Reusable raster state. Render target formats and sample count are supplied by RDG.
+struct FRHIGraphicsPipelineState
+{
+	std::span<const FRHIVertexBinding>   VertexBindings{};
+	std::span<const FRHIVertexAttribute> VertexAttributes{};
 	std::array<ERHIBlendModeType, KMaxRHIColorAttachments> ColorBlendModes{};
-	ERHIFormat                           DepthFormat                = ERHIFormat::D32_SFloat;
-	std::uint32_t                        PushConstantBytes          = 0;
-	std::uint32_t                        UniformBindingCount        = 0;
-	std::uint32_t                        SampledTextureBindingCount = 0;
-	std::uint32_t                        StorageBufferBindingCount  = 0;
-	std::uint32_t                        StorageImageBindingCount   = 0;
 	/// With no depth format, depth test, write and bias are inactive. A stencil test
 	/// requires a stencil-capable depth format. Disabled tests ignore their state.
 	bool                                 bDepthTest                 = true;
@@ -571,20 +633,60 @@ struct FRHIGraphicsPipelineDesc
 	bool                                 bDepthBias                 = false;
 	float                                DepthBiasConstant          = 0.0f;
 	float                                DepthBiasSlope             = 0.0f;
-	ERHISampleCount                      SampleCount                = ERHISampleCount::Count1;
-	bool                                 bUseBindless               = false;
 	std::string_view                     DebugName;
+
+	[[nodiscard]] constexpr bool WritesDepthStencil() const noexcept
+	{
+		const auto Writes = [](const FRHIStencilFaceState& Face)
+		{
+			return Face.WriteMask && (Face.FailOp != ERHIStencilOp::Keep || Face.PassOp != ERHIStencilOp::Keep
+				|| Face.DepthFailOp != ERHIStencilOp::Keep);
+		};
+		return bDepthWrite || (bStencilTest && (Writes(StencilFront) || Writes(StencilBack)));
+	}
+};
+
+/// Complete backend request, also used for offline prewarming. A valid, explicit
+/// target layout is required. Shader stages and vertex input are call-time views.
+struct FRHIGraphicsPipelineDesc : FRHIGraphicsPipelineState
+{
+	FRHIShaderBytecode VertexShader{};
+	FRHIShaderBytecode FragmentShader{};
+	FShaderLayout Layout{};
+	FRHIRenderTargetLayout Targets{};
+
+	/// Canonical form for cache keys. Active state is unchanged. The layout
+	/// itself must already be valid.
+	constexpr void NormalizeInactiveState() noexcept
+	{
+		for (auto I = Targets.ColorAttachmentCount; I < KMaxRHIColorAttachments; ++I)
+		{
+			Targets.ColorFormats[I] = ERHIFormat::Unknown;
+			ColorBlendModes[I] = ERHIBlendModeType::Opaque;
+		}
+		if (Targets.DepthFormat == ERHIFormat::Unknown)
+		{
+			bDepthTest = bDepthWrite = bDepthBias = false;
+		}
+		if (!bDepthTest && DepthCompareOp <= ERHICompareOp::Never)
+		{
+			DepthCompareOp = ERHICompareOp::Always;
+		}
+		if (!bDepthBias)
+		{
+			DepthBiasConstant = DepthBiasSlope = 0.0f;
+		}
+		if (!bStencilTest)
+		{
+			StencilFront = StencilBack = {};
+		}
+	}
 };
 
 struct FRHIComputePipelineDesc
 {
 	FRHIShaderBytecode             ComputeShader{};
-	std::uint32_t                  PushConstantBytes          = 0;
-	std::uint32_t                  UniformBindingCount        = 0;
-	std::uint32_t                  SampledTextureBindingCount = 0;
-	std::uint32_t                  StorageBufferBindingCount  = 0;
-	std::uint32_t                  StorageImageBindingCount   = 0;
-	bool                           bUseBindless               = false;
+	FShaderLayout                  Layout{};
 	std::string_view               DebugName;
 };
 
@@ -616,6 +718,21 @@ struct FRHIClearColor
 	float B = 0.0f;
 	float A = 1.0f;
 };
+
+/// Unsigned integer color attachments use integer clears and sample-zero resolves.
+[[nodiscard]] constexpr bool IsIntegerColorFormat(ERHIFormat Format) noexcept
+{
+	return Format == ERHIFormat::R32_UInt || Format == ERHIFormat::R32G32_UInt;
+}
+
+/// Only Clear reads the value. All four integer components truncate toward zero.
+[[nodiscard]] constexpr bool IsValidColorClear(ERHIFormat Format, const FRHIClearColor& Value) noexcept
+{
+	if (!IsIntegerColorFormat(Format)) return true;
+	// UINT32_MAX rounds up to 2^32 in float. Use the exact, exclusive upper bound.
+	const auto Fits = [](float V) { return V >= 0.0f && V < 4294967296.0f; };
+	return Fits(Value.R) && Fits(Value.G) && Fits(Value.B) && Fits(Value.A);
+}
 
 struct FRHIRenderingColorAttachment
 {
@@ -691,10 +808,14 @@ public:
 	virtual void SetViewport(float X, float Y, float Width, float Height,
 		float MinDepth = 0.0f, float MaxDepth = 1.0f) = 0;
 	virtual void SetScissor(std::int32_t X, std::int32_t Y, std::uint32_t Width, std::uint32_t Height) = 0;
+	/// Set both faces after binding any stencil-enabled pipeline and before its first draw.
 	virtual void SetStencilReference(std::uint32_t Reference) = 0;
 
 	/// Binding a pipeline resets its descriptor bindings. Set the descriptors used by the shader
 	/// after binding the pipeline and within the counts declared by its layout.
+	/// Draw/dispatch require every descriptor present in the final stages. Unused
+	/// slots in a shared layout need no placeholder. Vertex and index bindings
+	/// persist across pipeline changes. Bind each referenced vertex slot before drawing.
 	virtual void BindPipeline(FRHIPipelineHandle Pipeline) = 0;
 	virtual void BindVertexBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer, std::uint64_t Offset = 0) = 0;
 	virtual void BindIndexBuffer(FRHIBufferHandle Buffer, std::uint64_t Offset = 0, bool bIndex32 = true) = 0;
@@ -704,13 +825,19 @@ public:
 	virtual void BindSampledTexture(std::uint32_t Binding, FRHITextureHandle Texture,
 		ERHISamplerType Sampler = ERHISamplerType::LinearRepeat) = 0;
 
-	virtual void PushConstants(FRHIPipelineHandle Pipeline, std::uint32_t Offset, std::uint32_t SizeBytes,
-		const void* Data) = 0;
+	/// Copy packed bytes into the current pipeline's constant range. Offset and
+	/// length are multiples of four. No layout can be selected independently.
+	virtual void PushConstants(std::uint32_t Offset, std::span<const std::byte> Data) = 0;
 
 	virtual void Draw(std::uint32_t VertexCount, std::uint32_t InstanceCount = 1,
 		std::uint32_t FirstVertex = 0, std::uint32_t FirstInstance = 0) = 0;
 	virtual void DrawIndexed(std::uint32_t IndexCount, std::uint32_t InstanceCount = 1,
 		std::uint32_t FirstIndex = 0, std::int32_t VertexOffset = 0, std::uint32_t FirstInstance = 0) = 0;
+	/// Indirect arguments and counts use Indirect buffers and four-byte aligned
+	/// byte offsets. Stride must be a multiple of four at least as large as the
+	/// command. The full requested window must fit, including its last command.
+	/// The producer is responsible for in-bounds index/instance data and the
+	/// device limits on FirstInstance and the actual count word. No CPU readback.
 	virtual void DrawIndexedIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
 		std::uint32_t DrawCount, std::uint32_t Stride = sizeof(FRHIDrawIndexedIndirectCommand)) = 0;
 	virtual void DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, std::uint64_t Offset,
@@ -722,13 +849,12 @@ public:
 	virtual void BindComputePipeline(FRHIComputePipelineHandle Pipeline) = 0;
 	virtual void BindStorageBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer,
 		std::uint64_t Offset = 0, std::uint64_t Range = 0) = 0;
-	virtual void BindStorageTexture(std::uint32_t Binding, FRHITextureHandle Texture) = 0;
-	virtual void BindStorageTextureMip(std::uint32_t Binding, FRHITextureHandle Texture,
-		std::uint32_t MipLevel) = 0;
-	virtual void PushComputeConstants(FRHIComputePipelineHandle Pipeline, std::uint32_t Offset,
-		std::uint32_t SizeBytes, const void* Data) = 0;
+	virtual void BindStorageTexture(std::uint32_t Binding, FRHITextureHandle Texture,
+		std::uint32_t MipLevel = 0) = 0;
 	virtual void Dispatch(std::uint32_t GroupCountX, std::uint32_t GroupCountY = 1,
 		std::uint32_t GroupCountZ = 1) = 0;
+	/// The producer supplies one FRHIDispatchIndirectCommand at a four-byte
+	/// aligned offset in an Indirect buffer, within MaxComputeWorkGroupCount.
 	virtual void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) = 0;
 
 	/// Copy and fill with zero bytes are no-ops. Source and destination memory
@@ -752,10 +878,23 @@ public:
 		const FRHITextureCopyRegion& Region = {}, std::uint64_t DstBufferOffset = 0) = 0;
 };
 
+/// Snapshot for this acquisition. The handle also identifies a list being
+/// recorded for cancellation. Only an executable result may be submitted.
+struct FRHIRecordingResult
+{
+	FRHICommandListHandle Handle{};
+	ERHIRecordingError Error = ERHIRecordingError::None;
+	bool Executable = false;
+};
+
 /// @brief One acquisition, one Begin/End recording. First failure is sticky until the next
 /// acquisition. An unfinished or failed list invalidates the entire submission.
 class IRHICommandList : private IRHIPassCommands
 {
+protected:
+	// Borrowed until the owner recycles the list. Only the backend destroys it.
+	virtual ~IRHICommandList() = default;
+
 public:
 	[[nodiscard]] IRHIPassCommands& PassCommands() noexcept { return *this; }
 
@@ -777,8 +916,6 @@ public:
 	using IRHIPassCommands::BindComputePipeline;
 	using IRHIPassCommands::BindStorageBuffer;
 	using IRHIPassCommands::BindStorageTexture;
-	using IRHIPassCommands::BindStorageTextureMip;
-	using IRHIPassCommands::PushComputeConstants;
 	using IRHIPassCommands::Dispatch;
 	using IRHIPassCommands::DispatchIndirect;
 	using IRHIPassCommands::CopyBuffer;
@@ -787,14 +924,11 @@ public:
 	using IRHIPassCommands::CopyBufferToTexture;
 	using IRHIPassCommands::CopyTextureToBuffer;
 
-	virtual ~IRHICommandList() = default;
-	[[nodiscard]] virtual ERHIRecordingError GetRecordingError() const noexcept = 0;
-	[[nodiscard]] virtual bool IsExecutable() const noexcept = 0;
-
-	[[nodiscard]] virtual FRHICommandListHandle GetHandle() const noexcept = 0;
-
+	/// Read before End for cancellation or an early failure check. A rejected
+	/// submit is retryable only while the list is still executable.
+	[[nodiscard]] virtual FRHIRecordingResult GetRecordingResult() const noexcept = 0;
 	virtual void Begin() = 0;
-	virtual void End()   = 0;
+	[[nodiscard]] virtual FRHIRecordingResult End() = 0;
 
 	virtual void TransitionTexture(FRHITextureHandle Texture, ERHITextureState OldState, ERHITextureState NewState) = 0;
 
@@ -870,6 +1004,48 @@ struct FRHIQueuePoint
 	}
 };
 
+/// All queues used by this and earlier SubmitBatches calls on this device.
+/// Independent SubmitAsyncCompute work requires its own queue point or an explicit dependency.
+struct FRHIFramePoint
+{
+	std::uint64_t DeviceId = 0;
+	std::uint64_t Epoch = 0;
+	[[nodiscard]] constexpr bool IsValid() const noexcept { return DeviceId && Epoch; }
+};
+
+enum class ERHISubmitStatus : std::uint8_t
+{
+	NotSubmitted,       ///< No device call was made.
+	Rejected,           ///< Before consumption. Correct invalid arguments before retry.
+	Failed,             ///< Backend failure with no confirmed accepted batch. Do not retry.
+	Partial,            ///< At least one batch accepted before failure. Do not retry.
+	PresentationFailed, ///< All batches accepted, presentation failed. Do not replay.
+	Accepted,           ///< CPU submission succeeded. Check Presentation separately.
+};
+
+struct FRHISubmitResult
+{
+	ERHISubmitStatus Status = ERHISubmitStatus::NotSubmitted;
+	ERHIPresentationResult Presentation = ERHIPresentationResult::NotRequested;
+	FRHIFramePoint Frame{};
+	[[nodiscard]] constexpr operator bool() const noexcept { return Status == ERHISubmitStatus::Accepted; }
+};
+
+struct FRHIHostBufferWrite
+{
+	FRHIBufferHandle Buffer{};
+	std::span<const std::byte> Data{};
+	std::uint64_t Offset = 0;
+};
+
+struct FRHICounters
+{
+	std::uint64_t ValidationErrors = 0;
+	std::uint64_t ValidationWarnings = 0;
+	std::uint64_t BlockingUploads = 0;
+	std::uint64_t Readbacks = 0;
+};
+
 /// @brief One queue batch inside a multi-queue submission (`IRHI::SubmitBatches`).
 ///
 /// Each of the two queues preserves submission order. WaitBatchIndex identifies the latest
@@ -883,15 +1059,14 @@ struct FRHISubmitBatch
 	std::span<const FRHICommandListHandle> CommandLists{};
 	std::uint32_t                          WaitBatchIndex = KInvalidBatchIndex;
 	FRHIPresentRequest                     Present{};
-	/// An optional point from an earlier successful SubmitBatches. The default
+	/// A point from an earlier successful batch or standalone compute submission. The default
 	/// {} is the only empty value. A cross-queue wait runs on the GPU. A later
 	/// WaitBatchIndex on that source covers it. Same-queue order needs no extra
 	/// wait. Explicit resource barriers remain the caller's responsibility.
 	FRHIQueuePoint                         WaitFor{};
-	/// Optional, distinct writable output for this batch. Written only after the
-	/// entire call succeeds, unchanged on failure. Valid until device shutdown.
-	/// Both WaitFor and Signal require bSupportsAsyncComputeBatches.
-	FRHIQueuePoint*                        Signal = nullptr;
+	/// Emit a GPU-waitable queue point at this batch's index in the output span.
+	/// Exporting and waiting across independent queues requires bSupportsAsyncComputeBatches.
+	bool                                   bExportPoint = false;
 };
 
 /// An opaque placement class, scoped to the initialized device. Only compare
@@ -961,6 +1136,67 @@ struct FRHIValidationMessage
 
 // ── Device service ──────────────────────────────────────────────────────────────────────────
 
+/// Resource-only service for render features. Register the ResourceAccess()
+/// view of the same backend instance. Service leases protect module lifetime,
+/// not device lifetime. Join all resource users before shutting down the device.
+class IRHIResources
+{
+protected:
+	~IRHIResources() = default;
+
+public:
+	// ── Resources ──────────────────────────────────────────────────────────────────────────
+
+	virtual FRHIBufferHandle          CreateBuffer(const FRHIBufferDesc& Desc) = 0;
+	void DestroyBuffer(FRHIBufferHandle Buffer) noexcept { DestroyResources({}, { &Buffer, 1 }); }
+	/// Synchronous host write to a CpuToGpu buffer. The caller must retire prior GPU
+	/// users of the range. No implicit staging, command submission or GPU wait.
+	/// To populate a device-only buffer record CopyBuffer from a host buffer.
+	/// Applies writes in order. Stops on the first failure. Previous writes remain visible.
+	virtual bool WriteHostBuffers(std::span<const FRHIHostBufferWrite> Writes) = 0;
+	bool WriteHostBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data, std::uint64_t DstOffset = 0)
+	{
+		const FRHIHostBufferWrite Write{Buffer, Data, DstOffset};
+		return WriteHostBuffers({&Write, 1});
+	}
+	[[nodiscard]] virtual std::uint64_t GetBufferDeviceAddress(FRHIBufferHandle Buffer) const noexcept = 0;
+
+	virtual FRHITextureHandle         CreateTexture(const FRHITextureDesc& Desc) = 0;
+	void DestroyTexture(FRHITextureHandle Texture) noexcept { DestroyResources({ &Texture, 1 }, {}); }
+	/// Retire caller-owned textures and buffers under the same deferred destruction
+	/// rules as individual destroys. The spans need only live until this call returns.
+	virtual void DestroyResources(std::span<const FRHITextureHandle> Textures,
+		std::span<const FRHIBufferHandle> Buffers) noexcept = 0;
+	/// Blocking, tightly packed whole-image upload. Requires a single-sample,
+	/// single-mip 2D color texture with Sampled and TransferDst usage. Replaces all
+	/// contents and leaves ShaderRead state. Finish prior users first. For partial,
+	/// layered or mip uploads record CopyBufferToTexture with explicit transitions.
+	virtual bool                      UploadTextureBlocking(FRHITextureHandle Texture,
+		std::span<const std::byte> PixelData) = 0;
+
+	[[nodiscard]] virtual ERHIDeviceFault GetDeviceFault() const noexcept = 0;
+
+
+	[[nodiscard]] bool HasPresentationSurface() const noexcept
+	{
+		return GetSwapchainInfo().Surface == ERHISurfaceStatus::Attached;
+	}
+	[[nodiscard]] virtual bool                    IsInitialized() const noexcept = 0;
+	/// Read once when several fields must agree across concurrent resize or detach.
+	/// Each individual convenience query takes a new snapshot.
+	[[nodiscard]] virtual FRHISwapchainInfo       GetSwapchainInfo() const noexcept = 0;
+	[[nodiscard]] ERHIFormat           GetSwapchainFormat() const noexcept { return GetSwapchainInfo().Format; }
+	[[nodiscard]] FRHIExtent2D         GetSwapchainExtent() const noexcept { return GetSwapchainInfo().Extent; }
+	[[nodiscard]] ERHISurfaceTransform GetSwapchainTransform() const noexcept { return GetSwapchainInfo().Transform; }
+	/// Immutable between successful initialization and quiescent device shutdown.
+	[[nodiscard]] virtual const FRHICapabilities& GetCapabilities() const noexcept = 0;
+	/// Individual counters may advance independently.
+	[[nodiscard]] virtual FRHICounters GetCounters() const noexcept = 0;
+
+	[[nodiscard]] virtual std::uint64_t GetCurrentFrameEpoch() const noexcept = 0;
+	[[nodiscard]] virtual std::uint32_t GetMaxGpuIntervalsPerSlot() const noexcept = 0;
+};
+
 /// @brief Backend-agnostic RHI service.
 ///
 /// Threading & lifecycle contract:
@@ -968,21 +1204,45 @@ struct FRHIValidationMessage
 ///     (`FThreadedServer` owned by the RHI module via `Runtime/Async`).
 ///   - `AcquireCommandList(Slot, ParallelWorkerSlot)` supports parallel recording on distinct worker slots.
 ///     First use may allocate a backend command pool or list on that worker.
-///   - Epoch queries (`GetCurrentFrameEpoch`, `GetCompletedFrameEpoch`, `IsFrameEpochComplete`,
-///     `IsSlotComplete`) are lock-free and safe from any thread. Cached swapchain queries
-///     are thread-safe and do not dispatch to the RHI server.
+///   - Completion queries are safe from any thread while the device is live. They can
+///     sample the driver but never wait for GPU work or dispatch to the server. As with
+///     recording, the device owner must quiesce callers before explicit device shutdown.
+///     Cached swapchain queries are thread-safe and never dispatch to the server.
 ///   - Presentation uses `HAL::FWindowSurface`. When the surface reports `Revoking` or `Lost` (including
 ///     while idle), the RHI stops issuing images. After any already acquired images are released it
 ///     drains presentation and drops the surface lease without waiting for another frame.
 ///   - RequestStop rejects new work and drives watcher shutdown and GPU drain asynchronously.
 ///     Borrowers must finish recording and release all references. Only final Shutdown after the
 ///     last lease destroys the pools, device and surface. Explicit ShutdownDevice requires quiescence.
-class IRHI
+class IRHI : private IRHIResources
 {
 protected:
 	virtual ~IRHI() = default;
 
 public:
+	[[nodiscard]] IRHIResources& ResourceAccess() noexcept { return *this; }
+	[[nodiscard]] const IRHIResources& ResourceAccess() const noexcept { return *this; }
+	using IRHIResources::CreateBuffer;
+	using IRHIResources::DestroyBuffer;
+	using IRHIResources::WriteHostBuffers;
+	using IRHIResources::WriteHostBuffer;
+	using IRHIResources::GetBufferDeviceAddress;
+	using IRHIResources::CreateTexture;
+	using IRHIResources::DestroyTexture;
+	using IRHIResources::DestroyResources;
+	using IRHIResources::UploadTextureBlocking;
+	using IRHIResources::GetDeviceFault;
+	using IRHIResources::HasPresentationSurface;
+	using IRHIResources::IsInitialized;
+	using IRHIResources::GetSwapchainInfo;
+	using IRHIResources::GetSwapchainFormat;
+	using IRHIResources::GetSwapchainExtent;
+	using IRHIResources::GetSwapchainTransform;
+	using IRHIResources::GetCapabilities;
+	using IRHIResources::GetCounters;
+	using IRHIResources::GetCurrentFrameEpoch;
+	using IRHIResources::GetMaxGpuIntervalsPerSlot;
+
 	// ── Lifetime & Presentation Surface ────────────────────────────────────────────────────
 
 	/// @brief Initializes the GPU device (headless if `Desc.Surface` is empty; windowed otherwise).
@@ -995,17 +1255,14 @@ public:
 	/// Only the device owner may call this. First join every recording task and release all lists.
 	virtual void ShutdownDevice() = 0;
 
-	/// @brief Attaches or replaces the presentation surface on a live device (for example after
-	///        mobile foreground restore or window recreation). Passing an empty surface detaches
-	///        presentation and switches to off-screen mode cleanly.
+	/// Attach a valid surface to a presentation-capable detached device. Never replaces
+	/// an existing attachment. Detach explicitly before attaching another generation.
+	/// Consumes the candidate even on failure. A rejected lease is released before return.
 	virtual bool AttachSurface(HAL::FWindowSurface&& Surface) = 0;
-
-	/// @brief Stop issuing new images. Release every acquired slot to finish detachment.
-	/// A replacement surface can be attached once those slots have been released.
-	virtual void DetachSurface() = 0;
-
-	/// @brief Snapshot of attachment state. False once revocation or loss is observed.
-	[[nodiscard]] virtual bool HasPresentationSurface() const noexcept = 0;
+	/// Stop issuing images. Detaching lasts until outstanding images are returned.
+	/// Unsupported denotes a device initialized without presentation support.
+	virtual ERHISurfaceStatus DetachSurface() = 0;
+	virtual void SetVSync(bool Enabled) noexcept = 0;
 
 	/// @brief Either zero dimension pauses presentation until both are explicitly nonzero.
 	virtual bool Resize(std::uint32_t Width, std::uint32_t Height) = 0;
@@ -1013,34 +1270,6 @@ public:
 	/// @brief Waits until all queued GPU work on every queue has completed.
 	/// Returns false on failure. Only success permits releasing in-flight resources.
 	virtual bool WaitIdle() = 0;
-	[[nodiscard]] virtual ERHIDeviceFault GetDeviceFault() const noexcept = 0;
-	/// Read after the submit task. A successful offscreen submission may skip presentation.
-	[[nodiscard]] virtual ERHIPresentationResult GetLastPresentationResult() const noexcept = 0;
-
-	// ── Resources ──────────────────────────────────────────────────────────────────────────
-
-	virtual FRHIBufferHandle          CreateBuffer(const FRHIBufferDesc& Desc) = 0;
-	virtual void                      DestroyBuffer(FRHIBufferHandle Buffer) = 0;
-	/// Synchronous host write to a CpuToGpu buffer. The caller must retire prior GPU
-	/// users of the range. No implicit staging, command submission or GPU wait.
-	/// To populate a device-only buffer record CopyBuffer from a host buffer.
-	virtual bool                      WriteHostBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
-		std::uint64_t DstOffset = 0) = 0;
-	[[nodiscard]] virtual std::uint64_t GetBufferDeviceAddress(FRHIBufferHandle Buffer) const noexcept = 0;
-
-	virtual FRHITextureHandle         CreateTexture(const FRHITextureDesc& Desc) = 0;
-	virtual void                      DestroyTexture(FRHITextureHandle Texture) = 0;
-	/// Retire caller-owned textures and buffers under the same deferred destruction
-	/// rules as individual destroys. The spans need only live until this call returns.
-	virtual void DestroyResources(std::span<const FRHITextureHandle> Textures,
-		std::span<const FRHIBufferHandle> Buffers) noexcept = 0;
-	/// Blocking, tightly packed whole-image upload. Requires a single-sample,
-	/// single-mip 2D color texture with Sampled and TransferDst usage. Replaces all
-	/// contents and leaves ShaderRead state. Finish prior users first. For partial,
-	/// layered or mip uploads record CopyBufferToTexture with explicit transitions.
-	virtual bool                      UploadTextureBlocking(FRHITextureHandle Texture,
-		std::span<const std::byte> PixelData) = 0;
-
 	virtual FRHIPipelineHandle        CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& Desc) = 0;
 	virtual void                      DestroyPipeline(FRHIPipelineHandle Pipeline) = 0;
 
@@ -1069,7 +1298,6 @@ public:
 
 	/// Zero capacity means timing is unavailable. Read after reopening the
 	/// slot. Unavailable values are distinct from a measured zero duration.
-	[[nodiscard]] virtual std::uint32_t GetMaxGpuIntervalsPerSlot() const noexcept = 0;
 	[[nodiscard]] virtual std::uint32_t ReadGpuIntervals(std::size_t Slot,
 		std::span<FRHIGpuInterval> Out) const = 0;
 
@@ -1096,21 +1324,6 @@ public:
 
 	// ── Read-only state / validation diagnostics ───────────────────────────────────────────
 
-	[[nodiscard]] virtual bool                    IsInitialized() const noexcept = 0;
-	[[nodiscard]] virtual bool                    IsHeadless() const noexcept = 0;
-	/// Read once when several fields must agree across concurrent resize or detach.
-	/// Each individual convenience query takes a new snapshot.
-	[[nodiscard]] virtual FRHISwapchainInfo       GetSwapchainInfo() const noexcept = 0;
-	[[nodiscard]] ERHIFormat           GetSwapchainFormat() const noexcept { return GetSwapchainInfo().Format; }
-	[[nodiscard]] FRHIExtent2D         GetSwapchainExtent() const noexcept { return GetSwapchainInfo().Extent; }
-	[[nodiscard]] ERHISurfaceTransform GetSwapchainTransform() const noexcept { return GetSwapchainInfo().Transform; }
-	/// Immutable between successful initialization and quiescent device shutdown.
-	[[nodiscard]] virtual const FRHICapabilities& GetCapabilities() const noexcept = 0;
-	[[nodiscard]] virtual std::uint64_t           GetValidationErrorCount() const noexcept = 0;
-	[[nodiscard]] virtual std::uint64_t           GetValidationWarningCount() const noexcept = 0;
-	[[nodiscard]] virtual std::uint64_t           GetBlockingUploadCount() const noexcept = 0;
-	[[nodiscard]] virtual std::uint64_t           GetReadbackCount() const noexcept = 0;
-
 	/// Thread-safe sampling without a GPU wait. Fields can advance independently
 	/// under concurrent allocation and retirement. Compare deltas at stable boundaries.
 	virtual void GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const
@@ -1126,12 +1339,17 @@ public:
 
 	// ── Explicit frame-ordering epochs ─────────────────────────────────────────────────────
 
-	/// Completion is a published snapshot. Reusing a submitted frame slot or successfully
-	/// waiting for device idle advances it. Polling these queries alone makes no progress.
-	[[nodiscard]] virtual std::uint64_t GetCurrentFrameEpoch() const noexcept = 0;
-	[[nodiscard]] virtual std::uint64_t GetCompletedFrameEpoch() const noexcept = 0;
-	[[nodiscard]] virtual bool          IsFrameEpochComplete(std::uint64_t Epoch) const noexcept = 0;
-	[[nodiscard]] virtual bool          IsSlotComplete(std::size_t Slot) const noexcept = 0;
+	/// Numeric watermarks are scoped to a live device. Only carry the complete point
+	/// across device lifetimes. An unconfirmed query can be conservative under contention.
+	[[nodiscard]] virtual FRHIFramePoint GetCompletedFramePoint() const noexcept = 0;
+	[[nodiscard]] std::uint64_t GetCompletedFrameEpoch() const noexcept { return GetCompletedFramePoint().Epoch; }
+	[[nodiscard]] bool IsFrameEpochComplete(FRHIFramePoint Point) const noexcept
+	{
+		const auto Complete = GetCompletedFramePoint();
+		return Point.IsValid() && Point.DeviceId == Complete.DeviceId && Point.Epoch <= Complete.Epoch;
+	}
+	/// Independent of the completed prefix. A later slot may finish first.
+	[[nodiscard]] virtual bool IsSlotComplete(std::size_t Slot) const noexcept = 0;
 	/// Frame and worker counts are zero before initialization and after shutdown.
 	[[nodiscard]] virtual std::size_t   GetFramesInFlight() const noexcept = 0;
 	/// Valid recording indices are [0, GetParallelWorkerSlots()) on the initialized device.
@@ -1154,18 +1372,22 @@ public:
 	/// @brief Abandon an unsubmitted standalone recording after all pointer access has stopped.
 	/// Neither frame command lists nor previously submitted work can be discarded here.
 	virtual bool             DiscardAsyncComputeCommandList(FRHICommandListHandle CommandList) = 0;
-	virtual bool             SubmitAsyncCompute(FRHICommandListHandle CommandList,
-		std::uint64_t& OutAsyncEpoch) = 0;
-	virtual bool             IsAsyncComputeComplete(std::uint64_t AsyncEpoch) = 0;
+	/// Return an issued point on success, an empty point otherwise. With no
+	/// cross-queue support it is waitable only on the issuing queue.
+	virtual bool SubmitAsyncCompute(FRHICommandListHandle CommandList, FRHIQueuePoint& OutPoint) = 0;
+	/// False for foreign, malformed, unissued or incomplete points. Check GetDeviceFault
+	/// to distinguish a failed device. Never releases references from the calling thread.
+	[[nodiscard]] virtual bool IsQueuePointComplete(FRHIQueuePoint Point) const noexcept = 0;
 
 	/// @brief Submit an admitted frame. A graphics-only or empty frame uses this same path.
 	/// Explicit async batches require bSupportsAsyncComputeBatches. Slot completion includes
 	/// every queue. At most the last graphics batch may request presentation. The caller
 	/// declares all dependencies and final texture states. CPU validation failure leaves
-	/// executable lists retryable within the admitted slot. After backend failure, check
-	/// GetDeviceFault and GetLastPresentationResult before starting another frame.
-	virtual bool             SubmitBatches(std::size_t Slot,
-		std::span<const FRHISubmitBatch> Batches) = 0;
+	/// executable lists retryable within the admitted slot. Supply one output per batch
+	/// when exporting any points. Only exported indices of a successful call are written.
+	/// A backend failure can follow partial GPU acceptance. Consult this result before retry.
+	[[nodiscard]] virtual FRHISubmitResult SubmitBatches(std::size_t Slot,
+		std::span<const FRHISubmitBatch> Batches, std::span<FRHIQueuePoint> Outputs = {}) = 0;
 
 	// ── Intra-frame transient aliasing heaps (placed resources) ─────────────────
 

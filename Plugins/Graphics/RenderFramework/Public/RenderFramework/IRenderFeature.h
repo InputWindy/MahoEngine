@@ -3,7 +3,7 @@
 /// @brief Sole pluggable extension contract (`IRenderFeature`) for `TRenderFramework<Profile, TTraits>`.
 ///
 /// Architectural Model:
-///   - Symmetric to `IGameplayFeature` in `Plugins/World/GameplayFramework`:
+///   - Symmetric to `IGameplayFeature` in `Plugins/Gameplay/GameplayFramework`:
 ///     Zero hard-coded `ERenderStage` enum, zero built-in shaders, zero scene data models.
 ///   - Each feature encapsulates one coherent rendering capability (e.g. Shadows, BasePass, 2D Sprites,
 ///     PostProcess, UI Overlay, Compute Bake):
@@ -34,8 +34,8 @@ namespace Maho
 /// @brief Non-owning view of enabled Graphics mechanisms passed to `OnAttach`, `OnResize`, and `OnDetach`.
 struct FRenderContext
 {
-    IRHI*                      RHI            = nullptr;
-    IRDGService*               RDG            = nullptr;
+    IRHIResources*             RHI            = nullptr;
+    IRDGTargets*               RDG            = nullptr;
     IMaterialService*          Material       = nullptr; ///< Non-null only when `TTraits::bUseMaterial == true`
     IShaderCompiler*           ShaderCompiler = nullptr; ///< Non-null only when `TTraits::bUseShaderCompiler == true`
     const FResolvedRenderCaps* Caps           = nullptr;

@@ -1,10 +1,11 @@
-// Unit tests for Plugins/Common/Math and Plugins/World/WorldTypes:
+// Unit tests for Plugins/Common/Math and Gameplay identity and world origin:
 // f32/f64 vectors, empty-by-default boxes, quaternions (Slerp/Inverse), FMat4 (Inverse/Transpose/
 // TransformPoint), FPlane/FFrustum, NaN-safe projections, pure 2D/2.5D/3D transforms + OBB->AABB,
 // FEntityGuid, and FWorldOriginTracker (symmetric snap, per-axis rebase, ring overflow detection).
 #include <Math/IMath.h>
 #include <Math/SpaceTraits.h>
-#include <WorldTypes/WorldTypes.h>
+#include <ECS/EntityGuid.h>
+#include <SceneFeature/WorldOriginTracker.h>
 
 #include <cmath>
 #include <cstdio>
@@ -169,7 +170,7 @@ int RunTests()
         CHECK(Near(Aabb3.Max.X, 0.5f, 1e-3f) && Near(Aabb3.Max.Y, 2.0f, 1e-3f) && Near(Aabb3.Max.Z, 4.0f, 1e-3f));
     }
 
-    // 5. WorldTypes: FEntityGuid Parse/ToString and FWorldOriginTracker (per-axis + ring overflow)
+    // 5. FEntityGuid Parse/ToString and FWorldOriginTracker (per-axis + ring overflow)
     {
         const FEntityGuid G = FEntityGuid::FromName("Hero.001", 42);
         CHECK(G.IsValid());
@@ -202,6 +203,10 @@ int RunTests()
         const std::size_t ReadCount = Tracker.ReadRebaseEvents(SlowCursor, Events, &bOverflowed);
         CHECK(bOverflowed);
         CHECK(ReadCount == FOriginRebaseEventRing::KCapacity);
+        std::uint64_t FirstRead = 0;
+        CHECK(Tracker.ReadRebaseEvents(FirstRead, Events, &bOverflowed) == ReadCount);
+        CHECK(bOverflowed && FirstRead == SlowCursor && Events.front().Sequence > 1);
+        CHECK(Tracker.ReadRebaseEvents(FirstRead, Events, &bOverflowed) == 0 && !bOverflowed);
     }
 
     std::printf("MahoMathTests: ALL PASSED\n");

@@ -48,9 +48,11 @@ maho_add_plugin(
     DEFAULT
     SOURCES
         Private/ShaderCompilerModule.cpp
+        Private/ShaderProgram.cpp
     PRIVATE_DEPS
         Maho::ShaderCompiler
         Maho::Log
+        Maho::VFS
 )
 
 target_include_directories(MahoShaderCompiler PRIVATE "${_maho_shaderc_include}")

@@ -104,11 +104,9 @@ public:
 	FVulkanCommandList(const FVulkanCommandList&)            = delete;
 	FVulkanCommandList& operator=(const FVulkanCommandList&) = delete;
 
-	[[nodiscard]] FRHICommandListHandle GetHandle() const noexcept override { return Handle; }
-	[[nodiscard]] ERHIRecordingError GetRecordingError() const noexcept override { return RecordingError; }
-	[[nodiscard]] bool IsExecutable() const noexcept override
+	[[nodiscard]] FRHIRecordingResult GetRecordingResult() const noexcept override
 	{
-		return bEnded && !bConsumed && RecordingError == ERHIRecordingError::None;
+		return { Handle, RecordingError, bEnded && !bConsumed && RecordingError == ERHIRecordingError::None };
 	}
 
 	/// @brief Re-stamps the handle with the CURRENT slot generation.
@@ -122,11 +120,11 @@ public:
 		bIntervalOpen = false;
 		bConsumed = false;
 		RecordingError = ERHIRecordingError::None;
-		bEnded = bRecording = bRendering = bHasBoundPipeline = bIndexBound = false;
+		bEnded = bRecording = bRendering = bHasBoundPipeline = false;
 	}
 
 	void Begin() override;
-	void End() override;
+	[[nodiscard]] FRHIRecordingResult End() override;
 
 	void TransitionTexture(FRHITextureHandle Texture, ERHITextureState OldState,
 		ERHITextureState NewState) override;
@@ -150,8 +148,7 @@ public:
 	void BindSampledTexture(std::uint32_t Binding, FRHITextureHandle Texture,
 		ERHISamplerType Sampler = ERHISamplerType::LinearRepeat) override;
 
-	void PushConstants(FRHIPipelineHandle Pipeline, std::uint32_t Offset, std::uint32_t SizeBytes,
-		const void* Data) override;
+	void PushConstants(std::uint32_t Offset, std::span<const std::byte> Data) override;
 
 	void Draw(std::uint32_t VertexCount, std::uint32_t InstanceCount = 1,
 		std::uint32_t FirstVertex = 0, std::uint32_t FirstInstance = 0) override;
@@ -169,11 +166,8 @@ public:
 	void BindComputePipeline(FRHIComputePipelineHandle Pipeline) override;
 	void BindStorageBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer, std::uint64_t Offset = 0,
 		std::uint64_t Range = 0) override;
-	void BindStorageTexture(std::uint32_t Binding, FRHITextureHandle Texture) override;
-	void BindStorageTextureMip(std::uint32_t Binding, FRHITextureHandle Texture,
-		std::uint32_t MipLevel) override;
-	void PushComputeConstants(FRHIComputePipelineHandle Pipeline, std::uint32_t Offset,
-		std::uint32_t SizeBytes, const void* Data) override;
+	void BindStorageTexture(std::uint32_t Binding, FRHITextureHandle Texture,
+		std::uint32_t MipLevel = 0) override;
 	void Dispatch(std::uint32_t GroupCountX, std::uint32_t GroupCountY = 1,
 		std::uint32_t GroupCountZ = 1) override;
 	void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) override;
@@ -228,7 +222,6 @@ private:
 		FVulkanBuffer Buffer{};
 		std::uint64_t Offset = 0;
 		std::uint64_t Range  = 0;
-		bool          bBound = false;
 	};
 
 	/// @brief One deferred combined-image-sampler binding of Set 0.
@@ -236,7 +229,6 @@ private:
 	{
 		FVulkanTexture Texture{};
 		VkSampler      Sampler = VK_NULL_HANDLE;
-		bool           bBound  = false;
 	};
 
 	/// @brief One deferred STORAGE_BUFFER binding of Set 0 (slots 0..7 -> bindings 12..19).
@@ -245,7 +237,6 @@ private:
 		FVulkanBuffer Buffer{};
 		std::uint64_t Offset = 0;
 		std::uint64_t Range  = 0;
-		bool          bBound = false;
 	};
 
 	/// @brief One deferred STORAGE_IMAGE binding of Set 0 (slots 0..3 -> bindings 20..23).
@@ -254,7 +245,6 @@ private:
 		FVulkanTexture Texture{};
 		/// @brief Which mip level's single-level view this binding points at (`0` for the plain call).
 		std::uint32_t  MipLevel = 0;
-		bool           bBound   = false;
 	};
 
 	[[nodiscard]] bool ResolveTexture(FRHITextureHandle Texture, FVulkanTexture& Out) const;
@@ -299,7 +289,10 @@ private:
 	FVulkanCommandList*    NextReserved      = nullptr;
 	bool                  bConsumed         = false;
 	bool                  bEnded            = false;
-	bool                  bIndexBound       = false;
+	std::uint64_t         IndexCapacity = 0;
+	VkPipelineStageFlags  ReadbackWriters = 0;
+	std::uint32_t         BoundReadbacks = 0;
+	std::uint64_t         BoundVertexBindings = 0;
 	bool                  bRecording        = false;
 	bool                  bRendering        = false;
 	bool                  bComputeOnlyQueue = false;
@@ -307,6 +300,7 @@ private:
 	FAttachmentSignature ActiveAttachments{};
 	VkImage ActiveDepth = VK_NULL_HANDLE;
 	bool bReadOnlyDepth = false;
+	bool bStencilReferenceSet = false;
 	FVulkanPipeline BoundPipeline{};
 	bool            bHasBoundPipeline = false;
 	/// @brief The bind point `BoundPipeline` was bound with (`GRAPHICS` until a dispatch binds one).
@@ -316,6 +310,7 @@ private:
 	std::array<FPendingSampledTexture, KMaxSampledTextureBindings> PendingSampledTextures{};
 	std::array<FPendingStorageBuffer, KMaxStorageBufferBindings>   PendingStorageBuffers{};
 	std::array<FPendingStorageImage, KMaxStorageImageBindings>     PendingStorageImages{};
+	std::uint32_t                                                 BoundDescriptors = 0;
 	bool                                                          bDescriptorsDirty = false;
 };
 

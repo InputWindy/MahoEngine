@@ -8,8 +8,10 @@
 #include <Archive/IArchive.h>
 #include <Reflect/IReflect.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Maho::MaterialDetail
@@ -27,25 +29,40 @@ namespace
 
 } // namespace
 
-bool FMaterialCodec::RegisterReflectionTypes(const FServiceRegistry& Services)
+bool FMaterialCodec::RegisterReflectionTypes(IReflectRegistry& Reflect) noexcept
 {
-	auto Reflect = GetReflectRegistry(Services);
-	if (!Reflect)
+	const std::size_t First = Registrations.size();
+	try
 	{
-		return false;
+		if (PublishTypes(Reflect)) return true;
 	}
+	catch (...) {} // Keep the lease while discarding provider exceptions.
 
-	auto Track = [this, &Reflect](const void* TypeId, auto&& RegisterFn) -> bool
+	// A failed Initialize must not remove entries published earlier by Startup.
+	// Unconfirmed entries stay tracked for teardown or another rollback attempt.
+	RevokeTypes(Reflect, First);
+	return false;
+}
+
+bool FMaterialCodec::PublishTypes(IReflectRegistry& Reflect)
+{
+	auto Track = [this, &Reflect](const void* TypeId, auto&& Build) -> bool
 	{
-		if (Reflect->HasType(TypeId))
+		if (Reflect.HasType(TypeId))
 		{
 			return true;
 		}
-		if (!RegisterFn(*Reflect))
+		FReflectTypeDesc Desc = Build();
+		const bool bHasArrayOps = std::any_of(Desc.Fields.begin(), Desc.Fields.end(),
+			[](const FReflectFieldDesc& Field) { return Field.FieldType == EReflectFieldType::Array; });
+		// Allocate tracking storage before exposing any callback. A throwing
+		// registry may have published the entry before reporting the error.
+		Registrations.push_back({ TypeId, bHasArrayOps });
+		if (!Reflect.RegisterType(std::move(Desc)))
 		{
+			Registrations.pop_back(); // Explicit rejection did not transfer ownership.
 			return false;
 		}
-		RegisteredTypeIds.push_back(TypeId);
 		return true;
 	};
 
@@ -78,7 +95,7 @@ bool FMaterialCodec::RegisterReflectionTypes(const FServiceRegistry& Services)
 	};
 
 	bool bOk = true;
-	bOk = bOk && Track(TypeToken<FMaterialParamDesc>(), [&](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialParamDesc>(), [&]()
 	{
 		return TReflectTypeBuilder<FMaterialParamDesc>("FMaterialParamDesc", 1)
 			.Field("Name", &FMaterialParamDesc::Name)
@@ -97,35 +114,35 @@ bool FMaterialCodec::RegisterReflectionTypes(const FServiceRegistry& Services)
 			.Field("MaxValue", &FMaterialParamDesc::MaxValue)
 			.Field("UiGroup", &FMaterialParamDesc::UiGroup)
 			.Field("bDeprecated", &FMaterialParamDesc::bDeprecated)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialCodeBlock>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialCodeBlock>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialCodeBlock>("FMaterialCodeBlock", 1)
 			.Field("Name", &FMaterialCodeBlock::Name)
 			.Field("Code", &FMaterialCodeBlock::Code)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialDependencyRef>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialDependencyRef>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialDependencyRef>("FMaterialDependencyRef", 1)
 			.Field("Kind", &FMaterialDependencyRef::Kind)
 			.Field("Name", &FMaterialDependencyRef::Name)
 			.FieldGuid("Guid", &FMaterialDependencyRef::Guid)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialExtensionEntry>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialExtensionEntry>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialExtensionEntry>("FMaterialExtensionEntry", 1)
 			.Field("Key", &FMaterialExtensionEntry::Key)
 			.Field("Value", &FMaterialExtensionEntry::Value)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialAsset>(), [&](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialAsset>(), [&]()
 	{
 		return TReflectTypeBuilder<FMaterialAsset>("FMaterialAsset", KMaterialAssetVersion)
 			.Field("Name", &FMaterialAsset::Name)
@@ -146,51 +163,51 @@ bool FMaterialCodec::RegisterReflectionTypes(const FServiceRegistry& Services)
 			.Field("CodeBlocks", &FMaterialAsset::CodeBlocks)
 			.Field("Dependencies", &FMaterialAsset::Dependencies)
 			.Field("Extensions", &FMaterialAsset::Extensions)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialScalarOverride>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialScalarOverride>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialScalarOverride>("FMaterialScalarOverride", 1)
 			.Field("Name", &FMaterialScalarOverride::Name)
 			.Field("Value", &FMaterialScalarOverride::Value)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialVectorOverride>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialVectorOverride>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialVectorOverride>("FMaterialVectorOverride", 1)
 			.Field("Name", &FMaterialVectorOverride::Name)
 			.FieldVec4("Value", &FMaterialVectorOverride::Value)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialIntOverride>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialIntOverride>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialIntOverride>("FMaterialIntOverride", 1)
 			.Field("Name", &FMaterialIntOverride::Name)
 			.Field("Value", &FMaterialIntOverride::Value)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialBoolOverride>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialBoolOverride>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialBoolOverride>("FMaterialBoolOverride", 1)
 			.Field("Name", &FMaterialBoolOverride::Name)
 			.Field("Value", &FMaterialBoolOverride::Value)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialTextureOverride>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialTextureOverride>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialTextureOverride>("FMaterialTextureOverride", 1)
 			.Field("Name", &FMaterialTextureOverride::Name)
 			.FieldGuid("TextureGuid", &FMaterialTextureOverride::TextureGuid)
 			.Field("PackedRef", &FMaterialTextureOverride::PackedRef)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialMatrixOverride>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialMatrixOverride>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialMatrixOverride>("FMaterialMatrixOverride", 1)
 			.Field("Name", &FMaterialMatrixOverride::Name)
@@ -198,10 +215,10 @@ bool FMaterialCodec::RegisterReflectionTypes(const FServiceRegistry& Services)
 			.FieldVec4("Col1", &FMaterialMatrixOverride::Col1)
 			.FieldVec4("Col2", &FMaterialMatrixOverride::Col2)
 			.FieldVec4("Col3", &FMaterialMatrixOverride::Col3)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialInstanceAsset>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialInstanceAsset>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialInstanceAsset>("FMaterialInstanceAsset", KMaterialAssetVersion)
 			.Field("Name", &FMaterialInstanceAsset::Name)
@@ -219,26 +236,24 @@ bool FMaterialCodec::RegisterReflectionTypes(const FServiceRegistry& Services)
 			.FieldVec4("CustomData1", &FMaterialInstanceAsset::CustomData1)
 			.FieldVec4("CustomData2", &FMaterialInstanceAsset::CustomData2)
 			.FieldVec4("CustomData3", &FMaterialInstanceAsset::CustomData3)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialPsoStencilDesc>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialPsoStencilDesc>(), []()
 	{
-		return TReflectTypeBuilder<FMaterialPsoStencilDesc>("FMaterialPsoStencilDesc", 1)
+		return TReflectTypeBuilder<FMaterialPsoStencilDesc>("FMaterialPsoStencilDesc", KMaterialPsoCollectionVersion)
 			.Field("FailOp", &FMaterialPsoStencilDesc::FailOp)
 			.Field("PassOp", &FMaterialPsoStencilDesc::PassOp)
 			.Field("DepthFailOp", &FMaterialPsoStencilDesc::DepthFailOp)
 			.Field("CompareOp", &FMaterialPsoStencilDesc::CompareOp)
 			.Field("CompareMask", &FMaterialPsoStencilDesc::CompareMask)
 			.Field("WriteMask", &FMaterialPsoStencilDesc::WriteMask)
-			.Field("Reference", &FMaterialPsoStencilDesc::Reference)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialPsoTargetDesc>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialPsoTargetDesc>(), []()
 	{
-		return TReflectTypeBuilder<FMaterialPsoTargetDesc>("FMaterialPsoTargetDesc", 1)
-			.Field("ColorFormat", &FMaterialPsoTargetDesc::ColorFormat)
+		return TReflectTypeBuilder<FMaterialPsoTargetDesc>("FMaterialPsoTargetDesc", KMaterialPsoCollectionVersion)
 			.Field("ColorFormats", &FMaterialPsoTargetDesc::ColorFormats)
 			.Field("ColorBlendModes", &FMaterialPsoTargetDesc::ColorBlendModes)
 			.Field("bUsePerAttachmentBlend", &FMaterialPsoTargetDesc::bUsePerAttachmentBlend)
@@ -262,17 +277,12 @@ bool FMaterialCodec::RegisterReflectionTypes(const FServiceRegistry& Services)
 			.Field("DepthBiasConstant", &FMaterialPsoTargetDesc::DepthBiasConstant)
 			.Field("DepthBiasSlope", &FMaterialPsoTargetDesc::DepthBiasSlope)
 			.Field("SampleCount", &FMaterialPsoTargetDesc::SampleCount)
-			.Field("PushConstantBytes", &FMaterialPsoTargetDesc::PushConstantBytes)
-			.Field("UniformBindingCount", &FMaterialPsoTargetDesc::UniformBindingCount)
-			.Field("SampledTextureBindingCount", &FMaterialPsoTargetDesc::SampledTextureBindingCount)
-			.Field("StorageBufferBindingCount", &FMaterialPsoTargetDesc::StorageBufferBindingCount)
-			.Field("StorageImageBindingCount", &FMaterialPsoTargetDesc::StorageImageBindingCount)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialPsoRecipe>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialPsoRecipe>(), []()
 	{
-		return TReflectTypeBuilder<FMaterialPsoRecipe>("FMaterialPsoRecipe", 1)
+		return TReflectTypeBuilder<FMaterialPsoRecipe>("FMaterialPsoRecipe", KMaterialPsoCollectionVersion)
 			.FieldGuid("MaterialGuid", &FMaterialPsoRecipe::MaterialGuid)
 			.FieldGuid("MaterialIrHash", &FMaterialPsoRecipe::MaterialIrHash)
 			.Field("MaterialName", &FMaterialPsoRecipe::MaterialName)
@@ -281,46 +291,50 @@ bool FMaterialCodec::RegisterReflectionTypes(const FServiceRegistry& Services)
 			.Field("StaticSwitches", &FMaterialPsoRecipe::StaticSwitches)
 			.Field("bCompute", &FMaterialPsoRecipe::bCompute)
 			.Field("TargetDesc", &FMaterialPsoRecipe::TargetDesc)
-			.Register(R);
+			.GetDesc();
 	});
 
-	bOk = bOk && Track(TypeToken<FMaterialPsoCollection>(), [](IReflectRegistry& R)
+	bOk = bOk && Track(TypeToken<FMaterialPsoCollection>(), []()
 	{
 		return TReflectTypeBuilder<FMaterialPsoCollection>("FMaterialPsoCollection", KMaterialPsoCollectionVersion)
 			.Field("Version", &FMaterialPsoCollection::Version)
 			.Field("Name", &FMaterialPsoCollection::Name)
 			.Field("Recipes", &FMaterialPsoCollection::Recipes)
-			.Register(R);
+			.GetDesc();
 	});
 
-	if (!bOk)
-	{
-		UnregisterReflectionTypes(Services);
-	}
 	return bOk;
 }
 
-void FMaterialCodec::UnregisterReflectionTypes(const FServiceRegistry& Services) noexcept
+bool FMaterialCodec::RevokeTypes(IReflectRegistry& Reflect, std::size_t First) noexcept
 {
-	if (RegisteredTypeIds.empty())
+	for (std::size_t I = Registrations.size(); I > First; --I)
 	{
-		return;
-	}
-	try
-	{
-		auto Reflect = GetReflectRegistry(Services);
-		if (Reflect)
+		const void* TypeId = Registrations[I - 1].TypeId;
+		bool Removed = false;
+		try { Removed = Reflect.UnregisterType(TypeId); }
+		catch (...) {}
+		if (!Removed)
 		{
-			for (auto It = RegisteredTypeIds.rbegin(); It != RegisteredTypeIds.rend(); ++It)
-			{
-				(void)Reflect->UnregisterType(*It);
-			}
+			// A failed insertion or a throw after removal can leave no entry.
+			try { Removed = !Reflect.HasType(TypeId); }
+			catch (...) {}
 		}
+		if (Removed)
+			Registrations.erase(Registrations.begin() + static_cast<std::ptrdiff_t>(I - 1));
 	}
-	catch (...)
-	{
-	}
-	RegisteredTypeIds.clear();
+	return Registrations.size() == First;
+}
+
+bool FMaterialCodec::UnregisterReflectionTypes(IReflectRegistry& Reflect) noexcept
+{
+	return RevokeTypes(Reflect, 0);
+}
+
+bool FMaterialCodec::HasRegisteredArrayOps() const noexcept
+{
+	return std::any_of(Registrations.begin(), Registrations.end(),
+		[](const FRegistration& Entry) { return Entry.bHasArrayOps; });
 }
 
 bool FMaterialCodec::SerializeMaterial(const FServiceRegistry& Services, const FMaterialAsset& Asset,
@@ -388,7 +402,7 @@ bool FMaterialCodec::SerializePsoCollection(const FServiceRegistry& Services,
 	std::vector<std::byte>& OutBytes) const
 {
 	auto Archive = GetArchiveService(Services);
-	if (!Archive)
+	if (!Archive || Collection.Version != KMaterialPsoCollectionVersion)
 	{
 		OutBytes.clear();
 		return false;
@@ -406,7 +420,8 @@ bool FMaterialCodec::DeserializePsoCollection(const FServiceRegistry& Services,
 		return false;
 	}
 	FMaterialPsoCollection Temp{};
-	if (!Archive->Deserialize(Temp, ToArchiveFormat(Format), Bytes).bSucceeded)
+	if (!Archive->Deserialize(Temp, ToArchiveFormat(Format), Bytes).bSucceeded
+		|| Temp.Version != KMaterialPsoCollectionVersion)
 	{
 		return false;
 	}

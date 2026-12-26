@@ -5,7 +5,7 @@
 
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
-#include <ShaderCompiler/IShaderCompiler.h>
+#include "ShaderProgram.h"
 
 #if defined(_MSC_VER)
 #	pragma warning(push, 0)
@@ -90,7 +90,7 @@ public:
 
 	std::string_view GetCacheIdentity() const noexcept override
 	{
-		return "shaderc:" MAHO_SHADERC_BUILD_ID ":glsl/vulkan1.1/spv1.3/perf/v1";
+		return "shaderc:" MAHO_SHADERC_BUILD_ID ":glsl/vulkan1.1/spv1.3/perf/v2";
 	}
 
 	bool CompileGlslStageToSpirv(std::string_view Source, EShaderStageType Stage,
@@ -153,6 +153,12 @@ public:
 	}
 
 private:
+	FShaderProgram CompileProgram(const FShaderProgramSource& Sources, std::span<const FShaderField> Fields,
+		std::string& Error) const override
+	{
+		return CompileParameters(*this, Compiler, *Services, Sources, Fields, Error);
+	}
+
 	// shaderc permits concurrent const compile calls on one compiler. Keep the compiler
 	// initialized until every service lease is gone. Per-request options remain isolated.
 	const FServiceRegistry* Services = nullptr;

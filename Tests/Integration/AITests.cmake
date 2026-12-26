@@ -1,5 +1,5 @@
 maho_add_plugin(NAME SegmentedAI MODULE AI
-    SOURCES "${MAHO_ROOT}/Plugins/World/AI/Private/AIModule.cpp"
+    SOURCES "${MAHO_ROOT}/Plugins/Gameplay/Features/AIFeature/Backends/AI/Private/AIModule.cpp"
     PRIVATE_DEPS Maho::AI)
 target_compile_definitions(SegmentedAI PRIVATE MAHO_AI_SEGMENTED_STORAGE=1)
 

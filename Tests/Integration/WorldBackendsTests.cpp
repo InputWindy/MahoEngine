@@ -1,11 +1,15 @@
 // Copyright (c) 2026 Maho Engine contributors.
+#include <AIFeature/AIFeature.h>
+#include <AnimationFeature/AnimationFeature.h>
 #include <EntryPoint.h>
 #include <GameplayFramework/GameplayFramework.h>
+#include <NavigationFeature/NavigationFeature.h>
+#include <PhysicsFeature/PhysicsFeature.h>
 #include <Runtime/EngineBase.h>
+#include <SceneFeature/SceneFeature.h>
 
-#include <array>
-#include <cmath>
 #include <cstdio>
+#include <string_view>
 
 namespace
 {
@@ -19,21 +23,28 @@ constexpr auto D25 = ESpaceDimType::Space2_5D;
 constexpr auto D3 = ESpaceDimType::Space3D;
 
 template<ESpaceDimType Dim>
-struct TAllTraits : TGameplayTraits<Dim, EGameType::Generic>
+struct TAllTraits : TGameplayTraits<Dim>
 {
-    static constexpr bool bUsePhysics = true;
-    static constexpr bool bUseNavigation = true;
-    static constexpr bool bUseAI = true;
-    static constexpr bool bUseAnimation = true;
     static constexpr double DefaultFixedDt = 0.125;
-    static constexpr ELwcPolicyType DefaultLwcPolicy = ELwcPolicyType::TileRebase;
 };
 
-template<ESpaceDimType Dim>
-using TGame = TGameplayFramework<Dim, EGameType::Generic, TAllTraits<Dim>>;
+struct FWorldFeatures
+{
+    FPhysicsFeature Physics;
+    FNavigationFeature Navigation;
+    FAIFeature AI;
+    FAnimationFeature Animation;
+
+    bool Ready() const
+    {
+        return Physics.GetWorld() && Navigation.GetWorld() && AI.GetWorld() && Animation.GetWorld();
+    }
+};
 
 struct FProbe final : IGameplayFeature
 {
+    explicit FProbe(const FWorldFeatures& InFeatures) : Features(InFeatures) {}
+    const FWorldFeatures& Features;
     unsigned Fixed = 0;
     unsigned Frames = 0;
     bool Valid = true;
@@ -43,9 +54,11 @@ struct FProbe final : IGameplayFeature
 
     std::string_view GetName() const noexcept override { return "WorldProbe"; }
 
+    std::int32_t GetOrder() const noexcept override { return 100; }
+
     bool OnAttach(const FGameplayContext& Ctx) override
     {
-        return Ctx.Physics && Ctx.Navigation && Ctx.AI && Ctx.Animation && Ctx.Registry;
+        return Features.Ready() && Ctx.Registry;
     }
 
     void OnFixedTick(const FGameplayTickContext& Ctx) override
@@ -59,20 +72,40 @@ struct FProbe final : IGameplayFeature
     void OnTick(const FGameplayTickContext& Ctx) override
     {
         ++Frames;
-        Valid &= Ctx.Physics && Ctx.Navigation && Ctx.AI && Ctx.Animation;
+        Valid &= Features.Ready();
         Overflow = Ctx.bRebaseOverflowed;
         Delta = Ctx.OriginRebaseDelta;
     }
 
     void OnDetach(const FGameplayContext& Ctx) noexcept override
     {
-        Detached = Ctx.Physics && Ctx.Navigation && Ctx.AI && Ctx.Animation && Ctx.Registry;
+        Detached = Features.Ready() && Ctx.Registry;
+    }
+};
+
+template<ESpaceDimType Dim>
+struct TFixture
+{
+    FWorldFeatures Features;
+    TSceneFeature<Dim> Scene{FSceneFeatureDesc{.OriginPolicy = ELwcPolicyType::TileRebase}};
+    FProbe Probe{Features};
+    TGameplayFramework<Dim, TAllTraits<Dim>> Game;
+
+    bool Initialize(const char* Name)
+    {
+        return Game.AttachExternalFeature(&Scene)
+            && Game.AttachExternalFeature(&Features.Physics)
+            && Game.AttachExternalFeature(&Features.Navigation)
+            && Game.AttachExternalFeature(&Features.AI)
+            && Game.AttachExternalFeature(&Features.Animation)
+            && Game.AttachExternalFeature(&Probe)
+            && Game.Initialize({Name});
     }
 };
 
 bool WorldCounts(std::size_t Expected)
 {
-    auto Ecs = GetECSService();
+    auto Ecs = GetService<IECSRegistryFactory>();
     auto Physics = GetPhysicsService();
     auto Nav = GetNavigationService();
     auto AI = GetAIService();
@@ -95,13 +128,16 @@ FAIAgentHandle AddAgent(IAIWorld& World)
 template<ESpaceDimType Dim>
 bool TestWorlds()
 {
-    FProbe Probe;
-    TGame<Dim> A, B;
+    TFixture<Dim> First, Other;
+    auto& A = First.Game;
+    auto& B = Other.Game;
+    auto& Probe = First.Probe;
+    auto& Primary = First.Features;
+    auto& Secondary = Other.Features;
     CHECK(A.Tick({}) == EResult::NotInitialized);
-    CHECK(A.AttachExternalFeature(&Probe));
-    CHECK(A.Initialize({"Primary"}) && B.Initialize({"Other"}) && WorldCounts(2));
-    CHECK(A.GetPhysics()->GetDimension() == Dim && A.GetNavigation()->GetDimension() == Dim);
-    CHECK(A.GetAI()->GetDimension() == Dim && A.GetAnimation()->GetDimension() == Dim);
+    CHECK(First.Initialize("Primary") && Other.Initialize("Other") && WorldCounts(2));
+    CHECK(Primary.Physics.GetWorld()->GetDimension() == Dim && Primary.Navigation.GetWorld()->GetDimension() == Dim);
+    CHECK(Primary.AI.GetWorld()->GetDimension() == Dim && Primary.Animation.GetWorld()->GetDimension() == Dim);
     const auto Entity = A.GetRegistry().CreateEntity();
     const auto OtherEntity = B.GetRegistry().CreateEntity();
     CHECK(!A.GetRegistry().IsAlive(OtherEntity) && !B.GetRegistry().IsAlive(Entity));
@@ -109,26 +145,30 @@ bool TestWorlds()
     FPhysicsBodyDesc Body{};
     Body.GravityScale = 0;
     Body.State.LinearVelocity = {4, 0, 0};
-    const auto Moving = A.GetPhysics()->CreateBody(Body);
-    const auto OtherBody = B.GetPhysics()->CreateBody(Body);
+    const auto Moving = Primary.Physics.GetWorld()->CreateBody(Body);
+    const auto OtherBody = Secondary.Physics.GetWorld()->CreateBody(Body);
     CHECK(Moving.IsValid() && OtherBody.IsValid());
-    const auto Agent = AddAgent(*A.GetAI());
-    const auto OtherAgent = AddAgent(*B.GetAI());
+    const auto Agent = AddAgent(*Primary.AI.GetWorld());
+    const auto OtherAgent = AddAgent(*Secondary.AI.GetWorld());
     CHECK(Agent.IsValid() && OtherAgent.IsValid());
-    const auto Player = A.GetAnimation()->CreateInstance(A.GetAnimation()->RegisterClip({1, {}, {}, Sprites}));
-    const auto OtherPlayer = B.GetAnimation()->CreateInstance(B.GetAnimation()->RegisterClip({1, {}, {}, Sprites}));
+    const auto AddPlayer = [](IAnimationWorld& Animation)
+    {
+        return Animation.CreateInstance(Animation.RegisterClip({1, {}, {}, Sprites}));
+    };
+    const auto Player = AddPlayer(*Primary.Animation.GetWorld());
+    const auto OtherPlayer = AddPlayer(*Secondary.Animation.GetWorld());
     CHECK(Player.IsValid() && OtherPlayer.IsValid());
 
     const auto Point = [](double X, double Y)
     {
         if constexpr (Dim == D3) { return FVec3d{X, 3, Y}; }
-        return FVec3d{X, Y, Dim == D2 ? 0.0 : 3.0};
+        else { return FVec3d{X, Y, Dim == D2 ? 0.0 : 3.0}; }
     };
     const FNavAreaTriangle Floor[] = {{Point(0, 0), Point(4, 0), Point(0, 4)}};
-    CHECK(A.GetNavigation()->ReplaceSurface(Floor) == ENavResult::Success);
-    CHECK(B.GetNavigation()->ReplaceSurface(Floor) == ENavResult::Success);
+    CHECK(Primary.Navigation.GetWorld()->ReplaceSurface(Floor) == ENavResult::Success);
+    CHECK(Secondary.Navigation.GetWorld()->ReplaceSurface(Floor) == ENavResult::Success);
     FNavPathResult Route;
-    CHECK(A.GetNavigation()->FindPath(Point(1, 1), Point(2, 1), 1, Route));
+    CHECK(Primary.Navigation.GetWorld()->FindPath(Point(1, 1), Point(2, 1), 1, Route));
 
     FGameplayFrameParams Frame{};
     Frame.DeltaTime = 0.25;
@@ -138,60 +178,62 @@ bool TestWorlds()
     CHECK(A.GetClock().ElapsedTime == 0.25 && A.GetClock().FixedStepCount == 2);
     CHECK(B.GetClock().ElapsedTime == 0);
     FPhysicsBodyState State{};
-    CHECK(A.GetPhysics()->GetBodyState(Moving, State) && State.Position.X == -8191);
-    CHECK(A.GetNavigation()->FindPath(Point(1, 1) - Probe.Delta, Point(2, 1) - Probe.Delta, 1, Route));
+    CHECK(Primary.Physics.GetWorld()->GetBodyState(Moving, State) && State.Position.X == -8191);
+    CHECK(Primary.Navigation.GetWorld()->FindPath(Point(1, 1) - Probe.Delta, Point(2, 1) - Probe.Delta, 1, Route));
     FAIDecision Decision{};
     FAnimPlaybackState Playback{};
-    CHECK(A.GetAI()->GetDecision(Agent, Decision) && Decision.Action == 40);
-    CHECK(A.GetAnimation()->GetPlayback(Player, Playback) && Playback.SpriteFrame == 20);
+    CHECK(Primary.AI.GetWorld()->GetDecision(Agent, Decision) && Decision.Action == 40);
+    CHECK(Primary.Animation.GetWorld()->GetPlayback(Player, Playback) && Playback.SpriteFrame == 20);
 
     // More external rebases than the event ring retains. The final update does
     // not move the origin, so consuming only events emitted in Tick would miss it.
     for (int I = 2; I <= 72; ++I)
     {
         Frame.FocusWorldPos.X = 8192.0 * I;
-        CHECK(A.GetOriginTracker().Update(Frame.FocusWorldPos));
+        CHECK(First.Scene.GetOriginTracker().Update(Frame.FocusWorldPos));
     }
     Frame.FrameNumber = 2;
     Frame.DeltaTime = 0;
     CHECK(A.Tick(Frame) == EResult::Success && Probe.Overflow);
     CHECK(Probe.Delta.X == 8192.0 * 71 && Probe.Fixed == 2 && Probe.Frames == 2);
-    CHECK(A.GetPhysics()->GetBodyState(Moving, State) && State.Position.X == 1 - Frame.FocusWorldPos.X);
-    CHECK(A.GetNavigation()->FindPath(Point(1, 1) - Frame.FocusWorldPos,
+    CHECK(Primary.Physics.GetWorld()->GetBodyState(Moving, State) && State.Position.X == 1 - Frame.FocusWorldPos.X);
+    CHECK(Primary.Navigation.GetWorld()->FindPath(Point(1, 1) - Frame.FocusWorldPos,
         Point(2, 1) - Frame.FocusWorldPos, 1, Route));
     A.Shutdown();
     CHECK(Probe.Detached && WorldCounts(1));
     CHECK(B.GetRegistry().IsAlive(OtherEntity));
-    CHECK(B.GetPhysics()->GetBodyState(OtherBody, State) && State.Position.X == 0);
-    CHECK(B.GetAI()->GetDecision(OtherAgent, Decision) && Decision.Action == 30);
-    CHECK(B.GetAnimation()->GetPlayback(OtherPlayer, Playback) && Playback.SpriteFrame == 10);
-    CHECK(B.GetNavigation()->FindPath(Point(1, 1), Point(2, 1), 1, Route));
+    CHECK(Secondary.Physics.GetWorld()->GetBodyState(OtherBody, State) && State.Position.X == 0);
+    CHECK(Secondary.AI.GetWorld()->GetDecision(OtherAgent, Decision) && Decision.Action == 30);
+    CHECK(Secondary.Animation.GetWorld()->GetPlayback(OtherPlayer, Playback) && Playback.SpriteFrame == 10);
+    CHECK(Secondary.Navigation.GetWorld()->FindPath(Point(1, 1), Point(2, 1), 1, Route));
     Frame.FocusWorldPos = {};
     Frame.DeltaTime = 0.25;
     CHECK(B.Tick(Frame) == EResult::Success);
-    CHECK(B.GetPhysics()->GetBodyState(OtherBody, State) && State.Position.X == 1);
-    CHECK(B.GetAI()->GetDecision(OtherAgent, Decision) && Decision.Action == 40);
-    CHECK(B.GetAnimation()->GetPlayback(OtherPlayer, Playback) && Playback.SpriteFrame == 20);
+    CHECK(Secondary.Physics.GetWorld()->GetBodyState(OtherBody, State) && State.Position.X == 1);
+    CHECK(Secondary.AI.GetWorld()->GetDecision(OtherAgent, Decision) && Decision.Action == 40);
+    CHECK(Secondary.Animation.GetWorld()->GetPlayback(OtherPlayer, Playback) && Playback.SpriteFrame == 20);
     B.Shutdown();
     return WorldCounts(0);
 }
 
-bool TestFailure(EResult Expected, float GravityScale, double FocusX, unsigned CompletedSteps)
+bool TestFailure(EResult Expected, std::string_view FailedFeature, float GravityScale, double FocusX, unsigned CompletedSteps)
 {
-    FProbe Probe;
-    TGame<D3> Game;
-    CHECK(Game.AttachExternalFeature(&Probe) && Game.Initialize({"Fault"}));
+    TFixture<D3> Fault;
+    auto& Game = Fault.Game;
+    auto& Probe = Fault.Probe;
+    CHECK(Fault.Initialize("Fault"));
     FPhysicsBodyDesc Desc{};
     Desc.GravityScale = GravityScale;
-    const auto Body = Game.GetPhysics()->CreateBody(Desc);
+    const auto Body = Fault.Features.Physics.GetWorld()->CreateBody(Desc);
     CHECK(Body.IsValid());
-    const auto Agent = AddAgent(*Game.GetAI());
-    auto* Anim = Game.GetAnimation();
+    const auto Agent = AddAgent(*Fault.Features.AI.GetWorld());
+    auto* Anim = Fault.Features.Animation.GetWorld();
     const auto Instance = Anim->CreateInstance(Anim->RegisterClip({1, {}, {}, Sprites}));
     FGameplayFrameParams Frame{};
     Frame.DeltaTime = 0.5;
     Frame.FocusWorldPos.X = FocusX;
     CHECK(Game.Tick(Frame) == Expected && Game.GetLastTickResult() == Expected);
+    CHECK(Game.GetFailedFeatureName() == FailedFeature);
     CHECK(Probe.Valid && Probe.Fixed == CompletedSteps && Probe.Frames == 0);
     CHECK(Game.GetClock().FixedStepCount == CompletedSteps);
     const auto* Published = Game.GetRegistry().GetSingleton<FSimulationClock>();
@@ -199,14 +241,14 @@ bool TestFailure(EResult Expected, float GravityScale, double FocusX, unsigned C
     if (!CompletedSteps) { CHECK(Published->ElapsedTime == 0 && Game.GetClock().ElapsedTime == 0); }
     FAIDecision Decision{};
     FAnimPlaybackState Play{};
-    CHECK(Game.GetAI()->GetDecision(Agent, Decision) && Decision.Action == 30);
+    CHECK(Fault.Features.AI.GetWorld()->GetDecision(Agent, Decision) && Decision.Action == 30);
     CHECK(Anim->GetPlayback(Instance, Play) && Play.TimeSeconds == 0);
-    CHECK(Game.GetPhysics()->DestroyBody(Body));
+    CHECK(Fault.Features.Physics.GetWorld()->DestroyBody(Body));
     Frame.FocusWorldPos = {};
     CHECK(Game.Tick(Frame) == Expected && Probe.Fixed == CompletedSteps && Probe.Frames == 0);
     Game.Shutdown();
     CHECK(Probe.Detached && WorldCounts(0));
-    CHECK(Game.Initialize({"Restarted"}) && Game.GetOriginTracker().GetState().Origin == FVec3d{});
+    CHECK(Fault.Initialize("Restarted") && Fault.Scene.GetOriginTracker().GetState().Origin == FVec3d{});
     CHECK(Game.Tick(Frame) == EResult::Success && Game.GetClock().FixedStepCount == 4);
     Game.Shutdown();
     return WorldCounts(0);
@@ -219,10 +261,10 @@ class FWorldBackendsTests final : public FEngineBase
         if (!TestWorlds<D2>() || !TestWorlds<D25>() || !TestWorlds<D3>()) { return 1; }
         // The default solver rejects non-finite squared velocity. The smaller
         // multiplier permits one complete step before the second one rolls back.
-        if (!TestFailure(EResult::PhysicsStepFailed, 1e21f, 0, 0) ||
-            !TestFailure(EResult::PhysicsStepFailed, 1e19f, 0, 1) ||
-            !TestFailure(EResult::PhysicsShiftFailed, 0, 1e25, 0) ||
-            !TestFailure(EResult::NavigationShiftFailed, 0, 1e14, 0)) { return 1; }
+        if (!TestFailure(EResult::FixedStepFailed, "Physics", 1e21f, 0, 0) ||
+            !TestFailure(EResult::FixedStepFailed, "Physics", 1e19f, 0, 1) ||
+            !TestFailure(EResult::OriginShiftFailed, "Physics", 0, 1e25, 0) ||
+            !TestFailure(EResult::OriginShiftFailed, "Navigation", 0, 1e14, 0)) { return 1; }
         return 0;
     }
 };

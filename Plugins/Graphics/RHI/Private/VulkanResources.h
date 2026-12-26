@@ -106,6 +106,10 @@ struct FVulkanBuffer
 	ERHIBufferUsage   Usage      = ERHIBufferUsage::None;
 	ERHIMemoryUsage   Memory     = ERHIMemoryUsage::GpuOnly;
 	bool              bAliased   = false;
+	[[nodiscard]] bool IsReadback() const noexcept
+	{
+		return Memory == ERHIMemoryUsage::GpuToCpu && MappedData;
+	}
 
 	/// @brief `vkGetBufferDeviceAddress` result captured at creation (`0` when BDA is unavailable).
 	///
@@ -129,6 +133,7 @@ struct FVulkanTexture
 	std::uint32_t     MipLevels   = 1;
 	ERHIFormat        Format      = ERHIFormat::Unknown;
 	VkFormat          VkFormat    = VK_FORMAT_UNDEFINED;
+	VkFormatFeatureFlags FormatFeatures = 0;
 	VkImageAspectFlags Aspect     = VK_IMAGE_ASPECT_COLOR_BIT;
 	ERHITextureUsage  Usage       = ERHITextureUsage::None;
 	ERHISampleCount   SampleCount = ERHISampleCount::Count1;
@@ -189,18 +194,19 @@ struct FVulkanPipeline
 {
 	FAttachmentSignature Attachments{};
 	bool bWritesDepthStencil = false;
+	bool bUsesStencil = false;
 	FResourcePin Lifetime;
 	VkPipeline       Pipeline            = VK_NULL_HANDLE;
 	VkPipelineLayout Layout              = VK_NULL_HANDLE;
 	/// @brief The Set 0 layout the pipeline was created with (bound by every Set 0 flush).
 	VkDescriptorSetLayout SetLayout      = VK_NULL_HANDLE;
-	std::uint32_t    UniformBindingCount = 0;
-	std::uint32_t    SampledTextureBindingCount = 0;
-	std::uint32_t    StorageBufferBindingCount  = 0;
-	std::uint32_t    StorageImageBindingCount   = 0;
-	std::uint32_t    PushConstantBytes   = 0;
-	/// @brief `true` when the pipeline layout includes Set 1 (the global Bindless texture table).
-	bool             bUseBindlessSet1    = false;	/// @brief `true` for a compute pipeline (`VK_PIPELINE_BIND_POINT_COMPUTE`).
+	FShaderLayout    Bindings{};
+	// Stage union. The shared layout may also contain inactive slots.
+	std::uint32_t    RequiredDescriptors = 0;
+	std::uint32_t    WritableBuffers = 0;
+	bool             bPhysicalAddresses = false;
+	std::array<VkFormat, KMaxStorageImageBindings> ImageFormats{};
+	std::uint64_t    RequiredVertexBindings = 0;
 	bool             bCompute            = false;
 };
 
@@ -498,7 +504,15 @@ public:
 	/// The context owns the cache. All cache access is serialized on the RHI server.
 	[[nodiscard]] bool LoadPipelineCacheBytes(std::span<const std::byte> CacheBytes);
 	[[nodiscard]] bool SavePipelineCacheBytes(std::vector<std::byte>& OutCacheBytes);
-	void GetPipelineCacheStats(FRHIPipelineCacheStats& OutStats) const { OutStats = PipelineStats; }
+	/// Inspect each counter without queuing work to the server or touching the device.
+	void GetPipelineCacheStats(FRHIPipelineCacheStats& OutStats) const noexcept
+	{
+		OutStats.CreatedPipelineCount = CreatedPipelineCount.load(std::memory_order_relaxed);
+		OutStats.RejectedLoadCount = RejectedLoadCount.load(std::memory_order_relaxed);
+		OutStats.LastSavedBytes = LastSavedBytes.load(std::memory_order_relaxed);
+		OutStats.LastLoadedBytes = LastLoadedBytes.load(std::memory_order_relaxed);
+		OutStats.bCacheValid = bCacheValid.load(std::memory_order_relaxed);
+	}
 
 	// ── Lookup used by the recording path (value copies, no lock held by the caller) ───────
 
@@ -508,19 +522,15 @@ public:
 	[[nodiscard]] bool GetComputePipeline(FRHIComputePipelineHandle Handle,
 		FVulkanPipeline& Out) const;
 
-	/// @brief Set 0 layout for the `(U, S, SB, SI)` tuple, created on FIRST use and then shared.
-	///
-	/// The tuple is the pipeline's declaration of its own Set 0 shape; the four counts each fill one
-	/// fixed group of the binding table (0..3 UBO, 4..11 sampled, 12..19 SSBO, 20..23 storage image), so a
-	/// compute pipeline and a graphics pipeline that need the same subset share ONE layout object.
-	/// @note Called on the RHI thread at pipeline-creation time only (the recording path uses the layout
-	///       the pipeline already carries), so the map's lock is never on a hot recording path.
-	[[nodiscard]] VkDescriptorSetLayout GetSetLayout(std::uint32_t UniformBindingCount,
-		std::uint32_t SampledTextureBindingCount, std::uint32_t StorageBufferBindingCount,
-		std::uint32_t StorageImageBindingCount) const;
+	/// The four resource counts select the shared graphics/compute descriptor layout.
+	[[nodiscard]] VkDescriptorSetLayout GetSetLayout(const FShaderLayout& BindingsDesc) const;
 
 	/// @brief One of the six built-in shared samplers (`VK_NULL_HANDLE` before `Initialize`).
-	[[nodiscard]] VkSampler GetSampler(ERHISamplerType Type) const;
+	[[nodiscard]] VkSampler GetSampler(const FVulkanTexture& Texture, ERHISamplerType Type) const;
+	[[nodiscard]] bool HasReadbackAddresses() const noexcept
+	{
+		return ReadbackAddresses.load(std::memory_order_acquire) != 0;
+	}
 
 	// ── Global Bindless texture table (Set 1, HighEnd only) ───────────────────────────────
 
@@ -556,6 +566,7 @@ public:
 	void GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const;
 
 private:
+	std::atomic<std::uint32_t> ReadbackAddresses{0};
 	enum class EDeferredType : std::uint8_t
 	{
 		Buffer = 0,
@@ -701,7 +712,9 @@ private:
 	std::atomic<std::uint64_t> HeapCreates{ 0 }, HeapDestroys{ 0 };
 	std::atomic<std::uint64_t> PlacementProbes{ 0 };
 
-	FRHIPipelineCacheStats PipelineStats{};
+	std::atomic<std::uint64_t> CreatedPipelineCount{ 0 }, RejectedLoadCount{ 0 };
+	std::atomic<std::uint64_t> LastSavedBytes{ 0 }, LastLoadedBytes{ 0 };
+	std::atomic<bool> bCacheValid{false};
 
 	TVulkanHandlePool<FVulkanBuffer, FRHIBufferTag>             Buffers;
 	TVulkanHandlePool<FVulkanTexture, FRHITextureTag>           Textures;

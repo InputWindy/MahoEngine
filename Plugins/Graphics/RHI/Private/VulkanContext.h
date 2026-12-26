@@ -70,7 +70,6 @@ struct FVulkanDeviceSupport
 	bool             bTimelineSemaphore           = false;
 	bool             bKhrTimelineSemaphore        = false;
 	bool             bLazilyAllocatedMemory       = false;
-	std::uint32_t    MaxIndirectDrawCount         = 1;
 	std::uint32_t    MaxColorAttachments          = 4;
 	std::uint32_t    SupportedSampleCountsMask    = 1u;
 	std::uint32_t    MaxPushConstantBytes         = 128;

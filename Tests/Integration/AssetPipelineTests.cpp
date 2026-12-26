@@ -25,13 +25,14 @@
 ///   6. SkeletalMesh + automatic Skeleton dependency loading + AnimationClip keyframe verification.
 ///   7. Corrupt chunk hash detection (graceful `Failed` state), cancellation (`CancelLoad`),
 ///      refcount + LRU `SetMemoryBudgetBytes` / `CollectGarbage` eviction.
-///   8. WorldPartition (`TGameplayFramework<Space3D, OpenWorld>`) + `FCellAssetStreamer` integration:
-///      cell activation triggers `AssetIO` loads and cell unload releases handles cleanly.
+///   8. A 3D SceneFeature with WorldPartition triggers AssetIO at cell materialization.
+///      The world unload callback releases its FCellAssetStreamer handles.
 ///   9. Clean `FEngineBase` reverse-order shutdown (`RequestStop`/`PollStop` drains `AssetIO`).
 #include <Asset/AssetFormat.h>
 #include <Asset/IAsset.h>
 #include <AssetCompiler/AssetCompiler.h>
-#include <GameplayFramework/AssetStreamingBridge.h>
+#include <SceneFeature/AssetStreamingBridge.h>
+#include <SceneFeature/SceneFeature.h>
 #include <GameplayFramework/GameplayFramework.h>
 #include <EntryPoint.h>
 #include <Runtime/EngineBase.h>
@@ -45,6 +46,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -474,6 +476,89 @@ public:
     std::atomic<std::size_t> StreamedChunkCountOnMain{ 0 };
 };
 
+int TestCellOwnership()
+{
+    using namespace Maho;
+    using namespace std::chrono_literals;
+    std::promise<void> Started, Resume;
+    auto StartedSignal = Started.get_future();
+    auto ResumeSignal = Resume.get_future();
+    std::atomic<bool> TimedOut{false};
+    std::vector<FEntity> Owned;
+    std::size_t Released = 0;
+    constexpr auto Dim = ESpaceDimType::Space3D;
+    TSceneFeature<Dim> Scene({.bWorldPartition = true});
+    TGameplayFramework<Dim> World;
+    REQUIRE(World.Initialize() && World.AttachExternalFeature(&Scene));
+    auto& Reg = World.GetRegistry();
+    const auto Sentinel = Reg.CreateEntityInPartition(1);
+    Reg.SetPartitionGroupActive(2, false);
+    REQUIRE(Sentinel.IsValid());
+    auto* Bridge = Scene.GetStreamingBridge();
+    auto* Partition = Scene.GetPartition();
+    REQUIRE(Bridge && Partition);
+    FGridDesc Grid{};
+    Grid.Name = "Ownership";
+    Grid.AxisPlane = EPartitionAxisPlaneType::XZ_Horizontal;
+    Grid.CellSize = 100;
+    Grid.LoadingRange = 200;
+    FCellDescriptor A{}, B{};
+    A.Bounds = {{0, -50, 0}, {100, 50, 100}};
+    B.Key.CoordX = 1;
+    B.Bounds = {{100, -50, 0}, {200, 50, 100}};
+    FStreamingSourceDesc Source{};
+    Source.Name = "Observer";
+    Source.Location = {90, 0, 50};
+    REQUIRE(Partition->RegisterGrid(Grid) && Partition->RegisterCell(A));
+    Partition->SetStreamingSources({&Source, 1});
+    auto Capture = std::make_shared<int>(1);
+    std::weak_ptr<int> Retained = Capture;
+    Bridge->SetCellLoader([Token = std::move(Capture), &Started, &ResumeSignal, &TimedOut](
+        const FCellKey&, const FCellDescriptor&, FCellLoadedPayload&)
+    {
+        Started.set_value();
+        TimedOut.store(ResumeSignal.wait_for(5s) != std::future_status::ready);
+        return *Token == 1;
+    });
+    Bridge->SetCellMaterializer([&Owned](const FCellKey&, FChunkGroupId Group,
+        IECSRegistry& Registry, const FCellLoadedPayload&)
+    {
+        Owned.push_back(Registry.CreateEntityInPartition(Group));
+    });
+    Bridge->SetCellAfterUnloadCallback([&Released](const FCellKey&, FChunkGroupId, IECSRegistry&) { ++Released; });
+    REQUIRE(World.Tick({}) == EGameplayTickResult::Success);
+    REQUIRE(StartedSignal.wait_for(5s) == std::future_status::ready);
+    // Replacing the loader and posting another request cannot wait on the first callback.
+    Bridge->SetCellLoader([](const FCellKey&, const FCellDescriptor&, FCellLoadedPayload&) { return true; });
+    REQUIRE(Partition->RegisterCell(B));
+    REQUIRE(World.Tick({}) == EGameplayTickResult::Success);
+    REQUIRE(Bridge->GetPendingAsyncLoadCount() == 2 && !Retained.expired());
+    Resume.set_value();
+    Bridge->FlushAsyncCellLoads();
+    REQUIRE(!TimedOut.load() && Retained.expired());
+    REQUIRE(Owned.size() == 2 && Reg.IsAlive(Owned[0]) && Reg.IsAlive(Owned[1]));
+    REQUIRE(Reg.IsAlive(Sentinel) && Reg.IsPartitionGroupActive(1) && !Reg.IsPartitionGroupActive(2));
+    REQUIRE(World.Tick({}) == EGameplayTickResult::Success);
+    REQUIRE(Bridge->PromoteToGlobalGroup(Owned[0]));
+    REQUIRE(World.DetachExternalFeature(&Scene));
+    REQUIRE(Released == 2 && !Reg.IsAlive(Owned[1]) && Reg.IsAlive(Owned[0]));
+    REQUIRE(Reg.IsAlive(Sentinel) && Reg.IsPartitionGroupActive(1) && !Reg.IsPartitionGroupActive(2));
+
+    REQUIRE(World.AttachExternalFeature(&Scene));
+    Partition = Scene.GetPartition();
+    Bridge = Scene.GetStreamingBridge();
+    REQUIRE(Partition && Bridge && Partition->RegisterGrid(Grid) && Partition->RegisterCell(A));
+    Partition->SetStreamingSources({&Source, 1});
+    REQUIRE(World.Tick({}) == EGameplayTickResult::Success);
+    REQUIRE(Bridge->FindCellChunkGroup(A.Key) > 2);
+    Source.Location = {5000, 0, 0};
+    Partition->SetStreamingSources({&Source, 1});
+    REQUIRE(World.Tick({}) == EGameplayTickResult::Success);
+    REQUIRE(Bridge->FindCellChunkGroup(A.Key) == KGlobalChunkGroup);
+    REQUIRE(Reg.IsAlive(Sentinel) && Reg.IsAlive(Owned[0]) && Released == 2);
+    return 0;
+}
+
 class FAssetPipelineTestApp final : public Maho::FEngineBase
 {
 protected:
@@ -481,6 +566,7 @@ protected:
 
     int OnRun() override
     {
+        REQUIRE(TestCellOwnership() == 0);
         const std::thread::id MainTid = std::this_thread::get_id();
 
         auto VFS   = Maho::GetVFS();
@@ -821,13 +907,53 @@ protected:
 
             Maho::FAssetRecord SphereRec{};
             REQUIRE(Asset->FindRecordByPath("/Content/Meshes/Sphere.masset", SphereRec));
-            const Maho::FCellKey Key{ 0u, 0, 1, 0, 2 };
-            const Maho::FAssetGuid CellAssets[1] = { SphereRec.Guid };
-            REQUIRE(CellStreamer.AcquireCellAssets(Key, CellAssets) == 1u);
+            std::size_t Requests = 0;
+            // The world owns the callbacks. Captured state above it survives every failure exit.
+            constexpr auto Dim = Maho::ESpaceDimType::Space3D;
+            Maho::TGameplayFramework<Dim> World;
+            auto* Scene = World.AddFeature<Maho::TSceneFeature<Dim>>(
+                Maho::FSceneFeatureDesc{ .bWorldPartition = true });
+            REQUIRE(Scene && World.Initialize({"AssetPipeline"}));
+            auto* Partition = Scene->GetPartition();
+            auto* Bridge = Scene->GetStreamingBridge();
+            REQUIRE(Partition && Bridge && !Scene->GetSpatialIndex());
+            Maho::FGridDesc Grid{};
+            Grid.Name = "Assets";
+            Grid.AxisPlane = Maho::EPartitionAxisPlaneType::XZ_Horizontal;
+            Grid.CellSize = 100.0;
+            Grid.LoadingRange = 150.0;
+            REQUIRE(Partition->RegisterGrid(Grid));
+            Maho::FCellDescriptor Cell{};
+            Cell.Key = { 0u, 0, 1, 0, 2 };
+            Cell.Bounds = { {100.0, -50.0, 200.0}, {200.0, 50.0, 300.0} };
+            REQUIRE(Partition->RegisterCell(Cell));
+            Bridge->SetCellMaterializer([&CellStreamer, &Requests, Guid = SphereRec.Guid](
+                const Maho::FCellKey& Key, Maho::FChunkGroupId, Maho::IECSRegistry&,
+                const Maho::FCellLoadedPayload&)
+            {
+                Requests += CellStreamer.AcquireCellAssets(Key, { &Guid, 1 });
+            });
+            Bridge->SetCellBeforeUnloadCallback([&CellStreamer](
+                const Maho::FCellKey& Key, Maho::FChunkGroupId, Maho::IECSRegistry&)
+            {
+                CellStreamer.ReleaseCellAssets(Key);
+            });
+            Maho::FStreamingSourceDesc Source{};
+            Source.Name = "Observer";
+            Source.Location = {150.0, 0.0, 250.0};
+            Partition->SetStreamingSources({ &Source, 1 });
+            REQUIRE(World.Tick({}) == Maho::EGameplayTickResult::Success);
+            REQUIRE(Requests == 1u && CellStreamer.GetTrackedCellCount() == 1u);
             Asset->FlushAsyncLoads();
-            REQUIRE(CellStreamer.AreCellAssetsReady(Key));
+            REQUIRE(CellStreamer.AreCellAssetsReady(Cell.Key));
+            REQUIRE(World.Tick({}) == Maho::EGameplayTickResult::Success);
+            REQUIRE(Partition->GetCellState(Cell.Key) == Maho::ECellStateType::Activated);
+            REQUIRE(Asset->CollectGarbage(0u) == 0u);
 
-            CellStreamer.ReleaseCellAssets(Key);
+            Source.Location = {5000.0, 0.0, 250.0};
+            Partition->SetStreamingSources({ &Source, 1 });
+            REQUIRE(World.Tick({}) == Maho::EGameplayTickResult::Success);
+            REQUIRE(Partition->GetCellState(Cell.Key) == Maho::ECellStateType::Unloaded);
             REQUIRE(CellStreamer.GetTrackedCellCount() == 0u);
             REQUIRE(Asset->CollectGarbage(0u) >= 1u);
         }

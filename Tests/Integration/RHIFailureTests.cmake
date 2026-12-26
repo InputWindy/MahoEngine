@@ -1,11 +1,11 @@
 add_executable(MahoRHIFailureTests RHIFailureTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoRHIFailureTests)
-target_link_libraries(MahoRHIFailureTests PRIVATE Maho::Runtime Maho::RHI Maho::RDG)
+target_link_libraries(MahoRHIFailureTests PRIVATE Maho::Runtime Maho::RHI Maho::RDG Maho::Window)
 if(MAHO_PLATFORM STREQUAL "MacOS")
     target_sources(MahoRHIFailureTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
-maho_link_plugins(MahoRHIFailureTests RDG RHI Config Paths Log OVERRIDES RHI=MahoRHIFaultTest)
-foreach(point IN ITEMS Fence Submit Partial Idle InitResources InitException TextureException)
+maho_link_plugins(MahoRHIFailureTests RDG RHI Window Config Paths Log OVERRIDES RHI=MahoRHIFaultTest)
+foreach(point IN ITEMS Fence Submit Partial Present AttachSyncException AttachWatchException Idle InitResources InitException TextureException)
     add_test(NAME Integration.RHIFailure.${point} COMMAND MahoRHIFailureTests
         WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIFailureTests>")
     set_tests_properties(Integration.RHIFailure.${point} PROPERTIES
@@ -48,4 +48,4 @@ maho_link_plugins(MahoRHIValidationTests ShaderCompiler RHI Window Config Paths 
 add_test(NAME Integration.RHIValidation COMMAND MahoRHIValidationTests
     WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIValidationTests>")
 set_tests_properties(Integration.RHIValidation PROPERTIES TIMEOUT 60
-    ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
+    ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")

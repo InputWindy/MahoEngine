@@ -4,6 +4,12 @@
 
 先在 RHI 初始化参数中设置 `ParallelWorkerSlots = Pool.GetParallelSlotCount()`，再调用 `RDG.Initialize(Pool)`。容量要包含可能参与录制的驱动线程。设备的 `GetParallelWorkerSlots()` 不足时，RDG 会拒绝初始化。传给 `Execute` 的任务系统必须使用这个物理线程池。
 
+## 声明参数与录制
+
+推荐用[通用 Shader 参数](../../../Docs/ShaderParameters.md)声明计算和光栅 Pass。编译产物决定实际参与读写的字段。图注册时检查资源、快照和管线归属，自动绑定着色器和附件，回调只处理派发或绘制。复制、清除及特殊命令仍可使用显式声明和受限命令接口。
+
+用 `MAHO_RENDER_TARGET_BINDING_SLOTS()` 声明一组颜色、深度和模板附件。`PrepareGraphicsPipeline` 只接收着色器和 `FRHIGraphicsPipelineState`。`AddPass` 从槽位推导兼容布局，驱动线程在 `Execute` 裁剪后为存活的类型化光栅 Pass 准备实际管线。动态材质使用 `AddPass(Name, Slots, SetupFn)`，在声明回调中按 RDG 给出的布局选择材质管线。两条路径都由 RDG 管理附件的读写声明和渲染范围。
+
 ## 谁能执行图
 
 - 驱动方持有 `FRDGBuilder`，负责执行或取消。可以把 `Graph.View()` 传给只需声明资源、快照、Pass 和输出的函数。

@@ -14,6 +14,7 @@
 #include <Asset/IAsset.h>
 #include <Core/Diagnostics/Assertion.h>
 #include <ECS/IECS.h>
+#include <ECS/IECSRegistryFactory.h>
 #include <EntryPoint.h>
 #include <Inspect/IInspect.h>
 #include <Log/ILog.h>
@@ -25,6 +26,7 @@
 #include <SpatialAccel/ISpatialAccel.h>
 #include <WorldPartition/IWorldPartition.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -193,7 +195,7 @@ void VerifySharedCapture(FTaskSystem& Tasks, IRDGService& Rdg, IRHI& Rhi, IInspe
 	// Each copy changes the bytes on compute. Capture through a different logical
 	// slot before retiring the graph. The graphics readback joins that exact point.
 	const bool Async = Rhi.GetCapabilities().bSupportsAsyncComputeBatches;
-	const auto Before = Rhi.GetReadbackCount();
+	const auto Before = Rhi.GetCounters().Readbacks;
 	for (unsigned I = 0; I < 6; ++I)
 	{
 		FRDGBuilder Graph(Rdg);
@@ -215,7 +217,7 @@ void VerifySharedCapture(FTaskSystem& Tasks, IRDGService& Rdg, IRHI& Rhi, IInspe
 		MAHO_VERIFY(Rdg.ReadbackRenderTarget(Name, (Execution.Slot + 1) % Rdg.GetSlotCount(), Width, Height, Pixels));
 		MAHO_VERIFY(Execution.GetStatus() == ERDGSubmitStatus::Accepted && Pixels == Expected);
 	}
-	MAHO_VERIFY(Rdg.WaitForSubmissions() && Rhi.GetReadbackCount() == Before + 6);
+	MAHO_VERIFY(Rdg.WaitForSubmissions() && Rhi.GetCounters().Readbacks == Before + 6);
 	// Check the RHI contract on our own uploaded image, outside RDG ownership.
 	const auto Standalone = Rhi.CreateTexture(Desc);
 	MAHO_VERIFY(Standalone.IsValid() && Rhi.UploadTextureBlocking(Standalone, Pixels));
@@ -223,7 +225,7 @@ void VerifySharedCapture(FTaskSystem& Tasks, IRDGService& Rdg, IRHI& Rhi, IInspe
 	const bool Accepted = Rhi.ReadbackTexture(Standalone, Width, Height, Pixels, State::ShaderRead, Invalid);
 	Rhi.DestroyTexture(Standalone);
 	MAHO_VERIFY(!Accepted);
-	MAHO_VERIFY(!Width && !Height && Pixels.empty() && Rhi.GetReadbackCount() == Before + 6);
+	MAHO_VERIFY(!Width && !Height && Pixels.empty() && Rhi.GetCounters().Readbacks == Before + 6);
 
 	// A same-name replacement cannot inherit the old physical image's layout.
 	++Desc.Width;
@@ -270,6 +272,10 @@ protected:
 			MAHO_VERIFY(Res.bOk);
 			MAHO_VERIFY(Res.PayloadJson.find("/profile/summary") != std::string::npos);
 			MAHO_VERIFY(Res.PayloadJson.find("/render/rdg") != std::string::npos);
+			MAHO_VERIFY(Res.PayloadJson.find("\"path\":\"/render/rhi\",\"affinity\":\"MainThread\"")
+				!= std::string::npos);
+			MAHO_VERIFY(Res.PayloadJson.find("\"path\":\"/runtime/overview\",\"affinity\":\"MainThread\"")
+				!= std::string::npos);
 			MAHO_VERIFY(Res.PayloadJson.find("/world") != std::string::npos);
 			MAHO_VERIFY(Res.PayloadJson.find("/asset/streaming") != std::string::npos);
 		}
@@ -277,6 +283,17 @@ protected:
 		// ── 2. Verify Option-A TaskGraph + ThreadedServer + MainScope + Counter + Spike ──────
 		FThreadedServer TestServer("TestAudioIO");
 		MAHO_VERIFY(TestServer.Initialize());
+		const auto Before = Inspect->GetCurrentFrameNumber();
+		MAHO_VERIFY(TestServer.Invoke([&]
+		{
+			Inspect->MarkFrameEnd(42);
+			std::string Err;
+			return Inspect->PumpMainThread(0) == 0
+				&& !Inspect->WriteFlightRecorderSnapshot(TempRoot / "off_thread.json", &Err)
+				&& !Err.empty();
+		}));
+		MAHO_VERIFY(Inspect->GetCurrentFrameNumber() == Before);
+		MAHO_VERIFY(!std::filesystem::exists(TempRoot / "off_thread.json"));
 
 		auto& Tasks = TaskSystem();
 		Tasks.Advance(1);
@@ -330,11 +347,50 @@ protected:
 			MAHO_VERIFY(TraceJson.find("\"traceEvents\"") != std::string::npos);
 			MAHO_VERIFY(TraceJson.find("\"MainThread\"") != std::string::npos);
 		}
+		// A short-lived AnyThread child can disappear during lookup. Its parent
+		// must always run on the driver, including requests from the worker.
+		{
+			const auto Driver = std::this_thread::get_id();
+			MAHO_VERIFY(Inspect->RegisterTopic({"/test/driver", "driver", EInspectThreadAffinity::MainThread},
+				[Driver](const FInspectQuery&)
+				{
+					FInspectResponse Reply{};
+					Reply.bOk = std::this_thread::get_id() == Driver;
+					return Reply;
+				}));
+			std::atomic<bool> Finished{false};
+			MAHO_VERIFY(TestServer.TryPost([&]
+			{
+				const auto Overview = Inspect->QueryPath("/runtime/overview");
+				MAHO_VERIFY(Overview.bOk && Overview.PayloadJson.find("installedModules") != std::string::npos);
+				MAHO_VERIFY(Inspect->QueryPath("/test/driver").bOk);
+				for (unsigned I = 0; I < 512; ++I)
+					MAHO_VERIFY(Inspect->QueryPath("/test/driver/child").bOk);
+				Finished.store(true, std::memory_order_release);
+			}));
+			const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			while (!Finished.load(std::memory_order_acquire))
+			{
+				MAHO_VERIFY(std::chrono::steady_clock::now() < Deadline);
+				MAHO_VERIFY(Inspect->RegisterTopic({"/test/driver/child", "child", EInspectThreadAffinity::AnyThread},
+					[](const FInspectQuery&)
+					{
+						FInspectResponse Reply{};
+						Reply.bOk = true;
+						return Reply;
+					}));
+				std::this_thread::yield();
+				MAHO_VERIFY(Inspect->UnregisterTopic("/test/driver/child"));
+				(void)Inspect->PumpMainThread();
+			}
+			TestServer.Flush();
+			MAHO_VERIFY(Inspect->UnregisterTopic("/test/driver"));
+		}
 		TestServer.Shutdown();
 
 		// ── 3. Verify ECS <-> Reflect + Scene + WorldPartition Introspection ─────────────────
 		auto Reflect = GetReflectRegistry();
-		auto EcsSvc     = GetECSService();
+		auto EcsSvc     = GetService<IECSRegistryFactory>();
 		auto SpatialSvc = GetSpatialAccelService();
 		auto PartFac    = GetWorldPartitionFactory();
 		MAHO_VERIFY(Reflect && EcsSvc && SpatialSvc && PartFac);
@@ -452,7 +508,7 @@ protected:
 		if (Rhi && Rdg && Rhi->Initialize(std::move(RhiDesc)))
 		{
 			MAHO_VERIFY(Rdg->Initialize(WorkerPool()));
-			const auto ValidationErrors = Rhi->GetValidationErrorCount();
+			const auto ValidationErrors = Rhi->GetCounters().ValidationErrors;
 			FRHITextureDesc RtDesc{};
 			RtDesc.Width  = 16;
 			RtDesc.Height = 16;
@@ -625,7 +681,7 @@ protected:
 				MAHO_VERIFY(Observed.size() == 1 && Observed.back().GpuPassCount == 0);
 			}
 			VerifySharedCapture(Tasks, *Rdg, *Rhi, *Inspect, RtDesc);
-			MAHO_VERIFY(Rhi->GetValidationErrorCount() == ValidationErrors);
+			MAHO_VERIFY(Rhi->GetCounters().ValidationErrors == ValidationErrors);
 			Rdg->Shutdown();
 			MAHO_VERIFY(!Inspect->QueryPath("/render/rdg/rt/InspectColor?savePng=false").bOk);
 			MAHO_VERIFY(Rhi->WaitIdle());
@@ -635,6 +691,8 @@ protected:
 			MAHO_VERIFY(Retired.BufferDestroys > Live.BufferDestroys && Retired.TextureDestroys > Live.TextureDestroys);
 			MAHO_VERIFY(Retired.HeapDestroys >= Live.HeapCreates);
 			Rhi->ShutdownDevice();
+			const auto Stopped = Inspect->QueryPath("/render/rhi");
+			MAHO_VERIFY(Stopped.bOk && Stopped.PayloadJson == "{\"available\":true,\"initialized\":false}");
 		}
 
 		// Also directly test PNG writer & pixel health even if no Vulkan device exists on CI
@@ -721,6 +779,44 @@ protected:
 		StopCfg.bEnableLiveIpc = false;
 		MAHO_VERIFY(Inspect->Configure(StopCfg));
 		MAHO_VERIFY(!Inspect->IsLiveIpcActive());
+
+		// Publish alternating zero/default and small ring limits while recording.
+		std::atomic<unsigned> Samples{0};
+		std::atomic<bool> Finish{false};
+		MAHO_VERIFY(TestServer.Initialize());
+		MAHO_VERIFY(TestServer.TryPost([&]
+		{
+			while (!Finish.load(std::memory_order_acquire))
+			{
+				Inspect->RecordScope("Test", "Reconfigure", 1, 1);
+				Inspect->RecordCounter("Test", "Reconfigure", 1.0);
+				Samples.fetch_add(1, std::memory_order_release);
+			}
+		}));
+		StopCfg.bDumpOnSpike = false;
+		StopCfg.MaxRetainedFrames = StopCfg.MaxSpikeSnapshots = StopCfg.MainThreadQueryTimeoutMs = 0;
+		const auto Until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		for (unsigned I = 0; I < 128; ++I)
+		{
+			StopCfg.MaxRetainedSpans = StopCfg.MaxRetainedCounters = I % 2;
+			MAHO_VERIFY(Inspect->Configure(StopCfg));
+			const auto Published = Inspect->GetConfig();
+			MAHO_VERIFY(Published.MaxRetainedFrames == 1 && Published.MaxSpikeSnapshots == 1
+				&& Published.MaxRetainedSpans == (I % 2 ? 1u : 64u)
+				&& Published.MaxRetainedCounters == Published.MaxRetainedSpans
+				&& Published.MainThreadQueryTimeoutMs == 2000);
+			const auto Start = Samples.load(std::memory_order_acquire);
+			while (Samples.load(std::memory_order_acquire) == Start)
+			{
+				MAHO_VERIFY(std::chrono::steady_clock::now() < Until);
+				std::this_thread::yield();
+			}
+		}
+		Finish.store(true, std::memory_order_release);
+		TestServer.Shutdown();
+		std::vector<FInspectFrameSummary> Retained;
+		Inspect->CopyRecentFrameSummaries(32, Retained);
+		MAHO_VERIFY(Retained.size() == 1);
 
 		std::filesystem::remove_all(TempRoot, Ec);
 		std::printf("[InspectIntegrationTests] PASS\n");

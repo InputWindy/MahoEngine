@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 // Comprehensive `TRenderFramework<Profile, TTraits>` integration test suite:
-//   1. Built-in presets (`Canvas2D`, `MobileForward3D`, `DesktopDeferred`) + project-defined custom
+//   1. Built-in presets (`Canvas2D`, `MobileForward3D`, `GPUDriven`) + project-defined custom
 //      enum profile `EMyRenderProfile::StylizedToon` (via C++20 `auto Profile` NTTP, zero engine edits).
 //   2. `ResolveRenderCaps` pure capability negotiation:
 //        - `bPrefer*` soft preferences intersect with `FRHICapabilities` cleanly (graceful fallback)
@@ -19,6 +19,7 @@
 //   5. Gameplay finishes a packet before RenderFrame. Recording owns an immutable snapshot
 //      and the driver immediately reuses the original packet.
 #include <EntryPoint.h>
+#include <OpenWorldRenderer.h>
 #include <GameplayFramework/GameplayFramework.h>
 #include <RenderFramework/RenderFramework.h>
 #include <Runtime/EngineBase.h>
@@ -36,6 +37,15 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+
+namespace
+{
+bool WaitForTestDevice()
+{
+    const auto Device = Maho::GetRHI();
+    return Device && Device->WaitIdle();
+}
+}
 
 namespace
 {
@@ -297,6 +307,27 @@ public:
     FTaskHandle Producer{};
 };
 
+bool TestOpenWorldProfile()
+{
+    using Traits = Maho::OpenWorld::FOpenWorldRenderer::FTraits;
+    static_assert(!Traits::bUseWindowSurface && Traits::bUseMaterial && Traits::bUseShaderCompiler);
+    for (unsigned Mask = 0; Mask < 8; ++Mask)
+    {
+        FRHICapabilities Caps{};
+        Caps.bBindless = (Mask & 1) != 0;
+        Caps.bMultiDrawIndirect = (Mask & 2) != 0;
+        Caps.bSupportsAsyncComputeBatches = (Mask & 4) != 0;
+        const auto Resolved = ResolveRenderCaps<Traits>(Caps, false);
+        const bool Supported = Caps.bBindless && Caps.bMultiDrawIndirect;
+        CHECK(Resolved.bHardwareSatisfiesRequirements == Supported);
+        CHECK(Resolved.bBindlessActive == Caps.bBindless);
+        CHECK(Resolved.bMultiDrawIndirectActive == Caps.bMultiDrawIndirect);
+        CHECK(Resolved.bAsyncComputeActive == Caps.bSupportsAsyncComputeBatches);
+        CHECK(!Resolved.bDirectSwapchainActive && Resolved.FailureReason.empty() == Supported);
+    }
+    return true;
+}
+
 bool TestPureCapabilityNegotiation()
 {
     // 1. Minimal simulated GPU (no Bindless, no AsyncCompute, no RayTracing, only 1x/2x MSAA).
@@ -305,15 +336,15 @@ bool TestPureCapabilityNegotiation()
     LowEnd.bSupportsDirectSwapchainRender = true;
     LowEnd.bSupportsLazilyAllocatedMemory = true;
 
-    // DesktopDeferred only *prefers* Bindless & AsyncCompute -> MUST succeed & gracefully fall back!
-    const FResolvedRenderCaps DesktopOnLow = ResolveRenderCaps<TRenderTraits<ERenderProfile::DesktopDeferred>>(LowEnd, true);
-    CHECK(DesktopOnLow.bHardwareSatisfiesRequirements);
-    CHECK(!DesktopOnLow.bBindlessActive);
-    CHECK(!DesktopOnLow.bAsyncComputeActive);
-    CHECK(!DesktopOnLow.Raw.bSupportsAsyncComputeBatches && DesktopOnLow.FailureReason.empty());
-    CHECK(!DesktopOnLow.bMultiDrawIndirectActive);
-    CHECK(DesktopOnLow.ColorFormat == ERHIFormat::R16G16B16A16_SFloat);
-    CHECK(DesktopOnLow.bReverseZ);
+    // The shared profile records preferences. Projects choose their hard requirements.
+    const FResolvedRenderCaps DrivenOnLow = ResolveRenderCaps<TRenderTraits<ERenderProfile::GPUDriven>>(LowEnd, true);
+    CHECK(DrivenOnLow.bHardwareSatisfiesRequirements);
+    CHECK(!DrivenOnLow.bBindlessActive);
+    CHECK(!DrivenOnLow.bAsyncComputeActive);
+    CHECK(!DrivenOnLow.Raw.bSupportsAsyncComputeBatches && DrivenOnLow.FailureReason.empty());
+    CHECK(!DrivenOnLow.bMultiDrawIndirectActive);
+    CHECK(DrivenOnLow.ColorFormat == ERHIFormat::R16G16B16A16_SFloat);
+    CHECK(DrivenOnLow.bReverseZ);
 
     // MobileForward3D on TBDR GPU -> activates TileTransient & DirectSwapchain!
     const FResolvedRenderCaps MobileOnTbdr = ResolveRenderCaps<TRenderTraits<ERenderProfile::MobileForward3D>>(LowEnd, true);
@@ -327,16 +358,16 @@ bool TestPureCapabilityNegotiation()
     CHECK(ToonOnLow.EffectiveSampleCount == ERHISampleCount::Count2);
 
     // A hard requirement alone must fail on a graphics-only device, even with preference disabled.
-    using FDesktop = TRenderTraits<ERenderProfile::DesktopDeferred>;
-    auto Strict = FRenderDeviceProfile::FromTraits<FDesktop>();
+    using FDriven = TRenderTraits<ERenderProfile::GPUDriven>;
+    auto Strict = FRenderDeviceProfile::FromTraits<FDriven>();
     Strict.bRequireAsyncCompute = true;
     Strict.bPreferAsyncCompute = false;
-    const auto Unsupported = ResolveRenderCaps<FDesktop>(LowEnd, false, Strict);
+    const auto Unsupported = ResolveRenderCaps<FDriven>(LowEnd, false, Strict);
     CHECK(!Unsupported.bHardwareSatisfiesRequirements && !Unsupported.bAsyncComputeActive);
     CHECK(Unsupported.FailureReason.find("AsyncComputeBatches") != std::string::npos);
     auto Capable = LowEnd;
     Capable.bSupportsAsyncComputeBatches = true;
-    const auto Supported = ResolveRenderCaps<FDesktop>(Capable, false, Strict);
+    const auto Supported = ResolveRenderCaps<FDriven>(Capable, false, Strict);
     CHECK(Supported.bHardwareSatisfiesRequirements && Supported.bAsyncComputeActive);
     CHECK(Supported.FailureReason.empty());
 
@@ -388,7 +419,7 @@ bool TestRequiredFeatureRollbackAndRecovery(const FWorkerPool& Pool)
 bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
     // 1. Bring up TGameplayFramework<Space2D, Generic> + IGameplayFeature
-    TGameplayFramework<ESpaceDimType::Space2D, EGameType::Generic> Gameplay;
+    TGameplayFramework<ESpaceDimType::Space2D> Gameplay;
     CHECK(Gameplay.AddFeature<FGameplayExtractFeature>() != nullptr);
     CHECK(Gameplay.Initialize({ "SymmetricWorld" }));
     const FEntity Palette = Gameplay.GetRegistry().CreateEntity(FColorStateComp{ 0.125f, 0.75f, 0.50f });
@@ -415,16 +446,16 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
     CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == 1);
     {
         FRDGBuilder Draft(*Renderer.GetRDG());
-        const auto Original = Renderer.GetMaterial()->GetMaterialParamSSBO(0);
+        const auto Original = Renderer.GetMaterial()->GetParameterSnapshot(0).Buffer;
         TRenderFramework<EMyRenderProfile::StylizedToon> Second;
         FRenderFrameworkDesc Borrow{};
         Borrow.bBorrowInitializedRHI = true;
         CHECK(!Second.Initialize(Pool, std::move(Borrow)));
         CHECK(Draft && Renderer.GetRDG()->IsInitialized() && Renderer.GetRHI()->IsInitialized());
-        CHECK(Original.IsValid() && Original == Renderer.GetMaterial()->GetMaterialParamSSBO(0));
+        CHECK(Original.IsValid() && Original == Renderer.GetMaterial()->GetParameterSnapshot(0).Buffer);
     }
-    CHECK(Renderer.GetMaterial() && Renderer.GetMaterial()->GetMaterialParamSSBO(0).IsValid());
-    CHECK(!Renderer.GetMaterial()->GetMaterialParamSSBO(1).IsValid());
+    CHECK(Renderer.GetMaterial() && Renderer.GetMaterial()->GetParameterSnapshot(0).Buffer.IsValid());
+    CHECK(!Renderer.GetMaterial()->GetParameterSnapshot(1).Buffer.IsValid());
     CHECK(Renderer.GetMaterial() != nullptr && Renderer.GetMaterial()->IsInitialized());
     CHECK(Renderer.GetShaderCompiler() != nullptr);
     CHECK(Renderer.GetFeatureCount() == 2u);
@@ -489,11 +520,11 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
         RfParams.UserFrameData = &FramePacket;
         CHECK(Renderer.RenderFrame(Tasks, RfParams));
         Tasks.Wait();
-        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+        CHECK(Renderer.WaitForSubmissions() && WaitForTestDevice());
         CHECK(ClearFeat.LastFrame == Tasks.Frame() && ClearFeat.LastSlot == 0);
     }
 
-    CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
+    CHECK(Renderer.GetRHI()->GetCounters().ValidationErrors == 0u);
 
     // 6. Detach external feature before Shutdown & verify Material was still alive during OnDetach.
     CHECK(Renderer.DetachExternalFeature(&ClearFeat));
@@ -507,7 +538,7 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
 
 bool TestBuiltinPresetsHeadlessBringup(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
-    // Verify built-in Canvas2D & DesktopDeferred presets compile and run cleanly off-screen (empty Surface).
+    // Verify built-in Canvas2D & GPUDriven presets compile and run cleanly off-screen (empty Surface).
     {
         TRenderFramework<ERenderProfile::Canvas2D> Canvas;
         FRenderFrameworkDesc Desc{};
@@ -515,7 +546,7 @@ bool TestBuiltinPresetsHeadlessBringup(FTaskSystem& Tasks, const FWorkerPool& Po
         Desc.InitialExtent = { 32u, 32u };
         CHECK(Canvas.Initialize(Pool, std::move(Desc)));
         CHECK(Canvas.GetMaterial() != nullptr);
-        CHECK(Canvas.GetShaderCompiler() == nullptr); // Canvas2D prunes runtime ShaderCompiler!
+        CHECK(Canvas.GetShaderCompiler() != nullptr);
         CHECK(Canvas.GetResolvedCaps().DepthFormat == ERHIFormat::Unknown);
         Tasks.Advance(10);
         CHECK(Canvas.RenderFrame(Tasks));
@@ -523,17 +554,17 @@ bool TestBuiltinPresetsHeadlessBringup(FTaskSystem& Tasks, const FWorkerPool& Po
         Canvas.Shutdown();
     }
     {
-        TRenderFramework<ERenderProfile::DesktopDeferred> Deferred;
+        TRenderFramework<ERenderProfile::GPUDriven> Driven;
         FRenderFrameworkDesc Desc{};
-        Desc.DebugName     = "DesktopDeferredOffscreen";
+        Desc.DebugName     = "GPUDrivenOffscreen";
         Desc.InitialExtent = { 32u, 32u };
-        CHECK(Deferred.Initialize(Pool, std::move(Desc)));
-        CHECK(Deferred.GetResolvedCaps().ColorFormat == ERHIFormat::R16G16B16A16_SFloat);
-        CHECK(Deferred.GetResolvedCaps().bReverseZ);
+        CHECK(Driven.Initialize(Pool, std::move(Desc)));
+        CHECK(Driven.GetResolvedCaps().ColorFormat == ERHIFormat::R16G16B16A16_SFloat);
+        CHECK(Driven.GetResolvedCaps().bReverseZ);
         Tasks.Advance(11);
-        CHECK(Deferred.RenderFrame(Tasks));
+        CHECK(Driven.RenderFrame(Tasks));
         Tasks.Wait();
-        Deferred.Shutdown();
+        Driven.Shutdown();
     }
     return true;
 }
@@ -567,7 +598,7 @@ struct TInlineCountingHookMixin : TBase
         }
     }
 
-    static void OnAfterScheduleInline(const FRenderFrameContext& Ctx, const FRDGCompileStats& Stats)
+    static void OnAfterScheduleInline(const FRenderFrameContext& Ctx, const FRDGCompileStats& Stats) noexcept
     {
         if (auto* C = Ctx.Blackboard->Find<FInlineHookCounters>())
         {
@@ -580,7 +611,7 @@ struct TInlineCountingHookMixin : TBase
 bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
     // 1. Assemble a platform-specific policy via TComposeRenderPolicy (no preset TRenderTraits needed!).
-    //    Compile-time branch macro picks Mobile TBDR vs Desktop Deferred arch, then shadows surface/material pruning.
+    //    Compile-time branch macro picks Mobile TBDR vs GPU-driven arch, then shadows surface/material pruning.
 #if MAHO_RENDER_TARGET_MOBILE
     MAHO_COMPOSE_RENDER_POLICY(FProjectTargetPolicy,
         RenderPolicyMixins::TMobileTBDRArch,
@@ -590,7 +621,7 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
         TInlineCountingHookMixin);
 #else
     MAHO_COMPOSE_RENDER_POLICY(FProjectTargetPolicy,
-        RenderPolicyMixins::TDesktopDeferredArch,
+        RenderPolicyMixins::TGPUDrivenArch,
         RenderPolicyMixins::THeadlessSurface,
         RenderPolicyMixins::TPruneMaterial,
         RenderPolicyMixins::TPruneShaderCompiler,
@@ -738,7 +769,7 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     FProjectRenderPacket Packet{};
     std::vector<std::string> Log;
     FPacketClearFeature Clear(Log);
-    TGameplayFramework<ESpaceDimType::Space2D, EGameType::Generic> Gameplay;
+    TGameplayFramework<ESpaceDimType::Space2D> Gameplay;
     auto* Extract = Gameplay.AddFeature<FGameplayExtractFeature>();
     CHECK(Extract && Gameplay.Initialize({ "AsyncPackets" }));
     const auto Palette = Gameplay.GetRegistry().CreateEntity(FColorStateComp{ 0, .75f, .50f });
@@ -807,7 +838,7 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(Renderer.WaitForSubmissions());
     CHECK(Latest.GetStatus() == ERDGSubmitStatus::Accepted);
     CHECK(Clear.Consumed == Slots + Count && Clear.StalePackets == 0 && Clear.LastPacket.expired());
-    CHECK(Renderer.GetRHI()->WaitIdle());
+    CHECK(WaitForTestDevice());
     const auto Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start);
     std::printf("Frozen packets, %u frames, %zu slots, %.3f ms including final GPU drain\n",
                 Count, Slots, Ms.count());
@@ -838,7 +869,7 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(Renderer.DetachExternalFeature(&Clear));
     CHECK(Clear.bReleasedBeforeDetach);
     CHECK(Clear.StalePackets == 0);
-    CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0);
+    CHECK(Renderer.GetRHI()->GetCounters().ValidationErrors == 0);
     CHECK(Renderer.AttachExternalFeature(&Clear));
     Clear.bReleasedBeforeDetach = false;
     CHECK(Schedule());
@@ -908,7 +939,7 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
         Desc.DeviceProfile.bPreferAsyncCompute = PreferAsync;
         Desc.DeviceProfile.bUseGpuTimings = Timed;
         CHECK(Renderer.Initialize(Pool, std::move(Desc)));
-        auto* Device = Renderer.GetRHI();
+        auto Device = GetRHI();
         auto* Rdg = Renderer.GetRDG();
         CHECK(Device && Rdg && Rdg->GetSlotCount() == 1);
         const bool Supported = Device->GetCapabilities().bSupportsAsyncComputeBatches;
@@ -941,7 +972,7 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
                 const auto Execution = Graph.Execute(Tasks);
                 CHECK(Execution && Execution.Task.IsValid() && Execution.GraphId == Id && Execution.Slot == 0);
             }
-            CHECK(Renderer.WaitForSubmissions() && Device->WaitIdle());
+            CHECK(Renderer.WaitForSubmissions() && WaitForTestDevice());
             FRDGGraphInspectSnapshot Snapshot;
             CHECK(Rdg->GetLastCompiledGraphSnapshot(Snapshot));
             CHECK(Tasks.Frame() == AppFrame && Snapshot.Slot == 0);
@@ -983,7 +1014,7 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
                 CHECK(Pass.Queue == (I < 2 && Async ? ERHIQueueType::AsyncCompute : ERHIQueueType::Graphics));
                 CHECK(Values[I] == static_cast<std::uint32_t>(Snapshot.GraphId + I));
             }
-            CHECK(Device->GetValidationErrorCount() == 0);
+            CHECK(Device->GetCounters().ValidationErrors == 0);
         }
         std::printf("Frame policy supported=%d preferred=%d timed=%d capacity=%u\n",
             int(Supported), int(PreferAsync), int(Timed), Capacity);
@@ -997,6 +1028,7 @@ protected:
     int OnRun() override
     {
         if (!TestPureCapabilityNegotiation()) { return 1; }
+        if (!TestOpenWorldProfile()) { return 1; }
         if (!TestRequiredFeatureRollbackAndRecovery(WorkerPool())) { return 1; }
         if (!TestSymmetricGameplayAndRenderFrameworks(TaskSystem(), WorkerPool())) { return 1; }
         if (!TestBuiltinPresetsHeadlessBringup(TaskSystem(), WorkerPool())) { return 1; }

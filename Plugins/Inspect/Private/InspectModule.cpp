@@ -31,7 +31,7 @@
 #include <SpatialAccel/ISpatialAccel.h>
 #include <UI/IUI.h>
 #include <WorldPartition/IWorldPartition.h>
-#include <WorldTypes/WorldTypes.h>
+#include <SceneFeature/WorldOriginTracker.h>
 
 #include <algorithm>
 #include <atomic>
@@ -288,34 +288,36 @@ public:
 			return false;
 		}
 
-		bool bNeedStartIpc = false;
-		bool bNeedStopIpc  = false;
+		// Trace callbacks read limits with ProfileMutex, other readers use StateMutex.
+		// Normalize before publication so neither can observe a transient zero limit.
+		auto Next = InConfig;
+		if (!Next.MaxRetainedFrames) Next.MaxRetainedFrames = 1u;
+		if (!Next.MaxRetainedSpans) Next.MaxRetainedSpans = 64u;
+		if (!Next.MaxRetainedCounters) Next.MaxRetainedCounters = 64u;
+		if (!Next.MaxSpikeSnapshots) Next.MaxSpikeSnapshots = 1u;
+		if (!Next.MainThreadQueryTimeoutMs) Next.MainThreadQueryTimeoutMs = 2000u;
+
+		const bool bNeedStartIpc = Next.bEnableLiveIpc;
 		std::filesystem::path TargetIpcDir;
-
+		if (bNeedStartIpc)
 		{
-			std::lock_guard Lock(StateMutex);
-			Config = InConfig;
-			if (Config.MaxRetainedFrames == 0u)   { Config.MaxRetainedFrames = 1u; }
-			if (Config.MaxRetainedSpans == 0u)    { Config.MaxRetainedSpans = 64u; }
-			if (Config.MaxRetainedCounters == 0u) { Config.MaxRetainedCounters = 64u; }
-			if (Config.MaxSpikeSnapshots == 0u)   { Config.MaxSpikeSnapshots = 1u; }
-			if (Config.MainThreadQueryTimeoutMs == 0u) { Config.MainThreadQueryTimeoutMs = 2000u; }
-
-			if (Config.bEnableLiveIpc)
-			{
-				TargetIpcDir = !Config.IpcDirectory.empty()
-					? Config.IpcDirectory
-					: (!Config.OutputDirectory.empty() ? (Config.OutputDirectory / "ipc")
-						: std::filesystem::temp_directory_path() / "maho_inspect_ipc");
-				bNeedStartIpc = true;
-			}
-			else if (bIpcServerRunning.load(std::memory_order_acquire))
-			{
-				bNeedStopIpc = true;
-			}
+			TargetIpcDir = !Next.IpcDirectory.empty()
+				? Next.IpcDirectory
+				: (!Next.OutputDirectory.empty() ? (Next.OutputDirectory / "ipc")
+					: std::filesystem::temp_directory_path() / "maho_inspect_ipc");
+		}
+		{
+			std::scoped_lock Lock(StateMutex, ProfileMutex);
+			if (bStopping.load(std::memory_order_acquire)) return false;
+			Config = std::move(Next);
+			while (FrameRing.size() > Config.MaxRetainedFrames) FrameRing.pop_front();
+			while (SpanRing.size() > Config.MaxRetainedSpans) SpanRing.pop_front();
+			while (EdgeRing.size() > Config.MaxRetainedSpans) EdgeRing.pop_front();
+			while (CounterRing.size() > Config.MaxRetainedCounters) CounterRing.pop_front();
+			while (SpikeRing.size() > Config.MaxSpikeSnapshots) SpikeRing.pop_front();
 		}
 
-		if (bNeedStopIpc)
+		if (!bNeedStartIpc && bIpcServerRunning.load(std::memory_order_acquire))
 		{
 			StopLiveIpc();
 		}
@@ -334,7 +336,8 @@ public:
 
 	std::size_t PumpMainThread(std::size_t MaxQueries) override
 	{
-		MainThreadId = std::this_thread::get_id();
+		// Never rebind the driver. IPC callers read this ID concurrently.
+		if (std::this_thread::get_id() != MainThreadId) { return 0u; }
 		if (!MainThreadMailbox) { return 0u; }
 		std::vector<std::shared_ptr<FPendingMainThreadQuery>> Batch;
 		MainThreadMailbox->Drain(Batch);
@@ -354,7 +357,7 @@ public:
 				MainThreadMailbox->Push(std::move(Pending));
 				continue;
 			}
-			FInspectResponse Res = ExecuteQueryDirect(Pending->Query);
+			FInspectResponse Res = DispatchQuery(std::move(Pending->Query));
 			{
 				std::lock_guard Lock(Pending->Mutex);
 				Pending->Response = std::move(Res);
@@ -427,41 +430,7 @@ public:
 			Normalized.Params.emplace(std::move(K), std::move(V));
 		}
 
-		EInspectThreadAffinity Affinity = EInspectThreadAffinity::MainThread;
-		if (!ResolveTopicAffinity(Normalized.Path, Affinity))
-		{
-			return MakeErrorResponse(404, "No inspect topic registered for path: " + Normalized.Path);
-		}
-
-		if (Affinity == EInspectThreadAffinity::AnyThread || std::this_thread::get_id() == MainThreadId)
-		{
-			return ExecuteQueryDirect(Normalized);
-		}
-
-		// Marshal to main thread via TMailbox and wait with timeout.
-		if (!MainThreadMailbox)
-		{
-			return MakeErrorResponse(503, "Inspect mailbox unavailable");
-		}
-		auto Pending = std::make_shared<FPendingMainThreadQuery>();
-		Pending->Query = std::move(Normalized);
-		MainThreadMailbox->Push(Pending);
-
-		std::uint32_t TimeoutMs = 2000u;
-		{
-			std::lock_guard Lock(StateMutex);
-			TimeoutMs = Config.MainThreadQueryTimeoutMs;
-		}
-
-		std::unique_lock Lock(Pending->Mutex);
-		const bool bFinished = Pending->Cv.wait_for(Lock, std::chrono::milliseconds(TimeoutMs),
-			[&Pending]() { return Pending->bDone; });
-		if (!bFinished)
-		{
-			return MakeErrorResponse(504,
-				"Main-thread query timed out waiting for IInspectService::PumpMainThread()");
-		}
-		return std::move(Pending->Response);
+		return DispatchQuery(std::move(Normalized));
 	}
 
 	FInspectResponse QueryPath(std::string_view UriPath, std::string_view BodyJson) override
@@ -553,6 +522,7 @@ public:
 
 	void MarkFrameEnd(std::uint64_t FrameNumber) override
 	{
+		if (std::this_thread::get_id() != MainThreadId) { return; }
 		const std::int64_t NowUs   = FTaskTrace::NowMicros();
 		const std::int64_t StartUs = FrameStartUs.exchange(NowUs, std::memory_order_acq_rel);
 		CurrentFrameNumber.store(FrameNumber + 1u, std::memory_order_release);
@@ -628,14 +598,10 @@ public:
 			Summary.SpanCount = static_cast<std::uint32_t>(FrameSpans.size());
 			ComputeCriticalPathLocked(FrameNumber, FrameSpans, Summary);
 
-			double SpikeThreshold = 0.0;
+			const double SpikeThreshold = Config.SpikeThresholdMs;
+			if (Config.bDumpOnSpike && !Config.OutputDirectory.empty())
 			{
-				std::lock_guard SLock(StateMutex);
-				SpikeThreshold = Config.SpikeThresholdMs;
-				if (Config.bDumpOnSpike && !Config.OutputDirectory.empty())
-				{
-					DumpDir = Config.OutputDirectory;
-				}
+				DumpDir = Config.OutputDirectory;
 			}
 			if (SpikeThreshold > 0.0 && Summary.FrameDurationMs >= SpikeThreshold)
 			{
@@ -703,6 +669,11 @@ public:
 	bool WriteFlightRecorderSnapshot(const std::filesystem::path& FilePath,
 		std::string* OutError) override
 	{
+		if (std::this_thread::get_id() != MainThreadId)
+		{
+			if (OutError) { *OutError = "FlightRecorder snapshot requires the main thread"; }
+			return false;
+		}
 		if (FilePath.empty())
 		{
 			if (OutError) { *OutError = "Empty FlightRecorder snapshot path"; }
@@ -1309,15 +1280,6 @@ private:
 
 	// ── Topic resolution & dispatch ──────────────────────────────────────────────────────────
 
-	bool ResolveTopicAffinity(std::string_view Path, EInspectThreadAffinity& OutAffinity) const
-	{
-		std::lock_guard Lock(TopicMutex);
-		const FTopicEntry* Best = FindBestTopicLocked(Path);
-		if (Best == nullptr) { return false; }
-		OutAffinity = Best->Desc.Affinity;
-		return true;
-	}
-
 	FTopicEntry* FindBestTopicLocked(std::string_view Path) noexcept
 	{
 		FTopicEntry* Best = nullptr;
@@ -1339,18 +1301,54 @@ private:
 		return Best;
 	}
 
-	const FTopicEntry* FindBestTopicLocked(std::string_view Path) const noexcept
+	FInspectResponse QueryOnMainThread(FInspectQuery&& Normalized)
 	{
-		return const_cast<FInspectModule*>(this)->FindBestTopicLocked(Path);
+		// Marshal to main thread via TMailbox and wait with timeout.
+		if (!MainThreadMailbox)
+		{
+			return MakeErrorResponse(503, "Inspect mailbox unavailable");
+		}
+		auto Pending = std::make_shared<FPendingMainThreadQuery>();
+		Pending->Query = std::move(Normalized);
+		MainThreadMailbox->Push(Pending);
+		// Stop closes admission before draining this mailbox. If the drain won
+		// the race, no main-thread pump will ever wake this request.
+		if (bStopping.load(std::memory_order_acquire))
+		{
+			return MakeErrorResponse(503, "Inspect service is stopping");
+		}
+
+		std::uint32_t TimeoutMs = 2000u;
+		{
+			std::lock_guard Lock(StateMutex);
+			TimeoutMs = Config.MainThreadQueryTimeoutMs;
+		}
+
+		std::unique_lock Lock(Pending->Mutex);
+		const bool bFinished = Pending->Cv.wait_for(Lock, std::chrono::milliseconds(TimeoutMs),
+			[&Pending]() { return Pending->bDone; });
+		if (!bFinished)
+		{
+			return MakeErrorResponse(504,
+				"Main-thread query timed out waiting for IInspectService::PumpMainThread()");
+		}
+		return std::move(Pending->Response);
 	}
 
-	FInspectResponse ExecuteQueryDirect(const FInspectQuery& Query)
+	FInspectResponse DispatchQuery(FInspectQuery&& Query)
 	{
-		std::lock_guard Lock(TopicMutex);
+		// Select the final handler and check its affinity under the same lock.
+		// Unregistering a longer prefix may reveal a main-thread-only parent.
+		std::unique_lock Lock(TopicMutex);
 		FTopicEntry* Entry = FindBestTopicLocked(Query.Path);
 		if (Entry == nullptr || !Entry->Handler)
 		{
 			return MakeErrorResponse(404, "Unknown inspect topic: " + Query.Path);
+		}
+		if (Entry->Desc.Affinity != EInspectThreadAffinity::AnyThread && std::this_thread::get_id() != MainThreadId)
+		{
+			Lock.unlock();
+			return QueryOnMainThread(std::move(Query));
 		}
 		try
 		{
@@ -1613,8 +1611,13 @@ private:
 		auto Rhi = Services->Acquire<IRHI>();
 		if (!Rhi) { return "{\"available\":false}"; }
 
-		const FRHICapabilities& Caps = Rhi->GetCapabilities();
-		const FRHIExtent2D Ext       = Rhi->GetSwapchainExtent();
+		// A service lease keeps the plugin alive, not a device. Sample only on
+		// the main driver between initialization and shutdown, just like /snapshot/dump.
+		if (!Rhi->IsInitialized()) { return "{\"available\":true,\"initialized\":false}"; }
+		const auto Caps = Rhi->GetCapabilities();
+		const auto Surface = Rhi->GetSwapchainInfo();
+		const auto Ext = Surface.Extent;
+		const auto Counters = Rhi->GetCounters();
 		FRHIResourceInspectStats ResStats{};
 		Rhi->GetResourceInspectStats(ResStats);
 		FRHIPipelineCacheStats PsoCache{};
@@ -1624,17 +1627,17 @@ private:
 
 		std::ostringstream Out;
 		Out << "{\"available\":true"
-			<< ",\"initialized\":" << (Rhi->IsInitialized() ? "true" : "false")
-			<< ",\"headless\":" << (Rhi->IsHeadless() ? "true" : "false")
+			<< ",\"initialized\":true"
+			<< ",\"headless\":" << (Surface.Surface != ERHISurfaceStatus::Attached ? "true" : "false")
 			<< ",\"apiVersion\":" << Caps.ApiVersion
 			<< ",\"swapchain\":{\"width\":" << Ext.Width << ",\"height\":" << Ext.Height << "}"
 			<< ",\"framesInFlight\":" << Rhi->GetFramesInFlight()
 			<< ",\"currentEpoch\":" << Rhi->GetCurrentFrameEpoch()
 			<< ",\"completedEpoch\":" << Rhi->GetCompletedFrameEpoch()
-			<< ",\"validationErrors\":" << Rhi->GetValidationErrorCount()
-			<< ",\"validationWarnings\":" << Rhi->GetValidationWarningCount()
-			<< ",\"blockingUploads\":" << Rhi->GetBlockingUploadCount()
-			<< ",\"blockingReadbacks\":" << Rhi->GetReadbackCount()
+			<< ",\"validationErrors\":" << Counters.ValidationErrors
+			<< ",\"validationWarnings\":" << Counters.ValidationWarnings
+			<< ",\"blockingUploads\":" << Counters.BlockingUploads
+			<< ",\"blockingReadbacks\":" << Counters.Readbacks
 			<< ",\"capabilities\":{\"dynamicRendering\":" << (Caps.bNativeRenderingScopes ? "true" : "false")
 			<< ",\"sync2\":" << (Caps.bFineGrainedBarriers ? "true" : "false")
 			<< ",\"bindless\":" << (Caps.bBindless ? "true" : "false")
@@ -2350,7 +2353,7 @@ private:
 			[this](const FInspectQuery&) -> FInspectResponse
 			{
 				std::vector<FInspectTopicDesc> List;
-				// Note: TopicMutex is already held by ExecuteQueryDirect; iterate Topics directly.
+				// Note: TopicMutex is already held by DispatchQuery; iterate Topics directly.
 				List.reserve(Topics.size());
 				for (const auto& [K, E] : Topics) { List.push_back(E.Desc); }
 				std::sort(List.begin(), List.end(),
@@ -2373,7 +2376,7 @@ private:
 
 		(void)RegisterTopic(
 			FInspectTopicDesc{ "/runtime/overview", "OS/CPU/RSS memory, installed modules, frame counter",
-				EInspectThreadAffinity::AnyThread },
+				EInspectThreadAffinity::MainThread },
 			[this](const FInspectQuery&) -> FInspectResponse
 			{
 				return MakeJsonResponse(BuildRuntimeOverviewJson());
@@ -2430,7 +2433,7 @@ private:
 
 		(void)RegisterTopic(
 			FInspectTopicDesc{ "/render/rhi", "RHI capabilities, live resource ledger, deferred destroys, validation messages",
-				EInspectThreadAffinity::AnyThread },
+				EInspectThreadAffinity::MainThread },
 			[this](const FInspectQuery&) -> FInspectResponse
 			{
 				return MakeJsonResponse(BuildRhiJson());

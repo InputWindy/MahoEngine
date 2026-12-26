@@ -76,16 +76,10 @@ struct FPipelineCacheEntry
 	FCachedShader FragmentShader;
 	std::vector<FRHIVertexBinding>                         VertexBindings;
 	std::vector<FRHIVertexAttribute>                       VertexAttributes;
-	std::array<ERHIFormat, KMaxRHIColorAttachments>        ColorFormats{};
-	std::uint32_t                                          ColorAttachmentCount       = 0;
+	FRHIRenderTargetLayout                                 Targets{};
 	std::array<ERHIBlendModeType, KMaxRHIColorAttachments> ColorBlendModes{};
-	ERHIFormat                                             DepthFormat                = ERHIFormat::Unknown;
-	std::uint32_t                                          PushConstantBytes          = 0;
-	std::uint32_t                                          UniformBindingCount        = 0;
-	std::uint32_t                                          SampledTextureBindingCount = 0;
-	std::uint32_t                                          StorageBufferBindingCount  = 0;
-	std::uint32_t                                          StorageImageBindingCount   = 0;
-	bool                                                   bUseBindless               = false;
+
+	FShaderLayout Layout{};
 	bool                                                   bDepthTest                 = true;
 	bool                                                   bDepthWrite                = true;
 	ERHICompareOp                                          DepthCompareOp             = ERHICompareOp::Greater;
@@ -100,7 +94,7 @@ struct FPipelineCacheEntry
 	bool                                                   bDepthBias                 = false;
 	float                                                  DepthBiasConstant          = 0.0f;
 	float                                                  DepthBiasSlope             = 0.0f;
-	ERHISampleCount                                        SampleCount                = ERHISampleCount::Count1;
+
 	FRHIPipelineHandle                                     Handle{};
 
 	FPipelineCacheEntry(const FRHIGraphicsPipelineDesc& Desc, FRHIPipelineHandle InHandle)
@@ -108,16 +102,9 @@ struct FPipelineCacheEntry
 		  FragmentShader(Desc.FragmentShader),
 		  VertexBindings(Desc.VertexBindings.begin(), Desc.VertexBindings.end()),
 		  VertexAttributes(Desc.VertexAttributes.begin(), Desc.VertexAttributes.end()),
-		  ColorFormats(Desc.ColorFormats),
-		  ColorAttachmentCount(Desc.ColorAttachmentCount),
+		  Targets(Desc.Targets),
 		  ColorBlendModes(Desc.ColorBlendModes),
-		  DepthFormat(Desc.DepthFormat),
-		  PushConstantBytes(Desc.PushConstantBytes),
-		  UniformBindingCount(Desc.UniformBindingCount),
-		  SampledTextureBindingCount(Desc.SampledTextureBindingCount),
-		  StorageBufferBindingCount(Desc.StorageBufferBindingCount),
-		  StorageImageBindingCount(Desc.StorageImageBindingCount),
-		  bUseBindless(Desc.bUseBindless),
+		  Layout(Desc.Layout),
 		  bDepthTest(Desc.bDepthTest),
 		  bDepthWrite(Desc.bDepthWrite),
 		  DepthCompareOp(Desc.DepthCompareOp),
@@ -132,7 +119,6 @@ struct FPipelineCacheEntry
 		  bDepthBias(Desc.bDepthBias),
 		  DepthBiasConstant(Desc.DepthBiasConstant),
 		  DepthBiasSlope(Desc.DepthBiasSlope),
-		  SampleCount(Desc.SampleCount),
 		  Handle(InHandle)
 	{
 	}
@@ -176,37 +162,32 @@ struct FPipelineCacheEntry
 	return true;
 }
 
-[[nodiscard]] bool SameStencilFace(const FRHIStencilFaceState& A, const FRHIStencilFaceState& B) noexcept
+void MixLayout(const FShaderLayout& Layout, const auto& Mix) noexcept
 {
-	return A.FailOp == B.FailOp && A.PassOp == B.PassOp && A.DepthFailOp == B.DepthFailOp
-		&& A.CompareOp == B.CompareOp && A.CompareMask == B.CompareMask
-		&& A.WriteMask == B.WriteMask && A.Reference == B.Reference;
+	Mix(Layout.PushConstantBytes);
+	Mix(Layout.UniformBindingCount);
+	Mix(Layout.SampledTextureBindingCount);
+	Mix(Layout.StorageBufferBindingCount);
+	Mix(Layout.StorageImageBindingCount);
+	Mix(Layout.bUseBindless ? 1u : 0u);
 }
 
 bool FPipelineCacheEntry::Matches(const FRHIGraphicsPipelineDesc& Desc) const noexcept
 {
-	return ColorAttachmentCount == Desc.ColorAttachmentCount
-		&& ColorFormats == Desc.ColorFormats
+	return Targets == Desc.Targets
 		&& ColorBlendModes == Desc.ColorBlendModes
-		&& DepthFormat == Desc.DepthFormat
-		&& PushConstantBytes == Desc.PushConstantBytes
-		&& UniformBindingCount == Desc.UniformBindingCount
-		&& SampledTextureBindingCount == Desc.SampledTextureBindingCount
-		&& StorageBufferBindingCount == Desc.StorageBufferBindingCount
-		&& StorageImageBindingCount == Desc.StorageImageBindingCount
-		&& bUseBindless == Desc.bUseBindless
+		&& Layout == Desc.Layout
 		&& bDepthTest == Desc.bDepthTest && bDepthWrite == Desc.bDepthWrite
 		&& DepthCompareOp == Desc.DepthCompareOp
 		&& bStencilTest == Desc.bStencilTest
-		&& SameStencilFace(StencilFront, Desc.StencilFront)
-		&& SameStencilFace(StencilBack, Desc.StencilBack)
+		&& StencilFront == Desc.StencilFront
+		&& StencilBack == Desc.StencilBack
 		&& Topology == Desc.Topology && PolygonMode == Desc.PolygonMode
 		&& CullMode == Desc.CullMode
 		&& FrontFace == Desc.FrontFace && bDepthClamp == Desc.bDepthClamp
 		&& bDepthBias == Desc.bDepthBias
 		&& DepthBiasConstant == Desc.DepthBiasConstant
 		&& DepthBiasSlope == Desc.DepthBiasSlope
-		&& SampleCount == Desc.SampleCount
 		&& SameVertexBindings(VertexBindings, Desc.VertexBindings)
 		&& SameVertexAttributes(VertexAttributes, Desc.VertexAttributes)
 		&& VertexShader.Matches(Desc.VertexShader)
@@ -233,7 +214,6 @@ bool FPipelineCacheEntry::Matches(const FRHIGraphicsPipelineDesc& Desc) const no
 		Mix(static_cast<std::uint64_t>(Face.CompareOp));
 		Mix(Face.CompareMask);
 		Mix(Face.WriteMask);
-		Mix(Face.Reference);
 	};
 
 	MixShader(Desc.VertexShader, Mix);
@@ -256,19 +236,14 @@ bool FPipelineCacheEntry::Matches(const FRHIGraphicsPipelineDesc& Desc) const no
 		Mix(static_cast<std::uint64_t>(Attribute.Format));
 		Mix(Attribute.Offset);
 	}
-	Mix(Desc.ColorAttachmentCount);
-	for (std::uint32_t Index = 0; Index < Desc.ColorAttachmentCount; ++Index)
+	Mix(Desc.Targets.ColorAttachmentCount);
+	for (std::uint32_t Index = 0; Index < Desc.Targets.ColorAttachmentCount; ++Index)
 	{
-		Mix(static_cast<std::uint64_t>(Desc.ColorFormats[Index]));
+		Mix(static_cast<std::uint64_t>(Desc.Targets.ColorFormats[Index]));
 		Mix(static_cast<std::uint64_t>(Desc.ColorBlendModes[Index]));
 	}
-	Mix(static_cast<std::uint64_t>(Desc.DepthFormat));
-	Mix(Desc.PushConstantBytes);
-	Mix(Desc.UniformBindingCount);
-	Mix(Desc.SampledTextureBindingCount);
-	Mix(Desc.StorageBufferBindingCount);
-	Mix(Desc.StorageImageBindingCount);
-	Mix(Desc.bUseBindless ? 1u : 0u);
+	Mix(static_cast<std::uint64_t>(Desc.Targets.DepthFormat));
+	MixLayout(Desc.Layout, Mix);
 	Mix(Desc.bDepthTest ? 1u : 0u);
 	Mix(Desc.bDepthWrite ? 1u : 0u);
 	Mix(static_cast<std::uint64_t>(Desc.DepthCompareOp));
@@ -286,29 +261,19 @@ bool FPipelineCacheEntry::Matches(const FRHIGraphicsPipelineDesc& Desc) const no
 	Mix(Desc.bDepthBias ? 1u : 0u);
 	MixFloat(Desc.DepthBiasConstant);
 	MixFloat(Desc.DepthBiasSlope);
-	Mix(static_cast<std::uint64_t>(Desc.SampleCount));
+	Mix(static_cast<std::uint64_t>(Desc.Targets.SampleCount));
 	return Hash;
 }
 
 struct FComputePipelineCacheEntry
 {
 	FCachedShader ComputeShader;
-	std::uint32_t              PushConstantBytes          = 0;
-	std::uint32_t              UniformBindingCount        = 0;
-	std::uint32_t              SampledTextureBindingCount = 0;
-	std::uint32_t              StorageBufferBindingCount  = 0;
-	std::uint32_t              StorageImageBindingCount   = 0;
-	bool                       bUseBindless               = false;
+	FShaderLayout Layout{};
 	FRHIComputePipelineHandle  Handle{};
 
 	FComputePipelineCacheEntry(const FRHIComputePipelineDesc& Desc, FRHIComputePipelineHandle InHandle)
 		: ComputeShader(Desc.ComputeShader),
-		  PushConstantBytes(Desc.PushConstantBytes),
-		  UniformBindingCount(Desc.UniformBindingCount),
-		  SampledTextureBindingCount(Desc.SampledTextureBindingCount),
-		  StorageBufferBindingCount(Desc.StorageBufferBindingCount),
-		  StorageImageBindingCount(Desc.StorageImageBindingCount),
-		  bUseBindless(Desc.bUseBindless),
+		  Layout(Desc.Layout),
 		  Handle(InHandle)
 	{
 	}
@@ -318,12 +283,7 @@ struct FComputePipelineCacheEntry
 
 bool FComputePipelineCacheEntry::Matches(const FRHIComputePipelineDesc& Desc) const noexcept
 {
-	return PushConstantBytes == Desc.PushConstantBytes
-		&& UniformBindingCount == Desc.UniformBindingCount
-		&& SampledTextureBindingCount == Desc.SampledTextureBindingCount
-		&& StorageBufferBindingCount == Desc.StorageBufferBindingCount
-		&& StorageImageBindingCount == Desc.StorageImageBindingCount
-		&& bUseBindless == Desc.bUseBindless
+	return Layout == Desc.Layout
 		&& ComputeShader.Matches(Desc.ComputeShader);
 }
 
@@ -338,12 +298,7 @@ bool FComputePipelineCacheEntry::Matches(const FRHIComputePipelineDesc& Desc) co
 
 	MixShader(Desc.ComputeShader, Mix);
 	Mix(0x9E3779B97F4A7C15ull);
-	Mix(Desc.PushConstantBytes);
-	Mix(Desc.UniformBindingCount);
-	Mix(Desc.SampledTextureBindingCount);
-	Mix(Desc.StorageBufferBindingCount);
-	Mix(Desc.StorageImageBindingCount);
-	Mix(Desc.bUseBindless ? 1u : 0u);
+	MixLayout(Desc.Layout, Mix);
 	return Hash;
 }
 
@@ -608,6 +563,7 @@ bool FRDGModule::Initialize(const FWorkerPool& InPool)
 	RHILease       = std::move(AcquiredRHI);
 	Pool           = &InPool;
 	SlotCount = InSlotCount;
+	BeginPipelineLifetime();
 	bInitialized = true;
 
 	MAHO_RDG_LOG(ELogLevel::Info, "initialized: " << SlotCount << " ring slots");
@@ -910,7 +866,7 @@ FRHIPipelineHandle FRDGModule::GetOrCreateGraphicsPipeline(const FRHIGraphicsPip
 
 	if (!Request.VertexShader.HasValidStorage()
 		|| (!Request.FragmentShader.IsOmitted() && !Request.FragmentShader.HasValidStorage())
-		|| Request.ColorAttachmentCount > KMaxRHIColorAttachments
+		|| !Request.Targets.IsValid()
 		|| Request.DepthCompareOp > ERHICompareOp::Never)
 	{
 		return {};
@@ -919,27 +875,7 @@ FRHIPipelineHandle FRDGModule::GetOrCreateGraphicsPipeline(const FRHIGraphicsPip
 	// Normalize once before hashing, comparison and creation. Never retain caller
 	// storage, and never fold an invalid active state into a valid cached PSO.
 	auto Desc = Request;
-	for (auto I = Desc.ColorAttachmentCount; I < KMaxRHIColorAttachments; ++I)
-	{
-		Desc.ColorFormats[I] = ERHIFormat::Unknown;
-		Desc.ColorBlendModes[I] = ERHIBlendModeType::Opaque;
-	}
-	if (Desc.DepthFormat == ERHIFormat::Unknown)
-	{
-		Desc.bDepthTest = Desc.bDepthWrite = Desc.bDepthBias = false;
-	}
-	if (!Desc.bDepthTest)
-	{
-		Desc.DepthCompareOp = ERHICompareOp::Always;
-	}
-	if (!Desc.bDepthBias)
-	{
-		Desc.DepthBiasConstant = Desc.DepthBiasSlope = 0.0f;
-	}
-	if (!Desc.bStencilTest)
-	{
-		Desc.StencilFront = Desc.StencilBack = {};
-	}
+	Desc.NormalizeInactiveState();
 	return FindOrCreatePipeline(PipelineMutex, PipelineCache, HashPipelineDesc(Desc), Desc,
 		[this](const auto& D) { return RHILease->CreateGraphicsPipeline(D); },
 		[this](auto Handle) { RHILease->DestroyPipeline(Handle); });
@@ -1014,6 +950,8 @@ std::shared_ptr<Detail::IRDGRecording> FRDGModule::OpenGraph(FRDGGraphOptions Op
 		Recordings.emplace_back(Draft);
 		Draft->Slot = static_cast<std::size_t>(LastId % SlotCount);
 		Draft->Data.GraphId = ++LastId;
+		Draft->PipelineOwner = &Pipelines();
+		Draft->PipelineGeneration = PipelineGeneration;
 	}
 	Draft->Data.bActive = true;
 	Draft->Options = Options;

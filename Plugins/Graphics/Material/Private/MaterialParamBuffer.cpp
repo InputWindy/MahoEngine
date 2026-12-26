@@ -6,6 +6,7 @@
 #include "MaterialParamBuffer.h"
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -61,13 +62,10 @@ bool FMaterialParamBuffer::Initialize(IRHI* Rhi, std::size_t FramesInFlight,
 		return false;
 	}
 	Shadow.assign(static_cast<std::size_t>(BufferBytes), std::byte{ 0 });
-	PerSlotDirty.assign(SlotCount, {});
-	for (std::size_t S = 0; S < SlotCount; ++S)
-	{
-		MarkDirtySlot(S, 0, BufferBytes);
-	}
+	PerSlotDirty.assign(SlotCount, FDirtyBlocks(Shadow.size()));
 
 	FreeInstances.clear();
+	FreeInstances.reserve(MaxInstancesValue);
 	NextInstance  = 0;
 	LiveInstances = 0;
 	ParamAllocator.Reset(MaxParamVec4Value);
@@ -78,12 +76,7 @@ bool FMaterialParamBuffer::Initialize(IRHI* Rhi, std::size_t FramesInFlight,
 		Buffers.resize(SlotCount);
 		for (std::size_t S = 0; S < SlotCount; ++S)
 		{
-			FRHIBufferDesc Desc{};
-			Desc.SizeBytes = BufferBytes;
-			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
-			Desc.Memory    = ERHIMemoryUsage::CpuToGpu;
-			Desc.DebugName = "MaterialParamSSBO";
-			Buffers[S]     = Rhi->CreateBuffer(Desc);
+			Buffers[S] = Rhi->CreateBuffer(GetBufferDesc());
 			if (!Buffers[S].IsValid())
 			{
 				Shutdown(Rhi);
@@ -217,6 +210,13 @@ bool FMaterialParamBuffer::RebuildAndGrow(std::uint32_t NewInstances, std::uint3
 		|| (!Buffers.empty() && (Rhi == nullptr || !Rhi->IsInitialized()))) return false;
 
 	std::vector<std::byte> NewShadow(static_cast<std::size_t>(NewTotalBytes), std::byte{ 0 });
+	// Prepare every allocating CPU operation before touching the live ring.
+	FreeInstances.reserve(NewInstances);
+	auto NewParamAllocator = ParamAllocator;
+	auto NewTextureAllocator = TextureAllocator;
+	NewParamAllocator.Grow(NewParamVec4s);
+	NewTextureAllocator.Grow(NewTextureRefs);
+	std::vector<FDirtyBlocks> NewDirty(SlotCount, FDirtyBlocks(NewShadow.size()));
 	if (!Shadow.empty())
 	{
 		const std::size_t OldHeaderBytes  = static_cast<std::size_t>(MaxInstancesValue) * sizeof(FMaterialGpuHeader);
@@ -236,41 +236,29 @@ bool FMaterialParamBuffer::RebuildAndGrow(std::uint32_t NewInstances, std::uint3
 
 	if (Rhi != nullptr && Rhi->IsInitialized() && !Buffers.empty())
 	{
-		std::vector<FRHIBufferHandle> NewBuffers(SlotCount);
-		for (std::size_t S = 0; S < SlotCount; ++S)
+		std::vector<FRHIBufferHandle> NewBuffers;
+		NewBuffers.reserve(SlotCount);
+		try
 		{
-			FRHIBufferDesc Desc{};
+			auto Desc = GetBufferDesc();
 			Desc.SizeBytes = NewTotalBytes;
-			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
-			Desc.Memory    = ERHIMemoryUsage::CpuToGpu;
-			Desc.DebugName = "MaterialParamSSBO.Resized";
-			NewBuffers[S]  = Rhi->CreateBuffer(Desc);
-			if (!NewBuffers[S].IsValid())
+			for (std::size_t S = 0; S < SlotCount; ++S)
 			{
-				for (std::size_t J = 0; J < S; ++J)
+				const auto H = Rhi->CreateBuffer(Desc);
+				if (!H.IsValid())
 				{
-					Rhi->DestroyBuffer(NewBuffers[J]);
+					Rhi->DestroyResources({}, NewBuffers);
+					return false;
 				}
-				return false;
+				NewBuffers.push_back(H);
 			}
+			if (DeferredQueue) DeferredQueue->EnqueueBuffers(Buffers, Rhi->GetCurrentFrameEpoch(), *Rhi);
+			else Rhi->DestroyResources({}, Buffers);
 		}
-
-		// Retire old buffers safely through epoch-gated deferred destroy queue.
-		const std::uint64_t Epoch = Rhi->GetCurrentFrameEpoch();
-		for (FRHIBufferHandle OldBuf : Buffers)
+		catch (...)
 		{
-			if (!OldBuf.IsValid())
-			{
-				continue;
-			}
-			if (DeferredQueue != nullptr)
-			{
-				DeferredQueue->EnqueueBuffer(OldBuf, Epoch, *Rhi);
-			}
-			else
-			{
-				Rhi->DestroyBuffer(OldBuf);
-			}
+			Rhi->DestroyResources({}, NewBuffers);
+			throw;
 		}
 		Buffers = std::move(NewBuffers);
 	}
@@ -284,15 +272,11 @@ bool FMaterialParamBuffer::RebuildAndGrow(std::uint32_t NewInstances, std::uint3
 	TextureOffset       = NewTextureOff;
 	CustomOffset        = NewCustomOff;
 	BufferBytes         = NewTotalBytes;
-	ParamAllocator.Grow(NewParamVec4s);
-	TextureAllocator.Grow(NewTextureRefs);
+	ParamAllocator = std::move(NewParamAllocator);
+	TextureAllocator = std::move(NewTextureAllocator);
 	++ResizeCount;
 
-	for (std::size_t S = 0; S < PerSlotDirty.size(); ++S)
-	{
-		PerSlotDirty[S].clear();
-		MarkDirtySlot(S, 0, BufferBytes);
-	}
+	PerSlotDirty = std::move(NewDirty);
 	return true;
 }
 
@@ -396,8 +380,36 @@ void FMaterialParamBuffer::WriteParams(std::uint32_t ParamVec4Offset, std::span<
 	}
 	const std::uint64_t Offset = ParamOffset + static_cast<std::uint64_t>(ParamVec4Offset) * sizeof(FVec4);
 	const std::uint64_t Bytes  = static_cast<std::uint64_t>(Values.size()) * sizeof(FVec4);
+	if (std::memcmp(Shadow.data() + Offset, Values.data(), static_cast<std::size_t>(Bytes)) == 0) return;
 	std::memcpy(Shadow.data() + Offset, Values.data(), static_cast<std::size_t>(Bytes));
 	MarkDirtyAllSlots(Offset, Bytes);
+}
+
+void FMaterialParamBuffer::WriteComponents(std::uint32_t ParamVec4Offset, std::uint32_t Component,
+	std::span<const float> Values)
+{
+	static_assert(sizeof(FVec4) == sizeof(float) * 4);
+	if (Component >= 4 || ParamVec4Offset >= MaxParamVec4Value || Values.empty()) return;
+	const auto FloatIndex = std::uint64_t{4} * ParamVec4Offset + Component;
+	if (Values.size() > std::uint64_t{4} * MaxParamVec4Value - FloatIndex) return;
+	const auto Offset = ParamOffset + FloatIndex * sizeof(float);
+	if (std::memcmp(Shadow.data() + Offset, Values.data(), Values.size_bytes()) == 0) return;
+	std::memcpy(Shadow.data() + Offset, Values.data(), Values.size_bytes());
+	MarkDirtyAllSlots(Offset, Values.size_bytes());
+}
+
+void FMaterialParamBuffer::WriteBool(std::uint32_t InstanceIndex, std::uint32_t Bit, bool Value)
+{
+	if (InstanceIndex >= MaxInstancesValue || Bit >= KMaterialMaxBoolParams) return;
+	const auto Offset = HeaderOffset + static_cast<std::uint64_t>(InstanceIndex) * sizeof(FMaterialGpuHeader)
+		+ offsetof(FMaterialGpuHeader, BoolBits);
+	std::uint32_t Old;
+	std::memcpy(&Old, Shadow.data() + Offset, sizeof(Old));
+	const auto Mask = std::uint32_t{1} << Bit;
+	const auto Next = Value ? (Old | Mask) : (Old & ~Mask);
+	if (Next == Old) return;
+	std::memcpy(Shadow.data() + Offset, &Next, sizeof(Next));
+	MarkDirtyAllSlots(Offset, sizeof(Next));
 }
 
 void FMaterialParamBuffer::WriteTextureRef(std::uint32_t TextureRefIndex, FMaterialTextureRef Reference)
@@ -407,6 +419,7 @@ void FMaterialParamBuffer::WriteTextureRef(std::uint32_t TextureRefIndex, FMater
 		return;
 	}
 	const std::uint64_t Offset = TextureOffset + static_cast<std::uint64_t>(TextureRefIndex) * sizeof(std::uint32_t);
+	if (std::memcmp(Shadow.data() + Offset, &Reference.Packed, sizeof(Reference.Packed)) == 0) return;
 	std::memcpy(Shadow.data() + Offset, &Reference.Packed, sizeof(Reference.Packed));
 	MarkDirtyAllSlots(Offset, sizeof(Reference.Packed));
 }
@@ -421,82 +434,68 @@ void FMaterialParamBuffer::WriteCustomData(std::uint32_t InstanceIndex, std::spa
 	const std::uint64_t Offset = CustomOffset
 		+ static_cast<std::uint64_t>(InstanceIndex) * KMaterialCustomDataVec4Count * sizeof(FVec4);
 	const std::uint64_t Bytes  = static_cast<std::uint64_t>(Count) * sizeof(FVec4);
+	if (std::memcmp(Shadow.data() + Offset, Values.data(), static_cast<std::size_t>(Bytes)) == 0) return;
 	std::memcpy(Shadow.data() + Offset, Values.data(), static_cast<std::size_t>(Bytes));
 	MarkDirtyAllSlots(Offset, Bytes);
 }
 
 void FMaterialParamBuffer::MarkDirtyAllSlots(std::uint64_t OffsetBytes, std::uint64_t SizeBytes)
 {
-	for (std::size_t S = 0; S < PerSlotDirty.size(); ++S)
+	if (!SizeBytes) return;
+	const auto First = static_cast<std::size_t>(OffsetBytes / BlockBytes);
+	const auto Last = static_cast<std::size_t>((OffsetBytes + SizeBytes - 1) / BlockBytes);
+	for (auto& Dirty : PerSlotDirty)
 	{
-		MarkDirtySlot(S, OffsetBytes, SizeBytes);
+		Dirty.First = std::min(Dirty.First, First / 64);
+		Dirty.End = std::max(Dirty.End, Last / 64 + 1);
+		for (auto Block = First; Block <= Last; ++Block)
+			Dirty.Words[Block / 64] |= std::uint64_t{1} << (Block % 64);
 	}
-}
-
-void FMaterialParamBuffer::MarkDirtySlot(std::size_t Slot, std::uint64_t OffsetBytes, std::uint64_t SizeBytes)
-{
-	if (SizeBytes == 0 || Slot >= PerSlotDirty.size())
-	{
-		return;
-	}
-	auto& Ranges = PerSlotDirty[Slot];
-	const std::uint64_t NewEnd = OffsetBytes + SizeBytes;
-
-	for (FMaterialDirtyRange& Existing : Ranges)
-	{
-		const std::uint64_t ExistingEnd = Existing.OffsetBytes + Existing.SizeBytes;
-		if (OffsetBytes <= ExistingEnd && NewEnd >= Existing.OffsetBytes)
-		{
-			const std::uint64_t MergedStart = std::min(Existing.OffsetBytes, OffsetBytes);
-			const std::uint64_t MergedEnd   = std::max(ExistingEnd, NewEnd);
-			Existing.OffsetBytes            = MergedStart;
-			Existing.SizeBytes              = MergedEnd - MergedStart;
-			return;
-		}
-	}
-	Ranges.push_back(FMaterialDirtyRange{ OffsetBytes, SizeBytes });
 }
 
 bool FMaterialParamBuffer::FlushDirty(IRHI& Rhi, std::size_t Slot)
 {
 	if (Slot >= Buffers.size() || !Buffers[Slot].IsValid() || !HasSlot(Slot)) return false;
-	auto& Ranges = PerSlotDirty[Slot];
-	if (Ranges.empty()) return true;
+	auto& Dirty = PerSlotDirty[Slot];
+	if (!Dirty.End) return true;
 
-	// Sort and coalesce overlapping/adjacent ranges before upload.
-	std::sort(Ranges.begin(), Ranges.end(),
-		[](const FMaterialDirtyRange& A, const FMaterialDirtyRange& B)
-		{
-			return A.OffsetBytes < B.OffsetBytes;
-		});
-
-	std::uint64_t CurStart = Ranges[0].OffsetBytes;
-	std::uint64_t CurEnd   = Ranges[0].OffsetBytes + Ranges[0].SizeBytes;
-
-	const auto Commit = [&](std::uint64_t Start, std::uint64_t End)
+	// One driver call per slot. Clear borrowed spans on every exit, and
+	// replay all dirty blocks if a partial batch or an allocation fails.
+	struct FClearWrites
+	{
+		std::vector<FRHIHostBufferWrite>& Batch;
+		~FClearWrites() { Batch.clear(); }
+	} Guard{Writes};
+	const auto Append = [&](std::uint64_t Start, std::uint64_t End)
 	{
 		if (End > BufferBytes || End <= Start) return false;
-		const std::span<const std::byte> Slice(Shadow.data() + Start, static_cast<std::size_t>(End - Start));
-		return Rhi.WriteHostBuffer(Buffers[Slot], Slice, Start);
+		Writes.push_back({Buffers[Slot], {Shadow.data() + Start, static_cast<std::size_t>(End - Start)}, Start});
+		return true;
 	};
-
-	for (std::size_t I = 1; I < Ranges.size(); ++I)
+	std::uint64_t CurStart = 0, CurEnd = 0;
+	for (auto I = Dirty.First; I < Dirty.End; ++I)
 	{
-		const std::uint64_t NextStart = Ranges[I].OffsetBytes;
-		const std::uint64_t NextEnd   = NextStart + Ranges[I].SizeBytes;
-		if (NextStart <= CurEnd + 64ull)
+		auto Bits = Dirty.Words[I];
+		while (Bits)
 		{
-			CurEnd = std::max(CurEnd, NextEnd);
-		}
-		else
-		{
-			if (!Commit(CurStart, CurEnd)) return false;
-			CurStart = NextStart;
-			CurEnd   = NextEnd;
+			const auto First = std::countr_zero(Bits);
+			const auto End = First + std::countr_one(Bits >> First);
+			const auto Base = static_cast<std::uint64_t>(I) * 64;
+			const auto StartByte = (Base + First) * BlockBytes;
+			if (!CurEnd || StartByte > CurEnd + BlockBytes)
+			{
+				if (CurEnd && !Append(CurStart, CurEnd)) return false;
+				CurStart = StartByte;
+			}
+			CurEnd = std::min(BufferBytes, (Base + End) * BlockBytes);
+			if (End == 64) break;
+			Bits &= UINT64_MAX << End;
 		}
 	}
-	if (!Commit(CurStart, CurEnd)) return false;
-	Ranges.clear();
+	if (!Append(CurStart, CurEnd) || !Rhi.WriteHostBuffers(Writes)) return false;
+	std::fill(Dirty.Words.begin() + Dirty.First, Dirty.Words.begin() + Dirty.End, std::uint64_t{0});
+	Dirty.First = Dirty.Words.size();
+	Dirty.End = 0;
 	return true;
 }
 

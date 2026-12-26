@@ -22,6 +22,8 @@
 #include <Material/IMaterial.h>
 #include <RDG/IRDG.h>
 #include <RHI/IRHI.h>
+#include <Config/IConfig.h>
+#include <optional>
 #include <RenderFramework/IRenderFeature.h>
 #include <RenderFramework/RenderBlackboard.h>
 #include <RenderFramework/RenderTraits.h>
@@ -59,6 +61,9 @@ struct FRenderFrameworkDesc
     FRenderDeviceProfile   DeviceProfile{};
     /// @brief If true, skips `IRHI::Initialize` / `IRHI::ShutdownDevice` when caller already manages a shared device.
     bool                   bBorrowInitializedRHI = false;
+    /// For owned windowed devices. An explicit setting overrides Config.
+    /// Otherwise follow r.VSync when Config is installed, defaulting to on.
+    std::optional<bool>    VSync;
 };
 
 /// @brief Per-frame inputs passed to `TRenderFramework::RenderFrame`.
@@ -222,7 +227,7 @@ public:
             return false;
         }
         LastError.clear();
-        bAsyncFailure = bDeviceFailure = false;
+        bAsyncFailure = bDeviceFailure = bResizeIncomplete = false;
         for (auto& Entry : Features)
         {
             Entry.bEnabled = Entry.bRequestedEnabled;
@@ -327,6 +332,22 @@ private:
             if constexpr (FTraits::bUseWindowSurface)
             {
                 RhiDesc.Surface = std::move(InDesc.Surface);
+                if (!InDesc.VSync.has_value())
+                {
+                    VSyncConfig = GetCVarRegistry(Services);
+                    if (VSyncConfig)
+                    {
+                        VSyncSetting = VSyncConfig->RegisterInt("r.VSync", 1,
+                            "Synchronize presentation to display refresh", ECVarFlags::Shipping);
+                        if (!VSyncSetting)
+                        {
+                            LastError = "Could not register r.VSync";
+                            RollbackInitialize();
+                            return false;
+                        }
+                    }
+                }
+                RhiDesc.bVSync = VSyncSetting ? VSyncSetting->GetInt() != 0 : InDesc.VSync.value_or(true);
             }
             if (!RhiLease->Initialize(std::move(RhiDesc)))
             {
@@ -467,12 +488,17 @@ public:
     [[nodiscard]] bool IsInitialized() const noexcept { return bInitialized; }
 
     /// @brief Explicitly notifies resize (updates swapchain if windowed and triggers `OnResize` on active features).
+    /// Once a resize has begun, a rejected device resize or throwing OnResize
+    /// blocks RenderFrame until NotifyResize succeeds, even at the old extent.
     bool NotifyResize(FRHIExtent2D NewExtent)
     {
         if (!bInitialized || HasDeviceFailure()) return false;
-        if (NewExtent == CurrentExtent) { return true; }
+        if (!bResizeIncomplete && NewExtent == CurrentExtent) return true;
         if (!WaitForSubmissions() || !DrainDevice()) return false;
 
+        // The device or any earlier feature may already have changed size when
+        // a later callback fails. Only a full replay can reopen recording.
+        bResizeIncomplete = true;
         if constexpr (FTraits::bUseWindowSurface)
         {
             if (RhiLease && RhiLease->HasPresentationSurface())
@@ -486,7 +512,6 @@ public:
         }
 
         DispatchResize(NewExtent);
-        CurrentExtent = NewExtent;
         return true;
     }
 
@@ -505,7 +530,7 @@ public:
             LastError = "TRenderFramework::RenderFrame called while uninitialized";
             return {};
         }
-        if (HasDeviceFailure()) return {};
+        if (HasDeviceFailure() || bResizeIncomplete) return {};
         if (Tasks.Frame() == 0)
         {
             LastError = "RenderFrame requires an advanced task frame";
@@ -513,6 +538,7 @@ public:
         }
 
         // 1. Resolve active frame extent & dispatch resize callbacks when changed.
+        if (VSyncSetting) RhiLease->SetVSync(VSyncSetting->GetInt() != 0);
         FRHIExtent2D EffectiveExtent = Params.TargetExtent;
         if (EffectiveExtent.Width == 0u || EffectiveExtent.Height == 0u)
         {
@@ -533,7 +559,6 @@ public:
         {
             if (!WaitForSubmissions() || !DrainDevice()) return {};
             DispatchResize(EffectiveExtent);
-            CurrentExtent = EffectiveExtent;
         }
 
         // 2. Declaration selects a logical slot. Earlier recordings may still be using its resources.
@@ -643,13 +668,21 @@ public:
         LastCompileStats = RdgLease->GetLastCompileStats();
         if (ResolvedCaps.bUseGpuTimingsActive)
         {
-            (void)RdgLease->GetLastGraphGpuTimings(LastGpuTimings);
+            // An optional diagnostic must never lose a scheduled submission
+            // handle, including on allocation failure.
+            try
+            {
+                if (!RdgLease->GetLastGraphGpuTimings(LastGpuTimings)) LastGpuTimings.clear();
+            }
+            catch (...) { LastGpuTimings.clear(); }
         }
 
         if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)
         {
             if constexpr (requires { FTraits::OnAfterScheduleInline(FrameCtx, LastCompileStats); })
             {
+                static_assert(noexcept(FTraits::OnAfterScheduleInline(FrameCtx, LastCompileStats)),
+                    "Post-schedule hooks must be noexcept: the graph is already scheduled");
                 FTraits::OnAfterScheduleInline(FrameCtx, LastCompileStats);
             }
         }
@@ -658,8 +691,14 @@ public:
 
     // ── Direct Typed Accessors ────────────────────────────────────────────────────────────────────
 
-    [[nodiscard]] IRHI* GetRHI() noexcept { return LeasePtr(RhiLease); }
-    [[nodiscard]] const IRHI* GetRHI() const noexcept { return LeasePtr(RhiLease); }
+    [[nodiscard]] IRHIResources* GetRHI() noexcept
+    {
+        return RhiLease ? &RhiLease->ResourceAccess() : nullptr;
+    }
+    [[nodiscard]] const IRHIResources* GetRHI() const noexcept
+    {
+        return RhiLease ? &RhiLease->ResourceAccess() : nullptr;
+    }
 
     [[nodiscard]] IRDGService* GetRDG() noexcept { return LeasePtr(RdgLease); }
     [[nodiscard]] const IRDGService* GetRDG() const noexcept { return LeasePtr(RdgLease); }
@@ -695,6 +734,7 @@ public:
     [[nodiscard]] std::string_view GetLastError() const noexcept
     {
         if (bDeviceFailure) return "GPU device fault or idle wait failed";
+        if (bResizeIncomplete) return "Incomplete resize. Call NotifyResize to resynchronize all features";
         if (bAsyncFailure) return "RDG submission failed";
         return LastError;
     }
@@ -799,6 +839,7 @@ private:
 
     void DispatchResize(FRHIExtent2D NewExtent)
     {
+        bResizeIncomplete = true;
         FRenderContext Ctx = BuildContext();
         Ctx.CurrentExtent = NewExtent;
         for (const FFeatureEntry& Entry : Features)
@@ -808,6 +849,8 @@ private:
                 Entry.Feature->OnResize(Ctx, NewExtent);
             }
         }
+        CurrentExtent = NewExtent;
+        bResizeIncomplete = false;
     }
 
     bool HasDeviceFailure() noexcept
@@ -879,6 +922,8 @@ private:
         }
         bOwnsRHIDeviceLifetime = false;
         RhiLease.Reset();
+        VSyncSetting = nullptr;
+        VSyncConfig.Reset();
 
         if constexpr (FTraits::bUseShaderCompiler)
         {
@@ -889,8 +934,8 @@ private:
     [[nodiscard]] FRenderContext BuildContext() const noexcept
     {
         FRenderContext Ctx{};
-        Ctx.RHI            = LeasePtr(RhiLease);
-        Ctx.RDG            = LeasePtr(RdgLease);
+        Ctx.RHI            = RhiLease ? &RhiLease->ResourceAccess() : nullptr;
+        Ctx.RDG            = RdgLease ? &RdgLease->Targets() : nullptr;
         Ctx.Material       = const_cast<IMaterialService*>(GetMaterial());
         Ctx.ShaderCompiler = const_cast<IShaderCompiler*>(GetShaderCompiler());
         Ctx.Caps           = &ResolvedCaps;
@@ -912,10 +957,13 @@ private:
     std::string                  LastError;
     bool                         bAsyncFailure = false;
     bool                         bDeviceFailure = false;
+    bool                         bResizeIncomplete = false;
     std::vector<IRenderFeature*> Attached;
 
     // Leases held in strict dependency order; released in reverse order inside TeardownServices().
     TServiceLease<IShaderCompiler>  ShaderCompilerLease;
+    TServiceLease<ICVarRegistry>    VSyncConfig;
+    IConsoleVariable*               VSyncSetting = nullptr;
     TServiceLease<IRHI>             RhiLease;
     TServiceLease<IRDGService>      RdgLease;
     TServiceLease<IMaterialService> MaterialLease;

@@ -1003,7 +1003,7 @@ struct FGraphStress
 		Desc.Usage = ERHIBufferUsage::TransferSrc;
 		Desc.Memory = ERHIMemoryUsage::CpuToGpu;
 		Desc.DebugName = "Initialized";
-		const auto Blocking = Rhi.GetBlockingUploadCount();
+		const auto Blocking = Rhi.GetCounters().BlockingUploads;
 
 		for (const auto Kind : {ERHIMemoryUsage::GpuOnly, ERHIMemoryUsage::GpuToCpu, ERHIMemoryUsage::CpuToGpu})
 		{
@@ -1085,7 +1085,7 @@ struct FGraphStress
 			if (Round >= Warm) CheckHotGraph(S.Stats, Count, false);
 		}
 		CheckHotPool("cpu-write", Baseline, DrainPool(), Rounds - Warm, Count, false);
-		const auto Uploads = Rhi.GetBlockingUploadCount() - Blocking;
+		const auto Uploads = Rhi.GetCounters().BlockingUploads - Blocking;
 		Check(Uploads == 0 && Allocations() - Before == Rounds * Count, "unexpected blocking upload or allocation");
 		std::vector<std::uint32_t> Actual(WordCount);
 		Require(Rhi.ReadbackBuffer(Dest.Handle, std::as_writable_bytes(std::span(Actual))), "prefix readback");
@@ -1837,8 +1837,8 @@ struct FGraphStress
 							const auto Word = static_cast<unsigned>(I) * Commands + N;
 							List->FillBuffer(Dst, Word * 4, 4, Seed + Word);
 						}
-						List->End();
-						if (List->IsExecutable()) Handles[I] = List->GetHandle();
+						const auto ListResult = List->End();
+						if (ListResult.Executable) Handles[I] = ListResult.Handle;
 					}
 				};
 				const auto Start = FClock::now();
@@ -1922,7 +1922,7 @@ class FRDGGraphStressApp final : public FEngineBase
 		Desc.FramesInFlight = 2;
 		Desc.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
 		if (!Rhi->Initialize(std::move(Desc))) return 1;
-		if (!Rhi->IsHeadless() || !Rdg->Initialize(WorkerPool()))
+		if (Rhi->GetSwapchainInfo().Surface != ERHISurfaceStatus::Unsupported || !Rdg->Initialize(WorkerPool()))
 		{
 			Rhi->ShutdownDevice();
 			return 1;
@@ -1937,7 +1937,7 @@ class FRDGGraphStressApp final : public FEngineBase
 		Stress.Check(Rdg->WaitForSubmissions(), "final drain");
 		Stress.Check(Rhi->WaitIdle(), "GPU completion");
 		Rdg->Shutdown();
-		auto Validation = Rhi->GetValidationErrorCount();
+		auto Validation = Rhi->GetCounters().ValidationErrors;
 		Stress.Check(Validation == 0, "Vulkan validation");
 		Rhi->ShutdownDevice();
 
@@ -1981,7 +1981,7 @@ class FRDGGraphStressApp final : public FEngineBase
 			std::printf("Recording comparison failed: %s\n", E.what());
 			++Stress.Failures;
 		}
-		Validation += Rhi->GetValidationErrorCount();
+		Validation += Rhi->GetCounters().ValidationErrors;
 		Stress.Check(Validation == 0, "ring validation");
 		Rhi->ShutdownDevice();
 		std::printf("RDG summary failures=%d validation=%llu\n", Stress.Failures,

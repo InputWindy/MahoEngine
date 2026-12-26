@@ -15,7 +15,9 @@
 #include <Material/MaterialParamLayout.h>
 #include <Material/MaterialShaderABI.h>
 #include <Material/MaterialTypes.h>
+#include <RDG/PassParameters.h>
 #include <RDG/VertexFactory.h>
+#include <ShaderCompiler/GlslParameters.h>
 #include <ShaderCompiler/IShaderCompiler.h>
 
 #include <cstdint>
@@ -48,7 +50,7 @@ struct FMaterialEmitContext
 
 	/// @brief `#version 460` + optional bindless extension header.
 	std::string VersionHeaderGlsl;
-	/// @brief Unified `MaterialParamSSBO` (`set = 0, binding = 12`) + `MahoParamComp` / `MahoTexRef` /
+	/// @brief Generated typed pass declarations, unified `MaterialParamSSBO` + `MahoParamComp` / `MahoTexRef` /
 	///        `MahoCustomData` / `MahoBoolParam` / `MahoSampleTexture` helpers + `PARAM_<Name>` macros.
 	std::string ParameterAbiGlsl;
 	/// @brief `STATIC_<Name>` `#define` lines from resolved `StaticSwitch` values.
@@ -130,18 +132,23 @@ public:
 
 // ── Axis 3: Pass Template ───────────────────────────────────────────────────────────────────
 
+/// Material texture classes. Bindless replaces the ordinary 2D texture range.
+struct FMaterialTextureSlots
+{
+	std::uint32_t Texture2D = 4;
+	bool Cube = false;
+	bool Array2D = false;
+};
+
 /// @brief Binding counts and logical material slots for one pass template.
 struct FMaterialPassBindingLayout
 {
-	std::uint32_t PushConstantBytes          = 0;
-	std::uint32_t UniformBindingCount        = 1;
-	std::uint32_t SampledTextureBindingCount = 4;
-	std::uint32_t StorageBufferBindingCount  = 1;
-	std::uint32_t StorageImageBindingCount   = 0;
+	// A template owns its layout. Target attachments do not override a compiled shader's ABI.
+	FShaderLayout Layout{.UniformBindingCount = 1, .SampledTextureBindingCount = 4, .StorageBufferBindingCount = 1};
 
 	// ── Configurable Material ABI slot placement ──
 
-	/// @brief Logical UBO slot (`0..3`) for the default `FMahoMaterialGlobals` UBO (ignored if template
+	/// @brief Logical UBO slot (KMaterialInvalidSlot requires a custom definition, otherwise `0..3`) for the default `FMahoMaterialGlobals` UBO (ignored if template
 	///        defines `MAHO_MATERIAL_GLOBALS_DEFINED` and supplies its own `MahoGetMaterialGlobals()`).
 	std::uint32_t MaterialGlobalsUboSlot     = 0;
 	/// @brief Logical SSBO slot (`0..7`) for `MaterialParamSSBO`.
@@ -153,6 +160,100 @@ struct FMaterialPassBindingLayout
 	std::uint32_t MaterialCubeTextureSlot    = KMaterialInvalidSlot;
 	/// @brief Optional sampled texture slot (`0..7`, or `KMaterialInvalidSlot` if unused) for `sampler2DArray` helper.
 	std::uint32_t MaterialArray2DTextureSlot = KMaterialInvalidSlot;
+
+	/// Pass parameters occupy the first slots of each class, followed by
+	/// material globals, parameter table and textures. This layout stays fixed
+	/// across shader variants, even when optimization removes a declaration.
+	/// The result owns all metadata needed after the template callback.
+	template<class P>
+	[[nodiscard]] static FMaterialPassBindingLayout FromParameters(bool bBindless,
+		FMaterialTextureSlots Textures = {}) noexcept try
+	{
+		FMaterialPassBindingLayout Out;
+		const auto Fields = GetShaderFields<P>();
+		for (const auto& Field : Fields)
+		{
+			if (Field.Name.starts_with("uMaho") || Field.Name.starts_with("Maho")
+				|| Field.Name.starts_with("PARAM_") || Field.Name.starts_with("STATIC_"))
+			{
+				Out.Error = "reserved material shader name: " + std::string(Field.Name);
+				return Out;
+			}
+		}
+		if (!GlslParameters::Emit(Fields, GlslParameters::ESlots::Fixed, Out.Parameters,
+			Out.FieldBindings, Out.Declarations, Out.Error)) return Out;
+
+		Out.Layout = Out.Parameters;
+		auto& Total = Out.Layout;
+		Total.bUseBindless = bBindless;
+		Out.MaterialGlobalsUboSlot = Total.UniformBindingCount++;
+		Out.MaterialParamSsboSlot = Total.StorageBufferBindingCount++;
+		Out.MaterialTextureBaseSlot = Total.SampledTextureBindingCount;
+		Out.MaterialTextureSlotCount = bBindless ? 0u : Textures.Texture2D;
+		if (Out.MaterialTextureSlotCount > KMaxSampledTextureBindings)
+		{
+			Out.Error = "too many material textures";
+			return Out;
+		}
+		Total.SampledTextureBindingCount += Out.MaterialTextureSlotCount;
+		if (Textures.Cube) Out.MaterialCubeTextureSlot = Total.SampledTextureBindingCount++;
+		if (Textures.Array2D) Out.MaterialArray2DTextureSlot = Total.SampledTextureBindingCount++;
+		if (!Out.IsValid(bBindless)) Out.Error = "pass and material resources exceed the shared shader layout";
+		return Out;
+	}
+
+	catch (...)
+	{
+		// Template callbacks cannot propagate allocation errors through the
+		// module boundary. Return an invalid layout without allocating a message.
+		FMaterialPassBindingLayout Failed;
+		Failed.MaterialParamSsboSlot = KMaterialInvalidSlot;
+		return Failed;
+	}
+
+	/// In GetShaderFields<P>() order. Views are borrowed from this layout.
+	[[nodiscard]] std::span<const FShaderBinding> GetParameterBindings() const noexcept { return FieldBindings; }
+	[[nodiscard]] std::string_view GetDeclarations() const noexcept { return Declarations; }
+	[[nodiscard]] std::string_view GetError() const noexcept { return Error; }
+
+	/// Do not silently move or clamp a template's resource bindings. If a
+	/// permutation uses bindless 2D textures its ordinary 2D range is ignored.
+	[[nodiscard]] constexpr bool IsValid(bool bBindless) const noexcept
+	{
+		if (!Error.empty() || Layout.bUseBindless != bBindless || (Layout.PushConstantBytes % 4u) != 0u
+			|| Layout.PushConstantBytes < Parameters.PushConstantBytes
+			|| Layout.UniformBindingCount < Parameters.UniformBindingCount
+			|| Layout.StorageImageBindingCount < Parameters.StorageImageBindingCount
+			|| Layout.SampledTextureBindingCount < Parameters.SampledTextureBindingCount
+			|| MaterialGlobalsUboSlot < Parameters.UniformBindingCount
+			|| MaterialParamSsboSlot < Parameters.StorageBufferBindingCount
+			|| MaterialCubeTextureSlot < Parameters.SampledTextureBindingCount
+			|| MaterialArray2DTextureSlot < Parameters.SampledTextureBindingCount
+			|| Layout.UniformBindingCount > KMaxUniformBindings
+			|| Layout.SampledTextureBindingCount > KMaxSampledTextureBindings
+			|| Layout.StorageBufferBindingCount > KMaxStorageBufferBindings
+			|| Layout.StorageImageBindingCount > KMaxStorageImageBindings
+			|| (MaterialGlobalsUboSlot != KMaterialInvalidSlot && MaterialGlobalsUboSlot >= Layout.UniformBindingCount)
+			|| MaterialParamSsboSlot >= Layout.StorageBufferBindingCount) return false;
+
+		const auto Count = Layout.SampledTextureBindingCount;
+		const auto Size = bBindless ? 0u : MaterialTextureSlotCount;
+		if (Size && (MaterialTextureBaseSlot < Parameters.SampledTextureBindingCount
+			|| MaterialTextureBaseSlot >= Count || Size > Count - MaterialTextureBaseSlot)) return false;
+		const auto FreeSlot = [&](std::uint32_t I)
+		{
+			return I == KMaterialInvalidSlot || (I < Count
+				&& (I < MaterialTextureBaseSlot || I - MaterialTextureBaseSlot >= Size));
+		};
+		return FreeSlot(MaterialCubeTextureSlot) && FreeSlot(MaterialArray2DTextureSlot)
+			&& (MaterialCubeTextureSlot == KMaterialInvalidSlot || MaterialArray2DTextureSlot != MaterialCubeTextureSlot);
+	}
+
+private:
+	FShaderLayout Parameters{};
+	std::vector<FShaderBinding> FieldBindings;
+	std::string Declarations;
+	std::string Error;
 };
 
 /// @brief Extensible rendering pass template registered by upper rendering pipelines.
@@ -177,7 +278,8 @@ public:
 		const FMaterialAsset& Master,
 		const FMaterialStaticAnalysisResult& Analysis) const = 0;
 
-	/// @brief Returns resource binding counts & push-constant size for this pass.
+	/// @brief Returns the complete layout for this permutation. Layout.bUseBindless must
+	/// match bBindless. Custom auxiliary bindings occupy slots outside the material ranges.
 	[[nodiscard]] virtual FMaterialPassBindingLayout GetBindingLayout(
 		const FMaterialAsset& Master, bool bBindless) const noexcept = 0;
 
@@ -185,10 +287,11 @@ public:
 	[[nodiscard]] virtual bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
 		std::string& OutSource, std::string& OutError) const = 0;
 
-	/// @brief Optionally customizes the graphics PSO descriptor after the mechanism fills standard fields.
+	/// @brief Optionally customizes fixed-function state. The requested TargetDesc.Targets,
+	/// shader bindings and bytecode are applied after this callback.
 	virtual void CustomizeGraphicsPipelineDesc(const FMaterialAsset& Master,
 		const FMaterialPipelineTargetDesc& TargetDesc,
-		FRHIGraphicsPipelineDesc& InOutDesc) const noexcept
+		FRHIGraphicsPipelineState& InOutDesc) const noexcept
 	{
 		(void)Master;
 		(void)TargetDesc;
