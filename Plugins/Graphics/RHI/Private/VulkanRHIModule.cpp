@@ -235,7 +235,7 @@ public:
 	FRHIMemoryRequirements GetTextureMemoryRequirements(const FRHITextureDesc& Desc) override;
 	FRHIMemoryRequirements GetBufferMemoryRequirements(const FRHIBufferDesc& Desc) override;
 	FRHIAliasingHeapHandle CreateAliasingHeap(const FRHIMemoryRequirements& Requirements) override;
-	void                   DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) override;
+	void                   DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) noexcept override;
 	bool CreateAliasedResources(FRHIAliasingHeapHandle Heap, std::span<FRHITexturePlacement> Textures,
 		std::span<FRHIBufferPlacement> Buffers) override;
 	void DestroyResources(std::span<const FRHITextureHandle> Textures,
@@ -1665,13 +1665,21 @@ FRHIAliasingHeapHandle FVulkanRHIModule::CreateAliasingHeap(const FRHIMemoryRequ
 	return InvokeLive([this, Requirements]() { return Resources.CreateAliasingHeap(Requirements); });
 }
 
-void FVulkanRHIModule::DestroyAliasingHeap(FRHIAliasingHeapHandle Heap)
+void FVulkanRHIModule::DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) noexcept
 {
 	if (!Heap.IsValid() || !bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
 	{
 		return;
 	}
-	InvokeLive([this, Heap]() { (void)Resources.DestroyAliasingHeap(Heap); });
+	try
+	{
+		InvokeLive([this, Heap]() { (void)Resources.DestroyAliasingHeap(Heap); });
+	}
+	catch (...)
+	{
+		// Keep ownership in the device tables if the server cannot accept retirement.
+		if (IsAcceptingCalls()) (void)Context.CheckExecution(VK_ERROR_UNKNOWN);
+	}
 }
 
 bool FVulkanRHIModule::CreateAliasedResources(FRHIAliasingHeapHandle Heap,

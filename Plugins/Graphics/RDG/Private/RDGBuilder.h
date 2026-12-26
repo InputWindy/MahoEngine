@@ -13,7 +13,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <mutex>
+#include <tuple>
 #include <span>
 #include <string>
 #include <string_view>
@@ -175,26 +177,87 @@ struct FRDGPassNode
 	bool                                            bAlive     = false;
 };
 
+inline auto ResourceKey(const FRHITextureDesc& Desc) noexcept
+{
+	return std::tuple{Desc.Width, Desc.Height, Desc.Depth, Desc.ArrayLayers, Desc.MipLevels,
+		Desc.Format, Desc.Usage, Desc.Dimension, Desc.SampleCount};
+}
+
+inline auto ResourceKey(const FRHIBufferDesc& Desc) noexcept
+{
+	return std::tuple{Desc.SizeBytes, Desc.Usage, Desc.Memory};
+}
+
+using FTextureKey = decltype(ResourceKey(FRHITextureDesc{}));
+using FBufferKey = decltype(ResourceKey(FRHIBufferDesc{}));
+
+struct FRDGPlacementRequirement
+{
+	FRHIMemoryRequirements Memory{};
+	std::uint64_t LastUsed = 0;
+};
+
+// A bucket belongs to one physical heap generation (or the standalone pool).
+// Distinct graph nodes at the same offset still need distinct physical objects.
+template<class THandle>
+struct TRDGObjectBucket
+{
+	struct FEntry
+	{
+		THandle Handle{};
+		std::uint64_t LastUsed = 0;
+	};
+	std::vector<FEntry> Items;
+	std::size_t Used = 0;
+
+	FEntry& Take(std::uint64_t Order)
+	{
+		if (Used == Items.size()) Items.emplace_back();
+		auto& Entry = Items[Used++];
+		Entry.LastUsed = Order;
+		return Entry;
+	}
+};
+
+struct FRDGObjectPool
+{
+	std::map<std::pair<std::uint64_t, FTextureKey>, TRDGObjectBucket<FRHITextureHandle>> Textures;
+	std::map<std::pair<std::uint64_t, FBufferKey>, TRDGObjectBucket<FRHIBufferHandle>> Buffers;
+};
+
 struct FRDGAliasingHeapSlot
 {
 	FRHIAliasingHeapHandle Handle{};
 	FRHIMemoryRequirements Capacity{};
+	std::uint64_t LastUsed = 0;
+	FRDGObjectPool Objects;
 };
 
-struct FRDGPooledTexture
+struct FAliasItem
 {
-	FRHITextureHandle Handle{};
-	FRHITextureDesc   Desc{};
-	std::uint64_t     LastUsedGraph = 0;
-	bool              bInUse        = false;
+	bool bIsBuffer;
+	std::uint32_t Index;
+	std::uint32_t FirstPass;
+	std::uint32_t LastPass;
+	std::uint32_t QueueMask;
+	FRHIMemoryRequirements Required;
+	std::uint64_t Offset = 0;
+	bool bOverlappedPrior = false;
+
+	// Only placement inputs are compared. Object lookup always checks the full descriptor.
+	bool SamePlacementInput(const FAliasItem& Other) const noexcept
+	{
+		return bIsBuffer == Other.bIsBuffer && Index == Other.Index && FirstPass == Other.FirstPass
+			&& LastPass == Other.LastPass && QueueMask == Other.QueueMask
+			&& Required.SizeBytes == Other.Required.SizeBytes && Required.Alignment == Other.Required.Alignment
+			&& Required.HeapClass == Other.Required.HeapClass;
+	}
 };
 
-struct FRDGPooledBuffer
+struct FHeapPlan
 {
-	FRHIBufferHandle Handle{};
-	FRHIBufferDesc   Desc{};
-	std::uint64_t    LastUsedGraph = 0;
-	bool             bInUse        = false;
+	FRHIMemoryRequirements Required;
+	std::vector<std::size_t> ByOffset;
 };
 
 struct FRDGBufferUpload
@@ -251,14 +314,11 @@ struct FRDGGraphData
 
 struct FRDGSlotState : FRDGGraphData
 {
-	// Resources created specifically for the current compiled graph (destroyed next time this slot runs).
-	std::vector<FRHITextureHandle>   AliasedTextures;
-	std::vector<FRHIBufferHandle>    AliasedBuffers;
+	// Pool ownership never crosses render slots. The plan retains no device handles.
 	std::vector<FRDGAliasingHeapSlot> AliasingHeaps;
-
-	// Fallback non-aliased transient pools (used for host-visible buffers or when aliasing isn't applicable).
-	std::vector<FRDGPooledTexture>   PooledTextures;
-	std::vector<FRDGPooledBuffer>    PooledBuffers;
+	FRDGObjectPool Standalone;
+	std::vector<FAliasItem> Layout;
+	std::vector<FHeapPlan> Plans;
 
 	// Compiled execution outputs (populated during `CompileAndDispatch` and read by `RDG.SubmitGraph`).
 	std::vector<FRHICommandListHandle> ExecutedCommandHandles;
@@ -430,10 +490,11 @@ public:
 
 	// ── Internal accessors ─────────────────────────────────────────────────────────────────
 
-	[[nodiscard]] std::size_t      GetTransientCreateCount() const noexcept { return TransientCreates; }
-	[[nodiscard]] std::size_t      GetTransientReuseCount() const noexcept { return TransientReuses; }
-	[[nodiscard]] std::size_t      GetTransientBufferCreateCount() const noexcept { return TransientBufferCreates; }
-	[[nodiscard]] std::size_t      GetTransientBufferReuseCount() const noexcept { return TransientBufferReuses; }
+	[[nodiscard]] FRDGTransientStats GetTransientStats() const noexcept
+	{
+		const std::lock_guard Lock(SnapshotMutex);
+		return Totals;
+	}
 	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept
 	{
 		const std::lock_guard Lock(SnapshotMutex);
@@ -447,7 +508,11 @@ public:
 	void CollectGpuTimings(std::size_t Slot, std::uint64_t Source, std::vector<FRDGPassGpuTiming>& OutTimings);
 
 private:
-	void ReleaseAliasedResources(FRDGSlotState& State);
+	void RetireObjects(FRDGObjectPool& PoolToTrim, std::uint64_t Order, bool All);
+	void PreparePools(FRDGSlotState& State, std::uint64_t Order, bool All);
+	void PublishTransientStats() noexcept;
+	std::map<FTextureKey, FRDGPlacementRequirement> TextureRequirements;
+	std::map<FBufferKey, FRDGPlacementRequirement> BufferRequirements;
 	std::unordered_map<std::uint32_t, FRDGResourceHistory> TextureHistory;
 	std::unordered_map<std::uint32_t, FRDGResourceHistory> BufferHistory;
 	void ImportHistory(FRDGSlotState& State);
@@ -455,6 +520,7 @@ private:
 	void BuildDependenciesAndCull(FRDGSlotState& State, std::vector<std::uint32_t>& OutAlivePasses);
 	bool AllocateTransientResources(FRDGSlotState& State, std::span<const std::uint32_t> AlivePasses,
 		FRDGCompileStats& OutStats);
+	bool BindPlacedResources(FRDGSlotState& State, FRDGCompileStats& Stats);
 	void DeriveBarriersAndBatches(FRDGSlotState& State, std::span<const std::uint32_t> AlivePasses,
 		FRDGCompileStats& OutStats);
 
@@ -465,10 +531,8 @@ private:
 	const FWorkerPool*      Pool                   = nullptr;
 	FTaskSystem*            TaskSystem             = nullptr;
 	std::size_t             ActiveSlot             = 0;
-	std::size_t             TransientCreates       = 0;
-	std::size_t             TransientReuses        = 0;
-	std::size_t             TransientBufferCreates = 0;
-	std::size_t             TransientBufferReuses  = 0;
+	FRDGTransientStats Activity{};
+	FRDGTransientStats Totals{};
 	mutable std::mutex      SnapshotMutex;
 	struct FInspectAccess
 	{

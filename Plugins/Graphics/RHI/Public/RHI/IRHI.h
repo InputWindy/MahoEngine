@@ -888,6 +888,19 @@ struct FRHIResourceInspectStats
 	std::size_t   DeferredDestroyPending    = 0;
 	std::size_t   DeferredDestroyQuarantine = 0;
 	std::size_t   BindlessOccupiedCount     = 0;
+
+	/// Cumulative for this device, reset on initialization. Creates count successful
+	/// publication of owned resources, including placed children later rolled back
+	/// by a batch. Destroys count actual backend releases, including deferred ones.
+	/// Borrowed swapchain images, private staging and placement probes are excluded.
+	std::uint64_t BufferCreates   = 0;
+	std::uint64_t BufferDestroys  = 0;
+	std::uint64_t TextureCreates  = 0;
+	std::uint64_t TextureDestroys = 0;
+	std::uint64_t HeapCreates     = 0;
+	std::uint64_t HeapDestroys    = 0;
+	/// Temporary buffer/image objects actually created to query placement requirements.
+	std::uint64_t PlacementProbes = 0;
 };
 
 struct FRHIValidationMessage
@@ -1045,7 +1058,8 @@ public:
 	[[nodiscard]] virtual std::uint64_t           GetBlockingUploadCount() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t           GetReadbackCount() const noexcept = 0;
 
-	/// @brief Returns live resource counts, estimated GPU bytes, and deferred-destroy queue depth.
+	/// Thread-safe sampling without a GPU wait. Fields can advance independently
+	/// under concurrent allocation and retirement. Compare deltas at stable boundaries.
 	virtual void GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const
 	{
 		OutStats = FRHIResourceInspectStats{};
@@ -1106,7 +1120,7 @@ public:
 	/// alignment and fit within the heap. The caller orders overlapping uses.
 	[[nodiscard]] virtual FRHIAliasingHeapHandle CreateAliasingHeap(
 		const FRHIMemoryRequirements& Requirements) = 0;
-	virtual void                                 DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) = 0;
+	virtual void                                 DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) noexcept = 0;
 	/// Synchronous placement in one heap. All output handles must be {} on entry.
 	/// A nonempty output rejects the entire request without modifying any entry.
 	/// On failure all resources created by this call are retired and outputs reset.

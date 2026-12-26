@@ -270,6 +270,13 @@ void FVulkanResourceManager::Initialize(FVulkanContext& InContext, std::size_t F
 	Device          = InContext.GetDevice();
 	Allocator       = InContext.GetAllocator();
 	++PlacementGeneration;
+	BufferCreates.store(0, std::memory_order_relaxed);
+	BufferDestroys.store(0, std::memory_order_relaxed);
+	TextureCreates.store(0, std::memory_order_relaxed);
+	TextureDestroys.store(0, std::memory_order_relaxed);
+	HeapCreates.store(0, std::memory_order_relaxed);
+	HeapDestroys.store(0, std::memory_order_relaxed);
+	PlacementProbes.store(0, std::memory_order_relaxed);
 	VkPhysicalDeviceMemoryProperties Memory{};
 	vkGetPhysicalDeviceMemoryProperties(Context->GetPhysicalDevice(), &Memory);
 	LocalMemoryTypes = 0;
@@ -1427,6 +1434,7 @@ FRHIMemoryRequirements FVulkanResourceManager::GetTextureMemoryRequirements(cons
 	{
 		return Out;
 	}
+	PlacementProbes.fetch_add(1, std::memory_order_relaxed);
 	Out = QueryPlacement(VK_NULL_HANDLE, Probe);
 	vkDestroyImage(Device, Probe, nullptr);
 	if (HasFlag(Desc.Usage, ERHITextureUsage::Transient)) Out.HeapClass = ERHIHeapClass::Standalone;
@@ -1465,6 +1473,7 @@ FRHIMemoryRequirements FVulkanResourceManager::GetBufferMemoryRequirements(const
 	{
 		return Out;
 	}
+	PlacementProbes.fetch_add(1, std::memory_order_relaxed);
 	Out = QueryPlacement(Probe, VK_NULL_HANDLE);
 	vkDestroyBuffer(Device, Probe, nullptr);
 	if (Desc.Memory != ERHIMemoryUsage::GpuOnly) Out.HeapClass = ERHIHeapClass::Standalone;
@@ -3006,7 +3015,7 @@ void FVulkanResourceManager::PushDeferred(FDeferredDelete&& Entry)
 	Pending.push_back(std::move(Entry));
 }
 
-void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
+void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry, bool bPublished)
 {
 	if (Device == VK_NULL_HANDLE)
 	{
@@ -3026,6 +3035,7 @@ void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
 			{
 				vmaDestroyBuffer(Allocator, Entry.Buffer.Buffer, Entry.Buffer.Allocation);
 			}
+			if (bPublished) BufferDestroys.fetch_add(1, std::memory_order_release);
 		}
 		break;
 
@@ -3073,6 +3083,7 @@ void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
 			{
 				vmaDestroyImage(Allocator, Entry.Texture.Image, Entry.Texture.Allocation);
 			}
+			if (bPublished) TextureDestroys.fetch_add(1, std::memory_order_release);
 		}
 		break;
 
@@ -3080,6 +3091,7 @@ void FVulkanResourceManager::ReleaseDeferred(FDeferredDelete& Entry)
 		if (Entry.AliasingHeap.Allocation != VK_NULL_HANDLE)
 		{
 			vmaFreeMemory(Allocator, Entry.AliasingHeap.Allocation);
+			if (bPublished) HeapDestroys.fetch_add(1, std::memory_order_release);
 		}
 		break;
 
@@ -3178,6 +3190,14 @@ std::size_t FVulkanResourceManager::GetPendingDeleteCount() const
 void FVulkanResourceManager::GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const
 {
 	OutStats = FRHIResourceInspectStats{};
+	// Read destruction first. Seeing a release also observes its earlier creation.
+	OutStats.BufferDestroys  = BufferDestroys.load(std::memory_order_acquire);
+	OutStats.TextureDestroys = TextureDestroys.load(std::memory_order_acquire);
+	OutStats.HeapDestroys    = HeapDestroys.load(std::memory_order_acquire);
+	OutStats.BufferCreates   = BufferCreates.load(std::memory_order_relaxed);
+	OutStats.TextureCreates  = TextureCreates.load(std::memory_order_relaxed);
+	OutStats.HeapCreates     = HeapCreates.load(std::memory_order_relaxed);
+	OutStats.PlacementProbes = PlacementProbes.load(std::memory_order_relaxed);
 
 	Buffers.ForEachLive([&OutStats](const FVulkanBuffer& B)
 	{

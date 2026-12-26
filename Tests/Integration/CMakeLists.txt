@@ -175,7 +175,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     maho_link_plugins(MahoRDGGraphStress RDG RHI Config Paths Log)
     add_test(NAME Integration.RDGGraphStress COMMAND MahoRDGGraphStress
         WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRDGGraphStress>")
-    set_tests_properties(Integration.RDGGraphStress PROPERTIES TIMEOUT 90
+    set_tests_properties(Integration.RDGGraphStress PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
 
     # Pipeline-extensible Material mechanism layer tests (pure-CPU + 2D/UI, 3D Forward, 3D MRT Deferred, Compute GPU).

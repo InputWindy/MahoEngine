@@ -480,6 +480,164 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		REQUIRE(Graphs == Rounds * 5 && (Compute != 0) == Async);
 	}
 
+	void TexturePool()
+	{
+		// One pass sequence per image. The first layout reuses one heap range;
+		// the second keeps all images live until the read phase.
+		constexpr unsigned Images = 3, Warm = 0, Changed = 9, Grow = 10, Retry = 11;
+		const auto Slots = static_cast<unsigned>(RDG.GetSlotCount());
+		REQUIRE(Slots >= 2);
+		const auto Graphs = (Retry + 1) * Slots;
+		constexpr unsigned Base = 0x27000000u;
+		FOutput Upload(Device), Result(Device, Images * Graphs);
+		using FHandles = std::array<FRHITextureHandle, Images>;
+		std::vector<FHandles> Observed(Graphs);
+		FHandles Rejected{};
+		FDrain Drain{RDG};
+		const auto Inspect = [&]
+		{
+			REQUIRE(RDG.WaitForSubmissions() && Device.WaitIdle());
+			FRHIResourceInspectStats Stats{};
+			Device.GetResourceInspectStats(Stats);
+			return Stats;
+		};
+		const auto Schedule = [&](unsigned Round, unsigned N, bool Fail = false)
+		{
+			const auto Queue = Round % 2 ? Bits::AsyncCompute : Bits::None;
+			const bool Concurrent = Round >= Grow;
+			FRDGBuilder Graph(RDG, {ERDGQueuePolicy::AllowAsyncCompute, false});
+			REQUIRE(Graph && Graph.GetSlot() < Slots);
+			auto& Seen = Fail ? Rejected : Observed[Round * Slots + Graph.GetSlot()];
+			const auto Src = Upload.Import(Graph, "Upload");
+			const auto Dst = Result.Import(Graph, "Result");
+			FRHITextureDesc TD{};
+			TD.Width = Round == Changed ? Edge : 2 * Edge;
+			TD.Height = 2 * Edge;
+			TD.Usage = TUsage::TransferSrc | TUsage::TransferDst;
+			TD.DebugName = Round % 2 ? "Odd" : "Even";
+			FRHITextureCopyRegion Region{};
+			Region.Extent = {Edge, Edge, 1};
+			std::array<FRDGTextureHandle, Images> Textures{};
+			const auto Read = [&](unsigned I)
+			{
+				const auto T = Textures[I];
+				const auto Offset = (N * Images + I) * Bytes;
+				REQUIRE(Graph.AddPass("Pool.Read", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+				{
+					REQUIRE(P.ReadTexture(T, Tex::TransferSrc) && P.WriteBuffer(Dst, Buf::TransferDst));
+					return [=](const FRDGPassContext& C)
+					{
+						C.CommandList.CopyTextureToBuffer(C.GetRHITexture(T), C.GetRHIBuffer(Dst), Region, Offset);
+						if (Fail && I + 1 == Images) throw std::runtime_error("pool recording failure");
+					};
+				}, Queue));
+			};
+			for (unsigned I = 0; I < Images; ++I)
+			{
+				const auto T = Textures[I] = Graph.CreateTransientTexture(TD);
+				Fill(Graph, Src, Base + N * Images + I, Queue);
+				REQUIRE(Graph.AddPass("Pool.Write", [=, Slot = &Seen[I]](IRDGPassBuilder& P) -> FRDGExecuteFn
+				{
+					REQUIRE(P.ReadBuffer(Src, Buf::TransferSrc) && P.WriteTexture(T, Tex::TransferDst));
+					return [=](const FRDGPassContext& C)
+					{
+						*Slot = C.GetRHITexture(T);
+						C.CommandList.CopyBufferToTexture(C.GetRHIBuffer(Src), *Slot, Region);
+					};
+				}, Queue));
+				if (!Concurrent) Read(I);
+			}
+			if (Concurrent) for (unsigned I = 0; I < Images; ++I) Read(I);
+
+			const auto Run = Graph.Execute(Tasks);
+			REQUIRE(Run);
+			FRDGGraphInspectSnapshot Snap;
+			REQUIRE(RDG.GetLastCompiledGraphSnapshot(Snap) && Snap.GraphId == Run.GraphId);
+			const auto& Stats = Snap.Stats;
+			const auto& Pool = Stats.Transient;
+			const bool Async = Queue == Bits::AsyncCompute && Device.GetCapabilities().bSupportsAsyncComputeBatches;
+			REQUIRE(Stats.ExecutedPassCount == Images * 3 && Stats.AsyncComputePassCount == (Async ? Images * 3 : 0u));
+			REQUIRE(Snap.Passes.size() == Images * 3);
+			REQUIRE(Stats.TransientTextureCount == Images && Stats.TransientBufferCount == 0);
+			REQUIRE(Stats.AliasedHeapBytes > 0);
+			if (!Concurrent)
+			{
+				REQUIRE(Stats.AliasedHeapBytes * Images == Stats.UnaliasedTransientBytes);
+				for (const auto& R : Snap.Resources)
+					if (R.bIsTexture) REQUIRE(R.bAliased && R.HeapOffset == 0);
+				for (unsigned I = 1; I < Images; ++I) REQUIRE(Snap.Passes[I * 3 + 1].bNeedsAliasingBarrier);
+			}
+			else REQUIRE(Stats.AliasedHeapBytes >= Stats.UnaliasedTransientBytes);
+			if (Round == Warm || Round == Grow || Round == Changed)
+			{
+				REQUIRE(Pool.TextureCreates == Images && Pool.TextureReuses == 0);
+				if (Round == Changed) REQUIRE(Pool.HeapReuses == 1 && Pool.HeapCreates == 0);
+				else REQUIRE(Pool.HeapCreates == 1);
+			}
+			else
+			{
+				REQUIRE(Pool.TextureCreates == 0 && Pool.TextureReuses == Images && Pool.TextureDestroys == 0);
+				REQUIRE(Pool.HeapCreates == 0 && Pool.HeapReuses == 1 && Pool.HeapDestroys == 0);
+				REQUIRE(Stats.PlacementQueryCount == 0);
+			}
+			if (Fail)
+			{
+				REQUIRE(!RDG.WaitForSubmissions() && Run.GetStatus() == ERDGSubmitStatus::Failed);
+			}
+		};
+
+		(void)Tasks.Advance(Tick++);
+		const auto Initial = Inspect();
+		for (unsigned I = 0; I < Slots; ++I) Schedule(Warm, I);
+		const auto Before = Inspect();
+		REQUIRE(Before.TextureCreates == Initial.TextureCreates + Images * Slots);
+		REQUIRE(Before.HeapCreates == Initial.HeapCreates + Slots);
+		const auto Start = Clock::now();
+		for (unsigned Round = 1; Round < Changed; ++Round)
+		{
+			(void)Tasks.Advance(Tick++);
+			for (unsigned I = 0; I < Slots; ++I) Schedule(Round, Round * Slots + I);
+		}
+		const auto After = Inspect();
+		const auto Elapsed = std::chrono::duration<double, std::milli>(Clock::now() - Start).count();
+		REQUIRE(After.TextureCreates == Before.TextureCreates && After.TextureDestroys == Before.TextureDestroys);
+		REQUIRE(After.BufferCreates == Before.BufferCreates && After.BufferDestroys == Before.BufferDestroys);
+		REQUIRE(After.HeapCreates == Before.HeapCreates && After.HeapDestroys == Before.HeapDestroys);
+		REQUIRE(After.PlacementProbes == Before.PlacementProbes);
+
+		for (unsigned Round = Changed; Round <= Retry; ++Round)
+		{
+			(void)Tasks.Advance(Tick++);
+			if (Round == Retry) Schedule(Round, Round * Slots, true);
+			for (unsigned I = 0; I < Slots; ++I) Schedule(Round, Round * Slots + I);
+		}
+		(void)Inspect();
+		for (unsigned Index = 0; Index < Graphs; ++Index)
+		{
+			const auto& Seen = Observed[Index];
+			const auto Round = Index / Slots;
+			const auto& First = Observed[Index % Slots];
+			const auto& Large = Observed[Grow * Slots + Index % Slots];
+			const auto& Other = Observed[Round * Slots + (Index + 1) % Slots];
+			for (auto H : Seen)
+			{
+				REQUIRE(H.IsValid() && std::count(Seen.begin(), Seen.end(), H) == 1);
+				REQUIRE(std::find(Other.begin(), Other.end(), H) == Other.end());
+				REQUIRE((std::find(First.begin(), First.end(), H) != First.end()) == (Round < Changed));
+				REQUIRE((std::find(Large.begin(), Large.end(), H) != Large.end()) == (Round >= Grow));
+			}
+		}
+		const auto Bad = Result.Mismatches([](unsigned I) { return Base + I / Words; });
+		std::printf("case=texture-pool slots=%u steady=%u reuse=%u creates=%llu destroys=%llu probes=%llu "
+			"steady_ms=%.3f changed=1 grown=1 rollback=1 words=%u mismatches=%u\n",
+			Slots, (Changed - 1) * Slots, (Changed - 1) * Slots * Images,
+			static_cast<unsigned long long>(After.TextureCreates - Before.TextureCreates),
+			static_cast<unsigned long long>(After.TextureDestroys - Before.TextureDestroys),
+			static_cast<unsigned long long>(After.PlacementProbes - Before.PlacementProbes),
+			Elapsed, Graphs * Images * Words, Bad);
+		REQUIRE(!Bad && Device.GetValidationErrorCount() == Errors);
+	}
+
 	void Aliasing()
 	{
 		constexpr unsigned Pairs = 48;
@@ -686,6 +844,7 @@ class FQueueStressApp final : public FEngineBase
 				if (Mode == 2 || Mode == 3) REQUIRE(!Caps.bSupportsAsyncComputeBatches);
 				auto Compiler = GetShaderCompiler();
 				REQUIRE(Compiler);
+				Run.TexturePool();
 				Run.ChainAndFanout(*Compiler);
 				Run.CrossGraphs();
 				Run.SharedCapture();

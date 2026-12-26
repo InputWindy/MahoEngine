@@ -67,6 +67,22 @@ enum class ERDGPassFlags : std::uint32_t
 	return Bits != 0 && (static_cast<std::uint32_t>(Value) & Bits) == Bits;
 }
 
+/// Physical object counts describe RDG acquisitions and retirements. Heap counts
+/// are per backing allocation, independent of the number of placed objects.
+/// Retirement releases RDG ownership. Actual device destruction can occur later.
+struct FRDGTransientStats
+{
+	std::uint64_t TextureCreates = 0;
+	std::uint64_t TextureReuses = 0;
+	std::uint64_t TextureDestroys = 0;
+	std::uint64_t BufferCreates = 0;
+	std::uint64_t BufferReuses = 0;
+	std::uint64_t BufferDestroys = 0;
+	std::uint64_t HeapCreates = 0;
+	std::uint64_t HeapReuses = 0;
+	std::uint64_t HeapDestroys = 0;
+};
+
 /// @brief Compile-time observables from the most recent `FRDGBuilder::Execute()`.
 struct FRDGCompileStats
 {
@@ -81,6 +97,8 @@ struct FRDGCompileStats
 	std::uint64_t UnaliasedTransientBytes  = 0;
 	std::uint32_t PlacementQueryCount      = 0; ///< Distinct backend queries for this graph.
 	std::uint64_t AliasedHeapBytes         = 0;
+	FRDGTransientStats Transient{}; ///< Activity of this graph only, including idle retirements.
+	bool bReusedPlacementPlan = false; ///< Exact lifetime, queue and memory requirements match.
 };
 
 /// @brief One RDG pass's real GPU execution duration (milliseconds) from hardware timestamp queries.
@@ -625,10 +643,13 @@ public:
 	[[nodiscard]] virtual bool        LastSubmitSucceeded() const noexcept = 0;
 	[[nodiscard]] virtual bool        IsInitialized() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetSlotCount() const noexcept = 0;
-	[[nodiscard]] virtual std::size_t GetTransientTextureCreateCount() const noexcept = 0;
-	[[nodiscard]] virtual std::size_t GetTransientTextureReuseCount() const noexcept = 0;
-	[[nodiscard]] virtual std::size_t GetTransientBufferCreateCount() const noexcept = 0;
-	[[nodiscard]] virtual std::size_t GetTransientBufferReuseCount() const noexcept = 0;
+	/// Thread-safe copy since Initialize, including allocations during failed builds.
+	/// Excludes imports, swapchain images and persistent render targets.
+	[[nodiscard]] virtual FRDGTransientStats GetTransientStats() const noexcept = 0;
+	[[nodiscard]] std::uint64_t GetTransientTextureCreateCount() const noexcept { return GetTransientStats().TextureCreates; }
+	[[nodiscard]] std::uint64_t GetTransientTextureReuseCount() const noexcept { return GetTransientStats().TextureReuses; }
+	[[nodiscard]] std::uint64_t GetTransientBufferCreateCount() const noexcept { return GetTransientStats().BufferCreates; }
+	[[nodiscard]] std::uint64_t GetTransientBufferReuseCount() const noexcept { return GetTransientStats().BufferReuses; }
 	/// @brief Driver-thread barrier for submitted CPU recording/submission jobs,
 	/// not a GPU idle wait. Returns false if any async submission failed since
 	/// the previous drain, including slots already recycled. Do not call from

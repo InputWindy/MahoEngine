@@ -1651,7 +1651,14 @@ private:
 			<< ",\"liveAliasingHeapBytes\":" << ResStats.LiveAliasingHeapBytes
 			<< ",\"deferredDestroyPending\":" << ResStats.DeferredDestroyPending
 			<< ",\"deferredDestroyQuarantine\":" << ResStats.DeferredDestroyQuarantine
-			<< ",\"bindlessOccupied\":" << ResStats.BindlessOccupiedCount << "}"
+			<< ",\"bindlessOccupied\":" << ResStats.BindlessOccupiedCount
+			<< ",\"bufferCreates\":" << ResStats.BufferCreates
+			<< ",\"bufferDestroys\":" << ResStats.BufferDestroys
+			<< ",\"textureCreates\":" << ResStats.TextureCreates
+			<< ",\"textureDestroys\":" << ResStats.TextureDestroys
+			<< ",\"heapCreates\":" << ResStats.HeapCreates
+			<< ",\"heapDestroys\":" << ResStats.HeapDestroys
+			<< ",\"placementProbes\":" << ResStats.PlacementProbes << "}"
 			<< ",\"pipelineCache\":{\"valid\":" << (PsoCache.bCacheValid ? "true" : "false")
 			<< ",\"lastSavedBytes\":" << PsoCache.LastSavedBytes
 			<< ",\"lastLoadedBytes\":" << PsoCache.LastLoadedBytes
@@ -1675,9 +1682,11 @@ private:
 		auto Rdg = Services->Acquire<IRDGService>();
 		if (!Rdg) { return "{\"available\":false}"; }
 
-		const FRDGCompileStats Stats = Rdg->GetLastCompileStats();
 		FRDGGraphInspectSnapshot Graph{};
 		const bool bHasGraph = Rdg->GetLastCompiledGraphSnapshot(Graph);
+		// Keep the per-graph counters paired with the copied DAG and its ID.
+		const auto Stats = bHasGraph ? Graph.Stats : Rdg->GetLastCompileStats();
+		const auto Totals = Rdg->GetTransientStats();
 		std::vector<FRDGPassGpuTiming> Timings;
 		(void)Rdg->GetLastGraphGpuTimings(Timings);
 		std::vector<FRDGNamedTargetInspectInfo> Targets;
@@ -1697,7 +1706,25 @@ private:
 			<< ",\"transientTextures\":" << Stats.TransientTextureCount
 			<< ",\"transientBuffers\":" << Stats.TransientBufferCount
 			<< ",\"unaliasedTransientBytes\":" << Stats.UnaliasedTransientBytes
-			<< ",\"aliasedHeapBytes\":" << Stats.AliasedHeapBytes << "}";
+			<< ",\"aliasedHeapBytes\":" << Stats.AliasedHeapBytes
+			<< ",\"placementQueryCount\":" << Stats.PlacementQueryCount
+			<< ",\"reusedPlacementPlan\":" << (Stats.bReusedPlacementPlan ? "true" : "false");
+		const auto WriteTransient = [&Out](const auto& Counts)
+		{
+			Out << "{\"textureCreates\":" << Counts.TextureCreates
+				<< ",\"textureReuses\":" << Counts.TextureReuses
+				<< ",\"textureDestroys\":" << Counts.TextureDestroys
+				<< ",\"bufferCreates\":" << Counts.BufferCreates
+				<< ",\"bufferReuses\":" << Counts.BufferReuses
+				<< ",\"bufferDestroys\":" << Counts.BufferDestroys
+				<< ",\"heapCreates\":" << Counts.HeapCreates
+				<< ",\"heapReuses\":" << Counts.HeapReuses
+				<< ",\"heapDestroys\":" << Counts.HeapDestroys << '}';
+		};
+		Out << ",\"transient\":";
+		WriteTransient(Stats.Transient);
+		Out << "},\"transientTotals\":";
+		WriteTransient(Totals);
 
 		Out << ",\"namedTargets\":[";
 		for (std::size_t I = 0; I < Targets.size(); ++I)

@@ -57,6 +57,8 @@
 - 主机写入使用 `WriteHostBuffer`，仅接受 `CpuToGpu`。设备本地数据由图内 `CopyBuffer` 复制。直接上传单层、单级、单采样的整张二维采样纹理使用 `UploadTextureBlocking`。局部或多层传输用 `CopyBufferToTexture` 与 `CopyTextureToBuffer`，区域以 `TextureOffset` 表示纹理侧偏移。mip 生成只保留录制命令。
 - 内存需求返回 `SizeBytes`、`Alignment` 和不透明的 `HeapClass`。大小为零表示查询失败。`Standalone` 必须单独创建。其余类别仅限同一设备实例内比较相等性。创建别名资源须提供有效的堆、合规偏移和相同的堆类别。提前销毁堆会封闭新分配，已创建资源仍持有底层分配。混用附件与采样、存储或传输的纹理在图形和计算队列族不同时使用并发共享，调用方仍须保证访问顺序、状态和内存可见性。
 - 成功的 `WaitIdle` 会处理已经满足条件的销毁请求，包括自上次等待以来没有新提交的情况。尚可提交的录制以及仍被引用的资源继续保留。`DeferredDestroyPending` 统计新进入回收队列的条目，`DeferredDestroyQuarantine` 统计上次检查后仍需等待的条目。
+- `DestroyAliasingHeap` 和 `DestroyResources` 均不抛出异常。设备故障或停止接收调用时，由设备负责最终清理仍持有的资源。
+- `GetResourceInspectStats` 按设备实例累计自有缓冲、纹理与显存堆的创建和实际销毁。批量放置中已登记又回滚的对象也计入。交换链借用图像和内部暂存不计入。为查询放置要求而真正创建的临时对象单列为 `PlacementProbes`。查询不会等待 GPU，并发变化时各字段可独立推进。
 - `GetBlockingUploadCount` 和 `GetReadbackCount` 统计已提交且需等待的暂存传输。直接写入已映射的缓冲与录制列表中的异步复制不计入。独立验证见 [RHILifetimeStress.cpp](../../../Tests/Integration/RHILifetimeStress.cpp)。
 
 ## 失败、呈现与停机

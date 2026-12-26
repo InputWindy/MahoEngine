@@ -408,6 +408,7 @@ public:
 	// ── IRDGService: timings & state ───────────────────────────────────────────────────────
 
 	bool GetLastGraphGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const override;
+	[[nodiscard]] FRDGTransientStats GetTransientStats() const noexcept override { return Builder.GetTransientStats(); }
 	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept override { return Builder.GetLastCompileStats(); }
 	bool GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const override
 	{
@@ -432,10 +433,6 @@ public:
 	[[nodiscard]] bool WaitForSubmissions() noexcept override;
 	[[nodiscard]] bool         IsInitialized() const noexcept override { return bInitialized; }
 	[[nodiscard]] std::size_t  GetSlotCount() const noexcept override { return SlotCount; }
-	[[nodiscard]] std::size_t  GetTransientTextureCreateCount() const noexcept override { return Builder.GetTransientCreateCount(); }
-	[[nodiscard]] std::size_t  GetTransientTextureReuseCount() const noexcept override { return Builder.GetTransientReuseCount(); }
-	[[nodiscard]] std::size_t  GetTransientBufferCreateCount() const noexcept override { return Builder.GetTransientBufferCreateCount(); }
-	[[nodiscard]] std::size_t  GetTransientBufferReuseCount() const noexcept override { return Builder.GetTransientBufferReuseCount(); }
 
 protected:
 	std::shared_ptr<Detail::IRDGRecording> OpenGraph(FRDGGraphOptions Options) override;

@@ -586,7 +586,19 @@ private:
 	template<class TEntry, class TTag>
 	TRHIHandle<TTag> Publish(TVulkanHandlePool<TEntry, TTag>& Pool, TEntry& Entry, EDeferredType Type)
 	{
-		try { return Pool.Add(Entry); }
+		try
+		{
+			const auto Handle = Pool.Add(Entry);
+			if constexpr (std::is_same_v<TEntry, FVulkanBuffer>)
+				BufferCreates.fetch_add(1, std::memory_order_relaxed);
+			else if constexpr (std::is_same_v<TEntry, FVulkanTexture>)
+			{
+				if (!Entry.bExternalSwapchain) TextureCreates.fetch_add(1, std::memory_order_relaxed);
+			}
+			else if constexpr (std::is_same_v<TEntry, FVulkanAliasingHeap>)
+				HeapCreates.fetch_add(1, std::memory_order_relaxed);
+			return Handle;
+		}
 		catch (...)
 		{
 			FDeferredDelete Failed{};
@@ -599,13 +611,13 @@ private:
 			else if constexpr (std::is_same_v<TEntry, FVulkanBuffer>) { Failed.Buffer = std::move(Entry); }
 			else if constexpr (std::is_same_v<TEntry, FVulkanPipeline>) { Failed.Pipeline = std::move(Entry); }
 			else { Failed.AliasingHeap = std::move(Entry); }
-			ReleaseDeferred(Failed);
+			ReleaseDeferred(Failed, false);
 			return {};
 		}
 	}
 	bool ReserveRetirement() noexcept;
 	void PushDeferred(FDeferredDelete&& Entry);
-	void ReleaseDeferred(FDeferredDelete& Entry);
+	void ReleaseDeferred(FDeferredDelete& Entry, bool bPublished = true);
 	/// @brief Use both queue families for buffers and images that can also be accessed on compute.
 	/// Attachment-only images stay exclusive. Additional sampling, storage or transfer use
 	/// can cross families even when the image is also a colour or depth attachment.
@@ -676,6 +688,12 @@ private:
 	/// @brief The two blocking-operation counters (see the accessors above).
 	std::atomic<std::uint64_t> BlockingUploadCounter{ 0 };
 	std::atomic<std::uint64_t> BlockingReadbackCounter{ 0 };
+
+	// Written on the RHI server, sampled directly by inspection threads.
+	std::atomic<std::uint64_t> BufferCreates{ 0 }, BufferDestroys{ 0 };
+	std::atomic<std::uint64_t> TextureCreates{ 0 }, TextureDestroys{ 0 };
+	std::atomic<std::uint64_t> HeapCreates{ 0 }, HeapDestroys{ 0 };
+	std::atomic<std::uint64_t> PlacementProbes{ 0 };
 
 	FRHIPipelineCacheStats PipelineStats{};
 

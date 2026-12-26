@@ -31,6 +31,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -66,6 +67,40 @@ struct FTestWorldClockSingleton
 	std::ostringstream Ss;
 	Ss << In.rdbuf();
 	return Ss.str();
+}
+
+// These counter objects contain only unsigned integer fields. Keep checks
+// scoped to their object since compile and service statistics share names.
+std::string_view CounterObject(std::string_view Json, std::string_view Key)
+{
+	const auto Begin = Json.find(Key);
+	MAHO_VERIFY(Begin != std::string_view::npos);
+	Json.remove_prefix(Begin + Key.size());
+	const auto End = Json.find('}');
+	MAHO_VERIFY(End != std::string_view::npos);
+	return Json.substr(0, End + 1);
+}
+
+void CheckCounter(std::string_view Object, std::string_view Name, std::uint64_t Value)
+{
+	const auto Expected = "\"" + std::string(Name) + "\":" + std::to_string(Value);
+	const auto Pos = Object.find(Expected);
+	MAHO_VERIFY(Pos != std::string_view::npos);
+	const auto End = Pos + Expected.size();
+	MAHO_VERIFY(End < Object.size() && (Object[End] == ',' || Object[End] == '}'));
+}
+
+void CheckTransientCounters(std::string_view Object, const auto& Stats)
+{
+	CheckCounter(Object, "textureCreates", Stats.TextureCreates);
+	CheckCounter(Object, "textureReuses", Stats.TextureReuses);
+	CheckCounter(Object, "textureDestroys", Stats.TextureDestroys);
+	CheckCounter(Object, "bufferCreates", Stats.BufferCreates);
+	CheckCounter(Object, "bufferReuses", Stats.BufferReuses);
+	CheckCounter(Object, "bufferDestroys", Stats.BufferDestroys);
+	CheckCounter(Object, "heapCreates", Stats.HeapCreates);
+	CheckCounter(Object, "heapReuses", Stats.HeapReuses);
+	CheckCounter(Object, "heapDestroys", Stats.HeapDestroys);
 }
 
 class FInspectIntegrationApp final : public FEngineBase
@@ -313,13 +348,21 @@ protected:
 
 				// Live pass clearing InspectColor to green-ish RGBA
 				{
+					auto ScratchDesc = RtDesc;
+					ScratchDesc.DebugName = "InspectScratch";
+					const auto Scratch = Graph.CreateTransientTexture(ScratchDesc);
+					const auto Words = Graph.CreateTransientBuffer({ 256, ERHIBufferUsage::TransferDst,
+						ERHIMemoryUsage::GpuOnly, "InspectWords" });
+					MAHO_VERIFY(Scratch.IsValid() && Words.IsValid());
 					const bool bAdded1 = Graph.AddPass("ClearGreen",
-						[ColorH](IRDGPassBuilder& P) -> FRDGExecuteFn
+						[ColorH, Scratch, Words](IRDGPassBuilder& P) -> FRDGExecuteFn
 						{
-							const bool bOk = P.WriteTexture(ColorH, ERHITextureState::ColorAttachment);
-							MAHO_VERIFY(bOk);
-							return [ColorH](const FRDGPassContext& Ctx)
+							MAHO_VERIFY(P.WriteTexture(ColorH, ERHITextureState::ColorAttachment));
+							MAHO_VERIFY(P.WriteTexture(Scratch, ERHITextureState::ColorAttachment));
+							MAHO_VERIFY(P.WriteBuffer(Words, ERHIBufferState::TransferDst));
+							return [ColorH, Scratch, Words](const FRDGPassContext& Ctx)
 							{
+								Ctx.CommandList.FillBuffer(Ctx.GetRHIBuffer(Words), 0, 256, 0x12345678u);
 								FRHIRenderingColorAttachment ColorAtt{};
 								ColorAtt.Texture    = Ctx.GetRHITexture(ColorH);
 								ColorAtt.LoadOp     = ERHILoadOp::Clear;
@@ -328,6 +371,9 @@ protected:
 								FRHIRenderingInfo Info{};
 								Info.RenderArea       = FRHIExtent2D{ 16, 16 };
 								Info.ColorAttachments = std::span<const FRHIRenderingColorAttachment>(&ColorAtt, 1u);
+								Ctx.CommandList.BeginRendering(Info);
+								Ctx.CommandList.EndRendering();
+								ColorAtt.Texture = Ctx.GetRHITexture(Scratch);
 								Ctx.CommandList.BeginRendering(Info);
 								Ctx.CommandList.EndRendering();
 							};
@@ -371,6 +417,30 @@ protected:
 			}
 			MAHO_VERIFY(Rdg->LastSubmitSucceeded() && Rhi->WaitIdle());
 
+			const auto CheckRhiCounters = [&](std::string_view Json)
+			{
+				FRHIResourceInspectStats Stats{};
+				Rhi->GetResourceInspectStats(Stats);
+				const auto Resources = CounterObject(Json, "\"resources\":{");
+				CheckCounter(Resources, "bufferCreates", Stats.BufferCreates);
+				CheckCounter(Resources, "bufferDestroys", Stats.BufferDestroys);
+				CheckCounter(Resources, "textureCreates", Stats.TextureCreates);
+				CheckCounter(Resources, "textureDestroys", Stats.TextureDestroys);
+				CheckCounter(Resources, "heapCreates", Stats.HeapCreates);
+				CheckCounter(Resources, "heapDestroys", Stats.HeapDestroys);
+				CheckCounter(Resources, "placementProbes", Stats.PlacementProbes);
+				return Stats;
+			};
+			const auto CheckRdgCounters = [&](std::string_view Json)
+			{
+				const auto Stats = Rdg->GetLastCompileStats();
+				CheckCounter(CounterObject(Json, "\"compileStats\":{"), "placementQueryCount", Stats.PlacementQueryCount);
+				MAHO_VERIFY(Json.find(Stats.bReusedPlacementPlan
+					? "\"reusedPlacementPlan\":true" : "\"reusedPlacementPlan\":false") != std::string_view::npos);
+				CheckTransientCounters(CounterObject(Json, "\"transient\":{"), Stats.Transient);
+				CheckTransientCounters(CounterObject(Json, "\"transientTotals\":{"), Rdg->GetTransientStats());
+				return Stats;
+			};
 			const auto RhiRes = Inspect->QueryPath("/render/rhi");
 			MAHO_VERIFY(RhiRes.bOk);
 			MAHO_VERIFY(RhiRes.PayloadJson.find("\"asyncCompute\":") != std::string::npos);
@@ -383,6 +453,13 @@ protected:
 			MAHO_VERIFY(RdgRes.PayloadJson.find("ClearGreen") != std::string::npos);
 			MAHO_VERIFY(RdgRes.PayloadJson.find("DeadUnusedPass") != std::string::npos);
 			MAHO_VERIFY(RdgRes.PayloadJson.find("\"alive\":false") != std::string::npos);
+
+			const auto Live = CheckRhiCounters(RhiRes.PayloadJson);
+			const auto GraphStats = CheckRdgCounters(RdgRes.PayloadJson);
+			MAHO_VERIFY(GraphStats.Transient.BufferCreates && GraphStats.Transient.TextureCreates);
+			MAHO_VERIFY(GraphStats.PlacementQueryCount && Live.PlacementProbes >= GraphStats.PlacementQueryCount);
+			MAHO_VERIFY(Live.BufferCreates >= GraphStats.Transient.BufferCreates
+				&& Live.TextureCreates >= GraphStats.Transient.TextureCreates);
 
 			const auto PngPath = TempRoot / "inspect_color.png";
 			const auto RtRes = Inspect->QueryPath("/render/rdg/rt/InspectColor?slot="
@@ -403,6 +480,11 @@ protected:
 				MAHO_VERIFY(Next && Next.GetGraphId() > GraphId && Next.Execute(Tasks));
 			}
 			MAHO_VERIFY(Rdg->WaitForSubmissions());
+			const auto EmptyRes = Inspect->QueryPath("/render/rdg");
+			MAHO_VERIFY(EmptyRes.bOk);
+			const auto Empty = CheckRdgCounters(EmptyRes.PayloadJson);
+			MAHO_VERIFY(!Empty.Transient.TextureCreates && !Empty.Transient.BufferCreates && !Empty.PlacementQueryCount);
+			MAHO_VERIFY(Rdg->GetTransientStats().BufferCreates >= GraphStats.Transient.BufferCreates);
 			std::vector<FRDGPassGpuTiming> Timings;
 			if (Rdg->GetLastGraphGpuTimings(Timings))
 			{
@@ -420,6 +502,12 @@ protected:
 				MAHO_VERIFY(Observed.size() == 1 && Observed.back().GpuPassCount == 0);
 			}
 			Rdg->Shutdown();
+			MAHO_VERIFY(Rhi->WaitIdle());
+			const auto RetiredRes = Inspect->QueryPath("/render/rhi");
+			MAHO_VERIFY(RetiredRes.bOk);
+			const auto Retired = CheckRhiCounters(RetiredRes.PayloadJson);
+			MAHO_VERIFY(Retired.BufferDestroys > Live.BufferDestroys && Retired.TextureDestroys > Live.TextureDestroys);
+			MAHO_VERIFY(Retired.HeapDestroys >= Live.HeapCreates);
 			Rhi->ShutdownDevice();
 		}
 

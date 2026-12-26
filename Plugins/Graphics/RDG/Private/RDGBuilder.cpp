@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <utility>
 #include <bit>
-#include <map>
+#include <numeric>
 #include <tuple>
 
 namespace Maho::RDG
@@ -118,7 +118,7 @@ struct FScopedAsyncTaskCounter
 		|| State == ERHIBufferState::TransferDst;
 }
 
-/// @brief Idle graphs before an unused fallback pooled texture/buffer is reclaimed.
+/// @brief Driver execution orders before an unused object, heap or requirement is reclaimed.
 inline constexpr std::uint64_t KPooledResourceIdleRetireGraphs = 64;
 
 [[nodiscard]] bool RangesOverlap(std::uint32_t A0, std::uint32_t A1, std::uint32_t B0,
@@ -254,14 +254,83 @@ bool FGraphCompiler::Initialize(IRHI& InRHI, const FWorkerPool& InPool, std::siz
 	return true;
 }
 
-void FGraphCompiler::ReleaseAliasedResources(FRDGSlotState& State)
+void FGraphCompiler::RetireObjects(FRDGObjectPool& Objects, std::uint64_t Order, bool All)
 {
-	if (RHI && (!State.AliasedTextures.empty() || !State.AliasedBuffers.empty()))
+	// Take always consumes a prefix. The tail is therefore the oldest and can
+	// be released without moving live entries or allocating during shutdown.
+	const auto Trim = [&](auto& Buckets, auto& Count, auto Destroy)
 	{
-		RHI->DestroyResources(State.AliasedTextures, State.AliasedBuffers);
+		using THandle = decltype(Buckets.begin()->second.Items.back().Handle);
+		std::array<THandle, 256> Batch;
+		std::size_t Size = 0;
+		for (auto It = Buckets.begin(); It != Buckets.end();)
+		{
+			auto& Bucket = It->second;
+			Bucket.Used = 0;
+			auto& Items = Bucket.Items;
+			while (!Items.empty())
+			{
+				const auto& Last = Items.back();
+				if (Last.Handle.IsValid())
+				{
+					if (!All && Order - Last.LastUsed < KPooledResourceIdleRetireGraphs) break;
+					Batch[Size++] = Last.Handle;
+					++Count;
+					if (Size == Batch.size())
+					{
+						Destroy(std::span{Batch});
+						Size = 0;
+					}
+				}
+				Items.pop_back();
+			}
+			if (Items.empty()) It = Buckets.erase(It);
+			else ++It;
+		}
+		if (Size) Destroy(std::span{Batch}.first(Size));
+	};
+	Trim(Objects.Textures, Activity.TextureDestroys, [this](auto Handles) { RHI->DestroyResources(Handles, {}); });
+	Trim(Objects.Buffers, Activity.BufferDestroys, [this](auto Handles) { RHI->DestroyResources({}, Handles); });
+}
+
+void FGraphCompiler::PreparePools(FRDGSlotState& State, std::uint64_t Order, bool All)
+{
+	RetireObjects(State.Standalone, Order, All);
+	for (auto It = State.AliasingHeaps.begin(); It != State.AliasingHeaps.end();)
+	{
+		const bool Release = All || Order - It->LastUsed >= KPooledResourceIdleRetireGraphs;
+		RetireObjects(It->Objects, Order, Release);
+		if (Release)
+		{
+			if (It->Handle.IsValid())
+			{
+				RHI->DestroyAliasingHeap(It->Handle);
+				++Activity.HeapDestroys;
+			}
+			It = State.AliasingHeaps.erase(It);
+		}
+		else ++It;
 	}
-	State.AliasedTextures.clear();
-	State.AliasedBuffers.clear();
+	if (State.AliasingHeaps.empty() && !State.Layout.empty())
+	{
+		std::vector<FAliasItem>{}.swap(State.Layout);
+		std::vector<FHeapPlan>{}.swap(State.Plans);
+	}
+}
+
+void FGraphCompiler::PublishTransientStats() noexcept
+{
+	const std::lock_guard Lock(SnapshotMutex);
+	Totals.TextureCreates += Activity.TextureCreates;
+	Totals.TextureReuses += Activity.TextureReuses;
+	Totals.TextureDestroys += Activity.TextureDestroys;
+	Totals.BufferCreates += Activity.BufferCreates;
+	Totals.BufferReuses += Activity.BufferReuses;
+	Totals.BufferDestroys += Activity.BufferDestroys;
+	Totals.HeapCreates += Activity.HeapCreates;
+	Totals.HeapReuses += Activity.HeapReuses;
+	Totals.HeapDestroys += Activity.HeapDestroys;
+	Activity = {};
 }
 
 void FGraphCompiler::Shutdown()
@@ -270,34 +339,7 @@ void FGraphCompiler::Shutdown()
 	BufferHistory.clear();
 	for (FRDGSlotState& State : Slots)
 	{
-		ReleaseAliasedResources(State);
-		if (RHI != nullptr)
-		{
-			for (FRDGPooledTexture& Entry : State.PooledTextures)
-			{
-				if (Entry.Handle.IsValid())
-				{
-					RHI->DestroyTexture(Entry.Handle);
-				}
-			}
-			for (FRDGPooledBuffer& Entry : State.PooledBuffers)
-			{
-				if (Entry.Handle.IsValid())
-				{
-					RHI->DestroyBuffer(Entry.Handle);
-				}
-			}
-			for (FRDGAliasingHeapSlot& Heap : State.AliasingHeaps)
-			{
-				if (Heap.Handle.IsValid())
-				{
-					RHI->DestroyAliasingHeap(Heap.Handle);
-				}
-			}
-		}
-		State.PooledTextures.clear();
-		State.PooledBuffers.clear();
-		State.AliasingHeaps.clear();
+		PreparePools(State, 0, true);
 		State.Textures.clear();
 		State.Buffers.clear();
 		State.PendingUploads.clear();
@@ -327,11 +369,11 @@ void FGraphCompiler::Shutdown()
 	Pool                   = nullptr;
 	TaskSystem             = nullptr;
 	ActiveSlot             = 0;
-	TransientCreates       = 0;
-	TransientReuses        = 0;
-	TransientBufferCreates = 0;
-	TransientBufferReuses  = 0;
+	Activity = {};
+	TextureRequirements.clear();
+	BufferRequirements.clear();
 	const std::lock_guard Lock(SnapshotMutex);
+	Totals = {};
 	LastGraphSnapshot = {};
 	LastInspectAccesses.clear();
 }
@@ -346,39 +388,9 @@ std::uint64_t FGraphCompiler::BeginGraph(FTaskSystem& System, FGraphRecording& R
 	auto& Draft = Recording.Data;
 	FRDGSlotState& State = Slots[ActiveSlot];
 
-	// Release previous round's aliased handles and reap unused standalone resources.
-	// (The RHI deferred-destroy quarantine guarantees GPU safety even while the previous graph's
-	// GPU fence is still retiring inside `RDG.AdmitSlot`.)
-	ReleaseAliasedResources(State);
-	for (auto It = State.PooledTextures.begin(); It != State.PooledTextures.end();)
-	{
-		It->bInUse = false;
-		if (RHI != nullptr && It->Handle.IsValid() && Order > It->LastUsedGraph
-			&& (Order - It->LastUsedGraph) >= KPooledResourceIdleRetireGraphs)
-		{
-			RHI->DestroyTexture(It->Handle);
-			It = State.PooledTextures.erase(It);
-		}
-		else
-		{
-			++It;
-		}
-	}
-	for (auto It = State.PooledBuffers.begin(); It != State.PooledBuffers.end();)
-	{
-		It->bInUse = false;
-		if (RHI != nullptr && It->Handle.IsValid() && Order > It->LastUsedGraph
-			&& (Order - It->LastUsedGraph) >= KPooledResourceIdleRetireGraphs)
-		{
-			RHI->DestroyBuffer(It->Handle);
-			It = State.PooledBuffers.erase(It);
-		}
-		else
-		{
-			++It;
-		}
-	}
-
+	// No object in this slot is accessed by recording or uploads until
+	// RDG.AdmitSlot has joined all queues that used this slot.
+	Activity = {};
 	const auto TimingSource = State.TimedPassNames.empty() ? 0 : State.GraphId;
 	State.LastTimedPassNames.swap(State.TimedPassNames);
 	State.TimedPassNames.clear();
@@ -400,6 +412,7 @@ std::uint64_t FGraphCompiler::BeginGraph(FTaskSystem& System, FGraphRecording& R
 
 void FGraphCompiler::EndGraph()
 {
+	PublishTransientStats();
 	// Live callbacks are owned by their recording jobs. Release culled
 	// captures and claim binders now, before a feature can be detached.
 	Slots[ActiveSlot].bActive = false;
@@ -408,6 +421,7 @@ void FGraphCompiler::EndGraph()
 
 void FGraphCompiler::DiscardGraph()
 {
+	PublishTransientStats();
 	FRDGSlotState& State = Slots[ActiveSlot];
 	State.bActive = false;
 	// AddTask may join an already published job before propagating an allocation
@@ -435,16 +449,9 @@ void FGraphCompiler::DiscardGraph()
 		RHI->ReleaseSwapchainTexture(ActiveSlot);
 		State.DirectSwapchainTarget = FRDGTextureHandle{};
 	}
-	ReleaseAliasedResources(State);
+	// A failed declaration or recording does not transfer ownership. Valid
+	// physical objects remain pooled and are handed out only on the next use.
 	ReleasePins(ActiveSlot);
-	for (FRDGPooledTexture& Entry : State.PooledTextures)
-	{
-		Entry.bInUse = false;
-	}
-	for (FRDGPooledBuffer& Entry : State.PooledBuffers)
-	{
-		Entry.bInUse = false;
-	}
 	State.Passes.clear();
 }
 
@@ -601,17 +608,6 @@ std::uint64_t FGraphRecording::GetBufferSize(FRDGBufferHandle Handle) const noex
 }
 
 // ── Transient declarations (physical allocation deferred to Phase 2 compile) ──────────────
-
-static auto ResourceKey(const FRHITextureDesc& Desc) noexcept
-{
-	return std::tuple{Desc.Width, Desc.Height, Desc.Depth, Desc.ArrayLayers, Desc.MipLevels,
-		Desc.Format, Desc.Usage, Desc.Dimension, Desc.SampleCount};
-}
-
-static auto ResourceKey(const FRHIBufferDesc& Desc) noexcept
-{
-	return std::tuple{Desc.SizeBytes, Desc.Usage, Desc.Memory};
-}
 
 bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept
 {
@@ -1020,6 +1016,79 @@ void FGraphCompiler::BuildDependenciesAndCull(FRDGSlotState& State,
 
 // ── Phase 2 compilation: lifespan analysis & intra-graph transient memory aliasing ───────
 
+namespace
+{
+bool PlanPlacement(std::vector<FAliasItem>& Items, std::vector<FHeapPlan>& Plans)
+{
+	// Largest first, with deterministic declaration order for ties. Maintain offset
+	// order once instead of sorting a fresh copy of every conflicting span for each item.
+	std::vector<std::size_t> Indices(Items.size());
+	std::iota(Indices.begin(), Indices.end(), std::size_t{});
+	std::stable_sort(Indices.begin(), Indices.end(), [&](auto A, auto B)
+	{
+		return Items[A].Required.SizeBytes > Items[B].Required.SizeBytes;
+	});
+	for (const auto Index : Indices)
+	{
+		auto& Item = Items[Index];
+		const auto& Req = Item.Required;
+		auto Plan = std::find_if(Plans.begin(), Plans.end(), [&](const auto& Existing)
+		{
+			return Existing.Required.HeapClass == Req.HeapClass;
+		});
+		if (Plan == Plans.end())
+		{
+			Plans.push_back({{0, 1, Req.HeapClass}, {}});
+			Plan = Plans.end() - 1;
+		}
+		auto& Ordered = Plan->ByOffset;
+		for (auto Prior : Ordered)
+		{
+			const auto* Span = &Items[Prior];
+			if (Span->Offset >= Item.Offset && Req.SizeBytes <= Span->Offset - Item.Offset) break;
+			if (IsSingleQueueMask(Item.QueueMask) && Item.QueueMask == Span->QueueMask
+				&& !RangesOverlap(Item.FirstPass, Item.LastPass, Span->FirstPass, Span->LastPass)) continue;
+			const auto End = Span->Offset + Span->Required.SizeBytes;
+			if (End <= Item.Offset) continue;
+			const auto Mask = Req.Alignment - 1;
+			if (End > UINT64_MAX - Mask) return false;
+			Item.Offset = (End + Mask) & ~Mask;
+		}
+		if (Item.Offset > UINT64_MAX - Req.SizeBytes) return false;
+		const auto End = Item.Offset + Req.SizeBytes;
+		Plan->Required.SizeBytes = (std::max)(Plan->Required.SizeBytes, End);
+		Plan->Required.Alignment = (std::max)(Plan->Required.Alignment, Req.Alignment);
+		// Placement order follows size, not time. Mark the later user of shared bytes.
+		for (auto Prior : Ordered)
+		{
+			auto* Span = &Items[Prior];
+			if (Span->Offset >= End) break;
+			if (Span->Offset + Span->Required.SizeBytes <= Item.Offset) continue;
+			(Item.FirstPass > Span->LastPass ? Item : *Span).bOverlappedPrior = true;
+		}
+		const auto Position = std::upper_bound(Ordered.begin(), Ordered.end(), Item.Offset,
+			[&](std::uint64_t Offset, auto Prior) { return Offset < Items[Prior].Offset; });
+		Ordered.insert(Position, Index);
+	}
+	return true;
+}
+
+// Never retain a pointer into the bucket vector across insertions. Map nodes
+// are stable, and the ordinal is unique even for coincident alias placements.
+template<class THandle>
+struct TPendingPlacement
+{
+	TRDGObjectBucket<THandle>* Bucket;
+	std::size_t Ordinal;
+	THandle* Output;
+	void Publish(THandle Handle) const noexcept
+	{
+		Bucket->Items[Ordinal].Handle = Handle;
+		*Output = Handle;
+	}
+};
+} // namespace
+
 bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 	std::span<const std::uint32_t> AlivePasses, FRDGCompileStats& OutStats)
 {
@@ -1073,28 +1142,15 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 	}
 
 	// Collect all live transient resources that are eligible for aliasing (device-local GPU memory).
-	struct FAliasItem
+	PreparePools(State, State.Order, false);
+	// Probing a placement may itself allocate a temporary backend object.
+	// Cache successful queries only, for this device session and descriptor.
+	const auto Expired = [&State](const auto& Pair)
 	{
-		bool bIsBuffer;
-		std::uint32_t Index;
-		std::uint32_t FirstPass;
-		std::uint32_t LastPass;
-		std::uint32_t QueueMask;
-		FRHIMemoryRequirements Required;
-		std::uint64_t Offset = 0;
-		bool bOverlappedPrior = false;
+		return State.Order - Pair.second.LastUsed >= KPooledResourceIdleRetireGraphs;
 	};
-	struct FHeapPlan
-	{
-		FRHIMemoryRequirements Required;
-		std::vector<FAliasItem*> ByOffset;
-	};
-
-	// Query one placement per distinct shape in this compile, regardless of debug name.
-	// No result survives a graph or device change. A failed query must not silently
-	// turn into an ordinary allocation.
-	std::map<decltype(ResourceKey(FRHITextureDesc{})), FRHIMemoryRequirements> Textures;
-	std::map<decltype(ResourceKey(FRHIBufferDesc{})), FRHIMemoryRequirements> Buffers;
+	std::erase_if(TextureRequirements, Expired);
+	std::erase_if(BufferRequirements, Expired);
 	std::vector<FAliasItem> AliasCandidates;
 	std::vector<std::uint32_t> PooledTexCandidates;
 	std::vector<std::uint32_t> PooledBufCandidates;
@@ -1106,14 +1162,17 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 			auto& Node = Nodes[Idx];
 			if (Node.bExternal || Node.FirstPass == UINT32_MAX) continue;
 			++Count;
-			const auto [It, Inserted] = Cache.try_emplace(ResourceKey(Node.Desc));
-			if (Inserted)
+			const auto Key = ResourceKey(Node.Desc);
+			auto It = Cache.find(Key);
+			if (It == Cache.end())
 			{
 				++OutStats.PlacementQueryCount;
-				It->second = (RHI->*Query)(Node.Desc);
+				const auto Required = (RHI->*Query)(Node.Desc);
+				if (!Required.SizeBytes || !std::has_single_bit(Required.Alignment)) return false;
+				It = Cache.emplace(Key, FRDGPlacementRequirement{Required, State.Order}).first;
 			}
-			const auto& Required = It->second;
-			if (!Required.SizeBytes || !std::has_single_bit(Required.Alignment)) return false;
+			It->second.LastUsed = State.Order;
+			const auto& Required = It->second.Memory;
 			Node.MemoryBytes = Required.SizeBytes;
 			// Host accesses can outlive a GPU pass interval. All initialized inputs
 			// coexist before submission, even on a backend that permits placing them.
@@ -1128,174 +1187,133 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 		}
 		return true;
 	};
-	if (!Collect(State.Textures, Textures, PooledTexCandidates, &IRHI::GetTextureMemoryRequirements,
+	if (!Collect(State.Textures, TextureRequirements, PooledTexCandidates, &IRHI::GetTextureMemoryRequirements,
 			OutStats.TransientTextureCount, false)
-		|| !Collect(State.Buffers, Buffers, PooledBufCandidates, &IRHI::GetBufferMemoryRequirements,
+		|| !Collect(State.Buffers, BufferRequirements, PooledBufCandidates, &IRHI::GetBufferMemoryRequirements,
 			OutStats.TransientBufferCount, true)) return false;
 
-	// Largest first, with deterministic declaration order for ties. Maintain offset
-	// order once instead of sorting a fresh copy of every conflicting span for each item.
-	std::stable_sort(AliasCandidates.begin(), AliasCandidates.end(), [](const auto& A, const auto& B)
+	if (!AliasCandidates.empty())
 	{
-		return A.Required.SizeBytes > B.Required.SizeBytes;
-	});
-	std::vector<FHeapPlan> Plans;
-	for (auto& Item : AliasCandidates)
-	{
-		const auto& Req = Item.Required;
-		auto Plan = std::find_if(Plans.begin(), Plans.end(), [&](const auto& Existing)
+		const auto Matches = [](const auto& A, const auto& B) { return A.SamePlacementInput(B); };
+		OutStats.bReusedPlacementPlan = std::equal(AliasCandidates.begin(), AliasCandidates.end(),
+			State.Layout.begin(), State.Layout.end(), Matches);
+		if (!OutStats.bReusedPlacementPlan)
 		{
-			return Existing.Required.HeapClass == Req.HeapClass;
+			// Preserve the previous plan until the replacement is complete.
+			std::vector<FHeapPlan> Plans;
+			if (!PlanPlacement(AliasCandidates, Plans)) return false;
+			State.Layout.swap(AliasCandidates);
+			State.Plans.swap(Plans);
+		}
+		if (!BindPlacedResources(State, OutStats)) return false;
+	}
+
+	// Standalone allocations use the same per-slot ownership and eviction policy.
+	const auto BindStandalone = [&](auto& Nodes, const auto& Candidates, auto& Buckets,
+		auto Create, auto& Creates, auto& Reuses)
+	{
+		for (auto Idx : Candidates)
+		{
+			auto& Node = Nodes[Idx];
+			auto& Entry = Buckets[{0, ResourceKey(Node.Desc)}].Take(State.Order);
+			if (!Entry.Handle.IsValid())
+			{
+				Entry.Handle = (RHI->*Create)(Node.Desc);
+				if (!Entry.Handle.IsValid()) return false;
+				++Creates;
+			}
+			else ++Reuses;
+			Node.RHIHandle = Entry.Handle;
+		}
+		return true;
+	};
+	if (!BindStandalone(State.Textures, PooledTexCandidates, State.Standalone.Textures,
+			&IRHI::CreateTexture, Activity.TextureCreates, Activity.TextureReuses)
+		|| !BindStandalone(State.Buffers, PooledBufCandidates, State.Standalone.Buffers,
+			&IRHI::CreateBuffer, Activity.BufferCreates, Activity.BufferReuses)) return false;
+	OutStats.Transient = Activity;
+	return true;
+}
+
+bool FGraphCompiler::BindPlacedResources(FRDGSlotState& State, FRDGCompileStats& Stats)
+{
+	std::vector<FRHITexturePlacement> Textures;
+	std::vector<FRHIBufferPlacement> Buffers;
+	std::vector<TPendingPlacement<FRHITextureHandle>> PendingTextures;
+	std::vector<TPendingPlacement<FRHIBufferHandle>> PendingBuffers;
+	for (std::size_t PlanIndex = 0; PlanIndex < State.Plans.size(); ++PlanIndex)
+	{
+		const auto& Plan = State.Plans[PlanIndex];
+		const auto& Required = Plan.Required;
+		// Heap classes are opaque. The order of first use can change between graphs.
+		auto It = std::find_if(State.AliasingHeaps.begin(), State.AliasingHeaps.end(), [&](const auto& Heap)
+		{
+			return Heap.Capacity.HeapClass == Required.HeapClass;
 		});
-		if (Plan == Plans.end())
+		if (It == State.AliasingHeaps.end())
 		{
-			Plans.push_back({{0, 1, Req.HeapClass}, {}});
-			Plan = Plans.end() - 1;
+			State.AliasingHeaps.emplace_back();
+			It = State.AliasingHeaps.end() - 1;
+			It->Capacity.HeapClass = Required.HeapClass;
 		}
-		auto& Ordered = Plan->ByOffset;
-		for (const auto* Span : Ordered)
+		auto& Heap = *It;
+		Heap.LastUsed = State.Order;
+		if (!Heap.Handle.IsValid() || Heap.Capacity.SizeBytes < Required.SizeBytes
+			|| Heap.Capacity.Alignment < Required.Alignment)
 		{
-			if (Span->Offset >= Item.Offset && Req.SizeBytes <= Span->Offset - Item.Offset) break;
-			if (IsSingleQueueMask(Item.QueueMask) && Item.QueueMask == Span->QueueMask
-				&& !RangesOverlap(Item.FirstPass, Item.LastPass, Span->FirstPass, Span->LastPass)) continue;
-			const auto End = Span->Offset + Span->Required.SizeBytes;
-			if (End <= Item.Offset) continue;
-			const auto Mask = Req.Alignment - 1;
-			if (End > UINT64_MAX - Mask) return false;
-			Item.Offset = (End + Mask) & ~Mask;
-		}
-		if (Item.Offset > UINT64_MAX - Req.SizeBytes) return false;
-		const auto End = Item.Offset + Req.SizeBytes;
-		Plan->Required.SizeBytes = (std::max)(Plan->Required.SizeBytes, End);
-		Plan->Required.Alignment = (std::max)(Plan->Required.Alignment, Req.Alignment);
-		// Placement order follows size, not time. Mark the later user of shared bytes.
-		for (auto* Span : Ordered)
-		{
-			if (Span->Offset >= End) break;
-			if (Span->Offset + Span->Required.SizeBytes <= Item.Offset) continue;
-			(Item.FirstPass > Span->LastPass ? Item : *Span).bOverlappedPrior = true;
-		}
-		const auto Position = std::upper_bound(Ordered.begin(), Ordered.end(), Item.Offset,
-			[](std::uint64_t Offset, const auto* Span) { return Offset < Span->Offset; });
-		Ordered.insert(Position, &Item);
-	}
-
-	State.AliasedTextures.reserve(OutStats.TransientTextureCount);
-	State.AliasedBuffers.reserve(OutStats.TransientBufferCount);
-	std::vector<FRHITexturePlacement> PlacedTextures;
-	std::vector<FRHIBufferPlacement> PlacedBuffers;
-	PlacedTextures.reserve(OutStats.TransientTextureCount - PooledTexCandidates.size());
-	PlacedBuffers.reserve(OutStats.TransientBufferCount - PooledBufCandidates.size());
-	if (State.AliasingHeaps.size() < Plans.size()) State.AliasingHeaps.resize(Plans.size());
-	for (std::size_t PlanIdx = 0; PlanIdx < Plans.size(); ++PlanIdx)
-	{
-		const auto& Plan = Plans[PlanIdx];
-		auto& HeapSlot = State.AliasingHeaps[PlanIdx];
-		const bool bCompatible = HeapSlot.Handle.IsValid()
-			&& HeapSlot.Capacity.HeapClass == Plan.Required.HeapClass
-			&& HeapSlot.Capacity.SizeBytes >= Plan.Required.SizeBytes
-			&& HeapSlot.Capacity.Alignment >= Plan.Required.Alignment;
-		if (!bCompatible)
-		{
-			if (HeapSlot.Handle.IsValid()) RHI->DestroyAliasingHeap(HeapSlot.Handle);
-			HeapSlot.Handle = RHI->CreateAliasingHeap(Plan.Required);
-			if (!HeapSlot.Handle.IsValid()) return false;
-			HeapSlot.Capacity = Plan.Required;
-		}
-		OutStats.AliasedHeapBytes += Plan.Required.SizeBytes;
-
-		// RDG determines all placements. Cross the backend boundary once per heap.
-		PlacedTextures.clear();
-		PlacedBuffers.clear();
-		for (const auto* Item : Plan.ByOffset)
-		{
-			if (Item->bIsBuffer) PlacedBuffers.push_back({Item->Offset, State.Buffers[Item->Index].Desc, {}});
-			else PlacedTextures.push_back({Item->Offset, State.Textures[Item->Index].Desc, {}});
-		}
-		if (!RHI->CreateAliasedResources(HeapSlot.Handle, PlacedTextures, PlacedBuffers)) return false;
-
-		// Both handle arrays were reserved before acquiring any resources.
-		std::size_t BufferIndex = 0;
-		std::size_t TextureIndex = 0;
-		for (const auto* Item : Plan.ByOffset)
-		{
-			const auto Bind = [&](auto& Node, auto& Owned, auto Handle)
+			const auto Replacement = RHI->CreateAliasingHeap(Required);
+			if (!Replacement.IsValid()) return false;
+			++Activity.HeapCreates;
+			const auto Old = std::exchange(Heap.Handle, Replacement);
+			Heap.Capacity = Required;
+			if (Old.IsValid())
 			{
-				Owned.push_back(Handle);
-				Node.RHIHandle = Handle;
+				RetireObjects(Heap.Objects, State.Order, true);
+				RHI->DestroyAliasingHeap(Old);
+				++Activity.HeapDestroys;
+			}
+		}
+		else ++Activity.HeapReuses;
+		Stats.AliasedHeapBytes += Required.SizeBytes;
+
+		Textures.clear();
+		Buffers.clear();
+		PendingTextures.clear();
+		PendingBuffers.clear();
+		for (const auto Index : Plan.ByOffset)
+		{
+			const auto& Item = State.Layout[Index];
+			const auto Bind = [&](auto& Node, auto& Buckets, auto& Missing, auto& Pending, auto& Reuses)
+			{
 				Node.bAliased = true;
-				Node.bNeedsAliasingBarrier = Item->bOverlappedPrior;
-				Node.HeapOffset = Item->Offset;
-				Node.HeapIndex = static_cast<std::uint32_t>(PlanIdx);
+				Node.bNeedsAliasingBarrier = Item.bOverlappedPrior;
+				Node.HeapOffset = Item.Offset;
+				Node.HeapIndex = static_cast<std::uint32_t>(PlanIndex);
+				auto& Bucket = Buckets[{Item.Offset, ResourceKey(Node.Desc)}];
+				auto& Entry = Bucket.Take(State.Order);
+				if (Entry.Handle.IsValid())
+				{
+					Node.RHIHandle = Entry.Handle;
+					++Reuses;
+					return;
+				}
+				Missing.push_back({Item.Offset, Node.Desc, {}});
+				Pending.push_back({&Bucket, Bucket.Used - 1, &Node.RHIHandle});
 			};
-			if (Item->bIsBuffer)
-				Bind(State.Buffers[Item->Index], State.AliasedBuffers, PlacedBuffers[BufferIndex++].Handle);
+			if (Item.bIsBuffer)
+				Bind(State.Buffers[Item.Index], Heap.Objects.Buffers, Buffers, PendingBuffers, Activity.BufferReuses);
 			else
-				Bind(State.Textures[Item->Index], State.AliasedTextures, PlacedTextures[TextureIndex++].Handle);
+				Bind(State.Textures[Item.Index], Heap.Objects.Textures, Textures, PendingTextures, Activity.TextureReuses);
 		}
-		(bCompatible ? TransientBufferReuses : TransientBufferCreates) += PlacedBuffers.size();
-		(bCompatible ? TransientReuses : TransientCreates) += PlacedTextures.size();
+		if (Textures.empty() && Buffers.empty()) continue;
+		// All bookkeeping now exists. On failure RHI rolls back the entire
+		// batch. Empty reservations are removed at the next use of this slot.
+		if (!RHI->CreateAliasedResources(Heap.Handle, Textures, Buffers)) return false;
+		for (std::size_t I = 0; I < Textures.size(); ++I) PendingTextures[I].Publish(Textures[I].Handle);
+		for (std::size_t I = 0; I < Buffers.size(); ++I) PendingBuffers[I].Publish(Buffers[I].Handle);
+		Activity.TextureCreates += Textures.size();
+		Activity.BufferCreates += Buffers.size();
 	}
-
-	// Allocate CPU bookkeeping before acquiring any untracked standalone handles.
-	State.PooledTextures.reserve(State.PooledTextures.size() + PooledTexCandidates.size());
-	State.PooledBuffers.reserve(State.PooledBuffers.size() + PooledBufCandidates.size());
-	for (const std::uint32_t Idx : PooledTexCandidates)
-	{
-		FRDGTextureNode& Tex = State.Textures[Idx];
-		for (FRDGPooledTexture& Entry : State.PooledTextures)
-		{
-			if (!Entry.bInUse && Entry.Handle.IsValid() && SameTextureDesc(Entry.Desc, Tex.Desc))
-			{
-				Entry.bInUse        = true;
-				Entry.LastUsedGraph = State.Order;
-				Tex.RHIHandle       = Entry.Handle;
-				++TransientReuses;
-				break;
-			}
-		}
-		if (!Tex.RHIHandle.IsValid())
-		{
-			Tex.RHIHandle = RHI->CreateTexture(Tex.Desc);
-			if (!Tex.RHIHandle.IsValid())
-			{
-				State.bBuildError = true;
-				return false;
-			}
-			State.PooledTextures.push_back(
-				FRDGPooledTexture{ Tex.RHIHandle, Tex.Desc, State.Order, true });
-			++TransientCreates;
-		}
-	}
-
-	for (const std::uint32_t Idx : PooledBufCandidates)
-	{
-		FRDGBufferNode& Buf = State.Buffers[Idx];
-		for (FRDGPooledBuffer& Entry : State.PooledBuffers)
-		{
-			if (!Entry.bInUse && Entry.Handle.IsValid() && SameBufferDesc(Entry.Desc, Buf.Desc))
-			{
-				Entry.bInUse        = true;
-				Entry.LastUsedGraph = State.Order;
-				Buf.RHIHandle       = Entry.Handle;
-				++TransientBufferReuses;
-				break;
-			}
-		}
-		if (!Buf.RHIHandle.IsValid())
-		{
-			Buf.RHIHandle = RHI->CreateBuffer(Buf.Desc);
-			if (!Buf.RHIHandle.IsValid())
-			{
-				State.bBuildError = true;
-				return false;
-			}
-			State.PooledBuffers.push_back(
-				FRDGPooledBuffer{ Buf.RHIHandle, Buf.Desc, State.Order, true });
-			++TransientBufferCreates;
-		}
-	}
-
 	return true;
 }
 

@@ -765,6 +765,60 @@ struct FGraphStress
 		Require(!Inner && Outer.GetGraphId() == GraphId && ExecuteAndDrain(Outer), "move over an open builder");
 	}
 
+	struct FPoolSample
+	{
+		FRHIResourceInspectStats Device{};
+		FRDGTransientStats Pool{};
+	};
+
+	FPoolSample DrainPool()
+	{
+		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded() && Rhi.WaitIdle(), "transient pool drain");
+		FPoolSample Sample{};
+		Rhi.GetResourceInspectStats(Sample.Device);
+		Sample.Pool = Rdg.GetTransientStats();
+		return Sample;
+	}
+
+	static bool NoChurn(const auto& A, const auto& B)
+	{
+		return A.BufferCreates == B.BufferCreates && A.BufferDestroys == B.BufferDestroys
+			&& A.TextureCreates == B.TextureCreates && A.TextureDestroys == B.TextureDestroys
+			&& A.HeapCreates == B.HeapCreates && A.HeapDestroys == B.HeapDestroys;
+	}
+
+	void CheckHotGraph(const FRDGCompileStats& Stats, unsigned Count, bool Placed)
+	{
+		const auto& T = Stats.Transient;
+		if (Placed) Check(Stats.bReusedPlacementPlan, "hot slot replanned identical lifetimes");
+		Check(Stats.PlacementQueryCount == 0 && NoChurn(T, FRDGTransientStats{})
+			&& T.BufferReuses == Count && T.HeapReuses == (Placed ? 1u : 0u) && !T.TextureReuses,
+			"steady graph must reuse all objects without placement probes");
+	}
+
+	void CheckHotPool(const char* Mode, const FPoolSample& Start, const FPoolSample& End,
+		unsigned Rounds, unsigned Count, bool Placed)
+	{
+		const auto& A = Start.Device;
+		const auto& B = End.Device;
+		const auto Buffers = End.Pool.BufferReuses - Start.Pool.BufferReuses;
+		const auto Heaps = End.Pool.HeapReuses - Start.Pool.HeapReuses;
+		Check(NoChurn(A, B) && A.PlacementProbes == B.PlacementProbes, "steady RHI allocation or placement probe");
+		Check(NoChurn(Start.Pool, End.Pool) && Buffers == Rounds * Count && Heaps == (Placed ? Rounds : 0u)
+			&& Start.Pool.TextureReuses == End.Pool.TextureReuses, "steady RDG object reuse counters");
+		std::printf("RDG pool mode=%s slots=%zu hot_graphs=%u reused_buffers=%llu reused_heaps=%llu "
+			"buffer_create=%llu buffer_destroy=%llu texture_create=%llu texture_destroy=%llu "
+			"heap_create=%llu heap_destroy=%llu placement_probes=%llu\n", Mode, Rdg.GetSlotCount(), Rounds,
+			static_cast<unsigned long long>(Buffers), static_cast<unsigned long long>(Heaps),
+			static_cast<unsigned long long>(B.BufferCreates - A.BufferCreates),
+			static_cast<unsigned long long>(B.BufferDestroys - A.BufferDestroys),
+			static_cast<unsigned long long>(B.TextureCreates - A.TextureCreates),
+			static_cast<unsigned long long>(B.TextureDestroys - A.TextureDestroys),
+			static_cast<unsigned long long>(B.HeapCreates - A.HeapCreates),
+			static_cast<unsigned long long>(B.HeapDestroys - A.HeapDestroys),
+			static_cast<unsigned long long>(B.PlacementProbes - A.PlacementProbes));
+	}
+
 	void InitialBufferData()
 	{
 		constexpr unsigned Width = 16, Short = 3, Count = 16, Rounds = 12;
@@ -798,8 +852,12 @@ struct FGraphStress
 		Expected.reserve(WordCount);
 		const auto Allocations = [&] { return Rdg.GetTransientBufferCreateCount() + Rdg.GetTransientBufferReuseCount(); };
 		const auto Before = Allocations();
+		const auto Warm = static_cast<unsigned>(Rdg.GetSlotCount());
+		Require(Warm + 8 <= Rounds, "enough standalone reuse rounds");
+		FPoolSample Baseline{};
 		for (unsigned Round = 0; Round < Rounds; ++Round)
 		{
+			if (Round == Warm) Baseline = DrainPool();
 			auto Graph = Begin();
 			const auto Out = Round == 0 ? Graph.ImportExternalBuffer("Result", Dest.Handle, DestDesc, ERHIBufferState::Undefined)
 				: Graph.ImportExternalBuffer("Result", Dest.Handle, DestDesc);
@@ -845,10 +903,11 @@ struct FGraphStress
 			Require(Graph.Execute(Tasks), "initial data submit");
 			const auto S = Snapshot();
 			Check(S.Stats.TransientBufferCount == Count && S.Stats.CulledPassCount == 1
-				&& S.Stats.PlacementQueryCount == 1 && !S.Passes.front().bAlive,
+				&& S.Stats.PlacementQueryCount <= 1 && !S.Passes.front().bAlive,
 				"culled initial data must not allocate");
+			if (Round >= Warm) CheckHotGraph(S.Stats, Count, false);
 		}
-		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded() && Rhi.WaitIdle(), "initial data drain");
+		CheckHotPool("cpu-write", Baseline, DrainPool(), Rounds - Warm, Count, false);
 		const auto Uploads = Rhi.GetBlockingUploadCount() - Blocking;
 		Check(Uploads == 0 && Allocations() - Before == Rounds * Count, "unexpected blocking upload or allocation");
 		std::vector<std::uint32_t> Actual(WordCount);
@@ -860,17 +919,15 @@ struct FGraphStress
 
 	// Same descriptions, pass count and GPU work in both cases. Moving the
 	// copies changes only the intervals that the heap planner must place.
-	void LiveBuffers(unsigned Count, bool Overlap)
+	static constexpr unsigned LiveBytes = 64;
+
+	void DeclareBuffers(FRDGBuilder& Graph, unsigned Count, bool Overlap, unsigned Round,
+		FRHIBufferHandle Result, const FRHIBufferDesc& DestDesc, std::span<FRHIBufferHandle> Recorded)
 	{
-		constexpr unsigned Bytes = 64;
-		auto Desc = Buffer(Bytes);
+		auto Desc = Buffer(LiveBytes);
 		Desc.Usage = ERHIBufferUsage::TransferSrc | ERHIBufferUsage::TransferDst;
-		auto DestDesc = Desc;
-		DestDesc.SizeBytes = Count * Bytes;
-		FOutput Dest{Rhi, Rdg, Rhi.CreateBuffer(DestDesc)};
-		Require(Dest.Handle.IsValid(), "stress output");
-		auto Graph = Begin();
-		const auto Out = Graph.ImportExternalBuffer("Result", Dest.Handle, DestDesc, ERHIBufferState::Undefined);
+		const auto Out = Round ? Graph.ImportExternalBuffer("Result", Result, DestDesc)
+			: Graph.ImportExternalBuffer("Result", Result, DestDesc, ERHIBufferState::Undefined);
 		Require(Out.IsValid(), "stress output import");
 		std::vector<FRDGBufferHandle> Buffers(Count);
 		const auto Copy = [&](unsigned I)
@@ -882,7 +939,8 @@ struct FGraphStress
 					&& P.WriteBuffer(Out, ERHIBufferState::TransferDst), "copy declarations");
 				return [=](const FRDGPassContext& C)
 				{
-					C.CommandList.CopyBuffer(C.GetRHIBuffer(Source), C.GetRHIBuffer(Out), Bytes, 0, I * Bytes);
+					C.CommandList.CopyBuffer(C.GetRHIBuffer(Source), C.GetRHIBuffer(Out), LiveBytes, 0,
+						(Round * Count + I) * LiveBytes);
 				};
 			}), "copy setup");
 		};
@@ -895,43 +953,220 @@ struct FGraphStress
 				Require(P.WriteBuffer(B, ERHIBufferState::TransferDst), "fill declaration");
 				return [=](const FRDGPassContext& C)
 				{
-					C.CommandList.FillBuffer(C.GetRHIBuffer(B), 0, Bytes, I + 1);
+					Recorded[I] = C.GetRHIBuffer(B);
+					C.CommandList.FillBuffer(Recorded[I], 0, LiveBytes, Round * Count + I + 1);
 				};
 			}), "fill setup");
 			if (!Overlap) Copy(I);
 		}
 		if (Overlap) for (unsigned I = 0; I < Count; ++I) Copy(I);
-		const auto Start = FClock::now();
-		Require(Graph.Execute(Tasks), "live submit");
+	}
+
+	void LiveBuffers(unsigned Count, bool Overlap)
+	{
+		const unsigned Warm = Count == 1024 ? static_cast<unsigned>(Rdg.GetSlotCount()) : 0;
+		const unsigned Measured = Warm ? 8 : 1;
+		const unsigned Rounds = Warm + Measured;
+		std::vector<FRHIBufferHandle> Handles(Rounds * Count);
+		auto DestDesc = Buffer(Rounds * Count * LiveBytes);
+		DestDesc.Usage = ERHIBufferUsage::TransferSrc | ERHIBufferUsage::TransferDst;
+		FOutput Dest{Rhi, Rdg, Rhi.CreateBuffer(DestDesc)};
+		Require(Dest.Handle.IsValid(), "stress output");
+		FPoolSample Baseline{};
+		(void)Tasks.Advance(++Frame);
+		auto Start = FClock::now();
+		double ScheduleMs = 0;
+		unsigned PlanHits = 0;
+		for (unsigned Round = 0; Round < Rounds; ++Round)
+		{
+			if (Warm && Round == Warm)
+			{
+				Baseline = DrainPool();
+				Start = FClock::now();
+			}
+			FRDGBuilder Graph(Rdg, {ERDGQueuePolicy::GraphicsOnly, false});
+			Observe(Graph);
+			DeclareBuffers(Graph, Count, Overlap, Round, Dest.Handle, DestDesc,
+				std::span(Handles).subspan(Round * Count, Count));
+			const auto Declared = FClock::now();
+			Require(Graph.Execute(Tasks), "live submit");
+			if (Round >= Warm) ScheduleMs += Ms(Declared, FClock::now());
+			const auto Stats = Rdg.GetLastCompileStats();
+			Check(Stats.TransientBufferCount == Count && Stats.ExecutedPassCount == Count * 2
+				&& Stats.SubmitBatchCount == 1 && Stats.UnaliasedTransientBytes && Stats.PlacementQueryCount <= 1,
+				"live buffer count, placement or batch count");
+			if (Round < Warm) Check(!Stats.bReusedPlacementPlan, "placement plan reused after lifetime or count change");
+			else if (Warm)
+			{
+				PlanHits += Stats.bReusedPlacementPlan;
+				CheckHotGraph(Stats, Count, true);
+			}
+		}
 		const auto Scheduled = FClock::now();
-		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded(), "live submitted");
-		const auto Submitted = FClock::now();
-		Require(Rhi.WaitIdle(), "live GPU completion");
-		std::vector<std::uint32_t> Words(Count * Bytes / sizeof(std::uint32_t));
+		const auto End = DrainPool();
+		const auto Drained = FClock::now();
+		// Each graph owns a unique slice of one persistent output. Read it only after freezing the counters.
+		std::vector<std::uint32_t> Words(Rounds * Count * LiveBytes / sizeof(std::uint32_t));
 		Require(Rhi.ReadbackBuffer(Dest.Handle, std::as_writable_bytes(std::span(Words))), "live readback");
 		const auto Done = FClock::now();
 		unsigned Bad = 0;
 		for (std::size_t I = 0; I < Words.size(); ++I)
 		{
-			if (Words[I] != I / (Bytes / sizeof(std::uint32_t)) + 1) ++Bad;
+			if (Words[I] != I / (LiveBytes / sizeof(std::uint32_t)) + 1) ++Bad;
+		}
+		// A shared memory offset must never collapse two objects into the same handle.
+		for (unsigned Round = 0; Round < Rounds; ++Round)
+		{
+			auto Set = std::span(Handles).subspan(Round * Count, Count);
+			std::sort(Set.begin(), Set.end(), [](auto A, auto B)
+			{
+				return std::pair{A.Index, A.Generation} < std::pair{B.Index, B.Generation};
+			});
+			Check(std::all_of(Set.begin(), Set.end(), [](auto H) { return H.IsValid(); })
+				&& std::adjacent_find(Set.begin(), Set.end()) == Set.end(), "duplicate or missing handle in one graph");
+			if (Warm && Round >= Warm)
+				Check(std::equal(Set.begin(), Set.end(), Handles.begin() + (Round - Warm) * Count),
+					"steady graph replaced objects on the same slot");
 		}
 		const auto S = Snapshot();
 		const auto Aliases = std::count_if(S.Passes.begin(), S.Passes.end(),
 			[](const auto& Pass) { return Pass.bNeedsAliasingBarrier; });
-		Check(S.Stats.TransientBufferCount == Count && S.Stats.ExecutedPassCount == Count * 2
-			&& S.Stats.SubmitBatchCount == 1 && Bad == 0, "live buffer count and contents");
-		if (S.Stats.UnaliasedTransientBytes)
-		{
-			Check(Overlap ? Aliases == 0 && S.Stats.AliasedHeapBytes >= S.Stats.UnaliasedTransientBytes
-				: Aliases == Count - 1 && S.Stats.AliasedHeapBytes * Count == S.Stats.UnaliasedTransientBytes,
-				"overlap must retain independent ranges, disjoint intervals can reuse the first range");
-		}
-		Check(S.Stats.PlacementQueryCount == 1, "identical buffers require one backend placement query");
+		Check(!Bad, "live buffer contents across warm and measured graphs");
+		Check(Overlap ? Aliases == 0 && S.Stats.AliasedHeapBytes >= S.Stats.UnaliasedTransientBytes
+			: Aliases == Count - 1 && S.Stats.AliasedHeapBytes * Count == S.Stats.UnaliasedTransientBytes,
+			"overlap must retain independent ranges, disjoint intervals can reuse the first range");
+		if (Warm) CheckHotPool(Overlap ? "resident" : "alias", Baseline, End, Measured, Count, true);
 		std::printf("RDG live=%u overlap=%d passes=%u heap=%llu/%llu alias_barriers=%zu bad=%u queries=%u "
-			"schedule_ms=%.3f submit_ms=%.3f gpu_readback_ms=%.3f\n", Count, Overlap,
+			"warm=%u measured=%u plan_hits=%u schedule_ms=%.3f schedule_avg_ms=%.3f declare_dispatch_ms=%.3f "
+			"drain_ms=%.3f readback_ms=%.3f total_ms=%.3f\n", Count, Overlap,
 			S.Stats.ExecutedPassCount, static_cast<unsigned long long>(S.Stats.AliasedHeapBytes),
 			static_cast<unsigned long long>(S.Stats.UnaliasedTransientBytes),
-			static_cast<std::size_t>(Aliases), Bad, S.Stats.PlacementQueryCount, Ms(Start, Scheduled), Ms(Scheduled, Submitted), Ms(Submitted, Done));
+			static_cast<std::size_t>(Aliases), Bad, S.Stats.PlacementQueryCount, Warm, Measured, PlanHits, ScheduleMs, ScheduleMs / Measured,
+			Ms(Start, Scheduled), Ms(Scheduled, Drained), Ms(Drained, Done), Ms(Start, Done));
+	}
+
+	void PoolRecovery()
+	{
+		auto Image = Texture();
+		Image.Usage = ERHITextureUsage::TransferSrc | ERHITextureUsage::TransferDst | ERHITextureUsage::Sampled;
+		using FPixels = std::array<std::uint32_t, 8 * 8>;
+		auto Source = Buffer(sizeof(FPixels));
+		Source.Memory = ERHIMemoryUsage::CpuToGpu;
+		Source.Usage = ERHIBufferUsage::TransferSrc;
+		auto Output = Buffer(2 * sizeof(FPixels));
+		Output.Usage = ERHIBufferUsage::TransferSrc | ERHIBufferUsage::TransferDst;
+		FOutput Dest{Rhi, Rdg, Rhi.CreateBuffer(Output)};
+		Require(Dest.Handle.IsValid(), "recovery destination");
+		std::array<FPixels, 2> Expected{}, Actual{};
+		const auto Epoch = Rhi.GetCurrentFrameEpoch();
+		// Fault after allocation, first in task binding and then inside actual recording.
+		// Skip the other slots so both successful retries exercise the failed slot itself.
+		for (unsigned Round = 0; Round < 4; ++Round)
+		{
+			if (Round)
+			{
+				for (std::size_t I = 1; I < Rdg.GetSlotCount(); ++I)
+				{
+					FRDGBuilder Skip(Rdg);
+					Observe(Skip);
+					Skip.Abort();
+				}
+			}
+			FRDGBuilder Graph(Rdg, { ERDGQueuePolicy::GraphicsOnly, false });
+			Observe(Graph);
+			FPixels Pixels{};
+			std::iota(Pixels.begin(), Pixels.end(), 0x10203000u + 256 * Round);
+			if (Round >= 2) Expected[Round - 2] = Pixels;
+			const auto Src = Graph.CreateTransientBuffer(Source, std::as_bytes(std::span(Pixels)));
+			const auto Tex = Graph.CreateTransientTexture(Image);
+			const auto Out = Round == 3 ? Graph.ImportExternalBuffer("Recovery", Dest.Handle, Output)
+				: Graph.ImportExternalBuffer("Recovery", Dest.Handle, Output, ERHIBufferState::Undefined);
+			Require(Graph.AddPass("PoolUpload", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				if (!P.ReadBuffer(Src, ERHIBufferState::TransferSrc) || !P.WriteTexture(Tex, ERHITextureState::TransferDst))
+					return {};
+				if (!Round) P.AddCpuClaim([](FTaskBuilder&) { throw std::runtime_error("pool claim failure"); });
+				return [=](const FRDGPassContext& C)
+				{
+					C.CommandList.CopyBufferToTexture(C.GetRHIBuffer(Src), C.GetRHITexture(Tex));
+					if (Round == 1) throw std::runtime_error("pool record failure");
+				};
+			}), "pool upload");
+			const auto Offset = Round == 3 ? sizeof(FPixels) : 0;
+			Require(Graph.AddPass("PoolRead", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				if (!P.ReadTexture(Tex, ERHITextureState::TransferSrc) || !P.WriteBuffer(Out, ERHIBufferState::TransferDst))
+					return {};
+				return [=](const FRDGPassContext& C)
+				{
+					C.CommandList.CopyTextureToBuffer(C.GetRHITexture(Tex), C.GetRHIBuffer(Out), {}, Offset);
+				};
+			}), "pool read");
+			const auto Execution = Graph.Execute(Tasks);
+			if (!Round) Check(!Execution, "claim failure scheduled a pooled graph");
+			else if (Round == 1)
+				Check(Execution && !Rdg.WaitForSubmissions() && Execution.GetStatus() == ERDGSubmitStatus::Failed,
+					"pooled recording failure was lost");
+			else Require(Execution && Rdg.WaitForSubmissions() && Execution.GetStatus() == ERDGSubmitStatus::Accepted,
+				"failed slot did not recover");
+			if (Round < 2) Check(Rhi.GetCurrentFrameEpoch() == Epoch, "failed graph reached the device");
+		}
+		const auto Stats = Rdg.GetLastCompileStats();
+		Check(Stats.bReusedPlacementPlan && !Stats.PlacementQueryCount && NoChurn(Stats.Transient, FRDGTransientStats{})
+			&& Stats.Transient.TextureReuses == 1 && Stats.Transient.BufferReuses == 1 && Stats.Transient.HeapReuses == 1,
+			"recovered slot did not reuse texture, heap and upload buffer");
+		Require(Rhi.ReadbackBuffer(Dest.Handle, std::as_writable_bytes(std::span(Actual))), "pool recovery readback");
+		Check(Actual == Expected, "stale upload or texture after failed graph");
+	}
+
+	void TransientPools()
+	{
+		const auto Empty = DrainPool();
+		InitialBufferData();
+		for (const unsigned Count : {64u, 256u, 1024u})
+		{
+			LiveBuffers(Count, true);
+			LiveBuffers(Count, false);
+		}
+		PoolRecovery();
+		const auto Full = DrainPool();
+		// Age in actual graph executions, independent of task ticks and cancelled declarations.
+		const auto Tick = Tasks.Frame();
+		constexpr unsigned Idle = 64;
+		for (unsigned I = 0; I < Idle; ++I)
+		{
+			FRDGBuilder Skip(Rdg);
+			Observe(Skip);
+			Skip.Abort();
+		}
+		for (unsigned I = 1; I <= Idle + Rdg.GetSlotCount(); ++I)
+		{
+			FRDGBuilder Graph(Rdg);
+			Observe(Graph);
+			Require(Graph.Execute(Tasks), "idle graph");
+			if (I == Idle - 1) Check(Rdg.GetTransientStats().TextureDestroys == Full.Pool.TextureDestroys,
+				"aborted declarations aged the most recent texture");
+		}
+		const auto Trimmed = DrainPool();
+		const auto& A = Empty.Device;
+		const auto& B = Trimmed.Device;
+		const auto& P = Empty.Pool;
+		const auto& Q = Trimmed.Pool;
+		Check(Tasks.Frame() == Tick && B.LiveTextureCount == A.LiveTextureCount && B.LiveBufferCount == A.LiveBufferCount
+			&& B.LiveAliasingHeapCount == A.LiveAliasingHeapCount && B.LiveAliasingHeapBytes == A.LiveAliasingHeapBytes
+			&& B.BufferCreates - A.BufferCreates == B.BufferDestroys - A.BufferDestroys
+			&& B.TextureCreates - A.TextureCreates == B.TextureDestroys - A.TextureDestroys
+			&& B.HeapCreates - A.HeapCreates == B.HeapDestroys - A.HeapDestroys,
+			"idle transient objects or heaps leaked in RHI");
+		Check(Q.BufferCreates - P.BufferCreates == Q.BufferDestroys - P.BufferDestroys
+			&& Q.TextureCreates - P.TextureCreates == Q.TextureDestroys - P.TextureDestroys
+			&& Q.HeapCreates - P.HeapCreates == Q.HeapDestroys - P.HeapDestroys
+			&& Q.BufferDestroys > Full.Pool.BufferDestroys && Q.TextureDestroys > Full.Pool.TextureDestroys
+			&& Q.HeapDestroys > Full.Pool.HeapDestroys, "idle RDG pool did not retire all resource classes");
+		std::printf("RDG pool idle=%zu retired_buffers=%llu retired_textures=%llu retired_heaps=%llu\n",
+			Idle + Rdg.GetSlotCount(), static_cast<unsigned long long>(Q.BufferDestroys - Full.Pool.BufferDestroys),
+			static_cast<unsigned long long>(Q.TextureDestroys - Full.Pool.TextureDestroys),
+			static_cast<unsigned long long>(Q.HeapDestroys - Full.Pool.HeapDestroys));
 	}
 
 	void PassDeclarations()
@@ -1364,17 +1599,12 @@ struct FGraphStress
 		SetupFailures();
 		Imports();
 		Pruning();
-		InitialBufferData();
-		for (const unsigned Count : {64u, 256u, 1024u})
-		{
-			LiveBuffers(Count, true);
-			LiveBuffers(Count, false);
-		}
 		PassDeclarations();
 		PassVisibility();
 		TimingPolicy();
 		SparseTargets();
 		Restart(Pool);
+		TransientPools();
 		SlotPreparation(Pool);
 		Reentrancy(Pool);
 		DriverWait(Pool);
