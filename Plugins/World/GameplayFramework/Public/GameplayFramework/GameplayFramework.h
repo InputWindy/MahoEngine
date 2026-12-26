@@ -5,7 +5,7 @@
 /// Architectural Model:
 ///   - Engine side provides:
 ///       1. Parallel, component-agnostic mechanism plugins (`ECS`, `SpatialAccel`,
-///          `WorldPartition`, `SpatialLease`, plus reserved interfaces `Physics`, `Navigation`,
+///          `WorldPartition`, `SpatialLease`, plus optional backends `Physics`, `Navigation`,
 ///          `AI`, `Animation`).
 ///       2. This header-only assembly scaffold (`TGameplayTraits<Dim, GameType>` +
 ///          `TGameplayFramework<Dim, GameType, TTraits>` + `IGameplayFeature`) plus generic bridges
@@ -161,6 +161,19 @@ struct FGameplayFrameworkDesc
     float         SpatialLookAhead       = 2.0f;
 };
 
+/// A failed backend operation stops the frame and latches its cause. Previously
+/// completed substeps and shifts on other backends cannot be rolled back as a unit.
+/// Shut down and reinitialize the affected world before driving it again.
+enum class EGameplayTickResult : std::uint8_t
+{
+    Success,
+    NotInitialized,
+    PhysicsStepFailed,
+    PhysicsShiftFailed,
+    NavigationShiftFailed,
+    SpatialShiftFailed
+};
+
 /// @brief Per-frame tick inputs passed to `TGameplayFramework::Tick`.
 struct FGameplayFrameParams
 {
@@ -311,6 +324,9 @@ public:
         if (Registry == nullptr) { Shutdown(); return false; }
 
         // 2. Configure standalone LWC origin tracker & publish as ECS singletons.
+        OriginTracker = {};
+        AppliedOrigin = {};
+        OriginCursor = 0;
         OriginTracker.Configure(FTraits::DefaultLwcPolicy, FTraits::DefaultRebaseAxes,
             Desc.LwcTileSize, Desc.LwcRebaseThreshold, Desc.LwcSnapCellSize);
         Clock                = {};
@@ -361,7 +377,7 @@ public:
             if (LeaseSession == nullptr) { Shutdown(); return false; }
         }
 
-        // 6. Reserved future mechanisms (acquired ONLY if project enables them and installs an impl).
+        // 6. Optional backend worlds, acquired only for enabled traits.
         if constexpr (FTraits::bUsePhysics)
         {
             PhysicsLease = Services.Acquire<IPhysicsService>();
@@ -425,7 +441,7 @@ public:
             Entry.bAttached = true;
         }
 
-        OriginCursor     = OriginTracker.GetLatestEventSequence();
+        TickResult       = EGameplayTickResult::Success;
         FixedAccumulator = 0.0;
         bInitialized     = true;
         return true;
@@ -508,8 +524,10 @@ public:
         EcsLease.Reset();
 
         bInitialized = false;
+        TickResult = EGameplayTickResult::NotInitialized;
     }
 
+    [[nodiscard]] EGameplayTickResult GetLastTickResult() const noexcept { return TickResult; }
     [[nodiscard]] bool IsInitialized() const noexcept { return bInitialized; }
 
     /// @brief Executes one composable frame:
@@ -518,46 +536,53 @@ public:
     ///        3. VariableFrame tick (enabled AI/Nav/Anim + `IGameplayFeature::OnTick` submitting into `FTaskSystem`)
     ///        4. Optional frame-end `Tasks->Wait()` (disable via `Params.bWaitTasksAtFrameEnd = false` to
     ///           overlap Gameplay tasks with downstream Render/RDG tasks on the same `FTaskSystem`).
-    void Tick(const FGameplayFrameParams& Params)
+    EGameplayTickResult Tick(const FGameplayFrameParams& Params)
     {
-        if (!bInitialized) { return; }
+        if (!bInitialized) { return EGameplayTickResult::NotInitialized; }
+        if (TickResult != EGameplayTickResult::Success) { return TickResult; }
 
+        // A mutable origin tracker can also be updated between frames. Use the full
+        // change since the last applied origin, even if its event ring has wrapped.
+        (void)OriginTracker.Update(Params.FocusWorldPos);
+        const auto Latest = OriginTracker.GetLatestEventSequence();
+        const auto Origin = OriginTracker.GetState().Origin;
+        bFrameOriginRebased = Latest != OriginCursor || Origin != AppliedOrigin;
+        bFrameRebaseOverflowed = Latest < OriginCursor || Latest - OriginCursor > OriginTracker.GetStoredEventCount();
+        FrameRebaseDelta = Origin - AppliedOrigin;
+        if (bFrameOriginRebased)
+        {
+            if constexpr (FTraits::bUsePhysics)
+            {
+                if (!PhysicsWorld->ShiftOrigin(FrameRebaseDelta))
+                {
+                    return TickResult = EGameplayTickResult::PhysicsShiftFailed;
+                }
+            }
+            if constexpr (FTraits::bUseNavigation)
+            {
+                if (!NavWorld->ShiftOrigin(FrameRebaseDelta))
+                {
+                    return TickResult = EGameplayTickResult::NavigationShiftFailed;
+                }
+            }
+            if constexpr (FTraits::bUseSpatialAccel)
+            {
+                if (!SpatialIndex->ShiftOrigin(FrameRebaseDelta))
+                {
+                    return TickResult = EGameplayTickResult::SpatialShiftFailed;
+                }
+            }
+            AppliedOrigin = Origin;
+            OriginCursor = Latest;
+        }
+
+        [[maybe_unused]] const FSimulationClock PreviousClock = Clock;
         const double SafeDt = (std::isfinite(Params.DeltaTime) && Params.DeltaTime >= 0.0) ? Params.DeltaTime : 0.0;
         Clock.FrameNumber    = Params.FrameNumber;
         Clock.DeltaTime      = SafeDt;
         Clock.ElapsedTime   += SafeDt;
         Clock.FixedStepCount = 0;
-
-        bFrameOriginRebased    = false;
-        bFrameRebaseOverflowed = false;
-        FrameRebaseDelta       = {};
-
         Registry->BeginFrame(Params.FrameNumber);
-
-        // ── 1. Frame Prologue (LWC Origin, Rebase propagation, WorldPartition streaming) ──────────
-        if (OriginTracker.Update(Params.FocusWorldPos))
-        {
-            std::vector<FWorldOriginRebaseEvent> Events;
-            bool bOverflowed = false;
-            if (OriginTracker.ReadRebaseEvents(OriginCursor, Events, &bOverflowed) > 0)
-            {
-                FVec3d TotalDelta{};
-                for (const FWorldOriginRebaseEvent& Ev : Events) { TotalDelta += Ev.Delta; }
-                bFrameOriginRebased    = true;
-                bFrameRebaseOverflowed = bOverflowed;
-                FrameRebaseDelta       = TotalDelta;
-
-                if constexpr (FTraits::bUseSpatialAccel)
-                {
-                    if (!bOverflowed)
-                    {
-                        (void)SpatialIndex->ShiftOrigin(TotalDelta);
-                    }
-                }
-                if constexpr (FTraits::bUsePhysics)    { (void)PhysicsWorld->ShiftOrigin(TotalDelta); }
-                if constexpr (FTraits::bUseNavigation) { (void)NavWorld->ShiftOrigin(TotalDelta); }
-            }
-        }
         (void)Registry->SetSingleton<FWorldOriginState>(OriginTracker.GetState());
         (void)Registry->SetSingleton<FSimulationClock>(Clock);
 
@@ -579,14 +604,23 @@ public:
             while (FixedAccumulator + 1e-9 >= StepDt && Clock.FixedStepCount < KMaxSubSteps)
             {
                 const std::uint32_t SubStepIdx = Clock.FixedStepCount;
+                if constexpr (FTraits::bUsePhysics)
+                {
+                    if (!PhysicsWorld->Step(StepDt))
+                    {
+                        // Publish only successful steps. A rejected first step has no
+                        // simulation time to commit. Earlier completed steps stay visible.
+                        if (SubStepIdx == 0)
+                        {
+                            Clock = PreviousClock;
+                            (void)Registry->SetSingleton<FSimulationClock>(Clock);
+                        }
+                        return TickResult = EGameplayTickResult::PhysicsStepFailed;
+                    }
+                }
                 FixedAccumulator -= StepDt;
                 ++Clock.FixedStepCount;
                 (void)Registry->SetSingleton<FSimulationClock>(Clock);
-
-                if constexpr (FTraits::bUsePhysics)
-                {
-                    PhysicsWorld->Step(StepDt);
-                }
 
                 const FGameplayTickContext FixedCtx = BuildTickContext(
                     Params.Tasks, Params.UserFrameData, StepDt, SubStepIdx);
@@ -625,6 +659,7 @@ public:
         {
             Params.Tasks->Wait();
         }
+        return TickResult;
     }
 
     // ── Direct Typed Accessors (available based on TTraits) ───────────────────────────────────────
@@ -735,9 +770,11 @@ private:
 
     FGameplayFrameworkDesc Desc{};
     bool                   bInitialized           = false;
+    EGameplayTickResult    TickResult             = EGameplayTickResult::NotInitialized;
     FSimulationClock       Clock{};
     double                 FixedAccumulator       = 0.0;
     FWorldOriginTracker    OriginTracker{};
+    FVec3d                 AppliedOrigin{};
     std::uint64_t          OriginCursor           = 0;
     bool                   bFrameOriginRebased    = false;
     bool                   bFrameRebaseOverflowed = false;
