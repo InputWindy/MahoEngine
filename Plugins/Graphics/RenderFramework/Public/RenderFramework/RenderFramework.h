@@ -507,7 +507,7 @@ public:
         // 2. Retire the previous submission on this RDG slot before touching its material data.
         const auto QueuePolicy = ResolvedCaps.bAsyncComputeActive
             ? ERDGQueuePolicy::AllowAsyncCompute : ERDGQueuePolicy::GraphicsOnly;
-        FRDGFrame Frame = RdgLease->BeginFrame(Tasks, QueuePolicy);
+        FRDGFrame Frame = RdgLease->BeginFrame(Tasks, { QueuePolicy, ResolvedCaps.bUseGpuTimingsActive });
         if (!Frame)
         {
             LastError = "IRDGService::BeginFrame failed";

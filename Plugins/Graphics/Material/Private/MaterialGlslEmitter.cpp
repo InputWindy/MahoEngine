@@ -103,7 +103,7 @@ void EmitParameterAbiGlsl(const FMaterialParamLayout& Layout,
 {
 	const std::uint32_t UboSlot   = std::min<std::uint32_t>(Bindings.MaterialGlobalsUboSlot, KMaxUniformBindings - 1u);
 	const std::uint32_t SsboSlot  = std::min<std::uint32_t>(Bindings.MaterialParamSsboSlot, KMaxStorageBufferBindings - 1u);
-	const std::uint32_t SsboBind  = KStorageBufferBindingBase + SsboSlot;
+	const std::uint32_t SsboBind  = KMaxUniformBindings + KMaxSampledTextureBindings + SsboSlot;
 	const std::uint32_t TexBase   = std::min<std::uint32_t>(Bindings.MaterialTextureBaseSlot, KMaxSampledTextureBindings - 1u);
 	const std::uint32_t TexMaxCnt = KMaxSampledTextureBindings - TexBase;
 	const std::uint32_t TexCount  = std::min<std::uint32_t>(Bindings.MaterialTextureSlotCount, TexMaxCnt);

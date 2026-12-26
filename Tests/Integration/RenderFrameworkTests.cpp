@@ -23,6 +23,7 @@
 #include <RenderFramework/RenderFramework.h>
 #include <Runtime/EngineBase.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -886,6 +887,7 @@ public:
 bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
     for (bool PreferAsync : {false, true})
+    for (bool Timed : {false, true})
     {
         TRenderFramework<ERenderProfile::HeadlessCompute> Renderer;
         auto* Feature = Renderer.AddFeature<FQueuePolicyFeature>();
@@ -893,6 +895,7 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
         FRenderFrameworkDesc Desc{};
         Desc.FramesInFlight = 1;
         Desc.DeviceProfile.bPreferAsyncCompute = PreferAsync;
+        Desc.DeviceProfile.bUseGpuTimings = Timed;
         CHECK(Renderer.Initialize(Pool, std::move(Desc)));
         auto* Device = Renderer.GetRHI();
         auto* Graph = Renderer.GetRDG();
@@ -902,7 +905,11 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
 
         // Alternate framework and direct RDG frames on a single slot to expose sticky state.
         enum class EPath { Framework, GraphicsOnly, Default };
-        for (auto Path : {EPath::Framework, EPath::GraphicsOnly, EPath::Default, EPath::Framework})
+        const auto Capacity = Device->GetMaxGpuIntervalsPerSlot();
+        std::uint32_t PreviousCount = 0;
+        bool PreviousAsync = false;
+        for (auto Path : {EPath::Framework, EPath::Framework, EPath::GraphicsOnly, EPath::Default,
+                EPath::Framework, EPath::Default})
         {
             Tasks.Advance(Tasks.Frame() + 1);
             if (Path == EPath::Framework)
@@ -912,7 +919,7 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
             else
             {
                 auto Frame = Path == EPath::Default ? Graph->BeginFrame(Tasks)
-                    : Graph->BeginFrame(Tasks, ERDGQueuePolicy::GraphicsOnly);
+                    : Graph->BeginFrame(Tasks, { ERDGQueuePolicy::GraphicsOnly, true });
                 CHECK(Frame && Feature->Record(*Frame) && Frame.Submit());
             }
             CHECK(Renderer.WaitForSubmissions() && Graph->LastSubmitSucceeded() && Device->WaitIdle());
@@ -923,6 +930,21 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
             const bool Async = Supported && (Path == EPath::Default || (Path == EPath::Framework && PreferAsync));
             CHECK(Snapshot.Stats.AsyncComputePassCount == (Async ? 2u : 0u));
             CHECK(Snapshot.Stats.SubmitBatchCount == (Async ? 2u : 1u));
+            const bool Collect = Path != EPath::Framework || Timed;
+            const auto Count = Collect ? (std::min)(Capacity, Async ? 1u : 3u) : 0u;
+            CHECK(Snapshot.Stats.TimedPassCount == Count);
+            std::vector<FRDGPassGpuTiming> Results;
+            const auto Expected = Collect ? PreviousCount : 0u;
+            CHECK(Graph->GetLastFrameGpuTimings(Results) == (Expected != 0));
+            CHECK(Results.size() == Expected);
+            if (Expected)
+            {
+                CHECK(Results.front().PassName == (PreviousAsync ? "Graphics" : "InitialFlags"));
+                CHECK(Results.front().DurationMs >= 0.0);
+            }
+            if (!Collect) CHECK(Renderer.GetLastGpuTimings().empty());
+            PreviousCount = Count;
+            PreviousAsync = Async;
             std::array<std::uint32_t, 3> Values{};
             CHECK(Device->ReadbackBuffer(Feature->Output, std::as_writable_bytes(std::span(Values))));
             for (std::size_t I = 0; I < Values.size(); ++I)
@@ -934,7 +956,8 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
             }
             CHECK(Device->GetValidationErrorCount() == 0);
         }
-        std::printf("Frame queue policy: supported=%d preferred=%d\n", int(Supported), int(PreferAsync));
+        std::printf("Frame policy supported=%d preferred=%d timed=%d capacity=%u\n",
+            int(Supported), int(PreferAsync), int(Timed), Capacity);
     }
     return true;
 }

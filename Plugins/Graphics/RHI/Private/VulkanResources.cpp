@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,10 +46,14 @@ namespace
 		&& (static_cast<std::uint32_t>(Desc.Usage) & ~UsageMask) == 0;
 }
 
-// Probe and actual allocation must agree. Reject a bad descriptor before a driver call
-// instead of deriving a different size, usage or memory requirement from it.
-[[nodiscard]] bool IsValidTexture(const FRHITextureDesc& Desc, const FRHICapabilities& Caps)
+// Probe, dedicated allocation and heap placement must use the same legal image.
+[[nodiscard]] bool PrepareTexture(const FRHITextureDesc& Desc, const FVulkanContext& Context,
+	std::span<const std::uint32_t> Families, VkImageCreateInfo& Info)
 {
+	const auto& Caps = Context.Capabilities();
+	const auto& Limits = Context.Support().Limits;
+	const auto Format = ToVkFormat(Desc.Format);
+	const auto Usage = ToVkImageUsage(Desc.Usage);
 	constexpr auto UsageMask = (static_cast<std::uint32_t>(ERHITextureUsage::Transient) << 1) - 1;
 	const bool Depth = IsDepthFormat(Desc.Format);
 	const bool ColorAttachment = HasFlag(Desc.Usage, ERHITextureUsage::ColorAttachment);
@@ -58,29 +64,67 @@ namespace
 		|| Desc.MipLevels > KMaxTextureMipLevels
 		|| Desc.MipLevels > static_cast<std::uint32_t>(std::bit_width((std::max)({ Desc.Width, Desc.Height, Desc.Depth })))
 		|| Desc.Usage == ERHITextureUsage::None || (static_cast<std::uint32_t>(Desc.Usage) & ~UsageMask)
-		|| ToVkFormat(Desc.Format) == VK_FORMAT_UNDEFINED
+		|| Format == VK_FORMAT_UNDEFINED
 		|| (Depth && (ColorAttachment || Storage)) || (!Depth && DepthAttachment)
 		|| (HasFlag(Desc.Usage, ERHITextureUsage::Transient)
-			&& !(ToVkImageUsage(Desc.Usage) & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
+			&& !(Usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
 		|| !IsValidSampleCount(Desc.SampleCount, Caps))
 	{
 		return false;
 	}
 	const bool Cube = Desc.Dimension == ERHITextureDimension::TextureCube;
 	const bool Volume = Desc.Dimension == ERHITextureDimension::Texture3D;
-	if ((!Volume && Desc.Depth != 1) || (Cube && Desc.Width != Desc.Height)
-		|| (!Volume && (Desc.Width > Caps.MaxTextureDimension2D || Desc.Height > Caps.MaxTextureDimension2D))
+	const auto MaxSide = Volume ? Limits.maxImageDimension3D
+		: (Cube ? Limits.maxImageDimensionCube : Caps.MaxTextureDimension2D);
+	const auto Layers = Cube ? 6u : Desc.ArrayLayers;
+	// Rendering attachments use 2D views. This backend does not expose 2D slices of a volume.
+	if ((Volume && (ColorAttachment || DepthAttachment)) || (!Volume && Desc.Depth != 1)
+		|| (Cube && Desc.Width != Desc.Height)
+		|| Desc.Width > MaxSide || Desc.Height > MaxSide || Desc.Depth > MaxSide
+		|| Layers > Limits.maxImageArrayLayers
 		|| (Desc.Dimension != ERHITextureDimension::Texture2DArray && Desc.ArrayLayers != 1
 			&& !(Cube && Desc.ArrayLayers == 6))
 		|| (Desc.SampleCount != ERHISampleCount::Count1 && (Volume || Cube || Desc.MipLevels != 1 || Storage)))
 	{
 		return false;
 	}
-	if (!IsBlockCompressedFormat(Desc.Format)) return true;
-	return !ColorAttachment && !DepthAttachment && !Storage && Desc.SampleCount == ERHISampleCount::Count1
-		&& ((IsBCCompressedFormat(Desc.Format) && Caps.bTextureCompressionBC)
+	if (IsBlockCompressedFormat(Desc.Format))
+	{
+		const bool Supported = (IsBCCompressedFormat(Desc.Format) && Caps.bTextureCompressionBC)
 			|| (IsETC2CompressedFormat(Desc.Format) && Caps.bTextureCompressionETC2)
-			|| (IsASTCCompressedFormat(Desc.Format) && Caps.bTextureCompressionASTC));
+			|| (IsASTCCompressedFormat(Desc.Format) && Caps.bTextureCompressionASTC);
+		if (!Supported || ColorAttachment || DepthAttachment || Storage || Desc.SampleCount != ERHISampleCount::Count1)
+		{
+			return false;
+		}
+	}
+
+	Info.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	Info.flags         = Cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
+	Info.imageType     = Volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+	Info.format        = Format;
+	Info.extent        = VkExtent3D{ Desc.Width, Desc.Height, Desc.Depth };
+	Info.mipLevels     = Desc.MipLevels;
+	Info.arrayLayers   = Layers;
+	Info.samples       = ToVkSampleCount(Desc.SampleCount);
+	Info.tiling        = VK_IMAGE_TILING_OPTIMAL;
+	Info.usage         = Usage;
+	Info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+	Info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (Families.size() > 1)
+	{
+		Info.sharingMode           = VK_SHARING_MODE_CONCURRENT;
+		Info.queueFamilyIndexCount = static_cast<std::uint32_t>(Families.size());
+		Info.pQueueFamilyIndices   = Families.data();
+	}
+
+	// Format, usage and dimension together can impose narrower limits than the device maxima.
+	VkImageFormatProperties Properties{};
+	return vkGetPhysicalDeviceImageFormatProperties(Context.GetPhysicalDevice(), Format, Info.imageType,
+		Info.tiling, Usage, Info.flags, &Properties) == VK_SUCCESS
+		&& Desc.Width <= Properties.maxExtent.width && Desc.Height <= Properties.maxExtent.height
+		&& Desc.Depth <= Properties.maxExtent.depth && Layers <= Properties.maxArrayLayers
+		&& Desc.MipLevels <= Properties.maxMipLevels && (Properties.sampleCounts & Info.samples) != 0;
 }
 
 [[nodiscard]] bool IsSupportedShader(FRHIShaderBytecode Shader)
@@ -133,7 +177,7 @@ namespace
 		&& Desc.StorageBufferBindingCount <= KMaxStorageBufferBindings
 		&& Desc.StorageImageBindingCount <= KMaxStorageImageBindings
 		&& (Desc.PushConstantBytes % 4u) == 0 && Desc.PushConstantBytes <= Caps.MaxPushConstantBytes
-		&& (!Desc.bUseBindlessSet1 || Caps.bBindless);
+		&& (!Desc.bUseBindless || Caps.bBindless);
 }
 
 [[nodiscard]] VmaAllocationCreateInfo MakeHostVisibleAllocation(bool bSequential)
@@ -225,9 +269,25 @@ void FVulkanResourceManager::Initialize(FVulkanContext& InContext, std::size_t F
 {
 	Shutdown();
 
+	PipelineStats = {};
+	PipelineStats.bCacheValid = InContext.GetPipelineCache() != VK_NULL_HANDLE;
+
 	Context         = &InContext;
 	Device          = InContext.GetDevice();
 	Allocator       = InContext.GetAllocator();
+	++PlacementGeneration;
+	VkPhysicalDeviceMemoryProperties Memory{};
+	vkGetPhysicalDeviceMemoryProperties(Context->GetPhysicalDevice(), &Memory);
+	LocalMemoryTypes = 0;
+	for (std::uint32_t Type = 0; Type < Memory.memoryTypeCount; ++Type)
+	{
+		const auto Flags = Memory.memoryTypes[Type].propertyFlags;
+		if ((Flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0
+			&& !(Flags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT)))
+		{
+			LocalMemoryTypes |= 1u << Type;
+		}
+	}
 
 	(void)FramesInFlight;
 	SubmittedFrame = SubmittedAsync = FinishedFrame = FinishedAsync = 0;
@@ -989,130 +1049,16 @@ bool FVulkanResourceManager::SubmitTransfer(const VkSubmitInfo& Submit, VkBuffer
 	return true;
 }
 
-bool FVulkanResourceManager::CopyThroughStaging(FVulkanBuffer& Destination,
-	std::span<const std::byte> Data, std::uint64_t DestinationOffset)
-{
-	if (Data.empty() || Destination.Buffer == VK_NULL_HANDLE || UploadCommandPool == VK_NULL_HANDLE)
-	{
-		return false;
-	}
-	if (!HasFlag(Destination.Usage, ERHIBufferUsage::TransferDst)) { return false; }
-	if (DestinationOffset > Destination.Size || Data.size() > Destination.Size - DestinationOffset)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer overflow ({} + {} > {})",
-			DestinationOffset, Data.size(), Destination.Size);
-		return false;
-	}
-
-	VkBufferCreateInfo StagingInfo{};
-	StagingInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-	StagingInfo.size        = Data.size();
-	StagingInfo.usage       = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	StagingInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-	const VmaAllocationCreateInfo StagingAllocationInfo = MakeHostVisibleAllocation(true);
-	VkBuffer                      Staging               = VK_NULL_HANDLE;
-	VmaAllocation                 StagingAllocation     = VK_NULL_HANDLE;
-	VmaAllocationInfo             StagingDetails{};
-	if (vmaCreateBuffer(Allocator, &StagingInfo, &StagingAllocationInfo, &Staging,
-			&StagingAllocation, &StagingDetails) != VK_SUCCESS)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "staging buffer allocation ({}) failed", Data.size());
-		return false;
-	}
-
-	bool bSucceeded = false;
-	if (StagingDetails.pMappedData != nullptr)
-	{
-		std::memcpy(StagingDetails.pMappedData, Data.data(), Data.size());
-		vmaFlushAllocation(Allocator, StagingAllocation, 0, Data.size());
-
-		VkCommandBufferAllocateInfo CommandAllocateInfo{};
-		CommandAllocateInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-		CommandAllocateInfo.commandPool        = UploadCommandPool;
-		CommandAllocateInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-		CommandAllocateInfo.commandBufferCount = 1;
-
-		VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
-		if (vkAllocateCommandBuffers(Device, &CommandAllocateInfo, &CommandBuffer) == VK_SUCCESS)
-		{
-			VkCommandBufferBeginInfo BeginInfo{};
-			BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-			BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-
-			if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
-			{
-				VkBufferCopy Region{};
-				Region.srcOffset = 0;
-				Region.dstOffset = DestinationOffset;
-				Region.size      = Data.size();
-				vkCmdCopyBuffer(CommandBuffer, Staging, Destination.Buffer, 1, &Region);
-
-				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
-				{
-
-					VkSubmitInfo SubmitInfo{};
-					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-					SubmitInfo.commandBufferCount = 1;
-					SubmitInfo.pCommandBuffers    = &CommandBuffer;
-
-					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation))
-					{
-						bSucceeded = true;
-					}
-				}
-			}
-			if (PendingStaging == Staging)
-			{
-				return false;
-			}
-			vkFreeCommandBuffers(Device, UploadCommandPool, 1, &CommandBuffer);
-		}
-	}
-
-	vmaDestroyBuffer(Allocator, Staging, StagingAllocation);
-
-	if (!bSucceeded)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer staging copy failed");
-	}
-	return bSucceeded;
-}
-
-bool FVulkanResourceManager::UploadBuffer(FRHIBufferHandle Handle, std::span<const std::byte> Data,
+bool FVulkanResourceManager::WriteHostBuffer(FRHIBufferHandle Handle, std::span<const std::byte> Data,
 	std::uint64_t DestinationOffset)
 {
 	FVulkanBuffer Entry;
-	if (!Buffers.Get(Handle, Entry))
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer on an invalid buffer handle");
-		return false;
-	}
-	if (Data.empty())
-	{
-		return true;
-	}
-
-	if (Entry.Memory == ERHIMemoryUsage::CpuToGpu)
-	{
-		if (Entry.MappedData == nullptr)
-		{
-			MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer requires a persistently mapped allocation");
-			return false;
-		}
-		if (DestinationOffset > Entry.Size || Data.size() > Entry.Size - DestinationOffset)
-		{
-			MAHO_LOG_ERROR("RHI.Resources", "UploadBuffer overflow ({} + {} > {})",
-				DestinationOffset, Data.size(), Entry.Size);
-			return false;
-		}
-		auto* Destination = static_cast<std::byte*>(Entry.MappedData) + DestinationOffset;
-		std::memcpy(Destination, Data.data(), Data.size());
-		vmaFlushAllocation(Allocator, Entry.Allocation, DestinationOffset, Data.size());
-		return true;
-	}
-
-	return CopyThroughStaging(Entry, Data, DestinationOffset);
+	if (!Buffers.Get(Handle, Entry) || Entry.Memory != ERHIMemoryUsage::CpuToGpu || !Entry.MappedData
+		|| DestinationOffset > Entry.Size || Data.size() > Entry.Size - DestinationOffset) return false;
+	if (Data.empty()) return true;
+	auto* Destination = static_cast<std::byte*>(Entry.MappedData) + DestinationOffset;
+	std::memcpy(Destination, Data.data(), Data.size());
+	return Context->CheckExecution(vmaFlushAllocation(Allocator, Entry.Allocation, DestinationOffset, Data.size()));
 }
 
 bool FVulkanResourceManager::CopyBackThroughStaging(const FVulkanBuffer& Source,
@@ -1173,9 +1119,9 @@ bool FVulkanResourceManager::CopyBackThroughStaging(const FVulkanBuffer& Source,
 					SubmitInfo.commandBufferCount = 1;
 					SubmitInfo.pCommandBuffers    = &CommandBuffer;
 
-					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation, true))
+					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation, true)
+						&& Context->CheckExecution(vmaInvalidateAllocation(Allocator, StagingAllocation, 0, OutData.size())))
 					{
-						vmaInvalidateAllocation(Allocator, StagingAllocation, 0, OutData.size());
 						std::memcpy(OutData.data(), StagingDetails.pMappedData, OutData.size());
 						bSucceeded = true;
 					}
@@ -1223,7 +1169,8 @@ bool FVulkanResourceManager::ReadbackBuffer(FRHIBufferHandle Handle, std::span<s
 	// thing needed is to make the GPU's writes visible to the CPU, i.e. invalidate the allocation range.
 	if (Entry.MappedData != nullptr)
 	{
-		vmaInvalidateAllocation(Allocator, Entry.Allocation, SourceOffset, OutData.size());
+		if (!Context->CheckExecution(vmaInvalidateAllocation(Allocator, Entry.Allocation, SourceOffset, OutData.size())))
+			return false;
 		std::memcpy(OutData.data(), static_cast<const std::byte*>(Entry.MappedData) + SourceOffset,
 			OutData.size());
 		return true;
@@ -1354,9 +1301,9 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 					SubmitInfo.commandBufferCount = 1;
 					SubmitInfo.pCommandBuffers    = &CommandBuffer;
 
-					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation, true))
+					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation, true)
+						&& Context->CheckExecution(vmaInvalidateAllocation(Allocator, StagingAllocation, 0, ByteCount)))
 					{
-						vmaInvalidateAllocation(Allocator, StagingAllocation, 0, ByteCount);
 
 						OutRgba8.resize(static_cast<std::size_t>(ByteCount));
 						std::memcpy(OutRgba8.data(), StagingDetails.pMappedData,
@@ -1407,60 +1354,74 @@ FRHITextureHandle FVulkanResourceManager::CreateTexture(const FRHITextureDesc& D
 	return CreateAliasedTexture({}, 0, Desc);
 }
 
+// Only the backend interprets this token. Images and buffers use distinct
+// classes to avoid imposing the native buffer/image granularity on the graph.
+static ERHIHeapClass MakeHeapClass(std::uint64_t Generation, bool bImage, std::uint32_t Type)
+{
+	return static_cast<ERHIHeapClass>((Generation << 8) | (bImage ? 0x40u : 0u) | (Type + 1u));
+}
+
+FRHIMemoryRequirements FVulkanResourceManager::QueryPlacement(VkBuffer Buffer, VkImage Image) const noexcept
+{
+	VkMemoryDedicatedRequirements Dedicated{};
+	Dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+	VkMemoryRequirements2 Out{};
+	Out.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+	Out.pNext = &Dedicated;
+	if (Image)
+	{
+		VkImageMemoryRequirementsInfo2 Info{};
+		Info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+		Info.image = Image;
+		vkGetImageMemoryRequirements2(Device, &Info, &Out);
+	}
+	else
+	{
+		VkBufferMemoryRequirementsInfo2 Info{};
+		Info.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+		Info.buffer = Buffer;
+		vkGetBufferMemoryRequirements2(Device, &Info, &Out);
+	}
+	const auto& Native = Out.memoryRequirements;
+	FRHIMemoryRequirements Result{ Native.size, Native.alignment };
+	const auto Compatible = Native.memoryTypeBits & LocalMemoryTypes;
+	if (Compatible && !Dedicated.requiresDedicatedAllocation)
+	{
+		Result.HeapClass = MakeHeapClass(PlacementGeneration, Image != VK_NULL_HANDLE,
+			static_cast<std::uint32_t>(std::countr_zero(Compatible)));
+	}
+	return Result;
+}
+
+static bool FitsHeap(const FVulkanAliasingHeap& Heap, std::uint64_t Offset,
+	const FRHIMemoryRequirements& Required) noexcept
+{
+	return Required.HeapClass != ERHIHeapClass::Standalone && Required.HeapClass == Heap.HeapClass
+		&& Required.SizeBytes && Offset <= Heap.SizeBytes && Required.SizeBytes <= Heap.SizeBytes - Offset
+		&& std::has_single_bit(Required.Alignment)
+		&& Heap.BaseOffset % Required.Alignment == 0 && Offset % Required.Alignment == 0;
+}
+
 FRHIMemoryRequirements FVulkanResourceManager::GetTextureMemoryRequirements(const FRHITextureDesc& Desc)
 {
 	FRHIMemoryRequirements Out{};
-	if (Device == VK_NULL_HANDLE || !Context || !IsValidTexture(Desc, Context->Capabilities()))
-	{
-		return Out;
-	}
-
-	const bool b3D      = Desc.Dimension == ERHITextureDimension::Texture3D;
-	const bool bCube    = Desc.Dimension == ERHITextureDimension::TextureCube;
-	const bool b2DArray = Desc.Dimension == ERHITextureDimension::Texture2DArray;
-	const VkFormat Format = ToVkFormat(Desc.Format);
-	if (Format == VK_FORMAT_UNDEFINED)
-	{
-		return Out;
-	}
-
-	const std::uint32_t ArrayLayers = bCube ? 6u
-		: (b2DArray ? Desc.ArrayLayers : 1u);
-
-	VkImageCreateInfo ImageInfo{};
-	ImageInfo.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-	ImageInfo.imageType     = b3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-	ImageInfo.format        = Format;
-	ImageInfo.extent        = VkExtent3D{ Desc.Width, Desc.Height, b3D ? Desc.Depth : 1u };
-	ImageInfo.mipLevels     = Desc.MipLevels;
-	ImageInfo.arrayLayers   = ArrayLayers;
-	ImageInfo.samples       = ToVkSampleCount(Desc.SampleCount);
-	ImageInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
-	ImageInfo.usage         = ToVkImageUsage(Desc.Usage);
-	ImageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
 	std::array<std::uint32_t, 2> SharedFamilies{};
 	const auto SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, CanUseOnCompute(Desc.Usage));
-	if (SharedFamilyCount > 1)
+	VkImageCreateInfo ImageInfo{};
+	if (Device == VK_NULL_HANDLE || !Context
+		|| !PrepareTexture(Desc, *Context, { SharedFamilies.data(), SharedFamilyCount }, ImageInfo))
 	{
-		ImageInfo.sharingMode           = VK_SHARING_MODE_CONCURRENT;
-		ImageInfo.queueFamilyIndexCount = SharedFamilyCount;
-		ImageInfo.pQueueFamilyIndices   = SharedFamilies.data();
+		return Out;
 	}
-	ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	ImageInfo.flags         = bCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
 
 	VkImage Probe = VK_NULL_HANDLE;
 	if (vkCreateImage(Device, &ImageInfo, nullptr, &Probe) != VK_SUCCESS)
 	{
 		return Out;
 	}
-	VkMemoryRequirements Reqs{};
-	vkGetImageMemoryRequirements(Device, Probe, &Reqs);
+	Out = QueryPlacement(VK_NULL_HANDLE, Probe);
 	vkDestroyImage(Device, Probe, nullptr);
-
-	Out.SizeBytes      = Reqs.size;
-	Out.Alignment      = (std::max)(std::uint64_t{ 1 }, static_cast<std::uint64_t>(Reqs.alignment));
-	Out.MemoryTypeBits = Reqs.memoryTypeBits;
+	if (HasFlag(Desc.Usage, ERHITextureUsage::Transient)) Out.HeapClass = ERHIHeapClass::Standalone;
 	return Out;
 }
 
@@ -1496,72 +1457,45 @@ FRHIMemoryRequirements FVulkanResourceManager::GetBufferMemoryRequirements(const
 	{
 		return Out;
 	}
-	VkMemoryRequirements Reqs{};
-	vkGetBufferMemoryRequirements(Device, Probe, &Reqs);
+	Out = QueryPlacement(Probe, VK_NULL_HANDLE);
 	vkDestroyBuffer(Device, Probe, nullptr);
-
-	Out.SizeBytes      = Reqs.size;
-	Out.Alignment      = (std::max)(std::uint64_t{ 1 }, static_cast<std::uint64_t>(Reqs.alignment));
-	Out.MemoryTypeBits = Reqs.memoryTypeBits;
+	if (Desc.Memory != ERHIMemoryUsage::GpuOnly) Out.HeapClass = ERHIHeapClass::Standalone;
 	return Out;
 }
 
-FRHIAliasingHeapHandle FVulkanResourceManager::CreateAliasingHeap(std::uint64_t SizeBytes,
-	std::uint32_t MemoryTypeBits)
+FRHIAliasingHeapHandle FVulkanResourceManager::CreateAliasingHeap(const FRHIMemoryRequirements& Required)
 {
-	if (Device == VK_NULL_HANDLE || Allocator == VK_NULL_HANDLE || SizeBytes == 0 || MemoryTypeBits == 0)
-	{
-		return {};
-	}
+	if (!Device || !Allocator || !Required.SizeBytes || !std::has_single_bit(Required.Alignment)
+		|| Required.SizeBytes > UINT64_MAX - Required.Alignment) return {};
+	const auto Token = static_cast<std::uint64_t>(Required.HeapClass);
+	const auto Type = static_cast<std::uint32_t>(Token & 0x3Fu) - 1u;
+	if (Type >= 32u || !(LocalMemoryTypes & (1u << Type))
+		|| Required.HeapClass != MakeHeapClass(PlacementGeneration, (Token & 0x40u) != 0, Type)) return {};
 
 	VkMemoryRequirements Reqs{};
-	Reqs.size           = SizeBytes;
-	Reqs.alignment      = 65536; // conservative 64 KiB heap alignment covers all GPU images/buffers
-	Reqs.memoryTypeBits = MemoryTypeBits;
-
-	// `vmaAllocateMemory` (raw heap allocation, without a VkBuffer/VkImage) does not accept
-	// `VMA_MEMORY_USAGE_AUTO*`; use explicit `VMA_MEMORY_USAGE_UNKNOWN` + `DEVICE_LOCAL` flags.
+	Reqs.size = Required.SizeBytes;
+	Reqs.alignment = Required.Alignment;
+	Reqs.memoryTypeBits = 1u << Type;
 	VmaAllocationCreateInfo AllocInfo{};
-	AllocInfo.usage         = VMA_MEMORY_USAGE_UNKNOWN;
+	AllocInfo.usage = VMA_MEMORY_USAGE_UNKNOWN;
 	AllocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-	AllocInfo.flags         = VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT;
-
-	VmaAllocation     Allocation = VK_NULL_HANDLE;
+	AllocInfo.flags = VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT;
+	VmaAllocation Allocation = VK_NULL_HANDLE;
 	VmaAllocationInfo Info{};
-	VkResult          Result = vmaAllocateMemory(Allocator, &Reqs, &AllocInfo, &Allocation, &Info);
-	if (Result != VK_SUCCESS)
+	const VkResult Result = vmaAllocateMemory(Allocator, &Reqs, &AllocInfo, &Allocation, &Info);
+	if (Result != VK_SUCCESS || !Allocation) return {};
+	if (!Info.deviceMemory || Info.memoryType != Type || Info.offset % Required.Alignment != 0)
 	{
-		// Fallback on integrated/software GPUs where a heap type may omit DEVICE_LOCAL
-		AllocInfo.requiredFlags  = 0;
-		AllocInfo.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-		Result = vmaAllocateMemory(Allocator, &Reqs, &AllocInfo, &Allocation, &Info);
-	}
-	if (Result != VK_SUCCESS || Allocation == VK_NULL_HANDLE || Info.deviceMemory == VK_NULL_HANDLE)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "CreateAliasingHeap(size={}, typeBits=0x{:x}) failed: {}",
-			SizeBytes, MemoryTypeBits, static_cast<int>(Result));
+		vmaFreeMemory(Allocator, Allocation);
 		return {};
 	}
-
 	FVulkanAliasingHeap Entry{};
-	Entry.Allocation           = Allocation;
-	Entry.Memory               = Info.deviceMemory;
-	Entry.BaseOffset           = Info.offset;
-	Entry.SizeBytes            = SizeBytes;
-	Entry.MemoryTypeBits       = MemoryTypeBits;
-	Entry.ActualMemoryTypeMask = (Info.memoryType < 32u) ? (1u << Info.memoryType) : 0u;
+	Entry.Allocation = Allocation;
+	Entry.Memory = Info.deviceMemory;
+	Entry.BaseOffset = Info.offset;
+	Entry.SizeBytes = Required.SizeBytes;
+	Entry.HeapClass = Required.HeapClass;
 	return Publish(AliasingHeaps, Entry, EDeferredType::AliasingHeap);
-}
-
-std::uint32_t FVulkanResourceManager::GetAliasingHeapMemoryTypeMask(
-	FRHIAliasingHeapHandle Heap) const noexcept
-{
-	FVulkanAliasingHeap Entry;
-	if (!Heap.IsValid() || !AliasingHeaps.Get(Heap, Entry))
-	{
-		return 0u;
-	}
-	return Entry.ActualMemoryTypeMask;
 }
 
 bool FVulkanResourceManager::DestroyAliasingHeap(FRHIAliasingHeapHandle Handle)
@@ -1622,18 +1556,11 @@ FRHIBufferHandle FVulkanResourceManager::CreateAliasedBuffer(FRHIAliasingHeapHan
 		return {};
 	}
 
-	VkMemoryRequirements Reqs{};
-	vkGetBufferMemoryRequirements(Device, Buffer, &Reqs);
-	if (HeapOffset + Reqs.size > HeapEntry.SizeBytes
-		|| (Reqs.alignment > 0 && (HeapOffset % Reqs.alignment) != 0))
+	if (!FitsHeap(HeapEntry, HeapOffset, QueryPlacement(Buffer, VK_NULL_HANDLE)))
 	{
-		MAHO_LOG_ERROR("RHI.Resources",
-			"CreateAliasedBuffer offset/size invalid (offset={}, req={}, align={}, heap={})",
-			HeapOffset, Reqs.size, Reqs.alignment, HeapEntry.SizeBytes);
 		vkDestroyBuffer(Device, Buffer, nullptr);
 		return {};
 	}
-
 	const VkResult BindResult = vmaBindBufferMemory2(Allocator, HeapEntry.Allocation,
 		static_cast<VkDeviceSize>(HeapOffset), Buffer, nullptr);
 	if (BindResult != VK_SUCCESS)
@@ -1665,39 +1592,21 @@ FRHIBufferHandle FVulkanResourceManager::CreateAliasedBuffer(FRHIAliasingHeapHan
 FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
 	std::uint64_t HeapOffset, const FRHITextureDesc& Desc)
 {
-	if (Device == VK_NULL_HANDLE || !Context || !IsValidTexture(Desc, Context->Capabilities()))
+	std::array<std::uint32_t, 2> SharedFamilies{};
+	const auto SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, CanUseOnCompute(Desc.Usage));
+	VkImageCreateInfo ImageInfo{};
+	if (Device == VK_NULL_HANDLE || !Context
+		|| !PrepareTexture(Desc, *Context, { SharedFamilies.data(), SharedFamilyCount }, ImageInfo))
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "CreateTexture rejected unsupported or invalid descriptor ({}x{})", Desc.Width, Desc.Height);
 		return {};
 	}
 
-	const bool b3D      = Desc.Dimension == ERHITextureDimension::Texture3D;
+	const bool b3D      = ImageInfo.imageType == VK_IMAGE_TYPE_3D;
 	const bool bCube    = Desc.Dimension == ERHITextureDimension::TextureCube;
 	const bool b2DArray = Desc.Dimension == ERHITextureDimension::Texture2DArray;
-	const std::uint32_t ArrayLayers = bCube ? 6u : (b2DArray ? Desc.ArrayLayers : 1u);
-	const VkFormat Format = ToVkFormat(Desc.Format);
-
-	VkImageCreateInfo ImageInfo{};
-	ImageInfo.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-	ImageInfo.imageType     = b3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-	ImageInfo.format        = Format;
-	ImageInfo.extent        = VkExtent3D{ Desc.Width, Desc.Height, b3D ? Desc.Depth : 1u };
-	ImageInfo.mipLevels     = Desc.MipLevels;
-	ImageInfo.arrayLayers   = ArrayLayers;
-	ImageInfo.samples       = ToVkSampleCount(Desc.SampleCount);
-	ImageInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
-	ImageInfo.usage         = ToVkImageUsage(Desc.Usage);
-	ImageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
-	std::array<std::uint32_t, 2> SharedFamilies{};
-	const auto SharedFamilyCount = GetSharedQueueFamilies(SharedFamilies, CanUseOnCompute(Desc.Usage));
-	if (SharedFamilyCount > 1)
-	{
-		ImageInfo.sharingMode           = VK_SHARING_MODE_CONCURRENT;
-		ImageInfo.queueFamilyIndexCount = SharedFamilyCount;
-		ImageInfo.pQueueFamilyIndices   = SharedFamilies.data();
-	}
-	ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	ImageInfo.flags         = bCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
+	const auto ArrayLayers = ImageInfo.arrayLayers;
+	const auto Format = ImageInfo.format;
 
 	VkImage       Image      = VK_NULL_HANDLE;
 	VmaAllocation Allocation = VK_NULL_HANDLE;
@@ -1705,7 +1614,8 @@ FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapH
 	FVulkanAliasingHeap HeapEntry;
 	if (Heap.IsValid())
 	{
-		if (!AliasingHeaps.Get(Heap, HeapEntry) || HeapEntry.Allocation == VK_NULL_HANDLE)
+		if (HasFlag(Desc.Usage, ERHITextureUsage::Transient)
+			|| !AliasingHeaps.Get(Heap, HeapEntry) || HeapEntry.Allocation == VK_NULL_HANDLE)
 		{
 			MAHO_LOG_ERROR("RHI.Resources", "CreateAliasedTexture got stale aliasing heap ({}/{})",
 				Heap.Index, Heap.Generation);
@@ -1716,14 +1626,8 @@ FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapH
 			MAHO_LOG_ERROR("RHI.Resources", "vkCreateImage(aliased {}x{}) failed", Desc.Width, Desc.Height);
 			return {};
 		}
-		VkMemoryRequirements Reqs{};
-		vkGetImageMemoryRequirements(Device, Image, &Reqs);
-		if (HeapOffset + Reqs.size > HeapEntry.SizeBytes
-			|| (Reqs.alignment > 0 && (HeapOffset % Reqs.alignment) != 0))
+		if (!FitsHeap(HeapEntry, HeapOffset, QueryPlacement(VK_NULL_HANDLE, Image)))
 		{
-			MAHO_LOG_ERROR("RHI.Resources",
-				"CreateAliasedTexture offset/size invalid (offset={}, req={}, align={}, heap={})",
-				HeapOffset, Reqs.size, Reqs.alignment, HeapEntry.SizeBytes);
 			vkDestroyImage(Device, Image, nullptr);
 			return {};
 		}
@@ -1740,20 +1644,12 @@ FRHITextureHandle FVulkanResourceManager::CreateAliasedTexture(FRHIAliasingHeapH
 	else
 	{
 		VmaAllocationCreateInfo AllocationInfo = MakeDeviceLocalAllocation();
-		const bool bWantLazilyAllocated = ((ImageInfo.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0)
-			&& (Context != nullptr) && Context->Capabilities().bSupportsLazilyAllocatedMemory;
-		VkResult Result = VK_ERROR_INITIALIZATION_FAILED;
-		if (bWantLazilyAllocated)
+		if ((ImageInfo.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0)
 		{
-			VmaAllocationCreateInfo LazyInfo{};
-			LazyInfo.usage          = VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED;
-			LazyInfo.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-			Result = vmaCreateImage(Allocator, &ImageInfo, &LazyInfo, &Image, &Allocation, nullptr);
+			// Prefer tile memory when available. Let VMA select a compatible type once.
+			AllocationInfo.preferredFlags |= VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
 		}
-		if (Result != VK_SUCCESS)
-		{
-			Result = vmaCreateImage(Allocator, &ImageInfo, &AllocationInfo, &Image, &Allocation, nullptr);
-		}
+		const VkResult Result = vmaCreateImage(Allocator, &ImageInfo, &AllocationInfo, &Image, &Allocation, nullptr);
 		if (Result != VK_SUCCESS)
 		{
 			MAHO_LOG_ERROR("RHI.Resources", "vmaCreateImage({}x{}, format={}) failed: {}",
@@ -2204,14 +2100,20 @@ VkFramebuffer FVulkanResourceManager::GetOrCreateFramebuffer(const FVulkanFrameb
 	return Framebuffer;
 }
 
-bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Destination,
-	std::span<const std::byte> PixelData, const FRHITextureCopyRegion& Region,
-	ERHITextureState FinalState)
+bool FVulkanResourceManager::UploadTextureBlocking(FRHITextureHandle Handle, std::span<const std::byte> PixelData)
 {
-	if (Destination.Image == VK_NULL_HANDLE || UploadCommandPool == VK_NULL_HANDLE)
+	FVulkanTexture Destination;
+	if (!Textures.Get(Handle, Destination) || !Destination.Image || !UploadCommandPool
+		|| Destination.Dimension != ERHITextureDimension::Texture2D || Destination.ArrayLayers != 1
+		|| Destination.MipLevels != 1 || Destination.SampleCount != ERHISampleCount::Count1
+		|| Destination.Aspect != VK_IMAGE_ASPECT_COLOR_BIT
+		|| !HasFlag(Destination.Usage, ERHITextureUsage::TransferDst)
+		|| !HasFlag(Destination.Usage, ERHITextureUsage::Sampled))
 	{
 		return false;
 	}
+	const auto Needed = GetFormatLinearSize(Destination.Format, Destination.Width, Destination.Height, 1, 1);
+	if (Needed == 0 || PixelData.size() != Needed) return false;
 
 	VkBufferCreateInfo StagingInfo{};
 	StagingInfo.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -2234,7 +2136,11 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 	if (StagingDetails.pMappedData != nullptr)
 	{
 		std::memcpy(StagingDetails.pMappedData, PixelData.data(), PixelData.size());
-		vmaFlushAllocation(Allocator, StagingAllocation, 0, PixelData.size());
+		if (!Context->CheckExecution(vmaFlushAllocation(Allocator, StagingAllocation, 0, PixelData.size())))
+		{
+			vmaDestroyBuffer(Allocator, Staging, StagingAllocation);
+			return false;
+		}
 
 		VkCommandBufferAllocateInfo CommandAllocateInfo{};
 		CommandAllocateInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -2251,33 +2157,19 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 
 			if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
 			{
-				// The image was created with `initialLayout = UNDEFINED` and nothing has recorded against
-				// it yet, so "discard whatever was there" is the correct source state.
-				const FVulkanDynamicFunctions* DynFns = (Context != nullptr) ? &Context->DynamicFunctions() : nullptr;
+				// This call replaces the entire image. No other mip or layer can be discarded.
+				const auto* DynFns = &Context->DynamicFunctions();
 				(void)RecordImageBarrier(CommandBuffer, Destination.Image, Destination.Aspect,
-					ERHITextureState::Undefined, ERHITextureState::TransferDst, 0, VK_REMAINING_MIP_LEVELS,
-					0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
+					ERHITextureState::Undefined, ERHITextureState::TransferDst, 0, 1, 0, 1, false, DynFns);
 
 				VkBufferImageCopy Copy{};
-				Copy.bufferOffset                    = 0;
-				Copy.bufferRowLength                 = 0; // 0 == tightly packed rows of `extent.width`
-				Copy.bufferImageHeight               = 0; // 0 == tightly packed `extent.height`
-				Copy.imageSubresource.aspectMask     = Destination.Aspect;
-				Copy.imageSubresource.mipLevel       = Region.MipLevel;
-				Copy.imageSubresource.baseArrayLayer = Region.BaseArrayLayer;
-				// One layer for a 2D / 3D upload, `1..6` for a cube face range: `vkCmdCopyBufferToImage`
-				// packs the layers back-to-back in the source buffer.
-				Copy.imageSubresource.layerCount     = (Region.LayerCount == 0) ? 1u : Region.LayerCount;
-				Copy.imageOffset                     = VkOffset3D{ Region.DstOffset.X,
-					Region.DstOffset.Y, Region.DstOffset.Z };
-				Copy.imageExtent                     = VkExtent3D{ Region.Extent.Width,
-					Region.Extent.Height, Region.Extent.Depth };
+				Copy.imageSubresource = VkImageSubresourceLayers{ Destination.Aspect, 0, 0, 1 };
+				Copy.imageExtent = VkExtent3D{ Destination.Width, Destination.Height, 1 };
 				vkCmdCopyBufferToImage(CommandBuffer, Staging, Destination.Image,
 					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Copy);
 
 				(void)RecordImageBarrier(CommandBuffer, Destination.Image, Destination.Aspect,
-					ERHITextureState::TransferDst, FinalState, 0, VK_REMAINING_MIP_LEVELS, 0,
-					VK_REMAINING_ARRAY_LAYERS, false, DynFns);
+					ERHITextureState::TransferDst, ERHITextureState::ShaderRead, 0, 1, 0, 1, false, DynFns);
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 				{
@@ -2305,244 +2197,55 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 
 	if (!bSucceeded)
 	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture staging copy failed ({}x{} mip {})",
-			Region.Extent.Width, Region.Extent.Height, Region.MipLevel);
+		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture staging copy failed ({}x{})", Destination.Width, Destination.Height);
 	}
 	return bSucceeded;
 }
 
-bool FVulkanResourceManager::UploadTexture(FRHITextureHandle Handle,
-	std::span<const std::byte> PixelData, const FRHITextureCopyRegion& Region,
-	ERHITextureState FinalState)
+namespace
 {
-	FVulkanTexture Entry;
-	if (!Textures.Get(Handle, Entry))
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture on an invalid texture handle ({}/{})",
-			Handle.Index, Handle.Generation);
-		return false;
-	}
-	if (PixelData.empty())
-	{
-		return true; // nothing to upload is not an error (an empty texture stays as created)
-	}
 
-	if (!HasFlag(Entry.Usage, ERHITextureUsage::TransferDst)) { return false; }
-	const std::uint32_t TexelBlockBytes = GetFormatTexelBlockBytes(Entry.Format);
-	if (TexelBlockBytes == 0)
-	{
-		// `0` covers both "no host layout at all" (depth) and "unknown": a buffer -> image upload of one
-		// of those is meaningless rather than "4 bytes". A BCn format answers its BLOCK size here (8 / 16),
-		// which is why the check is `GetFormatTexelBlockBytes` and not `GetFormatBytesPerPixel`.
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected format {} (not a color format)",
-			static_cast<int>(Entry.Format));
-		return false;
-	}
+// Keep the version-1 Vulkan blob format private and byte-compatible.
+inline constexpr std::uint32_t KPipelineCacheMagic0      = 0x4D41484Fu; // 'M''A''H''O'
+inline constexpr std::uint32_t KPipelineCacheMagic1      = 0x43414348u; // 'C''A''C''H'
+inline constexpr std::uint16_t KPipelineCacheVersion     = 1u;
+inline constexpr std::uint32_t KPipelineCacheHeaderBytes = 32u;
 
-	if (Region.MipLevel >= Entry.MipLevels)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture mip {} out of range (texture has {})",
-			Region.MipLevel, Entry.MipLevels);
-		return false;
-	}
-
-	// `{0, 0, 0}` resolves to the WHOLE mip — the convention this interface hard-requires, because the
-	// inherited `{1, 1, 1}` default silently uploaded a single texel and produced a grey screen.
-	const std::uint32_t MipWidth  = (std::max)(1u, Entry.Width >> Region.MipLevel);
-	const std::uint32_t MipHeight = (std::max)(1u, Entry.Height >> Region.MipLevel);
-	const std::uint32_t MipDepth  = (std::max)(1u, Entry.Depth >> Region.MipLevel);
-	const bool          b3D       = Entry.Dimension == ERHITextureDimension::Texture3D;
-
-	FRHITextureCopyRegion Resolved = Region;
-	if (Resolved.Extent.Width == 0)
-	{
-		Resolved.Extent.Width = MipWidth;
-	}
-	if (Resolved.Extent.Height == 0)
-	{
-		Resolved.Extent.Height = MipHeight;
-	}
-	if (Resolved.Extent.Depth == 0)
-	{
-		Resolved.Extent.Depth = b3D ? MipDepth : 1u;
-	}
-	if (Resolved.LayerCount == 0)
-	{
-		Resolved.LayerCount = 1;
-	}
-
-	if (Resolved.Extent.Width == 0 || Resolved.Extent.Height == 0 || Resolved.Extent.Depth == 0)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected an empty extent {}x{}x{}",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
-		return false;
-	}
-	if (!b3D && Resolved.Extent.Depth != 1)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture rejected extent {}x{}x{} (a 2D / cube upload is "
-			"one layer deep)", Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth);
-		return false;
-	}
-	if (Resolved.BaseArrayLayer + Resolved.LayerCount > Entry.ArrayLayers)
-	{
-		MAHO_LOG_ERROR("RHI.Resources",
-			"UploadTexture rejected layers {}..{} (the texture has {})", Resolved.BaseArrayLayer,
-			Resolved.BaseArrayLayer + Resolved.LayerCount, Entry.ArrayLayers);
-		return false;
-	}
-	if (Resolved.DstOffset.X < 0 || Resolved.DstOffset.Y < 0
-		|| Resolved.DstOffset.Z < 0
-		|| (!b3D && Resolved.DstOffset.Z != 0)
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.X) + Resolved.Extent.Width > MipWidth
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Y) + Resolved.Extent.Height > MipHeight
-		|| static_cast<std::uint32_t>(Resolved.DstOffset.Z) + Resolved.Extent.Depth > MipDepth)
-	{
-		MAHO_LOG_ERROR("RHI.Resources",
-			"UploadTexture region ({}x{}x{} at {},{},{}) exceeds mip {} ({}x{}x{})",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.DstOffset.X,
-			Resolved.DstOffset.Y, Resolved.DstOffset.Z, Region.MipLevel, MipWidth, MipHeight, MipDepth);
-		return false;
-	}
-
-	// A cube face range is `LayerCount` images of `Width * Height * Depth` texels each; a 3D sub-block is
-	// one image of `Width * Height * Depth`. Both are exactly what `vkCmdCopyBufferToImage` consumes.
-	//
-	// Wave 2C / W2C.3: the size comes from `GetFormatLinearSize`, i.e. the ONE rule that also owns the
-	// BCn block arithmetic (`ceil(W / 4) * ceil(H / 4) * blockBytes`). A 136x136 BC1 upload is therefore
-	// 9,248 bytes and a span of 9,247 is REJECTED -- the failure mode a hand-rolled `W * H * bpp` has is
-	// a silently accepted half-texture.
-	const std::uint64_t Needed = GetFormatLinearSize(Entry.Format, Resolved.Extent.Width,
-		Resolved.Extent.Height, Resolved.Extent.Depth, Resolved.LayerCount);
-	if (Needed == 0)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture could not size a {}x{}x{} x{} upload of format {}",
-			Resolved.Extent.Width, Resolved.Extent.Height, Resolved.Extent.Depth,
-			Resolved.LayerCount, static_cast<int>(Entry.Format));
-		return false;
-	}
-	if (static_cast<std::uint64_t>(PixelData.size()) < Needed)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "UploadTexture pixel span too small ({} < {} bytes)",
-			PixelData.size(), Needed);
-		return false;
-	}
-
-	// `Region.SrcOffset` is unused for a buffer -> image upload: the pixel span IS the source region,
-	// packed row-major, and `DstOffset` decides where it lands inside the mip.
-	return CopyThroughStagingToImage(Entry, PixelData.first(static_cast<std::size_t>(Needed)),
-		Resolved, FinalState);
-}
-
-bool FVulkanResourceManager::GenerateTextureMipmaps(FRHITextureHandle Handle,
-	ERHITextureState CurrentState, ERHITextureState FinalState)
+struct FVulkanPipelineCacheHeader
 {
-	FVulkanTexture Entry;
-	if (!Textures.Get(Handle, Entry))
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "GenerateTextureMipmaps on an invalid texture handle ({}/{})",
-			Handle.Index, Handle.Generation);
-		return false;
-	}
-	if (Entry.Image == VK_NULL_HANDLE || UploadCommandPool == VK_NULL_HANDLE)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "GenerateTextureMipmaps rejected an empty texture / missing pool");
-		return false;
-	}
-	// The chain reads mip 0 (TRANSFER_SRC) and writes levels 1..N-1 (TRANSFER_DST), so both usages are a
-	// hard requirement. Reporting it here turns a silently-all-black mip chain into one log line.
-	if (!HasFlag(Entry.Usage, ERHITextureUsage::TransferSrc)
-		|| !HasFlag(Entry.Usage, ERHITextureUsage::TransferDst))
-	{
-		MAHO_LOG_ERROR("RHI.Resources",
-			"GenerateTextureMipmaps requires ERHITextureUsage::TransferSrc | TransferDst");
-		return false;
-	}
+	std::uint32_t Magic0       = KPipelineCacheMagic0;
+	std::uint32_t Magic1       = KPipelineCacheMagic1;
+	std::uint16_t Version      = KPipelineCacheVersion;
+	std::uint16_t HeaderBytes  = static_cast<std::uint16_t>(KPipelineCacheHeaderBytes);
+	std::uint32_t VendorId     = 0;
+	std::uint32_t DeviceId     = 0;
+	std::uint32_t ApiVersion   = 0;
+	std::uint32_t PayloadBytes = 0;
+	std::uint32_t PayloadCrc32 = 0;
+};
 
-	VkCommandBufferAllocateInfo CommandAllocateInfo{};
-	CommandAllocateInfo.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	CommandAllocateInfo.commandPool        = UploadCommandPool;
-	CommandAllocateInfo.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	CommandAllocateInfo.commandBufferCount = 1;
+static_assert(sizeof(FVulkanPipelineCacheHeader) == KPipelineCacheHeaderBytes,
+	"FVulkanPipelineCacheHeader must be exactly 32 bytes");
+static_assert(std::is_trivially_copyable_v<FVulkanPipelineCacheHeader>
+		&& std::is_standard_layout_v<FVulkanPipelineCacheHeader>,
+	"FVulkanPipelineCacheHeader must be trivially copyable and standard layout");
 
-	VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
-	if (vkAllocateCommandBuffers(Device, &CommandAllocateInfo, &CommandBuffer) != VK_SUCCESS)
+[[nodiscard]] inline std::uint32_t ComputePipelineCacheCrc32(std::span<const std::byte> Bytes) noexcept
+{
+	std::uint32_t Crc = 0xFFFFFFFFu;
+	for (const std::byte Value : Bytes)
 	{
-		MAHO_LOG_ERROR("RHI.Resources", "GenerateTextureMipmaps could not allocate a command buffer");
-		return false;
-	}
-
-	bool bSucceeded = false;
-	VkCommandBufferBeginInfo BeginInfo{};
-	BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-	BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-
-	if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
-	{
-		const FVulkanDynamicFunctions* DynFns = (Context != nullptr) ? &Context->DynamicFunctions() : nullptr;
-		(void)RecordMipmapChain(CommandBuffer, Entry.Image, Entry.Aspect, Entry.Width, Entry.Height,
-			Entry.MipLevels, CurrentState, FinalState, DynFns);
-
-		if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
+		Crc ^= static_cast<std::uint32_t>(Value);
+		for (std::uint32_t Bit = 0; Bit < 8u; ++Bit)
 		{
-
-			VkSubmitInfo SubmitInfo{};
-			SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-			SubmitInfo.commandBufferCount = 1;
-			SubmitInfo.pCommandBuffers    = &CommandBuffer;
-
-			if (SubmitTransfer(SubmitInfo, VK_NULL_HANDLE, VK_NULL_HANDLE))
-			{
-				bSucceeded = true;
-			}
+			const std::uint32_t Mask = 0u - (Crc & 1u);
+			Crc = (Crc >> 1u) ^ (0xEDB88320u & Mask);
 		}
 	}
-	if (Context->GetFault() != ERHIDeviceFault::None) { return false; }
-	vkFreeCommandBuffers(Device, UploadCommandPool, 1, &CommandBuffer);
-
-	if (!bSucceeded)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "GenerateTextureMipmaps failed ({}x{}, {} levels)",
-			Entry.Width, Entry.Height, Entry.MipLevels);
-	}
-	return bSucceeded;
+	return ~Crc;
 }
 
-// ── Persistent pipeline cache (Wave 2C / W2C.3) ───────────────────────────────────────────
-
-std::uint64_t FVulkanResourceManager::QueryPipelineCacheBytes() const noexcept
-{
-	if (Device == VK_NULL_HANDLE || Context == nullptr)
-	{
-		return 0;
-	}
-	const VkPipelineCache Cache = Context->GetPipelineCache();
-	if (Cache == VK_NULL_HANDLE)
-	{
-		return 0;
-	}
-
-	std::size_t Size = 0;
-	if (vkGetPipelineCacheData(Device, Cache, &Size, nullptr) != VK_SUCCESS)
-	{
-		return 0;
-	}
-	return static_cast<std::uint64_t>(Size);
-}
-
-void FVulkanResourceManager::NotePipelineCreated(std::uint64_t CacheBytesBefore) noexcept
-{
-	CachedPipelineCounter.fetch_add(1, std::memory_order_relaxed);
-
-	// The hit heuristic, and the reason it is the only honest one available: Vulkan reports no "this PSO
-	// came out of the cache" flag, but a creation the driver had to COMPILE appends an entry, so a payload
-	// that did not grow was resolved from bytes that were already resident -- which is exactly the
-	// first-frame stutter the persisted cache is meant to remove.
-	const std::uint64_t After = QueryPipelineCacheBytes();
-	if (CacheBytesBefore > 0 && After > 0 && After <= CacheBytesBefore)
-	{
-		CacheHitCounter.fetch_add(1, std::memory_order_relaxed);
-	}
-}
+} // namespace
 
 bool FVulkanResourceManager::LoadPipelineCacheBytes(std::span<const std::byte> CacheBytes)
 {
@@ -2551,7 +2254,7 @@ bool FVulkanResourceManager::LoadPipelineCacheBytes(std::span<const std::byte> C
 	{
 		MAHO_LOG_ERROR("RHI.Resources",
 			"LoadPipelineCacheBytes rejected: this device has no VkPipelineCache");
-		CacheRejectedLoadCounter.fetch_add(1, std::memory_order_relaxed);
+		++PipelineStats.RejectedLoadCount;
 		return false;
 	}
 
@@ -2566,7 +2269,7 @@ bool FVulkanResourceManager::LoadPipelineCacheBytes(std::span<const std::byte> C
 		(void)Reason;
 		MAHO_LOG_ERROR("RHI.Resources",
 			"LoadPipelineCacheBytes rejected the container: {} (the live cache is left untouched)", Reason);
-		CacheRejectedLoadCounter.fetch_add(1, std::memory_order_relaxed);
+		++PipelineStats.RejectedLoadCount;
 		return false;
 	};
 
@@ -2575,7 +2278,7 @@ bool FVulkanResourceManager::LoadPipelineCacheBytes(std::span<const std::byte> C
 		return Reject("shorter than the 32-byte container header");
 	}
 
-	FRHIPipelineCacheHeader Header{};
+	FVulkanPipelineCacheHeader Header{};
 	std::memcpy(&Header, CacheBytes.data(), sizeof(Header));
 
 	if (Header.Magic0 != KPipelineCacheMagic0 || Header.Magic1 != KPipelineCacheMagic1)
@@ -2597,7 +2300,7 @@ bool FVulkanResourceManager::LoadPipelineCacheBytes(std::span<const std::byte> C
 			"LoadPipelineCacheBytes rejected a container from a DIFFERENT GPU (file {:#x}:{:#x}, this "
 			"device {:#x}:{:#x})",
 			Header.VendorId, Header.DeviceId, Context->GetVendorId(), Context->GetDeviceId());
-		CacheRejectedLoadCounter.fetch_add(1, std::memory_order_relaxed);
+		++PipelineStats.RejectedLoadCount;
 		return false;
 	}
 	if (Header.ApiVersion != Context->GetApiVersion())
@@ -2634,7 +2337,7 @@ bool FVulkanResourceManager::LoadPipelineCacheBytes(std::span<const std::byte> C
 			MAHO_LOG_ERROR("RHI.Resources",
 				"vkCreatePipelineCache(initialData = {} bytes) failed: {}", Payload.size(),
 				static_cast<int>(CreateResult));
-			CacheRejectedLoadCounter.fetch_add(1, std::memory_order_relaxed);
+			++PipelineStats.RejectedLoadCount;
 			return false;
 		}
 
@@ -2645,20 +2348,16 @@ bool FVulkanResourceManager::LoadPipelineCacheBytes(std::span<const std::byte> C
 		{
 			MAHO_LOG_ERROR("RHI.Resources", "vkMergePipelineCaches failed: {}",
 				static_cast<int>(MergeResult));
-			CacheRejectedLoadCounter.fetch_add(1, std::memory_order_relaxed);
+			++PipelineStats.RejectedLoadCount;
 			return false;
 		}
 	}
 
-	CacheLoadedPayloadBytes.store(Header.PayloadBytes, std::memory_order_relaxed);
-	bCacheLoadedFromBytes.store(true, std::memory_order_relaxed);
-	MAHO_LOG_INFO("RHI.Resources",
-		"pipeline cache container merged: {} payload bytes ({} total now)", Header.PayloadBytes,
-		QueryPipelineCacheBytes());
+	PipelineStats.LastLoadedBytes = CacheBytes.size();
 	return true;
 }
 
-bool FVulkanResourceManager::SavePipelineCacheBytes(std::vector<std::byte>& OutCacheBytes) const
+bool FVulkanResourceManager::SavePipelineCacheBytes(std::vector<std::byte>& OutCacheBytes)
 {
 	OutCacheBytes.clear();
 
@@ -2678,117 +2377,58 @@ bool FVulkanResourceManager::SavePipelineCacheBytes(std::vector<std::byte>& OutC
 		return false;
 	}
 
-	std::vector<std::byte> Payload(Size);
-	std::size_t            Written = Size;
-	if (Written > 0)
+	if (Size > 0xFFFFFFFFu || Size > OutCacheBytes.max_size() - KPipelineCacheHeaderBytes)
 	{
-		// The driver may legitimately report FEWER bytes the second time (another thread compiled in
-		// between): the returned count is the authoritative length, never the size query.
-		if (vkGetPipelineCacheData(Device, Cache, &Written, Payload.data()) != VK_SUCCESS)
-		{
-			MAHO_LOG_ERROR("RHI.Resources", "vkGetPipelineCacheData(payload) failed");
-			return false;
-		}
-		Payload.resize(Written);
-	}
-	else
-	{
-		Payload.clear();
-	}
-
-	if (Payload.size() > 0xFFFFFFFFu)
-	{
-		MAHO_LOG_ERROR("RHI.Resources", "pipeline cache payload is {} bytes; the container is 32-bit",
-			Payload.size());
+		MAHO_LOG_ERROR("RHI.Resources", "pipeline cache payload too large ({} bytes)", Size);
 		return false;
 	}
 
-	FRHIPipelineCacheHeader Header{};
+	OutCacheBytes.resize(KPipelineCacheHeaderBytes + Size);
+	if (Size > 0 && vkGetPipelineCacheData(Device, Cache, &Size,
+		OutCacheBytes.data() + KPipelineCacheHeaderBytes) != VK_SUCCESS)
+	{
+		OutCacheBytes.clear();
+		MAHO_LOG_ERROR("RHI.Resources", "vkGetPipelineCacheData(payload) failed");
+		return false;
+	}
+	OutCacheBytes.resize(KPipelineCacheHeaderBytes + Size);
+
+	FVulkanPipelineCacheHeader Header{};
 	Header.VendorId     = Context->GetVendorId();
 	Header.DeviceId     = Context->GetDeviceId();
 	Header.ApiVersion   = Context->GetApiVersion();
-	Header.PayloadBytes = static_cast<std::uint32_t>(Payload.size());
+	Header.PayloadBytes = static_cast<std::uint32_t>(Size);
 	Header.PayloadCrc32 = ComputePipelineCacheCrc32(
-		std::span<const std::byte>(Payload.data(), Payload.size()));
-
-	OutCacheBytes.resize(KPipelineCacheHeaderBytes + Payload.size());
+		std::span<const std::byte>(OutCacheBytes).subspan(KPipelineCacheHeaderBytes));
 	std::memcpy(OutCacheBytes.data(), &Header, sizeof(Header));
-	if (!Payload.empty())
-	{
-		std::memcpy(OutCacheBytes.data() + KPipelineCacheHeaderBytes, Payload.data(), Payload.size());
-	}
+	PipelineStats.LastSavedBytes = OutCacheBytes.size();
 	return true;
-}
-
-void FVulkanResourceManager::GetPipelineCacheStats(FRHIPipelineCacheStats& OutStats) const
-{
-	OutStats = FRHIPipelineCacheStats{};
-	if (Device == VK_NULL_HANDLE || Context == nullptr)
-	{
-		return;
-	}
-
-	OutStats.bCacheValid = Context->GetPipelineCache() != VK_NULL_HANDLE;
-	if (OutStats.bCacheValid)
-	{
-		const std::uint64_t Bytes = QueryPipelineCacheBytes();
-		OutStats.CacheBytes = (Bytes > 0xFFFFFFFFu) ? 0xFFFFFFFFu
-			: static_cast<std::uint32_t>(Bytes);
-	}
-	OutStats.FileBytes          = OutStats.CacheBytes + KPipelineCacheHeaderBytes;
-	OutStats.CachedPipelineCount = CachedPipelineCounter.load(std::memory_order_relaxed);
-	OutStats.CacheHitCount       = CacheHitCounter.load(std::memory_order_relaxed);
-	OutStats.LoadedPayloadBytes  = CacheLoadedPayloadBytes.load(std::memory_order_relaxed);
-	OutStats.RejectedLoadCount   = CacheRejectedLoadCounter.load(std::memory_order_relaxed);
-	OutStats.VendorId            = Context->GetVendorId();
-	OutStats.DeviceId            = Context->GetDeviceId();
-	OutStats.bLoadedFromBytes    = bCacheLoadedFromBytes.load(std::memory_order_relaxed);
 }
 
 FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& Desc)
 {
-	if (Device == VK_NULL_HANDLE)
+	if (Device == VK_NULL_HANDLE || Context == nullptr)
 	{
 		return {};
 	}
 
-	// Resolve effective color attachment formats (explicit MRT list or legacy single `ColorFormat`).
-	std::array<ERHIFormat, KMaxColorAttachments> ResolvedColorFormats{};
-	std::uint32_t                                ResolvedColorCount = 0;
-	if (Desc.ColorAttachmentCount > 0)
-	{
-		const std::uint32_t MaxAttachments = (Context != nullptr)
-			? Context->Capabilities().MaxColorAttachments
-			: KMaxColorAttachments;
-		if (Desc.ColorAttachmentCount > MaxAttachments)
-		{
-			MAHO_LOG_ERROR("RHI.Resources",
-				"CreateGraphicsPipeline requested {} color attachments (device limit={})",
-				Desc.ColorAttachmentCount, MaxAttachments);
-			return {};
-		}
-		ResolvedColorCount = Desc.ColorAttachmentCount;
-		for (std::uint32_t Index = 0; Index < ResolvedColorCount; ++Index)
-		{
-			ResolvedColorFormats[Index] = Desc.ColorFormats[Index];
-			if (ResolvedColorFormats[Index] == ERHIFormat::Unknown)
-			{
-				MAHO_LOG_ERROR("RHI.Resources",
-					"CreateGraphicsPipeline MRT attachment {} has Unknown format", Index);
-				return {};
-			}
-		}
-	}
-	else if (Desc.ColorFormat != ERHIFormat::Unknown)
-	{
-		ResolvedColorCount      = 1;
-		ResolvedColorFormats[0] = Desc.ColorFormat;
-	}
-
-	const bool bHasColor = ResolvedColorCount > 0;
-	const bool bHasDepth = Desc.DepthFormat != ERHIFormat::Unknown;
-
 	const auto& Caps = Context->Capabilities();
+	if (Desc.ColorAttachmentCount > KMaxRHIColorAttachments
+		|| Desc.ColorAttachmentCount > Caps.MaxColorAttachments)
+	{
+		MAHO_LOG_ERROR("RHI.Resources", "CreateGraphicsPipeline requested {} color attachments (limit={})",
+			Desc.ColorAttachmentCount, Caps.MaxColorAttachments);
+		return {};
+	}
+	const bool bHasColor = Desc.ColorAttachmentCount > 0;
+	const bool bHasDepth = Desc.DepthFormat != ERHIFormat::Unknown;
+	const auto ValidStencil = [](const FRHIStencilFaceState& Face) noexcept
+	{
+		return Face.FailOp <= ERHIStencilOp::DecrementAndWrap
+			&& Face.PassOp <= ERHIStencilOp::DecrementAndWrap
+			&& Face.DepthFailOp <= ERHIStencilOp::DecrementAndWrap
+			&& Face.CompareOp <= ERHICompareOp::Never;
+	};
 	if (!IsSupportedShader(Desc.VertexShader) ||
 		(!Desc.FragmentShader.IsOmitted() && !IsSupportedShader(Desc.FragmentShader)))
 	{
@@ -2803,19 +2443,21 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 		|| (Desc.PolygonMode == ERHIPolygonMode::Wireframe && !Caps.bFillModeNonSolid)
 		|| (Desc.bDepthClamp && !Caps.bDepthClamp)
 		|| (bHasDepth && !IsDepthFormat(Desc.DepthFormat))
-		|| (Desc.bStencilTest && !HasStencilAspect(Desc.DepthFormat)))
+		|| (bHasDepth && Desc.bDepthBias && (!std::isfinite(Desc.DepthBiasConstant) || !std::isfinite(Desc.DepthBiasSlope)))
+		|| (Desc.bStencilTest && (!HasStencilAspect(Desc.DepthFormat)
+			|| !ValidStencil(Desc.StencilFront) || !ValidStencil(Desc.StencilBack))))
 	{
 		MAHO_LOG_ERROR("RHI.Resources", "CreateGraphicsPipeline invalid or unsupported layout, depth, raster or sample state ('{}')", Desc.DebugName);
 		return {};
 	}
-	for (std::uint32_t Index = 0; Index < ResolvedColorCount; ++Index)
+	for (std::uint32_t Index = 0; Index < Desc.ColorAttachmentCount; ++Index)
 	{
-		const auto Format = ResolvedColorFormats[Index];
-		const auto Blend = Desc.bUsePerAttachmentBlend ? Desc.ColorBlendModes[Index] : Desc.BlendMode;
+		const auto Format = Desc.ColorFormats[Index];
+		const auto Blend = Desc.ColorBlendModes[Index];
 		if (ToVkFormat(Format) == VK_FORMAT_UNDEFINED || IsDepthFormat(Format) || IsBlockCompressedFormat(Format)
 			|| Blend > ERHIBlendModeType::PremultipliedAlpha
-			|| (IsIntegerColorFormat(Format) && (Blend != ERHIBlendModeType::Opaque || (!Desc.bUsePerAttachmentBlend && Desc.bAlphaBlend)))
-			|| (Desc.bUsePerAttachmentBlend && !Caps.bIndependentBlend && Blend != Desc.ColorBlendModes[0]))
+			|| (IsIntegerColorFormat(Format) && Blend != ERHIBlendModeType::Opaque)
+			|| (!Caps.bIndependentBlend && Blend != Desc.ColorBlendModes[0]))
 		{
 			MAHO_LOG_ERROR("RHI.Resources", "CreateGraphicsPipeline invalid format or unsupported blend at attachment {}", Index);
 			return {};
@@ -2884,7 +2526,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 		return {};
 	}
 
-	if (Desc.bUseBindlessSet1 && BindlessSetLayout == VK_NULL_HANDLE)
+	if (Desc.bUseBindless && BindlessSetLayout == VK_NULL_HANDLE)
 	{
 		MAHO_LOG_ERROR("RHI.Resources",
 			"CreateGraphicsPipeline('{}') requested Set 1 Bindless, but Bindless is unavailable on this tier",
@@ -2901,7 +2543,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	const std::array<VkDescriptorSetLayout, 2> PipelineSetLayouts = { SetLayout, BindlessSetLayout };
 	VkPipelineLayoutCreateInfo LayoutInfo{};
 	LayoutInfo.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	LayoutInfo.setLayoutCount         = Desc.bUseBindlessSet1 ? 2u : 1u;
+	LayoutInfo.setLayoutCount         = Desc.bUseBindless ? 2u : 1u;
 	LayoutInfo.pSetLayouts            = PipelineSetLayouts.data();
 	LayoutInfo.pushConstantRangeCount = Desc.PushConstantBytes > 0 ? 1u : 0u;
 	LayoutInfo.pPushConstantRanges    = Desc.PushConstantBytes > 0 ? &PushRange : nullptr;
@@ -3010,12 +2652,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 		DepthStencil.back  = ToVkStencilOpState(Desc.StencilBack);
 	}
 
-	const ERHIBlendModeType DefaultBlend =
-		(Desc.BlendMode == ERHIBlendModeType::Opaque && Desc.bAlphaBlend)
-		? ERHIBlendModeType::AlphaBlend
-		: Desc.BlendMode;
-
-	const auto BuildBlendAttachment = [](ERHIBlendModeType Mode, ERHIFormat TargetFormat) noexcept
+	const auto BuildBlendAttachment = [](ERHIBlendModeType Mode) noexcept
 	{
 		VkPipelineColorBlendAttachmentState Att{};
 		Att.colorWriteMask      = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
@@ -3027,11 +2664,6 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 		Att.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
 		Att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 		Att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-
-		if (IsIntegerColorFormat(TargetFormat))
-		{
-			return Att;
-		}
 
 		switch (Mode)
 		{
@@ -3064,16 +2696,15 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 
 	std::array<VkPipelineColorBlendAttachmentState, KMaxColorAttachments> ColorBlendAttachments{};
 	std::array<VkFormat, KMaxColorAttachments>                            ColorFormatValues{};
-	for (std::uint32_t Index = 0; Index < ResolvedColorCount; ++Index)
+	for (std::uint32_t Index = 0; Index < Desc.ColorAttachmentCount; ++Index)
 	{
-		const ERHIBlendModeType Mode = Desc.bUsePerAttachmentBlend ? Desc.ColorBlendModes[Index] : DefaultBlend;
-		ColorBlendAttachments[Index] = BuildBlendAttachment(Mode, ResolvedColorFormats[Index]);
-		ColorFormatValues[Index]     = ToVkFormat(ResolvedColorFormats[Index]);
+		ColorBlendAttachments[Index] = BuildBlendAttachment(Desc.ColorBlendModes[Index]);
+		ColorFormatValues[Index]     = ToVkFormat(Desc.ColorFormats[Index]);
 	}
 
 	VkPipelineColorBlendStateCreateInfo ColorBlend{};
 	ColorBlend.sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-	ColorBlend.attachmentCount = ResolvedColorCount;
+	ColorBlend.attachmentCount = Desc.ColorAttachmentCount;
 	ColorBlend.pAttachments    = bHasColor ? ColorBlendAttachments.data() : nullptr;
 
 	std::array<VkDynamicState, 3> DynamicStates = {
@@ -3105,12 +2736,12 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	PipelineInfo.pDynamicState       = &DynamicState;
 	PipelineInfo.layout              = PipelineLayout;
 
-	const bool bUseDynamicRendering = (Context != nullptr) && Context->DynamicFunctions().bUseDynamicRendering;
+	const bool bUseDynamicRendering = Context->DynamicFunctions().bUseDynamicRendering;
 	VkRenderPass CompatibleRenderPass = VK_NULL_HANDLE;
 	if (bUseDynamicRendering)
 	{
 		RenderingCreateInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-		RenderingCreateInfo.colorAttachmentCount    = ResolvedColorCount;
+		RenderingCreateInfo.colorAttachmentCount    = Desc.ColorAttachmentCount;
 		RenderingCreateInfo.pColorAttachmentFormats = bHasColor ? ColorFormatValues.data() : nullptr;
 		RenderingCreateInfo.depthAttachmentFormat   = DepthFormatValue;
 		RenderingCreateInfo.stencilAttachmentFormat = StencilFormatValue;
@@ -3123,8 +2754,8 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 		// render-pass compatibility (spec section "Render Pass Compatibility"), so one canonical
 		// key per (ColorFormats, DepthFormat, SampleCount) serves all BeginRendering variants.
 		FVulkanRenderPassKey RPKey{};
-		RPKey.ColorCount = ResolvedColorCount;
-		for (std::uint32_t I = 0; I < ResolvedColorCount; ++I)
+		RPKey.ColorCount = Desc.ColorAttachmentCount;
+		for (std::uint32_t I = 0; I < Desc.ColorAttachmentCount; ++I)
 		{
 			RPKey.ColorFormats[I]  = ColorFormatValues[I];
 			RPKey.ColorLoadOps[I]  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -3150,11 +2781,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	}
 
 	VkPipeline Pipeline = VK_NULL_HANDLE;
-	// Wave 2C / W2C.3: the DEVICE-OWNED cache, never `VK_NULL_HANDLE`. The payload size is sampled first
-	// so a creation that does not grow it is recorded as a persisted-cache HIT by `NotePipelineCreated`.
-	const VkPipelineCache PipelineCache = (Context != nullptr) ? Context->GetPipelineCache()
-		: VK_NULL_HANDLE;
-	const std::uint64_t   CacheBytesBefore = QueryPipelineCacheBytes();
+	const VkPipelineCache PipelineCache = Context->GetPipelineCache();
 	const VkResult Result = vkCreateGraphicsPipelines(Device, PipelineCache, 1, &PipelineInfo,
 		nullptr, &Pipeline);
 	ReleaseModules();
@@ -3166,7 +2793,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 		vkDestroyPipelineLayout(Device, PipelineLayout, nullptr);
 		return {};
 	}
-	NotePipelineCreated(CacheBytesBefore);
+	++PipelineStats.CreatedPipelineCount;
 
 	FVulkanPipeline Entry{};
 	Entry.Pipeline                   = Pipeline;
@@ -3177,7 +2804,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 	Entry.StorageBufferBindingCount  = StorageBufferCount;
 	Entry.StorageImageBindingCount   = StorageImageCount;
 	Entry.PushConstantBytes          = Desc.PushConstantBytes;
-	Entry.bUseBindlessSet1           = Desc.bUseBindlessSet1;
+	Entry.bUseBindlessSet1           = Desc.bUseBindless;
 	Entry.bCompute                   = false;
 	return Publish(Pipelines, Entry, EDeferredType::Pipeline);
 }
@@ -3185,7 +2812,7 @@ FRHIPipelineHandle FVulkanResourceManager::CreateGraphicsPipeline(const FRHIGrap
 FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
 	const FRHIComputePipelineDesc& Desc)
 {
-	if (Device == VK_NULL_HANDLE)
+	if (Device == VK_NULL_HANDLE || Context == nullptr)
 	{
 		return {};
 	}
@@ -3222,7 +2849,7 @@ FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
 		return {};
 	}
 
-	if (Desc.bUseBindlessSet1 && BindlessSetLayout == VK_NULL_HANDLE)
+	if (Desc.bUseBindless && BindlessSetLayout == VK_NULL_HANDLE)
 	{
 		MAHO_LOG_ERROR("RHI.Resources",
 			"CreateComputePipeline('{}') requested Set 1 Bindless, but Bindless is unavailable on this tier",
@@ -3239,7 +2866,7 @@ FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
 	const std::array<VkDescriptorSetLayout, 2> PipelineSetLayouts = { SetLayout, BindlessSetLayout };
 	VkPipelineLayoutCreateInfo LayoutInfo{};
 	LayoutInfo.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	LayoutInfo.setLayoutCount         = Desc.bUseBindlessSet1 ? 2u : 1u;
+	LayoutInfo.setLayoutCount         = Desc.bUseBindless ? 2u : 1u;
 	LayoutInfo.pSetLayouts            = PipelineSetLayouts.data();
 	LayoutInfo.pushConstantRangeCount = Desc.PushConstantBytes > 0 ? 1u : 0u;
 	LayoutInfo.pPushConstantRanges    = Desc.PushConstantBytes > 0 ? &PushRange : nullptr;
@@ -3262,11 +2889,7 @@ FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
 	PipelineInfo.layout       = PipelineLayout;
 
 	VkPipeline Pipeline = VK_NULL_HANDLE;
-	// Same contract as the graphics path: the ONE device-owned cache, plus the before / after payload
-	// sample that turns "the persisted bytes saved a compilation" into a counter.
-	const VkPipelineCache PipelineCache = (Context != nullptr) ? Context->GetPipelineCache()
-		: VK_NULL_HANDLE;
-	const std::uint64_t   CacheBytesBefore = QueryPipelineCacheBytes();
+	const VkPipelineCache PipelineCache = Context->GetPipelineCache();
 	const VkResult Result = vkCreateComputePipelines(Device, PipelineCache, 1, &PipelineInfo,
 		nullptr, &Pipeline);
 	vkDestroyShaderModule(Device, Module, nullptr);
@@ -3278,7 +2901,7 @@ FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
 		vkDestroyPipelineLayout(Device, PipelineLayout, nullptr);
 		return {};
 	}
-	NotePipelineCreated(CacheBytesBefore);
+	++PipelineStats.CreatedPipelineCount;
 
 	FVulkanPipeline Entry{};
 	Entry.Pipeline                   = Pipeline;
@@ -3289,7 +2912,7 @@ FRHIComputePipelineHandle FVulkanResourceManager::CreateComputePipeline(
 	Entry.StorageBufferBindingCount  = StorageCount;
 	Entry.StorageImageBindingCount   = ImageCount;
 	Entry.PushConstantBytes          = Desc.PushConstantBytes;
-	Entry.bUseBindlessSet1           = Desc.bUseBindlessSet1;
+	Entry.bUseBindlessSet1           = Desc.bUseBindless;
 	Entry.bCompute                   = true;
 	return Publish(ComputePipelines, Entry, EDeferredType::ComputePipeline);
 }

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -354,6 +355,355 @@ struct FGraphStress
 			S.Stats.CulledPassCount, Recorded.load(), Elapsed);
 	}
 
+	struct FOutput
+	{
+		IRHI& Device;
+		IRDGService& Graph;
+		FRHIBufferHandle Handle;
+		~FOutput()
+		{
+			if (!Handle.IsValid()) return;
+			(void)Graph.WaitForSubmissions();
+			Device.DestroyBuffer(Handle);
+		}
+	};
+
+	void InitialBufferData()
+	{
+		constexpr unsigned Width = 16, Short = 3, Count = 16, Rounds = 12;
+		auto Desc = Buffer(Width * sizeof(std::uint32_t));
+		Desc.Usage = ERHIBufferUsage::TransferSrc;
+		Desc.Memory = ERHIMemoryUsage::CpuToGpu;
+		Desc.DebugName = "Initialized";
+		const auto Blocking = Rhi.GetBlockingUploadCount();
+
+		for (const auto Kind : {ERHIMemoryUsage::GpuOnly, ERHIMemoryUsage::GpuToCpu, ERHIMemoryUsage::CpuToGpu})
+		{
+			const auto Epoch = Rhi.GetCurrentFrameEpoch();
+			auto Graph = Begin();
+			auto Invalid = Desc;
+			Invalid.Memory = Kind;
+			std::array<std::byte, Width * sizeof(std::uint32_t) + 1> Data{};
+			const auto Size = Kind == ERHIMemoryUsage::CpuToGpu ? Data.size() : 1u;
+			const auto Bad = Graph->CreateTransientBuffer(Invalid, std::span(Data).first(Size));
+			Check(!Bad.IsValid() && Graph->HasBuildError(), "invalid initial data must fault the graph");
+			Check(!Submit(Graph) && Rhi.GetCurrentFrameEpoch() == Epoch, "invalid initial data reached submission");
+		}
+
+		// Every copy has a distinct slice, including across frames. Keep both render slots in
+		// flight and read back once, so premature reuse cannot be hidden by per-frame waits.
+		constexpr auto WordCount = Rounds * Count / 2 * (Width + Short);
+		auto DestDesc = Buffer(WordCount * sizeof(std::uint32_t));
+		DestDesc.Usage = ERHIBufferUsage::TransferSrc | ERHIBufferUsage::TransferDst;
+		FOutput Dest{Rhi, Rdg, Rhi.CreateBuffer(DestDesc)};
+		Require(Dest.Handle.IsValid(), "initial data output");
+		std::vector<std::uint32_t> Expected;
+		Expected.reserve(WordCount);
+		const auto Allocations = [&] { return Rdg.GetTransientBufferCreateCount() + Rdg.GetTransientBufferReuseCount(); };
+		const auto Before = Allocations();
+		for (unsigned Round = 0; Round < Rounds; ++Round)
+		{
+			auto Graph = Begin();
+			const auto Out = Graph->ImportExternalBuffer("Result", Dest.Handle, DestDesc, ERHIBufferState::Undefined);
+			Require(Out.IsValid(), "initial data output import");
+			const std::array<std::uint32_t, Width> Zero{};
+			const auto Unused = Graph->CreateTransientBuffer(Desc, std::as_bytes(std::span(Zero)));
+			const auto Dead = Graph->CreateTransientBuffer(DestDesc);
+			Require(Unused.IsValid() && Dead.IsValid(), "dead initial data");
+			Require(Graph->AddPass("DeadUpload", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				Require(P.ReadBuffer(Unused, ERHIBufferState::TransferSrc)
+					&& P.WriteBuffer(Dead, ERHIBufferState::TransferDst), "dead declaration");
+				return [](const FRDGPassContext&) {};
+			}), "dead initial-data branch");
+			for (unsigned I = 0; I < Count; ++I)
+			{
+				// Vary prefix lengths even on reuse of the same slot and description.
+				const auto Length = (I + Round / 2) % 2 ? Short : Width;
+				const auto Offset = Expected.size() * sizeof(std::uint32_t);
+				const auto Bytes = Length * sizeof(std::uint32_t);
+				FRDGBufferHandle Src{};
+				{
+					std::array<std::uint32_t, Width> Words{};
+					for (unsigned J = 0; J < Length; ++J)
+					{
+						Words[J] = 1 + (Round * Count + I) * Width + J;
+						Expected.push_back(Words[J]);
+					}
+					Src = Graph->CreateTransientBuffer(Desc, std::as_bytes(std::span(Words).first(Length)));
+					Words.fill(0xdeadbeefu);
+				}
+				Require(Src.IsValid() && Graph->GetBufferSize(Src) == Desc.SizeBytes, "initial data capacity");
+				Require(Graph->AddPass("ReadPrefix", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+				{
+					Require(P.ReadBuffer(Src, ERHIBufferState::TransferSrc)
+						&& P.WriteBuffer(Out, ERHIBufferState::TransferDst), "initial data copy access");
+					return [=](const FRDGPassContext& C)
+					{
+						C.CommandList.CopyBuffer(C.GetRHIBuffer(Src), C.GetRHIBuffer(Out), Bytes, 0, Offset);
+					};
+				}), "initial data copy setup");
+			}
+			Require(Graph.Submit(), "initial data submit");
+			const auto S = Snapshot();
+			Check(S.Stats.TransientBufferCount == Count && S.Stats.CulledPassCount == 1
+				&& S.Stats.PlacementQueryCount == 1 && !S.Passes.front().bAlive,
+				"culled initial data must not allocate");
+		}
+		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded() && Rhi.WaitIdle(), "initial data drain");
+		const auto Uploads = Rhi.GetBlockingUploadCount() - Blocking;
+		Check(Uploads == 0 && Allocations() - Before == Rounds * Count, "unexpected blocking upload or allocation");
+		std::vector<std::uint32_t> Actual(WordCount);
+		Require(Rhi.ReadbackBuffer(Dest.Handle, std::as_writable_bytes(std::span(Actual))), "prefix readback");
+		Check(Actual == Expected, "initial data changed across buffers, caller lifetime or render slot reuse");
+		std::printf("RDG initial data frames=%u live=%u words=%zu blocking=%llu match=%d\n",
+			Rounds, Count, Actual.size(), static_cast<unsigned long long>(Uploads), Actual == Expected);
+	}
+
+	// Same descriptions, pass count and GPU work in both cases. Moving the
+	// copies changes only the intervals that the heap planner must place.
+	void LiveBuffers(unsigned Count, bool Overlap)
+	{
+		constexpr unsigned Bytes = 64;
+		auto Desc = Buffer(Bytes);
+		Desc.Usage = ERHIBufferUsage::TransferSrc | ERHIBufferUsage::TransferDst;
+		auto DestDesc = Desc;
+		DestDesc.SizeBytes = Count * Bytes;
+		FOutput Dest{Rhi, Rdg, Rhi.CreateBuffer(DestDesc)};
+		Require(Dest.Handle.IsValid(), "stress output");
+		auto Graph = Begin();
+		const auto Out = Graph->ImportExternalBuffer("Result", Dest.Handle, DestDesc, ERHIBufferState::Undefined);
+		Require(Out.IsValid(), "stress output import");
+		std::vector<FRDGBufferHandle> Buffers(Count);
+		const auto Copy = [&](unsigned I)
+		{
+			const auto Source = Buffers[I];
+			Require(Graph->AddPass("Copy", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				Require(P.ReadBuffer(Source, ERHIBufferState::TransferSrc)
+					&& P.WriteBuffer(Out, ERHIBufferState::TransferDst), "copy declarations");
+				return [=](const FRDGPassContext& C)
+				{
+					C.CommandList.CopyBuffer(C.GetRHIBuffer(Source), C.GetRHIBuffer(Out), Bytes, 0, I * Bytes);
+				};
+			}), "copy setup");
+		};
+		for (unsigned I = 0; I < Count; ++I)
+		{
+			const auto B = Buffers[I] = Graph->CreateTransientBuffer(Desc);
+			Require(B.IsValid(), "transient declaration");
+			Require(Graph->AddPass("Fill", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				Require(P.WriteBuffer(B, ERHIBufferState::TransferDst), "fill declaration");
+				return [=](const FRDGPassContext& C)
+				{
+					C.CommandList.FillBuffer(C.GetRHIBuffer(B), 0, Bytes, I + 1);
+				};
+			}), "fill setup");
+			if (!Overlap) Copy(I);
+		}
+		if (Overlap) for (unsigned I = 0; I < Count; ++I) Copy(I);
+		const auto Start = FClock::now();
+		Require(Graph.Submit(), "live submit");
+		const auto Scheduled = FClock::now();
+		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded(), "live submitted");
+		const auto Submitted = FClock::now();
+		Require(Rhi.WaitIdle(), "live GPU completion");
+		std::vector<std::uint32_t> Words(Count * Bytes / sizeof(std::uint32_t));
+		Require(Rhi.ReadbackBuffer(Dest.Handle, std::as_writable_bytes(std::span(Words))), "live readback");
+		const auto Done = FClock::now();
+		unsigned Bad = 0;
+		for (std::size_t I = 0; I < Words.size(); ++I)
+		{
+			if (Words[I] != I / (Bytes / sizeof(std::uint32_t)) + 1) ++Bad;
+		}
+		const auto S = Snapshot();
+		const auto Aliases = std::count_if(S.Passes.begin(), S.Passes.end(),
+			[](const auto& Pass) { return Pass.bNeedsAliasingBarrier; });
+		Check(S.Stats.TransientBufferCount == Count && S.Stats.ExecutedPassCount == Count * 2
+			&& S.Stats.SubmitBatchCount == 1 && Bad == 0, "live buffer count and contents");
+		if (S.Stats.UnaliasedTransientBytes)
+		{
+			Check(Overlap ? Aliases == 0 && S.Stats.AliasedHeapBytes >= S.Stats.UnaliasedTransientBytes
+				: Aliases == Count - 1 && S.Stats.AliasedHeapBytes * Count == S.Stats.UnaliasedTransientBytes,
+				"overlap must retain independent ranges, disjoint intervals can reuse the first range");
+		}
+		Check(S.Stats.PlacementQueryCount == 1, "identical buffers require one backend placement query");
+		std::printf("RDG live=%u overlap=%d passes=%u heap=%llu/%llu alias_barriers=%zu bad=%u queries=%u "
+			"schedule_ms=%.3f submit_ms=%.3f gpu_readback_ms=%.3f\n", Count, Overlap,
+			S.Stats.ExecutedPassCount, static_cast<unsigned long long>(S.Stats.AliasedHeapBytes),
+			static_cast<unsigned long long>(S.Stats.UnaliasedTransientBytes),
+			static_cast<std::size_t>(Aliases), Bad, S.Stats.PlacementQueryCount, Ms(Start, Scheduled), Ms(Scheduled, Submitted), Ms(Submitted, Done));
+	}
+
+	void PassDeclarations()
+	{
+		using T = ERHITextureState;
+		using B = ERHIBufferState;
+		for (unsigned Kind = 0; Kind < 10; ++Kind)
+		{
+			auto Graph = Begin();
+			const auto Tex = Graph->CreateTransientTexture(Texture());
+			const auto Buf = Graph->CreateTransientBuffer(Buffer());
+			bool Accepted = false, Failed = false;
+			const bool Added = Graph->AddPass("Conflict", [&](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				switch (Kind)
+				{
+				case 0: Accepted = P.ReadTexture(Tex) && P.WriteTexture(Tex); break;
+				case 1: Accepted = P.WriteTexture(Tex) && P.ReadTexture(Tex); break;
+				case 2: Accepted = P.ReadBuffer(Buf) && P.WriteBuffer(Buf); break;
+				case 3: Accepted = P.WriteBuffer(Buf) && P.ReadBuffer(Buf); break;
+				case 4: Accepted = P.WriteTexture(Tex, T::ShaderRead); break;
+				case 5: Accepted = P.WriteBuffer(Buf, B::ShaderRead); break;
+				case 6: Accepted = P.ReadTexture(Tex, T::TransferDst); break;
+				case 7: Accepted = P.ReadBuffer(Buf, B::TransferDst); break;
+				case 8: Accepted = P.ReadTexture(Tex, static_cast<T>(255)); break;
+				case 9: Accepted = P.WriteBuffer(Buf, static_cast<B>(255)); break;
+				}
+				Failed = P.HasError();
+				return [](const FRDGPassContext&) {};
+			}, Keep);
+			const bool Fault = Graph->HasBuildError();
+			// Never submit malformed declarations on a backend that still accepts them.
+			if (!Fault) Graph.Abort();
+			else Check(!Graph.Submit(), "faulted declaration must reject submit");
+			std::printf("RDG conflict kind=%u accepted=%d error=%d added=%d fault=%d\n",
+				Kind, Accepted, Failed, Added, Fault);
+			Check(!Accepted && Failed && !Added && Fault, "conflicting or invalid pass access");
+		}
+		{
+			auto FirstRead = Begin();
+			const auto Target = FirstRead->CreateTransientTexture(Texture());
+			Require(FirstRead->SetPresentSource(Target), "present source");
+			Require(FirstRead->AddPass("LoadUndefined", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				Require(P.ReadTexture(Target, T::ColorAttachment) && P.WriteTexture(Target)
+					&& P.WriteTexture(Target, T::ColorAttachment), "same attachment state");
+				return [](const FRDGPassContext&) {};
+			}), "mixed attachment access");
+			Check(!FirstRead.Submit(), "merged write hid an uninitialized present-source read");
+		}
+		auto Graph = Begin();
+		auto Desc = Texture();
+		Desc.Usage = Desc.Usage | ERHITextureUsage::Storage;
+		Desc.DebugName = "Image";
+		const auto Tex = Graph->CreateTransientTexture(Desc);
+		const auto Buf = Graph->CreateTransientBuffer(Buffer());
+		Require(Graph->AddPass("Init", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+		{
+			Require(P.WriteTexture(Tex, T::StorageWrite) && P.WriteBuffer(Buf), "initial writes");
+			Require(P.WriteTexture(Tex, T::StorageWrite) && P.WriteBuffer(Buf, B::Undefined), "same writes");
+			return [](const FRDGPassContext&) {};
+		}), "init");
+		for (bool WriteFirst : {false, true})
+		{
+			Require(Graph->AddPass("Repeated", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				for (unsigned I = 0; I < 4096; ++I)
+				{
+					if ((I % 2 == 0) == WriteFirst)
+						Require(P.WriteBuffer(Buf) && P.WriteTexture(Tex, T::StorageWrite), "repeat writes");
+					else
+						Require(P.ReadBuffer(Buf, B::StorageReadWrite) && P.ReadTexture(Tex, T::StorageWrite), "repeat reads");
+				}
+				return [](const FRDGPassContext&) {};
+			}), "read/write declaration");
+		}
+		Require(Graph->AddPass("Observer", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+		{
+			Require(P.ReadBuffer(Buf, B::StorageReadWrite) && P.ReadTexture(Tex, T::StorageWrite), "observe");
+			Require(P.ReadBuffer(Buf, B::StorageReadWrite) && P.ReadTexture(Tex, T::StorageWrite), "same reads");
+			return [](const FRDGPassContext&) {};
+		}, Keep), "observer");
+		Require(Submit(Graph), "duplicate access submit");
+		const auto S = Snapshot();
+		Require(S.Passes.size() == 4 && S.Stats.ExecutedPassCount == 4, "merged liveness");
+		const std::vector<std::string> Both{"Image", "Graph.Scratch"};
+		Check(S.Passes.front().WriteResources == Both && S.Passes.front().ReadResources.empty(),
+			"write-only access must be unique");
+		for (unsigned I = 1; I < 4; ++I)
+		{
+			const auto& P = S.Passes[I];
+			std::printf("RDG normalized pass=%u read=%zu write=%zu edges=%zu barriers=%u/%u\n", I,
+				P.ReadResources.size(), P.WriteResources.size(), P.Dependencies.size(), P.ImageBarrierCount, P.BufferBarrierCount);
+			Check(P.Dependencies == std::vector<std::uint32_t>{I - 1}
+				&& P.ImageBarrierCount == 1 && P.BufferBarrierCount == 1, "one dependency and one barrier per resource");
+			Check(P.ReadResources == Both && (I == 3 ? P.WriteResources.empty() : P.WriteResources == Both),
+				"snapshot must retain both access modes without duplicates");
+		}
+	}
+
+	void PassVisibility()
+	{
+		const auto Before = Rhi.GetCurrentFrameEpoch();
+		for (unsigned Kind = 0; Kind < 2; ++Kind)
+		{
+			auto Graph = Begin();
+			const auto Tex = Graph->CreateTransientTexture(Texture());
+			const auto Buf = Graph->CreateTransientBuffer(Buffer());
+			std::atomic<unsigned> Resolved{0};
+			Require(Graph->AddPass("Owner", [=, &Resolved](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				if (!P.WriteTexture(Tex) || !P.WriteBuffer(Buf)) return {};
+				return [=, &Resolved](const FRDGPassContext& C)
+				{
+					if (C.GetRHITexture(Tex).IsValid() && C.GetRHIBuffer(Buf).IsValid()) Resolved |= 1;
+				};
+			}, Keep), "pass-local owner");
+			Require(Graph->AddPass("Undeclared", [=, &Resolved](IRDGPassBuilder&) -> FRDGExecuteFn
+			{
+				return [=, &Resolved](const FRDGPassContext& C)
+				{
+					const bool Visible = Kind ? C.GetRHITexture(Tex).IsValid() : C.GetRHIBuffer(Buf).IsValid();
+					Resolved |= Visible ? 4u : 2u;
+				};
+			}, Keep), "undeclared lookup");
+			Require(Graph.Submit(), "schedule undeclared lookup");
+			const auto Submitted = Rdg.WaitForSubmissions();
+			Check(!Submitted && !Rdg.LastSubmitSucceeded() && Resolved == 3
+				&& Rhi.GetCurrentFrameEpoch() == Before, "undeclared resource escaped its pass");
+		}
+	}
+
+	void TimingPolicy()
+	{
+		// With two slots, "After" reuses the measured "Old" slot immediately
+		// after the other slot disabled timings. Its results must stay hidden.
+		const auto Capacity = Rhi.GetMaxGpuIntervalsPerSlot();
+		const auto RunTimed = [&](const char* Name, bool Enabled, const char* Expected)
+		{
+			(void)Tasks.Advance(++Frame);
+			auto Graph = Rdg.BeginFrame(Tasks, { ERDGQueuePolicy::GraphicsOnly, Enabled });
+			Require(static_cast<bool>(Graph), "timing frame");
+			Require(Graph->AddPass(Name, [](IRDGPassBuilder&) -> FRDGExecuteFn
+			{
+				return [](const FRDGPassContext&) {};
+			}, Keep), "timing pass");
+			Require(Submit(Graph), "timing submit");
+			Check(Snapshot().Stats.TimedPassCount == (Enabled && Capacity ? 1u : 0u), "interval count");
+			std::vector<FRDGPassGpuTiming> Results{{ "stale", 1.0 }};
+			const bool Available = Rdg.GetLastFrameGpuTimings(Results);
+			if (Capacity && Expected)
+			{
+				Check(Available && Results.size() == 1 && Results.front().PassName == Expected
+					&& Results.front().DurationMs >= 0.0, "timing paired with previous slot");
+			}
+			else Check(!Available && Results.empty(), "disabled or stale timing became visible");
+		};
+		RunTimed("Off", false, nullptr);
+		RunTimed("First", true, nullptr);
+		RunTimed("Second", true, nullptr);
+		RunTimed("Old", true, "First");
+		RunTimed("Clear", false, nullptr);
+		RunTimed("After", true, nullptr);
+		RunTimed("Later", true, nullptr);
+		RunTimed("Valid", true, "After");
+		RunTimed("Disable", false, nullptr);
+		RunTimed("StillOff", false, nullptr);
+		std::printf("RDG timing switch capacity=%u slots=%zu\n", Capacity, Rdg.GetFramesInFlight());
+	}
+
 	void Reentrancy(const FWorkerPool& Pool)
 	{
 		// These callbacks intentionally violate the non-reentrancy contract. Every case
@@ -413,6 +763,15 @@ struct FGraphStress
 		SetupFailures();
 		Imports();
 		Pruning();
+		InitialBufferData();
+		for (const unsigned Count : {64u, 256u, 1024u})
+		{
+			LiveBuffers(Count, true);
+			LiveBuffers(Count, false);
+		}
+		PassDeclarations();
+		PassVisibility();
+		TimingPolicy();
 		SparseTargets();
 		Restart(Pool);
 		Reentrancy(Pool);

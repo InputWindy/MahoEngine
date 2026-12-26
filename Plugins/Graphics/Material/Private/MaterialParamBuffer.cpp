@@ -117,7 +117,7 @@ bool FMaterialParamBuffer::Initialize(IRHI* Rhi, std::size_t FramesInFlight,
 					return false;
 				}
 				const auto PixelSpan = std::as_bytes(std::span<const std::uint8_t, 4>(KDefaults[I]));
-				if (!Rhi->UploadTexture(DefaultTextures[I], PixelSpan, {}, ERHITextureState::ShaderRead))
+				if (!Rhi->UploadTextureBlocking(DefaultTextures[I], PixelSpan))
 				{
 					Shutdown(Rhi);
 					return false;
@@ -460,7 +460,7 @@ bool FMaterialParamBuffer::FlushDirty(IRHI& Rhi, std::size_t Slot)
 	{
 		if (End > BufferBytes || End <= Start) return false;
 		const std::span<const std::byte> Slice(Shadow.data() + Start, static_cast<std::size_t>(End - Start));
-		return Rhi.UploadBuffer(Buffers[Slot], Slice, Start);
+		return Rhi.WriteHostBuffer(Buffers[Slot], Slice, Start);
 	};
 
 	for (std::size_t I = 1; I < Ranges.size(); ++I)

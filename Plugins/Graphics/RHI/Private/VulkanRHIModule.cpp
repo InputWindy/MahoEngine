@@ -111,18 +111,15 @@ public:
 
 	FRHIBufferHandle  CreateBuffer(const FRHIBufferDesc& Desc) override;
 	void              DestroyBuffer(FRHIBufferHandle Buffer) override;
-	bool              UploadBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
+	bool              WriteHostBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
 		std::uint64_t DstOffset) override;
 
 	FRHITextureHandle CreateTexture(const FRHITextureDesc& Desc) override;
 	void              DestroyTexture(FRHITextureHandle Texture) override;
-	bool              UploadTexture(FRHITextureHandle Texture, std::span<const std::byte> PixelData,
-		const FRHITextureCopyRegion& Region, ERHITextureState FinalState) override;
+	bool              UploadTextureBlocking(FRHITextureHandle Texture, std::span<const std::byte> PixelData) override;
 
 	FRHIPipelineHandle CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& Desc) override;
 	void               DestroyPipeline(FRHIPipelineHandle Pipeline) override;
-	bool               GenerateTextureMipmaps(FRHITextureHandle Texture,
-		ERHITextureState CurrentState, ERHITextureState FinalState) override;
 
 	std::uint32_t RegisterBindlessTexture(FRHITextureHandle Texture,
 		ERHISamplerType Sampler) override;
@@ -136,13 +133,11 @@ public:
 		std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8,
 		ERHITextureState CurrentState) override;
 
-	[[nodiscard]] double        GetTimestampPeriodNs() const noexcept override { return TimestampPeriodNs; }
-	[[nodiscard]] std::uint32_t GetMaxTimestampQueriesPerSlot() const noexcept override
+	[[nodiscard]] std::uint32_t GetMaxGpuIntervalsPerSlot() const noexcept override
 	{
-		return MaxTimestampQueries;
+		return MaxTimestampQueries / 2u;
 	}
-	[[nodiscard]] std::uint32_t ReadFrameTimestamps(std::size_t Slot,
-		std::span<std::uint64_t> OutTicks) const override;
+	[[nodiscard]] std::uint32_t ReadGpuIntervals(std::size_t Slot, std::span<FRHIGpuInterval> Out) const override;
 
 	// ── IRHI frame execution ─────────────────────────────────────────────────────────────
 
@@ -240,10 +235,7 @@ public:
 
 	FRHIMemoryRequirements GetTextureMemoryRequirements(const FRHITextureDesc& Desc) override;
 	FRHIMemoryRequirements GetBufferMemoryRequirements(const FRHIBufferDesc& Desc) override;
-	FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
-		std::uint32_t MemoryTypeBits) override;
-	std::uint32_t          GetAliasingHeapMemoryTypeMask(
-		FRHIAliasingHeapHandle Heap) const noexcept override;
+	FRHIAliasingHeapHandle CreateAliasingHeap(const FRHIMemoryRequirements& Requirements) override;
 	void                   DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) override;
 	FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
 		std::uint64_t HeapOffset, const FRHITextureDesc& Desc) override;
@@ -309,7 +301,7 @@ private:
 
 	[[nodiscard]] bool CreateTimestampQueryPools();
 	void               DestroyTimestampQueryPools();
-	void               CaptureTimestamps(std::size_t Slot, std::uint32_t UsedQueries);
+	void               CaptureTimestamps(std::size_t Slot, std::uint32_t Count);
 
 	[[nodiscard]] FVulkanCapabilityMask ReadCapabilityMask() const;
 	[[nodiscard]] bool                  ReadValidationRequest() const;
@@ -364,8 +356,6 @@ private:
 	std::atomic<bool> bStopDrained{ false };
 
 	std::atomic<bool>          bResizeRequested{ false };
-	std::atomic<std::uint32_t> PendingWidth{ 0 };
-	std::atomic<std::uint32_t> PendingHeight{ 0 };
 
 	FRHIExtent2D LastSubmitWindowExtent{};
 
@@ -397,11 +387,11 @@ private:
 
 	std::vector<VkQueryPool>                TimestampQueryPools;
 	mutable std::mutex                      TimestampMutex;
-	std::vector<std::vector<std::uint64_t>> SlotTimestampTicks;
-	double                                  TimestampPeriodNs   = 0.0;
-	std::uint32_t                           MaxTimestampQueries = 0;
-	std::unique_ptr<std::atomic<std::uint32_t>[]> SlotQueryHighWater;
-	std::vector<std::atomic<std::uint32_t>*>      SlotQueryHighWaterView;
+	std::vector<std::vector<FRHIGpuInterval>> SlotIntervals;
+	double TimestampPeriodNs = 0.0;
+	std::uint64_t TimestampMask = 0;
+	std::uint32_t MaxTimestampQueries = 0;
+	std::array<std::uint32_t, KMaxFramesInFlight> SubmittedIntervals{};
 
 	std::array<VkFence, KAsyncComputeFenceRing>       AsyncFences{};
 	std::array<std::uint64_t, KAsyncComputeFenceRing> AsyncFenceEpochs{};
@@ -653,8 +643,6 @@ void FVulkanRHIModule::DetachSurfaceOnServer()
 	LastObservedRevision    = 0;
 	LastSubmitWindowExtent  = FRHIExtent2D{};
 	bResizeRequested.store(false, std::memory_order_release);
-	PendingWidth.store(0, std::memory_order_release);
-	PendingHeight.store(0, std::memory_order_release);
 	bHasPresentationSurface.store(false, std::memory_order_release);
 	PublishSwapchainState();
 }
@@ -896,7 +884,7 @@ bool FVulkanRHIModule::Initialize(FRHIInitDesc&& Desc)
 	if (bInitialized.load(std::memory_order_acquire))
 	{
 		Desc.Surface.Reset();
-		return IsAcceptingCalls();
+		return false;
 	}
 	if (!Server.IsRunning() || bStopping.load(std::memory_order_acquire))
 	{
@@ -948,12 +936,6 @@ bool FVulkanRHIModule::InitializeOnServer(std::size_t InFramesInFlight,
 	std::size_t ParallelWorkerSlots, const FVulkanCapabilityMask& CapabilityMask, bool bEnableValidation,
 	HAL::FWindowSurface&& InSurface)
 {
-	if (bInitialized.load(std::memory_order_acquire))
-	{
-		InSurface.Reset();
-		return true;
-	}
-
 	const bool bHeadlessMode = !static_cast<bool>(InSurface);
 	FramesInFlight           = InFramesInFlight;
 	WorkerSlots              = ParallelWorkerSlots;
@@ -1172,21 +1154,11 @@ bool FVulkanRHIModule::CreateTimestampQueryPools()
 
 	{
 		const std::lock_guard Lock(TimestampMutex);
-		SlotTimestampTicks.assign(FramesInFlight,
-			std::vector<std::uint64_t>(KMaxTimestampQueriesPerSlot, 0));
+		SlotIntervals.resize(FramesInFlight);
 	}
-
-	SlotQueryHighWater = std::make_unique<std::atomic<std::uint32_t>[]>(FramesInFlight);
-	SlotQueryHighWaterView.assign(FramesInFlight, nullptr);
-	for (std::size_t Slot = 0; Slot < FramesInFlight; ++Slot)
-	{
-		SlotQueryHighWater[Slot].store(0, std::memory_order_relaxed);
-		SlotQueryHighWaterView[Slot] = &SlotQueryHighWater[Slot];
-	}
-
 	CommandLists.SetTimestampPools(std::span<const VkQueryPool>(TimestampQueryPools));
-	CommandLists.SetTimestampHighWater(std::span<std::atomic<std::uint32_t>*>(SlotQueryHighWaterView));
-
+	const auto Bits = Families[GraphicsFamily].timestampValidBits;
+	TimestampMask = Bits >= 64 ? UINT64_MAX : (std::uint64_t{1} << Bits) - 1;
 	TimestampPeriodNs   = static_cast<double>(Properties.limits.timestampPeriod);
 	MaxTimestampQueries = KMaxTimestampQueriesPerSlot;
 
@@ -1210,74 +1182,57 @@ void FVulkanRHIModule::DestroyTimestampQueryPools()
 		}
 	}
 	TimestampQueryPools.clear();
-	SlotQueryHighWater.reset();
-	SlotQueryHighWaterView.clear();
-
+	SubmittedIntervals.fill(0);
 	const std::lock_guard Lock(TimestampMutex);
-	SlotTimestampTicks.clear();
-	TimestampPeriodNs   = 0.0;
+	SlotIntervals.clear();
+	TimestampPeriodNs = 0.0;
+	TimestampMask = 0;
 	MaxTimestampQueries = 0;
 }
 
-void FVulkanRHIModule::CaptureTimestamps(std::size_t Slot, std::uint32_t UsedQueries)
+void FVulkanRHIModule::CaptureTimestamps(std::size_t Slot, std::uint32_t Count)
 {
-	if (Slot >= TimestampQueryPools.size() || TimestampQueryPools[Slot] == VK_NULL_HANDLE
-		|| MaxTimestampQueries == 0)
-	{
-		return;
-	}
-
-	if (UsedQueries == 0)
+	if (Slot >= TimestampQueryPools.size() || !MaxTimestampQueries) return;
+	if (!Count)
 	{
 		const std::lock_guard Lock(TimestampMutex);
-		SlotTimestampTicks[Slot].assign(MaxTimestampQueries, 0);
+		SlotIntervals[Slot].clear();
 		return;
 	}
 
-	const std::uint32_t QueryCount = (std::min)(UsedQueries, MaxTimestampQueries);
-	std::vector<std::uint64_t> Raw(static_cast<std::size_t>(QueryCount) * 2, 0);
-	const VkResult Result = vkGetQueryPoolResults(Context.GetDevice(), TimestampQueryPools[Slot], 0,
-		QueryCount, Raw.size() * sizeof(std::uint64_t), Raw.data(), 2 * sizeof(std::uint64_t),
+	// Only submitted reset/write pairs are visible. The frame fence is complete,
+	// so read availability without a waiting query or a device-wide drain.
+	struct FSample { std::uint64_t Ticks, Available; };
+	std::array<FSample, KMaxTimestampQueriesPerSlot> Samples;
+	const auto Result = vkGetQueryPoolResults(Context.GetDevice(), TimestampQueryPools[Slot], 0,
+		2u * Count, sizeof(Samples), Samples.data(), sizeof(FSample),
 		VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-
 	if (Result != VK_SUCCESS && Result != VK_NOT_READY)
 	{
 		(void)Context.CheckExecution(Result);
+		const std::lock_guard Lock(TimestampMutex);
+		SlotIntervals[Slot].clear();
 		return;
 	}
-
 	const std::lock_guard Lock(TimestampMutex);
-	std::vector<std::uint64_t>& Ticks = SlotTimestampTicks[Slot];
-	if (Ticks.size() != MaxTimestampQueries)
+	auto& Intervals = SlotIntervals[Slot];
+	Intervals.resize(Count);
+	for (std::uint32_t Index = 0; Index < Count; ++Index)
 	{
-		Ticks.assign(MaxTimestampQueries, 0);
-	}
-	for (std::uint32_t Query = 0; Query < MaxTimestampQueries; ++Query)
-	{
-		Ticks[Query] = (Query < QueryCount && Raw[Query * 2 + 1] != 0) ? Raw[Query * 2] : 0;
+		const auto& First = Samples[2u * Index];
+		const auto& Last = Samples[2u * Index + 1u];
+		const bool bReady = First.Available && Last.Available;
+		const auto Delta = bReady ? (Last.Ticks - First.Ticks) & TimestampMask : 0;
+		Intervals[Index] = {static_cast<double>(Delta) * TimestampPeriodNs, bReady};
 	}
 }
 
-std::uint32_t FVulkanRHIModule::ReadFrameTimestamps(std::size_t Slot,
-	std::span<std::uint64_t> OutTicks) const
+std::uint32_t FVulkanRHIModule::ReadGpuIntervals(std::size_t Slot, std::span<FRHIGpuInterval> Out) const
 {
-	if (OutTicks.empty())
-	{
-		return 0;
-	}
-
 	const std::lock_guard Lock(TimestampMutex);
-	if (Slot >= SlotTimestampTicks.size())
-	{
-		return 0;
-	}
-
-	const std::vector<std::uint64_t>& Ticks = SlotTimestampTicks[Slot];
-	const std::size_t Count = (std::min)(OutTicks.size(), Ticks.size());
-	for (std::size_t Index = 0; Index < Count; ++Index)
-	{
-		OutTicks[Index] = Ticks[Index];
-	}
+	if (Slot >= SlotIntervals.size() || Out.empty()) return 0;
+	const auto Count = (std::min)(Out.size(), SlotIntervals[Slot].size());
+	std::copy_n(SlotIntervals[Slot].begin(), Count, Out.begin());
 	return static_cast<std::uint32_t>(Count);
 }
 
@@ -1677,27 +1632,10 @@ FRHIMemoryRequirements FVulkanRHIModule::GetBufferMemoryRequirements(const FRHIB
 	return InvokeLive([this, &Desc]() { return Resources.GetBufferMemoryRequirements(Desc); });
 }
 
-FRHIAliasingHeapHandle FVulkanRHIModule::CreateAliasingHeap(std::uint64_t SizeBytes,
-	std::uint32_t MemoryTypeBits)
+FRHIAliasingHeapHandle FVulkanRHIModule::CreateAliasingHeap(const FRHIMemoryRequirements& Requirements)
 {
-	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
-	{
-		return {};
-	}
-	return InvokeLive([this, SizeBytes, MemoryTypeBits]()
-	{
-		return Resources.CreateAliasingHeap(SizeBytes, MemoryTypeBits);
-	});
-}
-
-std::uint32_t FVulkanRHIModule::GetAliasingHeapMemoryTypeMask(
-	FRHIAliasingHeapHandle Heap) const noexcept
-{
-	if (!Heap.IsValid() || !bInitialized.load(std::memory_order_acquire))
-	{
-		return 0u;
-	}
-	return Resources.GetAliasingHeapMemoryTypeMask(Heap);
+	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls()) return {};
+	return InvokeLive([this, Requirements]() { return Resources.CreateAliasingHeap(Requirements); });
 }
 
 void FVulkanRHIModule::DestroyAliasingHeap(FRHIAliasingHeapHandle Heap)
@@ -1928,14 +1866,10 @@ bool FVulkanRHIModule::Resize(std::uint32_t Width, std::uint32_t Height)
 			&& Swapchain.GetExtent().width == Width && Swapchain.GetExtent().height == Height
 			&& Swapchain.GetVSync() == VSync)
 		{
-			bResizeRequested.store(false, std::memory_order_release);
-			PendingWidth.store(0, std::memory_order_release);
-			PendingHeight.store(0, std::memory_order_release);
+			// Matching dimensions do not release abandoned images or repair an
+			// out-of-date swapchain. Keep the mandatory rebuild for next acquire.
 			return true;
 		}
-
-		PendingWidth.store(Width, std::memory_order_release);
-		PendingHeight.store(Height, std::memory_order_release);
 
 		if (Swapchain.IsValid() && !DrainPresentationQueue())
 		{
@@ -1976,7 +1910,7 @@ void FVulkanRHIModule::DestroyBuffer(FRHIBufferHandle Buffer)
 	}
 }
 
-bool FVulkanRHIModule::UploadBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
+bool FVulkanRHIModule::WriteHostBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
 	std::uint64_t DstOffset)
 {
 	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
@@ -1988,7 +1922,7 @@ bool FVulkanRHIModule::UploadBuffer(FRHIBufferHandle Buffer, std::span<const std
 #if defined(MAHO_TEST_RHI_EXECUTION)
 		if (InjectOnce("UploadBuffer")) { return false; }
 #endif
-		return Resources.UploadBuffer(Buffer, Data, DstOffset);
+		return Resources.WriteHostBuffer(Buffer, Data, DstOffset);
 	});
 }
 
@@ -2016,16 +1950,15 @@ void FVulkanRHIModule::DestroyTexture(FRHITextureHandle Texture)
 	}
 }
 
-bool FVulkanRHIModule::UploadTexture(FRHITextureHandle Texture, std::span<const std::byte> PixelData,
-	const FRHITextureCopyRegion& Region, ERHITextureState FinalState)
+bool FVulkanRHIModule::UploadTextureBlocking(FRHITextureHandle Texture, std::span<const std::byte> PixelData)
 {
 	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
 	{
 		return false;
 	}
-	return InvokeLive([this, Texture, PixelData, &Region, FinalState]()
+	return InvokeLive([this, Texture, PixelData]()
 	{
-		return Resources.UploadTexture(Texture, PixelData, Region, FinalState);
+		return Resources.UploadTextureBlocking(Texture, PixelData);
 	});
 }
 
@@ -2051,19 +1984,6 @@ void FVulkanRHIModule::DestroyPipeline(FRHIPipelineHandle Pipeline)
 	catch (...)
 	{
 	}
-}
-
-bool FVulkanRHIModule::GenerateTextureMipmaps(FRHITextureHandle Texture,
-	ERHITextureState CurrentState, ERHITextureState FinalState)
-{
-	if (!bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
-	{
-		return false;
-	}
-	return InvokeLive([this, Texture, CurrentState, FinalState]()
-	{
-		return Resources.GenerateTextureMipmaps(Texture, CurrentState, FinalState);
-	});
 }
 
 std::uint32_t FVulkanRHIModule::RegisterBindlessTexture(FRHITextureHandle Texture,
@@ -2182,11 +2102,7 @@ bool FVulkanRHIModule::BeginFrameSlot(std::size_t Slot)
 		SlotAdmitted[Slot].store(false, std::memory_order_release);
 		PublishSlotCompletion(Slot);
 
-		const std::uint32_t UsedQueries =
-			(SlotQueryHighWater != nullptr && Slot < FramesInFlight)
-			? SlotQueryHighWater[Slot].exchange(0, std::memory_order_acq_rel)
-			: 0u;
-		CaptureTimestamps(Slot, UsedQueries);
+		CaptureTimestamps(Slot, std::exchange(SubmittedIntervals[Slot], 0u));
 		if (!IsAcceptingCalls()) { return false; }
 
 		if (!Context.CheckExecution(CommandLists.BeginFrameSlot(Slot))
@@ -2215,12 +2131,7 @@ IRHICommandList* FVulkanRHIModule::AcquireCommandList(std::size_t Slot,
 	{
 		return nullptr;
 	}
-	if (Queue == ERHIQueueType::Graphics) return CommandLists.Acquire(Slot, ParallelWorkerSlot);
-	if (Queue == ERHIQueueType::AsyncCompute && Context.Capabilities().bSupportsAsyncComputeBatches)
-	{
-		return CommandLists.AcquireAsyncForWorker(Slot, ParallelWorkerSlot);
-	}
-	return nullptr;
+	return CommandLists.Acquire(Slot, ParallelWorkerSlot, Queue);
 }
 
 bool FVulkanRHIModule::RebuildIfNeeded(const HAL::FWindowSurfaceState& SurfaceState, int VSync)
@@ -2247,14 +2158,7 @@ bool FVulkanRHIModule::RebuildIfNeeded(const HAL::FWindowSurfaceState& SurfaceSt
 		}
 		ClearAllAcquiredSwapchainsOnServer();
 		InvalidateSwapchainFramebuffersOnServer();
-		std::uint32_t RequestedWidth  = PendingWidth.exchange(0);
-		std::uint32_t RequestedHeight = PendingHeight.exchange(0);
-		if (RequestedWidth == 0 || RequestedHeight == 0)
-		{
-			RequestedWidth  = Window.Width;
-			RequestedHeight = Window.Height;
-		}
-		const bool bRebuilt = Swapchain.Recreate(RequestedWidth, RequestedHeight, VSync);
+		const bool bRebuilt = Swapchain.Recreate(Window.Width, Window.Height, VSync);
 		bResizeRequested.store(!bRebuilt, std::memory_order_release);
 		PublishSwapchainState();
 		return bRebuilt;
@@ -2765,6 +2669,7 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 		}
 	}
 
+	if (!Submission.HasCompleteIntervals()) return false;
 	std::uint32_t PresentImageIndex = UINT32_MAX;
 	if (!PreparePresentation(Slot, Request, PresentImageIndex) || !IsAcceptingCalls()) return false;
 	const bool bDoPresent = PresentImageIndex != UINT32_MAX;
@@ -2775,6 +2680,7 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 		Cmds.push_back(PresentCommandBuffers[Slot]);
 	}
 	Submission.Commit();
+	SubmittedIntervals[Slot] = Submission.IntervalCount();
 	SlotAdmitted[Slot] = false;
 	const VkDevice Device = Context.GetDevice();
 	if (!bHasAsyncBatch)

@@ -8,7 +8,7 @@
 ///   - Each feature encapsulates one coherent rendering capability (e.g. Shadows, BasePass, 2D Sprites,
 ///     PostProcess, UI Overlay, Compute Bake):
 ///       * `IsCompatible(Caps)` filters optional features cleanly against resolved GPU capabilities.
-///       * `OnAttach(Context)` registers persistent RDG render targets, `IVertexFactory`, and
+///       * `OnAttach(Context)` registers persistent RDG render targets and
 ///         `IMaterial*` templates while services are guaranteed live.
 ///       * `OnResize(Context, NewExtent)` rebuilds resolution-dependent persistent render targets.
 ///       * `OnRecord(FrameContext)` declares RDG passes & exchanges handles via `FRenderBlackboard`;

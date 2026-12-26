@@ -1,5 +1,7 @@
 # 渲染与 Gameplay 可靠性压测
 
+这里保留第一轮的结果和当时的调用方式。当前接入契约及后续验证见[第二轮图形审查](GraphicsBackendReview.md)。
+
 本轮从 `d1a46bb` 开始。先在独立工作树上跑原实现，复现问题，再在同一集成分支上迁移接口、消费者和测试。所有记录均来自本地 Windows x64。冻结的 Engine、Common、Window 和 Input 没有改动。
 
 ## 接口边界与迁移

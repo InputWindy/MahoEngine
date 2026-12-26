@@ -3,8 +3,8 @@
 /// @file
 /// @brief `VkSurfaceKHR` / `VkSwapchainKHR` ownership: format & present-mode selection, dynamic
 ///        Resize, `r.VSync` hot switching, and the 0x0 minimized-window defence.
-/// @note PRIVATE to `RHI.dll`. Every entry point runs on the RHI server thread; the caller guarantees
-///       the device is idle before `Recreate` (the module does a `vkDeviceWaitIdle`).
+/// @note Runs on the RHI server thread. Before recreating a live swapchain, the module
+///       retires acquired images and drains the graphics queue that presents them.
 /// @note `RenderFinishedSemaphores` is sized by `SwapchainImages.size()` — NEVER by the frame ring
 ///       depth `K`: a semaphore is signalled per PRESENTED IMAGE, and Vulkan 1.3 Validation reports a
 ///       hard error for a render-finished semaphore that is still signalled when it is re-waited.

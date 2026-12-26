@@ -130,7 +130,7 @@ enum class EUiDrawMode : std::uint8_t
 struct FUiDrawBatch
 {
     EUiDrawMode             Mode         = EUiDrawMode::Solid;
-    Maho::FRHITextureHandle Texture{};
+    Maho::FRDGTextureHandle Texture{};
     std::uint32_t           FirstIndex   = 0u;
     std::uint32_t           IndexCount   = 0u;
     float                   ScreenPxRange = 4.0f;
@@ -231,11 +231,12 @@ public:
         Pointer = InPointer;
     }
 
-    void RegisterImageTexture(Maho::FUITextureHandle UiHandle, Maho::FRHITextureHandle RhiTexture) override
+    bool RegisterImageTexture(Maho::FUITextureHandle UiHandle, std::string_view Key) override
     {
-        if (!UiHandle.IsValid() || !RhiTexture.IsValid()) { return; }
+        if (!UiHandle.IsValid() || Key.empty()) { return false; }
         std::lock_guard<std::mutex> Lock(Mutex);
-        ImageTextures[PackUiTextureKey(UiHandle)] = RhiTexture;
+        ImageTextures.insert_or_assign(PackUiTextureKey(UiHandle), std::string(Key));
+        return true;
     }
 
     void UnregisterImageTexture(Maho::FUITextureHandle UiHandle) noexcept override
@@ -308,7 +309,7 @@ public:
         std::lock_guard<std::mutex> Lock(Mutex);
         FontFaces = Faces;
         if (!RebuildCpuAtlasLocked()) { return false; }
-        bAtlasDirty = true;
+        InvalidateAtlasesLocked();
         return true;
     }
 
@@ -344,7 +345,8 @@ public:
 
     bool OnAttach(const Maho::FRenderContext& Ctx) override
     {
-        if (Ctx.RHI == nullptr || Ctx.RDG == nullptr || Ctx.Caps == nullptr)
+        if (Ctx.RHI == nullptr || Ctx.RDG == nullptr || Ctx.Caps == nullptr
+            || Ctx.RHI->GetCapabilities().ShaderFormat != Maho::ERHIShaderFormat::SpirV)
         {
             return false;
         }
@@ -380,62 +382,23 @@ public:
             return false;
         }
 
-        // Create 1x1 white fallback texture so binding 4 always has a valid sampled image.
-        Maho::FRHITextureDesc WhiteDesc{};
-        WhiteDesc.Width     = 1u;
-        WhiteDesc.Height    = 1u;
-        WhiteDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
-        WhiteDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
-        WhiteDesc.DebugName = "UIWhite1x1";
+        // The solid shader path still has a sampled descriptor in its pipeline layout.
         WhiteTexture        = Ctx.RHI->CreateTexture(WhiteDesc);
         if (!WhiteTexture.IsValid())
         {
             return false;
         }
         const std::array<std::uint8_t, 4> WhitePx{ 255u, 255u, 255u, 255u };
-        if (!Ctx.RHI->UploadTexture(WhiteTexture, std::as_bytes(std::span(WhitePx))))
+        if (!Ctx.RHI->UploadTextureBlocking(WhiteTexture, std::as_bytes(std::span(WhitePx))))
         {
             ReleaseGpuResourcesLocked(Ctx.RHI);
             return false;
         }
 
-        // Upload initial MSDF font atlas.
-        if (!UploadAtlasTextureLocked(Ctx.RHI))
-        {
-            ReleaseGpuResourcesLocked(Ctx.RHI);
-            return false;
-        }
-
-        // Create per-slot dynamic vertex & index buffers (256 KB VB, 128 KB IB per ring slot).
-        const std::size_t SlotCount = (std::max)(std::size_t{ 1 }, Ctx.RDG->GetFramesInFlight());
-        SlotBuffers.resize(SlotCount);
-        for (std::size_t S = 0; S < SlotCount; ++S)
-        {
-            Maho::FRHIBufferDesc VbDesc{};
-            VbDesc.SizeBytes = KMaxVerticesPerFrame * sizeof(FUiVertex);
-            VbDesc.Usage     = Maho::ERHIBufferUsage::Vertex | Maho::ERHIBufferUsage::TransferDst;
-            VbDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
-            VbDesc.DebugName = "UIVertexBuffer";
-
-            Maho::FRHIBufferDesc IbDesc{};
-            IbDesc.SizeBytes = KMaxIndicesPerFrame * sizeof(std::uint32_t);
-            IbDesc.Usage     = Maho::ERHIBufferUsage::Index | Maho::ERHIBufferUsage::TransferDst;
-            IbDesc.Memory    = Maho::ERHIMemoryUsage::CpuToGpu;
-            IbDesc.DebugName = "UIIndexBuffer";
-
-            SlotBuffers[S].VertexBuffer = Ctx.RHI->CreateBuffer(VbDesc);
-            SlotBuffers[S].IndexBuffer  = Ctx.RHI->CreateBuffer(IbDesc);
-            if (!SlotBuffers[S].VertexBuffer.IsValid() || !SlotBuffers[S].IndexBuffer.IsValid())
-            {
-                ReleaseGpuResourcesLocked(Ctx.RHI);
-                return false;
-            }
-        }
-
+        FrameSlots.resize(Ctx.RDG->GetFramesInFlight());
         CachedPipelineFormat = Maho::ERHIFormat::Unknown;
         Pipeline             = {};
         LastStats            = {};
-        LastStats.bAtlasUploaded = AtlasTexture.IsValid();
         return true;
     }
 
@@ -542,17 +505,17 @@ public:
                 // View panel background & border.
                 if (!View.Desc.bOverlay)
                 {
-                    AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTexture, 4.0f,
+                    AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
                         ViewX, ViewY, ViewW, ViewH, 0.0f, 0.0f, 1.0f, 1.0f, Palette.PanelBg);
                     // 1px border
-                    AppendBorder(Vertices, Indices, Batches, WhiteTexture,
+                    AppendBorder(Vertices, Indices, Batches,
                         ViewX, ViewY, ViewW, ViewH, 1.0f, Palette.PanelBorder);
                     FrameStats.SolidQuadCount += 5u;
 
                     if (!View.Desc.Title.empty())
                     {
                         const float TitleH = 24.0f;
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTexture, 4.0f,
+                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
                             ViewX + 1.0f, ViewY + 1.0f, (std::max)(0.0f, ViewW - 2.0f), TitleH,
                             0.0f, 0.0f, 1.0f, 1.0f, Palette.TitleBg);
                         ++FrameStats.SolidQuadCount;
@@ -613,7 +576,7 @@ public:
                     case Maho::EUIWidgetType::ScrollBox:
                         if (Node.bHasColorTint)
                         {
-                            AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTexture, 4.0f,
+                            AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
                                 X, Y, W, H, 0.0f, 0.0f, 1.0f, 1.0f, Node.Vec4Value);
                             ++FrameStats.SolidQuadCount;
                         }
@@ -641,9 +604,9 @@ public:
                         {
                             Bg = Node.Vec4Value;
                         }
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTexture, 4.0f,
+                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
                             X, Y, W, H, 0.0f, 0.0f, 1.0f, 1.0f, Bg);
-                        AppendBorder(Vertices, Indices, Batches, WhiteTexture,
+                        AppendBorder(Vertices, Indices, Batches,
                             X, Y, W, H, 1.0f, Palette.PanelBorder);
                         FrameStats.SolidQuadCount += 5u;
 
@@ -674,10 +637,10 @@ public:
                     {
                         const float BoxSize = (std::min)(16.0f, H - 4.0f);
                         const float BoxY    = Y + (H - BoxSize) * 0.5f;
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTexture, 4.0f,
+                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
                             X + 2.0f, BoxY, BoxSize, BoxSize, 0.0f, 0.0f, 1.0f, 1.0f,
                             Node.BoolValue ? Palette.ProgressFill : Palette.ProgressBg);
-                        AppendBorder(Vertices, Indices, Batches, WhiteTexture,
+                        AppendBorder(Vertices, Indices, Batches,
                             X + 2.0f, BoxY, BoxSize, BoxSize, 1.0f, Palette.PanelBorder);
                         FrameStats.SolidQuadCount += 5u;
 
@@ -704,17 +667,17 @@ public:
                     case Maho::EUIWidgetType::ProgressBar:
                     {
                         const float Fraction = std::clamp(Node.FloatValue, 0.0f, 1.0f);
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTexture, 4.0f,
+                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
                             X, Y, W, H, 0.0f, 0.0f, 1.0f, 1.0f, Palette.ProgressBg);
                         if (Fraction > 0.0f)
                         {
                             const Maho::FUIVal4 FillCol = Node.bHasColorTint ? Node.Vec4Value : Palette.ProgressFill;
-                            AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTexture, 4.0f,
+                            AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
                                 X + 1.0f, Y + 1.0f, (std::max)(0.0f, (W - 2.0f) * Fraction),
                                 (std::max)(0.0f, H - 2.0f), 0.0f, 0.0f, 1.0f, 1.0f, FillCol);
                             ++FrameStats.SolidQuadCount;
                         }
-                        AppendBorder(Vertices, Indices, Batches, WhiteTexture,
+                        AppendBorder(Vertices, Indices, Batches,
                             X, Y, W, H, 1.0f, Palette.PanelBorder);
                         FrameStats.SolidQuadCount += 5u;
 
@@ -729,7 +692,7 @@ public:
 
                     case Maho::EUIWidgetType::Separator:
                     {
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTexture, 4.0f,
+                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
                             X, Y + H * 0.5f, W, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, Palette.SeparatorCol);
                         ++FrameStats.SolidQuadCount;
                         break;
@@ -737,21 +700,22 @@ public:
 
                     case Maho::EUIWidgetType::Image:
                     {
-                        Maho::FRHITextureHandle Tex = WhiteTexture;
-                        EUiDrawMode Mode = EUiDrawMode::Solid;
-                        if (Node.Texture.IsValid())
+                        const auto It = ImageTextures.find(PackUiTextureKey(Node.Texture));
+                        if (It == ImageTextures.end() || !Ctx.Blackboard)
                         {
-                            const auto It = ImageTextures.find(PackUiTextureKey(Node.Texture));
-                            if (It != ImageTextures.end() && It->second.IsValid())
-                            {
-                                Tex  = It->second;
-                                Mode = EUiDrawMode::Image;
-                            }
+                            Ctx.RequestAbort();
+                            return;
+                        }
+                        const auto Tex = Ctx.Blackboard->FindTexture(It->second);
+                        if (!Tex.IsValid())
+                        {
+                            Ctx.RequestAbort();
+                            return;
                         }
                         const Maho::FUIVal4 ImgCol = Node.bHasColorTint
                             ? Node.Vec4Value
                             : Maho::FUIVal4{ 1.0f, 1.0f, 1.0f, 1.0f };
-                        AppendQuad(Vertices, Indices, Batches, Mode, Tex, 4.0f,
+                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Image, Tex, 4.0f,
                             X, Y, W, H, 0.0f, 0.0f, 1.0f, 1.0f, ImgCol);
                         ++FrameStats.SolidQuadCount;
                         break;
@@ -770,26 +734,19 @@ public:
                 Pipeline             = CreateUiPipelineLocked(Ctx.RDG, TargetFormat);
                 CachedPipelineFormat = TargetFormat;
             }
-            if (!Pipeline.IsValid() || (bAtlasDirty && !UploadAtlasTextureLocked(Ctx.RHI)))
+            if (!Pipeline.IsValid())
             {
                 Ctx.RequestAbort();
                 return;
             }
 
             const std::size_t Slot = Ctx.Slot;
-            if (Slot >= SlotBuffers.size() || (!Ctx.RHI->IsSlotComplete(Slot) && !Ctx.Builder->WaitForSlot()))
+            if (Slot >= FrameSlots.size())
             {
                 Ctx.RequestAbort();
                 return;
             }
-            // AppendQuad checks both buffer capacities before emitting a complete quad.
-            const auto& Pair = SlotBuffers[Slot];
-            if (!Ctx.RHI->UploadBuffer(Pair.VertexBuffer, std::as_bytes(std::span(Vertices)))
-                || !Ctx.RHI->UploadBuffer(Pair.IndexBuffer, std::as_bytes(std::span(Indices))))
-            {
-                Ctx.RequestAbort();
-                return;
-            }
+            auto& Pair = FrameSlots[Slot];
 
             if (!bTargetHasPriorContent)
             {
@@ -812,20 +769,65 @@ public:
                 }
             }
 
-            const Maho::FRHIPipelineHandle PassPipeline = Pipeline;
-            const Maho::FRHIBufferHandle   PassVb       = Pair.VertexBuffer;
-            const Maho::FRHIBufferHandle   PassIb       = Pair.IndexBuffer;
-            const Maho::FRHITextureHandle  PassWhite    = WhiteTexture;
-            const Maho::FRHITextureHandle  PassAtlas    = AtlasTexture;
+            const auto PassVb = Ctx.Builder->CreateTransientBuffer(VbDesc, std::as_bytes(std::span(Vertices)));
+            const auto PassIb = Ctx.Builder->CreateTransientBuffer(IbDesc, std::as_bytes(std::span(Indices)));
+            if (!PassVb.IsValid() || !PassIb.IsValid())
+            {
+                Ctx.RequestAbort();
+                return;
+            }
+
+            Maho::FRDGTextureHandle White{}, Atlas{};
+            for (auto& Batch : Batches)
+            {
+                if (Batch.Mode == EUiDrawMode::Solid)
+                {
+                    if (!White.IsValid())
+                    {
+                        White = Ctx.Builder->ImportExternalTexture(WhiteDesc.DebugName, WhiteTexture,
+                            WhiteDesc, Maho::ERHITextureState::ShaderRead);
+                    }
+                    Batch.Texture = White;
+                }
+                else if (Batch.Mode == EUiDrawMode::Msdf)
+                {
+                    if (!Atlas.IsValid())
+                    {
+                        if (Pair.bAtlasDirty && (!Ctx.Builder->WaitForSlot() || !UploadAtlasTextureLocked(Ctx.RHI, Pair)))
+                        {
+                            Ctx.RequestAbort();
+                            return;
+                        }
+                        Atlas = Ctx.Builder->ImportExternalTexture(Pair.AtlasDesc.DebugName, Pair.AtlasTexture,
+                            Pair.AtlasDesc, Maho::ERHITextureState::ShaderRead);
+                    }
+                    Batch.Texture = Atlas;
+                }
+                if (!Batch.Texture.IsValid())
+                {
+                    Ctx.RequestAbort();
+                    return;
+                }
+            }
 
             const bool bAdded = Ctx.Builder->AddPass("UI.Render",
-                [TargetHandle, TargetExtent, bTargetHasPriorContent, PassPipeline, PassVb, PassIb,
-                 PassWhite, PassAtlas, DrawBatches = std::move(Batches)](Maho::IRDGPassBuilder& Pass) mutable
-                    -> Maho::FRDGExecuteFn
+                [TargetHandle, TargetExtent, bTargetHasPriorContent, PassPipeline = Pipeline, PassVb, PassIb,
+                 DrawBatches = std::move(Batches)](Maho::IRDGPassBuilder& Pass) mutable -> Maho::FRDGExecuteFn
                 {
-                    if (!Pass.WriteTexture(TargetHandle, Maho::ERHITextureState::ColorAttachment)) { return {}; }
+                    constexpr auto Color = Maho::ERHITextureState::ColorAttachment;
+                    if ((bTargetHasPriorContent && !Pass.ReadTexture(TargetHandle, Color))
+                        || !Pass.WriteTexture(TargetHandle, Color)
+                        || !Pass.ReadBuffer(PassVb, Maho::ERHIBufferState::VertexInput)
+                        || !Pass.ReadBuffer(PassIb, Maho::ERHIBufferState::IndexInput))
+                    {
+                        return {};
+                    }
+                    for (const auto& Batch : DrawBatches)
+                    {
+                        if (!Pass.ReadTexture(Batch.Texture)) { return {}; }
+                    }
                     return [TargetHandle, TargetExtent, bTargetHasPriorContent, PassPipeline, PassVb, PassIb,
-                            PassWhite, PassAtlas, Batches = std::move(DrawBatches)](const Maho::FRDGPassContext& PassCtx)
+                            Batches = std::move(DrawBatches)](const Maho::FRDGPassContext& PassCtx)
                     {
                         Maho::FRHIRenderingColorAttachment ColorAtt{};
                         ColorAtt.Texture    = PassCtx.GetRHITexture(TargetHandle);
@@ -843,22 +845,12 @@ public:
                             static_cast<float>(TargetExtent.Height));
                         PassCtx.CommandList.SetScissor(0, 0, TargetExtent.Width, TargetExtent.Height);
                         PassCtx.CommandList.BindPipeline(PassPipeline);
-                        PassCtx.CommandList.BindVertexBuffer(0u, PassVb, 0u);
-                        PassCtx.CommandList.BindIndexBuffer(PassIb, 0u, true);
+                        PassCtx.CommandList.BindVertexBuffer(0u, PassCtx.GetRHIBuffer(PassVb), 0u);
+                        PassCtx.CommandList.BindIndexBuffer(PassCtx.GetRHIBuffer(PassIb), 0u, true);
 
                         for (const FUiDrawBatch& Batch : Batches)
                         {
-                            if (Batch.IndexCount == 0u) { continue; }
-                            Maho::FRHITextureHandle BoundTex = PassWhite;
-                            if (Batch.Mode == EUiDrawMode::Msdf && PassAtlas.IsValid())
-                            {
-                                BoundTex = PassAtlas;
-                            }
-                            else if (Batch.Mode == EUiDrawMode::Image && Batch.Texture.IsValid())
-                            {
-                                BoundTex = Batch.Texture;
-                            }
-                            PassCtx.CommandList.BindSampledTexture(0u, BoundTex,
+                            PassCtx.CommandList.BindSampledTexture(0u, PassCtx.GetRHITexture(Batch.Texture),
                                 Maho::ERHISamplerType::LinearClamp);
 
                             FUiPushConstants Pc{};
@@ -880,7 +872,7 @@ public:
             }
 
             FrameStats.bPipelineReady   = true;
-            FrameStats.bAtlasUploaded   = AtlasTexture.IsValid();
+            FrameStats.bAtlasUploaded   = Atlas.IsValid();
             FrameStats.TotalVertexCount = static_cast<std::uint32_t>(Vertices.size());
             FrameStats.TotalIndexCount  = static_cast<std::uint32_t>(Indices.size());
             LastStats                   = FrameStats;
@@ -899,11 +891,30 @@ private:
     static constexpr std::size_t KMaxVerticesPerFrame = 8192u;
     static constexpr std::size_t KMaxIndicesPerFrame  = 16384u;
 
-    struct FSlotBufferPair
+    static constexpr Maho::FRHIBufferDesc VbDesc{
+        KMaxVerticesPerFrame * sizeof(FUiVertex),
+        Maho::ERHIBufferUsage::Vertex,
+        Maho::ERHIMemoryUsage::CpuToGpu, "UIVertexBuffer" };
+    static constexpr Maho::FRHIBufferDesc IbDesc{
+        KMaxIndicesPerFrame * sizeof(std::uint32_t),
+        Maho::ERHIBufferUsage::Index,
+        Maho::ERHIMemoryUsage::CpuToGpu, "UIIndexBuffer" };
+    static constexpr Maho::FRHITextureDesc WhiteDesc{
+        .Width = 1, .Height = 1, .Format = Maho::ERHIFormat::R8G8B8A8_UNorm,
+        .Usage = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst,
+        .DebugName = "UIWhite1x1" };
+
+    struct FSlotResources
     {
-        Maho::FRHIBufferHandle VertexBuffer{};
-        Maho::FRHIBufferHandle IndexBuffer{};
+        Maho::FRHITextureHandle AtlasTexture{};
+        Maho::FRHITextureDesc AtlasDesc{};
+        bool bAtlasDirty = true;
     };
+
+    void InvalidateAtlasesLocked()
+    {
+        for (auto& Slot : FrameSlots) { Slot.bAtlasDirty = true; }
+    }
 
     bool RebuildCpuAtlasLocked()
     {
@@ -915,7 +926,7 @@ private:
         return FontAtlas.Build(AtlasCfg, FontFaces);
     }
 
-    bool UploadAtlasTextureLocked(Maho::IRHI* RHI)
+    bool UploadAtlasTextureLocked(Maho::IRHI* RHI, FSlotResources& Slot)
     {
         if (RHI == nullptr || !FontAtlas.IsBuilt()) { return false; }
 
@@ -926,24 +937,22 @@ private:
             return false;
         }
 
-        if (AtlasTexture.IsValid() && (AtlasWidth != M.Width || AtlasHeight != M.Height))
+        // Only this retired render slot may be updated. Other slots can still be using older glyphs.
+        auto& AtlasTexture = Slot.AtlasTexture;
+        auto& AtlasDesc = Slot.AtlasDesc;
+        if (AtlasTexture.IsValid() && (AtlasDesc.Width != M.Width || AtlasDesc.Height != M.Height))
         {
             RHI->DestroyTexture(AtlasTexture);
             AtlasTexture = {};
         }
-
         if (!AtlasTexture.IsValid())
         {
-            Maho::FRHITextureDesc AtlasDesc{};
+            AtlasDesc = WhiteDesc;
             AtlasDesc.Width     = M.Width;
             AtlasDesc.Height    = M.Height;
-            AtlasDesc.Format    = Maho::ERHIFormat::R8G8B8A8_UNorm;
-            AtlasDesc.Usage     = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst;
             AtlasDesc.DebugName = "UIMsdfFontAtlas";
-            AtlasTexture        = RHI->CreateTexture(AtlasDesc);
+            AtlasTexture = RHI->CreateTexture(AtlasDesc);
             if (!AtlasTexture.IsValid()) { return false; }
-            AtlasWidth  = M.Width;
-            AtlasHeight = M.Height;
         }
 
         const std::size_t PixelCount = static_cast<std::size_t>(M.Width) * M.Height;
@@ -956,11 +965,11 @@ private:
             Rgba[I * 4u + 3u] = 255u;
         }
 
-        if (!RHI->UploadTexture(AtlasTexture, std::as_bytes(std::span(Rgba))))
+        if (!RHI->UploadTextureBlocking(AtlasTexture, std::as_bytes(std::span(Rgba))))
         {
             return false;
         }
-        bAtlasDirty = false;
+        Slot.bAtlasDirty = false;
         return true;
     }
 
@@ -982,12 +991,11 @@ private:
         PsoDesc.FragmentShader             = Maho::FRHIShaderBytecode::FromSpirV(FragSpirv);
         PsoDesc.VertexBindings             = Bindings;
         PsoDesc.VertexAttributes           = Attrs;
-        PsoDesc.ColorFormat                = ColorFormat;
+        PsoDesc.ColorFormats[0]            = ColorFormat;
         PsoDesc.DepthFormat                = Maho::ERHIFormat::Unknown;
         PsoDesc.PushConstantBytes          = sizeof(FUiPushConstants);
         PsoDesc.SampledTextureBindingCount = 1u;
-        PsoDesc.BlendMode                  = Maho::ERHIBlendModeType::AlphaBlend;
-        PsoDesc.bAlphaBlend                = true;
+        PsoDesc.ColorBlendModes[0]         = Maho::ERHIBlendModeType::AlphaBlend;
         PsoDesc.bDepthTest                 = false;
         PsoDesc.bDepthWrite                = false;
         PsoDesc.CullMode                   = Maho::ERHICullMode::None;
@@ -999,22 +1007,16 @@ private:
     {
         if (RHI != nullptr && RHI->IsInitialized())
         {
-            for (FSlotBufferPair& Pair : SlotBuffers)
+            for (FSlotResources& Pair : FrameSlots)
             {
-                if (Pair.VertexBuffer.IsValid()) { RHI->DestroyBuffer(Pair.VertexBuffer); }
-                if (Pair.IndexBuffer.IsValid())  { RHI->DestroyBuffer(Pair.IndexBuffer); }
+                if (Pair.AtlasTexture.IsValid()) { RHI->DestroyTexture(Pair.AtlasTexture); }
             }
-            if (AtlasTexture.IsValid()) { RHI->DestroyTexture(AtlasTexture); }
             if (WhiteTexture.IsValid()) { RHI->DestroyTexture(WhiteTexture); }
         }
-        SlotBuffers.clear();
-        AtlasTexture         = {};
+        FrameSlots.clear();
         WhiteTexture         = {};
-        AtlasWidth           = 0u;
-        AtlasHeight          = 0u;
         Pipeline             = {};
         CachedPipelineFormat = Maho::ERHIFormat::Unknown;
-        bAtlasDirty          = true;
     }
 
     static void FlattenNodesPreOrder(const std::vector<Maho::FUINode>& Nodes,
@@ -1034,7 +1036,7 @@ private:
         std::vector<std::uint32_t>& Indices,
         std::vector<FUiDrawBatch>& Batches,
         EUiDrawMode Mode,
-        Maho::FRHITextureHandle Texture,
+        Maho::FRDGTextureHandle Texture,
         float ScreenPxRange,
         float X, float Y, float W, float H,
         float U0, float V0, float U1, float V1,
@@ -1078,17 +1080,16 @@ private:
     static void AppendBorder(std::vector<FUiVertex>& Vertices,
         std::vector<std::uint32_t>& Indices,
         std::vector<FUiDrawBatch>& Batches,
-        Maho::FRHITextureHandle WhiteTex,
         float X, float Y, float W, float H, float Thickness,
         const Maho::FUIVal4& Color)
     {
-        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTex, 4.0f,
+        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
             X, Y, W, Thickness, 0.0f, 0.0f, 1.0f, 1.0f, Color);
-        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTex, 4.0f,
+        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
             X, Y + H - Thickness, W, Thickness, 0.0f, 0.0f, 1.0f, 1.0f, Color);
-        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTex, 4.0f,
+        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
             X, Y, Thickness, H, 0.0f, 0.0f, 1.0f, 1.0f, Color);
-        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, WhiteTex, 4.0f,
+        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
             X + W - Thickness, Y, Thickness, H, 0.0f, 0.0f, 1.0f, 1.0f, Color);
     }
 
@@ -1128,7 +1129,7 @@ private:
                 Glyph = FontAtlas.EnsureGlyph(Dec.Codepoint);
                 if (FontAtlas.GetMetrics().GlyphCount != PrevCount)
                 {
-                    bAtlasDirty = true;
+                    InvalidateAtlasesLocked();
                 }
             }
             if (Glyph == nullptr)
@@ -1140,7 +1141,7 @@ private:
             Maho::FUIVal4 Uv{};
             if (Glyph->GetUvRect(static_cast<float>(M.Width), static_cast<float>(M.Height), Uv))
             {
-                AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Msdf, AtlasTexture, ScreenPxRange,
+                AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Msdf, {}, ScreenPxRange,
                     PenX, StartY, FontPixelSize, FontPixelSize,
                     Uv.X, Uv.Y, Uv.Z, Uv.W, Color);
                 ++Emitted;
@@ -1164,18 +1165,14 @@ private:
     Maho::FUIPointerInput               Pointer{};
     std::vector<Maho::FUIFontFaceDesc>  FontFaces;
     Maho::FUIFontAtlas                  FontAtlas;
-    bool                                bAtlasDirty          = true;
 
     std::vector<std::uint32_t>          VertSpirv;
     std::vector<std::uint32_t>          FragSpirv;
     Maho::FRHITextureHandle             WhiteTexture{};
-    Maho::FRHITextureHandle             AtlasTexture{};
-    std::uint32_t                       AtlasWidth           = 0u;
-    std::uint32_t                       AtlasHeight          = 0u;
     Maho::FRHIPipelineHandle            Pipeline{};
     Maho::ERHIFormat                    CachedPipelineFormat = Maho::ERHIFormat::Unknown;
-    std::vector<FSlotBufferPair>        SlotBuffers;
-    std::unordered_map<std::uint64_t, Maho::FRHITextureHandle> ImageTextures;
+    std::vector<FSlotResources>         FrameSlots;
+    std::unordered_map<std::uint64_t, std::string> ImageTextures;
     Maho::FUIRenderStats                LastStats{};
 };
 

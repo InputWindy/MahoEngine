@@ -158,9 +158,6 @@ struct FRHICapabilities
 /// @brief Sentinel returned by `IRHI::RegisterBindlessTexture` when registration fails or Bindless is off.
 inline constexpr std::uint32_t KInvalidBindlessIndex = 0xFFFFFFFFu;
 
-/// @brief Size of the global Set 1 Bindless sampled-texture table on HighEnd devices.
-inline constexpr std::uint32_t KMaxBindlessTextures = 4096;
-
 /// @brief Device initialization parameters passed to `IRHI::Initialize`.
 struct FRHIInitDesc
 {
@@ -207,7 +204,7 @@ enum class ERHIFormat : std::uint8_t
 	ASTC_6x6_SRGB,
 };
 
-/// @brief Maximum color attachments bound in a single Dynamic Rendering pass (MRT).
+/// @brief Maximum color attachments in a single rendering scope (MRT).
 inline constexpr std::uint32_t KMaxRHIColorAttachments = 8;
 
 /// @brief MSAA sample count for textures and graphics pipelines.
@@ -463,15 +460,18 @@ struct FRHIOffset3D
 	std::int32_t Z = 0;
 };
 
-/// @brief Texture copy region. `Extent == {0, 0, 0}` means the full mip extent.
+/// A tightly packed buffer range maps to this color texture region in either direction.
+/// TextureOffset is in texels within the selected mip. Exactly {0,0,0} for Extent
+/// selects the whole mip at zero offset. Otherwise all extents and LayerCount must
+/// be positive. Compressed copies start on block boundaries and extend to a block
+/// boundary or the edge of the mip. The buffer offset must align to a texel block.
 struct FRHITextureCopyRegion
 {
 	std::uint32_t MipLevel       = 0;
 	std::uint32_t BaseArrayLayer = 0;
 	std::uint32_t LayerCount     = 1;
-	FRHIOffset3D  SrcOffset      = { 0, 0, 0 };
-	FRHIOffset3D  DstOffset      = { 0, 0, 0 };
-	FRHIExtent3D  Extent         = { 0, 0, 0 }; // 0,0,0 = whole mip extent
+	FRHIOffset3D  TextureOffset{};
+	FRHIExtent3D  Extent         = { 0, 0, 0 };
 };
 
 // ── Resource / pipeline descriptors ─────────────────────────────────────────────────────────
@@ -521,19 +521,11 @@ struct FRHIVertexBinding
 	bool          bPerInstance = false;
 };
 
-inline constexpr std::uint32_t KMaxUniformBindings        = 4;  // binding 0 .. 3
-inline constexpr std::uint32_t KMaxSampledTextureBindings = 8;  // binding 4 .. 11
-inline constexpr std::uint32_t KMaxStorageBufferBindings  = 8;  // binding 12 .. 19
-inline constexpr std::uint32_t KMaxStorageImageBindings   = 4;  // binding 20 .. 23
-
-inline constexpr std::uint32_t KStorageBufferBindingBase =
-	KMaxUniformBindings + KMaxSampledTextureBindings;
-inline constexpr std::uint32_t KStorageImageBindingBase =
-	KStorageBufferBindingBase + KMaxStorageBufferBindings;
-inline constexpr std::uint32_t KSet0BindingCount =
-	KStorageImageBindingBase + KMaxStorageImageBindings;
-inline constexpr std::uint32_t KStorageBufferExtensionBindingBase =
-	KStorageBufferBindingBase + 4;
+/// Logical slots start at zero in each resource class. Shader binding locations are backend-specific.
+inline constexpr std::uint32_t KMaxUniformBindings        = 4;
+inline constexpr std::uint32_t KMaxSampledTextureBindings = 8;
+inline constexpr std::uint32_t KMaxStorageBufferBindings  = 8;
+inline constexpr std::uint32_t KMaxStorageImageBindings   = 4;
 
 /// Creating a pipeline rejects incompatible stages, binding counts exceeding the public
 /// limits, and unavailable features. Callers select an alternative using GetCapabilities().
@@ -543,22 +535,20 @@ struct FRHIGraphicsPipelineDesc
 	FRHIShaderBytecode                   FragmentShader{};
 	std::span<const FRHIVertexBinding>   VertexBindings;
 	std::span<const FRHIVertexAttribute> VertexAttributes;
-	/// @brief Legacy single-target color format. Ignored when `ColorAttachmentCount > 0`.
-	ERHIFormat                           ColorFormat                = ERHIFormat::R8G8B8A8_UNorm;
-	/// @brief MRT color attachment formats (`0` = use legacy `ColorFormat`, `1..8` = explicit MRT list).
-	std::array<ERHIFormat, KMaxRHIColorAttachments> ColorFormats{};
-	std::uint32_t                        ColorAttachmentCount       = 0;
-	/// @brief Optional per-attachment blend modes when `bUsePerAttachmentBlend == true`.
+	/// One RGBA8 target by default. Zero means depth-only and requires a depth format.
+	/// Only indices below ColorAttachmentCount participate. Each active format is
+	/// required. Independent blend support is needed only if the modes differ.
+	std::uint32_t                        ColorAttachmentCount       = 1;
+	std::array<ERHIFormat, KMaxRHIColorAttachments> ColorFormats{ ERHIFormat::R8G8B8A8_UNorm };
 	std::array<ERHIBlendModeType, KMaxRHIColorAttachments> ColorBlendModes{};
-	bool                                 bUsePerAttachmentBlend     = false;
 	ERHIFormat                           DepthFormat                = ERHIFormat::D32_SFloat;
 	std::uint32_t                        PushConstantBytes          = 0;
 	std::uint32_t                        UniformBindingCount        = 0;
 	std::uint32_t                        SampledTextureBindingCount = 0;
 	std::uint32_t                        StorageBufferBindingCount  = 0;
-	ERHIBlendModeType                    BlendMode                  = ERHIBlendModeType::Opaque;
 	std::uint32_t                        StorageImageBindingCount   = 0;
-	bool                                 bAlphaBlend                = false;
+	/// With no depth format, depth test, write and bias are inactive. A stencil test
+	/// requires a stencil-capable depth format. Disabled tests ignore their state.
 	bool                                 bDepthTest                 = true;
 	bool                                 bDepthWrite                = true;
 	ERHICompareOp                        DepthCompareOp             = ERHICompareOp::Greater;
@@ -574,7 +564,7 @@ struct FRHIGraphicsPipelineDesc
 	float                                DepthBiasConstant          = 0.0f;
 	float                                DepthBiasSlope             = 0.0f;
 	ERHISampleCount                      SampleCount                = ERHISampleCount::Count1;
-	bool                                 bUseBindlessSet1           = false;
+	bool                                 bUseBindless               = false;
 	std::string_view                     DebugName;
 };
 
@@ -582,11 +572,11 @@ struct FRHIComputePipelineDesc
 {
 	FRHIShaderBytecode             ComputeShader{};
 	std::uint32_t                  PushConstantBytes          = 0;
-	std::uint32_t                  UniformBindingCount        = 0; // binding 0 .. 3
-	std::uint32_t                  SampledTextureBindingCount = 0; // binding 4 .. 11
-	std::uint32_t                  StorageBufferBindingCount  = 0; // binding 12 .. 19
-	std::uint32_t                  StorageImageBindingCount   = 0; // binding 20 .. 23
-	bool                           bUseBindlessSet1           = false;
+	std::uint32_t                  UniformBindingCount        = 0;
+	std::uint32_t                  SampledTextureBindingCount = 0;
+	std::uint32_t                  StorageBufferBindingCount  = 0;
+	std::uint32_t                  StorageImageBindingCount   = 0;
+	bool                           bUseBindless               = false;
 	std::string_view               DebugName;
 };
 
@@ -667,6 +657,14 @@ enum class ERHIRecordingError : std::uint8_t
 	BackendFailure,
 };
 
+enum class ERHITimestampPoint : std::uint8_t { Begin, End };
+
+struct FRHIGpuInterval
+{
+	double Nanoseconds = 0;
+	bool bAvailable = false;
+};
+
 /// @brief One acquisition, one Begin/End recording. First failure is sticky until the next
 /// acquisition. An unfinished or failed list invalidates the entire submission.
 class IRHICommandList
@@ -744,6 +742,10 @@ public:
 
 	// ── Texture mip chain / blit ───────────────────────────────────────────────────────────
 
+	/// Graphics command outside rendering. Rebuild every lower mip from level zero
+	/// of a single-sample, linearly filterable 2D color texture with both transfer
+	/// usages. Requires at least two mip levels. Both states cover the whole image
+	/// and must be defined, compatible with the texture and its declared usages.
 	virtual void GenerateMipmaps(FRHITextureHandle Texture,
 		ERHITextureState CurrentState = ERHITextureState::TransferDst,
 		ERHITextureState FinalState   = ERHITextureState::ShaderRead) = 0;
@@ -751,70 +753,31 @@ public:
 
 	// ── GPU timestamps ─────────────────────────────────────────────────────────────────────
 
-	virtual void ResetTimestampQueries(std::uint32_t First, std::uint32_t Count) = 0;
-	virtual void WriteTimestamp(std::uint32_t QueryIndex, bool bBottomOfPipe) = 0;
+	/// Graphics only. Reset once before the first interval. Number intervals
+	/// densely in graphics submission order. Begin and end each interval on
+	/// one list, outside rendering scopes. A rejected recording has no results.
+	virtual void ResetGpuIntervals(std::uint32_t Count) = 0;
+	virtual void WriteGpuTimestamp(std::uint32_t Interval, ERHITimestampPoint Point) = 0;
 
 	// ── Asynchronous frame-recorded texture transfers ──────────────────────────────────────
 
+	/// Record outside rendering. The caller supplies a single-sample color texture
+	/// in TransferDst for upload or TransferSrc for readback, with matching usages.
 	virtual void CopyBufferToTexture(FRHIBufferHandle Src, FRHITextureHandle Dst,
 		const FRHITextureCopyRegion& Region = {}, std::uint64_t SrcBufferOffset = 0) = 0;
 	virtual void CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHandle Dst,
 		const FRHITextureCopyRegion& Region = {}, std::uint64_t DstBufferOffset = 0) = 0;
 };
 
-// ── Persistent pipeline cache container ─────────────────────────────────────────────────────
-
-inline constexpr std::uint32_t KPipelineCacheMagic0      = 0x4D41484Fu; // 'M''A''H''O'
-inline constexpr std::uint32_t KPipelineCacheMagic1      = 0x43414348u; // 'C''A''C''H'
-inline constexpr std::uint16_t KPipelineCacheVersion     = 1u;
-inline constexpr std::uint32_t KPipelineCacheHeaderBytes = 32u;
-
-struct FRHIPipelineCacheHeader
-{
-	std::uint32_t Magic0       = KPipelineCacheMagic0;
-	std::uint32_t Magic1       = KPipelineCacheMagic1;
-	std::uint16_t Version      = KPipelineCacheVersion;
-	std::uint16_t HeaderBytes  = static_cast<std::uint16_t>(KPipelineCacheHeaderBytes);
-	std::uint32_t VendorId     = 0;
-	std::uint32_t DeviceId     = 0;
-	std::uint32_t ApiVersion   = 0;
-	std::uint32_t PayloadBytes = 0;
-	std::uint32_t PayloadCrc32 = 0;
-};
-
-static_assert(sizeof(FRHIPipelineCacheHeader) == KPipelineCacheHeaderBytes,
-	"FRHIPipelineCacheHeader must be exactly 32 bytes");
-static_assert(std::is_trivially_copyable_v<FRHIPipelineCacheHeader>
-		&& std::is_standard_layout_v<FRHIPipelineCacheHeader>,
-	"FRHIPipelineCacheHeader must be trivially copyable and standard layout");
-
-[[nodiscard]] inline std::uint32_t ComputePipelineCacheCrc32(std::span<const std::byte> Bytes) noexcept
-{
-	std::uint32_t Crc = 0xFFFFFFFFu;
-	for (const std::byte Value : Bytes)
-	{
-		Crc ^= static_cast<std::uint32_t>(Value);
-		for (std::uint32_t Bit = 0; Bit < 8u; ++Bit)
-		{
-			const std::uint32_t Mask = 0u - (Crc & 1u);
-			Crc = (Crc >> 1u) ^ (0xEDB88320u & Mask);
-		}
-	}
-	return ~Crc;
-}
-
+/// Device-lifetime counters. Sizes describe the most recent successful operations
+/// on opaque blobs and include any backend-specific header. Zero means none yet.
 struct FRHIPipelineCacheStats
 {
-	std::uint32_t CacheBytes          = 0;
-	std::uint32_t FileBytes           = 0;
-	std::uint32_t CachedPipelineCount = 0;
-	std::uint32_t CacheHitCount       = 0;
-	std::uint32_t LoadedPayloadBytes  = 0;
-	std::uint32_t RejectedLoadCount   = 0;
-	std::uint32_t VendorId            = 0;
-	std::uint32_t DeviceId            = 0;
-	bool          bCacheValid         = false;
-	bool          bLoadedFromBytes    = false;
+	std::uint64_t CreatedPipelineCount = 0;
+	std::uint64_t RejectedLoadCount    = 0;
+	std::uint64_t LastSavedBytes       = 0;
+	std::uint64_t LastLoadedBytes      = 0;
+	bool          bCacheValid          = false;
 };
 
 /// Explicit output operation on the final graphics batch, after its command lists.
@@ -849,16 +812,18 @@ struct FRHISubmitBatch
 	FRHIPresentRequest                     Present{};
 };
 
-/// @brief Memory size & alignment returned by `IRHI::GetTextureMemoryRequirements` /
-///        `IRHI::GetBufferMemoryRequirements` for intra-frame transient memory aliasing.
+/// An opaque placement class, scoped to the initialized device. Only compare
+/// for equality. Standalone resources must be allocated through CreateTexture
+/// or CreateBuffer. A zero size means the query failed, never a fallback.
+enum class ERHIHeapClass : std::uint64_t { Standalone = 0 };
+
 struct FRHIMemoryRequirements
 {
-	std::uint64_t SizeBytes      = 0;
-	std::uint64_t Alignment      = 256;
-	std::uint32_t MemoryTypeBits = 0;
+	std::uint64_t SizeBytes = 0;
+	std::uint64_t Alignment = 1;
+	ERHIHeapClass HeapClass = ERHIHeapClass::Standalone;
 };
 
-/// @brief Opaque handle to a transient aliasing memory heap managed by the backend (`Generation == 0` invalid).
 struct FRHIAliasingHeapTag {};
 using FRHIAliasingHeapHandle = TRHIHandle<FRHIAliasingHeapTag>;
 
@@ -892,7 +857,8 @@ struct FRHIValidationMessage
 /// Threading & lifecycle contract:
 ///   - All queue / swapchain / resource lifecycle calls serialize on the RHI's dedicated server thread
 ///     (`FThreadedServer` owned by the RHI module via `Runtime/Async`).
-///   - `AcquireCommandList(Slot, ParallelWorkerSlot)` is lock-free and safe for parallel worker recording.
+///   - `AcquireCommandList(Slot, ParallelWorkerSlot)` supports parallel recording on distinct worker slots.
+///     First use may allocate a backend command pool or list on that worker.
 ///   - Epoch queries (`GetCurrentFrameEpoch`, `GetCompletedFrameEpoch`, `IsFrameEpochComplete`,
 ///     `IsSlotComplete`) and cached swapchain/state queries are lock-free and safe from any thread.
 ///   - Presentation uses `HAL::FWindowSurface`. When the surface reports `Revoking` or `Lost` (including
@@ -911,7 +877,8 @@ public:
 
 	/// @brief Initializes the GPU device (headless if `Desc.Surface` is empty; windowed otherwise).
 	///        When initialized with a surface, RHI assumes ownership of `Desc.Surface` and monitors
-	///        its revocation / loss / resize automatically.
+	///        its revocation / loss / resize automatically. Repeated initialization
+	///        fails without changing the live device, including for matching parameters.
 	virtual bool Initialize(FRHIInitDesc&& Desc) = 0;
 
 	/// @brief Shuts down the GPU device, releases all GPU objects, and resets any held `FWindowSurface`.
@@ -944,20 +911,24 @@ public:
 
 	virtual FRHIBufferHandle          CreateBuffer(const FRHIBufferDesc& Desc) = 0;
 	virtual void                      DestroyBuffer(FRHIBufferHandle Buffer) = 0;
-	virtual bool                      UploadBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
+	/// Synchronous host write to a CpuToGpu buffer. The caller must retire prior GPU
+	/// users of the range. No implicit staging, command submission or GPU wait.
+	/// To populate a device-only buffer record CopyBuffer from a host buffer.
+	virtual bool                      WriteHostBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
 		std::uint64_t DstOffset = 0) = 0;
 	[[nodiscard]] virtual std::uint64_t GetBufferDeviceAddress(FRHIBufferHandle Buffer) const noexcept = 0;
 
 	virtual FRHITextureHandle         CreateTexture(const FRHITextureDesc& Desc) = 0;
 	virtual void                      DestroyTexture(FRHITextureHandle Texture) = 0;
-	virtual bool                      UploadTexture(FRHITextureHandle Texture, std::span<const std::byte> PixelData,
-		const FRHITextureCopyRegion& Region = {}, ERHITextureState FinalState = ERHITextureState::ShaderRead) = 0;
+	/// Blocking, tightly packed whole-image upload. Requires a single-sample,
+	/// single-mip 2D color texture with Sampled and TransferDst usage. Replaces all
+	/// contents and leaves ShaderRead state. Finish prior users first. For partial,
+	/// layered or mip uploads record CopyBufferToTexture with explicit transitions.
+	virtual bool                      UploadTextureBlocking(FRHITextureHandle Texture,
+		std::span<const std::byte> PixelData) = 0;
 
 	virtual FRHIPipelineHandle        CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& Desc) = 0;
 	virtual void                      DestroyPipeline(FRHIPipelineHandle Pipeline) = 0;
-	virtual bool                      GenerateTextureMipmaps(FRHITextureHandle Texture,
-		ERHITextureState CurrentState = ERHITextureState::ShaderRead,
-		ERHITextureState FinalState   = ERHITextureState::ShaderRead) = 0;
 
 	[[nodiscard]] virtual std::uint32_t RegisterBindlessTexture(FRHITextureHandle Texture,
 		ERHISamplerType Sampler = ERHISamplerType::LinearRepeat) = 0;
@@ -967,18 +938,22 @@ public:
 	virtual void                      DestroyComputePipeline(FRHIComputePipelineHandle Pipeline) = 0;
 
 	/// Synchronous staging reads. Finish independent compute writers before calling.
+	/// Mapped GpuToCpu reads require prior completion. Other buffers require TransferSrc
+	/// and a synchronous staging copy. For asynchronous transfers record CopyBuffer.
 	virtual bool                      ReadbackBuffer(FRHIBufferHandle Buffer, std::span<std::byte> OutData,
 		std::uint64_t SrcOffset = 0) = 0;
+	/// Synchronous staging read. For async readback record CopyTextureToBuffer.
 	virtual bool                      ReadbackTexture(FRHITextureHandle Texture, std::uint32_t& OutWidth,
 		std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8,
 		ERHITextureState CurrentState = ERHITextureState::TransferSrc) = 0;
 
 	// ── GPU timestamps ─────────────────────────────────────────────────────────────────────
 
-	[[nodiscard]] virtual double        GetTimestampPeriodNs() const noexcept = 0;
-	[[nodiscard]] virtual std::uint32_t GetMaxTimestampQueriesPerSlot() const noexcept = 0;
-	[[nodiscard]] virtual std::uint32_t ReadFrameTimestamps(std::size_t Slot,
-		std::span<std::uint64_t> OutTicks) const = 0;
+	/// Zero capacity means timing is unavailable. Read after reopening the
+	/// slot. Unavailable values are distinct from a measured zero duration.
+	[[nodiscard]] virtual std::uint32_t GetMaxGpuIntervalsPerSlot() const noexcept = 0;
+	[[nodiscard]] virtual std::uint32_t ReadGpuIntervals(std::size_t Slot,
+		std::span<FRHIGpuInterval> Out) const = 0;
 
 	// ── Frame execution / parallel recording ───────────────────────────────────────────────
 
@@ -1036,6 +1011,8 @@ public:
 
 	// ── Persistent pipeline cache ──────────────────────────────────────────────────────────
 
+	/// Persist and restore opaque backend data unchanged. Invalid or incompatible
+	/// blobs are rejected without clearing the live cache.
 	virtual bool LoadPipelineCacheBytes(std::span<const std::byte> CacheBytes) = 0;
 	virtual bool SavePipelineCacheBytes(std::vector<std::byte>& OutCacheBytes) = 0;
 	virtual void GetPipelineCacheStats(FRHIPipelineCacheStats& OutStats) = 0;
@@ -1068,12 +1045,11 @@ public:
 		const FRHITextureDesc& Desc) = 0;
 	[[nodiscard]] virtual FRHIMemoryRequirements GetBufferMemoryRequirements(
 		const FRHIBufferDesc& Desc) = 0;
-	[[nodiscard]] virtual FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
-		std::uint32_t MemoryTypeBits) = 0;
-	/// @brief Returns the actual single-bit memory type mask (`1u << memoryTypeIndex`) allocated for
-	///        `Heap`, or `0` if `Heap` is invalid/stale.
-	[[nodiscard]] virtual std::uint32_t          GetAliasingHeapMemoryTypeMask(
-		FRHIAliasingHeapHandle Heap) const noexcept = 0;
+	/// Combine only equal non-Standalone classes. Supply the span size and
+	/// maximum power-of-two alignment. Offsets must satisfy each resource's
+	/// alignment and fit within the heap. The caller orders overlapping uses.
+	[[nodiscard]] virtual FRHIAliasingHeapHandle CreateAliasingHeap(
+		const FRHIMemoryRequirements& Requirements) = 0;
 	virtual void                                 DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) = 0;
 	[[nodiscard]] virtual FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
 		std::uint64_t HeapOffset, const FRHITextureDesc& Desc) = 0;

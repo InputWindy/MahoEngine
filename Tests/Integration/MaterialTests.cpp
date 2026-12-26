@@ -10,7 +10,7 @@
 //      L3 CustomData updates, dynamic SSBO growth (`SsboResizeCount > 0`), and StaticSwitch recompilation.
 //   5. Two-level DDC (memory + VFS disk): clear memory cache -> disk hit without re-running `shaderc`.
 //   6. Multi-pipeline GPU rendering through ONE Material mechanism + ONE RDG:
-//        (a) 2D / UI Sprite pipeline (custom 2D VF decoupled from RDG::IVertexFactory + `Unlit` + `UI.Main`)
+//        (a) 2D / UI Sprite pipeline (custom 2D VF decoupled from IVertexFactory + `Unlit` + `UI.Main`)
 //        (b) 3D Forward pipeline (3D VF + custom `SimpleLit` ShadingModel + `Forward3D.Main`, Depth+Color)
 //        (c) 3D MRT Deferred G-Buffer pipeline (`Deferred3D.GBuffer` writing 2 MRT targets + readback)
 //        (d) Compute Shading pipeline (`Compute.Shade` writing SSBO/output using MaterialParamSSBO)
@@ -26,6 +26,7 @@
 #include <Config/IConfig.h>
 #include <Log/ILog.h>
 #include <RDG/IRDG.h>
+#include "IndexedTriangle.h"
 #include <Reflect/IReflect.h>
 #include <ShaderCompiler/IShaderCompiler.h>
 #include <VFS/IVFS.h>
@@ -63,7 +64,7 @@ using namespace std::chrono_literals;
 
 #if defined(MAHO_TEST_MATERIAL_UPLOAD_RETRY)
 // Dedicated fault-injection host. No renderer or shader compilation can consume
-// the one failing UploadBuffer before the material parameter buffer does.
+// the injected host-write failure before the material parameter buffer does.
 class FMaterialTestEngine final : public FEngineBase
 {
 	int OnRun() override
@@ -116,7 +117,7 @@ class FMaterialTestEngine final : public FEngineBase
 };
 #else
 
-// ── Decoupled RDG::IVertexFactory (zero GLSL) ───────────────────────────────────────────────
+// ── Decoupled IVertexFactory (zero GLSL) ───────────────────────────────────────────────
 
 class FRdgFullscreen2DVF final : public IVertexFactory
 {
@@ -135,35 +136,7 @@ public:
 	bool BindStreams(IRHICommandList&, const FMeshGeometry&, EVertexFactoryPassType) const override { return true; }
 };
 
-class FRdgMesh3DVF final : public IVertexFactory
-{
-public:
-	static constexpr int KTypeTag = 0;
-
-	const void*      GetTypeId() const noexcept override { return &KTypeTag; }
-	std::string_view GetName() const noexcept override { return "RdgMesh3D"; }
-	bool             SupportsGeometry(const FMeshGeometry& G, EVertexFactoryPassType) const noexcept override
-	{
-		return G.FindElement(EVertexAttributeType::Position) != nullptr;
-	}
-	bool BuildInputLayout(const FMeshGeometry&, EVertexFactoryPassType, FVertexInputLayout& Out) const override
-	{
-		Out.Bindings   = { FRHIVertexBinding{ 0u, 32u, false } };
-		Out.Attributes = {
-			FRHIVertexAttribute{ 0u, 0u, ERHIVertexFormat::Float3, 0u },
-			FRHIVertexAttribute{ 1u, 0u, ERHIVertexFormat::Float3, 12u },
-			FRHIVertexAttribute{ 2u, 0u, ERHIVertexFormat::Float2, 24u },
-		};
-		return true;
-	}
-	bool BindStreams(IRHICommandList& Cmd, const FMeshGeometry& G, EVertexFactoryPassType) const override
-	{
-		if (G.StreamCount == 0 || !G.Streams[0].IsValid()) return false;
-		Cmd.BindVertexBuffer(0u, G.Streams[0].Buffer, G.Streams[0].Offset);
-		Cmd.BindIndexBuffer(G.IndexBuffer, 0u, G.bIndex32);
-		return true;
-	}
-};
+using Tests::FRdgMesh3DVF;
 
 // ── Material Axis 1: Shader-side Vertex Factories (decoupled from RDG) ──────────────────────
 
@@ -218,12 +191,7 @@ public:
 
 	void GetVertexInputLayout(FVertexInputLayout& Out) const override
 	{
-		Out.Bindings   = { FRHIVertexBinding{ 0u, 32u, false } };
-		Out.Attributes = {
-			FRHIVertexAttribute{ 0u, 0u, ERHIVertexFormat::Float3, 0u },
-			FRHIVertexAttribute{ 1u, 0u, ERHIVertexFormat::Float3, 12u },
-			FRHIVertexAttribute{ 2u, 0u, ERHIVertexFormat::Float2, 24u },
-		};
+		FRdgMesh3DVF::Layout(Out);
 	}
 
 	void EmitGlsl(EShaderStageType Stage, const FMaterialEmitContext&, std::string& Out) const override
@@ -410,7 +378,7 @@ public:
 };
 
 // (b) 3D Forward Main Pass (admits Domain == "Surface" with VF "Mesh3D")
-class FForward3DPassTemplate final : public IMaterialPassTemplate
+class FForward3DPassTemplate : public IMaterialPassTemplate
 {
 public:
 	std::string_view GetName() const noexcept override { return "Forward3D.Main"; }
@@ -511,6 +479,27 @@ public:
 	{
 		FMaterialHasher H;
 		H.AppendText("TestPass.Forward3D.Main.v1");
+		return H.Finalize128();
+	}
+};
+
+// Matches Forward3D.Main's input and target layout, but draws a different fallback.
+class FAlternateForwardPass final : public FForward3DPassTemplate
+{
+public:
+	std::string_view GetName() const noexcept override { return "Forward3D.Alternate"; }
+
+	bool EmitFallbackStageGlsl(EShaderStageType Stage, const FMaterialEmitContext&, std::string& Out) const override
+	{
+		if (Stage != EShaderStageType::Fragment) return false;
+		Out = "#version 460\nlayout(location=0) out vec4 Color;\nvoid main(){Color=vec4(1,0,0,1);}\n";
+		return true;
+	}
+
+	FMaterialHash128 GetCodeHash() const noexcept override
+	{
+		FMaterialHasher H;
+		H.AppendText("TestPass.Forward3D.Alternate.v1");
 		return H.Finalize128();
 	}
 };
@@ -713,6 +702,7 @@ protected:
 		FSimpleLitShadingModel     SimpleLitModel;
 		FSprite2DPassTemplate      SpritePass;
 		FForward3DPassTemplate     ForwardPass;
+		FAlternateForwardPass      AlternatePass;
 		FDeferredGBufferPassTemplate GBufferPass;
 		FComputeShadePassTemplate  ComputePass;
 
@@ -1040,35 +1030,10 @@ protected:
 			{
 				const FMaterialGlobalConstants G = Mat->GetGlobalConstants();
 				EXPECT(G.LayoutMagic == KMaterialLayoutMagic);
-				EXPECT(Rhi->UploadBuffer(GlobalsUbo, std::as_bytes(std::span(&G, 1u)), 0u));
+				EXPECT(Rhi->WriteHostBuffer(GlobalsUbo, std::as_bytes(std::span(&G, 1u)), 0u));
 			};
 
-			// Upload a simple fullscreen 3D triangle mesh (pos3 + normal3 + uv2 = 32B/vert).
-			struct FVert3D { float Px, Py, Pz, Nx, Ny, Nz, U, V; };
-			const FVert3D MeshVerts[3] = {
-				{ -1.0f, -1.0f, 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f },
-				{  3.0f, -1.0f, 0.5f, 0.0f, 0.0f, 1.0f, 2.0f, 0.0f },
-				{ -1.0f,  3.0f, 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 2.0f },
-			};
-			const std::uint32_t MeshIndices[3] = { 0u, 1u, 2u };
-			const FVertexStreamUploadDesc StreamUp{ std::as_bytes(std::span(MeshVerts)), sizeof(FVert3D), false };
-			const FVertexStreamElement    Elems[3] = {
-				{ EVertexAttributeType::Position, 0u, ERHIVertexFormat::Float3, 0u },
-				{ EVertexAttributeType::Normal,   0u, ERHIVertexFormat::Float3, 12u },
-				{ EVertexAttributeType::UV0,      0u, ERHIVertexFormat::Float2, 24u },
-			};
-			FMeshGeometryUploadDesc GeoUp{};
-			GeoUp.Streams     = std::span(&StreamUp, 1u);
-			GeoUp.Elements    = std::span(Elems);
-			GeoUp.Indices     = std::span(MeshIndices);
-			GeoUp.VertexCount = 3u;
-			GeoUp.DebugName   = "TestFullscreenMesh3D";
-			const std::uint32_t MeshId = Rdg->UploadMeshGeometry(GeoUp);
-			const FMeshGeometry Mesh   = Rdg->GetMeshGeometry(MeshId);
-			EXPECT(Mesh.IsValid());
-
-			FRdgMesh3DVF RdgMeshVF;
-			EXPECT(Rdg->RegisterVertexFactory(&RdgMeshVF));
+			const FRdgMesh3DVF RdgMeshVF;
 
 			// ── (a) 2D / UI Material (`Domain="Sprite2D"`, `ShadingModel="Unlit"`) ─────────
 			FMaterialAsset SpriteMat{};
@@ -1251,7 +1216,7 @@ protected:
 					const auto hDepth  = Graph->ImportExternalTexture("Depth", DepthTex, DepthDesc, ERHITextureState::Undefined);
 					const auto hComp   = Graph->ImportExternalBuffer("CompOut", CompOutBuf, CompOutDesc, ERHIBufferState::Undefined);
 
-					// Pass 1: 2D / UI Sprite
+					// 2D / UI Sprite
 					EXPECT(Graph->AddPass("Mat.Sprite2D",
 						[=](IRDGPassBuilder& B) -> FRDGExecuteFn
 						{
@@ -1278,13 +1243,17 @@ protected:
 							};
 						}));
 
-					// Pass 2: 3D Forward (Color + Depth)
+					Tests::FTriangleBuffers Inputs{};
+					EXPECT(Tests::AddTriangleUpload(*Graph, Inputs));
+
+					// 3D Forward (Color + Depth)
 					EXPECT(Graph->AddPass("Mat.Forward3D",
-						[=, &RdgMeshVF](IRDGPassBuilder& B) -> FRDGExecuteFn
+						[=](IRDGPassBuilder& B) -> FRDGExecuteFn
 						{
 							EXPECT(B.WriteTexture(hFwd, ERHITextureState::ColorAttachment));
+							EXPECT(Inputs.Read(B));
 							EXPECT(B.WriteTexture(hDepth, ERHITextureState::DepthStencilAttachment));
-							return [=, &RdgMeshVF](const FRDGPassContext& Ctx)
+							return [=](const FRDGPassContext& Ctx)
 							{
 								IRHICommandList& Cmd = Ctx.CommandList;
 								FRHIRenderingColorAttachment CA{};
@@ -1305,20 +1274,22 @@ protected:
 									for (std::uint32_t T = 0; T < 4u; ++T) Cmd.BindSampledTexture(T, DefWhite);
 								}
 								Cmd.PushConstants(PsoForward, 0, sizeof(PushSurf), &PushSurf);
-								RdgMeshVF.BindStreams(Cmd, Mesh, EVertexFactoryPassType::Default);
+								const auto Mesh = Inputs.Resolve(Ctx);
+								EXPECT(RdgMeshVF.BindStreams(Cmd, Mesh));
 								Cmd.DrawIndexed(Mesh.IndexCount);
 								Cmd.EndRendering();
 							};
 						}));
 
-					// Pass 3: 3D MRT Deferred G-Buffer (2 Color RTs + Depth)
+					// 3D MRT Deferred G-Buffer (2 Color RTs + Depth)
 					EXPECT(Graph->AddPass("Mat.DeferredGBuffer",
-						[=, &RdgMeshVF](IRDGPassBuilder& B) -> FRDGExecuteFn
+						[=](IRDGPassBuilder& B) -> FRDGExecuteFn
 						{
 							EXPECT(B.WriteTexture(hGB0, ERHITextureState::ColorAttachment));
 							EXPECT(B.WriteTexture(hGB1, ERHITextureState::ColorAttachment));
+							EXPECT(Inputs.Read(B));
 							EXPECT(B.WriteTexture(hDepth, ERHITextureState::DepthStencilAttachment));
-							return [=, &RdgMeshVF](const FRDGPassContext& Ctx)
+							return [=](const FRDGPassContext& Ctx)
 							{
 								IRHICommandList& Cmd = Ctx.CommandList;
 								FRHIRenderingColorAttachment CAs[2]{};
@@ -1340,13 +1311,14 @@ protected:
 									for (std::uint32_t T = 0; T < 4u; ++T) Cmd.BindSampledTexture(T, DefWhite);
 								}
 								Cmd.PushConstants(PsoGBuffer, 0, sizeof(PushSurf), &PushSurf);
-								RdgMeshVF.BindStreams(Cmd, Mesh, EVertexFactoryPassType::Default);
+								const auto Mesh = Inputs.Resolve(Ctx);
+								EXPECT(RdgMeshVF.BindStreams(Cmd, Mesh));
 								Cmd.DrawIndexed(Mesh.IndexCount);
 								Cmd.EndRendering();
 							};
 						}));
 
-					// Pass 4: Compute Shading with MaterialParamSSBO at slot 1 (binding 13) & output at slot 0 (binding 12)
+					// Compute Shading with MaterialParamSSBO at slot 1 (binding 13) & output at slot 0 (binding 12)
 					EXPECT(Graph->AddPass("Mat.ComputeShade",
 						[=](IRDGPassBuilder& B) -> FRDGExecuteFn
 						{
@@ -1527,15 +1499,15 @@ protected:
 			EXPECT(Mat->DeserializePsoCollection(LoadedCollection, EMaterialCodecFormat::Binary, BakedPsoBytes));
 			EXPECT(LoadedCollection.Recipes.size() == Recorded.Recipes.size());
 
-			// Save RHI's driver VkPipelineCache bytes before simulated restart.
+			// Save RHI's driver pipeline cache bytes before simulated restart.
 			std::vector<std::byte> DriverCacheBytes;
 			EXPECT(Rhi->SavePipelineCacheBytes(DriverCacheBytes));
-			EXPECT(DriverCacheBytes.size() >= KPipelineCacheHeaderBytes);
+			EXPECT(!DriverCacheBytes.empty());
 
 			const std::size_t DroppedMem = Mat->ClearDdcMemoryCache();
 			EXPECT(DroppedMem > 0u);
 
-			// Cold-start Material service with disk DDC + persisted VkPipelineCache + PrewarmPsoCollection!
+			// Cold-start Material service with disk DDC + persisted pipeline cache + PrewarmPsoCollection!
 			Mat->Shutdown();
 			EXPECT(Rhi->LoadPipelineCacheBytes(DriverCacheBytes));
 
@@ -1613,37 +1585,71 @@ protected:
 			UnrecordedTarget.FrontFace     = ERHIFrontFace::Clockwise;
 			EXPECT(!Mat->IsGraphicsPipelineReady(ReloadSurfInst, "Mesh3D", "Forward3D.Main", UnrecordedTarget));
 
-			// First draw request must NOT block on RHI PSO creation — returns valid fallback PSO and queues async build.
-			const FRHIPipelineHandle AsyncFallbackPso = Mat->GetOrFallbackGraphicsPipeline(
-				ReloadSurfInst, "Mesh3D", "Forward3D.Main", UnrecordedTarget);
-			EXPECT(AsyncFallbackPso.IsValid());
-			EXPECT(!Mat->IsGraphicsPipelineReady(ReloadSurfInst, "Mesh3D", "Forward3D.Main", UnrecordedTarget));
+			// No pumping between lookups. Each job must reuse only its own fallback,
+			// and neither placeholder may satisfy a ready-PSO or compute-only lookup.
+			EXPECT(Mat->RegisterPassTemplate(&AlternatePass));
+			const auto LiveGraphics = [&]()
+			{
+				FRHIResourceInspectStats Stats{};
+				Rhi->GetResourceInspectStats(Stats);
+				return Stats.LiveGraphicsPsoCount;
+			};
+			const auto LiveBefore = LiveGraphics();
+			const auto Request = [&](std::string_view Pass)
+			{
+				return Mat->GetOrFallbackGraphicsPipeline(ReloadSurfInst, "Mesh3D", Pass, UnrecordedTarget);
+			};
+			const auto Ready = [&](std::string_view Pass)
+			{
+				return Mat->IsGraphicsPipelineReady(ReloadSurfInst, "Mesh3D", Pass, UnrecordedTarget);
+			};
+			const auto AsyncFallbackPso = Request(ForwardPass.GetName());
+			const auto OtherFallback = Request(AlternatePass.GetName());
+			EXPECT(AsyncFallbackPso.IsValid() && OtherFallback.IsValid() && AsyncFallbackPso != OtherFallback);
+			EXPECT(Request(ForwardPass.GetName()) == AsyncFallbackPso);
+			EXPECT(Request(AlternatePass.GetName()) == OtherFallback);
+			EXPECT(!Ready(ForwardPass.GetName()) && !Ready(AlternatePass.GetName()));
+			EXPECT(!Request(ComputePass.GetName()).IsValid());
+			EXPECT(LiveGraphics() == LiveBefore + 2);
 
 			{
 				const auto Deadline = std::chrono::steady_clock::now() + 10s;
-				while (!Mat->IsGraphicsPipelineReady(ReloadSurfInst, "Mesh3D", "Forward3D.Main", UnrecordedTarget))
+				while (!Ready(ForwardPass.GetName()) || !Ready(AlternatePass.GetName()))
 				{
 					EXPECT(std::chrono::steady_clock::now() < Deadline);
 					Mat->PumpAsyncCompilations();
+					// The alternate shader job was registered after prewarm. Request
+					// its PSO once its shader has finished compiling.
+					EXPECT(Request(AlternatePass.GetName()).IsValid());
 					std::this_thread::sleep_for(2ms);
 				}
 			}
-			const FRHIPipelineHandle AsyncReadyPso = Mat->GetOrFallbackGraphicsPipeline(
-				ReloadSurfInst, "Mesh3D", "Forward3D.Main", UnrecordedTarget);
-			EXPECT(AsyncReadyPso.IsValid());
-			EXPECT(AsyncReadyPso != AsyncFallbackPso);
+			const auto AsyncReadyPso = Request(ForwardPass.GetName());
+			const auto OtherReady = Request(AlternatePass.GetName());
+			EXPECT(AsyncReadyPso.IsValid() && AsyncReadyPso != AsyncFallbackPso);
+			EXPECT(OtherReady.IsValid() && OtherReady != OtherFallback);
+			EXPECT(LiveGraphics() == LiveBefore + 4);
 
-			// Persist updated driver VkPipelineCache after prewarm + async builds.
+			// Retire both placeholders after the material epoch gate, before shutdown.
+			for (std::size_t I = 0; I <= Rhi->GetFramesInFlight(); ++I)
+			{
+				(void)TaskSystem().Advance(FrameCounter++);
+				auto Empty = Rdg->BeginFrame(TaskSystem());
+				EXPECT(Empty && Empty.Submit());
+			}
+			EXPECT(Rdg->WaitForSubmissions() && Rhi->WaitIdle());
+			Mat->PumpAsyncCompilations();
+			EXPECT(LiveGraphics() == LiveBefore + 2);
+
+			// Persist updated driver pipeline cache after prewarm + async builds.
 			std::vector<std::byte> PostWarmDriverCache;
 			EXPECT(Rhi->SavePipelineCacheBytes(PostWarmDriverCache));
-			EXPECT(PostWarmDriverCache.size() >= KPipelineCacheHeaderBytes);
+			EXPECT(!PostWarmDriverCache.empty());
 
 			// Cleanup test GPU objects & assert 0 Vulkan validation errors!
 			EXPECT(Rhi->GetValidationErrorCount() == 0u);
 
 			Mat->Shutdown();
-			Rdg->UnregisterVertexFactory(&RdgMeshVF);
-			Rdg->DestroyMeshGeometry(MeshId);
 			Rhi->DestroyBuffer(GlobalsUbo);
 			Rhi->DestroyBuffer(CompOutBuf);
 			Rhi->DestroyTexture(RtSprite);
@@ -1723,7 +1729,7 @@ protected:
 			WaitUntilPermutationReady(*Mat, InstH, "Sprite2D", "Sprite2D.Main");
 
 			const FMaterialGlobalConstants G = Mat->GetGlobalConstants();
-			EXPECT(Rhi->UploadBuffer(GlobalsUbo, std::as_bytes(std::span(&G, 1u)), 0u));
+			EXPECT(Rhi->WriteHostBuffer(GlobalsUbo, std::as_bytes(std::span(&G, 1u)), 0u));
 
 			FMaterialPipelineTargetDesc UiTarget{};
 			UiTarget.ColorFormat    = ERHIFormat::R8G8B8A8_UNorm;

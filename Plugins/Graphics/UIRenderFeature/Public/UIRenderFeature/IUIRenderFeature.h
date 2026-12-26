@@ -72,8 +72,11 @@ public:
     ///        and pushes `FUIEvent` back into `IUIService`.
     virtual void UpdatePointer(const FUIPointerInput& Pointer) noexcept = 0;
 
-    /// @brief Maps an opaque `FUITextureHandle` (used by `EUIWidgetType::Image`) to an `FRHITextureHandle`.
-    virtual void RegisterImageTexture(FUITextureHandle UiHandle, FRHITextureHandle RhiTexture) = 0;
+    /// @brief Associates an image with a render blackboard key. The publisher creates or imports
+    ///        a readable 2D texture in each frame before UI recording. The key is copied. No GPU
+    ///        resource is retained. Invalid handles or empty keys are rejected. A visible image
+    ///        without a valid current-frame binding aborts the frame.
+    [[nodiscard]] virtual bool RegisterImageTexture(FUITextureHandle UiHandle, std::string_view Key) = 0;
     virtual void UnregisterImageTexture(FUITextureHandle UiHandle) noexcept = 0;
 
     /// @brief Returns the `IRenderFeature` instance to attach via `TRenderFramework::AttachExternalFeature`.

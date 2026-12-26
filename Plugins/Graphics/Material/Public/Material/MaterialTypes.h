@@ -169,7 +169,7 @@ enum class EMaterialParamSpaceType : std::uint8_t
 
 enum class EMaterialTextureSourceType : std::uint8_t
 {
-	Bindless2D = 0, ///< Set 1 bindless table slot (HighEnd) or Set 0 sampled slot (Desktop/Mobile)
+	Bindless2D = 0, ///< Bindless table index or logical sampled texture slot
 	VirtualSVT = 1,
 	VirtualRVT = 2,
 	Cube       = 3,
@@ -322,7 +322,7 @@ struct FMaterialPipelineTargetDesc
 
 	/// @brief Push-constant bytes for this pass (`0` = use template default).
 	std::uint32_t         PushConstantBytes          = 0;
-	/// @brief Extra Set 0 bindings beyond what the pass template declares (`0` = template default).
+	/// @brief Extra resource bindings beyond what the pass template declares (`0` = template default).
 	std::uint32_t         UniformBindingCount        = 0;
 	std::uint32_t         SampledTextureBindingCount = 0;
 	std::uint32_t         StorageBufferBindingCount  = 0;
@@ -375,8 +375,8 @@ struct FMaterialServiceStats
 	std::uint32_t GraphicsPipelineCount   = 0;
 	std::uint32_t ComputePipelineCount    = 0;
 	std::uint32_t PendingCompiles         = 0;
-	std::uint32_t PendingPsoCreates       = 0; ///< In-flight async `VkPipeline` creations
-	std::uint32_t AsyncPsoBuilds          = 0; ///< Completed async `VkPipeline` creations
+	std::uint32_t PendingPsoCreates       = 0; ///< In-flight async pipeline creations
+	std::uint32_t AsyncPsoBuilds          = 0; ///< Completed async pipeline creations
 	std::uint32_t RecordedPsoRecipeCount  = 0; ///< Unique deduplicated PSO recipes recorded so far
 	std::uint32_t SsboResizeCount         = 0;
 };

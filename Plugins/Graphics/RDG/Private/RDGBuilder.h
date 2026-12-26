@@ -38,7 +38,7 @@ using FRDGNamedTargetResolver = bool (*)(const void* UserData, std::string_view 
 struct FRDGFrameDesc
 {
 	FTaskHandle                      PreviousOutput{};
-	ERDGQueuePolicy                  QueuePolicy         = ERDGQueuePolicy::AllowAsyncCompute;
+	FRDGFrameOptions                Options{};
 	FRHIExtent2D                     SwapchainExtent{};
 	const void*                      NamedTargetUserData = nullptr;
 	FRDGNamedTargetResolver          ResolveNamedTarget  = nullptr;
@@ -58,18 +58,25 @@ struct FRDGBufferBarrier
 	ERHIBufferState  NewState = ERHIBufferState::Undefined;
 };
 
-struct FRDGTextureAccess
+template <typename TState>
+struct TRDGAccess
 {
-	std::uint32_t    ResourceIndex = 0;
-	ERHITextureState DesiredState  = ERHITextureState::Undefined;
-	bool             bIsWrite      = false;
+	std::uint32_t ResourceIndex;
+	TState        DesiredState;
+	bool          bIsWrite;
+	bool          bIsRead;
+	bool          bReadFirst;
 };
 
-struct FRDGBufferAccess
+using FRDGTextureAccess = TRDGAccess<ERHITextureState>;
+using FRDGBufferAccess  = TRDGAccess<ERHIBufferState>;
+
+// Setup is serial. Index the node's latest declaration without allocating
+// per-pass lookup tables or retaining pointers into growing vectors.
+struct FRDGDeclaration
 {
-	std::uint32_t   ResourceIndex = 0;
-	ERHIBufferState DesiredState  = ERHIBufferState::Undefined;
-	bool            bIsWrite      = false;
+	std::uint32_t PassIndex = UINT32_MAX;
+	std::uint32_t AccessIndex = 0;
 };
 
 struct FRDGTextureNode
@@ -79,7 +86,8 @@ struct FRDGTextureNode
 	FRHITextureDesc   Desc{};
 	ERHITextureState  InitialState  = ERHITextureState::Undefined;
 	ERHITextureState  TrackedState  = ERHITextureState::Undefined;
-	bool              bLastWasWrite = false;
+	std::array<bool, 2> LastWrite{};
+	FRDGDeclaration   Declaration{};
 	bool              bExternal     = false; ///< True for NamedTargets & External imports (never culled/aliased)
 	bool              bNamedTarget  = false; ///< First import pins this name to the resolved physical texture
 	bool              bAliased      = false;
@@ -89,8 +97,6 @@ struct FRDGTextureNode
 	std::uint32_t     QueueMask     = 0; ///< Bitmask of ERHIQueueType values touching this resource
 	std::uint64_t     HeapOffset    = 0;
 	std::uint64_t     MemoryBytes   = 0;
-	std::uint32_t     MemoryTypeBits = 0;
-	std::uint64_t     Alignment     = 256;
 	std::uint32_t     HeapIndex     = UINT32_MAX;
 };
 
@@ -100,8 +106,9 @@ struct FRDGBufferNode
 	FRHIBufferHandle RHIHandle{};
 	FRHIBufferDesc   Desc{};
 	ERHIBufferState  InitialState  = ERHIBufferState::Undefined;
-	ERHIBufferState  TrackedState  = ERHIBufferState::Undefined;
-	bool             bLastWasWrite = false;
+	std::array<ERHIBufferState, 2> TrackedStates{};
+	std::array<bool, 2> LastWrite{};
+	FRDGDeclaration  Declaration{};
 	bool             bExternal     = false;
 	bool             bAliased      = false;
 	bool             bNeedsAliasingBarrier = false; ///< True when this resource overlaps an earlier aliased resource's byte range
@@ -110,8 +117,6 @@ struct FRDGBufferNode
 	std::uint32_t    QueueMask     = 0; ///< Bitmask of ERHIQueueType values touching this resource
 	std::uint64_t    HeapOffset    = 0;
 	std::uint64_t    MemoryBytes   = 0;
-	std::uint32_t    MemoryTypeBits = 0;
-	std::uint64_t    Alignment     = 256;
 	std::uint32_t    HeapIndex     = UINT32_MAX;
 };
 
@@ -137,8 +142,7 @@ struct FRDGPassNode
 struct FRDGAliasingHeapSlot
 {
 	FRHIAliasingHeapHandle Handle{};
-	std::uint64_t          CapacityBytes        = 0;
-	std::uint32_t          ActualMemoryTypeMask = 0;
+	FRHIMemoryRequirements Capacity{};
 };
 
 struct FRDGPooledTexture
@@ -157,8 +161,15 @@ struct FRDGPooledBuffer
 	bool             bInUse        = false;
 };
 
+struct FRDGBufferUpload
+{
+	std::uint32_t Index;
+	std::vector<std::byte> Data;
+};
+
 struct FRDGSlotState
 {
+	std::vector<FRDGBufferUpload>    PendingUploads;
 	std::vector<FRDGTextureNode>     Textures;
 	std::vector<FRDGBufferNode>      Buffers;
 	std::vector<FRDGPassNode>        Passes;
@@ -179,7 +190,7 @@ struct FRDGSlotState
 	std::vector<std::size_t>            BatchCursors;
 	std::vector<std::string>           TimedPassNames;     ///< Names of passes that actually wrote GPU timestamps this round
 	std::vector<std::string>           LastTimedPassNames; ///< Snapshot of previous round's `TimedPassNames` read by `RDG.ReadGpuTimings`
-	std::uint32_t                      LastTimedPassCount = 0;
+	std::uint32_t                      GpuIntervalCapacity = 0;
 
 	std::uint64_t FrameGeneration = 0;
 	FRHIExtent2D  Extent{};
@@ -248,7 +259,8 @@ public:
 		return &Slots[Slot].bAdmitted;
 	}
 
-	void BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFrameDesc& FrameDesc,
+	/// Return the previous generation of this slot if it recorded GPU intervals.
+	[[nodiscard]] std::uint64_t BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFrameDesc& FrameDesc,
 		FTaskHandle AdmissionHandle, std::uint64_t FrameNumber);
 	void EndFrame();
 	bool WaitForSlot() override;
@@ -285,7 +297,8 @@ public:
 	[[nodiscard]] FRHIExtent2D GetTextureExtent(FRDGTextureHandle Handle) const noexcept override;
 	[[nodiscard]] ERHIFormat   GetTextureFormat(FRDGTextureHandle Handle) const noexcept override;
 
-	FRDGBufferHandle CreateTransientBuffer(const FRHIBufferDesc& Desc) override;
+	FRDGBufferHandle CreateTransientBuffer(const FRHIBufferDesc& Desc,
+		std::span<const std::byte> InitialData) override;
 	[[nodiscard]] FRDGBufferHandle ImportExternalBuffer(std::string_view Name,
 		FRHIBufferHandle Buffer, const FRHIBufferDesc& Desc,
 		ERHIBufferState InitialState = ERHIBufferState::ShaderRead) override;
@@ -315,9 +328,8 @@ public:
 	static FRHITextureHandle ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept;
 	static FRHIBufferHandle  ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept;
 
-	[[nodiscard]] bool          IsGpuTimingEnabled() const noexcept { return bTimestampsEnabled; }
-	[[nodiscard]] std::uint32_t GetTimestampPassCapacity() const noexcept { return TimestampPassCapacity; }
-	bool                        CollectGpuTimings(std::size_t Slot, std::vector<FRDGPassGpuTiming>& OutTimings);
+	[[nodiscard]] std::uint64_t GetFrameGeneration() const noexcept { return LastGeneration; }
+	void CollectGpuTimings(std::size_t Slot, std::vector<FRDGPassGpuTiming>& OutTimings);
 
 private:
 	class FPassSetup final : public IRDGPassBuilder
@@ -339,6 +351,10 @@ private:
 		[[nodiscard]] bool HasError() const noexcept override { return bError; }
 
 	private:
+		bool DeclareTexture(FRDGTextureHandle Handle, ERHITextureState Desired, bool bWrite);
+		bool DeclareBuffer(FRDGBufferHandle Handle, ERHIBufferState Desired, bool bWrite);
+		bool RejectAccess(const char* Kind, std::uint32_t Index);
+
 		FRDGSlotState& State;
 		FRDGPassNode&  Pass;
 		bool           bError = false;
@@ -370,15 +386,13 @@ private:
 	std::size_t             TransientReuses        = 0;
 	std::size_t             TransientBufferCreates = 0;
 	std::size_t             TransientBufferReuses  = 0;
-	std::uint32_t           TimestampQueryCapacity = 0;
-	std::uint32_t           TimestampPassCapacity  = 0;
-	bool                    bTimestampsEnabled     = false;
 	bool                    bInSetup              = false;
 	mutable std::mutex      SnapshotMutex;
 	struct FInspectAccess
 	{
-		std::uint32_t Pass;
 		std::size_t Resource;
+		std::uint32_t Pass;
+		bool bRead;
 		bool bWrite;
 	};
 	FRDGGraphInspectSnapshot LastGraphSnapshot{};

@@ -28,6 +28,15 @@
 namespace Maho::RHI
 {
 
+// Private shader layout. Public callers address zero-based slots per resource class.
+inline constexpr std::uint32_t KMaxBindlessTextures = 4096;
+inline constexpr std::uint32_t KStorageBufferBindingBase =
+	KMaxUniformBindings + KMaxSampledTextureBindings;
+inline constexpr std::uint32_t KStorageImageBindingBase =
+	KStorageBufferBindingBase + KMaxStorageBufferBindings;
+inline constexpr std::uint32_t KSet0BindingCount =
+	KStorageImageBindingBase + KMaxStorageImageBindings;
+
 /// @brief Color attachments a single `BeginRendering` may bind (mirrors `KMaxRHIColorAttachments`).
 inline constexpr std::uint32_t KMaxColorAttachments = KMaxRHIColorAttachments;
 
@@ -35,7 +44,7 @@ inline constexpr std::uint32_t KMaxColorAttachments = KMaxRHIColorAttachments;
 ///        honest without a heap allocation per slot.
 inline constexpr std::size_t KMaxFramesInFlight = 16;
 
-/// @brief Timestamp queries ONE ring slot owns (`IRHI::GetMaxTimestampQueriesPerSlot`).
+/// @brief Timestamp queries ONE ring slot owns (two queries per GPU interval).
 ///
 /// 512 covers up to 256 passes per frame at two queries per pass.
 inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
@@ -808,83 +817,6 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 		ToLegacyPipelineStages(SrcStage2),
 		ToLegacyPipelineStages(DstStage2),
 		0, 0, nullptr, 0, nullptr, 1, &Legacy);
-	return true;
-}
-
-/// @brief Records the WHOLE mip chain generation for one image (both tiers).
-///
-/// Shared by `IRHICommandList::GenerateMipmaps` (recorded into a frame / pass list) and
-/// `IRHI::GenerateTextureMipmaps` (a one-shot upload-thread list), so the two can never drift into two
-/// subtly different barrier sequences.
-///
-/// @param MipLevels  `0` / `1` means "no chain": one `CurrentState -> FinalState` transition per call.
-/// @note Every barrier names exactly one mip level (`LevelCount == 1`): mip `i-1` is
-///       `TRANSFER_SRC_OPTIMAL` while mip `i` is `TRANSFER_DST_OPTIMAL` in the same blit, so a barrier
-///       covering both at once would be a layout mismatch.
-inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
-	VkImageAspectFlags Aspect, std::uint32_t Width, std::uint32_t Height, std::uint32_t MipLevels,
-	ERHITextureState CurrentState, ERHITextureState FinalState,
-	const FVulkanDynamicFunctions* DynFns = nullptr)
-{
-	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE || Width == 0 || Height == 0)
-	{
-		return false;
-	}
-
-	const std::uint32_t Levels = (MipLevels == 0) ? 1u : MipLevels;
-	if (Levels <= 1)
-	{
-		if (CurrentState != FinalState)
-		{
-			(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState, FinalState,
-				0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-		}
-		return true;
-	}
-
-	// Entry: mip 0 keeps its contents (they are the SOURCE of the chain), mips 1..N-1 have never been
-	// written, so "discard whatever was there" is their correct source state.
-	if (CurrentState != ERHITextureState::TransferDst)
-	{
-		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState,
-			ERHITextureState::TransferDst, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-	}
-	for (std::uint32_t Mip = 1; Mip < Levels; ++Mip)
-	{
-		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::Undefined,
-			ERHITextureState::TransferDst, Mip, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-	}
-
-	for (std::uint32_t Mip = 1; Mip < Levels; ++Mip)
-	{
-		const std::uint32_t SourceWidth  = (std::max)(1u, Width >> (Mip - 1u));
-		const std::uint32_t SourceHeight = (std::max)(1u, Height >> (Mip - 1u));
-		const std::uint32_t DestWidth    = (std::max)(1u, Width >> Mip);
-		const std::uint32_t DestHeight   = (std::max)(1u, Height >> Mip);
-
-		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferDst,
-			ERHITextureState::TransferSrc, Mip - 1u, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-
-		VkImageBlit Blit{};
-		Blit.srcSubresource = VkImageSubresourceLayers{ Aspect, Mip - 1u, 0, 1 };
-		Blit.srcOffsets[0]  = VkOffset3D{ 0, 0, 0 };
-		Blit.srcOffsets[1]  = VkOffset3D{ static_cast<std::int32_t>(SourceWidth),
-			static_cast<std::int32_t>(SourceHeight), 1 };
-		Blit.dstSubresource = VkImageSubresourceLayers{ Aspect, Mip, 0, 1 };
-		Blit.dstOffsets[0]  = VkOffset3D{ 0, 0, 0 };
-		Blit.dstOffsets[1]  = VkOffset3D{ static_cast<std::int32_t>(DestWidth),
-			static_cast<std::int32_t>(DestHeight), 1 };
-		vkCmdBlitImage(CommandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Image,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Blit, VK_FILTER_LINEAR);
-
-		// mip i-1 is finished: nothing will read it as a transfer source again.
-		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferSrc, FinalState,
-			Mip - 1u, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-	}
-
-	// The last level was only ever a destination, and no source read follows it.
-	(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferDst, FinalState,
-		Levels - 1u, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
 	return true;
 }
 

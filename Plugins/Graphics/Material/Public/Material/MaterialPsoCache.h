@@ -4,14 +4,14 @@
 /// @brief Driver-independent PSO baking recipes (`FMaterialPsoRecipe`, `FMaterialPsoCollection`)
 ///        and startup prewarm progress reporting (`FMaterialPsoPrewarmProgress`).
 ///
-/// Commercial games cannot ship only a driver-bound `VkPipelineCache` because driver binaries
-/// invalidate across GPU models and driver updates. Instead they pair:
+/// Native pipeline caches can become incompatible across GPUs or driver updates.
+/// The reusable material data and startup path include
 ///   1. **SPIR-V DDC** (`/Saved/MaterialDDC/<sha256>.mspirv`, hardware-independent)
 ///   2. **PSO Recipe Collection** (`FMaterialPsoCollection`, hardware- & driver-independent JSON/MARC)
 ///      recorded during QA runs or enumerated offline during Cook
 ///   3. **Loading-screen Prewarm** (`PrewarmPsoCollection` + `GetPrewarmProgress`) feeding both the
-///      live `ShaderMap` and `IRHI`'s persistent `VkPipelineCache` (`Load/SavePipelineCacheBytes`)
-///   4. **Async PSO creation** for any unrecorded runtime combination so gameplay stays stutter-free.
+///      live `ShaderMap` and the backend’s opaque pipeline cache (`Load/SavePipelineCacheBytes`)
+///   4. **Async PSO creation** for unrecorded runtime combinations.
 #pragma once
 
 #include <Material/MaterialIR.h>

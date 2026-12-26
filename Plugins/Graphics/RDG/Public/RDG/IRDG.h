@@ -14,12 +14,10 @@
 ///     control flow directly via `IRDGBuilder` and close with `Submit()` (or auto-abort on scope exit);
 ///   - Named persistent render targets (per-ring-slot), frame-local transient texture/buffer pools
 ///     with intra-frame aliasing, and externally owned texture/buffer imports;
-///   - Multi-stream geometry pool, `IVertexFactory` registry, content-hashed Graphics/Compute PSO
-///     cache, and asynchronous per-pass GPU timing.
+///   - Content-hashed graphics/compute PSO cache and asynchronous per-pass GPU timing.
 #pragma once
 
 #include <Core/Module/ServiceRegistry.h>
-#include <RDG/VertexFactory.h>
 #include <RHI/IRHI.h>
 #include <Runtime/Async/TaskSystem.h>
 #include <Runtime/Async/UniqueFunction.h>
@@ -35,14 +33,20 @@
 namespace Maho
 {
 
-/// @brief Sentinel returned by `IRDGService::UploadMeshGeometry` on failure.
-inline constexpr std::uint32_t KInvalidMeshId = 0xFFFFFFFFu;
-
 /// @brief Queue selection for one frame. Only passes that request async compute can use it.
 enum class ERDGQueuePolicy : std::uint8_t
 {
 	GraphicsOnly,
 	AllowAsyncCompute,
+};
+
+/// @brief Independent scheduling and measurement choices for one frame.
+struct FRDGFrameOptions
+{
+	ERDGQueuePolicy QueuePolicy = ERDGQueuePolicy::AllowAsyncCompute;
+	/// Measure graphics passes up to the device limit. Disabling also invalidates
+	/// previously reported and outstanding measurements across all frame slots.
+	bool bGpuTimings = true;
 };
 
 /// @brief Optional flags on an RDG pass (`IRDGBuilder::AddPass`).
@@ -51,7 +55,8 @@ enum class ERDGPassFlags : std::uint32_t
 	None         = 0,
 	/// @brief Request the compute queue. The pass runs on graphics if the frame or device disallows it.
 	AsyncCompute = 1u << 0,
-	/// @brief Keep this pass alive even if its declared outputs have no external/present consumer.
+	/// @brief Keep the pass for an explicit side effect. Required for read-only or
+	/// command-only passes with no declared output consumed by the graph or host.
 	NeverCull    = 1u << 1,
 };
 
@@ -73,10 +78,12 @@ struct FRDGCompileStats
 	std::uint32_t ExecutedPassCount        = 0;
 	std::uint32_t CulledPassCount          = 0;
 	std::uint32_t AsyncComputePassCount    = 0;
+	std::uint32_t TimedPassCount           = 0; ///< Graphics intervals scheduled, including zero-duration samples.
 	std::uint32_t SubmitBatchCount         = 0;
 	std::uint32_t TransientTextureCount    = 0;
 	std::uint32_t TransientBufferCount     = 0;
 	std::uint64_t UnaliasedTransientBytes  = 0;
+	std::uint32_t PlacementQueryCount      = 0; ///< Distinct backend queries for this graph.
 	std::uint64_t AliasedHeapBytes         = 0;
 };
 
@@ -164,7 +171,9 @@ struct FRDGBufferHandle
 	[[nodiscard]] constexpr bool operator!=(const FRDGBufferHandle&) const noexcept = default;
 };
 
-/// @brief Everything a pass needs at parallel worker execution time.
+/// @brief Valid only during the execute callback. Resolve only handles declared
+/// by this pass. A stale or undeclared lookup returns an invalid handle and
+/// rejects the frame even if the callback ignores the error.
 struct FRDGPassContext
 {
 	IRHICommandList& CommandList;
@@ -190,6 +199,11 @@ struct FRDGPassContext
 using FRDGExecuteFn = TUniqueFunction<void(const FRDGPassContext&)>;
 
 /// @brief Setup-time view of one pass: declares RDG resource reads/writes and pass flags.
+/// A pass must use one concrete state per resource. Duplicate declarations in that
+/// state merge after resolving write defaults. Both read and write intent survive,
+/// along with the first access (e.g. a present source must be written before use).
+/// A stale handle, invalid access or conflicting state fails setup and the frame.
+/// Use separate passes for state changes. RDG emits barriers only between passes.
 class IRDGPassBuilder
 {
 public:
@@ -200,7 +214,7 @@ public:
 		ERHITextureState DesiredState = ERHITextureState::ShaderRead) = 0;
 
 	/// @brief Declares a texture write in `DesiredState` (`Undefined` derives Color/Depth attachment).
-	///        Same-state consecutive writes to `StorageWrite` automatically emit a write-after-write barrier.
+	///        Consecutive passes writing in `StorageWrite` get a write-after-write barrier.
 	///        Returns false on stale handle.
 	virtual bool WriteTexture(FRDGTextureHandle Handle,
 		ERHITextureState DesiredState = ERHITextureState::Undefined) = 0;
@@ -342,7 +356,11 @@ public:
 	[[nodiscard]] virtual FRHIExtent2D      GetTextureExtent(FRDGTextureHandle Handle) const noexcept = 0;
 	[[nodiscard]] virtual ERHIFormat        GetTextureFormat(FRDGTextureHandle Handle) const noexcept = 0;
 
-	virtual FRDGBufferHandle CreateTransientBuffer(const FRHIBufferDesc& Desc) = 0;
+	/// Optional data initializes a prefix of a CpuToGpu buffer. RDG copies the bytes
+	/// immediately, then writes only live buffers after admission, before submission.
+	/// Bytes outside the prefix are unspecified. A failed upload cancels the entire submit.
+	virtual FRDGBufferHandle CreateTransientBuffer(const FRHIBufferDesc& Desc,
+		std::span<const std::byte> InitialData = {}) = 0;
 	[[nodiscard]] virtual FRDGBufferHandle ImportExternalBuffer(std::string_view Name,
 		FRHIBufferHandle Buffer, const FRHIBufferDesc& Desc,
 		ERHIBufferState InitialState = ERHIBufferState::ShaderRead) = 0;
@@ -460,23 +478,8 @@ public:
 	///        until submissions have drained. A headless or suspended swapchain has zero extent.
 	///        Returns an empty `FRDGFrame` if the service is not initialized, stopping, or another
 	///        frame is already open. Call `FRDGFrame::Submit()` to schedule GPU submission.
-	/// @param QueuePolicy Restricts this frame only. The default permits async batches on capable devices.
-	[[nodiscard]] virtual FRDGFrame BeginFrame(FTaskSystem& System,
-		ERDGQueuePolicy QueuePolicy = ERDGQueuePolicy::AllowAsyncCompute) = 0;
-
-	// ── Multi-stream mesh geometry pool ────────────────────────────────────────────────────
-
-	virtual std::uint32_t             UploadMeshGeometry(const FMeshGeometryUploadDesc& Desc) = 0;
-	virtual bool                      DestroyMeshGeometry(std::uint32_t MeshId) = 0;
-	[[nodiscard]] virtual FMeshGeometry GetMeshGeometry(std::uint32_t MeshId) const noexcept = 0;
-	[[nodiscard]] virtual std::size_t   GetLiveMeshGeometryCount() const noexcept = 0;
-
-	// ── Vertex factories ───────────────────────────────────────────────────────────────────
-
-	virtual bool                        RegisterVertexFactory(IVertexFactory* Factory) = 0;
-	virtual bool                        UnregisterVertexFactory(IVertexFactory* Factory) = 0;
-	[[nodiscard]] virtual const IVertexFactory* FindVertexFactory(const void* TypeId) const noexcept = 0;
-	[[nodiscard]] virtual std::size_t   GetVertexFactoryCount() const noexcept = 0;
+	/// @param Options Defaults to permitting async batches and collecting supported GPU timings.
+	[[nodiscard]] virtual FRDGFrame BeginFrame(FTaskSystem& System, FRDGFrameOptions Options = {}) = 0;
 
 	// ── Named persistent render targets ────────────────────────────────────────────────────
 
@@ -501,6 +504,8 @@ public:
 
 	// ── GPU timings & frame state ──────────────────────────────────────────────────────────
 
+	/// @brief Copies the latest available results on reuse of their render slot. Clears
+	///        the output and returns false if unavailable or disabled. A duration of zero is valid.
 	virtual bool                          GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const = 0;
 	[[nodiscard]] virtual FRDGCompileStats GetLastCompileStats() const noexcept = 0;
 	/// @brief Copies the compiled DAG snapshot (passes, culling, dependencies, barriers, aliasing) of the last submitted frame.

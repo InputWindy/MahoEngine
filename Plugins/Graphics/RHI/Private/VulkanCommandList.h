@@ -40,12 +40,6 @@ struct FWorkerCommandBucket
 	/// It lives here rather than in the command list because the list is reused across ring cycles: the
 	/// pool is a property of the SLOT, the list only records into it.
 	VkQueryPool                   TimestampQueryPool = VK_NULL_HANDLE;
-	/// @brief The slot's "highest query index written this round + 1" counter (shared by the slot).
-	///
-	/// `vkGetQueryPoolResults` may only be called on queries that were RESET (validation
-	/// `VUID-vkGetQueryPoolResults-None-09401`), so the readback is narrowed to exactly the range the
-	/// previous round actually wrote instead of blindly sweeping the whole pool on the very first frame.
-	std::atomic<std::uint32_t>*   TimestampHighWater = nullptr;
 	/// @brief Lists recorded from this bucket; owned here so a pool and its lists die together.
 	std::vector<std::unique_ptr<class FVulkanCommandList>> Lists;
 };
@@ -124,6 +118,8 @@ public:
 	void RefreshGeneration(std::uint32_t Generation) noexcept
 	{
 		Handle.Generation = Generation;
+		ResetIntervals = FirstInterval = WrittenIntervals = 0;
+		bIntervalOpen = false;
 		bConsumed = false;
 		RecordingError = ERHIRecordingError::None;
 		bEnded = bRecording = bRendering = bHasBoundPipeline = bIndexBound = false;
@@ -212,8 +208,8 @@ public:
 	void CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHandle Dst,
 		const FRHITextureCopyRegion& Region = {}, std::uint64_t DstBufferOffset = 0) override;
 
-	void ResetTimestampQueries(std::uint32_t First, std::uint32_t Count) override;
-	void WriteTimestamp(std::uint32_t QueryIndex, bool bBottomOfPipe) override;
+	void ResetGpuIntervals(std::uint32_t Count) override;
+	void WriteGpuTimestamp(std::uint32_t Interval, ERHITimestampPoint Point) override;
 
 private:
 	void Fail(ERHIRecordingError Error = ERHIRecordingError::InvalidArgument) noexcept
@@ -276,6 +272,10 @@ private:
 	FRHICommandListHandle Handle{};
 	ERHIRecordingError    RecordingError    = ERHIRecordingError::None;
 	friend class FCommandListSubmission;
+	std::uint32_t ResetIntervals = 0;
+	std::uint32_t FirstInterval = 0;
+	std::uint32_t WrittenIntervals = 0;
+	bool bIntervalOpen = false;
 	friend class FVulkanCommandListManager;
 	void ReleaseReferences() noexcept
 	{
@@ -328,11 +328,15 @@ public:
 	~FCommandListSubmission() noexcept;
 
 	[[nodiscard]] VkCommandBuffer Reserve(FVulkanCommandList& List) noexcept;
+	[[nodiscard]] bool HasCompleteIntervals() const noexcept { return Reserved == Written; }
+	[[nodiscard]] std::uint32_t IntervalCount() const noexcept { return Written; }
 	void Commit() noexcept { bCommitted = true; }
 
 private:
 	FVulkanCommandList* Head = nullptr;
 	bool bCommitted = false;
+	std::uint32_t Reserved = 0;
+	std::uint32_t Written = 0;
 };
 
 class FVulkanCommandListManager
@@ -349,11 +353,11 @@ public:
 	/// @brief Destroys every pool. The caller must have made the device idle first.
 	void Shutdown();
 
-	/// @brief Waits nothing (the module already waited the slot fence), resets every worker bucket.
+	/// @brief Waits nothing (the module already waited the slot fence), resets the worker buckets used by this slot.
 	[[nodiscard]] VkResult BeginFrameSlot(std::size_t Slot);
 
 	/// @brief Hands out the bucket-local list for `(Slot, ParallelWorkerSlot)`; allocation only grows.
-	[[nodiscard]] IRHICommandList* Acquire(std::size_t Slot, std::size_t ParallelWorkerSlot);
+	[[nodiscard]] IRHICommandList* Acquire(std::size_t Slot, std::size_t Worker, ERHIQueueType Queue);
 
 	/// @brief Installs the per-slot TIMESTAMP query pools into every worker bucket of that slot.
 	///
@@ -361,9 +365,6 @@ public:
 	/// i.e. after this manager is initialized), so a command list never has to look a slot up: the pool
 	/// it must write into is handed to it through the bucket it already records from.
 	void SetTimestampPools(std::span<const VkQueryPool> Pools);
-
-	/// @brief Installs the per-slot "highest query written" counters (one atomic per ring slot).
-	void SetTimestampHighWater(std::span<std::atomic<std::uint32_t>*> Counters);
 
 	/// @brief Resolves a value handle back to its `VkCommandBuffer` (O(1), generation checked).
 	[[nodiscard]] bool Resolve(FRHICommandListHandle Handle, std::size_t Slot,
@@ -376,10 +377,6 @@ public:
 
 	/// @brief Hands out the next standalone async list (`SubmitAsyncCompute` path).
 	[[nodiscard]] IRHICommandList* AcquireAsync();
-
-	/// @brief Lock-free per-`(Slot, ParallelWorkerSlot)` async list for parallel RDG recording.
-	[[nodiscard]] IRHICommandList* AcquireAsyncForWorker(std::size_t Slot,
-		std::size_t ParallelWorkerSlot);
 
 	/// @brief Server only. Discard never touches a reserved or submitted recording.
 	[[nodiscard]] bool DiscardAsync(FRHICommandListHandle Handle) noexcept;
@@ -412,7 +409,6 @@ private:
 
 	/// @brief Optional compute buckets covered by the final frame fence.
 	std::vector<FWorkerCommandBucket> AsyncSlotBuckets;
-	std::vector<std::uint32_t>        AsyncSlotGenerations;
 
 	// One pool per concurrently outstanding standalone list. A completed
 	// submission can recycle independently of every other live recording.

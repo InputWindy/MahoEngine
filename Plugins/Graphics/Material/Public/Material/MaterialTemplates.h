@@ -2,7 +2,7 @@
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
 /// @brief Pipeline-extensible three-axis template interfaces:
-///          1. `IMaterialVertexFactory` — decoupled shader-side binding for an `RDG::IVertexFactory`
+///          1. `IMaterialVertexFactory` — decoupled shader-side binding for an `IVertexFactory`
 ///          2. `IMaterialShadingModel`  — shading/surface model GLSL declarations & evaluation
 ///          3. `IMaterialPassTemplate`  — pass admission (`ShouldCompile`), stage list, GLSL assembly, PSO state
 ///
@@ -38,7 +38,7 @@ struct FMaterialEmitContext
 	const class IMaterialVertexFactory*  VertexFactory = nullptr;
 	const class IMaterialShadingModel*   ShadingModel  = nullptr;
 
-	/// @brief True on HighEnd bindless devices (Set 1 bindless table); false on Desktop/Mobile Set 0 fallback.
+	/// @brief True when this permutation uses the bindless texture table.
 	bool                                 bBindless = false;
 	/// @brief Resolved static-switch values `(Name, IntValue)` sorted by name (`Bool` switches use 0/1;
 	///        `Int` switches carry arbitrary compile-time integer/enum tiers).
@@ -78,9 +78,9 @@ struct FMaterialEmitContext
 	std::vector<std::pair<std::string, std::string>> WrappedCodeBlocks;
 };
 
-// ── Axis 1: Vertex Factory (decoupled from RDG::IVertexFactory) ─────────────────────────────
+// ── Axis 1: Vertex Factory (decoupled from IVertexFactory) ─────────────────────────────
 
-/// @brief Shader-side counterpart to `RDG::IVertexFactory` (matched optionally by `GetRdgTypeId()`).
+/// @brief Shader-side counterpart to `IVertexFactory` (matched optionally by `GetRdgTypeId()`).
 ///        Keeps `Plugins/Graphics/RDG` completely free of GLSL or material concepts.
 class IMaterialVertexFactory
 {
@@ -90,7 +90,7 @@ public:
 	/// @brief Stable unique name (e.g. `"UIQuad"`, `"Sprite2D"`, `"LocalMesh3D"`, `"GpuDrivenCluster"`).
 	[[nodiscard]] virtual std::string_view GetName() const noexcept = 0;
 
-	/// @brief Optional link to an `RDG::IVertexFactory::GetTypeId()` (`nullptr` for compute / vertexless VF).
+	/// @brief Optional link to an `IVertexFactory::GetTypeId()` (`nullptr` for compute / vertexless VF).
 	[[nodiscard]] virtual const void* GetRdgTypeId() const noexcept { return nullptr; }
 
 	/// @brief Optional usage tag checked against `FMaterialAsset::UsageTags` (empty = always allowed).
@@ -130,29 +130,28 @@ public:
 
 // ── Axis 3: Pass Template ───────────────────────────────────────────────────────────────────
 
-/// @brief Set 0 descriptor binding counts & Material ABI slot assignments for one pass template.
+/// @brief Binding counts and logical material slots for one pass template.
 struct FMaterialPassBindingLayout
 {
 	std::uint32_t PushConstantBytes          = 0;
-	std::uint32_t UniformBindingCount        = 1; ///< UBO bindings 0..3
-	std::uint32_t SampledTextureBindingCount = 4; ///< Sampled texture bindings 4..11 on Desktop/Mobile (0 on Bindless)
-	std::uint32_t StorageBufferBindingCount  = 1; ///< SSBO bindings 12..19
-	std::uint32_t StorageImageBindingCount   = 0; ///< Storage image bindings 20..23
+	std::uint32_t UniformBindingCount        = 1;
+	std::uint32_t SampledTextureBindingCount = 4;
+	std::uint32_t StorageBufferBindingCount  = 1;
+	std::uint32_t StorageImageBindingCount   = 0;
 
-	// ── Configurable Material ABI slot placement (so pipelines never collide on Set 0 slots) ──
+	// ── Configurable Material ABI slot placement ──
 
 	/// @brief Logical UBO slot (`0..3`) for the default `FMahoMaterialGlobals` UBO (ignored if template
 	///        defines `MAHO_MATERIAL_GLOBALS_DEFINED` and supplies its own `MahoGetMaterialGlobals()`).
 	std::uint32_t MaterialGlobalsUboSlot     = 0;
-	/// @brief Logical SSBO slot (`0..7`, mapped to Vulkan Set 0 binding `12 + slot`) for `MaterialParamSSBO`.
+	/// @brief Logical SSBO slot (`0..7`) for `MaterialParamSSBO`.
 	std::uint32_t MaterialParamSsboSlot      = 0;
-	/// @brief Non-bindless Set 0 sampled texture slot range (`[BaseSlot, BaseSlot + Count)` within `0..7`,
-	///        mapped to Vulkan Set 0 bindings `4 + slot`). Allows up to 8 2D textures + optional Cube/Array2D.
+	/// @brief Non-bindless sampled slots in `[BaseSlot, BaseSlot + Count)` within the texture slot limit.
 	std::uint32_t MaterialTextureBaseSlot    = 0;
 	std::uint32_t MaterialTextureSlotCount   = 4;
-	/// @brief Optional Set 0 slot (`0..7`, or `KMaterialInvalidSlot` if unused) for `samplerCube` helper.
+	/// @brief Optional sampled texture slot (`0..7`, or `KMaterialInvalidSlot` if unused) for `samplerCube` helper.
 	std::uint32_t MaterialCubeTextureSlot    = KMaterialInvalidSlot;
-	/// @brief Optional Set 0 slot (`0..7`, or `KMaterialInvalidSlot` if unused) for `sampler2DArray` helper.
+	/// @brief Optional sampled texture slot (`0..7`, or `KMaterialInvalidSlot` if unused) for `sampler2DArray` helper.
 	std::uint32_t MaterialArray2DTextureSlot = KMaterialInvalidSlot;
 };
 
@@ -178,7 +177,7 @@ public:
 		const FMaterialAsset& Master,
 		const FMaterialStaticAnalysisResult& Analysis) const = 0;
 
-	/// @brief Returns Set 0 resource binding counts & push-constant size for this pass.
+	/// @brief Returns resource binding counts & push-constant size for this pass.
 	[[nodiscard]] virtual FMaterialPassBindingLayout GetBindingLayout(
 		const FMaterialAsset& Master, bool bBindless) const noexcept = 0;
 

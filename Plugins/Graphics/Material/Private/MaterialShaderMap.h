@@ -62,6 +62,7 @@ struct FMaterialPipelineEntry
 {
 	std::uint64_t      SubKey = 0;
 	FRHIPipelineHandle Handle{};
+	bool               bFallback = false;
 };
 
 struct FMaterialComputePipelineEntry
@@ -91,18 +92,16 @@ public:
 	[[nodiscard]] std::uint32_t GetCompileAttempts() const noexcept { return CompileAttempts; }
 	[[nodiscard]] std::uint32_t GetPipelineCacheHits() const noexcept { return PipelineCacheHits; }
 
-	[[nodiscard]] FRHIPipelineHandle FindGraphicsPipeline(std::size_t JobIndex, std::uint64_t SubKey) noexcept;
+	[[nodiscard]] FRHIPipelineHandle FindGraphicsPipeline(std::size_t JobIndex, std::uint64_t SubKey,
+		bool bFallback = false) noexcept;
 	[[nodiscard]] bool               HasGraphicsPipeline(std::size_t JobIndex, std::uint64_t SubKey) const noexcept;
 	void                             StoreGraphicsPipeline(std::size_t JobIndex, std::uint64_t SubKey,
-		FRHIPipelineHandle Handle);
+		FRHIPipelineHandle Handle, FRHIDeferredDestroyQueue& Deferred, const IRHI& Rhi, bool bFallback = false);
 
 	[[nodiscard]] FRHIComputePipelineHandle FindComputePipeline(std::size_t JobIndex, std::uint64_t SubKey) noexcept;
 	[[nodiscard]] bool                      HasComputePipeline(std::size_t JobIndex, std::uint64_t SubKey) const noexcept;
 	void                                    StoreComputePipeline(std::size_t JobIndex, std::uint64_t SubKey,
 		FRHIComputePipelineHandle Handle);
-
-	[[nodiscard]] FRHIPipelineHandle FindFallbackPipeline(std::uint64_t SubKey) noexcept;
-	void                             StoreFallbackPipeline(std::uint64_t SubKey, FRHIPipelineHandle Handle);
 
 	[[nodiscard]] std::size_t GetGraphicsPipelineCount() const noexcept;
 	[[nodiscard]] std::size_t GetComputePipelineCount() const noexcept;
@@ -131,7 +130,6 @@ private:
 	std::unordered_map<FMaterialHash128, std::size_t, FHash128Hasher>         JobIndexByIdentity;
 	std::unordered_map<std::size_t, std::vector<FMaterialPipelineEntry>>      GraphicsPipelines;
 	std::unordered_map<std::size_t, std::vector<FMaterialComputePipelineEntry>> ComputePipelines;
-	std::vector<FMaterialPipelineEntry>                                       FallbackPipelines;
 
 	std::uint32_t CompileAttempts   = 0;
 	std::uint32_t PipelineCacheHits = 0;

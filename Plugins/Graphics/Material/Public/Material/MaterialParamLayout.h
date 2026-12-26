@@ -4,7 +4,7 @@
 /// @brief Frozen deterministic GPU parameter layout and dynamic-capacity unified `MaterialParamSSBO` ABI.
 ///
 /// Key invariants:
-///   - Single Set 0 SSBO binding (binding 12 by default) holds ALL material instances using an unbounded
+///   - A single storage buffer holds all material instances using an unbounded
 ///     `uint Words[]` std430 view, so resizing capacity at runtime NEVER requires recompiling shaders.
 ///   - Master parameter schemas are sorted by `(SpaceType, Name)` and packed tightly into `vec4` rows
 ///     with zero `vec3` holes; every offset is 32-bit (no 16-bit truncation).

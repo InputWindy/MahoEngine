@@ -196,8 +196,8 @@ struct FProbes
         for (const bool Fail : {false, true})
         {
             const auto Pso = R.CreateComputePipeline(Desc);
-            const auto Heap = R.CreateAliasingHeap(Req.SizeBytes, Req.MemoryTypeBits);
-            const auto ImageHeap = R.CreateAliasingHeap(TexReq.SizeBytes, TexReq.MemoryTypeBits);
+            const auto Heap = R.CreateAliasingHeap(Req);
+            const auto ImageHeap = R.CreateAliasingHeap(TexReq);
             const auto Buffer = R.CreateAliasedBuffer(Heap, 0, Placed);
             const auto Texture = R.CreateAliasedTexture(ImageHeap, 0, Image);
             REQUIRE(Pso.IsValid() && Buffer.IsValid() && Texture.IsValid());
@@ -468,6 +468,73 @@ struct FProbes
         return true;
     }
 
+    bool CheckTextureSupport(IRHI& R, FRHIAliasingHeapHandle Heap)
+    {
+        const auto Errors = R.GetValidationErrorCount();
+        const auto Before = Snapshot(R);
+        const auto Reject = [&](const FRHITextureDesc& D)
+        {
+            REQUIRE(!R.GetTextureMemoryRequirements(D).SizeBytes);
+            REQUIRE(!R.CreateTexture(D).IsValid());
+            REQUIRE(!R.CreateAliasedTexture(Heap, 0, D).IsValid());
+            return true;
+        };
+        FRHITextureDesc D{};
+        D.Dimension = ERHITextureDimension::Texture3D;
+        D.Depth = 4;
+        REQUIRE(Reject(D)); // No renderable volume slices.
+        D.Usage = ERHITextureUsage::Sampled;
+        D.Depth = UINT32_MAX;
+        REQUIRE(Reject(D));
+        D.Depth = 1;
+        D.Width = UINT32_MAX;
+        REQUIRE(Reject(D));
+        D.Dimension = ERHITextureDimension::TextureCube;
+        D.Height = UINT32_MAX;
+        REQUIRE(Reject(D));
+        D.Width = D.Height = 4;
+        D.ArrayLayers = 5;
+        REQUIRE(Reject(D));
+        D.Dimension = ERHITextureDimension::Texture2DArray;
+        D.ArrayLayers = UINT32_MAX;
+        REQUIRE(Reject(D));
+        D = {};
+        D.Format = ERHIFormat::BC1_UNorm;
+        REQUIRE(Reject(D));
+        D.Format = ERHIFormat::D32_SFloat;
+        D.Usage = ERHITextureUsage::Storage;
+        REQUIRE(Reject(D));
+        REQUIRE(Snapshot(R).LiveTextureCount == Before.LiveTextureCount);
+
+        const auto Check = [&](const FRHITextureDesc& Desc, bool Required)
+        {
+            const bool Supported = R.GetTextureMemoryRequirements(Desc).SizeBytes != 0;
+            const auto Texture = R.CreateTexture(Desc);
+            if (Texture.IsValid()) { R.DestroyTexture(Texture); }
+            REQUIRE(Supported == Texture.IsValid() && (Supported || !Required));
+            return true;
+        };
+        D = {};
+        D.Usage = ERHITextureUsage::Sampled;
+        D.Width = D.Height = 4;
+        D.Dimension = ERHITextureDimension::Texture3D;
+        D.Depth = 4;
+        REQUIRE(Check(D, true));
+        D.Depth = 1;
+        D.Dimension = ERHITextureDimension::TextureCube;
+        REQUIRE(Check(D, true));
+        D.ArrayLayers = 6;
+        REQUIRE(Check(D, true));
+        D.Dimension = ERHITextureDimension::Texture2DArray;
+        REQUIRE(Check(D, true));
+        D = {};
+        D.Format = ERHIFormat::R8G8B8A8_SRGB;
+        D.Usage = ERHITextureUsage::Sampled | ERHITextureUsage::Storage;
+        REQUIRE(Check(D, false)); // Combined usage support is device-dependent.
+        REQUIRE(R.GetValidationErrorCount() == Errors);
+        return true;
+    }
+
     bool CheckAliasing(IRHI& R)
     {
         REQUIRE(R.BeginFrameSlot(2));
@@ -482,17 +549,33 @@ struct FProbes
         if (ImplicitBuffer.IsValid()) { R.DestroyBuffer(ImplicitBuffer); }
         if (ImplicitTexture.IsValid()) { R.DestroyTexture(ImplicitTexture); }
         const auto Requirements = R.GetBufferMemoryRequirements(KBuffer);
-        REQUIRE(Requirements.SizeBytes && Requirements.MemoryTypeBits);
-        const auto Heap = R.CreateAliasingHeap(Requirements.SizeBytes, Requirements.MemoryTypeBits);
+        REQUIRE(Requirements.SizeBytes && Requirements.HeapClass != ERHIHeapClass::Standalone);
+        auto Invalid = Requirements;
+        Invalid.Alignment = 3;
+        REQUIRE(!R.CreateAliasingHeap(Invalid).IsValid());
+        Invalid = Requirements;
+        Invalid.HeapClass = ERHIHeapClass::Standalone;
+        REQUIRE(!R.CreateAliasingHeap(Invalid).IsValid());
+        auto Mapped = KBuffer;
+        Mapped.Memory = ERHIMemoryUsage::CpuToGpu;
+        REQUIRE(R.GetBufferMemoryRequirements(Mapped).HeapClass == ERHIHeapClass::Standalone);
+        const auto Heap = R.CreateAliasingHeap(Requirements);
         REQUIRE(Heap.IsValid());
         const auto Child = R.CreateAliasedBuffer(Heap, 0, KBuffer);
         REQUIRE(Child.IsValid());
         REQUIRE(!R.CreateAliasedBuffer(Heap, Requirements.SizeBytes, KBuffer).IsValid());
+        REQUIRE(!R.CreateAliasedBuffer(Heap, UINT64_MAX - Requirements.Alignment + 1, KBuffer).IsValid());
+        REQUIRE(!R.CreateAliasedBuffer(Heap, 0, Mapped).IsValid());
+        const auto TexReq = R.GetTextureMemoryRequirements({});
+        REQUIRE(TexReq.SizeBytes && TexReq.HeapClass != Requirements.HeapClass);
+        const auto ImageHeap = R.CreateAliasingHeap(TexReq);
+        REQUIRE(ImageHeap.IsValid() && !R.CreateAliasedBuffer(ImageHeap, 0, KBuffer).IsValid());
+        REQUIRE(CheckTextureSupport(R, ImageHeap));
+        R.DestroyAliasingHeap(ImageHeap);
         R.DestroyBuffer(Child);
         R.DestroyAliasingHeap(Heap);
-        REQUIRE(!R.GetAliasingHeapMemoryTypeMask(Heap));
         REQUIRE(!R.CreateAliasedBuffer(Heap, 0, KBuffer).IsValid());
-        const auto Reverse = R.CreateAliasingHeap(Requirements.SizeBytes, Requirements.MemoryTypeBits);
+        const auto Reverse = R.CreateAliasingHeap(Requirements);
         const auto Pinned = R.CreateAliasedBuffer(Reverse, 0, KBuffer);
         REQUIRE(Pinned.IsValid());
         R.DestroyAliasingHeap(Reverse);
@@ -519,21 +602,25 @@ struct FProbes
         auto Wrong = KBuffer;
         Wrong.Usage = ERHIBufferUsage::Storage;
         const auto NoTransfer = R.CreateBuffer(Wrong);
-        REQUIRE(NoTransfer.IsValid() && !R.UploadBuffer(GPU, Bytes, KBuffer.SizeBytes));
-        REQUIRE(!R.UploadBuffer(NoTransfer, Bytes) && !R.ReadbackBuffer(NoTransfer, Bytes));
+        REQUIRE(NoTransfer.IsValid() && !R.WriteHostBuffer(Mapped, Bytes, KBuffer.SizeBytes));
+        REQUIRE(R.WriteHostBuffer(Mapped, {}, KBuffer.SizeBytes));
+        REQUIRE(!R.WriteHostBuffer(Mapped, {}, UINT64_MAX));
+        REQUIRE(!R.WriteHostBuffer(NoTransfer, Bytes) && !R.ReadbackBuffer(NoTransfer, Bytes));
         R.DestroyBuffer(NoTransfer);
         REQUIRE(R.GetBlockingUploadCount() == Before);
         if (R.GetCapabilities().bBindless)
         {
             const auto Tex = R.CreateTexture(Desc);
             REQUIRE(Tex.IsValid());
-            for (std::uint32_t I = 0; I <= KMaxBindlessTextures; ++I)
+            const auto Limit = R.GetCapabilities().MaxBindlessTextures;
+            REQUIRE(Limit > 0 && Limit < KInvalidBindlessIndex);
+            for (std::uint32_t I = 0; I <= Limit; ++I)
             {
                 const auto Slot = R.RegisterBindlessTexture(Tex);
                 REQUIRE(Slot != KInvalidBindlessIndex);
                 R.UnregisterBindlessTexture(Slot);
             }
-            std::printf("idleBindless cycles=%u\n", KMaxBindlessTextures + 1);
+            std::printf("idleBindless cycles=%u\n", Limit + 1);
             const auto Index = R.RegisterBindlessTexture(Tex);
             REQUIRE(Index != KInvalidBindlessIndex);
             R.DestroyTexture(Tex);
@@ -541,14 +628,14 @@ struct FProbes
             R.UnregisterBindlessTexture(Index);
             REQUIRE(R.WaitIdle() && !Backlog(Snapshot(R)));
         }
-        for (unsigned I = 0; I < Samples; ++I) { REQUIRE(R.UploadBuffer(Mapped, Bytes)); }
+        for (unsigned I = 0; I < Samples; ++I) { REQUIRE(R.WriteHostBuffer(Mapped, Bytes)); }
         const auto AfterHost = R.GetBlockingUploadCount();
-        for (unsigned I = 0; I < Samples; ++I) { REQUIRE(R.UploadBuffer(GPU, Bytes)); }
+        for (unsigned I = 0; I < Samples; ++I) { REQUIRE(!R.WriteHostBuffer(GPU, Bytes)); }
         const auto AfterGPU = R.GetBlockingUploadCount();
         for (unsigned I = 0; I < Samples; ++I)
         {
             const auto Texture = R.CreateTexture(Desc);
-            REQUIRE(Texture.IsValid() && R.UploadTexture(Texture, Bytes));
+            REQUIRE(Texture.IsValid() && R.UploadTextureBlocking(Texture, Bytes));
             R.DestroyTexture(Texture);
         }
         const auto AfterTexture = R.GetBlockingUploadCount();
@@ -556,7 +643,7 @@ struct FProbes
             Samples, static_cast<unsigned long long>(AfterHost - Before),
             static_cast<unsigned long long>(AfterGPU - AfterHost),
             static_cast<unsigned long long>(AfterTexture - AfterGPU));
-        Expect(AfterHost == Before && AfterGPU - AfterHost == Samples &&
+        Expect(AfterHost == Before && AfterGPU == AfterHost &&
                AfterTexture - AfterGPU == Samples, "blocking-staging-counters");
         R.DestroyBuffer(Mapped);
         R.DestroyBuffer(GPU);
@@ -586,19 +673,115 @@ struct FProbes
         return true;
     }
 
+    bool CheckIntervals(IRHI& R)
+    {
+        REQUIRE(R.BeginFrameSlot(1));
+        auto* Scope = R.AcquireCommandList(1, 0);
+        const auto Target = R.CreateTexture({});
+        REQUIRE(Scope && Target.IsValid());
+        const std::array Colors{FRHIRenderingColorAttachment{Target, ERHILoadOp::Clear}};
+        Scope->Begin();
+        Scope->TransitionTexture(Target, ERHITextureState::Undefined, ERHITextureState::ColorAttachment);
+        Scope->BeginRendering({{1, 1}, Colors});
+        REQUIRE(Scope->GetRecordingError() == ERHIRecordingError::None);
+        Scope->End();
+        REQUIRE(!Scope->IsExecutable() && Scope->GetRecordingError() == ERHIRecordingError::InvalidState);
+        R.DestroyTexture(Target);
+        REQUIRE(R.BeginFrameSlot(1));
+        auto* Compute = R.AcquireAsyncComputeCommandList();
+        REQUIRE(Compute);
+        Compute->Begin();
+        Compute->SetViewport(0, 0, 1, 1);
+        Compute->End();
+        REQUIRE(!Compute->IsExecutable());
+        std::array<FRHIGpuInterval, 3> Results{};
+        REQUIRE(!R.ReadGpuIntervals(KSlots, Results));
+        if (R.GetMaxGpuIntervalsPerSlot() < 2) { return true; }
+        const auto Write = [](IRHICommandList& List, std::uint32_t Id)
+        {
+            List.WriteGpuTimestamp(Id, ERHITimestampPoint::Begin);
+            List.WriteGpuTimestamp(Id, ERHITimestampPoint::End);
+        };
+        auto* A = R.AcquireCommandList(1, 0);
+        auto* B = R.AcquireCommandList(1, 1);
+        REQUIRE(A && B);
+        A->Begin();
+        A->ResetGpuIntervals(2);
+        Write(*A, 0);
+        A->End();
+        B->Begin();
+        Write(*B, 1);
+        B->End();
+        std::array Handles{A->GetHandle(), B->GetHandle()};
+        REQUIRE(!SubmitGraphics(R, 1, {&Handles[0], 1}));
+        REQUIRE(!SubmitGraphics(R, 1, {&Handles[1], 1}));
+        REQUIRE(!SubmitGraphics(R, 1, std::array{Handles[1], Handles[0]}));
+        REQUIRE(A->IsExecutable() && B->IsExecutable());
+        REQUIRE(SubmitGraphics(R, 1, Handles) && R.BeginFrameSlot(1));
+        REQUIRE(R.ReadGpuIntervals(1, Results) == 2 && Results[0].bAvailable && Results[1].bAvailable);
+        REQUIRE(Results[0].Nanoseconds >= 0 && Results[1].Nanoseconds >= 0);
+        for (int Trial = 0; Trial < 5; ++Trial)
+        {
+            auto* Bad = R.AcquireCommandList(1, 0);
+            REQUIRE(Bad);
+            Bad->Begin();
+            Bad->ResetGpuIntervals(Trial == 0 ? UINT32_MAX : 1);
+            if (Trial == 1) { Bad->WriteGpuTimestamp(0, ERHITimestampPoint::Begin); }
+            if (Trial == 2) { Write(*Bad, UINT32_MAX); }
+            if (Trial == 3) { Bad->WriteGpuTimestamp(0, ERHITimestampPoint::End); }
+            if (Trial == 4) { Write(*Bad, 0); } // Discard a valid recording, too.
+            Bad->End();
+            REQUIRE(Bad->IsExecutable() == (Trial == 4));
+            REQUIRE(R.BeginFrameSlot(1) && !R.ReadGpuIntervals(1, Results));
+        }
+        std::printf("GPU intervals ordered=2 discard=5 stale=0\n");
+        return true;
+    }
+
+    bool CheckPoolLimits(IRHI& R)
+    {
+        REQUIRE(R.WaitIdle() && !R.GetValidationErrorCount());
+        R.ShutdownDevice();
+        FRHIInitDesc Init{};
+        Init.FramesInFlight = 16;
+        Init.ParallelWorkerSlots = 4096;
+        REQUIRE(R.Initialize(std::move(Init)));
+        const auto Start = FTimer::now();
+        for (unsigned I = 0; I < 128; ++I) { REQUIRE(R.BeginFrameSlot(I % 16)); }
+        const double EmptyMs = std::chrono::duration<double, std::milli>(FTimer::now() - Start).count();
+        REQUIRE(!R.BeginFrameSlot(16) && !R.AcquireCommandList(15, 4096));
+        auto* Graphics = R.AcquireCommandList(15, 4095);
+        auto* Compute = R.AcquireCommandList(15, 4095, ERHIQueueType::AsyncCompute);
+        REQUIRE(Graphics && (Compute != nullptr) == R.GetCapabilities().bSupportsAsyncComputeBatches);
+        if (Compute)
+        {
+            Compute->Begin();
+            Compute->End();
+            REQUIRE(Compute->IsExecutable() && Compute->GetHandle() != Graphics->GetHandle());
+        }
+        Graphics->Begin();
+        Graphics->End();
+        const auto Handle = Graphics->GetHandle();
+        REQUIRE(SubmitGraphics(R, 15, {&Handle, 1}) && R.BeginFrameSlot(15));
+        REQUIRE(!SubmitGraphics(R, 15, {&Handle, 1}));
+        std::printf("sparse slots=16 workers=4096 empty=128 empty_ms=%.3f\n", EmptyMs);
+        return R.WaitIdle() && !R.GetValidationErrorCount();
+    }
+
     bool CheckRestart(IRHI& R)
     {
-        REQUIRE(R.WaitIdle());
+        REQUIRE(R.WaitIdle() && !R.GetValidationErrorCount());
         R.ShutdownDevice();
         REQUIRE(Initialize(R));
         const auto Old = R.CreateBuffer(KBuffer);
         const auto Tex = R.CreateTexture({});
         REQUIRE(Old.IsValid() && Tex.IsValid());
         FHandles Previous{}, Current{};
+        const auto OldPlacement = R.GetBufferMemoryRequirements(KBuffer);
         REQUIRE(RecordForRestart(R, Previous));
         R.DestroyBuffer(Old);
         R.DestroyTexture(Tex);
-        REQUIRE(R.WaitIdle());
+        REQUIRE(R.WaitIdle() && !R.GetValidationErrorCount());
         R.ShutdownDevice();
         REQUIRE(Initialize(R));
         const auto Fresh = R.CreateBuffer(KBuffer);
@@ -608,6 +791,7 @@ struct FProbes
             Old.Index, Old.Generation, Fresh.Index, Fresh.Generation,
             Tex.Index, Tex.Generation, Tex2.Index, Tex2.Generation);
         Expect(Old != Fresh && Tex != Tex2, "device-restart-generations");
+        REQUIRE(!R.CreateAliasingHeap(OldPlacement).IsValid());
         REQUIRE(RecordForRestart(R, Current));
         REQUIRE(Previous[0] != Current[0] && Previous[1] != Current[1]);
         if (R.GetCapabilities().bSupportsAsyncComputeBatches) { REQUIRE(Previous[2] != Current[2]); }
@@ -645,10 +829,11 @@ class FRHILifetimeStress final : public FEngineBase
         const bool Ok = Test.CheckAdmission(R) && Test.CheckRecordedLifetime(R) &&
             Test.CheckLateSubmit(R) && Test.CheckBindings(R) && Test.CheckFrameRing(R) &&
             Test.CheckAliasing(R) && Test.CheckTransfers(R) && Test.CheckAsyncOnlyProgress(R) &&
-            Test.CheckAsyncPool(R) && Test.CheckDiscard(R) && Test.CheckFailedPool(R);
+            Test.CheckAsyncPool(R) && Test.CheckDiscard(R) && Test.CheckFailedPool(R) &&
+            Test.CheckIntervals(R);
         const auto Errors = R.GetValidationErrorCount();
         const auto Warnings = R.GetValidationWarningCount();
-        const bool Restarted = Ok && !Errors && Test.CheckRestart(R);
+        const bool Restarted = Ok && !Errors && Test.CheckRestart(R) && Test.CheckPoolLimits(R);
         std::printf("validationErrors=%llu validationWarnings=%llu failures=%d completed=%d\n",
             static_cast<unsigned long long>(Errors + (Restarted ? R.GetValidationErrorCount() : 0)),
             static_cast<unsigned long long>(Warnings + (Restarted ? R.GetValidationWarningCount() : 0)),

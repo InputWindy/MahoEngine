@@ -73,6 +73,7 @@ public:
     std::size_t LastSlot = 0;
     FRDGTextureHandle LastTarget{};
     bool bPublishStaleTarget = false;
+    bool bPublishImage = false;
 
     std::string_view GetName() const noexcept override { return "TestBgClear"; }
     std::int32_t     GetOrder() const noexcept override { return 10; }
@@ -94,18 +95,34 @@ public:
         LastSlot = Ctx.Slot;
         Ctx.Blackboard->SetTexture("SceneColor", bPublishStaleTarget ? LastTarget : Rt);
         LastTarget = Rt;
-        const FRHIExtent2D Ext = Ctx.Builder->GetTextureExtent(Rt);
-        (void)Ctx.Builder->AddPass("ClearSceneColor",
-            [Rt, Ext](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+        if (!Clear(*Ctx.Builder, "ClearSceneColor", Rt, 0.0f)) { Ctx.RequestAbort(); return; }
+        if (bPublishImage)
+        {
+            FRHITextureDesc Icon{};
+            Icon.Width = Icon.Height = 8;
+            Icon.Format = ERHIFormat::R8G8B8A8_UNorm;
+            Icon.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled;
+            Icon.DebugName = "ImageSource";
+            const auto Src = Ctx.Builder->CreateTransientTexture(Icon);
+            Ctx.Blackboard->SetTexture("CurrentIcon", Src);
+            if (!Clear(*Ctx.Builder, "ProduceImage", Src, 1.0f)) { Ctx.RequestAbort(); }
+        }
+    }
+
+    static bool Clear(IRDGBuilder& Graph, std::string_view Name, FRDGTextureHandle Rt, float Red)
+    {
+        const auto Ext = Graph.GetTextureExtent(Rt);
+        return Graph.AddPass(Name,
+            [Rt, Ext, Red](IRDGPassBuilder& Pass) -> FRDGExecuteFn
             {
-                (void)Pass.WriteTexture(Rt, ERHITextureState::ColorAttachment);
-                return [Rt, Ext](const FRDGPassContext& PassCtx)
+                if (!Pass.WriteTexture(Rt, ERHITextureState::ColorAttachment)) { return {}; }
+                return [Rt, Ext, Red](const FRDGPassContext& PassCtx)
                 {
                     FRHIRenderingColorAttachment Att{};
                     Att.Texture    = PassCtx.GetRHITexture(Rt);
                     Att.LoadOp     = ERHILoadOp::Clear;
                     Att.StoreOp    = ERHIStoreOp::Store;
-                    Att.ClearValue = { 0.0f, 0.0f, 0.0f, 1.0f };
+                    Att.ClearValue = { Red, 0.0f, 0.0f, 1.0f };
                     FRHIRenderingInfo Info{};
                     Info.RenderArea       = Ext;
                     Info.ColorAttachments = std::span(&Att, 1);
@@ -212,6 +229,21 @@ private:
         CHECK(Stats.GlyphQuadCount > 0u);
         CHECK(Stats.bAtlasUploaded && Stats.bPipelineReady);
         CHECK(UiFeatSvc->WantCaptureMouse());
+        FRDGGraphInspectSnapshot Snapshot{};
+        CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
+        CHECK(Snapshot.Passes.size() == 2 && Snapshot.Resources.size() == 5);
+        const auto& UiPass = Snapshot.Passes.back();
+        CHECK(UiPass.Name == "UI.Render");
+        CHECK(UiPass.Dependencies == std::vector<std::uint32_t>{0});
+        const std::vector<std::string> HudReads{
+            "SceneColor", "UIWhite1x1", "UIMsdfFontAtlas", "UIVertexBuffer", "UIIndexBuffer" };
+        CHECK(UiPass.ReadResources == HudReads);
+        CHECK(Snapshot.Stats.TransientBufferCount == 2);
+        for (const auto& Resource : Snapshot.Resources)
+        {
+            if (Resource.Name == "UIVertexBuffer" || Resource.Name == "UIIndexBuffer") CHECK(!Resource.bExternal);
+        }
+        CHECK(UiPass.WriteResources == std::vector<std::string>{"SceneColor"});
 
         std::vector<FUIEvent> Events;
         UiSvc->DrainEvents("TestHud", Events);
@@ -256,6 +288,9 @@ private:
         CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1u);
         CHECK(UiProvider->GetLastFrameStats().TotalIndexCount == 0u);
 
+        CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
+        CHECK(Snapshot.Passes.size() == 1 && Snapshot.Resources.size() == 1);
+
         // A stale published target is an error even when optional fallback is enabled.
         UiFeatSvc->SetRenderScope("Default");
         Background->bPublishStaleTarget = true;
@@ -275,6 +310,64 @@ private:
         Events.clear();
         UiSvc->DrainEvents("TestHud", Events);
         CHECK(Events.empty());
+        CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
+
+        // A transient image must keep its producer alive. This overlay uses no white or font texture.
+        constexpr FUITextureHandle ImageId{ 7, 1 };
+        FUIViewDesc Overlay{};
+        Overlay.Id = "Icons";
+        Overlay.RenderScope = "Icons";
+        Overlay.bOverlay = Overlay.bNoPadding = Overlay.bVisible = true;
+        Overlay.DefaultPosX = Overlay.DefaultPosY = 0.0f;
+        Overlay.DefaultWidth = Overlay.DefaultHeight = 64.0f;
+        CHECK(UiSvc->RegisterView(Overlay));
+        FUINode Image{};
+        Image.Type = EUIWidgetType::Image;
+        Image.Id = "icon";
+        Image.Texture = ImageId;
+        Image.Width = Image.Height = 64.0f;
+        Image.Anchor.MaxX = Image.Anchor.MaxY = 1.0f;
+        CHECK(UiSvc->UpdateViewTree("Icons", { Image }));
+        UiFeatSvc->SetRenderScope("Icons");
+        CHECK(!UiProvider->RegisterImageTexture({}, "CurrentIcon"));
+        CHECK(!UiProvider->RegisterImageTexture(ImageId, ""));
+        CHECK(UiProvider->RegisterImageTexture(ImageId, std::string("CurrentIcon")));
+        TaskSystem().Advance(6u);
+        CHECK(!Renderer.RenderFrame(TaskSystem())); // No publisher this frame.
+        Background->bPublishImage = true;
+        TaskSystem().Advance(7u);
+        CHECK(Renderer.RenderFrame(TaskSystem()));
+        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+        CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
+        CHECK(Snapshot.Passes.size() == 3 && Snapshot.Stats.ExecutedPassCount == 3);
+        CHECK(Snapshot.Resources.size() == 4 && Snapshot.Passes[1].Name == "ProduceImage");
+        const std::vector<std::string> ImageReads{ "SceneColor", "ImageSource", "UIVertexBuffer", "UIIndexBuffer" };
+        const std::vector<std::uint32_t> ImageDeps{ 0, 1 };
+        CHECK(Snapshot.Passes.back().ReadResources == ImageReads);
+        CHECK(Snapshot.Passes.back().Dependencies == ImageDeps);
+        const auto ImageOutput = Renderer.GetRDG()->GetRenderTargetTexture("SceneColor", Background->LastSlot);
+        CHECK(Renderer.GetRHI()->ReadbackTexture(ImageOutput, W, H, Pixels, ERHITextureState::ColorAttachment));
+        const auto IconPixel = (32u * W + 32u) * 4u;
+        CHECK(Pixels[IconPixel] == std::byte{255} && Pixels[IconPixel + 1] == std::byte{}
+            && Pixels[IconPixel + 2] == std::byte{});
+
+        CHECK(UiProvider->RegisterImageTexture(ImageId, "SceneColor"));
+        TaskSystem().Advance(8u);
+        CHECK(!Renderer.RenderFrame(TaskSystem())); // Render target and sampled input alias.
+        UiProvider->UnregisterImageTexture(ImageId);
+        TaskSystem().Advance(9u);
+        CHECK(!Renderer.RenderFrame(TaskSystem()));
+        CHECK(UiSvc->UnregisterView("Icons"));
+        Background->bPublishImage = false;
+        UiFeatSvc->SetRenderScope("Default");
+        for (std::uint64_t Frame = 10; Frame < 16; ++Frame)
+        {
+            // Rebuild both slot-local atlases while previous frames are still in flight.
+            if (Frame == 12) CHECK(UiFeatSvc->SetFontFallbackFaces(UiFeatSvc->GetFontFallbackFaces()));
+            TaskSystem().Advance(Frame);
+            CHECK(Renderer.RenderFrame(TaskSystem()));
+        }
+        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
         CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
 
         // Strict reverse teardown.

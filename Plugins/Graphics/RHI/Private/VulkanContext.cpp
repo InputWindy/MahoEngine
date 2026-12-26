@@ -1258,7 +1258,7 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 
 	if (!CreatePipelineCache())
 	{
-		MAHO_LOG_WARN("RHI", "no persistent VkPipelineCache on this device; PSO hit statistics are off");
+		MAHO_LOG_WARN("RHI", "no persistent VkPipelineCache on this device");
 	}
 	if (!CreateAllocator())
 	{

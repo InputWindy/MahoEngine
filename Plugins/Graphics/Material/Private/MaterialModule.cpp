@@ -64,6 +64,28 @@ inline constexpr std::size_t KInvalidJobIndex = std::numeric_limits<std::size_t>
 	return ".glsl";
 }
 
+// Material recipes retain their existing disk layout. Resolve the legacy single
+// target and optional master blend once at the material/RHI boundary.
+void ApplyColorTargets(FRHIGraphicsPipelineDesc& Desc, const FMaterialPipelineTargetDesc& Target,
+	const FMaterialAsset& Master) noexcept
+{
+	Desc.ColorAttachmentCount = Target.ColorAttachmentCount;
+	Desc.ColorFormats = Target.ColorFormats;
+	if (Desc.ColorAttachmentCount == 0 && Target.ColorFormat != ERHIFormat::Unknown)
+	{
+		Desc.ColorAttachmentCount = 1;
+		Desc.ColorFormats[0] = Target.ColorFormat;
+	}
+	if (Target.bUsePerAttachmentBlend)
+	{
+		Desc.ColorBlendModes = Target.ColorBlendModes;
+	}
+	else
+	{
+		Desc.ColorBlendModes.fill(Target.bOverrideBlend ? Target.BlendMode : ToRHIBlendMode(Master.BlendMode));
+	}
+}
+
 [[nodiscard]] std::uint64_t HashTargetAndMasterSubKey(
 	const FMaterialAsset& Master,
 	const FMaterialPipelineTargetDesc& Target,
@@ -92,14 +114,14 @@ inline constexpr std::size_t KInvalidJobIndex = std::numeric_limits<std::size_t>
 		Mix(S.Reference);
 	};
 
-	Mix(static_cast<std::uint64_t>(Target.ColorFormat));
-	Mix(Target.ColorAttachmentCount);
-	for (std::uint32_t I = 0; I < Target.ColorAttachmentCount && I < KMaxRHIColorAttachments; ++I)
+	FRHIGraphicsPipelineDesc Colors{};
+	ApplyColorTargets(Colors, Target, Master);
+	Mix(Colors.ColorAttachmentCount);
+	for (std::uint32_t I = 0; I < Colors.ColorAttachmentCount && I < KMaxRHIColorAttachments; ++I)
 	{
-		Mix(static_cast<std::uint64_t>(Target.ColorFormats[I]));
-		Mix(static_cast<std::uint64_t>(Target.ColorBlendModes[I]));
+		Mix(static_cast<std::uint64_t>(Colors.ColorFormats[I]));
+		Mix(static_cast<std::uint64_t>(Colors.ColorBlendModes[I]));
 	}
-	Mix(Target.bUsePerAttachmentBlend ? 1u : 0u);
 	Mix(static_cast<std::uint64_t>(Target.DepthFormat));
 	Mix(Target.bOverrideDepth ? 1u : 0u);
 	Mix((Target.bOverrideDepth ? Target.bDepthTest : Master.bDepthTest) ? 1u : 0u);
@@ -114,12 +136,8 @@ inline constexpr std::size_t KInvalidJobIndex = std::numeric_limits<std::size_t>
 	const ERHICullMode EffectiveCull = Target.bOverrideCull
 		? Target.CullMode
 		: (Master.bTwoSided ? ERHICullMode::None : static_cast<ERHICullMode>(Master.CullMode));
-	const ERHIBlendModeType EffectiveBlend = Target.bOverrideBlend
-		? Target.BlendMode
-		: ToRHIBlendMode(Master.BlendMode);
 	Mix(static_cast<std::uint64_t>(EffectiveCull));
 	Mix(static_cast<std::uint64_t>(Target.FrontFace));
-	Mix(static_cast<std::uint64_t>(EffectiveBlend));
 	Mix(static_cast<std::uint64_t>(Target.Topology));
 	Mix(static_cast<std::uint64_t>(Target.PolygonMode));
 	Mix(Target.bDepthClamp ? 1u : 0u);
@@ -402,6 +420,11 @@ public:
 		// optional dependency, so reverse-order module teardown can never deadlock).
 		auto  InitRhi = AcquireLiveRhi();
 		IRHI* RhiPtr  = InitRhi ? &*InitRhi : nullptr;
+		if (RhiPtr && RhiPtr->GetCapabilities().ShaderFormat != ERHIShaderFormat::SpirV)
+		{
+			MAHO_LOG_ERROR("Material", "The GLSL material compiler requires an RHI accepting SPIR-V");
+			return false;
+		}
 		bGpuReady            = (RhiPtr != nullptr);
 		bBindless            = bGpuReady && RhiPtr->GetCapabilities().bBindless;
 		ShaderCapabilityMask = 0u;
@@ -1533,6 +1556,7 @@ public:
 		std::string_view PassName,
 		const FMaterialPipelineTargetDesc& TargetDesc) override
 	{
+		if (TargetDesc.ColorAttachmentCount > KMaxRHIColorAttachments) return {};
 		const std::lock_guard Lock(Mutex);
 		auto                  RhiLeaseLocal = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
 		IRHI*                 RhiPtr        = RhiLeaseLocal ? &*RhiLeaseLocal : nullptr;
@@ -1612,7 +1636,7 @@ public:
 			FRHIPipelineHandle Created = RhiPtr->CreateGraphicsPipeline(Desc);
 			if (Created.IsValid())
 			{
-				ShaderMap.StoreGraphicsPipeline(CandidateIdx, SubKey, Created);
+				ShaderMap.StoreGraphicsPipeline(CandidateIdx, SubKey, Created, DeferredDestroy, *RhiPtr);
 			}
 			return Created;
 		};
@@ -1634,7 +1658,7 @@ public:
 		}
 
 		// 3. First-time compile / async PSO build fallback PSO (checkerboard / template-supplied fallback).
-		return GetOrCreateFallbackGraphicsPipelineLocked(*RhiPtr, *Master, VF, Model, Pass,
+		return GetOrCreateFallbackGraphicsPipelineLocked(*RhiPtr, JobIdx, *Master, VF, Model, Pass,
 			TargetDesc, Bindings, VertexLayout, SubKey);
 	}
 
@@ -2854,7 +2878,7 @@ private:
 	}
 
 	FRHIPipelineHandle GetOrCreateFallbackGraphicsPipelineLocked(
-		IRHI& Rhi,
+		IRHI& Rhi, std::size_t JobIndex,
 		const FMaterialRecord& Master,
 		const IMaterialVertexFactory& VF,
 		const IMaterialShadingModel& Model,
@@ -2864,7 +2888,10 @@ private:
 		const FVertexInputLayout& VertexLayout,
 		std::uint64_t SubKey)
 	{
-		if (FRHIPipelineHandle Cached = ShaderMap.FindFallbackPipeline(SubKey); Cached.IsValid())
+		const auto* Job = ShaderMap.FindJob(JobIndex);
+		if (!Job || std::find(Job->RequiredStages.begin(), Job->RequiredStages.end(), EShaderStageType::Vertex)
+			== Job->RequiredStages.end()) return {};
+		if (auto Cached = ShaderMap.FindGraphicsPipeline(JobIndex, SubKey, true); Cached.IsValid())
 		{
 			return Cached;
 		}
@@ -2874,13 +2901,12 @@ private:
 			return {};
 		}
 
-		const auto DefaultSw = CollectMasterDefaultStaticSwitches(Master.Asset);
 		std::string VertSrc;
 		std::string FragSrc;
 
 		FMaterialEmitContext VertCtx{};
 		BuildMaterialEmitContext(Master.Asset, Master.Analysis, Master.Layout,
-			VF, Model, Bindings, DefaultSw, bBindless, EShaderStageType::Vertex, VertCtx);
+			VF, Model, Bindings, Job->StaticSwitches, bBindless, EShaderStageType::Vertex, VertCtx);
 		if (!Pass.EmitFallbackStageGlsl(EShaderStageType::Vertex, VertCtx, VertSrc))
 		{
 			VertSrc = "#version 460\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
@@ -2888,9 +2914,10 @@ private:
 
 		FMaterialEmitContext FragCtx{};
 		BuildMaterialEmitContext(Master.Asset, Master.Analysis, Master.Layout,
-			VF, Model, Bindings, DefaultSw, bBindless, EShaderStageType::Fragment, FragCtx);
-		const std::uint32_t RtCount = TargetDesc.ColorAttachmentCount > 0 ? TargetDesc.ColorAttachmentCount : 1u;
-		if (!Pass.EmitFallbackStageGlsl(EShaderStageType::Fragment, FragCtx, FragSrc))
+			VF, Model, Bindings, Job->StaticSwitches, bBindless, EShaderStageType::Fragment, FragCtx);
+		const std::uint32_t RtCount = TargetDesc.ColorAttachmentCount > 0
+			? TargetDesc.ColorAttachmentCount : (TargetDesc.ColorFormat == ERHIFormat::Unknown ? 0u : 1u);
+		if (RtCount > 0 && !Pass.EmitFallbackStageGlsl(EShaderStageType::Fragment, FragCtx, FragSrc))
 		{
 			FragSrc = "#version 460\n";
 			for (std::uint32_t I = 0; I < RtCount; ++I)
@@ -2908,61 +2935,22 @@ private:
 			FragSrc += "}\n";
 		}
 
-		std::vector<std::uint32_t> VertSpirv;
-		std::vector<std::uint32_t> FragSpirv;
-		if (!LocalCompiler->CompileGlslStageToSpirv(VertSrc, EShaderStageType::Vertex, "Material.Fallback.vert", VertSpirv))
+		FMaterialShaderJob FallbackJob{};
+		FallbackJob.DebugName = "Material.Fallback";
+		if (!LocalCompiler->CompileGlslStageToSpirv(VertSrc, EShaderStageType::Vertex,
+			"Material.Fallback.vert", FallbackJob.VertexSpirv)
+			|| (RtCount > 0 && !LocalCompiler->CompileGlslStageToSpirv(FragSrc, EShaderStageType::Fragment,
+				"Material.Fallback.frag", FallbackJob.FragmentSpirv)))
 		{
 			return {};
 		}
-		const bool bNeedsFrag = (TargetDesc.ColorAttachmentCount > 0 || TargetDesc.ColorFormat != ERHIFormat::Unknown);
-		if (bNeedsFrag && !LocalCompiler->CompileGlslStageToSpirv(FragSrc, EShaderStageType::Fragment, "Material.Fallback.frag", FragSpirv))
-		{
-			return {};
-		}
 
-		FRHIGraphicsPipelineDesc Desc{};
-		Desc.VertexShader               = FRHIShaderBytecode::FromSpirV(VertSpirv);
-		Desc.FragmentShader             = FragSpirv.empty() ? FRHIShaderBytecode{} : FRHIShaderBytecode::FromSpirV(FragSpirv);
-		Desc.VertexBindings             = VertexLayout.Bindings;
-		Desc.VertexAttributes           = VertexLayout.Attributes;
-		Desc.ColorFormat                = TargetDesc.ColorFormat;
-		Desc.ColorFormats               = TargetDesc.ColorFormats;
-		Desc.ColorAttachmentCount       = TargetDesc.ColorAttachmentCount;
-		Desc.ColorBlendModes            = TargetDesc.ColorBlendModes;
-		Desc.bUsePerAttachmentBlend     = TargetDesc.bUsePerAttachmentBlend;
-		Desc.DepthFormat                = TargetDesc.DepthFormat;
-		Desc.PushConstantBytes          = TargetDesc.PushConstantBytes != 0 ? TargetDesc.PushConstantBytes : Bindings.PushConstantBytes;
-		Desc.UniformBindingCount        = TargetDesc.UniformBindingCount != 0 ? TargetDesc.UniformBindingCount : Bindings.UniformBindingCount;
-		Desc.SampledTextureBindingCount = TargetDesc.SampledTextureBindingCount != 0 ? TargetDesc.SampledTextureBindingCount : Bindings.SampledTextureBindingCount;
-		Desc.StorageBufferBindingCount  = TargetDesc.StorageBufferBindingCount != 0 ? TargetDesc.StorageBufferBindingCount : Bindings.StorageBufferBindingCount;
-		Desc.StorageImageBindingCount   = TargetDesc.StorageImageBindingCount != 0 ? TargetDesc.StorageImageBindingCount : Bindings.StorageImageBindingCount;
-		Desc.BlendMode                  = TargetDesc.bOverrideBlend ? TargetDesc.BlendMode : ToRHIBlendMode(Master.Asset.BlendMode);
-		Desc.bAlphaBlend                = (Desc.BlendMode != ERHIBlendModeType::Opaque);
-		Desc.bDepthTest                 = TargetDesc.bOverrideDepth ? TargetDesc.bDepthTest : Master.Asset.bDepthTest;
-		Desc.bDepthWrite                = TargetDesc.bOverrideDepth
-			? TargetDesc.bDepthWrite
-			: (Master.Asset.bDepthWrite && !Master.Asset.IsTranslucent());
-		Desc.DepthCompareOp             = TargetDesc.DepthCompareOp;
-		Desc.bStencilTest               = TargetDesc.bStencilTest;
-		Desc.StencilFront               = TargetDesc.StencilFront;
-		Desc.StencilBack                = TargetDesc.StencilBack;
-		Desc.Topology                   = TargetDesc.Topology;
-		Desc.PolygonMode                = TargetDesc.PolygonMode;
-		Desc.CullMode                   = TargetDesc.bOverrideCull
-			? TargetDesc.CullMode
-			: (Master.Asset.bTwoSided ? ERHICullMode::None : static_cast<ERHICullMode>(Master.Asset.CullMode));
-		Desc.FrontFace                  = TargetDesc.FrontFace;
-		Desc.bDepthClamp                = TargetDesc.bDepthClamp;
-		Desc.SampleCount                = TargetDesc.SampleCount;
-		Desc.bUseBindlessSet1           = bBindless;
-		Desc.DebugName                  = "Material.Fallback";
-
-		Pass.CustomizeGraphicsPipelineDesc(Master.Asset, TargetDesc, Desc);
-
+		const auto Desc = BuildGraphicsPipelineDesc(
+			Master, Pass, TargetDesc, Bindings, VertexLayout, FallbackJob, bBindless);
 		FRHIPipelineHandle Fallback = Rhi.CreateGraphicsPipeline(Desc);
 		if (Fallback.IsValid())
 		{
-			ShaderMap.StoreFallbackPipeline(SubKey, Fallback);
+			ShaderMap.StoreGraphicsPipeline(JobIndex, SubKey, Fallback, DeferredDestroy, Rhi, true);
 		}
 		return Fallback;
 	}
@@ -2983,19 +2971,13 @@ private:
 		Desc.FragmentShader             = Job.FragmentSpirv.empty() ? FRHIShaderBytecode{} : FRHIShaderBytecode::FromSpirV(Job.FragmentSpirv);
 		Desc.VertexBindings             = VertexLayout.Bindings;
 		Desc.VertexAttributes           = VertexLayout.Attributes;
-		Desc.ColorFormat                = TargetDesc.ColorFormat;
-		Desc.ColorFormats               = TargetDesc.ColorFormats;
-		Desc.ColorAttachmentCount       = TargetDesc.ColorAttachmentCount;
-		Desc.ColorBlendModes            = TargetDesc.ColorBlendModes;
-		Desc.bUsePerAttachmentBlend     = TargetDesc.bUsePerAttachmentBlend;
+		ApplyColorTargets(Desc, TargetDesc, Master.Asset);
 		Desc.DepthFormat                = TargetDesc.DepthFormat;
 		Desc.PushConstantBytes          = TargetDesc.PushConstantBytes != 0 ? TargetDesc.PushConstantBytes : Bindings.PushConstantBytes;
 		Desc.UniformBindingCount        = TargetDesc.UniformBindingCount != 0 ? TargetDesc.UniformBindingCount : Bindings.UniformBindingCount;
 		Desc.SampledTextureBindingCount = TargetDesc.SampledTextureBindingCount != 0 ? TargetDesc.SampledTextureBindingCount : Bindings.SampledTextureBindingCount;
 		Desc.StorageBufferBindingCount  = TargetDesc.StorageBufferBindingCount != 0 ? TargetDesc.StorageBufferBindingCount : Bindings.StorageBufferBindingCount;
 		Desc.StorageImageBindingCount   = TargetDesc.StorageImageBindingCount != 0 ? TargetDesc.StorageImageBindingCount : Bindings.StorageImageBindingCount;
-		Desc.BlendMode                  = TargetDesc.bOverrideBlend ? TargetDesc.BlendMode : ToRHIBlendMode(Master.Asset.BlendMode);
-		Desc.bAlphaBlend                = (Desc.BlendMode != ERHIBlendModeType::Opaque);
 		Desc.bDepthTest                 = TargetDesc.bOverrideDepth ? TargetDesc.bDepthTest : Master.Asset.bDepthTest;
 		Desc.bDepthWrite                = TargetDesc.bOverrideDepth
 			? TargetDesc.bDepthWrite
@@ -3015,7 +2997,7 @@ private:
 		Desc.DepthBiasConstant          = TargetDesc.DepthBiasConstant;
 		Desc.DepthBiasSlope             = TargetDesc.DepthBiasSlope;
 		Desc.SampleCount                = TargetDesc.SampleCount;
-		Desc.bUseBindlessSet1           = bUseBindless;
+		Desc.bUseBindless               = bUseBindless;
 		Desc.DebugName                  = Job.DebugName;
 
 		Pass.CustomizeGraphicsPipelineDesc(Master.Asset, TargetDesc, Desc);
@@ -3034,7 +3016,7 @@ private:
 		Desc.SampledTextureBindingCount = Bindings.SampledTextureBindingCount;
 		Desc.StorageBufferBindingCount  = Bindings.StorageBufferBindingCount;
 		Desc.StorageImageBindingCount   = Bindings.StorageImageBindingCount;
-		Desc.bUseBindlessSet1           = bUseBindless;
+		Desc.bUseBindless               = bUseBindless;
 		Desc.DebugName                  = Job.DebugName;
 		return Desc;
 	}
@@ -3360,28 +3342,24 @@ private:
 		}
 
 		bool bStored = false;
-		if (bValid)
+		if (bValid && RhiPtr != nullptr)
 		{
 			const bool bAlreadyCached = Res.bCompute
 				? ShaderMap.HasComputePipeline(Res.JobIndex, Res.SubKey)
 				: ShaderMap.HasGraphicsPipeline(Res.JobIndex, Res.SubKey);
 			if (bAlreadyCached)
 			{
-				if (RhiPtr != nullptr)
-				{
-					const std::uint64_t Epoch = RhiPtr->GetCurrentFrameEpoch();
-					if (Res.bCompute) DeferredDestroy.EnqueueComputePipeline(Res.ComputeHandle, Epoch, *RhiPtr);
-					else              DeferredDestroy.EnqueuePipeline(Res.GraphicsHandle, Epoch, *RhiPtr);
-				}
-				bStored = true;
+				const std::uint64_t Epoch = RhiPtr->GetCurrentFrameEpoch();
+				if (Res.bCompute) DeferredDestroy.EnqueueComputePipeline(Res.ComputeHandle, Epoch, *RhiPtr);
+				else              DeferredDestroy.EnqueuePipeline(Res.GraphicsHandle, Epoch, *RhiPtr);
 			}
 			else
 			{
 				if (Res.bCompute) ShaderMap.StoreComputePipeline(Res.JobIndex, Res.SubKey, Res.ComputeHandle);
-				else              ShaderMap.StoreGraphicsPipeline(Res.JobIndex, Res.SubKey, Res.GraphicsHandle);
+				else ShaderMap.StoreGraphicsPipeline(Res.JobIndex, Res.SubKey, Res.GraphicsHandle, DeferredDestroy, *RhiPtr);
 				++AsyncPsoBuildsCount;
-				bStored = true;
 			}
+			bStored = true;
 		}
 
 		// Settle any Prewarm entries waiting on this `(JobIndex, SubKey, bCompute)`.

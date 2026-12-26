@@ -1645,9 +1645,10 @@ private:
 			<< ",\"deferredDestroyQuarantine\":" << ResStats.DeferredDestroyQuarantine
 			<< ",\"bindlessOccupied\":" << ResStats.BindlessOccupiedCount << "}"
 			<< ",\"pipelineCache\":{\"valid\":" << (PsoCache.bCacheValid ? "true" : "false")
-			<< ",\"cacheBytes\":" << PsoCache.CacheBytes
-			<< ",\"cachedPipelines\":" << PsoCache.CachedPipelineCount
-			<< ",\"cacheHits\":" << PsoCache.CacheHitCount << "}"
+			<< ",\"lastSavedBytes\":" << PsoCache.LastSavedBytes
+			<< ",\"lastLoadedBytes\":" << PsoCache.LastLoadedBytes
+			<< ",\"rejectedLoads\":" << PsoCache.RejectedLoadCount
+			<< ",\"createdPipelines\":" << PsoCache.CreatedPipelineCount << "}"
 			<< ",\"recentValidationMessages\":[";
 		for (std::size_t I = 0; I < ValMsgs.size(); ++I)
 		{
@@ -1680,7 +1681,6 @@ private:
 			<< ",\"lastSubmitSucceeded\":" << (Rdg->LastSubmitSucceeded() ? "true" : "false")
 			<< ",\"cachedGraphicsPsos\":" << Rdg->GetCachedPipelineCount()
 			<< ",\"cachedComputePsos\":" << Rdg->GetCachedComputePipelineCount()
-			<< ",\"liveMeshes\":" << Rdg->GetLiveMeshGeometryCount()
 			<< ",\"compileStats\":{\"declaredPasses\":" << Stats.DeclaredPassCount
 			<< ",\"executedPasses\":" << Stats.ExecutedPassCount
 			<< ",\"culledPasses\":" << Stats.CulledPassCount

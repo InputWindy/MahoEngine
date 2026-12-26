@@ -9,7 +9,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <span>
 #include <string_view>
 #include <vector>
 
@@ -105,6 +104,8 @@ struct FVertexStreamElement
 	std::uint32_t        Offset        = 0;
 };
 
+/// Non-owning view. The caller supplies the buffers and controls their lifetime,
+/// including any work referencing them after command recording.
 struct FMeshGeometry
 {
 	static constexpr std::size_t KMaxStreams  = 8;
@@ -141,28 +142,12 @@ struct FMeshGeometry
 	[[nodiscard]] const FVertexStream* FindStream(EVertexAttributeType Type) const noexcept
 	{
 		const FVertexStreamElement* Element = FindElement(Type);
-		if (Element == nullptr || Element->StreamIndex >= StreamCount)
+		if (Element == nullptr || Element->StreamIndex >= StreamCount || Element->StreamIndex >= KMaxStreams)
 		{
 			return nullptr;
 		}
 		return &Streams[Element->StreamIndex];
 	}
-};
-
-struct FVertexStreamUploadDesc
-{
-	std::span<const std::byte> Data;
-	std::uint32_t              Stride       = 0;
-	bool                       bPerInstance = false;
-};
-
-struct FMeshGeometryUploadDesc
-{
-	std::span<const FVertexStreamUploadDesc> Streams;
-	std::span<const FVertexStreamElement>    Elements;
-	std::span<const std::uint32_t>           Indices;
-	std::uint32_t                            VertexCount = 0;
-	std::string_view                         DebugName;
 };
 
 enum class EVertexFactoryPassType : std::uint8_t
