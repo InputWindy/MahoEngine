@@ -1981,8 +1981,28 @@ void FVulkanCommandListManager::SetTimestampHighWater(
 	}
 }
 
+VkCommandBuffer FCommandListSubmission::Reserve(FVulkanCommandList& List) noexcept
+{
+	if (!List.IsExecutable() || List.CommandBuffer == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+	List.bConsumed = true;
+	List.NextReserved = Head;
+	Head = &List;
+	return List.CommandBuffer;
+}
+
+FCommandListSubmission::~FCommandListSubmission() noexcept
+{
+	while (Head)
+	{
+		auto* List = Head;
+		Head = List->NextReserved;
+		List->NextReserved = nullptr;
+		List->bConsumed = bCommitted;
+	}
+}
+
 bool FVulkanCommandListManager::Resolve(FRHICommandListHandle Handle, std::size_t Slot,
-	VkCommandBuffer& OutCommandBuffer) const
+	VkCommandBuffer& OutCommandBuffer, FCommandListSubmission& Submission) const
 {
 	OutCommandBuffer = VK_NULL_HANDLE;
 	if (Context == nullptr || Slot >= FramesInFlight || Handle.Generation == 0)
@@ -2008,7 +2028,7 @@ bool FVulkanCommandListManager::Resolve(FRHICommandListHandle Handle, std::size_
 		return false;
 	}
 
-	OutCommandBuffer = Bucket.Lists[LocalIndex]->GetNativeCommandBuffer();
+	OutCommandBuffer = Submission.Reserve(*Bucket.Lists[LocalIndex]);
 	return OutCommandBuffer != VK_NULL_HANDLE;
 }
 
@@ -2241,7 +2261,7 @@ void FVulkanCommandListManager::ResetAsyncPool()
 }
 
 bool FVulkanCommandListManager::ResolveAsync(FRHICommandListHandle Handle,
-	VkCommandBuffer& OutCommandBuffer, std::size_t ExpectedSlot) const
+	VkCommandBuffer& OutCommandBuffer, FCommandListSubmission& Submission, std::size_t ExpectedSlot) const
 {
 	OutCommandBuffer = VK_NULL_HANDLE;
 	if (Context == nullptr || Handle.Generation == 0)
@@ -2260,7 +2280,7 @@ bool FVulkanCommandListManager::ResolveAsync(FRHICommandListHandle Handle,
 		{
 			return false;
 		}
-		OutCommandBuffer = AsyncBucket.Lists[LocalIndex]->GetNativeCommandBuffer();
+		OutCommandBuffer = Submission.Reserve(*AsyncBucket.Lists[LocalIndex]);
 		return OutCommandBuffer != VK_NULL_HANDLE;
 	}
 
@@ -2278,7 +2298,7 @@ bool FVulkanCommandListManager::ResolveAsync(FRHICommandListHandle Handle,
 		{
 			return false;
 		}
-		OutCommandBuffer = Bucket.Lists[LocalIndex]->GetNativeCommandBuffer();
+		OutCommandBuffer = Submission.Reserve(*Bucket.Lists[LocalIndex]);
 		return OutCommandBuffer != VK_NULL_HANDLE;
 	}
 

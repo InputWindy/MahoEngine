@@ -66,11 +66,7 @@ public:
 	[[nodiscard]] ERHIRecordingError GetRecordingError() const noexcept override { return RecordingError; }
 	[[nodiscard]] bool IsExecutable() const noexcept override
 	{
-		return bEnded && RecordingError == ERHIRecordingError::None;
-	}
-	[[nodiscard]] VkCommandBuffer GetNativeCommandBuffer() const noexcept
-	{
-		return IsExecutable() ? CommandBuffer : VK_NULL_HANDLE;
+		return bEnded && !bConsumed && RecordingError == ERHIRecordingError::None;
 	}
 
 	/// @brief Re-stamps the handle with the CURRENT slot generation.
@@ -80,6 +76,7 @@ public:
 	void RefreshGeneration(std::uint32_t Generation) noexcept
 	{
 		Handle.Generation = Generation;
+		bConsumed = false;
 		RecordingError = ERHIRecordingError::None;
 		bEnded = bRecording = bRendering = bHasBoundPipeline = bIndexBound = false;
 	}
@@ -230,6 +227,9 @@ private:
 	VkCommandBuffer       CommandBuffer     = VK_NULL_HANDLE;
 	FRHICommandListHandle Handle{};
 	ERHIRecordingError    RecordingError    = ERHIRecordingError::None;
+	friend class FCommandListSubmission;
+	FVulkanCommandList*    NextReserved      = nullptr;
+	bool                  bConsumed         = false;
 	bool                  bEnded            = false;
 	bool                  bIndexBound       = false;
 	bool                  bRecording        = false;
@@ -246,6 +246,25 @@ private:
 	std::array<FPendingStorageBuffer, KMaxStorageBufferBindings>   PendingStorageBuffers{};
 	std::array<FPendingStorageImage, KMaxStorageImageBindings>     PendingStorageImages{};
 	bool                                                          bDescriptorsDirty = false;
+};
+
+/// Server-thread preflight for one submission, shared by all its queue batches.
+/// The lists themselves hold the temporary links. No per-submit allocation or quadratic scan.
+/// Preflight failures (including allocation exceptions) undo every reservation.
+class FCommandListSubmission final
+{
+public:
+	FCommandListSubmission() = default;
+	FCommandListSubmission(const FCommandListSubmission&) = delete;
+	FCommandListSubmission& operator=(const FCommandListSubmission&) = delete;
+	~FCommandListSubmission() noexcept;
+
+	[[nodiscard]] VkCommandBuffer Reserve(FVulkanCommandList& List) noexcept;
+	void Commit() noexcept { bCommitted = true; }
+
+private:
+	FVulkanCommandList* Head = nullptr;
+	bool bCommitted = false;
 };
 
 class FVulkanCommandListManager
@@ -280,7 +299,7 @@ public:
 
 	/// @brief Resolves a value handle back to its `VkCommandBuffer` (O(1), generation checked).
 	[[nodiscard]] bool Resolve(FRHICommandListHandle Handle, std::size_t Slot,
-		VkCommandBuffer& OutCommandBuffer) const;
+		VkCommandBuffer& OutCommandBuffer, FCommandListSubmission& Submission) const;
 
 	// ── Dedicated async-compute recording bucket (Wave 2C / W2C.3) ─────────────────────────
 	//
@@ -307,7 +326,8 @@ public:
 	/// @brief Resolves an async handle (either per-slot async or standalone `0xFF` sentinel) to its
 	///        command buffer.
 	[[nodiscard]] bool ResolveAsync(FRHICommandListHandle Handle,
-		VkCommandBuffer& OutCommandBuffer, std::size_t ExpectedSlot = SIZE_MAX) const;
+		VkCommandBuffer& OutCommandBuffer, FCommandListSubmission& Submission,
+		std::size_t ExpectedSlot = SIZE_MAX) const;
 
 	[[nodiscard]] VkCommandPool GetAsyncCommandPool() const noexcept
 	{
