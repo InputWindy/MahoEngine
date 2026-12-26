@@ -23,7 +23,12 @@
 #include <RenderFramework/RenderFramework.h>
 #include <Runtime/EngineBase.h>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <memory>
+#include <semaphore>
+#include <stdexcept>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +49,7 @@ struct FProjectRenderPacket
     float ClearR = 0.0f;
     float ClearG = 0.0f;
     float ClearB = 0.0f;
+    std::uint64_t Frame = 0;
 };
 
 struct FColorStateComp
@@ -198,20 +204,26 @@ public:
             return;
         }
         const FProjectRenderPacket* Pkt = static_cast<const FProjectRenderPacket*>(Ctx.UserFrameData);
-        const FRHIClearColor Clear = (Pkt != nullptr)
-            ? FRHIClearColor{ Pkt->ClearR, Pkt->ClearG, Pkt->ClearB, 1.0f }
-            : FRHIClearColor{ 0.0f, 0.0f, 0.0f, 1.0f };
+        static constexpr FProjectRenderPacket Default{};
+        if (!Pkt) Pkt = &Default;
+        auto KeepAlive = std::make_shared<int>(0);
+        LastCallback = KeepAlive;
 
         const FRDGTextureHandle OutRT = Ctx.Builder->ImportRenderTarget("ToonOutRT", ERHITextureState::Undefined);
         Ctx.Blackboard->SetTexture("ToonOutRT", OutRT);
 
         const FRHIExtent2D RenderArea = Ctx.TargetExtent;
         (void)Ctx.Builder->AddPass("ToonClearPass",
-            [OutRT, Clear, RenderArea](IRDGPassBuilder& PB) -> FRDGExecuteFn
+            [this, OutRT, Pkt, RenderArea, KeepAlive](IRDGPassBuilder& PB) -> FRDGExecuteFn
             {
                 (void)PB.WriteTexture(OutRT, ERHITextureState::ColorAttachment);
-                return [OutRT, Clear, RenderArea](const FRDGPassContext& Exec)
+                const auto Packet = PB.ReadCpu(*Pkt);
+                return [this, OutRT, Packet, RenderArea, KeepAlive, Fail = bFailRecording](const FRDGPassContext& Exec)
                 {
+                    if (Fail) throw std::runtime_error("intentional recording failure");
+                    if (Packet->Frame && Packet->Frame != Exec.FrameNumber) ++StalePackets;
+                    ++Consumed;
+                    const FRHIClearColor Clear{ Packet->ClearR, Packet->ClearG, Packet->ClearB, 1.0f };
                     FRHIRenderingColorAttachment Att{};
                     Att.Texture    = Exec.GetRHITexture(OutRT);
                     Att.LoadOp     = ERHILoadOp::Clear;
@@ -234,6 +246,7 @@ public:
         {
             (void)Ctx.RDG->DestroyRenderTarget("ToonOutRT");
         }
+        bReleasedBeforeDetach = LastCallback.expired();
         bMaterialAliveOnDetach = (Ctx.Material != nullptr && Ctx.Material->IsInitialized());
         Log.push_back("Detach:PacketClear");
     }
@@ -241,6 +254,11 @@ public:
     bool          bMaterialWasAlive      = false;
     bool          bMaterialAliveOnDetach = false;
     bool          bForceAbort            = false;
+    bool          bFailRecording         = false;
+    bool          bReleasedBeforeDetach  = false;
+    std::weak_ptr<int> LastCallback;
+    std::atomic<unsigned> StalePackets{0};
+    std::atomic<unsigned> Consumed{0};
     std::uint32_t ResizeCount            = 0;
     std::uint32_t RecordCount            = 0;
 
@@ -257,15 +275,32 @@ public:
 
     void OnTick(const FGameplayTickContext& Ctx) override
     {
+        if (!Ctx.Tasks) return;
         auto* OutPkt = static_cast<FProjectRenderPacket*>(Ctx.UserFrameData);
         if (OutPkt == nullptr) { return; }
         Ctx.Registry->Query().ForEach([&](const FColorStateComp& C)
         {
-            OutPkt->ClearR = C.R;
-            OutPkt->ClearG = C.G;
-            OutPkt->ClearB = C.B;
+            // Only the driver touches the ECS. Workers receive immutable copies.
+            const FProjectRenderPacket Snapshot{ C.R, C.G, C.B, Ctx.Tasks->Frame() };
+            Producer = Ctx.Tasks->AddTask("Gameplay.Extract",
+                [OutPkt, Snapshot, Gate = FirstProducerGate](FTaskBuilder& B)
+                {
+                    const auto Out = B.Write(*OutPkt);
+                    return [Out, Snapshot, Gate]() mutable
+                    {
+                        if (Gate && !Gate->try_acquire_for(std::chrono::seconds(5)))
+                        {
+                            Out->Frame = UINT64_MAX;
+                            return;
+                        }
+                        *Out = Snapshot;
+                    };
+                });
         });
     }
+
+    FTaskHandle Producer{};
+    std::binary_semaphore* FirstProducerGate = nullptr;
 };
 
 bool TestPureCapabilityNegotiation()
@@ -345,9 +380,10 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
     //    with an optional incompatible feature (skipped) + external FPacketClearFeature.
     std::vector<std::string> RenderLog;
     FPacketClearFeature ClearFeat(RenderLog);
+    FOptionalIncompatibleFeature Optional;
+    auto* OptSkip = &Optional;
     TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
-    auto* OptSkip = Renderer.AddFeature<FOptionalIncompatibleFeature>();
-    CHECK(OptSkip != nullptr);
+    CHECK(Renderer.AttachExternalFeature(OptSkip));
     CHECK(Renderer.AttachExternalFeature(&ClearFeat));
 
     FRenderFrameworkDesc RenderDesc{};
@@ -597,9 +633,10 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
         bool          bSawInlineBlackboard = false;
     };
 
+    FOptionalPostFxFeature Optional;
+    auto* PostFx = &Optional;
     TRenderFrameworkWithPolicy<FProjectTargetPolicy> PolicyRenderer;
-    auto* PostFx = PolicyRenderer.AddFeature<FOptionalPostFxFeature>();
-    CHECK(PostFx != nullptr);
+    CHECK(PolicyRenderer.AttachExternalFeature(PostFx));
 
     FRenderFrameworkDesc Desc{};
     Desc.DebugName     = "MacroPolicyRenderer";
@@ -664,6 +701,106 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     return true;
 }
 
+bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
+{
+    constexpr unsigned Count = 96;
+    std::vector<FProjectRenderPacket> Packets(Tasks.FramesInFlight());
+    CHECK(Packets.size() >= 2);
+    std::binary_semaphore Gate{0};
+    std::vector<std::string> Log;
+    FPacketClearFeature Clear(Log);
+    TGameplayFramework<ESpaceDimType::Space2D, EGameType::Generic> Gameplay;
+    auto* Extract = Gameplay.AddFeature<FGameplayExtractFeature>();
+    CHECK(Extract && Gameplay.Initialize({ "AsyncPackets" }));
+    const auto Palette = Gameplay.GetRegistry().CreateEntity(FColorStateComp{ 0, .75f, .50f });
+    CHECK(Palette.IsValid());
+    struct FDrainOnExit
+    {
+        FTaskSystem& Tasks;
+        ~FDrainOnExit() { Tasks.Wait(); } // Includes producers orphaned by a failed setup.
+    } Drain{ Tasks };
+    TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
+    CHECK(Renderer.AttachExternalFeature(&Clear));
+    FRenderFrameworkDesc Desc{};
+    Desc.InitialExtent = { 32u, 32u };
+    Desc.FramesInFlight = Packets.size();
+    CHECK(Renderer.Initialize(Pool, std::move(Desc)));
+    CHECK(Renderer.GetRDG()->GetFramesInFlight() == Packets.size());
+
+    std::uint64_t Frame = 22;
+    auto Schedule = [&]() -> bool
+    {
+        const auto Adv = Tasks.Advance(++Frame);
+        auto& Packet = Packets[Adv.Slot];
+        Packet.Frame = UINT64_MAX; // Any early read sees poison, including the very first frame.
+        auto* Color = Gameplay.GetRegistry().GetComponent<FColorStateComp>(Palette);
+        CHECK(Color);
+        Color->R = static_cast<float>(Frame % 256) / 255.f;
+        FGameplayFrameParams Gp{};
+        Gp.FrameNumber = Frame;
+        Gp.DeltaTime = 1.0 / 60.0;
+        Gp.Tasks = &Tasks;
+        Gp.UserFrameData = &Packet;
+        Gp.bWaitTasksAtFrameEnd = false;
+        Gameplay.Tick(Gp);
+        CHECK(Extract->Producer.IsValid());
+        FRenderFrameParams Rp{};
+        Rp.UserFrameData = &Packet;
+        return Renderer.RenderFrame(Tasks, Adv, Rp);
+    };
+
+    // Explicitly hold the first producer through the next frame's declaration.
+    Extract->FirstProducerGate = &Gate;
+    CHECK(Schedule());
+    Extract->FirstProducerGate = nullptr;
+    CHECK(Schedule());
+    CHECK(!Renderer.GetRDG()->LastSubmitSucceeded());
+    Gate.release();
+    CHECK(Renderer.WaitForSubmissions());
+
+    const auto Start = std::chrono::steady_clock::now();
+    for (unsigned I = 0; I < Count; ++I) CHECK(Schedule());
+    CHECK(Renderer.WaitForSubmissions());
+    CHECK(Renderer.GetRDG()->LastSubmitSucceeded());
+    CHECK(Clear.Consumed == Count + 2 && Clear.StalePackets == 0);
+    Renderer.GetRHI()->WaitIdle();
+    const auto Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start);
+    std::printf("Async packets: %u frames, %zu slots, %.3f ms including final GPU drain\n",
+                Count, Packets.size(), Ms.count());
+    for (std::size_t Slot = 0; Slot < Packets.size(); ++Slot)
+    {
+        const auto Tex = Renderer.GetRDG()->GetRenderTargetTexture("ToonOutRT", Slot);
+        std::uint32_t W = 0, H = 0;
+        std::vector<std::byte> Pixels;
+        CHECK(Renderer.GetRHI()->ReadbackTexture(Tex, W, H, Pixels, ERHITextureState::ColorAttachment));
+        CHECK(W == 32 && H == 32 && Pixels.size() >= 4);
+        CHECK(std::abs(std::to_integer<int>(Pixels[0]) - static_cast<int>(Packets[Slot].Frame % 256)) <= 1);
+    }
+
+    // Report an old failure once even after enough successful frames to reuse its slot.
+    Clear.bFailRecording = true;
+    CHECK(Schedule());
+    Clear.bFailRecording = false;
+    for (std::size_t I = 0; I < Packets.size(); ++I) CHECK(Schedule());
+    CHECK(!Renderer.WaitForSubmissions());
+    CHECK(!Renderer.GetLastError().empty());
+    CHECK(Renderer.GetRDG()->LastSubmitSucceeded());
+    CHECK(Renderer.WaitForSubmissions());
+
+    // No explicit join here. The framework must retire recordings before releasing feature storage.
+    CHECK(Schedule());
+    CHECK(Renderer.DetachExternalFeature(&Clear));
+    CHECK(Clear.bReleasedBeforeDetach);
+    CHECK(Clear.StalePackets == 0);
+    CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0);
+    CHECK(Renderer.AttachExternalFeature(&Clear));
+    Clear.bReleasedBeforeDetach = false;
+    CHECK(Schedule());
+    Renderer.Shutdown();
+    CHECK(Clear.bReleasedBeforeDetach && Renderer.GetLastError().empty());
+    return true;
+}
+
 class FRenderFrameworkTestApp final : public Maho::FEngineBase
 {
 protected:
@@ -674,6 +811,7 @@ protected:
         if (!TestSymmetricGameplayAndRenderFrameworks(TaskSystem(), WorkerPool())) { return 1; }
         if (!TestBuiltinPresetsHeadlessBringup(TaskSystem(), WorkerPool())) { return 1; }
         if (!TestMacroAssembledPolicyAndRuntimeDeviceTiers(TaskSystem(), WorkerPool())) { return 1; }
+        if (!TestAsyncPackets(TaskSystem(), WorkerPool())) { return 1; }
         std::printf("MahoRenderFrameworkTests: ALL PASSED\n");
         return 0;
     }

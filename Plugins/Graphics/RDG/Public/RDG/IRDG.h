@@ -503,6 +503,8 @@ public:
 		OutTargets.clear();
 	}
 	[[nodiscard]] virtual FTaskHandle     GetLastSubmitTaskHandle() const noexcept = 0;
+	/// @brief Result of the most recently opened frame only. Wait its submit
+	/// task first. An older asynchronous completion cannot change this result.
 	[[nodiscard]] virtual bool        LastSubmitSucceeded() const noexcept = 0;
 	[[nodiscard]] virtual bool        IsInitialized() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetFramesInFlight() const noexcept = 0;
@@ -511,6 +513,11 @@ public:
 	[[nodiscard]] virtual std::size_t GetTransientTextureReuseCount() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetTransientBufferCreateCount() const noexcept = 0;
 	[[nodiscard]] virtual std::size_t GetTransientBufferReuseCount() const noexcept = 0;
+	/// @brief Driver-thread barrier for submitted CPU recording/submission jobs,
+	/// not a GPU idle wait. Returns false if any async submission failed since
+	/// the previous drain, including slots already recycled. Do not call from
+	/// inside a pass. The task system must outlive the drain or shutdown.
+	[[nodiscard]] virtual bool        WaitForSubmissions() noexcept = 0;
 };
 
 inline bool FRDGFrame::Submit() noexcept

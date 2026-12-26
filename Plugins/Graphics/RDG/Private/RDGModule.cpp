@@ -467,7 +467,12 @@ public:
 		}
 	}
 	[[nodiscard]] FTaskHandle      GetLastSubmitTaskHandle() const noexcept override { return LastSubmitTaskHandle; }
-	[[nodiscard]] bool         LastSubmitSucceeded() const noexcept override { return bLastSubmitSucceeded.load(std::memory_order_acquire); }
+	[[nodiscard]] bool LastSubmitSucceeded() const noexcept override
+	{
+		const auto Slot = LastSubmitSlot.load(std::memory_order_acquire);
+		return Slot < KMaxRenderSlots && SlotInFlightTasks[Slot].Succeeded.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] bool WaitForSubmissions() noexcept override;
 	[[nodiscard]] bool         IsInitialized() const noexcept override { return bInitialized; }
 	[[nodiscard]] std::size_t  GetFramesInFlight() const noexcept override { return FrameSlotCount; }
 	[[nodiscard]] FRHIExtent2D GetSwapchainExtent() const noexcept override { return FrameExtent; }
@@ -502,9 +507,10 @@ private:
 	{
 		FTaskSystem* System = nullptr;
 		FTaskHandle  Handle{};
+		std::atomic<bool> Succeeded{ false };
 	};
 
-	void WaitAllInFlightSlotTasks() noexcept;
+	void RetireSubmission(FSlotInFlightTask& Task) noexcept;
 	void DrainAndCloseOpenFrame() noexcept;
 	[[nodiscard]] FRHIExtent2D ResolveSwapchainExtent();
 	[[nodiscard]] std::vector<FRDGNamedTarget> SnapshotNamedTargets(std::size_t Slot) const;
@@ -555,7 +561,9 @@ private:
 	std::array<FSlotInFlightTask, KMaxRenderSlots>   SlotInFlightTasks{};
 	FTaskHandle                                      LastSubmitTaskHandle{};
 	std::atomic<std::uint32_t>                       PendingAsyncTaskCount{ 0 };
-	std::atomic<bool>                                bLastSubmitSucceeded{ false };
+	std::atomic<std::size_t>                         LastSubmitSlot{ KMaxRenderSlots };
+	FSlotInFlightTask*                               SubmitTail = nullptr;
+	bool                                             bRetiredFailure = false;
 	std::atomic<bool>                                bStopping{ false };
 	bool                                             bInitialized = false;
 };
@@ -630,22 +638,20 @@ bool FRDGModule::Initialize(const FWorkerPool& InPool, std::size_t InFramesInFli
 	return true;
 }
 
-void FRDGModule::WaitAllInFlightSlotTasks() noexcept
+void FRDGModule::RetireSubmission(FSlotInFlightTask& Task) noexcept
 {
-	for (FSlotInFlightTask& SlotTask : SlotInFlightTasks)
-	{
-		if (SlotTask.System != nullptr && SlotTask.Handle.IsValid())
-		{
-			try
-			{
-				SlotTask.System->Wait(SlotTask.Handle);
-			}
-			catch (...)
-			{
-			}
-		}
-		SlotTask = FSlotInFlightTask{};
-	}
+	if (Task.System == nullptr) return;
+	Task.System->Wait(Task.Handle);
+	bRetiredFailure |= !Task.Succeeded.load(std::memory_order_acquire);
+	if (SubmitTail == &Task) SubmitTail = nullptr;
+	Task.System = nullptr;
+	Task.Handle = {};
+}
+
+bool FRDGModule::WaitForSubmissions() noexcept
+{
+	for (auto& Task : SlotInFlightTasks) RetireSubmission(Task);
+	return !std::exchange(bRetiredFailure, false);
 }
 
 void FRDGModule::Shutdown()
@@ -663,7 +669,11 @@ void FRDGModule::Shutdown()
 
 	// Ensure every submitted recording/timing/submit task across all ring slots has finished
 	// before tearing down pipelines, render targets, meshes, or `Builder` slot states.
-	WaitAllInFlightSlotTasks();
+	if (!WaitForSubmissions())
+	{
+		MAHO_LOG_ERROR("RDG", "asynchronous frame failure during shutdown");
+	}
+	if (RHILease) RHILease->WaitIdle();
 
 	ReleasePipelineCache();
 	ReleaseNamedTargets();
@@ -704,11 +714,11 @@ void FRDGModule::Shutdown()
 	}
 	Builder.Shutdown();
 	LastSubmitTaskHandle = {};
-	bLastSubmitSucceeded.store(false, std::memory_order_release);
+	LastSubmitSlot.store(KMaxRenderSlots, std::memory_order_release);
+	for (auto& Task : SlotInFlightTasks) Task.Succeeded.store(false, std::memory_order_release);
 
 	if (RHILease)
 	{
-		RHILease->WaitIdle();
 		RHILease.Reset();
 	}
 
@@ -1469,7 +1479,7 @@ FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 		return {};
 	}
 
-	bLastSubmitSucceeded.store(false, std::memory_order_release);
+	LastSubmitSlot.store(KMaxRenderSlots, std::memory_order_release);
 	LastSubmitTaskHandle = KInvalidTaskHandle;
 
 	const std::size_t Slot = Adv.Slot % FrameSlotCount;
@@ -1477,11 +1487,15 @@ FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 	// Guarantee the previous round on this ring slot has finished its CPU submit/timing tasks
 	// before `Builder.BeginFrame` mutates `Slots[Slot]` (even if `System.FramesInFlight()` differs
 	// from `FrameSlotCount` or the caller alternated `FTaskSystem` instances).
-	if (SlotInFlightTasks[Slot].System != nullptr && SlotInFlightTasks[Slot].Handle.IsValid())
+	if (SubmitTail && SubmitTail->System != &System)
 	{
-		SlotInFlightTasks[Slot].System->Wait(SlotInFlightTasks[Slot].Handle);
-		SlotInFlightTasks[Slot] = FSlotInFlightTask{};
+		// Task handles are local to a graph. Join instead of forwarding
+		// dependencies when the driving graph changes.
+		for (auto& Task : SlotInFlightTasks) RetireSubmission(Task);
 	}
+	RetireSubmission(SlotInFlightTasks[Slot]);
+	// An aborted or failed frame never submitted its timestamp queries.
+	const bool bHasGpuResults = SlotInFlightTasks[Slot].Succeeded.exchange(false, std::memory_order_acq_rel);
 
 	FrameNumber = Adv.Frame;
 	FrameExtent = ResolveSwapchainExtent();
@@ -1500,6 +1514,7 @@ FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 				} };
 		});
 
+	if (!Admission.IsValid()) return {};
 	std::vector<FRDGNamedTarget> NamedTargets = SnapshotNamedTargets(Slot);
 
 	OpenFrame.bOpen          = true;
@@ -1516,7 +1531,7 @@ FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 	FrameDesc.ResolveNamedTarget  = &FRDGModule::ResolveNamedTargetCallback;
 
 	Builder.BeginFrame(System, Slot, FrameDesc, Admission, Adv.Frame);
-	OpenFrame.TimingReadback = AddTimingReadbackTask(System, Slot, Admission);
+	OpenFrame.TimingReadback = bHasGpuResults ? AddTimingReadbackTask(System, Slot, Admission) : KInvalidTaskHandle;
 
 	return MakeFrame(this, &Builder);
 }
@@ -1575,18 +1590,19 @@ bool FRDGModule::SubmitOpenFrame() noexcept
 		const std::size_t Slot           = OpenFrame.Slot;
 		const FTaskHandle TimingReadback = OpenFrame.TimingReadback;
 		FTaskHandle       SubmitHandle   = KInvalidTaskHandle;
-		const bool        bCompiled      = Builder.CompileAndDispatch(System, TimingReadback,
-			&bLastSubmitSucceeded, &PendingAsyncTaskCount, SubmitHandle);
+		auto& SlotTask = SlotInFlightTasks[Slot];
+		const bool bCompiled = Builder.CompileAndDispatch(System, TimingReadback,
+			SubmitTail ? SubmitTail->Handle : KInvalidTaskHandle, &SlotTask.Succeeded, &PendingAsyncTaskCount, SubmitHandle);
 		if (!bCompiled || !SubmitHandle.IsValid() || Builder.HasBuildError())
 		{
 			DrainAndCloseOpenFrame();
 			return false;
 		}
 		LastSubmitTaskHandle = SubmitHandle;
-		if (Slot < SlotInFlightTasks.size())
-		{
-			SlotInFlightTasks[Slot] = FSlotInFlightTask{ &System, SubmitHandle };
-		}
+		SlotTask.System = &System;
+		SlotTask.Handle = SubmitHandle;
+		SubmitTail = &SlotTask;
+		LastSubmitSlot.store(Slot, std::memory_order_release);
 		Builder.EndFrame();
 		OpenFrame = FOpenFrameState{};
 		return true;

@@ -426,12 +426,21 @@ void FRDGBuilder::BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFr
 
 void FRDGBuilder::EndFrame()
 {
+	// Live callbacks are owned by their recording jobs. Release culled
+	// captures and claim binders now, before a feature can be detached.
+	Slots[ActiveSlot].Passes.clear();
 	Slots[ActiveSlot].bActive = false;
 }
 
 void FRDGBuilder::DiscardOpenFrame()
 {
 	FRDGSlotState& State = Slots[ActiveSlot];
+	// CPU-claim binding or another late compile step can fail after some
+	// recording jobs have been published. They still refer to this slot.
+	for (const auto Handle : State.ExecutedTaskHandles)
+	{
+		if (Handle.IsValid()) TaskSystem->Wait(Handle);
+	}
 	if (State.DirectSwapchainTarget.IsValid() && RHI != nullptr)
 	{
 		RHI->ReleaseSwapchainTexture(ActiveSlot);
@@ -1538,7 +1547,7 @@ void FRDGBuilder::DeriveBarriersAndBatches(FRDGSlotState& State,
 
 // ── Phase 2 compilation & parallel worker dispatch ─────────────────────────────────────────
 
-bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback,
+bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
 	std::atomic<bool>* SubmitSucceededFlag, std::atomic<std::uint32_t>* PendingAsyncCounter,
 	FTaskHandle& OutSubmitTaskHandle)
 {
@@ -1804,7 +1813,18 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 						{
 							FRDGPassContext Context{ *CommandList, Extent, Slot, Frame,
 								&FRDGBuilder::ResolveTexture, StatePtr, &FRDGBuilder::ResolveBuffer };
-							ExecuteFn(Context);
+							try
+							{
+								ExecuteFn(Context);
+							}
+							catch (...)
+							{
+								// A rejected pass must not leave this worker's command
+								// list open when its ring slot is recycled.
+								StatePtr->bRecordFailed.store(true, std::memory_order_release);
+								CommandList->End();
+								return;
+							}
 						}
 
 						if (bTimestamped)
@@ -1822,6 +1842,7 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 					} };
 			});
 
+		if (!TaskHandle.IsValid()) return false;
 		State.ExecutedTaskHandles[ExecIdx] = TaskHandle;
 	}
 
@@ -1836,12 +1857,15 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 
 	FScopedAsyncTaskCounter SubmitCounter(PendingAsyncCounter);
 	OutSubmitTaskHandle = System.AddTask("RDG.SubmitFrame",
-		[Rhi, Slot, StatePtr, PresentSrcTexture, Admission, TimingReadback, SubmitSucceededFlag,
+		[Rhi, Slot, StatePtr, PresentSrcTexture, Admission, TimingReadback, PreviousSubmit, SubmitSucceededFlag,
 			SubmitCounter = std::move(SubmitCounter),
 			AllRecordTasks = std::move(AllRecordTasks),
 			CompiledBatchesCopy = std::move(CompiledBatchesCopy)](FTaskBuilder& TaskBuilder) mutable
 		{
 			TaskBuilder.DependsOn(Admission);
+			// Keep frame submission order even if later CPU recording finishes
+			// first. Recording and simulation can still run concurrently.
+			if (PreviousSubmit.IsValid()) TaskBuilder.DependsOn(PreviousSubmit);
 			if (TimingReadback.IsValid())
 			{
 				TaskBuilder.DependsOn(TimingReadback);
@@ -1859,11 +1883,17 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 					SubmitCounter = std::move(SubmitCounter),
 					CompiledBatchesCopy = std::move(CompiledBatchesCopy)]()
 				{
-				if (StatePtr->bRecordFailed.load(std::memory_order_acquire))
+				// TaskGraph reports thrown jobs and still runs successors. An
+				// unwritten handle must abort the entire frame, never submit a
+				// subset of passes with incomplete resource transitions.
+				if (StatePtr->bRecordFailed.load(std::memory_order_acquire)
+					|| std::any_of(StatePtr->ExecutedCommandHandles.begin(), StatePtr->ExecutedCommandHandles.end(),
+						[](FRHICommandListHandle H) { return !H.IsValid(); }))
 				{
 					MAHO_LOG_ERROR("RDG",
 						"aborting SubmitGraphBatches on slot {}: command list acquisition or recording failed",
 						Slot);
+					if (StatePtr->DirectSwapchainTarget.IsValid()) Rhi->ReleaseSwapchainTexture(Slot);
 					if (SubmitSucceededFlag != nullptr)
 					{
 						SubmitSucceededFlag->store(false, std::memory_order_release);
