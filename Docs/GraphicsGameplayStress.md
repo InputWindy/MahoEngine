@@ -18,9 +18,9 @@
 ### 调用方需要改动
 
 - 所有实现和消费者需要一起重新编译。公共虚表、句柄代次、批次结构和 Inspect 能力字段均有变化。没有旧接口转发层。
-- 初始化 RHI 时确定 `FramesInFlight`，随后 `RDG.Initialize(Pool)`。独立使用时构造 `FRDGBuilder Graph(RDG)`。项目需要 CPU 依赖时，先推进一次 Tasks，再用 `FRDGBuilder Graph(RDG, Tasks)` 逐图构建。显式 `GraphicsOnly` 对初始标记和 setup 内的 `SetFlags` 都生效。
-- 通过 `Graph.GetSlot()` 获取实际渲染槽。写入映射资源遇到 `SlotBusy` 时，等 `Graph.WaitForSlot()` 成功后重试。失败时中止本图。
-- `Graph.Execute()` 表示图已编译并安排提交。用 `WaitForSubmissions()` 汇总多图提交结果，按需另查呈现与设备完成。
+- 初始化 RHI 时确定 `FramesInFlight`，随后调用 `RDG.Initialize(Pool)`。并行构建多份 `FRDGBuilder Graph(RDG)`，驱动线程传入已经推进的任务系统执行，见 [RDG 指南](../Plugins/Graphics/RDG/README.md)。
+- `Graph.GetSlot()` 返回逻辑渲染槽。写入槽专属持久资源时通过 `Graph.OnSlotReady(...)` 登记回调。
+- `Graph.Execute(Tasks)` 返回单图提交任务。用 `WaitForSubmissions()` 汇总多图提交结果，按需另查呈现与设备完成。
 - 直接使用 RHI 时，在 `BeginFrameSlot` 成功后调用 `AcquireCommandList(Slot, Worker, Queue)`。唯一帧提交入口为 `SubmitBatches(Slot, Batches)`。默认离屏，空帧传空数组。最后一个图形批次的 `Present` 可指定 `Direct` 和所借图像，或 `Blit` 和准备好的拷贝源。用 `ReleaseSwapchainTexture` 放弃取图，不补交空白画面。
 - 独立计算使用无槽的 `AcquireAsyncComputeCommandList()`，未提交时可 `DiscardAsyncComputeCommandList(Handle)`。它与帧内跨队列能力互相独立。设备只支持一条可用队列时，显式帧内异步请求应被拒绝。
 - Inspect 输出 `asyncCompute`、`lazyAllocation` 代表可用操作或资源条件。GPU 是否采用分块渲染不能由厂商名称或这两个字段推出。

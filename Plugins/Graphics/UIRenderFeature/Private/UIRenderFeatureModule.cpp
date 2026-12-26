@@ -453,15 +453,9 @@ public:
             return;
         }
 
-        // Admission may recreate the swapchain. Use its current metadata to lay out
-        // UI, but defer acquiring an image until the entire draw is ready.
-        if (!bTargetHasPriorContent && !Ctx.Builder.WaitForSlot())
-        {
-            Ctx.RequestAbort();
-            return;
-        }
+        // Layout uses this declaration's metadata. RDG acquires and validates the image at execution.
         const auto TargetExtent = bTargetHasPriorContent
-            ? Ctx.Builder.GetTextureExtent(TargetHandle) : Ctx.RHI->GetSwapchainExtent();
+            ? Ctx.Builder.GetTextureExtent(TargetHandle) : Ctx.Builder.GetSwapchainExtent();
         const auto TargetFormat = bTargetHasPriorContent
             ? Ctx.Builder.GetTextureFormat(TargetHandle) : Ctx.Builder.GetSwapchainFormat();
         if (!TargetExtent.Width || !TargetExtent.Height || TargetFormat == Maho::ERHIFormat::Unknown)
@@ -759,14 +753,6 @@ public:
                     }
                     return;
                 }
-                if (Ctx.Builder.GetTextureExtent(TargetHandle) != TargetExtent
-                    || Ctx.Builder.GetTextureFormat(TargetHandle) != TargetFormat)
-                {
-                    // A resize between layout and acquire invalidates this draw. RDG
-                    // releases the acquired image when the framework aborts the frame.
-                    Ctx.RequestAbort();
-                    return;
-                }
             }
 
             const auto PassVb = Ctx.Builder.CreateTransientBuffer(VbDesc, std::as_bytes(std::span(Vertices)));
@@ -793,7 +779,7 @@ public:
                 {
                     if (!Atlas.IsValid())
                     {
-                        if (Pair.bAtlasDirty && (!Ctx.Builder.WaitForSlot() || !UploadAtlasTextureLocked(Ctx.RHI, Pair)))
+                        if (!PrepareAtlasLocked(Ctx.Builder, Ctx.RHI, Slot))
                         {
                             Ctx.RequestAbort();
                             return;
@@ -872,7 +858,7 @@ public:
             }
 
             FrameStats.bPipelineReady   = true;
-            FrameStats.bAtlasUploaded   = Atlas.IsValid();
+            FrameStats.bAtlasUploaded   = Atlas.IsValid() && Pair.UploadedRevision == AtlasRevision;
             FrameStats.TotalVertexCount = static_cast<std::uint32_t>(Vertices.size());
             FrameStats.TotalIndexCount  = static_cast<std::uint32_t>(Indices.size());
             LastStats                   = FrameStats;
@@ -908,12 +894,12 @@ private:
     {
         Maho::FRHITextureHandle AtlasTexture{};
         Maho::FRHITextureDesc AtlasDesc{};
-        bool bAtlasDirty = true;
+        std::uint64_t UploadedRevision = 0;
     };
 
     void InvalidateAtlasesLocked()
     {
-        for (auto& Slot : FrameSlots) { Slot.bAtlasDirty = true; }
+        ++AtlasRevision;
     }
 
     bool RebuildCpuAtlasLocked()
@@ -926,8 +912,10 @@ private:
         return FontAtlas.Build(AtlasCfg, FontFaces);
     }
 
-    bool UploadAtlasTextureLocked(Maho::IRHI* RHI, FSlotResources& Slot)
+    bool PrepareAtlasLocked(Maho::FRDGBuilder& Graph, Maho::IRHI* RHI, std::size_t SlotIndex)
     {
+        auto& Slot = FrameSlots[SlotIndex];
+        if (Slot.UploadedRevision == AtlasRevision) { return Slot.AtlasTexture.IsValid(); }
         if (RHI == nullptr || !FontAtlas.IsBuilt()) { return false; }
 
         const Maho::FUIFontAtlasMetrics& M = FontAtlas.GetMetrics();
@@ -937,13 +925,13 @@ private:
             return false;
         }
 
-        // Only this retired render slot may be updated. Other slots can still be using older glyphs.
+        // RebuildCpuAtlasLocked fixes the dimensions. Keep the handle stable while older
+        // recordings still refer to it. Only the pixel upload needs physical slot ownership.
         auto& AtlasTexture = Slot.AtlasTexture;
         auto& AtlasDesc = Slot.AtlasDesc;
         if (AtlasTexture.IsValid() && (AtlasDesc.Width != M.Width || AtlasDesc.Height != M.Height))
         {
-            RHI->DestroyTexture(AtlasTexture);
-            AtlasTexture = {};
+            return false;
         }
         if (!AtlasTexture.IsValid())
         {
@@ -965,12 +953,21 @@ private:
             Rgba[I * 4u + 3u] = 255u;
         }
 
-        if (!RHI->UploadTextureBlocking(AtlasTexture, std::as_bytes(std::span(Rgba))))
+        // Own the pixels used by this geometry. A later font edit must remain dirty.
+        return Graph.OnSlotReady([this, RHI, SlotIndex, Texture = AtlasTexture, Revision = AtlasRevision,
+                                  Pixels = std::move(Rgba)]
         {
-            return false;
-        }
-        Slot.bAtlasDirty = false;
-        return true;
+            if (bStopping.load(std::memory_order_acquire)
+                || !RHI->UploadTextureBlocking(Texture, std::as_bytes(std::span(Pixels))))
+            {
+                return false;
+            }
+            std::lock_guard<std::mutex> Lock(Mutex);
+            if (SlotIndex >= FrameSlots.size() || FrameSlots[SlotIndex].AtlasTexture != Texture) { return false; }
+            FrameSlots[SlotIndex].UploadedRevision = Revision;
+            LastStats.bAtlasUploaded = true;
+            return true;
+        });
     }
 
     Maho::FRHIPipelineHandle CreateUiPipelineLocked(Maho::IRDGService* RDG, Maho::ERHIFormat ColorFormat)
@@ -1172,6 +1169,7 @@ private:
     Maho::FRHIPipelineHandle            Pipeline{};
     Maho::ERHIFormat                    CachedPipelineFormat = Maho::ERHIFormat::Unknown;
     std::vector<FSlotResources>         FrameSlots;
+    std::uint64_t                       AtlasRevision = 1;
     std::unordered_map<std::uint64_t, std::string> ImageTextures;
     Maho::FUIRenderStats                LastStats{};
 };

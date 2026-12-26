@@ -42,6 +42,8 @@ class FRHIFailureTests final : public FEngineBase
             auto RDG = GetRDGService();
             CHECK_GPU(RDG && RDG->Initialize(WorkerPool()));
             const FRHIBufferDesc Desc{4, ERHIBufferUsage::TransferSrc, ERHIMemoryUsage::CpuToGpu, "Host"};
+            auto& Tasks = TaskSystem();
+            CHECK_GPU(Tasks.Advance(1).Frame == 1);
             for (unsigned Frame = 1; Frame <= 3; ++Frame)
             {
                 FRDGBuilder Graph(*RDG);
@@ -54,7 +56,9 @@ class FRHIFailureTests final : public FEngineBase
                     if (!P.ReadBuffer(Src, ERHIBufferState::TransferSrc)) return {};
                     return [](const FRDGPassContext&) {};
                 }, Frame == 1 ? ERDGPassFlags::None : ERDGPassFlags::NeverCull));
-                CHECK_GPU(Graph.Execute());
+                const auto Execution = Graph.Execute(Tasks);
+                CHECK_GPU(Execution && Execution.Task.IsValid() && Execution.Slot == 0);
+                Tasks.Wait(Execution.Task);
                 CHECK_GPU(RDG->WaitForSubmissions() == (Frame != 2));
                 CHECK_GPU(RDG->LastSubmitSucceeded() == (Frame != 2));
                 CHECK_GPU(Device->GetCurrentFrameEpoch() == (Frame == 3 ? 2u : 1u));

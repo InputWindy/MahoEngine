@@ -72,7 +72,7 @@ struct FRenderFrameParams
     ///        dereference the read handle only in the recording callback. Recycle after
     ///        that slot retires or all producers and recording tasks have completed.
     const void*  UserFrameData          = nullptr;
-    /// @brief Automatically calls `Material->PumpAsyncCompilations` + `FlushDirtyParameters` when Material is enabled.
+    /// @brief Pump material compilation before recording and upload dirty parameters when the slot is ready.
     bool         bPumpMaterial          = true;
 };
 
@@ -244,6 +244,39 @@ public:
         }
 
         // 2. Acquire and initialize IRHI.
+        RdgLease = Services.Acquire<IRDGService>();
+        if (!RdgLease)
+        {
+            LastError = "Failed to acquire IRDGService";
+            RollbackInitialize();
+            return false;
+        }
+
+        // A second host must not reinitialize services behind live builders.
+        // Parallel pipelines share one initialized service and use separate graphs.
+        if (RdgLease->IsInitialized())
+        {
+            LastError = "RDG already has an owner";
+            TeardownServices();
+            return false;
+        }
+        if constexpr (FTraits::bUseMaterial)
+        {
+            MaterialLease = Services.Acquire<IMaterialService>();
+            if (!MaterialLease)
+            {
+                LastError = "Failed to acquire IMaterialService";
+                RollbackInitialize();
+                return false;
+            }
+            if (MaterialLease->IsInitialized())
+            {
+                LastError = "Material already has an owner";
+                TeardownServices();
+                return false;
+            }
+        }
+
         RhiLease = Services.Acquire<IRHI>();
         if (!RhiLease)
         {
@@ -252,7 +285,13 @@ public:
             return false;
         }
 
-        if (!InDesc.bBorrowInitializedRHI || !RhiLease->IsInitialized())
+        if (RhiLease->IsInitialized() && !InDesc.bBorrowInitializedRHI)
+        {
+            LastError = "An initialized RHI must be borrowed explicitly";
+            TeardownServices();
+            return false;
+        }
+        if (!RhiLease->IsInitialized())
         {
             FRHIInitDesc RhiDesc{};
             RhiDesc.FramesInFlight = InDesc.FramesInFlight != 0 ? InDesc.FramesInFlight
@@ -308,13 +347,6 @@ public:
         }
 
         // 4. Acquire and initialize IRDGService.
-        RdgLease = Services.Acquire<IRDGService>();
-        if (!RdgLease)
-        {
-            LastError = "Failed to acquire IRDGService";
-            RollbackInitialize();
-            return false;
-        }
         if (!RdgLease->Initialize(Pool))
         {
             LastError = "IRDGService::Initialize failed";
@@ -333,13 +365,6 @@ public:
         // 5. Optional IMaterialService (compile-time pruned when bUseMaterial == false).
         if constexpr (FTraits::bUseMaterial)
         {
-            MaterialLease = Services.Acquire<IMaterialService>();
-            if (!MaterialLease)
-            {
-                LastError = "Failed to acquire IMaterialService";
-                RollbackInitialize();
-                return false;
-            }
             if (!MaterialLease->Initialize(InDesc.MaterialConfig))
             {
                 LastError = "IMaterialService::Initialize failed";
@@ -462,10 +487,10 @@ public:
     /// @brief Record one graph on the application's already advanced task system.
     ///        Repeated calls in one task frame open independent graphs and rotate render slots.
     ///        1. Detects target/swapchain extent change and dispatches `OnResize`.
-    ///        2. Opens a graph and optionally pumps material compilations and parameter uploads.
+    ///        2. Opens a graph and optionally pumps material compilations.
     ///        3. Clears `FRenderBlackboard`, invokes active `IRenderFeature::OnRecord`
     ///           in deterministic `GetOrder()` sequence.
-    ///        4. Calls `FRDGBuilder::Execute()` (or cleanly aborts if any feature requested abort or errored).
+    ///        4. Schedules dirty material writes and executes the graph on Tasks unless recording failed.
     ///        5. Caches `FRDGCompileStats` and (if `bUseGpuTimings`) GPU pass timings.
     bool RenderFrame(FTaskSystem& Tasks, const FRenderFrameParams& Params = {})
     {
@@ -504,10 +529,10 @@ public:
             DispatchResize(EffectiveExtent);
         }
 
-        // 2. Wait for the graph slot only when material uploads would overwrite live data.
+        // 2. Declaration selects a logical slot. Earlier recordings may still be using its resources.
         const auto QueuePolicy = ResolvedCaps.bAsyncComputeActive
             ? ERDGQueuePolicy::AllowAsyncCompute : ERDGQueuePolicy::GraphicsOnly;
-        FRDGBuilder Graph(*RdgLease, Tasks, { QueuePolicy, ResolvedCaps.bUseGpuTimingsActive });
+        FRDGBuilder Graph(*RdgLease, { QueuePolicy, ResolvedCaps.bUseGpuTimingsActive });
         if (!Graph)
         {
             LastError = "Failed to open render graph";
@@ -515,21 +540,7 @@ public:
         }
         if constexpr (FTraits::bUseMaterial)
         {
-            if (MaterialLease && Params.bPumpMaterial)
-            {
-                const auto RenderSlot = Graph.GetSlot();
-                MaterialLease->PumpAsyncCompilations();
-                auto Status = MaterialLease->TryFlushDirtyParameters(RenderSlot);
-                if (Status == EMaterialFlushResult::SlotBusy && Graph.WaitForSlot())
-                {
-                    Status = MaterialLease->TryFlushDirtyParameters(RenderSlot);
-                }
-                if (Status != EMaterialFlushResult::Ready)
-                {
-                    LastError = "Material slot admission or upload failed";
-                    return false;
-                }
-            }
+            if (MaterialLease && Params.bPumpMaterial) MaterialLease->PumpAsyncCompilations();
         }
 
         // 3. Record all active features into the unified DAG.
@@ -596,8 +607,24 @@ public:
             }
         }
 
-        // 4. Compile and schedule the graph. The builder is closed before post-submit hooks.
-        if (!Graph.Execute())
+        // 4. Include parameter edits made by features. Never write a persistent buffer
+        // while an earlier graph is still recording commands against its slot.
+        if constexpr (FTraits::bUseMaterial)
+        {
+            const auto Slot = Graph.GetSlot();
+            if (auto* Material = GetMaterial(); Params.bPumpMaterial && Material && Material->HasDirtyParameters(Slot))
+            {
+                if (!Graph.OnSlotReady([Material, Slot]
+                    {
+                        return Material->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready;
+                    }))
+                {
+                    LastError = "Failed to schedule material uploads";
+                    return false;
+                }
+            }
+        }
+        if (!Graph.Execute(Tasks))
         {
             LastError = "FRDGBuilder::Execute failed";
             return false;

@@ -1,62 +1,54 @@
 # RDG 使用指南
 
-[FRDGBuilder](Public/RDG/IRDG.h) 代表一张可执行的图。驱动线程在同一个 Builder 上申请资源、声明 Pass、指定可选输出并执行。一次性程序可以只运行一张图。游戏可以在同一应用帧内连续提交多张图。RDG 不要求窗口、呈现或游戏循环。
+[FRDGBuilder](Public/RDG/IRDG.h) 表示一张图。构造、申请逻辑资源、登记 Pass 和声明输出只产生 CPU 数据。多张图可以在不同线程同时构建，同一个 Builder 只交给一个线程修改。构建完成后由驱动线程决定执行顺序，调用 `Execute(Tasks)` 时才接入任务系统。
 
-## 构建与执行
+## 两条流水线如何协作
 
-使用前按项目清单安装 RHI 和 RDG，初始化设备，再调用一次 `RDG->Initialize(WorkerPool())` 并检查结果。服务借用须覆盖整个访问期。下面的例子接收已初始化的服务，`AddBakePasses`、`AddScenePasses` 和 `AddUiPasses` 是项目自己的声明函数，都接收 `FRDGBuilder&` 并返回成功与否。
-
-```cpp
-// 一次性程序。项目无须调用 TaskSystem().Advance()。
-bool Bake(Maho::IRDGService& RDG)
-{
-    Maho::FRDGBuilder GraphBuilder(RDG);
-    if (!GraphBuilder || !AddBakePasses(GraphBuilder)) return false;
-    if (!GraphBuilder.Execute()) return false;
-    return RDG.WaitForSubmissions();
-}
-```
+假设主视图要采样一次场景捕获。先在已初始化的 RDG 上创建共享目标。两个声明函数都在自己的 Builder 上调用 `ImportRenderTarget("Capture")`，一个声明写入，另一个声明采样。它们可以先后声明，也可以各自交给项目的任务，驱动线程在两份声明完成后再执行。
 
 ```cpp
-// 项目已调用一次 Tasks.Advance(ApplicationFrame)。
-// 这里两张图的输出彼此独立。只有需要呈现的图才声明交换链输出。
-bool Render(Maho::IRDGService& RDG, Maho::FTaskSystem& Tasks)
-{
-    Maho::FRDGBuilder Scene(RDG, Tasks);
-    if (!Scene || !AddScenePasses(Scene) || !Scene.Execute()) return false;
+// RDG 已在设备初始化后调用 Initialize(WorkerPool())，服务借用覆盖整个使用期。
+// 一次性工具只需推进一次。游戏由项目每个应用帧统一推进一次。
+Tasks.Advance(1);
+if (!RDG.CreateOrResizeRenderTarget("Capture", Desc, Maho::ERDGTargetStorage::Shared))
+    return false;
 
-    Maho::FRDGBuilder Ui(RDG, Tasks);
-    return Ui && AddUiPasses(Ui) && Ui.Execute();
-}
+Maho::FRDGBuilder Main(RDG);
+Maho::FRDGBuilder Capture(RDG);
+if (!Main || !Capture || !DeclareMain(Main) || !DeclareCapture(Capture))
+    return false;
+
+const auto Producer = Capture.Execute(Tasks);
+if (!Producer) return false;
+const auto Consumer = Main.Execute(Tasks);
+// 一次性工具在此收回任务。连续渲染时可以继续执行其他图，稍后再收回。
+const bool Submitted = RDG.WaitForSubmissions();
+return Consumer && Submitted;
 ```
 
-若 UI 需要采样场景颜色，通常让两组 Pass 接收同一个 Builder，在图内传递颜色纹理，最后只调用一次 `Execute()`。这样 RDG 能一起安排依赖、资源复用、跨队列等待和输出。只有调用方决定图的边界。Feature 在 `OnRecord` 中通过 `Context.Builder` 声明，不负责执行或取消整张图。
+如果 UI、精灵、场景和反射探针在同一张图中，直接把同一个 Builder 传给各声明函数，图内句柄可直接传递。互不依赖的分支无需人为添加等待。需要分别构建或更新频率不同的流水线可以使用独立图，通过持久资源交接。更新频率和采样哪一版由上层决定。若要在更新探针时继续采样上一版，应显式保留两个不同的物理目标。
 
-| 调用 | 约定 |
-|---|---|
-| `FRDGBuilder(RDG)` | 使用 Runtime 分配给 RDG 的独立任务系统。RDG 只推进自己的任务记录。没有已注册的 Async 上下文时，构造得到无效 Builder |
-| `FRDGBuilder(RDG, Tasks)` | 接入已推进的任务系统。需要与 CPU 生产者、消费者建立依赖时使用。声明中不可推进 Tasks，须保活到全部提交收回 |
-| `GetGraphId()` | 同一个服务实例内从 1 递增，取消也消耗编号。重新初始化服务不会复用旧编号。失效后返回 0 |
-| `GetSlot()` | 本图实际占用的设备槽。每开一张图轮转一次。失效后返回 `SIZE_MAX`。不要用应用帧号或任务槽推算 |
-| `Execute()` | 关闭 Builder。成功表示编译并安排了提交。失败或取消时不提交部分图。前一张图执行后可立即开始下一张，已提交的图仍可并行录制 |
-| `Abort()` | 放弃声明，释放捕获和已取得的交换链图像。可重复调用。未执行就离开作用域会自动取消 |
+## CPU 任务和 GPU 顺序
 
-同一服务同时只允许一个处于声明期的 Builder。移动会转移执行权，关闭和停机使旧 Builder 失效。回调和捕获对象析构期间禁止重入建图、等待、执行或关闭服务。驱动线程在等待任务时也可能执行回调。
+1. `AddPass` 的 setup 当场在声明线程运行。声明完整读写、目标状态和可用队列。没有可见输出但有必要副作用的 Pass 标为 `NeverCull`。一个 Pass 对同一资源的多次访问合并，状态变化要拆成多个 Pass。
+2. `Execute` 消费 Builder。驱动线程裁剪、推导读写和状态转换依赖、分配临时资源并规划批次。每个录制任务在提交数组中有固定位置。互相依赖的两个 GPU Pass 也可以同时在 CPU 上录制。录制回调仅可从自己的 `FRDGPassContext` 解析已声明句柄。
+3. `FTaskSystem` 负责 CPU 调度。存活 Pass 的 `ReadCpu`、`WriteCpu` 在执行时绑定，`DependsOnCpuTask` 可显式指定同一任务系统的前驱。录制任务显式依赖设备槽就绪，提交任务依赖全部录制、必要的计时读取和前一个提交任务。不同图的录制可以重叠。驱动线程在等待时也可能参与录制。
+4. RDG 按计划提交，录制结束顺序不改变批次顺序。同队列用命令顺序和内存屏障，异队列在图内指定前驱批次，跨图用 [RHI 队列完成点](../RHI/README.md)。呈现路径单独处理窗口取图、最后一次写入和交还。实际 GPU 重叠取决于设备、队列和资源争用。
 
-## 资源和同步
+## 资源与寿命
 
-- `CreateTransientTexture`、`CreateTransientBuffer` 创建图内逻辑资源。带初值的 CPU 可写临时缓冲立即复制输入字节。只给存活资源分配物理存储。图句柄限本图使用，跨图时须重新导入持久资源。
-- `ImportRenderTarget` 取得当前槽的具名目标。每个槽有独立实例。同图首次导入后固定版本。需要驱动侧读回时，在执行前保留 `GetSlot()`，待结果就绪后用该槽查询目标。后续图复用该槽时可能覆盖结果。
-- 通过 `ImportExternalTexture`、`ImportExternalBuffer` 重新导入同一物理对象时，由调用方保活并传入真实初态。对同一图形队列，下一图可按前一图的结束状态声明转换。**跨图不会自动为外部资源推导跨队列同步。** 有此类依赖时，把相关 Pass 放进同一张图，或由资源所有者先保证 GPU 访问与内存可见性。CPU 提交顺序本身无法提供这一保证。
-- `AddPass` 的声明回调在驱动线程运行。录制回调只能用 `FRDGPassContext` 解析该 Pass 声明过的句柄。没有可见输出的必要副作用须标记 `NeverCull`。录制代码应按值捕获所需数据，避免借用声明期局部对象。
-- `ReadCpu`、`WriteCpu` 等访问声明仅在选定的任务系统内生效。`DependsOnCpuTask` 只接受显式传入的 Tasks 所生成的有效句柄。切换任务系统会先收回前一系统的 CPU 提交任务。通常连续使用同一种构造方式即可。
-- 默认离屏。需要显示时，选择 `SetPresentSource` 的拷贝路径或 `ImportSwapchainTexture` 的直绘路径。两者互斥。只有需要改写槽内持久资源时才显式 `WaitForSlot()`。纯声明、录制及常规提交无需全设备空闲。
-- `WaitForSubmissions()` 汇总自上次收回以来的异步录制和提交失败，包含已轮转的槽。它只等待 CPU 任务。`GetLastSubmitTaskHandle()` 仅对显式传入 Tasks 的图有效。`LastSubmitSucceeded()` 只表示最近打开的图的结果。读回、呈现状态及 GPU 完成按 [RHI 契约](../RHI/README.md) 单独确认。即使后续建图失败，退出时仍须收回已提交的工作。
+- `CreateTransientTexture` 和 `CreateTransientBuffer` 的句柄限本图使用。带初值的 CPU 可写缓冲在声明时复制输入字节，只对存活资源分配物理存储。不要在录制回调里引用已经结束的声明期局部变量。
+- 具名目标默认 `PerSlot`，各渲染槽各有一份。显式 `Shared` 时所有槽共用一份。首次导入固定该图使用的版本。调整尺寸、改变存储方式或删除名称不会使在用的旧版本失效。
+- `ImportExternalTexture` 和 `ImportExternalBuffer` 需要资源所有者保活至最后一次 GPU 使用结束。第一次导入要提供真实初态。之后按物理句柄和代次追踪，图名、声明顺序和应用帧号都不参与匹配。当前按整张纹理或整个缓冲区跟踪，独立子区间也可能产生等待。图外直接使用资源时，所有者须保证互斥和状态恢复。
+- 跨图的写后读、读后写、写后写和纹理状态变化按执行顺序推导。即使允许丢弃内容也须满足原有访问的顺序。尚未确认的提交会被后继图引用，前驱失败时依赖该次预期状态的提交也会失败。之后的图可以使用最后一次成功提交的状态。上层决定是否重试。
+- `GetSlot()` 是逻辑渲染槽，声明时不占用设备槽，不能据此立即改写映射内存。需要写入槽专属持久资源时用 `OnSlotReady` 注册驱动线程回调。在执行阶段确认该槽就绪后运行，回调失败会中止本图。
+- 未指定输出时离屏执行。需要显示时选 `SetPresentSource` 拷贝或 `ImportSwapchainTexture` 直绘，二者互斥。声明只保存窗口快照，直绘在执行时取图并核对尺寸、格式与旋转。放弃未执行的图不取图。
+- `Abort()` 或析构释放未执行的声明与捕获。移动转移执行权。不得在回调或捕获析构中重入执行、等待和停机。停机前先结束所有声明线程，收回已提交工作，释放 Builder、任务结果和服务借用。调用方传入的任务系统必须活到最后一次收回，切换任务系统会先收回前一系统的 CPU 工作。
 
-## 诊断和测试
+## 结果与诊断
 
-`FRDGGraphOptions` 逐图控制异步计算和 GPU 计时。`GetLastCompiledGraphSnapshot()` 返回最近一次成功编译并安排提交的图。`GetLastGraphGpuTimings()` 在槽复用时发布计时，结果的 `GraphId` 可能早于快照。Inspect 的 `/render/rdg` 分别报告 `graph.graphId` 和 `gpuTimings[].graphId`。应用帧统计只采样最近可用结果，不会重复计入同一份计时。
+`Execute` 返回有效的 `FRDGExecution` 表示已安排任务。可对单张图调用 `Tasks.Wait(Result.Task)`，再检查 `Result.GetStatus()`。状态独立于槽复用。只有 `Accepted` 表示 RHI 接受了提交。检查 GPU 完成和呈现结果须另用设备接口。
 
-- [RDGGraphStress](../../../Tests/Integration/RDGGraphStress.cpp) 覆盖无应用帧的 GPU 拷贝、同帧多图、跨图缓冲交接、任务归属、取消和重入。
-- [RHIRDGTests](../../../Tests/Integration/RHIRDGTests.cpp) 覆盖实际窗口多图呈现、导入失败恢复、CPU 依赖与 GPU 读回。
-- [RenderFrameworkPrunedTests](../../../Tests/Integration/RenderFrameworkPrunedTests.cpp) 和 [UIRenderFeatureTests](../../../Tests/Integration/UIRenderFeatureTests.cpp) 覆盖同一应用帧内多次绘制及取消后重试。
+`WaitForSubmissions()` 汇总上次收回以来的全部录制及提交失败，包括已复用的槽。即使后续构图失败也要收回已经安排的任务。`LastSubmitSucceeded()` 仅供查看最近安排的图。快照按执行顺序更新，GPU 计时在复用槽时读取，可用 `GraphId` 关联结果。当图按逆序执行时，较新的执行可能具有较小的图号。
+
+[并发与寿命测试](../../../Tests/Integration/RDGGraphStress.cpp)覆盖并行建图、逆序执行、双图录制重叠、取消与故障恢复。[跨队列测试](../../../Tests/Integration/RDGQueueStress.cpp)覆盖真实缓冲区与纹理的数据回读、共享目标切换和失败回滚。[窗口测试](../../../Tests/Integration/RHIRDGTests.cpp)覆盖离屏、拷贝呈现和直绘。

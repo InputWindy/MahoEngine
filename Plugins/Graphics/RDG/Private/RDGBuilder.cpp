@@ -151,7 +151,7 @@ bool MergeAccess(std::vector<TRDGAccess<TState>>& Accesses, FRDGDeclaration& Las
 }
 } // namespace
 
-bool FGraphCompiler::FPassSetup::RejectAccess([[maybe_unused]] const char* Kind, [[maybe_unused]] std::uint32_t Index)
+bool FGraphRecording::FPassSetup::RejectAccess([[maybe_unused]] const char* Kind, [[maybe_unused]] std::uint32_t Index)
 {
 	bError = true;
 	State.bBuildError = true;
@@ -160,7 +160,7 @@ bool FGraphCompiler::FPassSetup::RejectAccess([[maybe_unused]] const char* Kind,
 	return false;
 }
 
-bool FGraphCompiler::FPassSetup::DeclareTexture(FRDGTextureHandle Handle, ERHITextureState Desired, bool bWrite)
+bool FGraphRecording::FPassSetup::DeclareTexture(FRDGTextureHandle Handle, ERHITextureState Desired, bool bWrite)
 {
 	auto* Node = State.ResolveTextureNode(Handle);
 	if (!Node) return RejectAccess("texture handle", Handle.Index);
@@ -181,7 +181,7 @@ bool FGraphCompiler::FPassSetup::DeclareTexture(FRDGTextureHandle Handle, ERHITe
 	return true;
 }
 
-bool FGraphCompiler::FPassSetup::DeclareBuffer(FRDGBufferHandle Handle, ERHIBufferState Desired, bool bWrite)
+bool FGraphRecording::FPassSetup::DeclareBuffer(FRDGBufferHandle Handle, ERHIBufferState Desired, bool bWrite)
 {
 	auto* Node = State.ResolveBufferNode(Handle);
 	if (!Node) return RejectAccess("buffer handle", Handle.Index);
@@ -198,32 +198,32 @@ bool FGraphCompiler::FPassSetup::DeclareBuffer(FRDGBufferHandle Handle, ERHIBuff
 	return true;
 }
 
-bool FGraphCompiler::FPassSetup::ReadTexture(FRDGTextureHandle Handle, ERHITextureState DesiredState)
+bool FGraphRecording::FPassSetup::ReadTexture(FRDGTextureHandle Handle, ERHITextureState DesiredState)
 {
 	return DeclareTexture(Handle, DesiredState, false);
 }
 
-bool FGraphCompiler::FPassSetup::WriteTexture(FRDGTextureHandle Handle, ERHITextureState DesiredState)
+bool FGraphRecording::FPassSetup::WriteTexture(FRDGTextureHandle Handle, ERHITextureState DesiredState)
 {
 	return DeclareTexture(Handle, DesiredState, true);
 }
 
-bool FGraphCompiler::FPassSetup::ReadBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState)
+bool FGraphRecording::FPassSetup::ReadBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState)
 {
 	return DeclareBuffer(Handle, DesiredState, false);
 }
 
-bool FGraphCompiler::FPassSetup::WriteBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState)
+bool FGraphRecording::FPassSetup::WriteBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState)
 {
 	return DeclareBuffer(Handle, DesiredState, true);
 }
 
-void FGraphCompiler::FPassSetup::SetFlags(ERDGPassFlags Flags) noexcept
+void FGraphRecording::FPassSetup::SetFlags(ERDGPassFlags Flags) noexcept
 {
 	Pass.Flags = Pass.Flags | Flags;
 }
 
-void FGraphCompiler::FPassSetup::AddCpuClaim(TUniqueFunction<void(FTaskBuilder&)> BindFn)
+void FGraphRecording::FPassSetup::AddCpuClaim(TUniqueFunction<void(FTaskBuilder&)> BindFn)
 {
 	if (BindFn)
 	{
@@ -231,9 +231,9 @@ void FGraphCompiler::FPassSetup::AddCpuClaim(TUniqueFunction<void(FTaskBuilder&)
 	}
 }
 
-void FGraphCompiler::FPassSetup::DependsOnCpuTask(FTaskHandle Predecessor)
+void FGraphRecording::FPassSetup::DependsOnCpuTask(FTaskHandle Predecessor)
 {
-	if (!State.bExternalTasks || !Predecessor.IsValid())
+	if (!Predecessor.IsValid())
 	{
 		bError = true;
 		return;
@@ -256,22 +256,9 @@ bool FGraphCompiler::Initialize(IRHI& InRHI, const FWorkerPool& InPool, std::siz
 
 void FGraphCompiler::ReleaseAliasedResources(FRDGSlotState& State)
 {
-	if (RHI != nullptr)
+	if (RHI && (!State.AliasedTextures.empty() || !State.AliasedBuffers.empty()))
 	{
-		for (FRHITextureHandle Tex : State.AliasedTextures)
-		{
-			if (Tex.IsValid())
-			{
-				RHI->DestroyTexture(Tex);
-			}
-		}
-		for (FRHIBufferHandle Buf : State.AliasedBuffers)
-		{
-			if (Buf.IsValid())
-			{
-				RHI->DestroyBuffer(Buf);
-			}
-		}
+		RHI->DestroyResources(State.AliasedTextures, State.AliasedBuffers);
 	}
 	State.AliasedTextures.clear();
 	State.AliasedBuffers.clear();
@@ -279,6 +266,8 @@ void FGraphCompiler::ReleaseAliasedResources(FRDGSlotState& State)
 
 void FGraphCompiler::Shutdown()
 {
+	TextureHistory.clear();
+	BufferHistory.clear();
 	for (FRDGSlotState& State : Slots)
 	{
 		ReleaseAliasedResources(State);
@@ -316,11 +305,15 @@ void FGraphCompiler::Shutdown()
 		State.ExecutedCommandHandles.clear();
 		State.ExecutedTaskHandles.clear();
 		State.CompiledBatches.clear();
+		State.Publication.reset();
+		State.Signals.clear();
+		State.Waits.clear();
+		State.Prerequisites.clear();
 		State.BatchCursors.clear();
 		State.TimedPassNames.clear();
 		State.LastTimedPassNames.clear();
 		State.GpuIntervalCapacity = 0;
-		State.Extent        = FRHIExtent2D{};
+		State.Output.Extent        = FRHIExtent2D{};
 		State.GraphId       = 0;
 		State.AdmissionHandle = {};
 		State.bActive       = false;
@@ -333,8 +326,6 @@ void FGraphCompiler::Shutdown()
 	RHI                    = nullptr;
 	Pool                   = nullptr;
 	TaskSystem             = nullptr;
-	NamedTargetUserData    = nullptr;
-	NamedTargetResolver    = nullptr;
 	ActiveSlot             = 0;
 	TransientCreates       = 0;
 	TransientReuses        = 0;
@@ -347,15 +338,12 @@ void FGraphCompiler::Shutdown()
 
 // ── Graph opening / closing ───────────────────────────────────────────────────────────────
 
-std::uint64_t FGraphCompiler::BeginGraph(FTaskSystem& System, std::size_t Slot, const FGraphDesc& GraphDesc,
-	FTaskHandle AdmissionHandle)
+std::uint64_t FGraphCompiler::BeginGraph(FTaskSystem& System, FGraphRecording& Recording,
+	FTaskHandle AdmissionHandle, std::uint64_t Order)
 {
-	TaskSystem          = &System;
-	ActiveSlot          = Slot;
-	NamedTargetUserData = GraphDesc.NamedTargetUserData;
-	NamedTargetResolver = GraphDesc.ResolveNamedTarget;
-	const auto GraphId  = ++LastGraphId;
-
+	TaskSystem = &System;
+	ActiveSlot = Recording.Slot;
+	auto& Draft = Recording.Data;
 	FRDGSlotState& State = Slots[ActiveSlot];
 
 	// Release previous round's aliased handles and reap unused standalone resources.
@@ -365,8 +353,8 @@ std::uint64_t FGraphCompiler::BeginGraph(FTaskSystem& System, std::size_t Slot, 
 	for (auto It = State.PooledTextures.begin(); It != State.PooledTextures.end();)
 	{
 		It->bInUse = false;
-		if (RHI != nullptr && It->Handle.IsValid() && GraphId > It->LastUsedGraph
-			&& (GraphId - It->LastUsedGraph) >= KPooledResourceIdleRetireGraphs)
+		if (RHI != nullptr && It->Handle.IsValid() && Order > It->LastUsedGraph
+			&& (Order - It->LastUsedGraph) >= KPooledResourceIdleRetireGraphs)
 		{
 			RHI->DestroyTexture(It->Handle);
 			It = State.PooledTextures.erase(It);
@@ -379,8 +367,8 @@ std::uint64_t FGraphCompiler::BeginGraph(FTaskSystem& System, std::size_t Slot, 
 	for (auto It = State.PooledBuffers.begin(); It != State.PooledBuffers.end();)
 	{
 		It->bInUse = false;
-		if (RHI != nullptr && It->Handle.IsValid() && GraphId > It->LastUsedGraph
-			&& (GraphId - It->LastUsedGraph) >= KPooledResourceIdleRetireGraphs)
+		if (RHI != nullptr && It->Handle.IsValid() && Order > It->LastUsedGraph
+			&& (Order - It->LastUsedGraph) >= KPooledResourceIdleRetireGraphs)
 		{
 			RHI->DestroyBuffer(It->Handle);
 			It = State.PooledBuffers.erase(It);
@@ -394,29 +382,19 @@ std::uint64_t FGraphCompiler::BeginGraph(FTaskSystem& System, std::size_t Slot, 
 	const auto TimingSource = State.TimedPassNames.empty() ? 0 : State.GraphId;
 	State.LastTimedPassNames.swap(State.TimedPassNames);
 	State.TimedPassNames.clear();
-	State.GpuIntervalCapacity = GraphDesc.Options.bGpuTimings ? RHI->GetMaxGpuIntervalsPerSlot() : 0;
-
-	State.GraphId = GraphId;
-
-	State.Textures.clear();
-	State.Buffers.clear();
-	State.PendingUploads.clear();
-	State.Passes.clear();
+	State.GpuIntervalCapacity = Recording.Options.bGpuTimings ? RHI->GetMaxGpuIntervalsPerSlot() : 0;
+	static_cast<FRDGGraphData&>(State) = std::move(Draft);
+	State.Order = Order;
 	State.ExecutedCommandHandles.clear();
 	State.ExecutedTaskHandles.clear();
 	State.CompiledBatches.clear();
-
-	State.Extent          = GraphDesc.SwapchainExtent;
-	State.bExternalTasks  = GraphDesc.bExternalTasks;
+	State.Publication.reset();
+	State.Signals.clear();
+	State.Waits.clear();
+	State.Prerequisites.clear();
 	State.AdmissionHandle = AdmissionHandle;
-	PreviousOutput = GraphDesc.PreviousOutput;
-	State.bAllowAsyncCompute = GraphDesc.Options.QueuePolicy == ERDGQueuePolicy::AllowAsyncCompute
-		&& RHI->GetCapabilities().bSupportsAsyncComputeBatches;
-	State.bActive         = true;
-	State.bBuildError     = false;
 	State.bRecordFailed.store(false, std::memory_order_release);
-	State.PresentSource         = FRDGTextureHandle{};
-	State.DirectSwapchainTarget = FRDGTextureHandle{};
+	Draft.bActive = false;
 	return TimingSource;
 }
 
@@ -432,6 +410,18 @@ void FGraphCompiler::DiscardGraph()
 {
 	FRDGSlotState& State = Slots[ActiveSlot];
 	State.bActive = false;
+	// AddTask may join an already published job before propagating an allocation
+	// error. Only the owner of a pending submission may unwind the acquired image.
+	if (State.Publication)
+	{
+		auto Expected = ESubmitStatus::Pending;
+		if (!State.Publication->compare_exchange_strong(Expected, ESubmitStatus::Failed))
+		{
+			State.Passes.clear();
+			ReleasePins(ActiveSlot);
+			return;
+		}
+	}
 	State.PendingUploads.clear();
 	// CPU-claim binding or another late compile step can fail after some
 	// recording jobs have been published. They still refer to this slot.
@@ -439,12 +429,14 @@ void FGraphCompiler::DiscardGraph()
 	{
 		if (Handle.IsValid()) TaskSystem->Wait(Handle);
 	}
-	if (State.DirectSwapchainTarget.IsValid() && RHI != nullptr)
+	if (State.DirectSwapchainTarget.IsValid() && RHI != nullptr
+		&& State.Textures[State.DirectSwapchainTarget.Index].RHIHandle.IsValid())
 	{
 		RHI->ReleaseSwapchainTexture(ActiveSlot);
 		State.DirectSwapchainTarget = FRDGTextureHandle{};
 	}
 	ReleaseAliasedResources(State);
+	ReleasePins(ActiveSlot);
 	for (FRDGPooledTexture& Entry : State.PooledTextures)
 	{
 		Entry.bInUse = false;
@@ -458,10 +450,10 @@ void FGraphCompiler::DiscardGraph()
 
 // ── Named persistent targets & external imports ───────────────────────────────────────────
 
-FRDGTextureHandle FGraphCompiler::ImportRenderTarget(std::string_view Name, ERHITextureState InitialState)
+FRDGTextureHandle FGraphRecording::ImportRenderTarget(std::string_view Name, ERHITextureState InitialState)
 {
-	FRDGSlotState& State = Slots[ActiveSlot];
-	if (RHI == nullptr || !State.bActive)
+	auto& State = Data;
+	if (!State.bActive)
 	{
 		MAHO_LOG_ERROR("RDG", "ImportRenderTarget('{}') outside an open graph", Name);
 		return {};
@@ -472,9 +464,9 @@ FRDGTextureHandle FGraphCompiler::ImportRenderTarget(std::string_view Name, ERHI
 		[Name](const auto& Node) { return Node.bNamedTarget && Node.Name == Name; });
 	if (Found != State.Textures.end())
 	{
-		Resolved = { Found->RHIHandle, Found->Desc };
+		Resolved = { Found->RHIHandle, Found->Desc, Found->TargetPin };
 	}
-	else if (!NamedTargetResolver || !NamedTargetResolver(NamedTargetUserData, Name, Resolved))
+	else if (!NamedTargetResolver || !NamedTargetResolver(NamedTargetUserData, Slot, Name, Resolved))
 	{
 		return {};
 	}
@@ -487,16 +479,17 @@ FRDGTextureHandle FGraphCompiler::ImportRenderTarget(std::string_view Name, ERHI
 		{
 			Node.Name = Name;
 			Node.bNamedTarget = true;
+			Node.TargetPin = std::move(Resolved.Pin);
 		}
 	}
 	return Handle;
 }
 
-FRDGTextureHandle FGraphCompiler::ImportExternalTexture(std::string_view Name,
+FRDGTextureHandle FGraphRecording::ImportExternalTexture(std::string_view Name,
 	FRHITextureHandle Texture, const FRHITextureDesc& Desc, ERHITextureState InitialState)
 {
-	FRDGSlotState& State = Slots[ActiveSlot];
-	if (RHI == nullptr || !State.bActive)
+	auto& State = Data;
+	if (!State.bActive)
 	{
 		MAHO_LOG_ERROR("RDG", "ImportExternalTexture('{}') outside an open graph", Name);
 		return {};
@@ -541,23 +534,23 @@ FRDGTextureHandle FGraphCompiler::ImportExternalTexture(std::string_view Name,
 	return FRDGTextureHandle{ Index, State.GraphId };
 }
 
-FRHIExtent2D FGraphCompiler::GetTextureExtent(FRDGTextureHandle Handle) const noexcept
+FRHIExtent2D FGraphRecording::GetTextureExtent(FRDGTextureHandle Handle) const noexcept
 {
 	const FRDGTextureNode* Node = Active().ResolveTextureNode(Handle);
 	return (Node != nullptr) ? FRHIExtent2D{ Node->Desc.Width, Node->Desc.Height } : FRHIExtent2D{};
 }
 
-ERHIFormat FGraphCompiler::GetTextureFormat(FRDGTextureHandle Handle) const noexcept
+ERHIFormat FGraphRecording::GetTextureFormat(FRDGTextureHandle Handle) const noexcept
 {
 	const FRDGTextureNode* Node = Active().ResolveTextureNode(Handle);
 	return (Node != nullptr) ? Node->Desc.Format : ERHIFormat::Unknown;
 }
 
-FRDGBufferHandle FGraphCompiler::ImportExternalBuffer(std::string_view Name,
+FRDGBufferHandle FGraphRecording::ImportExternalBuffer(std::string_view Name,
 	FRHIBufferHandle Buffer, const FRHIBufferDesc& Desc, ERHIBufferState InitialState)
 {
-	FRDGSlotState& State = Slots[ActiveSlot];
-	if (RHI == nullptr || !State.bActive)
+	auto& State = Data;
+	if (!State.bActive)
 	{
 		MAHO_LOG_ERROR("RDG", "ImportExternalBuffer('{}') outside an open graph", Name);
 		return {};
@@ -601,7 +594,7 @@ FRDGBufferHandle FGraphCompiler::ImportExternalBuffer(std::string_view Name,
 	return FRDGBufferHandle{ Index, State.GraphId };
 }
 
-std::uint64_t FGraphCompiler::GetBufferSize(FRDGBufferHandle Handle) const noexcept
+std::uint64_t FGraphRecording::GetBufferSize(FRDGBufferHandle Handle) const noexcept
 {
 	const FRDGBufferNode* Node = Active().ResolveBufferNode(Handle);
 	return (Node != nullptr) ? Node->Desc.SizeBytes : 0;
@@ -625,15 +618,15 @@ bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noe
 	return ResourceKey(Lhs) == ResourceKey(Rhs);
 }
 
-bool FGraphCompiler::SameBufferDesc(const FRHIBufferDesc& Lhs, const FRHIBufferDesc& Rhs) noexcept
+bool SameBufferDesc(const FRHIBufferDesc& Lhs, const FRHIBufferDesc& Rhs) noexcept
 {
 	return ResourceKey(Lhs) == ResourceKey(Rhs);
 }
 
-FRDGTextureHandle FGraphCompiler::CreateTransientTexture(const FRHITextureDesc& Desc)
+FRDGTextureHandle FGraphRecording::CreateTransientTexture(const FRHITextureDesc& Desc)
 {
-	FRDGSlotState& State = Slots[ActiveSlot];
-	if (RHI == nullptr || !State.bActive)
+	auto& State = Data;
+	if (!State.bActive)
 	{
 		MAHO_LOG_ERROR("RDG", "CreateTransientTexture outside an open graph");
 		return {};
@@ -657,11 +650,11 @@ FRDGTextureHandle FGraphCompiler::CreateTransientTexture(const FRHITextureDesc& 
 	return FRDGTextureHandle{ Index, State.GraphId };
 }
 
-FRDGBufferHandle FGraphCompiler::CreateTransientBuffer(const FRHIBufferDesc& Desc,
+FRDGBufferHandle FGraphRecording::CreateTransientBuffer(const FRHIBufferDesc& Desc,
 	std::span<const std::byte> InitialData)
 {
-	FRDGSlotState& State = Slots[ActiveSlot];
-	if (RHI == nullptr || !State.bActive)
+	auto& State = Data;
+	if (!State.bActive)
 	{
 		MAHO_LOG_ERROR("RDG", "CreateTransientBuffer outside an open graph");
 		return {};
@@ -700,16 +693,10 @@ FRDGBufferHandle FGraphCompiler::CreateTransientBuffer(const FRHIBufferDesc& Des
 
 // ── Phase 1 pass declaration ───────────────────────────────────────────────────────────────
 
-bool FGraphCompiler::AddPass(std::string_view Name,
+bool FGraphRecording::AddPass(std::string_view Name,
 	TUniqueFunction<FRDGExecuteFn(IRDGPassBuilder&)> SetupFn, ERDGPassFlags Flags)
 {
-	if (TaskSystem == nullptr || RHI == nullptr || Pool == nullptr)
-	{
-		MAHO_LOG_ERROR("RDG", "AddPass('{}') outside an open graph", Name);
-		return false;
-	}
-
-	FRDGSlotState& State = Slots[ActiveSlot];
+	auto& State = Data;
 	if (!State.bActive)
 	{
 		MAHO_LOG_ERROR("RDG", "AddPass('{}') outside an open graph", Name);
@@ -758,6 +745,145 @@ bool FGraphCompiler::AddPass(std::string_view Name,
 }
 
 // ── Phase 2 compilation: dependencies + dead-pass culling ──────────────────────────────────
+
+// Keep the last accepted state plus speculative versions of outstanding
+// submissions. Failed submissions never change the actual GPU state.
+void FRDGResourceHistory::Resolve(std::uint32_t Current)
+{
+	if (Generation != Current)
+	{
+		Versions.clear();
+		Generation = Current;
+		return;
+	}
+	std::erase_if(Versions, [](const auto& Version)
+	{
+		return Version.Status->load(std::memory_order_acquire) == ESubmitStatus::Failed;
+	});
+	for (std::size_t I = Versions.size(); I > 1; --I)
+	{
+		if (Versions[I - 1].Status->load(std::memory_order_acquire) == ESubmitStatus::Accepted)
+		{
+			Versions.erase(Versions.begin(), Versions.begin() + (I - 1));
+			break;
+		}
+	}
+}
+
+FRDGResourceVersion& FRDGResourceHistory::Edit(const FSubmitStatus& Status)
+{
+	if (Versions.empty()) Versions.emplace_back();
+	else if (Versions.back().Status != Status) Versions.push_back(Versions.back());
+	Versions.back().Status = Status;
+	return Versions.back();
+}
+
+void FGraphCompiler::ImportHistory(FRDGSlotState& State)
+{
+	// These maps are only touched by the driver. Physical handle generations
+	// invalidate old records when the backend recycles an index.
+	for (auto& Node : State.Textures)
+	{
+		if (!Node.bExternal || !Node.RHIHandle.IsValid()) continue;
+		if (State.DirectSwapchainTarget.IsValid()
+			&& &Node == &State.Textures[State.DirectSwapchainTarget.Index]) continue;
+		auto& History = TextureHistory[Node.RHIHandle.Index];
+		History.Resolve(Node.RHIHandle.Generation);
+		Node.History = &History;
+		if (!History.Versions.empty()) Node.InitialState = History.Versions.back().Layout;
+	}
+	for (auto& Node : State.Buffers)
+	{
+		if (!Node.bExternal || !Node.RHIHandle.IsValid()) continue;
+		auto& History = BufferHistory[Node.RHIHandle.Index];
+		History.Resolve(Node.RHIHandle.Generation);
+		Node.History = &History;
+	}
+}
+
+void FGraphCompiler::PublishAccesses(FRDGSlotState& State, std::span<const std::uint32_t> AlivePasses)
+{
+	const bool MultiQueue = RHI->GetCapabilities().bSupportsAsyncComputeBatches;
+	State.Signals.resize(State.CompiledBatches.size());
+	for (const auto Index : AlivePasses)
+	{
+		const auto& Pass = State.Passes[Index];
+		const auto Queue = static_cast<std::size_t>(Pass.Queue);
+		const auto Other = 1 - Queue;
+		const auto Batch = Pass.BatchIndex;
+		auto Edit = [&](FRDGResourceHistory& History) -> FRDGResourceVersion&
+		{
+			if (!History.Versions.empty())
+			{
+				const auto& Prior = History.Versions.back().Status;
+				if (Prior != State.Publication && Prior->load(std::memory_order_acquire) != ESubmitStatus::Accepted)
+					State.Prerequisites.push_back(Prior);
+			}
+			return History.Edit(State.Publication);
+		};
+		auto Access = [&](FRDGResourceVersion& Version, bool Write)
+		{
+			if (!MultiQueue) return;
+			// A new write joins outstanding readers. A read only needs the
+			// preceding writer. Layout transitions also serialize readers.
+			const auto& Source = Write ? Version.LastAccess[Other] : Version.LastWriter[Other];
+			if (Source && Source->Status != State.Publication)
+				State.Waits.push_back({Batch, Source});
+			auto& Signal = State.Signals[Batch];
+			if (!Signal)
+			{
+				Signal = std::make_shared<FRDGQueueSignal>();
+				Signal->Status = State.Publication;
+				State.CompiledBatches[Batch].Signal = &Signal->Point;
+			}
+			if (Write)
+			{
+				Version.LastWriter = {};
+				Version.LastAccess = {};
+				Version.LastWriter[Queue] = Signal;
+			}
+			Version.LastAccess[Queue] = Signal;
+		};
+		for (const auto& A : Pass.TextureAccesses)
+		{
+			auto& T = State.Textures[A.ResourceIndex];
+			if (!T.History) continue;
+			const bool First = T.History->Versions.empty();
+			auto& Version = Edit(*T.History);
+			if (First) Version.Layout = T.InitialState;
+			Access(Version, A.bIsWrite || Version.Layout != A.DesiredState);
+			Version.Layout = A.DesiredState;
+			Version.Writes = T.LastWrite;
+		}
+		for (const auto& A : Pass.BufferAccesses)
+		{
+			auto& B = State.Buffers[A.ResourceIndex];
+			if (!B.History) continue;
+			auto& Version = Edit(*B.History);
+			Access(Version, A.bIsWrite);
+			Version.BufferStates = B.TrackedStates;
+			Version.Writes = B.LastWrite;
+		}
+	}
+}
+
+bool FRDGSlotState::ResolveWaits() noexcept
+{
+	// Submit tasks are CPU ordered. At this point the precise GPU points of
+	// prior accepted submissions exist. A failed producer invalidates dependent
+	// plans, without withholding unrelated work or waiting for the device.
+	for (const auto& Status : Prerequisites)
+		if (Status->load(std::memory_order_acquire) != ESubmitStatus::Accepted) return false;
+	for (const auto& Wait : Waits)
+	{
+		if (Wait.Source->Status->load(std::memory_order_acquire) != ESubmitStatus::Accepted) return false;
+		const auto& Point = Wait.Source->Point;
+		auto& Batch = CompiledBatches[Wait.Batch];
+		if (!Point.IsValid() || Point.Queue == Batch.Queue) return false;
+		if (Point.Value > Batch.WaitFor.Value) Batch.WaitFor = Point;
+	}
+	return true;
+}
 
 void FGraphCompiler::BuildDependenciesAndCull(FRDGSlotState& State,
 	std::vector<std::uint32_t>& OutAlivePasses)
@@ -1056,6 +1182,10 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 
 	State.AliasedTextures.reserve(OutStats.TransientTextureCount);
 	State.AliasedBuffers.reserve(OutStats.TransientBufferCount);
+	std::vector<FRHITexturePlacement> PlacedTextures;
+	std::vector<FRHIBufferPlacement> PlacedBuffers;
+	PlacedTextures.reserve(OutStats.TransientTextureCount - PooledTexCandidates.size());
+	PlacedBuffers.reserve(OutStats.TransientBufferCount - PooledBufCandidates.size());
 	if (State.AliasingHeaps.size() < Plans.size()) State.AliasingHeaps.resize(Plans.size());
 	for (std::size_t PlanIdx = 0; PlanIdx < Plans.size(); ++PlanIdx)
 	{
@@ -1074,57 +1204,37 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 		}
 		OutStats.AliasedHeapBytes += Plan.Required.SizeBytes;
 
-		// Create placed texture / buffer handles bound into this heap at their packed offsets.
-		for (const auto* Placed : Plan.ByOffset)
+		// RDG determines all placements. Cross the backend boundary once per heap.
+		PlacedTextures.clear();
+		PlacedBuffers.clear();
+		for (const auto* Item : Plan.ByOffset)
 		{
-			const FAliasItem& Item = *Placed;
-			if (Item.bIsBuffer)
-			{
-				FRDGBufferNode& Buf = State.Buffers[Item.Index];
-				Buf.RHIHandle       = RHI->CreateAliasedBuffer(HeapSlot.Handle, Item.Offset, Buf.Desc);
-				if (!Buf.RHIHandle.IsValid())
-				{
-					State.bBuildError = true;
-					return false;
-				}
-				Buf.bAliased              = true;
-				Buf.bNeedsAliasingBarrier = Item.bOverlappedPrior;
-				Buf.HeapOffset            = Item.Offset;
-				Buf.HeapIndex             = static_cast<std::uint32_t>(PlanIdx);
-				State.AliasedBuffers.push_back(Buf.RHIHandle);
-				if (bCompatible)
-				{
-					++TransientBufferReuses;
-				}
-				else
-				{
-					++TransientBufferCreates;
-				}
-			}
-			else
-			{
-				FRDGTextureNode& Tex = State.Textures[Item.Index];
-				Tex.RHIHandle        = RHI->CreateAliasedTexture(HeapSlot.Handle, Item.Offset, Tex.Desc);
-				if (!Tex.RHIHandle.IsValid())
-				{
-					State.bBuildError = true;
-					return false;
-				}
-				Tex.bAliased              = true;
-				Tex.bNeedsAliasingBarrier = Item.bOverlappedPrior;
-				Tex.HeapOffset            = Item.Offset;
-				Tex.HeapIndex             = static_cast<std::uint32_t>(PlanIdx);
-				State.AliasedTextures.push_back(Tex.RHIHandle);
-				if (bCompatible)
-				{
-					++TransientReuses;
-				}
-				else
-				{
-					++TransientCreates;
-				}
-			}
+			if (Item->bIsBuffer) PlacedBuffers.push_back({Item->Offset, State.Buffers[Item->Index].Desc, {}});
+			else PlacedTextures.push_back({Item->Offset, State.Textures[Item->Index].Desc, {}});
 		}
+		if (!RHI->CreateAliasedResources(HeapSlot.Handle, PlacedTextures, PlacedBuffers)) return false;
+
+		// Both handle arrays were reserved before acquiring any resources.
+		std::size_t BufferIndex = 0;
+		std::size_t TextureIndex = 0;
+		for (const auto* Item : Plan.ByOffset)
+		{
+			const auto Bind = [&](auto& Node, auto& Owned, auto Handle)
+			{
+				Owned.push_back(Handle);
+				Node.RHIHandle = Handle;
+				Node.bAliased = true;
+				Node.bNeedsAliasingBarrier = Item->bOverlappedPrior;
+				Node.HeapOffset = Item->Offset;
+				Node.HeapIndex = static_cast<std::uint32_t>(PlanIdx);
+			};
+			if (Item->bIsBuffer)
+				Bind(State.Buffers[Item->Index], State.AliasedBuffers, PlacedBuffers[BufferIndex++].Handle);
+			else
+				Bind(State.Textures[Item->Index], State.AliasedTextures, PlacedTextures[TextureIndex++].Handle);
+		}
+		(bCompatible ? TransientBufferReuses : TransientBufferCreates) += PlacedBuffers.size();
+		(bCompatible ? TransientReuses : TransientCreates) += PlacedTextures.size();
 	}
 
 	// Allocate CPU bookkeeping before acquiring any untracked standalone handles.
@@ -1138,7 +1248,7 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 			if (!Entry.bInUse && Entry.Handle.IsValid() && SameTextureDesc(Entry.Desc, Tex.Desc))
 			{
 				Entry.bInUse        = true;
-				Entry.LastUsedGraph = State.GraphId;
+				Entry.LastUsedGraph = State.Order;
 				Tex.RHIHandle       = Entry.Handle;
 				++TransientReuses;
 				break;
@@ -1153,7 +1263,7 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 				return false;
 			}
 			State.PooledTextures.push_back(
-				FRDGPooledTexture{ Tex.RHIHandle, Tex.Desc, State.GraphId, true });
+				FRDGPooledTexture{ Tex.RHIHandle, Tex.Desc, State.Order, true });
 			++TransientCreates;
 		}
 	}
@@ -1166,7 +1276,7 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 			if (!Entry.bInUse && Entry.Handle.IsValid() && SameBufferDesc(Entry.Desc, Buf.Desc))
 			{
 				Entry.bInUse        = true;
-				Entry.LastUsedGraph = State.GraphId;
+				Entry.LastUsedGraph = State.Order;
 				Buf.RHIHandle       = Entry.Handle;
 				++TransientBufferReuses;
 				break;
@@ -1181,7 +1291,7 @@ bool FGraphCompiler::AllocateTransientResources(FRDGSlotState& State,
 				return false;
 			}
 			State.PooledBuffers.push_back(
-				FRDGPooledBuffer{ Buf.RHIHandle, Buf.Desc, State.GraphId, true });
+				FRDGPooledBuffer{ Buf.RHIHandle, Buf.Desc, State.Order, true });
 			++TransientBufferCreates;
 		}
 	}
@@ -1200,12 +1310,21 @@ void FGraphCompiler::DeriveBarriersAndBatches(FRDGSlotState& State,
 	for (FRDGTextureNode& Tex : State.Textures)
 	{
 		Tex.TrackedState = Tex.InitialState;
-		Tex.LastWrite.fill(IsTextureWriteHazardState(Tex.InitialState));
+		if (Tex.History && !Tex.History->Versions.empty()) Tex.LastWrite = Tex.History->Versions.back().Writes;
+		else Tex.LastWrite.fill(IsTextureWriteHazardState(Tex.InitialState));
 	}
 	for (FRDGBufferNode& Buf : State.Buffers)
 	{
-		Buf.TrackedStates.fill(Buf.InitialState);
-		Buf.LastWrite.fill(IsBufferWriteHazardState(Buf.InitialState));
+		if (Buf.History && !Buf.History->Versions.empty())
+		{
+			Buf.TrackedStates = Buf.History->Versions.back().BufferStates;
+			Buf.LastWrite = Buf.History->Versions.back().Writes;
+		}
+		else
+		{
+			Buf.TrackedStates.fill(Buf.InitialState);
+			Buf.LastWrite.fill(IsBufferWriteHazardState(Buf.InitialState));
+		}
 	}
 
 	State.CompiledBatches.clear();
@@ -1332,7 +1451,7 @@ void FGraphCompiler::DeriveBarriersAndBatches(FRDGSlotState& State,
 // ── Phase 2 compilation & parallel worker dispatch ─────────────────────────────────────────
 
 bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
-	std::atomic<bool>* SubmitSucceededFlag, std::atomic<std::uint32_t>* PendingAsyncCounter,
+	const FSubmitStatus& Status, std::atomic<std::uint32_t>* PendingAsyncCounter,
 	FTaskHandle& OutSubmitTaskHandle)
 {
 	OutSubmitTaskHandle = KInvalidTaskHandle;
@@ -1344,22 +1463,12 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 
 	const bool bDirect = State.DirectSwapchainTarget.IsValid();
 	const auto Present = bDirect ? State.DirectSwapchainTarget : State.PresentSource;
-	if (Present.IsValid())
-	{
-		const auto Desired = bDirect ? ERHITextureState::Present : ERHITextureState::TransferSrc;
-		if (!AddPass(bDirect ? "RDG.DirectSwapchainPresentTransition" : "RDG.PresentTransition",
-			[Present, Desired](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-			{
-				(void)Pass.ReadTexture(Present, Desired);
-				return [](const FRDGPassContext&) {};
-			}, ERDGPassFlags::NeverCull)) return false;
-	}
-
 	State.bActive = false; // No additional declarations during CPU claim callbacks.
 	FRDGCompileStats Stats{};
 	Stats.DeclaredPassCount = static_cast<std::uint32_t>(State.Passes.size());
 
 	std::vector<std::uint32_t> AlivePasses;
+	ImportHistory(State);
 	BuildDependenciesAndCull(State, AlivePasses);
 	if (State.bBuildError) return false;
 	Stats.ExecutedPassCount = static_cast<std::uint32_t>(AlivePasses.size());
@@ -1371,6 +1480,8 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 	}
 
 	DeriveBarriersAndBatches(State, AlivePasses, Stats);
+	State.Publication = Status;
+	PublishAccesses(State, AlivePasses);
 	Stats.TimedPassCount = (std::min)(State.GpuIntervalCapacity,
 		Stats.ExecutedPassCount - Stats.AsyncComputePassCount);
 	if (Present.IsValid())
@@ -1391,7 +1502,7 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 	Accesses.reserve(State.Passes.size());
 	Snap.GraphId = State.GraphId;
 	Snap.Slot        = ActiveSlot;
-	Snap.Extent      = State.Extent;
+	Snap.Extent      = State.Output.Extent;
 	Snap.Stats       = Stats;
 	Snap.Passes.reserve(State.Passes.size());
 	for (std::uint32_t PIdx = 0; PIdx < State.Passes.size(); ++PIdx)
@@ -1472,7 +1583,7 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 
 	const std::size_t   Slot          = ActiveSlot;
 	const std::uint64_t GraphId       = State.GraphId;
-	const FRHIExtent2D  Extent        = State.Extent;
+	const FRHIExtent2D  Extent        = State.Output.Extent;
 	const FTaskHandle   Admission     = State.AdmissionHandle;
 	FRDGSlotState*      StatePtr      = &State;
 	IRHI*               Rhi           = RHI;
@@ -1522,14 +1633,6 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 					{
 						Binder(TaskBuilder);
 					}
-				}
-				// A task handle has no owner tag. Never pass application indices
-				// to the module's independent graph, even through a custom binder.
-				if (!StatePtr->bExternalTasks && !TaskBuilder.ExplicitPredecessors().empty())
-				{
-					StatePtr->bBuildError = true;
-					TaskBuilder.Reset();
-					return FTaskCallable{};
 				}
 				TaskBuilder.DependsOn(Admission);
 
@@ -1616,7 +1719,7 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 
 	FScopedAsyncTaskCounter SubmitCounter(PendingAsyncCounter);
 	OutSubmitTaskHandle = System.AddTask("RDG.SubmitGraph",
-		[Rhi, Slot, StatePtr, Admission, TimingReadback, PreviousSubmit, SubmitSucceededFlag,
+		[Rhi, Slot, StatePtr, Admission, TimingReadback, PreviousSubmit,
 			Uploads = std::move(State.PendingUploads),
 			SubmitCounter = std::move(SubmitCounter)](FTaskBuilder& TaskBuilder) mutable
 		{
@@ -1637,34 +1740,40 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 			}
 
 			return FTaskCallable{
-				[Rhi, Slot, StatePtr, SubmitSucceededFlag, Uploads = std::move(Uploads),
+				[Rhi, Slot, StatePtr, Uploads = std::move(Uploads),
 					SubmitCounter = std::move(SubmitCounter)]()
 				{
 				// A failed recording, missing task result or failed host write cancels
 				// the entire graph. Never submit a subset with incomplete transitions.
 				const auto& RhiBatches = StatePtr->CompiledBatches;
 				bool bOk = StatePtr->bAdmitted.load(std::memory_order_acquire)
+					&& StatePtr->ResolveWaits()
 					&& !StatePtr->bRecordFailed.load(std::memory_order_acquire)
 					&& std::all_of(StatePtr->ExecutedCommandHandles.begin(), StatePtr->ExecutedCommandHandles.end(),
 						[](FRHICommandListHandle H) { return H.IsValid(); });
-				if (bOk)
+				try
 				{
-					for (const auto& Upload : Uploads)
+					if (bOk)
 					{
-						const auto& Node = StatePtr->Buffers[Upload.Index];
-						if (Node.FirstPass == UINT32_MAX) continue;
-						if (!Rhi->WriteHostBuffer(Node.RHIHandle, Upload.Data))
+						for (const auto& Upload : Uploads)
 						{
-							bOk = false;
-							break;
+							const auto& Node = StatePtr->Buffers[Upload.Index];
+							if (Node.FirstPass == UINT32_MAX) continue;
+							if (!Rhi->WriteHostBuffer(Node.RHIHandle, Upload.Data))
+							{
+								bOk = false;
+								break;
+							}
 						}
 					}
+					if (bOk) bOk = Rhi->SubmitBatches(Slot, RhiBatches);
 				}
-				if (bOk) bOk = Rhi->SubmitBatches(Slot, RhiBatches);
-				if (SubmitSucceededFlag != nullptr)
+				catch (...)
 				{
-					SubmitSucceededFlag->store(bOk, std::memory_order_release);
+					bOk = false;
 				}
+				StatePtr->Publication->store(bOk ? ESubmitStatus::Accepted : ESubmitStatus::Failed,
+					std::memory_order_release);
 				if (!bOk)
 				{
 					if (StatePtr->DirectSwapchainTarget.IsValid()) { Rhi->ReleaseSwapchainTexture(Slot); }
@@ -1710,7 +1819,7 @@ void FGraphCompiler::CollectGpuTimings(std::size_t Slot, std::uint64_t Source, s
 	}
 }
 
-bool FGraphCompiler::SetPresentSource(FRDGTextureHandle Handle) noexcept
+bool FGraphRecording::SetPresentSource(FRDGTextureHandle Handle) noexcept
 {
 	if (!Handle.IsValid())
 	{
@@ -1730,97 +1839,68 @@ bool FGraphCompiler::SetPresentSource(FRDGTextureHandle Handle) noexcept
 	return true;
 }
 
-FRDGTextureHandle FGraphCompiler::GetPresentSource() const noexcept
+FRDGTextureHandle FGraphRecording::GetPresentSource() const noexcept
 {
 	return Active().PresentSource;
 }
 
-bool FGraphCompiler::WaitForSlot()
+FRDGTextureHandle FGraphRecording::ImportSwapchainTexture()
+{
+	if (Data.DirectSwapchainTarget.IsValid()) return Data.DirectSwapchainTarget;
+	if (!IsOpen() || Data.PresentSource.IsValid() || !Data.Output.Extent.Width || !Data.Output.Extent.Height
+		|| Data.Output.Format == ERHIFormat::Unknown) return {};
+	FRHITextureDesc Desc{};
+	Desc.Width = Data.Output.Extent.Width;
+	Desc.Height = Data.Output.Extent.Height;
+	Desc.Format = Data.Output.Format;
+	Desc.Usage = ERHITextureUsage::ColorAttachment;
+	Desc.DebugName = "RDG.SwapchainBackbuffer";
+	const auto Handle = CreateTransientTexture(Desc);
+	if (!Handle.IsValid()) return {};
+	Data.Textures[Handle.Index].bExternal = true;
+	Data.DirectSwapchainTarget = Handle;
+	return Handle;
+}
+
+FRHIExtent2D FGraphRecording::GetSwapchainExtent() const noexcept { return Data.Output.Extent; }
+ERHIFormat FGraphRecording::GetSwapchainFormat() const noexcept { return Data.Output.Format; }
+ERHISurfaceTransform FGraphRecording::GetSwapchainTransform() const noexcept { return Data.Output.Transform; }
+
+bool FGraphRecording::Finalize()
+{
+	if (!IsOpen() || bInSetup || HasBuildError()) return false;
+	auto& State = Data;
+	const bool bDirect = State.DirectSwapchainTarget.IsValid();
+	const auto Present = bDirect ? State.DirectSwapchainTarget : State.PresentSource;
+	// Do not acquire a window image for a declaration with no producer.
+	if (bDirect && State.Textures[Present.Index].Declaration.PassIndex == UINT32_MAX) return false;
+	if (Present.IsValid())
+	{
+		const auto Desired = bDirect ? ERHITextureState::Present : ERHITextureState::TransferSrc;
+		if (!AddPass(bDirect ? "RDG.DirectSwapchainPresentTransition" : "RDG.PresentTransition",
+			[Present, Desired](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+			{
+				(void)Pass.ReadTexture(Present, Desired);
+				return [](const FRDGPassContext&) {};
+			}, ERDGPassFlags::NeverCull)) return false;
+	}
+
+	return true;
+}
+
+bool FGraphCompiler::AcquireOutput(FTaskHandle PreviousOutput)
 {
 	auto& State = Active();
-	if (!State.bActive || !TaskSystem || !State.AdmissionHandle.IsValid()) return false;
-	const auto Id = State.GraphId;
-	if (!State.bAdmitted.load(std::memory_order_acquire)) TaskSystem->Wait(State.AdmissionHandle);
-	return State.bActive && State.GraphId == Id && State.bAdmitted.load(std::memory_order_acquire);
-}
-
-FRDGTextureHandle FGraphCompiler::ImportSwapchainTexture()
-{
-	FRDGSlotState& State = Slots[ActiveSlot];
-	if (RHI == nullptr || !State.bActive)
-	{
-		MAHO_LOG_ERROR("RDG", "ImportSwapchainTexture outside an open graph");
-		return {};
-	}
-	if (State.DirectSwapchainTarget.IsValid())
-	{
-		return State.DirectSwapchainTarget;
-	}
-	if (State.PresentSource.IsValid())
-	{
-		MAHO_LOG_ERROR("RDG", "ImportSwapchainTexture cannot be combined with SetPresentSource on the same graph");
-		return {};
-	}
-
-	if (!WaitForSlot()) return {};
-	// Acquisition is part of output order too. A prior blit acquires its
-	// image at submit time. Do not let direct drawing overtake it. Only this
-	// import waits for the CPU submission task, never for GPU idle.
-	if (PreviousOutput.IsValid())
-	{
-		const auto Id = State.GraphId;
-		TaskSystem->Wait(PreviousOutput);
-		if (!State.bActive || State.GraphId != Id) return {};
-	}
-	const FRHITextureHandle SwapRHI = RHI->AcquireSwapchainTexture(ActiveSlot);
-	if (!SwapRHI.IsValid())
-	{
-		return {};
-	}
-
-	const FRHIExtent2D SwapExtent = RHI->GetSwapchainExtent();
-	const ERHIFormat   SwapFormat = RHI->GetSwapchainFormat();
-	FRHITextureDesc SwapDesc{};
-	SwapDesc.Width  = SwapExtent.Width;
-	SwapDesc.Height = SwapExtent.Height;
-	SwapDesc.Format = SwapFormat;
-	SwapDesc.Usage  = ERHITextureUsage::ColorAttachment;
-	SwapDesc.DebugName = "RDG.SwapchainBackbuffer";
-
-	// The graph takes ownership only after both the name and node are stored.
-	// A failed allocation must also return the acquired image to the backend.
-	try
-	{
-		State.DirectSwapchainTarget = ImportExternalTexture(
-			"RDG.SwapchainBackbuffer", SwapRHI, SwapDesc, ERHITextureState::Undefined);
-	}
-	catch (...)
-	{
-		State.bBuildError = true;
-	}
-	if (!State.DirectSwapchainTarget.IsValid())
-	{
-		RHI->ReleaseSwapchainTexture(ActiveSlot);
-		return {};
-	}
-
-	State.Extent = SwapExtent;
-	return State.DirectSwapchainTarget;
-}
-
-FRHIExtent2D FGraphCompiler::GetSwapchainExtent() const noexcept
-{
-	return Active().Extent;
-}
-
-ERHIFormat FGraphCompiler::GetSwapchainFormat() const noexcept
-{
-	return (RHI != nullptr) ? RHI->GetSwapchainFormat() : ERHIFormat::Unknown;
-}
-
-ERHISurfaceTransform FGraphCompiler::GetSwapchainTransform() const noexcept
-{
-	return (RHI != nullptr) ? RHI->GetSwapchainTransform() : ERHISurfaceTransform::Identity;
+	if (!State.DirectSwapchainTarget.IsValid()) return true;
+	// Only direct output needs an image before recording. A prior blit may
+	// still need to acquire its image as part of an earlier submission.
+	if (PreviousOutput.IsValid()) TaskSystem->Wait(PreviousOutput);
+	if (!State.bAdmitted.load(std::memory_order_acquire)) return false;
+	auto& Target = State.Textures[State.DirectSwapchainTarget.Index];
+	Target.RHIHandle = RHI->AcquireSwapchainTexture(ActiveSlot);
+	const auto Live = RHI->GetSwapchainInfo();
+	return Target.RHIHandle.IsValid() && Live.Extent == State.Output.Extent
+		&& Live.Format == State.Output.Format && Live.Transform == State.Output.Transform;
 }
 
 FRHITextureHandle FGraphCompiler::ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept

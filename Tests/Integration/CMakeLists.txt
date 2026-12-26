@@ -144,7 +144,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
 
     add_executable(MahoRHILifetimeStress RHILifetimeStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
     maho_configure_target(MahoRHILifetimeStress)
-    target_link_libraries(MahoRHILifetimeStress PRIVATE Maho::Runtime Maho::RHI)
+    target_link_libraries(MahoRHILifetimeStress PRIVATE Maho::Runtime Maho::RHI Maho::Config)
     if(MAHO_PLATFORM STREQUAL "MacOS")
         target_sources(MahoRHILifetimeStress PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
     endif()
@@ -175,7 +175,8 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     maho_link_plugins(MahoRDGGraphStress RDG RHI Config Paths Log)
     add_test(NAME Integration.RDGGraphStress COMMAND MahoRDGGraphStress
         WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRDGGraphStress>")
-    set_tests_properties(Integration.RDGGraphStress PROPERTIES TIMEOUT 90)
+    set_tests_properties(Integration.RDGGraphStress PROPERTIES TIMEOUT 90
+        ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
 
     # Pipeline-extensible Material mechanism layer tests (pure-CPU + 2D/UI, 3D Forward, 3D MRT Deferred, Compute GPU).
     add_executable(MahoMaterialTests MaterialTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")

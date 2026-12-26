@@ -150,6 +150,10 @@ public:
 	///        and flushes epoch-completed deferred GPU destructions.
 	virtual void PumpAsyncCompilations() = 0;
 
+	/// @brief Thread-safe snapshot of pending GPU parameter writes. False for invalid slots and CPU-only mode.
+	///        Does not wait or upload. Query after parameter edits, before scheduling a slot-ready upload.
+	[[nodiscard]] virtual bool HasDirtyParameters(std::size_t FrameSlot) const noexcept = 0;
+
 	/// @brief Uploads coalesced dirty byte ranges of the unified `MaterialParamSSBO` for `FrameSlot`.
 	/// Caller must finish prior CPU recording for this slot before attempting upload.
 	[[nodiscard]] virtual EMaterialFlushResult TryFlushDirtyParameters(std::size_t FrameSlot) = 0;

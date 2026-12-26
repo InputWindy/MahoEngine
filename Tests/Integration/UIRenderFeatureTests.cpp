@@ -362,12 +362,18 @@ private:
         CHECK(UiSvc->UnregisterView("Icons"));
         Background->bPublishImage = false;
         UiFeatSvc->SetRenderScope("Default");
+        CHECK(UiFeatSvc->SetFontFallbackFaces(UiFeatSvc->GetFontFallbackFaces()));
+        const auto UploadsBefore = Renderer.GetRHI()->GetBlockingUploadCount();
         for (std::uint64_t Frame = 10; Frame < 16; ++Frame)
         {
             // Rebuild both slot-local atlases while previous frames are still in flight.
             if (Frame == 12) CHECK(UiFeatSvc->SetFontFallbackFaces(UiFeatSvc->GetFontFallbackFaces()));
             TaskSystem().Advance(Frame);
             CHECK(Renderer.RenderFrame(TaskSystem()));
+            CHECK(UiProvider->GetLastFrameStats().bAtlasUploaded);
+            // The first two graphs after each font change fill both slots. Clean reuse uploads nothing.
+            const auto ExpectedUploads = Frame < 14 ? Frame - 9 : 4u;
+            CHECK(Renderer.GetRHI()->GetBlockingUploadCount() == UploadsBefore + ExpectedUploads);
         }
         CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
         CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);

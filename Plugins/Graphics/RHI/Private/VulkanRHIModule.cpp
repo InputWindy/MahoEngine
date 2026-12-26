@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -149,9 +150,7 @@ public:
 
 	[[nodiscard]] bool          IsInitialized() const noexcept override { return bInitialized.load(std::memory_order_acquire); }
 	[[nodiscard]] bool          IsHeadless() const noexcept override { return bHeadless.load(std::memory_order_acquire); }
-	[[nodiscard]] ERHIFormat    GetSwapchainFormat() const noexcept override;
-	[[nodiscard]] FRHIExtent2D  GetSwapchainExtent() const noexcept override;
-	[[nodiscard]] ERHISurfaceTransform GetSwapchainTransform() const noexcept override;
+	[[nodiscard]] FRHISwapchainInfo GetSwapchainInfo() const noexcept override;
 	[[nodiscard]] const FRHICapabilities& GetCapabilities() const noexcept override
 	{
 		return Context.Capabilities();
@@ -237,12 +236,29 @@ public:
 	FRHIMemoryRequirements GetBufferMemoryRequirements(const FRHIBufferDesc& Desc) override;
 	FRHIAliasingHeapHandle CreateAliasingHeap(const FRHIMemoryRequirements& Requirements) override;
 	void                   DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) override;
-	FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
-		std::uint64_t HeapOffset, const FRHITextureDesc& Desc) override;
-	FRHIBufferHandle       CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
-		std::uint64_t HeapOffset, const FRHIBufferDesc& Desc) override;
+	bool CreateAliasedResources(FRHIAliasingHeapHandle Heap, std::span<FRHITexturePlacement> Textures,
+		std::span<FRHIBufferPlacement> Buffers) override;
+	void DestroyResources(std::span<const FRHITextureHandle> Textures,
+		std::span<const FRHIBufferHandle> Buffers) noexcept override;
 
 private:
+	template<class THandle>
+	void RetireOnServer(THandle Handle) noexcept
+	{
+		if (!Handle.IsValid()) return;
+		try
+		{
+			if constexpr (std::is_same_v<THandle, FRHITextureHandle>) (void)Resources.DestroyTexture(Handle);
+			else (void)Resources.DestroyBuffer(Handle);
+		}
+		catch (...)
+		{
+			// Keep processing the rest of this batch. A failed retirement
+			// leaves ownership with the device until its final drain.
+			(void)Context.CheckExecution(VK_ERROR_UNKNOWN);
+		}
+	}
+
 	[[nodiscard]] bool IsAcceptingCalls() const noexcept
 	{
 		return !bStopping.load(std::memory_order_acquire) && Server.IsRunning()
@@ -308,7 +324,8 @@ private:
 	[[nodiscard]] int                   ReadVSyncRequest() const;
 	void                                PublishSwapchainState();
 
-	void AdvanceSubmittedEpoch(std::size_t Slot) noexcept;
+	void AdvanceSubmittedEpoch(std::size_t Slot, bool Graphics = true, bool Compute = false) noexcept;
+	void RefreshCompletedEpoch(std::uint64_t PollThrough) noexcept;
 	void PublishSlotCompletion(std::size_t Slot) noexcept;
 	void PublishAllEpochsComplete() noexcept;
 	void ResetFrameEpochs() noexcept;
@@ -359,10 +376,8 @@ private:
 
 	FRHIExtent2D LastSubmitWindowExtent{};
 
-	std::atomic<int>           CachedSwapchainFormat{ static_cast<int>(ERHIFormat::Unknown) };
-	std::atomic<std::uint32_t> CachedSwapchainWidth{ 0 };
-	std::atomic<std::uint32_t> CachedSwapchainHeight{ 0 };
-	std::atomic<int>           CachedSwapchainTransform{ static_cast<int>(ERHISurfaceTransform::Identity) };
+	mutable std::mutex SwapchainInfoMutex;
+	FRHISwapchainInfo  CachedSwapchainInfo{};
 
 	struct FAcquiredSwapchainSlot
 	{
@@ -372,13 +387,20 @@ private:
 	};
 	std::array<FAcquiredSwapchainSlot, KMaxFramesInFlight> AcquiredSwapchainSlots{};
 
-	std::vector<VkFence>         InFlightFences;
+	// Server-owned. Each queue contributes a fence only if it received batches.
+	struct FFrameFences
+	{
+		VkFence Graphics = VK_NULL_HANDLE;
+		VkFence Compute = VK_NULL_HANDLE;
+		std::array<VkFence, 2> Pending{};
+		std::uint32_t Count = 0;
+	};
+	std::vector<FFrameFences>    InFlightFences;
 	std::vector<VkSemaphore>     ImageAvailableSemaphores;
 	std::vector<VkCommandPool>   PresentCommandPools;
 	std::vector<VkCommandBuffer> PresentCommandBuffers;
 
 	std::atomic<std::uint64_t> CurrentFrameEpoch{ 0 };
-	std::size_t LastSubmittedSlot = SIZE_MAX; // RHI server thread only
 	std::atomic<std::uint64_t> CompletedFrameEpoch{ 0 };
 	std::array<std::atomic<std::uint64_t>, KMaxFramesInFlight> SlotSubmittedEpoch{};
 	std::array<std::atomic<bool>, KMaxFramesInFlight> SlotSubmitting{};
@@ -400,10 +422,17 @@ private:
 	std::atomic<std::uint64_t> CompletedAsyncEpoch{ 0 };
 	std::atomic<std::uint64_t> AsyncSubmitCount{ 0 };
 
-	// Timeline semaphore for multi-queue cross-batch synchronization (Graphics <-> AsyncCompute).
-	// Each queue is the sole signaler of its own monotonically increasing timeline.
-	std::array<VkSemaphore, 2> QueueTimelines{};
-	std::uint64_t QueueTimelineCounter   = 0;
+	// Each queue is the sole signaler of both its timelines. Keeping internal
+	// dependencies separate makes issued points contiguous without retaining history.
+	struct FQueueProgress
+	{
+		VkSemaphore   Local = VK_NULL_HANDLE;
+		VkSemaphore   Published = VK_NULL_HANDLE;
+		std::uint64_t LocalValue = 0;
+		std::uint64_t PublishedValue = 0;
+	};
+	std::array<FQueueProgress, 2> QueueProgress{};
+	std::uint64_t QueueDeviceId = 0;
 };
 
 // ── Module lifecycle ───────────────────────────────────────────────────────────────────────
@@ -1054,7 +1083,7 @@ bool FVulkanRHIModule::CreateFrameSyncObjects()
 {
 	const VkDevice Device = Context.GetDevice();
 
-	InFlightFences.assign(FramesInFlight, VK_NULL_HANDLE);
+	InFlightFences.assign(FramesInFlight, FFrameFences{});
 	ImageAvailableSemaphores.assign(FramesInFlight, VK_NULL_HANDLE);
 	PresentCommandPools.assign(FramesInFlight, VK_NULL_HANDLE);
 	PresentCommandBuffers.assign(FramesInFlight, VK_NULL_HANDLE);
@@ -1068,7 +1097,9 @@ bool FVulkanRHIModule::CreateFrameSyncObjects()
 
 	for (std::size_t Slot = 0; Slot < FramesInFlight; ++Slot)
 	{
-		if (vkCreateFence(Device, &FenceInfo, nullptr, &InFlightFences[Slot]) != VK_SUCCESS
+		if (vkCreateFence(Device, &FenceInfo, nullptr, &InFlightFences[Slot].Graphics) != VK_SUCCESS
+			|| (Context.Capabilities().bSupportsAsyncComputeBatches
+				&& vkCreateFence(Device, &FenceInfo, nullptr, &InFlightFences[Slot].Compute) != VK_SUCCESS)
 			|| vkCreateSemaphore(Device, &SemaphoreInfo, nullptr, &ImageAvailableSemaphores[Slot]) != VK_SUCCESS)
 		{
 			MAHO_LOG_ERROR("RHI", "frame sync object creation failed for slot {}", Slot);
@@ -1248,12 +1279,10 @@ void FVulkanRHIModule::DestroyFrameSyncObjects()
 				vkDestroyCommandPool(Device, Pool, nullptr);
 			}
 		}
-		for (VkFence Fence : InFlightFences)
+		for (const auto& Fences : InFlightFences)
 		{
-			if (Fence != VK_NULL_HANDLE)
-			{
-				vkDestroyFence(Device, Fence, nullptr);
-			}
+			if (Fences.Graphics) vkDestroyFence(Device, Fences.Graphics, nullptr);
+			if (Fences.Compute) vkDestroyFence(Device, Fences.Compute, nullptr);
 		}
 		for (VkSemaphore Semaphore : ImageAvailableSemaphores)
 		{
@@ -1273,7 +1302,7 @@ void FVulkanRHIModule::DestroyFrameSyncObjects()
 
 // ── Frame epochs ───────────────────────────────────────────────────────────────────────────
 
-void FVulkanRHIModule::AdvanceSubmittedEpoch(std::size_t Slot) noexcept
+void FVulkanRHIModule::AdvanceSubmittedEpoch(std::size_t Slot, bool Graphics, bool Compute) noexcept
 {
 	if (Slot >= KMaxFramesInFlight)
 	{
@@ -1281,7 +1310,10 @@ void FVulkanRHIModule::AdvanceSubmittedEpoch(std::size_t Slot) noexcept
 	}
 	const std::uint64_t Epoch = CurrentFrameEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
 	bIdleConfirmed = false;
-	LastSubmittedSlot = Slot;
+	auto& Fences = InFlightFences[Slot];
+	Fences.Count = 0;
+	if (Graphics) Fences.Pending[Fences.Count++] = Fences.Graphics;
+	if (Compute) Fences.Pending[Fences.Count++] = Fences.Compute;
 	SlotSubmittedEpoch[Slot].store(Epoch, std::memory_order_release);
 	Resources.SetSubmittedEpochs(Epoch, CurrentAsyncEpoch.load(std::memory_order_relaxed));
 	SlotSubmitting[Slot].store(false, std::memory_order_release);
@@ -1290,49 +1322,55 @@ void FVulkanRHIModule::AdvanceSubmittedEpoch(std::size_t Slot) noexcept
 
 void FVulkanRHIModule::PublishSlotCompletion(std::size_t Slot) noexcept
 {
-	if (Slot >= KMaxFramesInFlight)
-	{
-		return;
-	}
-	const std::uint64_t Submitted = SlotSubmittedEpoch[Slot].load(std::memory_order_acquire);
-	if (Submitted == 0)
-	{
-		return;
-	}
+	InFlightFences[Slot].Count = 0;
+	SlotCompleteEpoch[Slot].store(SlotSubmittedEpoch[Slot].load(std::memory_order_relaxed),
+		std::memory_order_release);
+}
 
-	std::uint64_t SlotComplete = SlotCompleteEpoch[Slot].load(std::memory_order_acquire);
-	while (SlotComplete < Submitted
-		&& !SlotCompleteEpoch[Slot].compare_exchange_weak(SlotComplete, Submitted,
-			std::memory_order_acq_rel, std::memory_order_acquire))
+void FVulkanRHIModule::RefreshCompletedEpoch(std::uint64_t PollThrough) noexcept
+{
+	// A newer graphics frame can finish before an earlier compute frame.
+	// Poll older gaps only, so a slot the caller stops reusing cannot pin deletes.
+	auto CompleteThrough = CurrentFrameEpoch.load(std::memory_order_relaxed);
+	for (std::size_t Slot = 0; Slot < InFlightFences.size(); ++Slot)
 	{
+		const auto& Fences = InFlightFences[Slot];
+		if (!Fences.Count) continue;
+		const auto Epoch = SlotSubmittedEpoch[Slot].load(std::memory_order_relaxed);
+		if (Epoch <= PollThrough)
+		{
+			bool Ready = true;
+			for (std::uint32_t I = 0; I < Fences.Count; ++I)
+			{
+				const auto Status = vkGetFenceStatus(Context.GetDevice(), Fences.Pending[I]);
+				if (Status == VK_NOT_READY) { Ready = false; break; }
+				if (!Context.CheckExecution(Status)) return;
+			}
+			if (Ready)
+			{
+				CommandLists.ReleaseSlotReferences(Slot);
+				PublishSlotCompletion(Slot);
+				continue;
+			}
+		}
+		CompleteThrough = (std::min)(CompleteThrough, Epoch - 1);
 	}
-
-	std::uint64_t Completed = CompletedFrameEpoch.load(std::memory_order_acquire);
-	while (Completed < Submitted
-		&& !CompletedFrameEpoch.compare_exchange_weak(Completed, Submitted,
-			std::memory_order_acq_rel, std::memory_order_acquire))
-	{
-	}
+	CompletedFrameEpoch.store(CompleteThrough, std::memory_order_release);
 }
 
 void FVulkanRHIModule::PublishAllEpochsComplete() noexcept
 {
-	const std::uint64_t Current = CurrentFrameEpoch.load(std::memory_order_acquire);
-	CompletedFrameEpoch.store(Current, std::memory_order_release);
-	for (std::size_t Slot = 0; Slot < KMaxFramesInFlight; ++Slot)
+	for (std::size_t Slot = 0; Slot < InFlightFences.size(); ++Slot)
 	{
-		const auto Submitted = SlotSubmittedEpoch[Slot].load(std::memory_order_acquire);
-		if (Submitted > SlotCompleteEpoch[Slot].load(std::memory_order_relaxed))
-		{
-			CommandLists.ReleaseSlotReferences(Slot);
-			SlotCompleteEpoch[Slot].store(Submitted, std::memory_order_release);
-		}
+		if (!InFlightFences[Slot].Count) continue;
+		CommandLists.ReleaseSlotReferences(Slot);
+		PublishSlotCompletion(Slot);
 	}
+	CompletedFrameEpoch.store(CurrentFrameEpoch.load(std::memory_order_relaxed), std::memory_order_release);
 }
 
 void FVulkanRHIModule::ResetFrameEpochs() noexcept
 {
-	LastSubmittedSlot = SIZE_MAX;
 	CurrentFrameEpoch.store(0, std::memory_order_release);
 	CompletedFrameEpoch.store(0, std::memory_order_release);
 	for (std::size_t Slot = 0; Slot < KMaxFramesInFlight; ++Slot)
@@ -1380,9 +1418,11 @@ bool FVulkanRHIModule::CreateAsyncComputeObjects()
 	CompletedAsyncEpoch.store(0, std::memory_order_release);
 	AsyncSubmitCount.store(0, std::memory_order_release);
 
-	QueueTimelineCounter = 0;
 	if (Context.Capabilities().bSupportsAsyncComputeBatches)
 	{
+		static std::atomic<std::uint64_t> NextDeviceId{ 1 };
+		QueueDeviceId = NextDeviceId.fetch_add(1, std::memory_order_relaxed);
+		if (!QueueDeviceId) return false;
 		VkSemaphoreTypeCreateInfo TypeInfo{};
 		TypeInfo.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
 		TypeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -1391,9 +1431,10 @@ bool FVulkanRHIModule::CreateAsyncComputeObjects()
 		VkSemaphoreCreateInfo SemInfo{};
 		SemInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 		SemInfo.pNext = &TypeInfo;
-		for (auto& Timeline : QueueTimelines)
+		for (auto& Queue : QueueProgress)
 		{
-			if (vkCreateSemaphore(Context.GetDevice(), &SemInfo, nullptr, &Timeline) != VK_SUCCESS)
+			if (vkCreateSemaphore(Context.GetDevice(), &SemInfo, nullptr, &Queue.Local) != VK_SUCCESS
+				|| vkCreateSemaphore(Context.GetDevice(), &SemInfo, nullptr, &Queue.Published) != VK_SUCCESS)
 			{
 				DestroyAsyncComputeObjects();
 				return false;
@@ -1408,13 +1449,12 @@ void FVulkanRHIModule::DestroyAsyncComputeObjects()
 	const VkDevice Device = Context.GetDevice();
 	if (Device != VK_NULL_HANDLE)
 	{
-		for (auto& Timeline : QueueTimelines)
+		QueueDeviceId = 0;
+		for (auto& Queue : QueueProgress)
 		{
-			if (Timeline != VK_NULL_HANDLE)
-			{
-				vkDestroySemaphore(Device, Timeline, nullptr);
-				Timeline = VK_NULL_HANDLE;
-			}
+			if (Queue.Local) vkDestroySemaphore(Device, Queue.Local, nullptr);
+			if (Queue.Published) vkDestroySemaphore(Device, Queue.Published, nullptr);
+			Queue = {};
 		}
 		for (VkFence& Fence : AsyncFences)
 		{
@@ -1462,21 +1502,8 @@ void FVulkanRHIModule::PollAsyncCompletionsOnServer() noexcept
 	if (Completed != CompletedAsyncEpoch.load(std::memory_order_relaxed))
 	{
 		CompletedAsyncEpoch.store(Completed, std::memory_order_release);
-		// A headless app may switch permanently from frames to standalone compute.
-		// Observe the most recent frame fence without waiting or scanning other slots,
-		// so its epoch cannot pin all subsequently retired compute resources.
-		const auto Slot = LastSubmittedSlot;
-		if (Slot < InFlightFences.size() && !IsSlotComplete(Slot)
-			&& !SlotSubmitting[Slot].load(std::memory_order_relaxed))
-		{
-			const auto Status = vkGetFenceStatus(Device, InFlightFences[Slot]);
-			if (Status == VK_SUCCESS)
-			{
-				CommandLists.ReleaseSlotReferences(Slot);
-				PublishSlotCompletion(Slot);
-			}
-			else if (Status != VK_NOT_READY) { (void)Context.CheckExecution(Status); }
-		}
+		// A headless app may switch permanently to standalone compute.
+		RefreshCompletedEpoch(GetCurrentFrameEpoch());
 		Resources.FlushDeferredDeletes(GetCompletedFrameEpoch(), Completed);
 	}
 }
@@ -1647,30 +1674,66 @@ void FVulkanRHIModule::DestroyAliasingHeap(FRHIAliasingHeapHandle Heap)
 	InvokeLive([this, Heap]() { (void)Resources.DestroyAliasingHeap(Heap); });
 }
 
-FRHITextureHandle FVulkanRHIModule::CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
-	std::uint64_t HeapOffset, const FRHITextureDesc& Desc)
+bool FVulkanRHIModule::CreateAliasedResources(FRHIAliasingHeapHandle Heap,
+	std::span<FRHITexturePlacement> Textures, std::span<FRHIBufferPlacement> Buffers)
 {
-	if (!Heap.IsValid() || !bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	if (!Heap.IsValid() || !IsInitialized() || !IsAcceptingCalls()) return false;
+	const auto Occupied = [](const auto& Item) { return Item.Handle.Index || Item.Handle.Generation; };
+	if (std::any_of(Textures.begin(), Textures.end(), Occupied)
+		|| std::any_of(Buffers.begin(), Buffers.end(), Occupied)) return false;
+	if (Textures.empty() && Buffers.empty()) return true;
+	try
 	{
-		return {};
+		return InvokeLive([this, Heap, Textures, Buffers]()
+		{
+			const auto Create = [&]()
+			{
+				for (auto& Item : Textures)
+				{
+					Item.Handle = Resources.CreateAliasedTexture(Heap, Item.Offset, Item.Desc);
+					if (!Item.Handle.IsValid()) return false;
+				}
+				for (auto& Item : Buffers)
+				{
+					Item.Handle = Resources.CreateAliasedBuffer(Heap, Item.Offset, Item.Desc);
+					if (!Item.Handle.IsValid()) return false;
+				}
+				return IsAcceptingCalls();
+			};
+			try
+			{
+				if (Create()) return true;
+			}
+			catch (...) {}
+
+			// The new handles have never been visible to GPU work. Roll back
+			// here even if a fault or stop has closed public entry points.
+			for (auto& Item : Buffers) RetireOnServer(std::exchange(Item.Handle, {}));
+			for (auto& Item : Textures) RetireOnServer(std::exchange(Item.Handle, {}));
+			return false;
+		});
 	}
-	return InvokeLive([this, Heap, HeapOffset, &Desc]()
-	{
-		return Resources.CreateAliasedTexture(Heap, HeapOffset, Desc);
-	});
+	catch (...) { return false; }
 }
 
-FRHIBufferHandle FVulkanRHIModule::CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
-	std::uint64_t HeapOffset, const FRHIBufferDesc& Desc)
+void FVulkanRHIModule::DestroyResources(std::span<const FRHITextureHandle> Textures,
+	std::span<const FRHIBufferHandle> Buffers) noexcept
 {
-	if (!Heap.IsValid() || !bInitialized.load(std::memory_order_acquire) || !IsAcceptingCalls())
+	if ((Textures.empty() && Buffers.empty()) || !IsInitialized() || !IsAcceptingCalls()) return;
+	try
 	{
-		return {};
+		// A partially submitted frame may have no published epoch after a
+		// device fault. In that case the device drain owns the live pools.
+		InvokeLive([this, Textures, Buffers]()
+		{
+			for (const auto Handle : Textures) RetireOnServer(Handle);
+			for (const auto Handle : Buffers) RetireOnServer(Handle);
+		});
 	}
-	return InvokeLive([this, Heap, HeapOffset, &Desc]()
+	catch (...)
 	{
-		return Resources.CreateAliasedBuffer(Heap, HeapOffset, Desc);
-	});
+		if (IsAcceptingCalls()) (void)Context.CheckExecution(VK_ERROR_UNKNOWN);
+	}
 }
 
 bool FVulkanRHIModule::SubmitBatches(std::size_t Slot,
@@ -1897,17 +1960,7 @@ FRHIBufferHandle FVulkanRHIModule::CreateBuffer(const FRHIBufferDesc& Desc)
 
 void FVulkanRHIModule::DestroyBuffer(FRHIBufferHandle Buffer)
 {
-	if (!bInitialized.load(std::memory_order_acquire) || !Server.IsRunning())
-	{
-		return;
-	}
-	try
-	{
-		InvokeLive([this, Buffer]() { (void)Resources.DestroyBuffer(Buffer); });
-	}
-	catch (...)
-	{
-	}
+	DestroyResources({}, { &Buffer, 1 });
 }
 
 bool FVulkanRHIModule::WriteHostBuffer(FRHIBufferHandle Buffer, std::span<const std::byte> Data,
@@ -1937,17 +1990,7 @@ FRHITextureHandle FVulkanRHIModule::CreateTexture(const FRHITextureDesc& Desc)
 
 void FVulkanRHIModule::DestroyTexture(FRHITextureHandle Texture)
 {
-	if (!bInitialized.load(std::memory_order_acquire) || !Server.IsRunning())
-	{
-		return;
-	}
-	try
-	{
-		InvokeLive([this, Texture]() { (void)Resources.DestroyTexture(Texture); });
-	}
-	catch (...)
-	{
-	}
+	DestroyResources({ &Texture, 1 }, {});
 }
 
 bool FVulkanRHIModule::UploadTextureBlocking(FRHITextureHandle Texture, std::span<const std::byte> PixelData)
@@ -2092,15 +2135,17 @@ bool FVulkanRHIModule::BeginFrameSlot(std::size_t Slot)
 			return Context.CheckExecution(VK_ERROR_DEVICE_LOST);
 		}
 #endif
-		// The final graphics fence covers every queue. Never wait on an unused/reset fence.
-		if (SlotSubmittedEpoch[Slot].load(std::memory_order_acquire)
-				> SlotCompleteEpoch[Slot].load(std::memory_order_acquire)
-			&& !Context.CheckExecution(vkWaitForFences(Device, 1, &InFlightFences[Slot], VK_TRUE, UINT64_MAX)))
-		{
-			return false;
-		}
+		// This is the slot's only blocking wait. Other slots remain independent.
+		const auto& Fences = InFlightFences[Slot];
+		if (Fences.Count && !Context.CheckExecution(vkWaitForFences(Device, Fences.Count,
+			Fences.Pending.data(), VK_TRUE, UINT64_MAX))) return false;
 		SlotAdmitted[Slot].store(false, std::memory_order_release);
-		PublishSlotCompletion(Slot);
+		if (Fences.Count)
+		{
+			PublishSlotCompletion(Slot);
+			RefreshCompletedEpoch(SlotSubmittedEpoch[Slot].load(std::memory_order_relaxed));
+			if (!IsAcceptingCalls()) return false;
+		}
 
 		CaptureTimestamps(Slot, std::exchange(SubmittedIntervals[Slot], 0u));
 		if (!IsAcceptingCalls()) { return false; }
@@ -2181,9 +2226,10 @@ void FVulkanRHIModule::AbandonImageOnServer(std::size_t Slot)
 	Consume.pWaitDstStageMask = &Stage;
 	SlotAdmitted[Slot] = false;
 	bResizeRequested.store(true);
+	SlotSubmitting[Slot].store(true, std::memory_order_release);
 	bIdleConfirmed = false;
-	if (!Context.CheckExecution(vkResetFences(Context.GetDevice(), 1, &InFlightFences[Slot]))
-		|| !Context.CheckExecution(vkQueueSubmit(Context.GetGraphicsQueue(), 1, &Consume, InFlightFences[Slot])))
+	if (!Context.CheckExecution(vkResetFences(Context.GetDevice(), 1, &InFlightFences[Slot].Graphics))
+		|| !Context.CheckExecution(vkQueueSubmit(Context.GetGraphicsQueue(), 1, &Consume, InFlightFences[Slot].Graphics)))
 	{
 		return;
 	}
@@ -2362,7 +2408,7 @@ void FVulkanRHIModule::ReleaseSwapchainTexture(std::size_t Slot)
 bool FVulkanRHIModule::SubmitWithoutPresent(std::size_t Slot,
 	const std::vector<VkCommandBuffer>& CommandBuffers)
 {
-	if (!IsAcceptingCalls() || Slot >= InFlightFences.size() || InFlightFences[Slot] == VK_NULL_HANDLE)
+	if (!IsAcceptingCalls() || Slot >= InFlightFences.size() || InFlightFences[Slot].Graphics == VK_NULL_HANDLE)
 	{
 		return false;
 	}
@@ -2374,7 +2420,7 @@ bool FVulkanRHIModule::SubmitWithoutPresent(std::size_t Slot,
 	SubmitInfo.commandBufferCount = static_cast<std::uint32_t>(CommandBuffers.size());
 	SubmitInfo.pCommandBuffers    = CommandBuffers.empty() ? nullptr : CommandBuffers.data();
 
-	if (!Context.CheckExecution(vkResetFences(Device, 1, &InFlightFences[Slot])))
+	if (!Context.CheckExecution(vkResetFences(Device, 1, &InFlightFences[Slot].Graphics)))
 	{
 		return false;
 	}
@@ -2382,7 +2428,7 @@ bool FVulkanRHIModule::SubmitWithoutPresent(std::size_t Slot,
 	if (InjectOnce("Submit")) { return Context.CheckExecution(VK_ERROR_DEVICE_LOST); }
 #endif
 	const VkResult Result = vkQueueSubmit(Context.GetGraphicsQueue(), 1, &SubmitInfo,
-		InFlightFences[Slot]);
+		InFlightFences[Slot].Graphics);
 	if (Result != VK_SUCCESS)
 	{
 		MAHO_LOG_ERROR("RHI", "off-screen vkQueueSubmit failed: {}", static_cast<int>(Result));
@@ -2609,7 +2655,9 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 		return false;
 	}
 
-	bool bHasAsyncBatch = false;
+	bool UseTimelines = false;
+	std::size_t LastCompute = Batches.size();
+	std::size_t OutputCount = 0;
 	std::size_t FirstGraphics = Batches.size();
 	std::size_t LastGraphicsBatchIndex = Batches.size();
 	std::size_t GraphicsCommandCount = 0;
@@ -2635,24 +2683,90 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 		else if (Batch.Queue == ERHIQueueType::AsyncCompute)
 		{
 			if (Batch.Present.Mode != ERHIPresentMode::None) return false;
-			bHasAsyncBatch = true;
+			UseTimelines = true;
+			LastCompute = Index;
 		}
 		else return false;
+
+		const auto& Point = Batch.WaitFor;
+		if (Point.Value || Point.DeviceId || Point.Queue != ERHIQueueType::Graphics)
+		{
+			if (!Point.IsValid() || Point.DeviceId != QueueDeviceId) return false;
+			const auto Source = static_cast<std::size_t>(Point.Queue);
+			// The low bit tags the issuing queue. Only exported, already accepted
+			// points are legal. No batch can wait for itself or a future submit.
+			const auto Ordinal = Point.Value >> 1;
+			if ((Point.Value & 1u) != Source || !Ordinal || Ordinal > QueueProgress[Source].PublishedValue)
+				return false;
+			if (Point.Queue != Batch.Queue) UseTimelines = true;
+		}
+		if (Batch.Signal) ++OutputCount;
 	}
-	if (bHasAsyncBatch && !Context.Capabilities().bSupportsAsyncComputeBatches) return false;
+	if (OutputCount) UseTimelines = true;
+	if (UseTimelines && !Context.Capabilities().bSupportsAsyncComputeBatches) return false;
+	if (OutputCount > 1)
+	{
+		std::vector<FRHIQueuePoint*> Outputs;
+		Outputs.reserve(OutputCount);
+		for (const auto& Batch : Batches) if (Batch.Signal) Outputs.push_back(Batch.Signal);
+		std::sort(Outputs.begin(), Outputs.end(), std::less<FRHIQueuePoint*>{});
+		if (std::adjacent_find(Outputs.begin(), Outputs.end()) != Outputs.end()) return false;
+	}
+
+	const auto SemaphoreInfo = [](VkSemaphore Semaphore, std::uint64_t Value,
+		VkPipelineStageFlags2 Stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+	{
+		VkSemaphoreSubmitInfo Info{};
+		Info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+		Info.semaphore = Semaphore;
+		Info.value = Value;
+		Info.stageMask = Stage;
+		return Info;
+	};
+	auto NextProgress = QueueProgress;
+	std::vector<VkSemaphoreSubmitInfo> BatchSignals;
+	if (UseTimelines)
+	{
+		BatchSignals.resize(Batches.size());
+		// Signal only batches with a consumer. An exported point can also serve
+		// in-submit dependencies without a second signal.
+		const auto UseLocalSignal = [&](std::size_t Producer)
+		{
+			BatchSignals[Producer].semaphore = NextProgress[static_cast<std::size_t>(Batches[Producer].Queue)].Local;
+		};
+		for (const auto& Batch : Batches)
+		{
+			if (Batch.WaitBatchIndex != FRHISubmitBatch::KInvalidBatchIndex)
+				UseLocalSignal(Batch.WaitBatchIndex);
+		}
+		for (std::size_t I = 0; I < Batches.size(); ++I)
+		{
+			auto& Queue = NextProgress[static_cast<std::size_t>(Batches[I].Queue)];
+			if (Batches[I].Signal)
+			{
+				if (Queue.PublishedValue == (UINT64_MAX >> 1)) return false;
+				BatchSignals[I] = SemaphoreInfo(Queue.Published, ++Queue.PublishedValue);
+			}
+			else if (BatchSignals[I].semaphore)
+			{
+				if (Queue.LocalValue == UINT64_MAX) return false;
+				BatchSignals[I] = SemaphoreInfo(Queue.Local, ++Queue.LocalValue);
+			}
+		}
+	}
 
 	// Resolve all lists before acquiring an image. Until Commit, rejecting the
 	// output request or any handle releases every reservation for a retry.
 	FCommandListSubmission Submission;
 	std::vector<VkCommandBuffer> GraphicsCmds;
 	std::vector<std::vector<VkCommandBuffer>> ResolvedCmds;
-	if (bHasAsyncBatch) ResolvedCmds.resize(Batches.size());
+	if (UseTimelines) ResolvedCmds.resize(Batches.size());
 	else GraphicsCmds.reserve(GraphicsCommandCount + 1);
 	for (std::size_t Index = 0; Index < Batches.size(); ++Index)
 	{
 		const auto& Batch = Batches[Index];
-		auto& Cmds = bHasAsyncBatch ? ResolvedCmds[Index] : GraphicsCmds;
-		if (bHasAsyncBatch) Cmds.reserve(Batch.CommandLists.size() + (Index == LastGraphicsBatchIndex));
+		auto& Cmds = UseTimelines ? ResolvedCmds[Index] : GraphicsCmds;
+		if (UseTimelines) Cmds.reserve(Batch.CommandLists.size() + (Index == LastGraphicsBatchIndex));
 		for (const auto Handle : Batch.CommandLists)
 		{
 			VkCommandBuffer Cmd = VK_NULL_HANDLE;
@@ -2670,20 +2784,31 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 	}
 
 	if (!Submission.HasCompleteIntervals()) return false;
+	// Reserve before taking ownership of a presentation image. Reuse the
+	// scratch storage across batches so no CPU allocation interrupts a submit.
+	std::vector<VkCommandBufferSubmitInfo> CmdInfos;
+	if (UseTimelines && Context.DynamicFunctions().bUseSync2)
+	{
+		std::size_t MaxCommands = 0;
+		for (const auto& Cmds : ResolvedCmds) MaxCommands = (std::max)(MaxCommands, Cmds.capacity());
+		CmdInfos.reserve(MaxCommands);
+	}
 	std::uint32_t PresentImageIndex = UINT32_MAX;
 	if (!PreparePresentation(Slot, Request, PresentImageIndex) || !IsAcceptingCalls()) return false;
 	const bool bDoPresent = PresentImageIndex != UINT32_MAX;
 	const bool bDirectSwapchain = Request.Mode == ERHIPresentMode::Direct;
 	if (bDoPresent && !bDirectSwapchain)
 	{
-		auto& Cmds = bHasAsyncBatch ? ResolvedCmds[LastGraphicsBatchIndex] : GraphicsCmds;
+		auto& Cmds = UseTimelines ? ResolvedCmds[LastGraphicsBatchIndex] : GraphicsCmds;
 		Cmds.push_back(PresentCommandBuffers[Slot]);
 	}
 	Submission.Commit();
 	SubmittedIntervals[Slot] = Submission.IntervalCount();
+	bIdleConfirmed = false;
+	SlotSubmitting[Slot].store(true, std::memory_order_release);
 	SlotAdmitted[Slot] = false;
 	const VkDevice Device = Context.GetDevice();
-	if (!bHasAsyncBatch)
+	if (!UseTimelines)
 	{
 		if (!bDoPresent) return SubmitWithoutPresent(Slot, GraphicsCmds);
 		const VkPipelineStageFlags Stage = bDirectSwapchain
@@ -2698,8 +2823,8 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 		Info.pCommandBuffers = GraphicsCmds.data();
 		Info.signalSemaphoreCount = 1;
 		Info.pSignalSemaphores = &Signal;
-		if (!Context.CheckExecution(vkResetFences(Device, 1, &InFlightFences[Slot]))
-			|| !Context.CheckExecution(vkQueueSubmit(Context.GetGraphicsQueue(), 1, &Info, InFlightFences[Slot])))
+		if (!Context.CheckExecution(vkResetFences(Device, 1, &InFlightFences[Slot].Graphics))
+			|| !Context.CheckExecution(vkQueueSubmit(Context.GetGraphicsQueue(), 1, &Info, InFlightFences[Slot].Graphics)))
 		{
 			return false;
 		}
@@ -2707,27 +2832,16 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 		return PresentOnServer(PresentImageIndex);
 	}
 
-	// Assign monotonic timeline signal values to each batch.
-	std::vector<std::uint64_t> BatchSignalValues(Batches.size(), 0);
-	std::uint64_t              MaxAsyncSignal = 0;
-	for (std::size_t Index = 0; Index < Batches.size(); ++Index)
-	{
-		BatchSignalValues[Index] = ++QueueTimelineCounter;
-		if (Batches[Index].Queue == ERHIQueueType::AsyncCompute)
-		{
-			MaxAsyncSignal = BatchSignalValues[Index];
-		}
-	}
-
-	const auto SubmitOneBatch2 = [&](VkQueue Queue, std::span<const VkCommandBuffer> Cmds,
+	// At most one dependency on the other queue and one presentation semaphore.
+	constexpr std::size_t KBatchSemaphores = 2;
+	const auto SubmitOneBatch = [&](VkQueue Queue, std::span<const VkCommandBuffer> Cmds,
 		std::span<const VkSemaphoreSubmitInfo> Waits, std::span<const VkSemaphoreSubmitInfo> Signals,
 		VkFence Fence) -> bool
 	{
 		const FVulkanDynamicFunctions& DynFns = Context.DynamicFunctions();
-		if (DynFns.bUseSync2 && DynFns.QueueSubmit2 != nullptr)
+		if (DynFns.bUseSync2)
 		{
-			std::vector<VkCommandBufferSubmitInfo> CmdInfos;
-			CmdInfos.reserve(Cmds.size());
+			CmdInfos.clear();
 			for (VkCommandBuffer Cmd : Cmds)
 			{
 				VkCommandBufferSubmitInfo Info{};
@@ -2754,47 +2868,38 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 			return true;
 		}
 
-		// Legacy Vulkan 1.1/1.2 vkQueueSubmit + VkTimelineSemaphoreSubmitInfo fallback.
-		std::vector<VkSemaphore>          WaitSems;
-		std::vector<VkPipelineStageFlags> WaitStages;
-		std::vector<std::uint64_t>        WaitValues;
-		WaitSems.reserve(Waits.size());
-		WaitStages.reserve(Waits.size());
-		WaitValues.reserve(Waits.size());
-		for (const VkSemaphoreSubmitInfo& W : Waits)
+		std::array<VkSemaphore, KBatchSemaphores> WaitSems{}, SignalSems{};
+		std::array<VkPipelineStageFlags, KBatchSemaphores> WaitStages{};
+		std::array<std::uint64_t, KBatchSemaphores> WaitValues{}, SignalValues{};
+		for (std::size_t I = 0; I < Waits.size(); ++I)
 		{
-			WaitSems.push_back(W.semaphore);
-			WaitStages.push_back(ToLegacyPipelineStages(W.stageMask));
-			WaitValues.push_back(W.value);
+			WaitSems[I] = Waits[I].semaphore;
+			WaitStages[I] = ToLegacyPipelineStages(Waits[I].stageMask);
+			WaitValues[I] = Waits[I].value;
 		}
-
-		std::vector<VkSemaphore>   SignalSems;
-		std::vector<std::uint64_t> SignalValues;
-		SignalSems.reserve(Signals.size());
-		SignalValues.reserve(Signals.size());
-		for (const VkSemaphoreSubmitInfo& S : Signals)
+		for (std::size_t I = 0; I < Signals.size(); ++I)
 		{
-			SignalSems.push_back(S.semaphore);
-			SignalValues.push_back(S.value);
+			SignalSems[I] = Signals[I].semaphore;
+			SignalValues[I] = Signals[I].value;
 		}
 
 		VkTimelineSemaphoreSubmitInfo TimelineInfo{};
 		TimelineInfo.sType                     = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-		TimelineInfo.waitSemaphoreValueCount   = static_cast<std::uint32_t>(WaitValues.size());
-		TimelineInfo.pWaitSemaphoreValues      = WaitValues.empty() ? nullptr : WaitValues.data();
-		TimelineInfo.signalSemaphoreValueCount = static_cast<std::uint32_t>(SignalValues.size());
-		TimelineInfo.pSignalSemaphoreValues    = SignalValues.empty() ? nullptr : SignalValues.data();
+		TimelineInfo.waitSemaphoreValueCount   = static_cast<std::uint32_t>(Waits.size());
+		TimelineInfo.pWaitSemaphoreValues      = Waits.empty() ? nullptr : WaitValues.data();
+		TimelineInfo.signalSemaphoreValueCount = static_cast<std::uint32_t>(Signals.size());
+		TimelineInfo.pSignalSemaphoreValues    = Signals.empty() ? nullptr : SignalValues.data();
 
 		VkSubmitInfo LegacySubmit{};
 		LegacySubmit.sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 		LegacySubmit.pNext                = &TimelineInfo;
-		LegacySubmit.waitSemaphoreCount   = static_cast<std::uint32_t>(WaitSems.size());
-		LegacySubmit.pWaitSemaphores      = WaitSems.empty() ? nullptr : WaitSems.data();
-		LegacySubmit.pWaitDstStageMask    = WaitStages.empty() ? nullptr : WaitStages.data();
+		LegacySubmit.waitSemaphoreCount   = static_cast<std::uint32_t>(Waits.size());
+		LegacySubmit.pWaitSemaphores      = Waits.empty() ? nullptr : WaitSems.data();
+		LegacySubmit.pWaitDstStageMask    = Waits.empty() ? nullptr : WaitStages.data();
 		LegacySubmit.commandBufferCount   = static_cast<std::uint32_t>(Cmds.size());
 		LegacySubmit.pCommandBuffers      = Cmds.empty() ? nullptr : Cmds.data();
-		LegacySubmit.signalSemaphoreCount = static_cast<std::uint32_t>(SignalSems.size());
-		LegacySubmit.pSignalSemaphores    = SignalSems.empty() ? nullptr : SignalSems.data();
+		LegacySubmit.signalSemaphoreCount = static_cast<std::uint32_t>(Signals.size());
+		LegacySubmit.pSignalSemaphores    = Signals.empty() ? nullptr : SignalSems.data();
 
 		const VkResult Res = vkQueueSubmit(Queue, 1, &LegacySubmit, Fence);
 		if (!Context.CheckExecution(Res))
@@ -2805,22 +2910,6 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 		return true;
 	};
 
-	const auto CollectTimelineWaits = [&](std::size_t BatchIndex,
-		std::vector<VkSemaphoreSubmitInfo>& OutWaits)
-	{
-		const auto Dep = Batches[BatchIndex].WaitBatchIndex;
-		if (Dep == FRHISubmitBatch::KInvalidBatchIndex) return;
-		VkSemaphoreSubmitInfo Wait{};
-		Wait.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-		Wait.semaphore = QueueTimelines[static_cast<std::size_t>(Batches[Dep].Queue)];
-		Wait.value     = BatchSignalValues[Dep];
-		Wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-		OutWaits.push_back(Wait);
-	};
-
-	bIdleConfirmed = false;
-	SlotSubmitting[Slot].store(true, std::memory_order_release);
-	bool bSlotFenceSubmitted = false;
 	for (std::size_t Index = 0; Index < Batches.size(); ++Index)
 	{
 		const FRHISubmitBatch& Batch       = Batches[Index];
@@ -2829,128 +2918,88 @@ bool FVulkanRHIModule::SubmitBatchesOnServer(std::size_t Slot,
 			? Context.GetComputeQueue()
 			: Context.GetGraphicsQueue();
 
-		std::vector<VkSemaphoreSubmitInfo> Waits;
-		CollectTimelineWaits(Index, Waits);
-
-		std::vector<VkSemaphoreSubmitInfo> Signals;
-		VkSemaphoreSubmitInfo TimelineSig{};
-		TimelineSig.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-		TimelineSig.semaphore = QueueTimelines[static_cast<std::size_t>(Batch.Queue)];
-		TimelineSig.value     = BatchSignalValues[Index];
-		TimelineSig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-		Signals.push_back(TimelineSig);
+		// There is only one other queue. An in-call producer on it is newer
+		// than any external point and its signal already covers the earlier work.
+		std::array<VkSemaphoreSubmitInfo, KBatchSemaphores> Waits{}, Signals{};
+		std::size_t WaitCount = 0, SignalCount = 0;
+		if (Batch.WaitBatchIndex != FRHISubmitBatch::KInvalidBatchIndex)
+		{
+			Waits[WaitCount++] = BatchSignals[Batch.WaitBatchIndex];
+		}
+		else if (Batch.WaitFor.IsValid() && Batch.WaitFor.Queue != Batch.Queue)
+		{
+			const auto& Source = QueueProgress[static_cast<std::size_t>(Batch.WaitFor.Queue)];
+			Waits[WaitCount++] = SemaphoreInfo(Source.Published, Batch.WaitFor.Value >> 1);
+		}
+		if (BatchSignals[Index].semaphore) Signals[SignalCount++] = BatchSignals[Index];
 
 		auto& Cmds = ResolvedCmds[Index];
 		VkFence                      Fence = VK_NULL_HANDLE;
 
 		if (bDoPresent && Index == (bDirectSwapchain ? FirstGraphics : LastGraphicsBatchIndex))
 		{
-			VkSemaphoreSubmitInfo ImgWait{};
-			ImgWait.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-			ImgWait.semaphore = ImageAvailableSemaphores[Slot];
-			ImgWait.stageMask = bDirectSwapchain
-				? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-			Waits.push_back(ImgWait);
+			Waits[WaitCount++] = SemaphoreInfo(ImageAvailableSemaphores[Slot], 0, bDirectSwapchain
+				? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_TRANSFER_BIT);
 		}
 		if (bIsLastGfx)
 		{
 			if (bDoPresent)
-			{
-				VkSemaphoreSubmitInfo PresentSig{};
-				PresentSig.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-				PresentSig.semaphore = Swapchain.GetRenderFinishedSemaphore(PresentImageIndex);
-				PresentSig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-				Signals.push_back(PresentSig);
-			}
-			// Keep independent passes parallel. Only attach the frame fence here if this
-			// batch already joins every async pass, otherwise issue a GPU-only join below.
-			if (std::any_of(Waits.begin(), Waits.end(), [&](const auto& W)
-				{ return W.semaphore == QueueTimelines[1] && W.value == MaxAsyncSignal; }))
-			{
-				if (!Context.CheckExecution(vkResetFences(Device, 1, &InFlightFences[Slot])))
-				{
-					return false;
-				}
-				Fence = InFlightFences[Slot];
-				bSlotFenceSubmitted = true;
-			}
+				Signals[SignalCount++] = SemaphoreInfo(Swapchain.GetRenderFinishedSemaphore(PresentImageIndex), 0);
+			Fence = InFlightFences[Slot].Graphics;
 		}
+		else if (Index == LastCompute)
+		{
+			Fence = InFlightFences[Slot].Compute;
+		}
+		if (Fence && !Context.CheckExecution(vkResetFences(Device, 1, &Fence))) return false;
 #if defined(MAHO_TEST_RHI_EXECUTION)
 		if (Index == 1 && InjectOnce("Partial")) { return Context.CheckExecution(VK_ERROR_OUT_OF_DEVICE_MEMORY); }
 #endif
-		if (!SubmitOneBatch2(TargetQueue, Cmds, Waits, Signals, Fence))
-		{
-			return false;
-		}
-
+		if (!SubmitOneBatch(TargetQueue, Cmds, std::span{ Waits }.first(WaitCount),
+			std::span{ Signals }.first(SignalCount), Fence)) return false;
 	}
 
-	if (!bSlotFenceSubmitted)
+	AdvanceSubmittedEpoch(Slot, LastGraphicsBatchIndex != Batches.size(), LastCompute != Batches.size());
+	if (bDoPresent && !PresentOnServer(PresentImageIndex))
 	{
-		// All batches ran on AsyncCompute; submit a zero-cmd Graphics fence signal waiting on the
-		// latest async timeline value so `BeginFrameSlot` and `IsSlotComplete` observe completion cleanly.
-		std::vector<VkSemaphoreSubmitInfo> Waits;
-		if (MaxAsyncSignal > 0)
-		{
-			VkSemaphoreSubmitInfo Wait{};
-			Wait.sType     = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-			Wait.semaphore = QueueTimelines[1];
-			Wait.value     = MaxAsyncSignal;
-			Wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-			Waits.push_back(Wait);
-		}
-		if (!Context.CheckExecution(vkResetFences(Device, 1, &InFlightFences[Slot])))
-		{
-			return false;
-		}
-		if (!SubmitOneBatch2(Context.GetGraphicsQueue(), {}, Waits, {}, InFlightFences[Slot]))
-		{
-			return false;
-		}
+		// The GPU may already have signaled private values. They must never
+		// be reused or published following a partially failed submission.
+		if (IsAcceptingCalls()) (void)Context.CheckExecution(VK_ERROR_UNKNOWN);
+		return false;
 	}
 
-	AdvanceSubmittedEpoch(Slot);
-	return !bDoPresent || PresentOnServer(PresentImageIndex);
+	QueueProgress = NextProgress;
+	for (std::size_t I = 0; I < Batches.size(); ++I)
+	{
+		if (auto* Point = Batches[I].Signal)
+		{
+			const auto Queue = Batches[I].Queue;
+			*Point = { Queue, (BatchSignals[I].value << 1) | static_cast<std::uint64_t>(Queue), QueueDeviceId };
+		}
+	}
+	return true;
 }
 
 // ── Published read-only state ──────────────────────────────────────────────────────────────
 
 void FVulkanRHIModule::PublishSwapchainState()
 {
-	if (bHeadless.load(std::memory_order_acquire) || !Swapchain.IsValid())
+	FRHISwapchainInfo Info{};
+	if (!bHeadless.load(std::memory_order_acquire) && Swapchain.IsValid())
 	{
-		CachedSwapchainFormat.store(static_cast<int>(ERHIFormat::Unknown), std::memory_order_release);
-		CachedSwapchainWidth.store(0, std::memory_order_release);
-		CachedSwapchainHeight.store(0, std::memory_order_release);
-		CachedSwapchainTransform.store(static_cast<int>(ERHISurfaceTransform::Identity),
-			std::memory_order_release);
-		return;
+		const auto Extent = Swapchain.GetExtent();
+		Info.Extent = { Extent.width, Extent.height };
+		Info.Format = FromVkFormat(Swapchain.GetFormat());
+		Info.Transform = static_cast<ERHISurfaceTransform>(Swapchain.GetPreTransform());
 	}
-
-	CachedSwapchainFormat.store(static_cast<int>(FromVkFormat(Swapchain.GetFormat())),
-		std::memory_order_release);
-	CachedSwapchainWidth.store(Swapchain.GetExtent().width, std::memory_order_release);
-	CachedSwapchainHeight.store(Swapchain.GetExtent().height, std::memory_order_release);
-	CachedSwapchainTransform.store(static_cast<int>(Swapchain.GetPreTransform()),
-		std::memory_order_release);
+	const std::lock_guard Lock(SwapchainInfoMutex);
+	CachedSwapchainInfo = Info;
 }
 
-ERHIFormat FVulkanRHIModule::GetSwapchainFormat() const noexcept
+FRHISwapchainInfo FVulkanRHIModule::GetSwapchainInfo() const noexcept
 {
-	return static_cast<ERHIFormat>(CachedSwapchainFormat.load(std::memory_order_acquire));
-}
-
-FRHIExtent2D FVulkanRHIModule::GetSwapchainExtent() const noexcept
-{
-	return FRHIExtent2D{
-		CachedSwapchainWidth.load(std::memory_order_acquire),
-		CachedSwapchainHeight.load(std::memory_order_acquire),
-	};
-}
-
-ERHISurfaceTransform FVulkanRHIModule::GetSwapchainTransform() const noexcept
-{
-	return static_cast<ERHISurfaceTransform>(CachedSwapchainTransform.load(std::memory_order_acquire));
+	const std::lock_guard Lock(SwapchainInfoMutex);
+	return CachedSwapchainInfo;
 }
 
 } // namespace

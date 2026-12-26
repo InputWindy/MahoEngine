@@ -89,7 +89,9 @@ class FMaterialTestEngine final : public FEngineBase
 		EXPECT(Mat->SetInstanceCustomData(Instance, Expected, {}, {}, {}));
 
 		EXPECT(Rhi->BeginFrameSlot(0));
+		EXPECT(Mat->HasDirtyParameters(0));
 		EXPECT(Mat->TryFlushDirtyParameters(0) == EMaterialFlushResult::Failed);
+		EXPECT(Mat->HasDirtyParameters(0));
 		EXPECT(Rhi->GetDeviceFault() == ERHIDeviceFault::None);
 		// A clean slot would report Ready here. No parameter edit is allowed
 		// between the failed attempt and the retry.
@@ -97,6 +99,7 @@ class FMaterialTestEngine final : public FEngineBase
 		EXPECT(Mat->TryFlushDirtyParameters(0) == EMaterialFlushResult::SlotBusy);
 		EXPECT(Rhi->BeginFrameSlot(0));
 		EXPECT(Mat->TryFlushDirtyParameters(0) == EMaterialFlushResult::Ready);
+		EXPECT(!Mat->HasDirtyParameters(0));
 		const auto Index = Mat->GetInstanceIndex(Instance);
 		const auto Layout = Mat->GetGlobalConstants();
 		EXPECT(Index < Layout.MaxInstances);
@@ -717,7 +720,7 @@ protected:
 			CpuCfg.bEnableAsyncCompile   = false;
 			EXPECT(Mat->Initialize(CpuCfg));
 			EXPECT(Mat->IsInitialized());
-			EXPECT(!Mat->IsGpuReady());
+			EXPECT(!Mat->IsGpuReady() && !Mat->HasDirtyParameters(0));
 
 			// Built-in Unlit shading model must be registered by default.
 			EXPECT(Mat->FindShadingModel("Unlit") != nullptr);
@@ -977,6 +980,20 @@ protected:
 		// ═══════════════════════════════════════════════════════════════════════════════════
 		// PHASE B: Full Multi-Pipeline GPU Verification (UI/2D + 3D Forward + 3D MRT + Compute)
 		// ═══════════════════════════════════════════════════════════════════════════════════
+		// All pipelines and device restarts below share one application tick.
+		auto& Tasks = TaskSystem();
+		EXPECT(Tasks.Advance(1).Frame == 1);
+		const auto PrepareParameters = [&Mat](FRDGBuilder& Graph)
+		{
+			const auto Slot = Graph.GetSlot();
+			if (Mat->HasDirtyParameters(Slot))
+			{
+				EXPECT(Graph.OnSlotReady([Service = &*Mat, Slot]
+				{
+					return Service->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready;
+				}));
+			}
+		};
 		{
 			FRHIInitDesc RhiInit{};
 			RhiInit.FramesInFlight      = 2;
@@ -994,13 +1011,41 @@ protected:
 			GpuCfg.bRecordPsoRecipes     = true;
 			EXPECT(Mat->Initialize(GpuCfg));
 			EXPECT(Mat->IsGpuReady());
+			// Aborting before execution must leave the dirty upload pending.
+			FRDGBuilder Cancelled(*Rdg);
+			EXPECT(Cancelled);
+			const auto CancelledSlot = Cancelled.GetSlot();
+			EXPECT(Mat->HasDirtyParameters(CancelledSlot));
+			PrepareParameters(Cancelled);
+			Cancelled.Abort();
+			EXPECT(Mat->HasDirtyParameters(CancelledSlot));
+
+			// A rejected upload cancels the entire graph without advancing the GPU epoch.
+			bool Attempted = false;
+			FRDGBuilder Rejected(*Rdg);
+			const auto RejectedSlot = Rejected.GetSlot();
+			const auto Epoch = Rhi->GetCurrentFrameEpoch();
+			EXPECT(Rejected && Mat->HasDirtyParameters(RejectedSlot));
+			EXPECT(Rejected.OnSlotReady([Service = &*Mat, Invalid = Rhi->GetFramesInFlight(), &Attempted]
+			{
+				Attempted = true;
+				return Service->TryFlushDirtyParameters(Invalid) == EMaterialFlushResult::Ready;
+			}));
+			EXPECT(!Attempted);
+			const auto Execution = Rejected.Execute(Tasks);
+			EXPECT(!Execution && !Execution.Task.IsValid() && Attempted);
+			EXPECT(Rhi->GetCurrentFrameEpoch() == Epoch && Mat->HasDirtyParameters(RejectedSlot));
+			EXPECT(!Mat->HasDirtyParameters(Rhi->GetFramesInFlight()));
 			EXPECT(Mat->TryFlushDirtyParameters(Rhi->GetFramesInFlight()) == EMaterialFlushResult::Failed);
 			EXPECT(!Mat->GetMaterialParamSSBO(Rhi->GetFramesInFlight()).IsValid());
 			EXPECT(Rhi->BeginFrameSlot(1) && Rhi->SubmitBatches(1, {}));
+			EXPECT(Mat->HasDirtyParameters(1));
 			EXPECT(Mat->TryFlushDirtyParameters(1) == EMaterialFlushResult::SlotBusy);
+			EXPECT(Mat->HasDirtyParameters(1));
 			EXPECT(Rhi->BeginFrameSlot(1));
 			EXPECT(Mat->TryFlushDirtyParameters(1) == EMaterialFlushResult::Ready);
 			EXPECT(Rhi->SubmitBatches(1, {}));
+			EXPECT(!Mat->HasDirtyParameters(1) && Mat->HasDirtyParameters(0));
 			EXPECT(Mat->TryFlushDirtyParameters(1) == EMaterialFlushResult::Ready); // clean, no wait
 			EXPECT(Rhi->WaitIdle());
 			EXPECT(Mat->IsPsoRecordingEnabled());
@@ -1194,11 +1239,11 @@ protected:
 
 				{
 					FRDGBuilder Graph(*Rdg);
-					EXPECT(Graph && Graph.WaitForSlot());
+					EXPECT(Graph);
 					const auto Slot = Graph.GetSlot();
 					const FRHIBufferHandle MatSsbo = Mat->GetMaterialParamSSBO(Slot);
 					EXPECT(MatSsbo.IsValid());
-					EXPECT(Mat->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready);
+					PrepareParameters(Graph);
 
 					FRHITextureDesc ColorRtDesc{};
 					ColorRtDesc.Width  = 32;
@@ -1349,7 +1394,7 @@ protected:
 						},
 						ERDGPassFlags::NeverCull));
 
-					EXPECT(Graph.Execute());
+					EXPECT(Graph.Execute(Tasks) && !Mat->HasDirtyParameters(Slot));
 				}
 				EXPECT(Rdg->WaitForSubmissions() && Rhi->WaitIdle());
 			};
@@ -1630,7 +1675,7 @@ protected:
 			for (std::size_t I = 0; I <= Rhi->GetFramesInFlight(); ++I)
 			{
 				FRDGBuilder Empty(*Rdg);
-				EXPECT(Empty && Empty.Execute());
+				EXPECT(Empty && Empty.Execute(Tasks));
 			}
 			EXPECT(Rdg->WaitForSubmissions() && Rhi->WaitIdle());
 			Mat->PumpAsyncCompilations();
@@ -1750,11 +1795,11 @@ protected:
 
 			{
 				FRDGBuilder Graph(*Rdg);
-				EXPECT(Graph && Graph.WaitForSlot());
+				EXPECT(Graph);
 				const auto Slot = Graph.GetSlot();
 				const FRHIBufferHandle ParamSsbo = Mat->GetMaterialParamSSBO(Slot);
 				EXPECT(ParamSsbo.IsValid());
-				EXPECT(Mat->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready);
+				PrepareParameters(Graph);
 				FRDGTextureHandle Target = Graph.ImportExternalTexture("FallbackMatRT", Rt, RtDesc,
 					ERHITextureState::Undefined);
 				EXPECT(Graph.AddPass("Material.Fallback2D",
@@ -1784,7 +1829,7 @@ protected:
 							Ctx.CommandList.EndRendering();
 						};
 					}));
-				EXPECT(Graph.Execute());
+				EXPECT(Graph.Execute(Tasks) && !Mat->HasDirtyParameters(Slot));
 			}
 			EXPECT(Rdg->WaitForSubmissions());
 			EXPECT(Rdg->LastSubmitSucceeded());

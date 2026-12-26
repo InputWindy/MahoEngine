@@ -27,12 +27,6 @@ namespace Maho::RHI
 namespace
 {
 
-[[nodiscard]] constexpr bool CanUseOnCompute(ERHITextureUsage Usage) noexcept
-{
-	return HasFlag(Usage, ERHITextureUsage::Sampled) || HasFlag(Usage, ERHITextureUsage::Storage)
-		|| HasFlag(Usage, ERHITextureUsage::TransferSrc) || HasFlag(Usage, ERHITextureUsage::TransferDst);
-}
-
 [[nodiscard]] bool IsValidSampleCount(ERHISampleCount Samples, const FRHICapabilities& Caps)
 {
 	const auto Count = static_cast<std::uint32_t>(Samples);
@@ -1105,6 +1099,20 @@ bool FVulkanResourceManager::CopyBackThroughStaging(const FVulkanBuffer& Source,
 
 			if (vkBeginCommandBuffer(CommandBuffer, &BeginInfo) == VK_SUCCESS)
 			{
+				// Staging readback is a graphics-queue consumer. The copy fence below
+				// completes the read, but cannot make earlier writes visible to it.
+				VkBufferMemoryBarrier SourceBarrier{};
+				SourceBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+				SourceBarrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+				SourceBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+				SourceBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				SourceBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				SourceBarrier.buffer = Source.Buffer;
+				SourceBarrier.offset = SourceOffset;
+				SourceBarrier.size = OutData.size();
+				vkCmdPipelineBarrier(CommandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &SourceBarrier, 0, nullptr);
+
 				VkBufferCopy Region{};
 				Region.srcOffset = SourceOffset;
 				Region.dstOffset = 0;

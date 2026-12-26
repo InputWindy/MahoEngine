@@ -17,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace Maho::RDG
@@ -26,24 +27,17 @@ inline constexpr std::size_t KMaxRDGSlots = 16;
 
 [[nodiscard]] bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept;
 
+[[nodiscard]] bool SameBufferDesc(const FRHIBufferDesc& Lhs, const FRHIBufferDesc& Rhs) noexcept;
+
 struct FRDGNamedTarget
 {
 	FRHITextureHandle Texture{};
 	FRHITextureDesc   Desc{};
+	std::shared_ptr<void> Pin;
 };
 
-using FRDGNamedTargetResolver = bool (*)(const void* UserData, std::string_view Name,
+using FRDGNamedTargetResolver = bool (*)(const void* UserData, std::size_t Slot, std::string_view Name,
 	FRDGNamedTarget& OutTarget);
-
-struct FGraphDesc
-{
-	FTaskHandle                      PreviousOutput{};
-	FRDGGraphOptions                Options{};
-	bool                            bExternalTasks = false;
-	FRHIExtent2D                     SwapchainExtent{};
-	const void*                      NamedTargetUserData = nullptr;
-	FRDGNamedTargetResolver          ResolveNamedTarget  = nullptr;
-};
 
 struct FRDGImageBarrier
 {
@@ -80,8 +74,47 @@ struct FRDGDeclaration
 	std::uint32_t AccessIndex = 0;
 };
 
+// A point is written only by the ordered submit task. Other graphs can
+// compile and record against this reference before its native value exists.
+using ESubmitStatus = ERDGSubmitStatus;
+using FSubmitStatus = std::shared_ptr<std::atomic<ESubmitStatus>>;
+
+struct FRDGQueueSignal
+{
+	FRHIQueuePoint Point{};
+	FSubmitStatus Status;
+};
+
+struct FRDGResourceVersion
+{
+	// Images have a single physical layout. Buffer scopes are queue-local.
+	ERHITextureState Layout = ERHITextureState::Undefined;
+	std::array<ERHIBufferState, 2> BufferStates{};
+	std::array<bool, 2> Writes{};
+	std::array<std::shared_ptr<FRDGQueueSignal>, 2> LastAccess;
+	std::array<std::shared_ptr<FRDGQueueSignal>, 2> LastWriter;
+	FSubmitStatus Status;
+};
+
+struct FRDGResourceHistory
+{
+	std::uint32_t Generation = 0;
+	std::vector<FRDGResourceVersion> Versions;
+
+	void Resolve(std::uint32_t Current);
+	FRDGResourceVersion& Edit(const FSubmitStatus& Status);
+};
+
+struct FRDGQueueWait
+{
+	std::uint32_t Batch;
+	std::shared_ptr<FRDGQueueSignal> Source;
+};
+
 struct FRDGTextureNode
 {
+	FRDGResourceHistory* History = nullptr; // Driver only.
+
 	std::string       Name;
 	FRHITextureHandle RHIHandle{};
 	FRHITextureDesc   Desc{};
@@ -89,6 +122,7 @@ struct FRDGTextureNode
 	ERHITextureState  TrackedState  = ERHITextureState::Undefined;
 	std::array<bool, 2> LastWrite{};
 	FRDGDeclaration   Declaration{};
+	std::shared_ptr<void> TargetPin;
 	bool              bExternal     = false; ///< True for NamedTargets & External imports (never culled/aliased)
 	bool              bNamedTarget  = false; ///< First import pins this name to the resolved physical texture
 	bool              bAliased      = false;
@@ -103,6 +137,8 @@ struct FRDGTextureNode
 
 struct FRDGBufferNode
 {
+	FRDGResourceHistory* History = nullptr; // Driver only.
+
 	std::string      Name;
 	FRHIBufferHandle RHIHandle{};
 	FRHIBufferDesc   Desc{};
@@ -167,40 +203,18 @@ struct FRDGBufferUpload
 	std::vector<std::byte> Data;
 };
 
-struct FRDGSlotState
+struct FRDGGraphData
 {
 	std::vector<FRDGBufferUpload>    PendingUploads;
 	std::vector<FRDGTextureNode>     Textures;
 	std::vector<FRDGBufferNode>      Buffers;
 	std::vector<FRDGPassNode>        Passes;
 
-	// Resources created specifically for the current compiled graph (destroyed next time this slot runs).
-	std::vector<FRHITextureHandle>   AliasedTextures;
-	std::vector<FRHIBufferHandle>    AliasedBuffers;
-	std::vector<FRDGAliasingHeapSlot> AliasingHeaps;
-
-	// Fallback non-aliased transient pools (used for host-visible buffers or when aliasing isn't applicable).
-	std::vector<FRDGPooledTexture>   PooledTextures;
-	std::vector<FRDGPooledBuffer>    PooledBuffers;
-
-	// Compiled execution outputs (populated during `CompileAndDispatch` and read by `RDG.SubmitGraph`).
-	std::vector<FRHICommandListHandle> ExecutedCommandHandles;
-	std::vector<FTaskHandle>           ExecutedTaskHandles;
-	std::vector<FRHISubmitBatch>        CompiledBatches;
-	std::vector<std::size_t>            BatchCursors;
-	std::vector<std::string>           TimedPassNames;     ///< Names of passes that actually wrote GPU timestamps this round
-	std::vector<std::string>           LastTimedPassNames; ///< Snapshot of previous round's `TimedPassNames` read by `RDG.ReadGpuTimings`
-	std::uint32_t                      GpuIntervalCapacity = 0;
-
 	std::uint64_t GraphId = 0;
-	FRHIExtent2D  Extent{};
-	FTaskHandle   AdmissionHandle{};
-	bool          bExternalTasks = false;
+	FRHISwapchainInfo Output{};
 	bool          bAllowAsyncCompute = false;
 	bool          bActive     = false;
 	bool          bBuildError = false;
-	std::atomic<bool> bRecordFailed{ false };
-	std::atomic<bool> bAdmitted{ false };
 	FRDGTextureHandle PresentSource{};
 	FRDGTextureHandle DirectSwapchainTarget{};
 
@@ -216,7 +230,7 @@ struct FRDGSlotState
 
 	[[nodiscard]] const FRDGTextureNode* ResolveTextureNode(FRDGTextureHandle Handle) const noexcept
 	{
-		return const_cast<FRDGSlotState*>(this)->ResolveTextureNode(Handle);
+		return const_cast<FRDGGraphData*>(this)->ResolveTextureNode(Handle);
 	}
 
 	[[nodiscard]] FRDGBufferNode* ResolveBufferNode(FRDGBufferHandle Handle) noexcept
@@ -231,8 +245,40 @@ struct FRDGSlotState
 
 	[[nodiscard]] const FRDGBufferNode* ResolveBufferNode(FRDGBufferHandle Handle) const noexcept
 	{
-		return const_cast<FRDGSlotState*>(this)->ResolveBufferNode(Handle);
+		return const_cast<FRDGGraphData*>(this)->ResolveBufferNode(Handle);
 	}
+};
+
+struct FRDGSlotState : FRDGGraphData
+{
+	// Resources created specifically for the current compiled graph (destroyed next time this slot runs).
+	std::vector<FRHITextureHandle>   AliasedTextures;
+	std::vector<FRHIBufferHandle>    AliasedBuffers;
+	std::vector<FRDGAliasingHeapSlot> AliasingHeaps;
+
+	// Fallback non-aliased transient pools (used for host-visible buffers or when aliasing isn't applicable).
+	std::vector<FRDGPooledTexture>   PooledTextures;
+	std::vector<FRDGPooledBuffer>    PooledBuffers;
+
+	// Compiled execution outputs (populated during `CompileAndDispatch` and read by `RDG.SubmitGraph`).
+	std::vector<FRHICommandListHandle> ExecutedCommandHandles;
+	std::vector<FTaskHandle>           ExecutedTaskHandles;
+	std::vector<FRHISubmitBatch>        CompiledBatches;
+	std::vector<std::size_t>            BatchCursors;
+	FSubmitStatus Publication;
+	std::vector<std::shared_ptr<FRDGQueueSignal>> Signals;
+	std::vector<FRDGQueueWait> Waits;
+	std::vector<FSubmitStatus> Prerequisites;
+
+	[[nodiscard]] bool ResolveWaits() noexcept;
+	std::vector<std::string>           TimedPassNames;     ///< Names of passes that actually wrote GPU timestamps this round
+	std::vector<std::string>           LastTimedPassNames; ///< Snapshot of previous round's `TimedPassNames` read by `RDG.ReadGpuTimings`
+	std::uint32_t                      GpuIntervalCapacity = 0;
+
+	std::uint64_t Order = 0;
+	FTaskHandle   AdmissionHandle{};
+	std::atomic<bool> bRecordFailed{ false };
+	std::atomic<bool> bAdmitted{ false };
 };
 
 [[nodiscard]] constexpr bool IsDepthTextureFormat(ERHIFormat Format) noexcept
@@ -240,48 +286,38 @@ struct FRDGSlotState
 	return Format == ERHIFormat::D32_SFloat || Format == ERHIFormat::D24_UNorm_S8_UInt;
 }
 
-class FGraphCompiler final : public ::Maho::Detail::IRDGRecording
+// A declaration has no task-system pointer, GPU command lists or borrowed
+// physical slot. The driver adopts its nodes only when Execute is called.
+class FGraphRecording final : public ::Maho::Detail::IRDGRecording
 {
 public:
-	FGraphCompiler()           = default;
-	~FGraphCompiler() = default;
+	FRDGGraphData Data;
+	std::size_t Slot = 0;
+	FRDGGraphOptions Options;
+	const void* NamedTargetUserData = nullptr;
+	FRDGNamedTargetResolver NamedTargetResolver = nullptr;
+	std::vector<TUniqueFunction<bool()>> Preparations;
 
-	FGraphCompiler(const FGraphCompiler&)            = delete;
-	FGraphCompiler& operator=(const FGraphCompiler&) = delete;
-
-	bool Initialize(IRHI& InRHI, const FWorkerPool& InPool, std::size_t InSlotCount);
-	void Shutdown();
-
-	// Reset before AddTask. The admission task can finish before the driver calls BeginGraph.
-	std::atomic<bool>* PrepareAdmission(std::size_t Slot) noexcept
+	[[nodiscard]] bool IsOpen() const noexcept override { return Data.bActive; }
+	void Cancel() noexcept override
 	{
-		Slots[Slot].bAdmitted.store(false, std::memory_order_release);
-		return &Slots[Slot].bAdmitted;
+		if (!Data.bActive) return;
+		Data.bActive = false;
+		Data.Passes.clear();
+		Data.Textures.clear();
+		Data.Buffers.clear();
+		Data.PendingUploads.clear();
+		Preparations.clear();
 	}
-
-	/// Return the previous generation of this slot if it recorded GPU intervals.
-	[[nodiscard]] std::uint64_t BeginGraph(FTaskSystem& System, std::size_t Slot, const FGraphDesc& GraphDesc,
-		FTaskHandle AdmissionHandle);
-	void EndGraph();
-	bool WaitForSlot() override;
-	std::size_t GetSlot() const noexcept override { return ActiveSlot; }
-
-	/// @brief Phase 2: compiles the declared DAG (dead-pass culling, intra-graph transient memory
-	///        aliasing, barrier derivation, multi-queue batching) and dispatches parallel recording
-	///        tasks onto `System`. Returns `false` if compilation failed.
-	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
-		std::atomic<bool>* SubmitSucceededFlag, std::atomic<std::uint32_t>* PendingAsyncCounter,
-		FTaskHandle& OutSubmitTaskHandle);
-
-	/// @brief Releases any graph-owned state when a graph is aborted before compilation.
-	void DiscardGraph();
-	[[nodiscard]] bool IsInSetup() const noexcept { return bInSetup; }
-	[[nodiscard]] bool HasPresentation() const noexcept
+	bool OnSlotReady(TUniqueFunction<bool()> Prepare) override
 	{
-		return Active().DirectSwapchainTarget.IsValid() || Active().PresentSource.IsValid();
+		if (!Prepare) return false;
+		Preparations.push_back(std::move(Prepare));
+		return true;
 	}
-	void RejectGraph() noexcept { Active().bBuildError = true; }
-
+	[[nodiscard]] std::uint64_t GetGraphId() const noexcept override { return Data.GraphId; }
+	[[nodiscard]] std::size_t GetSlot() const noexcept override { return Slot; }
+	bool Finalize();
 	// ── Graph recording ───────────────────────────────────────────────────────────────────
 
 	bool AddPass(std::string_view Name,
@@ -312,30 +348,14 @@ public:
 	[[nodiscard]] ERHISurfaceTransform GetSwapchainTransform() const noexcept override;
 	[[nodiscard]] bool                 HasBuildError() const noexcept override { return Active().bBuildError; }
 
-	// ── Internal accessors ─────────────────────────────────────────────────────────────────
-
-	[[nodiscard]] std::size_t      GetTransientCreateCount() const noexcept { return TransientCreates; }
-	[[nodiscard]] std::size_t      GetTransientReuseCount() const noexcept { return TransientReuses; }
-	[[nodiscard]] std::size_t      GetTransientBufferCreateCount() const noexcept { return TransientBufferCreates; }
-	[[nodiscard]] std::size_t      GetTransientBufferReuseCount() const noexcept { return TransientBufferReuses; }
-	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept
-	{
-		const std::lock_guard Lock(SnapshotMutex);
-		return LastGraphSnapshot.Stats;
-	}
-	bool GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const;
-
-	static FRHITextureHandle ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept;
-	static FRHIBufferHandle  ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept;
-
-	[[nodiscard]] std::uint64_t GetGraphId() const noexcept override { return LastGraphId; }
-	void CollectGpuTimings(std::size_t Slot, std::uint64_t Source, std::vector<FRDGPassGpuTiming>& OutTimings);
-
 private:
+	bool bInSetup = false;
+	FRDGGraphData& Active() noexcept { return Data; }
+	const FRDGGraphData& Active() const noexcept { return Data; }
 	class FPassSetup final : public IRDGPassBuilder
 	{
 	public:
-		FPassSetup(FRDGSlotState& InState, FRDGPassNode& InPass)
+		FPassSetup(FRDGGraphData& InState, FRDGPassNode& InPass)
 			: State(InState)
 			, Pass(InPass)
 		{
@@ -355,14 +375,83 @@ private:
 		bool DeclareBuffer(FRDGBufferHandle Handle, ERHIBufferState Desired, bool bWrite);
 		bool RejectAccess(const char* Kind, std::uint32_t Index);
 
-		FRDGSlotState& State;
+		FRDGGraphData& State;
 		FRDGPassNode&  Pass;
 		bool           bError = false;
 	};
 
-	[[nodiscard]] static bool SameBufferDesc(const FRHIBufferDesc& Lhs, const FRHIBufferDesc& Rhs) noexcept;
 
+};
+
+class FGraphCompiler final
+{
+public:
+	FGraphCompiler()           = default;
+	~FGraphCompiler() = default;
+
+	FGraphCompiler(const FGraphCompiler&)            = delete;
+	FGraphCompiler& operator=(const FGraphCompiler&) = delete;
+
+	bool Initialize(IRHI& InRHI, const FWorkerPool& InPool, std::size_t InSlotCount);
+	void Shutdown();
+
+	// Reset before AddTask. The admission task can finish before the driver calls BeginGraph.
+	std::atomic<bool>* PrepareAdmission(std::size_t Slot) noexcept
+	{
+		Slots[Slot].bAdmitted.store(false, std::memory_order_release);
+		return &Slots[Slot].bAdmitted;
+	}
+
+	/// Return the previous generation of this slot if it recorded GPU intervals.
+	[[nodiscard]] std::uint64_t BeginGraph(FTaskSystem& System, FGraphRecording& Recording,
+		FTaskHandle AdmissionHandle, std::uint64_t Order);
+	bool AcquireOutput(FTaskHandle PreviousOutput);
+	void EndGraph();
+	[[nodiscard]] bool IsDirect() const noexcept { return Active().DirectSwapchainTarget.IsValid(); }
+	void ReleasePins(std::size_t Slot) noexcept
+	{
+		for (auto& Node : Slots[Slot].Textures) Node.TargetPin.reset();
+	}
+
+	/// @brief Phase 2: compiles the declared DAG (dead-pass culling, intra-graph transient memory
+	///        aliasing, barrier derivation, multi-queue batching) and dispatches parallel recording
+	///        tasks onto `System`. Returns `false` if compilation failed.
+	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
+		const FSubmitStatus& Status, std::atomic<std::uint32_t>* PendingAsyncCounter,
+		FTaskHandle& OutSubmitTaskHandle);
+
+	/// @brief Releases any graph-owned state when a graph is aborted before compilation.
+	void DiscardGraph();
+	[[nodiscard]] bool HasPresentation() const noexcept
+	{
+		return Active().DirectSwapchainTarget.IsValid() || Active().PresentSource.IsValid();
+	}
+	void RejectGraph() noexcept { Active().bBuildError = true; }
+
+	// ── Internal accessors ─────────────────────────────────────────────────────────────────
+
+	[[nodiscard]] std::size_t      GetTransientCreateCount() const noexcept { return TransientCreates; }
+	[[nodiscard]] std::size_t      GetTransientReuseCount() const noexcept { return TransientReuses; }
+	[[nodiscard]] std::size_t      GetTransientBufferCreateCount() const noexcept { return TransientBufferCreates; }
+	[[nodiscard]] std::size_t      GetTransientBufferReuseCount() const noexcept { return TransientBufferReuses; }
+	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept
+	{
+		const std::lock_guard Lock(SnapshotMutex);
+		return LastGraphSnapshot.Stats;
+	}
+	bool GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const;
+
+	static FRHITextureHandle ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept;
+	static FRHIBufferHandle  ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept;
+
+	void CollectGpuTimings(std::size_t Slot, std::uint64_t Source, std::vector<FRDGPassGpuTiming>& OutTimings);
+
+private:
 	void ReleaseAliasedResources(FRDGSlotState& State);
+	std::unordered_map<std::uint32_t, FRDGResourceHistory> TextureHistory;
+	std::unordered_map<std::uint32_t, FRDGResourceHistory> BufferHistory;
+	void ImportHistory(FRDGSlotState& State);
+	void PublishAccesses(FRDGSlotState& State, std::span<const std::uint32_t> AlivePasses);
 	void BuildDependenciesAndCull(FRDGSlotState& State, std::vector<std::uint32_t>& OutAlivePasses);
 	bool AllocateTransientResources(FRDGSlotState& State, std::span<const std::uint32_t> AlivePasses,
 		FRDGCompileStats& OutStats);
@@ -375,17 +464,11 @@ private:
 	IRHI*                   RHI                    = nullptr;
 	const FWorkerPool*      Pool                   = nullptr;
 	FTaskSystem*            TaskSystem             = nullptr;
-	FTaskHandle             PreviousOutput{};
-	const void*             NamedTargetUserData    = nullptr;
-	FRDGNamedTargetResolver NamedTargetResolver    = nullptr;
 	std::size_t             ActiveSlot             = 0;
-	// One sequence for every slot, retained across service Shutdown / Initialize.
-	std::uint64_t           LastGraphId            = 0;
 	std::size_t             TransientCreates       = 0;
 	std::size_t             TransientReuses        = 0;
 	std::size_t             TransientBufferCreates = 0;
 	std::size_t             TransientBufferReuses  = 0;
-	bool                    bInSetup              = false;
 	mutable std::mutex      SnapshotMutex;
 	struct FInspectAccess
 	{

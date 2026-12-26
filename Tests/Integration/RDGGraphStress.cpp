@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <numeric>
 #include <semaphore>
 #include <span>
 #include <stdexcept>
@@ -96,14 +97,18 @@ struct FGraphStress
 	FRDGBuilder Begin()
 	{
 		(void)Tasks.Advance(++Frame);
-		FRDGBuilder Graph(Rdg, Tasks);
+		FRDGBuilder Graph(Rdg);
 		Observe(Graph);
 		return Graph;
 	}
 
 	bool ExecuteAndDrain(FRDGBuilder& Graph)
 	{
-		const bool Scheduled = Graph.Execute();
+		const auto Id = Graph.GetGraphId();
+		const auto Index = Graph.GetSlot();
+		const auto Scheduled = Graph.Execute(Tasks);
+		Check(!Scheduled || (Scheduled.GraphId == Id && Scheduled.Slot == Index), "execution identity");
+		if (Scheduled) Tasks.Wait(Scheduled.Task);
 		Check(!Graph && !Graph.IsValid() && !Graph.GetGraphId() && Graph.GetSlot() == SIZE_MAX,
 			"Execute must release the graph identity and slot");
 		const bool Ok = Rdg.WaitForSubmissions();
@@ -156,7 +161,7 @@ struct FGraphStress
 			Check(!ReadT && !ReadB && !Added && Graph.HasBuildError(), "stale reads must fault the frame");
 			// Never send a graph with an unexpectedly accepted stale alias to the driver.
 			if (!Graph.HasBuildError()) Graph.Abort();
-			else Check(!Graph.Execute(), "faulted graph must be rejected");
+			else Check(!Graph.Execute(Tasks), "faulted graph must be rejected");
 		}
 	}
 
@@ -255,7 +260,7 @@ struct FGraphStress
 			"frame configuration must come from the device");
 		auto Late = Begin();
 		(void)Tasks.Advance(++Frame);
-		Check(!Late.Execute() && !Late, "do not execute an earlier graph in a different task epoch");
+		Check(ExecuteAndDrain(Late), "declaration was bound to an earlier task epoch");
 
 		unsigned Hijacked = 0, StillValid = 0, Resolved = 0;
 		for (int Iter = 0; Iter < 12; ++Iter)
@@ -263,7 +268,10 @@ struct FGraphStress
 			auto Old = Begin();
 			auto T = Old.CreateTransientTexture(Texture());
 			auto B = Old.CreateTransientBuffer(Buffer());
+			FRDGBuilder Concurrent(Rdg);
+			Observe(Concurrent);
 			Rdg.Shutdown();
+			Check(!Concurrent && !Concurrent.Execute(Tasks), "shutdown left coexisting builder valid");
 			FRDGGraphInspectSnapshot SnapshotAfterStop;
 			Check(!Rdg.GetLastCompiledGraphSnapshot(SnapshotAfterStop), "stale snapshot after shutdown");
 			if (Old || Old.IsValid()) ++StillValid;
@@ -278,7 +286,7 @@ struct FGraphStress
 			switch (Iter % 3)
 			{
 			case 0: Old.Abort(); break;
-			case 1: Stolen = Old.Execute(); break;
+			case 1: Stolen = Old.Execute(Tasks); break;
 			default: Old = std::move(Next); Next = std::move(Old); break;
 			}
 			const bool NextOk = ExecuteAndDrain(Next);
@@ -320,7 +328,7 @@ struct FGraphStress
 			{
 				(void)Tasks.Advance(++Frame);
 				const auto Start = FClock::now();
-				FRDGBuilder Open(Rdg, Tasks);
+				FRDGBuilder Open(Rdg);
 				Require(Open.IsValid(), "sparse graph");
 				if (Count) Require(Open.ImportRenderTarget(Names.back()).IsValid(), "one active target");
 				if (N >= 16) Samples[N - 16] = 1000.0 * Ms(Start, FClock::now());
@@ -390,11 +398,11 @@ struct FGraphStress
 		}
 	};
 
-	enum class EDriver { Standalone, Application, Alternate };
+	enum class EDriver { BeforeAdvance, SingleEpoch, Graphics, Alternate };
 
 	void CopyGraphs(EDriver Driver, unsigned Count)
 	{
-		const auto AppFrame = Tasks.Frame();
+		const auto AppFrame = Driver == EDriver::BeforeAdvance ? 1 : Tasks.Frame();
 		using FMarker = std::array<std::uint32_t, 4>;
 		constexpr auto Bytes = sizeof(FMarker);
 		auto Desc = Buffer(Bytes);
@@ -410,15 +418,16 @@ struct FGraphStress
 		const auto Start = FClock::now();
 		for (unsigned N = 0; N < Count; ++N)
 		{
-			const bool Internal = Driver == EDriver::Standalone || (Driver == EDriver::Alternate && N % 2);
-			auto Graph = Internal ? FRDGBuilder(Rdg) : FRDGBuilder(Rdg, Tasks);
+			const bool Async = Driver == EDriver::Alternate && (N % 2);
+			FRDGBuilder Graph(Rdg);
 			Observe(Graph);
 			const auto Id = Graph.GetGraphId();
 			const auto Index = Graph.GetSlot();
 			Expected[N] = {static_cast<std::uint32_t>(Id), static_cast<std::uint32_t>(Id >> 32),
 				static_cast<std::uint32_t>(Index), 0xa5000000u + N};
 			const auto Src = Graph.CreateTransientBuffer(Desc, std::as_bytes(std::span(Expected[N])));
-			const auto Out = Graph.ImportExternalBuffer("Result", Dest.Handle, Output, ERHIBufferState::Undefined);
+			const auto Out = N == 0 ? Graph.ImportExternalBuffer("Result", Dest.Handle, Output, ERHIBufferState::Undefined)
+				: Graph.ImportExternalBuffer("Result", Dest.Handle, Output);
 			Require(Src.IsValid() && Out.IsValid(), "graph copy resources");
 			if (Previous.IsValid())
 			{
@@ -435,24 +444,27 @@ struct FGraphStress
 					++Recorded;
 					C.CommandList.CopyBuffer(C.GetRHIBuffer(Src), C.GetRHIBuffer(Out), Bytes, 0, N * Bytes);
 				};
-			}), "graph copy declaration");
+			}, Async ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None), "graph copy declaration");
 			Check(Graph.GetGraphId() == Id && Graph.GetSlot() == Index, "unstable graph identity");
-			Require(Graph.Execute() && !Graph.IsValid(), "graph copy execute");
-			Check(Rdg.GetLastSubmitTaskHandle().IsValid() == !Internal, "submit task exposed across task systems");
-			Check(!Graph.Execute(), "executing a consumed graph twice");
+			if (Tasks.Frame() == 0)
+			{
+				Require(Driver == EDriver::BeforeAdvance && Tasks.Advance(++Frame).Frame == 1, "first Advance");
+			}
+			const auto Execution = Graph.Execute(Tasks);
+			Require(Execution && Execution.GraphId == Id && Execution.Slot == Index && !Graph.IsValid(), "graph copy execute");
+			Check(!Graph.Execute(Tasks), "executing a consumed graph twice");
 			const auto S = Snapshot();
 			Check(S.Stats.ExecutedPassCount == 1, "copy culled");
 		}
-		// On the same graphics queue the next graph can consume the external
-		// result directly. Declare its actual previous state, without a CPU drain.
+		// Reimport the same buffer without guessing which queue or state last wrote it.
 		FOutput Mirror{Rhi, Rdg, {}};
-		if (Driver == EDriver::Application)
+		if (Driver == EDriver::Graphics || Driver == EDriver::Alternate)
 		{
 			Mirror.Handle = Rhi.CreateBuffer(Output);
 			Require(Mirror.Handle.IsValid(), "copy mirror allocation");
-			FRDGBuilder Consumer(Rdg, Tasks, {ERDGQueuePolicy::GraphicsOnly});
+			FRDGBuilder Consumer(Rdg, {ERDGQueuePolicy::GraphicsOnly});
 			Observe(Consumer);
-			const auto Src = Consumer.ImportExternalBuffer("Written", Dest.Handle, Output, ERHIBufferState::TransferDst);
+			const auto Src = Consumer.ImportExternalBuffer("Written", Dest.Handle, Output);
 			const auto Out = Consumer.ImportExternalBuffer("Mirror", Mirror.Handle, Output, ERHIBufferState::Undefined);
 			Require(Consumer.AddPass("ConsumeCopies", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
@@ -462,18 +474,196 @@ struct FGraphStress
 				{
 					C.CommandList.CopyBuffer(C.GetRHIBuffer(Src), C.GetRHIBuffer(Out), Output.SizeBytes);
 				};
-			}) && Consumer.Execute(), "consume prior graph writes");
+			}) && Consumer.Execute(Tasks), "consume prior graph writes");
 			Check(Snapshot().Passes.front().BufferBarrierCount > 0, "missing external buffer barrier");
 		}
-		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded() && Rhi.WaitIdle(), "graph copy completion");
+		// Readback synchronizes the final graphics copy. No device-wide wait is needed.
+		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded(), "graph copy completion");
 		const auto Result = Mirror.Handle.IsValid() ? Mirror.Handle : Dest.Handle;
 		Require(Rhi.ReadbackBuffer(Result, std::as_writable_bytes(std::span(Actual))), "graph copy readback");
 		Check(Recorded == Count && !Wrong && Actual == Expected, "cross-graph data or identity mismatch");
 		Check(Tasks.Frame() == AppFrame, "RDG advanced the caller's task system");
 		std::printf("RDG driver=%s app=%llu graphs=%u slots=%zu recorded=%u wrong=%u match=%d ms=%.3f\n",
-			Driver == EDriver::Standalone ? "internal" : Driver == EDriver::Application ? "application" : "alternating",
+			Driver == EDriver::BeforeAdvance ? "one-shot" : Driver == EDriver::SingleEpoch ? "single-epoch"
+				: Driver == EDriver::Graphics ? "graphics" : "alternating",
 			static_cast<unsigned long long>(AppFrame), Count, Rdg.GetSlotCount(), Recorded.load(), Wrong.load(),
 			Actual == Expected, Ms(Start, FClock::now()));
+	}
+
+	void ParallelDeclarations(const FWorkerPool& Pool)
+	{
+		constexpr unsigned Count = 96;
+		constexpr unsigned ExpectedLive = Count * 3 / 4;
+		constexpr std::uint32_t Sentinel = 0x1357abcd;
+		using FMarker = std::array<std::uint32_t, 4>;
+		auto Desc = Buffer(sizeof(FMarker));
+		Desc.Memory = ERHIMemoryUsage::CpuToGpu;
+		Desc.Usage = ERHIBufferUsage::TransferSrc;
+		auto Output = Buffer(Count * sizeof(FMarker));
+		Output.Usage = ERHIBufferUsage::TransferSrc | ERHIBufferUsage::TransferDst;
+		std::vector<FRDGBuilder> Drafts(Count);
+		std::vector<unsigned> Order(Count);
+		std::iota(Order.begin(), Order.end(), 0u);
+		std::vector<FMarker> Expected(Count), Actual(Count);
+		std::atomic<unsigned> Wrong{0}, Recorded{0};
+		FOutput Dest{Rhi, Rdg, Rhi.CreateBuffer(Output)};
+		Require(Dest.Handle.IsValid(), "parallel destination");
+		FRDGBuilder Init(Rdg);
+		Observe(Init);
+		const auto Dst = Init.ImportExternalBuffer("Init", Dest.Handle, Output, ERHIBufferState::Undefined);
+		Require(Init.AddPass("Init", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+		{
+			if (!P.WriteBuffer(Dst, ERHIBufferState::TransferDst)) return {};
+			return [=](const FRDGPassContext& C)
+			{
+				C.CommandList.FillBuffer(C.GetRHIBuffer(Dst), 0, Output.SizeBytes, Sentinel);
+			};
+		}) && Init.Execute(Tasks), "initialize parallel destination");
+		const auto Initial = GraphId;
+		const auto AppFrame = Tasks.Frame();
+		std::array<std::int32_t, Count> Builders{};
+		std::atomic<unsigned> Building{0}, Peak{0};
+		const auto Start = FClock::now();
+		const auto Build = Tasks.ParallelFor("RDG.Build", Count, 1, [&](FTaskBuilder&)
+		{
+			return [&](std::size_t First, std::size_t End)
+			{
+				for (auto N = First; N < End; ++N)
+				{
+					Builders[N] = Pool.GetCurrentWorkerIndex();
+					const auto Active = Building.fetch_add(1, std::memory_order_relaxed) + 1;
+					auto High = Peak.load(std::memory_order_relaxed);
+					while (High < Active && !Peak.compare_exchange_weak(High, Active, std::memory_order_relaxed)) {}
+					try
+					{
+						FRDGBuilder Local(Rdg, { ERDGQueuePolicy::AllowAsyncCompute, false });
+						Require(Local.IsValid(), "parallel builder");
+						const auto Id = Local.GetGraphId();
+						const auto Index = Local.GetSlot();
+						const auto Offset = N * sizeof(FMarker);
+						const bool Throw = N % 8 == 7;
+						const FMarker Data{ static_cast<std::uint32_t>(Id), static_cast<std::uint32_t>(Id >> 32),
+							static_cast<std::uint32_t>(Index), static_cast<std::uint32_t>(N) };
+						Expected[N] = Data;
+						if (N % 4 == 3) Expected[N].fill(Sentinel);
+						const auto Src = Local.CreateTransientBuffer(Desc, std::as_bytes(std::span(Data)));
+						const auto Out = Local.ImportExternalBuffer("Parallel", Dest.Handle, Output);
+						const bool Added = Local.AddPass("ParallelCopy", [=, &Recorded, &Wrong](IRDGPassBuilder& P) -> FRDGExecuteFn
+						{
+							if (!P.ReadBuffer(Src, ERHIBufferState::TransferSrc)
+								|| !P.WriteBuffer(Out, ERHIBufferState::TransferDst)) return {};
+							if (Throw) throw std::runtime_error("parallel setup failure");
+							return [=, &Recorded, &Wrong](const FRDGPassContext& C)
+							{
+								if (Id != C.GraphId || Index != C.Slot) ++Wrong;
+								++Recorded;
+								C.CommandList.CopyBuffer(C.GetRHIBuffer(Src), C.GetRHIBuffer(Out), sizeof(FMarker), 0, Offset);
+							};
+						}, N % 2 ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None);
+						if (Added == Throw || Local.HasBuildError() != Throw) ++Wrong;
+						Drafts[N] = std::move(Local);
+					}
+					catch (...) { ++Wrong; }
+					Building.fetch_sub(1, std::memory_order_relaxed);
+				}
+			};
+		});
+		Require(Build.IsValid(), "parallel declaration task");
+		Tasks.Wait(Build);
+		const auto Built = FClock::now();
+		Require(!Wrong && Snapshot().GraphId == Initial, "parallel declaration published or failed");
+		std::sort(Order.begin(), Order.end(), [&](auto A, auto B) { return Drafts[A].GetGraphId() < Drafts[B].GetGraphId(); });
+		for (auto N : Order) Observe(Drafts[N]);
+		std::uint64_t LastExecuted = Initial;
+		for (auto It = Order.rbegin(); It != Order.rend(); ++It)
+		{
+			const auto N = *It;
+			auto Graph = std::move(Drafts[N]);
+			const auto Id = Graph.GetGraphId();
+			const auto Index = Graph.GetSlot();
+			if (N % 8 == 3) Graph.Abort();
+			else if (N % 8 == 7) Check(!Graph.Execute(Tasks), "faulted parallel graph accepted");
+			else
+			{
+				const auto Execution = Graph.Execute(Tasks);
+				Require(Execution && Execution.GraphId == Id && Execution.Slot == Index && !Graph, "reverse execution");
+				LastExecuted = Id;
+			}
+			FRDGGraphInspectSnapshot Snap;
+			Require(Rdg.GetLastCompiledGraphSnapshot(Snap) && Snap.GraphId == LastExecuted,
+				"snapshot must follow execution order, not declaration order");
+			if (LastExecuted == Id) Check(Snap.Slot == Index, "slot changed during reverse execution");
+		}
+		const auto Scheduled = FClock::now();
+		Require(Rdg.WaitForSubmissions() && Rhi.WaitIdle(), "parallel graph completion");
+		Require(Rhi.ReadbackBuffer(Dest.Handle, std::as_writable_bytes(std::span(Actual))), "parallel readback");
+		Check(Tasks.Frame() == AppFrame && Recorded == ExpectedLive && !Wrong && Actual == Expected,
+			"concurrent declaration, cancellation or reverse execution leaked work");
+		const auto Read = FClock::now();
+		std::sort(Builders.begin(), Builders.end());
+		const auto Distinct = std::unique(Builders.begin(), Builders.end());
+		const auto Workers = std::count_if(Builders.begin(), Distinct, [](auto Index) { return Index >= 0; });
+		const bool Driver = Builders.front() < 0;
+		Check(!Building && Peak > 0 && Peak <= static_cast<unsigned>(Workers) + Driver,
+			"invalid concurrent declaration count");
+		std::printf("RDG parallel=%u live=%u cancelled=%u failed=%u wrong=%u match=%d build_ms=%.3f "
+			"schedule_ms=%.3f drain_read_ms=%.3f build_peak=%u active_workers=%u workers=%u driver=%d\n",
+			Count, Recorded.load(), Count / 8, Count / 8, Wrong.load(), Actual == Expected, Ms(Start, Built),
+			Ms(Built, Scheduled), Ms(Scheduled, Read), Peak.load(), static_cast<unsigned>(Workers), Pool.GetWorkerCount(), Driver);
+	}
+
+	void RecordingOverlap(const FWorkerPool& Pool)
+	{
+		// Rendezvous inside two real recording callbacks. The watchdog only breaks
+		// a scheduling deadlock, never establishes overlap from elapsed times.
+		struct FProbe
+		{
+			std::binary_semaphore Joined{0};
+			std::atomic<unsigned> Arrivals{0};
+			std::atomic<bool> Timeout{false};
+			std::array<std::int32_t, 2> Workers{};
+		};
+		auto Probe = std::make_shared<FProbe>();
+		const auto Tick = Tasks.Frame();
+		std::array<FRDGExecution, 2> Runs{};
+		Require(Rdg.GetSlotCount() >= Runs.size(), "independent recording slots");
+		for (unsigned I = 0; I < Runs.size(); ++I)
+		{
+			FRDGBuilder Graph(Rdg, { ERDGQueuePolicy::AllowAsyncCompute, false });
+			Observe(Graph);
+			auto Desc = Buffer();
+			Desc.Usage = ERHIBufferUsage::TransferDst;
+			const auto Dst = Graph.CreateTransientBuffer(Desc);
+			const auto Flags = I ? Keep | ERDGPassFlags::AsyncCompute : Keep;
+			Require(Graph.AddPass(I ? "Compute.Record" : "Graphics.Record", [=, &Pool](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				if (!P.WriteBuffer(Dst, ERHIBufferState::TransferDst)) return {};
+				return [=, &Pool](const FRDGPassContext& C)
+				{
+					Probe->Workers[I] = Pool.GetCurrentWorkerIndex();
+					if (Probe->Arrivals.fetch_add(1) == 0)
+					{
+						const auto Deadline = FClock::now() + std::chrono::seconds(30);
+						while (!Probe->Joined.try_acquire_until(Deadline))
+							if (FClock::now() >= Deadline) { Probe->Timeout = true; break; }
+					}
+					else Probe->Joined.release();
+					C.CommandList.FillBuffer(C.GetRHIBuffer(Dst), 0, Desc.SizeBytes, I + 1);
+				};
+			}, Flags), "independent recording pass");
+			Runs[I] = Graph.Execute(Tasks);
+			Require(Runs[I] && Runs[I].Task.IsValid(), "independent recording execution");
+		}
+		// Waiting on the caller's task graph lets the driver record alongside a single worker.
+		Tasks.Wait(Runs.back().Task);
+		Require(Rdg.WaitForSubmissions(), "independent recording submissions");
+		const bool Overlap = Probe->Arrivals == 2 && !Probe->Timeout && Probe->Workers[0] != Probe->Workers[1];
+		Check(Overlap && Tick == Tasks.Frame() && Runs[0].Slot != Runs[1].Slot && Runs[0].GraphId != Runs[1].GraphId
+			&& Runs[0].GetStatus() == ERDGSubmitStatus::Accepted && Runs[1].GetStatus() == ERDGSubmitStatus::Accepted,
+			"same-tick graph recordings must overlap on independent slots");
+		std::printf("RDG recording tick=%llu overlap=%d workers=%u recorder_indices=%d/%d slots=%zu/%zu timeout=%d\n",
+			static_cast<unsigned long long>(Tick), Overlap, Pool.GetWorkerCount(), Probe->Workers[0], Probe->Workers[1],
+			Runs[0].Slot, Runs[1].Slot, Probe->Timeout.load());
 	}
 
 	void TaskOwnership()
@@ -484,36 +674,37 @@ struct FGraphStress
 			return [Ready] { Ready->store(true); };
 		});
 		Require(Producer.IsValid(), "CPU producer");
-		const auto Epoch = Rhi.GetCurrentFrameEpoch();
+		auto Ordered = std::make_shared<std::atomic<unsigned>>(0);
 		for (bool Custom : {false, true})
 		{
 			FRDGBuilder Graph(Rdg);
 			Observe(Graph);
-			const bool Added = Graph.AddPass("ForeignTask", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			Require(Graph.AddPass("CpuDependency", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
 				if (Custom) P.AddCpuClaim([=](FTaskBuilder& B) { B.DependsOn(Producer); });
 				else P.DependsOnCpuTask(Producer);
-				return [](const FRDGPassContext&) {};
-			}, Keep);
-			Check(Added == Custom && !Graph.Execute(), "foreign task accepted by standalone graph");
+				return [=](const FRDGPassContext&) { if (Ready->load()) ++*Ordered; };
+			}, Keep), "local task dependency");
+			const auto Execution = Graph.Execute(Tasks);
+			Require(Execution && Execution.Task.IsValid(), "execution task");
+			auto Joined = std::make_shared<std::atomic<bool>>(false);
+			const auto Consumer = Tasks.AddTask("CPU.Consumer", [=](FTaskBuilder& B)
+			{
+				B.DependsOn(Execution.Task);
+				return [=] { Joined->store(Ordered->load() == (Custom ? 2u : 1u)); };
+			});
+			Require(Consumer.IsValid(), "CPU consumer");
+			Tasks.Wait(Consumer);
+			Check(Joined->load(), "returned task did not order the downstream CPU task");
 		}
-		Check(Rhi.GetCurrentFrameEpoch() == Epoch, "foreign dependency reached the GPU");
-		FRDGBuilder Graph(Rdg, Tasks);
-		Observe(Graph);
-		std::atomic<bool> Ordered{false};
-		Require(Graph.AddPass("LocalTask", [&](IRDGPassBuilder& P) -> FRDGExecuteFn
-		{
-			P.DependsOnCpuTask(Producer);
-			return [&](const FRDGPassContext&) { Ordered.store(Ready->load()); };
-		}, Keep), "local task dependency");
-		Require(ExecuteAndDrain(Graph) && Ordered.load(), "CPU dependency order");
+		Require(Rdg.WaitForSubmissions(), "cpu ordered submissions");
 	}
 
 	void Ownership()
 	{
 		FRDGBuilder Empty;
 		Check(!Empty && !Empty.IsValid() && !Empty.GetGraphId() && Empty.GetSlot() == SIZE_MAX
-			&& !Empty.Execute(), "empty graph retained an identity or executed");
+			&& !Empty.Execute(Tasks), "empty graph retained an identity or executed");
 		Empty.Abort();
 		const auto Epoch = Rhi.GetCurrentFrameEpoch();
 		const auto Previous = Snapshot().GraphId;
@@ -522,7 +713,7 @@ struct FGraphStress
 		{
 			std::weak_ptr<int> Token;
 			{
-				auto Candidate = N % 2 ? FRDGBuilder(Rdg) : FRDGBuilder(Rdg, Tasks);
+				FRDGBuilder Candidate(Rdg);
 				Observe(Candidate);
 				auto Probe = std::make_shared<int>(0);
 				Token = Probe;
@@ -536,7 +727,7 @@ struct FGraphStress
 					return [Capture = std::move(Probe)](const FRDGPassContext&) { ++*Capture; };
 				}, Keep), "cancellable pass");
 				FRDGBuilder Moved(std::move(Candidate));
-				Check(!Candidate && !Candidate.Execute(), "moved-from graph retained execution rights");
+				Check(!Candidate && !Candidate.Execute(Tasks), "moved-from graph retained execution rights");
 				Candidate.Abort();
 				FRDGBuilder Owner;
 				Owner = std::move(Moved);
@@ -546,7 +737,7 @@ struct FGraphStress
 				{
 					Owner.Abort();
 					Owner.Abort();
-					Check(!Owner && !Owner.Execute(), "abort did not consume graph");
+					Check(!Owner && !Owner.Execute(Tasks), "abort did not consume graph");
 				}
 			}
 			Check(Token.expired(), "cancelled graph retained a closure");
@@ -554,7 +745,7 @@ struct FGraphStress
 		FRDGGraphInspectSnapshot Last{};
 		Check(Rhi.GetCurrentFrameEpoch() == Epoch && Rdg.GetLastCompiledGraphSnapshot(Last)
 			&& Last.GraphId == Previous, "cancellation published or submitted a graph");
-		FRDGBuilder Stale(Rdg, Tasks);
+		FRDGBuilder Stale(Rdg);
 		Observe(Stale);
 		Require(Stale.CreateTransientTexture(Texture()).IsValid(), "same-frame replacement");
 		bool Accepted = false;
@@ -564,11 +755,14 @@ struct FGraphStress
 			return [](const FRDGPassContext&) {};
 		}, Keep);
 		Check(!Accepted && !Added && Stale.HasBuildError(), "same-frame graph accepted a cancelled handle");
-		Check(!Stale.Execute() && !Stale && Rhi.GetCurrentFrameEpoch() == Epoch, "stale graph reached the device");
-		FRDGBuilder Outer(Rdg, Tasks);
+		Check(!Stale.Execute(Tasks) && !Stale && Rhi.GetCurrentFrameEpoch() == Epoch, "stale graph reached the device");
+		FRDGBuilder Outer(Rdg);
 		Observe(Outer);
-		Check(!FRDGBuilder(Rdg) && !FRDGBuilder(Rdg, Tasks), "nested graph acquired an active builder");
-		Require(Outer && ExecuteAndDrain(Outer), "rejected nested graph invalidated its owner");
+		FRDGBuilder Inner(Rdg);
+		Observe(Inner);
+		Require(Outer && Inner && Inner.GetGraphId() != Outer.GetGraphId(), "independent coexisting builders");
+		Outer = std::move(Inner);
+		Require(!Inner && Outer.GetGraphId() == GraphId && ExecuteAndDrain(Outer), "move over an open builder");
 	}
 
 	void InitialBufferData()
@@ -607,7 +801,8 @@ struct FGraphStress
 		for (unsigned Round = 0; Round < Rounds; ++Round)
 		{
 			auto Graph = Begin();
-			const auto Out = Graph.ImportExternalBuffer("Result", Dest.Handle, DestDesc, ERHIBufferState::Undefined);
+			const auto Out = Round == 0 ? Graph.ImportExternalBuffer("Result", Dest.Handle, DestDesc, ERHIBufferState::Undefined)
+				: Graph.ImportExternalBuffer("Result", Dest.Handle, DestDesc);
 			Require(Out.IsValid(), "initial data output import");
 			const std::array<std::uint32_t, Width> Zero{};
 			const auto Unused = Graph.CreateTransientBuffer(Desc, std::as_bytes(std::span(Zero)));
@@ -647,7 +842,7 @@ struct FGraphStress
 					};
 				}), "initial data copy setup");
 			}
-			Require(Graph.Execute(), "initial data submit");
+			Require(Graph.Execute(Tasks), "initial data submit");
 			const auto S = Snapshot();
 			Check(S.Stats.TransientBufferCount == Count && S.Stats.CulledPassCount == 1
 				&& S.Stats.PlacementQueryCount == 1 && !S.Passes.front().bAlive,
@@ -707,7 +902,7 @@ struct FGraphStress
 		}
 		if (Overlap) for (unsigned I = 0; I < Count; ++I) Copy(I);
 		const auto Start = FClock::now();
-		Require(Graph.Execute(), "live submit");
+		Require(Graph.Execute(Tasks), "live submit");
 		const auto Scheduled = FClock::now();
 		Require(Rdg.WaitForSubmissions() && Rdg.LastSubmitSucceeded(), "live submitted");
 		const auto Submitted = FClock::now();
@@ -770,7 +965,7 @@ struct FGraphStress
 			const bool Fault = Graph.HasBuildError();
 			// Never submit malformed declarations on a backend that still accepts them.
 			if (!Fault) Graph.Abort();
-			else Check(!Graph.Execute(), "faulted declaration must reject submit");
+			else Check(!Graph.Execute(Tasks), "faulted declaration must reject submit");
 			std::printf("RDG conflict kind=%u accepted=%d error=%d added=%d fault=%d\n",
 				Kind, Accepted, Failed, Added, Fault);
 			Check(!Accepted && Failed && !Added && Fault, "conflicting or invalid pass access");
@@ -785,7 +980,7 @@ struct FGraphStress
 					&& P.WriteTexture(Target, T::ColorAttachment), "same attachment state");
 				return [](const FRDGPassContext&) {};
 			}), "mixed attachment access");
-			Check(!FirstRead.Execute(), "merged write hid an uninitialized present-source read");
+			Check(!FirstRead.Execute(Tasks), "merged write hid an uninitialized present-source read");
 		}
 		auto Graph = Begin();
 		auto Desc = Texture();
@@ -862,7 +1057,7 @@ struct FGraphStress
 					Resolved |= Visible ? 4u : 2u;
 				};
 			}, Keep), "undeclared lookup");
-			Require(Graph.Execute(), "schedule undeclared lookup");
+			Require(Graph.Execute(Tasks), "schedule undeclared lookup");
 			const auto Submitted = Rdg.WaitForSubmissions();
 			Check(!Submitted && !Rdg.LastSubmitSucceeded() && Resolved == 3
 				&& Rhi.GetCurrentFrameEpoch() == Before, "undeclared resource escaped its pass");
@@ -878,7 +1073,7 @@ struct FGraphStress
 		(void)Tasks.Advance(++Frame);
 		const auto RunTimed = [&](const char* Name, bool Enabled, const char* Expected)
 		{
-			FRDGBuilder Graph(Rdg, Tasks, { ERDGQueuePolicy::GraphicsOnly, Enabled });
+			FRDGBuilder Graph(Rdg, { ERDGQueuePolicy::GraphicsOnly, Enabled });
 			Observe(Graph);
 			const auto Source = std::exchange(LastSource[Slot], Enabled ? GraphId : 0);
 			Require(Graph.AddPass(Name, [](IRDGPassBuilder&) -> FRDGExecuteFn
@@ -907,25 +1102,86 @@ struct FGraphStress
 		RunTimed("Valid", true, "After");
 		RunTimed("Disable", false, nullptr);
 		RunTimed("StillOff", false, nullptr);
+		// IDs decrease here. The newest result follows execution order, not the highest ID.
+		std::vector<FRDGBuilder> Pending;
+		for (unsigned I = 0; I < 6; ++I)
+		{
+			FRDGBuilder Graph(Rdg);
+			Observe(Graph);
+			Require(Graph.AddPass("Reverse", [](IRDGPassBuilder&) -> FRDGExecuteFn
+			{
+				return [](const FRDGPassContext&) {};
+			}, Keep), "reverse timing declaration");
+			Pending.push_back(std::move(Graph));
+		}
+		std::fill(LastSource.begin(), LastSource.end(), 0);
+		while (!Pending.empty())
+		{
+			auto Graph = std::move(Pending.back());
+			Pending.pop_back();
+			const auto Source = std::exchange(LastSource[Graph.GetSlot()], Graph.GetGraphId());
+			Require(ExecuteAndDrain(Graph), "reverse timing execution");
+			std::vector<FRDGPassGpuTiming> Times;
+			const bool Available = Rdg.GetLastGraphGpuTimings(Times);
+			if (Capacity && Source)
+			{
+				Check(Available && Times.size() == 1 && Times.front().GraphId == Source
+					&& Times.front().PassName == "Reverse", "reverse timing source was discarded");
+			}
+			else Check(!Available && Times.empty(), "reverse timing published a stale source");
+		}
 		std::printf("RDG timing switch capacity=%u slots=%zu\n", Capacity, Rdg.GetSlotCount());
+	}
+
+	void SlotPreparation(const FWorkerPool& Pool)
+	{
+		// Cancellation, a false return, and an exception must leave the device untouched.
+		for (unsigned Kind = 0; Kind < 4; ++Kind)
+		{
+			const auto Epoch = Rhi.GetCurrentFrameEpoch();
+			auto Graph = Begin();
+			const auto Index = Graph.GetSlot();
+			struct FProbe { std::atomic<unsigned> Calls{0}, Records{0}; };
+			auto Probe = std::make_shared<FProbe>();
+			Require(Graph.OnSlotReady([this, Probe, Index, Kind, &Pool]
+			{
+				if (Pool.GetCurrentWorkerIndex() >= 0 || !Rhi.IsSlotComplete(Index)) return false;
+				++Probe->Calls;
+				if (Kind == 2) throw std::runtime_error("slot preparation failure");
+				return Kind == 3;
+			}), "slot callback declaration");
+			Require(Graph.AddPass("Prepared", [Probe](IRDGPassBuilder&) -> FRDGExecuteFn
+			{
+				return [Probe](const FRDGPassContext&) { if (Probe->Calls == 1) ++Probe->Records; };
+			}, Keep), "prepared graph");
+			Check(!Probe->Calls, "slot callback ran while declaring");
+			if (!Kind) Graph.Abort();
+			else if (Kind < 3) Check(!Graph.Execute(Tasks) && !Graph, "failed preparation scheduled a submit");
+			else Require(ExecuteAndDrain(Graph), "slot callback recovery");
+			Check(Probe->Calls.load() == (Kind ? 1u : 0u) && Probe->Records.load() == (Kind == 3 ? 1u : 0u), "slot readiness ordering");
+			if (Kind < 3) Check(Rhi.GetCurrentFrameEpoch() == Epoch, "failed preparation reached device");
+		}
 	}
 
 	void Reentrancy(const FWorkerPool& Pool)
 	{
-		// These callbacks intentionally violate the non-reentrancy contract. Every case
-		// must fail closed without publishing the partial graph or mutating another graph.
-		auto First = Begin();
-		const auto Buf = First.CreateTransientBuffer(Buffer());
-		bool Reopened = false;
-		const bool Added = First.AddPass("AbortDuringSetup", [&](IRDGPassBuilder& P) -> FRDGExecuteFn
+		const auto Before = Rhi.GetCurrentFrameEpoch();
+		for (bool Execute : {false, true})
 		{
-			(void)P.WriteBuffer(Buf);
+			auto First = Begin();
+			const auto Buf = First.CreateTransientBuffer(Buffer());
+			bool Submitted = false;
+			const bool Added = First.AddPass("CloseDuringSetup", [&](IRDGPassBuilder& P) -> FRDGExecuteFn
+			{
+				(void)P.WriteBuffer(Buf);
+				if (Execute) Submitted = First.Execute(Tasks);
+				else First.Abort();
+				return [](const FRDGPassContext&) {};
+			}, Keep);
+			Check(!Submitted && (!Added || First.IsValid()), "reentrant setup executed its owner");
 			First.Abort();
-			Reopened = FRDGBuilder(Rdg, Tasks).IsValid() || FRDGBuilder(Rdg).IsValid();
-			return [](const FRDGPassContext&) {};
-		});
-		Check(!Added && !First && !Reopened, "abort and nested reopen during setup");
-
+			Check(Rdg.WaitForSubmissions() && Before == Rhi.GetCurrentFrameEpoch(), "setup reached device");
+		}
 		auto Second = Begin();
 		const bool Kept = Second.AddPass("ShutdownDuringSetup", [&](IRDGPassBuilder&) -> FRDGExecuteFn
 		{
@@ -952,7 +1208,7 @@ struct FGraphStress
 				});
 				return [Capture = std::move(Probe)](const FRDGPassContext&) { ++*Capture; };
 			}, Keep), "declare binder");
-			Check(!Graph.Execute() && Rdg.IsInitialized() && Token.expired(), "binder failure must drain captures");
+			Check(!Graph.Execute(Tasks) && Rdg.IsInitialized() && Token.expired(), "binder failure must drain captures");
 			FRDGGraphInspectSnapshot Previous{};
 			Check(Rdg.GetLastCompiledGraphSnapshot(Previous) && Previous.GraphId == PreviousGraph,
 				"failed dispatch replaced the published snapshot");
@@ -963,8 +1219,8 @@ struct FGraphStress
 
 	void DriverWait(const FWorkerPool& Pool)
 	{
-		// Occupy the workers so the driver itself must record the first graph
-		// while opening the second. Use bounded waits even if a check fails.
+		// Keep all workers occupied. Opening more graphs than physical slots must
+		// never wait for a previous recording. Execution can help retire its slot.
 		struct FGate
 		{
 			std::counting_semaphore<> Entered{0}, Exit{0};
@@ -990,35 +1246,117 @@ struct FGraphStress
 			Require(Gate->Entered.try_acquire_until(Deadline), "worker reservation timed out");
 		}
 
-		bool Helped = false, Nested = false;
-		FRDGBuilder First(Rdg, Tasks);
+		auto Helped = std::make_shared<std::atomic<bool>>(false);
+		FRDGBuilder First(Rdg);
 		Observe(First);
+		const auto FirstSlot = Slot;
 		Require(First.AddPass("DriverRecord", [&](IRDGPassBuilder&) -> FRDGExecuteFn
 		{
-			return [&](const FRDGPassContext&)
+			return [Helped, &Pool](const FRDGPassContext&)
 			{
-				if (Pool.GetCurrentWorkerIndex() >= 0) return;
-				Helped = true;
-				Nested = FRDGBuilder(Rdg, Tasks).IsValid();
+				Helped->store(Pool.GetCurrentWorkerIndex() < 0);
 			};
-		}, Keep) && First.Execute(), "driver graph");
-		FRDGBuilder Next(Rdg);
+		}, Keep), "driver pass");
+		const auto FirstRun = First.Execute(Tasks);
+		Require(FirstRun && FirstRun.Task.IsValid(), "driver graph");
+		std::vector<FRDGBuilder> Pending;
+		for (std::size_t N = 0; N < Rdg.GetSlotCount(); ++N)
+		{
+			Pending.emplace_back(Rdg);
+			Observe(Pending.back());
+		}
+		Check(!Helped->load() && Slot == FirstSlot && !Gate->TimedOut, "declaration waited for physical slot");
+		auto Next = Pending.back().Execute(Tasks);
+		if (Next) Tasks.Wait(Next.Task);
 		Gate->Exit.release(Workers);
-		Observe(Next);
-		Require(ExecuteAndDrain(Next), "driver graph completion");
 		Tasks.Wait();
-		Check(!Gate->TimedOut && Helped && !Nested, "driver help re-entered graph construction");
+		Check(Next && Rdg.WaitForSubmissions() && !Gate->TimedOut && Helped->load(),
+			"driver failed to help slot reuse while workers were occupied");
+	}
+
+	// Hold the GPU command stream and submission order constant. Measure only CPU
+	// recording including dispatch/join, with slot admission and readback outside.
+	void CompareRecording(const FWorkerPool& Pool, unsigned Lists, unsigned Commands)
+	{
+		constexpr unsigned Samples = 5;
+		constexpr std::array<unsigned, 3> Grain{0, 1, 8};
+		std::array<std::array<double, Samples>, Grain.size()> Times{};
+		std::vector<std::uint32_t> Output(Lists * Commands);
+		std::vector<FRHICommandListHandle> Handles(Lists);
+		auto Desc = Buffer(Output.size() * sizeof(std::uint32_t));
+		Desc.Usage = ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
+		for (unsigned Round = 0; Round <= Samples; ++Round)
+		{
+			for (unsigned Step = 0; Step < Grain.size(); ++Step)
+			{
+				const unsigned Mode = (Round + Step) % Grain.size();
+				(void)Tasks.Advance(++Frame);
+				Require(Rhi.BeginFrameSlot(0), "recording cost admission");
+				const auto Dst = Rhi.CreateBuffer(Desc);
+				Require(Dst.IsValid(), "recording cost destination");
+				struct FRelease
+				{
+					IRHI& Rhi;
+					FRHIBufferHandle Dst;
+					~FRelease() { Rhi.DestroyBuffer(Dst); }
+				} Release{Rhi, Dst};
+				const unsigned Seed = 1 + Round * 5 + Mode;
+				std::fill(Handles.begin(), Handles.end(), FRHICommandListHandle{});
+				const auto Record = [&](std::size_t First, std::size_t End)
+				{
+					for (auto I = First; I < End; ++I)
+					{
+						auto* List = Rhi.AcquireCommandList(0, Pool.GetCurrentParallelSlot());
+						if (!List) continue;
+						List->Begin();
+						for (unsigned N = 0; N < Commands; ++N)
+						{
+							const auto Word = static_cast<unsigned>(I) * Commands + N;
+							List->FillBuffer(Dst, Word * 4, 4, Seed + Word);
+						}
+						List->End();
+						if (List->IsExecutable()) Handles[I] = List->GetHandle();
+					}
+				};
+				const auto Start = FClock::now();
+				if (!Grain[Mode]) Record(0, Lists);
+				else
+				{
+					const auto Join = Tasks.ParallelFor("Compare.Record", Lists, Grain[Mode],
+						[&](FTaskBuilder&) { return Record; });
+					Require(Join.IsValid(), "recording cost scheduling");
+					Tasks.Wait(Join);
+				}
+				const auto Elapsed = Ms(Start, FClock::now());
+				if (Round) Times[Mode][Round - 1] = Elapsed;
+				FRHISubmitBatch Batch{};
+				Batch.CommandLists = Handles;
+				Require(Rhi.SubmitBatches(0, std::span{&Batch, 1}), "recording cost submission");
+				Require(Rhi.ReadbackBuffer(Dst, std::as_writable_bytes(std::span(Output))), "recording cost readback");
+				for (unsigned N = 0; N < Output.size(); ++N)
+					Require(Output[N] == Seed + N, "serial/parallel recording disagreement");
+			}
+		}
+		for (auto& Values : Times) std::sort(Values.begin(), Values.end());
+		std::printf("RHI recording lists=%u commands_per_list=%u n=%u serial_us=%.2f task_us=%.2f group8_us=%.2f match=1\n",
+			Lists, Commands, Samples, Times[0][Samples / 2] * 1000, Times[1][Samples / 2] * 1000,
+			Times[2][Samples / 2] * 1000);
 	}
 
 	void Run(const FWorkerPool& Pool)
 	{
-		// This first real copy and readback deliberately precedes every application Advance.
-		CopyGraphs(EDriver::Standalone, 1);
-		CopyGraphs(EDriver::Standalone, 257);
-		Check(Tasks.Frame() == 0 && !FRDGBuilder(Rdg, Tasks), "unadvanced external task system accepted");
-		(void)Tasks.Advance(++Frame);
-		CopyGraphs(EDriver::Application, 37);
+		Require(!Tasks.Frame(), "application task graph unexpectedly advanced");
+		FRDGBuilder Early(Rdg);
+		Observe(Early);
+		const auto Epoch = Rhi.GetCurrentFrameEpoch();
+		Check(!Early.Execute(Tasks) && !Early && !Tasks.Frame() && Rhi.GetCurrentFrameEpoch() == Epoch,
+			"execution before the first Advance reached the scheduler or device");
+		CopyGraphs(EDriver::BeforeAdvance, 1);
+		CopyGraphs(EDriver::SingleEpoch, 257);
+		CopyGraphs(EDriver::Graphics, 37);
 		CopyGraphs(EDriver::Alternate, 17);
+		ParallelDeclarations(Pool);
+		RecordingOverlap(Pool);
 		TaskOwnership();
 		Ownership();
 		Require(Rdg.CreateOrResizeRenderTarget("Target", Texture()), "create target");
@@ -1037,6 +1375,7 @@ struct FGraphStress
 		TimingPolicy();
 		SparseTargets();
 		Restart(Pool);
+		SlotPreparation(Pool);
 		Reentrancy(Pool);
 		DriverWait(Pool);
 	}
@@ -1086,7 +1425,7 @@ class FRDGGraphStressApp final : public FEngineBase
 		for (unsigned N = 0; N < 96; ++N)
 		{
 			if (N < 48 || (N - 48) % 5 == 0) (void)TaskSystem().Advance(++Stress.Frame);
-			FRDGBuilder Graph(*Rdg, TaskSystem());
+			FRDGBuilder Graph(*Rdg);
 			if (!Graph || Graph.GetSlot() >= Seen.size() || Rdg->GetSlotCount() != Seen.size())
 			{
 				Stress.Check(false, "invalid render slot");
@@ -1094,13 +1433,24 @@ class FRDGGraphStressApp final : public FEngineBase
 			}
 			Stress.Observe(Graph);
 			++Seen[Graph.GetSlot()];
-			Stress.Check(Graph.Execute() && !Graph, "overlapped graph");
+			Stress.Check(Graph.Execute(TaskSystem()) && !Graph, "overlapped graph");
 		}
 		Stress.Check(Seen == std::array<unsigned, 3>{32, 32, 32}, "unused GPU slot");
 		Stress.Check(Rdg->WaitForSubmissions(), "ring drain");
 		std::printf("RDG CPU slots=%zu GPU slot use=%u/%u/%u\n",
 			TaskSystem().FramesInFlight(), Seen[0], Seen[1], Seen[2]);
 		Rdg->Shutdown();
+		try
+		{
+			Stress.CompareRecording(WorkerPool(), 4, 1);
+			Stress.CompareRecording(WorkerPool(), 64, 1);
+			Stress.CompareRecording(WorkerPool(), 64, 32);
+		}
+		catch (const std::exception& E)
+		{
+			std::printf("Recording comparison failed: %s\n", E.what());
+			++Stress.Failures;
+		}
 		Validation += Rhi->GetValidationErrorCount();
 		Stress.Check(Validation == 0, "ring validation");
 		Rhi->ShutdownDevice();

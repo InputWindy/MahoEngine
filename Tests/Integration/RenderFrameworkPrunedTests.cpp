@@ -263,7 +263,6 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(Renderer.RenderFrame(Tasks, Render));
     CHECK(Tasks.Frame() == 1 && BlitFeat->LastFrame == 1);
     CHECK(BlitFeat->LastGraphId > FirstId && BlitFeat->LastSlot < 2 && BlitFeat->LastSlot != FirstSlot);
-    Tasks.Wait();
     CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
     FRDGGraphInspectSnapshot Snapshot{};
     CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
@@ -285,7 +284,6 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
         Params.TargetExtent  = { 128u, 96u };
         Params.UserFrameData = &Payload;
         CHECK(Renderer.RenderFrame(Tasks, Params));
-        Tasks.Wait();
         CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
 
         CHECK(BlitFeat->ResizeCount == 1u);

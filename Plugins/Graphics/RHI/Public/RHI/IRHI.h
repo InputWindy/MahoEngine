@@ -446,6 +446,14 @@ struct FRHIExtent2D
 	[[nodiscard]] constexpr bool operator!=(const FRHIExtent2D&) const noexcept = default;
 };
 
+/// One published swapchain configuration. The default describes no swapchain.
+struct FRHISwapchainInfo
+{
+	FRHIExtent2D         Extent{};
+	ERHIFormat           Format    = ERHIFormat::Unknown;
+	ERHISurfaceTransform Transform = ERHISurfaceTransform::Identity;
+};
+
 struct FRHIExtent3D
 {
 	std::uint32_t Width  = 1;
@@ -797,6 +805,22 @@ struct FRHIPresentRequest
 	FRHITextureHandle Texture{};
 };
 
+/// Completion of a single queue batch and its earlier work on that queue.
+/// Copy the complete point unchanged. Value increases only within one queue of
+/// one device lifetime. IsValid checks the shape, submission checks issuance.
+struct FRHIQueuePoint
+{
+	ERHIQueueType Queue    = ERHIQueueType::Graphics;
+	std::uint64_t Value    = 0;
+	std::uint64_t DeviceId = 0;
+
+	[[nodiscard]] constexpr bool IsValid() const noexcept
+	{
+		return (Queue == ERHIQueueType::Graphics || Queue == ERHIQueueType::AsyncCompute)
+			&& Value != 0 && DeviceId != 0;
+	}
+};
+
 /// @brief One queue batch inside a multi-queue submission (`IRHI::SubmitBatches`).
 ///
 /// Each of the two queues preserves submission order. WaitBatchIndex identifies the latest
@@ -810,6 +834,15 @@ struct FRHISubmitBatch
 	std::span<const FRHICommandListHandle> CommandLists{};
 	std::uint32_t                          WaitBatchIndex = KInvalidBatchIndex;
 	FRHIPresentRequest                     Present{};
+	/// An optional point from an earlier successful SubmitBatches. The default
+	/// {} is the only empty value. A cross-queue wait runs on the GPU. A later
+	/// WaitBatchIndex on that source covers it. Same-queue order needs no extra
+	/// wait. Explicit resource barriers remain the caller's responsibility.
+	FRHIQueuePoint                         WaitFor{};
+	/// Optional, distinct writable output for this batch. Written only after the
+	/// entire call succeeds, unchanged on failure. Valid until device shutdown.
+	/// Both WaitFor and Signal require bSupportsAsyncComputeBatches.
+	FRHIQueuePoint*                        Signal = nullptr;
 };
 
 /// An opaque placement class, scoped to the initialized device. Only compare
@@ -826,6 +859,20 @@ struct FRHIMemoryRequirements
 
 struct FRHIAliasingHeapTag {};
 using FRHIAliasingHeapHandle = TRHIHandle<FRHIAliasingHeapTag>;
+
+struct FRHITexturePlacement
+{
+	std::uint64_t     Offset = 0;
+	FRHITextureDesc   Desc{};
+	FRHITextureHandle Handle{};
+};
+
+struct FRHIBufferPlacement
+{
+	std::uint64_t    Offset = 0;
+	FRHIBufferDesc   Desc{};
+	FRHIBufferHandle Handle{};
+};
 
 /// @brief Read-only snapshot of RHI resource pools, memory footprint, and deferred-destroy backlog.
 struct FRHIResourceInspectStats
@@ -860,7 +907,8 @@ struct FRHIValidationMessage
 ///   - `AcquireCommandList(Slot, ParallelWorkerSlot)` supports parallel recording on distinct worker slots.
 ///     First use may allocate a backend command pool or list on that worker.
 ///   - Epoch queries (`GetCurrentFrameEpoch`, `GetCompletedFrameEpoch`, `IsFrameEpochComplete`,
-///     `IsSlotComplete`) and cached swapchain/state queries are lock-free and safe from any thread.
+///     `IsSlotComplete`) are lock-free and safe from any thread. Cached swapchain queries
+///     are thread-safe and do not dispatch to the RHI server.
 ///   - Presentation uses `HAL::FWindowSurface`. When the surface reports `Revoking` or `Lost` (including
 ///     while idle), the RHI drains the presentation queue, destroys its swapchain and native graphics surface, and resets
 ///     the `FWindowSurface` lease without requiring another frame or a window-service call.
@@ -920,6 +968,10 @@ public:
 
 	virtual FRHITextureHandle         CreateTexture(const FRHITextureDesc& Desc) = 0;
 	virtual void                      DestroyTexture(FRHITextureHandle Texture) = 0;
+	/// Retire caller-owned textures and buffers under the same deferred destruction
+	/// rules as individual destroys. The spans need only live until this call returns.
+	virtual void DestroyResources(std::span<const FRHITextureHandle> Textures,
+		std::span<const FRHIBufferHandle> Buffers) noexcept = 0;
 	/// Blocking, tightly packed whole-image upload. Requires a single-sample,
 	/// single-mip 2D color texture with Sampled and TransferDst usage. Replaces all
 	/// contents and leaves ShaderRead state. Finish prior users first. For partial,
@@ -980,9 +1032,13 @@ public:
 
 	[[nodiscard]] virtual bool                    IsInitialized() const noexcept = 0;
 	[[nodiscard]] virtual bool                    IsHeadless() const noexcept = 0;
-	[[nodiscard]] virtual ERHIFormat              GetSwapchainFormat() const noexcept = 0;
-	[[nodiscard]] virtual FRHIExtent2D            GetSwapchainExtent() const noexcept = 0;
-	[[nodiscard]] virtual ERHISurfaceTransform    GetSwapchainTransform() const noexcept = 0;
+	/// Read once when several fields must agree across concurrent resize or detach.
+	/// Each individual convenience query takes a new snapshot.
+	[[nodiscard]] virtual FRHISwapchainInfo       GetSwapchainInfo() const noexcept = 0;
+	[[nodiscard]] ERHIFormat           GetSwapchainFormat() const noexcept { return GetSwapchainInfo().Format; }
+	[[nodiscard]] FRHIExtent2D         GetSwapchainExtent() const noexcept { return GetSwapchainInfo().Extent; }
+	[[nodiscard]] ERHISurfaceTransform GetSwapchainTransform() const noexcept { return GetSwapchainInfo().Transform; }
+	/// Immutable between successful initialization and quiescent device shutdown.
 	[[nodiscard]] virtual const FRHICapabilities& GetCapabilities() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t           GetValidationErrorCount() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t           GetValidationWarningCount() const noexcept = 0;
@@ -1051,10 +1107,23 @@ public:
 	[[nodiscard]] virtual FRHIAliasingHeapHandle CreateAliasingHeap(
 		const FRHIMemoryRequirements& Requirements) = 0;
 	virtual void                                 DestroyAliasingHeap(FRHIAliasingHeapHandle Heap) = 0;
-	[[nodiscard]] virtual FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
-		std::uint64_t HeapOffset, const FRHITextureDesc& Desc) = 0;
-	[[nodiscard]] virtual FRHIBufferHandle       CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
-		std::uint64_t HeapOffset, const FRHIBufferDesc& Desc) = 0;
+	/// Synchronous placement in one heap. All output handles must be {} on entry.
+	/// A nonempty output rejects the entire request without modifying any entry.
+	/// On failure all resources created by this call are retired and outputs reset.
+	[[nodiscard]] virtual bool CreateAliasedResources(FRHIAliasingHeapHandle Heap,
+		std::span<FRHITexturePlacement> Textures, std::span<FRHIBufferPlacement> Buffers) = 0;
+	[[nodiscard]] FRHITextureHandle CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
+		std::uint64_t HeapOffset, const FRHITextureDesc& Desc)
+	{
+		FRHITexturePlacement Item{ HeapOffset, Desc, {} };
+		return CreateAliasedResources(Heap, { &Item, 1 }, {}) ? Item.Handle : FRHITextureHandle{};
+	}
+	[[nodiscard]] FRHIBufferHandle CreateAliasedBuffer(FRHIAliasingHeapHandle Heap,
+		std::uint64_t HeapOffset, const FRHIBufferDesc& Desc)
+	{
+		FRHIBufferPlacement Item{ HeapOffset, Desc, {} };
+		return CreateAliasedResources(Heap, {}, { &Item, 1 }) ? Item.Handle : FRHIBufferHandle{};
+	}
 };
 
 /// @brief Acquires a lifetime-protected lease on the RHI service.

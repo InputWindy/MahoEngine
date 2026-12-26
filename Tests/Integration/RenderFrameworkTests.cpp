@@ -424,6 +424,16 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
     CHECK(Renderer.IsInitialized());
     CHECK(Renderer.GetRHI() != nullptr);
     CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == 1);
+    {
+        FRDGBuilder Draft(*Renderer.GetRDG());
+        const auto Original = Renderer.GetMaterial()->GetMaterialParamSSBO(0);
+        TRenderFramework<EMyRenderProfile::StylizedToon> Second;
+        FRenderFrameworkDesc Borrow{};
+        Borrow.bBorrowInitializedRHI = true;
+        CHECK(!Second.Initialize(Pool, std::move(Borrow)));
+        CHECK(Draft && Renderer.GetRDG()->IsInitialized() && Renderer.GetRHI()->IsInitialized());
+        CHECK(Original.IsValid() && Original == Renderer.GetMaterial()->GetMaterialParamSSBO(0));
+    }
     CHECK(Renderer.GetMaterial() && Renderer.GetMaterial()->GetMaterialParamSSBO(0).IsValid());
     CHECK(!Renderer.GetMaterial()->GetMaterialParamSSBO(1).IsValid());
     CHECK(Renderer.GetMaterial() != nullptr && Renderer.GetMaterial()->IsInitialized());
@@ -762,9 +772,22 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(Renderer.Initialize(Pool, std::move(Desc)));
     CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == Packets.size());
 
+    // Finish initial material uploads before gating a producer. A clean slot must
+    // not force admission while the driver is declaring the next graph.
+    const auto Warmup = Tasks.Frame() + 1;
+    CHECK(Tasks.Advance(Warmup).Frame == Warmup);
+    auto* Material = Renderer.GetMaterial();
+    CHECK(Material && Material->IsGpuReady());
+    for (std::size_t I = 0; I < Packets.size(); ++I)
+    {
+        CHECK(Renderer.RenderFrame(Tasks));
+        CHECK(!Material->HasDirtyParameters(Clear.LastSlot));
+    }
+    CHECK(Renderer.WaitForSubmissions() && Clear.Consumed == Packets.size());
+
     // CPU packets live in task slots. Render targets rotate independently on every graph.
     std::vector<std::uint64_t> OutputFrames(Renderer.GetRDG()->GetSlotCount());
-    std::uint64_t Frame = 22;
+    std::uint64_t Frame = Warmup;
     auto Schedule = [&]() -> bool
     {
         Tasks.Advance(++Frame);
@@ -802,7 +825,7 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     for (unsigned I = 0; I < Count; ++I) CHECK(Schedule());
     CHECK(Renderer.WaitForSubmissions());
     CHECK(Renderer.GetRDG()->LastSubmitSucceeded());
-    CHECK(Clear.Consumed == Count + 2 && Clear.StalePackets == 0);
+    CHECK(Clear.Consumed == Packets.size() + Count + 2 && Clear.StalePackets == 0);
     CHECK(Renderer.GetRHI()->WaitIdle());
     const auto Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start);
     std::printf("Async packets: %u frames, %zu slots, %.3f ms including final GPU drain\n",
@@ -908,7 +931,13 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
         const bool Supported = Device->GetCapabilities().bSupportsAsyncComputeBatches;
         CHECK(Renderer.GetResolvedCaps().bAsyncComputeActive == (PreferAsync && Supported));
 
-        // Alternate framework and direct graphs on a single slot to expose sticky state.
+        // Keep a declaration alive while the framework reuses its only physical slot twice.
+        // Graph IDs reflect declaration order, GPU timing sources reflect execution order.
+        FRDGBuilder Deferred(*Rdg, { ERDGQueuePolicy::GraphicsOnly, true });
+        CHECK(Deferred && Deferred.GetSlot() == 0 && Feature->Record(Deferred));
+        const auto DeferredId = Deferred.GetGraphId();
+        const auto AppFrame = Tasks.Frame() + 1;
+        CHECK(Tasks.Advance(AppFrame).Frame == AppFrame);
         enum class EPath { Framework, GraphicsOnly, Default };
         const auto Capacity = Device->GetMaxGpuIntervalsPerSlot();
         std::uint64_t PreviousGraphId = 0;
@@ -917,23 +946,30 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
         for (auto Path : {EPath::Framework, EPath::Framework, EPath::GraphicsOnly, EPath::Default,
                 EPath::Framework, EPath::Default})
         {
-            Tasks.Advance(Tasks.Frame() + 1);
             if (Path == EPath::Framework)
             {
                 CHECK(Renderer.RenderFrame(Tasks));
             }
             else
             {
-                const auto Options = Path == EPath::Default ? FRDGGraphOptions{}
-                    : FRDGGraphOptions{ ERDGQueuePolicy::GraphicsOnly, true };
-                FRDGBuilder Graph(*Rdg, Tasks, Options);
-                CHECK(Graph && Feature->Record(Graph) && Graph.Execute());
+                auto Graph = Path == EPath::Default ? FRDGBuilder(*Rdg) : std::move(Deferred);
+                CHECK(Graph && (Path != EPath::Default || Feature->Record(Graph)));
+                const auto Id = Graph.GetGraphId();
+                const auto Execution = Graph.Execute(Tasks);
+                CHECK(Execution && Execution.Task.IsValid() && Execution.GraphId == Id && Execution.Slot == 0);
             }
             CHECK(Renderer.WaitForSubmissions() && Rdg->LastSubmitSucceeded() && Device->WaitIdle());
             FRDGGraphInspectSnapshot Snapshot;
             CHECK(Rdg->GetLastCompiledGraphSnapshot(Snapshot));
-            CHECK(Snapshot.GraphId > PreviousGraphId && Snapshot.Slot == 0);
-            PreviousGraphId = Snapshot.GraphId;
+            CHECK(Tasks.Frame() == AppFrame && Snapshot.Slot == 0);
+            if (Path == EPath::GraphicsOnly)
+            {
+                CHECK(Snapshot.GraphId == DeferredId && DeferredId < PreviousGraphId);
+            }
+            else
+            {
+                CHECK(Snapshot.GraphId > PreviousGraphId && Snapshot.GraphId > DeferredId);
+            }
             CHECK(Snapshot.Passes.size() == 3 && Snapshot.Stats.ExecutedPassCount == 3);
             const bool Async = Supported && (Path == EPath::Default || (Path == EPath::Framework && PreferAsync));
             CHECK(Snapshot.Stats.AsyncComputePassCount == (Async ? 2u : 0u));
@@ -947,10 +983,12 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
             CHECK(Results.size() == Expected);
             if (Expected)
             {
+                CHECK(Results.front().GraphId == PreviousGraphId);
                 CHECK(Results.front().PassName == (PreviousAsync ? "Graphics" : "InitialFlags"));
                 CHECK(Results.front().DurationMs >= 0.0);
             }
             if (!Collect) CHECK(Renderer.GetLastGpuTimings().empty());
+            PreviousGraphId = Snapshot.GraphId;
             PreviousCount = Count;
             PreviousAsync = Async;
             std::array<std::uint32_t, 3> Values{};

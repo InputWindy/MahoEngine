@@ -1537,6 +1537,12 @@ public:
 		}
 	}
 
+	bool HasDirtyParameters(std::size_t FrameSlot) const noexcept override
+	{
+		const std::lock_guard Lock(Mutex);
+		return bInitialized && bGpuReady && ParamBuffer.IsDirty(FrameSlot);
+	}
+
 	EMaterialFlushResult TryFlushDirtyParameters(std::size_t FrameSlot) override
 	{
 		const std::lock_guard Lock(Mutex);

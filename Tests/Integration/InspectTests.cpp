@@ -296,13 +296,13 @@ protected:
 			std::size_t RenderSlot = 0;
 			std::uint64_t GraphId = 0;
 			{
-				FRDGBuilder Graph(*Rdg, Tasks);
+				FRDGBuilder Graph(*Rdg);
 				MAHO_VERIFY(Graph);
 				// Keep the readback on a non-default slot. Both graphs may share one CPU tick.
 				if (Graph.GetSlot() == 0)
 				{
 					Graph.Abort();
-					Graph = FRDGBuilder(*Rdg, Tasks);
+					Graph = FRDGBuilder(*Rdg);
 					MAHO_VERIFY(Graph);
 				}
 				RenderSlot = Graph.GetSlot();
@@ -364,9 +364,11 @@ protected:
 					MAHO_VERIFY(bAdded3);
 				}
 
-				MAHO_VERIFY(Graph.Execute());
+				const auto Execution = Graph.Execute(Tasks);
+				MAHO_VERIFY(Execution && Execution.Task.IsValid());
+				MAHO_VERIFY(Execution.GraphId == GraphId && Execution.Slot == RenderSlot);
+				Tasks.Wait(Execution.Task);
 			}
-			Tasks.Wait();
 			MAHO_VERIFY(Rdg->LastSubmitSucceeded() && Rhi->WaitIdle());
 
 			const auto RhiRes = Inspect->QueryPath("/render/rhi");
@@ -398,7 +400,7 @@ protected:
 			for (std::size_t N = 0; N < Rdg->GetSlotCount(); ++N)
 			{
 				FRDGBuilder Next(*Rdg);
-				MAHO_VERIFY(Next && Next.GetGraphId() > GraphId && Next.Execute());
+				MAHO_VERIFY(Next && Next.GetGraphId() > GraphId && Next.Execute(Tasks));
 			}
 			MAHO_VERIFY(Rdg->WaitForSubmissions());
 			std::vector<FRDGPassGpuTiming> Timings;
@@ -443,13 +445,20 @@ protected:
 			const auto ReqDir = Cfg.IpcDirectory / "requests";
 			const auto ResDir = Cfg.IpcDirectory / "responses";
 
-			// Issue an AnyThread request + a MainThread (/world/main/ecs) request via files
+			// A directory poll can run as soon as a .req.json name exists. Publish
+			// only closed, complete payloads so it never consumes a partial request.
+			const auto Publish = [&](const std::string& Id, const std::string& Query)
 			{
-				std::ofstream F1(ReqDir / "req_any.req.json", std::ios::binary | std::ios::trunc);
-				F1 << "{\"id\":\"req_any\",\"path\":\"/profile/summary?window=5\"}\n";
-				std::ofstream F2(ReqDir / "req_main.req.json", std::ios::binary | std::ios::trunc);
-				F2 << "{\"id\":\"req_main\",\"path\":\"/world/main/ecs?entity=" << Hero.Pack() << "\"}\n";
-			}
+				const auto Tmp = ReqDir / (Id + ".tmp");
+				std::ofstream Stream(Tmp, std::ios::binary | std::ios::trunc);
+				Stream << "{\"id\":\"" << Id << "\",\"path\":\"" << Query << "\"}\n";
+				Stream.close();
+				MAHO_VERIFY(Stream.good());
+				std::filesystem::rename(Tmp, ReqDir / (Id + ".req.json"), Ec);
+				MAHO_VERIFY(!Ec);
+			};
+			Publish("req_any", "/profile/summary?window=5");
+			Publish("req_main", "/world/main/ecs?entity=" + std::to_string(Hero.Pack()));
 
 			const auto Res1Path = ResDir / "req_any.res.json";
 			const auto Res2Path = ResDir / "req_main.res.json";

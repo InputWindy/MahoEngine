@@ -304,6 +304,14 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	}
 }
 
+// Shared between the allocation and recording paths. Attachment-only images
+// are exclusive to graphics, even when a different queue family is available.
+[[nodiscard]] constexpr bool CanUseOnCompute(ERHITextureUsage Usage) noexcept
+{
+	return HasFlag(Usage, ERHITextureUsage::Sampled) || HasFlag(Usage, ERHITextureUsage::Storage)
+		|| HasFlag(Usage, ERHITextureUsage::TransferSrc) || HasFlag(Usage, ERHITextureUsage::TransferDst);
+}
+
 [[nodiscard]] inline VkImageUsageFlags ToVkImageUsage(ERHITextureUsage Usage) noexcept
 {
 	VkImageUsageFlags Flags = 0;

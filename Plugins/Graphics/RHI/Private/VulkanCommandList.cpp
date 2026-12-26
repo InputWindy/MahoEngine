@@ -162,6 +162,13 @@ void FVulkanCommandList::TransitionTexture(FRHITextureHandle Texture, ERHITextur
 
 	if (bRendering || OldState > ERHITextureState::StorageWrite || NewState > ERHITextureState::StorageWrite
 		|| NewState == ERHITextureState::Undefined) return Fail();
+	if (bComputeOnlyQueue && !CanUseOnCompute(Resolved.Usage))
+		return Fail(ERHIRecordingError::InvalidState);
+	if (!Resolved.bExternalSwapchain && (OldState == ERHITextureState::Present || NewState == ERHITextureState::Present))
+		return Fail();
+	if (Resolved.bExternalSwapchain && NewState != ERHITextureState::ColorAttachment
+		&& NewState != ERHITextureState::Present)
+		return Fail();
 	RecordImageBarrier(CommandBuffer, Resolved.Image, Resolved.Aspect, OldState, NewState,
 		0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS, bComputeOnlyQueue,
 		&Context.DynamicFunctions(), Resolved.bExternalSwapchain && OldState == ERHITextureState::Undefined
