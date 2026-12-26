@@ -6,6 +6,17 @@ static_assert(!Maho::FHierarchyComponent{}.Parent.IsValid());
 #error Unexpected dependency on SceneComponent
 #endif
 
+#if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_RENDER_COMPONENT)
+#include <RenderComponent/RenderComponents.h>
+static_assert(Maho::Gameplay::FSpriteComponent{}.VisibilityMask != 0);
+#elif __has_include(<RenderComponent/RenderComponents.h>)
+#error Unexpected dependency on RenderComponent
+#endif
+
+#if __has_include(<RenderScene/RenderSceneTypes.h>) || __has_include(<RenderScene/IRenderScene.h>) || __has_include(<RenderFeature/RenderFeature.h>)
+#error Component data depends on scene extraction, the backend or the feature
+#endif
+
 #if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_PHYSICS_COMPONENT)
 #include <PhysicsComponent/PhysicsComponents.h>
 static_assert(requires { Maho::FRigidBodyComponent{}; Maho::FColliderComponent{}; });

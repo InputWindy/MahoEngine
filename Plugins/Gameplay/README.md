@@ -9,6 +9,9 @@
 | 工具独立创建 Registry | [Maho::ECS](ECS/Public/ECS/IECS.h) | `ECS` |
 | 运行一个空世界 | [Maho::GameplayFramework](GameplayFramework/Public/GameplayFramework/GameplayFramework.h) | `ECS` |
 | 使用场景变换和层级 | [Maho::SceneFeature](Features/SceneFeature/Public/SceneFeature/SceneFeature.h) | `ECS` |
+| 只读渲染快照 | [Maho::RenderSceneTypes](Features/RenderFeature/Public/DrawTypes/RenderScene/RenderSceneTypes.h) | 无 |
+| 工具独立维护渲染场景 | [Maho::RenderScene](Features/RenderFeature/Public/Backend/RenderScene/IRenderScene.h) | `RenderScene` |
+| 从实体提取渲染代理 | [Maho::RenderFeature](Features/RenderFeature/README.md) | `ECS RenderScene` |
 | 工具独立运行一个物理世界 | [Maho::Physics](Features/PhysicsFeature/Public/Backend/Physics/IPhysics.h) | `Physics` |
 | 用实体组件驱动物理 | [Maho::PhysicsFeature](Features/PhysicsFeature/README.md) | `ECS Physics` |
 | 工具独立混音 | [Maho::Audio](Features/AudioFeature/Public/Backend/Audio/IAudio.h) | `Audio` |
@@ -38,7 +41,7 @@
 target_link_libraries(MyTool PRIVATE Maho::SceneComponent Maho::PhysicsComponent)
 ```
 
-这两个目标只提供数据和必需的值类型。工具不需要启动 ECS、场景或物理服务。物理、导航和音频在实现中私有使用场景组件。调用方自己读写变换时，也要显式链接 `Maho::SceneComponent`。
+这两个目标只提供数据和必需的值类型。工具不需要启动 ECS、场景或物理服务。渲染场景、物理、导航和音频在实现中私有使用场景组件。调用方自己读写变换时，也要显式链接 `Maho::SceneComponent`。
 
 ## 挂载 Feature
 
@@ -69,11 +72,12 @@ bool RunWorld()
 
 `Game` 析构会执行清理。显式 `Shutdown()` 也可重复调用。若需要大型世界，按需启用 `bWorldPartition`、`bEditingLeases` 和 `OriginPolicy`，在清单加入对应的 `WorldPartition`、`SpatialLease`。流送源通过 `Scene->GetPartition()->SetStreamingSources(...)` 更新。组一旦分配给流送格即由该格独占。卸载或解绑时回收该组，需要长期保留的实体要先提升到全局组。完整例子见[大世界测试](../../Tests/Integration/GameplayWorldTests.cpp)。
 
-## 八组预设
+## 九组预设
 
 | 领域 | 主要组件 | 按世界挂载的行为 |
 |---|---|---|
-| [Scene](Features/SceneFeature/Public/Components/SceneComponent/SceneComponents.h) | 局部和世界变换、层级、包围盒、GUID、排序 | `TSceneFeature<Dim>` 处理父子关系、坐标和快照。可组合空间索引、流送和编辑租约 |
+| [Scene](Features/SceneFeature/Public/Components/SceneComponent/SceneComponents.h) | 局部和世界变换、层级、包围盒、GUID | `TSceneFeature<Dim>` 处理父子关系、坐标和快照。可组合空间索引、流送和编辑租约 |
+| [Render](Features/RenderFeature/README.md) | 精灵、静态与骨骼网格、相机、灯光、贴花、排序 | `Gameplay::TRenderFeature<Dim>` 增量更新每个世界的 `IRenderScene`，交接只读快照 |
 | [Physics](Features/PhysicsFeature/README.md) | `FRigidBodyComponent`、`FColliderComponent` | `FPhysicsFeature` 同步根实体、推进固定步并写回位姿 |
 | [Navigation](Features/NavigationFeature/README.md) | `FNavAgentComponent` | `FNavigationFeature` 查询路径并缓存结果，项目决定如何移动 |
 | [AI](../../Docs/AI.md) | `FAIAgentComponent` | `FAIFeature` 注册程序、输入事实、发布状态与动作 |
@@ -94,7 +98,9 @@ bool RunWorld()
 
 [后端接口隔离](../../Tests/Integration/GameplayBackendContract.cpp)、[组件编译检查](../../Tests/Integration/GameplayComponentContracts.cpp)、[独立存储](../../Tests/Integration/GameplayStorageCases.h)、[空世界与实现替换](../../Tests/Integration/GameplayIsolationTests.cpp)、[裁剪世界](../../Tests/Integration/GameplayPruned2DTests.cpp)、[多后端](../../Tests/Integration/WorldBackendsTests.cpp)、[运动](../../Tests/Integration/MotionFeatureTests.cpp)、[决策与动画](../../Tests/Integration/DecisionFeatureTests.cpp)、[音频与脚本](../../Tests/Integration/MediaFeatureTests.cpp)和[场景压测](../../Tests/Integration/GameplayStress.cpp)覆盖不同组合。项目按需显式挂载 Feature。
 
-`MahoGameplayComponentContracts` 先用八个独立目标逐一编译各领域的组件，再验证全部组件可以一起使用。单独编译时不允许看见其他领域组件。两种情况下都禁止引入 Core、Runtime、Registry、玩法框架、Feature 和后端服务头文件。
+`MahoGameplayComponentContracts` 先用九个独立目标逐一编译各领域的组件，再验证全部组件可以一起使用。单独编译时不允许看见其他领域组件。两种情况下都禁止引入 Core、Runtime、Registry、玩法框架、Feature 和后端服务头文件。
+
+渲染场景的[独立后端测试](../../Tests/Integration/RenderSceneTests.cpp)和[世界测试](../../Tests/Integration/RenderFeatureTests.cpp)分别在两种实现上运行。[压力测试](../../Tests/Integration/RenderFeatureStress.cpp)区分空闲、单点更新、全量移动和分区替换。[图形测试](../../Tests/Integration/RenderSceneGraphicsTests.cpp)分别验证只用快照和从 Gameplay 交接快照的路径。
 
 ### 首批七组组件迁入 Feature 后的验收
 

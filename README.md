@@ -14,6 +14,7 @@
 | 场景、物理、导航、动画和决策 | [预设组件与后端](Plugins/Gameplay/README.md)，项目按需组合 |
 | 音频与脚本 | [AudioFeature](Plugins/Gameplay/Features/AudioFeature/README.md) 和 [ScriptFeature](Plugins/Gameplay/Features/ScriptFeature/README.md)，后端可独立使用 |
 | 窗口、输入和 UI | [Window 与 Input](Docs/WindowInput.md)、[声明式 UI](Docs/UI.md) 由 UIFeature 或独立上下文驱动，项目按图将快照交给 UIRenderFeature |
+| 渲染场景 | [Gameplay RenderFeature](Plugins/Gameplay/Features/RenderFeature/README.md) 将 2D、2.5D 和 3D 代理交给独立的 `IRenderScene`，按图共享只读快照 |
 | 渲染 | [TRenderFramework](Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderFramework.h) 组合绘制特性，参考 [PC 2D 和 3D 前向样例](Samples/GraphicsPC/README.md) |
 
 ## 装配世界

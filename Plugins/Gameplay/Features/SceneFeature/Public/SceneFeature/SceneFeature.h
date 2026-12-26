@@ -26,8 +26,7 @@ struct FSceneSnapshotItem
     FQuat        Rotation = FQuat::Identity();
     FVec3        Scale{ 1.0f, 1.0f, 1.0f };
     FAabb3       RelativeWorldAabb{};
-    std::int32_t SortingLayer = 0;
-    std::int32_t OrderInLayer = 0;
+    std::int32_t FloorLayer = 0;
 };
 
 /// @brief Policy when a parent entity is destroyed via `TSceneFeature::DestroyNode`.

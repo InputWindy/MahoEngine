@@ -1,0 +1,344 @@
+// Copyright (c) 2026 Maho Engine contributors.
+#include <RenderFeature/RenderFeature.h>
+#include <RenderScene/IRenderScene.h>
+#include <SceneComponent/SceneComponents.h>
+
+#include <array>
+#include <cmath>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace Maho::Gameplay
+{
+namespace
+{
+template <ESpaceDimType Dim>
+bool SetTransform(FRenderProxy& Proxy, const TWorldTransformComponent<Dim>& World) noexcept
+{
+    // FromAxisAngle maps non-finite angles to identity. Reject them before conversion.
+    if constexpr (Dim == ESpaceDimType::Space2D)
+    {
+        if (!std::isfinite(World.Absolute.RotationRad)) { return false; }
+        Proxy.RelativePosition = {World.RelativePosition.X, World.RelativePosition.Y, 0};
+        if (World.Absolute.RotationRad != 0)
+        {
+            Proxy.Rotation = FQuat::FromAxisAngle({0, 0, 1}, World.Absolute.RotationRad);
+        }
+        Proxy.Scale = {World.Absolute.Scale.X, World.Absolute.Scale.Y, 1};
+    }
+    else if constexpr (Dim == ESpaceDimType::Space2_5D)
+    {
+        if (!std::isfinite(World.Absolute.YawRad)) { return false; }
+        Proxy.RelativePosition = World.RelativePosition;
+        if (World.Absolute.YawRad != 0)
+        {
+            Proxy.Rotation = FQuat::FromAxisAngle({0, 0, 1}, World.Absolute.YawRad);
+        }
+        Proxy.Scale = World.Absolute.Scale;
+        Proxy.SortingLayer = World.Absolute.FloorLayer;
+    }
+    else
+    {
+        Proxy.RelativePosition = World.RelativePosition;
+        Proxy.Rotation = World.Absolute.Rotation;
+        Proxy.Scale = World.Absolute.Scale;
+    }
+    return true;
+}
+
+// Use the payload list for registration, scheduler claims and extraction alike.
+template <ESpaceDimType Dim, class Payload>
+struct TRenderBindings;
+
+template <ESpaceDimType Dim, class... Ts>
+struct TRenderBindings<Dim, std::variant<Ts...>>
+{
+    using FWorld = TWorldTransformComponent<Dim>;
+    static_assert(sizeof...(Ts) <= 8);
+
+    struct FBinding
+    {
+        std::uint8_t ActiveKinds = 0;
+        bool bQueued = false;
+    };
+    struct FCandidate
+    {
+        FEntity Entity;
+        FBinding* Binding;
+        std::uint8_t NextKinds = 0;
+    };
+    struct FColumns
+    {
+        FColumns(const IECSRegistry& Reg, FEntity Entity) noexcept
+            : Bounds(Reg.HasComponent<FSceneBoundsComponent>(Entity))
+            , Sort(Reg.HasComponent<FRenderSortComponent>(Entity))
+            , Proxies{Reg.HasComponent<TRenderComponent<Ts>>(Entity)...} {}
+
+        bool Bounds;
+        bool Sort;
+        std::array<bool, sizeof...(Ts)> Proxies;
+    };
+
+    IECSRegistry* Registry = nullptr;
+    TServiceLease<IRenderSceneService> Service;
+    IRenderScene* Scene = nullptr;
+    std::uint64_t Version = 0;
+    std::uint64_t Visibility = 0;
+    std::uint64_t Cursor = 0;
+
+    std::unordered_map<FEntity, FBinding, FEntityHasher> Bindings;
+    std::vector<FCandidate> Pending;
+    std::vector<FEntityChunkView> Chunks;
+    std::vector<FEcsLifecycleEvent> Events;
+    std::vector<FRenderProxy> Upserts;
+    std::vector<FRenderProxyKey> Removals;
+
+    ~TRenderBindings()
+    {
+        if (Scene) { Service->DestroyScene(Scene); }
+    }
+
+    bool Open(const FGameplayContext& Context)
+    {
+        Service = Context.Services->Acquire<IRenderSceneService>();
+        Registry = Context.Registry;
+        if (!Service || !Registry->RegisterComponent<FWorld>()
+            || !Registry->RegisterComponent<FSceneBoundsComponent>()
+            || !Registry->RegisterComponent<FRenderSortComponent>()
+            || !(Registry->RegisterComponent<TRenderComponent<Ts>>() && ...)) { return false; }
+        Scene = Service->CreateScene(Dim);
+        return Scene != nullptr;
+    }
+
+    // Node addresses survive a rehash. No node is erased until Apply has finished.
+    FCandidate& Queue(FEntity Entity)
+    {
+        auto [It, Added] = Bindings.try_emplace(Entity);
+        auto& Binding = It->second;
+        try { Pending.push_back({Entity, &Binding}); }
+        catch (...) { if (Added) { Bindings.erase(It); } throw; }
+        Binding.bQueued = true;
+        return Pending.back();
+    }
+
+    bool CollectChanges(const IECSRegistry& Reg)
+    {
+        bool Overflow = false;
+        if (!Bindings.empty() && Cursor != Reg.GetLifecycleEventSequence())
+        {
+            auto ReadCursor = Cursor;
+            Reg.ReadLifecycleEvents(ReadCursor, Events, nullptr, &Overflow);
+        }
+
+        const void* Required[] = {TypeToken<FWorld>()};
+        const void* Kinds[] = {TypeToken<TRenderComponent<Ts>>()...};
+        FEntityQueryDesc Query{};
+        Query.WithAll = Required;
+        Query.WithAny = Kinds;
+        const auto Collect = [&]
+        {
+            Reg.QueryChunksConstRaw(Query, Chunks);
+            if (!Version)
+            {
+                std::size_t Count = 0;
+                for (const auto& Chunk : Chunks) { Count += Chunk.Count(); }
+                Bindings.reserve(Count);
+                Pending.reserve(Count);
+                Upserts.reserve(Count);
+            }
+            for (const auto& Chunk : Chunks)
+            {
+                const auto Rows = Chunk.GetEntities();
+                if (Rows.empty()) { continue; }
+                // Each query returns whole chunks and no structural edits can
+                // intervene. The first row identifies an already visited chunk.
+                const auto It = Bindings.find(Rows.front());
+                if (It != Bindings.end() && It->second.bQueued) { continue; }
+                const auto Worlds = Chunk.template ReadColumn<FWorld>();
+                if (Worlds.size() != Rows.size()) { return false; }
+                // Only the required column grants a span. The archetype tells
+                // us which optional columns need individual const lookups.
+                const FColumns Columns(Reg, Rows.front());
+                for (std::size_t I = 0; I < Rows.size(); ++I)
+                {
+                    if (!Extract(Reg, Queue(Rows[I]), Worlds[I], Columns)) { return false; }
+                }
+            }
+            return true;
+        };
+        if (!Version || Overflow)
+        {
+            if (!Collect()) { return false; }
+            // Reconcile lost events against the complete active query.
+            for (const auto& [Entity, Binding] : Bindings)
+            {
+                if (!Binding.bQueued) { Queue(Entity); }
+            }
+            return true;
+        }
+
+        // Multiple ECS change filters in one query mean intersection. Visit the
+        // union instead, deduplicating entities even across structural changes.
+        FChangeFilterDesc Filter{nullptr, Version, true};
+        Query.ChangedFilters = {&Filter, 1};
+        const void* Sources[] = {TypeToken<FWorld>(), TypeToken<FSceneBoundsComponent>(),
+            TypeToken<FRenderSortComponent>(), TypeToken<TRenderComponent<Ts>>()...};
+        for (auto Type : Sources)
+        {
+            Filter.TypeId = Type;
+            if (!Collect()) { return false; }
+        }
+        // Removing a column can eliminate the final query match. Read the
+        // tick-boundary state, including remove/add within the same tick.
+        for (const auto& Event : Events)
+        {
+            const auto Entity = Event.Entity;
+            const auto It = Bindings.find(Entity);
+            if (It == Bindings.end() || It->second.bQueued) { continue; }
+            auto& Row = Queue(Entity);
+            const auto* World = Reg.GetComponentConst<FWorld>(Entity);
+            if (World && Reg.IsPartitionGroupActive(Reg.GetEntityPartitionGroup(Entity))
+                && !Extract(Reg, Row, *World, FColumns(Reg, Entity))) { return false; }
+        }
+        if (Visibility != Reg.GetVisibilityVersion())
+        {
+            for (const auto& [Entity, Binding] : Bindings)
+            {
+                if (!Binding.bQueued && !Reg.IsPartitionGroupActive(Reg.GetEntityPartitionGroup(Entity)))
+                {
+                    Queue(Entity);
+                }
+            }
+        }
+        return true;
+    }
+
+    bool Extract(const IECSRegistry& Reg, FCandidate& Row, const FWorld& World, const FColumns& Columns)
+    {
+        const auto Entity = Row.Entity;
+        FRenderProxy Proxy{};
+        Proxy.Object = Entity.Pack();
+        const bool Valid = SetTransform(Proxy, World);
+        const auto* Bounds = Columns.Bounds ? Reg.GetComponentConst<FSceneBoundsComponent>(Entity) : nullptr;
+        Proxy.RelativeWorldAabb = Bounds ? Bounds->RelativeWorldAabb
+            : FAabb3{Proxy.RelativePosition, Proxy.RelativePosition};
+        if (const auto* Sort = Columns.Sort ? Reg.GetComponentConst<FRenderSortComponent>(Entity) : nullptr)
+        {
+            Proxy.SortingLayer = Sort->SortingLayer;
+            Proxy.OrderInLayer = Sort->OrderInLayer;
+        }
+        const auto Add = [&](const auto* Component)
+        {
+            if (!Component || !Component->VisibilityMask) { return true; }
+            if (!Valid) { return false; }
+            Proxy.VisibilityMask = Component->VisibilityMask;
+            Proxy.Payload = Component->Proxy;
+            Row.NextKinds |= static_cast<std::uint8_t>(1u << Proxy.Payload.index());
+            Upserts.push_back(Proxy);
+            return true;
+        };
+        std::size_t Column = 0;
+        return (Add(Columns.Proxies[Column++] ? Reg.GetComponentConst<TRenderComponent<Ts>>(Entity)
+            : nullptr) && ...);
+    }
+
+    // Roll back provisional nodes on allocation errors and rejected scene updates.
+    // Commit never allocates after publication. Retain scratch capacity, no ECS views.
+    void Finish(bool Accepted) noexcept
+    {
+        for (auto& Row : Pending)
+        {
+            auto& Binding = *Row.Binding;
+            Binding.bQueued = false;
+            if (Accepted) { Binding.ActiveKinds = Row.NextKinds; }
+            if (!Binding.ActiveKinds) { Bindings.erase(Row.Entity); }
+        }
+        Pending.clear();
+        Chunks.clear();
+        Events.clear();
+        Upserts.clear();
+        Removals.clear();
+    }
+
+    bool Update(const FGameplayTickContext& Context, FRenderFeatureStats& Stats)
+    {
+        if (!Context.Synchronize<FWorld, FSceneBoundsComponent, FRenderSortComponent,
+            TRenderComponent<Ts>...>()) { return false; }
+        try
+        {
+            if (!CollectChanges(*Registry)) { Finish(false); return false; }
+            for (auto& Row : Pending)
+            {
+                const auto Lost = static_cast<unsigned>(Row.Binding->ActiveKinds & ~Row.NextKinds);
+                if (!Lost) { continue; }
+                for (std::size_t Kind = 0; Kind < sizeof...(Ts); ++Kind)
+                {
+                    if (Lost & (1u << Kind))
+                    {
+                        Removals.push_back({Row.Entity.Pack(), static_cast<ERenderProxyKind>(Kind)});
+                    }
+                }
+            }
+        }
+        catch (...) { Finish(false); throw; }
+
+        const bool Accepted = Scene->Apply({Context.Origin, Upserts, Removals});
+        if (Accepted)
+        {
+            Stats = {Pending.size(), Upserts.size(), Removals.size()};
+            Version = Registry->GetWriteVersion();
+            Visibility = Registry->GetVisibilityVersion();
+            Cursor = Registry->GetLifecycleEventSequence();
+        }
+        Finish(Accepted);
+        return Accepted;
+    }
+};
+} // namespace
+
+template <ESpaceDimType Dim>
+struct TRenderFeature<Dim>::FState : TRenderBindings<Dim, FRenderProxyPayload> {};
+
+template <ESpaceDimType Dim>
+TRenderFeature<Dim>::TRenderFeature() noexcept = default;
+
+template <ESpaceDimType Dim>
+TRenderFeature<Dim>::~TRenderFeature() = default;
+
+template <ESpaceDimType Dim>
+bool TRenderFeature<Dim>::OnAttach(const FGameplayContext& Context)
+{
+    if (State || Context.Dimension != Dim || !Context.Registry || !Context.Services) { return false; }
+    auto NewState = std::make_unique<FState>();
+    if (!NewState->Open(Context)) { return false; }
+    State = std::move(NewState);
+    return true;
+}
+
+template <ESpaceDimType Dim>
+void TRenderFeature<Dim>::OnTick(const FGameplayTickContext& Context)
+{
+    if (!State || Context.Dimension != Dim || Context.Registry != State->Registry
+        || !State->Update(Context, Stats)) { Context.Fail(); }
+}
+
+template <ESpaceDimType Dim>
+FRenderSceneSnapshot TRenderFeature<Dim>::Snapshot() const noexcept
+{
+    return State ? State->Scene->Snapshot() : nullptr;
+}
+
+template <ESpaceDimType Dim>
+void TRenderFeature<Dim>::OnDetach(const FGameplayContext& Context) noexcept
+{
+    if (!State || Context.Registry != State->Registry) { return; }
+    State.reset();
+    Stats = {};
+}
+
+template class TRenderFeature<ESpaceDimType::Space2D>;
+template class TRenderFeature<ESpaceDimType::Space2_5D>;
+template class TRenderFeature<ESpaceDimType::Space3D>;
+} // namespace Maho::Gameplay

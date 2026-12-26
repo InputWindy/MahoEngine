@@ -1,6 +1,10 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include MAHO_BACKEND_HEADER
 
+#if __has_include(<RenderComponent/RenderComponents.h>) || __has_include(<RenderFeature/RenderFeature.h>) || __has_include(<RenderFramework/RenderFramework.h>)
+#error Backend contract exposes a rendering component or framework
+#endif
+
 #if __has_include(<ECS/IECS.h>) || __has_include(<ECS/IECSRegistryFactory.h>) \
     || __has_include(<GameplayFramework/GameplayFramework.h>) || __has_include(<GameplayFramework/IGameplayFeature.h>)
 #error Backend contracts must not require an ECS registry or gameplay framework

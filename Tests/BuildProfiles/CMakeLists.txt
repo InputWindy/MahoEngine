@@ -16,6 +16,13 @@ maho_add_plugin(NAME TestScript MODULE Script
 add_host(Replacement ScriptReplacementTests.cpp Maho::Script)
 maho_link_plugins(Replacement Script OVERRIDES Script=TestScript)
 
+maho_add_plugin(NAME TestToolRenderScene MODULE RenderScene
+    SOURCES "${integration}/AlternativeRenderScene.cpp" PRIVATE_DEPS Maho::RenderScene)
+add_executable(RenderSceneWithoutDefault "${integration}/RenderSceneTests.cpp")
+maho_configure_target(RenderSceneWithoutDefault)
+target_link_libraries(RenderSceneWithoutDefault PRIVATE Maho::RenderScene)
+maho_link_plugins(RenderSceneWithoutDefault RenderScene OVERRIDES RenderScene=TestToolRenderScene)
+
 maho_add_plugin(NAME TestUIBackend MODULE UI
     SOURCES "${integration}/AlternativeUIBackend.cpp" PRIVATE_DEPS Maho::UIBackend)
 add_executable(UIWithoutImGui "${integration}/UITests.cpp")
@@ -24,13 +31,13 @@ find_package(Threads REQUIRED)
 target_link_libraries(UIWithoutImGui PRIVATE Maho::UI Threads::Threads)
 maho_link_plugins(UIWithoutImGui UI OVERRIDES UI=TestUIBackend)
 
-foreach(contract IN ITEMS RHI ShaderCompiler Audio Asset Script UI UIBackend UIDrawTypes UIRenderFeature
+foreach(contract IN ITEMS RenderScene RenderProxyTypes RenderSceneTypes RenderSceneGraphics RenderComponent RenderFeature RHI ShaderCompiler Audio Asset Script UI UIBackend UIDrawTypes UIRenderFeature
         AI Animation Physics Navigation SpatialAccel SpatialLease WorldPartition)
     if(NOT TARGET Maho::${contract})
         message(FATAL_ERROR "Missing public contract Maho::${contract}")
     endif()
 endforeach()
-foreach(provider IN ITEMS MahoRHI MahoShaderCompiler MahoAudio MahoAsset MahoScriptLua54 MahoAssetCompiler MahoUI
+foreach(provider IN ITEMS MahoRenderScene MahoRHI MahoShaderCompiler MahoAudio MahoAsset MahoScriptLua54 MahoAssetCompiler MahoUI
         MahoAI MahoAnimation MahoPhysics MahoNavigation MahoSpatialLease MahoWorldPartition
         Maho::ThirdParty::MiniAudio Maho::ThirdParty::Lua54)
     if(TARGET ${provider})

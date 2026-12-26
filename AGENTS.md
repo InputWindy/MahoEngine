@@ -20,7 +20,7 @@
 
 [Gameplay](Plugins/Gameplay/README.md) 按 `ECS/`、`GameplayFramework/`、`Features/` 分组。ECS 是独立可替换的存储插件，只依赖基础能力。GameplayFramework 按世界向 ECS 借用工厂，管理独立的 Registry。框架和 ECS 不得依赖具体的 Component 或 Feature。
 
-- **按领域组织。** 场景、物理、导航、动画、AI、音频、脚本和 UI 各自使用一个 `Features/<领域>Feature/` 目录。同一份 `CMakeLists.txt` 分别声明纯头文件目标 `Maho::<领域>Component` 和行为目标 `Maho::<领域>Feature`。项目专属数据和行为留在项目中。
+- **按领域组织。** 场景、渲染场景、物理、导航、动画、AI、音频、脚本和 UI 各自使用一个 `Features/<领域>Feature/` 目录。同一份 `CMakeLists.txt` 分别声明纯头文件目标 `Maho::<领域>Component` 和行为目标 `Maho::<领域>Feature`。项目专属数据和行为留在项目中。
 - **Component 表达数据。** 预设组件放在所属 Feature 的 `Public/Components/<领域>Component/` 下，组件目标只公开 `Public/Components/` 和必需的值类型依赖。组件遵循 ECS 值类型契约，保存实体句柄、逻辑标识和可观察状态，不持有服务凭证、后端实例或运行时资源。只用数据时直接依赖组件目标，无需 Registry、框架、Feature 或后端服务，也不注册模块。多个 Feature 可共享同一份组件定义。
 - **Feature 组织行为。** `Public/` 提供行为接口，`Private/` 实现一个或多个 ECS System。由项目显式挂载，按世界管理服务借用、实例、组件同步和失败清理，处理分区失活、实体销毁和逆序解绑。仅实现用到的其他领域组件声明为私有依赖。框架只负责世界与 ECS 生命周期、时钟、任务接入和 Feature 执行协议。领域开关、具体服务查询和后端推进留给 Feature。
 - **Backend 提供实现。** 每个 Feature 在 `Public/Backend/` 公开可独立引用的后端契约。共用值类型归入 `Public/Types/`。默认后端源码和内部头文件归入 `Private/<实现名>/`，第三方原版源码及许可归入 `Private/ThirdParty/`，仅由对应实现私有使用。后端可独立用于工具、编辑器或无 Gameplay 世界的宿主，禁止反向依赖 Feature 或要求挂载组件。项目用 `maho_link_plugins` 为每个逻辑模块独立选择唯一实现。选择替代实现时无需更改调用方，也无需配置默认后端及其第三方库。
@@ -30,6 +30,8 @@
 
 - **按职责挂载。** 逻辑侧位于 `Plugins/Gameplay/Features/<领域>Feature/`，图形侧位于 `Plugins/Graphics/Features/<领域>RenderFeature/`。项目按需向两个框架分别挂载。普通绘制行为直接实现 `IRenderFeature`，无需再注册转发服务。工具可单独使用逻辑后端，渲染宿主可只消费绘制数据。
 - **明确交接本图输入。** 逻辑侧完成更新，项目选择并冻结快照，按图向渲染侧传入。跨框架的绘制数据契约归产出它的 Feature 维护，像 Component 一样公开独立的纯头文件目标。该目标只包含数据，不依赖任何框架或具体后端。绘制不得主动拉取逻辑服务的最新状态。一个快照可不绘制或复用于多张图，重复绘制不得再次消费输入。所有跨图持有的对象、控制块和删除器都必须在最后一个引用释放时仍然有效，不得依赖已卸载的动态库。
+- **场景和渲染场景分开挂载。** `TSceneFeature` 负责层级、世界变换、包围盒、空间查询和分区。`Maho::Gameplay::TRenderFeature` 与其同级，在场景更新后组合世界变换、排序和各类渲染组件，以包含代数的对象标识和代理种类管理同一实体的多个 RenderProxy。2D、2.5D 和 3D 共用渲染场景契约。移除组件、隐藏、分区失活、实体销毁与世界解绑都要撤下对应代理。
+- **渲染场景后端和绘制分离。** [IRenderScene](Plugins/Gameplay/Features/RenderFeature/Public/Backend/RenderScene/IRenderScene.h) 维护单个世界的代理集合，按批提交变更，发布独立、不可变的 [RenderSceneTypes](Plugins/Gameplay/Features/RenderFeature/Public/DrawTypes/RenderScene/RenderSceneTypes.h) 快照。后端可由工具独立使用，可按逻辑模块 `RenderScene` 替换。逻辑资产和排序数据随快照交接。图形适配按项目选择接入 Graphics 公共接口，在本图解析资源。图内句柄不得跨图复用。具体绘制、可见性策略、LOD 和 RDG Pass 归图形侧 `Maho::IRenderFeature`。
 - **UI 的分工。** UIFeature 管理声明式视图树、绑定、交互和按世界的上下文。组件只保存实体关联、可见性等值数据。`UIFeature/Public/DrawTypes/` 通过 `Maho::UIDrawTypes` 单独公开绘制快照。`Public/Backend/` 公开后端协议，默认 ImGui 适配代码放在 `Private/ImGui/`，通过 Input 和 Window 处理交互。UIRenderFeature 只处理项目指定的绘制包、目标、纹理、GPU 资源和 RDG Pass，不驱动 UI、输入或业务事件。验证跨世界隔离、后端替换与卸载、快照复用和真实绘制。
 
 ## Graphics 契约与验收

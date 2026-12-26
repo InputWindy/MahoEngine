@@ -150,7 +150,7 @@ bool TSceneFeature<Dim>::OnAttach(const FGameplayContext& Context)
     }
     if (!Reg->RegisterComponent<FEntityGuidComponent>() || !Reg->RegisterComponent<FHierarchyComponent>()
         || !Reg->RegisterComponent<FLocal>() || !Reg->RegisterComponent<FWorld>()
-        || !Reg->RegisterComponent<FSceneBoundsComponent>() || !Reg->RegisterComponent<FRenderSortComponent>())
+        || !Reg->RegisterComponent<FSceneBoundsComponent>())
     {
         return false;
     }
@@ -626,18 +626,13 @@ FSceneSnapshotItem TSceneFeature<Dim>::Snapshot(FEntity Entity, const FWorld& Wo
         Item.RelativePosition = World.RelativePosition;
         Item.Rotation = FQuat::FromAxisAngle({0, 0, 1}, World.Absolute.YawRad);
         Item.Scale = World.Absolute.Scale;
-        Item.SortingLayer = World.Absolute.FloorLayer;
+        Item.FloorLayer = World.Absolute.FloorLayer;
     }
     else
     {
         Item.RelativePosition = World.RelativePosition;
         Item.Rotation = World.Absolute.Rotation;
         Item.Scale = World.Absolute.Scale;
-    }
-    if (const auto* Sort = Registry->GetComponentConst<FRenderSortComponent>(Entity))
-    {
-        Item.SortingLayer = Sort->SortingLayer;
-        Item.OrderInLayer = Sort->OrderInLayer;
     }
     return Item;
 }

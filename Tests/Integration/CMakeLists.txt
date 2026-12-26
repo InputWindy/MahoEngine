@@ -330,6 +330,7 @@ endif()
 
 # A bare world requires only the ECS module. Exercise both provider choices.
 include(GameplayIsolationTests.cmake)
+include(RenderSceneTests.cmake)
 
 # The UI snapshot is independently usable by tools without either framework.
 add_library(MahoUIDrawTypesContract OBJECT UIDrawTypesContract.cpp)
@@ -340,7 +341,7 @@ target_link_libraries(MahoUIDrawTypesContract PRIVATE Maho::UIDrawTypes)
 add_library(MahoGameplayComponentContracts OBJECT GameplayComponentContracts.cpp)
 maho_configure_target(MahoGameplayComponentContracts)
 target_compile_definitions(MahoGameplayComponentContracts PRIVATE MAHO_TEST_ALL_COMPONENTS)
-foreach(domain IN ITEMS Scene Physics Navigation Animation AI Audio Script UI)
+foreach(domain IN ITEMS Scene Render Physics Navigation Animation AI Audio Script UI)
     get_target_property(component_type Maho::${domain}Component TYPE)
     if(NOT component_type STREQUAL "INTERFACE_LIBRARY")
         message(FATAL_ERROR "Maho::${domain}Component must remain a header-only contract")
@@ -545,7 +546,7 @@ foreach(dir IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
 endforeach()
 
 # Compile each service contract without any feature, registry or backend implementation.
-foreach(backend IN ITEMS AI Animation Physics Navigation SpatialAccel SpatialLease WorldPartition Audio Script)
+foreach(backend IN ITEMS RenderScene AI Animation Physics Navigation SpatialAccel SpatialLease WorldPartition Audio Script)
     set(isolated Maho${backend}BackendContract)
     add_library(${isolated} OBJECT GameplayBackendContract.cpp)
     maho_configure_target(${isolated})

@@ -12,13 +12,6 @@
 namespace Maho
 {
 
-/// @brief Optional 2D / 2.5D rendering sort policy component.
-struct FRenderSortComponent
-{
-    std::int32_t SortingLayer = 0;
-    std::int32_t OrderInLayer = 0;
-};
-
 /// @brief Stable 128-bit persistent identity component.
 struct FEntityGuidComponent
 {
@@ -62,8 +55,7 @@ struct FSceneBoundsComponent
     FAabb3 RelativeWorldAabb{};
 };
 
-static_assert(std::is_trivially_copyable_v<FRenderSortComponent>
-        && std::is_trivially_copyable_v<FEntityGuidComponent>
+static_assert(std::is_trivially_copyable_v<FEntityGuidComponent>
         && std::is_trivially_copyable_v<FHierarchyComponent>
         && std::is_trivially_copyable_v<FLocalTransform2DComponent>
         && std::is_trivially_copyable_v<FWorldTransform2DComponent>

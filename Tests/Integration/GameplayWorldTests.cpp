@@ -316,7 +316,7 @@ bool TestSceneReattach()
     const FEntity Candidates[]{ Child };
     std::vector<FSceneSnapshotItem> Snapshot;
     Scene.ExtractSnapshotForEntities(Candidates, Snapshot);
-    CHECK(Snapshot.size() == 1 && Snapshot[0].SortingLayer == 6);
+    CHECK(Snapshot.size() == 1 && Snapshot[0].FloorLayer == 6);
     CHECK(Near(Snapshot[0].RelativePosition.X, 10) && Near(Snapshot[0].RelativePosition.Y, 30)
         && Near(Snapshot[0].RelativePosition.Z, 6));
 
@@ -324,7 +324,6 @@ bool TestSceneReattach()
     CHECK(!Scene.GetSpatialIndex() && !Scene.GetLeaseSession());
     CHECK(GetSpatialAccelService()->GetIndexCount() == 0);
     CHECK(Game.GetRegistry().IsAlive(Parent) && Game.GetRegistry().IsAlive(Child));
-    CHECK(Game.GetRegistry().AddComponent(Child, FRenderSortComponent{ 7, 42 }));
     CHECK(Game.AttachExternalFeature(&Scene));
     CHECK(Scene.FindEntityByGuid(Guid) == Child && Scene.GetParent(Child) == Parent);
     Index = Scene.GetSpatialIndex();
@@ -338,7 +337,7 @@ bool TestSceneReattach()
     CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
     CHECK(Index->IsValid(Foreign) && Index->GetStats().LiveCount == 3);
     Scene.ExtractSnapshotForEntities(Candidates, Snapshot);
-    CHECK(Snapshot.size() == 1 && Snapshot[0].SortingLayer == 7 && Snapshot[0].OrderInLayer == 42);
+    CHECK(Snapshot.size() == 1 && Snapshot[0].FloorLayer == 6 && Snapshot[0].Guid == Guid);
     CHECK(Scene.DestroyNode(Parent));
     ++Step.FrameNumber;
     CHECK(Game.Tick(Step) == EGameplayTickResult::Success);
