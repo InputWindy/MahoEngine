@@ -30,13 +30,11 @@ namespace Maho::RDG
 namespace
 {
 
-// Moved into the recording job. No second table and no dependency on the
-// builder's pass array, which is cleared immediately after scheduling.
+// The recording chunk owns the pass. Only its declared handles are visible.
 struct FPassBindings
 {
 	FRDGSlotState& State;
-	std::vector<FRDGTextureAccess> Textures;
-	std::vector<FRDGBufferAccess> Buffers;
+	const FRDGPassNode& Pass;
 
 	template<typename TAccess, typename TNode, typename THandle>
 	[[nodiscard]] auto Resolve(const std::vector<TAccess>& Declared, const std::vector<TNode>& Nodes,
@@ -223,24 +221,6 @@ void FGraphRecording::FPassSetup::SetFlags(ERDGPassFlags Flags) noexcept
 	Pass.Flags = Pass.Flags | Flags;
 }
 
-void FGraphRecording::FPassSetup::AddCpuClaim(TUniqueFunction<void(FTaskBuilder&)> BindFn)
-{
-	if (BindFn)
-	{
-		Pass.CpuClaimBinders.push_back(std::move(BindFn));
-	}
-}
-
-void FGraphRecording::FPassSetup::DependsOnCpuTask(FTaskHandle Predecessor)
-{
-	if (!Predecessor.IsValid())
-	{
-		bError = true;
-		return;
-	}
-	AddCpuClaim([Predecessor](FTaskBuilder& Task) { Task.DependsOn(Predecessor); });
-}
-
 // ── Lifetime ───────────────────────────────────────────────────────────────────────────────
 
 bool FGraphCompiler::Initialize(IRHI& InRHI, const FWorkerPool& InPool, std::size_t InSlotCount)
@@ -345,7 +325,7 @@ void FGraphCompiler::Shutdown()
 		State.PendingUploads.clear();
 		State.Passes.clear();
 		State.ExecutedCommandHandles.clear();
-		State.ExecutedTaskHandles.clear();
+		State.RecordingDone = {};
 		State.CompiledBatches.clear();
 		State.Publication.reset();
 		State.Signals.clear();
@@ -398,7 +378,7 @@ std::uint64_t FGraphCompiler::BeginGraph(FTaskSystem& System, FGraphRecording& R
 	static_cast<FRDGGraphData&>(State) = std::move(Draft);
 	State.Order = Order;
 	State.ExecutedCommandHandles.clear();
-	State.ExecutedTaskHandles.clear();
+	State.RecordingDone = {};
 	State.CompiledBatches.clear();
 	State.Publication.reset();
 	State.Signals.clear();
@@ -413,8 +393,6 @@ std::uint64_t FGraphCompiler::BeginGraph(FTaskSystem& System, FGraphRecording& R
 void FGraphCompiler::EndGraph()
 {
 	PublishTransientStats();
-	// Live callbacks are owned by their recording jobs. Release culled
-	// captures and claim binders now, before a feature can be detached.
 	Slots[ActiveSlot].bActive = false;
 	Slots[ActiveSlot].Passes.clear();
 }
@@ -437,12 +415,8 @@ void FGraphCompiler::DiscardGraph()
 		}
 	}
 	State.PendingUploads.clear();
-	// CPU-claim binding or another late compile step can fail after some
-	// recording jobs have been published. They still refer to this slot.
-	for (const auto Handle : State.ExecutedTaskHandles)
-	{
-		if (Handle.IsValid()) TaskSystem->Wait(Handle);
-	}
+	// Dispatch may succeed before publication of the final submission fails.
+	if (State.RecordingDone.IsValid()) TaskSystem->Wait(State.RecordingDone);
 	if (State.DirectSwapchainTarget.IsValid() && RHI != nullptr
 		&& State.Textures[State.DirectSwapchainTarget.Index].RHIHandle.IsValid())
 	{
@@ -1468,6 +1442,57 @@ void FGraphCompiler::DeriveBarriersAndBatches(FRDGSlotState& State,
 
 // ── Phase 2 compilation & parallel worker dispatch ─────────────────────────────────────────
 
+namespace
+{
+// One worker owns this command list until End. Output positions, barriers
+// and timestamps are fixed by the driver before any chunk becomes runnable.
+FRHICommandListHandle RecordPass(IRHI& Rhi, FRDGSlotState& State, const FRDGPassNode& Pass,
+	std::size_t Slot, std::size_t WorkerSlot, std::uint32_t IntervalCount) noexcept
+{
+	IRHICommandList* List = nullptr;
+	bool Open = false;
+	try
+	{
+		List = Rhi.AcquireCommandList(Slot, WorkerSlot, Pass.Queue);
+		if (!List) return {};
+		List->Begin();
+		Open = true;
+
+		if (Pass.Interval == 0) List->ResetGpuIntervals(IntervalCount);
+		if (Pass.Interval != UINT32_MAX)
+			List->WriteGpuTimestamp(Pass.Interval, ERHITimestampPoint::Begin);
+		if (Pass.bNeedsAliasingBarrier) List->MemoryAliasingBarrier();
+		for (const auto& Barrier : Pass.ImageBarriers)
+			List->TransitionTexture(Barrier.Texture, Barrier.OldState, Barrier.NewState);
+		for (const auto& Barrier : Pass.BufferBarriers)
+			List->BufferBarrier(Barrier.Buffer, Barrier.OldState, Barrier.NewState);
+
+		if (Pass.Execute)
+		{
+			const FPassBindings Bindings{State, Pass};
+			Pass.Execute({*List, State.Output.Extent, Slot, State.GraphId,
+				&FGraphCompiler::ResolveTexture, &Bindings, &FGraphCompiler::ResolveBuffer});
+		}
+
+		if (Pass.Interval != UINT32_MAX)
+			List->WriteGpuTimestamp(Pass.Interval, ERHITimestampPoint::End);
+		Open = false;
+		List->End();
+		if (List->IsExecutable()) return List->GetHandle();
+	}
+	catch (...)
+	{
+		// A failed callback must leave the list closed before this slot can be recycled.
+		if (Open)
+		{
+			try { List->End(); }
+			catch (...) {}
+		}
+	}
+	return {};
+}
+} // namespace
+
 bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
 	const FSubmitStatus& Status, std::atomic<std::uint32_t>* PendingAsyncCounter,
 	FTaskHandle& OutSubmitTaskHandle)
@@ -1481,7 +1506,7 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 
 	const bool bDirect = State.DirectSwapchainTarget.IsValid();
 	const auto Present = bDirect ? State.DirectSwapchainTarget : State.PresentSource;
-	State.bActive = false; // No additional declarations during CPU claim callbacks.
+	State.bActive = false;
 	FRDGCompileStats Stats{};
 	Stats.DeclaredPassCount = static_cast<std::uint32_t>(State.Passes.size());
 
@@ -1595,144 +1620,56 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 			std::span<const FRHICommandListHandle>(State.ExecutedCommandHandles).subspan(Offset, Count);
 		Offset += Count;
 	}
-	State.ExecutedTaskHandles.assign(ExecCount, KInvalidTaskHandle);
 	const auto IntervalCount = Stats.TimedPassCount;
-	if (IntervalCount != 0) State.TimedPassNames.reserve(IntervalCount);
+	State.TimedPassNames.reserve(IntervalCount);
+	const std::size_t Slot = ActiveSlot;
+	const FTaskHandle Admission = State.AdmissionHandle;
+	FRDGSlotState* StatePtr = &State;
+	IRHI* Rhi = RHI;
 
-	const std::size_t   Slot          = ActiveSlot;
-	const std::uint64_t GraphId       = State.GraphId;
-	const FRHIExtent2D  Extent        = State.Output.Extent;
-	const FTaskHandle   Admission     = State.AdmissionHandle;
-	FRDGSlotState*      StatePtr      = &State;
-	IRHI*               Rhi           = RHI;
-	const FWorkerPool*  WorkerPool    = Pool;
-
-	// Interval order follows the graphics stream, regardless of CPU recording order.
-	for (std::uint32_t ExecIdx = 0; ExecIdx < ExecCount; ++ExecIdx)
+	// Dependency indices and the diagnostic snapshot use declaration order.
+	// Only after all of those reads can the live passes be compacted in place.
+	std::erase_if(State.Passes, [](const auto& Pass) { return !Pass.bAlive; });
+	for (auto& Pass : State.Passes)
 	{
-		FRDGPassNode& Pass = State.Passes[AlivePasses[ExecIdx]];
-
-		const bool          bIsAsync       = (Pass.Queue == ERHIQueueType::AsyncCompute);
-		std::uint32_t Interval = UINT32_MAX;
-		if (!bIsAsync && State.TimedPassNames.size() < IntervalCount)
+		Pass.CommandIndex = State.BatchCursors[Pass.BatchIndex]++;
+		if (Pass.Queue == ERHIQueueType::Graphics && State.TimedPassNames.size() < IntervalCount)
 		{
-			Interval = static_cast<std::uint32_t>(State.TimedPassNames.size());
+			Pass.Interval = static_cast<std::uint32_t>(State.TimedPassNames.size());
 			State.TimedPassNames.push_back(Pass.Name);
 		}
+		std::ranges::sort(Pass.TextureAccesses, {}, &FRDGTextureAccess::ResourceIndex);
+		std::ranges::sort(Pass.BufferAccesses, {}, &FRDGBufferAccess::ResourceIndex);
+	}
+	if (State.bBuildError) return false;
 
-		FRHICommandListHandle* OutSlot = &State.ExecutedCommandHandles[State.BatchCursors[Pass.BatchIndex]++];
-
-		// GPU dependencies are enforced by barriers & queue submission order, NOT by serializing CPU
-		// command recording! Every live pass records into its own isolated per-(Slot, Worker) command
-		// buffer in parallel across worker threads, constrained only by `Admission` and any explicit
-		// CPU claims/predecessors declared via `IRDGPassBuilder`.
-		const bool bNeedsAliasingBarrier = Pass.bNeedsAliasingBarrier;
-		auto CpuClaimBinders = std::move(Pass.CpuClaimBinders);
-		auto ImageBarriers   = std::move(Pass.ImageBarriers);
-		auto BufferBarriers  = std::move(Pass.BufferBarriers);
-		auto ExecuteFn       = std::move(Pass.Execute);
-		FPassBindings Bindings{State, std::move(Pass.TextureAccesses), std::move(Pass.BufferAccesses)};
-		std::ranges::sort(Bindings.Textures, {}, &FRDGTextureAccess::ResourceIndex);
-		std::ranges::sort(Bindings.Buffers, {}, &FRDGBufferAccess::ResourceIndex);
-
-		FScopedAsyncTaskCounter PassCounter(PendingAsyncCounter);
-		const FTaskHandle TaskHandle = System.AddTask(Pass.Name,
-			[StatePtr, OutSlot, Slot, GraphId, Extent, Admission, Rhi, WorkerPool, bIsAsync,
-				Interval, IntervalCount, bNeedsAliasingBarrier,
-				PassCounter = std::move(PassCounter),
-				CpuClaimBinders = std::move(CpuClaimBinders),
-				ImageBarriers = std::move(ImageBarriers),
-				BufferBarriers = std::move(BufferBarriers),
-				Bindings = std::move(Bindings), ExecuteFn = std::move(ExecuteFn)](FTaskBuilder& TaskBuilder) mutable
+	if (ExecCount)
+	{
+		// Bound scheduling overhead on large graphs while leaving several
+		// chunks per worker to balance passes of unequal cost.
+		const std::size_t Workers = (std::max)(std::size_t{1}, static_cast<std::size_t>(Pool->GetWorkerCount()));
+		const std::size_t Grain = 1 + (ExecCount - 1) / (4 * Workers);
+		State.RecordingDone = System.ParallelFor("RDG.Record", ExecCount, Grain,
+			[&](FTaskBuilder& Task)
 			{
-				for (auto& Binder : CpuClaimBinders)
+				Task.DependsOn(Admission);
+				// ParallelFor shares the move-only owner across all chunks. Its
+				// lifetime covers the callbacks, including partial dispatch failure.
+				return [Counter = FScopedAsyncTaskCounter(PendingAsyncCounter),
+					Passes = std::move(State.Passes), StatePtr, Slot, Rhi, WorkerPool = Pool, IntervalCount]
+					(std::size_t Begin, std::size_t End)
 				{
-					if (Binder)
+					if (!StatePtr->bAdmitted.load(std::memory_order_acquire)) return;
+					const auto WorkerSlot = WorkerPool->GetCurrentParallelSlot();
+					for (auto Index = Begin; Index < End; ++Index)
 					{
-						Binder(TaskBuilder);
+						const auto& Pass = Passes[Index];
+						StatePtr->ExecutedCommandHandles[Pass.CommandIndex] =
+							RecordPass(*Rhi, *StatePtr, Pass, Slot, WorkerSlot, IntervalCount);
 					}
-				}
-				TaskBuilder.DependsOn(Admission);
-
-				return FTaskCallable{
-					[StatePtr, OutSlot, Slot, GraphId, Extent, Rhi, WorkerPool, bIsAsync,
-						Interval, IntervalCount,
-						bNeedsAliasingBarrier,
-						PassCounter = std::move(PassCounter),
-						ImageBarriers = std::move(ImageBarriers),
-						BufferBarriers = std::move(BufferBarriers),
-						Bindings = std::move(Bindings), ExecuteFn = std::move(ExecuteFn)]() mutable
-					{
-						if (!StatePtr->bAdmitted.load(std::memory_order_acquire)) { return; }
-						const std::size_t WorkerSlot = WorkerPool->GetCurrentParallelSlot();
-						IRHICommandList* CommandList = Rhi->AcquireCommandList(Slot, WorkerSlot,
-							bIsAsync ? ERHIQueueType::AsyncCompute : ERHIQueueType::Graphics);
-						if (CommandList == nullptr)
-						{
-							MAHO_LOG_ERROR("RDG",
-								"AcquireCommandList failed (slot={}, async={}, worker={})", Slot,
-								bIsAsync, WorkerSlot);
-							StatePtr->bRecordFailed.store(true, std::memory_order_release);
-							return;
-						}
-
-						CommandList->Begin();
-
-						if (Interval == 0) CommandList->ResetGpuIntervals(IntervalCount);
-						if (Interval != UINT32_MAX)
-						{
-							CommandList->WriteGpuTimestamp(Interval, ERHITimestampPoint::Begin);
-						}
-
-						if (bNeedsAliasingBarrier)
-						{
-							CommandList->MemoryAliasingBarrier();
-						}
-						for (const FRDGImageBarrier& Barrier : ImageBarriers)
-						{
-							CommandList->TransitionTexture(Barrier.Texture, Barrier.OldState, Barrier.NewState);
-						}
-						for (const FRDGBufferBarrier& Barrier : BufferBarriers)
-						{
-							CommandList->BufferBarrier(Barrier.Buffer, Barrier.OldState, Barrier.NewState);
-						}
-
-						if (ExecuteFn)
-						{
-							FRDGPassContext Context{ *CommandList, Extent, Slot, GraphId,
-								&FGraphCompiler::ResolveTexture, &Bindings, &FGraphCompiler::ResolveBuffer };
-							try
-							{
-								ExecuteFn(Context);
-							}
-							catch (...)
-							{
-								// A rejected pass must not leave this worker's command
-								// list open when its ring slot is recycled.
-								StatePtr->bRecordFailed.store(true, std::memory_order_release);
-								CommandList->End();
-								return;
-							}
-						}
-
-						if (Interval != UINT32_MAX)
-						{
-							CommandList->WriteGpuTimestamp(Interval, ERHITimestampPoint::End);
-						}
-
-						CommandList->End();
-						if (!CommandList->IsExecutable())
-						{
-							StatePtr->bRecordFailed.store(true, std::memory_order_release);
-							return;
-						}
-						*OutSlot = CommandList->GetHandle();
-					} };
+				};
 			});
-
-		if (!TaskHandle.IsValid()) return false;
-		State.ExecutedTaskHandles[ExecIdx] = TaskHandle;
-		if (State.bBuildError) return false;
+		if (!State.RecordingDone.IsValid()) return false;
 	}
 
 	FScopedAsyncTaskCounter SubmitCounter(PendingAsyncCounter);
@@ -1741,21 +1678,11 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 			Uploads = std::move(State.PendingUploads),
 			SubmitCounter = std::move(SubmitCounter)](FTaskBuilder& TaskBuilder) mutable
 		{
-			TaskBuilder.DependsOn(Admission);
-			// Keep graph submission order even if later CPU recording finishes
-			// first. Recording and simulation can still run concurrently.
+			// An empty graph still has to finish admission. Other graphs wait
+			// for the single recording join, which already depends on admission.
+			TaskBuilder.DependsOn(StatePtr->RecordingDone.IsValid() ? StatePtr->RecordingDone : Admission);
 			if (PreviousSubmit.IsValid()) TaskBuilder.DependsOn(PreviousSubmit);
-			if (TimingReadback.IsValid())
-			{
-				TaskBuilder.DependsOn(TimingReadback);
-			}
-			for (const FTaskHandle Task : StatePtr->ExecutedTaskHandles)
-			{
-				if (Task.IsValid())
-				{
-					TaskBuilder.DependsOn(Task);
-				}
-			}
+			if (TimingReadback.IsValid()) TaskBuilder.DependsOn(TimingReadback);
 
 			return FTaskCallable{
 				[Rhi, Slot, StatePtr, Uploads = std::move(Uploads),
@@ -1925,14 +1852,14 @@ FRHITextureHandle FGraphCompiler::ResolveTexture(const void* UserData, FRDGTextu
 {
 	if (!UserData) return {};
 	const auto& Local = *static_cast<const FPassBindings*>(UserData);
-	return Local.Resolve(Local.Textures, Local.State.Textures, Handle);
+	return Local.Resolve(Local.Pass.TextureAccesses, Local.State.Textures, Handle);
 }
 
 FRHIBufferHandle FGraphCompiler::ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept
 {
 	if (!UserData) return {};
 	const auto& Local = *static_cast<const FPassBindings*>(UserData);
-	return Local.Resolve(Local.Buffers, Local.State.Buffers, Handle);
+	return Local.Resolve(Local.Pass.BufferAccesses, Local.State.Buffers, Handle);
 }
 
 FRDGSlotState& FGraphCompiler::Active()

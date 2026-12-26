@@ -66,11 +66,11 @@ struct FRenderFrameParams
 {
     /// @brief Target extent for this frame (`{0, 0}` = use live swapchain extent or current extent).
     FRHIExtent2D TargetExtent{};
-    /// @brief Borrowed project packet. A stable packet per Tasks.Slot() may be shared by
-    ///        multiple graphs. Each graph chooses its own render slot independent of Tasks.Slot().
-    ///        If a task produces it, declare PB.ReadCpu(*Packet) during pass setup and
-    ///        dereference the read handle only in the recording callback. Recycle after
-    ///        that slot retires or all producers and recording tasks have completed.
+    /// @brief Read-only project packet borrowed for this RenderFrame call. Finish the
+    ///        producer before entry. Hooks and features copy recording inputs by value
+    ///        or capture shared ownership of an immutable snapshot, including its storage.
+    ///        The caller may reuse the packet on return, even while passes are recording.
+    ///        Task and render slots advance independently.
     const void*  UserFrameData          = nullptr;
     /// @brief Pump material compilation before recording and upload dirty parameters when the slot is ready.
     bool         bPumpMaterial          = true;

@@ -21,11 +21,13 @@
 #include "IndexedTriangle.h"
 #include <RHI/IRHI.h>
 #include <RHI/RHIDeferredDestroy.h>
+#include <Runtime/Async/TaskSystem.h>
 #include <ShaderCompiler/IShaderCompiler.h>
 #include <Window/IWindow.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -34,10 +36,12 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -45,6 +49,20 @@ namespace
 {
 using namespace Maho;
 using namespace std::chrono_literals;
+
+template<class T>
+concept HasCpuScheduling = requires(T& Pass, int& Data) { Pass.ReadCpu(Data); }
+	|| requires(T& Pass, int& Data) { Pass.WriteCpu(Data); }
+	|| requires(T& Pass, std::span<int> Data) { Pass.ReadCpuSpan(Data); }
+	|| requires(T& Pass, std::span<int> Data) { Pass.WriteCpuSpan(Data); }
+	|| requires(T& Pass) { Pass.AddCpuClaim([](FTaskBuilder&) {}); }
+	|| requires(T& Pass, FTaskHandle Task) { Pass.DependsOnCpuTask(Task); };
+
+static_assert(!HasCpuScheduling<IRDGPassBuilder>);
+static_assert(std::is_constructible_v<FRDGExecuteFn,
+	decltype([Data = std::unique_ptr<const int>{}](const FRDGPassContext&) { (void)Data; })>);
+static_assert(!std::is_constructible_v<FRDGExecuteFn,
+	decltype([Counter = 0](const FRDGPassContext&) mutable { ++Counter; })>);
 
 #define EXPECT(expr)                                                                               \
 	do                                                                                             \
@@ -1887,8 +1905,7 @@ class FRHIRDGTestApp final : public FEngineBase
 			// ── 2i. Review checklist regression coverage ────────────────────────────────────
 			//     (1) Dead-pass culling MUST NOT be defeated by WAR edges (dead pass reading a live
 			//         resource that is subsequently overwritten by a live pass stays culled);
-			//     (2) CPU-side FTaskSystem automatic dependency bridging (`Pass.ReadCpu` / `WriteCpu`)
-			//         enforces same-frame RAW + cross-frame WAR and skips claims for culled passes;
+			//     (2) Recording consumes a frozen packet after its producer has reused the source storage;
 			//     (3) Multi-frame pipelined AsyncCompute + Graphics without per-frame Wait exercises
 			//         per-slot async pools, cross-queue >4 batch waits, `ActiveSlot`-free GPU timing
 			//         readback & exact timing pass-name alignment (no AsyncCompute name shift);
@@ -1949,84 +1966,73 @@ class FRHIRDGTestApp final : public FEngineBase
 						&& WarStats.ExecutedPassCount == 2);
 				}
 
-				// (2) CPU automatic dependency bridging (`Pass.ReadCpu` + culled pass claim skipped)
+				// (2) Freeze a parallel extraction, reuse its storage, then record from the snapshot.
 				{
-					struct FTestCpuCamera
-					{
-						std::uint32_t Value = 0;
-					};
-					FTestCpuCamera        Cam{ 0 };
-					std::atomic<std::uint32_t> ObservedByLivePass{ 0 };
-					std::atomic<bool>          CulledCpuPassRan{ false };
-
-					FRHITextureDesc TexDesc{};
-					TexDesc.Width  = 16;
-					TexDesc.Height = 16;
-					TexDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
-					TexDesc.Usage  = ERHITextureUsage::ColorAttachment;
-
+					using FPacket = std::array<std::uint32_t, 32>;
+					FPacket Source{};
 					(void)TaskSystem().Advance(FrameIndex++);
-					FRDGExecution CameraExecution{};
-					// The CPU producer and recording passes share the same task graph without a manual wait.
-					(void)TaskSystem().AddTask("Test.WriteCamera",
-						[&Cam](FTaskBuilder& B)
+					const auto Producer = TaskSystem().ParallelFor("Test.Extract", Source.size(), 4,
+						[&Source](FTaskBuilder& B)
 						{
-							auto Writable = B.Write(Cam);
-							return [Writable]() mutable
+							const auto Out = B.WriteSpan(Source);
+							return [Out](std::size_t Begin, std::size_t End)
 							{
-								std::this_thread::sleep_for(2ms);
-								Writable->Value = 0xCAFEBABEu;
+								for (auto I = Begin; I < End; ++I)
+									Out[I] = 0xCAFE0000u + static_cast<std::uint32_t>(I);
 							};
 						});
+					EXPECT(Producer.IsValid());
+					TaskSystem().Wait(Producer);
 
+					FRHIBufferDesc Desc{};
+					Desc.SizeBytes = sizeof(FPacket);
+					Desc.Usage = ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
+					struct FOutput
 					{
-						FRDGBuilder Graph(*RDG);
-						EXPECT(Graph);
-						FRDGTextureHandle DeadTex = Graph.CreateTransientTexture(TexDesc);
-						FRDGTextureHandle OutRT   = Graph.ImportRenderTarget("Canvas2D");
-
-						// Dead pass declaring a CPU write claim: must be culled and NOT execute.
-						EXPECT(Graph.AddPass("Cpu.DeadPass",
-							[DeadTex, &Cam, &CulledCpuPassRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						IRHI& Device;
+						FRHIBufferHandle Buffer;
+						~FOutput() { if (Buffer.IsValid()) Device.DestroyResources({}, { &Buffer, 1 }); }
+					} Output{ *RHI, RHI->CreateBuffer(Desc) };
+					EXPECT(Output.Buffer.IsValid());
+					FRDGBuilder Graph(*RDG);
+					EXPECT(Graph);
+					const auto Dst = Graph.ImportExternalBuffer("Frozen", Output.Buffer, Desc, ERHIBufferState::Undefined);
+					const auto Dead = Graph.CreateTransientBuffer(Desc);
+					std::weak_ptr<const FPacket> Lifetime;
+					{
+						const auto Packet = std::make_shared<const FPacket>(Source);
+						Lifetime = Packet;
+						EXPECT(Graph.AddPass("Frozen.Dead", [Dead](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						{
+							EXPECT(Pass.WriteBuffer(Dead, ERHIBufferState::TransferDst));
+							return [](const FRDGPassContext&) { throw std::runtime_error("culled pass recorded"); };
+						}));
+						for (std::size_t I = 0; I < Packet->size(); ++I)
+						{
+							EXPECT(Graph.AddPass("Frozen.Read", [Dst, Packet, I](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
-								auto WCam = Pass.WriteCpu(Cam);
-								EXPECT(Pass.WriteTexture(DeadTex, ERHITextureState::ColorAttachment));
-								return [WCam, &CulledCpuPassRan](const FRDGPassContext&) mutable
+								EXPECT(Pass.WriteBuffer(Dst, ERHIBufferState::TransferDst));
+								return [Dst, Packet, I](const FRDGPassContext& Ctx)
 								{
-									WCam->Value = 0xDEADBEEFu;
-									CulledCpuPassRan.store(true);
+									Ctx.CommandList.FillBuffer(Ctx.GetRHIBuffer(Dst), I * sizeof(std::uint32_t),
+										sizeof(std::uint32_t), (*Packet)[I]);
 								};
 							}));
-
-						// Live pass declaring `ReadCpu(Cam)`: MUST automatically wait on Test.WriteCamera
-						EXPECT(Graph.AddPass("Cpu.LiveConsumer",
-							[OutRT, &Cam, &ObservedByLivePass](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-							{
-								auto RCam = Pass.ReadCpu(Cam);
-								EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
-								return [RCam, &ObservedByLivePass](const FRDGPassContext&)
-								{
-									ObservedByLivePass.store(RCam->Value, std::memory_order_release);
-								};
-							}));
-
-						CameraExecution = ExecuteGraph(Graph);
+						}
 					}
 
-					// Overwriting Cam after Execute must wait for Cpu.LiveConsumer (WAR).
-					const FTaskHandle PostWrite = TaskSystem().AddTask("Test.OverwriteCamera",
-						[&Cam](FTaskBuilder& B)
-						{
-							auto Writable = B.Write(Cam);
-							return [Writable]() mutable { Writable->Value = 0x12345678u; };
-						});
-
-					TaskSystem().Wait(PostWrite);
-					TaskSystem().Wait(CameraExecution.Task);
-					EXPECT(RDG->LastSubmitSucceeded());
-					EXPECT(!CulledCpuPassRan.load());
-					EXPECT(ObservedByLivePass.load() == 0xCAFEBABEu);
-					EXPECT(Cam.Value == 0x12345678u);
+					// Only the graph owns the immutable packet when the simulation moves on.
+					Source.fill(0xDEADBEEFu);
+					(void)TaskSystem().Advance(FrameIndex++);
+					EXPECT(!Lifetime.expired());
+					ExecuteAndWait(Graph);
+					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded() && Lifetime.expired());
+					const auto Stats = RDG->GetLastCompileStats();
+					EXPECT(Stats.CulledPassCount == 1 && Stats.ExecutedPassCount == Source.size());
+					FPacket Readback{};
+					EXPECT(RHI->ReadbackBuffer(Output.Buffer, std::as_writable_bytes(std::span(Readback))));
+					for (std::size_t I = 0; I < Readback.size(); ++I)
+						EXPECT(Readback[I] == 0xCAFE0000u + static_cast<std::uint32_t>(I));
 				}
 
 				// (3) Multi-frame pipelined AsyncCompute + Graphics + >4 cross-queue waits + GPU timing alignment

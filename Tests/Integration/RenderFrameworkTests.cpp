@@ -16,8 +16,8 @@
 //   4. Full `RHI + ShaderCompiler + RDG + Material` integration:
 //        - Feature registers an `IMaterialShadingModel` / `FRenderBlackboard` handle on `OnAttach`
 //          and unregisters it cleanly on `OnDetach` (before `Material->Shutdown()`).
-//   5. Symmetric `TGameplayFramework` -> `TRenderFramework` hand-off (Gameplay produces read-only
-//      frame packet -> RenderFramework consumes `UserFrameData` on the same `FTaskSystem`).
+//   5. Gameplay finishes a packet before RenderFrame. Recording owns an immutable snapshot
+//      and the driver immediately reuses the original packet.
 #include <EntryPoint.h>
 #include <GameplayFramework/GameplayFramework.h>
 #include <RenderFramework/RenderFramework.h>
@@ -29,7 +29,6 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
-#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <cstddef>
@@ -206,26 +205,24 @@ public:
             Ctx.RequestAbort();
             return;
         }
-        const FProjectRenderPacket* Pkt = static_cast<const FProjectRenderPacket*>(Ctx.UserFrameData);
-        static constexpr FProjectRenderPacket Default{};
-        if (!Pkt) Pkt = &Default;
-        auto KeepAlive = std::make_shared<int>(0);
-        LastCallback = KeepAlive;
+        const auto* Input = static_cast<const FProjectRenderPacket*>(Ctx.UserFrameData);
+        const auto Packet = std::make_shared<const FProjectRenderPacket>(Input ? *Input : FProjectRenderPacket{});
+        LastPacket = Packet;
 
         const FRDGTextureHandle OutRT = Ctx.Builder.ImportRenderTarget("ToonOutRT", ERHITextureState::Undefined);
         Ctx.Blackboard->SetTexture("ToonOutRT", OutRT);
 
         const FRHIExtent2D RenderArea = Ctx.TargetExtent;
         (void)Ctx.Builder.AddPass("ToonClearPass",
-            [this, OutRT, Pkt, RenderArea, KeepAlive, AppFrame = Ctx.FrameNumber](IRDGPassBuilder& PB) -> FRDGExecuteFn
+            [OutRT, Packet, RenderArea, AppFrame = Ctx.FrameNumber, Fail = bFailRecording,
+             Stale = &StalePackets, Count = &Consumed](IRDGPassBuilder& PB) -> FRDGExecuteFn
             {
                 (void)PB.WriteTexture(OutRT, ERHITextureState::ColorAttachment);
-                const auto Packet = PB.ReadCpu(*Pkt);
-                return [this, OutRT, Packet, RenderArea, KeepAlive, AppFrame, Fail = bFailRecording](const FRDGPassContext& Exec)
+                return [=](const FRDGPassContext& Exec)
                 {
                     if (Fail) throw std::runtime_error("intentional recording failure");
-                    if (Packet->Frame && Packet->Frame != AppFrame) ++StalePackets;
-                    ++Consumed;
+                    if (Packet->Frame && Packet->Frame != AppFrame) Stale->fetch_add(1);
+                    Count->fetch_add(1);
                     const FRHIClearColor Clear{ Packet->ClearR, Packet->ClearG, Packet->ClearB, 1.0f };
                     FRHIRenderingColorAttachment Att{};
                     Att.Texture    = Exec.GetRHITexture(OutRT);
@@ -249,7 +246,7 @@ public:
         {
             (void)Ctx.RDG->DestroyRenderTarget("ToonOutRT");
         }
-        bReleasedBeforeDetach = LastCallback.expired();
+        bReleasedBeforeDetach = LastPacket.expired();
         bMaterialAliveOnDetach = (Ctx.Material != nullptr && Ctx.Material->IsInitialized());
         Log.push_back("Detach:PacketClear");
     }
@@ -259,7 +256,7 @@ public:
     bool          bForceAbort            = false;
     bool          bFailRecording         = false;
     bool          bReleasedBeforeDetach  = false;
-    std::weak_ptr<int> LastCallback;
+    std::weak_ptr<const FProjectRenderPacket> LastPacket;
     std::atomic<unsigned> StalePackets{0};
     std::atomic<unsigned> Consumed{0};
     std::uint32_t ResizeCount            = 0;
@@ -280,6 +277,7 @@ public:
 
     void OnTick(const FGameplayTickContext& Ctx) override
     {
+        Producer = {};
         if (!Ctx.Tasks) return;
         auto* OutPkt = static_cast<FProjectRenderPacket*>(Ctx.UserFrameData);
         if (OutPkt == nullptr) { return; }
@@ -288,24 +286,15 @@ public:
             // Only the driver touches the ECS. Workers receive immutable copies.
             const FProjectRenderPacket Snapshot{ C.R, C.G, C.B, Ctx.Tasks->Frame() };
             Producer = Ctx.Tasks->AddTask("Gameplay.Extract",
-                [OutPkt, Snapshot, Gate = FirstProducerGate](FTaskBuilder& B)
+                [OutPkt, Snapshot](FTaskBuilder& B)
                 {
                     const auto Out = B.Write(*OutPkt);
-                    return [Out, Snapshot, Gate]() mutable
-                    {
-                        if (Gate && !Gate->try_acquire_for(std::chrono::seconds(5)))
-                        {
-                            Out->Frame = UINT64_MAX;
-                            return;
-                        }
-                        *Out = Snapshot;
-                    };
+                    return [Out, Snapshot]() { *Out = Snapshot; };
                 });
         });
     }
 
     FTaskHandle Producer{};
-    std::binary_semaphore* FirstProducerGate = nullptr;
 };
 
 bool TestPureCapabilityNegotiation()
@@ -455,12 +444,15 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
         GpParams.Tasks         = &Tasks;
         GpParams.UserFrameData = &FramePacket;
         CHECK(Gameplay.Tick(GpParams) == EGameplayTickResult::Success);
+        CHECK(FramePacket.Frame == Tasks.Frame()); // Default Tick joins its producers.
 
         FRenderFrameParams RfParams{};
         RfParams.UserFrameData = &FramePacket;
         CHECK(Renderer.RenderFrame(Tasks, RfParams));
+        FramePacket = { 1.f, 0.f, 1.f, UINT64_MAX };
         Tasks.Wait();
         CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+        CHECK(ClearFeat.StalePackets == 0 && ClearFeat.LastPacket.expired());
 
         CHECK(!OptSkip->bRecordCalled);
         CHECK(ClearFeat.RecordCount == 1u);
@@ -564,16 +556,15 @@ struct TInlineCountingHookMixin : TBase
 
     static void OnBeforeRecordInline(FRenderFrameContext& Ctx)
     {
-        if (auto* C = const_cast<FInlineHookCounters*>(static_cast<const FInlineHookCounters*>(Ctx.UserFrameData)))
-        {
-            ++C->BeforeRecordCalls;
-        }
+        auto* C = Ctx.Blackboard->Find<FInlineHookCounters>();
+        if (!C) C = &Ctx.Blackboard->Emplace<FInlineHookCounters>();
+        ++C->BeforeRecordCalls;
         Ctx.Blackboard->Emplace<std::uint64_t>(Ctx.FrameNumber);
     }
 
     static void OnAfterRecordInline(FRenderFrameContext& Ctx)
     {
-        if (auto* C = const_cast<FInlineHookCounters*>(static_cast<const FInlineHookCounters*>(Ctx.UserFrameData)))
+        if (auto* C = Ctx.Blackboard->Find<FInlineHookCounters>())
         {
             ++C->AfterRecordCalls;
         }
@@ -581,7 +572,7 @@ struct TInlineCountingHookMixin : TBase
 
     static void OnAfterSubmitInline(const FRenderFrameContext& Ctx, const FRDGCompileStats& Stats)
     {
-        if (auto* C = const_cast<FInlineHookCounters*>(static_cast<const FInlineHookCounters*>(Ctx.UserFrameData)))
+        if (auto* C = Ctx.Blackboard->Find<FInlineHookCounters>())
         {
             ++C->AfterSubmitCalls;
             C->ObservedPasses = Stats.ExecutedPassCount;
@@ -697,16 +688,17 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     CHECK(PolicyRenderer.GetActiveFeatureCount() == 0u);
     CHECK(!PolicyRenderer.IsFeatureEnabled("OptionalPostFX"));
 
-    FInlineHookCounters Counters{};
+    const auto HooksRanOnce = [&]
+    {
+        const auto* C = PolicyRenderer.GetBlackboard().Find<FInlineHookCounters>();
+        return C && C->BeforeRecordCalls == 1 && C->AfterRecordCalls == 1 && C->AfterSubmitCalls == 1
+            && C->ObservedPasses == PolicyRenderer.GetLastCompileStats().ExecutedPassCount;
+    };
     {
         Tasks.Advance(20);
-        FRenderFrameParams RfParams{};
-        RfParams.UserFrameData = &Counters;
-        CHECK(PolicyRenderer.RenderFrame(Tasks, RfParams));
+        CHECK(PolicyRenderer.RenderFrame(Tasks));
         Tasks.Wait();
-        CHECK(Counters.BeforeRecordCalls == 1u);
-        CHECK(Counters.AfterRecordCalls == 1u);
-        CHECK(Counters.AfterSubmitCalls == 1u);
+        CHECK(HooksRanOnce());
         CHECK(PostFx->RecordCount == 0u);
     }
 
@@ -718,13 +710,9 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
 
     {
         Tasks.Advance(21);
-        FRenderFrameParams RfParams{};
-        RfParams.UserFrameData = &Counters;
-        CHECK(PolicyRenderer.RenderFrame(Tasks, RfParams));
+        CHECK(PolicyRenderer.RenderFrame(Tasks));
         Tasks.Wait();
-        CHECK(Counters.BeforeRecordCalls == 2u);
-        CHECK(Counters.AfterRecordCalls == 2u);
-        CHECK(Counters.AfterSubmitCalls == 2u);
+        CHECK(HooksRanOnce());
         CHECK(PostFx->RecordCount == 1u);
         CHECK(PostFx->bSawInlineBlackboard);
     }
@@ -734,10 +722,9 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     CHECK(PolicyRenderer.GetActiveFeatureCount() == 0u);
     {
         Tasks.Advance(22);
-        FRenderFrameParams RfParams{};
-        RfParams.UserFrameData = &Counters;
-        CHECK(PolicyRenderer.RenderFrame(Tasks, RfParams));
+        CHECK(PolicyRenderer.RenderFrame(Tasks));
         Tasks.Wait();
+        CHECK(HooksRanOnce());
         CHECK(PostFx->RecordCount == 1u);
     }
 
@@ -749,9 +736,9 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
 bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
     constexpr unsigned Count = 96;
-    std::vector<FProjectRenderPacket> Packets(Tasks.FramesInFlight());
-    CHECK(Packets.size() >= 2);
-    std::binary_semaphore Gate{0};
+    const auto Slots = Tasks.FramesInFlight();
+    CHECK(Slots >= 2);
+    FProjectRenderPacket Packet{};
     std::vector<std::string> Log;
     FPacketClearFeature Clear(Log);
     TGameplayFramework<ESpaceDimType::Space2D, EGameType::Generic> Gameplay;
@@ -768,34 +755,33 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(Renderer.AttachExternalFeature(&Clear));
     FRenderFrameworkDesc Desc{};
     Desc.InitialExtent = { 32u, 32u };
-    Desc.FramesInFlight = Packets.size();
+    Desc.FramesInFlight = Slots;
     CHECK(Renderer.Initialize(Pool, std::move(Desc)));
-    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == Packets.size());
+    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == Slots);
 
-    // Finish initial material uploads before gating a producer. A clean slot must
-    // not force admission while the driver is declaring the next graph.
+    // Finish the initial material uploads in every render slot.
     const auto Warmup = Tasks.Frame() + 1;
     CHECK(Tasks.Advance(Warmup).Frame == Warmup);
     auto* Material = Renderer.GetMaterial();
     CHECK(Material && Material->IsGpuReady());
-    for (std::size_t I = 0; I < Packets.size(); ++I)
+    for (std::size_t I = 0; I < Slots; ++I)
     {
         CHECK(Renderer.RenderFrame(Tasks));
         CHECK(!Material->HasDirtyParameters(Clear.LastSlot));
     }
-    CHECK(Renderer.WaitForSubmissions() && Clear.Consumed == Packets.size());
+    CHECK(Renderer.WaitForSubmissions() && Clear.Consumed == Slots);
 
-    // CPU packets live in task slots. Render targets rotate independently on every graph.
+    // One scratch packet serves all frames while earlier render slots can still be recording.
     std::vector<std::uint64_t> OutputFrames(Renderer.GetRDG()->GetSlotCount());
     std::uint64_t Frame = Warmup;
     auto Schedule = [&]() -> bool
     {
         Tasks.Advance(++Frame);
-        auto& Packet = Packets[Tasks.Slot()];
-        Packet.Frame = UINT64_MAX; // Any early read sees poison, including the very first frame.
+        Packet.Frame = UINT64_MAX;
         auto* Color = Gameplay.GetRegistry().GetComponent<FColorStateComp>(Palette);
         CHECK(Color);
-        Color->R = static_cast<float>(Frame % 256) / 255.f;
+        const float ExpectedRed = static_cast<float>(Frame % 256) / 255.f;
+        Color->R = ExpectedRed;
         FGameplayFrameParams Gp{};
         Gp.FrameNumber = Frame;
         Gp.DeltaTime = 1.0 / 60.0;
@@ -804,32 +790,26 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
         Gp.bWaitTasksAtFrameEnd = false;
         CHECK(Gameplay.Tick(Gp) == EGameplayTickResult::Success);
         CHECK(Extract->Producer.IsValid());
+        Tasks.Wait(Extract->Producer);
+        CHECK(Packet.Frame == Frame && Packet.ClearR == ExpectedRed);
         FRenderFrameParams Rp{};
         Rp.UserFrameData = &Packet;
         CHECK(Renderer.RenderFrame(Tasks, Rp));
+        Packet = { 1.f, 0.f, 1.f, UINT64_MAX };
         CHECK(Clear.LastFrame == Frame && Clear.LastSlot < OutputFrames.size());
         OutputFrames[Clear.LastSlot] = Frame;
         return true;
     };
 
-    // Explicitly hold the first producer through the next frame's declaration.
-    Extract->FirstProducerGate = &Gate;
-    CHECK(Schedule());
-    Extract->FirstProducerGate = nullptr;
-    CHECK(Schedule());
-    CHECK(!Renderer.GetRDG()->LastSubmitSucceeded());
-    Gate.release();
-    CHECK(Renderer.WaitForSubmissions());
-
     const auto Start = std::chrono::steady_clock::now();
     for (unsigned I = 0; I < Count; ++I) CHECK(Schedule());
     CHECK(Renderer.WaitForSubmissions());
     CHECK(Renderer.GetRDG()->LastSubmitSucceeded());
-    CHECK(Clear.Consumed == Packets.size() + Count + 2 && Clear.StalePackets == 0);
+    CHECK(Clear.Consumed == Slots + Count && Clear.StalePackets == 0 && Clear.LastPacket.expired());
     CHECK(Renderer.GetRHI()->WaitIdle());
     const auto Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start);
-    std::printf("Async packets: %u frames, %zu slots, %.3f ms including final GPU drain\n",
-                Count, Packets.size(), Ms.count());
+    std::printf("Frozen packets, %u frames, %zu slots, %.3f ms including final GPU drain\n",
+                Count, Slots, Ms.count());
     for (std::size_t Slot = 0; Slot < OutputFrames.size(); ++Slot)
     {
         const auto Tex = Renderer.GetRDG()->GetRenderTargetTexture("ToonOutRT", Slot);
@@ -843,9 +823,11 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     // Report an old failure once even after enough successful frames to reuse its slot.
     Clear.bFailRecording = true;
     CHECK(Schedule());
+    const auto FailedPacket = Clear.LastPacket;
     Clear.bFailRecording = false;
-    for (std::size_t I = 0; I < Packets.size(); ++I) CHECK(Schedule());
+    for (std::size_t I = 0; I < Slots; ++I) CHECK(Schedule());
     CHECK(!Renderer.WaitForSubmissions());
+    CHECK(FailedPacket.expired());
     CHECK(!Renderer.GetLastError().empty());
     CHECK(Renderer.GetRDG()->LastSubmitSucceeded());
     CHECK(Renderer.WaitForSubmissions());

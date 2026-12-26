@@ -32,12 +32,37 @@ return Consumer && Submitted;
 
 1. `AddPass` 的 setup 当场在声明线程运行。声明完整读写、目标状态和可用队列。没有可见输出但有必要副作用的 Pass 标为 `NeverCull`。一个 Pass 对同一资源的多次访问合并，状态变化要拆成多个 Pass。
 2. `Execute` 消费 Builder。驱动线程裁剪、推导读写和状态转换依赖、分配临时资源并规划批次。每个录制任务在提交数组中有固定位置。互相依赖的两个 GPU Pass 也可以同时在 CPU 上录制。录制回调仅可从自己的 `FRDGPassContext` 解析已声明句柄。
-3. `FTaskSystem` 负责 CPU 调度。驱动线程先收回同槽上次的 CPU 提交，再派发 `RDG.AdmitSlot` 等待设备槽。如果存在 `OnSlotReady` 回调或直绘交换链，驱动线程在编图前等槽就绪。存活 Pass 的 `ReadCpu`、`WriteCpu` 在执行时绑定，`DependsOnCpuTask` 可显式指定同一任务系统的前驱。录制任务显式依赖设备槽就绪，提交任务依赖全部录制、必要的计时读取和前一个提交任务。不同图的录制可以重叠。驱动线程在等待时也可能参与录制。
+3. 驱动线程收回同槽上次的 CPU 提交，派发 `RDG.AdmitSlot` 等待设备槽。若有 `OnSlotReady` 回调或直绘交换链，编图前就要等槽就绪。其余路径让编图和槽等待重叠。非空的存活 Pass 列表只调用一次 `FTaskSystem::ParallelFor`。每块等待槽就绪，然后顺序录制分给自己的 Pass。不同块及不同图可以并行，驱动线程等待时也可参与。提交任务依赖录制的唯一完成句柄、必要的计时读取和上次提交。空图跳过录制，提交任务直接依赖槽就绪。
 4. RDG 按计划提交，录制结束顺序不改变批次顺序。同队列用命令顺序和内存屏障，异队列在图内指定前驱批次，跨图用 [RHI 队列完成点](../RHI/README.md)。呈现路径单独处理窗口取图、最后一次写入和交还。实际 GPU 重叠取决于设备、队列和资源争用。
 
-例如，Pass A 向临时缓冲写入数据，Pass B 将它复制到输出。只要两个回调读取的 CPU 输入已就绪，就可以同时把 `FillBuffer` 和 `CopyBuffer` 录到各自的命令列表。B 录制时只需要缓冲句柄和复制范围，GPU 执行复制时才读取内容。若 B 的回调还要使用另一个 CPU 任务算出的复制范围，就要通过 CPU 数据声明或任务前驱表达该依赖。
+例如，Pass A 向临时缓冲写入数据，Pass B 将它复制到输出。只要两个回调读取的 CPU 输入已就绪，就可以同时把 `FillBuffer` 和 `CopyBuffer` 录到各自的命令列表。B 录制时只需要缓冲句柄和复制范围，GPU 执行复制时才读取内容。若复制范围由另一个 CPU 任务计算，声明方须先等该数据就绪并冻结范围，再把它交给 B。
 
-当前实现对每个存活 Pass 派发一个录制任务。即使输入只读，仍有槽就绪、录制完成、提交顺序这几处同步。小批量的任务开销可能超过并行带来的收益，见 [串行录制对照](../../../Docs/GraphicsBackendReview.md#串行录制对照)。
+## 录制只读 CPU 快照
+
+`AddPass` 的声明函数可以整理数据。它返回的 `FRDGExecuteFn` 必须能以 const 方式调用。录制期间只能读取已冻结的输入，使用私有临时变量和自己的命令列表。禁止在回调间传递 CPU 结果、写回游戏对象、调度下游工作或等待其他录制任务。分块大小、线程和回调顺序都没有保证。需要 CPU 计算时，在图外用项目的任务系统先组织它们。多个生产者可以并行，等待最后一个必要的生产者即可。
+
+小数据按值捕获，单个 Pass 的大数据可以移动到闭包中。多个 Pass 共用同一份数据时，可以像 [冻结输入测试](../../../Tests/Integration/RHIRDGTests.cpp) 那样按值捕获 `std::shared_ptr<const T>`。下面的 `Output` 是本图已经导入的目标缓冲，`Values` 是生产者已填好的数组。
+
+```cpp
+const auto Packet = std::make_shared<const std::array<std::uint32_t, 32>>(Values);
+for (std::size_t Index = 0; Index < Packet->size(); ++Index)
+{
+    if (!Graph.AddPass("Fill", [Output, Packet, Index](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+    {
+        if (!Pass.WriteBuffer(Output, ERHIBufferState::TransferDst)) return {};
+        return [Output, Packet, Index](const FRDGPassContext& Context)
+        {
+            const auto Word = (*Packet)[Index];
+            Context.CommandList.FillBuffer(Context.GetRHIBuffer(Output), Index * sizeof(Word),
+                                           sizeof(Word), Word);
+        };
+    })) return false;
+}
+```
+
+- C++ 的 const 可调用约束会拒绝仅能以可变方式调用的录制闭包。指针、引用、`span`、`string_view` 以及对象内部的间接引用仍须由使用者保证只读和有效。把指针复制进闭包不会冻结它指向的数据。
+- 从外部借用的快照要保活到本次 CPU 录制结束，可以用 `Tasks.Wait(Result.Task)` 或 `WaitForSubmissions()` 确认。图未执行时须保活到取消或销毁。GPU 资源遵守下文更长的使用期限。
+- 分块只改变 CPU 任务的数量。每个存活 Pass 仍有独立命令列表和确定的提交位置。任一录制失败会拒绝整张图，已派发的工作仍须收回。外部不可依赖录制回调必然执行。
 
 ## 资源与寿命
 

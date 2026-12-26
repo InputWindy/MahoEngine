@@ -167,13 +167,14 @@ struct FRDGPassNode
 	FRDGExecuteFn                                   Execute;
 	std::vector<FRDGTextureAccess>                  TextureAccesses;
 	std::vector<FRDGBufferAccess>                   BufferAccesses;
-	std::vector<TUniqueFunction<void(FTaskBuilder&)>> CpuClaimBinders;
 	std::vector<std::uint32_t>                      Dependencies;     ///< Full execution-order dependencies (RAW/WAW/WAR + aliasing) for live passes
 	std::vector<FRDGImageBarrier>                   ImageBarriers;
 	std::vector<FRDGBufferBarrier>                  BufferBarriers;
 	bool                                            bNeedsAliasingBarrier = false;
 	std::uint32_t                                   ExecOrder  = UINT32_MAX;
 	std::uint32_t                                   BatchIndex = UINT32_MAX;
+	std::size_t                                     CommandIndex = 0;
+	std::uint32_t                                   Interval   = UINT32_MAX;
 	bool                                            bAlive     = false;
 };
 
@@ -322,7 +323,7 @@ struct FRDGSlotState : FRDGGraphData
 
 	// Compiled execution outputs (populated during `CompileAndDispatch` and read by `RDG.SubmitGraph`).
 	std::vector<FRHICommandListHandle> ExecutedCommandHandles;
-	std::vector<FTaskHandle>           ExecutedTaskHandles;
+	FTaskHandle                        RecordingDone{};
 	std::vector<FRHISubmitBatch>        CompiledBatches;
 	std::vector<std::size_t>            BatchCursors;
 	FSubmitStatus Publication;
@@ -426,8 +427,6 @@ private:
 		bool ReadBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState) override;
 		bool WriteBuffer(FRDGBufferHandle Handle, ERHIBufferState DesiredState) override;
 		void SetFlags(ERDGPassFlags Flags) noexcept override;
-		void AddCpuClaim(TUniqueFunction<void(FTaskBuilder&)> BindFn) override;
-		void DependsOnCpuTask(FTaskHandle Predecessor) override;
 		[[nodiscard]] bool HasError() const noexcept override { return bError; }
 
 	private:

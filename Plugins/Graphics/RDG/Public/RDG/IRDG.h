@@ -15,10 +15,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -211,7 +213,38 @@ struct FRDGPassContext
 	}
 };
 
-using FRDGExecuteFn = TUniqueFunction<void(const FRDGPassContext&)>;
+/// Recording may overlap any other live pass. Freeze all CPU inputs before
+/// handing them to the graph. Capture values or retain immutable storage until
+/// recording finishes. References, pointer targets and globals must obey the
+/// same rule. No inter-pass CPU communication, waits or application writes.
+/// The callback may write only its command list and private scratch data.
+/// A throwing callback rejects the entire submission.
+class FRDGExecuteFn final
+{
+public:
+	FRDGExecuteFn() noexcept = default;
+	FRDGExecuteFn(std::nullptr_t) noexcept {}
+
+	template<class F>
+		requires (!std::is_same_v<std::decay_t<F>, FRDGExecuteFn>
+			&& std::is_invocable_v<const std::decay_t<F>&, const FRDGPassContext&>)
+	FRDGExecuteFn(F&& Fn)
+	{
+		if constexpr (std::is_pointer_v<std::decay_t<F>> || std::is_member_pointer_v<std::decay_t<F>>)
+			if (Fn == nullptr) return;
+		Record = [Callback = std::forward<F>(Fn)](const FRDGPassContext& Context)
+		{
+			std::invoke(Callback, Context);
+		};
+	}
+
+	[[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(Record); }
+	void operator()(const FRDGPassContext& Context) const { Record(Context); }
+
+private:
+	// The erased call operator is non-const. Its target above invokes only the const overload.
+	mutable TUniqueFunction<void(const FRDGPassContext&)> Record;
+};
 
 /// @brief Setup-time view of one pass: declares RDG resource reads/writes and pass flags.
 /// A pass must use one concrete state per resource. Duplicate declarations in that
@@ -246,92 +279,6 @@ public:
 
 	/// @brief Marks this pass with `ERDGPassFlags` (e.g. `AsyncCompute`, `NeverCull`).
 	virtual void SetFlags(ERDGPassFlags Flags) noexcept = 0;
-
-	/// @brief Declares a CPU-side `FMemoryAccessLedger` claim for this pass's recording task.
-	///        Staged during Phase 1 (`AddPass`) and forwarded to `FTaskBuilder` only if the pass
-	///        survives dead-pass culling during `FRDGBuilder::Execute()`.
-	/// @note  Prefer `ReadCpu` / `WriteCpu` / `ReadCpuSpan` / `WriteCpuSpan` for typed claims.
-	///        Claims are local to the task system supplied to Execute.
-	///        Callers submitting CPU producer tasks that this pass reads must submit those tasks
-	///        before `FRDGBuilder::Execute()`, and any subsequent CPU writer overwriting the same
-	///        memory after `FRDGBuilder::Execute()`.
-	virtual void AddCpuClaim(TUniqueFunction<void(FTaskBuilder&)> BindFn) = 0;
-
-	/// @brief Requires a handle from the task system that will execute this graph.
-	///        Adds an explicit CPU predecessor `FTaskHandle` that this pass's recording task must
-	///        wait on (forwarded to `FTaskBuilder::DependsOn` only if the pass survives culling).
-	virtual void DependsOnCpuTask(FTaskHandle Predecessor) = 0;
-
-	/// @brief Typed helper: declares a CPU-side `TRead` dependency bridged into `FTaskSystem`.
-	template <typename TTag = void, typename T>
-	[[nodiscard]] TRead<std::remove_cvref_t<T>, TTag> ReadCpu(const T& Object)
-	{
-		using FValue = std::remove_cvref_t<T>;
-		TRead<FValue, TTag> Handle(Object);
-		const FValue* Ptr = Handle.Raw();
-		AddCpuClaim([Ptr](FTaskBuilder& Builder) { (void)Builder.Read<TTag>(*Ptr); });
-		return Handle;
-	}
-
-	template <typename TTag = void, typename T>
-	void ReadCpu(const T&&) = delete;
-
-	/// @brief Typed helper: declares a CPU-side `TWrite` dependency bridged into `FTaskSystem`.
-	template <typename TTag = void, typename T>
-	[[nodiscard]] TWrite<std::remove_cvref_t<T>, TTag> WriteCpu(T& Object)
-	{
-		using FValue = std::remove_cvref_t<T>;
-		TWrite<FValue, TTag> Handle(Object);
-		FValue* Ptr = Handle.Raw();
-		AddCpuClaim([Ptr](FTaskBuilder& Builder) { (void)Builder.Write<TTag>(*Ptr); });
-		return Handle;
-	}
-
-	/// @brief Typed helper: declares a CPU-side `TReadSpan` dependency bridged into `FTaskSystem`.
-	template <typename TTag = void, typename T, std::size_t Extent = std::dynamic_extent>
-	[[nodiscard]] TReadSpan<std::remove_cv_t<T>, TTag> ReadCpuSpan(std::span<T, Extent> Span)
-	{
-		auto Handle = ::Maho::ReadSpan<TTag>(Span);
-		std::span<const std::remove_cv_t<T>> DynamicSpan(Span.data(), Span.size());
-		AddCpuClaim([DynamicSpan](FTaskBuilder& Builder) { (void)Builder.ReadSpan<TTag>(DynamicSpan); });
-		return Handle;
-	}
-
-	template <typename TTag = void, typename TContainer>
-		requires requires(const TContainer& C) { std::data(C); std::size(C); }
-	[[nodiscard]] auto ReadCpuSpan(const TContainer& Container)
-	{
-		auto Handle = ::Maho::ReadSpan<TTag>(Container);
-		std::span<const std::remove_cv_t<std::remove_pointer_t<decltype(std::data(Container))>>> DynamicSpan(
-			std::data(Container), std::size(Container));
-		AddCpuClaim([DynamicSpan](FTaskBuilder& Builder) { (void)Builder.ReadSpan<TTag>(DynamicSpan); });
-		return Handle;
-	}
-
-	template <typename TTag = void, typename TContainer>
-		requires (!std::ranges::borrowed_range<TContainer>)
-	void ReadCpuSpan(const TContainer&&) = delete;
-
-	/// @brief Typed helper: declares a CPU-side `TWriteSpan` dependency bridged into `FTaskSystem`.
-	template <typename TTag = void, typename T, std::size_t Extent = std::dynamic_extent>
-	[[nodiscard]] TWriteSpan<T, TTag> WriteCpuSpan(std::span<T, Extent> Span)
-	{
-		auto Handle = ::Maho::WriteSpan<TTag>(Span);
-		std::span<T> DynamicSpan(Span.data(), Span.size());
-		AddCpuClaim([DynamicSpan](FTaskBuilder& Builder) { (void)Builder.WriteSpan<TTag>(DynamicSpan); });
-		return Handle;
-	}
-
-	template <typename TTag = void, typename TContainer>
-		requires requires(TContainer& C) { std::data(C); std::size(C); }
-	[[nodiscard]] auto WriteCpuSpan(TContainer& Container)
-	{
-		auto Handle = ::Maho::WriteSpan<TTag>(Container);
-		std::span<std::remove_pointer_t<decltype(std::data(Container))>> DynamicSpan(
-			std::data(Container), std::size(Container));
-		AddCpuClaim([DynamicSpan](FTaskBuilder& Builder) { (void)Builder.WriteSpan<TTag>(DynamicSpan); });
-		return Handle;
-	}
 
 	/// @brief True if any declaration in this pass failed (e.g. stale handle).
 	[[nodiscard]] virtual bool HasError() const noexcept = 0;
@@ -448,10 +395,10 @@ public:
 	}
 
 	/// @brief Declares one render or compute pass in the DAG.
-	///        Setup runs inline on the declaring thread. CPU claims bind on the Execute driver.
-	///        Callbacks must not
-	///        re-enter pass registration, graph lifetime or service shutdown. The returned
-	///        callback records commands on the assigned worker. These constraints include destructors.
+	///        Setup runs inline on the declaring thread. Return a const-invocable recorder
+	///        with frozen inputs (see FRDGExecuteFn). A culled recorder will never run.
+	///        Neither callbacks nor their destructors may re-enter registration, graph
+	///        execution, waiting or service shutdown.
 	///        Returns `true` when setup succeeded; returns `false` and marks the graph faulted on error.
 	bool AddPass(std::string_view Name,
 		TUniqueFunction<FRDGExecuteFn(IRDGPassBuilder&)> SetupFn,

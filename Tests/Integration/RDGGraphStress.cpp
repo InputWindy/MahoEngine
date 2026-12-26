@@ -666,38 +666,116 @@ struct FGraphStress
 			Runs[0].Slot, Runs[1].Slot, Probe->Timeout.load());
 	}
 
-	void TaskOwnership()
+	void SkipOtherSlots()
 	{
-		auto Ready = std::make_shared<std::atomic<bool>>(false);
-		const auto Producer = Tasks.AddTask("CPU.Producer", [Ready](FTaskBuilder&)
+		for (std::size_t I = 1; I < Rdg.GetSlotCount(); ++I)
 		{
-			return [Ready] { Ready->store(true); };
-		});
-		Require(Producer.IsValid(), "CPU producer");
-		auto Ordered = std::make_shared<std::atomic<unsigned>>(0);
-		for (bool Custom : {false, true})
+			FRDGBuilder Skip(Rdg);
+			Observe(Skip);
+			Skip.Abort();
+		}
+	}
+
+	void FrozenRecording(const FWorkerPool& Pool)
+	{
+		constexpr unsigned Count = 257;
+		using FWords = std::array<std::uint32_t, Count>;
+		struct FInput
 		{
-			FRDGBuilder Graph(Rdg);
-			Observe(Graph);
-			Require(Graph.AddPass("CpuDependency", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			unsigned Index;
+			std::uint32_t Word;
+			bool Fail;
+		};
+		struct FProbe
+		{
+			std::array<std::weak_ptr<const FInput>, Count> Inputs{};
+			std::array<std::atomic<unsigned>, Count> Calls{};
+			std::atomic<bool> Joined{false};
+		};
+		auto Desc = Buffer(sizeof(FWords));
+		Desc.Usage = ERHIBufferUsage::TransferSrc | ERHIBufferUsage::TransferDst;
+		FOutput Dest{Rhi, Rdg, Rhi.CreateBuffer(Desc)};
+		Require(Dest.Handle.IsValid(), "frozen output");
+		FWords Expected{}, Actual{};
+		const auto Tick = Tasks.Frame();
+		const auto TargetSlot = ExpectedSlot;
+		// Each failed graph attempts to overwrite a known-good image of the entire buffer.
+		// Fault positions refer to pass indices only. No chunk size or callback order is assumed.
+		for (unsigned Round = 0; Round < 5; ++Round)
+		{
+			const unsigned Fault = Round == 1 ? Count / 2 : Round == 3 ? Count / 3 : Count;
+			const bool Fail = Fault < Count;
+			if (Round) SkipOtherSlots();
+			FWords Source{};
+			const auto Prepare = Tasks.ParallelFor("Prepare.Frozen", Count, 13, [&](FTaskBuilder&)
 			{
-				if (Custom) P.AddCpuClaim([=](FTaskBuilder& B) { B.DependsOn(Producer); });
-				else P.DependsOnCpuTask(Producer);
-				return [=](const FRDGPassContext&) { if (Ready->load()) ++*Ordered; };
-			}, Keep), "local task dependency");
+				return [Round, &Source](std::size_t First, std::size_t End)
+				{
+					for (auto I = First; I < End; ++I)
+						Source[I] = 0x55000000u + Round * Count + static_cast<unsigned>(I);
+				};
+			});
+			Require(Prepare.IsValid(), "schedule input preparation");
+			Tasks.Wait(Prepare);
+			if (!Fail) std::iota(Expected.begin(), Expected.end(), 0x55000000u + Round * Count);
+
+			FRDGBuilder Graph(Rdg, { ERDGQueuePolicy::GraphicsOnly, false });
+			Observe(Graph);
+			Check(Slot == TargetSlot, "recovery moved to another physical slot");
+			const auto Out = Graph.ImportExternalBuffer("Frozen", Dest.Handle, Desc, ERHIBufferState::Undefined);
+			auto Probe = std::make_shared<FProbe>();
+			for (unsigned I = 0; I < Count; ++I)
+			{
+				const auto Input = std::make_shared<const FInput>(FInput{I, Source[I], I == Fault});
+				Probe->Inputs[I] = Input;
+				Require(Graph.AddPass("Frozen.Fill", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+				{
+					if (!P.WriteBuffer(Out, ERHIBufferState::TransferDst)) return {};
+					return [=](const FRDGPassContext& C)
+					{
+						++Probe->Calls[Input->Index];
+						C.CommandList.FillBuffer(C.GetRHIBuffer(Out), Input->Index * sizeof(Input->Word),
+							sizeof(Input->Word), Input->Word);
+						if (Input->Fail) throw std::runtime_error("injected recording failure");
+					};
+				}, Keep), "declare frozen pass");
+			}
+			Source.fill(0xdeadbeefu);
+			Check(std::none_of(Probe->Inputs.begin(), Probe->Inputs.end(), [](const auto& P) { return P.expired(); }),
+				"recording lost an immutable input before dispatch");
+			const auto Epoch = Rhi.GetCurrentFrameEpoch();
 			const auto Execution = Graph.Execute(Tasks);
-			Require(Execution && Execution.Task.IsValid(), "execution task");
-			auto Joined = std::make_shared<std::atomic<bool>>(false);
-			const auto Consumer = Tasks.AddTask("CPU.Consumer", [=](FTaskBuilder& B)
+			Require(Execution && Execution.Task.IsValid(), "schedule frozen recording");
+			const auto Status = Fail ? ERDGSubmitStatus::Failed : ERDGSubmitStatus::Accepted;
+			// A downstream application task may consume the completion handle. All captures,
+			// including those from other chunks after a fault, must already be gone when it starts.
+			const auto Consumer = Tasks.AddTask("Observe.Recording", [=](FTaskBuilder& B)
 			{
 				B.DependsOn(Execution.Task);
-				return [=] { Joined->store(Ordered->load() == (Custom ? 2u : 1u)); };
+				return [=]
+				{
+					Probe->Joined.store(Execution.GetStatus() == Status && std::all_of(Probe->Inputs.begin(),
+						Probe->Inputs.end(), [](const auto& P) { return P.expired(); }));
+				};
 			});
-			Require(Consumer.IsValid(), "CPU consumer");
+			Require(Consumer.IsValid(), "schedule recording observer");
 			Tasks.Wait(Consumer);
-			Check(Joined->load(), "returned task did not order the downstream CPU task");
+			Check(Probe->Joined.load(), "completion published before final status or capture cleanup");
+			const bool Drained = Rdg.WaitForSubmissions();
+			Check(Drained == !Fail && Rdg.LastSubmitSucceeded() == !Fail && Execution.GetStatus() == Status,
+				"recording result disagrees with submission status");
+			Check(Rdg.GetLastCompileStats().ExecutedPassCount == Count, "recording pressure was culled");
+			if (Fail) Check(Rhi.GetCurrentFrameEpoch() == Epoch && Probe->Calls[Fault] == 1,
+				"failed middle pass was skipped or partially submitted");
+			for (const auto& Calls : Probe->Calls)
+				Require(Calls == 1, "pass skipped or recorded more than once");
+			Actual.fill(0xdeadbeefu);
+			Require(Rhi.ReadbackBuffer(Dest.Handle, std::as_writable_bytes(std::span(Actual))), "frozen readback");
+			Check(Actual == Expected, "mutable source leaked, partial submission or stale slot contents");
 		}
-		Require(Rdg.WaitForSubmissions(), "cpu ordered submissions");
+		Check(Tasks.Frame() == Tick, "recording failure advanced the application tick");
+		std::printf("RDG frozen passes=%u workers=%u failures_injected=2 recovery_slot=%zu\n",
+			Count, Pool.GetWorkerCount(), TargetSlot);
 	}
 
 	void Ownership()
@@ -711,11 +789,11 @@ struct FGraphStress
 		FRDGTextureHandle Old{};
 		for (unsigned N = 0; N < 24; ++N)
 		{
-			std::weak_ptr<int> Token;
+			std::weak_ptr<const int> Token;
 			{
 				FRDGBuilder Candidate(Rdg);
 				Observe(Candidate);
-				auto Probe = std::make_shared<int>(0);
+				auto Probe = std::make_shared<const int>(0);
 				Token = Probe;
 				const auto T = Candidate.CreateTransientTexture(Texture());
 				Require(T.IsValid(), "owned texture");
@@ -724,7 +802,7 @@ struct FGraphStress
 				Require(Candidate.AddPass("Cancelled", [&](IRDGPassBuilder& P) -> FRDGExecuteFn
 				{
 					if (!P.WriteTexture(T)) return {};
-					return [Capture = std::move(Probe)](const FRDGPassContext&) { ++*Capture; };
+					return [Capture = std::move(Probe)](const FRDGPassContext&) { (void)Capture; };
 				}, Keep), "cancellable pass");
 				FRDGBuilder Moved(std::move(Candidate));
 				Check(!Candidate && !Candidate.Execute(Tasks), "moved-from graph retained execution rights");
@@ -1059,19 +1137,11 @@ struct FGraphStress
 		Require(Dest.Handle.IsValid(), "recovery destination");
 		std::array<FPixels, 2> Expected{}, Actual{};
 		const auto Epoch = Rhi.GetCurrentFrameEpoch();
-		// Fault after allocation, first in task binding and then inside actual recording.
+		// Fail separately at the upload and readback passes, after acquiring pooled resources.
 		// Skip the other slots so both successful retries exercise the failed slot itself.
 		for (unsigned Round = 0; Round < 4; ++Round)
 		{
-			if (Round)
-			{
-				for (std::size_t I = 1; I < Rdg.GetSlotCount(); ++I)
-				{
-					FRDGBuilder Skip(Rdg);
-					Observe(Skip);
-					Skip.Abort();
-				}
-			}
+			if (Round) SkipOtherSlots();
 			FRDGBuilder Graph(Rdg, { ERDGQueuePolicy::GraphicsOnly, false });
 			Observe(Graph);
 			FPixels Pixels{};
@@ -1085,11 +1155,10 @@ struct FGraphStress
 			{
 				if (!P.ReadBuffer(Src, ERHIBufferState::TransferSrc) || !P.WriteTexture(Tex, ERHITextureState::TransferDst))
 					return {};
-				if (!Round) P.AddCpuClaim([](FTaskBuilder&) { throw std::runtime_error("pool claim failure"); });
 				return [=](const FRDGPassContext& C)
 				{
 					C.CommandList.CopyBufferToTexture(C.GetRHIBuffer(Src), C.GetRHITexture(Tex));
-					if (Round == 1) throw std::runtime_error("pool record failure");
+					if (!Round) throw std::runtime_error("pool upload failure");
 				};
 			}), "pool upload");
 			const auto Offset = Round == 3 ? sizeof(FPixels) : 0;
@@ -1100,11 +1169,11 @@ struct FGraphStress
 				return [=](const FRDGPassContext& C)
 				{
 					C.CommandList.CopyTextureToBuffer(C.GetRHITexture(Tex), C.GetRHIBuffer(Out), {}, Offset);
+					if (Round == 1) throw std::runtime_error("pool read failure");
 				};
 			}), "pool read");
 			const auto Execution = Graph.Execute(Tasks);
-			if (!Round) Check(!Execution, "claim failure scheduled a pooled graph");
-			else if (Round == 1)
+			if (Round < 2)
 				Check(Execution && !Rdg.WaitForSubmissions() && Execution.GetStatus() == ERDGSubmitStatus::Failed,
 					"pooled recording failure was lost");
 			else Require(Execution && Rdg.WaitForSubmissions() && Execution.GetStatus() == ERDGSubmitStatus::Accepted,
@@ -1427,23 +1496,24 @@ struct FGraphStress
 		Require(Rdg.Initialize(Pool), "restart after setup shutdown");
 		ExpectedSlot = SIZE_MAX;
 		auto Clean = Begin();
-		Require(ExecuteAndDrain(Clean), "control before binder");
+		Require(ExecuteAndDrain(Clean), "control before reentrant preparation");
 		const auto PreviousGraph = Snapshot().GraphId;
 		for (bool Throw : {false, true})
 		{
 			auto Graph = Begin();
-			auto Probe = std::make_shared<int>(0);
-			std::weak_ptr<int> Token = Probe;
-			Require(Graph.AddPass("ClaimFailure", [&, Throw](IRDGPassBuilder& P) -> FRDGExecuteFn
+			auto Probe = std::make_shared<const int>(0);
+			std::weak_ptr<const int> Token = Probe;
+			Require(Graph.OnSlotReady([this, Throw]
 			{
-				P.AddCpuClaim([this, Throw](FTaskBuilder&)
-				{
-					if (Throw) throw std::runtime_error("claim failure");
-					Rdg.Shutdown();
-				});
-				return [Capture = std::move(Probe)](const FRDGPassContext&) { ++*Capture; };
-			}, Keep), "declare binder");
-			Check(!Graph.Execute(Tasks) && Rdg.IsInitialized() && Token.expired(), "binder failure must drain captures");
+				if (Throw) throw std::runtime_error("preparation failure");
+				Rdg.Shutdown();
+				return true;
+			}), "declare reentrant preparation");
+			Require(Graph.AddPass("RejectedPreparation", [&](IRDGPassBuilder&) -> FRDGExecuteFn
+			{
+				return [Capture = std::move(Probe)](const FRDGPassContext&) { (void)Capture; };
+			}, Keep), "capture before rejected preparation");
+			Check(!Graph.Execute(Tasks) && Rdg.IsInitialized() && Token.expired(), "preparation failure must drain captures");
 			FRDGGraphInspectSnapshot Previous{};
 			Check(Rdg.GetLastCompiledGraphSnapshot(Previous) && Previous.GraphId == PreviousGraph,
 				"failed dispatch replaced the published snapshot");
@@ -1481,17 +1551,21 @@ struct FGraphStress
 			Require(Gate->Entered.try_acquire_until(Deadline), "worker reservation timed out");
 		}
 
-		auto Helped = std::make_shared<std::atomic<bool>>(false);
+		constexpr unsigned PassCount = 257;
+		auto Helped = std::make_shared<std::atomic<unsigned>>(0);
 		FRDGBuilder First(Rdg);
 		Observe(First);
 		const auto FirstSlot = Slot;
-		Require(First.AddPass("DriverRecord", [&](IRDGPassBuilder&) -> FRDGExecuteFn
+		for (unsigned I = 0; I < PassCount; ++I)
 		{
-			return [Helped, &Pool](const FRDGPassContext&)
+			Require(First.AddPass("DriverRecord", [&](IRDGPassBuilder&) -> FRDGExecuteFn
 			{
-				Helped->store(Pool.GetCurrentWorkerIndex() < 0);
-			};
-		}, Keep), "driver pass");
+				return [Helped, &Pool](const FRDGPassContext&)
+				{
+					if (Pool.GetCurrentWorkerIndex() < 0) ++*Helped;
+				};
+			}, Keep), "driver pass");
+		}
 		const auto FirstRun = First.Execute(Tasks);
 		Require(FirstRun && FirstRun.Task.IsValid(), "driver graph");
 		std::vector<FRDGBuilder> Pending;
@@ -1505,7 +1579,7 @@ struct FGraphStress
 		if (Next) Tasks.Wait(Next.Task);
 		Gate->Exit.release(Workers);
 		Tasks.Wait();
-		Check(Next && Rdg.WaitForSubmissions() && !Gate->TimedOut && Helped->load(),
+		Check(Next && Rdg.WaitForSubmissions() && !Gate->TimedOut && Helped->load() == PassCount,
 			"driver failed to help slot reuse while workers were occupied");
 	}
 
@@ -1592,7 +1666,7 @@ struct FGraphStress
 		CopyGraphs(EDriver::Alternate, 17);
 		ParallelDeclarations(Pool);
 		RecordingOverlap(Pool);
-		TaskOwnership();
+		FrozenRecording(Pool);
 		Ownership();
 		Require(Rdg.CreateOrResizeRenderTarget("Target", Texture()), "create target");
 		StaleHandles();
