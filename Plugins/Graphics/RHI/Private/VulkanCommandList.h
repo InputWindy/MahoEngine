@@ -63,13 +63,26 @@ public:
 	FVulkanCommandList& operator=(const FVulkanCommandList&) = delete;
 
 	[[nodiscard]] FRHICommandListHandle GetHandle() const noexcept override { return Handle; }
-	[[nodiscard]] VkCommandBuffer       GetNativeCommandBuffer() const noexcept { return CommandBuffer; }
+	[[nodiscard]] ERHIRecordingError GetRecordingError() const noexcept override { return RecordingError; }
+	[[nodiscard]] bool IsExecutable() const noexcept override
+	{
+		return bEnded && RecordingError == ERHIRecordingError::None;
+	}
+	[[nodiscard]] VkCommandBuffer GetNativeCommandBuffer() const noexcept
+	{
+		return IsExecutable() ? CommandBuffer : VK_NULL_HANDLE;
+	}
 
 	/// @brief Re-stamps the handle with the CURRENT slot generation.
 	/// @note A list object is reused every ring cycle (its `VkCommandBuffer` is reset, not recreated), so
 	///       the generation it was born with is stale from the second cycle on. Re-stamping here is what
 	///       makes `FRHICommandListHandle` genuinely generation-checked instead of accidentally frozen.
-	void RefreshGeneration(std::uint32_t Generation) noexcept { Handle.Generation = Generation; }
+	void RefreshGeneration(std::uint32_t Generation) noexcept
+	{
+		Handle.Generation = Generation;
+		RecordingError = ERHIRecordingError::None;
+		bEnded = bRecording = bRendering = bHasBoundPipeline = bIndexBound = false;
+	}
 
 	void Begin() override;
 	void End() override;
@@ -158,6 +171,17 @@ public:
 	void WriteTimestamp(std::uint32_t QueryIndex, bool bBottomOfPipe) override;
 
 private:
+	void Fail(ERHIRecordingError Error = ERHIRecordingError::InvalidArgument) noexcept
+	{
+		if (RecordingError == ERHIRecordingError::None) RecordingError = Error;
+	}
+	[[nodiscard]] bool CanRecord() noexcept
+	{
+		if (!bRecording) Fail(ERHIRecordingError::InvalidState);
+		return RecordingError == ERHIRecordingError::None;
+	}
+	[[nodiscard]] bool PrepareDrawOrDispatch(VkPipelineBindPoint Point, bool bIndexed = false);
+
 	struct FPendingUniform
 	{
 		FVulkanBuffer Buffer{};
@@ -205,6 +229,9 @@ private:
 
 	VkCommandBuffer       CommandBuffer     = VK_NULL_HANDLE;
 	FRHICommandListHandle Handle{};
+	ERHIRecordingError    RecordingError    = ERHIRecordingError::None;
+	bool                  bEnded            = false;
+	bool                  bIndexBound       = false;
 	bool                  bRecording        = false;
 	bool                  bRendering        = false;
 	bool                  bComputeOnlyQueue = false;
@@ -280,7 +307,7 @@ public:
 	/// @brief Resolves an async handle (either per-slot async or standalone `0xFF` sentinel) to its
 	///        command buffer.
 	[[nodiscard]] bool ResolveAsync(FRHICommandListHandle Handle,
-		VkCommandBuffer& OutCommandBuffer) const;
+		VkCommandBuffer& OutCommandBuffer, std::size_t ExpectedSlot = SIZE_MAX) const;
 
 	[[nodiscard]] VkCommandPool GetAsyncCommandPool() const noexcept
 	{

@@ -55,6 +55,8 @@ struct FVulkanDeviceSupport
 	bool             bSamplerAnisotropy           = false;
 	float            MaxSamplerAnisotropy         = 1.0f;
 	bool             bExtendedStorageImageFormats = false;
+	VkPhysicalDeviceLimits Limits{};
+	bool             bDrawIndirectFirstInstance   = false;
 	bool             bMultiDrawIndirect           = false;
 	bool             bDrawIndirectCount           = false;
 	bool             bShaderBufferInt64Atomics    = false;
@@ -69,6 +71,7 @@ struct FVulkanDeviceSupport
 	bool             bKhrTimelineSemaphore        = false;
 	bool             bLazilyAllocatedMemory       = false;
 	bool             bPreferTileBasedRendering    = false;
+	std::uint32_t    MaxIndirectDrawCount         = 1;
 	std::uint32_t    MaxColorAttachments          = 4;
 	std::uint32_t    SupportedSampleCountsMask    = 1u;
 	std::uint32_t    MaxPushConstantBytes         = 128;

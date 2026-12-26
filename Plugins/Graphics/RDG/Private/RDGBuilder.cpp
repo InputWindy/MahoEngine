@@ -1813,6 +1813,11 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 						}
 
 						CommandList->End();
+						if (!CommandList->IsExecutable())
+						{
+							StatePtr->bRecordFailed.store(true, std::memory_order_release);
+							return;
+						}
 						*OutSlot = CommandList->GetHandle();
 					} };
 			});
@@ -1857,7 +1862,7 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 				if (StatePtr->bRecordFailed.load(std::memory_order_acquire))
 				{
 					MAHO_LOG_ERROR("RDG",
-						"aborting SubmitGraphBatches on slot {}: a pass failed to acquire a command list",
+						"aborting SubmitGraphBatches on slot {}: command list acquisition or recording failed",
 						Slot);
 					if (SubmitSucceededFlag != nullptr)
 					{

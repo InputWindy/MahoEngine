@@ -134,7 +134,6 @@ public:
 	{
 		return Context.Capabilities();
 	}
-	[[nodiscard]] FRHINativeVulkanHandles GetNativeVulkanHandles() const noexcept override;
 	[[nodiscard]] std::uint64_t GetValidationErrorCount() const noexcept override
 	{
 		return Context.ValidationErrorCount();
@@ -2795,7 +2794,7 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 		{
 			VkCommandBuffer Cmd = VK_NULL_HANDLE;
 			const bool bOk = (Batch.Queue == ERHIQueueType::AsyncCompute)
-				? CommandLists.ResolveAsync(Handle, Cmd)
+				? CommandLists.ResolveAsync(Handle, Cmd, Slot)
 				: CommandLists.Resolve(Handle, Slot, Cmd);
 			if (!bOk || Cmd == VK_NULL_HANDLE)
 			{
@@ -3162,18 +3161,6 @@ FRHIExtent2D FVulkanRHIModule::GetSwapchainExtent() const noexcept
 ERHISurfaceTransform FVulkanRHIModule::GetSwapchainTransform() const noexcept
 {
 	return static_cast<ERHISurfaceTransform>(CachedSwapchainTransform.load(std::memory_order_acquire));
-}
-
-FRHINativeVulkanHandles FVulkanRHIModule::GetNativeVulkanHandles() const noexcept
-{
-	FRHINativeVulkanHandles Handles{};
-	Handles.Instance                 = static_cast<void*>(Context.GetInstance());
-	Handles.PhysicalDevice           = static_cast<void*>(Context.GetPhysicalDevice());
-	Handles.Device                   = static_cast<void*>(Context.GetDevice());
-	Handles.GraphicsQueue            = static_cast<void*>(Context.GetGraphicsQueue());
-	Handles.GraphicsQueueFamilyIndex = Context.GetGraphicsFamily();
-	Handles.ApiVersion               = Context.GetApiVersion();
-	return Handles;
 }
 
 } // namespace

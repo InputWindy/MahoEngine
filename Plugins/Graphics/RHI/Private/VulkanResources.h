@@ -41,7 +41,7 @@ namespace Maho::RHI
 
 class FVulkanContext;
 
-/// @brief Hard ceiling for one texture's mip chain (`CreateTexture` clamps to it).
+/// @brief Hard ceiling for one texture's mip chain (`CreateTexture` rejects larger requests).
 ///
 /// A fixed ceiling is what lets the per-mip storage views live in a value type: the array is part of the
 /// texture entry instead of a heap allocation, so a `GetTexture` copy stays a plain memcpy of PODs plus

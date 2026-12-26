@@ -244,8 +244,10 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 	VkPhysicalDeviceProperties Properties{};
 	vkGetPhysicalDeviceProperties(Physical, &Properties);
 	Support.ApiVersion            = Properties.apiVersion;
+	Support.Limits                = Properties.limits;
 	Support.MaxPushConstantBytes  = Properties.limits.maxPushConstantsSize;
 	Support.MaxTextureDimension2D = Properties.limits.maxImageDimension2D;
+	Support.MaxIndirectDrawCount  = Properties.limits.maxDrawIndirectCount;
 	Support.MaxColorAttachments   = (std::min)(Properties.limits.maxColorAttachments, KMaxColorAttachments);
 	const VkSampleCountFlags CombinedSamples =
 		Properties.limits.framebufferColorSampleCounts & Properties.limits.framebufferDepthSampleCounts;
@@ -261,8 +263,8 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 		&& Properties.limits.maxSamplerAnisotropy > 1.0f;
 	Support.MaxSamplerAnisotropy         = (std::max)(1.0f, Properties.limits.maxSamplerAnisotropy);
 	Support.bExtendedStorageImageFormats = CoreFeatures.shaderStorageImageExtendedFormats == VK_TRUE;
-	Support.bMultiDrawIndirect           = CoreFeatures.multiDrawIndirect == VK_TRUE
-		&& CoreFeatures.drawIndirectFirstInstance == VK_TRUE;
+	Support.bMultiDrawIndirect           = CoreFeatures.multiDrawIndirect == VK_TRUE;
+	Support.bDrawIndirectFirstInstance   = CoreFeatures.drawIndirectFirstInstance == VK_TRUE;
 	Support.bTextureCompressionBC        = CoreFeatures.textureCompressionBC == VK_TRUE;
 	Support.bTextureCompressionETC2      = CoreFeatures.textureCompressionETC2 == VK_TRUE;
 	Support.bTextureCompressionASTC      = CoreFeatures.textureCompressionASTC_LDR == VK_TRUE;
@@ -968,11 +970,8 @@ bool FVulkanContext::CreateLogicalDevice(const FVulkanCapabilityMask& Mask)
 	CoreFeatures.depthClamp               = HardwareSupport.bDepthClamp ? VK_TRUE : VK_FALSE;
 	CoreFeatures.fillModeNonSolid         = HardwareSupport.bFillModeNonSolid ? VK_TRUE : VK_FALSE;
 	CoreFeatures.independentBlend         = HardwareSupport.bIndependentBlend ? VK_TRUE : VK_FALSE;
-	if (HardwareSupport.bMultiDrawIndirect)
-	{
-		CoreFeatures.multiDrawIndirect         = VK_TRUE;
-		CoreFeatures.drawIndirectFirstInstance = VK_TRUE;
-	}
+	CoreFeatures.multiDrawIndirect         = HardwareSupport.bMultiDrawIndirect ? VK_TRUE : VK_FALSE;
+	CoreFeatures.drawIndirectFirstInstance = HardwareSupport.bDrawIndirectFirstInstance ? VK_TRUE : VK_FALSE;
 
 	VkDeviceCreateInfo CreateInfo{};
 	CreateInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1133,14 +1132,18 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 {
 	Caps                                = FRHICapabilities{};
 	Caps.ApiVersion                     = ApiVersion;
-	Caps.bDynamicRendering              = DynFns.bUseDynamicRendering;
-	Caps.bUsingRenderPassFallback       = !DynFns.bUseDynamicRendering;
-	Caps.bSynchronization2              = DynFns.bUseSync2;
+	Caps.bNativeRenderingScopes         = DynFns.bUseDynamicRendering;
+	Caps.ShaderFormat                   = ERHIShaderFormat::SpirV;
+	Caps.bSamplerAnisotropy             = HardwareSupport.bSamplerAnisotropy;
+	Caps.MaxIndirectDrawCount           = HardwareSupport.MaxIndirectDrawCount;
+	Caps.bFineGrainedBarriers           = DynFns.bUseSync2;
 	Caps.bBindless                      = !Mask.bDisableBindless && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBindless;
 	Caps.bBufferDeviceAddress           = !Mask.bDisableBufferDeviceAddress && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBufferDeviceAddress;
-	Caps.bRayTracing                    = HardwareSupport.bRayTracing;
-	Caps.bMeshShaders                   = HardwareSupport.bMeshShaders;
+	// Enumeration alone does not enable these extensions or expose their commands.
+	Caps.bRayTracing                    = false;
+	Caps.bMeshShaders                   = false;
 	Caps.bExtendedStorageImageFormats   = HardwareSupport.bExtendedStorageImageFormats;
+	Caps.bDrawIndirectFirstInstance     = HardwareSupport.bDrawIndirectFirstInstance;
 	Caps.bMultiDrawIndirect             = HardwareSupport.bMultiDrawIndirect;
 	Caps.bDrawIndirectCount             = !Mask.bDisableDrawIndirectCount && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bDrawIndirectCount;
 	Caps.bShaderBufferInt64Atomics      = ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bShaderBufferInt64Atomics;
@@ -1159,7 +1162,7 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 	Caps.MaxPushConstantBytes           = HardwareSupport.MaxPushConstantBytes;
 	Caps.MaxTextureDimension2D          = HardwareSupport.MaxTextureDimension2D;
 	Caps.bSupportsLazilyAllocatedMemory = HardwareSupport.bLazilyAllocatedMemory;
-	Caps.bSupportsDirectSwapchainRender = true;
+	Caps.bSupportsDirectSwapchainRender = bWsiEnabled;
 	Caps.bPreferTileBasedRendering      = HardwareSupport.bPreferTileBasedRendering;
 }
 
@@ -1278,8 +1281,8 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 		"lazilyAllocated={} tbdrHint={} dedicatedAsyncCompute={}",
 		AdapterName,
 		VK_API_VERSION_MAJOR(ApiVersion), VK_API_VERSION_MINOR(ApiVersion),
-		bWsiEnabled, Caps.bDynamicRendering, Caps.bUsingRenderPassFallback,
-		Caps.bSynchronization2, Caps.bTimelineSemaphore, Caps.bBindless,
+		bWsiEnabled, Caps.bNativeRenderingScopes, !Caps.bNativeRenderingScopes,
+		Caps.bFineGrainedBarriers, Caps.bTimelineSemaphore, Caps.bBindless,
 		Caps.bBufferDeviceAddress, Caps.bRayTracing, Caps.bMeshShaders, bValidationEnabled,
 		Caps.bSupportsLazilyAllocatedMemory, Caps.bPreferTileBasedRendering,
 		Caps.bHasDedicatedAsyncComputeQueue);

@@ -3,10 +3,10 @@
 /// @file
 /// @brief Header-only deferred-destroy queue (`FRHIDeferredDestroyQueue`): the ONE sanctioned way to
 ///        release a GPU handle whose last use may still be in flight.
-/// @note This header is pure mechanism: zero `vulkan.h`, zero `Windows.h`, zero third-party type, and
+/// @note This header is pure mechanism: no backend SDK types, and
 ///       zero link dependency on `RHI.dll` (it only names the `IRHI` interface plus its value handles).
 ///       A plugin that includes it therefore never gains an import entry in its PE table.
-/// @note Why it exists: `IRHI::DestroyBuffer` / `DestroyTexture` / `DestroyPipeline` free the `Vk*` object
+/// @note Why it exists: `IRHI::DestroyBuffer` / `DestroyTexture` / `DestroyPipeline` free the backend object
 ///       at the next ring boundary, which is only safe once the submission that REFERENCED it has
 ///       actually finished on the GPU. "The host promised to wait the fence" is exactly the implicit
 ///       contract Wave 0 W0-1 removes -- a submitter stores `IRHI::GetCurrentFrameEpoch()` and the queue

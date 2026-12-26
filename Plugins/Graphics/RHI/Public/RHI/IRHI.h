@@ -5,9 +5,8 @@
 ///        bitmasks, dynamic-rendering attachment descriptions, per-pass parallel command recording,
 ///        explicit frame epochs, persistent pipeline cache, async compute, and `HAL::FWindowSurface`
 ///        presentation lifecycle integration.
-/// @note This header contains ZERO `vulkan/vulkan.h`, zero `Windows.h`, zero VMA, and zero third-party
-///       types. Every GPU resource crossing a module boundary is an 8-byte `{Index, Generation}` value
-///       handle.
+/// @note SDK and native device handles stay private to the backend. Public resources use
+///       eight-byte index + generation handles.
 #pragma once
 
 #include <Core/HAL/Window.h>
@@ -61,7 +60,7 @@ static_assert(sizeof(FRHIBufferHandle) == 8 && sizeof(FRHITextureHandle) == 8
 static_assert(std::is_trivially_copyable_v<FRHIBufferHandle> && std::is_trivially_copyable_v<FRHITextureHandle>
 	&& std::is_trivially_copyable_v<FRHIComputePipelineHandle>);
 
-// ── Hardware capabilities and native interop ────────────────────────────────────────────────
+// ── Effective device capabilities ────────────────────────────────────────────────
 
 /// @brief Swapchain presentation pre-transform hint (relevant on mobile portrait/landscape rotation).
 enum class ERHISurfaceTransform : std::uint8_t
@@ -72,24 +71,70 @@ enum class ERHISurfaceTransform : std::uint8_t
 	Rotate270 = 3,
 };
 
-/// @brief Effective device capabilities, resolved once at `IRHI::Initialize`.
-///
-/// RHI reports orthogonal hardware facts and backend execution paths rather than a single 1D tier
-/// ladder. Upper-layer renderers and material cookers query exact capabilities (and/or mask them
-/// via RHI CVars for target-device simulation).
+/// @brief Binary shader language, independent of the compiler used to produce it.
+/// The backend reports its accepted format. A named format alone does not imply device support.
+enum class ERHIShaderFormat : std::uint8_t
+{
+	Unknown,
+	SpirV,
+	Dxil,
+	MetalLibrary,
+};
+
+/// @brief Non-owning binary view. Keep the backing storage live and immutable until
+/// Create*Pipeline returns. Pipelines use the entry point "main" for each supplied stage.
+/// Omit an optional stage with {}. Present stages require nonempty backend-compatible code.
+/// SpirV uses aligned 32-bit words. The caller owns validation of the executable shader program.
+struct FRHIShaderBytecode
+{
+	ERHIShaderFormat           Format = ERHIShaderFormat::Unknown;
+	std::span<const std::byte> Bytes{};
+
+	[[nodiscard]] static FRHIShaderBytecode FromSpirV(std::span<const std::uint32_t> Words) noexcept
+	{
+		return { ERHIShaderFormat::SpirV, std::as_bytes(Words) };
+	}
+
+	[[nodiscard]] bool HasValidStorage() const noexcept
+	{
+		if (Bytes.empty()) return false;
+		switch (Format)
+		{
+		case ERHIShaderFormat::SpirV:
+			return Bytes.size() % sizeof(std::uint32_t) == 0
+				&& reinterpret_cast<std::uintptr_t>(Bytes.data()) % alignof(std::uint32_t) == 0;
+		case ERHIShaderFormat::Dxil:
+		case ERHIShaderFormat::MetalLibrary:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	[[nodiscard]] constexpr bool IsOmitted() const noexcept
+	{
+		return Format == ERHIShaderFormat::Unknown && Bytes.empty();
+	}
+};
+
+/// @brief Effective capabilities after initialization. Only features usable by the application
+/// are reported. Backend revision and execution paths are diagnostic, not feature-level gates.
 struct FRHICapabilities
 {
-	std::uint32_t    ApiVersion                    = 0;     ///< Effective Vulkan API version (VK_MAKE_API_VERSION)
-	bool             bDynamicRendering             = false; ///< True when Core 1.3 or KHR dynamic rendering is active
-	bool             bUsingRenderPassFallback      = false; ///< True when RHI transparently maps BeginRendering to cached VkRenderPass
-	bool             bSynchronization2             = false; ///< True when Core 1.3 or KHR synchronization2 is active
+	ERHIShaderFormat ShaderFormat                  = ERHIShaderFormat::Unknown;
+	std::uint32_t    ApiVersion                    = 0;     ///< Opaque backend revision for diagnostics only.
+	bool             bNativeRenderingScopes        = false; ///< Attachment lists executed without a cached render pass.
+	bool             bFineGrainedBarriers          = false; ///< Per-barrier source/destination stages.
+	bool             bSamplerAnisotropy            = false; ///< Required by both Aniso samplers.
+	std::uint32_t    MaxIndirectDrawCount          = 1;
 	bool             bBindless                     = false;
 	bool             bBufferDeviceAddress          = false;
 	bool             bRayTracing                   = false;
 	bool             bMeshShaders                  = false;
 	bool             bExtendedStorageImageFormats  = false;
-	bool             bMultiDrawIndirect            = false;
-	bool             bDrawIndirectCount            = false;
+	bool             bDrawIndirectFirstInstance   = false; ///< Otherwise GPU indirect arguments require FirstInstance = 0.
+	bool             bMultiDrawIndirect            = false; ///< Required for indirect batches with more than one draw.
+	bool             bDrawIndirectCount            = false; ///< Draw count may come from a GPU buffer.
 	std::uint32_t    MaxBindlessTextures           = 0;
 	std::uint32_t    MaxPushConstantBytes          = 128;
 	std::uint32_t    MaxTextureDimension2D         = 4096;
@@ -100,13 +145,13 @@ struct FRHICapabilities
 	bool             bTextureCompressionASTC       = false;
 	bool             bDepthClamp                   = false;
 	bool             bFillModeNonSolid             = false;
-	bool             bIndependentBlend             = false;
+	bool             bIndependentBlend             = false; ///< Required when MRT attachments use different blend modes.
 	std::uint32_t    MaxColorAttachments           = 4;
 	std::uint32_t    SupportedSampleCountsMask     = 1u; ///< Bitmask of supported sample counts (1, 2, 4, 8)
 	bool             bHasDedicatedAsyncComputeQueue = false;
 	bool             bTimelineSemaphore            = false;
 	bool             bSupportsLazilyAllocatedMemory = false; ///< True when LAZILY_ALLOCATED memory exists (mobile TBDR on-chip transient)
-	bool             bSupportsDirectSwapchainRender = true;  ///< True when swapchain images can be acquired and rendered directly
+	bool             bSupportsDirectSwapchainRender = false; ///< Device path enabled. Actual acquisition can still fail.
 	bool             bPreferTileBasedRendering      = false; ///< Heuristic hint (mobile TBDR / Apple / ARM / Qualcomm / PowerVR)
 };
 
@@ -115,17 +160,6 @@ inline constexpr std::uint32_t KInvalidBindlessIndex = 0xFFFFFFFFu;
 
 /// @brief Size of the global Set 1 Bindless sampled-texture table on HighEnd devices.
 inline constexpr std::uint32_t KMaxBindlessTextures = 4096;
-
-/// @brief Opaque native handles for out-of-tree interop plugins. `void*` keeps backend SDK headers private.
-struct FRHINativeVulkanHandles
-{
-	void*         Instance                 = nullptr;
-	void*         PhysicalDevice           = nullptr;
-	void*         Device                   = nullptr;
-	void*         GraphicsQueue            = nullptr;
-	std::uint32_t GraphicsQueueFamilyIndex = 0;
-	std::uint32_t ApiVersion               = 0;
-};
 
 /// @brief Device initialization parameters passed to `IRHI::Initialize`.
 struct FRHIInitDesc
@@ -229,8 +263,7 @@ enum class ERHITextureUsage : std::uint32_t
 	TransferSrc            = 1u << 3,
 	TransferDst            = 1u << 4,
 	Storage                = 1u << 5,
-	/// @brief On-chip transient attachment hint (Vulkan `TRANSIENT_ATTACHMENT` + `LAZILY_ALLOCATED`
-	///        memory when available on TBDR GPUs; silently falls back to device-local elsewhere).
+	/// @brief Attachment with no contents retained outside rendering. On-chip placement is a hint.
 	///        Valid only when paired with `ColorAttachment` or `DepthStencilAttachment` and no other
 	///        non-attachment usage (`Sampled`/`Storage`/`Transfer*`).
 	Transient              = 1u << 6,
@@ -480,10 +513,12 @@ inline constexpr std::uint32_t KSet0BindingCount =
 inline constexpr std::uint32_t KStorageBufferExtensionBindingBase =
 	KStorageBufferBindingBase + 4;
 
+/// Creating a pipeline rejects incompatible stages, binding counts exceeding the public
+/// limits, and unavailable features. Callers select an alternative using GetCapabilities().
 struct FRHIGraphicsPipelineDesc
 {
-	std::span<const std::uint32_t>       VertexSpirv;
-	std::span<const std::uint32_t>       FragmentSpirv;
+	FRHIShaderBytecode                   VertexShader{};
+	FRHIShaderBytecode                   FragmentShader{};
 	std::span<const FRHIVertexBinding>   VertexBindings;
 	std::span<const FRHIVertexAttribute> VertexAttributes;
 	/// @brief Legacy single-target color format. Ignored when `ColorAttachmentCount > 0`.
@@ -523,7 +558,7 @@ struct FRHIGraphicsPipelineDesc
 
 struct FRHIComputePipelineDesc
 {
-	std::span<const std::uint32_t> ComputeSpirv;
+	FRHIShaderBytecode             ComputeShader{};
 	std::uint32_t                  PushConstantBytes          = 0;
 	std::uint32_t                  UniformBindingCount        = 0; // binding 0 .. 3
 	std::uint32_t                  SampledTextureBindingCount = 0; // binding 4 .. 11
@@ -550,7 +585,7 @@ struct FRHIDispatchIndirectCommand
 };
 
 static_assert(sizeof(FRHIDrawIndexedIndirectCommand) == 20 && sizeof(FRHIDispatchIndirectCommand) == 12,
-	"Indirect command structs must match Vulkan ABI verbatim");
+	"Indirect command structs must retain the documented packed layout");
 
 // ── Dynamic rendering attachments ───────────────────────────────────────────────────────────
 
@@ -601,10 +636,23 @@ struct FRHIRenderingInfo
 
 // ── Per-pass parallel command recording ─────────────────────────────────────────────────────
 
+enum class ERHIRecordingError : std::uint8_t
+{
+	None,
+	InvalidState,
+	InvalidArgument,
+	Unsupported,
+	BackendFailure,
+};
+
+/// @brief One acquisition, one Begin/End recording. First failure is sticky until the next
+/// acquisition. An unfinished or failed list invalidates the entire submission.
 class IRHICommandList
 {
 public:
 	virtual ~IRHICommandList() = default;
+	[[nodiscard]] virtual ERHIRecordingError GetRecordingError() const noexcept = 0;
+	[[nodiscard]] virtual bool IsExecutable() const noexcept = 0;
 
 	[[nodiscard]] virtual FRHICommandListHandle GetHandle() const noexcept = 0;
 
@@ -621,6 +669,8 @@ public:
 	virtual void SetScissor(std::int32_t X, std::int32_t Y, std::uint32_t Width, std::uint32_t Height) = 0;
 	virtual void SetStencilReference(std::uint32_t Reference) = 0;
 
+	/// Binding a pipeline resets its descriptor bindings. Set the descriptors used by the shader
+	/// after binding the pipeline and within the counts declared by its layout.
 	virtual void BindPipeline(FRHIPipelineHandle Pipeline) = 0;
 	virtual void BindVertexBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer, std::uint64_t Offset = 0) = 0;
 	virtual void BindIndexBuffer(FRHIBufferHandle Buffer, std::uint64_t Offset = 0, bool bIndex32 = true) = 0;
@@ -771,7 +821,7 @@ struct FRHIMemoryRequirements
 	std::uint32_t MemoryTypeBits = 0;
 };
 
-/// @brief Opaque handle to a transient aliasing memory heap managed by VMA/RHI (`Generation == 0` invalid).
+/// @brief Opaque handle to a transient aliasing memory heap managed by the backend (`Generation == 0` invalid).
 struct FRHIAliasingHeapTag {};
 using FRHIAliasingHeapHandle = TRHIHandle<FRHIAliasingHeapTag>;
 
@@ -913,7 +963,6 @@ public:
 	[[nodiscard]] virtual FRHIExtent2D            GetSwapchainExtent() const noexcept = 0;
 	[[nodiscard]] virtual ERHISurfaceTransform    GetSwapchainTransform() const noexcept = 0;
 	[[nodiscard]] virtual const FRHICapabilities& GetCapabilities() const noexcept = 0;
-	[[nodiscard]] virtual FRHINativeVulkanHandles GetNativeVulkanHandles() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t           GetValidationErrorCount() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t           GetValidationWarningCount() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t           GetBlockingUploadCount() const noexcept = 0;
@@ -953,13 +1002,9 @@ public:
 	virtual IRHICommandList* AcquireAsyncComputeCommandList(std::size_t Slot) = 0;
 	/// @brief Lock-free per-(Slot, ParallelWorkerSlot) async-compute command list acquisition for
 	///        parallel RDG command recording. Each `(Slot, Worker)` owns an isolated compute-family
-	///        `VkCommandPool` reset safely in `BeginFrameSlot(Slot)`.
+	///        command pool reset safely in `BeginFrameSlot(Slot)`.
 	virtual IRHICommandList* AcquireAsyncComputeCommandListForWorker(std::size_t Slot,
-		std::size_t ParallelWorkerSlot)
-	{
-		(void)ParallelWorkerSlot;
-		return AcquireAsyncComputeCommandList(Slot);
-	}
+		std::size_t ParallelWorkerSlot) = 0;
 
 	/// @brief Multi-queue frame submission with timeline-semaphore cross-queue synchronization.
 	///        Executes Graphics and AsyncCompute batches concurrently where dependencies allow,
@@ -967,7 +1012,7 @@ public:
 	virtual bool             SubmitGraphBatches(std::size_t Slot,
 		std::span<const FRHISubmitBatch> Batches, FRHITextureHandle PresentSrcTexture) = 0;
 
-	// ── Intra-frame transient aliasing heaps (VMA-backed placed resources) ─────────────────
+	// ── Intra-frame transient aliasing heaps (placed resources) ─────────────────
 
 	[[nodiscard]] virtual FRHIMemoryRequirements GetTextureMemoryRequirements(
 		const FRHITextureDesc& Desc) = 0;
