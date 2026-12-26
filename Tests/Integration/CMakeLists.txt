@@ -1,3 +1,5 @@
+include(AITests.cmake)
+
 add_library(MahoTestContracts INTERFACE)
 target_include_directories(MahoTestContracts INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 maho_add_plugin(NAME TestProvider MODULE Provider DEFAULT SOURCES Provider.cpp
