@@ -304,6 +304,14 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     add_test(NAME Integration.Audio COMMAND MahoAudioTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAudioTests>")
     set_tests_properties(Integration.Audio PROPERTIES TIMEOUT 45)
 
+    # Core host exercise with controlled Async admission, rollback and outstanding leases.
+    add_executable(MahoAudioStopTests AudioStopTests.cpp)
+    maho_configure_target(MahoAudioStopTests)
+    target_link_libraries(MahoAudioStopTests PRIVATE Maho::Runtime Maho::Audio)
+    maho_link_plugins(MahoAudioStopTests Audio)
+    add_test(NAME Integration.AudioStop COMMAND MahoAudioStopTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAudioStopTests>")
+    set_tests_properties(Integration.AudioStop PROPERTIES TIMEOUT 45)
+
     # Graphics UIRenderFeature integration test (IUIFeatureService + IRenderFeature + MSDF atlas + hit-test + GPU pixel readback).
     add_executable(MahoUIRenderFeatureTests UIRenderFeatureTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
     maho_configure_target(MahoUIRenderFeatureTests)

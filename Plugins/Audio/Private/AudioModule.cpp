@@ -8,13 +8,13 @@
 ///   - Built-in multi-bus software mixer (`Master`, `BGM`, `Voice`, `SFX`, `UI`) handles linear
 ///     resampling, volume/pitch/pan, 2D spatial attenuation, priority-based voice stealing, and
 ///     deterministic headless rendering (`MixFrames`).
-///   - Strict teardown: `Shutdown()` and `RequestStop()` close new mutations and uninitialize the
-///     `ma_device` synchronously before returning `Ready`, guaranteeing zero in-flight audio
-///     callbacks can touch module state after stop.
+///   - A live device always has a retirement task admitted on its Runtime server before it
+///     opens. Stop only seals admission and wakes the task. Poll never takes a device or mixer lock.
 #include <Asset/AssetFormat.h>
 #include <Audio/IAudio.h>
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
+#include <Runtime/Async/ThreadedServer.h>
 
 #if defined(_MSC_VER)
 #   pragma warning(push, 0)
@@ -130,18 +130,34 @@ public:
 
     void MarkStopping() noexcept
     {
-        bStopping.store(true, std::memory_order_release);
-        Shutdown();
+        if (!bStopping.exchange(true)) { bStopping.notify_one(); }
+    }
+
+    [[nodiscard]] bool IsDrained() const noexcept
+    {
+        // The opener announces itself before checking the stop flag. Once
+        // stopped, no later opener can post a task after this observes idle.
+        return !bOpening.load() && Retirement.IsIdle();
     }
 
     bool Initialize(const Maho::FAudioDeviceDesc& Desc) override
     {
-        if (bStopping.load(std::memory_order_acquire))
+        if (bStopping.load()) { return false; }
+        std::lock_guard DeviceLock(DeviceMutex);
+        bOpening.store(true);
+        struct FEndOpen
+        {
+            std::atomic<bool>& Opening;
+            ~FEndOpen() { Opening.store(false); }
+        } EndOpen{bOpening};
+        if (bStopping.load()) { return false; }
+
+        CloseDevice();
+        const bool UseDevice = !Desc.bHeadless && ArmRetirement();
+        if (bStopping.load() || (!UseDevice && !Desc.bHeadless && !Desc.bAllowNullFallback))
         {
             return false;
         }
-
-        Shutdown();
 
         const std::uint32_t OutRate     = (Desc.SampleRate >= 8000u && Desc.SampleRate <= 192000u) ? Desc.SampleRate : 48000u;
         const std::uint16_t OutChannels = (Desc.Channels == 1u || Desc.Channels == 2u) ? Desc.Channels : 2u;
@@ -152,9 +168,9 @@ public:
             SampleRate        = OutRate;
             Channels          = OutChannels;
             MaxVoices         = MaxV;
-            bHeadless         = Desc.bHeadless;
+            bHeadless         = !UseDevice;
             bDeviceActive     = false;
-            BackendName       = "Null";
+            BackendName       = Desc.bHeadless ? "Null" : "NullFallback";
             TotalMixedFrames  = 0u;
             VoicesPlayedTotal = 0u;
             VoicesStolenTotal = 0u;
@@ -166,13 +182,9 @@ public:
             Clips.clear();
             Voices.clear();
             Voices.resize(MaxVoices);
-            for (FAudioVoiceRecord& V : Voices)
-            {
-                V.Generation = 1u;
-            }
         }
 
-        if (!Desc.bHeadless)
+        if (UseDevice && !bStopping.load())
         {
             ma_device_config Config = ma_device_config_init(ma_device_type_playback);
             Config.playback.format   = ma_format_f32;
@@ -185,6 +197,7 @@ public:
             if (InitRes == MA_SUCCESS)
             {
                 bHasMaDevice = true;
+                if (bStopping.load()) { return false; } // Retirement owns the initialized device.
                 const ma_result StartRes = ma_device_start(&Device);
                 if (StartRes == MA_SUCCESS)
                 {
@@ -227,12 +240,46 @@ public:
         }
 
         bInitialized.store(true, std::memory_order_release);
-        return true;
+        return !bStopping.load();
     }
 
     void Shutdown() noexcept override
     {
-        // Stop OS device callback FIRST before acquiring Mutex to avoid callback deadlock.
+        if (bStopping.load()) { return; }
+        std::lock_guard DeviceLock(DeviceMutex);
+        if (!bStopping.load()) { CloseDevice(); }
+    }
+
+private:
+    // Called only under DeviceMutex. No device or callback may exist unless
+    // this task is already admitted. Async may close posts immediately after
+    // RequestStop. A bare Core host can still use the synchronous null mixer.
+    bool ArmRetirement() noexcept
+    {
+        if (Retirement.IsRunning()) { return true; }
+        try
+        {
+            // ThreadedServer resolves the process runtime. A separate Core registry
+            // must never charge this module's work to an unrelated engine instance.
+            auto Local = Services->Acquire<Maho::IAsyncRuntime>();
+            if (!Local) { return false; }
+            auto Global = Maho::GetService<Maho::IAsyncRuntime>();
+            if (!Global || &*Local != &*Global || !Retirement.Initialize()) { return false; }
+            if (Retirement.TryPost([this]() noexcept {
+                bStopping.wait(false);
+                std::lock_guard DeviceLock(DeviceMutex);
+                CloseDevice();
+            })) { return true; }
+        }
+        catch (...) {} // Thread creation / task allocation failed before device open.
+        Retirement.Shutdown();
+        return false;
+    }
+
+    void CloseDevice() noexcept
+    {
+        bInitialized.store(false, std::memory_order_release);
+        // Never join an OS callback with the mixer locked.
         if (bHasMaDevice)
         {
             ma_device_stop(&Device);
@@ -240,7 +287,6 @@ public:
             bHasMaDevice = false;
         }
 
-        bInitialized.store(false, std::memory_order_release);
         std::lock_guard<std::mutex> Lock(Mutex);
         bDeviceActive = false;
         Clips.clear();
@@ -248,9 +294,10 @@ public:
         BackendName = "Uninitialized";
     }
 
+public:
     [[nodiscard]] bool IsInitialized() const noexcept override
     {
-        return bInitialized.load(std::memory_order_acquire);
+        return bInitialized.load(std::memory_order_acquire) && !bStopping.load();
     }
 
     [[nodiscard]] Maho::FAudioClipHandle CreateClipFromPcm16(
@@ -259,7 +306,7 @@ public:
         std::uint16_t InChannels,
         std::string_view DebugName) override
     {
-        if (!IsInitialized() || bStopping.load(std::memory_order_acquire)) { return Maho::KInvalidAudioClip; }
+        if (!IsInitialized()) { return Maho::KInvalidAudioClip; }
         if (InterleavedSamples.empty() || InSampleRate == 0u || (InChannels != 1u && InChannels != 2u))
         {
             return Maho::KInvalidAudioClip;
@@ -285,7 +332,7 @@ public:
         std::uint16_t InChannels,
         std::string_view DebugName) override
     {
-        if (!IsInitialized() || bStopping.load(std::memory_order_acquire)) { return Maho::KInvalidAudioClip; }
+        if (!IsInitialized()) { return Maho::KInvalidAudioClip; }
         if (InterleavedSamples.empty() || InSampleRate == 0u || (InChannels != 1u && InChannels != 2u))
         {
             return Maho::KInvalidAudioClip;
@@ -301,7 +348,7 @@ public:
 
     [[nodiscard]] Maho::FAudioClipHandle CreateClipFromAsset(const Maho::IAssetObject& Asset) override
     {
-        if (!IsInitialized() || bStopping.load(std::memory_order_acquire)) { return Maho::KInvalidAudioClip; }
+        if (!IsInitialized()) { return Maho::KInvalidAudioClip; }
         if (Asset.GetAssetType() != Maho::EAssetType::AudioClip)
         {
             return Maho::KInvalidAudioClip;
@@ -375,9 +422,9 @@ public:
 
     bool DestroyClip(Maho::FAudioClipHandle Clip) noexcept override
     {
-        if (!Clip.IsValid()) { return false; }
+        if (!IsInitialized() || !Clip.IsValid()) { return false; }
         std::lock_guard<std::mutex> Lock(Mutex);
-        if (Clip.Index >= Clips.size()) { return false; }
+        if (!IsInitialized() || Clip.Index >= Clips.size()) { return false; }
         FAudioClipRecord& Rec = Clips[Clip.Index];
         if (!Rec.bAlive || Rec.Generation != Clip.Generation) { return false; }
 
@@ -389,35 +436,33 @@ public:
                 V.bActive = false;
                 V.bPaused = false;
                 V.Clip    = Maho::KInvalidAudioClip;
-                if (++V.Generation == 0u) { V.Generation = 1u; }
             }
         }
 
         Rec.bAlive = false;
         Rec.Samples.clear();
         Rec.DebugName.clear();
-        if (++Rec.Generation == 0u) { Rec.Generation = 1u; }
         return true;
     }
 
     [[nodiscard]] bool IsClipValid(Maho::FAudioClipHandle Clip) const noexcept override
     {
-        if (!Clip.IsValid()) { return false; }
+        if (!IsInitialized() || !Clip.IsValid()) { return false; }
         std::lock_guard<std::mutex> Lock(Mutex);
-        if (Clip.Index >= Clips.size()) { return false; }
+        if (!IsInitialized() || Clip.Index >= Clips.size()) { return false; }
         return Clips[Clip.Index].bAlive && Clips[Clip.Index].Generation == Clip.Generation;
     }
 
     [[nodiscard]] Maho::FAudioVoiceHandle Play(Maho::FAudioClipHandle Clip,
         const Maho::FAudioPlayParams& Params) override
     {
-        if (!IsInitialized() || bStopping.load(std::memory_order_acquire) || !Clip.IsValid())
+        if (!IsInitialized() || !Clip.IsValid())
         {
             return Maho::KInvalidAudioVoice;
         }
 
         std::lock_guard<std::mutex> Lock(Mutex);
-        if (Clip.Index >= Clips.size() || !Clips[Clip.Index].bAlive
+        if (!IsInitialized() || Clip.Index >= Clips.size() || !Clips[Clip.Index].bAlive
             || Clips[Clip.Index].Generation != Clip.Generation)
         {
             return Maho::KInvalidAudioVoice;
@@ -459,7 +504,8 @@ public:
         }
 
         FAudioVoiceRecord& V = Voices[SlotIndex];
-        if (++V.Generation == 0u) { V.Generation = 1u; }
+        if (++VoiceGeneration == 0u) { ++VoiceGeneration; }
+        V.Generation  = VoiceGeneration;
         V.bActive     = true;
         V.bPaused     = false;
         V.Clip        = Clip;
@@ -484,20 +530,20 @@ public:
 
     bool StopVoice(Maho::FAudioVoiceHandle Voice) noexcept override
     {
-        if (!Voice.IsValid()) { return false; }
+        if (!IsInitialized() || !Voice.IsValid()) { return false; }
         std::lock_guard<std::mutex> Lock(Mutex);
         FAudioVoiceRecord* V = FindActiveVoiceLocked(Voice);
         if (V == nullptr) { return false; }
         V->bActive = false;
         V->bPaused = false;
         V->Clip    = Maho::KInvalidAudioClip;
-        if (++V->Generation == 0u) { V->Generation = 1u; }
         return true;
     }
 
     void StopBus(Maho::EAudioBus Bus) noexcept override
     {
         std::lock_guard<std::mutex> Lock(Mutex);
+        if (bStopping.load()) { return; }
         for (FAudioVoiceRecord& V : Voices)
         {
             if (V.bActive && (Bus == Maho::EAudioBus::Master || V.Bus == Bus))
@@ -505,7 +551,6 @@ public:
                 V.bActive = false;
                 V.bPaused = false;
                 V.Clip    = Maho::KInvalidAudioClip;
-                if (++V.Generation == 0u) { V.Generation = 1u; }
             }
         }
     }
@@ -563,9 +608,9 @@ public:
 
     [[nodiscard]] bool IsVoicePlaying(Maho::FAudioVoiceHandle Voice) const noexcept override
     {
-        if (!Voice.IsValid()) { return false; }
+        if (!IsInitialized() || !Voice.IsValid()) { return false; }
         std::lock_guard<std::mutex> Lock(Mutex);
-        if (Voice.Index >= Voices.size()) { return false; }
+        if (!IsInitialized() || Voice.Index >= Voices.size()) { return false; }
         const FAudioVoiceRecord& V = Voices[Voice.Index];
         return V.bActive && !V.bPaused && V.Generation == Voice.Generation;
     }
@@ -573,6 +618,7 @@ public:
     void SetBusVolume(Maho::EAudioBus Bus, float Volume) noexcept override
     {
         std::lock_guard<std::mutex> Lock(Mutex);
+        if (bStopping.load()) { return; }
         BusVolumes[ToBusIndex(Bus)] = ClampFinite(Volume, 0.0f, 4.0f, 1.0f);
     }
 
@@ -585,6 +631,7 @@ public:
     void SetBusMuted(Maho::EAudioBus Bus, bool bMuted) noexcept override
     {
         std::lock_guard<std::mutex> Lock(Mutex);
+        if (bStopping.load()) { return; }
         BusMuted[ToBusIndex(Bus)] = bMuted;
     }
 
@@ -597,6 +644,7 @@ public:
     void SetListener2D(const Maho::FAudioListener2D& InListener) noexcept override
     {
         std::lock_guard<std::mutex> Lock(Mutex);
+        if (bStopping.load()) { return; }
         if (std::isfinite(InListener.WorldX)) { Listener.WorldX = InListener.WorldX; }
         if (std::isfinite(InListener.WorldY)) { Listener.WorldY = InListener.WorldY; }
     }
@@ -613,7 +661,7 @@ public:
         if (!IsInitialized() || FrameCount == 0u) { return 0u; }
 
         std::lock_guard<std::mutex> Lock(Mutex);
-        if (Channels == 0u || OutInterleavedFloat.size() < static_cast<std::size_t>(FrameCount) * Channels)
+        if (!IsInitialized() || Channels == 0u || FrameCount > OutInterleavedFloat.size() / Channels)
         {
             return 0u;
         }
@@ -654,7 +702,10 @@ private:
         if (Self == nullptr || OutputPtr == nullptr || FrameCount == 0u) { return; }
 
         auto* Out = static_cast<float*>(OutputPtr);
+        // A callback in flight while the device opens/closes outputs silence.
+        if (!Self->IsInitialized()) { return; } // miniaudio pre-silences output
         std::lock_guard<std::mutex> Lock(Self->Mutex);
+        if (!Self->IsInitialized()) { return; }
         Self->MixFramesLocked(Out, static_cast<std::uint32_t>(FrameCount));
     }
 
@@ -664,7 +715,9 @@ private:
         const std::uint64_t Frames = static_cast<std::uint64_t>(Samples.size() / InChannels);
         if (Frames == 0u) { return Maho::KInvalidAudioClip; }
 
+        std::string Name(DebugName);
         std::lock_guard<std::mutex> Lock(Mutex);
+        if (!IsInitialized()) { return Maho::KInvalidAudioClip; }
         std::size_t Slot = Clips.size();
         for (std::size_t I = 0; I < Clips.size(); ++I)
         {
@@ -677,26 +730,23 @@ private:
         if (Slot == Clips.size())
         {
             Clips.emplace_back();
-            Clips.back().Generation = 1u;
-        }
-        else if (++Clips[Slot].Generation == 0u)
-        {
-            Clips[Slot].Generation = 1u;
         }
 
         FAudioClipRecord& Rec = Clips[Slot];
+        if (++ClipGeneration == 0u) { ++ClipGeneration; }
+        Rec.Generation = ClipGeneration;
         Rec.bAlive     = true;
         Rec.SampleRate = InSampleRate;
         Rec.Channels   = InChannels;
         Rec.FrameCount = Frames;
-        Rec.DebugName  = std::string(DebugName);
+        Rec.DebugName  = std::move(Name);
         Rec.Samples    = std::move(Samples);
         return Maho::FAudioClipHandle{ static_cast<std::uint32_t>(Slot), Rec.Generation };
     }
 
     [[nodiscard]] FAudioVoiceRecord* FindActiveVoiceLocked(Maho::FAudioVoiceHandle Handle) noexcept
     {
-        if (!Handle.IsValid() || Handle.Index >= Voices.size()) { return nullptr; }
+        if (!IsInitialized() || !Handle.IsValid() || Handle.Index >= Voices.size()) { return nullptr; }
         FAudioVoiceRecord& V = Voices[Handle.Index];
         if (!V.bActive || V.Generation != Handle.Generation) { return nullptr; }
         return &V;
@@ -765,7 +815,6 @@ private:
                     {
                         V.bActive = false;
                         V.Clip    = Maho::KInvalidAudioClip;
-                        if (++V.Generation == 0u) { V.Generation = 1u; }
                         break;
                     }
                 }
@@ -826,6 +875,11 @@ private:
     Maho::FServiceRegistry*             Services          = nullptr;
     std::atomic<bool>                   bInitialized{ false };
     std::atomic<bool>                   bStopping{ false };
+    std::atomic<bool>                   bOpening{ false };
+    std::mutex                          DeviceMutex; // never acquired from the module stop callbacks
+    // Generations outlive a device restart, even when the same slot is reused.
+    std::uint32_t                       ClipGeneration    = 0u;
+    std::uint32_t                       VoiceGeneration   = 0u;
 
     mutable std::mutex                  Mutex;
     std::uint32_t                       SampleRate        = 48000u;
@@ -833,7 +887,7 @@ private:
     std::uint32_t                       MaxVoices         = 64u;
     bool                                bHeadless         = true;
     bool                                bDeviceActive     = false;
-    std::string                         BackendName       = "Uninitialized";
+    std::string_view                    BackendName       = "Uninitialized";
     std::uint64_t                       TotalMixedFrames  = 0u;
     std::uint64_t                       VoicesPlayedTotal = 0u;
     std::uint64_t                       VoicesStolenTotal = 0u;
@@ -847,6 +901,7 @@ private:
 
     ma_device                           Device{};
     bool                                bHasMaDevice      = false;
+    Maho::FThreadedServer               Retirement{ "AudioRetire" };
 };
 
 class FAudioModule final : public Maho::IModule
@@ -872,11 +927,16 @@ public:
         }
     }
 
+    Maho::EModuleStopStatus PollStop(Maho::FModuleContext&) noexcept override
+    {
+        return !Service || Service->IsDrained()
+            ? Maho::EModuleStopStatus::Ready : Maho::EModuleStopStatus::Pending;
+    }
+
     void Shutdown(Maho::FModuleContext& Context) override
     {
         if (Service)
         {
-            Service->Shutdown();
             Context.Services.Unregister<Maho::IAudioService>(Service.get());
             Service.reset();
         }

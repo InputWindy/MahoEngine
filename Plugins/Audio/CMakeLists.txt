@@ -17,6 +17,7 @@ maho_add_plugin(
         Private/AudioModule.cpp
     PRIVATE_DEPS
         Maho::Audio
+        Maho::Runtime
         Maho::Log
         Maho::ThirdParty::MiniAudio
 )
