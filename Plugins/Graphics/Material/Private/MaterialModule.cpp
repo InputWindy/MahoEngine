@@ -2276,9 +2276,13 @@ private:
 
 		auto  TeardownRhi = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
 		IRHI* RhiPtr      = TeardownRhi ? &*TeardownRhi : nullptr;
+		if (RhiPtr && !RhiPtr->WaitIdle())
+		{
+			MAHO_LOG_ERROR("Material", "GPU drain failed, deferring remaining resources to device teardown");
+			RhiPtr = nullptr;
+		}
 		if (RhiPtr != nullptr)
 		{
-			RhiPtr->WaitIdle();
 			for (const FAsyncPsoBuildResult& P : OrphanedPsos)
 			{
 				if (P.bCompute)

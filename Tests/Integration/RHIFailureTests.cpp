@@ -18,9 +18,13 @@ class FRHIFailureTests final : public FEngineBase
     {
         // CTest sets this value once, before launching the process.
 #if defined(_MSC_VER)
-#pragma warning(suppress: 4996)
+#pragma warning(push)
+#pragma warning(disable: 4996)
 #endif
         const char* Mode = std::getenv("MAHO_TEST_RHI_FAILURE");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
         CHECK_GPU(Mode);
         const std::string_view Point(Mode);
         auto Device = GetRHI();

@@ -1809,7 +1809,7 @@ private:
 			return MakeErrorResponse(404, "Render target has no valid texture handle on requested slot");
 		}
 
-		Rhi->WaitIdle();
+		if (!Rhi->WaitIdle()) { return MakeErrorResponse(503, "GPU synchronization failed"); }
 		std::uint32_t W = 0u, H = 0u;
 		std::vector<std::byte> Pixels;
 		const ERHITextureState State = Query.GetParamBool("shaderRead", false)

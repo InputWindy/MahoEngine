@@ -1,0 +1,69 @@
+// Copyright (c) 2026 Maho Engine contributors.
+#include <MahoPlugins.h>
+#include <RHI/IRHI.h>
+#include <Runtime/Async/AsyncHost.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+
+namespace
+{
+using namespace Maho;
+using namespace std::chrono_literals;
+
+#define CHECK_RHI(X) do { if (!(X)) { std::fprintf(stderr, "RHI stop failed at %d: %s\n", \
+    __LINE__, #X); std::_Exit(EXIT_FAILURE); } } while (false)
+
+void StopWithRecordedCommands()
+{
+    auto Host = CreateAsyncHost(1, Plugins);
+    auto& Registry = GetServiceRegistry();
+    CHECK_RHI(Host && Registry.Register<IAsyncRuntime>(Host.get()));
+    FModuleManager Manager;
+    CHECK_RHI(Manager.SetQuiescenceFence([&](std::string_view Name) noexcept {
+        return Host->PollStop(Name);
+    }));
+    CHECK_RHI(Manager.InstallBatch(Plugins, std::filesystem::current_path()));
+    auto Rhi = GetRHI(Registry);
+    CHECK_RHI(Rhi && Rhi->Initialize({}));
+    CHECK_RHI(Rhi->BeginFrameSlot(0));
+    CHECK_RHI(Rhi->SubmitFrameAndPresent(0, {}, {}));
+    CHECK_RHI(Rhi->BeginFrameSlot(1));
+    auto* List = Rhi->AcquireCommandList(1, 0);
+    CHECK_RHI(List);
+    List->Begin();
+    const auto Handle = List->GetHandle();
+    CHECK_RHI(Handle.IsValid());
+
+    CHECK_RHI(Manager.BeginUninstall("RHI").IsPending());
+    CHECK_RHI(!GetRHI(Registry) && !Rhi->AcquireCommandList(1, 0));
+    CHECK_RHI(Manager.WaitFor(0ms).IsPending());
+    const auto Deadline = std::chrono::steady_clock::now() + 10s;
+    while (Manager.GetModuleState("RHI") == EModuleState::Stopping)
+    {
+        CHECK_RHI(Manager.Poll().IsPending() && std::chrono::steady_clock::now() < Deadline);
+    }
+    CHECK_RHI(Manager.GetModuleState("RHI") == EModuleState::Quiescent);
+    // The GPU is drained but this CPU recording is still protected by the original lease.
+    CHECK_RHI(Rhi->IsInitialized());
+    List->End();
+    CHECK_RHI(List->IsExecutable() && List->GetHandle() == Handle);
+    CHECK_RHI(!Rhi->SubmitFrameAndPresent(1, {&Handle, 1}, {}));
+    CHECK_RHI(!Rhi->GetValidationErrorCount());
+    Rhi.Reset();
+    CHECK_RHI(Manager.WaitFor(10s));
+    auto Status = Manager.BeginUninstallAll();
+    if (Status.IsPending()) { Status = Manager.WaitFor(10s); }
+    CHECK_RHI(Status && !Manager.InstalledCount());
+    CHECK_RHI(Registry.Unregister<IAsyncRuntime>(Host.get()) && !Registry.Count());
+}
+} // namespace
+
+int main()
+{
+    StopWithRecordedCommands();
+    StopWithRecordedCommands();
+    return EXIT_SUCCESS;
+}

@@ -145,11 +145,8 @@ bool FVulkanSwapchain::ChooseSurfaceFormat(VkFormat& OutFormat, VkColorSpaceKHR&
 		}
 	}
 
-	// No table entry is offered with the target color space: take what the surface reports first. The
-	// swapchain still works; only the present blit's implicit conversion differs from the ideal above.
-	OutFormat     = Formats[0].format;
-	OutColorSpace = Formats[0].colorSpace;
-	return true;
+	// Accept only formats represented by the public SDR contract.
+	return false;
 }
 
 bool FVulkanSwapchain::ChoosePresentMode(int VSync, VkPresentModeKHR& OutMode) const
@@ -188,7 +185,7 @@ bool FVulkanSwapchain::ChoosePresentMode(int VSync, VkPresentModeKHR& OutMode) c
 			return true;
 		}
 	}
-	return true;
+	return false;
 }
 
 bool FVulkanSwapchain::Recreate(std::uint32_t Width, std::uint32_t Height, int VSync)
@@ -247,14 +244,14 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	VkColorSpaceKHR NewColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 	if (!ChooseSurfaceFormat(NewFormat, NewColorSpace))
 	{
-		MAHO_LOG_ERROR("RHI.Swapchain", "surface reports no formats");
+		MAHO_LOG_ERROR("RHI.Swapchain", "surface does not expose a supported SDR format");
 		return false;
 	}
 
 	VkPresentModeKHR PresentMode = VK_PRESENT_MODE_FIFO_KHR;
 	if (!ChoosePresentMode(VSync, PresentMode))
 	{
-		MAHO_LOG_ERROR("RHI.Swapchain", "surface reports no present modes");
+		MAHO_LOG_ERROR("RHI.Swapchain", "requested presentation mode is unavailable");
 		return false;
 	}
 
@@ -298,6 +295,7 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	CreateInfo.imageArrayLayers = 1;
 	// COLOR_ATTACHMENT supports direct rendering into the swapchain (mobile TBDR / 2D);
 	// TRANSFER_DST is requested when supported so offscreen present-blit keeps working seamlessly.
+	if (!(Capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) { return false; }
 	CreateInfo.imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	if ((Capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0)
 	{
@@ -395,6 +393,10 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	ColorSpace   = NewColorSpace;
 	Extent       = NewExtent;
 	PreTransform = ReportedTransform;
+	VkFormatProperties Props{};
+	vkGetPhysicalDeviceFormatProperties(PhysicalDevice, NewFormat, &Props);
+	bBlitTarget = (CreateInfo.imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+		&& (Props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
 	ActiveVSync  = VSync;
 	bMinimized   = false;
 
@@ -438,6 +440,7 @@ void FVulkanSwapchain::DestroyObjects()
 	Extent       = VkExtent2D{ 0, 0 };
 	PreTransform = ERHISurfaceTransform::Identity;
 	ActiveVSync  = 1;
+	bBlitTarget  = false;
 	bMinimized   = false;
 }
 

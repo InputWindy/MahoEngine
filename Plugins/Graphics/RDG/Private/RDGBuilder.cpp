@@ -1772,6 +1772,7 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 						BufferBarriers = std::move(BufferBarriers),
 						ExecuteFn = std::move(ExecuteFn)]() mutable
 					{
+						if (!StatePtr->bAdmitted.load(std::memory_order_acquire)) { return; }
 						const std::size_t WorkerSlot = WorkerPool->GetCurrentParallelSlot();
 						IRHICommandList* CommandList = bIsAsync
 							? Rhi->AcquireAsyncComputeCommandListForWorker(Slot, WorkerSlot)
@@ -1886,7 +1887,8 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 				// TaskGraph reports thrown jobs and still runs successors. An
 				// unwritten handle must abort the entire frame, never submit a
 				// subset of passes with incomplete resource transitions.
-				if (StatePtr->bRecordFailed.load(std::memory_order_acquire)
+				if (!StatePtr->bAdmitted.load(std::memory_order_acquire)
+					|| StatePtr->bRecordFailed.load(std::memory_order_acquire)
 					|| std::any_of(StatePtr->ExecutedCommandHandles.begin(), StatePtr->ExecutedCommandHandles.end(),
 						[](FRHICommandListHandle H) { return !H.IsValid(); }))
 				{
@@ -1937,6 +1939,7 @@ bool FRDGBuilder::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingRead
 				}
 				if (!bOk)
 				{
+					if (StatePtr->DirectSwapchainTarget.IsValid()) { Rhi->ReleaseSwapchainTexture(Slot); }
 					MAHO_LOG_ERROR("RDG", "SubmitGraphBatches failed (slot={}, batches={})", Slot,
 						RhiBatches.size());
 				}
@@ -2056,6 +2059,7 @@ FRDGTextureHandle FRDGBuilder::ImportSwapchainTexture()
 		TaskSystem->Wait(State.AdmissionHandle);
 	}
 
+	if (!State.bAdmitted.load(std::memory_order_acquire)) { return {}; }
 	const FRHITextureHandle SwapRHI = RHI->AcquireSwapchainTexture(ActiveSlot);
 	if (!SwapRHI.IsValid())
 	{

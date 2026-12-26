@@ -11,3 +11,10 @@ foreach(point IN ITEMS Fence Submit Partial Idle)
     set_tests_properties(Integration.RHIFailure.${point} PROPERTIES
         TIMEOUT 45 ENVIRONMENT "MAHO_TEST_RHI_FAILURE=${point}" SKIP_RETURN_CODE 77)
 endforeach()
+
+add_executable(MahoRHIStopTests RHIStopTests.cpp)
+maho_configure_target(MahoRHIStopTests)
+target_link_libraries(MahoRHIStopTests PRIVATE Maho::Runtime Maho::RHI)
+maho_link_plugins(MahoRHIStopTests RHI Config Paths Log)
+add_test(NAME Integration.RHIStop COMMAND MahoRHIStopTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIStopTests>")
+set_tests_properties(Integration.RHIStop PROPERTIES TIMEOUT 45)

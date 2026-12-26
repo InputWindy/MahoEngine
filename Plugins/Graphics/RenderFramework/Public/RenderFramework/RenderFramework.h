@@ -131,7 +131,7 @@ public:
                     if (RhiLease && RhiLease->IsInitialized())
                     {
                         if (RdgLease && !RdgLease->WaitForSubmissions()) { bAsyncFailure = true; }
-                        RhiLease->WaitIdle();
+                        if (!RhiLease->WaitIdle()) { bAsyncFailure = true; return false; }
                     }
                     const FRenderContext Ctx = BuildContext();
                     It->Feature->OnDetach(Ctx);
@@ -410,7 +410,7 @@ public:
         if (RdgLease && !RdgLease->WaitForSubmissions()) { bAsyncFailure = true; }
         if (RhiLease && RhiLease->IsInitialized())
         {
-            RhiLease->WaitIdle();
+            if (!RhiLease->WaitIdle()) { bAsyncFailure = true; }
         }
 
         // 1. Detach all attached features in exact reverse order while Material / RDG / RHI are still live.
@@ -438,8 +438,7 @@ public:
     {
         if (!bInitialized) { return false; }
         if (NewExtent == CurrentExtent) { return true; }
-        if (!WaitForSubmissions()) { return false; }
-        RhiLease->WaitIdle();
+        if (!WaitForSubmissions() || !RhiLease->WaitIdle()) { bAsyncFailure = true; return false; }
 
         if constexpr (FTraits::bUseWindowSurface)
         {
@@ -492,8 +491,7 @@ public:
 
         if (EffectiveExtent != CurrentExtent && EffectiveExtent.Width > 0u && EffectiveExtent.Height > 0u)
         {
-            if (!WaitForSubmissions()) { return false; }
-            RhiLease->WaitIdle();
+            if (!WaitForSubmissions() || !RhiLease->WaitIdle()) { bAsyncFailure = true; return false; }
             CurrentExtent = EffectiveExtent;
             DispatchResize(EffectiveExtent);
         }
@@ -642,7 +640,7 @@ public:
     [[nodiscard]] const FRenderBlackboard&              GetBlackboard() const noexcept { return Blackboard; }
     [[nodiscard]] std::string_view GetLastError() const noexcept
     {
-        if (bAsyncFailure) { return "Asynchronous RDG recording or submission failed"; }
+        if (bAsyncFailure) { return "RDG submission or GPU synchronization failed"; }
         return LastError;
     }
     [[nodiscard]] std::string_view                      GetDebugName() const noexcept { return DebugName; }
@@ -744,7 +742,7 @@ private:
     {
         if (RhiLease && RhiLease->IsInitialized())
         {
-            RhiLease->WaitIdle();
+            if (!RhiLease->WaitIdle()) { bAsyncFailure = true; }
         }
         const FRenderContext Ctx = BuildContext();
         for (auto It = Features.rbegin(); It != Features.rend(); ++It)

@@ -199,6 +199,7 @@ struct FRDGSlotState
 	bool          bActive     = false;
 	bool          bBuildError = false;
 	std::atomic<bool> bRecordFailed{ false };
+	std::atomic<bool> bAdmitted{ false };
 	FRDGTextureHandle PresentSource{};
 	FRDGTextureHandle DirectSwapchainTarget{};
 
@@ -249,6 +250,13 @@ public:
 
 	bool Initialize(IRHI& InRHI, const FWorkerPool& InPool, std::size_t FramesInFlight);
 	void Shutdown();
+
+	// Reset before AddTask. The admission task can finish before the driver calls BeginFrame.
+	std::atomic<bool>* PrepareAdmission(std::size_t Slot) noexcept
+	{
+		Slots[Slot].bAdmitted.store(false, std::memory_order_release);
+		return &Slots[Slot].bAdmitted;
+	}
 
 	void BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFrameDesc& FrameDesc,
 		FTaskHandle AdmissionHandle, std::uint64_t FrameNumber);

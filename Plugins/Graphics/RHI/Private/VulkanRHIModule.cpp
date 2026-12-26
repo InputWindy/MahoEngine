@@ -47,9 +47,13 @@ static bool InjectOnce(std::string_view Point)
 	if (Injected) { return false; }
 	// The CTest process receives an immutable environment before startup.
 #if defined(_MSC_VER)
-#pragma warning(suppress: 4996)
+#pragma warning(push)
+#pragma warning(disable: 4996)
 #endif
 	const char* Name = std::getenv("MAHO_TEST_RHI_FAILURE");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 	if (!Name || Name != Point) { return false; }
 	Injected = true;
 	return true;
@@ -292,6 +296,8 @@ private:
 	bool AnyImageAcquired() const;
 	bool PresentOnServer(std::uint32_t ImageIndex);
 	bool CanUseAcquiredImage(std::size_t Slot);
+	bool CanBlitToSurface(FRHITextureHandle Source);
+	VkFormat VerifiedBlitFormat = VK_FORMAT_UNDEFINED;
 	bool RebuildIfNeeded(const HAL::FWindowSurfaceState& State, int VSync);
 
 	[[nodiscard]] bool CreateFrameSyncObjects();
@@ -931,6 +937,7 @@ bool FVulkanRHIModule::Initialize(FRHIInitDesc&& Desc)
 	{
 		if (bInitialized.load() || bStopping.load()) { return false; }
 		bIdleConfirmed = false;
+		VerifiedBlitFormat = VK_FORMAT_UNDEFINED;
 		AcquireTimeoutNs = static_cast<std::uint64_t>(TimeoutMs) * 1000000u;
 		Presentation = ERHIPresentationResult::NotRequested;
 		return InitializeOnServer(InFramesInFlight, InWorkerSlots, CapabilityMask,
@@ -2513,7 +2520,7 @@ bool FVulkanRHIModule::SubmitFrameAndPresent(std::size_t Slot,
 bool FVulkanRHIModule::SubmitWithoutPresent(std::size_t Slot,
 	const std::vector<VkCommandBuffer>& CommandBuffers)
 {
-	if (Slot >= InFlightFences.size() || InFlightFences[Slot] == VK_NULL_HANDLE)
+	if (!IsAcceptingCalls() || Slot >= InFlightFences.size() || InFlightFences[Slot] == VK_NULL_HANDLE)
 	{
 		return false;
 	}
@@ -2541,6 +2548,31 @@ bool FVulkanRHIModule::SubmitWithoutPresent(std::size_t Slot,
 		return false;
 	}
 	AdvanceSubmittedEpoch(Slot);
+	return true;
+}
+
+bool FVulkanRHIModule::CanBlitToSurface(FRHITextureHandle Source)
+{
+	FVulkanTexture Texture;
+	if (!Swapchain.SupportsBlitTarget() || !Resources.GetTexture(Source, Texture)
+		|| !HasFlag(Texture.Usage, ERHITextureUsage::TransferSrc)
+		|| Texture.SampleCount != ERHISampleCount::Count1
+		|| Texture.Dimension != ERHITextureDimension::Texture2D || Texture.ArrayLayers != 1
+		|| Texture.Aspect != VK_IMAGE_ASPECT_COLOR_BIT || Texture.bExternalSwapchain
+		|| Texture.Format == ERHIFormat::R32_UInt || Texture.Format == ERHIFormat::R32G32_UInt
+		|| Texture.VkFormat == VK_FORMAT_UNDEFINED)
+	{
+		return false;
+	}
+	if (VerifiedBlitFormat != Texture.VkFormat)
+	{
+		VkFormatProperties Props{};
+		vkGetPhysicalDeviceFormatProperties(Context.GetPhysicalDevice(), Texture.VkFormat, &Props);
+		constexpr VkFormatFeatureFlags Required = VK_FORMAT_FEATURE_BLIT_SRC_BIT
+			| VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+		if ((Props.optimalTilingFeatures & Required) != Required) { return false; }
+		VerifiedBlitFormat = Texture.VkFormat;
+	}
 	return true;
 }
 
@@ -2664,6 +2696,7 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 		&& AcquiredSwapchainSlots[Slot].bAcquired;
 	if (bDirectSwapchain)
 	{
+		if (PresentSrcTexture.IsValid()) { return false; }
 		if (!CanUseAcquiredImage(Slot)) { return false; }
 		const std::uint32_t DirectImageIndex = AcquiredSwapchainSlots[Slot].ImageIndex;
 		ClearAcquiredSwapchainOnServer(Slot);
@@ -2720,6 +2753,7 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 		&& static_cast<bool>(ActiveSurface)
 		&& Context.GetSurface() != VK_NULL_HANDLE;
 
+	if (!IsAcceptingCalls()) { return false; }
 	if (!bWantPresent)
 	{
 		Presentation = PresentSrcTexture.IsValid() ? ERHIPresentationResult::Suspended
@@ -2775,6 +2809,7 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 	const VkQueue  Queue  = Context.GetGraphicsQueue();
 
 	std::uint32_t  ImageIndex    = 0;
+	if (!CanBlitToSurface(PresentSrcTexture)) { return false; }
 	const VkResult AcquireResult = Swapchain.Acquire(ImageAvailableSemaphores[Slot], ImageIndex, AcquireTimeoutNs);
 
 	if (AcquireResult == VK_ERROR_SURFACE_LOST_KHR)
@@ -3119,6 +3154,7 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 	bool          bDoPresent        = false;
 	if (bDirectSwapchain)
 	{
+		if (PresentSrcTexture.IsValid()) { return false; }
 		if (!CanUseAcquiredImage(Slot)) { return false; }
 		PresentImageIndex = AcquiredSwapchainSlots[Slot].ImageIndex;
 		ClearAcquiredSwapchainOnServer(Slot);
@@ -3156,6 +3192,11 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 			else
 			{
 				if (!RebuildIfNeeded(SurfaceState, VSync) || !Swapchain.IsValid()) { return false; }
+				if (!CanBlitToSurface(PresentSrcTexture))
+				{
+					Presentation = ERHIPresentationResult::Failed;
+					return false;
+				}
 				const VkResult AcquireRes = Swapchain.Acquire(ImageAvailableSemaphores[Slot], PresentImageIndex, AcquireTimeoutNs);
 				if (AcquireRes == VK_ERROR_SURFACE_LOST_KHR)
 				{

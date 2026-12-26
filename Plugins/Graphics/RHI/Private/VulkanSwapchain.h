@@ -52,6 +52,7 @@ public:
 	[[nodiscard]] VkExtent2D   GetExtent() const noexcept { return Extent; }
 	[[nodiscard]] ERHISurfaceTransform GetPreTransform() const noexcept { return PreTransform; }
 	[[nodiscard]] int          GetVSync() const noexcept { return ActiveVSync; }
+	[[nodiscard]] bool         SupportsBlitTarget() const noexcept { return bBlitTarget; }
 	[[nodiscard]] std::size_t  GetImageCount() const noexcept { return Images.size(); }
 	[[nodiscard]] VkImage      GetImage(std::uint32_t Index) const;
 	[[nodiscard]] VkImageView  GetImageView(std::uint32_t Index) const;
@@ -71,6 +72,7 @@ private:
 	VkExtent2D     Extent{ 0, 0 };
 	ERHISurfaceTransform PreTransform = ERHISurfaceTransform::Identity;
 	int            ActiveVSync   = 1;
+	bool           bBlitTarget   = false;
 	bool           bMinimized    = false;
 
 	std::vector<VkImage>     Images;

@@ -294,7 +294,7 @@ void CheckRhiRequestValidation(IRHI& RHI, IRDGService& RDG, const FRHIComputePip
 	Texture.Usage = ERHITextureUsage::Sampled | ERHITextureUsage::Transient;
 	EXPECT(!RHI.CreateTexture(Texture).IsValid());
 
-	(void)RHI.BeginFrameSlot(0);
+	EXPECT(RHI.BeginFrameSlot(0));
 	EXPECT(RHI.AcquireCommandList(0, SIZE_MAX) == nullptr);
 	EXPECT(RHI.AcquireAsyncComputeCommandListForWorker(0, SIZE_MAX) == nullptr);
 	auto* List = RHI.AcquireCommandList(0, 0);
@@ -307,7 +307,7 @@ void CheckRhiRequestValidation(IRHI& RHI, IRDGService& RDG, const FRHIComputePip
 	const auto InvalidHandle = List->GetHandle();
 	EXPECT(!RHI.SubmitFrameAndPresent(0, { &InvalidHandle, 1 }, {}));
 
-	(void)RHI.BeginFrameSlot(0);
+	EXPECT(RHI.BeginFrameSlot(0));
 	auto* Next = RHI.AcquireCommandList(0, 0);
 	EXPECT(Next && Next->GetRecordingError() == ERHIRecordingError::None);
 	Next->Begin();
@@ -345,14 +345,14 @@ void CheckRhiRequestValidation(IRHI& RHI, IRDGService& RDG, const FRHIComputePip
 		Batches[1].WaitBatchCount = 1;
 		Batches[1].WaitBatchIndices[0] = 0;
 		EXPECT(RHI.SubmitGraphBatches(0, { Batches.data(), 2 }, {}));
-		(void)RHI.WaitIdle();
+		EXPECT(RHI.WaitIdle());
 		EXPECT(!PerSlot->IsExecutable());
 		EXPECT(!RHI.SubmitGraphBatches(0, { Batches.data(), 1 }, {}));
 	}
 	else
 	{
 		EXPECT(RHI.SubmitFrameAndPresent(0, { &Gfx, 1 }, {}));
-		(void)RHI.WaitIdle();
+		EXPECT(RHI.WaitIdle());
 	}
 	EXPECT(!Next->IsExecutable() && RHI.GetCurrentFrameEpoch() == Before + 1);
 	EXPECT(!RHI.SubmitFrameAndPresent(0, { &Gfx, 1 }, {}));
@@ -365,7 +365,7 @@ void CheckRhiRequestValidation(IRHI& RHI, IRDGService& RDG, const FRHIComputePip
 	EXPECT(RHI.SubmitAsyncCompute(AsyncHandle, Epoch) && Epoch > 0);
 	EXPECT(!Standalone->IsExecutable());
 	EXPECT(!RHI.SubmitAsyncCompute(AsyncHandle, Epoch) && Epoch == 0);
-	(void)RHI.WaitIdle();
+	EXPECT(RHI.WaitIdle());
 	EXPECT(!RHI.SubmitAsyncCompute(AsyncHandle, Epoch) && Epoch == 0);
 }
 
@@ -2071,6 +2071,21 @@ class FRHIRDGTestApp final : public FEngineBase
 					std::printf("RHI window unchanged resize us n=64 p50=%.2f p95=%.2f max=%.2f\n",
 						Samples[31], Samples[60], Samples.back());
 				}
+				// An invalid blit must fail before acquiring a native image. Retrying the slot
+				// must still work and a rejected request must not poison a healthy device.
+				EXPECT(!RHI->AcquireSwapchainTexture(0).IsValid());
+				EXPECT(RHI->BeginFrameSlot(0));
+				FRHITextureDesc BadPresent{};
+				BadPresent.Width = BadPresent.Height = 16;
+				BadPresent.Format = ERHIFormat::R8G8B8A8_UNorm;
+				BadPresent.Usage = ERHITextureUsage::ColorAttachment;
+				const auto InvalidSource = RHI->CreateTexture(BadPresent);
+				EXPECT(InvalidSource.IsValid());
+				EXPECT(!RHI->SubmitFrameAndPresent(0, {}, InvalidSource));
+				EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::Failed);
+				EXPECT(RHI->GetDeviceFault() == ERHIDeviceFault::None);
+				RHI->DestroyTexture(InvalidSource);
+
 				EXPECT(RDG->Initialize(WorkerPool(), KFramesInFlight));
 
 				FRHITextureDesc PresentRT{};
@@ -2181,6 +2196,7 @@ class FRHIRDGTestApp final : public FEngineBase
 				EXPECT(Window->SetVisible(WinId, false, Ec));
 				EXPECT(PumpWindowUntil(*Window, [&]() { return !RHI->GetSwapchainExtent().Width; }));
 				RenderOneWindowedFrame(0.5f, 0.2f, 0.2f);
+				EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::Suspended);
 
 				// Re-show and present again
 				EXPECT(Window->SetVisible(WinId, true, Ec));

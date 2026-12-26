@@ -673,7 +673,10 @@ void FRDGModule::Shutdown()
 	{
 		MAHO_LOG_ERROR("RDG", "asynchronous frame failure during shutdown");
 	}
-	if (RHILease) RHILease->WaitIdle();
+	if (RHILease && !RHILease->WaitIdle())
+	{
+		MAHO_LOG_ERROR("RDG", "device drain failed, pending GPU objects remain owned by the device");
+	}
 
 	ReleasePipelineCache();
 	ReleaseNamedTargets();
@@ -1503,14 +1506,15 @@ FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, const FFrameAdvance& Adv)
 	ReapRetiredTextures(FrameNumber);
 
 	IRHI* const               Rhi = &*RHILease;
+	auto* const Admitted = Builder.PrepareAdmission(Slot);
 	FScopedModuleAsyncCounter AdmissionCounter(&PendingAsyncTaskCount);
 	const FTaskHandle         Admission = System.AddTask("RDG.BeginFrameSlot",
-		[Rhi, Slot, AdmissionCounter = std::move(AdmissionCounter)](FTaskBuilder&) mutable
+		[Rhi, Slot, Admitted, AdmissionCounter = std::move(AdmissionCounter)](FTaskBuilder&) mutable
 		{
 			return FTaskCallable{
-				[Rhi, Slot, AdmissionCounter = std::move(AdmissionCounter)]()
+				[Rhi, Slot, Admitted, AdmissionCounter = std::move(AdmissionCounter)]()
 				{
-					Rhi->BeginFrameSlot(Slot);
+					Admitted->store(Rhi->BeginFrameSlot(Slot), std::memory_order_release);
 				} };
 		});
 
