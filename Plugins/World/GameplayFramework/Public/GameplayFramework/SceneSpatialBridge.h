@@ -94,6 +94,17 @@ public:
     {
         if (Registry == nullptr || Index == nullptr) { return; }
 
+        const std::uint64_t CurrentWriteVersion = Registry->GetWriteVersion();
+        const bool bUseSparse = !bForceFullScan && bHasCompletedSync;
+        // Removals, Clear and chunk activation changes all advance the registry version.
+        // Avoid walking the entire proxy map when an idle world has no writes.
+        if (bUseSparse && CurrentWriteVersion == LastSyncedWriteVersion)
+        {
+            LastVisitedCount = 0;
+            bLastSyncWasSparse = true;
+            return;
+        }
+
         // 1. Drain ECS tombstones for deleted entities or removed TBoundsComp.
         std::vector<FEcsLifecycleEvent> Events;
         bool bOverflowed = false;
@@ -144,9 +155,6 @@ public:
 
         // 3. Insert / update active entities carrying TBoundsComp.
         //    Sparse mode scans ONLY chunks whose TBoundsComp column was written after `LastSyncedWriteVersion`.
-        const std::uint64_t CurrentWriteVersion = Registry->GetWriteVersion();
-        const bool bUseSparse = !bForceFullScan && bHasCompletedSync;
-
         std::size_t VisitedCount = 0;
         if (!bUseSparse || CurrentWriteVersion > LastSyncedWriteVersion)
         {

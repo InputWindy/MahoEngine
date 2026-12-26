@@ -502,6 +502,29 @@ bool TestWorldPartitionV2()
     const FLevelInstancePackStats SessionLiStats = Wp->GetLevelInstanceStats();
     CHECK(SessionLiStats.DistinctMeshCount == 1u && SessionLiStats.DistinctMaterialCount == 1u);
 
+    // A late completion from a previous world must not match the same cell after Reset.
+    std::uint64_t Previous = 0;
+    for (int Pass = 0; Pass < 2; ++Pass)
+    {
+        Wp->Reset();
+        CHECK(Wp->RegisterGrid(Grid));
+        CHECK(Wp->RegisterCell(CellFail));
+        Wp->SetActivationSink(&Sink);
+        Wp->SetStreamingSources({ &Player, 1 });
+        Wp->UpdateStreaming(8, 8, 8);
+        CHECK(Wp->GetCellState(CellFail.Key) == ECellStateType::Loading);
+        const auto Current = Wp->GetCellLoadGeneration(CellFail.Key);
+        CHECK(Current != 0);
+        if (Previous != 0)
+        {
+            CHECK(!Wp->NotifyCellLoadFailed(CellFail.Key, Previous));
+            CHECK(!Wp->NotifyCellLoaded(CellFail.Key, Previous));
+            CHECK(Wp->GetCellState(CellFail.Key) == ECellStateType::Loading);
+            CHECK(Wp->NotifyCellLoaded(CellFail.Key, Current));
+        }
+        Previous = Current;
+    }
+
     CHECK(WpFactory->DestroySession(Wp));
     return true;
 }

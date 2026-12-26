@@ -205,6 +205,18 @@ maho_link_plugins(MahoGameplayWorldTests Scene SpatialAccel WorldPartition Spati
 add_test(NAME Gameplay.WorldE2E COMMAND MahoGameplayWorldTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayWorldTests>")
 set_tests_properties(Gameplay.WorldE2E PROPERTIES TIMEOUT 60)
 
+if(MAHO_TEST_EXTERNAL_PROVIDERS)
+    add_executable(MahoWorldAssetTests WorldAssetTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoWorldAssetTests)
+    target_link_libraries(MahoWorldAssetTests PRIVATE Maho::Runtime Maho::GameplayFramework Maho::VFS Maho::Asset)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoWorldAssetTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoWorldAssetTests VFS Asset SpatialAccel ECS)
+    add_test(NAME Gameplay.WorldAssets COMMAND MahoWorldAssetTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoWorldAssetTests>")
+    set_tests_properties(Gameplay.WorldAssets PROPERTIES TIMEOUT 60)
+endif()
+
 if(MAHO_TEST_EXTERNAL_PROVIDERS AND TARGET Maho::AssetCompiler)
     # Asset Pipeline E2E: Single-pass offline DCC -> .masset/.mpak (Texture BC7/ASTC, StaticMesh+LOD+Meshlets,
     # SkeletalMesh+Skeleton+Animation, Audio PCM pages, DataAsset, 2-level DDC) + Runtime AssetIO async streaming.

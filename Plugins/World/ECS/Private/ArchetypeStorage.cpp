@@ -4,12 +4,23 @@
 #include <Core/Memory/Memory.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 namespace Maho::EcsDetail
 {
 namespace
 {
+
+// A registry shares its generation across a batch of distinct indices. Only the first
+// allocation and reuse of an index from that same batch touch the cross-registry counter.
+[[nodiscard]] std::uint32_t NewGeneration() noexcept
+{
+    static std::atomic<std::uint32_t> Last{0};
+    std::uint32_t Result;
+    do { Result = Last.fetch_add(1u, std::memory_order_relaxed) + 1u; } while (Result == 0u);
+    return Result;
+}
 
 [[nodiscard]] std::size_t AlignUp(std::size_t Value, std::size_t Alignment) noexcept
 {
@@ -379,6 +390,11 @@ FEntity CArchetypeStorage::CreateEntity(FChunkGroupId ChunkGroup,
     }
 
     FEntitySlot& Slot = EntitySlots[EntityIdx];
+    if (Slot.Generation == CurrentGeneration)
+    {
+        CurrentGeneration = NewGeneration();
+    }
+    Slot.Generation   = CurrentGeneration;
     Slot.ArchetypeId  = ArchId;
     Slot.ChunkIndex   = ChunkIdx;
     Slot.Row          = Row;
@@ -428,8 +444,6 @@ bool CArchetypeStorage::DestroyEntity(FEntity Entity)
     RemoveRowSwapBack(Arch, Slot.ChunkIndex, Slot.Row);
 
     Slot.bAlive = false;
-    ++Slot.Generation;
-    if (Slot.Generation == 0) { Slot.Generation = 1; }
     FreeEntityIndices.push_back(Entity.Index);
 
     --LiveEntityCount;
@@ -469,8 +483,6 @@ void CArchetypeStorage::Clear()
         if (EntitySlots[I].bAlive)
         {
             EntitySlots[I].bAlive = false;
-            ++EntitySlots[I].Generation;
-            if (EntitySlots[I].Generation == 0) { EntitySlots[I].Generation = 1; }
             FreeEntityIndices.push_back(I);
         }
     }
@@ -762,8 +774,6 @@ std::size_t CArchetypeStorage::DestroyChunkGroup(FChunkGroupId ChunkGroup)
                 EmitEntityDestroyEvents(*Arch, E, ChunkGroup);
                 FEntitySlot& Slot = EntitySlots[E.Index];
                 Slot.bAlive = false;
-                ++Slot.Generation;
-                if (Slot.Generation == 0) { Slot.Generation = 1; }
                 FreeEntityIndices.push_back(E.Index);
                 ++Destroyed;
             }

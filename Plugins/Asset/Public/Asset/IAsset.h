@@ -136,6 +136,10 @@ using FAssetChunkCallback = TUniqueFunction<void(const FAssetChunkCompletion&)>;
 ///     and `GetStats` are thread-safe.
 ///   - `PumpCompleted` should be invoked on the main/frame thread (single consumer); it drains
 ///     the `AssetIO` completion mailbox in deterministic order and fires user callbacks.
+///   - Cache hits and streamed chunks are checked for eviction before dispatch. Release
+///     alone does not cancel callbacks or wait for in-flight ones. Never capture a raw world
+///     pointer whose lifetime ends before dispatch. CancelLoad reports cancellation to
+///     pending callbacks synchronously on the caller's thread.
 ///   - During module shutdown (`RequestStop`), new async loads are rejected; `PollStop` stays
 ///     `Pending` until `AssetIO` finishes in-flight reads and all queued callbacks/captures are
 ///     destroyed.
