@@ -1467,14 +1467,14 @@ public:
 				{
 					if (R.bCompute)
 					{
-						R.ComputeDesc.ComputeSpirv = R.ComputeSpirv;
+						R.ComputeDesc.ComputeShader = FRHIShaderBytecode::FromSpirV(R.ComputeSpirv);
 						R.ComputeDesc.DebugName    = R.DebugName;
 						Res.ComputeHandle          = LocalRhi->CreateComputePipeline(R.ComputeDesc);
 					}
 					else
 					{
-						R.GraphicsDesc.VertexSpirv      = R.VertexSpirv;
-						R.GraphicsDesc.FragmentSpirv    = R.FragmentSpirv;
+						R.GraphicsDesc.VertexShader     = FRHIShaderBytecode::FromSpirV(R.VertexSpirv);
+						R.GraphicsDesc.FragmentShader   = R.FragmentSpirv.empty() ? FRHIShaderBytecode{} : FRHIShaderBytecode::FromSpirV(R.FragmentSpirv);
 						R.GraphicsDesc.VertexBindings   = R.VertexBindings;
 						R.GraphicsDesc.VertexAttributes = R.VertexAttributes;
 						R.GraphicsDesc.DebugName        = R.DebugName;
@@ -2922,8 +2922,8 @@ private:
 		}
 
 		FRHIGraphicsPipelineDesc Desc{};
-		Desc.VertexSpirv                = VertSpirv;
-		Desc.FragmentSpirv              = FragSpirv;
+		Desc.VertexShader               = FRHIShaderBytecode::FromSpirV(VertSpirv);
+		Desc.FragmentShader             = FragSpirv.empty() ? FRHIShaderBytecode{} : FRHIShaderBytecode::FromSpirV(FragSpirv);
 		Desc.VertexBindings             = VertexLayout.Bindings;
 		Desc.VertexAttributes           = VertexLayout.Attributes;
 		Desc.ColorFormat                = TargetDesc.ColorFormat;
@@ -2980,8 +2980,8 @@ private:
 		bool bUseBindless)
 	{
 		FRHIGraphicsPipelineDesc Desc{};
-		Desc.VertexSpirv                = Job.VertexSpirv;
-		Desc.FragmentSpirv              = Job.FragmentSpirv;
+		Desc.VertexShader               = FRHIShaderBytecode::FromSpirV(Job.VertexSpirv);
+		Desc.FragmentShader             = Job.FragmentSpirv.empty() ? FRHIShaderBytecode{} : FRHIShaderBytecode::FromSpirV(Job.FragmentSpirv);
 		Desc.VertexBindings             = VertexLayout.Bindings;
 		Desc.VertexAttributes           = VertexLayout.Attributes;
 		Desc.ColorFormat                = TargetDesc.ColorFormat;
@@ -3029,7 +3029,7 @@ private:
 		bool bUseBindless) noexcept
 	{
 		FRHIComputePipelineDesc Desc{};
-		Desc.ComputeSpirv               = Job.ComputeSpirv;
+		Desc.ComputeShader              = FRHIShaderBytecode::FromSpirV(Job.ComputeSpirv);
 		Desc.PushConstantBytes          = Bindings.PushConstantBytes;
 		Desc.UniformBindingCount        = Bindings.UniformBindingCount;
 		Desc.SampledTextureBindingCount = Bindings.SampledTextureBindingCount;

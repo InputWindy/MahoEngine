@@ -1607,9 +1607,8 @@ protected:
 			RhiDesc.FramesInFlight      = 2;
 			RhiDesc.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
 			EXPECT(Rhi->Initialize(std::move(RhiDesc)));
-			EXPECT(Rhi->GetCapabilities().bUsingRenderPassFallback);
-			EXPECT(!Rhi->GetCapabilities().bDynamicRendering);
-			EXPECT(!Rhi->GetCapabilities().bSynchronization2);
+			EXPECT(!Rhi->GetCapabilities().bNativeRenderingScopes);
+			EXPECT(!Rhi->GetCapabilities().bFineGrainedBarriers);
 			EXPECT(!Rhi->GetCapabilities().bBindless);
 			EXPECT(Rdg->Initialize(WorkerPool(), 2));
 

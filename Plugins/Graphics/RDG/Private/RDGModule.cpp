@@ -36,11 +36,46 @@ inline constexpr std::size_t   KMaxRenderSlots       = KMaxRDGFrameSlots;
 inline constexpr std::uint32_t KFallbackTargetWidth  = 960;
 inline constexpr std::uint32_t KFallbackTargetHeight = 540;
 
+// Only cache misses take a copy. The lookup key includes the binary language even if
+// two stages have identical bytes, and never assumes alignment or a word-sized payload.
+struct FCachedShader
+{
+	ERHIShaderFormat Format = ERHIShaderFormat::Unknown;
+	std::vector<std::byte> Bytes;
+
+	void Assign(FRHIShaderBytecode Shader)
+	{
+		Format = Shader.Format;
+		Bytes.assign(Shader.Bytes.begin(), Shader.Bytes.end());
+	}
+
+	[[nodiscard]] bool Matches(FRHIShaderBytecode Shader) const noexcept
+	{
+		return Format == Shader.Format && Bytes.size() == Shader.Bytes.size()
+			&& std::equal(Bytes.begin(), Bytes.end(), Shader.Bytes.begin());
+	}
+};
+
+void MixShader(FRHIShaderBytecode Shader, const auto& Mix) noexcept
+{
+	Mix(static_cast<std::uint64_t>(Shader.Format));
+	Mix(Shader.Bytes.size());
+	auto Remaining = Shader.Bytes;
+	while (!Remaining.empty())
+	{
+		std::uint64_t Part = 0;
+		const auto Count = (std::min)(Remaining.size(), sizeof(Part));
+		std::memcpy(&Part, Remaining.data(), Count);
+		Mix(Part);
+		Remaining = Remaining.subspan(Count);
+	}
+}
+
 struct FPipelineCacheEntry
 {
 	std::uint64_t                                          Hash                       = 0;
-	std::vector<std::uint32_t>                             VertexSpirv;
-	std::vector<std::uint32_t>                             FragmentSpirv;
+	FCachedShader VertexShader;
+	FCachedShader FragmentShader;
 	std::vector<FRHIVertexBinding>                         VertexBindings;
 	std::vector<FRHIVertexAttribute>                       VertexAttributes;
 	ERHIFormat                                             ColorFormat                = ERHIFormat::Unknown;
@@ -74,12 +109,6 @@ struct FPipelineCacheEntry
 	ERHISampleCount                                        SampleCount                = ERHISampleCount::Count1;
 	FRHIPipelineHandle                                     Handle{};
 };
-
-[[nodiscard]] bool SameSpirv(const std::vector<std::uint32_t>& A,
-	std::span<const std::uint32_t> B) noexcept
-{
-	return A.size() == B.size() && std::equal(A.begin(), A.end(), B.begin());
-}
 
 [[nodiscard]] bool SameVertexBindings(const std::vector<FRHIVertexBinding>& A,
 	std::span<const FRHIVertexBinding> B) noexcept
@@ -155,8 +184,8 @@ struct FPipelineCacheEntry
 		&& Entry.SampleCount == Desc.SampleCount
 		&& SameVertexBindings(Entry.VertexBindings, Desc.VertexBindings)
 		&& SameVertexAttributes(Entry.VertexAttributes, Desc.VertexAttributes)
-		&& SameSpirv(Entry.VertexSpirv, Desc.VertexSpirv)
-		&& SameSpirv(Entry.FragmentSpirv, Desc.FragmentSpirv);
+		&& Entry.VertexShader.Matches(Desc.VertexShader)
+		&& Entry.FragmentShader.Matches(Desc.FragmentShader);
 }
 
 [[nodiscard]] std::uint64_t HashPipelineDesc(const FRHIGraphicsPipelineDesc& Desc) noexcept
@@ -184,17 +213,9 @@ struct FPipelineCacheEntry
 		Mix(Face.Reference);
 	};
 
-	Mix(Desc.VertexSpirv.size());
-	for (const std::uint32_t Word : Desc.VertexSpirv)
-	{
-		Mix(Word);
-	}
+	MixShader(Desc.VertexShader, Mix);
 	Mix(0x9E3779B97F4A7C15ull);
-	Mix(Desc.FragmentSpirv.size());
-	for (const std::uint32_t Word : Desc.FragmentSpirv)
-	{
-		Mix(Word);
-	}
+	MixShader(Desc.FragmentShader, Mix);
 	Mix(0x517CC1B727220A95ull);
 	Mix(Desc.VertexBindings.size());
 	for (const FRHIVertexBinding& Binding : Desc.VertexBindings)
@@ -256,7 +277,7 @@ struct FPipelineCacheEntry
 struct FComputePipelineCacheEntry
 {
 	std::uint64_t              Hash                       = 0;
-	std::vector<std::uint32_t> ComputeSpirv;
+	FCachedShader ComputeShader;
 	std::uint32_t              PushConstantBytes          = 0;
 	std::uint32_t              UniformBindingCount        = 0;
 	std::uint32_t              SampledTextureBindingCount = 0;
@@ -276,7 +297,7 @@ struct FComputePipelineCacheEntry
 		&& Entry.StorageBufferBindingCount == Desc.StorageBufferBindingCount
 		&& Entry.StorageImageBindingCount == Desc.StorageImageBindingCount
 		&& Entry.bUseBindlessSet1 == Desc.bUseBindlessSet1
-		&& SameSpirv(Entry.ComputeSpirv, Desc.ComputeSpirv);
+		&& Entry.ComputeShader.Matches(Desc.ComputeShader);
 }
 
 [[nodiscard]] std::uint64_t HashComputePipelineDesc(const FRHIComputePipelineDesc& Desc) noexcept
@@ -288,11 +309,7 @@ struct FComputePipelineCacheEntry
 		Hash *= 1099511628211ull;
 	};
 
-	Mix(Desc.ComputeSpirv.size());
-	for (const std::uint32_t Word : Desc.ComputeSpirv)
-	{
-		Mix(Word);
-	}
+	MixShader(Desc.ComputeShader, Mix);
 	Mix(0x9E3779B97F4A7C15ull);
 	Mix(Desc.PushConstantBytes);
 	Mix(Desc.UniformBindingCount);
@@ -1191,6 +1208,8 @@ FRHIPipelineHandle FRDGModule::GetOrCreateGraphicsPipeline(const FRHIGraphicsPip
 		return {};
 	}
 
+	if (!Desc.VertexShader.HasValidStorage()
+		|| (!Desc.FragmentShader.IsOmitted() && !Desc.FragmentShader.HasValidStorage())) return {};
 	const std::uint64_t Hash = HashPipelineDesc(Desc);
 	{
 		const std::lock_guard Lock(PipelineMutex);
@@ -1228,8 +1247,8 @@ FRHIPipelineHandle FRDGModule::GetOrCreateGraphicsPipeline(const FRHIGraphicsPip
 		{
 			FPipelineCacheEntry Entry{};
 			Entry.Hash = Hash;
-			Entry.VertexSpirv.assign(Desc.VertexSpirv.begin(), Desc.VertexSpirv.end());
-			Entry.FragmentSpirv.assign(Desc.FragmentSpirv.begin(), Desc.FragmentSpirv.end());
+			Entry.VertexShader.Assign(Desc.VertexShader);
+			Entry.FragmentShader.Assign(Desc.FragmentShader);
 			Entry.VertexBindings.assign(Desc.VertexBindings.begin(), Desc.VertexBindings.end());
 			Entry.VertexAttributes.assign(Desc.VertexAttributes.begin(), Desc.VertexAttributes.end());
 			Entry.ColorFormat                = Desc.ColorFormat;
@@ -1281,6 +1300,7 @@ FRHIComputePipelineHandle FRDGModule::GetOrCreateComputePipeline(const FRHICompu
 		return {};
 	}
 
+	if (!Desc.ComputeShader.HasValidStorage()) return {};
 	const std::uint64_t Hash = HashComputePipelineDesc(Desc);
 	{
 		const std::lock_guard Lock(PipelineMutex);
@@ -1318,7 +1338,7 @@ FRHIComputePipelineHandle FRDGModule::GetOrCreateComputePipeline(const FRHICompu
 		{
 			FComputePipelineCacheEntry Entry{};
 			Entry.Hash = Hash;
-			Entry.ComputeSpirv.assign(Desc.ComputeSpirv.begin(), Desc.ComputeSpirv.end());
+			Entry.ComputeShader.Assign(Desc.ComputeShader);
 			Entry.PushConstantBytes          = Desc.PushConstantBytes;
 			Entry.UniformBindingCount        = Desc.UniformBindingCount;
 			Entry.SampledTextureBindingCount = Desc.SampledTextureBindingCount;

@@ -951,8 +951,8 @@ private:
         };
 
         Maho::FRHIGraphicsPipelineDesc PsoDesc{};
-        PsoDesc.VertexSpirv                = VertSpirv;
-        PsoDesc.FragmentSpirv              = FragSpirv;
+        PsoDesc.VertexShader               = Maho::FRHIShaderBytecode::FromSpirV(VertSpirv);
+        PsoDesc.FragmentShader             = Maho::FRHIShaderBytecode::FromSpirV(FragSpirv);
         PsoDesc.VertexBindings             = Bindings;
         PsoDesc.VertexAttributes           = Attrs;
         PsoDesc.ColorFormat                = ColorFormat;
