@@ -187,6 +187,7 @@ add_test(NAME Gameplay.Math COMMAND MahoMathTests WORKING_DIRECTORY "$<TARGET_FI
 set_tests_properties(Gameplay.Math PROPERTIES TIMEOUT 30)
 
 include(AnimationTests.cmake)
+include(NavigationTests.cmake)
 
 # Gameplay v2 build-time pruning verification: links ONLY ECS + SpatialAccel (ZERO WorldPartition/SpatialLease/Scene).
 add_executable(MahoGameplayPruned2DTests GameplayPruned2DTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
