@@ -319,6 +319,54 @@ void CheckRhiRequestValidation(IRHI& RHI, IRDGService& RDG, const FRHIComputePip
 	PerSlot->End();
 	std::uint64_t Epoch = 0;
 	EXPECT(!RHI.SubmitAsyncCompute(PerSlot->GetHandle(), Epoch));
+
+	// A repeated list must reject the whole submission before touching GPU state.
+	// The rejected preflight leaves every previously visited list available.
+	const auto Gfx = Next->GetHandle();
+	const auto Compute = PerSlot->GetHandle();
+	const auto Before = RHI.GetCurrentFrameEpoch();
+	std::array<FRHICommandListHandle, 2> Duplicates{ Gfx, Gfx };
+	EXPECT(!RHI.SubmitFrameAndPresent(0, Duplicates, {}));
+	EXPECT(Next->IsExecutable() && RHI.GetCurrentFrameEpoch() == Before);
+	std::array<FRHISubmitBatch, 3> Batches{};
+	Batches[0].CommandLists = { &Gfx, 1 };
+	Batches[1].CommandLists = { &Gfx, 1 };
+	EXPECT(!RHI.SubmitGraphBatches(0, Batches, {}));
+	EXPECT(Next->IsExecutable() && RHI.GetCurrentFrameEpoch() == Before);
+	if (Caps.bTimelineSemaphore)
+	{
+		Batches[1].Queue = ERHIQueueType::AsyncCompute;
+		Batches[1].CommandLists = { &Compute, 1 };
+		Batches[2] = Batches[1];
+		EXPECT(!RHI.SubmitGraphBatches(0, Batches, {}));
+		EXPECT(Next->IsExecutable() && PerSlot->IsExecutable() && RHI.GetCurrentFrameEpoch() == Before);
+		Batches[1] = Batches[0];
+		Batches[0] = Batches[2];
+		Batches[1].WaitBatchCount = 1;
+		Batches[1].WaitBatchIndices[0] = 0;
+		EXPECT(RHI.SubmitGraphBatches(0, { Batches.data(), 2 }, {}));
+		(void)RHI.WaitIdle();
+		EXPECT(!PerSlot->IsExecutable());
+		EXPECT(!RHI.SubmitGraphBatches(0, { Batches.data(), 1 }, {}));
+	}
+	else
+	{
+		EXPECT(RHI.SubmitFrameAndPresent(0, { &Gfx, 1 }, {}));
+		(void)RHI.WaitIdle();
+	}
+	EXPECT(!Next->IsExecutable() && RHI.GetCurrentFrameEpoch() == Before + 1);
+	EXPECT(!RHI.SubmitFrameAndPresent(0, { &Gfx, 1 }, {}));
+
+	auto* Standalone = RHI.AcquireAsyncComputeCommandList(0);
+	EXPECT(Standalone);
+	Standalone->Begin();
+	Standalone->End();
+	const auto AsyncHandle = Standalone->GetHandle();
+	EXPECT(RHI.SubmitAsyncCompute(AsyncHandle, Epoch) && Epoch > 0);
+	EXPECT(!Standalone->IsExecutable());
+	EXPECT(!RHI.SubmitAsyncCompute(AsyncHandle, Epoch) && Epoch == 0);
+	(void)RHI.WaitIdle();
+	EXPECT(!RHI.SubmitAsyncCompute(AsyncHandle, Epoch) && Epoch == 0);
 }
 
 class FRHIRDGTestApp final : public FEngineBase

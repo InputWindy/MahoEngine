@@ -1471,11 +1471,12 @@ bool FVulkanRHIModule::SubmitAsyncComputeOnServer(FRHICommandListHandle CommandL
 		return false;
 	}
 
+	FCommandListSubmission Submission;
 	VkCommandBuffer NativeCommandBuffer = VK_NULL_HANDLE;
-	if (!CommandLists.ResolveAsync(CommandList, NativeCommandBuffer)
+	if (!CommandLists.ResolveAsync(CommandList, NativeCommandBuffer, Submission)
 		|| NativeCommandBuffer == VK_NULL_HANDLE)
 	{
-		MAHO_LOG_ERROR("RHI", "SubmitAsyncCompute rejected invalid or non-async command list {}/{}",
+		MAHO_LOG_ERROR("RHI", "SubmitAsyncCompute rejected invalid or repeated async command list {}/{}",
 			CommandList.Index, CommandList.Generation);
 		return false;
 	}
@@ -1518,6 +1519,7 @@ bool FVulkanRHIModule::SubmitAsyncComputeOnServer(FRHICommandListHandle CommandL
 		return false;
 	}
 
+	Submission.Commit();
 	AsyncFenceEpochs[Index] = Epoch;
 	CurrentAsyncEpoch.store(Epoch, std::memory_order_release);
 	AsyncSubmitCount.fetch_add(1, std::memory_order_relaxed);
@@ -2493,20 +2495,22 @@ bool FVulkanRHIModule::SubmitOnServer(std::size_t Slot,
 		return false;
 	}
 
+	FCommandListSubmission Submission;
 	std::vector<VkCommandBuffer> CommandBuffers;
 	CommandBuffers.reserve(CommandListHandles.size() + 1);
 	for (const FRHICommandListHandle Handle : CommandListHandles)
 	{
 		VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
-		if (!CommandLists.Resolve(Handle, Slot, CommandBuffer))
+		if (!CommandLists.Resolve(Handle, Slot, CommandBuffer, Submission))
 		{
 			MAHO_LOG_ERROR("RHI",
-				"SubmitFrameAndPresent rejected a stale command list (index={} gen={}) slot={}",
+				"SubmitFrameAndPresent rejected invalid or repeated command list (index={} gen={}) slot={}",
 				Handle.Index, Handle.Generation, Slot);
 			return false;
 		}
 		CommandBuffers.push_back(CommandBuffer);
 	}
+	Submission.Commit();
 
 	// Direct-swapchain presentation path: caller already acquired the backbuffer via
 	// `AcquireSwapchainTexture(Slot)`, rendered directly to it, and transitioned it to `Present`.
@@ -2784,6 +2788,7 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 	}
 
 	// Resolve every batch's command buffers up front so a stale handle aborts before any queue submit.
+	FCommandListSubmission Submission;
 	std::vector<std::vector<VkCommandBuffer>> ResolvedCmds(Batches.size());
 	std::uint32_t LastGraphicsBatchIndex = UINT32_MAX;
 	for (std::size_t Index = 0; Index < Batches.size(); ++Index)
@@ -2794,11 +2799,11 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 		{
 			VkCommandBuffer Cmd = VK_NULL_HANDLE;
 			const bool bOk = (Batch.Queue == ERHIQueueType::AsyncCompute)
-				? CommandLists.ResolveAsync(Handle, Cmd, Slot)
-				: CommandLists.Resolve(Handle, Slot, Cmd);
+				? CommandLists.ResolveAsync(Handle, Cmd, Submission, Slot)
+				: CommandLists.Resolve(Handle, Slot, Cmd, Submission);
 			if (!bOk || Cmd == VK_NULL_HANDLE)
 			{
-				MAHO_LOG_ERROR("RHI", "SubmitGraphBatches rejected stale command list {}/{} in batch {}",
+				MAHO_LOG_ERROR("RHI", "SubmitGraphBatches rejected invalid or repeated command list {}/{} in batch {}",
 					Handle.Index, Handle.Generation, Index);
 				return false;
 			}
@@ -2809,6 +2814,7 @@ bool FVulkanRHIModule::SubmitGraphBatchesOnServer(std::size_t Slot,
 			LastGraphicsBatchIndex = static_cast<std::uint32_t>(Index);
 		}
 	}
+	Submission.Commit();
 
 	// Assign monotonic timeline signal values to each batch.
 	std::vector<std::uint64_t> BatchSignalValues(Batches.size(), 0);
