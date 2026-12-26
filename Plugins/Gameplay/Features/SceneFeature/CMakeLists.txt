@@ -1,7 +1,8 @@
 # Copyright (c) 2026 Maho Engine contributors.
-foreach(backend IN ITEMS SpatialAccel SpatialLease WorldPartition)
-    add_subdirectory(Backends/${backend})
-endforeach()
+maho_add_gameplay_backend(SpatialAccel MahoSpatialAccel Private/SpatialAccel Maho::Math)
+maho_add_gameplay_backend(SpatialLease MahoSpatialLease Private/SpatialLease Maho::Math Maho::EntityTypes)
+maho_add_gameplay_backend(WorldPartition MahoWorldPartition Private/WorldPartition Maho::Math Maho::EntityTypes Maho::Asset)
+
 maho_add_gameplay_component(Scene Maho::EntityTypes Maho::Math)
 
 # Opt-in Gameplay feature compiled into its consumer. No module, factory or service.

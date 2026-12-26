@@ -1,6 +1,8 @@
 # AudioFeature
 
-`Maho::AudioComponent` 只定义 ECS 数据。`Maho::AudioFeature` 将当前世界的播放请求映射到 `IAudioService`。应用链接 Feature 并在 `maho_link_plugins` 中声明 `ECS Audio`。工具也可只链接公共接口 `Maho::Audio`、装配逻辑模块 `Audio`，直接借用服务。替代实现由宿主在构建时通过 `OVERRIDES Audio=<目标>` 选择。
+`Maho::AudioComponent` 只定义 ECS 数据。`Maho::AudioFeature` 将当前世界的播放请求映射到 [IAudioService](Public/Backend/Audio/IAudio.h)。应用链接 Feature 并在 `maho_link_plugins` 中声明 `ECS Audio`。工具也可只链接公共接口 `Maho::Audio`、装配逻辑模块 `Audio`，直接借用服务。替代实现由宿主在构建时通过 `OVERRIDES Audio=<目标>` 选择。
+
+默认后端 [MahoAudio](Private/MiniAudio/AudioModule.cpp) 使用随仓库提供的 [miniaudio 0.11.21](Private/ThirdParty/miniaudio/miniaudio.h) 和[原版许可](Private/ThirdParty/LICENSE.miniaudio.txt)。公共接口与组件不引入 miniaudio 头文件。仅选用独立替代实现时无需构建默认混音器。本地改动仅将 WinMM 注册表路径按键名分段书写，由编译器拼接，保留原始键值。
 
 ## 设备和世界
 

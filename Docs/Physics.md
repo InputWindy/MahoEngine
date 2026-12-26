@@ -1,6 +1,6 @@
 # Physics 刚体世界
 
-`Physics` 是可独立选择的逻辑模块，公共协议位于 [IPhysics.h](../Plugins/Gameplay/Features/PhysicsFeature/Backends/Physics/Public/Physics/IPhysics.h)。默认实现只依赖 Core 和 Math 的公共接口，维度类型取自 [SpaceTraits.h](../Plugins/Common/Math/Public/Math/SpaceTraits.h)，使用标准 C++。无需窗口、渲染、ECS 或场景插件。
+`Physics` 是可独立选择的逻辑模块，公共协议位于 [IPhysics.h](../Plugins/Gameplay/Features/PhysicsFeature/Public/Backend/Physics/IPhysics.h)。默认实现只依赖 Core 和 Math 的公共接口，维度类型取自 [SpaceTraits.h](../Plugins/Common/Math/Public/Math/SpaceTraits.h)，使用标准 C++。无需窗口、渲染、ECS 或场景插件。
 
 ## 使用与替换
 

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Maho Engine contributors.
 # Compile the same solver under a different floating-point policy, using only the public API
 # from the consumer. Navigation's second implementation is defined by NavigationTests.cmake.
-set(_motion_physics "${MAHO_ROOT}/Plugins/Gameplay/Features/PhysicsFeature/Backends/Physics/Private")
+set(_motion_physics "${MAHO_ROOT}/Plugins/Gameplay/Features/PhysicsFeature/Private/Physics")
 maho_add_plugin(NAME TestPhysicsStrict MODULE Physics
     SOURCES "${_motion_physics}/PhysicsModule.cpp" "${_motion_physics}/PhysicsWorld.cpp"
             "${_motion_physics}/PhysicsCollision.cpp"

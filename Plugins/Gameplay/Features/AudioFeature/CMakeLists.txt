@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Maho Engine contributors.
-maho_optional_plugin(Audio Backends Maho::Asset)
+maho_add_gameplay_backend(Audio MahoAudio Private Maho::Asset)
+
 maho_add_gameplay_component(Audio Maho::AssetTypes)
 
 add_library(MahoAudioFeature STATIC EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/Private/AudioFeature.cpp")

@@ -187,6 +187,7 @@ class IECSRegistry;
 class ISpatialIndex;
 class IWorldPartitionSession;
 class FWorldOriginTracker;
+class IUIViewReader;
 
 struct FInspectWorldBinding
 {
@@ -195,6 +196,7 @@ struct FInspectWorldBinding
 	ISpatialIndex*             SpatialIndex  = nullptr;
 	IWorldPartitionSession*    Partition     = nullptr;
 	const FWorldOriginTracker* OriginTracker = nullptr;
+	const IUIViewReader*       UI            = nullptr; ///< Unregister before the view owner is torn down.
 };
 
 } // namespace Maho

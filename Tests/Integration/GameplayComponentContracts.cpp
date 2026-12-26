@@ -48,6 +48,18 @@ static_assert(requires { Maho::FScriptComponent{}; });
 #error Unexpected dependency on ScriptComponent
 #endif
 
+#if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_UI_COMPONENT)
+#include <UIComponent/UIComponent.h>
+static_assert(Maho::FUIViewComponent{}.ViewKey == 0);
+#elif __has_include(<UIComponent/UIComponent.h>)
+#error Unexpected dependency on UIComponent
+#endif
+
+#if __has_include(<UI/UITypes.h>) || __has_include(<UIDrawTypes/UIDrawTypes.h>) \
+    || __has_include(<UI/UI.h>) || __has_include(<UI/IUIBackend.h>) || __has_include(<UIFeature/UIFeature.h>)
+#error Component data depends on UI views, drawing, the backend or the feature
+#endif
+
 #if __has_include(<Core/Module/ServiceRegistry.h>) || __has_include(<Runtime/EngineBase.h>) \
     || __has_include(<ECS/IECS.h>) || __has_include(<GameplayFramework/GameplayFramework.h>)
 #error Component data depends on Core, Runtime, an ECS registry or the gameplay framework

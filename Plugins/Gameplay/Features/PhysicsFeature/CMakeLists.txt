@@ -1,5 +1,11 @@
 # Copyright (c) 2026 Maho Engine contributors.
-add_subdirectory(Backends/Physics)
+add_library(MahoPhysicsTypes INTERFACE)
+add_library(Maho::PhysicsTypes ALIAS MahoPhysicsTypes)
+target_include_directories(MahoPhysicsTypes INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public/Types")
+target_compile_features(MahoPhysicsTypes INTERFACE cxx_std_20)
+
+maho_add_gameplay_backend(Physics MahoPhysics Private Maho::Math Maho::PhysicsTypes)
+
 maho_add_gameplay_component(Physics Maho::Math Maho::PhysicsTypes)
 
 add_library(MahoPhysicsFeature STATIC EXCLUDE_FROM_ALL Private/PhysicsFeature.cpp)

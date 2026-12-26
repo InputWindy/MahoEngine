@@ -126,6 +126,28 @@ endif()
 add_frontend_contract(UI UI)
 add_frontend_contract(UIInput Input UI)
 target_link_libraries(MahoPluginUITests PRIVATE Threads::Threads)
+maho_add_plugin(NAME TestUIBackend MODULE UI SOURCES AlternativeUIBackend.cpp PRIVATE_DEPS Maho::UIBackend)
+add_executable(MahoUIReplacementTests UITests.cpp)
+maho_configure_target(MahoUIReplacementTests)
+target_link_libraries(MahoUIReplacementTests PRIVATE Maho::UI Threads::Threads)
+maho_link_plugins(MahoUIReplacementTests UI OVERRIDES UI=TestUIBackend)
+add_test(NAME Integration.UIReplacement COMMAND MahoUIReplacementTests --expect-test-packet
+    WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoUIReplacementTests>")
+set_tests_properties(Integration.UIReplacement PROPERTIES TIMEOUT 40)
+
+function(maho_ui_world_contract target test)
+    add_executable(${target} UIFeatureTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(${target})
+    target_link_libraries(${target} PRIVATE Maho::Runtime Maho::UIFeature Maho::Inspect)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(${target} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(${target} ECS UI Inspect ${ARGN})
+    add_test(NAME ${test} COMMAND ${target} WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>")
+    set_tests_properties(${test} PROPERTIES TIMEOUT 60)
+endfunction()
+maho_ui_world_contract(MahoUIFeatureTests Gameplay.UIFeature)
+maho_ui_world_contract(MahoUIFeatureReplacementTests Gameplay.UIFeatureReplacement OVERRIDES UI=TestUIBackend)
 
 # Exercise RDG's private cache publication and rollback without a GPU or a
 # global allocator override. Only the value-type handles come from the RHI API.
@@ -309,11 +331,16 @@ endif()
 # A bare world requires only the ECS module. Exercise both provider choices.
 include(GameplayIsolationTests.cmake)
 
+# The UI snapshot is independently usable by tools without either framework.
+add_library(MahoUIDrawTypesContract OBJECT UIDrawTypesContract.cpp)
+maho_configure_target(MahoUIDrawTypesContract)
+target_link_libraries(MahoUIDrawTypesContract PRIVATE Maho::UIDrawTypes)
+
 # Compile each preset in isolation as well as together so another preset cannot mask a missing dependency.
 add_library(MahoGameplayComponentContracts OBJECT GameplayComponentContracts.cpp)
 maho_configure_target(MahoGameplayComponentContracts)
 target_compile_definitions(MahoGameplayComponentContracts PRIVATE MAHO_TEST_ALL_COMPONENTS)
-foreach(domain IN ITEMS Scene Physics Navigation Animation AI Audio Script)
+foreach(domain IN ITEMS Scene Physics Navigation Animation AI Audio Script UI)
     get_target_property(component_type Maho::${domain}Component TYPE)
     if(NOT component_type STREQUAL "INTERFACE_LIBRARY")
         message(FATAL_ERROR "Maho::${domain}Component must remain a header-only contract")
@@ -483,15 +510,47 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     add_test(NAME Integration.AudioStop COMMAND MahoAudioStopTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAudioStopTests>")
     set_tests_properties(Integration.AudioStop PROPERTIES TIMEOUT 45)
 
+    # Independent draw consumer without UI, Gameplay, Input or Window.
+    add_executable(MahoUIRenderOnlyTests UIRenderOnlyTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoUIRenderOnlyTests)
+    target_link_libraries(MahoUIRenderOnlyTests PRIVATE Maho::Runtime Maho::UIRenderFeature)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoUIRenderOnlyTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoUIRenderOnlyTests Log Paths Config ShaderCompiler RHI RDG)
+    add_test(NAME Integration.UIRenderOnly COMMAND MahoUIRenderOnlyTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoUIRenderOnlyTests>")
+    set_tests_properties(Integration.UIRenderOnly PROPERTIES TIMEOUT 60)
+
     # Consume frozen UI packets through actual RDG/RHI draws.
     add_executable(MahoUIRenderFeatureTests UIRenderFeatureTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
     maho_configure_target(MahoUIRenderFeatureTests)
     target_link_libraries(MahoUIRenderFeatureTests PRIVATE
-        Maho::Runtime Maho::UI Maho::Input Maho::Window Maho::RenderFramework Maho::UIRenderFeature)
+        Maho::Runtime Maho::UIFeature Maho::Input Maho::Window Maho::RenderFramework Maho::UIRenderFeature)
     if(MAHO_PLATFORM STREQUAL "MacOS")
         target_sources(MahoUIRenderFeatureTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
     endif()
-    maho_link_plugins(MahoUIRenderFeatureTests Log Paths Config Window Input UI ShaderCompiler RHI RDG UIRenderFeature)
+    maho_link_plugins(MahoUIRenderFeatureTests Log Paths Config Window Input ECS UI ShaderCompiler RHI RDG)
     add_test(NAME Integration.UIRenderFeature COMMAND MahoUIRenderFeatureTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoUIRenderFeatureTests>")
     set_tests_properties(Integration.UIRenderFeature PROPERTIES TIMEOUT 60)
 endif()
+
+# Distinguish headers on the compiler's default search path from leaked provider includes.
+set(implicit_headers "")
+foreach(dir IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+    foreach(header IN ITEMS miniaudio lua imgui)
+        if(EXISTS "${dir}/${header}.h")
+            list(APPEND implicit_headers "MAHO_IMPLICIT_${header}")
+        endif()
+    endforeach()
+endforeach()
+
+# Compile each service contract without any feature, registry or backend implementation.
+foreach(backend IN ITEMS AI Animation Physics Navigation SpatialAccel SpatialLease WorldPartition Audio Script)
+    set(isolated Maho${backend}BackendContract)
+    add_library(${isolated} OBJECT GameplayBackendContract.cpp)
+    maho_configure_target(${isolated})
+    target_compile_definitions(${isolated} PRIVATE MAHO_BACKEND_HEADER="${backend}/I${backend}.h" ${implicit_headers})
+    target_link_libraries(${isolated} PRIVATE Maho::${backend})
+endforeach()
+unset(isolated)
+unset(implicit_headers)

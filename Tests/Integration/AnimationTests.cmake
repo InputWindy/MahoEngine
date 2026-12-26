@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Maho Engine contributors.
 # Same consumer and logical module, alternative sequential key lookup for short tracks.
 maho_add_plugin(NAME TestAnimationLinear MODULE Animation
-                SOURCES "${MAHO_ROOT}/Plugins/Gameplay/Features/AnimationFeature/Backends/Animation/Private/AnimationModule.cpp"
+                SOURCES "${MAHO_ROOT}/Plugins/Gameplay/Features/AnimationFeature/Private/Animation/AnimationModule.cpp"
                 PRIVATE_DEPS Maho::Animation)
 target_compile_definitions(TestAnimationLinear PRIVATE MAHO_ANIMATION_LINEAR_SEARCH=1)
 

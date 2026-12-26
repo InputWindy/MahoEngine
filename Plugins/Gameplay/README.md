@@ -4,23 +4,33 @@
 
 | 需要的能力 | 编译目标 | 宿主选择的逻辑模块 |
 |---|---|---|
-| 只保存实体句柄、持久标识 | [Maho::EntityTypes](ECS/Types/ECS/Entity.h) | 无 |
+| 只保存实体句柄、持久标识 | [Maho::EntityTypes](ECS/Public/Types/ECS/Entity.h) | 无 |
 | 只使用预设组件 | `Maho::<领域>Component` | 无 |
 | 工具独立创建 Registry | [Maho::ECS](ECS/Public/ECS/IECS.h) | `ECS` |
 | 运行一个空世界 | [Maho::GameplayFramework](GameplayFramework/Public/GameplayFramework/GameplayFramework.h) | `ECS` |
 | 使用场景变换和层级 | [Maho::SceneFeature](Features/SceneFeature/Public/SceneFeature/SceneFeature.h) | `ECS` |
-| 工具独立运行一个物理世界 | [Maho::Physics](Features/PhysicsFeature/Backends/Physics/Public/Physics/IPhysics.h) | `Physics` |
+| 工具独立运行一个物理世界 | [Maho::Physics](Features/PhysicsFeature/Public/Backend/Physics/IPhysics.h) | `Physics` |
 | 用实体组件驱动物理 | [Maho::PhysicsFeature](Features/PhysicsFeature/README.md) | `ECS Physics` |
+| 工具独立混音 | [Maho::Audio](Features/AudioFeature/Public/Backend/Audio/IAudio.h) | `Audio` |
+| 工具独立执行脚本 | [Maho::Script](Features/ScriptFeature/Public/Backend/Script/IScript.h) | `Script` |
+| 只读写 UI 绘制快照 | [Maho::UIDrawTypes](Features/UIFeature/Public/DrawTypes/UIDrawTypes/UIDrawTypes.h) | 无 |
+| 工具独立更新声明式 UI | [Maho::UI](Features/UIFeature/Public/Context/UI/UI.h) | `UI` |
+| 世界按实体控制视图 | [Maho::UIFeature](Features/UIFeature/Public/UIFeature/UIFeature.h) | `ECS UI` |
 
 ## 依赖方向
 
 - [ECS](ECS/) 是独立、可替换的存储插件。它提供实体、组件列、分区组、查询、变更版本和任务访问声明。ECS 不引用 GameplayFramework、预设组件或领域后端。
 - [GameplayFramework](GameplayFramework/) 提供编译期模板。每个世界通过自己的服务表借用 [IECSRegistryFactory](ECS/Public/ECS/IECSRegistryFactory.h)，创建独立 Registry。驱动线程退出世界时先结束在途任务、解绑 Feature、关闭延迟子模块，再归还 Registry 和工厂借用。独立工具只需要工厂和 Registry，见[独立 ECS 宿主](../../Tests/Integration/ECSStandalone.cpp)。
-- [各领域的组件](Features/SceneFeature/Components/SceneComponent/)保存可平凡复制的数据。需要表示父子关系时使用 [FEntity](ECS/Types/ECS/Entity.h)。保存跨加载引用时使用 [FEntityGuid](ECS/Types/ECS/EntityGuid.h)。资产使用 [FAssetGuid](../Asset/Types/Asset/AssetTypes.h)。组件不引用 Registry 或 Feature，不拥有后端对象。
-- 每个 Feature 在 `Public/` 声明行为接口，在 `Private/` 通过 `Context.Registry` 读写组件、通过 `Context.Services` 借用后端。世界时钟由[框架](GameplayFramework/Types/GameplayFramework/SimulationClock.h)管理，原点状态属于[场景组件](Features/SceneFeature/Components/SceneComponent/WorldOrigin.h)，重基、索引、分区流送和编辑租约由场景 Feature 按需组合。
-- 后端位于各 Feature 目录的 `Backends/` 下。宿主只链接公共接口，通过 `maho_link_plugins` 选用实现。例如 `maho_link_plugins(MyApp ECS Physics OVERRIDES Physics=MyPhysics)`。替代实现仍发布同一服务，绑定到同一逻辑名。选择替代 ECS 时使用 `OVERRIDES ECS=MyStorage`。
+- [各领域的组件](Features/SceneFeature/Public/Components/SceneComponent/)保存可平凡复制的数据。需要表示父子关系时使用 [FEntity](ECS/Public/Types/ECS/Entity.h)。保存跨加载引用时使用 [FEntityGuid](ECS/Public/Types/ECS/EntityGuid.h)。资产使用 [FAssetGuid](../Asset/Public/Types/Asset/AssetTypes.h)。组件不引用 Registry 或 Feature，不拥有后端对象。
+- 每个 Feature 在 `Public/` 声明行为接口，在 `Private/` 通过 `Context.Registry` 读写组件、通过 `Context.Services` 借用后端。世界时钟由[框架](GameplayFramework/Public/Types/GameplayFramework/SimulationClock.h)管理，原点状态属于[场景组件](Features/SceneFeature/Public/Components/SceneComponent/WorldOrigin.h)。场景 Feature 按需组合重基、[空间索引](Features/SceneFeature/Public/Backend/SpatialAccel/ISpatialAccel.h)、[分区流送](Features/SceneFeature/Public/Backend/WorldPartition/IWorldPartition.h)和[编辑租约](Features/SceneFeature/Public/Backend/SpatialLease/ISpatialLease.h)。三个后端可以分别选用和替换。
+- 后端协议由所属 Feature 在 `Public/Backend/` 下独立公开。共用值类型放在 `Public/Types/` 下。默认实现放在 `Private/<实现名>/` 下，第三方源码与许可放在 `Private/ThirdParty/` 下。只用后端的工具无需链接 Feature 或挂载组件。UI 的[后端接口](Features/UIFeature/Public/Backend/UI/IUIBackend.h)、[ImGui 适配](Features/UIFeature/Private/ImGui/)和[第三方源码](Features/UIFeature/Private/ThirdParty/imgui/)也遵循此规则。
+- 宿主通过 `maho_link_plugins` 为每个逻辑模块选择实现。例如，工具链接 `Maho::Physics` 并声明 `maho_link_plugins(MyTool Physics)` 即可独立运行物理世界。改用 `maho_link_plugins(MyTool Physics OVERRIDES Physics=MyPhysics)` 即可替换默认实现，公共接口和逻辑名保持不变。替换 ECS 时使用 `OVERRIDES ECS=MyStorage`。只有宿主选用某个默认后端时，构建才会配置该实现及其私有依赖。
 
 ## 单独使用组件
+
+同一份 `CMakeLists.txt` 管理的公开头文件放在 `Public/` 下，源文件和内部头文件放在 `Private/` 下。各纯头文件目标只公开所需子目录及其值类型依赖。
+
+例如 [ScriptComponent.h](Features/ScriptFeature/Public/Components/ScriptComponent/ScriptComponent.h) 和 [ScriptFeature.h](Features/ScriptFeature/Public/ScriptFeature/ScriptFeature.h) 都由 [ScriptFeature](Features/ScriptFeature/CMakeLists.txt) 管理。`Maho::ScriptComponent` 只公开 `Public/Components/` 和必要的值类型依赖，因此工具可以直接包含 `<ScriptComponent/ScriptComponent.h>`，无需引入脚本运行时。
 
 [SceneFeature 的构建文件](Features/SceneFeature/CMakeLists.txt)分别声明 `Maho::SceneComponent` 和 `Maho::SceneFeature`。只读取变换的工具可以单独链接前者，直接使用 `#include <SceneComponent/SceneComponents.h>`。组件的包含路径和目标名保持不变。
 
@@ -59,17 +69,18 @@ bool RunWorld()
 
 `Game` 析构会执行清理。显式 `Shutdown()` 也可重复调用。若需要大型世界，按需启用 `bWorldPartition`、`bEditingLeases` 和 `OriginPolicy`，在清单加入对应的 `WorldPartition`、`SpatialLease`。流送源通过 `Scene->GetPartition()->SetStreamingSources(...)` 更新。组一旦分配给流送格即由该格独占。卸载或解绑时回收该组，需要长期保留的实体要先提升到全局组。完整例子见[大世界测试](../../Tests/Integration/GameplayWorldTests.cpp)。
 
-## 七组预设
+## 八组预设
 
 | 领域 | 主要组件 | 按世界挂载的行为 |
 |---|---|---|
-| [Scene](Features/SceneFeature/Components/SceneComponent/SceneComponents.h) | 局部和世界变换、层级、包围盒、GUID、排序 | `TSceneFeature<Dim>` 处理父子关系、坐标和快照。可组合空间索引、流送和编辑租约 |
+| [Scene](Features/SceneFeature/Public/Components/SceneComponent/SceneComponents.h) | 局部和世界变换、层级、包围盒、GUID、排序 | `TSceneFeature<Dim>` 处理父子关系、坐标和快照。可组合空间索引、流送和编辑租约 |
 | [Physics](Features/PhysicsFeature/README.md) | `FRigidBodyComponent`、`FColliderComponent` | `FPhysicsFeature` 同步根实体、推进固定步并写回位姿 |
 | [Navigation](Features/NavigationFeature/README.md) | `FNavAgentComponent` | `FNavigationFeature` 查询路径并缓存结果，项目决定如何移动 |
 | [AI](../../Docs/AI.md) | `FAIAgentComponent` | `FAIFeature` 注册程序、输入事实、发布状态与动作 |
 | [Animation](../../Docs/Animation.md) | `FAnimationComponent` | `FAnimationFeature` 管理片段、播放和混合，按需复制姿态 |
 | [Audio](Features/AudioFeature/README.md) | `FAudioSourceComponent`、`FAudioListenerComponent` | `FAudioFeature` 在宿主初始化的设备上管理当前世界的片段和声部。支持非空间播放及 2D 空间衰减 |
-| [Script](Features/ScriptFeature/README.md) | `FScriptComponent` | `FScriptFeature` 按世界管理 VM 和实体脚本实例，默认 Lua 5.4 |
+| [Script](Features/ScriptFeature/README.md) | `FScriptComponent` | `FScriptFeature` 按世界管理 VM 和实体脚本实例，默认 Lua 5.4.7 |
+| [UI](../../Docs/UI.md) | `FUIViewComponent` | `FUIFeature` 每次逻辑更新汇总可见实体，驱动本世界的声明式视图和交互。项目选择快照交给渲染侧 |
 
 ## 执行和失败
 
@@ -81,11 +92,11 @@ bool RunWorld()
 
 ## 验证
 
-[组件编译检查](../../Tests/Integration/GameplayComponentContracts.cpp)、[独立存储](../../Tests/Integration/GameplayStorageCases.h)、[空世界与实现替换](../../Tests/Integration/GameplayIsolationTests.cpp)、[裁剪世界](../../Tests/Integration/GameplayPruned2DTests.cpp)、[多后端](../../Tests/Integration/WorldBackendsTests.cpp)、[运动](../../Tests/Integration/MotionFeatureTests.cpp)、[决策与动画](../../Tests/Integration/DecisionFeatureTests.cpp)、[音频与脚本](../../Tests/Integration/MediaFeatureTests.cpp)和[场景压测](../../Tests/Integration/GameplayStress.cpp)覆盖不同组合。项目按需显式挂载 Feature。
+[后端接口隔离](../../Tests/Integration/GameplayBackendContract.cpp)、[组件编译检查](../../Tests/Integration/GameplayComponentContracts.cpp)、[独立存储](../../Tests/Integration/GameplayStorageCases.h)、[空世界与实现替换](../../Tests/Integration/GameplayIsolationTests.cpp)、[裁剪世界](../../Tests/Integration/GameplayPruned2DTests.cpp)、[多后端](../../Tests/Integration/WorldBackendsTests.cpp)、[运动](../../Tests/Integration/MotionFeatureTests.cpp)、[决策与动画](../../Tests/Integration/DecisionFeatureTests.cpp)、[音频与脚本](../../Tests/Integration/MediaFeatureTests.cpp)和[场景压测](../../Tests/Integration/GameplayStress.cpp)覆盖不同组合。项目按需显式挂载 Feature。
 
-`MahoGameplayComponentContracts` 先用七个独立目标逐一编译各领域的组件，再验证全部组件可以一起使用。单独编译时不允许看见其他领域组件。两种情况下都禁止引入 Core、Runtime、Registry、玩法框架、Feature 和后端服务头文件。
+`MahoGameplayComponentContracts` 先用八个独立目标逐一编译各领域的组件，再验证全部组件可以一起使用。单独编译时不允许看见其他领域组件。两种情况下都禁止引入 Core、Runtime、Registry、玩法框架、Feature 和后端服务头文件。
 
-### 组件迁入 Feature 后的验收
+### 首批七组组件迁入 Feature 后的验收
 
 Windows x64 的 Development 和 Shipping 各通过 110 项测试。另选 Gameplay、AI、物理、资产、Inspect、音频和脚本的 32 项测试，每个配置各重复 5 次，均通过。在独立的离线构建目录中，分别只构建七个单领域程序和一个混用程序，两个配置均能编译、链接并运行，未链接任何 Maho 库。其他平台本轮未执行。
 
@@ -105,7 +116,7 @@ Windows x64 的 Development 和 Shipping 各通过 110 项测试。另选 Gamepl
 
 下列记录来自[同步前的源版本](https://github.com/InputWindy/MahoEngine/commit/494bd92f92eef52c37828f9c1419d0a8eb0bc24e)。Windows x64 的 Development 和 Shipping 各通过 114 项测试，其中包含项目模板专属用例。另选 30 项在每种配置下各重复 5 次，均通过。同时在独立源码副本使用 MSVC 19.38 的 Development AddressSanitizer，六项场景与隔离测试各运行两次，四项再各运行十次，共 52 次通过。未开启泄漏检测。其余平台本轮未执行。
 
-- `Gameplay.ECSStandalone` 只装载 ECS。编译时禁止看见框架和场景组件。反向检查由 `MahoGameplayComponentContracts` 完成，七组组件在无 Registry、无框架、无场景 Feature 头文件的条件下一起编译。
+- `Gameplay.ECSStandalone` 只装载 ECS。编译时禁止看见框架和场景组件。反向检查由 `MahoGameplayComponentContracts` 完成，八组组件在无 Registry、无框架、无场景 Feature 头文件的条件下一起编译。
 - `Gameplay.Isolation` 和 `Gameplay.IsolationReplacement` 对默认 ECS 与重新构建的替代提供方运行同一套契约，覆盖空世界、访问权限、挂载失败回滚、迟挂载逆序清理以及连续 256 次延后等待。ECS 与音频的替换测试验证构建选择，采用同一套算法重新编译。脚本接口另有独立替代实现测试。
 - `Gameplay.WorldE2E` 和 `Gameplay.StressBoundaries` 覆盖跨组迁移时的块压缩、跨分区层级、句柄失效、原点重基和流送失败。容量与布局用例验证无法放下一行的 16 KiB 数据块会被拒绝，已有实体和数据保持有效。
 - `Integration.AssetPipeline` 验证流送跳过已有实体组与预先失活的组，慢速加载期间可以投递另一格，解绑只回收自己管理的分区。

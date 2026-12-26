@@ -1,67 +1,138 @@
 # 声明式 UI、输入与绘制
 
-应用给 [UI](../Plugins/App/UI/Public/UI/IUI.h) 提交声明式视图树。每次逻辑更新由 UI 读取已发布的输入、计算交互、生成事件并冻结绘制数据。[UIRenderFeature](../Plugins/Graphics/UIRenderFeature/Public/UIRenderFeature/IUIRenderFeature.h) 只读最近一次成功更新的绘制包。一次更新可以不绘制，也可以绘制到多张图里。重复绘制不会再次消费输入。
+每个世界的 [FUIFeature](../Plugins/Gameplay/Features/UIFeature/Public/UIFeature/UIFeature.h) 负责逻辑更新。工具可直接使用 [FUIContext](../Plugins/Gameplay/Features/UIFeature/Public/Context/UI/UI.h)。项目为每张图选择一个 [FUIDrawSnapshot](../Plugins/Gameplay/Features/UIFeature/Public/DrawTypes/UIDrawTypes/UIDrawTypes.h)，[FUIRenderFeature](../Plugins/Graphics/Features/UIRenderFeature/Public/UIRenderFeature/UIRenderFeature.h) 只读这份快照。一次逻辑更新可以不绘制，也可用于多张图。重放不会重复消费输入。
 
-| 逻辑模块 | 默认实现 | 运行期必需模块 | 可选服务 |
-|---|---|---|---|
-| `UI` | `MahoUI`，私有 Dear ImGui 核心 | 无 | `Input` 提供有序帧，`Window` 对接原生文本会话，`Log` 提供诊断 |
-| `UIRenderFeature` | `MahoUIRenderFeature` | `UI`、`RHI`、`RDG`、`ShaderCompiler` | `Log` 提供编译错误诊断 |
+## 独立选择
 
-上层接口保留 [Maho2 声明式 UI](../LICENSE.Maho2.txt) 的构造方式。默认实现固定 [Dear ImGui v1.92.9b](https://github.com/ocornut/imgui/tree/f1cc2ae15e53a861a874c3034aae6798fde194ab)，核心源码和 [MIT 许可](../Plugins/App/UI/Private/ThirdParty/imgui/LICENSE.imgui.txt) 随仓库提供。只编入默认实现，禁用系统窗口后端、默认文件、系统时间和 shell 入口。每个 UI 服务拥有独立上下文。升级时要复验排队事件清理、活跃控件、输入法选区与动态字体页，私有适配使用了该版本的内部接口。构建时可用 `OVERRIDES UI=MyUIImpl` 替换，公共头不暴露 ImGui 或图形 SDK。
+| 用途 | 编译目标 | 运行期选择 |
+|---|---|---|
+| 实体视图开关 | `Maho::UIComponent` | 无 |
+| 声明式视图、布局和事件数据 | `Maho::UITypes` | 无 |
+| 自定义后端 | `Maho::UIBackend` | 提供逻辑模块 `UI` |
+| 独立工具 | `Maho::UI` | `UI`，可选 `Input`、`Window` 和 `Log` |
+| 按世界更新 | `Maho::UIFeature` | `ECS UI`，输入同上 |
+| 只传递或保存快照 | `Maho::UIDrawTypes` | 无 |
+| 只绘制 | `Maho::UIRenderFeature` | 使用渲染框架选定的图形模块，无需 UI、输入或世界 |
 
-## 接入
+绘制快照归 `UIFeature/Public/DrawTypes/` 维护，和 `Public/Components/` 一样有独立的头文件目标。只读写快照的工具链接 `Maho::UIDrawTypes`，使用 `#include <UIDrawTypes/UIDrawTypes.h>` 即可。[独立编译检查](../Tests/Integration/UIDrawTypesContract.cpp)验证该目标只公开绘制数据，且无需任何运行时模块。
 
-只处理 UI 数据的宿主可以只选 `UI`。使用图形默认实现时，以下清单与[离屏集成测试](../Tests/Integration/UIRenderFeatureTests.cpp)一致。应用按自己的其他功能追加模块，所有依赖合并到一次声明。
+完整应用把模块及其必需依赖合并到一次构建声明。绘制特性随消费者静态链接，无需加载绘制模块。以下清单对应[离屏集成测试](../Tests/Integration/UIRenderFeatureTests.cpp)。
 
 ```cmake
-target_link_libraries(MyApp PRIVATE Maho::UI Maho::Input Maho::Window
-    Maho::RenderFramework Maho::UIRenderFeature)
-maho_link_plugins(MyApp Log Paths Config Window Input UI ShaderCompiler RHI RDG UIRenderFeature)
+target_link_libraries(MyApp PRIVATE Maho::Runtime Maho::UIFeature Maho::UIRenderFeature)
+maho_link_plugins(MyApp Log Paths Config Window Input ECS UI ShaderCompiler RHI RDG)
 ```
 
-初始化时注册视图。控件 ID 要在父节点下唯一且稳定，涉及按 ID 查找的属性和事件应在视图内唯一。多次修改先更新绑定，再调 `FlushDirtyBindings`。保留式容器沿用排版缓存和锚点，其余控件采用 ImGui 流式排列。几何焦点路由和层栈仍可显式使用。
+## 声明视图
+
+下文示例使用 `Maho` 命名空间。工具和游戏共用 `FUIViews`。视图 ID 在上下文内唯一。控件 ID 在同一父节点下保持唯一，按 ID 查找的控件应在视图内唯一。对属性调用 `UpdateBoundValue` 后用 `FlushDirtyBindings` 合并写回。容器沿用排版缓存和锚点，其他控件默认按流式排列。
 
 ```cpp
-auto UI = Maho::GetUIService();
-if (!UI) return false;
-Maho::FUIViewDesc View;
-View.Id = "Tools";
-View.Title = "Tools";
-if (!UI->RegisterView(View)) return false;
-
-std::vector<Maho::FUINode> Nodes;
-Maho::FUIBuilder Build(Nodes);
-Build.InputText("Name", "Name", "");
-Build.Button("Save", "Save");
-if (!UI->UpdateViewTree(View.Id, Build.TakeNodes())) return false;
+bool RegisterTools(FUIViews& Views, std::uint64_t Key = 0)
+{
+    FUIViewDesc View;
+    View.Id = "Tools";
+    View.Title = "Tools";
+    View.ActivationKey = Key;
+    if (!Views.RegisterView(View)) return false;
+    std::vector<FUINode> Nodes;
+    FUIBuilder Build(Nodes);
+    Build.InputText("Name", "Name", "");
+    Build.Button("Save", "Save");
+    return Views.UpdateViewTree(View.Id, Build.TakeNodes());
+}
 ```
 
-在 UI 启动线程驱动更新。需要系统输入法时，该线程还要拥有窗口。应用继续负责正常泵事件和发布 Input 帧。事件已经发布时直接调用 `Update`，不要重复调用 `PollEvents`。下例假设 `Events`、`Metrics` 等来自本次宿主采样。
+### 工具独立使用
+
+编译时链接 `Maho::UI`，在 `maho_link_plugins` 选用 `UI` 即可。宿主先启动所选模块，再在 UI 启动线程上创建和更新上下文。使用自有服务表时传给 `Initialize(Services)`。
 
 ```cpp
-auto Input = Maho::GetInputFrames();
-if (!Input || !Input->PollEvents(Number, Events, WindowId, Metrics, CursorLocked, Devices))
-    return false;
-if (!UI->Update(DeltaSeconds)) return false;
-const auto Capture = UI->GetInputCapture();
-std::vector<Maho::FUIEvent> EventsForTools;
-UI->DrainEvents("Tools", EventsForTools);
+FUIContext UI;
+if (!UI.Initialize() || !RegisterTools(UI)) return false;
+if (!UI.Update(1.f / 60.f, {.Width = 1280, .Height = 720})) return false;
+auto Frozen = UI.GetDrawPacket();
+std::vector<FUIEvent> Events;
+UI.DrainEvents("Tools", Events);
+if (!UI.Shutdown()) return false;
 ```
 
-- UI 通过独立游标读 `IInputFrames`，不要求项目操作 `ImGuiIO`。未安装 Input 时仍可运行无输入更新，逻辑尺寸来自 `FUIUpdateOptions`。有有效窗口数据时使用窗口逻辑尺寸和实际像素比例。`DeltaSeconds` 要有限且大于零。
+`Initialize`、`Update`、`SetFontData`、`Shutdown` 和析构在同一驱动线程串行执行，宿主保证初始化和关闭期间没有其他调用。上下文持有后端借用直至销毁后端实例。模块停止后拒绝创建、编辑和更新，仍可读取旧快照、取走事件并关闭上下文。在模块管理器等待卸载之前归还借用。
+
+### Gameplay 世界
+
+```cpp
+TGameplayFramework<ESpaceDimType::Space3D> Game;
+auto* Logic = Game.AddFeature<FUIFeature>();
+if (!Logic || !Game.Initialize()) return false;
+Logic->SetOptions({.Width = 1280, .Height = 720});
+if (!RegisterTools(Logic->Views(), 91)) return false;
+const auto Owner = Game.GetRegistry().CreateEntity(FUIViewComponent{91});
+if (!Owner.IsValid() || Game.Tick({}) != EGameplayTickResult::Success) return false;
+auto Frozen = Logic->Views().GetDrawPacket();
+const auto Capture = Logic->Views().GetInputCapture();
+```
+
+- `ActivationKey` 为零的视图无需实体。其他视图需要同一世界内至少一个处于活动分区的可见 `FUIViewComponent` 匹配 `ViewKey`。还需满足视图可见性和作用域，空作用域匹配所有作用域。独立工具可给 `Update` 传入升序排列的可见键。
+- `FUIFeature` 在 `OnBeginFrame` 同步组件访问，顺序为 -1000。每次正时长逻辑更新驱动一次 UI，固定步数量和绘图次数不影响它。零时长保留上一份结果。更新失败不发布新的绘制包或输入捕获，Gameplay 报告本次推进失败。
+- 若启用 Inspect，把 `&Logic->Views()` 赋给 `FInspectWorldBinding::UI` 并登记世界。通过 `/app/ui?world=First&scope=Game` 读取指定世界的元数据。该指针不持有所有权，须在解绑特性或关闭世界前注销世界。
+
+## 输入与字体
+
+宿主先泵窗口事件并发布一次 Input 帧，再更新 UI。使用系统输入法时，驱动线程也要拥有窗口。
+
+- 默认后端通过每个上下文独立的游标读 `IInputFrames`，不要求项目操作 `ImGuiIO`。未安装 Input 时仍可运行无输入更新，逻辑尺寸来自 `FUIUpdateOptions`。有有效窗口数据时使用窗口逻辑尺寸和实际像素比例。`DeltaSeconds` 要有限且大于零。
 - UI 处理鼠标、滚轮、键盘及修饰键、主触点、笔和首个手柄。其他手指仍在 Input 原始记录中。触摸结束会移走悬停点。失焦、窗口代次变化或历史溢出时取消旧交互，`InputOverflow` 报告历史缺失。
 - 项目按 `Mouse`、`Keyboard`、`Text` 决定游戏输入分派，结合 `Buttons` 和 `Keys` 屏蔽已捕获的按下及相应释放。隐藏面板仍保留已捕获的释放。UI 不改写其他读者的帧或自动禁用动作映射。事件队列每个视图最多保留 4,096 项，超出淘汰最早的事件。快速按下和松开可能分两次 UI 更新处理。
-- `IWindow::SetTextInput` 负责系统会话。UI 在 UTF-16 文档和 UTF-8 字节位置间转换选区，按会话隔离字符。预编辑不写入业务值，取消时丢弃，已提交文档与关闭通知同批抵达时保留最终文本。原生会话失败会报告 `TextSessionFailed`。没有可用原生会话时只能使用已有的键盘字符和布局输入。
-- 默认内置字体覆盖有限。中文等字形需要项目在首次更新前调用一次 `SetFontData`，传入有授权、受信任且覆盖所需字符的字体字节。UI 复制数据。这里只做基本格式检查，不能用于不可信文件。独立的 [UIFontAtlas](../Plugins/App/UI/Public/UI/UIFontAtlas.h) 和字体回退元数据仍可用于排版分析，不会自动安装字体到 ImGui。
+- `IWindow::SetTextInput` 负责系统会话。同一窗口一次只有一个原生文本编辑者。UI 在 UTF-16 文档和 UTF-8 字节位置间转换选区，按会话隔离字符。预编辑不写入业务值，取消时丢弃，已提交文档与关闭通知同批抵达时保留最终文本。原生会话失败会报告 `TextSessionFailed`。没有可用原生会话时只能使用已有的键盘字符和布局输入。
+- 默认内置字体覆盖有限。中文等字形需要项目在首次更新前调用一次 `SetFontData`，传入有授权、受信任且覆盖所需字符的字体字节。UI 复制数据。这里只做基本格式检查，不能用于不可信文件。独立的 [UIFontAtlas](../Plugins/Gameplay/Features/UIFeature/Public/Types/UI/UIFontAtlas.h) 和字体回退元数据仍可用于排版分析，不会自动安装字体到 ImGui。
 
-## 图形接入与寿命
+## 交给渲染框架
 
-1. 取得 `GetUIRenderFeatureProvider()` 借用后检查有效性。挂载前设置 `FUIRenderFeatureConfig`，使用 `Renderer.AttachExternalFeature(Provider->GetRenderFeature())`，检查结果。维持借用直到成功拆下或框架完成退出。
-2. 上游在黑板发布已写入、可加载的二维颜色附件，默认键为 `SceneColor`。特性按目标尺寸设置绘制区域，通过 `RenderTargets[0]` 绑定目标。RDG 按实际格式和采样数选择管线，支持多采样目标在 UI 后解析。未提供目标时仅在 `bFallbackToSwapchain` 允许且可用时直接清屏绘入交换链。需要保留底图时务必发布目标。
-3. `RegisterImageTexture(Handle, Key)` 关联生成号和黑板键，每张使用该图像的图都要发布可线性采样、单采样的二维颜色纹理。缺失绑定、无效纹理或资源准备失败会放弃该图。空包无需 UI Pass。绘制失败不会回滚已经完成的 UI 逻辑。
-4. `GetDrawPacket()` 返回只读顶点、32 位索引、剪裁命令和字形页。更新会发布新包，旧包可继续读。所有包、图集及其弱引用必须在 UI 服务借用期内释放。UI 停止后拒绝新更新，存量借用仍可读和取走事件。
-5. 几何数据交给 RDG 临时缓冲。字形页按槽和版本复用，每槽首次使用、字号改变或出现新字形时可能执行同步上传。稳定版本不重复上传。`GetLastFrameStats()` 统计建图和实际上传次数，GPU 完成由提交与回读结果确认。
+在渲染框架初始化前调用 `Renderer.AddFeature<FUIRenderFeature>()` 并检查返回值。项目可以在更早的特性中填入黑板，也可以在项目的渲染策略中定义以下钩子。示例约定 `UserFrameData` 指向本图的 `FUIDrawSnapshot`，项目有其他输入时可改用包含该成员的结构。
 
-## 回归入口
+```cpp
+static constexpr bool bHasInlineFrameHooks = true;
 
-[UI](../Tests/Integration/UITests.cpp) 检查无输入、绑定、嵌套容器、停止与重新安装。[UIInput](../Tests/Integration/UIInputTests.cpp) 检查输入事件、取消与会话隔离、图集和 2,000 按钮压力。可从二进制目录运行 `MahoPluginUIInputTests.exe <受信任的中文字体路径>` 追加字形扩容检查，测试不会将字体写入仓库。[UIRenderFeature](../Tests/Integration/UIRenderFeatureTests.cpp) 用真实像素回读验证多图、图像、变换、裁剪、超过 65,535 个顶点和多采样目标。平台覆盖与实测见[图形验收](GraphicsReliability.md)。
+static void OnBeforeRecordInline(FRenderFrameContext& Ctx)
+{
+    if (const auto* Source = static_cast<const FUIDrawSnapshot*>(Ctx.UserFrameData))
+        Ctx.Blackboard->Emplace<FUIDrawSnapshot>(*Source);
+}
+```
+
+项目在驱动线程调用 `Renderer.RenderFrame(Tasks, {.UserFrameData = &Frozen})` 并检查结果。指针指向的对象须在调用过程中有效，黑板复制只读共享引用。每次建图重新选择输入。完整的无 UI 宿主示例见[纯绘制测试](../Tests/Integration/UIRenderOnlyTests.cpp)。
+
+1. 默认绘制顺序为 900。之前的 Pass 写入可加载的二维颜色附件，并通过 `Blackboard->SetTexture("SceneColor", Target)` 发布。可配置 `TargetBlackboardKey`。RDG 根据实际附件推导格式和采样数，UI 后可解析多采样目标。
+2. 没有快照或绘制包为空时跳过。非空包缺少目标、几何无效、可见图像缺失时中止本图。仅在显式设置 `bDrawToSwapchain` 时直接清屏绘制，不能再指定其他呈现源。
+3. `RegisterImageTexture(Handle, Key)` 关联纹理索引、代次和黑板键。各图分别发布可线性采样的单采样二维颜色纹理。跨图只传数据，禁止把图内资源句柄塞进快照。
+4. 快照包含逻辑坐标顶点、32 位绝对索引、裁剪命令和不可变 RGBA 字形页。版本号仅在同一上下文内有意义。宿主分配包、页及控制块。即便世界已销毁、后端动态库已卸载，宿主仍能重放旧包。持有分配代码的宿主须活到所有强弱引用释放。
+5. 几何交给 RDG 临时缓冲。字体页按槽和页对象复用，换序不会重复上传。每槽首次使用或页面内容变化仍可能阻塞上传。`GetLastFrameStats()` 记录建图数量和实际上传数，GPU 完成需由提交与回读确认。
+
+## 后端替换
+
+[默认实现](../Plugins/Gameplay/Features/UIFeature/Private/CMakeLists.txt) 只在选中时构建。[适配代码](../Plugins/Gameplay/Features/UIFeature/Private/ImGui/)和第三方原版源码分别放在 `Private/ImGui/` 与 `Private/ThirdParty/imgui/`。`Public/Backend/` 仅公开可替换的后端协议。声明式接口源自 [Maho2](../LICENSE.Maho2.txt)。默认后端私有使用 [Dear ImGui v1.92.9b](https://github.com/ocornut/imgui/tree/f1cc2ae15e53a861a874c3034aae6798fde194ab)，保留 [MIT 许可](../Plugins/Gameplay/Features/UIFeature/Private/ThirdParty/imgui/LICENSE.imgui.txt)。升级时复验控件 ID、活跃输入、预编辑和字体页，私有适配使用了该版内部接口。
+
+替换实现依赖 [IUIBackend](../Plugins/Gameplay/Features/UIFeature/Public/Backend/UI/IUIBackend.h)。用自身的 `Context.Services` 注册工厂。每个实例独立持有输入游标、编辑状态和图集。同步更新期间不得重入、保留借来的节点或改变树结构。只在成功时写回交互值。后端能确认所有节点未变时才将 `NodesChanged` 设为假，下一次更新只核对布局参数。替换树、刷新绑定或修改字体仍会重新检查布局。通过宿主的 `CreateAtlas` 创建新页，已发布的页永久只读。
+
+```cmake
+maho_add_plugin(NAME ProjectUI MODULE UI SOURCES ProjectUI.cpp PRIVATE_DEPS Maho::UIBackend)
+target_link_libraries(MyTool PRIVATE Maho::UI)
+maho_link_plugins(MyTool UI OVERRIDES UI=ProjectUI)
+```
+
+[替代后端](../Tests/Integration/AlternativeUIBackend.cpp) 与默认实现运行相同的[独立上下文](../Tests/Integration/UITests.cpp)和[世界测试](../Tests/Integration/UIFeatureTests.cpp)。[输入测试](../Tests/Integration/UIInputTests.cpp)覆盖事件、会话隔离和 2,000 按钮。可从二进制目录执行 `MahoPluginUIInputTests.exe <受信任的中文字体路径>` 追加字形扩容检查。
+
+## 本次拆分验收
+
+Windows x64 的 Development 与 Shipping 分别通过 114/114 项。另用 `ctest --preset windows-development -R '^(Integration|Gameplay)[.]UI' --repeat until-fail:10 --output-on-failure` 和对应 Shipping 命令，各通过 70 次。独立 MSVC AddressSanitizer 构建中 7 项各通过 3 次。另在关闭 Vulkan、无外部源码缓存的构建中编译并运行 `UIWithoutImGui`，未生成默认 UI 后端目标。
+
+- 逻辑验证覆盖替树后的同值绑定、失败更新、重入和错误线程、停止与重新安装、跨动态库释放强弱引用、两个世界独立运行、分区切换和固定步。两套配置均用本机字体额外绘制 1,200 个中文字符，旧图集保持可读。
+- 真实像素回读验证世界销毁后依次重放可见、隐藏、可见快照，跨 16 位索引边界、图像代次、裁剪和 4 倍多采样。纯绘制宿主不装载 ECS、UI、Input、Window，22 张图共 8 次图集上传。双页换序和缩页未引发额外上传。
+- 本轮未在其他四个平台执行，也未通过真实系统输入法设备验收。以下为本机 Shipping 测量值，适用于这里的测试负载。
+
+| 负载 | 采样方式 | 结果 |
+|---|---|---|
+| 2,000 个按钮，输入发布和 UI 更新 | 与 `c7bdaad` 的可执行程序交替运行 12 对，每次预热 10 次后采样 120 次，对各次分位数取中位数 | P50 从 384.70 降到 280.45 微秒，P95 从 485.90 降到 385.35 微秒，输出均为 16,000 个顶点，图集稳定 |
+| 8,192 个实体控制同一视图 | 12 轮，每轮分别推进 128 次，取各轮平均值的中位数 | 分区活动时每次 Tick 9.88 微秒，停用后 1.30 微秒 |
+| 75,204 个顶点、112,806 个索引、2 次绘制 | 7 轮，每轮预热两个槽后连续重放同一快照 40 次，取各轮分位数的中位数 | `RenderFrame` 返回耗时 P50 为 256.1 微秒，P95 为 354.6 微秒，预热后没有阻塞上传。此数值含槽等待，GPU 执行时间未单独测量 |

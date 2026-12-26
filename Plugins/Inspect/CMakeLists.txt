@@ -38,5 +38,5 @@ maho_add_plugin(
         Maho::SpatialAccel
         Maho::WorldPartition
         Maho::Input
-        Maho::UI
+        Maho::UITypes
 )

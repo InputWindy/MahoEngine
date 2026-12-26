@@ -10,17 +10,31 @@
 4. **用只读快照交接。** 等场景数据生产完成后，由 Gameplay 提取本次绘制所需的独立数据。渲染端不得在录制时回读可变 ECS，也不得把游戏侧借用传入在途任务。声明 Pass 时按值冻结数据，跨 Pass 共享可用 `Graph.AllocObject<T>`。游戏对象和分区的存续由 Gameplay 决定，显存驻留和渲染 LOD 由 Render 决定。更换渲染管线时复用同一场景数据。
 5. **按接入阶段验收。** 先验证两个框架的装配、启动、交接和退出，再逐项验证组件及后端的行为和失败清理。接入真实场景后分别核对结果正确性、可靠性和性能。空图提交只验证框架接线。
 
+### 插件源码目录
+
+每份 `CMakeLists.txt` 直接管理的公开头文件统一归入所在目录的 `Public/`，实现源码和内部头文件归入 `Private/`。由同一份构建文件声明的多个目标共用这两个目录，按需在其下分组。按需加载的实现可在 `Private/` 内使用独立的 `CMakeLists.txt`，其源码仍归入该私有目录。
+
+可独立引用的组件、值类型和绘制数据各自声明纯头文件目标。每个目标只导出所需的 `Public/` 子目录和必要的值类型依赖，保持调用方的包含路径与目标名稳定。
+
 ### Gameplay 的 Component、Feature 与 Backend
 
 [Gameplay](Plugins/Gameplay/README.md) 按 `ECS/`、`GameplayFramework/`、`Features/` 分组。ECS 是独立可替换的存储插件，只依赖基础能力。GameplayFramework 按世界向 ECS 借用工厂，管理独立的 Registry。框架和 ECS 不得依赖具体的 Component 或 Feature。
 
-- **按领域组织。** 场景、物理、导航、动画、AI、音频和脚本各自使用一个 `Features/<领域>Feature/` 目录。同一份 `CMakeLists.txt` 分别声明纯头文件目标 `Maho::<领域>Component` 和行为目标 `Maho::<领域>Feature`。项目专属数据和行为留在项目中。
-- **Component 表达数据。** 预设组件放在所属 Feature 的 `Components/<领域>Component/` 下，组件目标只公开 `Components/` 和必需的值类型依赖。组件遵循 ECS 值类型契约，保存实体句柄、逻辑标识和可观察状态，不持有服务凭证、后端实例或运行时资源。只用数据时直接依赖组件目标，无需 Registry、框架、Feature 或后端服务，也不注册模块。多个 Feature 可共享同一份组件定义。
+- **按领域组织。** 场景、物理、导航、动画、AI、音频、脚本和 UI 各自使用一个 `Features/<领域>Feature/` 目录。同一份 `CMakeLists.txt` 分别声明纯头文件目标 `Maho::<领域>Component` 和行为目标 `Maho::<领域>Feature`。项目专属数据和行为留在项目中。
+- **Component 表达数据。** 预设组件放在所属 Feature 的 `Public/Components/<领域>Component/` 下，组件目标只公开 `Public/Components/` 和必需的值类型依赖。组件遵循 ECS 值类型契约，保存实体句柄、逻辑标识和可观察状态，不持有服务凭证、后端实例或运行时资源。只用数据时直接依赖组件目标，无需 Registry、框架、Feature 或后端服务，也不注册模块。多个 Feature 可共享同一份组件定义。
 - **Feature 组织行为。** `Public/` 提供行为接口，`Private/` 实现一个或多个 ECS System。由项目显式挂载，按世界管理服务借用、实例、组件同步和失败清理，处理分区失活、实体销毁和逆序解绑。仅实现用到的其他领域组件声明为私有依赖。框架只负责世界与 ECS 生命周期、时钟、任务接入和 Feature 执行协议。领域开关、具体服务查询和后端推进留给 Feature。
-- **Backend 提供实现。** 放在所属 Feature 的 `Backends/` 下，公共契约与默认实现分离。后端可以独立用于工具、编辑器或无 Gameplay 世界的宿主。禁止反向依赖 Feature 或要求挂载组件。项目用 `maho_link_plugins` 在构建时按逻辑模块名选择唯一实现，替换时不改消费者。第三方代码仅保留在已获授权的后端私有边界内。
+- **Backend 提供实现。** 每个 Feature 在 `Public/Backend/` 公开可独立引用的后端契约。共用值类型归入 `Public/Types/`。默认后端源码和内部头文件归入 `Private/<实现名>/`，第三方原版源码及许可归入 `Private/ThirdParty/`，仅由对应实现私有使用。后端可独立用于工具、编辑器或无 Gameplay 世界的宿主，禁止反向依赖 Feature 或要求挂载组件。项目用 `maho_link_plugins` 为每个逻辑模块独立选择唯一实现。选择替代实现时无需更改调用方，也无需配置默认后端及其第三方库。
 - **验收。** 逐组验证组件单独引用，再验证多组混用、只用 ECS 的框架、后端独立使用和构建时替换、跨领域组件与 Feature 组合、多世界隔离、失败回滚和退出。对高频路径测量活跃与空闲负载，并记录实际平台和配置。
 
+### GameplayFeature 和 RenderFeature 的协作
+
+- **按职责挂载。** 逻辑侧位于 `Plugins/Gameplay/Features/<领域>Feature/`，图形侧位于 `Plugins/Graphics/Features/<领域>RenderFeature/`。项目按需向两个框架分别挂载。普通绘制行为直接实现 `IRenderFeature`，无需再注册转发服务。工具可单独使用逻辑后端，渲染宿主可只消费绘制数据。
+- **明确交接本图输入。** 逻辑侧完成更新，项目选择并冻结快照，按图向渲染侧传入。跨框架的绘制数据契约归产出它的 Feature 维护，像 Component 一样公开独立的纯头文件目标。该目标只包含数据，不依赖任何框架或具体后端。绘制不得主动拉取逻辑服务的最新状态。一个快照可不绘制或复用于多张图，重复绘制不得再次消费输入。所有跨图持有的对象、控制块和删除器都必须在最后一个引用释放时仍然有效，不得依赖已卸载的动态库。
+- **UI 的分工。** UIFeature 管理声明式视图树、绑定、交互和按世界的上下文。组件只保存实体关联、可见性等值数据。`UIFeature/Public/DrawTypes/` 通过 `Maho::UIDrawTypes` 单独公开绘制快照。`Public/Backend/` 公开后端协议，默认 ImGui 适配代码放在 `Private/ImGui/`，通过 Input 和 Window 处理交互。UIRenderFeature 只处理项目指定的绘制包、目标、纹理、GPU 资源和 RDG Pass，不驱动 UI、输入或业务事件。验证跨世界隔离、后端替换与卸载、快照复用和真实绘制。
+
 ## Graphics 契约与验收
+
+本次 UI 拆分的局部解冻仅覆盖 `Plugins/Graphics/Features/UIRenderFeature`、目录迁移和必要的构建接入，授权限于[本次重构与验收](Docs/UI.md)。RenderFramework、RHI、RDG、ShaderCompiler、Material 和其他冻结范围不变。
 
 本分支同步公共图形接口。PC GPU Driven 管线的专项解冻限于开发者已批准的工作，不扩大到其他任务。本次同步不新增解冻范围，也不将专项验收标为完成。以下为上一轮冻结记录。
 

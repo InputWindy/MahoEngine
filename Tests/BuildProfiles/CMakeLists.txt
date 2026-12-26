@@ -16,12 +16,23 @@ maho_add_plugin(NAME TestScript MODULE Script
 add_host(Replacement ScriptReplacementTests.cpp Maho::Script)
 maho_link_plugins(Replacement Script OVERRIDES Script=TestScript)
 
-foreach(contract IN ITEMS RHI ShaderCompiler Audio Asset Script)
+maho_add_plugin(NAME TestUIBackend MODULE UI
+    SOURCES "${integration}/AlternativeUIBackend.cpp" PRIVATE_DEPS Maho::UIBackend)
+add_executable(UIWithoutImGui "${integration}/UITests.cpp")
+maho_configure_target(UIWithoutImGui)
+find_package(Threads REQUIRED)
+target_link_libraries(UIWithoutImGui PRIVATE Maho::UI Threads::Threads)
+maho_link_plugins(UIWithoutImGui UI OVERRIDES UI=TestUIBackend)
+
+foreach(contract IN ITEMS RHI ShaderCompiler Audio Asset Script UI UIBackend UIDrawTypes UIRenderFeature
+        AI Animation Physics Navigation SpatialAccel SpatialLease WorldPartition)
     if(NOT TARGET Maho::${contract})
         message(FATAL_ERROR "Missing public contract Maho::${contract}")
     endif()
 endforeach()
-foreach(provider IN ITEMS MahoRHI MahoShaderCompiler MahoAudio MahoAsset MahoScriptLua54 MahoAssetCompiler)
+foreach(provider IN ITEMS MahoRHI MahoShaderCompiler MahoAudio MahoAsset MahoScriptLua54 MahoAssetCompiler MahoUI
+        MahoAI MahoAnimation MahoPhysics MahoNavigation MahoSpatialLease MahoWorldPartition
+        Maho::ThirdParty::MiniAudio Maho::ThirdParty::Lua54)
     if(TARGET ${provider})
         message(FATAL_ERROR "Configured unselected provider ${provider}")
     endif()

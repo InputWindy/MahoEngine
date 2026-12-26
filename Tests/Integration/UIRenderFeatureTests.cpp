@@ -3,14 +3,19 @@
 #include <EntryPoint.h>
 #include <RenderFramework/RenderFramework.h>
 #include <Runtime/EngineBase.h>
-#include <UIRenderFeature/IUIRenderFeature.h>
+#include <UIRenderFeature/UIRenderFeature.h>
+#include <GameplayFramework/GameplayFramework.h>
+#include <UIFeature/UIFeature.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <utility>
@@ -52,6 +57,7 @@ public:
     std::size_t Slot{};
     FRDGTextureHandle Previous{};
     bool Stale = false;
+    bool PublishTarget = true;
     bool PublishIcon = false;
     ERHISampleCount Samples = ERHISampleCount::Count1;
     ERHISampleCount IconSamples = ERHISampleCount::Count1;
@@ -78,6 +84,8 @@ public:
 
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
+        if (Ctx.UserFrameData)
+            Ctx.Blackboard->Emplace<FUIDrawSnapshot>(*static_cast<const FUIDrawSnapshot*>(Ctx.UserFrameData));
         auto& Graph = Ctx.Builder;
         Slot = Graph.GetSlot();
         auto Target = Graph.ImportRenderTarget("SceneColor");
@@ -91,7 +99,7 @@ public:
             Msaa.DebugName = "Test.MSAA";
             Target = Graph.CreateTransientTexture(Msaa);
         }
-        Ctx.Blackboard->SetTexture("SceneColor", Stale ? Previous : Target);
+        if (PublishTarget) Ctx.Blackboard->SetTexture("SceneColor", Stale ? Previous : Target);
         Previous = Target;
         const bool Clear = Graph.AddPass("Clear", [Target](IRDGPassBuilder& Pass) -> FRDGExecuteFn
         {
@@ -222,6 +230,24 @@ FUIViewDesc Overlay(std::string Id, float Width, float Height)
     return View;
 }
 
+// Independent producers can legitimately restart both revision counters at one.
+FUIDrawSnapshot SolidTriangle(std::byte R, std::byte B)
+{
+    auto Page = std::make_shared<FUIDrawAtlas>();
+    Page->Width = Page->Height = 1;
+    Page->Revision = 1;
+    Page->RGBA = {R, std::byte{}, B, std::byte{255}};
+    auto Packet = std::make_shared<FUIDrawPacket>();
+    Packet->Revision = 1;
+    Packet->Width = Packet->Height = 1;
+    Packet->Vertices = {{0, 0, .5f, .5f, 0xFFFFFFFFu}, {1, 0, .5f, .5f, 0xFFFFFFFFu},
+                        {0, 1, .5f, .5f, 0xFFFFFFFFu}};
+    Packet->Indices = {0, 1, 2};
+    Packet->Commands.push_back({0, 3, 0, 0, 1, 1});
+    Packet->Atlases.push_back(std::move(Page));
+    return Packet;
+}
+
 class FUIRenderFeatureTestApp final : public FEngineBase
 {
 protected:
@@ -230,13 +256,15 @@ protected:
 private:
     bool RunTests()
     {
-        auto UI = GetUIService();
-        auto Provider = GetUIRenderFeatureProvider();
-        CHECK(UI && Provider);
+        FUIContext UI;
+        CHECK(UI.Initialize());
+        FUIRenderFeature External;
+        FUIRenderFeature Direct({.bDrawToSwapchain = true});
         FRenderer Renderer;
         auto* Background = Renderer.AddFeature<FProducer>();
         auto* Post = Renderer.AddFeature<FAfterUI>();
-        CHECK(Background && Post && Renderer.AttachExternalFeature(Provider->GetRenderFeature()));
+        auto* OverlayDraw = Renderer.AddFeature<FUIRenderFeature>();
+        CHECK(Background && Post && OverlayDraw);
         FRenderFrameworkDesc Desc{};
         Desc.DebugName = "UIRenderTest";
         Desc.InitialExtent = Extent;
@@ -245,23 +273,26 @@ private:
         auto& RDG = *Renderer.GetRDG();
         auto& Tasks = TaskSystem();
         CHECK(RDG.GetSlotCount() == 2);
-        const auto Render = [&] { return Renderer.RenderFrame(Tasks); };
+        FUIDrawSnapshot Frozen;
+        const auto Render = [&] { return Renderer.RenderFrame(Tasks, {.UserFrameData = &Frozen}); };
         const auto InitialUploads = Device.GetCounters().BlockingUploads;
         Tasks.Advance(1);
-        CHECK(Render() && Renderer.WaitForSubmissions()); // No published UI tick.
+        CHECK(Renderer.RenderFrame(Tasks) && Renderer.WaitForSubmissions()); // No UI entry.
+        CHECK(Render() && Renderer.WaitForSubmissions()); // Explicit null snapshot.
         CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1);
         const auto InitialPipelines = RDG.GetCachedPipelineCount();
 
-        CHECK(UI->RegisterView(Overlay("HUD", 128, 96)));
+        CHECK(UI.RegisterView(Overlay("HUD", 128, 96)));
         std::vector<FUINode> Hud;
         FUIBuilder(Hud).ColoredText("Maho", {1, 0.5f, 0.25f, 1});
-        CHECK(UI->UpdateViewTree("HUD", std::move(Hud)));
+        CHECK(UI.UpdateViewTree("HUD", std::move(Hud)));
         FUIUpdateOptions Options{};
         Options.Width = 128;
         Options.Height = 96;
         Options.RenderScope = "HUD";
-        CHECK(UI->Update(Tick, Options));
-        const auto Packet = UI->GetDrawPacket();
+        CHECK(UI.Update(Tick, Options));
+        const auto Packet = UI.GetDrawPacket();
+        Frozen = Packet;
         CHECK(Packet && !Packet->Vertices.empty() && !Packet->Indices.empty() && !Packet->Atlases.empty());
         CHECK(Packet->Width == 128 && Packet->Height == 96);
 
@@ -269,7 +300,7 @@ private:
         // atlas revision, overwrite another graph's resources or submit anything.
         const auto Epoch = Device.GetCurrentFrameEpoch();
         Post->Cancel = true;
-        CHECK(!Render() && Provider->GetLastFrameStats().DrawCalls > 0);
+        CHECK(!Render() && OverlayDraw->GetLastFrameStats().DrawCalls > 0);
         Post->Cancel = false;
         CHECK(Device.GetCounters().BlockingUploads == InitialUploads && Device.GetCurrentFrameEpoch() == Epoch);
         CHECK(RDG.GetCachedPipelineCount() == InitialPipelines);
@@ -282,12 +313,12 @@ private:
             const auto Execution = Render();
             CHECK(Execution && Execution.Slot == Background->Slot && Tasks.Frame() == 1);
             CHECK((Execution.Slot == CancelledSlot) == (I % 2 == 1));
-            const auto Stats = Provider->GetLastFrameStats();
-            CHECK(Stats.PacketRevision == Packet->Revision && Stats.ViewsRendered == 1);
+            const auto Stats = OverlayDraw->GetLastFrameStats();
+            CHECK(Stats.PacketRevision == Packet->Revision);
             CHECK(Stats.TotalVertexCount == Packet->Vertices.size() && Stats.TotalIndexCount == Packet->Indices.size());
             CHECK(Stats.DrawCalls && !Stats.ImageDrawCalls && Stats.AtlasUploads == (I < 2 ? 1u : 0u));
         }
-        CHECK(Device.GetCounters().BlockingUploads == InitialUploads + 2 && UI->GetDrawPacket() == Packet);
+        CHECK(Device.GetCounters().BlockingUploads == InitialUploads + 2 && UI.GetDrawPacket() == Packet);
         FCapture Capture;
         CHECK(Capture.Read(Renderer, Background->Slot));
         CHECK(RDG.GetCachedPipelineCount() == InitialPipelines + 1);
@@ -304,15 +335,9 @@ private:
                 && Capture.Data[I + 2] < Capture.Data[I + 1]) ++GlyphPixels;
         CHECK(GlyphPixels > 20 && Capture.Pixel(240, 180, 0, 0, 0));
 
-        auto Config = Provider->GetConfig();
-        Config.TargetBlackboardKey = "Absent";
-        Provider->SetConfig(Config);
-        const auto NoTarget = Render();
-        CHECK(NoTarget && Renderer.WaitForSubmissions());
-        CHECK(!Provider->GetLastFrameStats().DrawCalls && Renderer.GetLastCompileStats().ExecutedPassCount == 1);
-        CHECK(NoTarget.GetSubmitResult().Presentation == ERHIPresentationResult::NotRequested);
-        Config.TargetBlackboardKey = "SceneColor";
-        Provider->SetConfig(Config);
+        Background->PublishTarget = false;
+        CHECK(!Render() && !OverlayDraw->GetLastFrameStats().DrawCalls);
+        Background->PublishTarget = true;
         Background->Stale = true;
         CHECK(!Render() && !Renderer.GetLastError().empty());
         Background->Stale = false;
@@ -320,18 +345,26 @@ private:
 
         Tasks.Advance(2);
         Options.RenderScope = "Empty";
-        CHECK(UI->Update(Tick, Options) && Render() && Renderer.WaitForSubmissions());
-        CHECK(!Provider->GetLastFrameStats().TotalVertexCount && Renderer.GetLastCompileStats().ExecutedPassCount == 1);
+        CHECK(UI.Update(Tick, Options));
+        const auto Empty = UI.GetDrawPacket();
+        CHECK(Empty && Empty->Commands.empty());
+        // Advancing the producer cannot change an older graph's explicit selection.
+        CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+        CHECK(OverlayDraw->GetLastFrameStats().PacketRevision == Packet->Revision);
+        Frozen = Empty;
+        CHECK(Render() && Renderer.WaitForSubmissions());
+        CHECK(!OverlayDraw->GetLastFrameStats().TotalVertexCount && Renderer.GetLastCompileStats().ExecutedPassCount == 1);
 
         // Change the glyph set and size. A late cancellation must leave the slot
         // dirty. The original CPU packet and its texture bytes remain readable.
         std::vector<FUINode> Other;
         FUIBuilder(Other).Text("XYZ!?");
-        CHECK(UI->UpdateViewTree("HUD", std::move(Other)));
+        CHECK(UI.UpdateViewTree("HUD", std::move(Other)));
         Options.RenderScope = "HUD";
         Options.FontSize = 36;
-        CHECK(UI->Update(Tick, Options));
-        auto NewPacket = UI->GetDrawPacket();
+        CHECK(UI.Update(Tick, Options));
+        auto NewPacket = UI.GetDrawPacket();
+        Frozen = NewPacket;
         CHECK(NewPacket && NewPacket->Revision > Packet->Revision && !NewPacket->Atlases.empty());
         CHECK(NewPacket->Atlases[0]->Revision > Packet->Atlases[0]->Revision);
         CHECK(!Packet->Atlases[0]->RGBA.empty());
@@ -342,7 +375,7 @@ private:
         for (unsigned I = 0; I != 6; ++I)
         {
             CHECK(Render());
-            CHECK(Provider->GetLastFrameStats().AtlasUploads == (I < 2 ? 1u : 0u));
+            CHECK(OverlayDraw->GetLastFrameStats().AtlasUploads == (I < 2 ? 1u : 0u));
         }
         CHECK(Renderer.WaitForSubmissions() && !Device.GetCounters().ValidationErrors);
 
@@ -353,22 +386,23 @@ private:
         Options.RenderScope = "Icons";
         auto View = Overlay("Icons", 76, 76);
         View.DefaultPosX = View.DefaultPosY = 4;
-        CHECK(UI->RegisterView(View));
+        CHECK(UI.RegisterView(View));
         std::vector<FUINode> Nodes;
         auto& Image = FUIBuilder(Nodes).Image("Icon", Icon, 88, 88);
         Image.bHasColorTint = true;
         Image.Vec4Value = {1.0f, 0.5f, 0.25f, 0.5f};
-        CHECK(UI->UpdateViewTree("Icons", std::move(Nodes)) && UI->Update(Tick, Options));
-        CHECK(!Provider->RegisterImageTexture({}, "CurrentIcon") && !Provider->RegisterImageTexture(Icon, ""));
-        CHECK(Provider->RegisterImageTexture({Icon.Index, Icon.Generation - 1}, "CurrentIcon"));
+        CHECK(UI.UpdateViewTree("Icons", std::move(Nodes)) && UI.Update(Tick, Options));
+        Frozen = UI.GetDrawPacket();
+        CHECK(!OverlayDraw->RegisterImageTexture({}, "CurrentIcon") && !OverlayDraw->RegisterImageTexture(Icon, ""));
+        CHECK(OverlayDraw->RegisterImageTexture({Icon.Index, Icon.Generation - 1}, "CurrentIcon"));
         Background->PublishIcon = true;
         CHECK(!Render()); // Same index, different generation.
-        CHECK(Provider->RegisterImageTexture(Icon, std::string("CurrentIcon")));
+        CHECK(OverlayDraw->RegisterImageTexture(Icon, std::string("CurrentIcon")));
         Background->PublishIcon = false;
         CHECK(!Render()); // Missing producer.
         Background->PublishIcon = true;
         CHECK(Render() && Capture.Read(Renderer, Background->Slot));
-        CHECK(Provider->GetLastFrameStats().ImageDrawCalls == 1);
+        CHECK(OverlayDraw->GetLastFrameStats().ImageDrawCalls == 1);
         CHECK(RDG.GetLastCompiledGraphSnapshot(Snapshot) && Snapshot.Passes.size() == 3);
         CHECK(Snapshot.Passes[1].Name == "ProduceImage" && Snapshot.Passes[1].bAlive);
         const std::vector<std::uint32_t> Dependencies{0, 1};
@@ -379,7 +413,7 @@ private:
         CHECK(Capture.Pixel(112, 112, 128, 64, 32));
         CHECK(Capture.Pixel(170, 24, 0, 0, 0) && Capture.Pixel(24, 170, 0, 0, 0));
 
-        // Keep the UI packet and provider attached. A half-intensity red pixel
+        // Keep the same UI packet and feature attached. A half-intensity red pixel
         // encodes to 188 on sRGB, then back to 128 on the original UNorm target.
         CHECK(RDG.GetCachedPipelineCount() == InitialPipelines + 1);
         CHECK(FProducer::SetTargetFormat(RDG.Targets(), ERHIFormat::R8G8B8A8_SRGB));
@@ -392,7 +426,7 @@ private:
         CHECK(RDG.GetCachedPipelineCount() == InitialPipelines + 2);
 
         // Actual attachment samples can differ from the single-sample profile.
-        // Resolve after UI, then reuse the same provider on a single-sample target.
+        // Resolve after UI, then reuse the same feature on a single-sample target.
         const auto Mask = Device.GetCapabilities().SupportedSampleCountsMask;
         const auto Multi = (Mask & 4u) ? ERHISampleCount::Count4
             : (Mask & 2u) ? ERHISampleCount::Count2 : ERHISampleCount::Count1;
@@ -412,18 +446,18 @@ private:
         }
         else std::printf("UIRenderFeatureTests: multisampling unavailable on this device\n");
 
-        CHECK(Provider->RegisterImageTexture(Icon, "SceneColor"));
+        CHECK(OverlayDraw->RegisterImageTexture(Icon, "SceneColor"));
         CHECK(!Render()); // Cannot sample and overwrite the same target.
-        Provider->UnregisterImageTexture(Icon);
+        OverlayDraw->UnregisterImageTexture(Icon);
         CHECK(!Render());
-        CHECK(Provider->RegisterImageTexture(Icon, "CurrentIcon"));
+        CHECK(OverlayDraw->RegisterImageTexture(Icon, "CurrentIcon"));
 
         // Ensure a 32-bit absolute index actually reaches a sentinel *after*
         // the 16-bit vertex boundary. It must survive all buffer allocations.
         Tasks.Advance(4);
         Options.Width = Options.Height = 2048;
         Options.RenderScope = "Large";
-        CHECK(UI->RegisterView(Overlay("Large", 2048, 2048)));
+        CHECK(UI.RegisterView(Overlay("Large", 2048, 2048)));
         std::vector<FUINode> Large;
         FUIBuilder Canvas(FUIBuilder(Large).AddCanvas("Root").Children);
         std::string Lines;
@@ -433,28 +467,145 @@ private:
         Text.Height = 1700;
         auto& Tail = Canvas.Image("Tail", Icon, 256, 256);
         Tail.Anchor.OffsetLeft = Tail.Anchor.OffsetTop = 1760;
-        CHECK(UI->UpdateViewTree("Large", std::move(Large)) && UI->Update(Tick, Options));
-        const auto Big = UI->GetDrawPacket();
+        CHECK(UI.UpdateViewTree("Large", std::move(Large)) && UI.Update(Tick, Options));
+        const auto Big = UI.GetDrawPacket();
+        Frozen = Big;
         CHECK(Big && Big->Vertices.size() > 65536 && Big->Indices.size() > 65536);
         CHECK(*std::max_element(Big->Indices.begin(), Big->Indices.end()) > 65535);
         CHECK(Render() && Capture.Read(Renderer, Background->Slot));
-        const auto Stats = Provider->GetLastFrameStats();
+        const auto Stats = OverlayDraw->GetLastFrameStats();
         CHECK(Stats.TotalVertexCount == Big->Vertices.size() && Stats.TotalIndexCount == Big->Indices.size());
         CHECK(Stats.ImageDrawCalls == 1 && Capture.Pixel(225, 169, 255, 0, 0));
         std::printf("UI stress: %u vertices, %u indices, %u draws, %u samples in MSAA test\n",
             Stats.TotalVertexCount, Stats.TotalIndexCount, Stats.DrawCalls, static_cast<unsigned>(Multi));
 
+        CHECK(UI.UnregisterView("Large") && UI.UnregisterView("Icons") && UI.UnregisterView("HUD"));
+        UI.Shutdown();
+        // No live UI context. After both slots are warm, repeated graphs need no
+        // atlas uploads. Time RenderFrame scheduling including slot backpressure.
+        CHECK(Render() && Render() && Renderer.WaitForSubmissions());
+        const auto WarmUploads = Device.GetCounters().BlockingUploads;
+        std::array<double, 40> Durations{};
+        for (auto& Sample : Durations)
+        {
+            const auto Start = std::chrono::steady_clock::now();
+            CHECK(Render());
+            Sample = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - Start).count();
+            CHECK(OverlayDraw->GetLastFrameStats().AtlasUploads == 0);
+        }
+        CHECK(Device.GetCounters().BlockingUploads == WarmUploads);
+        CHECK(Capture.Read(Renderer, Background->Slot) && Capture.Pixel(225, 169, 255, 0, 0));
+        std::sort(Durations.begin(), Durations.end());
+        std::printf("UI warm RenderFrame 40 graphs: p50=%.2f p95=%.2f us, 0 blocking uploads\n",
+            Durations[19], Durations[37]);
+
+        // Revisions are local to one UI context. Keep the older snapshot alive,
+        // alternate producers on the same slots, and verify the actual page bytes.
+        Tasks.Advance(5);
+        auto Red = SolidTriangle(std::byte{255}, std::byte{});
+        auto Blue = SolidTriangle(std::byte{}, std::byte{255});
+        Background->PublishIcon = false;
+        for (unsigned I = 0; I < 6; ++I)
+        {
+            const bool IsBlue = I == 2 || I == 3;
+            Frozen = IsBlue ? Blue : Red;
+            CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+            CHECK(OverlayDraw->GetLastFrameStats().AtlasUploads == 1);
+            CHECK(Capture.Pixel(24, 24, IsBlue ? 0 : 255, 0, IsBlue ? 255 : 0));
+        }
+        const auto BeforeBadInput = Device.GetCounters().BlockingUploads;
+        const auto Reject = [&](auto Mutate)
+        {
+            auto Invalid = std::make_shared<FUIDrawPacket>(*Red);
+            Mutate(*Invalid);
+            Frozen = std::move(Invalid);
+            return !Render() && !OverlayDraw->GetLastFrameStats().DrawCalls;
+        };
+        CHECK(Reject([](FUIDrawPacket& P) { P.Indices.front() = UINT32_MAX; }));
+        CHECK(Reject([](FUIDrawPacket& P) { P.Vertices.back().X = std::numeric_limits<float>::quiet_NaN(); }));
+        CHECK(Reject([](FUIDrawPacket& P) { P.Commands.front().FirstIndex = UINT32_MAX; }));
+        CHECK(Reject([](FUIDrawPacket& P) { P.Commands.front().Right = std::numeric_limits<float>::infinity(); }));
+        CHECK(Reject([](FUIDrawPacket& P) { P.Commands.front().AtlasIndex = UINT32_MAX; }));
+        CHECK(Reject([](FUIDrawPacket& P) { P.Atlases.front().reset(); }));
+        CHECK(Reject([](FUIDrawPacket& P) { P.Width = 0; }));
+        CHECK(Reject([](FUIDrawPacket& P)
+        {
+            auto Invalid = std::make_shared<FUIDrawAtlas>(*P.Atlases.front());
+            Invalid->RGBA.pop_back();
+            P.Atlases.front() = std::move(Invalid);
+        }));
+        Frozen = Red;
+        CHECK(Render() && Capture.Read(Renderer, Background->Slot) && Capture.Pixel(24, 24, 255, 0, 0));
+        CHECK(Device.GetCounters().BlockingUploads == BeforeBadInput);
+
+        // Releasing host snapshots must release CPU geometry and pages, even
+        // while a live feature keeps its validation and uploaded-texture cache.
+        const std::weak_ptr<const FUIDrawPacket> WeakPacket = Red;
+        const std::weak_ptr<const FUIDrawAtlas> WeakPage = Red->Atlases.front();
+        Red.reset();
+        Frozen.reset();
+        CHECK(Renderer.RenderFrame(Tasks) && Renderer.WaitForSubmissions());
+        CHECK(WeakPacket.expired() && WeakPage.expired());
+        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1);
+
+        // The world can advance and tear down while this project keeps an
+        // earlier extraction. Explicitly replay it without querying the UI.
+        Tasks.Advance(6);
+        FUIDrawSnapshot Hidden;
+        {
+            TGameplayFramework<ESpaceDimType::Space3D> Game;
+            auto* Logic = Game.AddFeature<FUIFeature>();
+            CHECK(Logic && Game.Initialize());
+            Logic->SetOptions({.Width = 128, .Height = 96, .RenderScope = "Tools"});
+            auto WorldView = Overlay("Tools", 128, 96);
+            WorldView.ActivationKey = 91;
+            auto& Views = Logic->Views();
+            CHECK(Views.RegisterView(WorldView));
+            std::vector<FUINode> WorldNodes;
+            FUIBuilder(WorldNodes).ColoredText("Snapshot", {0, 1, 0, 1});
+            CHECK(Views.UpdateViewTree("Tools", std::move(WorldNodes)));
+            const auto Owner = Game.GetRegistry().CreateEntity(FUIViewComponent{91});
+            CHECK(Owner.IsValid() && Game.Tick({}) == EGameplayTickResult::Success);
+            Frozen = Views.GetDrawPacket();
+            CHECK(Frozen && !Frozen->Commands.empty());
+            CHECK(Game.GetRegistry().DestroyEntity(Owner));
+            CHECK(Game.Tick({}) == EGameplayTickResult::Success);
+            Hidden = Views.GetDrawPacket();
+            CHECK(Hidden && Hidden->Commands.empty());
+        }
+        const auto Active = Frozen;
+        for (const auto& Input : {Active, Hidden, Active})
+        {
+            Frozen = Input;
+            CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+            std::size_t Green = 0;
+            for (std::size_t I = 0; I < Capture.Data.size(); I += 4)
+                if (Capture.Data[I + 1] > std::byte{160}) ++Green;
+            CHECK((Input == Hidden) ? Green == 0 : Green > 20);
+        }
+
+        // An explicit swapchain request must fail on this offscreen device
+        // even though the producer published a valid color target.
+        CHECK(Renderer.SetFeatureEnabled("UIRenderFeature", false));
+        CHECK(Renderer.AttachExternalFeature(&Direct));
+        Frozen = Blue;
+        CHECK(!Render());
+        CHECK(Renderer.DetachExternalFeature(&Direct));
+
         // Tear down while the final graphs may still be recording, then attach
         // again. No texture, pipeline or stale slot survives across detach.
+        Background->PublishIcon = true;
+        Frozen = Big;
+        CHECK(External.RegisterImageTexture(Icon, "CurrentIcon"));
+        CHECK(Renderer.AttachExternalFeature(&External));
         CHECK(Render() && Render());
-        CHECK(Renderer.DetachExternalFeature(Provider->GetRenderFeature()));
-        CHECK(Renderer.AttachExternalFeature(Provider->GetRenderFeature()));
+        CHECK(Renderer.DetachExternalFeature(&External));
+        CHECK(Renderer.AttachExternalFeature(&External));
         CHECK(Render() && Capture.Read(Renderer, Background->Slot));
-        CHECK(Provider->GetLastFrameStats().AtlasUploads > 0 && Capture.Pixel(225, 169, 255, 0, 0));
+        CHECK(External.GetLastFrameStats().AtlasUploads > 0 && Capture.Pixel(225, 169, 255, 0, 0));
         CHECK(WaitForTestDevice() && Device.GetCounters().ValidationErrors == 0);
-        CHECK(Renderer.DetachExternalFeature(Provider->GetRenderFeature()));
+        CHECK(Renderer.DetachExternalFeature(&External));
         Renderer.Shutdown();
-        CHECK(UI->UnregisterView("Large") && UI->UnregisterView("Icons") && UI->UnregisterView("HUD"));
         std::printf("MahoUIRenderFeatureTests: ALL PASSED\n");
         return true;
     }

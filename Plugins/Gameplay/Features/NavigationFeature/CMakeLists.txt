@@ -1,5 +1,11 @@
 # Copyright (c) 2026 Maho Engine contributors.
-add_subdirectory(Backends/Navigation)
+add_library(MahoNavigationTypes INTERFACE)
+add_library(Maho::NavigationTypes ALIAS MahoNavigationTypes)
+target_include_directories(MahoNavigationTypes INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public/Types")
+target_compile_features(MahoNavigationTypes INTERFACE cxx_std_20)
+
+maho_add_gameplay_backend(Navigation MahoNavigation Private Maho::Math Maho::NavigationTypes)
+
 maho_add_gameplay_component(Navigation Maho::Math Maho::NavigationTypes)
 
 add_library(MahoNavigationFeature STATIC EXCLUDE_FROM_ALL Private/NavigationFeature.cpp)

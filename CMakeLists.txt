@@ -19,7 +19,7 @@ add_subdirectory(Plugins/App EXCLUDE_FROM_ALL)
 # Asset identifiers are also used in data-only applications without a runtime.
 add_library(MahoAssetTypes INTERFACE)
 add_library(Maho::AssetTypes ALIAS MahoAssetTypes)
-target_include_directories(MahoAssetTypes INTERFACE "${MAHO_ROOT}/Plugins/Asset/Types")
+target_include_directories(MahoAssetTypes INTERFACE "${MAHO_ROOT}/Plugins/Asset/Public/Types")
 target_compile_features(MahoAssetTypes INTERFACE cxx_std_20)
 maho_optional_plugin(Asset Plugins/Asset Maho::Runtime Maho::AssetTypes)
 add_subdirectory(Plugins/Inspect EXCLUDE_FROM_ALL)

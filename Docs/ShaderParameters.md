@@ -150,7 +150,7 @@ bool AddBlit(FRDGGraphView& Graph, const TGraphicsPipeline<FBlit>& Blit,
 
 `MAHO_VERTEX_BUFFER(0, Vertices)` 与管线顶点输入对应。`MAHO_INDEX_BUFFER(Indices)` 使用 32 位索引，16 位索引显式使用 `MAHO_INDEX_BUFFER_16`。间接参数必须声明为间接读。绘制回调通过 `FGraphicsPassContext` 设置视口、裁剪、动态模板参考值及 Draw 命令。它不能切换管线或注入屏障。
 
-[UIRenderFeature](../Plugins/Graphics/UIRenderFeature/Private/UIRenderFeatureModule.cpp) 在一个光栅 Pass 中声明投影、顶点、索引、目标和一个 `MAHO_DRAW_LIST(FBatch, Batches)`。图会收集所有批次的纹理依赖。录制遍历冻结后的 `P.Batches`，用 `Cmd.BindDrawParameters(Batch)` 绑定当前批次的字段。传入复制品或来自其他 Pass 的批次会失败。连续相同纹理可复用绑定。
+[UIRenderFeature](../Plugins/Graphics/Features/UIRenderFeature/Private/UIRenderFeature.cpp) 在一个光栅 Pass 中声明投影、顶点、索引、目标和一个 `MAHO_DRAW_LIST(FBatch, Batches)`。图会收集所有批次的纹理依赖。录制遍历冻结后的 `P.Batches`，用 `Cmd.BindDrawParameters(Batch)` 绑定当前批次的字段。传入复制品或来自其他 Pass 的批次会失败。连续相同纹理可复用绑定。
 
 [Material](../Plugins/Graphics/Material/Public/Material/MaterialTemplates.h) 用 `FMaterialPassBindingLayout::FromParameters<P>(bBindless)` 生成模板字段，并为材质表、全局参数和纹理保留独立区域。材质变体之间保留固定槽位，保证同一模板能共用绑定规则。材质表达式与实例数据仍由 Material 管理。布局和生成代码参与 DDC 校验。实际绑定、变体和回读验证见 [MaterialTests.cpp](../Tests/Integration/MaterialTests.cpp)。
 

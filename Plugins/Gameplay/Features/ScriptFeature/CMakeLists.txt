@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Maho Engine contributors.
-add_subdirectory(Backends)
+maho_add_gameplay_backend(Script MahoScriptLua54 Private)
+
 maho_add_gameplay_component(Script Maho::AssetTypes)
 
 add_library(MahoScriptFeature STATIC EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/Private/ScriptFeature.cpp")

@@ -1,15 +1,25 @@
 #include <MahoPlugins.h>
-#include <UI/IUI.h>
+#include <UI/UI.h>
+#include "UIValidationCases.h"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
+
+#if __has_include(<GameplayFramework/GameplayFramework.h>) || __has_include(<ECS/IECS.h>) \
+	|| __has_include(<RenderFramework/RenderFramework.h>) || __has_include(<RDG/IRDG.h>) \
+	|| __has_include(<RHI/IRHI.h>)
+#error A standalone UI context cannot require a gameplay world or a renderer
+#endif
 
 namespace
 {
@@ -22,7 +32,7 @@ bool Near(float A, float B, float Eps = 1.0e-3f) noexcept
 	return std::fabs(A - B) <= Eps;
 }
 
-void CheckViewsAndEvents(IUIService& UI)
+void CheckViewsAndEvents(FUIContext& UI)
 {
 	EXPECT(UI.GetViewCount() == 0u);
 	EXPECT(!UI.RegisterView({}));
@@ -72,6 +82,11 @@ void CheckViewsAndEvents(IUIService& UI)
 	UI.SnapshotViewsForScope("Menu", MenuScope);
 	EXPECT(MenuScope.size() == 1u && MenuScope[0].Desc.Id == "Toast");
 
+	const IUIViewReader& Reader = UI;
+	std::vector<FUIViewInfo> Info;
+	EXPECT(Reader.ReadViews("Menu", Info) == 2u);
+	EXPECT(Info.size() == 1u && Info[0].Id == "Toast" && Info[0].RootNodeCount == 0u);
+
 	std::vector<FUIViewSnapshot> AllScope;
 	UI.SnapshotViewsForScope("", AllScope);
 	EXPECT(AllScope.size() == 2u);
@@ -114,7 +129,7 @@ void CheckViewsAndEvents(IUIService& UI)
 	EXPECT(UI.GetViewCount() == 0u);
 }
 
-void CheckRetainedLayoutAndMultiRoot(IUIService& UI)
+void CheckRetainedLayoutAndMultiRoot(FUIContext& UI)
 {
 	FUIViewDesc Desc;
 	Desc.Id = "LayoutView";
@@ -217,7 +232,7 @@ void CheckRetainedLayoutAndMultiRoot(IUIService& UI)
 	EXPECT(UI.UnregisterView("LayoutView"));
 }
 
-void CheckFocusAndLayers(IUIService& UI)
+void CheckFocusAndLayers(FUIContext& UI)
 {
 	FUIViewDesc Desc;
 	Desc.Id = "Menu";
@@ -268,6 +283,9 @@ void CheckFocusAndLayers(IUIService& UI)
 	// Activatable layer push clears focus; Back/Pop restores previous focus
 	EXPECT(UI.SetFocusedNodeId("Menu", "BR"));
 	EXPECT(UI.GetFocusedNodeId("Menu") == "BR");
+	std::vector<FUIViewInfo> Info;
+	EXPECT(UI.ReadViews("", Info) == 1u && Info.size() == 1u);
+	EXPECT(Info[0].FocusedNode == "BR" && Info[0].RootNodeCount == 1u);
 	EXPECT(UI.PushActivatableLayer("Menu", "PauseModal"));
 	EXPECT(UI.GetActivatableLayerDepth("Menu") == 1u);
 	EXPECT(UI.GetFocusedNodeId("Menu").empty());
@@ -286,7 +304,7 @@ void CheckFocusAndLayers(IUIService& UI)
 	EXPECT(UI.UnregisterView("Menu"));
 }
 
-void CheckPropertyBindings(IUIService& UI)
+void CheckPropertyBindings(FUIContext& UI)
 {
 	FUIViewDesc Desc;
 	Desc.Id = "BoundHUD";
@@ -334,7 +352,7 @@ void CheckPropertyBindings(IUIService& UI)
 	EXPECT(UI.UnregisterView("BoundHUD"));
 }
 
-void CheckMsdfAndTypography(IUIService& UI)
+void CheckMsdfAndTypography(FUIContext& UI)
 {
 	// UTF-8 round-trip, malformed rejection, grapheme cluster integrity
 	std::string Encoded;
@@ -406,7 +424,7 @@ void CheckMsdfAndTypography(IUIService& UI)
 	EXPECT(Broken.Lines[0].bMandatoryBreak || Broken.Lines[1].bMandatoryBreak);
 }
 
-void CheckConcurrentSnapshots(IUIService& UI)
+void CheckConcurrentSnapshots(FUIContext& UI)
 {
 	FUIViewDesc Desc;
 	Desc.Id          = "Concurrent";
@@ -417,33 +435,45 @@ void CheckConcurrentSnapshots(IUIService& UI)
 	std::atomic<bool> Done{ false };
 	std::atomic<bool> Failed{ false };
 
-	std::thread Reader([&]
+	std::thread Reader([&]() noexcept
 	{
-		std::vector<FUIViewSnapshot> Snap;
-		while (!Done.load(std::memory_order_acquire))
+		try
 		{
-			Snap.clear();
-			UI.SnapshotViewsForScope("Game", Snap);
-			for (const FUIViewSnapshot& View : Snap)
+			std::vector<FUIViewSnapshot> Snap;
+			do
 			{
-				if (View.Desc.Id == "Concurrent" && !View.Children.empty()
-					&& View.Children.size() != 4u)
-				{
-					Failed.store(true, std::memory_order_release);
-				}
-			}
+				Snap.clear();
+				UI.SnapshotViewsForScope("Game", Snap);
+				EXPECT(Snap.size() == 1u && Snap.front().Desc.Id == "Concurrent");
+				EXPECT(Snap.front().Children.empty() || Snap.front().Children.size() == 4u);
+				const auto Packet = UI.GetDrawPacket();
+				EXPECT(!Packet || (Packet->Revision > 0 && !Packet->Vertices.empty()));
+			} while (!Done.load(std::memory_order_acquire));
 		}
+		catch (...) { Failed.store(true, std::memory_order_release); }
 	});
 
-	for (int Frame = 0; Frame < 200; ++Frame)
+	try
 	{
-		std::vector<FUINode> Nodes;
-		FUIBuilder           B(Nodes);
-		B.Text("Frame " + std::to_string(Frame));
-		B.Button("B1", "One");
-		B.Button("B2", "Two");
-		B.ProgressBar(static_cast<float>(Frame % 100) / 100.0f, "Load");
-		EXPECT(UI.UpdateViewTree("Concurrent", B.TakeNodes()));
+		FUIUpdateOptions Options;
+		Options.RenderScope = "Game";
+		for (int Frame = 0; Frame < 200; ++Frame)
+		{
+			std::vector<FUINode> Nodes;
+			FUIBuilder           B(Nodes);
+			B.Text("Frame " + std::to_string(Frame));
+			B.Button("B1", "One");
+			B.Button("B2", "Two");
+			B.ProgressBar(static_cast<float>(Frame % 100) / 100.0f, "Load");
+			EXPECT(UI.UpdateViewTree("Concurrent", B.TakeNodes()));
+			EXPECT(UI.Update(.016f, Options));
+		}
+	}
+	catch (...)
+	{
+		Done.store(true, std::memory_order_release);
+		Reader.join();
+		throw;
 	}
 
 	Done.store(true, std::memory_order_release);
@@ -452,85 +482,196 @@ void CheckConcurrentSnapshots(IUIService& UI)
 	EXPECT(UI.UnregisterView("Concurrent"));
 }
 
-void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry)
+// Exercise the provider boundary directly. A hostile host allocator tries to
+// update and destroy the active instance while the backend is freezing a page.
+void CheckReentry(IUIBackend& Backend)
 {
-	EXPECT(!GetUIService(Registry));
+    auto* Context = Backend.CreateContext();
+    EXPECT(Context);
+    struct FProbe
+    {
+        IUIBackend& Backend;
+        IUIBackendContext* Instance;
+        bool Called = false;
+        bool Accepted = false;
+    } Probe{Backend, Context};
+    static thread_local FProbe* Active = nullptr;
+    FUIUpdateOptions Options;
+    FUIViewDesc View;
+    View.Id = "Reentry";
+    std::vector<FUINode> Nodes;
+    FUIBuilder(Nodes).Button("Button", "Test");
+    const FUIBackendView Input{View, Nodes, nullptr};
+    FUIDrawPacket Packet;
+    FUIInputCapture Capture;
+    std::vector<FUIEvent> Events;
+    FUIBackendFrame Frame{.016f, Options, {&Input, 1}, Packet, Capture, Events, [] {
+        auto& Current = *Active;
+        Current.Called = true;
+        FUIUpdateOptions NestedOptions;
+        FUIDrawPacket NestedPacket;
+        FUIInputCapture NestedCapture;
+        std::vector<FUIEvent> NestedEvents;
+        FUIBackendFrame Nested{.016f, NestedOptions, {}, NestedPacket, NestedCapture, NestedEvents,
+            [] { return std::make_shared<FUIDrawAtlas>(); }};
+        Current.Accepted |= Current.Instance->Update(Nested);
+        Current.Backend.DestroyContext(Current.Instance);
+        return std::make_shared<FUIDrawAtlas>();
+    }};
+    Active = &Probe;
+    const bool Updated = Context->Update(Frame);
+    Packet = {};
+    const bool Again = Context->Update(Frame);
+    Active = nullptr;
+    Backend.DestroyContext(Context);
+    EXPECT(Updated && Probe.Called && !Probe.Accepted && Again && !Packet.Atlases.empty());
+}
+
+void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry, bool ExpectTestPacket)
+{
+	FUIContext UI;
+	EXPECT(!Registry.Acquire<IUIBackend>() && !UI.Initialize(Registry) && !UI.IsInitialized());
+	UI.Shutdown();
 	const auto Directory = std::filesystem::current_path();
 	EXPECT(Manager.InstallBatch(Plugins, Directory));
 
-	auto UI = GetUIService(Registry);
-	EXPECT(UI && !GetUIService());            // isolated registry does not leak to global
-	EXPECT(!UI->GetDrawPacket());
+	EXPECT(UI.Initialize(Registry) && UI.IsInitialized());
+	EXPECT(!UI.Initialize(Registry) && UI.IsInitialized());
+	EXPECT(!GetService<IUIBackend>() && !UI.GetDrawPacket());
+	CheckViewsAndEvents(UI);
+	CheckRetainedLayoutAndMultiRoot(UI);
+	CheckFocusAndLayers(UI);
+	CheckPropertyBindings(UI);
+	CheckMsdfAndTypography(UI);
+	CheckConcurrentSnapshots(UI);
+	EXPECT(CheckUIValidation(UI));
 
-	CheckViewsAndEvents(*UI);
-	CheckRetainedLayoutAndMultiRoot(*UI);
-	CheckFocusAndLayers(*UI);
-	CheckPropertyBindings(*UI);
-	CheckMsdfAndTypography(*UI);
-	CheckConcurrentSnapshots(*UI);
-
-	// Register a view and queue an event, then begin uninstall while lease is still held
+	// Same registry, same view key. Each context owns its state and its input cursor.
+	FUIContext Other;
+	EXPECT(Other.Initialize(Registry));
 	FUIViewDesc Closing;
 	Closing.Id          = "Pinned";
 	Closing.RenderScope = "Game";
-	EXPECT(UI->RegisterView(Closing));
+	Closing.ActivationKey = 7;
+	const std::array<std::uint64_t, 1> Visible{Closing.ActivationKey};
+	EXPECT(UI.RegisterView(Closing) && Other.RegisterView(Closing));
 	std::vector<FUINode> Nodes;
 	FUIBuilder Tree(Nodes);
 	auto& Section = Tree.AddTreeNode("options", "Options", true);
 	FUIBuilder Inside(Section.Children);
 	auto& Box = Inside.AddVerticalBox("nested");
 	FUIBuilder(Box.Children).Button("apply", "Apply");
-	EXPECT(UI->UpdateViewTree(Closing.Id, Tree.TakeNodes()));
+	EXPECT(UI.UpdateViewTree(Closing.Id, Tree.TakeNodes()));
 	FUIUpdateOptions Options;
 	Options.RenderScope = "Game";
-	EXPECT(UI->Update(.016f, Options));
-	auto Packet = UI->GetDrawPacket();
-	EXPECT(Packet && Packet->Widgets == 3 && !Packet->Vertices.empty());
-	EXPECT(UI->GetInputCapture().LastInputFrame == 0);
+	EXPECT(UI.Update(.016f, Options, Visible));
+	auto Packet = UI.GetDrawPacket();
+	EXPECT(Packet && Packet->Revision && !Packet->Vertices.empty() && !Packet->Commands.empty());
+	EXPECT(!UI.Update(0, Options) && UI.GetDrawPacket() == Packet);
+	EXPECT(!Packet->Atlases.empty() && Packet->Atlases.front() && !Packet->Atlases.front()->RGBA.empty());
+	EXPECT(UI.GetInputCapture().LastInputFrame == 0);
+	auto Atlas = Packet->Atlases.front();
+	const auto Pixels = Atlas->RGBA;
+	const auto Revision = Packet->Revision;
+	const auto VertexCount = Packet->Vertices.size();
+	std::weak_ptr<const FUIDrawPacket> WeakPacket = Packet;
+	std::weak_ptr<const FUIDrawAtlas> WeakAtlas = Atlas;
+	if (ExpectTestPacket)
+	{
+		// This flag verifies the test build's configured provider. It never selects one.
+		EXPECT(Atlas->Width == 1 && Atlas->Height == 1 && Pixels.size() == 4);
+		EXPECT(Pixels[0] == std::byte{0x41} && Pixels[1] == std::byte{0x57} && Pixels[2] == std::byte{0x73});
+		EXPECT(Packet->Commands.size() == 1 && Packet->Indices.size() == 3 && VertexCount == 3);
+		auto Rejected = Options;
+		Rejected.RenderScope = "FailUpdate";
+		EXPECT(!UI.Update(.016f, Rejected) && UI.GetDrawPacket() == Packet);
+		EXPECT(!UI.GetInputCapture().Mouse && UI.GetInputCapture().LastInputFrame == 0);
+		std::vector<FUIViewInfo> Active;
+		EXPECT(UI.ReadViews("Game", Active) == 1 && Active.size() == 1 && Active.front().Id == Closing.Id);
+		std::vector<FUIEvent> Events;
+		UI.DrainEvents("Pinned", Events);
+		EXPECT(Events.empty());
+	}
+	EXPECT(Other.Update(.016f, Options));
+	EXPECT(Other.GetDrawPacket() && Other.GetDrawPacket()->Commands.empty());
+	std::vector<FUIViewInfo> Inactive;
+	EXPECT(Other.ReadViews("Game", Inactive) == 1 && Inactive.empty());
+	EXPECT(Other.GetDrawPacket() != Packet && UI.GetDrawPacket() == Packet);
 	FUIEvent PendingEv;
 	PendingEv.Type   = EUIEventType::Clicked;
 	PendingEv.ViewId = "Pinned";
 	PendingEv.NodeId = "Ok";
-	UI->PushEvent(PendingEv);
-
-	EXPECT(Manager.BeginUninstall("UI").IsPending());
-	EXPECT(!GetUIService(Registry)); // new leases rejected after RequestStop
-	// Mutating calls are rejected during stop, while reads/drains remain safe for outstanding leases
-	EXPECT(!UI->RegisterView(FUIViewDesc{ "AfterStop", "X" }));
-	EXPECT(!UI->SetViewVisible("Pinned", false));
-	EXPECT(!UI->Update(.016f, Options) && UI->GetDrawPacket() == Packet);
-	Packet.reset();
-	EXPECT(UI->GetViewCount() == 1u);
-	std::vector<FUIViewSnapshot> Snap;
-	UI->SnapshotViewsForScope("Game", Snap);
-	EXPECT(Snap.size() == 1u && Snap[0].Desc.Id == "Pinned");
+	UI.PushEvent(PendingEv);
 	std::vector<FUIEvent> Drained;
-	UI->DrainEvents("Pinned", Drained);
-	EXPECT(Drained.size() == 1u);
+	Other.DrainEvents("Pinned", Drained);
+	EXPECT(Drained.empty());
 
-	UI.Reset();
-	EXPECT(Manager.Wait() && Registry.Count() == 0u);
+    bool WrongThreadAccepted = false;
+    std::thread WrongDriver([&] { WrongThreadAccepted = UI.Shutdown() || UI.Update(.016f); });
+    WrongDriver.join();
+    EXPECT(!WrongThreadAccepted && UI.IsInitialized() && UI.GetDrawPacket() == Packet);
 
-	// Clean reinstall starts empty
+    auto Factory = Registry.Acquire<IUIBackend>();
+	EXPECT(Factory && !Factory->IsStopping());
+	CheckReentry(*Factory);
+	EXPECT(Manager.BeginUninstall("UI").IsPending());
+	EXPECT(!Registry.Acquire<IUIBackend>() && Factory->IsStopping());
+	if (auto* Late = Factory->CreateContext())
+	{
+		Factory->DestroyContext(Late);
+		throw std::runtime_error("Backend accepted a new context during stop");
+	}
+	Factory.Reset();
+
+	// Both contexts still pin the module. Reads and event drains stay valid.
+	EXPECT(!UI.RegisterView(FUIViewDesc{ "AfterStop", "X" }));
+	EXPECT(!UI.SetViewVisible("Pinned", false));
+	EXPECT(!UI.Update(.016f, Options) && UI.GetDrawPacket() == Packet);
+	EXPECT(UI.GetViewCount() == 1u);
+	std::vector<FUIViewSnapshot> Snap;
+	UI.SnapshotViewsForScope("Game", Snap);
+	EXPECT(Snap.size() == 1u && Snap[0].Desc.Id == "Pinned" && Snap[0].Children.size() == 1u);
+	EXPECT(Snap[0].Children[0].Children.size() == 1u && Snap[0].Children[0].Children[0].Children.size() == 1u);
+	UI.DrainEvents("Pinned", Drained);
+	EXPECT(Drained.size() == 1u && Drained[0].NodeId == "Ok");
+
+	UI.Shutdown();
+	UI.Shutdown();
+	EXPECT(!UI.IsInitialized() && Manager.Poll().IsPending());
+	EXPECT(!Other.Update(.016f, Options));
+	Other.Shutdown();
+	EXPECT(Manager.Wait() && Registry.Count() == 0u && Manager.InstalledCount() == 0u);
+
+	// Dropping both strong and weak owners must run only host code after unload.
+	EXPECT(WeakPacket.lock() == Packet && Packet->Revision == Revision && Packet->Vertices.size() == VertexCount);
+	EXPECT(WeakAtlas.lock() == Atlas && Packet->Atlases.front() == Atlas && Atlas->RGBA == Pixels);
+	Packet.reset();
+	EXPECT(WeakPacket.expired() && Atlas->RGBA == Pixels);
+	WeakPacket.reset();
+	Atlas.reset();
+	EXPECT(WeakAtlas.expired());
+	WeakAtlas.reset();
+
+	// Reuse the same host object following a complete uninstall and reinstall.
+	EXPECT(!UI.Initialize(Registry));
 	EXPECT(Manager.InstallBatch(Plugins, Directory));
-	auto Fresh = GetUIService(Registry);
-	EXPECT(Fresh && Fresh->GetViewCount() == 0u);
-	EXPECT(!Fresh->GetDrawPacket() && Fresh->Update(.016f));
-	EXPECT(Fresh->GetDrawPacket()->Commands.empty());
-	Fresh.Reset();
+	EXPECT(UI.Initialize(Registry) && UI.GetViewCount() == 0u);
+	EXPECT(!UI.GetDrawPacket() && UI.Update(.016f));
+	EXPECT(UI.GetDrawPacket() && UI.GetDrawPacket()->Commands.empty());
+	UI.Shutdown();
 	EXPECT(Manager.UninstallAll() && Registry.Count() == 0u);
 }
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
 	FServiceRegistry Registry;
 	FModuleManager   Manager(Registry);
 	bool             Passed = false;
 	try
 	{
-		CheckPlugin(Manager, Registry);
+		CheckPlugin(Manager, Registry, argc > 1 && std::string_view(argv[1]) == "--expect-test-packet");
 		Passed = true;
 	}
 	catch (const std::exception& Error)

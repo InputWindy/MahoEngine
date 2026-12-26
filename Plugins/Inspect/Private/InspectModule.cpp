@@ -29,7 +29,7 @@
 #include <Runtime/Async/TaskTrace.h>
 #include <Runtime/Async/ThreadedServer.h>
 #include <SpatialAccel/ISpatialAccel.h>
-#include <UI/IUI.h>
+#include <UI/UITypes.h>
 #include <WorldPartition/IWorldPartition.h>
 #include <SceneFeature/WorldOriginTracker.h>
 
@@ -2321,25 +2321,29 @@ private:
 		return Out.str();
 	}
 
-	std::string BuildAppUiJson(std::string_view Scope) const
-	{
-		if (Services == nullptr) { return "{\"available\":false}"; }
-		auto Ui = Services->Acquire<IUIService>();
-		if (!Ui) { return "{\"available\":false}"; }
-		std::vector<FUIViewSnapshot> Views;
-		Ui->SnapshotViewsForScope(Scope, Views);
+	std::string BuildAppUiJson(std::string_view World, std::string_view Scope) const
+    {
+		std::vector<FUIViewInfo> Views;
+		std::size_t Count = 0;
+		{
+			// Keep the binding alive through the copy, never retain a world pointer.
+			std::lock_guard Lock(WorldMutex);
+			const auto It = Worlds.find(std::string(World));
+			if (It == Worlds.end() || !It->second.UI) return "{\"available\":false}";
+			Count = It->second.UI->ReadViews(Scope, Views);
+		}
 		std::ostringstream Out;
-		Out << "{\"available\":true,\"totalViewCount\":" << Ui->GetViewCount()
+		Out << "{\"available\":true,\"totalViewCount\":" << Count
 			<< ",\"scope\":" << QuoteJson(Scope)
 			<< ",\"visibleViews\":[";
 		for (std::size_t I = 0; I < Views.size(); ++I)
 		{
 			if (I > 0u) { Out << ','; }
-			Out << "{\"id\":" << QuoteJson(Views[I].Desc.Id)
-				<< ",\"title\":" << QuoteJson(Views[I].Desc.Title)
-				<< ",\"visible\":" << (Views[I].Desc.bVisible ? "true" : "false")
-				<< ",\"rootNodeCount\":" << Views[I].Children.size()
-				<< ",\"focusedNode\":" << QuoteJson(Ui->GetFocusedNodeId(Views[I].Desc.Id)) << '}';
+			Out << "{\"id\":" << QuoteJson(Views[I].Id)
+				<< ",\"title\":" << QuoteJson(Views[I].Title)
+				<< ",\"visible\":true"
+				<< ",\"rootNodeCount\":" << Views[I].RootNodeCount
+				<< ",\"focusedNode\":" << QuoteJson(Views[I].FocusedNode) << '}';
 		}
 		Out << "]}";
 		return Out.str();
@@ -2488,11 +2492,11 @@ private:
 			});
 
 		(void)RegisterTopic(
-			FInspectTopicDesc{ "/app/ui", "Declarative UI visible view snapshots (?scope=)",
+			FInspectTopicDesc{ "/app/ui", "Visible views of a registered UI (?world=...&scope=...)",
 				EInspectThreadAffinity::AnyThread },
 			[this](const FInspectQuery& Q) -> FInspectResponse
 			{
-				return MakeJsonResponse(BuildAppUiJson(Q.GetParam("scope")));
+				return MakeJsonResponse(BuildAppUiJson(Q.GetParam("world"), Q.GetParam("scope")));
 			});
 
 		(void)RegisterTopic(

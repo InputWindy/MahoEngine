@@ -1,4 +1,3 @@
-# Application shell and interaction plugins (Window, Input, UI).
+# Application shell and interaction plugins (Window and Input).
 add_subdirectory(Window)
 add_subdirectory(Input)
-maho_optional_plugin(UI UI)

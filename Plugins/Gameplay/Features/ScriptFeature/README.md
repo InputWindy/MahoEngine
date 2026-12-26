@@ -1,6 +1,8 @@
 # ScriptFeature
 
-`Maho::ScriptComponent` 定义脚本资产标识、实例初值、启用开关和结果。`Maho::ScriptFeature` 使用公共的 `IScriptRuntime` 和 `IScriptVM`。应用链接 Feature，并在 `maho_link_plugins` 中声明 `ECS Script`。工具可单独链接 `Maho::Script`、装配 `Script` 并使用 VM。构建时用 `OVERRIDES Script=<目标>` 选择后端。
+`Maho::ScriptComponent` 定义脚本资产标识、实例初值、启用开关和结果。`Maho::ScriptFeature` 使用公共的 [IScriptRuntime 和 IScriptVM](Public/Backend/Script/IScript.h)。应用链接 Feature，并在 `maho_link_plugins` 中声明 `ECS Script`。工具可单独链接 `Maho::Script`、装配 `Script` 并使用 VM。构建时用 `OVERRIDES Script=<目标>` 选择后端。
+
+默认后端 [MahoScriptLua54](Private/Lua54/Lua54ScriptModule.cpp) 私有链接随仓库提供的 [Lua 5.4.7](Private/ThirdParty/lua/)，保留 [MIT 许可](Private/ThirdParty/LICENSE.lua.txt)。只选择其他脚本实现时无需编译 Lua，工具仍通过相同的脚本接口创建 VM。本地改动仅在 Windows 默认搜索路径中复用 Lua 的可执行目录和目录分隔符宏，保留本项目使用的默认路径。
 
 ## 世界与实例
 

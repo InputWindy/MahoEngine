@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Maho Engine contributors.
-add_subdirectory(Backends/AI)
+maho_add_gameplay_backend(AI MahoAI Private Maho::Math Maho::SimulationClock)
+
 maho_add_gameplay_component(AI Maho::AssetTypes)
 
 add_library(MahoAIFeature STATIC EXCLUDE_FROM_ALL Private/AIFeature.cpp)

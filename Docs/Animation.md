@@ -1,6 +1,6 @@
 # Animation 使用与验收
 
-[公共接口](../Plugins/Gameplay/Features/AnimationFeature/Backends/Animation/Public/Animation/IAnimation.h)提供按世界隔离的片段、播放实例、精灵帧和骨骼姿态。应用通过 `maho_link_plugins(MyApp Animation)` 选用逻辑模块，消费者只链接 `Maho::Animation`。插件运行时无其他插件依赖。`Maho::Asset` 提供 [AssetFormat 值类型](../Plugins/Asset/Public/Asset/AssetFormat.h)，项目自行决定如何读取资源。默认实现完全使用 Maho 和标准 C++，没有平台分支、图形设备或常驻工作线程。
+[公共接口](../Plugins/Gameplay/Features/AnimationFeature/Public/Backend/Animation/IAnimation.h)提供按世界隔离的片段、播放实例、精灵帧和骨骼姿态。应用通过 `maho_link_plugins(MyApp Animation)` 选用逻辑模块，消费者只链接 `Maho::Animation`。插件运行时无其他插件依赖。`Maho::Asset` 提供 [AssetFormat 值类型](../Plugins/Asset/Public/Asset/AssetFormat.h)，项目自行决定如何读取资源。默认实现完全使用 Maho 和标准 C++，没有平台分支、图形设备或常驻工作线程。
 
 ## 从一个精灵开始
 

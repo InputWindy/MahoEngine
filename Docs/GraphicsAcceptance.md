@@ -2,6 +2,8 @@
 
 本文记录上一轮冻结时的接口、测试和清单摘要。后续 PC GPU Driven 验证包含增量改动，文末摘要仅用于核对当时的版本。当前同步不代表该管线已完成验收。
 
+UI 拆分后，[UIRenderFeature](../Plugins/Graphics/Features/UIRenderFeature/Public/UIRenderFeature/UIRenderFeature.h) 挂载在渲染框架中，只消费每张图显式提供的只读快照。逻辑侧可独立运行或挂载在 Gameplay 世界中。[接入与增量验收](UI.md)记录了新的构建方式和测试。下方清单保留原冻结版本的摘要。
+
 ## 基线和适用范围
 
 冻结范围为 `Plugins/Graphics` 下的六个模块及其构建接入。冻结后允许修复缺陷、测试、验收和维护文档。新增功能、扩展接口或改变已有契约须由开发者明确解冻相应范围。[两套 PC 渲染样例](../Samples/GraphicsPC/README.md)是项目侧消费者，可独立扩展。Engine、Common、Window 和 Input 沿用此前的冻结基线。

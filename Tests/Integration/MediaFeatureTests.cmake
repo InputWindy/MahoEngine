@@ -18,7 +18,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     # Only the build manifest changes. This is a selection test, not a second audio algorithm.
     get_target_property(media_audio_dependencies MahoAudio LINK_LIBRARIES)
     maho_add_plugin(NAME MahoAlternateGameplayAudio MODULE Audio
-        SOURCES "${MAHO_ROOT}/Plugins/Gameplay/Features/AudioFeature/Backends/MiniAudio/Private/AudioModule.cpp"
+        SOURCES "${MAHO_ROOT}/Plugins/Gameplay/Features/AudioFeature/Private/MiniAudio/AudioModule.cpp"
         PRIVATE_DEPS ${media_audio_dependencies})
     maho_add_media_feature_test(MahoMediaFeatureReplacementTests Gameplay.MediaFeaturesReplacement
         OVERRIDES Audio=MahoAlternateGameplayAudio)

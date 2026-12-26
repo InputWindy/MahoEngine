@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Maho Engine contributors.
-add_subdirectory(Backends/Animation)
+maho_add_gameplay_backend(Animation MahoAnimation Private Maho::Math Maho::SimulationClock Maho::Asset)
+
 maho_add_gameplay_component(Animation Maho::AssetTypes)
 
 add_library(MahoAnimationFeature STATIC EXCLUDE_FROM_ALL Private/AnimationFeature.cpp)

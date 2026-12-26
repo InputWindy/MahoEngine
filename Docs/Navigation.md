@@ -4,7 +4,7 @@
 
 ## 接入与所有权
 
-应用链接公共接口 `Maho::Navigation`，在现有的 `maho_link_plugins` 清单中加入逻辑模块 `Navigation`。插件无其他必需服务，默认实现为 `MahoNavigation`。项目可通过 `OVERRIDES Navigation=MyNavigation` 选择实现。各实现遵守 [INavigation.h](../Plugins/Gameplay/Features/NavigationFeature/Backends/Navigation/Public/Navigation/INavigation.h) 的同一契约。
+应用链接公共接口 `Maho::Navigation`，在现有的 `maho_link_plugins` 清单中加入逻辑模块 `Navigation`。插件无其他必需服务，默认实现为 `MahoNavigation`。项目可通过 `OVERRIDES Navigation=MyNavigation` 选择实现。各实现遵守 [INavigation.h](../Plugins/Gameplay/Features/NavigationFeature/Public/Backend/Navigation/INavigation.h) 的同一契约。
 
 游戏项目链接 `Maho::NavigationFeature`，在插件清单中列出 `ECS Navigation`。通过 `Game.AddFeature<FNavigationFeature>()` 显式挂载，检查返回值和世界初始化结果。Feature 按世界管理服务借用、原点迁移、更新和销毁。通过 `GetWorld()` 发布局部可行走面。组件请求、绝对坐标路线和缓存失效规则见 [NavigationFeature](../Plugins/Gameplay/Features/NavigationFeature/README.md)。
 
