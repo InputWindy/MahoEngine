@@ -441,14 +441,14 @@ void FVulkanSwapchain::DestroyObjects()
 	bMinimized   = false;
 }
 
-VkResult FVulkanSwapchain::Acquire(VkSemaphore Semaphore, std::uint32_t& OutImageIndex)
+VkResult FVulkanSwapchain::Acquire(VkSemaphore Semaphore, std::uint32_t& OutImageIndex, std::uint64_t TimeoutNs)
 {
 	OutImageIndex = 0;
 	if (!IsValid())
 	{
 		return VK_ERROR_OUT_OF_DATE_KHR;
 	}
-	return vkAcquireNextImageKHR(Context->GetDevice(), Swapchain, UINT64_MAX, Semaphore,
+	return vkAcquireNextImageKHR(Context->GetDevice(), Swapchain, TimeoutNs, Semaphore,
 		VK_NULL_HANDLE, &OutImageIndex);
 }
 

@@ -69,12 +69,22 @@ FVulkanContext::~FVulkanContext()
 	Shutdown();
 }
 
-void FVulkanContext::WaitDeviceIdle() const
+VkResult FVulkanContext::WaitDeviceIdle() const
 {
-	if (Device != VK_NULL_HANDLE)
+	return Device ? vkDeviceWaitIdle(Device) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+bool FVulkanContext::CheckExecution(VkResult Result) const noexcept
+{
+	if (Result == VK_SUCCESS)
 	{
-		(void)vkDeviceWaitIdle(Device);
+		return true;
 	}
+	const auto Failure = Result == VK_ERROR_DEVICE_LOST
+		? ERHIDeviceFault::DeviceLost : ERHIDeviceFault::ExecutionFailed;
+	auto Expected = ERHIDeviceFault::None;
+	Fault.compare_exchange_strong(Expected, Failure, std::memory_order_release);
+	return false;
 }
 
 bool FVulkanContext::LoaderInstanceVersion(std::uint32_t& OutVersion) const
@@ -1166,6 +1176,7 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask& CapabilityMask,
 	bool bEnableValidation, const HAL::FNativeWindow* InitialNative, std::size_t InFramesInFlight)
 {
+	Fault.store(ERHIDeviceFault::None, std::memory_order_release);
 	if (IsInitialized())
 	{
 		return true;
@@ -1385,7 +1396,7 @@ void FVulkanContext::Shutdown()
 {
 	if (Device != VK_NULL_HANDLE)
 	{
-		(void)vkDeviceWaitIdle(Device);
+		// The owner has drained the device or confirmed device loss before teardown.
 	}
 
 	if (Allocator != VK_NULL_HANDLE)

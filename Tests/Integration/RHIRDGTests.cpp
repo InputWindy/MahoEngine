@@ -315,6 +315,38 @@ class FRHIRDGTestApp final : public FEngineBase
 			EXPECT(RHI->IsInitialized() && RHI->IsHeadless() && !RHI->HasPresentationSurface());
 			EXPECT(RHI->GetCapabilities().bDynamicRendering && RHI->GetCapabilities().bSynchronization2);
 			EXPECT(RHI->GetFramesInFlight() == KFramesInFlight);
+			EXPECT(!RHI->BeginFrameSlot(KFramesInFlight));
+			EXPECT(RHI->GetDeviceFault() == ERHIDeviceFault::None);
+			{
+				std::array<FRHISubmitBatch, 4> Batches{};
+				Batches[1].Queue = ERHIQueueType::AsyncCompute;
+				Batches[3].Queue = ERHIQueueType::AsyncCompute;
+				Batches[3].WaitBatchCount = 1;
+				Batches[3].WaitBatchIndices[0] = 3;
+				EXPECT(RHI->BeginFrameSlot(0));
+				EXPECT(!RHI->SubmitGraphBatches(0, Batches, {}));
+				Batches[3].WaitBatchCount = 5;
+				EXPECT(!RHI->SubmitGraphBatches(0, Batches, {}));
+				EXPECT(RHI->GetCurrentFrameEpoch() == 0);
+				EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
+				if (RHI->GetCapabilities().bTimelineSemaphore)
+				{
+					Batches[3].WaitBatchCount = 2;
+					Batches[3].WaitBatchIndices[0] = 0;
+					Batches[3].WaitBatchIndices[1] = 2;
+					for (std::size_t I = 0; I < 64; ++I)
+					{
+						const auto Slot = I % KFramesInFlight;
+						EXPECT(RHI->BeginFrameSlot(Slot));
+						EXPECT(RHI->SubmitGraphBatches(Slot, Batches, {}));
+						EXPECT(!RHI->SubmitGraphBatches(Slot, Batches, {}));
+					}
+					EXPECT(RHI->BeginFrameSlot(1));
+					EXPECT(RHI->GetCompletedFrameEpoch() == RHI->GetCurrentFrameEpoch());
+				}
+				EXPECT(RHI->WaitIdle());
+				EXPECT(RHI->GetValidationErrorCount() == 0);
+			}
 
 			EXPECT(RDG->Initialize(WorkerPool(), KFramesInFlight));
 			EXPECT(RDG->IsInitialized() && RDG->GetFramesInFlight() == KFramesInFlight);
@@ -383,7 +415,7 @@ class FRHIRDGTestApp final : public FEngineBase
 				FRHIDeferredDestroyQueue Deferred(1);
 				Deferred.EnqueueBuffer(OutBuf, RHI->GetCurrentFrameEpoch(), *RHI);
 				EXPECT(Deferred.GetPendingCount() == 1);
-				RHI->WaitIdle();
+				EXPECT(RHI->WaitIdle());
 				EXPECT(Deferred.FlushAllAfterWaitIdle(*RHI) == 1);
 				EXPECT(Deferred.IsEmpty());
 			}
@@ -1896,6 +1928,21 @@ class FRHIRDGTestApp final : public FEngineBase
 				EXPECT(RHI->IsInitialized() && !RHI->IsHeadless() && RHI->HasPresentationSurface());
 				EXPECT(RHI->GetSwapchainExtent().Width > 0 && RHI->GetSwapchainExtent().Height > 0);
 
+				// Measure actual owner-thread round trips, without acquire, submit, GPU work or vsync.
+				{
+					const auto Extent = RHI->GetSwapchainExtent();
+					std::array<double, 64> Samples{};
+					for (auto& Microseconds : Samples)
+					{
+						const auto Start = std::chrono::steady_clock::now();
+						EXPECT(RHI->Resize(Extent.Width, Extent.Height));
+						Microseconds = std::chrono::duration<double, std::micro>(
+							std::chrono::steady_clock::now() - Start).count();
+					}
+					std::sort(Samples.begin(), Samples.end());
+					std::printf("RHI window unchanged resize us n=64 p50=%.2f p95=%.2f max=%.2f\n",
+						Samples[31], Samples[60], Samples.back());
+				}
 				EXPECT(RDG->Initialize(WorkerPool(), KFramesInFlight));
 
 				FRHITextureDesc PresentRT{};

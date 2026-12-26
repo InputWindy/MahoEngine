@@ -687,6 +687,11 @@ private:
 	// frame submit.
 	VkCommandPool UploadCommandPool = VK_NULL_HANDLE;
 	VkFence       UploadFence       = VK_NULL_HANDLE;
+	// A failed wait cannot prove retirement. The command pool and this staging allocation
+	// survive until the module has drained the device or confirmed device loss.
+	VkBuffer      PendingStaging = VK_NULL_HANDLE;
+	VmaAllocation PendingAllocation = VK_NULL_HANDLE;
+	bool SubmitTransfer(const VkSubmitInfo& Submit, VkBuffer Staging, VmaAllocation Allocation);
 
 	/// @brief The two blocking-operation counters (see the accessors above).
 	std::atomic<std::uint64_t> BlockingUploadCounter{ 0 };

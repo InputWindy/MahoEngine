@@ -236,7 +236,7 @@ public:
 	void Shutdown();
 
 	/// @brief Waits nothing (the module already waited the slot fence), resets every worker bucket.
-	void BeginFrameSlot(std::size_t Slot);
+	[[nodiscard]] VkResult BeginFrameSlot(std::size_t Slot);
 
 	/// @brief Hands out the bucket-local list for `(Slot, ParallelWorkerSlot)`; allocation only grows.
 	[[nodiscard]] IRHICommandList* Acquire(std::size_t Slot, std::size_t ParallelWorkerSlot);
@@ -275,7 +275,7 @@ public:
 		std::size_t ParallelWorkerSlot);
 
 	/// @brief Resets the standalone async pool (caller must verify all standalone async fences idle).
-	void ResetAsyncPool();
+	[[nodiscard]] VkResult ResetAsyncPool();
 
 	/// @brief Resolves an async handle (either per-slot async or standalone `0xFF` sentinel) to its
 	///        command buffer.

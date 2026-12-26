@@ -701,6 +701,12 @@ void FVulkanResourceManager::Shutdown()
 			}
 			Sampler = VK_NULL_HANDLE;
 		}
+		if (PendingStaging != VK_NULL_HANDLE)
+		{
+			vmaDestroyBuffer(Allocator, PendingStaging, PendingAllocation);
+			PendingStaging = VK_NULL_HANDLE;
+			PendingAllocation = VK_NULL_HANDLE;
+		}
 		if (UploadFence != VK_NULL_HANDLE)
 		{
 			vkDestroyFence(Device, UploadFence, nullptr);
@@ -852,6 +858,27 @@ bool FVulkanResourceManager::DestroyBuffer(FRHIBufferHandle Handle)
 	return true;
 }
 
+bool FVulkanResourceManager::SubmitTransfer(const VkSubmitInfo& Submit, VkBuffer Staging,
+	VmaAllocation Allocation)
+{
+	if (Context->GetFault() != ERHIDeviceFault::None || !UploadFence)
+	{
+		return false;
+	}
+	if (!Context->CheckExecution(vkResetFences(Device, 1, &UploadFence))
+		|| !Context->CheckExecution(vkQueueSubmit(Context->GetGraphicsQueue(), 1, &Submit, UploadFence)))
+	{
+		return false;
+	}
+	if (!Context->CheckExecution(vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)))
+	{
+		PendingStaging = Staging;
+		PendingAllocation = Allocation;
+		return false;
+	}
+	return true;
+}
+
 bool FVulkanResourceManager::CopyThroughStaging(FVulkanBuffer& Destination,
 	std::span<const std::byte> Data, std::uint64_t DestinationOffset)
 {
@@ -916,21 +943,21 @@ bool FVulkanResourceManager::CopyThroughStaging(FVulkanBuffer& Destination,
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 				{
-					vkResetFences(Device, 1, &UploadFence);
 
 					VkSubmitInfo SubmitInfo{};
 					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 					SubmitInfo.commandBufferCount = 1;
 					SubmitInfo.pCommandBuffers    = &CommandBuffer;
 
-					if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence)
-							== VK_SUCCESS
-						&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)
-							== VK_SUCCESS)
+					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation))
 					{
 						bSucceeded = true;
 					}
 				}
+			}
+			if (PendingStaging == Staging)
+			{
+				return false;
 			}
 			vkFreeCommandBuffers(Device, UploadCommandPool, 1, &CommandBuffer);
 		}
@@ -1035,23 +1062,23 @@ bool FVulkanResourceManager::CopyBackThroughStaging(const FVulkanBuffer& Source,
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 				{
-					vkResetFences(Device, 1, &UploadFence);
 
 					VkSubmitInfo SubmitInfo{};
 					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 					SubmitInfo.commandBufferCount = 1;
 					SubmitInfo.pCommandBuffers    = &CommandBuffer;
 
-					if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence)
-							== VK_SUCCESS
-						&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)
-							== VK_SUCCESS)
+					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation))
 					{
 						vmaInvalidateAllocation(Allocator, StagingAllocation, 0, OutData.size());
 						std::memcpy(OutData.data(), StagingDetails.pMappedData, OutData.size());
 						bSucceeded = true;
 					}
 				}
+			}
+			if (PendingStaging == Staging)
+			{
+				return false;
 			}
 			vkFreeCommandBuffers(Device, UploadCommandPool, 1, &CommandBuffer);
 		}
@@ -1138,13 +1165,9 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 		return false;
 	}
 
-	// The GPU may still be writing this image: an offscreen present target is read one or two frames
-	// after the submit that filled it, and a capture must never race that submit.
-	//
-	// G1: this IS a blocking readback (a full device idle), so it must be counted -- otherwise the "a
-	// steady-state frame performs no device readback" assertion is blind to every texture capture.
+	// This copy is submitted on graphics after its producer and waited by its own fence.
+	// Standalone compute producers must have completed before a graphics readback.
 	BlockingReadbackCounter.fetch_add(1, std::memory_order_relaxed);
-	Context->WaitDeviceIdle();
 
 	const std::uint64_t ByteCount =
 		static_cast<std::uint64_t>(Entry.Width) * Entry.Height * 4ull;
@@ -1221,17 +1244,13 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 				{
-					vkResetFences(Device, 1, &UploadFence);
 
 					VkSubmitInfo SubmitInfo{};
 					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 					SubmitInfo.commandBufferCount = 1;
 					SubmitInfo.pCommandBuffers    = &CommandBuffer;
 
-					if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence)
-							== VK_SUCCESS
-						&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)
-							== VK_SUCCESS)
+					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation))
 					{
 						vmaInvalidateAllocation(Allocator, StagingAllocation, 0, ByteCount);
 
@@ -1259,6 +1278,10 @@ bool FVulkanResourceManager::ReadbackTexture(FRHITextureHandle Handle, std::uint
 						bSucceeded = true;
 					}
 				}
+			}
+			if (PendingStaging == Staging)
+			{
+				return false;
 			}
 			vkFreeCommandBuffers(Device, UploadCommandPool, 1, &CommandBuffer);
 		}
@@ -2243,21 +2266,21 @@ bool FVulkanResourceManager::CopyThroughStagingToImage(const FVulkanTexture& Des
 
 				if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 				{
-					vkResetFences(Device, 1, &UploadFence);
 
 					VkSubmitInfo SubmitInfo{};
 					SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 					SubmitInfo.commandBufferCount = 1;
 					SubmitInfo.pCommandBuffers    = &CommandBuffer;
 
-					if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence)
-							== VK_SUCCESS
-						&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX)
-							== VK_SUCCESS)
+					if (SubmitTransfer(SubmitInfo, Staging, StagingAllocation))
 					{
 						bSucceeded = true;
 					}
 				}
+			}
+			if (PendingStaging == Staging)
+			{
+				return false;
 			}
 			vkFreeCommandBuffers(Device, UploadCommandPool, 1, &CommandBuffer);
 		}
@@ -2445,20 +2468,19 @@ bool FVulkanResourceManager::GenerateTextureMipmaps(FRHITextureHandle Handle,
 
 		if (vkEndCommandBuffer(CommandBuffer) == VK_SUCCESS)
 		{
-			vkResetFences(Device, 1, &UploadFence);
 
 			VkSubmitInfo SubmitInfo{};
 			SubmitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 			SubmitInfo.commandBufferCount = 1;
 			SubmitInfo.pCommandBuffers    = &CommandBuffer;
 
-			if (vkQueueSubmit(Context->GetGraphicsQueue(), 1, &SubmitInfo, UploadFence) == VK_SUCCESS
-				&& vkWaitForFences(Device, 1, &UploadFence, VK_TRUE, UINT64_MAX) == VK_SUCCESS)
+			if (SubmitTransfer(SubmitInfo, VK_NULL_HANDLE, VK_NULL_HANDLE))
 			{
 				bSucceeded = true;
 			}
 		}
 	}
+	if (Context->GetFault() != ERHIDeviceFault::None) { return false; }
 	vkFreeCommandBuffers(Device, UploadCommandPool, 1, &CommandBuffer);
 
 	if (!bSucceeded)
