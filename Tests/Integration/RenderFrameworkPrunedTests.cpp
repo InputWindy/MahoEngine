@@ -4,7 +4,7 @@
 //   - Proves `TRenderFramework` is a pure, stage-free, shader-free mechanism scaffold:
 //       * `GetMaterial() == nullptr`, `GetShaderCompiler() == nullptr`, `GetRHI()->IsHeadless() == true`
 //       * Two `IRenderFeature`s collaborate via `FRenderBlackboard` (named RDG handles + typed struct)
-//         while `IRDGBuilder` compiles the GPU DAG, derives exact image barriers, and executes real
+//         while `FRDGBuilder` compiles the GPU DAG, derives exact image barriers, and executes real
 //         Vulkan clear + copy/blit + GPU pixel readback with 0 validation errors
 //       * Deterministic `GetOrder()` attach/record ordering & exact reverse-order `OnDetach()` teardown
 //       * Clean R0-3 / R1-10 `Shutdown()` and module unload.
@@ -79,12 +79,12 @@ public:
         Desc.Usage     = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
         Desc.DebugName = "HeadlessTransientColor";
 
-        const FRDGTextureHandle TransientTex = Ctx.Builder->CreateTransientTexture(Desc);
+        const FRDGTextureHandle TransientTex = Ctx.Builder.CreateTransientTexture(Desc);
         Ctx.Blackboard->SetTexture("PrimaryColor", TransientTex);
         Ctx.Blackboard->Emplace<FBlackboardTag>(FBlackboardTag{ Ctx.FrameNumber });
 
         const FRHIExtent2D RenderArea = Ctx.TargetExtent;
-        (void)Ctx.Builder->AddPass("ClearPrimaryColor",
+        (void)Ctx.Builder.AddPass("ClearPrimaryColor",
             [TransientTex, Color, RenderArea](IRDGPassBuilder& PB) -> FRDGExecuteFn
             {
                 (void)PB.WriteTexture(TransientTex, ERHITextureState::ColorAttachment);
@@ -140,6 +140,9 @@ public:
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
         Log.push_back("Record:HeadlessBlitOutput");
+        LastFrame = Ctx.FrameNumber;
+        LastGraphId = Ctx.Builder.GetGraphId();
+        LastSlot = Ctx.Builder.GetSlot();
         const FRDGTextureHandle Src = Ctx.Blackboard->FindTexture("PrimaryColor");
         const FBlackboardTag*   Tag = Ctx.Blackboard->Find<FBlackboardTag>();
         if (!Src.IsValid() || Tag == nullptr || Tag->FrameSeen != Ctx.FrameNumber)
@@ -148,10 +151,10 @@ public:
             return;
         }
 
-        const FRDGTextureHandle Dst = Ctx.Builder->ImportRenderTarget(
+        const FRDGTextureHandle Dst = Ctx.Builder.ImportRenderTarget(
             "HeadlessOutputRT", ERHITextureState::Undefined);
 
-        (void)Ctx.Builder->AddPass("BlitToOutputRT",
+        (void)Ctx.Builder.AddPass("BlitToOutputRT",
             [Src, Dst](IRDGPassBuilder& PB) -> FRDGExecuteFn
             {
                 (void)PB.ReadTexture(Src, ERHITextureState::TransferSrc);
@@ -176,6 +179,9 @@ public:
         Log.push_back("Detach:HeadlessBlitOutput");
     }
 
+    std::uint64_t LastFrame = 0;
+    std::uint64_t LastGraphId = 0;
+    std::size_t   LastSlot = 0;
     std::uint32_t ResizeCount = 0;
     FRHIExtent2D  LastResizeExtent{};
 
@@ -212,11 +218,11 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     FRenderFrameworkDesc Desc{};
     Desc.DebugName     = "PrunedHeadlessRenderer";
     Desc.InitialExtent = { 64u, 64u };
+    Desc.FramesInFlight = 2;
     CHECK(Renderer.Initialize(Pool, std::move(Desc)));
     CHECK(Renderer.IsInitialized());
     CHECK(Renderer.GetRHI() != nullptr && Renderer.GetRHI()->IsHeadless());
-    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetFramesInFlight() != 0);
-    const auto RenderSlots = Renderer.GetRDG()->GetFramesInFlight();
+    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == 2);
     CHECK(Renderer.GetMaterial() == nullptr);
     CHECK(Renderer.GetShaderCompiler() == nullptr);
     CHECK(Renderer.GetActiveFeatureCount() == 2u);
@@ -228,40 +234,46 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(EventLog[0] == "Attach:HeadlessClear");
     CHECK(EventLog[1] == "Attach:HeadlessBlitOutput");
 
-    // Frame 1: clear to (0.25, 0.50, 0.75, 1.0) -> blit to HeadlessOutputRT -> GPU readback check!
+    const auto CheckOutput = [&](std::size_t Slot, std::uint32_t Width, std::uint32_t Height, int R, int G, int B)
     {
-        Tasks.Advance(1);
-        FFrameTintPayload Payload{};
-        Payload.ClearColor = { 0.25f, 0.50f, 0.75f, 1.0f };
-
-        FRenderFrameParams Params{};
-        Params.UserFrameData = &Payload;
-        CHECK(Renderer.RenderFrame(Tasks, Params));
-        Tasks.Wait();
-        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
-
-        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 2u);
-        CHECK(EventLog.size() == 4u);
-        CHECK(EventLog[2] == "Record:HeadlessClear");
-        CHECK(EventLog[3] == "Record:HeadlessBlitOutput");
-
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Tasks.Frame() % RenderSlots);
+        const auto OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Slot);
         CHECK(OutTex.IsValid());
-
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
         CHECK(Renderer.GetRHI()->ReadbackTexture(OutTex, W, H, Pixels, ERHITextureState::TransferDst));
-        CHECK(W == 64u && H == 64u && Pixels.size() == 64u * 64u * 4u);
+        CHECK(W == Width && H == Height && Pixels.size() == W * H * 4u);
+        CHECK(std::abs(std::to_integer<int>(Pixels[0]) - R) <= 2);
+        CHECK(std::abs(std::to_integer<int>(Pixels[1]) - G) <= 2);
+        CHECK(std::abs(std::to_integer<int>(Pixels[2]) - B) <= 2);
+        CHECK(std::to_integer<int>(Pixels[3]) == 255);
+        return true;
+    };
 
-        const int R = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[0]));
-        const int G = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[1]));
-        const int B = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[2]));
-        const int A = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[3]));
-        CHECK(std::abs(R - 64) <= 2);
-        CHECK(std::abs(G - 128) <= 2);
-        CHECK(std::abs(B - 191) <= 2);
-        CHECK(A == 255);
-    }
+    // Two graphs on the same task frame must keep separate targets without an intervening wait.
+    Tasks.Advance(1);
+    const FFrameTintPayload First{ { 0.25f, 0.50f, 0.75f, 1.0f } };
+    const FFrameTintPayload Second{ { 0.75f, 0.25f, 0.50f, 1.0f } };
+    FRenderFrameParams Render{};
+    Render.UserFrameData = &First;
+    CHECK(Renderer.RenderFrame(Tasks, Render));
+    const auto FirstSlot = BlitFeat->LastSlot;
+    const auto FirstId = BlitFeat->LastGraphId;
+    CHECK(BlitFeat->LastFrame == 1 && FirstSlot < 2);
+    Render.UserFrameData = &Second;
+    CHECK(Renderer.RenderFrame(Tasks, Render));
+    CHECK(Tasks.Frame() == 1 && BlitFeat->LastFrame == 1);
+    CHECK(BlitFeat->LastGraphId > FirstId && BlitFeat->LastSlot < 2 && BlitFeat->LastSlot != FirstSlot);
+    Tasks.Wait();
+    CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
+    FRDGGraphInspectSnapshot Snapshot{};
+    CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
+    CHECK(Snapshot.GraphId == BlitFeat->LastGraphId && Snapshot.Slot == BlitFeat->LastSlot);
+    CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 2u);
+    CHECK(EventLog.size() == 6u);
+    CHECK(EventLog[2] == "Record:HeadlessClear" && EventLog[4] == EventLog[2]);
+    CHECK(EventLog[3] == "Record:HeadlessBlitOutput" && EventLog[5] == EventLog[3]);
+    CHECK(CheckOutput(FirstSlot, 64, 64, 64, 128, 191));
+    CHECK(CheckOutput(BlitFeat->LastSlot, 64, 64, 191, 64, 128));
 
     // Frame 2: dynamic TargetExtent change triggers OnResize automatically!
     {
@@ -280,17 +292,8 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
         CHECK(BlitFeat->LastResizeExtent.Width == 128u && BlitFeat->LastResizeExtent.Height == 96u);
         CHECK(Renderer.GetCurrentExtent().Width == 128u && Renderer.GetCurrentExtent().Height == 96u);
 
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Tasks.Frame() % RenderSlots);
-        std::uint32_t W = 0, H = 0;
-        std::vector<std::byte> Pixels;
-        CHECK(Renderer.GetRHI()->ReadbackTexture(OutTex, W, H, Pixels, ERHITextureState::TransferDst));
-        CHECK(W == 128u && H == 96u);
-        const int R = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[0]));
-        const int G = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[1]));
-        const int B = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[2]));
-        CHECK(std::abs(R - 204) <= 2);
-        CHECK(std::abs(G - 51) <= 2);
-        CHECK(std::abs(B - 26) <= 2);
+        CHECK(BlitFeat->LastFrame == 2 && BlitFeat->LastGraphId > Snapshot.GraphId);
+        CHECK(CheckOutput(BlitFeat->LastSlot, 128, 96, 204, 51, 26));
     }
 
     CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
@@ -299,9 +302,9 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(!Renderer.IsInitialized());
 
     // Exact reverse-order detach: HeadlessBlitOutput (20) -> HeadlessClear (10)
-    CHECK(EventLog.size() == 8u);
-    CHECK(EventLog[6] == "Detach:HeadlessBlitOutput");
-    CHECK(EventLog[7] == "Detach:HeadlessClear");
+    CHECK(EventLog.size() == 10u);
+    CHECK(EventLog[8] == "Detach:HeadlessBlitOutput");
+    CHECK(EventLog[9] == "Detach:HeadlessClear");
 
     std::printf("MahoRenderFrameworkPrunedTests: ALL PASSED\n");
     return true;

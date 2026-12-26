@@ -1152,15 +1152,10 @@ protected:
 			EXPECT(RtSprite.IsValid() && RtForward.IsValid() && RtGBuf0.IsValid() && RtGBuf1.IsValid()
 				&& DepthTex.IsValid() && CompOutBuf.IsValid());
 
-			std::uint64_t FrameCounter = 1u;
 			auto RenderAllFourPipelines = [&](FMaterialInstanceHandle ActiveSurfInst)
 			{
-				const std::size_t Slot = static_cast<std::size_t>(FrameCounter % Rhi->GetFramesInFlight());
 				Mat->PumpAsyncCompilations();
 				SyncGlobalsUbo();
-
-				const FRHIBufferHandle MatSsbo = Mat->GetMaterialParamSSBO(Slot);
-				EXPECT(MatSsbo.IsValid());
 
 				FMaterialPipelineTargetDesc SpriteTarget{};
 				SpriteTarget.ColorFormat    = ERHIFormat::R8G8B8A8_UNorm;
@@ -1197,10 +1192,12 @@ protected:
 				const FRHITextureHandle DefWhite = Mat->GetDefaultWhiteTexture();
 				const bool              bBindlessDev = Rhi->GetCapabilities().bBindless;
 
-				(void)TaskSystem().Advance(FrameCounter++);
 				{
-					FRDGFrame Graph = Rdg->BeginFrame(TaskSystem());
-					EXPECT(Graph.IsValid() && Graph->WaitForSlot());
+					FRDGBuilder Graph(*Rdg);
+					EXPECT(Graph && Graph.WaitForSlot());
+					const auto Slot = Graph.GetSlot();
+					const FRHIBufferHandle MatSsbo = Mat->GetMaterialParamSSBO(Slot);
+					EXPECT(MatSsbo.IsValid());
 					EXPECT(Mat->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready);
 
 					FRHITextureDesc ColorRtDesc{};
@@ -1209,15 +1206,15 @@ protected:
 					ColorRtDesc.Format = ERHIFormat::R8G8B8A8_UNorm;
 					ColorRtDesc.Usage  = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc | ERHITextureUsage::Sampled;
 
-					const auto hSprite = Graph->ImportExternalTexture("RtSprite", RtSprite, ColorRtDesc, ERHITextureState::Undefined);
-					const auto hFwd    = Graph->ImportExternalTexture("RtForward", RtForward, ColorRtDesc, ERHITextureState::Undefined);
-					const auto hGB0    = Graph->ImportExternalTexture("RtGBuf0", RtGBuf0, ColorRtDesc, ERHITextureState::Undefined);
-					const auto hGB1    = Graph->ImportExternalTexture("RtGBuf1", RtGBuf1, ColorRtDesc, ERHITextureState::Undefined);
-					const auto hDepth  = Graph->ImportExternalTexture("Depth", DepthTex, DepthDesc, ERHITextureState::Undefined);
-					const auto hComp   = Graph->ImportExternalBuffer("CompOut", CompOutBuf, CompOutDesc, ERHIBufferState::Undefined);
+					const auto hSprite = Graph.ImportExternalTexture("RtSprite", RtSprite, ColorRtDesc, ERHITextureState::Undefined);
+					const auto hFwd    = Graph.ImportExternalTexture("RtForward", RtForward, ColorRtDesc, ERHITextureState::Undefined);
+					const auto hGB0    = Graph.ImportExternalTexture("RtGBuf0", RtGBuf0, ColorRtDesc, ERHITextureState::Undefined);
+					const auto hGB1    = Graph.ImportExternalTexture("RtGBuf1", RtGBuf1, ColorRtDesc, ERHITextureState::Undefined);
+					const auto hDepth  = Graph.ImportExternalTexture("Depth", DepthTex, DepthDesc, ERHITextureState::Undefined);
+					const auto hComp   = Graph.ImportExternalBuffer("CompOut", CompOutBuf, CompOutDesc, ERHIBufferState::Undefined);
 
 					// 2D / UI Sprite
-					EXPECT(Graph->AddPass("Mat.Sprite2D",
+					EXPECT(Graph.AddPass("Mat.Sprite2D",
 						[=](IRDGPassBuilder& B) -> FRDGExecuteFn
 						{
 							EXPECT(B.WriteTexture(hSprite, ERHITextureState::ColorAttachment));
@@ -1244,10 +1241,10 @@ protected:
 						}));
 
 					Tests::FTriangleBuffers Inputs{};
-					EXPECT(Tests::AddTriangleUpload(*Graph, Inputs));
+					EXPECT(Tests::AddTriangleUpload(Graph, Inputs));
 
 					// 3D Forward (Color + Depth)
-					EXPECT(Graph->AddPass("Mat.Forward3D",
+					EXPECT(Graph.AddPass("Mat.Forward3D",
 						[=](IRDGPassBuilder& B) -> FRDGExecuteFn
 						{
 							EXPECT(B.WriteTexture(hFwd, ERHITextureState::ColorAttachment));
@@ -1282,7 +1279,7 @@ protected:
 						}));
 
 					// 3D MRT Deferred G-Buffer (2 Color RTs + Depth)
-					EXPECT(Graph->AddPass("Mat.DeferredGBuffer",
+					EXPECT(Graph.AddPass("Mat.DeferredGBuffer",
 						[=](IRDGPassBuilder& B) -> FRDGExecuteFn
 						{
 							EXPECT(B.WriteTexture(hGB0, ERHITextureState::ColorAttachment));
@@ -1319,7 +1316,7 @@ protected:
 						}));
 
 					// Compute Shading with MaterialParamSSBO at slot 1 (binding 13) & output at slot 0 (binding 12)
-					EXPECT(Graph->AddPass("Mat.ComputeShade",
+					EXPECT(Graph.AddPass("Mat.ComputeShade",
 						[=](IRDGPassBuilder& B) -> FRDGExecuteFn
 						{
 							EXPECT(B.WriteBuffer(hComp, ERHIBufferState::StorageReadWrite));
@@ -1340,7 +1337,7 @@ protected:
 						}));
 
 					// Transition RTs to TransferSrc for readback
-					EXPECT(Graph->AddPass("Mat.ReadbackPrep",
+					EXPECT(Graph.AddPass("Mat.ReadbackPrep",
 						[=](IRDGPassBuilder& B) -> FRDGExecuteFn
 						{
 							EXPECT(B.ReadTexture(hSprite, ERHITextureState::TransferSrc));
@@ -1352,10 +1349,9 @@ protected:
 						},
 						ERDGPassFlags::NeverCull));
 
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 				}
-				TaskSystem().Wait();
-				Rhi->WaitIdle();
+				EXPECT(Rdg->WaitForSubmissions() && Rhi->WaitIdle());
 			};
 
 			auto ReadCenterPixel = [&](FRHITextureHandle Tex) -> std::array<std::uint8_t, 4>
@@ -1633,9 +1629,8 @@ protected:
 			// Retire both placeholders after the material epoch gate, before shutdown.
 			for (std::size_t I = 0; I <= Rhi->GetFramesInFlight(); ++I)
 			{
-				(void)TaskSystem().Advance(FrameCounter++);
-				auto Empty = Rdg->BeginFrame(TaskSystem());
-				EXPECT(Empty && Empty.Submit());
+				FRDGBuilder Empty(*Rdg);
+				EXPECT(Empty && Empty.Execute());
 			}
 			EXPECT(Rdg->WaitForSubmissions() && Rhi->WaitIdle());
 			Mat->PumpAsyncCompilations();
@@ -1749,21 +1744,20 @@ protected:
 			const FRHITextureHandle Rt = Rhi->CreateTexture(RtDesc);
 			EXPECT(Rt.IsValid());
 
-			(void)TaskSystem().Advance(100);
 			Mat->PumpAsyncCompilations();
 			const FTestMaterialPush Push{ Mat->GetInstanceIndex(InstH), {} };
 			const FRHITextureHandle DefWhite = Mat->GetDefaultWhiteTexture();
 
 			{
-				FRDGFrame Graph = Rdg->BeginFrame(TaskSystem());
-				EXPECT(Graph && Graph->WaitForSlot());
-				const auto Slot = Graph->GetFrameSlot();
+				FRDGBuilder Graph(*Rdg);
+				EXPECT(Graph && Graph.WaitForSlot());
+				const auto Slot = Graph.GetSlot();
 				const FRHIBufferHandle ParamSsbo = Mat->GetMaterialParamSSBO(Slot);
 				EXPECT(ParamSsbo.IsValid());
 				EXPECT(Mat->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready);
-				FRDGTextureHandle Target = Graph->ImportExternalTexture("FallbackMatRT", Rt, RtDesc,
+				FRDGTextureHandle Target = Graph.ImportExternalTexture("FallbackMatRT", Rt, RtDesc,
 					ERHITextureState::Undefined);
-				EXPECT(Graph->AddPass("Material.Fallback2D",
+				EXPECT(Graph.AddPass("Material.Fallback2D",
 					[Target, Pso, GlobalsUbo, ParamSsbo, DefWhite, Push](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 					{
 						EXPECT(Pass.WriteTexture(Target, ERHITextureState::ColorAttachment));
@@ -1790,9 +1784,9 @@ protected:
 							Ctx.CommandList.EndRendering();
 						};
 					}));
-				EXPECT(Graph.Submit());
+				EXPECT(Graph.Execute());
 			}
-			TaskSystem().Wait(Rdg->GetLastSubmitTaskHandle());
+			EXPECT(Rdg->WaitForSubmissions());
 			EXPECT(Rdg->LastSubmitSucceeded());
 
 			std::uint32_t W = 0, H = 0;

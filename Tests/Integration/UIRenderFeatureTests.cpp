@@ -91,11 +91,11 @@ public:
 
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
-        const FRDGTextureHandle Rt = Ctx.Builder->ImportRenderTarget("SceneColor");
-        LastSlot = Ctx.Slot;
+        const FRDGTextureHandle Rt = Ctx.Builder.ImportRenderTarget("SceneColor");
+        LastSlot = Ctx.Builder.GetSlot();
         Ctx.Blackboard->SetTexture("SceneColor", bPublishStaleTarget ? LastTarget : Rt);
         LastTarget = Rt;
-        if (!Clear(*Ctx.Builder, "ClearSceneColor", Rt, 0.0f)) { Ctx.RequestAbort(); return; }
+        if (!Clear(Ctx.Builder, "ClearSceneColor", Rt, 0.0f)) { Ctx.RequestAbort(); return; }
         if (bPublishImage)
         {
             FRHITextureDesc Icon{};
@@ -103,13 +103,13 @@ public:
             Icon.Format = ERHIFormat::R8G8B8A8_UNorm;
             Icon.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled;
             Icon.DebugName = "ImageSource";
-            const auto Src = Ctx.Builder->CreateTransientTexture(Icon);
+            const auto Src = Ctx.Builder.CreateTransientTexture(Icon);
             Ctx.Blackboard->SetTexture("CurrentIcon", Src);
-            if (!Clear(*Ctx.Builder, "ProduceImage", Src, 1.0f)) { Ctx.RequestAbort(); }
+            if (!Clear(Ctx.Builder, "ProduceImage", Src, 1.0f)) { Ctx.RequestAbort(); }
         }
     }
 
-    static bool Clear(IRDGBuilder& Graph, std::string_view Name, FRDGTextureHandle Rt, float Red)
+    static bool Clear(FRDGBuilder& Graph, std::string_view Name, FRDGTextureHandle Rt, float Red)
     {
         const auto Ext = Graph.GetTextureExtent(Rt);
         return Graph.AddPass(Name,
@@ -250,7 +250,7 @@ private:
         CHECK(Events.size() == 1u);
         CHECK(Events[0].Type == EUIEventType::Clicked && Events[0].NodeId == "build_btn");
 
-        CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetFramesInFlight() != 0);
+        CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == 2);
         const auto Slot = Background->LastSlot;
         const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("SceneColor", Slot);
         CHECK(OutTex.IsValid());
@@ -301,9 +301,11 @@ private:
         CHECK(!Renderer.GetLastError().empty());
         CHECK(Renderer.GetRHI()->GetCurrentFrameEpoch() == Epoch);
 
+        // Retry within the same application frame. The aborted graph already used its slot.
+        const auto AbortedSlot = Background->LastSlot;
         Background->bPublishStaleTarget = false;
-        TaskSystem().Advance(5u);
         CHECK(Renderer.RenderFrame(TaskSystem()));
+        CHECK(TaskSystem().Frame() == 4u && Background->LastSlot != AbortedSlot);
         CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
         CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 2u);
         CHECK(UiProvider->GetLastFrameStats().GlyphQuadCount > 0u);

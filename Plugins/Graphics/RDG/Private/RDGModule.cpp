@@ -1,12 +1,13 @@
 // Adapted from Maho2 Render (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
-/// @brief `MahoRDG` module entry: pure mechanism `IRDGService` implementation (flat RDG RAII frame
+/// @brief `MahoRDG` module entry: pure mechanism `IRDGService` implementation (graph
 ///        scheduling, named persistent render targets, content-hashed PSO cache, GPU timing).
 
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
 #include <RDG/IRDG.h>
+#include <Runtime/Async/Owner.h>
 #include <RHI/IRHI.h>
 
 #include "RDGBuilder.h"
@@ -33,7 +34,7 @@ namespace Maho::RDG
 namespace
 {
 
-inline constexpr std::size_t   KMaxRenderSlots       = KMaxRDGFrameSlots;
+inline constexpr std::size_t   KMaxRenderSlots       = KMaxRDGSlots;
 
 // Only cache misses take a copy. The lookup key includes the binary language even if
 // two stages have identical bytes, and never assumes alignment or a word-sized payload.
@@ -369,8 +370,6 @@ public:
 	bool Initialize(const FWorkerPool& InPool) override;
 	void Shutdown() override;
 
-	[[nodiscard]] FRDGFrame BeginFrame(FTaskSystem& System, FRDGFrameOptions Options) override;
-
 	// ── IRDGService: named persistent render targets ───────────────────────────────────────
 
 	bool CreateOrResizeRenderTarget(std::string_view Name, const FRHITextureDesc& Desc) override;
@@ -401,7 +400,7 @@ public:
 
 	// ── IRDGService: timings & state ───────────────────────────────────────────────────────
 
-	bool GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const override;
+	bool GetLastGraphGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const override;
 	[[nodiscard]] FRDGCompileStats GetLastCompileStats() const noexcept override { return Builder.GetLastCompileStats(); }
 	bool GetLastCompiledGraphSnapshot(FRDGGraphInspectSnapshot& OutSnapshot) const override
 	{
@@ -426,16 +425,16 @@ public:
 	}
 	[[nodiscard]] bool WaitForSubmissions() noexcept override;
 	[[nodiscard]] bool         IsInitialized() const noexcept override { return bInitialized; }
-	[[nodiscard]] std::size_t  GetFramesInFlight() const noexcept override { return FrameSlotCount; }
-	[[nodiscard]] FRHIExtent2D GetSwapchainExtent() const noexcept override { return FrameExtent; }
+	[[nodiscard]] std::size_t  GetSlotCount() const noexcept override { return SlotCount; }
 	[[nodiscard]] std::size_t  GetTransientTextureCreateCount() const noexcept override { return Builder.GetTransientCreateCount(); }
 	[[nodiscard]] std::size_t  GetTransientTextureReuseCount() const noexcept override { return Builder.GetTransientReuseCount(); }
 	[[nodiscard]] std::size_t  GetTransientBufferCreateCount() const noexcept override { return Builder.GetTransientBufferCreateCount(); }
 	[[nodiscard]] std::size_t  GetTransientBufferReuseCount() const noexcept override { return Builder.GetTransientBufferReuseCount(); }
 
 protected:
-	bool SubmitOpenFrame() noexcept override;
-	void AbortOpenFrame() noexcept override;
+	::Maho::Detail::IRDGRecording* OpenGraph(FTaskSystem* External, FRDGGraphOptions Options) override;
+	bool ExecuteGraph() noexcept override;
+	void AbortGraph() noexcept override;
 
 private:
 	struct FNamedTargetResolveContext
@@ -444,13 +443,23 @@ private:
 		std::size_t       Slot   = 0;
 	};
 
-	struct FOpenFrameState
+	// A task wait may run callbacks on the driver. Reserve the service before
+	// entering Async, including the interval before a recording exists.
+	struct FDriverScope
 	{
-		bool                       bOpen = false;
+		bool& Busy;
+		~FDriverScope() { Busy = false; }
+	};
+	bool bDriving = false;
+
+	struct FOpenGraphState
+	{
+		[[nodiscard]] bool IsOpen() const noexcept { return System != nullptr; }
 		bool                       bClosing = false;
 		FTaskSystem*               System = nullptr;
 		std::size_t                Slot = 0;
-		std::uint64_t              Frame = 0;
+		std::uint64_t              TaskEpoch = 0;
+		bool                       bExternalTasks = false;
 		FTaskHandle                Admission{};
 		FTaskHandle                TimingReadback{};
 		FNamedTargetResolveContext ResolveContext{};
@@ -465,7 +474,8 @@ private:
 	};
 
 	void RetireSubmission(FSlotInFlightTask& Task) noexcept;
-	void DrainAndCloseOpenFrame() noexcept;
+	[[nodiscard]] bool DrainSubmissions() noexcept;
+	void DrainAndCloseGraph() noexcept;
 	static bool ResolveNamedTargetCallback(const void* UserData, std::string_view Name,
 		FRDGNamedTarget& OutTarget);
 	[[nodiscard]] bool ResolveNamedTargetForSlot(std::size_t Slot, std::string_view Name,
@@ -479,10 +489,10 @@ private:
 
 	const FServiceRegistry* Services = nullptr;
 	// Lifetime-protected lease on IRHI held for the duration of Initialize..Shutdown.
-	TServiceLease<IRHI>     RHILease;
-	const FWorkerPool*      Pool           = nullptr;
-	std::size_t             FrameSlotCount = 0;
-	FRHIExtent2D            FrameExtent{};
+	TServiceLease<IAsyncRuntime> AsyncLease;
+	TServiceLease<IRHI>          RHILease;
+	const FWorkerPool*           Pool = nullptr;
+	std::size_t                  SlotCount = 0;
 
 	mutable std::mutex                                              PipelineMutex;
 	std::vector<FPipelineCacheEntry>                                PipelineCache;
@@ -491,16 +501,16 @@ private:
 	std::unordered_multimap<std::uint64_t, std::size_t>             ComputePipelineHashIndex;
 
 	mutable std::mutex             TimingMutex;
-	std::vector<FRDGPassGpuTiming> LastFrameGpuTimings;
-	std::uint64_t                  LastTimingGeneration = 0; // Protected by TimingMutex.
+	std::vector<FRDGPassGpuTiming> LastGraphGpuTimings;
+	std::uint64_t                 LastTimingGraphId = 0; // Protected by TimingMutex.
 	bool                           bGpuTimingsEnabled = false; // Driver thread only.
 
 	mutable std::mutex                                    TargetMutex;
 	std::map<std::string, FNamedRenderTarget, std::less<>> RenderTargets;
 	std::vector<FRHITextureHandle>                        RetiredTextures;
 
-	FRDGBuilder                                      Builder;
-	FOpenFrameState                                  OpenFrame{};
+	FGraphCompiler                                   Builder;
+	FOpenGraphState                                  CurrentGraph{};
 	std::array<FSlotInFlightTask, KMaxRenderSlots>   SlotInFlightTasks{};
 	FTaskHandle                                      LastSubmitTaskHandle{};
 	std::atomic<std::uint32_t>                       PendingAsyncTaskCount{ 0 };
@@ -534,7 +544,7 @@ void FRDGModule::RequestStop(FModuleContext&) noexcept
 
 EModuleStopStatus FRDGModule::PollStop(FModuleContext&) noexcept
 {
-	if (OpenFrame.bOpen || PendingAsyncTaskCount.load(std::memory_order_acquire) != 0)
+	if (bDriving || CurrentGraph.IsOpen() || PendingAsyncTaskCount.load(std::memory_order_acquire) != 0)
 	{
 		return EModuleStopStatus::Pending;
 	}
@@ -553,9 +563,9 @@ void FRDGModule::Shutdown(FModuleContext& ModuleContext)
 
 bool FRDGModule::Initialize(const FWorkerPool& InPool)
 {
-	if (bStopping.load(std::memory_order_acquire)) return false;
+	if (bDriving || bStopping.load(std::memory_order_acquire)) return false;
 	if (bInitialized) return Pool == &InPool && RHILease->IsInitialized()
-		&& FrameSlotCount == RHILease->GetFramesInFlight();
+		&& SlotCount == RHILease->GetFramesInFlight();
 
 	const FServiceRegistry& Registry = Services ? *Services : GetServiceRegistry();
 	auto AcquiredRHI = GetRHI(Registry);
@@ -565,14 +575,14 @@ bool FRDGModule::Initialize(const FWorkerPool& InPool)
 		return false;
 	}
 
-	const auto InFramesInFlight = AcquiredRHI->GetFramesInFlight();
-	if (!Builder.Initialize(*AcquiredRHI, InPool, InFramesInFlight)) return false;
+	const auto InSlotCount = AcquiredRHI->GetFramesInFlight();
+	if (!Builder.Initialize(*AcquiredRHI, InPool, InSlotCount)) return false;
 	RHILease       = std::move(AcquiredRHI);
 	Pool           = &InPool;
-	FrameSlotCount = InFramesInFlight;
+	SlotCount = InSlotCount;
 	bInitialized = true;
 
-	MAHO_LOG_INFO("RDG", "initialized: {} ring slots", FrameSlotCount);
+	MAHO_LOG_INFO("RDG", "initialized: {} ring slots", SlotCount);
 	return true;
 }
 
@@ -593,8 +603,15 @@ void FRDGModule::RetireSubmission(FSlotInFlightTask& Task) noexcept
 
 bool FRDGModule::WaitForSubmissions() noexcept
 {
+	if (CurrentGraph.bClosing || Builder.IsInSetup() || std::exchange(bDriving, true)) return false;
+	const FDriverScope Scope{bDriving};
+	return DrainSubmissions();
+}
+
+bool FRDGModule::DrainSubmissions() noexcept
+{
 	for (auto& Task : SlotInFlightTasks) RetireSubmission(Task);
-	if (!OpenFrame.bOpen) ReleaseRetiredTextures();
+	if (!CurrentGraph.IsOpen()) ReleaseRetiredTextures();
 	return !std::exchange(bRetiredFailure, false);
 }
 
@@ -605,24 +622,26 @@ void FRDGModule::Shutdown()
 		return;
 	}
 
-	if (OpenFrame.bClosing)
+	if (CurrentGraph.bClosing)
 	{
 		// CPU claim callbacks must not tear down the arrays captured by recording tasks.
-		Builder.RejectFrame();
+		Builder.RejectGraph();
 		return;
 	}
-	InvalidateFrame();
-	if (OpenFrame.bOpen)
+	if (std::exchange(bDriving, true)) return;
+	const FDriverScope Scope{bDriving};
+	InvalidateGraph();
+	if (CurrentGraph.IsOpen())
 	{
-		MAHO_LOG_WARN("RDG", "Shutdown called with an open frame; aborting and draining slot");
-		DrainAndCloseOpenFrame();
+		MAHO_LOG_WARN("RDG", "Shutdown called with an open graph, aborting and draining slot");
+		DrainAndCloseGraph();
 	}
 
 	// Ensure every submitted recording/timing/submit task across all ring slots has finished
 	// before tearing down pipelines, render targets, or `Builder` slot states.
-	if (!WaitForSubmissions())
+	if (!DrainSubmissions())
 	{
-		MAHO_LOG_ERROR("RDG", "asynchronous frame failure during shutdown");
+		MAHO_LOG_ERROR("RDG", "asynchronous graph failure during shutdown");
 	}
 	if (RHILease && !RHILease->WaitIdle())
 	{
@@ -634,8 +653,8 @@ void FRDGModule::Shutdown()
 
 	{
 		const std::lock_guard Lock(TimingMutex);
-		LastFrameGpuTimings.clear();
-		LastTimingGeneration = 0;
+		LastGraphGpuTimings.clear();
+		LastTimingGraphId = 0;
 		bGpuTimingsEnabled = false;
 	}
 	Builder.Shutdown();
@@ -648,17 +667,17 @@ void FRDGModule::Shutdown()
 		RHILease.Reset();
 	}
 
-	Pool                = nullptr;
-	FrameSlotCount      = 0;
-	FrameExtent         = FRHIExtent2D{};
-	bInitialized        = false;
+	AsyncLease.Reset();
+	Pool         = nullptr;
+	SlotCount    = 0;
+	bInitialized = false;
 }
 
 // ── Named persistent render targets ───────────────────────────────────────────────────────
 
 bool FRDGModule::CreateOrResizeRenderTarget(std::string_view Name, const FRHITextureDesc& Desc)
 {
-	if (!RHILease || !bInitialized || FrameSlotCount == 0 || Name.empty()
+	if (!RHILease || !bInitialized || SlotCount == 0 || Name.empty()
 		|| bStopping.load(std::memory_order_acquire))
 	{
 		return false;
@@ -679,12 +698,12 @@ bool FRDGModule::CreateOrResizeRenderTarget(std::string_view Name, const FRHITex
 	Created.Desc.DebugName = {};
 	try
 	{
-		for (std::size_t Slot = 0; Slot < FrameSlotCount; ++Slot)
+		for (std::size_t Slot = 0; Slot < SlotCount; ++Slot)
 		{
 			Created.Textures[Slot] = RHILease->CreateTexture(Desc);
 			if (!Created.Textures[Slot].IsValid()) break;
 		}
-		if (Created.Textures[FrameSlotCount - 1].IsValid())
+		if (Created.Textures[SlotCount - 1].IsValid())
 		{
 			if (It == RenderTargets.end())
 			{
@@ -712,9 +731,9 @@ bool FRDGModule::CreateOrResizeRenderTarget(std::string_view Name, const FRHITex
 void FRDGModule::RetireTarget(const FNamedRenderTarget& Target)
 {
 	// Called under TargetMutex. Keep the entire ring alive through CPU recording, even
-	// when another task system takes over or the caller skips arbitrary frame numbers.
+	// when another task system takes over or the caller skips arbitrary graph numbers.
 	RetiredTextures.insert(RetiredTextures.end(), Target.Textures.begin(),
-		Target.Textures.begin() + FrameSlotCount);
+		Target.Textures.begin() + SlotCount);
 }
 
 bool FRDGModule::DestroyRenderTarget(std::string_view Name)
@@ -753,7 +772,7 @@ FRHITextureHandle FRDGModule::GetRenderTargetTexture(std::string_view Name,
 {
 	const std::lock_guard Lock(TargetMutex);
 	const auto It = RenderTargets.find(Name);
-	if (It == RenderTargets.end() || Slot >= FrameSlotCount) return {};
+	if (It == RenderTargets.end() || Slot >= SlotCount) return {};
 	return It->second.Textures[Slot];
 }
 
@@ -802,7 +821,7 @@ bool FRDGModule::ResolveNamedTargetForSlot(std::size_t Slot, std::string_view Na
 {
 	const std::lock_guard Lock(TargetMutex);
 	const auto It = RenderTargets.find(Name);
-	if (It == RenderTargets.end() || Slot >= FrameSlotCount) return false;
+	if (It == RenderTargets.end() || Slot >= SlotCount) return false;
 	OutTarget.Texture = It->second.Textures[Slot];
 	OutTarget.Desc    = It->second.Desc;
 	return true;
@@ -1038,69 +1057,68 @@ FTaskHandle FRDGModule::AddTimingReadbackTask(FTaskSystem& System, std::size_t S
 				[this, Slot, Source, Counter = std::move(Counter)]()
 				{
 					std::vector<FRDGPassGpuTiming> Timings;
-					Builder.CollectGpuTimings(Slot, Timings);
+					Builder.CollectGpuTimings(Slot, Source, Timings);
 					// Different slots may finish out of order, including after a policy change.
 					const std::lock_guard Lock(TimingMutex);
-					if (Source > LastTimingGeneration)
+					if (Source > LastTimingGraphId)
 					{
-						LastTimingGeneration = Source;
-						LastFrameGpuTimings = std::move(Timings);
+						LastTimingGraphId = Source;
+						LastGraphGpuTimings = std::move(Timings);
 					}
 				} };
 		});
 }
 
-bool FRDGModule::GetLastFrameGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const
+bool FRDGModule::GetLastGraphGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimings) const
 {
 	const std::lock_guard Lock(TimingMutex);
-	OutTimings = LastFrameGpuTimings;
+	OutTimings = LastGraphGpuTimings;
 	return !OutTimings.empty();
 }
 
-// ── Frame construction ─────────────────────────────────────────────────────────────────────
+// ── Graph construction ─────────────────────────────────────────────────────────────────────
 
-FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, FRDGFrameOptions Options)
+::Maho::Detail::IRDGRecording* FRDGModule::OpenGraph(FTaskSystem* External, FRDGGraphOptions Options)
 {
-	if (!bInitialized || !RHILease || FrameSlotCount == 0
+	if (!bInitialized || !RHILease || SlotCount == 0
 		|| bStopping.load(std::memory_order_acquire))
 	{
 		return {};
 	}
-	if (OpenFrame.bOpen)
+	if (CurrentGraph.IsOpen() || Builder.IsInSetup() || Builder.GetGraphId() == UINT64_MAX
+		|| std::exchange(bDriving, true)) return {};
+	const FDriverScope Scope{bDriving};
+
+	FTaskSystem* Tasks = External;
+	if (!Tasks)
 	{
-		MAHO_LOG_ERROR("RDG", "BeginFrame rejected: another frame is already open on slot {}",
-			OpenFrame.Slot);
-		return {};
+		// Advance only the module's own ledger. The application's clock and CPU
+		// dependencies are untouched, including in off-screen tools.
+		if (!AsyncLease) AsyncLease = Services->Acquire<IAsyncRuntime>();
+		auto* Owner = AsyncLease ? AsyncLease->ForModule(MAHO_LOGICAL_MODULE_NAME) : nullptr;
+		if (!Owner || !Owner->IsAccepting()) return {};
+		Tasks = &Owner->TaskSystem();
+		const auto Epoch = Tasks->Frame();
+		if (Epoch == UINT64_MAX || !Tasks->Advance(Epoch + 1).Frame) return {};
 	}
+	FTaskSystem& System = *Tasks;
+	if (!System.Frame() || bStopping.load(std::memory_order_acquire)) return {};
 
-	if (Builder.IsInSetup() || System.Frame() == 0) return {};
-
-	LastSubmitSlot.store(KMaxRenderSlots, std::memory_order_release);
-	LastSubmitTaskHandle = KInvalidTaskHandle;
-
-	const std::size_t Slot = static_cast<std::size_t>(System.Frame() % FrameSlotCount);
-
-	// Guarantee the previous round on this ring slot has finished its CPU submit/timing tasks
-	// before `Builder.BeginFrame` mutates `Slots[Slot]` (even if `System.FramesInFlight()` differs
-	// from `FrameSlotCount` or the caller alternated `FTaskSystem` instances).
+	// The next graph owns the next device slot regardless of CPU task epochs.
+	// Join only this slot's CPU work before reusing its state. Task handles
+	// cannot cross task systems, so a change of owner drains the previous chain.
+	const auto Slot = static_cast<std::size_t>(Builder.GetGraphId() % SlotCount);
 	if (SubmitTail && SubmitTail->System != &System)
 	{
-		// Task handles are local to a graph. Join instead of forwarding
-		// dependencies when the driving graph changes.
 		for (auto& Task : SlotInFlightTasks) RetireSubmission(Task);
 	}
 	RetireSubmission(SlotInFlightTasks[Slot]);
-	// An aborted or failed frame never submitted its timestamp queries.
-	const bool bHasGpuResults = SlotInFlightTasks[Slot].Succeeded.exchange(false, std::memory_order_acq_rel);
-
-	FrameExtent = RHILease->GetSwapchainExtent();
-
 	if (!SubmitTail) ReleaseRetiredTextures();
 
 	IRHI* const               Rhi = &*RHILease;
 	auto* const Admitted = Builder.PrepareAdmission(Slot);
 	FScopedModuleAsyncCounter AdmissionCounter(&PendingAsyncTaskCount);
-	const FTaskHandle         Admission = System.AddTask("RDG.BeginFrameSlot",
+	const FTaskHandle         Admission = System.AddTask("RDG.AdmitSlot",
 		[Rhi, Slot, Admitted, AdmissionCounter = std::move(AdmissionCounter)](FTaskBuilder&) mutable
 		{
 			return FTaskCallable{
@@ -1112,113 +1130,109 @@ FRDGFrame FRDGModule::BeginFrame(FTaskSystem& System, FRDGFrameOptions Options)
 
 	if (!Admission.IsValid()) return {};
 
-	OpenFrame.bOpen          = true;
-	OpenFrame.System         = &System;
-	OpenFrame.Slot           = Slot;
-	OpenFrame.Frame          = System.Frame();
-	OpenFrame.Admission      = Admission;
-	OpenFrame.ResolveContext = FNamedTargetResolveContext{ this, Slot };
+	LastSubmitSlot.store(KMaxRenderSlots, std::memory_order_release);
+	LastSubmitTaskHandle = KInvalidTaskHandle;
+	// An aborted or failed graph never submitted its timestamp queries.
+	const bool bHasGpuResults = SlotInFlightTasks[Slot].Succeeded.exchange(false, std::memory_order_acq_rel);
+	CurrentGraph.System         = &System;
+	CurrentGraph.Slot           = Slot;
+	CurrentGraph.TaskEpoch      = System.Frame();
+	CurrentGraph.bExternalTasks = External != nullptr;
+	CurrentGraph.Admission      = Admission;
+	CurrentGraph.ResolveContext = FNamedTargetResolveContext{ this, Slot };
 
-	FRDGFrameDesc FrameDesc{};
-	FrameDesc.Options             = Options;
-	FrameDesc.PreviousOutput      = PresentationTail ? PresentationTail->Handle : KInvalidTaskHandle;
-	FrameDesc.SwapchainExtent     = FrameExtent;
-	FrameDesc.NamedTargetUserData = &OpenFrame.ResolveContext;
-	FrameDesc.ResolveNamedTarget  = &FRDGModule::ResolveNamedTargetCallback;
+	FGraphDesc GraphDesc{};
+	GraphDesc.Options             = Options;
+	GraphDesc.bExternalTasks      = CurrentGraph.bExternalTasks;
+	GraphDesc.PreviousOutput      = PresentationTail ? PresentationTail->Handle : KInvalidTaskHandle;
+	GraphDesc.SwapchainExtent     = RHILease->GetSwapchainExtent();
+	GraphDesc.NamedTargetUserData = &CurrentGraph.ResolveContext;
+	GraphDesc.ResolveNamedTarget  = &FRDGModule::ResolveNamedTargetCallback;
 
 	try
 	{
-		const auto Source = Builder.BeginFrame(System, Slot, FrameDesc, Admission, System.Frame());
+		const auto Source = Builder.BeginGraph(System, Slot, GraphDesc, Admission);
 		bool bRead = Options.bGpuTimings && bHasGpuResults && Source != 0;
 		if (bRead || (bGpuTimingsEnabled && !Options.bGpuTimings))
 		{
 			const std::lock_guard Lock(TimingMutex);
 			if (!Options.bGpuTimings)
 			{
-				LastTimingGeneration = Builder.GetFrameGeneration();
-				LastFrameGpuTimings.clear();
+				LastTimingGraphId = Builder.GetGraphId();
+				LastGraphGpuTimings.clear();
 			}
-			else if (Source <= LastTimingGeneration)
+			else if (Source <= LastTimingGraphId)
 			{
 				bRead = false;
 			}
 		}
 		bGpuTimingsEnabled = Options.bGpuTimings;
-		if (bRead) OpenFrame.TimingReadback = AddTimingReadbackTask(System, Slot, Admission, Source);
-		return MakeFrame(this, &Builder);
+		if (bRead) CurrentGraph.TimingReadback = AddTimingReadbackTask(System, Slot, Admission, Source);
+		return &Builder;
 	}
 	catch (...)
 	{
-		DrainAndCloseOpenFrame();
+		DrainAndCloseGraph();
 		return {};
 	}
 }
 
-void FRDGModule::DrainAndCloseOpenFrame() noexcept
+void FRDGModule::DrainAndCloseGraph() noexcept
 {
-	if (!OpenFrame.bOpen)
+	if (!CurrentGraph.IsOpen())
 	{
 		return;
 	}
 
-	FTaskSystem* const System         = OpenFrame.System;
-	const FTaskHandle  Admission      = OpenFrame.Admission;
-	const FTaskHandle  TimingReadback = OpenFrame.TimingReadback;
+	FTaskSystem* const System         = CurrentGraph.System;
+	const FTaskHandle  Admission      = CurrentGraph.Admission;
+	const FTaskHandle  TimingReadback = CurrentGraph.TimingReadback;
 
-	OpenFrame.bClosing = true;
-	Builder.DiscardOpenFrame();
-	OpenFrame = FOpenFrameState{};
+	CurrentGraph.bClosing = true;
+	Builder.DiscardGraph();
 
-	if (System != nullptr)
-	{
-		if (Admission.IsValid())
-		{
-			System->Wait(Admission);
-		}
-		if (TimingReadback.IsValid())
-		{
-			System->Wait(TimingReadback);
-		}
-	}
+	if (Admission.IsValid()) System->Wait(Admission);
+	if (TimingReadback.IsValid()) System->Wait(TimingReadback);
+	CurrentGraph = {};
 }
 
-bool FRDGModule::SubmitOpenFrame() noexcept
+bool FRDGModule::ExecuteGraph() noexcept
 {
-	if (!OpenFrame.bOpen)
+	if (!CurrentGraph.IsOpen())
 	{
 		return false;
 	}
 
 	if (!bInitialized || !RHILease || bStopping.load(std::memory_order_acquire))
 	{
-		DrainAndCloseOpenFrame();
+		DrainAndCloseGraph();
 		return false;
 	}
 
-	OpenFrame.bClosing = true;
-	if (Builder.IsInSetup() || Builder.HasBuildError() || OpenFrame.System->Frame() != OpenFrame.Frame)
+	CurrentGraph.bClosing = true;
+	if (Builder.IsInSetup() || Builder.HasBuildError() || CurrentGraph.System->Frame() != CurrentGraph.TaskEpoch)
 	{
-		MAHO_LOG_ERROR("RDG", "aborting frame {} submit: build errors occurred during pass setup",
-			OpenFrame.Frame);
-		DrainAndCloseOpenFrame();
+		MAHO_LOG_ERROR("RDG", "aborting graph {} due to a declaration error or a changed task epoch",
+			Builder.GetGraphId());
+		DrainAndCloseGraph();
 		return false;
 	}
 
 	try
 	{
-		FTaskSystem&      System         = *OpenFrame.System;
-		const std::size_t Slot           = OpenFrame.Slot;
-		const FTaskHandle TimingReadback = OpenFrame.TimingReadback;
+		FTaskSystem&      System         = *CurrentGraph.System;
+		const std::size_t Slot           = CurrentGraph.Slot;
+		const FTaskHandle TimingReadback = CurrentGraph.TimingReadback;
 		FTaskHandle       SubmitHandle   = KInvalidTaskHandle;
 		auto& SlotTask = SlotInFlightTasks[Slot];
 		const bool bCompiled = Builder.CompileAndDispatch(System, TimingReadback,
 			SubmitTail ? SubmitTail->Handle : KInvalidTaskHandle, &SlotTask.Succeeded, &PendingAsyncTaskCount, SubmitHandle);
 		if (!bCompiled || !SubmitHandle.IsValid() || Builder.HasBuildError())
 		{
-			DrainAndCloseOpenFrame();
+			DrainAndCloseGraph();
 			return false;
 		}
-		LastSubmitTaskHandle = SubmitHandle;
+		LastSubmitTaskHandle = CurrentGraph.bExternalTasks ? SubmitHandle : KInvalidTaskHandle;
 		SlotTask.System = &System;
 		SlotTask.Handle = SubmitHandle;
 		SubmitTail = &SlotTask;
@@ -1228,20 +1242,20 @@ bool FRDGModule::SubmitOpenFrame() noexcept
 			SlotTask.Retired.swap(RetiredTextures);
 		}
 		LastSubmitSlot.store(Slot, std::memory_order_release);
-		Builder.EndFrame();
-		OpenFrame = FOpenFrameState{};
+		Builder.EndGraph();
+		CurrentGraph = {};
 		return true;
 	}
 	catch (...)
 	{
-		DrainAndCloseOpenFrame();
+		DrainAndCloseGraph();
 		return false;
 	}
 }
 
-void FRDGModule::AbortOpenFrame() noexcept
+void FRDGModule::AbortGraph() noexcept
 {
-	DrainAndCloseOpenFrame();
+	DrainAndCloseGraph();
 }
 
 } // namespace

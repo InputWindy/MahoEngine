@@ -13,7 +13,7 @@
 ///          `MAHO_BUILD_DEVELOPMENT` / `MAHO_BUILD_SHIPPING`, or project CMake defines).
 ///        - Controls binary pruning (`bUseWindowSurface`, `bUseMaterial`, `bUseShaderCompiler`),
 ///          pipeline conventions (`bUseReverseZ`, default surface formats), and inline frame-loop
-///          orchestration hooks (`OnBeginFrameInline`, `OnBeforeRecordInline`, `OnAfterSubmitInline`)
+///          orchestration hooks (`OnBeforeRecordInline`, `OnAfterRecordInline`, `OnAfterSubmitInline`)
 ///          so each shipping target compiles its own zero-overhead specialized frame pipeline.
 ///   2. Runtime Vertical / OCF Layer (`FRenderDeviceProfile`):
 ///        - Per-device tier overrides within the SAME platform binary (e.g., Android Low/Mid/High or

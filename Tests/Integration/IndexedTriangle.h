@@ -48,7 +48,7 @@ struct FTriangleBuffers
 	}
 };
 
-[[nodiscard]] inline bool AddTriangleUpload(IRDGBuilder& Graph, FTriangleBuffers& Out)
+[[nodiscard]] inline bool AddTriangleUpload(FRDGBuilder& Graph, FTriangleBuffers& Out)
 {
 	const FTriangleData Data{};
 	const auto Src = Graph.CreateTransientBuffer(

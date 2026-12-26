@@ -10,7 +10,7 @@
 ///     `bRequire*` gates fail fast in `Initialize()` with complete lease rollback; `bPrefer*` preferences
 ///     automatically intersect with `IRHI::GetCapabilities()` into read-only `FResolvedRenderCaps`.
 ///   - Sole pluggable extension point: `IRenderFeature` (`AddFeature<T>` / `AttachExternalFeature`),
-///     exchanging RDG handles and typed per-frame data via `FRenderBlackboard`, while `IRDGBuilder`
+///     exchanging RDG handles and typed per-frame data via `FRenderBlackboard`, while `FRDGBuilder`
 ///     handles all DAG compilation, barriers, VMA transient aliasing, and dead-pass culling.
 ///   - Strict reverse-order teardown (R0-3 / R1-9 / R1-10):
 ///     `Shutdown()` drains CPU submissions and waits GPU idle (if initialized) -> detaches features in reverse attach order
@@ -52,7 +52,7 @@ struct FRenderFrameworkDesc
     FRHIExtent2D           InitialExtent    = { 1280u, 720u };
     /// @brief Optional window presentation surface lease (used ONLY when `TTraits::bUseWindowSurface == true`).
     HAL::FWindowSurface    Surface{};
-    /// @brief Material uses the RDG frame ring. A nonzero explicit depth must match the device.
+    /// @brief Material uses the RDG slot ring. A nonzero explicit depth must match the device.
     FMaterialServiceConfig MaterialConfig{};
     /// @brief Optional runtime device-tier / quality profile (VCLib Vertical / OCF analogue).
     ///        Unset fields automatically inherit from the compile-time `TPolicy` (zero-config R1-3).
@@ -66,8 +66,8 @@ struct FRenderFrameParams
 {
     /// @brief Target extent for this frame (`{0, 0}` = use live swapchain extent or current extent).
     FRHIExtent2D TargetExtent{};
-    /// @brief Borrowed project packet. Publish one stable object per Tasks.Slot(), independently
-    ///        of the render slot reported to features, which wraps at the RDG ring depth.
+    /// @brief Borrowed project packet. A stable packet per Tasks.Slot() may be shared by
+    ///        multiple graphs. Each graph chooses its own render slot independent of Tasks.Slot().
     ///        If a task produces it, declare PB.ReadCpu(*Packet) during pass setup and
     ///        dereference the read handle only in the recording callback. Recycle after
     ///        that slot retires or all producers and recording tasks have completed.
@@ -322,10 +322,10 @@ public:
             return false;
         }
         bOwnsRDGLifetime = true;
-        const std::size_t RenderSlots = RdgLease->GetFramesInFlight();
+        const std::size_t RenderSlots = RdgLease->GetSlotCount();
         if (RenderSlots == 0 || RenderSlots != RhiLease->GetFramesInFlight())
         {
-            LastError = "RDG requires the same nonzero frame count as RHI";
+            LastError = "RDG and RHI require matching nonzero slot counts";
             RollbackInitialize();
             return false;
         }
@@ -459,12 +459,13 @@ public:
         return true;
     }
 
-    /// @brief Executes one full RDG-compiled render frame:
+    /// @brief Record one graph on the application's already advanced task system.
+    ///        Repeated calls in one task frame open independent graphs and rotate render slots.
     ///        1. Detects target/swapchain extent change and dispatches `OnResize`.
-    ///        2. Opens the RDG frame and optionally pumps material compilations and parameter uploads.
+    ///        2. Opens a graph and optionally pumps material compilations and parameter uploads.
     ///        3. Clears `FRenderBlackboard`, invokes active `IRenderFeature::OnRecord`
     ///           in deterministic `GetOrder()` sequence.
-    ///        4. Calls `FRDGFrame::Submit()` (or cleanly aborts if any feature requested abort or errored).
+    ///        4. Calls `FRDGBuilder::Execute()` (or cleanly aborts if any feature requested abort or errored).
     ///        5. Caches `FRDGCompileStats` and (if `bUseGpuTimings`) GPU pass timings.
     bool RenderFrame(FTaskSystem& Tasks, const FRenderFrameParams& Params = {})
     {
@@ -473,10 +474,9 @@ public:
             LastError = "TRenderFramework::RenderFrame called while uninitialized";
             return false;
         }
-        const std::size_t RenderSlots = RdgLease->GetFramesInFlight();
-        if (RenderSlots == 0 || Tasks.Frame() == 0)
+        if (Tasks.Frame() == 0)
         {
-            LastError = "RenderFrame requires an advanced task frame and a nonzero RDG frame count";
+            LastError = "RenderFrame requires an advanced task frame";
             return false;
         }
 
@@ -504,23 +504,23 @@ public:
             DispatchResize(EffectiveExtent);
         }
 
-        // 2. Retire the previous submission on this RDG slot before touching its material data.
+        // 2. Wait for the graph slot only when material uploads would overwrite live data.
         const auto QueuePolicy = ResolvedCaps.bAsyncComputeActive
             ? ERDGQueuePolicy::AllowAsyncCompute : ERDGQueuePolicy::GraphicsOnly;
-        FRDGFrame Frame = RdgLease->BeginFrame(Tasks, { QueuePolicy, ResolvedCaps.bUseGpuTimingsActive });
-        if (!Frame)
+        FRDGBuilder Graph(*RdgLease, Tasks, { QueuePolicy, ResolvedCaps.bUseGpuTimingsActive });
+        if (!Graph)
         {
-            LastError = "IRDGService::BeginFrame failed";
+            LastError = "Failed to open render graph";
             return false;
         }
-        const std::size_t RenderSlot = Frame->GetFrameSlot();
         if constexpr (FTraits::bUseMaterial)
         {
             if (MaterialLease && Params.bPumpMaterial)
             {
+                const auto RenderSlot = Graph.GetSlot();
                 MaterialLease->PumpAsyncCompilations();
                 auto Status = MaterialLease->TryFlushDirtyParameters(RenderSlot);
-                if (Status == EMaterialFlushResult::SlotBusy && Frame->WaitForSlot())
+                if (Status == EMaterialFlushResult::SlotBusy && Graph.WaitForSlot())
                 {
                     Status = MaterialLease->TryFlushDirtyParameters(RenderSlot);
                 }
@@ -538,17 +538,15 @@ public:
         Blackboard.Clear();
         bool bAbortRequested = false;
 
-        FRenderFrameContext FrameCtx{};
+        FRenderFrameContext FrameCtx{ Graph };
         FrameCtx.RHI            = LeasePtr(RhiLease);
         FrameCtx.RDG            = LeasePtr(RdgLease);
         FrameCtx.Material       = GetMaterial();
         FrameCtx.ShaderCompiler = GetShaderCompiler();
-        FrameCtx.Builder       = Frame.Get();
         FrameCtx.Blackboard    = &Blackboard;
         FrameCtx.Caps          = &ResolvedCaps;
         FrameCtx.TargetExtent  = CurrentExtent;
         FrameCtx.FrameNumber   = Tasks.Frame();
-        FrameCtx.Slot          = RenderSlot;
         FrameCtx.UserFrameData = Params.UserFrameData;
         FrameCtx.bRequestAbort = &bAbortRequested;
 
@@ -557,12 +555,12 @@ public:
             if constexpr (requires { FTraits::OnBeforeRecordInline(FrameCtx); })
             {
                 FTraits::OnBeforeRecordInline(FrameCtx);
-                if (bAbortRequested || Frame->HasBuildError())
+                if (bAbortRequested || Graph.HasBuildError())
                 {
-                    Frame.Abort();
+                    Graph.Abort();
                     LastError = bAbortRequested
                         ? "Frame aborted by inline render policy hook"
-                        : "IRDGBuilder reported a build error during inline policy pre-record";
+                        : "FRDGBuilder reported a build error during inline policy pre-record";
                     return false;
                 }
             }
@@ -572,12 +570,12 @@ public:
         {
             if (!Entry.bAttached || !Entry.bEnabled || Entry.Feature == nullptr) { continue; }
             Entry.Feature->OnRecord(FrameCtx);
-            if (bAbortRequested || Frame->HasBuildError())
+            if (bAbortRequested || Graph.HasBuildError())
             {
-                Frame.Abort();
+                Graph.Abort();
                 LastError = bAbortRequested
                     ? "Frame aborted by IRenderFeature"
-                    : "IRDGBuilder reported a build error during feature recording";
+                    : "FRDGBuilder reported a build error during feature recording";
                 return false;
             }
         }
@@ -587,28 +585,28 @@ public:
             if constexpr (requires { FTraits::OnAfterRecordInline(FrameCtx); })
             {
                 FTraits::OnAfterRecordInline(FrameCtx);
-                if (bAbortRequested || Frame->HasBuildError())
+                if (bAbortRequested || Graph.HasBuildError())
                 {
-                    Frame.Abort();
+                    Graph.Abort();
                     LastError = bAbortRequested
                         ? "Frame aborted by inline render policy post-record hook"
-                        : "IRDGBuilder reported a build error during inline policy post-record";
+                        : "FRDGBuilder reported a build error during inline policy post-record";
                     return false;
                 }
             }
         }
 
-        // 4. Compile & submit the DAG.
-        if (!Frame.Submit())
+        // 4. Compile and schedule the graph. The builder is closed before post-submit hooks.
+        if (!Graph.Execute())
         {
-            LastError = "FRDGFrame::Submit failed";
+            LastError = "FRDGBuilder::Execute failed";
             return false;
         }
 
         LastCompileStats = RdgLease->GetLastCompileStats();
         if (ResolvedCaps.bUseGpuTimingsActive)
         {
-            (void)RdgLease->GetLastFrameGpuTimings(LastGpuTimings);
+            (void)RdgLease->GetLastGraphGpuTimings(LastGpuTimings);
         }
 
         if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)

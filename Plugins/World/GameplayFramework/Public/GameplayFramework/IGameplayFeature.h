@@ -5,7 +5,7 @@
 /// Architectural Model:
 ///   - Mirrors `IRenderFeature` in `Plugins/Graphics/RenderFramework` so Gameplay and Graphics
 ///     share one symmetric, stage-free, DAG-driven extension model:
-///       * Graphics features declare passes on `IRDGBuilder` (RDG auto-schedules GPU DAG + barriers).
+///       * Graphics features declare passes on `FRDGBuilder` (RDG auto-schedules GPU DAG + barriers).
 ///       * Gameplay features submit parallel work onto `FTaskSystem` (whose `FMemoryAccessLedger`
 ///         auto-derives RAW / WAW / WAR dependencies across ECS components and CPU resources).
 ///   - Zero hard-coded `EGameplayStage` enum and zero engine-owned ECS components.

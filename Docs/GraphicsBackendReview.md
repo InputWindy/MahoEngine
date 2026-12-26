@@ -2,27 +2,29 @@
 
 起点为 `5009c3b`。三组审查分别跟踪公共契约与使用者、Vulkan 资源和提交路径、帧图编译与裁剪。本轮改动限于图形插件、Inspect、测试和文档。Engine、Common、Window、Input 仍按原冻结范围执行。
 
-## 上层怎样提交一帧
+## 上层怎样执行一张图
 
-项目或 Feature 选择画面、质量与策略。通过 [IRDG](../Plugins/Graphics/RDG/Public/RDG/IRDG.h) 声明本帧资源、Pass 和输出。RDG 负责编译图、安排工作和提交。[IRHI](../Plugins/Graphics/RHI/Public/RHI/IRHI.h) 提供设备上的资源与命令原语。Vulkan 是私有实现。窗口、显示和表面撤销协议仍由 HAL 和 Window 持有。
+以下接入说明已同步到 [GraphBuilder 契约](../Plugins/Graphics/RDG/README.md)。后文压测表保留第二轮审查时的原始数据。
+
+项目或 Feature 选择画面、质量与策略。通过 [IRDG](../Plugins/Graphics/RDG/Public/RDG/IRDG.h) 声明本图资源、Pass 和输出。RDG 负责编译图、安排工作和提交。[IRHI](../Plugins/Graphics/RHI/Public/RHI/IRHI.h) 提供设备上的资源与命令原语。Vulkan 是私有实现。窗口、显示和表面撤销协议仍由 HAL 和 Window 持有。
 
 | 操作 | 决策所在层 | 约束 |
 |---|---|---|
-| 选管线或效果 | Feature、Material、RenderFramework | 声明真实读写与帧级许可。材质编译、预热、备用着色器由 Material 决定 |
-| 申请帧内资源 | RDG | `CreateTransientTexture`、`CreateTransientBuffer`、具名目标。外部持久资源由其所有者创建和保活，按真实描述与初态导入 |
+| 选管线或效果 | Feature、Material、RenderFramework | 声明真实读写与图的队列许可。材质编译、预热、备用着色器由 Material 决定 |
+| 申请图内资源 | RDG | `CreateTransientTexture`、`CreateTransientBuffer`、具名目标。外部持久资源由其所有者创建和保活，按真实描述与初态导入 |
 | 编译与执行 | RDG | 反向裁剪、依赖、资源生存期、放置、别名屏障、队列、跨队列等待、并行录制、输出和提交 |
 | 图形 API 对接 | RHI 私有后端 | 报告能力和放置约束，验证并执行命令、信号与等待，管理在途引用。仅按批次的明确请求呈现 |
-| 确认结果 | 驱动方 | `Frame.Submit()` 确认已安排工作。用 `WaitForSubmissions()` 汇总尚未观察的提交结果，按需另查呈现结果和 GPU 完成。常规绘制无需逐帧等待设备空闲 |
+| 确认结果 | 驱动方 | `GraphBuilder.Execute()` 确认已安排工作。用 `WaitForSubmissions()` 汇总尚未观察的提交结果，按需另查呈现结果和 GPU 完成。常规绘制无需逐帧等待设备空闲 |
 
 ### 跨版本接入
 
 所有消费者与替代实现需要一起重编。旧入口已删除。
 
-1. 驱动线程推进任务系统后调用 `BeginFrame(Tasks, FRDGFrameOptions{...})`。独立使用时默认允许受支持的异步计算并采集图形 Pass 计时。RenderFramework 传入解析后的项目偏好。关闭计时会使旧槽的结果失效。
-2. `CreateTransientBuffer(Desc, InitialData)` 当场复制输入前缀。非空初值只可用于 `CpuToGpu`，不可超出容量。帧图只为活跃资源申请物理缓冲，帧槽就绪且录制成功后，在提交前写入。前缀以外的数据未定义。需要设备本地数据时，声明一个复制 Pass，把暂存源复制到目标。实际两路顶点与索引用法见 [IndexedTriangle.h](../Tests/Integration/IndexedTriangle.h)。
+1. 驱动线程构造 `FRDGBuilder GraphBuilder(*RDG)`。需要关联项目 CPU 依赖时传入已推进的任务系统 `FRDGBuilder GraphBuilder(*RDG, Tasks, Options)`。同一应用帧可执行多张图。独立使用时默认允许受支持的异步计算并采集图形 Pass 计时。RenderFramework 传入解析后的项目偏好。关闭计时会使旧槽的结果失效。
+2. `CreateTransientBuffer(Desc, InitialData)` 当场复制输入前缀。非空初值只可用于 `CpuToGpu`，不可超出容量。RDG 只为活跃资源申请物理缓冲，帧槽就绪且录制成功后，在提交前写入。前缀以外的数据未定义。需要设备本地数据时，声明一个复制 Pass，把暂存源复制到目标。实际两路顶点与索引用法见 [IndexedTriangle.h](../Tests/Integration/IndexedTriangle.h)。
 3. `AddPass` 的 setup 声明所有读写。同一资源在同一 Pass 内仅有一种具体状态，重复访问合并，保留读写意图和首次访问顺序。需要状态变化时拆 Pass。对保留原有内容的颜色附件，先读再写同一 `ColorAttachment` 状态。
-4. 只读、只记录命令或有其他外部副作用且没有可见输出的 Pass 要标记 `NeverCull`。执行回调只可在本次回调内通过 `FRDGPassContext` 解析自己声明的图句柄。跨帧、跨 Pass 偷用未声明资源会使整帧拒绝提交。图外捕获原始 RHI 句柄不会自动产生依赖，须由调用方避免。
-5. UI 图片登记使用黑板键。发布者当帧导入或生成图片后发布 RDG 纹理。UI 按实际批次声明白纹理、字体图集和图片，顶点与索引交给帧图管理。图集按帧槽持有，需改写时才为该槽等待。未登记、未发布或自采样会中止该帧。
+4. 只读、只记录命令或有其他外部副作用且没有可见输出的 Pass 要标记 `NeverCull`。执行回调只可在本次回调内通过 `FRDGPassContext` 解析自己声明的图句柄。跨图、跨 Pass 访问未声明资源会使整图拒绝提交。图外捕获原始 RHI 句柄不会自动产生依赖，须由调用方避免。
+5. UI 图片登记使用黑板键。发布者在同一图内导入或生成图片后发布 RDG 纹理。UI 按实际批次声明白纹理、字体图集和图片，顶点与索引交给 RDG 管理。图集按设备槽持有，需改写时才为该槽等待。未登记、未发布或自采样会中止该图。
 6. 图形管线统一使用 `ColorAttachmentCount`、`ColorFormats`、`ColorBlendModes`，零个颜色附件表示深度路径。各类资源绑定按逻辑槽编号。后端缓存以不透明字节保存。Material 的备用 PSO 按着色器作业与管线条件隔离，正式管线就绪后按原延迟销毁协议回收备用对象。
 
 ## 审查结果与验证

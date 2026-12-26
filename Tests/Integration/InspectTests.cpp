@@ -292,20 +292,28 @@ protected:
 			RtDesc.Usage  = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc | ERHITextureUsage::Sampled;
 			MAHO_VERIFY(Rdg->CreateOrResizeRenderTarget("InspectColor", RtDesc));
 
-			(void)Tasks.Advance(2);
+			(void)Tasks.Advance(42);
 			std::size_t RenderSlot = 0;
+			std::uint64_t GraphId = 0;
 			{
-				FRDGFrame Frame = Rdg->BeginFrame(Tasks);
-				MAHO_VERIFY(static_cast<bool>(Frame));
-				auto& B = *Frame;
-				RenderSlot = B.GetFrameSlot();
-				MAHO_VERIFY(RenderSlot == 2);
-				const FRDGTextureHandle ColorH = B.ImportRenderTarget("InspectColor", ERHITextureState::Undefined);
+				FRDGBuilder Graph(*Rdg, Tasks);
+				MAHO_VERIFY(Graph);
+				// Keep the readback on a non-default slot. Both graphs may share one CPU tick.
+				if (Graph.GetSlot() == 0)
+				{
+					Graph.Abort();
+					Graph = FRDGBuilder(*Rdg, Tasks);
+					MAHO_VERIFY(Graph);
+				}
+				RenderSlot = Graph.GetSlot();
+				GraphId = Graph.GetGraphId();
+				MAHO_VERIFY(RenderSlot != 0 && RenderSlot < Rdg->GetSlotCount());
+				const FRDGTextureHandle ColorH = Graph.ImportRenderTarget("InspectColor", ERHITextureState::Undefined);
 				MAHO_VERIFY(ColorH.IsValid());
 
 				// Live pass clearing InspectColor to green-ish RGBA
 				{
-					const bool bAdded1 = B.AddPass("ClearGreen",
+					const bool bAdded1 = Graph.AddPass("ClearGreen",
 						[ColorH](IRDGPassBuilder& P) -> FRDGExecuteFn
 						{
 							const bool bOk = P.WriteTexture(ColorH, ERHITextureState::ColorAttachment);
@@ -330,7 +338,7 @@ protected:
 
 				// Transition to TransferSrc for readback
 				{
-					const bool bAdded2 = B.AddPass("PrepareReadback",
+					const bool bAdded2 = Graph.AddPass("PrepareReadback",
 						[ColorH](IRDGPassBuilder& P) -> FRDGExecuteFn
 						{
 							const bool bOk = P.ReadTexture(ColorH, ERHITextureState::TransferSrc);
@@ -345,8 +353,8 @@ protected:
 				{
 					FRHITextureDesc DeadDesc = RtDesc;
 					DeadDesc.DebugName = "UnusedTemp";
-					const FRDGTextureHandle DeadH = B.CreateTransientTexture(DeadDesc);
-					const bool bAdded3 = B.AddPass("DeadUnusedPass",
+					const FRDGTextureHandle DeadH = Graph.CreateTransientTexture(DeadDesc);
+					const bool bAdded3 = Graph.AddPass("DeadUnusedPass",
 						[DeadH](IRDGPassBuilder& P) -> FRDGExecuteFn
 						{
 							const bool bOk = P.WriteTexture(DeadH, ERHITextureState::ColorAttachment);
@@ -356,10 +364,10 @@ protected:
 					MAHO_VERIFY(bAdded3);
 				}
 
-				MAHO_VERIFY(Frame.Submit());
+				MAHO_VERIFY(Graph.Execute());
 			}
 			Tasks.Wait();
-			Rhi->WaitIdle();
+			MAHO_VERIFY(Rdg->LastSubmitSucceeded() && Rhi->WaitIdle());
 
 			const auto RhiRes = Inspect->QueryPath("/render/rhi");
 			MAHO_VERIFY(RhiRes.bOk);
@@ -369,6 +377,7 @@ protected:
 
 			const auto RdgRes = Inspect->QueryPath("/render/rdg");
 			MAHO_VERIFY(RdgRes.bOk);
+			MAHO_VERIFY(RdgRes.PayloadJson.find("\"graphId\":" + std::to_string(GraphId)) != std::string::npos);
 			MAHO_VERIFY(RdgRes.PayloadJson.find("ClearGreen") != std::string::npos);
 			MAHO_VERIFY(RdgRes.PayloadJson.find("DeadUnusedPass") != std::string::npos);
 			MAHO_VERIFY(RdgRes.PayloadJson.find("\"alive\":false") != std::string::npos);
@@ -384,6 +393,30 @@ protected:
 				&& static_cast<unsigned char>(PngBytes[0]) == 137u
 				&& PngBytes[1] == 'P' && PngBytes[2] == 'N' && PngBytes[3] == 'G');
 
+			// Reusing the original slot publishes the older graph's GPU timings.
+			// A later application frame without new measurements must not count it twice.
+			for (std::size_t N = 0; N < Rdg->GetSlotCount(); ++N)
+			{
+				FRDGBuilder Next(*Rdg);
+				MAHO_VERIFY(Next && Next.GetGraphId() > GraphId && Next.Execute());
+			}
+			MAHO_VERIFY(Rdg->WaitForSubmissions());
+			std::vector<FRDGPassGpuTiming> Timings;
+			if (Rdg->GetLastGraphGpuTimings(Timings))
+			{
+				MAHO_VERIFY(!Timings.empty() && Timings.front().GraphId == GraphId);
+				const auto Latest = Inspect->QueryPath("/render/rdg");
+				MAHO_VERIFY(Latest.bOk && Latest.PayloadJson.find("\"graphId\":" + std::to_string(GraphId) + ",\"ms\"")
+					!= std::string::npos);
+				Inspect->MarkFrameEnd(2);
+				std::vector<FInspectFrameSummary> Observed;
+				Inspect->CopyRecentFrameSummaries(1, Observed);
+				MAHO_VERIFY(Observed.size() == 1 && Observed.back().GpuPassCount == Timings.size());
+				Inspect->MarkFrameEnd(3);
+				Observed.clear();
+				Inspect->CopyRecentFrameSummaries(1, Observed);
+				MAHO_VERIFY(Observed.size() == 1 && Observed.back().GpuPassCount == 0);
+			}
 			Rdg->Shutdown();
 			Rhi->ShutdownDevice();
 		}

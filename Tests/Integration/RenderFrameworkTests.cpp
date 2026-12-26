@@ -12,7 +12,7 @@
 //        - Required incompatible feature (`IsCompatible() == false, IsRequired() == true`) fails
 //          `Initialize()` and cleanly detaches any previously attached features in reverse order
 //        - External non-owning feature (`AttachExternalFeature` / `DetachExternalFeature`)
-//        - Frame abort requested by a feature cleanly aborts `FRDGFrame` without GPU errors.
+//        - Frame abort requested by a feature cleanly aborts the graph without GPU errors.
 //   4. Full `RHI + ShaderCompiler + RDG + Material` integration:
 //        - Feature registers an `IMaterialShadingModel` / `FRenderBlackboard` handle on `OnAttach`
 //          and unregisters it cleanly on `OnDetach` (before `Material->Shutdown()`).
@@ -200,7 +200,7 @@ public:
     {
         ++RecordCount;
         LastFrame = Ctx.FrameNumber;
-        LastSlot = Ctx.Slot;
+        LastSlot = Ctx.Builder.GetSlot();
         if (bForceAbort)
         {
             Ctx.RequestAbort();
@@ -212,19 +212,19 @@ public:
         auto KeepAlive = std::make_shared<int>(0);
         LastCallback = KeepAlive;
 
-        const FRDGTextureHandle OutRT = Ctx.Builder->ImportRenderTarget("ToonOutRT", ERHITextureState::Undefined);
+        const FRDGTextureHandle OutRT = Ctx.Builder.ImportRenderTarget("ToonOutRT", ERHITextureState::Undefined);
         Ctx.Blackboard->SetTexture("ToonOutRT", OutRT);
 
         const FRHIExtent2D RenderArea = Ctx.TargetExtent;
-        (void)Ctx.Builder->AddPass("ToonClearPass",
-            [this, OutRT, Pkt, RenderArea, KeepAlive](IRDGPassBuilder& PB) -> FRDGExecuteFn
+        (void)Ctx.Builder.AddPass("ToonClearPass",
+            [this, OutRT, Pkt, RenderArea, KeepAlive, AppFrame = Ctx.FrameNumber](IRDGPassBuilder& PB) -> FRDGExecuteFn
             {
                 (void)PB.WriteTexture(OutRT, ERHITextureState::ColorAttachment);
                 const auto Packet = PB.ReadCpu(*Pkt);
-                return [this, OutRT, Packet, RenderArea, KeepAlive, Fail = bFailRecording](const FRDGPassContext& Exec)
+                return [this, OutRT, Packet, RenderArea, KeepAlive, AppFrame, Fail = bFailRecording](const FRDGPassContext& Exec)
                 {
                     if (Fail) throw std::runtime_error("intentional recording failure");
-                    if (Packet->Frame && Packet->Frame != Exec.FrameNumber) ++StalePackets;
+                    if (Packet->Frame && Packet->Frame != AppFrame) ++StalePackets;
                     ++Consumed;
                     const FRHIClearColor Clear{ Packet->ClearR, Packet->ClearG, Packet->ClearB, 1.0f };
                     FRHIRenderingColorAttachment Att{};
@@ -423,7 +423,7 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
     CHECK(Renderer.Initialize(Pool, std::move(RenderDesc)));
     CHECK(Renderer.IsInitialized());
     CHECK(Renderer.GetRHI() != nullptr);
-    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetFramesInFlight() == 1);
+    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == 1);
     CHECK(Renderer.GetMaterial() && Renderer.GetMaterial()->GetMaterialParamSSBO(0).IsValid());
     CHECK(!Renderer.GetMaterial()->GetMaterialParamSSBO(1).IsValid());
     CHECK(Renderer.GetMaterial() != nullptr && Renderer.GetMaterial()->IsInitialized());
@@ -471,7 +471,7 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
         CHECK(std::abs(B - 128) <= 2);
     }
 
-    // 4. Frame 2: Feature-requested abort must cleanly abort FRDGFrame without corrupting RHI/RDG!
+    // 4. Frame 2: Feature-requested abort must cleanly abort the graph without corrupting RHI/RDG!
     {
         Tasks.Advance(2);
         ClearFeat.bForceAbort = true;
@@ -760,8 +760,10 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     Desc.InitialExtent = { 32u, 32u };
     Desc.FramesInFlight = Packets.size();
     CHECK(Renderer.Initialize(Pool, std::move(Desc)));
-    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetFramesInFlight() == Packets.size());
+    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == Packets.size());
 
+    // CPU packets live in task slots. Render targets rotate independently on every graph.
+    std::vector<std::uint64_t> OutputFrames(Renderer.GetRDG()->GetSlotCount());
     std::uint64_t Frame = 22;
     auto Schedule = [&]() -> bool
     {
@@ -781,7 +783,10 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
         CHECK(Extract->Producer.IsValid());
         FRenderFrameParams Rp{};
         Rp.UserFrameData = &Packet;
-        return Renderer.RenderFrame(Tasks, Rp);
+        CHECK(Renderer.RenderFrame(Tasks, Rp));
+        CHECK(Clear.LastFrame == Frame && Clear.LastSlot < OutputFrames.size());
+        OutputFrames[Clear.LastSlot] = Frame;
+        return true;
     };
 
     // Explicitly hold the first producer through the next frame's declaration.
@@ -802,14 +807,14 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     const auto Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - Start);
     std::printf("Async packets: %u frames, %zu slots, %.3f ms including final GPU drain\n",
                 Count, Packets.size(), Ms.count());
-    for (std::size_t Slot = 0; Slot < Packets.size(); ++Slot)
+    for (std::size_t Slot = 0; Slot < OutputFrames.size(); ++Slot)
     {
         const auto Tex = Renderer.GetRDG()->GetRenderTargetTexture("ToonOutRT", Slot);
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
         CHECK(Renderer.GetRHI()->ReadbackTexture(Tex, W, H, Pixels, ERHITextureState::ColorAttachment));
         CHECK(W == 32 && H == 32 && Pixels.size() >= 4);
-        CHECK(std::abs(std::to_integer<int>(Pixels[0]) - static_cast<int>(Packets[Slot].Frame % 256)) <= 1);
+        CHECK(OutputFrames[Slot] && std::abs(std::to_integer<int>(Pixels[0]) - static_cast<int>(OutputFrames[Slot] % 256)) <= 1);
     }
 
     // Report an old failure once even after enough successful frames to reuse its slot.
@@ -855,10 +860,10 @@ public:
 
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
-        if (!Record(*Ctx.Builder)) { Ctx.RequestAbort(); }
+        if (!Record(Ctx.Builder)) { Ctx.RequestAbort(); }
     }
 
-    bool Record(IRDGBuilder& Builder) const
+    bool Record(FRDGBuilder& Builder) const
     {
         const auto Buffer = Builder.ImportExternalBuffer("PolicyOutput", Output, Desc, ERHIBufferState::Undefined);
         CHECK(Buffer.IsValid());
@@ -873,7 +878,7 @@ public:
                 return [Buffer, I](const FRDGPassContext& Exec)
                 {
                     Exec.CommandList.FillBuffer(Exec.GetRHIBuffer(Buffer), I * sizeof(std::uint32_t),
-                        sizeof(std::uint32_t), static_cast<std::uint32_t>(Exec.FrameNumber) + I);
+                        sizeof(std::uint32_t), static_cast<std::uint32_t>(Exec.GraphId) + I);
                 };
             }, Flags | ERDGPassFlags::NeverCull));
         }
@@ -898,14 +903,15 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
         Desc.DeviceProfile.bUseGpuTimings = Timed;
         CHECK(Renderer.Initialize(Pool, std::move(Desc)));
         auto* Device = Renderer.GetRHI();
-        auto* Graph = Renderer.GetRDG();
-        CHECK(Device && Graph && Graph->GetFramesInFlight() == 1);
+        auto* Rdg = Renderer.GetRDG();
+        CHECK(Device && Rdg && Rdg->GetSlotCount() == 1);
         const bool Supported = Device->GetCapabilities().bSupportsAsyncComputeBatches;
         CHECK(Renderer.GetResolvedCaps().bAsyncComputeActive == (PreferAsync && Supported));
 
-        // Alternate framework and direct RDG frames on a single slot to expose sticky state.
+        // Alternate framework and direct graphs on a single slot to expose sticky state.
         enum class EPath { Framework, GraphicsOnly, Default };
         const auto Capacity = Device->GetMaxGpuIntervalsPerSlot();
+        std::uint64_t PreviousGraphId = 0;
         std::uint32_t PreviousCount = 0;
         bool PreviousAsync = false;
         for (auto Path : {EPath::Framework, EPath::Framework, EPath::GraphicsOnly, EPath::Default,
@@ -918,14 +924,16 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
             }
             else
             {
-                auto Frame = Path == EPath::Default ? Graph->BeginFrame(Tasks)
-                    : Graph->BeginFrame(Tasks, { ERDGQueuePolicy::GraphicsOnly, true });
-                CHECK(Frame && Feature->Record(*Frame) && Frame.Submit());
+                const auto Options = Path == EPath::Default ? FRDGGraphOptions{}
+                    : FRDGGraphOptions{ ERDGQueuePolicy::GraphicsOnly, true };
+                FRDGBuilder Graph(*Rdg, Tasks, Options);
+                CHECK(Graph && Feature->Record(Graph) && Graph.Execute());
             }
-            CHECK(Renderer.WaitForSubmissions() && Graph->LastSubmitSucceeded() && Device->WaitIdle());
+            CHECK(Renderer.WaitForSubmissions() && Rdg->LastSubmitSucceeded() && Device->WaitIdle());
             FRDGGraphInspectSnapshot Snapshot;
-            CHECK(Graph->GetLastCompiledGraphSnapshot(Snapshot));
-            CHECK(Snapshot.FrameNumber == Tasks.Frame() && Snapshot.Slot == 0);
+            CHECK(Rdg->GetLastCompiledGraphSnapshot(Snapshot));
+            CHECK(Snapshot.GraphId > PreviousGraphId && Snapshot.Slot == 0);
+            PreviousGraphId = Snapshot.GraphId;
             CHECK(Snapshot.Passes.size() == 3 && Snapshot.Stats.ExecutedPassCount == 3);
             const bool Async = Supported && (Path == EPath::Default || (Path == EPath::Framework && PreferAsync));
             CHECK(Snapshot.Stats.AsyncComputePassCount == (Async ? 2u : 0u));
@@ -935,7 +943,7 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
             CHECK(Snapshot.Stats.TimedPassCount == Count);
             std::vector<FRDGPassGpuTiming> Results;
             const auto Expected = Collect ? PreviousCount : 0u;
-            CHECK(Graph->GetLastFrameGpuTimings(Results) == (Expected != 0));
+            CHECK(Rdg->GetLastGraphGpuTimings(Results) == (Expected != 0));
             CHECK(Results.size() == Expected);
             if (Expected)
             {
@@ -952,7 +960,7 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
                 const auto& Pass = Snapshot.Passes[I];
                 CHECK(HasFlag(Pass.Flags, ERDGPassFlags::AsyncCompute) == (I < 2));
                 CHECK(Pass.Queue == (I < 2 && Async ? ERHIQueueType::AsyncCompute : ERHIQueueType::Graphics));
-                CHECK(Values[I] == Tasks.Frame() + I);
+                CHECK(Values[I] == static_cast<std::uint32_t>(Snapshot.GraphId + I));
             }
             CHECK(Device->GetValidationErrorCount() == 0);
         }

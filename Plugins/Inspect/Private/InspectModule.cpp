@@ -563,11 +563,16 @@ public:
 		{
 			if (auto Rdg = Services->Acquire<IRDGService>())
 			{
-				(void)Rdg->GetLastFrameGpuTimings(GpuTimings);
+				(void)Rdg->GetLastGraphGpuTimings(GpuTimings);
 			}
 		}
 
-		// Synthesize GPU lane spans anchored to the end of the frame window so they appear on the same timeline.
+		// Timestamps are published on slot reuse. Charge each sampled graph once
+		// and preserve its source ID separately from the observation window.
+		if (!GpuTimings.empty() && LastGpuGraph.exchange(GpuTimings.front().GraphId) == GpuTimings.front().GraphId)
+		{
+			GpuTimings.clear();
+		}
 		if (!GpuTimings.empty() && bProfilingEnabled.load(std::memory_order_acquire))
 		{
 			std::int64_t GpuCursorUs = StartUs;
@@ -576,6 +581,7 @@ public:
 				const std::int64_t DurUs = static_cast<std::int64_t>(std::llround(std::max(0.0, T.DurationMs) * 1000.0));
 				FInspectSpanRecord GpuSpan{};
 				GpuSpan.FrameNumber = FrameNumber;
+				GpuSpan.GraphId     = T.GraphId;
 				GpuSpan.Lane        = EInspectSpanLane::GpuPass;
 				GpuSpan.ThreadSlot  = 0u;
 				GpuSpan.StartUs     = GpuCursorUs;
@@ -766,6 +772,7 @@ public:
 				<< ",\"ts\":" << S.StartUs
 				<< ",\"dur\":" << S.DurationUs
 				<< ",\"args\":{\"frame\":" << S.FrameNumber
+				<< ",\"graphId\":" << S.GraphId
 				<< ",\"lane\":" << QuoteJson(LaneName(S.Lane)) << "}}";
 		}
 		Out << "\n]}\n";
@@ -1591,6 +1598,7 @@ private:
 			Out << "{\"lane\":" << QuoteJson(LaneName(S.Lane))
 				<< ",\"cat\":" << QuoteJson(S.Category)
 				<< ",\"name\":" << QuoteJson(S.Name)
+				<< ",\"graphId\":" << S.GraphId
 				<< ",\"tid\":" << S.ThreadSlot
 				<< ",\"startUs\":" << S.StartUs
 				<< ",\"durUs\":" << S.DurationUs << '}';
@@ -1671,7 +1679,7 @@ private:
 		FRDGGraphInspectSnapshot Graph{};
 		const bool bHasGraph = Rdg->GetLastCompiledGraphSnapshot(Graph);
 		std::vector<FRDGPassGpuTiming> Timings;
-		(void)Rdg->GetLastFrameGpuTimings(Timings);
+		(void)Rdg->GetLastGraphGpuTimings(Timings);
 		std::vector<FRDGNamedTargetInspectInfo> Targets;
 		Rdg->EnumerateRenderTargets(Targets);
 
@@ -1707,13 +1715,14 @@ private:
 		{
 			if (I > 0u) { Out << ','; }
 			Out << "{\"pass\":" << QuoteJson(Timings[I].PassName)
+				<< ",\"graphId\":" << Timings[I].GraphId
 				<< ",\"ms\":" << FormatJsonDouble(Timings[I].DurationMs) << '}';
 		}
 		Out << ']';
 
 		if (bHasGraph)
 		{
-			Out << ",\"graph\":{\"frame\":" << Graph.FrameNumber
+			Out << ",\"graph\":{\"graphId\":" << Graph.GraphId
 				<< ",\"slot\":" << Graph.Slot
 				<< ",\"extent\":{\"width\":" << Graph.Extent.Width << ",\"height\":" << Graph.Extent.Height << "}"
 				<< ",\"passes\":[";
@@ -2507,6 +2516,7 @@ private:
 	std::atomic<bool>          bStopping{ false };
 	std::atomic<bool>          bProfilingEnabled{ true };
 	std::atomic<std::uint64_t> CurrentFrameNumber{ 1u };
+	std::atomic<std::uint64_t> LastGpuGraph{ 0 };
 	std::atomic<std::int64_t>  FrameStartUs{ 0 };
 
 	mutable std::mutex                                 TopicMutex;

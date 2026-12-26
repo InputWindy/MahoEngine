@@ -5,7 +5,7 @@
 //   3. RHI Compute shader dispatch + SSBO readback + AsyncCompute queue + PipelineCache persistence
 //   4. RHI Frame epochs + FRHIDeferredDestroyQueue epoch-gated reclamation
 //   5. RDG Flat graph parallel recording, transient texture/buffer pool reuse, named RT, external resources
-//   6. RDG Four rendering domain contracts through ONE unified IRDGBuilder:
+//   6. RDG Four rendering domain contracts through ONE unified FRDGBuilder
 //        (a) 2D Sprite / textured quad with alpha blending (no 3D scene required)
 //        (b) Declarative UI overlay composited on top of 2D/3D output with scissor clipping
 //        (c) Mobile-style 3D Forward (color + depth attachments, direct indexed draw, no Bindless/Indirect)
@@ -615,7 +615,7 @@ class FRHIRDGTestApp final : public FEngineBase
 
 			TestTextureTransfers(*RHI);
 			EXPECT(RDG->Initialize(WorkerPool()));
-			EXPECT(RDG->IsInitialized() && RDG->GetFramesInFlight() == KFramesInFlight);
+			EXPECT(RDG->IsInitialized() && RDG->GetSlotCount() == KFramesInFlight);
 
 			// ── 2a. Compute shader + SSBO readback + AsyncCompute + PipelineCache ───────────
 			{
@@ -819,18 +819,18 @@ class FRHIRDGTestApp final : public FEngineBase
 				(void)TaskSystem().Advance(FrameIndex++);
 				std::size_t RenderSlot = 0;
 				{
-					FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
-					RenderSlot = Graph->GetFrameSlot();
+					RenderSlot = Graph.GetSlot();
 
-					FRDGTextureHandle Canvas = Graph->ImportRenderTarget("Canvas2D");
+					FRDGTextureHandle Canvas = Graph.ImportRenderTarget("Canvas2D");
 					EXPECT(Canvas.IsValid());
-					FRDGTextureHandle ExtSprite = Graph->ImportExternalTexture(
+					FRDGTextureHandle ExtSprite = Graph.ImportExternalTexture(
 						"SpriteTex", SpriteTex, SpriteTexDesc, ERHITextureState::ShaderRead);
 					EXPECT(ExtSprite.IsValid());
 
 					// Pass 1: 2D Sprite fills canvas with opaque red (255, 0, 0, 255)
-					EXPECT(Graph->AddPass("Sprite2D.Pass",
+					EXPECT(Graph.AddPass("Sprite2D.Pass",
 						[Canvas, ExtSprite, SpritePso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.ReadTexture(ExtSprite, ERHITextureState::ShaderRead));
@@ -859,7 +859,7 @@ class FRHIRDGTestApp final : public FEngineBase
 						}));
 
 					// Pass 2: Declarative UI overlay on right half with scissor + 50% alpha green
-					EXPECT(Graph->AddPass("UI.OverlayPass",
+					EXPECT(Graph.AddPass("UI.OverlayPass",
 						[Canvas, UIOverlayPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteTexture(Canvas, ERHITextureState::ColorAttachment));
@@ -883,7 +883,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							};
 						}));
 
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 					EXPECT(!Graph);
 				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
@@ -944,17 +944,17 @@ class FRHIRDGTestApp final : public FEngineBase
 				(void)TaskSystem().Advance(FrameIndex++);
 				std::size_t RenderSlot = 0;
 				{
-					FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
-					RenderSlot = Graph->GetFrameSlot();
+					RenderSlot = Graph.GetSlot();
 
-					FRDGTextureHandle Color = Graph->ImportRenderTarget("Canvas2D");
-					FRDGTextureHandle Depth = Graph->CreateTransientTexture(DepthDesc);
+					FRDGTextureHandle Color = Graph.ImportRenderTarget("Canvas2D");
+					FRDGTextureHandle Depth = Graph.CreateTransientTexture(DepthDesc);
 					EXPECT(Color.IsValid() && Depth.IsValid());
 
 					Tests::FTriangleBuffers Inputs{};
-					EXPECT(Tests::AddTriangleUpload(*Graph, Inputs));
-					EXPECT(Graph->AddPass("Forward3D.Draw",
+					EXPECT(Tests::AddTriangleUpload(Graph, Inputs));
+					EXPECT(Graph.AddPass("Forward3D.Draw",
 						[Color, Depth, FwdPso, Inputs, Factory](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteTexture(Color));
@@ -989,7 +989,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							};
 						}));
 
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
@@ -1023,21 +1023,21 @@ class FRHIRDGTestApp final : public FEngineBase
 				(void)TaskSystem().Advance(FrameIndex++);
 				std::size_t RenderSlot2 = 0;
 				{
-					FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
-					RenderSlot2 = Graph->GetFrameSlot();
+					RenderSlot2 = Graph.GetSlot();
 
-					FRDGTextureHandle Color  = Graph->ImportRenderTarget("Canvas2D");
-					FRDGTextureHandle Depth  = Graph->CreateTransientTexture(DepthDesc);
-					FRDGBufferHandle  ArgBuf = Graph->CreateTransientBuffer(IndirectArgDesc);
-					FRDGBufferHandle  CntBuf = Graph->CreateTransientBuffer(IndirectCntDesc);
+					FRDGTextureHandle Color  = Graph.ImportRenderTarget("Canvas2D");
+					FRDGTextureHandle Depth  = Graph.CreateTransientTexture(DepthDesc);
+					FRDGBufferHandle  ArgBuf = Graph.CreateTransientBuffer(IndirectArgDesc);
+					FRDGBufferHandle  CntBuf = Graph.CreateTransientBuffer(IndirectCntDesc);
 					EXPECT(ArgBuf.IsValid() && CntBuf.IsValid());
 
 					Tests::FTriangleBuffers Inputs{};
-					EXPECT(Tests::AddTriangleUpload(*Graph, Inputs));
+					EXPECT(Tests::AddTriangleUpload(Graph, Inputs));
 
 					// Compute writes indirect command + draw count
-					EXPECT(Graph->AddPass("GPUDriven.Cull",
+					EXPECT(Graph.AddPass("GPUDriven.Cull",
 						[ArgBuf, CntBuf, CullPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteBuffer(ArgBuf, ERHIBufferState::StorageReadWrite));
@@ -1053,7 +1053,7 @@ class FRHIRDGTestApp final : public FEngineBase
 
 					// Graphics reads IndirectRead and draws green via DrawIndexedIndirectCount (or Indirect)
 					const bool bIndirectCount = RHI->GetCapabilities().bDrawIndirectCount;
-					EXPECT(Graph->AddPass("GPUDriven.Draw",
+					EXPECT(Graph.AddPass("GPUDriven.Draw",
 						[Color, Depth, ArgBuf, CntBuf, FwdPso, Inputs, bIndirectCount,
 							Factory](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
@@ -1100,7 +1100,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							};
 						}));
 
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
@@ -1132,20 +1132,22 @@ class FRHIRDGTestApp final : public FEngineBase
 					| ERHITextureUsage::TransferSrc;
 				EXPECT(RDG->CreateOrResizeRenderTarget("UavTarget", UavDesc));
 
-				// Run 3 frames to verify transient pool reuse + consecutive StorageWrite WAW barrier
+				// Run 3 graphs to verify transient pool reuse + consecutive StorageWrite WAW barrier
+				std::size_t UavSlot = 0;
 				for (int Round = 0; Round < 3; ++Round)
 				{
 					(void)TaskSystem().Advance(FrameIndex++);
 					{
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
 
-						FRDGTextureHandle Target = Graph->ImportRenderTarget("UavTarget");
-						FRDGTextureHandle Temp   = Graph->CreateTransientTexture(UavDesc);
+						UavSlot = Graph.GetSlot();
+						FRDGTextureHandle Target = Graph.ImportRenderTarget("UavTarget");
+						FRDGTextureHandle Temp   = Graph.CreateTransientTexture(UavDesc);
 						EXPECT(Target.IsValid() && Temp.IsValid());
 
 						// Clear to 0 via ColorAttachment
-						EXPECT(Graph->AddPass("Clear",
+						EXPECT(Graph.AddPass("Clear",
 							[Target, Temp](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(Target, ERHITextureState::ColorAttachment));
@@ -1166,7 +1168,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							}));
 
 						// Two consecutive StorageWrite compute passes (+0.25 red, then +0.50 red -> 0.75)
-						EXPECT(Graph->AddPass("AddQuarter",
+						EXPECT(Graph.AddPass("AddQuarter",
 							[Target, ImgPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(Target, ERHITextureState::StorageWrite));
@@ -1180,7 +1182,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								};
 							}));
 
-						EXPECT(Graph->AddPass("AddHalf",
+						EXPECT(Graph.AddPass("AddHalf",
 							[Target, ImgPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(Target, ERHITextureState::StorageWrite));
@@ -1194,7 +1196,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								};
 							}));
 
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
@@ -1204,59 +1206,79 @@ class FRHIRDGTestApp final : public FEngineBase
 
 				std::uint32_t          OutW = 0, OutH = 0;
 				std::vector<std::byte> Pixels;
-				const FRHITextureHandle UavRT = RDG->GetRenderTargetTexture("UavTarget", (FrameIndex - 1) % KFramesInFlight);
+				const FRHITextureHandle UavRT = RDG->GetRenderTargetTexture("UavTarget", UavSlot);
 				EXPECT(RHI->ReadbackTexture(UavRT, OutW, OutH, Pixels, ERHITextureState::StorageWrite));
 				const std::uint8_t Red = std::to_integer<std::uint8_t>(Pixels[0]);
 				EXPECT(Red >= 180 && Red <= 205); // ~0.75 * 255 = 191
 			}
 
-			// ── 2f. RAII FRDGFrame lifecycle: Empty graph, Move, Nested rejection, Auto-abort, Stale fault
+			// ── 2f. Builder lifetime, nested rejection, automatic cancellation and stale handles
 			{
 				// Empty graph (0 passes, no present source): legal no-op submit; also verify move semantics
 				{
 					(void)TaskSystem().Advance(FrameIndex++);
-					FRDGFrame Original = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Original(*RDG, TaskSystem());
 					EXPECT(Original);
-					// Second concurrent BeginFrame while one is open must be rejected cleanly
-					FRDGFrame Nested = RDG->BeginFrame(TaskSystem());
+					// Opening another graph while this one is open must fail.
+					FRDGBuilder Nested(*RDG, TaskSystem());
 					EXPECT(!Nested);
-					FRDGFrame Moved = std::move(Original);
+					FRDGBuilder Moved = std::move(Original);
 					EXPECT(!Original && Moved);
-					EXPECT(Moved.Submit());
+					EXPECT(Moved.Execute());
 					EXPECT(!Moved);
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
 				}
 
-				// Scope exit without Submit() must auto-abort and drain cleanly so next frame succeeds
+				// The RDG-owned task graph needs no application Advance. An aborted
+				// graph still consumes its identity and rotates the render slot.
+				{
+					FRDGBuilder Independent;
+					EXPECT(!Independent);
+					Independent = FRDGBuilder(*RDG);
+					EXPECT(Independent);
+					const auto AbortedId = Independent.GetGraphId();
+					const auto AbortedSlot = Independent.GetSlot();
+					Independent.Abort();
+					EXPECT(!Independent);
+
+					FRDGBuilder Next(*RDG);
+					EXPECT(Next && Next.GetGraphId() > AbortedId);
+					EXPECT(Next.GetSlot() == (AbortedSlot + 1) % RDG->GetSlotCount());
+					EXPECT(Next.Execute());
+					EXPECT(!RDG->GetLastSubmitTaskHandle().IsValid());
+					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded());
+				}
+
+				// Scope exit without Execute() must auto-abort so the next graph succeeds.
 				{
 					(void)TaskSystem().Advance(FrameIndex++);
-					FRDGFrame Invalid = RDG->BeginFrame(TaskSystem());
-					EXPECT(Invalid && Invalid->AddPass("InvalidCommand", [](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+					FRDGBuilder Invalid(*RDG, TaskSystem());
+					EXPECT(Invalid && Invalid.AddPass("InvalidCommand", [](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 					{
 						Pass.SetFlags(ERDGPassFlags::NeverCull);
 						return [](const FRDGPassContext& Context) { Context.CommandList.Draw(3); };
 					}));
-					EXPECT(Invalid.Submit());
+					EXPECT(Invalid.Execute());
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(!RDG->LastSubmitSucceeded());
 
 					(void)TaskSystem().Advance(FrameIndex++);
 					{
-						FRDGFrame Abandoned = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Abandoned(*RDG, TaskSystem());
 						EXPECT(Abandoned);
-						EXPECT(Abandoned->AddPass("AbandonedNoOp",
+						EXPECT(Abandoned.AddPass("AbandonedNoOp",
 							[](IRDGPassBuilder&) -> FRDGExecuteFn
 							{
 								return [](const FRDGPassContext&) {};
 							}));
-						// Intentionally leave scope without calling Submit()
+						// Intentionally leave scope without calling Execute().
 					}
 					EXPECT(!RDG->LastSubmitSucceeded());
 
 					(void)TaskSystem().Advance(FrameIndex++);
-					FRDGFrame FollowUp = RDG->BeginFrame(TaskSystem());
-					EXPECT(FollowUp && FollowUp.Submit());
+					FRDGBuilder FollowUp(*RDG, TaskSystem());
+					EXPECT(FollowUp && FollowUp.Execute());
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
 				}
@@ -1265,18 +1287,18 @@ class FRHIRDGTestApp final : public FEngineBase
 				{
 					FRDGTextureHandle   StaleHandle{ 0, 99999 };
 					(void)TaskSystem().Advance(FrameIndex++);
-					FRDGFrame           Graph  = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
-					EXPECT(!Graph->SetPresentSource(StaleHandle));
-					EXPECT(!Graph->AddPass("BadStalePass",
+					EXPECT(!Graph.SetPresentSource(StaleHandle));
+					EXPECT(!Graph.AddPass("BadStalePass",
 						[StaleHandle](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(!Pass.ReadTexture(StaleHandle));
 							EXPECT(Pass.HasError());
 							return [](const FRDGPassContext&) {};
 						}));
-					EXPECT(Graph->HasBuildError());
-					EXPECT(!Graph.Submit());
+					EXPECT(Graph.HasBuildError());
+					EXPECT(!Graph.Execute());
 					EXPECT(!Graph);
 				}
 			}
@@ -1318,12 +1340,12 @@ class FRHIRDGTestApp final : public FEngineBase
 				(void)TaskSystem().Advance(FrameIndex++);
 				std::size_t RenderSlotMrt = 0;
 				{
-					FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
-					RenderSlotMrt = Graph->GetFrameSlot();
-					FRDGTextureHandle RT0 = Graph->ImportRenderTarget("MrtRT0");
-					FRDGTextureHandle RT1 = Graph->ImportRenderTarget("MrtRT1");
-					EXPECT(Graph->AddPass("Mrt.ClearRT1",
+					RenderSlotMrt = Graph.GetSlot();
+					FRDGTextureHandle RT0 = Graph.ImportRenderTarget("MrtRT0");
+					FRDGTextureHandle RT1 = Graph.ImportRenderTarget("MrtRT1");
+					EXPECT(Graph.AddPass("Mrt.ClearRT1",
 						[RT1](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteTexture(RT1, ERHITextureState::ColorAttachment));
@@ -1341,7 +1363,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.EndRendering();
 							};
 						}));
-					EXPECT(Graph->AddPass("Mrt.DrawBoth",
+					EXPECT(Graph.AddPass("Mrt.DrawBoth",
 						[RT0, RT1, MrtPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteTexture(RT0, ERHITextureState::ColorAttachment));
@@ -1370,7 +1392,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.EndRendering();
 							};
 						}));
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
@@ -1412,12 +1434,12 @@ class FRHIRDGTestApp final : public FEngineBase
 				(void)TaskSystem().Advance(FrameIndex++);
 				std::size_t RenderSlotArr = 0;
 				{
-					FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
-					RenderSlotArr = Graph->GetFrameSlot();
-					FRDGTextureHandle ArrTex = Graph->CreateTransientTexture(ArrDesc);
-					FRDGTextureHandle OutRT  = Graph->ImportRenderTarget("Canvas2D");
-					EXPECT(Graph->AddPass("Array.RenderSlice2Mip1",
+					RenderSlotArr = Graph.GetSlot();
+					FRDGTextureHandle ArrTex = Graph.CreateTransientTexture(ArrDesc);
+					FRDGTextureHandle OutRT  = Graph.ImportRenderTarget("Canvas2D");
+					EXPECT(Graph.AddPass("Array.RenderSlice2Mip1",
 						[ArrTex](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteTexture(ArrTex, ERHITextureState::ColorAttachment));
@@ -1437,7 +1459,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.EndRendering();
 							};
 						}));
-					EXPECT(Graph->AddPass("Array.SampleSlice2Mip1",
+					EXPECT(Graph.AddPass("Array.SampleSlice2Mip1",
 						[ArrTex, OutRT, ArrSamplePso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.ReadTexture(ArrTex, ERHITextureState::ShaderRead));
@@ -1461,7 +1483,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.EndRendering();
 							};
 						}));
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
@@ -1499,12 +1521,12 @@ class FRHIRDGTestApp final : public FEngineBase
 				(void)TaskSystem().Advance(FrameIndex++);
 				std::size_t RenderSlotDs = 0;
 				{
-					FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
-					RenderSlotDs = Graph->GetFrameSlot();
-					FRDGTextureHandle DsTex = Graph->CreateTransientTexture(DsDesc);
-					FRDGTextureHandle OutRT = Graph->ImportRenderTarget("Canvas2D");
-					EXPECT(Graph->AddPass("DS.Seed",
+					RenderSlotDs = Graph.GetSlot();
+					FRDGTextureHandle DsTex = Graph.CreateTransientTexture(DsDesc);
+					FRDGTextureHandle OutRT = Graph.ImportRenderTarget("Canvas2D");
+					EXPECT(Graph.AddPass("DS.Seed",
 						[DsTex](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteTexture(DsTex, ERHITextureState::DepthStencilAttachment));
@@ -1525,7 +1547,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.EndRendering();
 							};
 						}));
-					EXPECT(Graph->AddPass("DS.ReadOnlyAndStencilTest",
+					EXPECT(Graph.AddPass("DS.ReadOnlyAndStencilTest",
 						[DsTex, OutRT, DepthReadPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.ReadTexture(DsTex, ERHITextureState::DepthReadOnly));
@@ -1557,7 +1579,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.EndRendering();
 							};
 						}));
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
@@ -1610,12 +1632,12 @@ class FRHIRDGTestApp final : public FEngineBase
 					(void)TaskSystem().Advance(FrameIndex++);
 					std::size_t RenderSlotMsaa = 0;
 					{
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
-						RenderSlotMsaa = Graph->GetFrameSlot();
-						FRDGTextureHandle MsaaTex = Graph->CreateTransientTexture(MsaaDesc);
-						FRDGTextureHandle OutRT   = Graph->ImportRenderTarget("Canvas2D");
-						EXPECT(Graph->AddPass("MSAA4x.Resolve",
+						RenderSlotMsaa = Graph.GetSlot();
+						FRDGTextureHandle MsaaTex = Graph.CreateTransientTexture(MsaaDesc);
+						FRDGTextureHandle OutRT   = Graph.ImportRenderTarget("Canvas2D");
+						EXPECT(Graph.AddPass("MSAA4x.Resolve",
 							[MsaaTex, OutRT, MsaaPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(MsaaTex, ERHITextureState::ColorAttachment));
@@ -1639,7 +1661,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									Ctx.CommandList.EndRendering();
 								};
 							}));
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
@@ -1667,26 +1689,26 @@ class FRHIRDGTestApp final : public FEngineBase
 				std::atomic<int> DeadPassRan{ 0 };
 				(void)TaskSystem().Advance(FrameIndex++);
 				{
-					FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
 
 					// Dead chain: 3 passes whose transient outputs never reach any external RT
-					FRDGTextureHandle Dead0 = Graph->CreateTransientTexture(AliasDesc);
-					FRDGTextureHandle Dead1 = Graph->CreateTransientTexture(AliasDesc);
-					EXPECT(Graph->AddPass("DeadPass0",
+					FRDGTextureHandle Dead0 = Graph.CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle Dead1 = Graph.CreateTransientTexture(AliasDesc);
+					EXPECT(Graph.AddPass("DeadPass0",
 						[Dead0, &DeadPassRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteTexture(Dead0, ERHITextureState::ColorAttachment));
 							return [&DeadPassRan](const FRDGPassContext&) { DeadPassRan.fetch_add(1); };
 						}));
-					EXPECT(Graph->AddPass("DeadPass1",
+					EXPECT(Graph.AddPass("DeadPass1",
 						[Dead0, Dead1, &DeadPassRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.ReadTexture(Dead0, ERHITextureState::ShaderRead));
 							EXPECT(Pass.WriteTexture(Dead1, ERHITextureState::ColorAttachment));
 							return [&DeadPassRan](const FRDGPassContext&) { DeadPassRan.fetch_add(1); };
 						}));
-					EXPECT(Graph->AddPass("DeadPass2",
+					EXPECT(Graph.AddPass("DeadPass2",
 						[Dead1, &DeadPassRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteTexture(Dead1, ERHITextureState::ColorAttachment));
@@ -1695,16 +1717,16 @@ class FRHIRDGTestApp final : public FEngineBase
 
 					// Live sequential chain A -> B -> C -> D -> OutRT: lifetimes [0,1], [1,2], [2,3], [3,4]
 					// Non-overlapping pairs (A & C, B & D) MUST alias inside the VMA heap!
-					FRDGTextureHandle ChainA = Graph->CreateTransientTexture(AliasDesc);
-					FRDGTextureHandle ChainB = Graph->CreateTransientTexture(AliasDesc);
-					FRDGTextureHandle ChainC = Graph->CreateTransientTexture(AliasDesc);
-					FRDGTextureHandle ChainD = Graph->CreateTransientTexture(AliasDesc);
-					FRDGTextureHandle OutRT  = Graph->ImportRenderTarget("Canvas2D");
+					FRDGTextureHandle ChainA = Graph.CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle ChainB = Graph.CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle ChainC = Graph.CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle ChainD = Graph.CreateTransientTexture(AliasDesc);
+					FRDGTextureHandle OutRT  = Graph.ImportRenderTarget("Canvas2D");
 
 					const auto AddClearAndSample = [&](const char* Name, FRDGTextureHandle InTex,
 						FRDGTextureHandle DstTex, std::uint32_t DstW, std::uint32_t DstH)
 					{
-						EXPECT(Graph->AddPass(Name,
+						EXPECT(Graph.AddPass(Name,
 							[InTex, DstTex, DstW, DstH](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								if (InTex.IsValid())
@@ -1733,7 +1755,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					AddClearAndSample("Alias.D", ChainC, ChainD, 256, 256);
 					AddClearAndSample("Alias.Out", ChainD, OutRT, W, H);
 
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
@@ -1747,19 +1769,19 @@ class FRHIRDGTestApp final : public FEngineBase
 				// (ii) >64 passes dynamic DAG (80 passes in one frame, proving old 64-pass ceiling is gone)
 				(void)TaskSystem().Advance(FrameIndex++);
 				{
-					FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
-					FRDGTextureHandle OutRT = Graph->ImportRenderTarget("Canvas2D");
+					FRDGTextureHandle OutRT = Graph.ImportRenderTarget("Canvas2D");
 					for (int p = 0; p < 80; ++p)
 					{
-						EXPECT(Graph->AddPass("HeavyPass",
+						EXPECT(Graph.AddPass("HeavyPass",
 							[OutRT](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(OutRT, ERHITextureState::ColorAttachment));
 								return [](const FRDGPassContext&) {};
 							}));
 					}
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
@@ -1795,14 +1817,14 @@ class FRHIRDGTestApp final : public FEngineBase
 				(void)TaskSystem().Advance(FrameIndex++);
 				std::size_t RenderSlotAsync = 0;
 				{
-					FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Graph(*RDG, TaskSystem());
 					EXPECT(Graph);
-					RenderSlotAsync = Graph->GetFrameSlot();
-					FRDGBufferHandle  AsyncBuf = Graph->CreateTransientBuffer(SharedBufDesc);
-					FRDGTextureHandle OutRT    = Graph->ImportRenderTarget("Canvas2D");
+					RenderSlotAsync = Graph.GetSlot();
+					FRDGBufferHandle  AsyncBuf = Graph.CreateTransientBuffer(SharedBufDesc);
+					FRDGTextureHandle OutRT    = Graph.ImportRenderTarget("Canvas2D");
 
 					// Values[10] = 10 * 3 + 170 = 200 -> red channel ~= 200
-					EXPECT(Graph->AddPass("RDG.AsyncComputeProducer",
+					EXPECT(Graph.AddPass("RDG.AsyncComputeProducer",
 						[AsyncBuf, AsyncCompPso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteBuffer(AsyncBuf, ERHIBufferState::StorageReadWrite));
@@ -1817,7 +1839,7 @@ class FRHIRDGTestApp final : public FEngineBase
 						},
 						ERDGPassFlags::AsyncCompute));
 
-					EXPECT(Graph->AddPass("RDG.GraphicsConsumer",
+					EXPECT(Graph.AddPass("RDG.GraphicsConsumer",
 						[AsyncBuf, OutRT, ConsumePso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.ReadBuffer(AsyncBuf, ERHIBufferState::ShaderRead));
@@ -1839,7 +1861,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							};
 						}));
 
-					EXPECT(Graph.Submit());
+					EXPECT(Graph.Execute());
 				}
 				TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 				EXPECT(RDG->LastSubmitSucceeded());
@@ -1882,21 +1904,21 @@ class FRHIRDGTestApp final : public FEngineBase
 					std::atomic<int> WarDeadRan{ 0 };
 					(void)TaskSystem().Advance(FrameIndex++);
 					{
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
-						FRDGTextureHandle SharedLive = Graph->CreateTransientTexture(TexDesc);
-						FRDGTextureHandle DeadOut    = Graph->CreateTransientTexture(TexDesc);
-						FRDGTextureHandle OutRT      = Graph->ImportRenderTarget("Canvas2D");
+						FRDGTextureHandle SharedLive = Graph.CreateTransientTexture(TexDesc);
+						FRDGTextureHandle DeadOut    = Graph.CreateTransientTexture(TexDesc);
+						FRDGTextureHandle OutRT      = Graph.ImportRenderTarget("Canvas2D");
 
 						// Pass 0 writes SharedLive
-						EXPECT(Graph->AddPass("War.LiveWrite0",
+						EXPECT(Graph.AddPass("War.LiveWrite0",
 							[SharedLive](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(SharedLive, ERHITextureState::ColorAttachment));
 								return [](const FRDGPassContext&) {};
 							}));
 						// Pass 1 (DEAD): reads SharedLive and writes only DeadOut
-						EXPECT(Graph->AddPass("War.DeadReader",
+						EXPECT(Graph.AddPass("War.DeadReader",
 							[SharedLive, DeadOut, &WarDeadRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.ReadTexture(SharedLive, ERHITextureState::ShaderRead));
@@ -1905,7 +1927,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							}));
 						// Pass 2 (LIVE): overwrites SharedLive (creating a WAR edge from Pass 2 -> Pass 1
 						// if WAR were mistakenly included in culling!) and writes OutRT
-						EXPECT(Graph->AddPass("War.LiveOverwrite",
+						EXPECT(Graph.AddPass("War.LiveOverwrite",
 							[SharedLive, OutRT](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(SharedLive, ERHITextureState::ColorAttachment));
@@ -1913,7 +1935,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								return [](const FRDGPassContext&) {};
 							}));
 
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
@@ -1940,7 +1962,7 @@ class FRHIRDGTestApp final : public FEngineBase
 					TexDesc.Usage  = ERHITextureUsage::ColorAttachment;
 
 					(void)TaskSystem().Advance(FrameIndex++);
-					// Upstream CPU producer task (NO manual Wait before BeginFrame/Submit!)
+					// The CPU producer and recording passes share the same task graph without a manual wait.
 					(void)TaskSystem().AddTask("Test.WriteCamera",
 						[&Cam](FTaskBuilder& B)
 						{
@@ -1953,13 +1975,13 @@ class FRHIRDGTestApp final : public FEngineBase
 						});
 
 					{
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
-						FRDGTextureHandle DeadTex = Graph->CreateTransientTexture(TexDesc);
-						FRDGTextureHandle OutRT   = Graph->ImportRenderTarget("Canvas2D");
+						FRDGTextureHandle DeadTex = Graph.CreateTransientTexture(TexDesc);
+						FRDGTextureHandle OutRT   = Graph.ImportRenderTarget("Canvas2D");
 
 						// Dead pass declaring a CPU write claim: must be culled and NOT execute.
-						EXPECT(Graph->AddPass("Cpu.DeadPass",
+						EXPECT(Graph.AddPass("Cpu.DeadPass",
 							[DeadTex, &Cam, &CulledCpuPassRan](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								auto WCam = Pass.WriteCpu(Cam);
@@ -1972,7 +1994,7 @@ class FRHIRDGTestApp final : public FEngineBase
 							}));
 
 						// Live pass declaring `ReadCpu(Cam)`: MUST automatically wait on Test.WriteCamera
-						EXPECT(Graph->AddPass("Cpu.LiveConsumer",
+						EXPECT(Graph.AddPass("Cpu.LiveConsumer",
 							[OutRT, &Cam, &ObservedByLivePass](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								auto RCam = Pass.ReadCpu(Cam);
@@ -1983,10 +2005,10 @@ class FRHIRDGTestApp final : public FEngineBase
 								};
 							}));
 
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 
-					// Downstream CPU writer overwriting Cam after Submit: must wait for Cpu.LiveConsumer (WAR)
+					// Overwriting Cam after Execute must wait for Cpu.LiveConsumer (WAR).
 					const FTaskHandle PostWrite = TaskSystem().AddTask("Test.OverwriteCamera",
 						[&Cam](FTaskBuilder& B)
 						{
@@ -2036,16 +2058,16 @@ class FRHIRDGTestApp final : public FEngineBase
 					for (int Iter = 0; Iter < 6; ++Iter)
 					{
 						(void)TaskSystem().Advance(FrameIndex++);
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
 
 						std::array<FRDGBufferHandle, 5> AsyncBufs{};
 						for (int k = 0; k < 5; ++k)
 						{
-							AsyncBufs[k] = Graph->CreateTransientBuffer(BufDesc);
+							AsyncBufs[k] = Graph.CreateTransientBuffer(BufDesc);
 							const FRDGBufferHandle B = AsyncBufs[k];
 							const std::uint32_t Bias = static_cast<std::uint32_t>(100 + k * 10);
-							EXPECT(Graph->AddPass("Pipelined.AsyncProd",
+							EXPECT(Graph.AddPass("Pipelined.AsyncProd",
 								[B, AsyncPso, Bias](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 								{
 									EXPECT(Pass.WriteBuffer(B, ERHIBufferState::StorageReadWrite));
@@ -2060,8 +2082,8 @@ class FRHIRDGTestApp final : public FEngineBase
 								ERDGPassFlags::AsyncCompute));
 						}
 
-						FRDGTextureHandle OutRT = Graph->ImportRenderTarget("Canvas2D");
-						EXPECT(Graph->AddPass("Pipelined.GfxConsume",
+						FRDGTextureHandle OutRT = Graph.ImportRenderTarget("Canvas2D");
+						EXPECT(Graph.AddPass("Pipelined.GfxConsume",
 							[AsyncBufs, OutRT, ConsumePso](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								for (const FRDGBufferHandle B : AsyncBufs)
@@ -2085,14 +2107,14 @@ class FRHIRDGTestApp final : public FEngineBase
 									Ctx.CommandList.EndRendering();
 								};
 							}));
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 					TaskSystem().Wait();
 					EXPECT(RDG->LastSubmitSucceeded());
 
 					// Verify GPU timings never report an AsyncCompute pass name (1:1 aligned to Graphics passes).
 					std::vector<FRDGPassGpuTiming> Timings;
-					if (RDG->GetLastFrameGpuTimings(Timings))
+					if (RDG->GetLastGraphGpuTimings(Timings))
 					{
 						for (const FRDGPassGpuTiming& T : Timings)
 						{
@@ -2115,11 +2137,11 @@ class FRHIRDGTestApp final : public FEngineBase
 					(void)TaskSystem().Advance(FrameIndex++);
 					std::size_t HistSlot = 0;
 					{
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
-						HistSlot = Graph->GetFrameSlot();
-						FRDGTextureHandle Hist = Graph->ImportRenderTarget("HistoryRT", ERHITextureState::Undefined);
-						EXPECT(Graph->AddPass("Hist.ClearRed",
+						HistSlot = Graph.GetSlot();
+						FRDGTextureHandle Hist = Graph.ImportRenderTarget("HistoryRT", ERHITextureState::Undefined);
+						EXPECT(Graph.AddPass("Hist.ClearRed",
 							[Hist](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(Hist, ERHITextureState::ColorAttachment));
@@ -2137,7 +2159,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									Ctx.CommandList.EndRendering();
 								};
 							}));
-						EXPECT(Graph->AddPass("Hist.LoadPreserve",
+						EXPECT(Graph.AddPass("Hist.LoadPreserve",
 							[Hist](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(Hist, ERHITextureState::ColorAttachment));
@@ -2154,7 +2176,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									Ctx.CommandList.EndRendering();
 								};
 							}));
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
@@ -2162,9 +2184,9 @@ class FRHIRDGTestApp final : public FEngineBase
 					// Advance one dummy frame on the OTHER slot so the next frame wraps back to `HistSlot`.
 					(void)TaskSystem().Advance(FrameIndex++);
 					{
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 
@@ -2172,12 +2194,12 @@ class FRHIRDGTestApp final : public FEngineBase
 					// and LoadOp::Load -> previous frame's red pixels MUST survive intact!
 					(void)TaskSystem().Advance(FrameIndex++);
 					{
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
-						EXPECT(Graph->GetFrameSlot() == HistSlot);
-						FRDGTextureHandle Hist = Graph->ImportRenderTarget(
+						EXPECT(Graph.GetSlot() == HistSlot);
+						FRDGTextureHandle Hist = Graph.ImportRenderTarget(
 							"HistoryRT", ERHITextureState::ColorAttachment);
-						EXPECT(Graph->AddPass("Hist.CrossFrameLoad",
+						EXPECT(Graph.AddPass("Hist.CrossFrameLoad",
 							[Hist](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(Hist, ERHITextureState::ColorAttachment));
@@ -2194,7 +2216,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									Ctx.CommandList.EndRendering();
 								};
 							}));
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
@@ -2216,12 +2238,12 @@ class FRHIRDGTestApp final : public FEngineBase
 					(void)TaskSystem().Advance(FrameIndex++);
 					std::array<std::atomic<std::uint32_t>, 8> RecordedIds{};
 					{
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
-						FRDGTextureHandle OutRT = Graph->ImportRenderTarget("Canvas2D");
+						FRDGTextureHandle OutRT = Graph.ImportRenderTarget("Canvas2D");
 						for (std::size_t i = 0; i < 8; ++i)
 						{
-							EXPECT(Graph->AddPass("Par.PsoLookup",
+							EXPECT(Graph.AddPass("Par.PsoLookup",
 								[OutRT, &RDG, &FullscreenVertSpv, &SpriteFragSpv, &RecordedIds, i](
 									IRDGPassBuilder& Pass) -> FRDGExecuteFn
 								{
@@ -2246,7 +2268,7 @@ class FRHIRDGTestApp final : public FEngineBase
 									};
 								}));
 						}
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 					EXPECT(RDG->LastSubmitSucceeded());
@@ -2399,14 +2421,50 @@ class FRHIRDGTestApp final : public FEngineBase
 
 				{
 					(void)TaskSystem().Advance(FrameIndex++);
-					FRDGFrame Unused = RDG->BeginFrame(TaskSystem());
-					EXPECT(Unused && Unused->ImportSwapchainTexture().IsValid());
-					EXPECT(!Unused.Submit());
+					FRDGBuilder Unused(*RDG, TaskSystem());
+					EXPECT(Unused && Unused.ImportSwapchainTexture().IsValid());
+					EXPECT(!Unused.Execute());
 					EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
 				}
-				const auto AddIndependentCompute = [](FRDGFrame& Graph)
+				// A conflicting import fails after acquisition and before the graph owns
+				// a direct target. The next full rotation must be able to reuse that slot.
 				{
-					EXPECT(Graph->AddPass("IndependentCompute", [](IRDGPassBuilder&) -> FRDGExecuteFn
+					(void)TaskSystem().Advance(FrameIndex++);
+					FRDGBuilder Conflict(*RDG, TaskSystem());
+					EXPECT(Conflict && Conflict.WaitForSlot());
+					const auto Slot = Conflict.GetSlot();
+					const auto Backbuffer = RHI->AcquireSwapchainTexture(Slot);
+					EXPECT(Backbuffer.IsValid() && RHI->AcquireSwapchainTexture(Slot) == Backbuffer);
+					const auto Extent = RHI->GetSwapchainExtent();
+					FRHITextureDesc Different{};
+					Different.Width = Extent.Width + 1;
+					Different.Height = Extent.Height;
+					Different.Format = RHI->GetSwapchainFormat();
+					Different.Usage = ERHITextureUsage::ColorAttachment;
+					EXPECT(Conflict.ImportExternalTexture("Conflict", Backbuffer, Different,
+						ERHITextureState::Undefined).IsValid());
+					EXPECT(!Conflict.ImportSwapchainTexture().IsValid() && Conflict.HasBuildError());
+					EXPECT(!Conflict.Execute());
+					const auto Leaked = RHI->AcquireSwapchainTexture(Slot);
+					if (Leaked.IsValid()) RHI->ReleaseSwapchainTexture(Slot);
+					EXPECT(!Leaked.IsValid());
+					EXPECT(RHI->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
+
+					for (std::size_t I = 1; I < RDG->GetSlotCount(); ++I)
+					{
+						FRDGBuilder Skip(*RDG, TaskSystem());
+						EXPECT(Skip && Skip.GetSlot() != Slot);
+						Skip.Abort();
+					}
+					FRDGBuilder Retry(*RDG, TaskSystem());
+					EXPECT(Retry && Retry.GetSlot() == Slot && Retry.WaitForSlot());
+					EXPECT(Retry.ImportSwapchainTexture().IsValid());
+					Retry.Abort();
+					EXPECT(RHI->GetDeviceFault() == ERHIDeviceFault::None);
+				}
+				const auto AddIndependentCompute = [](FRDGBuilder& Graph)
+				{
+					EXPECT(Graph.AddPass("IndependentCompute", [](IRDGPassBuilder&) -> FRDGExecuteFn
 					{
 						return [](const FRDGPassContext&) {};
 					}, ERDGPassFlags::AsyncCompute | ERDGPassFlags::NeverCull));
@@ -2415,22 +2473,22 @@ class FRHIRDGTestApp final : public FEngineBase
 				{
 					(void)TaskSystem().Advance(FrameIndex++);
 					{
-						FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+						FRDGBuilder Graph(*RDG, TaskSystem());
 						EXPECT(Graph);
 
-						FRDGTextureHandle Src = Graph->ImportRenderTarget("SwapSrc");
+						FRDGTextureHandle Src = Graph.ImportRenderTarget("SwapSrc");
 						EXPECT(Src.IsValid());
-						EXPECT(Graph->SetPresentSource(Src));
+						EXPECT(Graph.SetPresentSource(Src));
 						if (R > 0.15f) AddIndependentCompute(Graph);
 						if (bOverlap)
 						{
-							EXPECT(Graph->AddPass("SlowRecording", [](IRDGPassBuilder&) -> FRDGExecuteFn
+							EXPECT(Graph.AddPass("SlowRecording", [](IRDGPassBuilder&) -> FRDGExecuteFn
 							{
 								return [](const FRDGPassContext&) { std::this_thread::sleep_for(std::chrono::milliseconds(25)); };
 							}, ERDGPassFlags::NeverCull));
 						}
-						const FRHIExtent2D Ext = Graph->GetTextureExtent(Src);
-						EXPECT(Graph->AddPass("WindowClear",
+						const FRHIExtent2D Ext = Graph.GetTextureExtent(Src);
+						EXPECT(Graph.AddPass("WindowClear",
 							[Src, Ext, R, G, B](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 							{
 								EXPECT(Pass.WriteTexture(Src, ERHITextureState::ColorAttachment));
@@ -2449,7 +2507,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								};
 							}));
 
-						EXPECT(Graph.Submit());
+						EXPECT(Graph.Execute());
 					}
 					if (bOverlap) return;
 					TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
@@ -2458,11 +2516,11 @@ class FRHIRDGTestApp final : public FEngineBase
 
 				{
 					(void)TaskSystem().Advance(FrameIndex++);
-					FRDGFrame Empty = RDG->BeginFrame(TaskSystem());
+					FRDGBuilder Empty(*RDG, TaskSystem());
 					EXPECT(Empty);
-					const auto Src = Empty->CreateTransientTexture(PresentRT);
-					EXPECT(Src.IsValid() && Empty->SetPresentSource(Src));
-					EXPECT(!Empty.Submit());
+					const auto Src = Empty.CreateTransientTexture(PresentRT);
+					EXPECT(Src.IsValid() && Empty.SetPresentSource(Src));
+					EXPECT(!Empty.Execute());
 				}
 				// Present 3 normal frames (offscreen RT -> present blit path)
 				RenderOneWindowedFrame(0.1f, 0.3f, 0.7f);
@@ -2471,42 +2529,42 @@ class FRHIRDGTestApp final : public FEngineBase
 
 				// Direct-swapchain rendering path (zero extra full-screen blit, ideal for mobile TBDR / 2D)
 				{
+					const auto RecordDirect = [&](FRDGBuilder& Graph, float R, float G, float B)
+					{
+						FRDGTextureHandle Swap = Graph.ImportSwapchainTexture();
+						EXPECT(Swap.IsValid());
+						// Mutually exclusive with SetPresentSource on the same frame
+						EXPECT(!Graph.SetPresentSource(Swap));
+						if (R > 0.5f) AddIndependentCompute(Graph);
+						const FRHIExtent2D Ext = Graph.GetTextureExtent(Swap);
+						EXPECT(Ext.Width > 0 && Ext.Height > 0);
+						EXPECT(Graph.GetSwapchainFormat() != ERHIFormat::Unknown);
+						EXPECT(Graph.AddPass("DirectSwapchainClear",
+							[Swap, Ext, R, G, B](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+							{
+								EXPECT(Pass.WriteTexture(Swap, ERHITextureState::ColorAttachment));
+								return [Swap, Ext, R, G, B](const FRDGPassContext& Ctx)
+								{
+									FRHIRenderingColorAttachment Att{};
+									Att.Texture    = Ctx.GetRHITexture(Swap);
+									Att.LoadOp     = ERHILoadOp::Clear;
+									Att.StoreOp    = ERHIStoreOp::Store;
+									Att.ClearValue = { R, G, B, 1.0f };
+									FRHIRenderingInfo Info{};
+									Info.RenderArea       = Ext;
+									Info.ColorAttachments = std::span(&Att, 1);
+									Ctx.CommandList.BeginRendering(Info);
+									Ctx.CommandList.EndRendering();
+								};
+							}));
+					};
 					const auto RenderDirectSwapchainFrame = [&](float R, float G, float B)
 					{
 						(void)TaskSystem().Advance(FrameIndex++);
-						{
-							FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
-							EXPECT(Graph);
-
-							FRDGTextureHandle Swap = Graph->ImportSwapchainTexture();
-							EXPECT(Swap.IsValid());
-							// Mutually exclusive with SetPresentSource on the same frame
-							EXPECT(!Graph->SetPresentSource(Swap));
-							if (R > 0.5f) AddIndependentCompute(Graph);
-							const FRHIExtent2D Ext = Graph->GetTextureExtent(Swap);
-							EXPECT(Ext.Width > 0 && Ext.Height > 0);
-							EXPECT(Graph->GetSwapchainFormat() != ERHIFormat::Unknown);
-							EXPECT(Graph->AddPass("DirectSwapchainClear",
-								[Swap, Ext, R, G, B](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-								{
-									EXPECT(Pass.WriteTexture(Swap, ERHITextureState::ColorAttachment));
-									return [Swap, Ext, R, G, B](const FRDGPassContext& Ctx)
-									{
-										FRHIRenderingColorAttachment Att{};
-										Att.Texture    = Ctx.GetRHITexture(Swap);
-										Att.LoadOp     = ERHILoadOp::Clear;
-										Att.StoreOp    = ERHIStoreOp::Store;
-										Att.ClearValue = { R, G, B, 1.0f };
-										FRHIRenderingInfo Info{};
-										Info.RenderArea       = Ext;
-										Info.ColorAttachments = std::span(&Att, 1);
-										Ctx.CommandList.BeginRendering(Info);
-										Ctx.CommandList.EndRendering();
-									};
-								}));
-
-							EXPECT(Graph.Submit());
-						}
+						FRDGBuilder Graph(*RDG, TaskSystem());
+						EXPECT(Graph);
+						RecordDirect(Graph, R, G, B);
+						EXPECT(Graph.Execute());
 						TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 						EXPECT(RDG->LastSubmitSucceeded());
 					};
@@ -2515,6 +2573,45 @@ class FRHIRDGTestApp final : public FEngineBase
 					RenderDirectSwapchainFrame(0.8f, 0.2f, 0.4f);
 					EXPECT(RDG->WaitForSubmissions());
 					RenderDirectSwapchainFrame(0.2f, 0.8f, 0.6f);
+
+					// Start with a slow blit and present eight more graphs without
+					// advancing application time. Switch task systems in both directions.
+					const auto Before = RHI->GetCurrentFrameEpoch();
+					RenderOneWindowedFrame(0.25f, 0.5f, 0.75f, true);
+					const auto CpuTick = TaskSystem().Frame();
+					FRDGGraphInspectSnapshot Initial;
+					EXPECT(RDG->GetLastCompiledGraphSnapshot(Initial));
+					auto PriorId = Initial.GraphId;
+					auto PriorSlot = Initial.Slot;
+					constexpr std::size_t KDirectGraphs = 8;
+					std::size_t Presented = 0;
+					for (std::size_t I = 0; I < KDirectGraphs; ++I)
+					{
+						const bool External = (I % 4) == 0 || (I % 4) == 3;
+						auto Graph = External ? FRDGBuilder(*RDG, TaskSystem()) : FRDGBuilder(*RDG);
+						EXPECT(Graph && Graph.GetGraphId() > PriorId);
+						EXPECT(Graph.GetSlot() == (PriorSlot + 1) % RDG->GetSlotCount());
+						PriorId = Graph.GetGraphId();
+						PriorSlot = Graph.GetSlot();
+						RecordDirect(Graph, I % 2 ? 0.8f : 0.2f, 0.4f, 0.6f);
+						// Importing for direct output joins the prior CPU presentation,
+						// including a blit that acquires its image only at submit time.
+						EXPECT(RHI->GetCurrentFrameEpoch() == Before + I + 1);
+						const auto Result = RHI->GetLastPresentationResult();
+						EXPECT(Result == ERHIPresentationResult::Presented || Result == ERHIPresentationResult::ResizeNeeded
+							|| (I == 0 && Result == ERHIPresentationResult::TimedOut));
+						if (Result == ERHIPresentationResult::Presented) ++Presented;
+						EXPECT(Graph.Execute());
+						EXPECT(RDG->GetLastSubmitTaskHandle().IsValid() == External);
+					}
+					EXPECT(RDG->WaitForSubmissions() && RDG->LastSubmitSucceeded());
+					EXPECT(TaskSystem().Frame() == CpuTick);
+					EXPECT(RHI->GetCurrentFrameEpoch() == Before + KDirectGraphs + 1);
+					if (RHI->GetLastPresentationResult() == ERHIPresentationResult::Presented) ++Presented;
+					std::printf("RDG window graphs=%zu presented=%zu cpu_tick=%llu\n",
+						KDirectGraphs + 1, Presented, static_cast<unsigned long long>(CpuTick));
+					EXPECT(Presented > 0 && RHI->GetDeviceFault() == ERHIDeviceFault::None);
+					EXPECT(RHI->GetValidationErrorCount() == 0);
 				}
 
 				// Resize window and verify swapchain tracks new dimensions cleanly
@@ -2650,22 +2747,22 @@ class FRHIRDGTestApp final : public FEngineBase
 			(void)TaskSystem().Advance(FrameIndex++);
 			std::size_t RenderSlot = 0;
 			{
-				FRDGFrame Graph = RDG->BeginFrame(TaskSystem());
+				FRDGBuilder Graph(*RDG, TaskSystem());
 				EXPECT(Graph);
-				RenderSlot = Graph->GetFrameSlot();
+				RenderSlot = Graph.GetSlot();
 
-				FRDGTextureHandle Out0 = Graph->ImportRenderTarget("FallbackOut0");
-				FRDGTextureHandle Out1 = Graph->ImportRenderTarget("FallbackOut1");
+				FRDGTextureHandle Out0 = Graph.ImportRenderTarget("FallbackOut0");
+				FRDGTextureHandle Out1 = Graph.ImportRenderTarget("FallbackOut1");
 
 				FRHITextureDesc TransientDepthDesc{};
 				TransientDepthDesc.Width  = 64;
 				TransientDepthDesc.Height = 64;
 				TransientDepthDesc.Format = ERHIFormat::D32_SFloat;
 				TransientDepthDesc.Usage  = ERHITextureUsage::DepthStencilAttachment | ERHITextureUsage::Transient;
-				FRDGTextureHandle TransientDepth = Graph->CreateTransientTexture(TransientDepthDesc);
+				FRDGTextureHandle TransientDepth = Graph.CreateTransientTexture(TransientDepthDesc);
 				EXPECT(TransientDepth.IsValid());
 
-				EXPECT(Graph->AddPass("Fallback.DepthColorPass",
+				EXPECT(Graph.AddPass("Fallback.DepthColorPass",
 					[Out0, TransientDepth, FallbackSolidPipe](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 					{
 						EXPECT(Pass.WriteTexture(Out0, ERHITextureState::ColorAttachment));
@@ -2697,7 +2794,7 @@ class FRHIRDGTestApp final : public FEngineBase
 						};
 					}));
 
-				EXPECT(Graph->AddPass("Fallback.MrtPass",
+				EXPECT(Graph.AddPass("Fallback.MrtPass",
 					[Out0, Out1, FallbackMrtPipe](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 					{
 						EXPECT(Pass.WriteTexture(Out0, ERHITextureState::ColorAttachment));
@@ -2724,7 +2821,7 @@ class FRHIRDGTestApp final : public FEngineBase
 						};
 					}));
 
-				EXPECT(Graph.Submit());
+				EXPECT(Graph.Execute());
 			}
 			TaskSystem().Wait(RDG->GetLastSubmitTaskHandle());
 			EXPECT(RDG->LastSubmitSucceeded());

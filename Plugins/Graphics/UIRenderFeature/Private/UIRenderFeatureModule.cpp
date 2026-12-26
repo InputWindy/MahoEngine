@@ -395,7 +395,7 @@ public:
             return false;
         }
 
-        FrameSlots.resize(Ctx.RDG->GetFramesInFlight());
+        FrameSlots.resize(Ctx.RDG->GetSlotCount());
         CachedPipelineFormat = Maho::ERHIFormat::Unknown;
         Pipeline             = {};
         LastStats            = {};
@@ -404,7 +404,7 @@ public:
 
     void OnRecord(const Maho::FRenderFrameContext& Ctx) override
     {
-        if (bStopping.load(std::memory_order_acquire) || Ctx.Builder == nullptr
+        if (bStopping.load(std::memory_order_acquire) || !Ctx.Builder
             || Ctx.RHI == nullptr || Ctx.RDG == nullptr)
         {
             return;
@@ -425,7 +425,7 @@ public:
             LocalScope   = RenderScope;
             LocalTheme   = Theme;
             LocalPointer = Pointer;
-            // Clear edge flags after sampling once per frame.
+            // Consume each pointer edge once, even when rendering several graphs in one frame.
             Pointer.bLeftPressed  = false;
             Pointer.bLeftReleased = false;
             LastStats = {};
@@ -440,7 +440,7 @@ public:
         }
         const bool bTargetHasPriorContent = TargetHandle.IsValid();
         if (!bTargetHasPriorContent && (!LocalConfig.bFallbackToSwapchain
-            || Ctx.Builder->GetPresentSource().IsValid() || !Ctx.RHI->HasPresentationSurface()
+            || Ctx.Builder.GetPresentSource().IsValid() || !Ctx.RHI->HasPresentationSurface()
             || !Ctx.RHI->GetCapabilities().bSupportsDirectSwapchainRender))
         {
             return;
@@ -455,15 +455,15 @@ public:
 
         // Admission may recreate the swapchain. Use its current metadata to lay out
         // UI, but defer acquiring an image until the entire draw is ready.
-        if (!bTargetHasPriorContent && !Ctx.Builder->WaitForSlot())
+        if (!bTargetHasPriorContent && !Ctx.Builder.WaitForSlot())
         {
             Ctx.RequestAbort();
             return;
         }
         const auto TargetExtent = bTargetHasPriorContent
-            ? Ctx.Builder->GetTextureExtent(TargetHandle) : Ctx.RHI->GetSwapchainExtent();
+            ? Ctx.Builder.GetTextureExtent(TargetHandle) : Ctx.RHI->GetSwapchainExtent();
         const auto TargetFormat = bTargetHasPriorContent
-            ? Ctx.Builder->GetTextureFormat(TargetHandle) : Ctx.Builder->GetSwapchainFormat();
+            ? Ctx.Builder.GetTextureFormat(TargetHandle) : Ctx.Builder.GetSwapchainFormat();
         if (!TargetExtent.Width || !TargetExtent.Height || TargetFormat == Maho::ERHIFormat::Unknown)
         {
             // A missing surface is optional. A stale published target is a frame error.
@@ -740,7 +740,7 @@ public:
                 return;
             }
 
-            const std::size_t Slot = Ctx.Slot;
+            const std::size_t Slot = Ctx.Builder.GetSlot();
             if (Slot >= FrameSlots.size())
             {
                 Ctx.RequestAbort();
@@ -750,17 +750,17 @@ public:
 
             if (!bTargetHasPriorContent)
             {
-                TargetHandle = Ctx.Builder->ImportSwapchainTexture();
+                TargetHandle = Ctx.Builder.ImportSwapchainTexture();
                 if (!TargetHandle.IsValid())
                 {
-                    if (Ctx.Builder->HasBuildError() || Ctx.RHI->GetDeviceFault() != Maho::ERHIDeviceFault::None)
+                    if (Ctx.Builder.HasBuildError() || Ctx.RHI->GetDeviceFault() != Maho::ERHIDeviceFault::None)
                     {
                         Ctx.RequestAbort();
                     }
                     return;
                 }
-                if (Ctx.Builder->GetTextureExtent(TargetHandle) != TargetExtent
-                    || Ctx.Builder->GetTextureFormat(TargetHandle) != TargetFormat)
+                if (Ctx.Builder.GetTextureExtent(TargetHandle) != TargetExtent
+                    || Ctx.Builder.GetTextureFormat(TargetHandle) != TargetFormat)
                 {
                     // A resize between layout and acquire invalidates this draw. RDG
                     // releases the acquired image when the framework aborts the frame.
@@ -769,8 +769,8 @@ public:
                 }
             }
 
-            const auto PassVb = Ctx.Builder->CreateTransientBuffer(VbDesc, std::as_bytes(std::span(Vertices)));
-            const auto PassIb = Ctx.Builder->CreateTransientBuffer(IbDesc, std::as_bytes(std::span(Indices)));
+            const auto PassVb = Ctx.Builder.CreateTransientBuffer(VbDesc, std::as_bytes(std::span(Vertices)));
+            const auto PassIb = Ctx.Builder.CreateTransientBuffer(IbDesc, std::as_bytes(std::span(Indices)));
             if (!PassVb.IsValid() || !PassIb.IsValid())
             {
                 Ctx.RequestAbort();
@@ -784,7 +784,7 @@ public:
                 {
                     if (!White.IsValid())
                     {
-                        White = Ctx.Builder->ImportExternalTexture(WhiteDesc.DebugName, WhiteTexture,
+                        White = Ctx.Builder.ImportExternalTexture(WhiteDesc.DebugName, WhiteTexture,
                             WhiteDesc, Maho::ERHITextureState::ShaderRead);
                     }
                     Batch.Texture = White;
@@ -793,12 +793,12 @@ public:
                 {
                     if (!Atlas.IsValid())
                     {
-                        if (Pair.bAtlasDirty && (!Ctx.Builder->WaitForSlot() || !UploadAtlasTextureLocked(Ctx.RHI, Pair)))
+                        if (Pair.bAtlasDirty && (!Ctx.Builder.WaitForSlot() || !UploadAtlasTextureLocked(Ctx.RHI, Pair)))
                         {
                             Ctx.RequestAbort();
                             return;
                         }
-                        Atlas = Ctx.Builder->ImportExternalTexture(Pair.AtlasDesc.DebugName, Pair.AtlasTexture,
+                        Atlas = Ctx.Builder.ImportExternalTexture(Pair.AtlasDesc.DebugName, Pair.AtlasTexture,
                             Pair.AtlasDesc, Maho::ERHITextureState::ShaderRead);
                     }
                     Batch.Texture = Atlas;
@@ -810,7 +810,7 @@ public:
                 }
             }
 
-            const bool bAdded = Ctx.Builder->AddPass("UI.Render",
+            const bool bAdded = Ctx.Builder.AddPass("UI.Render",
                 [TargetHandle, TargetExtent, bTargetHasPriorContent, PassPipeline = Pipeline, PassVb, PassIb,
                  DrawBatches = std::move(Batches)](Maho::IRDGPassBuilder& Pass) mutable -> Maho::FRDGExecuteFn
                 {

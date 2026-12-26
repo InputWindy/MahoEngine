@@ -1,6 +1,6 @@
 # 渲染与 Gameplay 可靠性压测
 
-这里保留第一轮的结果和当时的调用方式。当前接入契约及后续验证见[第二轮图形审查](GraphicsBackendReview.md)。
+这里保留第一轮的结果。当前接入见 [RDG 使用指南](../Plugins/Graphics/RDG/README.md)，后续验证见[第二轮图形审查](GraphicsBackendReview.md)。
 
 本轮从 `d1a46bb` 开始。先在独立工作树上跑原实现，复现问题，再在同一集成分支上迁移接口、消费者和测试。所有记录均来自本地 Windows x64。冻结的 Engine、Common、Window 和 Input 没有改动。
 
@@ -18,9 +18,9 @@
 ### 调用方需要改动
 
 - 所有实现和消费者需要一起重新编译。公共虚表、句柄代次、批次结构和 Inspect 能力字段均有变化。没有旧接口转发层。
-- 初始化 RHI 时确定 `FramesInFlight`，随后 `RDG.Initialize(Pool)`。驱动线程先 `Tasks.Advance(FrameNumber)`，再调用 `RenderFrame(Tasks, Params)`，或在独立使用 RDG 时调用 `RDG.BeginFrame(Tasks, QueuePolicy)`。后者默认允许可用的异步计算，显式 `GraphicsOnly` 对初始标记和 setup 内的 `SetFlags` 都生效。
-- 通过 `Frame->GetFrameSlot()` 获取本帧渲染槽。写入映射资源前若返回 `SlotBusy`，仅等待 `Frame->WaitForSlot()` 成功后重试。失败应中止本帧。无待写入内容时无需为上传等槽。
-- `Frame.Submit()` 表示图已编译并安排提交。测试需分别检查提交任务结果、`GetLastPresentationResult()` 和 GPU 完成。要汇总多帧提交失败用 `WaitForSubmissions()`。不要把最新一帧的成功当成前一帧也成功。
+- 初始化 RHI 时确定 `FramesInFlight`，随后 `RDG.Initialize(Pool)`。独立使用时构造 `FRDGBuilder Graph(RDG)`。项目需要 CPU 依赖时，先推进一次 Tasks，再用 `FRDGBuilder Graph(RDG, Tasks)` 逐图构建。显式 `GraphicsOnly` 对初始标记和 setup 内的 `SetFlags` 都生效。
+- 通过 `Graph.GetSlot()` 获取实际渲染槽。写入映射资源遇到 `SlotBusy` 时，等 `Graph.WaitForSlot()` 成功后重试。失败时中止本图。
+- `Graph.Execute()` 表示图已编译并安排提交。用 `WaitForSubmissions()` 汇总多图提交结果，按需另查呈现与设备完成。
 - 直接使用 RHI 时，在 `BeginFrameSlot` 成功后调用 `AcquireCommandList(Slot, Worker, Queue)`。唯一帧提交入口为 `SubmitBatches(Slot, Batches)`。默认离屏，空帧传空数组。最后一个图形批次的 `Present` 可指定 `Direct` 和所借图像，或 `Blit` 和准备好的拷贝源。用 `ReleaseSwapchainTexture` 放弃取图，不补交空白画面。
 - 独立计算使用无槽的 `AcquireAsyncComputeCommandList()`，未提交时可 `DiscardAsyncComputeCommandList(Handle)`。它与帧内跨队列能力互相独立。设备只支持一条可用队列时，显式帧内异步请求应被拒绝。
 - Inspect 输出 `asyncCompute`、`lazyAllocation` 代表可用操作或资源条件。GPU 是否采用分块渲染不能由厂商名称或这两个字段推出。

@@ -50,7 +50,7 @@ struct FOutput
 	FOutput(const FOutput&) = delete;
 	FOutput& operator=(const FOutput&) = delete;
 
-	FRDGBufferHandle Import(IRDGBuilder& Graph, const char* Name) const
+	FRDGBufferHandle Import(FRDGBuilder& Graph, const char* Name) const
 	{
 		const auto Result = Graph.ImportExternalBuffer(Name, Handle, Desc, Buf::Undefined);
 		REQUIRE(Result.IsValid());
@@ -74,7 +74,7 @@ struct FOutput
 	}
 };
 
-void Fill(IRDGBuilder& Graph, FRDGBufferHandle B, unsigned Value, Bits Flags)
+void Fill(FRDGBuilder& Graph, FRDGBufferHandle B, unsigned Value, Bits Flags)
 {
 	REQUIRE(Graph.AddPass("Fill", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
 	{
@@ -86,7 +86,7 @@ void Fill(IRDGBuilder& Graph, FRDGBufferHandle B, unsigned Value, Bits Flags)
 	}, Flags));
 }
 
-void Copy(IRDGBuilder& Graph, FRDGBufferHandle Source, FRDGBufferHandle Out, unsigned Slice, Bits Flags)
+void Copy(FRDGBuilder& Graph, FRDGBufferHandle Source, FRDGBufferHandle Out, unsigned Slice, Bits Flags)
 {
 	REQUIRE(Graph.AddPass("Copy", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
 	{
@@ -108,22 +108,24 @@ struct FRun
 	std::uint64_t Errors = 0;
 	std::uint64_t Failures = 0;
 
-	FRDGFrame Begin()
+	FRDGBuilder Begin()
 	{
 		(void)Tasks.Advance(Tick++);
-		auto Graph = RDG.BeginFrame(Tasks);
+		FRDGBuilder Graph(RDG, Tasks);
 		REQUIRE(Graph);
 		return Graph;
 	}
 
-	FRDGGraphInspectSnapshot Submit(FRDGFrame& Graph)
+	FRDGGraphInspectSnapshot Submit(FRDGBuilder& Graph)
 	{
-		REQUIRE(Graph.Submit());
+		const auto GraphId = Graph.GetGraphId();
+		REQUIRE(Graph.Execute());
+		REQUIRE(RDG.GetLastSubmitTaskHandle().IsValid());
 		Tasks.Wait(RDG.GetLastSubmitTaskHandle());
 		REQUIRE(RDG.LastSubmitSucceeded());
 		REQUIRE(Device.WaitIdle());
 		FRDGGraphInspectSnapshot Snapshot;
-		REQUIRE(RDG.GetLastCompiledGraphSnapshot(Snapshot));
+		REQUIRE(RDG.GetLastCompiledGraphSnapshot(Snapshot) && Snapshot.GraphId == GraphId);
 		return Snapshot;
 	}
 
@@ -193,25 +195,27 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		constexpr unsigned Writers = 96, ReadersPerQueue = 16;
 		FOutput ReadA(Device, ReadersPerQueue), ReadB(Device, ReadersPerQueue), Final(Device);
 		const auto Start = Clock::now();
-		auto Frame = Begin();
-		const auto OutA = ReadA.Import(*Frame, "A");
-		const auto OutB = ReadB.Import(*Frame, "B");
-		const auto After = Final.Import(*Frame, "Final");
+		auto Graph = Begin();
+		const auto OutA = ReadA.Import(Graph, "A");
+		const auto OutB = ReadB.Import(Graph, "B");
+		const auto After = Final.Import(Graph, "Final");
 		FRHIBufferDesc Desc{};
 		Desc.SizeBytes = Bytes;
 		Desc.Usage = Transfer | BUsage::Storage;
-		const auto Scratch = Frame->CreateTransientBuffer(Desc);
-		Fill(*Frame, Scratch, 7, Bits::None);
-		Fill(*Frame, Scratch, 13, Bits::None);
+		const auto Scratch = Graph.CreateTransientBuffer(Desc);
+		Fill(Graph, Scratch, 7, Bits::None);
+		Fill(Graph, Scratch, 13, Bits::None);
+		const auto GraphId = Graph.GetGraphId();
 		std::atomic<unsigned> Ran{ 0 };
 		for (unsigned I = 1; I <= Writers; ++I)
 		{
-			REQUIRE(Frame->AddPass("Accumulate", [=, &Ran](IRDGPassBuilder& P) -> FRDGExecuteFn
+			REQUIRE(Graph.AddPass("Accumulate", [=, &Ran](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
 				REQUIRE(P.ReadBuffer(Scratch, Buf::StorageReadWrite));
 				REQUIRE(P.WriteBuffer(Scratch, Buf::StorageReadWrite));
 				return [=, &Ran](const FRDGPassContext& C)
 				{
+					REQUIRE(C.GraphId == GraphId);
 					C.CommandList.BindComputePipeline(Pipeline);
 					C.CommandList.BindStorageBuffer(0, C.GetRHIBuffer(Scratch));
 					C.CommandList.PushComputeConstants(Pipeline, 0, sizeof(I), &I);
@@ -222,12 +226,12 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		}
 		for (unsigned I = 0; I < ReadersPerQueue; ++I)
 		{
-			Copy(*Frame, Scratch, OutA, I, Bits::None);
-			Copy(*Frame, Scratch, OutB, I, Bits::AsyncCompute);
+			Copy(Graph, Scratch, OutA, I, Bits::None);
+			Copy(Graph, Scratch, OutB, I, Bits::AsyncCompute);
 		}
-		Fill(*Frame, Scratch, 0xdeadc0deu, Bits::AsyncCompute);
-		Copy(*Frame, Scratch, After, 0, Bits::None);
-		auto Snapshot = Submit(Frame);
+		Fill(Graph, Scratch, 0xdeadc0deu, Bits::AsyncCompute);
+		Copy(Graph, Scratch, After, 0, Bits::None);
+		auto Snapshot = Submit(Graph);
 		auto Expected = [](unsigned) { return 13u + Writers * (Writers + 1u) / 2; };
 		const auto Bad = ReadA.Mismatches(Expected) + ReadB.Mismatches(Expected)
 			+ Final.Mismatches([](unsigned) { return 0xdeadc0deu; });
@@ -249,22 +253,22 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		constexpr unsigned Pairs = 48;
 		FOutput First(Device, Pairs), Second(Device, Pairs);
 		const auto Start = Clock::now();
-		auto Frame = Begin();
-		const auto OutA = First.Import(*Frame, "A");
-		const auto OutB = Second.Import(*Frame, "B");
+		auto Graph = Begin();
+		const auto OutA = First.Import(Graph, "A");
+		const auto OutB = Second.Import(Graph, "B");
 		FRHIBufferDesc Desc{};
 		Desc.SizeBytes = Bytes;
 		Desc.Usage = Transfer;
 		for (unsigned I = 0; I < Pairs; ++I)
 		{
-			const auto A = Frame->CreateTransientBuffer(Desc);
-			Fill(*Frame, A, 0x1000u + I, Bits::None);
-			Copy(*Frame, A, OutA, I, Bits::None);
-			const auto B = Frame->CreateTransientBuffer(Desc);
-			Fill(*Frame, B, 0x2000u + I, Bits::AsyncCompute);
-			Copy(*Frame, B, OutB, I, Bits::AsyncCompute);
+			const auto A = Graph.CreateTransientBuffer(Desc);
+			Fill(Graph, A, 0x1000u + I, Bits::None);
+			Copy(Graph, A, OutA, I, Bits::None);
+			const auto B = Graph.CreateTransientBuffer(Desc);
+			Fill(Graph, B, 0x2000u + I, Bits::AsyncCompute);
+			Copy(Graph, B, OutB, I, Bits::AsyncCompute);
 		}
-		const auto Snapshot = Submit(Frame);
+		const auto Snapshot = Submit(Graph);
 		unsigned Bad = First.Mismatches([](unsigned I) { return 0x1000u + I / Words; })
 			+ Second.Mismatches([](unsigned I) { return 0x2000u + I / Words; });
 		unsigned Unsafe = 0, Reuse = 0;
@@ -291,15 +295,15 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		constexpr unsigned Count = 128;
 		FOutput First(Device, Count), Second(Device, Count);
 		const auto Start = Clock::now();
-		auto Frame = Begin();
-		const auto OutA = First.Import(*Frame, "A");
-		const auto OutB = Second.Import(*Frame, "B");
+		auto Graph = Begin();
+		const auto OutA = First.Import(Graph, "A");
+		const auto OutB = Second.Import(Graph, "B");
 		for (unsigned N = 0; N < 2 * Count; ++N)
 		{
 			const bool Async = Grouped ? N >= Count : (N % 2 != 0);
 			const auto Index = Grouped ? N % Count : N / 2;
 			const auto Out = Async ? OutB : OutA;
-			REQUIRE(Frame->AddPass("Independent", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			REQUIRE(Graph.AddPass("Independent", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
 				REQUIRE(P.WriteBuffer(Out, Buf::TransferDst));
 				return [=](const FRDGPassContext& C)
@@ -308,7 +312,7 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 				};
 			}, Async ? Bits::AsyncCompute : Bits::None));
 		}
-		auto Snap = Submit(Frame);
+		auto Snap = Submit(Graph);
 		const auto Bad = First.Mismatches([](unsigned I) { return 1000u + I / Words; })
 			+ Second.Mismatches([](unsigned I) { return 2000u + I / Words; });
 		Report(Grouped ? "grouped" : "alternating", Snap, Bad, Start);
@@ -319,17 +323,16 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 	{
 		FOutput First(Device), Second(Device), Independent(Device), Final(Device);
 		const auto Start = Clock::now();
-		auto Frame = Begin();
-		auto& G = *Frame;
+		auto Graph = Begin();
 		FRHITextureDesc TD{};
 		TD.Width = TD.Height = Edge;
 		TD.Usage = TUsage::TransferSrc | TUsage::TransferDst | TUsage::ColorAttachment | TUsage::Sampled;
-		const auto T = G.CreateTransientTexture(TD);
-		const auto Out0 = First.Import(G, "A");
-		const auto Out1 = Second.Import(G, "B");
+		const auto T = Graph.CreateTransientTexture(TD);
+		const auto Out0 = First.Import(Graph, "A");
+		const auto Out1 = Second.Import(Graph, "B");
 		if (FromAttachment)
 		{
-			REQUIRE(G.AddPass("ColorClear", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			REQUIRE(Graph.AddPass("ColorClear", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
 				REQUIRE(P.WriteTexture(T, Tex::ColorAttachment));
 				return [=](const FRDGPassContext& C)
@@ -348,9 +351,9 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 			FRHIBufferDesc BD{};
 			BD.SizeBytes = Bytes;
 			BD.Usage = Transfer;
-			const auto Source = G.CreateTransientBuffer(BD);
-			Fill(G, Source, 0x12345678u, Bits::AsyncCompute);
-			REQUIRE(G.AddPass("Upload", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			const auto Source = Graph.CreateTransientBuffer(BD);
+			Fill(Graph, Source, 0x12345678u, Bits::AsyncCompute);
+			REQUIRE(Graph.AddPass("Upload", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
 				REQUIRE(P.ReadBuffer(Source, Buf::TransferSrc));
 				REQUIRE(P.WriteTexture(T, Tex::TransferDst));
@@ -362,7 +365,7 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		}
 		const auto AddRead = [&](FRDGBufferHandle Out, bool Compute)
 		{
-			REQUIRE(G.AddPass("Read", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			REQUIRE(Graph.AddPass("Read", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
 				REQUIRE(P.ReadTexture(T, Tex::TransferSrc));
 				REQUIRE(P.WriteBuffer(Out, Buf::TransferDst));
@@ -376,17 +379,17 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 		AddRead(Out1, !FromAttachment);
 		if (Join)
 		{
-			AddRead(Independent.Import(G, "Independent"), FromAttachment);
+			AddRead(Independent.Import(Graph, "Independent"), FromAttachment);
 			// Layout-only pass, like the built-in present transition. The image
 			// cannot enter a different layout until all transfer reads finish.
-			REQUIRE(G.AddPass("PrepareSampling", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+			REQUIRE(Graph.AddPass("PrepareSampling", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
 			{
 				REQUIRE(P.ReadTexture(T, Tex::ShaderRead));
 				return [](const FRDGPassContext&) {};
 			}, Bits::NeverCull | Bits::AsyncCompute));
-			AddRead(Final.Import(G, "Final"), false);
+			AddRead(Final.Import(Graph, "Final"), false);
 		}
-		auto Snapshot = Submit(Frame);
+		auto Snapshot = Submit(Graph);
 		const auto Expected = [=](unsigned) { return FromAttachment ? 0xff0000ffu : 0x12345678u; };
 		unsigned Bad = First.Mismatches(Expected) + Second.Mismatches(Expected);
 		if (Join) Bad += Independent.Mismatches(Expected) + Final.Mismatches(Expected);

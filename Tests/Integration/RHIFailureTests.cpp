@@ -39,28 +39,27 @@ class FRHIFailureTests final : public FEngineBase
             Init.FramesInFlight = 1;
             Init.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
             CHECK_GPU(Device->Initialize(std::move(Init)));
-            auto Graph = GetRDGService();
-            CHECK_GPU(Graph && Graph->Initialize(WorkerPool()));
+            auto RDG = GetRDGService();
+            CHECK_GPU(RDG && RDG->Initialize(WorkerPool()));
             const FRHIBufferDesc Desc{4, ERHIBufferUsage::TransferSrc, ERHIMemoryUsage::CpuToGpu, "Host"};
             for (unsigned Frame = 1; Frame <= 3; ++Frame)
             {
-                (void)TaskSystem().Advance(Frame);
-                auto Scope = Graph->BeginFrame(TaskSystem());
-                CHECK_GPU(Scope);
-                const auto Src = Scope->CreateTransientBuffer(Desc, std::as_bytes(std::span(&Frame, 1)));
+                FRDGBuilder Graph(*RDG);
+                CHECK_GPU(Graph);
+                const auto Src = Graph.CreateTransientBuffer(Desc, std::as_bytes(std::span(&Frame, 1)));
                 CHECK_GPU(Src.IsValid());
                 // The first pass is pruned. The injected error must hit frame 2.
-                CHECK_GPU(Scope->AddPass("Read", [Src](IRDGPassBuilder& P) -> FRDGExecuteFn
+                CHECK_GPU(Graph.AddPass("Read", [Src](IRDGPassBuilder& P) -> FRDGExecuteFn
                 {
                     if (!P.ReadBuffer(Src, ERHIBufferState::TransferSrc)) return {};
                     return [](const FRDGPassContext&) {};
                 }, Frame == 1 ? ERDGPassFlags::None : ERDGPassFlags::NeverCull));
-                CHECK_GPU(Scope.Submit());
-                CHECK_GPU(Graph->WaitForSubmissions() == (Frame != 2));
-                CHECK_GPU(Graph->LastSubmitSucceeded() == (Frame != 2));
+                CHECK_GPU(Graph.Execute());
+                CHECK_GPU(RDG->WaitForSubmissions() == (Frame != 2));
+                CHECK_GPU(RDG->LastSubmitSucceeded() == (Frame != 2));
                 CHECK_GPU(Device->GetCurrentFrameEpoch() == (Frame == 3 ? 2u : 1u));
             }
-            Graph->Shutdown();
+            RDG->Shutdown();
             CHECK_GPU(Device->GetDeviceFault() == ERHIDeviceFault::None && !Device->GetValidationErrorCount());
             Device->ShutdownDevice();
             return 0;

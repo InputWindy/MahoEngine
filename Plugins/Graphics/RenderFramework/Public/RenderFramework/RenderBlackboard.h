@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Per-frame zero-coupling exchange blackboard (`FRenderBlackboard`) shared across `IRenderFeature`s.
+/// @brief Per-graph exchange blackboard (`FRenderBlackboard`) shared across `IRenderFeature`s.
 ///
 /// Because `TRenderFramework` hard-codes neither fixed render stages nor fixed target names
 /// (`SceneColor`, `GBuffer`, `ShadowMap`), upstream features publish named RDG handles or typed
 /// frame descriptors into `FRenderBlackboard`, and downstream features consume them while letting
-/// `IRDGBuilder` derive all GPU barriers, transient aliasing, and dead-pass culling automatically.
+/// `FRDGBuilder` derive all GPU barriers, transient aliasing, and dead-pass culling automatically.
 #pragma once
 
 #include <RDG/IRDG.h>
@@ -25,7 +25,7 @@ namespace Maho
 class FRenderBlackboard
 {
 public:
-    /// @brief Clears all per-frame handles and typed entries (invoked automatically at frame start).
+    /// @brief Clears handles and typed entries before each recording, including repeated renders in one frame.
     void Clear() noexcept
     {
         Textures.clear();

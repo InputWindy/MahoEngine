@@ -1,8 +1,8 @@
 // Adapted from Maho2 Render (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
-/// @brief Two-phase compiled RDG builder: dynamically-sized frame DAG collection, dead-pass culling,
-///        intra-frame transient memory aliasing, exact resource barrier derivation,
+/// @brief Two-phase compiled RDG builder: dynamically-sized DAG collection, dead-pass culling,
+///        intra-graph transient memory aliasing, exact resource barrier derivation,
 ///        multi-queue (Graphics / AsyncCompute) cross-queue batching, and parallel worker
 ///        command recording.
 #pragma once
@@ -22,7 +22,7 @@
 namespace Maho::RDG
 {
 
-inline constexpr std::size_t KMaxRDGFrameSlots = 16;
+inline constexpr std::size_t KMaxRDGSlots = 16;
 
 [[nodiscard]] bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept;
 
@@ -35,10 +35,11 @@ struct FRDGNamedTarget
 using FRDGNamedTargetResolver = bool (*)(const void* UserData, std::string_view Name,
 	FRDGNamedTarget& OutTarget);
 
-struct FRDGFrameDesc
+struct FGraphDesc
 {
 	FTaskHandle                      PreviousOutput{};
-	FRDGFrameOptions                Options{};
+	FRDGGraphOptions                Options{};
+	bool                            bExternalTasks = false;
 	FRHIExtent2D                     SwapchainExtent{};
 	const void*                      NamedTargetUserData = nullptr;
 	FRDGNamedTargetResolver          ResolveNamedTarget  = nullptr;
@@ -129,7 +130,6 @@ struct FRDGPassNode
 	std::vector<FRDGTextureAccess>                  TextureAccesses;
 	std::vector<FRDGBufferAccess>                   BufferAccesses;
 	std::vector<TUniqueFunction<void(FTaskBuilder&)>> CpuClaimBinders;
-	std::vector<FTaskHandle>                        CpuPredecessors;
 	std::vector<std::uint32_t>                      Dependencies;     ///< Full execution-order dependencies (RAW/WAW/WAR + aliasing) for live passes
 	std::vector<FRDGImageBarrier>                   ImageBarriers;
 	std::vector<FRDGBufferBarrier>                  BufferBarriers;
@@ -149,7 +149,7 @@ struct FRDGPooledTexture
 {
 	FRHITextureHandle Handle{};
 	FRHITextureDesc   Desc{};
-	std::uint64_t     LastUsedFrame = 0;
+	std::uint64_t     LastUsedGraph = 0;
 	bool              bInUse        = false;
 };
 
@@ -157,7 +157,7 @@ struct FRDGPooledBuffer
 {
 	FRHIBufferHandle Handle{};
 	FRHIBufferDesc   Desc{};
-	std::uint64_t    LastUsedFrame = 0;
+	std::uint64_t    LastUsedGraph = 0;
 	bool             bInUse        = false;
 };
 
@@ -174,16 +174,16 @@ struct FRDGSlotState
 	std::vector<FRDGBufferNode>      Buffers;
 	std::vector<FRDGPassNode>        Passes;
 
-	// Resources created specifically for the current compiled frame (destroyed next time this slot runs).
-	std::vector<FRHITextureHandle>   FrameAliasedTextures;
-	std::vector<FRHIBufferHandle>    FrameAliasedBuffers;
+	// Resources created specifically for the current compiled graph (destroyed next time this slot runs).
+	std::vector<FRHITextureHandle>   AliasedTextures;
+	std::vector<FRHIBufferHandle>    AliasedBuffers;
 	std::vector<FRDGAliasingHeapSlot> AliasingHeaps;
 
 	// Fallback non-aliased transient pools (used for host-visible buffers or when aliasing isn't applicable).
 	std::vector<FRDGPooledTexture>   PooledTextures;
 	std::vector<FRDGPooledBuffer>    PooledBuffers;
 
-	// Compiled execution outputs (populated during `CompileAndDispatch` and read by `RDG.SubmitFrame`).
+	// Compiled execution outputs (populated during `CompileAndDispatch` and read by `RDG.SubmitGraph`).
 	std::vector<FRHICommandListHandle> ExecutedCommandHandles;
 	std::vector<FTaskHandle>           ExecutedTaskHandles;
 	std::vector<FRHISubmitBatch>        CompiledBatches;
@@ -192,10 +192,10 @@ struct FRDGSlotState
 	std::vector<std::string>           LastTimedPassNames; ///< Snapshot of previous round's `TimedPassNames` read by `RDG.ReadGpuTimings`
 	std::uint32_t                      GpuIntervalCapacity = 0;
 
-	std::uint64_t FrameGeneration = 0;
+	std::uint64_t GraphId = 0;
 	FRHIExtent2D  Extent{};
-	std::uint64_t FrameNumber = 0;
 	FTaskHandle   AdmissionHandle{};
+	bool          bExternalTasks = false;
 	bool          bAllowAsyncCompute = false;
 	bool          bActive     = false;
 	bool          bBuildError = false;
@@ -211,7 +211,7 @@ struct FRDGSlotState
 			return nullptr;
 		}
 		FRDGTextureNode& Node = Textures[Handle.Index];
-		return (FrameGeneration == Handle.Generation) ? &Node : nullptr;
+		return (GraphId == Handle.Generation) ? &Node : nullptr;
 	}
 
 	[[nodiscard]] const FRDGTextureNode* ResolveTextureNode(FRDGTextureHandle Handle) const noexcept
@@ -226,7 +226,7 @@ struct FRDGSlotState
 			return nullptr;
 		}
 		FRDGBufferNode& Node = Buffers[Handle.Index];
-		return (FrameGeneration == Handle.Generation) ? &Node : nullptr;
+		return (GraphId == Handle.Generation) ? &Node : nullptr;
 	}
 
 	[[nodiscard]] const FRDGBufferNode* ResolveBufferNode(FRDGBufferHandle Handle) const noexcept
@@ -240,19 +240,19 @@ struct FRDGSlotState
 	return Format == ERHIFormat::D32_SFloat || Format == ERHIFormat::D24_UNorm_S8_UInt;
 }
 
-class FRDGBuilder final : public IRDGBuilder
+class FGraphCompiler final : public ::Maho::Detail::IRDGRecording
 {
 public:
-	FRDGBuilder()           = default;
-	~FRDGBuilder() override = default;
+	FGraphCompiler()           = default;
+	~FGraphCompiler() = default;
 
-	FRDGBuilder(const FRDGBuilder&)            = delete;
-	FRDGBuilder& operator=(const FRDGBuilder&) = delete;
+	FGraphCompiler(const FGraphCompiler&)            = delete;
+	FGraphCompiler& operator=(const FGraphCompiler&) = delete;
 
-	bool Initialize(IRHI& InRHI, const FWorkerPool& InPool, std::size_t FramesInFlight);
+	bool Initialize(IRHI& InRHI, const FWorkerPool& InPool, std::size_t InSlotCount);
 	void Shutdown();
 
-	// Reset before AddTask. The admission task can finish before the driver calls BeginFrame.
+	// Reset before AddTask. The admission task can finish before the driver calls BeginGraph.
 	std::atomic<bool>* PrepareAdmission(std::size_t Slot) noexcept
 	{
 		Slots[Slot].bAdmitted.store(false, std::memory_order_release);
@@ -260,29 +260,29 @@ public:
 	}
 
 	/// Return the previous generation of this slot if it recorded GPU intervals.
-	[[nodiscard]] std::uint64_t BeginFrame(FTaskSystem& System, std::size_t Slot, const FRDGFrameDesc& FrameDesc,
-		FTaskHandle AdmissionHandle, std::uint64_t FrameNumber);
-	void EndFrame();
+	[[nodiscard]] std::uint64_t BeginGraph(FTaskSystem& System, std::size_t Slot, const FGraphDesc& GraphDesc,
+		FTaskHandle AdmissionHandle);
+	void EndGraph();
 	bool WaitForSlot() override;
-	std::size_t GetFrameSlot() const noexcept override { return ActiveSlot; }
+	std::size_t GetSlot() const noexcept override { return ActiveSlot; }
 
-	/// @brief Phase 2: compiles the declared DAG (dead-pass culling, intra-frame transient memory
+	/// @brief Phase 2: compiles the declared DAG (dead-pass culling, intra-graph transient memory
 	///        aliasing, barrier derivation, multi-queue batching) and dispatches parallel recording
 	///        tasks onto `System`. Returns `false` if compilation failed.
 	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
 		std::atomic<bool>* SubmitSucceededFlag, std::atomic<std::uint32_t>* PendingAsyncCounter,
 		FTaskHandle& OutSubmitTaskHandle);
 
-	/// @brief Releases any frame-owned state when a frame is aborted before compilation.
-	void DiscardOpenFrame();
+	/// @brief Releases any graph-owned state when a graph is aborted before compilation.
+	void DiscardGraph();
 	[[nodiscard]] bool IsInSetup() const noexcept { return bInSetup; }
 	[[nodiscard]] bool HasPresentation() const noexcept
 	{
 		return Active().DirectSwapchainTarget.IsValid() || Active().PresentSource.IsValid();
 	}
-	void RejectFrame() noexcept { Active().bBuildError = true; }
+	void RejectGraph() noexcept { Active().bBuildError = true; }
 
-	// ── IRDGBuilder ────────────────────────────────────────────────────────────────────────
+	// ── Graph recording ───────────────────────────────────────────────────────────────────
 
 	bool AddPass(std::string_view Name,
 		TUniqueFunction<FRDGExecuteFn(IRDGPassBuilder&)> SetupFn,
@@ -328,8 +328,8 @@ public:
 	static FRHITextureHandle ResolveTexture(const void* UserData, FRDGTextureHandle Handle) noexcept;
 	static FRHIBufferHandle  ResolveBuffer(const void* UserData, FRDGBufferHandle Handle) noexcept;
 
-	[[nodiscard]] std::uint64_t GetFrameGeneration() const noexcept { return LastGeneration; }
-	void CollectGpuTimings(std::size_t Slot, std::vector<FRDGPassGpuTiming>& OutTimings);
+	[[nodiscard]] std::uint64_t GetGraphId() const noexcept override { return LastGraphId; }
+	void CollectGpuTimings(std::size_t Slot, std::uint64_t Source, std::vector<FRDGPassGpuTiming>& OutTimings);
 
 private:
 	class FPassSetup final : public IRDGPassBuilder
@@ -362,7 +362,7 @@ private:
 
 	[[nodiscard]] static bool SameBufferDesc(const FRHIBufferDesc& Lhs, const FRHIBufferDesc& Rhs) noexcept;
 
-	void ReleaseSlotFrameAliasedResources(FRDGSlotState& State);
+	void ReleaseAliasedResources(FRDGSlotState& State);
 	void BuildDependenciesAndCull(FRDGSlotState& State, std::vector<std::uint32_t>& OutAlivePasses);
 	bool AllocateTransientResources(FRDGSlotState& State, std::span<const std::uint32_t> AlivePasses,
 		FRDGCompileStats& OutStats);
@@ -378,10 +378,9 @@ private:
 	FTaskHandle             PreviousOutput{};
 	const void*             NamedTargetUserData    = nullptr;
 	FRDGNamedTargetResolver NamedTargetResolver    = nullptr;
-	std::size_t             FrameSlotCount         = 0;
 	std::size_t             ActiveSlot             = 0;
 	// One sequence for every slot, retained across service Shutdown / Initialize.
-	std::uint64_t           LastGeneration         = 0;
+	std::uint64_t           LastGraphId            = 0;
 	std::size_t             TransientCreates       = 0;
 	std::size_t             TransientReuses        = 0;
 	std::size_t             TransientBufferCreates = 0;
@@ -398,7 +397,7 @@ private:
 	FRDGGraphInspectSnapshot LastGraphSnapshot{};
 	std::vector<FInspectAccess> LastInspectAccesses;
 
-	std::array<FRDGSlotState, KMaxRDGFrameSlots> Slots{};
+	std::array<FRDGSlotState, KMaxRDGSlots> Slots{};
 };
 
 } // namespace Maho::RDG
