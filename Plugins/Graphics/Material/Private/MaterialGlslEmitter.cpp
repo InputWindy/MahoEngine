@@ -20,27 +20,6 @@ namespace Maho::MaterialDetail
 namespace
 {
 
-[[nodiscard]] std::string SanitizeIdentifier(std::string_view Name)
-{
-	std::string Out;
-	Out.reserve(Name.size() + 1u);
-	for (const char Ch : Name)
-	{
-		const bool bAlpha = (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
-		const bool bDigit = (Ch >= '0' && Ch <= '9');
-		Out.push_back((bAlpha || bDigit || Ch == '_') ? Ch : '_');
-	}
-	if (Out.empty())
-	{
-		Out = "Unnamed";
-	}
-	if (Out.front() >= '0' && Out.front() <= '9')
-	{
-		Out.insert(Out.begin(), '_');
-	}
-	return Out;
-}
-
 [[nodiscard]] std::string BuildParamValueExpr(const FMaterialParamSlot& Slot)
 {
 	if (Slot.SpaceType == EMaterialParamSpaceType::CustomData)
@@ -275,7 +254,7 @@ void EmitParameterAbiGlsl(const FMaterialParamLayout& Layout,
 		{
 			continue;
 		}
-		const std::string Ident = SanitizeIdentifier(Slot.Name);
+		const std::string Ident = MaterialParameterIdentifier(Slot.Name);
 		const std::string Expr  = BuildParamValueExpr(Slot);
 		Out += "#define PARAM_FOR_" + Ident + "(instId) (" + Expr + ")\n";
 		Out += "#define PARAM_" + Ident + " PARAM_FOR_" + Ident + "(MAHO_INSTANCE_ID)\n";
@@ -317,7 +296,7 @@ void BuildMaterialEmitContext(
 	// 2. Static switch defines (supports both Bool 0/1 and Int/Enum tiers)
 	for (const auto& Sw : SortedStaticSwitches)
 	{
-		OutCtx.StaticSwitchDefinesGlsl += "#define STATIC_" + SanitizeIdentifier(Sw.first)
+		OutCtx.StaticSwitchDefinesGlsl += "#define STATIC_" + MaterialParameterIdentifier(Sw.first)
 			+ " " + std::to_string(Sw.second) + "\n";
 	}
 	if (!OutCtx.StaticSwitchDefinesGlsl.empty())

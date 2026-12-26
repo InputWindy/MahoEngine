@@ -28,7 +28,7 @@ std::size_t FMaterialShaderMapRegistry::RegisterOrFindJob(const FMaterialShaderK
 		return Found->second;
 	}
 
-	const std::size_t Index = JobList.size();
+	const std::size_t Index = NextJobIndex++;
 	FMaterialShaderJob Job{};
 	Job.Key               = Key;
 	Job.Identity          = Identity;
@@ -40,31 +40,42 @@ std::size_t FMaterialShaderMapRegistry::RegisterOrFindJob(const FMaterialShaderK
 	Job.StaticSwitches    = std::move(StaticSwitches);
 	Job.State             = EMaterialShaderJobState::Pending;
 
-	JobList.push_back(std::move(Job));
+	JobList.emplace(Index, std::move(Job));
 	JobIndexByIdentity.emplace(Identity, Index);
 	return Index;
 }
 
 FMaterialShaderJob* FMaterialShaderMapRegistry::FindJob(std::size_t JobIndex) noexcept
 {
-	return (JobIndex < JobList.size()) ? &JobList[JobIndex] : nullptr;
+	const auto It = JobList.find(JobIndex);
+	return It == JobList.end() ? nullptr : &It->second;
 }
 
 const FMaterialShaderJob* FMaterialShaderMapRegistry::FindJob(std::size_t JobIndex) const noexcept
 {
-	return (JobIndex < JobList.size()) ? &JobList[JobIndex] : nullptr;
+	const auto It = JobList.find(JobIndex);
+	return It == JobList.end() ? nullptr : &It->second;
 }
 
-std::size_t FMaterialShaderMapRegistry::FindJobIndexByIdentity(const FMaterialHash128& Identity) const noexcept
+void FMaterialShaderMapRegistry::Retain(std::size_t Index)
 {
-	const auto It = JobIndexByIdentity.find(Identity);
-	return (It != JobIndexByIdentity.end()) ? It->second : std::numeric_limits<std::size_t>::max();
+	++JobList.at(Index).Uses;
+}
+
+bool FMaterialShaderMapRegistry::Release(std::size_t Index, IRHI* Rhi, FRHIDeferredDestroyQueue& Deferred)
+{
+	auto It = JobList.find(Index);
+	if (It == JobList.end() || --It->second.Uses != 0) return false;
+	RetireJobPipelines(Index, Rhi, &Deferred);
+	JobIndexByIdentity.erase(It->second.Identity);
+	JobList.erase(It);
+	return true;
 }
 
 std::uint32_t FMaterialShaderMapRegistry::CountPendingOrCompiling() const noexcept
 {
 	std::uint32_t Count = 0;
-	for (const FMaterialShaderJob& Job : JobList)
+	for (const auto& [Index, Job] : JobList)
 	{
 		if (Job.State == EMaterialShaderJobState::Pending || Job.State == EMaterialShaderJobState::Compiling)
 		{
@@ -77,7 +88,7 @@ std::uint32_t FMaterialShaderMapRegistry::CountPendingOrCompiling() const noexce
 std::uint32_t FMaterialShaderMapRegistry::CountReady() const noexcept
 {
 	std::uint32_t Count = 0;
-	for (const FMaterialShaderJob& Job : JobList)
+	for (const auto& [Index, Job] : JobList)
 	{
 		if (Job.State == EMaterialShaderJobState::Ready)
 		{
@@ -136,7 +147,7 @@ void FMaterialShaderMapRegistry::StoreGraphicsPipeline(std::size_t JobIndex, std
 	{
 		if (Entry.SubKey == SubKey)
 		{
-			if (Entry.Handle != Handle) Deferred.EnqueuePipeline(Entry.Handle, 0, Rhi);
+			if (Entry.Handle != Handle) Deferred.EnqueuePipeline(Entry.Handle, Rhi.GetCurrentFrameEpoch(), Rhi);
 			Entry = { SubKey, Handle, bFallback };
 			return;
 		}

@@ -14,7 +14,7 @@
 #include "RDGBuilder.h"
 
 #include <Core/Diagnostics/Fatal.h>
-#include <Log/ILog.h>
+#include "RDGLog.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -194,8 +194,8 @@ bool FGraphRecording::FPassSetup::RejectAccess([[maybe_unused]] const char* Kind
 {
 	bError = true;
 	State.bBuildError = true;
-	MAHO_LOG_ERROR("RDG", "Pass '{}' has an invalid or conflicting {} declaration at index {}",
-		Pass.Name, Kind, Index);
+	MAHO_RDG_LOG(ELogLevel::Error, "Pass '" << Pass.Name << "' has an invalid or conflicting "
+		<< Kind << " declaration at index " << Index);
 	return false;
 }
 
@@ -478,7 +478,7 @@ FRDGTextureHandle FGraphRecording::ImportRenderTarget(std::string_view Name, ERH
 	auto& State = Data;
 	if (!State.bActive)
 	{
-		MAHO_LOG_ERROR("RDG", "ImportRenderTarget('{}') outside an open graph", Name);
+		MAHO_RDG_LOG(ELogLevel::Error, "ImportRenderTarget('" << Name << "') outside an open graph");
 		return {};
 	}
 
@@ -514,12 +514,12 @@ FRDGTextureHandle FGraphRecording::ImportExternalTexture(std::string_view Name,
 	auto& State = Data;
 	if (!State.bActive)
 	{
-		MAHO_LOG_ERROR("RDG", "ImportExternalTexture('{}') outside an open graph", Name);
+		MAHO_RDG_LOG(ELogLevel::Error, "ImportExternalTexture('" << Name << "') outside an open graph");
 		return {};
 	}
 	if (!Texture.IsValid())
 	{
-		MAHO_LOG_ERROR("RDG", "ImportExternalTexture('{}') got an invalid texture handle", Name);
+		MAHO_RDG_LOG(ELogLevel::Error, "ImportExternalTexture('" << Name << "') got an invalid texture handle");
 		return {};
 	}
 
@@ -557,16 +557,13 @@ FRDGTextureHandle FGraphRecording::ImportExternalTexture(std::string_view Name,
 	return FRDGTextureHandle{ Index, State.GraphId };
 }
 
-FRHIExtent2D FGraphRecording::GetTextureExtent(FRDGTextureHandle Handle) const noexcept
+std::optional<FRHITextureDesc> FGraphRecording::GetTextureDesc(FRDGTextureHandle Handle) const noexcept
 {
 	const FRDGTextureNode* Node = Active().ResolveTextureNode(Handle);
-	return (Node != nullptr) ? FRHIExtent2D{ Node->Desc.Width, Node->Desc.Height } : FRHIExtent2D{};
-}
-
-ERHIFormat FGraphRecording::GetTextureFormat(FRDGTextureHandle Handle) const noexcept
-{
-	const FRDGTextureNode* Node = Active().ResolveTextureNode(Handle);
-	return (Node != nullptr) ? Node->Desc.Format : ERHIFormat::Unknown;
+	if (!Node) return std::nullopt;
+	auto Desc = Node->Desc;
+	Desc.DebugName = {};
+	return Desc;
 }
 
 FRDGBufferHandle FGraphRecording::ImportExternalBuffer(std::string_view Name,
@@ -575,12 +572,12 @@ FRDGBufferHandle FGraphRecording::ImportExternalBuffer(std::string_view Name,
 	auto& State = Data;
 	if (!State.bActive)
 	{
-		MAHO_LOG_ERROR("RDG", "ImportExternalBuffer('{}') outside an open graph", Name);
+		MAHO_RDG_LOG(ELogLevel::Error, "ImportExternalBuffer('" << Name << "') outside an open graph");
 		return {};
 	}
 	if (!Buffer.IsValid())
 	{
-		MAHO_LOG_ERROR("RDG", "ImportExternalBuffer('{}') got an invalid buffer handle", Name);
+		MAHO_RDG_LOG(ELogLevel::Error, "ImportExternalBuffer('" << Name << "') got an invalid buffer handle");
 		return {};
 	}
 
@@ -640,12 +637,12 @@ FRDGTextureHandle FGraphRecording::CreateTransientTexture(const FRHITextureDesc&
 	auto& State = Data;
 	if (!State.bActive)
 	{
-		MAHO_LOG_ERROR("RDG", "CreateTransientTexture outside an open graph");
+		MAHO_RDG_LOG(ELogLevel::Error, "CreateTransientTexture outside an open graph");
 		return {};
 	}
 	if (Desc.Width == 0 || Desc.Height == 0)
 	{
-		MAHO_LOG_ERROR("RDG", "CreateTransientTexture rejected zero extent");
+		MAHO_RDG_LOG(ELogLevel::Error, "CreateTransientTexture rejected zero extent");
 		State.bBuildError = true;
 		return {};
 	}
@@ -668,13 +665,13 @@ FRDGBufferHandle FGraphRecording::CreateTransientBuffer(const FRHIBufferDesc& De
 	auto& State = Data;
 	if (!State.bActive)
 	{
-		MAHO_LOG_ERROR("RDG", "CreateTransientBuffer outside an open graph");
+		MAHO_RDG_LOG(ELogLevel::Error, "CreateTransientBuffer outside an open graph");
 		return {};
 	}
 	if (!Desc.SizeBytes || InitialData.size() > Desc.SizeBytes
 		|| (!InitialData.empty() && Desc.Memory != ERHIMemoryUsage::CpuToGpu))
 	{
-		MAHO_LOG_ERROR("RDG", "CreateTransientBuffer rejected buffer size or initial data");
+		MAHO_RDG_LOG(ELogLevel::Error, "CreateTransientBuffer rejected buffer size or initial data");
 		State.bBuildError = true;
 		return {};
 	}
@@ -736,7 +733,7 @@ bool FGraphRecording::AddPass(std::string_view Name,
 	auto& State = Data;
 	if (!State.bActive)
 	{
-		MAHO_LOG_ERROR("RDG", "AddPass('{}') outside an open graph", Name);
+		MAHO_RDG_LOG(ELogLevel::Error, "AddPass('" << Name << "') outside an open graph");
 		return false;
 	}
 
@@ -1919,9 +1916,11 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 				if (!Accepted)
 				{
 					if (StatePtr->DirectSwapchainTarget.IsValid()) { Rhi->ReleaseSwapchainTexture(Slot); }
-					MAHO_LOG_ERROR("RDG", "Graph {} failed (stage={}, pass={}, recordingError={}, slot={})",
-						StatePtr->GraphId, static_cast<unsigned>(Failure.Stage), Failure.PassIndex,
-						static_cast<unsigned>(Failure.RecordingError), Slot);
+					MAHO_RDG_LOG(ELogLevel::Error, "Graph " << StatePtr->GraphId << " failed (stage="
+						<< static_cast<unsigned>(Failure.Stage)
+						<< ", pass=" << Failure.PassIndex
+						<< ", recordingError=" << static_cast<unsigned>(Failure.RecordingError)
+						<< ", slot=" << Slot << ")");
 				}
 				} };
 		});
@@ -1948,7 +1947,7 @@ void FGraphCompiler::CollectGpuTimings(std::size_t Slot, std::uint64_t Source, s
 	const auto Count = RHI->ReadGpuIntervals(Slot, Intervals);
 	if (Count > Intervals.size())
 	{
-		MAHO_LOG_ERROR("RDG", "RHI returned {} intervals for {} slots", Count, Intervals.size());
+		MAHO_RDG_LOG(ELogLevel::Error, "RHI returned " << Count << " intervals for " << Intervals.size() << " slots");
 		return;
 	}
 	OutTimings.reserve(Count);
@@ -1971,7 +1970,7 @@ bool FGraphRecording::SetPresentSource(FRDGTextureHandle Handle) noexcept
 	}
 	if (Active().DirectSwapchainTarget.IsValid())
 	{
-		MAHO_LOG_ERROR("RDG", "SetPresentSource cannot be combined with ImportSwapchainTexture on the same graph");
+		MAHO_RDG_LOG(ELogLevel::Error, "SetPresentSource cannot be combined with ImportSwapchainTexture on the same graph");
 		return false;
 	}
 	if (Active().ResolveTextureNode(Handle) == nullptr)

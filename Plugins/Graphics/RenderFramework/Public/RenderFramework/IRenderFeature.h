@@ -51,6 +51,8 @@ struct FRenderFrameContext
     FRenderBlackboard*         Blackboard    = nullptr;
     const FResolvedRenderCaps* Caps          = nullptr;
     FRHIExtent2D               TargetExtent{};
+    /// Consistent slot allocation captured before feature declaration when material pumping is enabled.
+    FMaterialParameterSnapshot Parameters{};
     std::uint64_t              FrameNumber   = 0;
     /// @brief Optional opaque pointer carrying project-owned read-only frame extraction data
     ///        (e.g. a packet produced by a project's `IGameplayFeature` on `TGameplayFramework`).
@@ -64,6 +66,9 @@ struct FRenderFrameContext
     }
 };
 
+/// Callbacks run serially on the driver. Do not reenter the framework from a callback.
+/// Failed or throwing OnAttach must clean up its own partial state. OnRecord and OnResize
+/// may propagate exceptions. Recording closures must not depend on the feature after drain.
 /// @brief Sole pluggable extension contract for `TRenderFramework<Profile, TTraits>`.
 class IRenderFeature
 {
@@ -110,6 +115,10 @@ public:
     /// @brief Declare passes once per RenderFrame call. Use Builder.GetSlot() for render resources.
     ///        RequestAbort() reports cancellation. Never retain, move, abort or execute the builder.
     virtual void OnRecord(const FRenderFrameContext& Context) = 0;
+
+    /// Device drain failed during shutdown/rollback. Release CPU references only.
+    /// RHI retains GPU objects until device teardown. No further OnDetach follows.
+    virtual void OnDeviceFault() noexcept {}
 
     /// @brief Called during `Shutdown()` (or `DetachExternalFeature()`) in exact reverse attach order,
     ///        while `Material`, `RDG`, and `RHI` are still initialized and safe to clean up against.

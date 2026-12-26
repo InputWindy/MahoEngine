@@ -3,21 +3,21 @@
 /// @file
 /// @brief Declarative component-tree UI contract: `FUINode`, `FUIBuilder`, `FUIEvent`,
 ///        retained two-pass layout, geometric focus routing, dirty-marked property bindings,
-///        `IUIService`, and renderer-side `IUIFeatureService`.
-/// @note Zero third-party, zero platform SDK, zero GPU or window dependency. A UI is declared
-///       as a pure value tree (`std::vector<FUINode>`) and translated by an optional rendering
-///       backend implementing `IUIFeatureService` (left unimplemented until a graphics backend is
-///       selected). Usable headlessly across Windows, Linux, macOS, Android, and iOS.
+///        `IUIService`, and immutable drawing data.
+/// @note The public contract has no third-party, device or window dependency.
 #pragma once
 
 #include <Core/Module/ServiceRegistry.h>
 #include <UI/UIFontAtlas.h>
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -291,6 +291,7 @@ enum class EUIEventType : std::uint8_t
 	FloatChanged,
 	Vec3Changed,
 	ColorChanged,
+	TextChanged,
 	TextSubmitted,
 	Selected,
 	ViewportResized,
@@ -1110,6 +1111,11 @@ struct FFlatNode
 			}
 		}
 
+		if (!bHasChildren)
+		{
+			if (Node.Width > 0.0f && !Node.bFillAvailable) ContentWidth = Node.Width;
+			if (Node.Height > 0.0f && !Node.bFillAvailable) ContentHeight = Node.Height;
+		}
 		Record.DesiredWidth  = (std::max)(0.0f, ContentWidth + HPad);
 		Record.DesiredHeight = (std::max)(0.0f, ContentHeight + VPad);
 	}
@@ -1761,10 +1767,65 @@ struct FUIBindingStats
 // SERVICES
 // ════════════════════════════════════════════════════════════════════════════════════════════════════
 
+/// Logical client units. Dimensions are used until the Input service publishes a window.
+struct FUIUpdateOptions
+{
+	float Width = 1280, Height = 720;
+	float FontSize = 15;
+	std::string_view RenderScope = "Default";
+	EUIThemeType Theme = EUIThemeType::Default;
+};
+
+struct FUIInputCapture
+{
+	bool Mouse = false, Keyboard = false, Text = false;
+	bool InputOverflow = false, TextSessionFailed = false;
+	// Captured downs stay owned through the update containing the matching up.
+	std::bitset<256> Keys;
+	std::bitset<5> Buttons;
+	std::uint64_t LastInputFrame = 0;
+	std::uint64_t TextSession = 0;
+};
+
+struct FUIDrawVertex
+{
+	float X, Y, U, V;
+	std::uint32_t Color; // Straight alpha, R in the low byte.
+};
+
+struct FUIDrawAtlas
+{
+	std::uint64_t Revision = 0;
+	std::uint32_t Width = 0, Height = 0;
+	std::vector<std::byte> RGBA;
+};
+
+struct FUIDrawCommand
+{
+	std::uint32_t FirstIndex = 0, IndexCount = 0;
+	float Left = 0, Top = 0, Right = 0, Bottom = 0;
+	FUITextureHandle Image{}; // Valid for application textures, otherwise use AtlasIndex.
+	std::uint32_t AtlasIndex = 0;
+};
+
+/// Immutable CPU output, independent of the next update. Coordinates and clip boundaries
+/// are in client units, indices absolute. Revisions are unique within one service instance.
+struct FUIDrawPacket
+{
+	std::uint64_t Revision = 0;
+	float Width = 0, Height = 0;
+	std::uint32_t Views = 0, Widgets = 0;
+	std::vector<FUIDrawVertex> Vertices;
+	std::vector<std::uint32_t> Indices;
+	std::vector<FUIDrawCommand> Commands;
+	std::vector<std::shared_ptr<const FUIDrawAtlas>> Atlases;
+};
+
 /// @brief Thread-safe declarative UI registry (implemented by the `UI` logical module).
 ///
 /// Threading & lifecycle contract:
-/// - All methods are thread-safe (exclusive lock for mutations, shared lock for snapshots/queries).
+/// - Update and font setup run on the startup thread. Other operations are synchronized.
+/// - Allocation failures may propagate unless noexcept. No callbacks may reenter Update.
 /// - Acquire through `GetUIService(services)` and hold the `TServiceLease<IUIService>` for the entire
 ///   access period.
 /// - After `RequestStop`, new mutating calls are rejected (return `false` / `0` / no-op), while
@@ -1775,6 +1836,15 @@ protected:
 	virtual ~IUIService() = default;
 
 public:
+	// Drive once per logical UI tick, after publishing Input, independent of graph count.
+	// Update consumes each ordered input batch once. With no Input it runs headlessly.
+	// Keep the service lease alive until all packet and atlas references (including weak ones) are released.
+	[[nodiscard]] virtual bool Update(float DeltaSeconds, const FUIUpdateOptions& Options = {}) = 0;
+	[[nodiscard]] virtual std::shared_ptr<const FUIDrawPacket> GetDrawPacket() const = 0;
+	[[nodiscard]] virtual FUIInputCapture GetInputCapture() const = 0;
+	// Optional trusted TrueType data (copied). Configure once before the first Update.
+	[[nodiscard]] virtual bool SetFontData(std::span<const std::byte> Data) = 0;
+
 	virtual bool RegisterView(const FUIViewDesc& Desc)                                = 0;
 	virtual bool UnregisterView(std::string_view ViewId)                              = 0;
 	virtual bool SetViewVisible(std::string_view ViewId, bool bVisible)               = 0;
@@ -1819,46 +1889,11 @@ public:
 	[[nodiscard]] virtual std::vector<FUIFontFaceDesc> GetFontFallbackFaces() const   = 0;
 };
 
-/// @brief Renderer-side UI backend control contract (optional; left unimplemented until a
-///        rendering backend plugin is installed).
-class IUIFeatureService
-{
-protected:
-	virtual ~IUIFeatureService() = default;
-
-public:
-	virtual void SetRenderScope(std::string_view Scope)                                = 0;
-	[[nodiscard]] virtual std::string GetRenderScope() const                           = 0;
-
-	virtual void SetTheme(EUIThemeType Type)                                           = 0;
-	[[nodiscard]] virtual EUIThemeType GetTheme() const noexcept                       = 0;
-
-	[[nodiscard]] virtual bool WantCaptureMouse() const noexcept                       = 0;
-	[[nodiscard]] virtual bool WantCaptureKeyboard() const noexcept                    = 0;
-
-	virtual void SetFontRasterType(EUIFontRasterType Type)                             = 0;
-	[[nodiscard]] virtual EUIFontRasterType GetFontRasterType() const noexcept         = 0;
-
-	virtual bool SetFontFallbackFaces(const std::vector<FUIFontFaceDesc>& Faces)       = 0;
-	[[nodiscard]] virtual std::vector<FUIFontFaceDesc> GetFontFallbackFaces() const    = 0;
-
-	[[nodiscard]] virtual bool GetFontAtlasMetrics(FUIFontAtlasMetrics& OutMetrics) const = 0;
-	[[nodiscard]] virtual float MeasureTextWidth(std::string_view Utf8,
-		float FontPixelSize) const                                                     = 0;
-};
-
 /// @brief Acquires a scoped lease to `IUIService` (empty when `UI` is not installed or stopping).
 [[nodiscard]] inline TServiceLease<IUIService> GetUIService(
 	const FServiceRegistry& Services = GetServiceRegistry())
 {
 	return Services.Acquire<IUIService>();
-}
-
-/// @brief Acquires a scoped lease to `IUIFeatureService` (empty when no UI rendering backend is installed).
-[[nodiscard]] inline TServiceLease<IUIFeatureService> GetUIFeatureService(
-	const FServiceRegistry& Services = GetServiceRegistry())
-{
-	return Services.Acquire<IUIFeatureService>();
 }
 
 } // namespace Maho

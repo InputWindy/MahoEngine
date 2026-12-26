@@ -19,6 +19,14 @@
 #	pragma warning(pop)
 #endif
 
+// Vulkan pulls Xlib into the private backend. Keep its generic macros from
+// replacing IRHI enumerators and the queue-status locals below.
+#if defined(VK_USE_PLATFORM_XLIB_KHR)
+#	undef None
+#	undef Always
+#	undef Status
+#endif
+
 #include <RHI/IRHI.h>
 
 #include <algorithm>
@@ -755,6 +763,16 @@ struct FVulkanDynamicFunctions
 	return Out;
 }
 
+// A descriptor can outlive a rendering scope or even a command list. Pick the
+// layout from immutable image usage, never from the list currently recording.
+// Depth attachments can use the same read-only layout for both kinds of read,
+// with distinct synchronization scopes. Sample-only depth images cannot.
+[[nodiscard]] constexpr VkImageLayout SampledLayout(ERHITextureUsage Usage) noexcept
+{
+	return HasFlag(Usage, ERHITextureUsage::DepthStencilAttachment)
+		? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
 /// @brief Records one image layout transition with Vulkan 1.3 Synchronization2.
 ///
 /// @param BaseMipLevel / LevelCount The subresource the barrier covers. They default to "every mip"
@@ -766,15 +784,17 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS,
 	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS,
 	bool bComputeOnlyQueue = false, const FVulkanDynamicFunctions* DynFns = nullptr,
-	VkPipelineStageFlags2 AcquireStage = 0)
+	VkPipelineStageFlags2 AcquireStage = 0, ERHITextureUsage Usage = ERHITextureUsage::None)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE)
 	{
 		return false;
 	}
 
-	const auto Source      = ScopeForQueue(MapTextureState(OldState), bComputeOnlyQueue);
-	const auto Destination = ScopeForQueue(MapTextureState(NewState), bComputeOnlyQueue);
+	auto Source      = ScopeForQueue(MapTextureState(OldState), bComputeOnlyQueue);
+	auto Destination = ScopeForQueue(MapTextureState(NewState), bComputeOnlyQueue);
+	if (OldState == ERHITextureState::ShaderRead) Source.Layout = SampledLayout(Usage);
+	if (NewState == ERHITextureState::ShaderRead) Destination.Layout = SampledLayout(Usage);
 	// Chain the initial layout transition to the WSI semaphore wait. A
 	// TOP_OF_PIPE source alone would not intersect a later, narrow wait.
 	const VkPipelineStageFlags2 SrcStage2 = Source.Stage2 | AcquireStage;

@@ -36,7 +36,23 @@ namespace Maho
 
 /// Ready also covers a clean slot or a CPU-only service. SlotBusy can be retried after
 /// render slot admission. Failed preserves pending uploads for the next attempt.
-enum class EMaterialFlushResult : std::uint8_t { Ready, SlotBusy, Failed };
+enum class EMaterialFlushResult : std::uint8_t { Ready, SlotBusy, Failed, StaleSnapshot };
+
+/// One physical allocation and the matching offsets. Revision changes on resize or restart.
+struct FMaterialParameterSnapshot
+{
+	FMaterialGlobalConstants Constants{};
+	FRHIBufferHandle         Buffer{};
+	std::uint64_t            Revision = 0;
+};
+
+/// Service calls are internally synchronized. Serialize Initialize/Shutdown, pumping and GPU
+/// resource use on the renderer's driving thread, after CPU recording using old handles ends.
+/// The owner must keep the RHI device alive through Shutdown. Other threads may edit instances,
+/// query, analyze or CompileCheck under a lease. Serialize edits with recording if their values
+/// must be visible to one frame. Stop rejects new work even through existing leases. Synchronous
+/// cleanup runs only after all leases return. Allocation failures may propagate from non-noexcept
+/// calls. Template callbacks must be deterministic, non-reentrant and must not throw.
 
 class IMaterialService
 {
@@ -46,8 +62,9 @@ protected:
 public:
 	// ── 1. Lifecycle (GPU optional) ────────────────────────────────────────────────────────
 
-	/// @brief Initializes the material service. Always succeeds even without `IRHI` / `IVirtualFileSystem`
-	///        (CPU-only mode with `IsGpuReady() == false` and in-memory DDC).
+	/// @brief Initializes the service. Supports operation without IRHI / IVirtualFileSystem
+	///        (CPU-only mode and in-memory DDC). Requested async servers must start successfully.
+	///        A standalone host without Runtime/Async must disable both async options explicitly.
 	[[nodiscard]] virtual bool Initialize(const FMaterialServiceConfig& Config = {}) = 0;
 	virtual void               Shutdown() = 0;
 	[[nodiscard]] virtual bool IsInitialized() const noexcept = 0;
@@ -56,7 +73,11 @@ public:
 	// ── 2. Three-axis template registration (pipeline extensibility) ───────────────────────
 
 	/// @brief Registers a shader-side vertex factory. Caller retains ownership and must unregister
-	///        before destroying the object (or before module unload).
+	///        before destroying the object (or before module unload). Applies to all three axes.
+	///        Registration freezes the name, code hash and implementation until unregister.
+	///        Unregister returns false on contention (retry after active calls finish). Success
+	///        fences all internal uses, including CompileCheck. External users of Find* pointers
+	///        must independently serialize their use with unregister, shutdown and module unload.
 	virtual bool RegisterVertexFactory(const IMaterialVertexFactory* Factory) = 0;
 	virtual bool UnregisterVertexFactory(std::string_view Name) = 0;
 	[[nodiscard]] virtual const IMaterialVertexFactory* FindVertexFactory(
@@ -91,6 +112,9 @@ public:
 
 	// ── 4. L2 Material Instances & L3 CustomData (0 recompiles on value edits) ─────────────
 
+	/// Handles expire on destruction or service restart. An empty ParentInstance in UpdateInstance
+	/// detaches from the parent while keeping the same master. Destroy detaches immediate children
+	/// and recomputes their subtrees. Reparenting across masters or beyond the depth limit fails.
 	virtual FMaterialInstanceHandle CreateInstance(const FMaterialInstanceAsset& InstanceDesc) = 0;
 	virtual bool UpdateInstance(FMaterialInstanceHandle Handle,
 		const FMaterialInstanceAsset& InstanceDesc) = 0;
@@ -156,7 +180,16 @@ public:
 
 	/// @brief Uploads coalesced dirty byte ranges of the unified `MaterialParamSSBO` for `FrameSlot`.
 	/// Caller must finish prior CPU recording for this slot before attempting upload.
-	[[nodiscard]] virtual EMaterialFlushResult TryFlushDirtyParameters(std::size_t FrameSlot) = 0;
+	/// Pass the captured snapshot revision to reject an intervening resize/restart. StaleSnapshot
+	/// preserves dirty ranges. Discard that recording and capture fresh constants and buffer.
+	/// Zero is for callers that serialize the entire capture/upload/record sequence with edits.
+	[[nodiscard]] virtual EMaterialFlushResult TryFlushDirtyParameters(std::size_t FrameSlot,
+		std::uint64_t ExpectedRevision = 0) = 0;
+
+	/// Captures matching GPU buffer and global constants under one lock. Invalid slot, CPU-only
+	/// and stopped services return an empty snapshot. Do not use a snapshot after a stale flush.
+	[[nodiscard]] virtual FMaterialParameterSnapshot GetParameterSnapshot(
+		std::size_t FrameSlot) const noexcept = 0;
 
 	/// @brief Returns the graphics PSO for `(Instance, VFName, PassName, TargetDesc)`.
 	///        While compiling for the first time, returns a valid fallback PSO; during hot-reload,
@@ -179,7 +212,8 @@ public:
 	[[nodiscard]] virtual bool IsPermutationReady(FMaterialInstanceHandle Instance,
 		std::string_view VertexFactoryName, std::string_view PassName) const = 0;
 
-	/// @brief Unified `MaterialParamSSBO` for `FrameSlot` (invalid handle in CPU-only mode).
+	/// @brief Legacy buffer/constant getters are valid only until the next resize or Shutdown.
+	///        Prefer GetParameterSnapshot for deferred recording and concurrent edits.
 	[[nodiscard]] virtual FRHIBufferHandle GetMaterialParamSSBO(std::size_t FrameSlot) const noexcept = 0;
 
 	/// @brief Current SSBO word offsets & capacities for embedding into frame UBO / push constants.
@@ -257,7 +291,8 @@ public:
 
 	/// @brief Enables/disables asynchronous RHI PSO creation for unrecorded runtime misses.
 	///        When enabled, `GetOrFallback*Pipeline` dispatches `RHI->Create*Pipeline` on the async
-	///        server while returning the fallback / previous PSO until ready.
+	///        server while returning the fallback / previous PSO until ready. Check
+	///        IsAsyncPsoCreationEnabled after enabling. Failure leaves it false.
 	virtual void SetAsyncPsoCreationEnabled(bool bEnabled) = 0;
 	[[nodiscard]] virtual bool IsAsyncPsoCreationEnabled() const noexcept = 0;
 

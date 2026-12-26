@@ -128,12 +128,11 @@ public:
             {
                 if (It->bAttached)
                 {
-                    if (RhiLease && RhiLease->IsInitialized())
-                    {
-                        if (RdgLease && !RdgLease->WaitForSubmissions()) { bAsyncFailure = true; }
-                        if (!RhiLease->WaitIdle()) { bAsyncFailure = true; return false; }
-                    }
+                    if (!RhiLease || !RhiLease->IsInitialized() || HasDeviceFailure()) return false;
+                    if (!WaitForSubmissions() || !DrainDevice()) return false;
                     const FRenderContext Ctx = BuildContext();
+                    Blackboard.Clear();
+                    std::erase(Attached, Feature);
                     It->Feature->OnDetach(Ctx);
                 }
                 Features.erase(It);
@@ -162,6 +161,7 @@ public:
     ///        `DeviceProfile.DisabledOptionalFeatures` and is hardware-compatible).
     bool SetFeatureEnabled(std::string_view FeatureName, bool bEnabled)
     {
+        if (bInitialized && HasDeviceFailure()) return false;
         for (FFeatureEntry& Entry : Features)
         {
             if (Entry.Feature == nullptr || Entry.Feature->GetName() != FeatureName) { continue; }
@@ -171,9 +171,9 @@ public:
                 LastError += FeatureName;
                 return false;
             }
+            if (!bInitialized) Entry.bRequestedEnabled = bEnabled;
             if (Entry.bEnabled == bEnabled) { return true; }
 
-            Entry.bEnabled = bEnabled;
             if (bInitialized && bEnabled && !Entry.bAttached)
             {
                 if (!Entry.Feature->IsCompatible(ResolvedCaps))
@@ -184,15 +184,15 @@ public:
                 }
                 Entry.bCompatible = true;
                 const FRenderContext Ctx = BuildContext();
-                if (!Entry.Feature->OnAttach(Ctx))
+                if (!Attach(Entry, Ctx))
                 {
                     Entry.bEnabled = false;
                     LastError = "IRenderFeature::OnAttach failed during lazy enable: ";
                     LastError += FeatureName;
                     return false;
                 }
-                Entry.bAttached = true;
             }
+            Entry.bEnabled = bEnabled;
             return true;
         }
         return false;
@@ -222,7 +222,12 @@ public:
             return false;
         }
         LastError.clear();
-        bAsyncFailure = false;
+        bAsyncFailure = bDeviceFailure = false;
+        for (auto& Entry : Features)
+        {
+            Entry.bEnabled = Entry.bRequestedEnabled;
+            Entry.bCompatible = true;
+        }
         LastCompileStats = {};
         LastGpuTimings.clear();
         DebugName              = std::move(InDesc.DebugName);
@@ -231,6 +236,17 @@ public:
         bOwnsRDGLifetime       = false;
         bOwnsMaterialLifetime  = false;
 
+        try { return Startup(Pool, std::move(InDesc), Services); }
+        catch (...)
+        {
+            RollbackInitialize();
+            throw;
+        }
+    }
+
+private:
+    bool Startup(const FWorkerPool& Pool, FRenderFrameworkDesc&& InDesc, const FServiceRegistry& Services)
+    {
         // 1. Optional runtime ShaderCompiler lease (compile-time pruned when bUseShaderCompiler == false).
         if constexpr (FTraits::bUseShaderCompiler)
         {
@@ -288,6 +304,11 @@ public:
         if (RhiLease->IsInitialized() && !InDesc.bBorrowInitializedRHI)
         {
             LastError = "An initialized RHI must be borrowed explicitly";
+            TeardownServices();
+            return false;
+        }
+        if (RhiLease->IsInitialized() && HasDeviceFailure())
+        {
             TeardownServices();
             return false;
         }
@@ -406,20 +427,20 @@ public:
                 Entry.bAttached = false;
                 continue;
             }
-            if (!Entry.Feature->OnAttach(Ctx))
+            if (!Attach(Entry, Ctx))
             {
                 LastError = "IRenderFeature::OnAttach failed: ";
                 LastError += Entry.Feature->GetName();
                 RollbackInitialize();
                 return false;
             }
-            Entry.bAttached = true;
         }
 
         bInitialized = true;
         return true;
     }
 
+public:
     /// @brief Driver-thread checkpoint for all CPU recording and submission jobs since
     ///        the last checkpoint, including retired slots. Does not wait for GPU idle
     ///        or unrelated gameplay work. RenderFrame() reports scheduling only.
@@ -427,6 +448,7 @@ public:
     {
         if (!bInitialized || !RdgLease) { return false; }
         bAsyncFailure = !RdgLease->WaitForSubmissions();
+        (void)HasDeviceFailure();
         return !bAsyncFailure;
     }
 
@@ -434,24 +456,8 @@ public:
     ///        -> shutdown RDG -> shutdown RHI -> release all `TServiceLease`s.
     void Shutdown() noexcept
     {
-        if (RdgLease && !RdgLease->WaitForSubmissions()) { bAsyncFailure = true; }
-        if (RhiLease && RhiLease->IsInitialized())
-        {
-            if (!RhiLease->WaitIdle()) { bAsyncFailure = true; }
-        }
-
-        // 1. Detach all attached features in exact reverse order while Material / RDG / RHI are still live.
-        const FRenderContext Ctx = BuildContext();
-        for (auto It = Features.rbegin(); It != Features.rend(); ++It)
-        {
-            if (It->bAttached && It->Feature != nullptr)
-            {
-                It->Feature->OnDetach(Ctx);
-                It->bAttached = false;
-            }
-        }
+        ReleaseFeatures();
         Features.clear();
-        Blackboard.Clear();
 
         // 2. Tear down graphics services in exact reverse dependency order.
         TeardownServices();
@@ -463,9 +469,9 @@ public:
     /// @brief Explicitly notifies resize (updates swapchain if windowed and triggers `OnResize` on active features).
     bool NotifyResize(FRHIExtent2D NewExtent)
     {
-        if (!bInitialized) { return false; }
+        if (!bInitialized || HasDeviceFailure()) return false;
         if (NewExtent == CurrentExtent) { return true; }
-        if (!WaitForSubmissions() || !RhiLease->WaitIdle()) { bAsyncFailure = true; return false; }
+        if (!WaitForSubmissions() || !DrainDevice()) return false;
 
         if constexpr (FTraits::bUseWindowSurface)
         {
@@ -479,8 +485,8 @@ public:
             }
         }
 
-        CurrentExtent = NewExtent;
         DispatchResize(NewExtent);
+        CurrentExtent = NewExtent;
         return true;
     }
 
@@ -499,6 +505,7 @@ public:
             LastError = "TRenderFramework::RenderFrame called while uninitialized";
             return {};
         }
+        if (HasDeviceFailure()) return {};
         if (Tasks.Frame() == 0)
         {
             LastError = "RenderFrame requires an advanced task frame";
@@ -524,9 +531,9 @@ public:
 
         if (EffectiveExtent != CurrentExtent && EffectiveExtent.Width > 0u && EffectiveExtent.Height > 0u)
         {
-            if (!WaitForSubmissions() || !RhiLease->WaitIdle()) { bAsyncFailure = true; return {}; }
-            CurrentExtent = EffectiveExtent;
+            if (!WaitForSubmissions() || !DrainDevice()) return {};
             DispatchResize(EffectiveExtent);
+            CurrentExtent = EffectiveExtent;
         }
 
         // 2. Declaration selects a logical slot. Earlier recordings may still be using its resources.
@@ -556,6 +563,11 @@ public:
         FrameCtx.FrameNumber   = Tasks.Frame();
         FrameCtx.UserFrameData = Params.UserFrameData;
         FrameCtx.bRequestAbort = &bAbortRequested;
+        if constexpr (FTraits::bUseMaterial)
+        {
+            if (auto* Material = GetMaterial(); Material && Params.bPumpMaterial)
+                FrameCtx.Parameters = Material->GetParameterSnapshot(Graph.GetSlot());
+        }
 
         if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)
         {
@@ -610,9 +622,10 @@ public:
             const auto Slot = Graph.GetSlot();
             if (auto* Material = GetMaterial(); Params.bPumpMaterial && Material && Material->HasDirtyParameters(Slot))
             {
-                if (!Graph.OnSlotReady([Material, Slot]
+                const auto Revision = FrameCtx.Parameters.Revision;
+                if (!Graph.OnSlotReady([Material, Slot, Revision]
                     {
-                        return Material->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready;
+                        return Material->TryFlushDirtyParameters(Slot, Revision) == EMaterialFlushResult::Ready;
                     }))
                 {
                     LastError = "Failed to schedule material uploads";
@@ -681,7 +694,8 @@ public:
     [[nodiscard]] const FRenderBlackboard&              GetBlackboard() const noexcept { return Blackboard; }
     [[nodiscard]] std::string_view GetLastError() const noexcept
     {
-        if (bAsyncFailure) { return "RDG submission or GPU synchronization failed"; }
+        if (bDeviceFailure) return "GPU device fault or idle wait failed";
+        if (bAsyncFailure) return "RDG submission failed";
         return LastError;
     }
     [[nodiscard]] std::string_view                      GetDebugName() const noexcept { return DebugName; }
@@ -701,10 +715,23 @@ private:
         bool                            bCompatible     = true;
         bool                            bEnabled        = true;
         bool                            bAttached       = false;
+        bool                            bRequestedEnabled = true;
     };
+
+    bool Attach(FFeatureEntry& Entry, const FRenderContext& Ctx)
+    {
+        // Reserve first so a successful callback can never lose its matching cleanup.
+        if (Attached.size() == Attached.capacity()) Attached.reserve(2 * Attached.size() + 1);
+        if (!Entry.Feature->OnAttach(Ctx)) return false;
+        Attached.push_back(Entry.Feature);
+        Entry.bAttached = true;
+        return true;
+    }
 
     bool AttachFeatureInternal(IRenderFeature* Raw, std::unique_ptr<IRenderFeature> Owned)
     {
+        if (bInitialized && HasDeviceFailure()) return false;
+        if (Features.size() == Features.capacity()) Features.reserve(2 * Features.size() + 1);
         FFeatureEntry Entry{};
         Entry.Feature         = Raw;
         Entry.Owned           = std::move(Owned);
@@ -725,8 +752,7 @@ private:
                     LastError += Entry.Feature->GetName();
                     return false;
                 }
-                Features.push_back(std::move(Entry));
-                SortFeatures();
+                InsertSorted(std::move(Entry));
                 return true;
             }
 
@@ -734,29 +760,34 @@ private:
             {
                 Entry.bEnabled  = false;
                 Entry.bAttached = false;
-                Features.push_back(std::move(Entry));
-                SortFeatures();
+                InsertSorted(std::move(Entry));
                 return true;
             }
 
             const FRenderContext Ctx = BuildContext();
-            if (!Entry.Feature->OnAttach(Ctx))
+            if (!Attach(Entry, Ctx))
             {
                 LastError = "IRenderFeature::OnAttach failed: ";
                 LastError += Entry.Feature->GetName();
                 return false;
             }
-            Entry.bAttached = true;
         }
 
-        Features.push_back(std::move(Entry));
-        SortFeatures();
+        if (bInitialized) InsertSorted(std::move(Entry));
+        else Features.push_back(std::move(Entry));
         return true;
+    }
+
+    void InsertSorted(FFeatureEntry&& Entry)
+    {
+        const auto Position = std::upper_bound(Features.begin(), Features.end(), Entry.Feature->GetOrder(),
+            [](std::int32_t Order, const FFeatureEntry& E) { return Order < E.Feature->GetOrder(); });
+        Features.insert(Position, std::move(Entry));
     }
 
     void SortFeatures() noexcept
     {
-        std::stable_sort(Features.begin(), Features.end(),
+        std::sort(Features.begin(), Features.end(),
             [](const FFeatureEntry& A, const FFeatureEntry& B) noexcept
             {
                 const std::int32_t OrderA = (A.Feature != nullptr) ? A.Feature->GetOrder() : 0;
@@ -768,7 +799,8 @@ private:
 
     void DispatchResize(FRHIExtent2D NewExtent)
     {
-        const FRenderContext Ctx = BuildContext();
+        FRenderContext Ctx = BuildContext();
+        Ctx.CurrentExtent = NewExtent;
         for (const FFeatureEntry& Entry : Features)
         {
             if (Entry.bAttached && Entry.Feature != nullptr)
@@ -778,23 +810,46 @@ private:
         }
     }
 
-    /// @brief Rolls back partial `Initialize()` state while preserving `LastError` for diagnostics.
+    bool HasDeviceFailure() noexcept
+    {
+        if (RhiLease && RhiLease->GetDeviceFault() != ERHIDeviceFault::None) bDeviceFailure = true;
+        return bDeviceFailure;
+    }
+
+    bool DrainDevice() noexcept
+    {
+        if (HasDeviceFailure()) return false;
+        try
+        {
+            if (RhiLease->WaitIdle()) return true;
+        }
+        catch (...) {}
+        bDeviceFailure = true;
+        return false;
+    }
+
+    // Traversal order and lifetime order are independent, including lazy/dynamic attaches.
+    void ReleaseFeatures() noexcept
+    {
+        if (bOwnsRDGLifetime)
+        {
+            if (!RdgLease->WaitForSubmissions()) bAsyncFailure = true;
+        }
+        const bool Safe = Attached.empty() || (RhiLease && RhiLease->IsInitialized() && DrainDevice());
+        Blackboard.Clear();
+        const auto Ctx = BuildContext();
+        for (auto It = Attached.rbegin(); It != Attached.rend(); ++It)
+        {
+            if (Safe) (*It)->OnDetach(Ctx);
+            else (*It)->OnDeviceFault();
+        }
+        Attached.clear();
+        for (auto& Entry : Features) Entry.bAttached = false;
+    }
+
     void RollbackInitialize() noexcept
     {
-        if (RhiLease && RhiLease->IsInitialized())
-        {
-            if (!RhiLease->WaitIdle()) { bAsyncFailure = true; }
-        }
-        const FRenderContext Ctx = BuildContext();
-        for (auto It = Features.rbegin(); It != Features.rend(); ++It)
-        {
-            if (It->bAttached && It->Feature != nullptr)
-            {
-                It->Feature->OnDetach(Ctx);
-                It->bAttached = false;
-            }
-        }
-        Blackboard.Clear();
+        ReleaseFeatures();
         TeardownServices();
         bInitialized = false;
     }
@@ -856,6 +911,8 @@ private:
     FRenderBlackboard            Blackboard;
     std::string                  LastError;
     bool                         bAsyncFailure = false;
+    bool                         bDeviceFailure = false;
+    std::vector<IRenderFeature*> Attached;
 
     // Leases held in strict dependency order; released in reverse order inside TeardownServices().
     TServiceLease<IShaderCompiler>  ShaderCompilerLease;

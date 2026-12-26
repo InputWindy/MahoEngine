@@ -304,6 +304,9 @@ private:
 	bool                  bRendering        = false;
 	bool                  bComputeOnlyQueue = false;
 
+	FAttachmentSignature ActiveAttachments{};
+	VkImage ActiveDepth = VK_NULL_HANDLE;
+	bool bReadOnlyDepth = false;
 	FVulkanPipeline BoundPipeline{};
 	bool            bHasBoundPipeline = false;
 	/// @brief The bind point `BoundPipeline` was bound with (`GRAPHICS` until a dispatch binds one).

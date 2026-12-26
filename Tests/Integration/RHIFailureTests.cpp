@@ -33,6 +33,47 @@ class FRHIFailureTests final : public FEngineBase
         FRHIInitDesc Bad{};
         Bad.ParallelWorkerSlots = 4097;
         CHECK_GPU(!Device->Initialize(std::move(Bad)));
+        if (Point == "TextureException")
+        {
+            CHECK_GPU(Device->Initialize({}));
+            FRHITextureDesc Desc{16, 16, 3, ERHIFormat::D24_UNorm_S8_UInt,
+                ERHITextureUsage::DepthStencilAttachment | ERHITextureUsage::Sampled};
+            CHECK_GPU(!Device->CreateTexture(Desc).IsValid());
+            FRHIResourceInspectStats Stats{};
+            Device->GetResourceInspectStats(Stats);
+            CHECK_GPU(!Stats.LiveTextureCount && !Stats.TextureCreates && !Stats.TextureDestroys);
+            const auto Retry = Device->CreateTexture(Desc);
+            CHECK_GPU(Retry.IsValid());
+            Device->DestroyTexture(Retry);
+            CHECK_GPU(Device->WaitIdle());
+            Device->ShutdownDevice();
+            CHECK_GPU(!Device->IsInitialized() && !Device->GetValidationErrorCount());
+            return 0;
+        }
+        if (Point == "InitResources" || Point == "InitException")
+        {
+            CHECK_GPU(!Device->Initialize({}));
+            CHECK_GPU(!Device->IsInitialized() && Device->IsHeadless() && !Device->HasPresentationSurface());
+            CHECK_GPU(!Device->GetFramesInFlight() && !Device->GetParallelWorkerSlots() && !Device->IsSlotComplete(0));
+            CHECK_GPU(Device->GetValidationErrorCount() == 0);
+            CHECK_GPU(Device->Initialize({}) && Device->BeginFrameSlot(0));
+            CHECK_GPU(Device->SubmitBatches(0, {}) && Device->WaitIdle());
+            // Exercise device teardown with live objects and a retired heap.
+            const FRHIBufferDesc Desc{256, ERHIBufferUsage::TransferSrc, ERHIMemoryUsage::GpuOnly};
+            CHECK_GPU(Device->CreateBuffer(Desc).IsValid());
+            CHECK_GPU(Device->CreateTexture({16, 16, 4}).IsValid());
+            const auto Req = Device->GetBufferMemoryRequirements(Desc);
+            if (Req.SizeBytes && Req.HeapClass != ERHIHeapClass::Standalone)
+            {
+                const auto Heap = Device->CreateAliasingHeap(Req);
+                CHECK_GPU(Heap.IsValid() && Device->CreateAliasedBuffer(Heap, 0, Desc).IsValid());
+                Device->DestroyAliasingHeap(Heap);
+            }
+            Device->ShutdownDevice();
+            CHECK_GPU(!Device->IsInitialized() && !Device->GetValidationErrorCount());
+            CHECK_GPU(!Device->GetFramesInFlight() && !Device->GetParallelWorkerSlots() && !Device->IsSlotComplete(0));
+            return 0;
+        }
         if (Point == "UploadBuffer")
         {
             FRHIInitDesc Init{};

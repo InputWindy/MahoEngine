@@ -45,6 +45,7 @@ struct FAnalysisOutput
 	const std::vector<std::pair<std::string, std::int32_t>>& SortedSwitches);
 
 /// @brief Hash of compile-time environment (compiler version, coordinate convention, and shader capability bitmask).
-[[nodiscard]] FMaterialHash128 ComputeEnvironmentHash(std::uint32_t ShaderCapabilityMask);
+[[nodiscard]] FMaterialHash128 ComputeEnvironmentHash(std::uint32_t ShaderCapabilityMask,
+	std::string_view CompilerIdentity);
 
 } // namespace Maho::MaterialDetail

@@ -1,1221 +1,603 @@
 // Copyright (c) 2026 Maho Engine contributors.
-/// @file
-/// @brief `MahoUIRenderFeature` default Graphics UI rendering plugin.
-///
-/// Implements both `IUIFeatureService` and `IUIRenderFeatureProvider`, exposing a reusable
-/// `IRenderFeature` that plugs directly into `TRenderFramework<Profile, TTraits>`:
-///   - Reads visible UI view snapshots from `IUIService` for the configured `RenderScope`.
-///   - Evaluates retained two-pass layout (`IUIService::ComputeViewLayout` / `CopyViewLayout`).
-///   - Performs pointer hit-testing and pushes `Clicked` / `BoolChanged` / `Selected` events back
-///     into `IUIService` (`WantCaptureMouse()` reports true when the pointer hovers any view).
-///   - Uploads the CPU-baked MSDF font atlas (`FUIFontAtlas`) to an `RGBA8_UNorm` RHI texture and
-///     draws batched 2D UI quads (solid panels, buttons, progress bars, separators, MSDF text
-///     glyphs, and custom `Image` textures) in one RDG graphics pass onto the blackboard target
-///     (`"SceneColor"`) or directly onto the swapchain.
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
-#include <RDG/IRDG.h>
-#include <RHI/IRHI.h>
-#include <ShaderCompiler/IShaderCompiler.h>
-#include <UI/IUI.h>
 #include <UIRenderFeature/IUIRenderFeature.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
-#include <string>
-#include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace
 {
+using namespace Maho;
 
-constexpr std::string_view KUiQuadVertGlsl = R"(#version 450
+// The packet is already a GPU vertex stream. Unpack the color in the vertex
+// shader so interpolation operates on straight RGBA, with no CPU expansion.
+static_assert(std::is_trivially_copyable_v<FUIDrawVertex> && sizeof(FUIDrawVertex) == 20);
+constexpr std::string_view VertexShader = R"(#version 450
 layout(location = 0) in vec2 inPos;
 layout(location = 1) in vec2 inUV;
-layout(location = 2) in vec4 inColor;
-
-layout(push_constant) uniform PC {
-    vec2 ViewportSize;
-    float Mode;          // 0 = solid, 1 = MSDF text, 2 = textured image
-    float ScreenPxRange;
-} pc;
-
-layout(location = 0) out vec2 vUV;
-layout(location = 1) out vec4 vColor;
-
+layout(location = 2) in uint inColor;
+layout(push_constant) uniform PC { vec2 Size; vec2 Rotation; } pc;
+layout(location = 0) out vec2 UV;
+layout(location = 1) out vec4 Color;
 void main()
 {
-    vec2 ndc = (inPos / max(pc.ViewportSize, vec2(1.0))) * 2.0 - 1.0;
-    gl_Position = vec4(ndc.x, ndc.y, 0.0, 1.0);
-    vUV    = inUV;
-    vColor = inColor;
+    vec2 ndc = (inPos / pc.Size) * 2.0 - 1.0;
+    vec2 rotated = ndc.x * pc.Rotation + ndc.y * vec2(-pc.Rotation.y, pc.Rotation.x);
+    gl_Position = vec4(rotated, 0.0, 1.0);
+    UV = inUV;
+    Color = unpackUnorm4x8(inColor);
 }
 )";
 
-constexpr std::string_view KUiQuadFragGlsl = R"(#version 450
-layout(set = 0, binding = 4) uniform sampler2D uTex;
-
-layout(push_constant) uniform PC {
-    vec2 ViewportSize;
-    float Mode;          // 0 = solid, 1 = MSDF text, 2 = textured image
-    float ScreenPxRange;
-} pc;
-
-layout(location = 0) in vec2 vUV;
-layout(location = 1) in vec4 vColor;
+constexpr std::string_view FragmentShader = R"(#version 450
+layout(set = 0, binding = 4) uniform sampler2D Image;
+layout(location = 0) in vec2 UV;
+layout(location = 1) in vec4 Color;
 layout(location = 0) out vec4 outColor;
-
-float median3(float r, float g, float b)
-{
-    return max(min(r, g), min(max(r, g), b));
-}
-
-void main()
-{
-    if (pc.Mode < 0.5)
-    {
-        outColor = vColor;
-    }
-    else if (pc.Mode < 1.5)
-    {
-        vec3 msdf = texture(uTex, vUV).rgb;
-        float sd  = median3(msdf.r, msdf.g, msdf.b);
-        float pxDist = pc.ScreenPxRange * (sd - 0.5);
-        float alpha  = clamp(pxDist + 0.5, 0.0, 1.0);
-        if (alpha <= 0.01) { discard; }
-        outColor = vec4(vColor.rgb, vColor.a * alpha);
-    }
-    else
-    {
-        vec4 texel = texture(uTex, vUV);
-        outColor = texel * vColor;
-    }
-}
+void main() { outColor = texture(Image, UV) * Color; }
 )";
 
-struct FUiVertex
+struct FProjection
 {
-    float Pos[2];
-    float UV[2];
-    float Color[4];
-};
-static_assert(sizeof(FUiVertex) == 32 && std::is_trivially_copyable_v<FUiVertex>);
+    float Width, Height;
+    float Cos = 1, Sin = 0;
 
-struct FUiPushConstants
-{
-    float ViewportWidth  = 1280.0f;
-    float ViewportHeight = 720.0f;
-    float Mode           = 0.0f;
-    float ScreenPxRange  = 4.0f;
-};
-static_assert(sizeof(FUiPushConstants) == 16);
-
-enum class EUiDrawMode : std::uint8_t
-{
-    Solid = 0,
-    Msdf  = 1,
-    Image = 2,
-};
-
-struct FUiDrawBatch
-{
-    EUiDrawMode             Mode         = EUiDrawMode::Solid;
-    Maho::FRDGTextureHandle Texture{};
-    std::uint32_t           FirstIndex   = 0u;
-    std::uint32_t           IndexCount   = 0u;
-    float                   ScreenPxRange = 4.0f;
-};
-
-struct FUiThemePalette
-{
-    Maho::FUIVal4 PanelBg      { 0.09f, 0.11f, 0.14f, 0.92f };
-    Maho::FUIVal4 PanelBorder  { 0.25f, 0.32f, 0.42f, 1.00f };
-    Maho::FUIVal4 TitleBg      { 0.14f, 0.18f, 0.24f, 0.96f };
-    Maho::FUIVal4 ButtonBg     { 0.18f, 0.23f, 0.30f, 1.00f };
-    Maho::FUIVal4 ButtonHover  { 0.26f, 0.35f, 0.47f, 1.00f };
-    Maho::FUIVal4 ButtonActive { 0.32f, 0.46f, 0.62f, 1.00f };
-    Maho::FUIVal4 SelectedBg   { 0.24f, 0.42f, 0.56f, 1.00f };
-    Maho::FUIVal4 ProgressBg   { 0.06f, 0.08f, 0.10f, 1.00f };
-    Maho::FUIVal4 ProgressFill { 0.22f, 0.72f, 0.42f, 1.00f };
-    Maho::FUIVal4 SeparatorCol { 0.28f, 0.35f, 0.45f, 0.85f };
-    Maho::FUIVal4 TextColor    { 0.93f, 0.95f, 0.98f, 1.00f };
-};
-
-[[nodiscard]] FUiThemePalette GetThemePalette(Maho::EUIThemeType Theme) noexcept
-{
-    FUiThemePalette P{};
-    if (Theme == Maho::EUIThemeType::Default)
+    FProjection(const FUIDrawPacket& Packet, ERHISurfaceTransform Transform)
+        : Width(Packet.Width), Height(Packet.Height)
     {
-        P.PanelBg      = { 0.11f, 0.13f, 0.16f, 0.90f };
-        P.TitleBg      = { 0.16f, 0.20f, 0.27f, 0.95f };
-        P.ButtonBg     = { 0.20f, 0.26f, 0.34f, 1.00f };
-        P.ButtonHover  = { 0.30f, 0.40f, 0.52f, 1.00f };
-        P.ProgressFill = { 0.25f, 0.78f, 0.45f, 1.00f };
-    }
-    return P;
-}
-
-void LogUiRender(Maho::FServiceRegistry* Services, Maho::ELogLevel Level, std::string_view Message) noexcept
-{
-#if MAHO_WITH_LOGGING
-    if (Services == nullptr) { return; }
-    try
-    {
-        if (auto Log = Services->Acquire<Maho::ILog>())
+        switch (Transform)
         {
-            Log->LogRaw(Level, "UIRenderFeature", Message);
+        case ERHISurfaceTransform::Rotate90:  Cos = 0; Sin = 1; break;
+        case ERHISurfaceTransform::Rotate180: Cos = -1; break;
+        case ERHISurfaceTransform::Rotate270: Cos = 0; Sin = -1; break;
+        default: break;
         }
     }
-    catch (...) {}
-#else
-    (void)Services;
-    (void)Level;
-    (void)Message;
-#endif
+};
+static_assert(sizeof(FProjection) == 16);
+
+struct FScissor
+{
+    std::uint32_t X, Y, Width, Height;
+    bool operator==(const FScissor&) const noexcept = default;
+};
+
+// Project the half-open rectangle into framebuffer coordinates. Clamp before
+// conversion so negative or oversized client clips cannot wrap to large ints.
+FScissor ProjectClip(const FUIDrawCommand& Cmd, const FProjection& P, FRHIExtent2D Extent)
+{
+    if (Cmd.Left >= Cmd.Right || Cmd.Top >= Cmd.Bottom) return {};
+    const auto Project = [&](double X, double Y)
+    {
+        X = X / P.Width - 0.5;
+        Y = Y / P.Height - 0.5;
+        return std::pair{
+            std::clamp(X * P.Cos - Y * P.Sin + 0.5, 0.0, 1.0) * Extent.Width,
+            std::clamp(X * P.Sin + Y * P.Cos + 0.5, 0.0, 1.0) * Extent.Height };
+    };
+    const auto [X0, Y0] = Project(Cmd.Left, Cmd.Top);
+    const auto [X1, Y1] = Project(Cmd.Right, Cmd.Bottom);
+    if (X0 == X1 || Y0 == Y1) return {};
+    // Include exactly the pixels whose centers lie inside the clip.
+    const auto Edge = [](double N) { return static_cast<std::uint32_t>(std::ceil(N - 0.5)); };
+    const auto X = Edge(std::min(X0, X1));
+    const auto Y = Edge(std::min(Y0, Y1));
+    return {X, Y, Edge(std::max(X0, X1)) - X, Edge(std::max(Y0, Y1)) - Y};
 }
 
-[[nodiscard]] std::uint64_t PackUiTextureKey(Maho::FUITextureHandle H) noexcept
+bool IsColor2D(const FRHITextureDesc& D)
 {
-    return (static_cast<std::uint64_t>(H.Generation) << 32u) | static_cast<std::uint64_t>(H.Index);
+    return D.Dimension == ERHITextureDimension::Texture2D && D.ArrayLayers == 1 && D.Depth == 1
+        && D.Width && D.Height && D.Width <= INT32_MAX && D.Height <= INT32_MAX
+        && D.Format != ERHIFormat::Unknown && D.Format != ERHIFormat::D32_SFloat
+        && D.Format != ERHIFormat::D24_UNorm_S8_UInt && D.Format != ERHIFormat::R32_UInt
+        && D.Format != ERHIFormat::R32G32_UInt;
 }
 
-class FUIRenderFeatureServiceImpl final
-    : public Maho::IUIRenderFeatureProvider
-    , public Maho::IUIFeatureService
-    , public Maho::IRenderFeature
+std::uint64_t ImageKey(FUITextureHandle H) noexcept
 {
-public:
-    FUIRenderFeatureServiceImpl()
-    {
-        FontFaces = Maho::UIMakeDefaultFontFallbackChain();
-        RebuildCpuAtlasLocked();
-    }
+    return (static_cast<std::uint64_t>(H.Generation) << 32) | H.Index;
+}
 
-    void SetServiceRegistry(Maho::FServiceRegistry* InServices) noexcept
-    {
-        Services = InServices;
-    }
+struct FBatch
+{
+    FRDGTextureHandle Texture;
+    FScissor Scissor;
+    std::uint32_t FirstIndex, IndexCount;
+};
 
-    void MarkStopping() noexcept
-    {
-        bStopping.store(true, std::memory_order_release);
-    }
+struct FDrawPass
+{
+    FRDGTextureHandle Target;
+    FRHIExtent2D Extent;
+    FProjection Projection;
+    bool Load;
+    FRHIPipelineHandle Pipeline{};
+    FRDGBufferHandle Vertices{}, Indices{};
+    std::vector<FBatch> Batches;
 
-    // ── IUIRenderFeatureProvider ───────────────────────────────────────────────────────────────
-
-    void SetConfig(const Maho::FUIRenderFeatureConfig& InConfig) override
+    bool Declare(IRDGPassBuilder& Pass) const
     {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        Config = InConfig;
-    }
-
-    [[nodiscard]] Maho::FUIRenderFeatureConfig GetConfig() const override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        return Config;
-    }
-
-    void UpdatePointer(const Maho::FUIPointerInput& InPointer) noexcept override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        Pointer = InPointer;
-    }
-
-    bool RegisterImageTexture(Maho::FUITextureHandle UiHandle, std::string_view Key) override
-    {
-        if (!UiHandle.IsValid() || Key.empty()) { return false; }
-        std::lock_guard<std::mutex> Lock(Mutex);
-        ImageTextures.insert_or_assign(PackUiTextureKey(UiHandle), std::string(Key));
+        constexpr auto Color = ERHITextureState::ColorAttachment;
+        if ((Load && !Pass.ReadTexture(Target, Color)) || !Pass.WriteTexture(Target, Color)
+            || !Pass.ReadBuffer(Vertices, ERHIBufferState::VertexInput)
+            || !Pass.ReadBuffer(Indices, ERHIBufferState::IndexInput)) return false;
+        for (const auto& Batch : Batches)
+            if (!Pass.ReadTexture(Batch.Texture)) return false;
         return true;
     }
 
-    void UnregisterImageTexture(Maho::FUITextureHandle UiHandle) noexcept override
+    void operator()(const FRDGPassContext& Pass) const
     {
-        if (!UiHandle.IsValid()) { return; }
-        std::lock_guard<std::mutex> Lock(Mutex);
-        ImageTextures.erase(PackUiTextureKey(UiHandle));
+        FRHIRenderingColorAttachment Color{};
+        Color.Texture = Pass.GetRHITexture(Target);
+        Color.LoadOp = Load ? ERHILoadOp::Load : ERHILoadOp::Clear;
+        Color.StoreOp = ERHIStoreOp::Store;
+        Color.ClearValue = {0.05f, 0.06f, 0.08f, 1.0f};
+        FRHIRenderingInfo Info{};
+        Info.RenderArea = Extent;
+        Info.ColorAttachments = std::span(&Color, 1);
+
+        auto& List = Pass.CommandList;
+        List.BeginRendering(Info);
+        List.SetViewport(0, 0, static_cast<float>(Extent.Width), static_cast<float>(Extent.Height));
+        List.BindPipeline(Pipeline);
+        List.BindVertexBuffer(0, Pass.GetRHIBuffer(Vertices));
+        List.BindIndexBuffer(Pass.GetRHIBuffer(Indices), 0, true);
+        List.PushConstants(Pipeline, 0, sizeof(Projection), &Projection);
+
+        FRDGTextureHandle Bound{};
+        FScissor Clip{};
+        for (const auto& Batch : Batches)
+        {
+            if (Batch.Texture != Bound)
+            {
+                Bound = Batch.Texture;
+                List.BindSampledTexture(0, Pass.GetRHITexture(Bound), ERHISamplerType::LinearClamp);
+            }
+            if (Batch.Scissor != Clip)
+            {
+                Clip = Batch.Scissor;
+                List.SetScissor(static_cast<std::int32_t>(Clip.X), static_cast<std::int32_t>(Clip.Y),
+                    Clip.Width, Clip.Height);
+            }
+            List.DrawIndexed(Batch.IndexCount, 1, Batch.FirstIndex);
+        }
+        List.EndRendering();
     }
+};
 
-    [[nodiscard]] Maho::IRenderFeature* GetRenderFeature() noexcept override { return this; }
-    [[nodiscard]] Maho::IUIFeatureService* GetFeatureService() noexcept override { return this; }
+// Each attachment owns the device lease until after all its slot resources.
+// A replacement is provisional until OnSlotReady. Cancellation drops only the
+// never-submitted replacement, preserving the old slot even on a resize.
+struct FAtlasTexture
+{
+    IRHI& Device;
+    FRHITextureDesc Desc{};
+    FRHITextureHandle Handle{};
+    std::uint64_t Revision = 0;
 
-    [[nodiscard]] Maho::FUIRenderStats GetLastFrameStats() const noexcept override
+    FAtlasTexture(IRHI& Rhi, const FUIDrawAtlas& Atlas) : Device(Rhi)
     {
-        std::lock_guard<std::mutex> Lock(Mutex);
+        Desc.Width = Atlas.Width;
+        Desc.Height = Atlas.Height;
+        Desc.Format = ERHIFormat::R8G8B8A8_UNorm;
+        Desc.Usage = ERHITextureUsage::Sampled | ERHITextureUsage::TransferDst;
+        Desc.DebugName = "UI.Atlas";
+        Handle = Device.CreateTexture(Desc);
+    }
+    FAtlasTexture(const FAtlasTexture&) = delete;
+    FAtlasTexture& operator=(const FAtlasTexture&) = delete;
+    ~FAtlasTexture()
+    {
+        if (Handle.IsValid()) Device.DestroyResources(std::span(&Handle, 1), {});
+    }
+};
+
+using FSlot = std::vector<std::unique_ptr<FAtlasTexture>>;
+struct FUpload
+{
+    std::uint32_t Index;
+    std::unique_ptr<FAtlasTexture> Replacement;
+};
+
+struct FLeasedPacket
+{
+    TServiceLease<IUIService> Service;
+    std::shared_ptr<const FUIDrawPacket> Packet; // destroyed before Service
+};
+
+struct FAtlasBindings
+{
+    std::vector<FRDGTextureHandle> Imported;
+    std::vector<FUpload> Uploads;
+
+    FRDGTextureHandle Bind(FRDGGraphView& Graph, IRHI& Device, FSlot& Slot,
+        const FUIDrawPacket& Packet, std::uint32_t Index)
+    {
+        if (Index >= Packet.Atlases.size() || !Packet.Atlases[Index]) return {};
+        if (Imported.empty()) Imported.resize(Packet.Atlases.size());
+        if (Imported[Index].IsValid()) return Imported[Index];
+
+        const auto& Atlas = *Packet.Atlases[Index];
+        const auto Limit = Device.GetCapabilities().MaxTextureDimension2D;
+        if (!Atlas.Revision || !Atlas.Width || !Atlas.Height || Atlas.Width > Limit || Atlas.Height > Limit
+            || Atlas.RGBA.size() % 4 || Atlas.RGBA.size() / 4 != std::uint64_t{Atlas.Width} * Atlas.Height) return {};
+
+        if (Slot.size() <= Index) Slot.resize(static_cast<std::size_t>(Index) + 1);
+        auto* Texture = Slot[Index].get();
+        if (!Texture || Texture->Desc.Width != Atlas.Width || Texture->Desc.Height != Atlas.Height)
+        {
+            Uploads.push_back({Index, std::make_unique<FAtlasTexture>(Device, Atlas)});
+            Texture = Uploads.back().Replacement.get();
+            if (!Texture->Handle.IsValid()) return {};
+        }
+        else if (Texture->Revision != Atlas.Revision)
+        {
+            Uploads.push_back({Index, {}});
+        }
+        return Imported[Index] = Graph.ImportExternalTexture(Texture->Desc.DebugName, Texture->Handle,
+            Texture->Desc, ERHITextureState::ShaderRead);
+    }
+};
+
+class FUIRenderFeature final : public IUIRenderFeatureProvider, public IRenderFeature
+{
+public:
+    explicit FUIRenderFeature(FServiceRegistry& Registry) : Services(Registry) {}
+
+    void MarkStopping() noexcept { Stopping.store(true, std::memory_order_release); }
+
+    void SetConfig(const FUIRenderFeatureConfig& Value) override
+    {
+        const std::lock_guard Lock(Mutex);
+        Config = Value;
+    }
+    FUIRenderFeatureConfig GetConfig() const override
+    {
+        const std::lock_guard Lock(Mutex);
+        return Config;
+    }
+    bool RegisterImageTexture(FUITextureHandle Image, std::string_view Key) override
+    {
+        if (!Image.IsValid() || Key.empty() || Stopping.load()) return false;
+        const std::lock_guard Lock(Mutex);
+        Images.insert_or_assign(ImageKey(Image), std::string(Key));
+        return true;
+    }
+    void UnregisterImageTexture(FUITextureHandle Image) noexcept override
+    {
+        const std::lock_guard Lock(Mutex);
+        Images.erase(ImageKey(Image));
+    }
+    IRenderFeature* GetRenderFeature() noexcept override { return this; }
+    FUIRenderStats GetLastFrameStats() const noexcept override
+    {
+        const std::lock_guard Lock(Mutex);
         return LastStats;
     }
 
-    // ── IUIFeatureService ──────────────────────────────────────────────────────────────────────
-
-    void SetRenderScope(std::string_view Scope) override
+    std::string_view GetName() const noexcept override { return "UIRenderFeature"; }
+    std::int32_t GetOrder() const noexcept override
     {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        RenderScope = Scope.empty() ? std::string("Default") : std::string(Scope);
-    }
-
-    [[nodiscard]] std::string GetRenderScope() const override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        return RenderScope;
-    }
-
-    void SetTheme(Maho::EUIThemeType Type) override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        Theme = Type;
-    }
-
-    [[nodiscard]] Maho::EUIThemeType GetTheme() const noexcept override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        return Theme;
-    }
-
-    [[nodiscard]] bool WantCaptureMouse() const noexcept override
-    {
-        return bWantCaptureMouse.load(std::memory_order_acquire);
-    }
-
-    [[nodiscard]] bool WantCaptureKeyboard() const noexcept override
-    {
-        return bWantCaptureKeyboard.load(std::memory_order_acquire);
-    }
-
-    void SetFontRasterType(Maho::EUIFontRasterType Type) override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        RasterType = Type;
-    }
-
-    [[nodiscard]] Maho::EUIFontRasterType GetFontRasterType() const noexcept override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        return RasterType;
-    }
-
-    bool SetFontFallbackFaces(const std::vector<Maho::FUIFontFaceDesc>& Faces) override
-    {
-        if (Faces.empty()) { return false; }
-        std::lock_guard<std::mutex> Lock(Mutex);
-        FontFaces = Faces;
-        if (!RebuildCpuAtlasLocked()) { return false; }
-        InvalidateAtlasesLocked();
-        return true;
-    }
-
-    [[nodiscard]] std::vector<Maho::FUIFontFaceDesc> GetFontFallbackFaces() const override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        return FontFaces;
-    }
-
-    [[nodiscard]] bool GetFontAtlasMetrics(Maho::FUIFontAtlasMetrics& OutMetrics) const override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        if (!FontAtlas.IsBuilt()) { return false; }
-        OutMetrics = FontAtlas.GetMetrics();
-        return true;
-    }
-
-    [[nodiscard]] float MeasureTextWidth(std::string_view Utf8, float FontPixelSize) const override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        return FontAtlas.MeasureText(Utf8, FontPixelSize);
-    }
-
-    // ── IRenderFeature ─────────────────────────────────────────────────────────────────────────
-
-    [[nodiscard]] std::string_view GetName() const noexcept override { return "UIRenderFeature"; }
-
-    [[nodiscard]] std::int32_t GetOrder() const noexcept override
-    {
-        std::lock_guard<std::mutex> Lock(Mutex);
+        const std::lock_guard Lock(Mutex);
         return Config.RenderOrder;
     }
 
-    bool OnAttach(const Maho::FRenderContext& Ctx) override
+    bool OnAttach(const FRenderContext& Ctx) override
     {
-        if (Ctx.RHI == nullptr || Ctx.RDG == nullptr || Ctx.Caps == nullptr
-            || Ctx.RHI->GetCapabilities().ShaderFormat != Maho::ERHIShaderFormat::SpirV)
+        try
         {
-            return false;
-        }
+            if (Device || Stopping.load() || !Ctx.RDG || !Ctx.RDG->GetSlotCount()) return false;
+            auto Rhi = Services.Acquire<IRHI>();
+            if (!Rhi || &*Rhi != Ctx.RHI || !Rhi->IsInitialized()
+                || Rhi->GetCapabilities().ShaderFormat != ERHIShaderFormat::SpirV) return false;
 
-        std::lock_guard<std::mutex> Lock(Mutex);
-        ReleaseGpuResourcesLocked(Ctx.RHI);
-
-        // Compile UI vertex & fragment shaders via IShaderCompiler (prefer Ctx.ShaderCompiler, else lease).
-        Maho::IShaderCompiler* Compiler = Ctx.ShaderCompiler;
-        Maho::TServiceLease<Maho::IShaderCompiler> FallbackCompiler;
-        if (Compiler == nullptr && Services != nullptr)
-        {
-            FallbackCompiler = Services->Acquire<Maho::IShaderCompiler>();
-            Compiler         = FallbackCompiler ? FallbackCompiler.operator->() : nullptr;
+            auto Compiler = Services.Acquire<IShaderCompiler>();
+            if (!Compiler) return false;
+            std::string Error;
+            if (!Compiler->CompileGlslStageToSpirvWithDiagnostics(VertexShader,
+                    EShaderStageType::Vertex, "MahoUI", VertexCode, Error)
+                || !Compiler->CompileGlslStageToSpirvWithDiagnostics(FragmentShader,
+                    EShaderStageType::Fragment, "MahoUI", FragmentCode, Error))
+            {
+#if MAHO_WITH_LOGGING
+                if (auto Log = Services.Acquire<ILog>())
+                    Log->LogRaw(ELogLevel::Error, GetName(), Error);
+#endif
+                return false;
+            }
+            Slots = std::vector<FSlot>(Ctx.RDG->GetSlotCount());
+            Device = std::move(Rhi);
+            return true;
         }
-        if (Compiler == nullptr)
-        {
-            LogUiRender(Services, Maho::ELogLevel::Error,
-                "UIRenderFeature requires IShaderCompiler to compile built-in UI shaders");
-            return false;
-        }
-
-        std::string CompileErr;
-        VertSpirv.clear();
-        FragSpirv.clear();
-        if (!Compiler->CompileGlslStageToSpirvWithDiagnostics(KUiQuadVertGlsl,
-                Maho::EShaderStageType::Vertex, "MahoUIQuad", VertSpirv, CompileErr)
-            || !Compiler->CompileGlslStageToSpirvWithDiagnostics(KUiQuadFragGlsl,
-                Maho::EShaderStageType::Fragment, "MahoUIQuad", FragSpirv, CompileErr))
-        {
-            LogUiRender(Services, Maho::ELogLevel::Error,
-                "Failed to compile UI shaders: " + CompileErr);
-            return false;
-        }
-
-        // The solid shader path still has a sampled descriptor in its pipeline layout.
-        WhiteTexture        = Ctx.RHI->CreateTexture(WhiteDesc);
-        if (!WhiteTexture.IsValid())
-        {
-            return false;
-        }
-        const std::array<std::uint8_t, 4> WhitePx{ 255u, 255u, 255u, 255u };
-        if (!Ctx.RHI->UploadTextureBlocking(WhiteTexture, std::as_bytes(std::span(WhitePx))))
-        {
-            ReleaseGpuResourcesLocked(Ctx.RHI);
-            return false;
-        }
-
-        FrameSlots.resize(Ctx.RDG->GetSlotCount());
-        CachedPipelineFormat = Maho::ERHIFormat::Unknown;
-        Pipeline             = {};
-        LastStats            = {};
-        return true;
+        catch (...) { return false; }
     }
 
-    void OnRecord(const Maho::FRenderFrameContext& Ctx) override
+    void OnRecord(const FRenderFrameContext& Ctx) override
     {
-        if (bStopping.load(std::memory_order_acquire) || !Ctx.Builder || !Services) { return; }
-        auto UiService = Services->Acquire<Maho::IUIService>();
-        if (!UiService) { return; }
-        auto Device = Services->Acquire<Maho::IRHI>();
-        if (!Device) { Ctx.RequestAbort(); return; }
-
-        // Resolve target RDG texture from blackboard or fallback swapchain.
-        Maho::FUIRenderFeatureConfig LocalConfig;
-        std::string                  LocalScope;
-        Maho::EUIThemeType           LocalTheme;
-        Maho::FUIPointerInput        LocalPointer;
+        try
         {
-            std::lock_guard<std::mutex> Lock(Mutex);
-            LocalConfig  = Config;
-            LocalScope   = RenderScope;
-            LocalTheme   = Theme;
-            LocalPointer = Pointer;
-            // Consume each pointer edge once, even when rendering several graphs in one frame.
-            Pointer.bLeftPressed  = false;
-            Pointer.bLeftReleased = false;
+            FLeasedPacket Source{Services.Acquire<IUIService>(), {}};
+            if (Source.Service) Source.Packet = Source.Service->GetDrawPacket();
+
+            const std::lock_guard Lock(Mutex);
             LastStats = {};
-            bWantCaptureMouse.store(false, std::memory_order_release);
-            bWantCaptureKeyboard.store(false, std::memory_order_release);
-        }
-
-        Maho::FRDGTextureHandle TargetHandle{};
-        if (Ctx.Blackboard != nullptr && !LocalConfig.TargetBlackboardKey.empty())
-        {
-            TargetHandle = Ctx.Blackboard->FindTexture(LocalConfig.TargetBlackboardKey);
-        }
-        const bool bTargetHasPriorContent = TargetHandle.IsValid();
-        if (!bTargetHasPriorContent && (!LocalConfig.bFallbackToSwapchain
-            || Ctx.Builder.GetPresentSource().IsValid() || !Device->HasPresentationSurface()
-            || !Device->GetCapabilities().bSupportsDirectSwapchainRender))
-        {
-            return;
-        }
-
-        std::vector<Maho::FUIViewSnapshot> Views;
-        UiService->SnapshotViewsForScope(LocalScope, Views);
-        if (std::none_of(Views.begin(), Views.end(), [](const auto& View) { return View.Desc.bVisible; }))
-        {
-            return;
-        }
-
-        // Layout uses this declaration's metadata. RDG acquires and validates the image at execution.
-        const auto TargetExtent = bTargetHasPriorContent
-            ? Ctx.Builder.GetTextureExtent(TargetHandle) : Ctx.Builder.GetSwapchainExtent();
-        const auto TargetFormat = bTargetHasPriorContent
-            ? Ctx.Builder.GetTextureFormat(TargetHandle) : Ctx.Builder.GetSwapchainFormat();
-        if (!TargetExtent.Width || !TargetExtent.Height || TargetFormat == Maho::ERHIFormat::Unknown)
-        {
-            // A missing surface is optional. A stale published target is a frame error.
-            if (bTargetHasPriorContent) { Ctx.RequestAbort(); }
-            return;
-        }
-
-        std::vector<Maho::FUIEvent> Events;
-        std::vector<FUiVertex>      Vertices;
-        std::vector<std::uint32_t>  Indices;
-        std::vector<FUiDrawBatch>   Batches;
-        Maho::FUIRenderStats        FrameStats{};
-        bool                        bHoverAnyView = false;
-
-        {
-            std::lock_guard<std::mutex> Lock(Mutex);
-
-            const FUiThemePalette Palette = GetThemePalette(LocalTheme);
-
-            for (const Maho::FUIViewSnapshot& View : Views)
-            {
-                if (!View.Desc.bVisible) { continue; }
-                ++FrameStats.ViewsRendered;
-
-                const float ViewX = View.Desc.DefaultPosX;
-                const float ViewY = View.Desc.DefaultPosY;
-                const float ViewW = (View.Desc.DefaultWidth > 0.0f)
-                    ? View.Desc.DefaultWidth
-                    : static_cast<float>(TargetExtent.Width);
-                const float ViewH = (View.Desc.DefaultHeight > 0.0f)
-                    ? View.Desc.DefaultHeight
-                    : static_cast<float>(TargetExtent.Height);
-
-                const bool bPointerInView =
-                    LocalPointer.X >= ViewX && LocalPointer.X <= (ViewX + ViewW)
-                    && LocalPointer.Y >= ViewY && LocalPointer.Y <= (ViewY + ViewH);
-                if (bPointerInView) { bHoverAnyView = true; }
-
-                // View panel background & border.
-                if (!View.Desc.bOverlay)
-                {
-                    AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-                        ViewX, ViewY, ViewW, ViewH, 0.0f, 0.0f, 1.0f, 1.0f, Palette.PanelBg);
-                    // 1px border
-                    AppendBorder(Vertices, Indices, Batches,
-                        ViewX, ViewY, ViewW, ViewH, 1.0f, Palette.PanelBorder);
-                    FrameStats.SolidQuadCount += 5u;
-
-                    if (!View.Desc.Title.empty())
-                    {
-                        const float TitleH = 24.0f;
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-                            ViewX + 1.0f, ViewY + 1.0f, (std::max)(0.0f, ViewW - 2.0f), TitleH,
-                            0.0f, 0.0f, 1.0f, 1.0f, Palette.TitleBg);
-                        ++FrameStats.SolidQuadCount;
-                        FrameStats.GlyphQuadCount += AppendTextLocked(Vertices, Indices, Batches,
-                            View.Desc.Title, ViewX + 8.0f, ViewY + 4.0f, LocalConfig.FontPixelSize,
-                            Palette.TextColor);
-                    }
-                }
-
-                // Compute retained layout inside view rect.
-                const float HeaderOffset = (!View.Desc.bOverlay && !View.Desc.Title.empty()) ? 26.0f : 0.0f;
-                const float Pad          = View.Desc.bNoPadding ? 0.0f : 6.0f;
-                Maho::FUILayoutContext LayoutCtx{};
-                LayoutCtx.ViewportWidth  = (std::max)(1.0f, ViewW - Pad * 2.0f);
-                LayoutCtx.ViewportHeight = (std::max)(1.0f, ViewH - HeaderOffset - Pad * 2.0f);
-                LayoutCtx.FontPixelSize  = LocalConfig.FontPixelSize;
-                LayoutCtx.FontFaces      = &FontFaces;
-
-                (void)UiService->ComputeViewLayout(View.Desc.Id, LayoutCtx);
-                Maho::FUILayoutDocument LayoutDoc;
-                if (!UiService->CopyViewLayout(View.Desc.Id, LayoutDoc))
-                {
-                    continue;
-                }
-
-                // Flatten node pointers in matching pre-order so record index maps 1:1 to FUINode.
-                std::vector<const Maho::FUINode*> FlatNodes;
-                FlatNodes.reserve(LayoutDoc.Records.size());
-                FlattenNodesPreOrder(View.Children, FlatNodes);
-
-                const std::size_t Count = (std::min)(FlatNodes.size(), LayoutDoc.Records.size());
-                const float OriginX = ViewX + Pad;
-                const float OriginY = ViewY + HeaderOffset + Pad;
-
-                for (std::size_t I = 0; I < Count; ++I)
-                {
-                    const Maho::FUINode&         Node = *FlatNodes[I];
-                    const Maho::FUILayoutRecord& Rec  = LayoutDoc.Records[I];
-                    if (!Rec.Rect.bValid || Rec.Rect.IsEmpty()) { continue; }
-                    ++FrameStats.WidgetsVisited;
-
-                    const float X = OriginX + Rec.Rect.X;
-                    const float Y = OriginY + Rec.Rect.Y;
-                    const float W = Rec.Rect.Width;
-                    const float H = Rec.Rect.Height;
-
-                    const bool bHovered = LocalPointer.X >= X && LocalPointer.X <= (X + W)
-                        && LocalPointer.Y >= Y && LocalPointer.Y <= (Y + H);
-                    const Maho::FUIVal4 Tint = Node.bHasColorTint ? Node.Vec4Value : Palette.TextColor;
-
-                    switch (Node.Type)
-                    {
-                    case Maho::EUIWidgetType::Canvas:
-                    case Maho::EUIWidgetType::VerticalBox:
-                    case Maho::EUIWidgetType::HorizontalBox:
-                    case Maho::EUIWidgetType::Grid:
-                    case Maho::EUIWidgetType::Overlay:
-                    case Maho::EUIWidgetType::ScrollBox:
-                        if (Node.bHasColorTint)
-                        {
-                            AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-                                X, Y, W, H, 0.0f, 0.0f, 1.0f, 1.0f, Node.Vec4Value);
-                            ++FrameStats.SolidQuadCount;
-                        }
-                        break;
-
-                    case Maho::EUIWidgetType::Text:
-                    {
-                        const std::string_view TextStr = !Node.TextValue.empty()
-                            ? std::string_view(Node.TextValue)
-                            : std::string_view(Node.Label);
-                        FrameStats.GlyphQuadCount += AppendTextLocked(Vertices, Indices, Batches,
-                            TextStr, X + 2.0f, Y + (std::max)(0.0f, (H - LocalConfig.FontPixelSize) * 0.5f),
-                            LocalConfig.FontPixelSize, Tint);
-                        break;
-                    }
-
-                    case Maho::EUIWidgetType::Button:
-                    case Maho::EUIWidgetType::Selectable:
-                    {
-                        Maho::FUIVal4 Bg = (Node.bSelected)
-                            ? Palette.SelectedBg
-                            : (bHovered ? (LocalPointer.bLeftDown ? Palette.ButtonActive : Palette.ButtonHover)
-                                        : Palette.ButtonBg);
-                        if (Node.bHasColorTint && !bHovered)
-                        {
-                            Bg = Node.Vec4Value;
-                        }
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-                            X, Y, W, H, 0.0f, 0.0f, 1.0f, 1.0f, Bg);
-                        AppendBorder(Vertices, Indices, Batches,
-                            X, Y, W, H, 1.0f, Palette.PanelBorder);
-                        FrameStats.SolidQuadCount += 5u;
-
-                        if (!Node.Label.empty())
-                        {
-                            FrameStats.GlyphQuadCount += AppendTextLocked(Vertices, Indices, Batches,
-                                Node.Label, X + 6.0f, Y + (std::max)(0.0f, (H - LocalConfig.FontPixelSize) * 0.5f),
-                                LocalConfig.FontPixelSize, Palette.TextColor);
-                        }
-
-                        if (bHovered && LocalPointer.bLeftPressed)
-                        {
-                            Maho::FUIEvent Ev{};
-                            Ev.Type     = (Node.Type == Maho::EUIWidgetType::Selectable)
-                                ? Maho::EUIEventType::Selected
-                                : Maho::EUIEventType::Clicked;
-                            Ev.ViewId   = View.Desc.Id;
-                            Ev.NodeId   = Node.Id;
-                            Ev.PosX     = LocalPointer.X;
-                            Ev.PosY     = LocalPointer.Y;
-                            Ev.bHovered = true;
-                            Events.push_back(std::move(Ev));
-                        }
-                        break;
-                    }
-
-                    case Maho::EUIWidgetType::Checkbox:
-                    {
-                        const float BoxSize = (std::min)(16.0f, H - 4.0f);
-                        const float BoxY    = Y + (H - BoxSize) * 0.5f;
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-                            X + 2.0f, BoxY, BoxSize, BoxSize, 0.0f, 0.0f, 1.0f, 1.0f,
-                            Node.BoolValue ? Palette.ProgressFill : Palette.ProgressBg);
-                        AppendBorder(Vertices, Indices, Batches,
-                            X + 2.0f, BoxY, BoxSize, BoxSize, 1.0f, Palette.PanelBorder);
-                        FrameStats.SolidQuadCount += 5u;
-
-                        if (!Node.Label.empty())
-                        {
-                            FrameStats.GlyphQuadCount += AppendTextLocked(Vertices, Indices, Batches,
-                                Node.Label, X + BoxSize + 8.0f,
-                                Y + (std::max)(0.0f, (H - LocalConfig.FontPixelSize) * 0.5f),
-                                LocalConfig.FontPixelSize, Tint);
-                        }
-                        if (bHovered && LocalPointer.bLeftPressed)
-                        {
-                            Maho::FUIEvent Ev{};
-                            Ev.Type      = Maho::EUIEventType::BoolChanged;
-                            Ev.ViewId    = View.Desc.Id;
-                            Ev.NodeId    = Node.Id;
-                            Ev.BoolValue = !Node.BoolValue;
-                            Ev.bHovered  = true;
-                            Events.push_back(std::move(Ev));
-                        }
-                        break;
-                    }
-
-                    case Maho::EUIWidgetType::ProgressBar:
-                    {
-                        const float Fraction = std::clamp(Node.FloatValue, 0.0f, 1.0f);
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-                            X, Y, W, H, 0.0f, 0.0f, 1.0f, 1.0f, Palette.ProgressBg);
-                        if (Fraction > 0.0f)
-                        {
-                            const Maho::FUIVal4 FillCol = Node.bHasColorTint ? Node.Vec4Value : Palette.ProgressFill;
-                            AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-                                X + 1.0f, Y + 1.0f, (std::max)(0.0f, (W - 2.0f) * Fraction),
-                                (std::max)(0.0f, H - 2.0f), 0.0f, 0.0f, 1.0f, 1.0f, FillCol);
-                            ++FrameStats.SolidQuadCount;
-                        }
-                        AppendBorder(Vertices, Indices, Batches,
-                            X, Y, W, H, 1.0f, Palette.PanelBorder);
-                        FrameStats.SolidQuadCount += 5u;
-
-                        if (!Node.Label.empty())
-                        {
-                            FrameStats.GlyphQuadCount += AppendTextLocked(Vertices, Indices, Batches,
-                                Node.Label, X + 6.0f, Y + (std::max)(0.0f, (H - LocalConfig.FontPixelSize) * 0.5f),
-                                LocalConfig.FontPixelSize, Palette.TextColor);
-                        }
-                        break;
-                    }
-
-                    case Maho::EUIWidgetType::Separator:
-                    {
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-                            X, Y + H * 0.5f, W, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, Palette.SeparatorCol);
-                        ++FrameStats.SolidQuadCount;
-                        break;
-                    }
-
-                    case Maho::EUIWidgetType::Image:
-                    {
-                        const auto It = ImageTextures.find(PackUiTextureKey(Node.Texture));
-                        if (It == ImageTextures.end() || !Ctx.Blackboard)
-                        {
-                            Ctx.RequestAbort();
-                            return;
-                        }
-                        const auto Tex = Ctx.Blackboard->FindTexture(It->second);
-                        if (!Tex.IsValid())
-                        {
-                            Ctx.RequestAbort();
-                            return;
-                        }
-                        const Maho::FUIVal4 ImgCol = Node.bHasColorTint
-                            ? Node.Vec4Value
-                            : Maho::FUIVal4{ 1.0f, 1.0f, 1.0f, 1.0f };
-                        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Image, Tex, 4.0f,
-                            X, Y, W, H, 0.0f, 0.0f, 1.0f, 1.0f, ImgCol);
-                        ++FrameStats.SolidQuadCount;
-                        break;
-                    }
-
-                    default:
-                        break;
-                    }
-                }
-            }
-
-            if (Vertices.empty() || Indices.empty()) { return; }
-
-            if (!Pipeline.IsValid() || CachedPipelineFormat != TargetFormat)
-            {
-                Pipeline             = CreateUiPipelineLocked(Ctx.Pipelines, TargetFormat);
-                CachedPipelineFormat = TargetFormat;
-            }
-            if (!Pipeline.IsValid())
+            if (!Source.Service || !Device || Stopping.load() || !Ctx.Builder
+                || (Source.Packet && !Source.Packet->Commands.empty() && !Record(Ctx, Source)))
             {
                 Ctx.RequestAbort();
-                return;
             }
-
-            const std::size_t Slot = Ctx.Builder.GetSlot();
-            if (Slot >= FrameSlots.size())
-            {
-                Ctx.RequestAbort();
-                return;
-            }
-            auto& Pair = FrameSlots[Slot];
-
-            if (!bTargetHasPriorContent)
-            {
-                TargetHandle = Ctx.Builder.ImportSwapchainTexture();
-                if (!TargetHandle.IsValid())
-                {
-                    if (Ctx.Builder.HasBuildError() || Device->GetDeviceFault() != Maho::ERHIDeviceFault::None)
-                    {
-                        Ctx.RequestAbort();
-                    }
-                    return;
-                }
-            }
-
-            const auto PassVb = Ctx.Builder.CreateTransientBuffer(VbDesc, std::as_bytes(std::span(Vertices)));
-            const auto PassIb = Ctx.Builder.CreateTransientBuffer(IbDesc, std::as_bytes(std::span(Indices)));
-            if (!PassVb.IsValid() || !PassIb.IsValid())
-            {
-                Ctx.RequestAbort();
-                return;
-            }
-
-            Maho::FRDGTextureHandle White{}, Atlas{};
-            for (auto& Batch : Batches)
-            {
-                if (Batch.Mode == EUiDrawMode::Solid)
-                {
-                    if (!White.IsValid())
-                    {
-                        White = Ctx.Builder.ImportExternalTexture(WhiteDesc.DebugName, WhiteTexture,
-                            WhiteDesc, Maho::ERHITextureState::ShaderRead);
-                    }
-                    Batch.Texture = White;
-                }
-                else if (Batch.Mode == EUiDrawMode::Msdf)
-                {
-                    if (!Atlas.IsValid())
-                    {
-                        if (!PrepareAtlasLocked(Ctx.Builder, std::move(Device), Slot))
-                        {
-                            Ctx.RequestAbort();
-                            return;
-                        }
-                        Atlas = Ctx.Builder.ImportExternalTexture(Pair.AtlasDesc.DebugName, Pair.AtlasTexture,
-                            Pair.AtlasDesc, Maho::ERHITextureState::ShaderRead);
-                    }
-                    Batch.Texture = Atlas;
-                }
-                if (!Batch.Texture.IsValid())
-                {
-                    Ctx.RequestAbort();
-                    return;
-                }
-            }
-
-            const bool bAdded = Ctx.Builder.AddPass("UI.Render",
-                [TargetHandle, TargetExtent, bTargetHasPriorContent, PassPipeline = Pipeline, PassVb, PassIb,
-                 DrawBatches = std::move(Batches)](Maho::IRDGPassBuilder& Pass) mutable -> Maho::FRDGExecuteFn
-                {
-                    constexpr auto Color = Maho::ERHITextureState::ColorAttachment;
-                    if ((bTargetHasPriorContent && !Pass.ReadTexture(TargetHandle, Color))
-                        || !Pass.WriteTexture(TargetHandle, Color)
-                        || !Pass.ReadBuffer(PassVb, Maho::ERHIBufferState::VertexInput)
-                        || !Pass.ReadBuffer(PassIb, Maho::ERHIBufferState::IndexInput))
-                    {
-                        return {};
-                    }
-                    for (const auto& Batch : DrawBatches)
-                    {
-                        if (!Pass.ReadTexture(Batch.Texture)) { return {}; }
-                    }
-                    return [TargetHandle, TargetExtent, bTargetHasPriorContent, PassPipeline, PassVb, PassIb,
-                            Batches = std::move(DrawBatches)](const Maho::FRDGPassContext& PassCtx)
-                    {
-                        Maho::FRHIRenderingColorAttachment ColorAtt{};
-                        ColorAtt.Texture    = PassCtx.GetRHITexture(TargetHandle);
-                        ColorAtt.LoadOp     = bTargetHasPriorContent ? Maho::ERHILoadOp::Load : Maho::ERHILoadOp::Clear;
-                        ColorAtt.StoreOp    = Maho::ERHIStoreOp::Store;
-                        ColorAtt.ClearValue = { 0.05f, 0.06f, 0.08f, 1.0f };
-
-                        Maho::FRHIRenderingInfo Info{};
-                        Info.RenderArea       = TargetExtent;
-                        Info.ColorAttachments = std::span(&ColorAtt, 1);
-
-                        PassCtx.CommandList.BeginRendering(Info);
-                        PassCtx.CommandList.SetViewport(0.0f, 0.0f,
-                            static_cast<float>(TargetExtent.Width),
-                            static_cast<float>(TargetExtent.Height));
-                        PassCtx.CommandList.SetScissor(0, 0, TargetExtent.Width, TargetExtent.Height);
-                        PassCtx.CommandList.BindPipeline(PassPipeline);
-                        PassCtx.CommandList.BindVertexBuffer(0u, PassCtx.GetRHIBuffer(PassVb), 0u);
-                        PassCtx.CommandList.BindIndexBuffer(PassCtx.GetRHIBuffer(PassIb), 0u, true);
-
-                        for (const FUiDrawBatch& Batch : Batches)
-                        {
-                            PassCtx.CommandList.BindSampledTexture(0u, PassCtx.GetRHITexture(Batch.Texture),
-                                Maho::ERHISamplerType::LinearClamp);
-
-                            FUiPushConstants Pc{};
-                            Pc.ViewportWidth  = static_cast<float>(TargetExtent.Width);
-                            Pc.ViewportHeight = static_cast<float>(TargetExtent.Height);
-                            Pc.Mode           = static_cast<float>(Batch.Mode);
-                            Pc.ScreenPxRange  = Batch.ScreenPxRange;
-                            PassCtx.CommandList.PushConstants(PassPipeline, 0u, sizeof(Pc), &Pc);
-                            PassCtx.CommandList.DrawIndexed(Batch.IndexCount, 1u, Batch.FirstIndex, 0, 0u);
-                        }
-
-                        PassCtx.CommandList.EndRendering();
-                    };
-                });
-            if (!bAdded)
-            {
-                Ctx.RequestAbort();
-                return;
-            }
-
-            FrameStats.bPipelineReady   = true;
-            FrameStats.bAtlasUploaded   = Atlas.IsValid() && Pair.UploadedRevision == AtlasRevision;
-            FrameStats.TotalVertexCount = static_cast<std::uint32_t>(Vertices.size());
-            FrameStats.TotalIndexCount  = static_cast<std::uint32_t>(Indices.size());
-            LastStats                   = FrameStats;
-            bWantCaptureMouse.store(bHoverAnyView, std::memory_order_release);
         }
-        for (auto& Event : Events) { UiService->PushEvent(std::move(Event)); }
+        catch (...)
+        {
+            const std::lock_guard Lock(Mutex);
+            LastStats = {};
+            Ctx.RequestAbort();
+        }
     }
 
-    void OnDetach(const Maho::FRenderContext& Ctx) noexcept override
+    void OnDetach(const FRenderContext&) noexcept override
     {
-        std::lock_guard<std::mutex> Lock(Mutex);
-        ReleaseGpuResourcesLocked(Ctx.RHI);
+        // Framework joins all CPU submissions and waits for the GPU before detach.
+        ResetAttachment();
+    }
+
+    void OnDeviceFault() noexcept override
+    {
+        // The faulted device owns final retirement. Disarm the slot destructors
+        // before dropping the lease because GPU completion could not be proven.
+        for (auto& Slot : Slots)
+            for (auto& Atlas : Slot)
+                if (Atlas) Atlas->Handle = {};
+        ResetAttachment();
     }
 
 private:
-    static constexpr std::size_t KMaxVerticesPerFrame = 8192u;
-    static constexpr std::size_t KMaxIndicesPerFrame  = 16384u;
-
-    static constexpr Maho::FRHIBufferDesc VbDesc{
-        KMaxVerticesPerFrame * sizeof(FUiVertex),
-        Maho::ERHIBufferUsage::Vertex,
-        Maho::ERHIMemoryUsage::CpuToGpu, "UIVertexBuffer" };
-    static constexpr Maho::FRHIBufferDesc IbDesc{
-        KMaxIndicesPerFrame * sizeof(std::uint32_t),
-        Maho::ERHIBufferUsage::Index,
-        Maho::ERHIMemoryUsage::CpuToGpu, "UIIndexBuffer" };
-    static constexpr Maho::FRHITextureDesc WhiteDesc{
-        .Width = 1, .Height = 1, .Format = Maho::ERHIFormat::R8G8B8A8_UNorm,
-        .Usage = Maho::ERHITextureUsage::Sampled | Maho::ERHITextureUsage::TransferDst,
-        .DebugName = "UIWhite1x1" };
-
-    struct FSlotResources
+    void ResetAttachment() noexcept
     {
-        Maho::FRHITextureHandle AtlasTexture{};
-        Maho::FRHITextureDesc AtlasDesc{};
-        std::uint64_t UploadedRevision = 0;
-    };
-
-    void InvalidateAtlasesLocked()
-    {
-        ++AtlasRevision;
+        Slots.clear();
+        Device.Reset();
+        Pipeline = {};
+        ValidatedRevision = 0;
+        VertexCode.clear();
+        FragmentCode.clear();
+        const std::lock_guard Lock(Mutex);
+        LastStats = {};
     }
 
-    bool RebuildCpuAtlasLocked()
+    bool SelectPipeline(IRDGPipelineCache& Cache, const FRHITextureDesc& Target)
     {
-        Maho::FUIFontAtlasConfig AtlasCfg{};
-        AtlasCfg.GlyphPixelSize  = 24.0f;
-        AtlasCfg.PixelRange      = 4.0f;
-        AtlasCfg.AtlasWidthCells = 16u;
-        AtlasCfg.MaxGlyphs       = 256u;
-        return FontAtlas.Build(AtlasCfg, FontFaces);
+        if (Pipeline.IsValid() && Format == Target.Format && Samples == Target.SampleCount) return true;
+
+        constexpr std::array Bindings{FRHIVertexBinding{0, sizeof(FUIDrawVertex), false}};
+        constexpr std::array Attributes{
+            FRHIVertexAttribute{0, 0, ERHIVertexFormat::Float2, offsetof(FUIDrawVertex, X)},
+            FRHIVertexAttribute{1, 0, ERHIVertexFormat::Float2, offsetof(FUIDrawVertex, U)},
+            FRHIVertexAttribute{2, 0, ERHIVertexFormat::UInt32, offsetof(FUIDrawVertex, Color)},
+        };
+        FRHIGraphicsPipelineDesc Pso{};
+        Pso.VertexShader = FRHIShaderBytecode::FromSpirV(VertexCode);
+        Pso.FragmentShader = FRHIShaderBytecode::FromSpirV(FragmentCode);
+        Pso.VertexBindings = Bindings;
+        Pso.VertexAttributes = Attributes;
+        Pso.ColorFormats[0] = Target.Format;
+        Pso.SampleCount = Target.SampleCount;
+        Pso.DepthFormat = ERHIFormat::Unknown;
+        Pso.PushConstantBytes = sizeof(FProjection);
+        Pso.SampledTextureBindingCount = 1;
+        Pso.ColorBlendModes[0] = ERHIBlendModeType::AlphaBlend;
+        Pso.bDepthTest = Pso.bDepthWrite = false;
+        Pso.CullMode = ERHICullMode::None;
+        Pso.DebugName = "UI.Pipeline";
+        Pipeline = Cache.GetOrCreateGraphicsPipeline(Pso);
+        Format = Target.Format;
+        Samples = Target.SampleCount;
+        return Pipeline.IsValid();
     }
 
-    bool PrepareAtlasLocked(Maho::FRDGGraphView& Graph, Maho::TServiceLease<Maho::IRHI> RHI, std::size_t SlotIndex)
+    FRDGTextureHandle ResolveImage(const FRenderFrameContext& Ctx, FUITextureHandle Image) const
     {
-        auto& Slot = FrameSlots[SlotIndex];
-        if (Slot.UploadedRevision == AtlasRevision) { return Slot.AtlasTexture.IsValid(); }
-        if (!RHI || !FontAtlas.IsBuilt()) { return false; }
+        const auto It = Images.find(ImageKey(Image));
+        if (It == Images.end() || !Ctx.Blackboard) return {};
+        const auto Handle = Ctx.Blackboard->FindTexture(It->second);
+        const auto Desc = Ctx.Builder.GetTextureDesc(Handle);
+        if (!Desc || !IsColor2D(*Desc) || Desc->SampleCount != ERHISampleCount::Count1
+            || !HasFlag(Desc->Usage, ERHITextureUsage::Sampled)) return {};
+        return Handle;
+    }
 
-        const Maho::FUIFontAtlasMetrics& M = FontAtlas.GetMetrics();
-        const std::vector<std::uint8_t>& Rgb = FontAtlas.GetMsdfPixels();
-        if (M.Width == 0u || M.Height == 0u || Rgb.size() < static_cast<std::size_t>(M.Width) * M.Height * 3u)
+    bool PrepareSlot(FRDGGraphView& Graph, FLeasedPacket& Source, std::vector<FUpload> Uploads)
+    {
+        const std::size_t SlotIndex = Graph.GetSlot();
+        // No synchronous slot callback on clean reuse. Atlas versions are only
+        // committed after a successful upload, independent of later graph failure.
+        // An image-only graph need not evict a warm font atlas.
+        if (Uploads.empty()) return true;
+        return Graph.OnSlotReady([this, SlotIndex, Input = std::move(Source), Changes = std::move(Uploads)]() mutable
         {
-            return false;
-        }
-
-        // RebuildCpuAtlasLocked fixes the dimensions. Keep the handle stable while older
-        // recordings still refer to it. Only the pixel upload needs physical slot ownership.
-        auto& AtlasTexture = Slot.AtlasTexture;
-        auto& AtlasDesc = Slot.AtlasDesc;
-        if (AtlasTexture.IsValid() && (AtlasDesc.Width != M.Width || AtlasDesc.Height != M.Height))
-        {
-            return false;
-        }
-        if (!AtlasTexture.IsValid())
-        {
-            AtlasDesc = WhiteDesc;
-            AtlasDesc.Width     = M.Width;
-            AtlasDesc.Height    = M.Height;
-            AtlasDesc.DebugName = "UIMsdfFontAtlas";
-            AtlasTexture = RHI->CreateTexture(AtlasDesc);
-            if (!AtlasTexture.IsValid()) { return false; }
-        }
-
-        const std::size_t PixelCount = static_cast<std::size_t>(M.Width) * M.Height;
-        std::vector<std::uint8_t> Rgba(PixelCount * 4u);
-        for (std::size_t I = 0; I < PixelCount; ++I)
-        {
-            Rgba[I * 4u + 0u] = Rgb[I * 3u + 0u];
-            Rgba[I * 4u + 1u] = Rgb[I * 3u + 1u];
-            Rgba[I * 4u + 2u] = Rgb[I * 3u + 2u];
-            Rgba[I * 4u + 3u] = 255u;
-        }
-
-        // Own the pixels used by this geometry. A later font edit must remain dirty.
-        return Graph.OnSlotReady([this, RHI = std::move(RHI), SlotIndex, Texture = AtlasTexture, Revision = AtlasRevision,
-                                  Pixels = std::move(Rgba)]
-        {
-            if (bStopping.load(std::memory_order_acquire)
-                || !RHI->UploadTextureBlocking(Texture, std::as_bytes(std::span(Pixels))))
+            if (Stopping.load()) return false;
+            auto& Slot = Slots[SlotIndex];
+            const auto& Atlases = Input.Packet->Atlases;
+            if (Slot.size() > Atlases.size()) Slot.resize(Atlases.size());
+            for (auto& Change : Changes)
             {
-                return false;
+                auto& Current = Slot[Change.Index];
+                auto& Destination = Change.Replacement ? Change.Replacement : Current;
+                const auto& Atlas = *Atlases[Change.Index];
+                Destination->Revision = 0;
+                if (!Device->UploadTextureBlocking(Destination->Handle, Atlas.RGBA)) return false;
+                Destination->Revision = Atlas.Revision;
+                if (Change.Replacement) Current = std::move(Change.Replacement);
+                const std::lock_guard Lock(Mutex);
+                ++LastStats.AtlasUploads;
             }
-            std::lock_guard<std::mutex> Lock(Mutex);
-            if (SlotIndex >= FrameSlots.size() || FrameSlots[SlotIndex].AtlasTexture != Texture) { return false; }
-            FrameSlots[SlotIndex].UploadedRevision = Revision;
-            LastStats.bAtlasUploaded = true;
             return true;
         });
     }
 
-    Maho::FRHIPipelineHandle CreateUiPipelineLocked(Maho::IRDGPipelineCache& Pipelines, Maho::ERHIFormat ColorFormat)
+    static FRDGBufferHandle Geometry(FRDGGraphView& Graph, std::span<const std::byte> Bytes,
+        ERHIBufferUsage Usage, std::string_view Name)
     {
-        if (VertSpirv.empty() || FragSpirv.empty()) { return {}; }
-
-        const std::array<Maho::FRHIVertexBinding, 1> Bindings = {
-            Maho::FRHIVertexBinding{ 0u, sizeof(FUiVertex), false }
-        };
-        const std::array<Maho::FRHIVertexAttribute, 3> Attrs = {
-            Maho::FRHIVertexAttribute{ 0u, 0u, Maho::ERHIVertexFormat::Float2, static_cast<std::uint32_t>(offsetof(FUiVertex, Pos)) },
-            Maho::FRHIVertexAttribute{ 1u, 0u, Maho::ERHIVertexFormat::Float2, static_cast<std::uint32_t>(offsetof(FUiVertex, UV)) },
-            Maho::FRHIVertexAttribute{ 2u, 0u, Maho::ERHIVertexFormat::Float4, static_cast<std::uint32_t>(offsetof(FUiVertex, Color)) },
-        };
-
-        Maho::FRHIGraphicsPipelineDesc PsoDesc{};
-        PsoDesc.VertexShader               = Maho::FRHIShaderBytecode::FromSpirV(VertSpirv);
-        PsoDesc.FragmentShader             = Maho::FRHIShaderBytecode::FromSpirV(FragSpirv);
-        PsoDesc.VertexBindings             = Bindings;
-        PsoDesc.VertexAttributes           = Attrs;
-        PsoDesc.ColorFormats[0]            = ColorFormat;
-        PsoDesc.DepthFormat                = Maho::ERHIFormat::Unknown;
-        PsoDesc.PushConstantBytes          = sizeof(FUiPushConstants);
-        PsoDesc.SampledTextureBindingCount = 1u;
-        PsoDesc.ColorBlendModes[0]         = Maho::ERHIBlendModeType::AlphaBlend;
-        PsoDesc.bDepthTest                 = false;
-        PsoDesc.bDepthWrite                = false;
-        PsoDesc.CullMode                   = Maho::ERHICullMode::None;
-        PsoDesc.DebugName                  = "MahoUIRenderFeaturePSO";
-        return Pipelines.GetOrCreateGraphicsPipeline(PsoDesc);
+        // A small change in vertex count can still reuse the same RDG pool entry.
+        // The 32-bit element count bounds the next power of two well below UINT64_MAX.
+        const auto Capacity = std::bit_ceil(static_cast<std::uint64_t>(Bytes.size()));
+        return Graph.CreateTransientBuffer({Capacity, Usage, ERHIMemoryUsage::CpuToGpu, Name}, Bytes);
     }
 
-    void ReleaseGpuResourcesLocked(Maho::IRHI* RHI) noexcept
+    bool Record(const FRenderFrameContext& Ctx, FLeasedPacket& Source)
     {
-        if (RHI != nullptr && RHI->IsInitialized())
+        auto& Graph = Ctx.Builder;
+        const auto& Packet = *Source.Packet;
+        if (!(Packet.Width > 0 && Packet.Height > 0) || !std::isfinite(Packet.Width)
+            || !std::isfinite(Packet.Height) || Packet.Vertices.size() > UINT32_MAX
+            || Packet.Indices.size() > UINT32_MAX || Packet.Commands.size() > UINT32_MAX
+            || Graph.GetSlot() >= Slots.size()) return false;
+
+        FRDGTextureHandle Target{};
+        if (Ctx.Blackboard) Target = Ctx.Blackboard->FindTexture(Config.TargetBlackboardKey);
+        const bool Load = Target.IsValid();
+        FRHITextureDesc Desc{};
+        if (Load)
         {
-            for (FSlotResources& Pair : FrameSlots)
-            {
-                if (Pair.AtlasTexture.IsValid()) { RHI->DestroyTexture(Pair.AtlasTexture); }
-            }
-            if (WhiteTexture.IsValid()) { RHI->DestroyTexture(WhiteTexture); }
-        }
-        FrameSlots.clear();
-        WhiteTexture         = {};
-        Pipeline             = {};
-        CachedPipelineFormat = Maho::ERHIFormat::Unknown;
-    }
-
-    static void FlattenNodesPreOrder(const std::vector<Maho::FUINode>& Nodes,
-        std::vector<const Maho::FUINode*>& Out)
-    {
-        for (const Maho::FUINode& Node : Nodes)
-        {
-            Out.push_back(&Node);
-            if (!Node.Children.empty())
-            {
-                FlattenNodesPreOrder(Node.Children, Out);
-            }
-        }
-    }
-
-    static void AppendQuad(std::vector<FUiVertex>& Vertices,
-        std::vector<std::uint32_t>& Indices,
-        std::vector<FUiDrawBatch>& Batches,
-        EUiDrawMode Mode,
-        Maho::FRDGTextureHandle Texture,
-        float ScreenPxRange,
-        float X, float Y, float W, float H,
-        float U0, float V0, float U1, float V1,
-        const Maho::FUIVal4& Color)
-    {
-        if (!(W > 0.0f) || !(H > 0.0f)) { return; }
-        if (Vertices.size() + 4u > KMaxVerticesPerFrame || Indices.size() + 6u > KMaxIndicesPerFrame)
-        {
-            return;
-        }
-
-        const std::uint32_t BaseV = static_cast<std::uint32_t>(Vertices.size());
-        const std::uint32_t BaseI = static_cast<std::uint32_t>(Indices.size());
-
-        Vertices.push_back(FUiVertex{ { X,     Y     }, { U0, V0 }, { Color.X, Color.Y, Color.Z, Color.W } });
-        Vertices.push_back(FUiVertex{ { X + W, Y     }, { U1, V0 }, { Color.X, Color.Y, Color.Z, Color.W } });
-        Vertices.push_back(FUiVertex{ { X + W, Y + H }, { U1, V1 }, { Color.X, Color.Y, Color.Z, Color.W } });
-        Vertices.push_back(FUiVertex{ { X,     Y + H }, { U0, V1 }, { Color.X, Color.Y, Color.Z, Color.W } });
-
-        Indices.push_back(BaseV + 0u);
-        Indices.push_back(BaseV + 1u);
-        Indices.push_back(BaseV + 2u);
-        Indices.push_back(BaseV + 0u);
-        Indices.push_back(BaseV + 2u);
-        Indices.push_back(BaseV + 3u);
-
-        if (!Batches.empty()
-            && Batches.back().Mode == Mode
-            && Batches.back().Texture == Texture
-            && std::fabs(Batches.back().ScreenPxRange - ScreenPxRange) < 1e-3f
-            && (Batches.back().FirstIndex + Batches.back().IndexCount == BaseI))
-        {
-            Batches.back().IndexCount += 6u;
+            const auto Published = Graph.GetTextureDesc(Target);
+            if (!Published || !IsColor2D(*Published) || !HasFlag(Published->Usage, ERHITextureUsage::ColorAttachment)
+                || HasFlag(Published->Usage, ERHITextureUsage::Transient)) return false;
+            Desc = *Published;
         }
         else
         {
-            Batches.push_back(FUiDrawBatch{ Mode, Texture, BaseI, 6u, ScreenPxRange });
+            const auto Extent = Graph.GetSwapchainExtent();
+            if (!Config.bFallbackToSwapchain || Graph.GetPresentSource().IsValid()
+                || !Device->HasPresentationSurface() || !Device->GetCapabilities().bSupportsDirectSwapchainRender
+                || !Extent.Width || !Extent.Height || Graph.GetSwapchainFormat() == ERHIFormat::Unknown) return true;
+            Desc.Width = Extent.Width;
+            Desc.Height = Extent.Height;
+            Desc.Format = Graph.GetSwapchainFormat();
         }
-    }
 
-    static void AppendBorder(std::vector<FUiVertex>& Vertices,
-        std::vector<std::uint32_t>& Indices,
-        std::vector<FUiDrawBatch>& Batches,
-        float X, float Y, float W, float H, float Thickness,
-        const Maho::FUIVal4& Color)
-    {
-        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-            X, Y, W, Thickness, 0.0f, 0.0f, 1.0f, 1.0f, Color);
-        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-            X, Y + H - Thickness, W, Thickness, 0.0f, 0.0f, 1.0f, 1.0f, Color);
-        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-            X, Y, Thickness, H, 0.0f, 0.0f, 1.0f, 1.0f, Color);
-        AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Solid, {}, 4.0f,
-            X + W - Thickness, Y, Thickness, H, 0.0f, 0.0f, 1.0f, 1.0f, Color);
-    }
-
-    std::uint32_t AppendTextLocked(std::vector<FUiVertex>& Vertices,
-        std::vector<std::uint32_t>& Indices,
-        std::vector<FUiDrawBatch>& Batches,
-        std::string_view Utf8,
-        float StartX, float StartY,
-        float FontPixelSize,
-        const Maho::FUIVal4& Color)
-    {
-        if (Utf8.empty() || !FontAtlas.IsBuilt() || !(FontPixelSize > 0.0f)) { return 0u; }
-
-        const Maho::FUIFontAtlasMetrics& M = FontAtlas.GetMetrics();
-        const float UnitsToPixels = FontPixelSize / static_cast<float>(Maho::KUIFontEmUnits);
-        const float ScreenPxRange = (std::max)(1.0f, FontAtlas.GetScreenPxRange(FontPixelSize));
-        float PenX = StartX;
-        std::uint32_t Emitted = 0u;
-
-        std::size_t Cursor = 0u;
-        while (Cursor < Utf8.size())
+        const auto Transform = (!Load || Target == Graph.GetPresentSource())
+            ? Graph.GetSwapchainTransform() : ERHISurfaceTransform::Identity;
+        FDrawPass Draw{Target, {Desc.Width, Desc.Height}, FProjection(Packet, Transform), Load, {}, {}, {}, {}};
+        FUIRenderStats Stats{};
+        FAtlasBindings Textures;
+        Draw.Batches.reserve(Packet.Commands.size());
+        for (const auto& Cmd : Packet.Commands)
         {
-            const Maho::FUIUtf8Codepoint Dec = Maho::UIDecodeUtf8(Utf8, Cursor);
-            if (Dec.ByteLength == 0u) { break; }
-            Cursor += Dec.ByteLength;
+            if (!Cmd.IndexCount) continue;
+            if (Cmd.FirstIndex > Packet.Indices.size() || Cmd.IndexCount > Packet.Indices.size() - Cmd.FirstIndex
+                || Cmd.IndexCount % 3 || !std::isfinite(Cmd.Left) || !std::isfinite(Cmd.Top)
+                || !std::isfinite(Cmd.Right) || !std::isfinite(Cmd.Bottom)) return false;
+            const auto Clip = ProjectClip(Cmd, Draw.Projection, Draw.Extent);
+            if (!Clip.Width || !Clip.Height) continue;
 
-            if (Dec.Codepoint == 0x20u)
+            const bool Image = Cmd.Image.IsValid();
+            const auto Texture = Image ? ResolveImage(Ctx, Cmd.Image)
+                : Textures.Bind(Graph, *Device, Slots[Graph.GetSlot()], Packet, Cmd.AtlasIndex);
+            if (!Texture.IsValid() || Texture == Target) return false;
+            if (!Draw.Batches.empty())
             {
-                PenX += static_cast<float>(Maho::UIGetGlyphAdvanceUnits(FontFaces, Dec.Codepoint)) * UnitsToPixels;
-                continue;
-            }
-
-            const Maho::FUIGlyphMetrics* Glyph = FontAtlas.FindGlyph(Dec.Codepoint);
-            if (Glyph == nullptr)
-            {
-                const std::uint32_t PrevCount = FontAtlas.GetMetrics().GlyphCount;
-                Glyph = FontAtlas.EnsureGlyph(Dec.Codepoint);
-                if (FontAtlas.GetMetrics().GlyphCount != PrevCount)
+                auto& Last = Draw.Batches.back();
+                if (Last.Texture == Texture && Last.Scissor == Clip
+                    && Last.FirstIndex + Last.IndexCount == Cmd.FirstIndex)
                 {
-                    InvalidateAtlasesLocked();
+                    Last.IndexCount += Cmd.IndexCount;
+                    continue;
                 }
             }
-            if (Glyph == nullptr)
-            {
-                PenX += FontPixelSize * 0.5f;
-                continue;
-            }
-
-            Maho::FUIVal4 Uv{};
-            if (Glyph->GetUvRect(static_cast<float>(M.Width), static_cast<float>(M.Height), Uv))
-            {
-                AppendQuad(Vertices, Indices, Batches, EUiDrawMode::Msdf, {}, ScreenPxRange,
-                    PenX, StartY, FontPixelSize, FontPixelSize,
-                    Uv.X, Uv.Y, Uv.Z, Uv.W, Color);
-                ++Emitted;
-            }
-
-            PenX += static_cast<float>(Glyph->AdvanceUnits) * UnitsToPixels;
+            Draw.Batches.push_back({Texture, Clip, Cmd.FirstIndex, Cmd.IndexCount});
+            if (Image) ++Stats.ImageDrawCalls;
         }
-        return Emitted;
-    }
-
-    Maho::FServiceRegistry*             Services             = nullptr;
-    std::atomic<bool>                   bStopping{ false };
-    std::atomic<bool>                   bWantCaptureMouse{ false };
-    std::atomic<bool>                   bWantCaptureKeyboard{ false };
-
-    mutable std::mutex                  Mutex;
-    Maho::FUIRenderFeatureConfig        Config{};
-    std::string                         RenderScope          = "Default";
-    Maho::EUIThemeType                  Theme                = Maho::EUIThemeType::MahoEditorDark;
-    Maho::EUIFontRasterType             RasterType           = Maho::EUIFontRasterType::Msdf;
-    Maho::FUIPointerInput               Pointer{};
-    std::vector<Maho::FUIFontFaceDesc>  FontFaces;
-    Maho::FUIFontAtlas                  FontAtlas;
-
-    std::vector<std::uint32_t>          VertSpirv;
-    std::vector<std::uint32_t>          FragSpirv;
-    Maho::FRHITextureHandle             WhiteTexture{};
-    Maho::FRHIPipelineHandle            Pipeline{};
-    Maho::ERHIFormat                    CachedPipelineFormat = Maho::ERHIFormat::Unknown;
-    std::vector<FSlotResources>         FrameSlots;
-    std::uint64_t                       AtlasRevision = 1;
-    std::unordered_map<std::uint64_t, std::string> ImageTextures;
-    Maho::FUIRenderStats                LastStats{};
-};
-
-class FUIRenderFeatureModule final : public Maho::IModule
-{
-public:
-    bool Startup(Maho::FModuleContext& Context) override
-    {
-        Service = std::make_unique<FUIRenderFeatureServiceImpl>();
-        Service->SetServiceRegistry(&Context.Services);
-
-        if (!Context.Services.Register<Maho::IUIRenderFeatureProvider>(Service.get()))
+        if (Draw.Batches.empty()) return true;
+        if (!Packet.Revision || ValidatedRevision != Packet.Revision)
         {
-            Service.reset();
-            return false;
+            if (std::any_of(Packet.Indices.begin(), Packet.Indices.end(),
+                    [&](std::uint32_t I) { return I >= Packet.Vertices.size(); })
+                || std::any_of(Packet.Vertices.begin(), Packet.Vertices.end(), [](const FUIDrawVertex& V)
+                {
+                    return !std::isfinite(V.X) || !std::isfinite(V.Y)
+                        || !std::isfinite(V.U) || !std::isfinite(V.V);
+                })) return false;
+            ValidatedRevision = Packet.Revision;
         }
-        if (!Context.Services.Register<Maho::IUIFeatureService>(Service.get()))
+
+        if (!Load) Draw.Target = Graph.ImportSwapchainTexture();
+        if (!Draw.Target.IsValid() || !SelectPipeline(Ctx.Pipelines, Desc)) return false;
+        Draw.Pipeline = Pipeline;
+        Draw.Vertices = Geometry(Graph, std::as_bytes(std::span(Packet.Vertices)), ERHIBufferUsage::Vertex, "UI.Vertices");
+        Draw.Indices = Geometry(Graph, std::as_bytes(std::span(Packet.Indices)), ERHIBufferUsage::Index, "UI.Indices");
+        if (!Draw.Vertices.IsValid() || !Draw.Indices.IsValid()) return false;
+
+        Stats.PacketRevision = Packet.Revision;
+        Stats.ViewsRendered = Packet.Views;
+        Stats.WidgetsVisited = Packet.Widgets;
+        Stats.TotalVertexCount = static_cast<std::uint32_t>(Packet.Vertices.size());
+        Stats.TotalIndexCount = static_cast<std::uint32_t>(Packet.Indices.size());
+        Stats.DrawCalls = static_cast<std::uint32_t>(Draw.Batches.size());
+        if (!PrepareSlot(Graph, Source, std::move(Textures.Uploads))) return false;
+        if (!Graph.AddPass("UI.Render", [Pass = std::move(Draw)](IRDGPassBuilder& Builder) mutable -> FRDGExecuteFn
         {
-            Context.Services.Unregister<Maho::IUIRenderFeatureProvider>(Service.get());
-            Service.reset();
-            return false;
-        }
+            if (!Pass.Declare(Builder)) return {};
+            return std::move(Pass);
+        })) return false;
+
+        LastStats = Stats;
         return true;
     }
 
-    void RequestStop(Maho::FModuleContext&) noexcept override
-    {
-        if (Service)
-        {
-            Service->MarkStopping();
-        }
-    }
+    FServiceRegistry& Services;
+    std::atomic<bool> Stopping{false};
 
-    void Shutdown(Maho::FModuleContext& Context) override
+    mutable std::mutex Mutex;
+    FUIRenderFeatureConfig Config{};
+    std::unordered_map<std::uint64_t, std::string> Images;
+    FUIRenderStats LastStats{};
+
+    TServiceLease<IRHI> Device;
+    std::vector<FSlot> Slots;
+    std::uint64_t ValidatedRevision = 0;
+    std::vector<std::uint32_t> VertexCode, FragmentCode;
+    FRHIPipelineHandle Pipeline{};
+    ERHIFormat Format = ERHIFormat::Unknown;
+    ERHISampleCount Samples = ERHISampleCount::Count1;
+};
+
+class FUIRenderFeatureModule final : public IModule
+{
+public:
+    bool Startup(FModuleContext& Context) override
     {
-        if (Service)
-        {
-            Context.Services.Unregister<Maho::IUIFeatureService>(Service.get());
-            Context.Services.Unregister<Maho::IUIRenderFeatureProvider>(Service.get());
-            Service.reset();
-        }
+        Service = std::make_unique<FUIRenderFeature>(Context.Services);
+        return Context.Services.Register<IUIRenderFeatureProvider>(Service.get());
+    }
+    void RequestStop(FModuleContext&) noexcept override
+    {
+        if (Service) Service->MarkStopping();
+    }
+    void Shutdown(FModuleContext& Context) override
+    {
+        Context.Services.Unregister<IUIRenderFeatureProvider>(Service.get());
+        Service.reset();
     }
 
 private:
-    std::unique_ptr<FUIRenderFeatureServiceImpl> Service;
+    std::unique_ptr<FUIRenderFeature> Service;
 };
 
-constexpr const char* KUiRenderFeatureDeps[] = { "UI", "RHI", "RDG", "ShaderCompiler", nullptr };
-
+constexpr const char* Dependencies[] = {"UI", "RHI", "RDG", "ShaderCompiler", nullptr};
 } // namespace
 
-MAHO_IMPLEMENT_MODULE(FUIRenderFeatureModule, "UIRenderFeature", KUiRenderFeatureDeps)
+MAHO_IMPLEMENT_MODULE(FUIRenderFeatureModule, "UIRenderFeature", Dependencies)

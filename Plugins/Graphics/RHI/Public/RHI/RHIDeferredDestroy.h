@@ -1,16 +1,9 @@
 // Adapted from Maho2 RHI (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
-/// @brief Header-only deferred-destroy queue (`FRHIDeferredDestroyQueue`): the ONE sanctioned way to
-///        release a GPU handle whose last use may still be in flight.
-/// @note This header is pure mechanism: no backend SDK types, and
-///       zero link dependency on `RHI.dll` (it only names the `IRHI` interface plus its value handles).
-///       A plugin that includes it therefore never gains an import entry in its PE table.
-/// @note Why it exists: `IRHI::DestroyBuffer` / `DestroyTexture` / `DestroyPipeline` free the backend object
-///       at the next ring boundary, which is only safe once the submission that REFERENCED it has
-///       actually finished on the GPU. "The host promised to wait the fence" is exactly the implicit
-///       contract Wave 0 W0-1 removes -- a submitter stores `IRHI::GetCurrentFrameEpoch()` and the queue
-///       releases the handle only when `IRHI::IsFrameEpochComplete(entry.WaitEpoch)` says the GPU is done.
+/// @brief Optional epoch-based delay before invalidating GPU handles. The backend
+///        also pins recorded resources and waits for graphics and compute retirement.
+///        Callers own the lifetime of indirect references until submission.
 /// @note Threading: every mutating and observing call is serialized by an internal mutex, so one queue may
 ///       be fed from a streaming thread and flushed from the render thread. The `IRHI&`-taking calls must
 ///       not be made concurrently with `IRHI::ShutdownDevice` (the same rule the RHI itself has).
@@ -20,6 +13,7 @@
 
 #include <RHI/IRHI.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -32,9 +26,7 @@ namespace Maho
 
 /// @brief Default "frames of slack" a retired handle keeps before it may be released (`3`).
 ///
-/// Three is the smallest value that is safe for a ring of up to `K = 3` frames in flight PLUS one
-/// in-progress submit: the epoch gate below is the real proof, this number only decides how long a
-/// perfectly-idle resource lingers before its memory comes back.
+/// Optional retention policy, independent of the number of frames in flight.
 inline constexpr std::uint64_t KDefaultDeferredDestroyDelayFrames = 3;
 
 /// @brief Which `IRHI::Destroy*` entry point an enqueued handle belongs to.
@@ -134,8 +126,8 @@ public:
 	//
 	// The two-argument forms resolve `Maho::GetRHI()` internally, so a feature's `Public/` header can
 	// retire a handle without threading an `IRHI&` through its whole call chain. When no RHI is installed
-	// the entry is still recorded (the release epoch then falls back to `SubmitEpoch + DelayFrames`) and is
-	// only ever drained by `FlushAllAfterWaitIdle`: a queue never silently drops a handle it was given.
+	// the entry is still recorded with the supplied epoch. Always drain on the same device
+	// that created the handle, before shutting it down. Delay arithmetic saturates at UINT64_MAX.
 
 	void EnqueueBuffer(FRHIBufferHandle Handle, std::uint64_t SubmitEpoch)
 	{
@@ -172,24 +164,22 @@ public:
 		std::vector<FDeferredDestroyEntry> Ready;
 		{
 			const std::lock_guard Lock(Mutex);
-			for (std::size_t Index = 0; Index < Entries.size();)
+			const auto Completed = RHI.GetCompletedFrameEpoch();
+			std::size_t First = 0;
+			while (First < Entries.size() && Entries[First].WaitEpoch > Completed) ++First;
+			if (First == Entries.size()) return 0;
+			// Allocate before touching Entries. Stable compaction keeps both orders.
+			Ready.reserve(Entries.size() - First);
+			std::size_t Write = First;
+			for (std::size_t I = First; I < Entries.size(); ++I)
 			{
-				if (RHI.IsFrameEpochComplete(Entries[Index].WaitEpoch))
-				{
-					Ready.push_back(Entries[Index]);
-					Entries.erase(Entries.begin() + static_cast<std::ptrdiff_t>(Index));
-				}
-				else
-				{
-					++Index;
-				}
+				if (Entries[I].WaitEpoch <= Completed) Ready.push_back(Entries[I]);
+				else Entries[Write++] = Entries[I];
 			}
+			Entries.resize(Write);
 		}
 
-		for (const FDeferredDestroyEntry& Entry : Ready)
-		{
-			Destroy(Entry, RHI);
-		}
+		Destroy(Ready, RHI);
 		return Ready.size();
 	}
 
@@ -207,10 +197,7 @@ public:
 			Remaining.swap(Entries);
 		}
 
-		for (const FDeferredDestroyEntry& Entry : Remaining)
-		{
-			Destroy(Entry, RHI);
-		}
+		Destroy(Remaining, RHI);
 		return Remaining.size();
 	}
 
@@ -249,7 +236,7 @@ private:
 
 		const std::lock_guard Lock(Mutex);
 		Entries.push_back(FDeferredDestroyEntry{ Type, Index, Generation, SubmitEpoch,
-			Base + DelayFrames });
+			Base > UINT64_MAX - DelayFrames ? UINT64_MAX : Base + DelayFrames });
 	}
 
 	void EnqueueWithAmbientRHI(EDeferredDestroyResourceType Type, std::uint32_t Index,
@@ -266,45 +253,38 @@ private:
 
 		const std::lock_guard Lock(Mutex);
 		Entries.push_back(FDeferredDestroyEntry{ Type, Index, Generation, SubmitEpoch,
-			Base + DelayFrames });
+			Base > UINT64_MAX - DelayFrames ? UINT64_MAX : Base + DelayFrames });
 	}
 
-	static void Destroy(const FDeferredDestroyEntry& Entry, IRHI& RHI)
+	// Batch only consecutive like resources. Fixed scratch bounds stack use and
+	// needs no further allocations after we take ownership of the ready entries.
+	static void Destroy(std::span<const FDeferredDestroyEntry> Ready, IRHI& RHI)
 	{
-		switch (Entry.Type)
+		using T = EDeferredDestroyResourceType;
+		const auto Batch = [&]<class Handle>(T Type)
 		{
-		case EDeferredDestroyResourceType::Buffer:
+			std::array<Handle, 512> Handles;
+			std::size_t Count = 0;
+			while (Count < Handles.size() && Count < Ready.size() && Ready[Count].Type == Type)
+			{
+				Handles[Count] = { Ready[Count].Index, Ready[Count].Generation };
+				++Count;
+			}
+			if constexpr (std::is_same_v<Handle, FRHIBufferHandle>) RHI.DestroyResources({}, {Handles.data(), Count});
+			else RHI.DestroyResources({Handles.data(), Count}, {});
+			Ready = Ready.subspan(Count);
+		};
+		while (!Ready.empty())
 		{
-			FRHIBufferHandle Handle{};
-			Handle.Index      = Entry.Index;
-			Handle.Generation = Entry.Generation;
-			RHI.DestroyBuffer(Handle);
-			break;
-		}
-		case EDeferredDestroyResourceType::Texture:
-		{
-			FRHITextureHandle Handle{};
-			Handle.Index      = Entry.Index;
-			Handle.Generation = Entry.Generation;
-			RHI.DestroyTexture(Handle);
-			break;
-		}
-		case EDeferredDestroyResourceType::Pipeline:
-		{
-			FRHIPipelineHandle Handle{};
-			Handle.Index      = Entry.Index;
-			Handle.Generation = Entry.Generation;
-			RHI.DestroyPipeline(Handle);
-			break;
-		}
-		case EDeferredDestroyResourceType::ComputePipeline:
-		{
-			FRHIComputePipelineHandle Handle{};
-			Handle.Index      = Entry.Index;
-			Handle.Generation = Entry.Generation;
-			RHI.DestroyComputePipeline(Handle);
-			break;
-		}
+			const auto& Entry = Ready.front();
+			switch (Entry.Type)
+			{
+			case T::Buffer:  Batch.template operator()<FRHIBufferHandle>(T::Buffer); continue;
+			case T::Texture: Batch.template operator()<FRHITextureHandle>(T::Texture); continue;
+			case T::Pipeline: RHI.DestroyPipeline({Entry.Index, Entry.Generation}); break;
+			case T::ComputePipeline: RHI.DestroyComputePipeline({Entry.Index, Entry.Generation}); break;
+			}
+			Ready = Ready.subspan(1);
 		}
 	}
 

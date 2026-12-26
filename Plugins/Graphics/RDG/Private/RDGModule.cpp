@@ -5,7 +5,7 @@
 ///        scheduling, named persistent render targets, content-hashed PSO cache, GPU timing).
 
 #include <Core/Module/Module.h>
-#include <Log/ILog.h>
+#include "RDGLog.h"
 #include <RDG/IRDG.h>
 #include <RHI/IRHI.h>
 
@@ -551,10 +551,10 @@ bool FRDGModule::Startup(FModuleContext& ModuleContext)
 	bStopping.store(false, std::memory_order_release);
 	if (!ModuleContext.Services.Register<IRDGService>(static_cast<IRDGService*>(this)))
 	{
-		MAHO_LOG_ERROR("RDG", "IRDGService registration failed");
+		MAHO_RDG_LOG(ELogLevel::Error, "IRDGService registration failed");
 		return false;
 	}
-	MAHO_LOG_INFO("RDG", "flat RDG plugin ready");
+	MAHO_RDG_LOG(ELogLevel::Info, "flat RDG plugin ready");
 	return true;
 }
 
@@ -577,7 +577,7 @@ void FRDGModule::Shutdown(FModuleContext& ModuleContext)
 	Shutdown();
 	ModuleContext.Services.Unregister<IRDGService>(static_cast<IRDGService*>(this));
 	Services = nullptr;
-	MAHO_LOG_INFO("RDG", "flat RDG plugin shut down");
+	MAHO_RDG_LOG(ELogLevel::Info, "flat RDG plugin shut down");
 }
 
 // ── Service lifetime ───────────────────────────────────────────────────────────────────────
@@ -593,14 +593,14 @@ bool FRDGModule::Initialize(const FWorkerPool& InPool)
 	auto AcquiredRHI = GetRHI(Registry);
 	if (!AcquiredRHI || !AcquiredRHI->IsInitialized())
 	{
-		MAHO_LOG_ERROR("RDG", "Initialize requires an initialized IRHI service");
+		MAHO_RDG_LOG(ELogLevel::Error, "Initialize requires an initialized IRHI service");
 		return false;
 	}
 
 	if (AcquiredRHI->GetParallelWorkerSlots() < InPool.GetParallelSlotCount())
 	{
-		MAHO_LOG_ERROR("RDG", "Recording requires {} parallel slots, device has {}",
-			InPool.GetParallelSlotCount(), AcquiredRHI->GetParallelWorkerSlots());
+		MAHO_RDG_LOG(ELogLevel::Error, "Recording requires " << InPool.GetParallelSlotCount()
+			<< " parallel slots, device has " << AcquiredRHI->GetParallelWorkerSlots());
 		return false;
 	}
 	const auto InSlotCount = AcquiredRHI->GetFramesInFlight();
@@ -610,7 +610,7 @@ bool FRDGModule::Initialize(const FWorkerPool& InPool)
 	SlotCount = InSlotCount;
 	bInitialized = true;
 
-	MAHO_LOG_INFO("RDG", "initialized: {} ring slots", SlotCount);
+	MAHO_RDG_LOG(ELogLevel::Info, "initialized: " << SlotCount << " ring slots");
 	return true;
 }
 
@@ -675,11 +675,11 @@ void FRDGModule::Shutdown()
 	// before tearing down pipelines, render targets, or `Builder` slot states.
 	if (!DrainSubmissions())
 	{
-		MAHO_LOG_ERROR("RDG", "asynchronous graph failure during shutdown");
+		MAHO_RDG_LOG(ELogLevel::Error, "asynchronous graph failure during shutdown");
 	}
 	if (RHILease && !RHILease->WaitIdle())
 	{
-		MAHO_LOG_ERROR("RDG", "device drain failed, pending GPU objects remain owned by the device");
+		MAHO_RDG_LOG(ELogLevel::Error, "device drain failed, pending GPU objects remain owned by the device");
 	}
 
 	ReleasePipelineCache();
@@ -717,7 +717,7 @@ bool FRDGModule::CreateOrResizeRenderTarget(std::string_view Name, const FRHITex
 	}
 	if (Desc.Width == 0 || Desc.Height == 0)
 	{
-		MAHO_LOG_ERROR("RDG", "CreateOrResizeRenderTarget('{}') rejected a zero extent", Name);
+		MAHO_RDG_LOG(ELogLevel::Error, "CreateOrResizeRenderTarget('" << Name << "') rejected a zero extent");
 		return false;
 	}
 

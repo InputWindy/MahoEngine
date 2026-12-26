@@ -124,6 +124,7 @@ if(MAHO_PLATFORM STREQUAL "MacOS")
 endif()
 
 add_frontend_contract(UI UI)
+add_frontend_contract(UIInput Input UI)
 target_link_libraries(MahoPluginUITests PRIVATE Threads::Threads)
 
 # Exercise RDG's private cache publication and rollback without a GPU or a
@@ -150,6 +151,29 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     set_tests_properties(Integration.RHIRDG PROPERTIES TIMEOUT 90
         ENVIRONMENT "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT")
     include(RHIFailureTests.cmake)
+
+    foreach(name IN ITEMS ShaderCompiler RenderFrameworkFault)
+        set(host Maho${name}Tests)
+        add_executable(${host} ${name}Tests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+        maho_configure_target(${host})
+        target_link_libraries(${host} PRIVATE Maho::Runtime)
+        if(MAHO_PLATFORM STREQUAL "MacOS")
+            target_sources(${host} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+        endif()
+    endforeach()
+    target_link_libraries(MahoShaderCompilerTests PRIVATE Maho::ShaderCompiler)
+    target_link_libraries(MahoRenderFrameworkFaultTests PRIVATE Maho::RenderFramework)
+    maho_link_plugins(MahoShaderCompilerTests ShaderCompiler Log)
+    add_test(NAME Integration.ShaderCompiler COMMAND MahoShaderCompilerTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoShaderCompilerTests>")
+    set_tests_properties(Integration.ShaderCompiler PROPERTIES TIMEOUT 45)
+    maho_link_plugins(MahoRenderFrameworkFaultTests RDG RHI Config Paths Log OVERRIDES RHI=MahoRHIFaultTest)
+    foreach(borrow IN ITEMS 0 1)
+        add_test(NAME Integration.RenderFrameworkFault.${borrow} COMMAND MahoRenderFrameworkFaultTests
+            WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRenderFrameworkFaultTests>")
+        set_tests_properties(Integration.RenderFrameworkFault.${borrow} PROPERTIES TIMEOUT 45
+            ENVIRONMENT "MAHO_TEST_RHI_FAILURE=Idle;MAHO_TEST_BORROW_RHI=${borrow}")
+    endforeach()
 
     add_executable(MahoRHILifetimeStress RHILifetimeStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
     maho_configure_target(MahoRHILifetimeStress)
@@ -390,15 +414,15 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     add_test(NAME Integration.AudioStop COMMAND MahoAudioStopTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAudioStopTests>")
     set_tests_properties(Integration.AudioStop PROPERTIES TIMEOUT 45)
 
-    # Graphics UIRenderFeature integration test (IUIFeatureService + IRenderFeature + MSDF atlas + hit-test + GPU pixel readback).
+    # Consume frozen UI packets through actual RDG/RHI draws.
     add_executable(MahoUIRenderFeatureTests UIRenderFeatureTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
     maho_configure_target(MahoUIRenderFeatureTests)
     target_link_libraries(MahoUIRenderFeatureTests PRIVATE
-        Maho::Runtime Maho::UI Maho::RenderFramework Maho::UIRenderFeature)
+        Maho::Runtime Maho::UI Maho::Input Maho::Window Maho::RenderFramework Maho::UIRenderFeature)
     if(MAHO_PLATFORM STREQUAL "MacOS")
         target_sources(MahoUIRenderFeatureTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
     endif()
-    maho_link_plugins(MahoUIRenderFeatureTests Log Paths Config UI ShaderCompiler RHI RDG UIRenderFeature)
+    maho_link_plugins(MahoUIRenderFeatureTests Log Paths Config Window Input UI ShaderCompiler RHI RDG UIRenderFeature)
     add_test(NAME Integration.UIRenderFeature COMMAND MahoUIRenderFeatureTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoUIRenderFeatureTests>")
     set_tests_properties(Integration.UIRenderFeature PROPERTIES TIMEOUT 60)
 endif()

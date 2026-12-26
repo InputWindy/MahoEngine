@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -29,6 +30,8 @@ enum class EMaterialShaderJobState : std::uint8_t
 
 struct FMaterialShaderJob
 {
+	// One use per active master/override binding, prewarm pin or last returned exact target.
+	std::size_t                  Uses = 0;
 	FMaterialShaderKey           Key{};
 	FMaterialHash128             Identity{};
 	std::string                  VertexFactoryName;
@@ -82,7 +85,9 @@ public:
 
 	[[nodiscard]] FMaterialShaderJob*       FindJob(std::size_t JobIndex) noexcept;
 	[[nodiscard]] const FMaterialShaderJob* FindJob(std::size_t JobIndex) const noexcept;
-	[[nodiscard]] std::size_t               FindJobIndexByIdentity(const FMaterialHash128& Identity) const noexcept;
+	void Retain(std::size_t Index);
+	/// True if the last use disappeared. The owner can then cancel any undispatched PSO requests.
+	bool Release(std::size_t Index, IRHI* Rhi, FRHIDeferredDestroyQueue& Deferred);
 
 	void RecordCompileAttempt() noexcept { ++CompileAttempts; }
 	void RecordPipelineHit() noexcept { ++PipelineCacheHits; }
@@ -113,8 +118,8 @@ public:
 	void ReleaseAllPipelines(IRHI* Rhi);
 	void Reset();
 
-	[[nodiscard]] std::vector<FMaterialShaderJob>& Jobs() noexcept { return JobList; }
-	[[nodiscard]] const std::vector<FMaterialShaderJob>& Jobs() const noexcept { return JobList; }
+	[[nodiscard]] auto& Jobs() noexcept { return JobList; }
+	[[nodiscard]] const auto& Jobs() const noexcept { return JobList; }
 
 private:
 	struct FHash128Hasher
@@ -126,7 +131,9 @@ private:
 		}
 	};
 
-	std::vector<FMaterialShaderJob>                                           JobList;
+	// Monotonic IDs avoid aliasing late completions. Keep registration order for pump budgets.
+	std::size_t NextJobIndex = 0;
+	std::map<std::size_t, FMaterialShaderJob> JobList;
 	std::unordered_map<FMaterialHash128, std::size_t, FHash128Hasher>         JobIndexByIdentity;
 	std::unordered_map<std::size_t, std::vector<FMaterialPipelineEntry>>      GraphicsPipelines;
 	std::unordered_map<std::size_t, std::vector<FMaterialComputePipelineEntry>> ComputePipelines;

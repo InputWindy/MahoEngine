@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -325,8 +326,7 @@ public:
 	[[nodiscard]] virtual FRDGTextureHandle ImportExternalTexture(std::string_view Name,
 		FRHITextureHandle Texture, const FRHITextureDesc& Desc,
 		ERHITextureState InitialState) = 0;
-	[[nodiscard]] virtual FRHIExtent2D      GetTextureExtent(FRDGTextureHandle Handle) const noexcept = 0;
-	[[nodiscard]] virtual ERHIFormat        GetTextureFormat(FRDGTextureHandle Handle) const noexcept = 0;
+	[[nodiscard]] virtual std::optional<FRHITextureDesc> GetTextureDesc(FRDGTextureHandle Handle) const noexcept = 0;
 	virtual FRDGBufferHandle CreateTransientBuffer(const FRHIBufferDesc& Desc,
 		std::span<const std::byte> InitialData) = 0;
 	[[nodiscard]] virtual FRDGBufferHandle ImportExternalBuffer(std::string_view Name,
@@ -501,15 +501,21 @@ public:
 		if (!IsValid()) return {};
 		return Recording->ImportExternalTexture(Name, Texture, Desc, InitialState);
 	}
+	/// Owned metadata only. Foreign, closed and stale handles do not resolve.
+	[[nodiscard]] std::optional<FRHITextureDesc> GetTextureDesc(FRDGTextureHandle Handle) const noexcept
+	{
+		if (!IsValid()) return std::nullopt;
+		return Recording->GetTextureDesc(Handle);
+	}
 	[[nodiscard]] FRHIExtent2D GetTextureExtent(FRDGTextureHandle Handle) const noexcept
 	{
-		if (!IsValid()) return {};
-		return Recording->GetTextureExtent(Handle);
+		const auto Desc = GetTextureDesc(Handle);
+		return Desc ? FRHIExtent2D{Desc->Width, Desc->Height} : FRHIExtent2D{};
 	}
 	[[nodiscard]] ERHIFormat GetTextureFormat(FRDGTextureHandle Handle) const noexcept
 	{
-		if (!IsValid()) return ERHIFormat::Unknown;
-		return Recording->GetTextureFormat(Handle);
+		const auto Desc = GetTextureDesc(Handle);
+		return Desc ? Desc->Format : ERHIFormat::Unknown;
 	}
 
 	/// Optional data initializes a prefix of a CpuToGpu buffer. RDG copies the bytes

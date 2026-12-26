@@ -103,17 +103,18 @@ bool FMaterialDdc::Load(const FMaterialHash128& Key, std::vector<std::uint32_t>&
 				const std::size_t PayloadBytes  = Bytes.size() - sizeof(FMaterialDdcHeader);
 				const std::size_t ExpectedBytes = static_cast<std::size_t>(Header.WordCount) * sizeof(std::uint32_t);
 				const bool        bSane         = Header.Magic == 0x5650534Du
-					&& Header.Version == 2u
+					&& Header.Version == 3u && Header.Key == Key
 					&& Header.CoordinateConvention == KMaterialCoordinateConvention
 					&& Header.CompilerVersion == KMaterialCompilerVersion
-					&& Header.WordCount > 0u
-					&& PayloadBytes >= ExpectedBytes;
+					&& Header.WordCount >= 5u
+					&& PayloadBytes % sizeof(std::uint32_t) == 0u
+					&& PayloadBytes / sizeof(std::uint32_t) == Header.WordCount;
 
 				if (bSane)
 				{
 					std::vector<std::uint32_t> Words(Header.WordCount);
 					std::memcpy(Words.data(), Bytes.data() + sizeof(FMaterialDdcHeader), ExpectedBytes);
-					if (Checksum32(std::span<const std::uint32_t>(Words)) == Header.Checksum)
+					if (Words.front() == 0x07230203u && Checksum32(Words) == Header.Checksum)
 					{
 						const std::lock_guard Guard(Lock);
 						Memory[Key] = Words;
@@ -136,7 +137,7 @@ bool FMaterialDdc::Load(const FMaterialHash128& Key, std::vector<std::uint32_t>&
 
 void FMaterialDdc::Store(const FMaterialHash128& Key, std::span<const std::uint32_t> Spirv)
 {
-	if (Spirv.empty())
+	if (Spirv.size() < 5u || Spirv.front() != 0x07230203u)
 	{
 		return;
 	}
@@ -161,6 +162,7 @@ void FMaterialDdc::Store(const FMaterialHash128& Key, std::span<const std::uint3
 	if (auto Vfs = GetVFS(*LocalServices))
 	{
 		FMaterialDdcHeader Header{};
+		Header.Key       = Key;
 		Header.WordCount = static_cast<std::uint32_t>(Spirv.size());
 		Header.Checksum  = Checksum32(Spirv);
 

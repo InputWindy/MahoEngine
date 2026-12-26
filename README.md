@@ -7,7 +7,7 @@
 > - **`gameengine`**：完整模块化游戏引擎主干（RHI/RDG/Material/`TRenderFramework`、ECS/SpatialAccel/WorldPartition/`TGameplayFramework`、`UI`、`Asset`、`Inspect`、语言无关 `Script` + Lua 5.4.7 默认后端）。
 > - **`feat/classic_rts`（当前分支）**：在 `gameengine` 之上新增：
 >   1. **运行时音频插件 `Plugins/Audio`**（多总线混音、2D 空间衰减、`.masset` `AudioClip`、`miniaudio` 私有隔离 + 无设备 Null 回退）；
->   2. **图形 UI 渲染插件 `Plugins/Graphics/UIRenderFeature`**（补齐 `Plugins/App/UI` 绘制后端，标准 `IRenderFeature` 叠加 MSDF 文本与控件并回传点击事件）；
+>   2. **图形 UI 渲染插件 `Plugins/Graphics/UIRenderFeature`**（消费声明式 UI 生成的只读绘制包，输入与交互由 UI 的默认 ImGui 实现处理）；
 >   3. **`Samples/ClassicRTS`** 的最小宿主、地图和配置解析、资源格式解码。
 >   4. **目录收拢**：将原 `Samples/SceneReference` 收进 `Samples/MinimalApp/SceneReference`（保持 `Maho::SceneReference` 别名与 `MinimalApp` 零插件契约不变）。
 
@@ -33,7 +33,7 @@ Maho/ (feat/classic_rts)
 ├── Plugins/
 │   ├── Audio/                       # [新增] 运行时音频插件（Audio 逻辑模块，miniaudio PRIVATE 隔离）
 │   ├── Graphics/
-│   │   └── UIRenderFeature/         # [新增] 通用图形 UI 绘制后端（IUIFeatureService + IRenderFeature + MSDF）
+│   │   └── UIRenderFeature/         # 通用 UI 绘制特性，支持多图与多采样目标
 │   └── Script/                      # [继承自 gameengine] 语言无关脚本抽象层 + Lua 5.4.7 默认后端
 ├── Samples/
 │   ├── MinimalApp/                  # 零插件最小示例（内收 SceneReference/ 参考插件）
@@ -47,7 +47,7 @@ Maho/ (feat/classic_rts)
 └── Tests/
     ├── Integration/
     │   ├── AudioTests.cpp           # [新增] 多总线混音、2D 衰减、抢占与 .masset AudioClip 测试
-    │   ├── UIRenderFeatureTests.cpp # UI 排版绘制、MSDF 图集、GPU 像素回读与点击命中测试
+    │   ├── UIRenderFeatureTests.cpp # 图集版本、多图复用、GPU 像素回读与多采样测试
     │   └── ClassicRTSFormatsTests.cpp
     └── E2E/ClassicRTSBaseline.cmake # 验证宿主退出码和旧模式参数
 ```
@@ -107,4 +107,5 @@ ctest --test-dir Build/pruned -C Development -R '^(Build[.]ProviderSelection|E2E
 | [Samples/MinimalApp/SceneReference/README.md](Samples/MinimalApp/SceneReference/README.md) | 收拢后的项目侧参考 Scene 插件说明 |
 | [AGENTS.md](AGENTS.md) | 冻结范围、R0 强制开发约束与 R1 全局架构原则 |
 | [Docs/Modules.md](Docs/Modules.md) / [Docs/Async.md](Docs/Async.md) | 模块装卸替换协议与异步 DAG 调度文档 |
-| [Docs/UI.md](Docs/UI.md) | 声明式 UI 布局与 MSDF 字体图集架构 |
+| [Docs/UI.md](Docs/UI.md) | 声明式 UI、默认 ImGui 实现、输入会话与图形接入 |
+| [Docs/GraphicsReliability.md](Docs/GraphicsReliability.md) | 图形审查修复、故障注入和实测结果 |

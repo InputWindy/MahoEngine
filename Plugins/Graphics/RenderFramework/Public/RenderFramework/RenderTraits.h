@@ -357,7 +357,9 @@ struct FRenderDeviceProfile
     [[nodiscard]] bool IsFeatureDisabledByProfile(std::string_view Name) const noexcept
     {
         if (DisabledOptionalFeatures.empty()) { return false; }
-        return DisabledOptionalFeatures.find(std::string(Name)) != DisabledOptionalFeatures.end();
+        for (const auto& Entry : DisabledOptionalFeatures)
+            if (Entry == Name) return true;
+        return false;
     }
 
     /// @brief Materializes a concrete `FRenderDeviceProfile` seeded with compile-time `TTraits` defaults.

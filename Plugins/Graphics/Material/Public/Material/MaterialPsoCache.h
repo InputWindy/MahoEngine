@@ -110,14 +110,14 @@ struct FMaterialPsoTargetDesc
 	{
 		FMaterialPsoTargetDesc Out{};
 		Out.ColorFormat = static_cast<std::uint32_t>(In.ColorFormat);
-		const std::uint32_t Count = (In.ColorAttachmentCount <= KMaxRHIColorAttachments)
-			? In.ColorAttachmentCount
+		const std::uint32_t Count = (In.EffectiveColorCount() <= KMaxRHIColorAttachments)
+			? In.EffectiveColorCount()
 			: KMaxRHIColorAttachments;
 		Out.ColorFormats.reserve(Count);
 		Out.ColorBlendModes.reserve(Count);
 		for (std::uint32_t I = 0; I < Count; ++I)
 		{
-			Out.ColorFormats.push_back(static_cast<std::uint32_t>(In.ColorFormats[I]));
+			Out.ColorFormats.push_back(static_cast<std::uint32_t>(In.EffectiveColorFormat(I)));
 			Out.ColorBlendModes.push_back(static_cast<std::uint32_t>(In.ColorBlendModes[I]));
 		}
 		Out.bUsePerAttachmentBlend     = In.bUsePerAttachmentBlend;

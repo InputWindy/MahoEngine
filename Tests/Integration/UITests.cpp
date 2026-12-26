@@ -454,13 +454,13 @@ void CheckConcurrentSnapshots(IUIService& UI)
 
 void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry)
 {
-	EXPECT(!GetUIService(Registry) && !GetUIFeatureService(Registry));
+	EXPECT(!GetUIService(Registry));
 	const auto Directory = std::filesystem::current_path();
 	EXPECT(Manager.InstallBatch(Plugins, Directory));
 
 	auto UI = GetUIService(Registry);
 	EXPECT(UI && !GetUIService());            // isolated registry does not leak to global
-	EXPECT(!GetUIFeatureService(Registry));   // renderer backend intentionally absent
+	EXPECT(!UI->GetDrawPacket());
 
 	CheckViewsAndEvents(*UI);
 	CheckRetainedLayoutAndMultiRoot(*UI);
@@ -474,6 +474,19 @@ void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry)
 	Closing.Id          = "Pinned";
 	Closing.RenderScope = "Game";
 	EXPECT(UI->RegisterView(Closing));
+	std::vector<FUINode> Nodes;
+	FUIBuilder Tree(Nodes);
+	auto& Section = Tree.AddTreeNode("options", "Options", true);
+	FUIBuilder Inside(Section.Children);
+	auto& Box = Inside.AddVerticalBox("nested");
+	FUIBuilder(Box.Children).Button("apply", "Apply");
+	EXPECT(UI->UpdateViewTree(Closing.Id, Tree.TakeNodes()));
+	FUIUpdateOptions Options;
+	Options.RenderScope = "Game";
+	EXPECT(UI->Update(.016f, Options));
+	auto Packet = UI->GetDrawPacket();
+	EXPECT(Packet && Packet->Widgets == 3 && !Packet->Vertices.empty());
+	EXPECT(UI->GetInputCapture().LastInputFrame == 0);
 	FUIEvent PendingEv;
 	PendingEv.Type   = EUIEventType::Clicked;
 	PendingEv.ViewId = "Pinned";
@@ -485,6 +498,8 @@ void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry)
 	// Mutating calls are rejected during stop, while reads/drains remain safe for outstanding leases
 	EXPECT(!UI->RegisterView(FUIViewDesc{ "AfterStop", "X" }));
 	EXPECT(!UI->SetViewVisible("Pinned", false));
+	EXPECT(!UI->Update(.016f, Options) && UI->GetDrawPacket() == Packet);
+	Packet.reset();
 	EXPECT(UI->GetViewCount() == 1u);
 	std::vector<FUIViewSnapshot> Snap;
 	UI->SnapshotViewsForScope("Game", Snap);
@@ -500,6 +515,8 @@ void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry)
 	EXPECT(Manager.InstallBatch(Plugins, Directory));
 	auto Fresh = GetUIService(Registry);
 	EXPECT(Fresh && Fresh->GetViewCount() == 0u);
+	EXPECT(!Fresh->GetDrawPacket() && Fresh->Update(.016f));
+	EXPECT(Fresh->GetDrawPacket()->Commands.empty());
 	Fresh.Reset();
 	EXPECT(Manager.UninstallAll() && Registry.Count() == 0u);
 }

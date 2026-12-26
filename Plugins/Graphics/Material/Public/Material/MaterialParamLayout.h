@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <unordered_set>
 
 namespace Maho
 {
@@ -144,6 +145,27 @@ static_assert(sizeof(FMaterialGlobalConstants) == 32 && alignof(FMaterialGlobalC
 
 // ── Header-only deterministic layout builder (pure CPU, zero GPU) ───────────────────────────
 
+[[nodiscard]] inline std::string MaterialParameterIdentifier(std::string_view Name)
+{
+	std::string Out;
+	Out.reserve(Name.size() + 1u);
+	for (const char Ch : Name)
+	{
+		const bool bAlpha = (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
+		const bool bDigit = (Ch >= '0' && Ch <= '9');
+		Out.push_back((bAlpha || bDigit || Ch == '_') ? Ch : '_');
+	}
+	if (Out.empty())
+	{
+		Out = "Unnamed";
+	}
+	if (Out.front() >= '0' && Out.front() <= '9')
+	{
+		Out.insert(Out.begin(), '_');
+	}
+	return Out;
+}
+
 [[nodiscard]] inline bool BuildMaterialParamLayout(const FMaterialAsset& Master,
 	FMaterialParamLayout& OutLayout, std::string* OutError = nullptr)
 {
@@ -151,6 +173,8 @@ static_assert(sizeof(FMaterialGlobalConstants) == 32 && alignof(FMaterialGlobalC
 
 	std::vector<const FMaterialParamDesc*> Ordered;
 	Ordered.reserve(Master.Params.size());
+	std::unordered_set<std::string_view> Names;
+	std::unordered_set<std::string> Identifiers;
 	for (const FMaterialParamDesc& Param : Master.Params)
 	{
 		if (Param.bDeprecated)
@@ -165,6 +189,24 @@ static_assert(sizeof(FMaterialGlobalConstants) == 32 && alignof(FMaterialGlobalC
 			}
 			return false;
 		}
+		// Public setters use a bare name. Shader macros share a namespace within each prefix.
+		if (!Names.insert(Param.Name).second)
+		{
+			if (OutError) *OutError = "duplicate material parameter name: " + Param.Name;
+			return false;
+		}
+		const bool bSwitch = Param.SpaceType == EMaterialParamSpaceType::StaticSwitch;
+		if (bSwitch && Param.Type != EMaterialParamType::Int && Param.Type != EMaterialParamType::Bool)
+		{
+			if (OutError) *OutError = "static switch requires Int or Bool: " + Param.Name;
+			return false;
+		}
+		const auto Identifier = (bSwitch ? "STATIC_" : "PARAM_") + MaterialParameterIdentifier(Param.Name);
+		if (!Identifiers.insert(Identifier).second)
+		{
+			if (OutError) *OutError = "duplicate generated material identifier: " + Identifier;
+			return false;
+		}
 		Ordered.push_back(&Param);
 	}
 
@@ -177,18 +219,6 @@ static_assert(sizeof(FMaterialGlobalConstants) == 32 && alignof(FMaterialGlobalC
 			}
 			return A->Name < B->Name;
 		});
-
-	for (std::size_t I = 1; I < Ordered.size(); ++I)
-	{
-		if (Ordered[I - 1]->Name == Ordered[I]->Name)
-		{
-			if (OutError != nullptr)
-			{
-				*OutError = "duplicate material parameter name: " + Ordered[I]->Name;
-			}
-			return false;
-		}
-	}
 
 	std::uint32_t LinearFloatCursor = 0;
 	std::uint32_t TextureCursor     = 0;

@@ -31,7 +31,7 @@
 #include <ShaderCompiler/IShaderCompiler.h>
 #include <VFS/IVFS.h>
 #endif
-
+#include <semaphore>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -46,7 +46,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
-
+#include <Runtime/Async/ThreadedServer.h>
 namespace
 {
 using namespace Maho;
@@ -802,6 +802,16 @@ protected:
 			EXPECT(LyA.LayoutHash == LyB.LayoutHash);
 			EXPECT(LyA.ParamVec4Count == 1u); // Float(1) + Float3(3) packed tightly into 1 vec4!
 			EXPECT(Mat->ComputeMaterialContentHash(MatA) == Mat->ComputeMaterialContentHash(MatB));
+			{
+				FMaterialAsset Bad = MatA;
+				Bad.Params.push_back({ "Tint", EMaterialParamType::Bool, EMaterialParamSpaceType::StaticSwitch });
+				EXPECT(!Mat->AnalyzeMaterial(Bad, AnB, LyB, DgB));
+				Bad.Params.pop_back();
+				Bad.Params.push_back({ "A-B" });
+				Bad.Params.push_back({ "A_B" });
+				EXPECT(!Mat->RegisterMaterial(Bad, &DgB).IsValid());
+				EXPECT(DgB.Message.find("PARAM_A_B") != std::string::npos);
+			}
 
 			// 3. Reflect + Archive JSON & Binary MARC round-trip for L0 Master & L2 Instance.
 			{
@@ -936,6 +946,8 @@ protected:
 				CookTarget.PassName               = "Sprite2D.Main";
 				CookTarget.bCompute               = false;
 				CookTarget.TargetDesc.ColorFormat = ERHIFormat::R8G8B8A8_UNorm;
+				CookTarget.TargetDesc.bUsePerAttachmentBlend = true;
+				CookTarget.TargetDesc.ColorBlendModes[0] = ERHIBlendModeType::Additive;
 				CookTarget.TargetDesc.bStencilTest = true;
 				CookTarget.TargetDesc.StencilFront.CompareOp = ERHICompareOp::Equal;
 				CookTarget.TargetDesc.StencilFront.Reference = 7u;
@@ -965,6 +977,16 @@ protected:
 				EXPECT(FromBin.Name == "CpuOfflineCook" && FromBin.Recipes.size() == 2u);
 				EXPECT(FromJson.Recipes[0].ComputeRecipeId() == Cooked.Recipes[0].ComputeRecipeId());
 				EXPECT(FromBin.Recipes[1].ComputeRecipeId() == Cooked.Recipes[1].ComputeRecipeId());
+				for (auto* Collection : { &FromJson, &FromBin })
+				{
+					const auto Target = Collection->Recipes[0].TargetDesc.ToTargetDesc();
+					EXPECT(Target.EffectiveColorCount() == 1u);
+					EXPECT(Target.EffectiveColorFormat(0) == ERHIFormat::R8G8B8A8_UNorm);
+					EXPECT(Target.bUsePerAttachmentBlend && Target.ColorBlendModes[0] == ERHIBlendModeType::Additive);
+					auto Opaque = Collection->Recipes[0];
+					Opaque.TargetDesc.ColorBlendModes[0] = static_cast<std::uint32_t>(ERHIBlendModeType::Opaque);
+					EXPECT(Opaque.ComputeRecipeId() != Collection->Recipes[0].ComputeRecipeId());
+				}
 				EXPECT(FromBin.Recipes[0].TargetDesc.bStencilTest);
 				EXPECT(FromBin.Recipes[0].TargetDesc.StencilFront.Reference == 7u);
 
@@ -973,8 +995,137 @@ protected:
 				EXPECT(Mat->UnregisterMaterial(MasterH));
 			}
 
+			// Cancellation must erase all jobs, including pending variants, and not poison re-registration.
+			for (int Revision = 0; Revision < 10000; ++Revision)
+			{
+				MatA.Extensions[0].Value = std::to_string(Revision);
+				auto H = Mat->RegisterMaterial(MatA);
+				EXPECT(H.IsValid() && Mat->UnregisterMaterial(H));
+			}
+			Mat->PumpAsyncCompilations();
+			FMaterialServiceInspectSnapshot Snapshot;
+			Mat->GetInspectSnapshot(Snapshot);
+			EXPECT(Snapshot.Jobs.empty() && !Snapshot.FailedJobCount && !Snapshot.PendingJobCount);
+			EXPECT(Mat->UnregisterPassTemplate(GBufferPass.GetName()));
+			EXPECT(Mat->UnregisterPassTemplate(ComputePass.GetName()));
+
+			// Unregister may not acknowledge release between two stages of CompileCheck.
+			struct FBlockedPass final : FForward3DPassTemplate
+			{
+				mutable std::binary_semaphore Entered{ 0 }, Resume{ 0 };
+				mutable unsigned Calls = 0;
+				bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
+					std::string& Out, std::string& Error) const override
+				{
+					if (++Calls == 1)
+					{
+						Entered.release();
+						if (!Resume.try_acquire_for(5s)) return false;
+					}
+					return FForward3DPassTemplate::EmitStageGlsl(Stage, Ctx, Out, Error);
+				}
+			} Blocked;
+			EXPECT(Mat->UnregisterPassTemplate(ForwardPass.GetName()));
+			EXPECT(Mat->RegisterPassTemplate(&Blocked));
+			FThreadedServer Checker("MaterialTest");
+			EXPECT(Checker.Initialize());
+			bool Checked = false;
+			EXPECT(Checker.TryPost([&Checked, MatA, Lease = GetMaterialService()]() mutable
+			{
+				FMaterialCompileDiagnostic Diagnostic;
+				Checked = Lease && Lease->CompileCheck(MatA, "Mesh3D", "Forward3D.Main", Diagnostic,
+					nullptr, nullptr, nullptr, false);
+			}));
+			EXPECT(Blocked.Entered.try_acquire_for(5s));
+			const bool EarlyRelease = Mat->UnregisterPassTemplate(Blocked.GetName());
+			Blocked.Resume.release();
+			Checker.Shutdown();
+			EXPECT(!EarlyRelease && Checked && Blocked.Calls == 2);
+			EXPECT(Mat->UnregisterPassTemplate(Blocked.GetName()));
+
+			// A changed implementation under the same name must not emit or cache for the old key.
+			struct FRevisedPass final : FForward3DPassTemplate
+			{
+				mutable unsigned Calls = 0;
+				FMaterialHash128 GetCodeHash() const noexcept override { return { 777, 9876 }; }
+				bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
+					std::string& Out, std::string& Error) const override
+				{
+					++Calls;
+					if (!FForward3DPassTemplate::EmitStageGlsl(Stage, Ctx, Out, Error)) return false;
+					if (Stage == EShaderStageType::Fragment)
+						Out.insert(Out.rfind('}'), "oColor = vec4(0,0,1,1);");
+					return true;
+				}
+			} Revised;
+			EXPECT(Mat->RegisterPassTemplate(&ForwardPass));
+			auto First = Mat->RegisterMaterial(MatA);
+			FMaterialInstanceAsset Desc{};
+			Desc.ParentMaterial = First;
+			const auto Instance = Mat->CreateInstance(Desc);
+			EXPECT(First.IsValid() && Instance.IsValid());
+			EXPECT(Mat->UnregisterPassTemplate(ForwardPass.GetName()));
+			EXPECT(Mat->RegisterPassTemplate(&Revised));
+			Mat->PumpAsyncCompilations();
+			EXPECT(Revised.Calls == 2 && Mat->GetStats().ShaderCompileCount == 1);
+			EXPECT(Mat->IsPermutationReady(Instance, "Mesh3D", ForwardPass.GetName()));
+			EXPECT(Mat->UnregisterPassTemplate(Revised.GetName()));
+			EXPECT(!Mat->IsPermutationReady(Instance, "Mesh3D", ForwardPass.GetName()));
+			EXPECT(Mat->RegisterPassTemplate(&ForwardPass));
+			Mat->PumpAsyncCompilations();
+			EXPECT(Mat->IsPermutationReady(Instance, "Mesh3D", ForwardPass.GetName()));
+			EXPECT(Mat->GetStats().ShaderCompileCount == 2 && Mat->GetDdcHitCount() == 0);
+
+			// Failures must settle and release their diagnostic on unregister.
+			struct FFailedPass final : FForward3DPassTemplate
+			{
+				FMaterialHash128 GetCodeHash() const noexcept override { return { 999, 1234 }; }
+				mutable bool bFailOnce = true;
+				bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
+					std::string& Out, std::string& Error) const override
+				{
+					if (!bFailOnce) return FForward3DPassTemplate::EmitStageGlsl(Stage, Ctx, Out, Error);
+					bFailOnce = false;
+					Error = "injected emission failure";
+					return false;
+				}
+			} Failed;
+			EXPECT(Mat->UnregisterPassTemplate(ForwardPass.GetName()));
+			EXPECT(Mat->RegisterPassTemplate(&Failed));
+			Mat->PumpAsyncCompilations();
+			Mat->GetInspectSnapshot(Snapshot);
+			EXPECT(Snapshot.Jobs.size() == 1 && Snapshot.FailedJobCount == 1 && !Snapshot.PendingJobCount);
+			EXPECT(Mat->UpdateMaterial(First, MatA));
+			Mat->PumpAsyncCompilations();
+			EXPECT(Mat->IsPermutationReady(Instance, "Mesh3D", Failed.GetName()));
+			EXPECT(Mat->UnregisterPassTemplate(Failed.GetName()));
+			Mat->GetInspectSnapshot(Snapshot);
+			EXPECT(Snapshot.Jobs.empty());
+
+			// Reinitializing while a deep subtree exists must invalidate all old handles.
+			auto Parent = Instance;
+			for (unsigned Depth = 2; Depth <= KMaterialMaxInstanceDepth; ++Depth)
+			{
+				Desc.ParentInstance = Parent;
+				Parent = Mat->CreateInstance(Desc);
+				EXPECT(Parent.IsValid());
+			}
+			Desc.ParentInstance = Parent;
+			EXPECT(!Mat->CreateInstance(Desc).IsValid());
+			Desc.ParentInstance = {};
+			const auto Other = Mat->CreateInstance(Desc);
+			Desc.ParentInstance = Other;
+			EXPECT(!Mat->UpdateInstance(Instance, Desc));
 			Mat->Shutdown();
 			EXPECT(!Mat->IsInitialized());
+			EXPECT(Mat->Initialize(CpuCfg));
+			Desc.ParentInstance = {};
+			Desc.ParentMaterial = Mat->RegisterMaterial(MatA);
+			const auto NewInstance = Mat->CreateInstance(Desc);
+			EXPECT(NewInstance.IsValid() && NewInstance != Instance && Desc.ParentMaterial != First);
+			EXPECT(!Mat->SetInstanceScalar(Instance, "Scale", 9.0f));
+			EXPECT(!Mat->UnregisterMaterial(First));
+			Mat->Shutdown();
 		}
 
 		// ═══════════════════════════════════════════════════════════════════════════════════
@@ -988,9 +1139,10 @@ protected:
 			const auto Slot = Graph.GetSlot();
 			if (Mat->HasDirtyParameters(Slot))
 			{
-				EXPECT(Graph.OnSlotReady([Service = &*Mat, Slot]
+				const auto Revision = Mat->GetParameterSnapshot(Slot).Revision;
+				EXPECT(Graph.OnSlotReady([Service = &*Mat, Slot, Revision]
 				{
-					return Service->TryFlushDirtyParameters(Slot) == EMaterialFlushResult::Ready;
+					return Service->TryFlushDirtyParameters(Slot, Revision) == EMaterialFlushResult::Ready;
 				}));
 			}
 		};
@@ -1053,6 +1205,65 @@ protected:
 			EXPECT(Mat->GetDefaultBlackTexture().IsValid());
 			EXPECT(Mat->GetDefaultNormalTexture().IsValid());
 			EXPECT(Mat->GetDefaultOrmTexture().IsValid());
+
+			// An upload scheduled against an old allocation must fail before clearing dirty ranges.
+			// Verify both the replacement data and inherited values through the actual GPU buffer.
+			{
+				FMaterialAsset Asset{};
+				Asset.Name = "Resize";
+				Asset.Params = { { "S", EMaterialParamType::Float, EMaterialParamSpaceType::Uniform,
+					{ 0.1f, 0, 0, 1 } } };
+				Asset.SetCodeBlock("Surface", "surf.BaseColor = vec3(PARAM_S);");
+				FMaterialInstanceAsset Desc{};
+				Desc.ParentMaterial = Mat->RegisterMaterial(Asset);
+				const auto Parent = Mat->CreateInstance(Desc);
+				EXPECT(Parent.IsValid());
+				auto ReadScalar = [&](FMaterialInstanceHandle Handle)
+				{
+					const auto Snapshot = Mat->GetParameterSnapshot(0);
+					EXPECT(Snapshot.Buffer.IsValid() && Snapshot.Revision != 0);
+					EXPECT(Rhi->BeginFrameSlot(0));
+					EXPECT(Mat->TryFlushDirtyParameters(0, Snapshot.Revision) == EMaterialFlushResult::Ready);
+					FMaterialGpuHeader Header{};
+					EXPECT(Rhi->ReadbackBuffer(Snapshot.Buffer, std::as_writable_bytes(std::span(&Header, 1)),
+						4u * Snapshot.Constants.HeaderOffsetWords + Mat->GetInstanceIndex(Handle) * sizeof(Header)));
+					float Value = 0;
+					EXPECT(Rhi->ReadbackBuffer(Snapshot.Buffer, std::as_writable_bytes(std::span(&Value, 1)),
+						4u * Snapshot.Constants.ParamDataOffsetWords + Header.ParamVec4Offset * sizeof(FVec4)));
+					EXPECT(Rhi->SubmitBatches(0, {}));
+					return Value;
+				};
+				EXPECT(ReadScalar(Parent) == 0.1f);
+				EXPECT(Mat->SetInstanceScalar(Parent, "S", 0.75f));
+				const auto Captured = Mat->GetParameterSnapshot(0);
+				std::vector<FMaterialInstanceHandle> Extra;
+				for (unsigned I = 0; I < Captured.Constants.MaxInstances; ++I)
+				{
+					Extra.push_back(Mat->CreateInstance(Desc));
+					EXPECT(Extra.back().IsValid());
+				}
+				const auto Resized = Mat->GetParameterSnapshot(0);
+				EXPECT(Resized.Revision != Captured.Revision && Resized.Buffer != Captured.Buffer);
+				EXPECT(Mat->TryFlushDirtyParameters(0, Captured.Revision) == EMaterialFlushResult::StaleSnapshot);
+				EXPECT(Mat->HasDirtyParameters(0));
+				EXPECT(ReadScalar(Parent) == 0.75f);
+				Desc.ParentInstance = Parent;
+				const auto Child = Mat->CreateInstance(Desc);
+				EXPECT(ReadScalar(Child) == 0.75f);
+				Desc.ParentInstance = {};
+				EXPECT(Mat->UpdateInstance(Child, Desc));
+				EXPECT(ReadScalar(Child) == 0.1f);
+				Desc.ParentInstance = Parent;
+				EXPECT(Mat->UpdateInstance(Child, Desc));
+				EXPECT(Mat->SetInstanceScalar(Parent, "S", 0.8f));
+				EXPECT(ReadScalar(Child) == 0.8f);
+				EXPECT(Mat->DestroyInstance(Parent));
+				EXPECT(ReadScalar(Child) == 0.1f);
+				EXPECT(Mat->DestroyInstance(Child));
+				for (auto Instance : Extra) EXPECT(Mat->DestroyInstance(Instance));
+				EXPECT(Mat->UnregisterMaterial(Desc.ParentMaterial));
+				EXPECT(Rhi->WaitIdle());
+			}
 
 			EXPECT(Mat->RegisterVertexFactory(&SpriteVF));
 			EXPECT(Mat->RegisterVertexFactory(&Mesh3DVF));
@@ -1500,9 +1711,32 @@ protected:
 			const FRHIPipelineHandle PsoBeforeHotReload = Mat->GetOrFallbackGraphicsPipeline(
 				SurfInst, "Mesh3D", "Forward3D.Main", FwdTarget);
 
+			auto Graphics = [&](auto Instance)
+			{
+				return Mat->GetOrFallbackGraphicsPipeline(Instance, "Mesh3D", ForwardPass.GetName(), FwdTarget);
+			};
+			auto Compute = [&](auto Instance)
+			{
+				return Mat->GetOrFallbackComputePipeline(Instance, "Mesh3D", ComputePass.GetName());
+			};
+			const auto OldBoost = Graphics(BoostInst);
+			const auto OldBoostCompute = Compute(BoostInst);
+			EXPECT(OldBoost != PsoBeforeHotReload && OldBoostCompute != Compute(SurfInst));
+			FMaterialInstanceAsset NeighborDesc{};
+			NeighborDesc.ParentMaterial = Mat->RegisterMaterial(SurfaceMat);
+			const auto Neighbor = Mat->CreateInstance(NeighborDesc);
+			EXPECT(Neighbor.IsValid() && Graphics(Neighbor) == PsoBeforeHotReload);
+			const auto NeighborCompute = Compute(Neighbor);
+			EXPECT(NeighborCompute == Compute(SurfInst));
 			FMaterialAsset HotReloaded = SurfaceMat;
 			HotReloaded.SetCodeBlock("Surface",
+				"#if STATIC_BoostMode\n"
+				"surf.BaseColor = vec3(1.0, 0.0, 0.25);\n"
+				"#elif STATIC_QualityTier == 2\n"
+				"surf.BaseColor = vec3(0.0, 1.0, 0.25);\n"
+				"#else\n"
 				"surf.BaseColor = vec3(0.0, 0.5, 1.0);\n"
+				"#endif\n"
 				"surf.Roughness = 0.9;\n"
 				"surf.Metallic  = 0.8;\n");
 			EXPECT(Mat->UpdateMaterial(SurfaceMaster, HotReloaded));
@@ -1511,14 +1745,57 @@ protected:
 			const FRHIPipelineHandle PsoDuringHotReload = Mat->GetOrFallbackGraphicsPipeline(
 				SurfInst, "Mesh3D", "Forward3D.Main", FwdTarget);
 			EXPECT(PsoDuringHotReload == PsoBeforeHotReload);
+			EXPECT(Graphics(BoostInst) == OldBoost && Compute(BoostInst) == OldBoostCompute);
+			EXPECT(!Mat->IsPermutationReady(BoostInst, "Mesh3D", ForwardPass.GetName()));
 
 			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Forward3D.Main");
 			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Deferred3D.GBuffer");
 			WaitUntilPermutationReady(*Mat, SurfInst, "Mesh3D", "Compute.Shade");
 
+			WaitUntilPermutationReady(*Mat, BoostInst, "Mesh3D", ForwardPass.GetName());
+			WaitUntilPermutationReady(*Mat, BoostInst, "Mesh3D", GBufferPass.GetName());
+			WaitUntilPermutationReady(*Mat, BoostInst, "Mesh3D", ComputePass.GetName());
+			Mat->SetAsyncPsoCreationEnabled(true);
+			EXPECT(Graphics(BoostInst) == OldBoost && Compute(BoostInst) == OldBoostCompute);
+			EXPECT(Mat->GetStats().PendingPsoCreates == 2u);
+			EXPECT(!Mat->IsGraphicsPipelineReady(BoostInst, "Mesh3D", ForwardPass.GetName(), FwdTarget));
+			EXPECT(!Mat->IsComputePipelineReady(BoostInst, "Mesh3D", ComputePass.GetName()));
+			const auto DeadlineHot = std::chrono::steady_clock::now() + 10s;
+			while (Mat->GetStats().PendingPsoCreates)
+			{
+				EXPECT(std::chrono::steady_clock::now() < DeadlineHot);
+				Mat->PumpAsyncCompilations();
+				std::this_thread::sleep_for(1ms);
+			}
+			EXPECT(Mat->IsGraphicsPipelineReady(BoostInst, "Mesh3D", ForwardPass.GetName(), FwdTarget));
+			EXPECT(Mat->IsComputePipelineReady(BoostInst, "Mesh3D", ComputePass.GetName()));
+			Mat->SetAsyncPsoCreationEnabled(false);
+			EXPECT(Graphics(BoostInst) != OldBoost && Compute(BoostInst) != OldBoostCompute);
+			EXPECT(Graphics(BoostInst) != Graphics(SurfInst) && Compute(BoostInst) != Compute(SurfInst));
+			EXPECT(Mat->IsGraphicsPipelineReady(Neighbor, "Mesh3D", ForwardPass.GetName(), FwdTarget));
+			EXPECT(Graphics(Neighbor) == PsoBeforeHotReload && Compute(Neighbor) == NeighborCompute);
+			EXPECT(Mat->DestroyInstance(Neighbor) && Mat->UnregisterMaterial(NeighborDesc.ParentMaterial));
+
+			const auto Fresh = Mat->CreateInstance(BoostDesc);
+			EXPECT(Fresh.IsValid() && Graphics(Fresh) == Graphics(BoostInst) && Compute(Fresh) == Compute(BoostInst));
+			EXPECT(Mat->DestroyInstance(Fresh));
+			const auto Reused = Mat->CreateInstance(BoostDesc);
+			EXPECT(Reused.Index == Fresh.Index && Reused.Generation != Fresh.Generation);
+			EXPECT(Graphics(Reused) == Graphics(BoostInst) && Compute(Reused) == Compute(BoostInst));
+			RenderAllFourPipelines(Reused);
+			const auto PxReloadBoost = ReadCenterPixel(RtForward);
+			EXPECT(PxReloadBoost[0] >= 250 && PxReloadBoost[1] <= 5 && std::abs(int(PxReloadBoost[2]) - 64) <= 3);
+			EXPECT(Rhi->ReadbackBuffer(CompOutBuf, std::as_writable_bytes(std::span(&CompResult, 1u)), 0u));
+			EXPECT(std::fabs(CompResult.X - 1.0f) < 0.02f && std::fabs(CompResult.Y) < 0.02f
+				&& std::fabs(CompResult.Z - 0.25f) < 0.02f);
+			EXPECT(Mat->DestroyInstance(Reused));
+
 			RenderAllFourPipelines(SurfInst);
 			const auto PxAfterReload = ReadCenterPixel(RtForward);
 			EXPECT(PxAfterReload[0] <= 5);
+			EXPECT(Rhi->ReadbackBuffer(CompOutBuf, std::as_writable_bytes(std::span(&CompResult, 1u)), 0u));
+			EXPECT(std::fabs(CompResult.X) < 0.02f && std::fabs(CompResult.Y - 0.5f) < 0.02f
+				&& std::fabs(CompResult.Z - 1.0f) < 0.02f);
 			EXPECT(std::abs(static_cast<int>(PxAfterReload[1]) - 128) <= 3); // 0.5 * 255
 			EXPECT(PxAfterReload[2] >= 250);                                 // 1.0 * 255
 

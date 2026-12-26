@@ -20,7 +20,7 @@ namespace Maho
 // ── Version & ABI constants ─────────────────────────────────────────────────────────────────
 
 inline constexpr std::uint32_t KMaterialAssetVersion         = 1u;
-inline constexpr std::uint32_t KMaterialCompilerVersion      = 3u; ///< bumped on emitter/ABI change
+inline constexpr std::uint32_t KMaterialCompilerVersion      = 4u; ///< bumped on emitter/ABI change
 inline constexpr std::uint32_t KMaterialCoordinateConvention = 1u; ///< RH, +Y up, -Z forward, Reverse-Z, col-major
 inline constexpr std::uint32_t KMaterialLayoutMagic          = 0x4D415448u; ///< "MATH"
 inline constexpr std::uint32_t KMaterialInvalidSlot          = 0xFFFFFFFFu;
@@ -296,6 +296,16 @@ struct FMaterialPipelineTargetDesc
 	std::array<ERHIBlendModeType, KMaxRHIColorAttachments> ColorBlendModes{};
 	bool                                                   bUsePerAttachmentBlend = false;
 
+	[[nodiscard]] constexpr std::uint32_t EffectiveColorCount() const noexcept
+	{
+		return ColorAttachmentCount == 0 && ColorFormat != ERHIFormat::Unknown ? 1u : ColorAttachmentCount;
+	}
+
+	[[nodiscard]] constexpr ERHIFormat EffectiveColorFormat(std::uint32_t Index) const noexcept
+	{
+		return ColorAttachmentCount == 0 && Index == 0 ? ColorFormat : ColorFormats[Index];
+	}
+
 	ERHIFormat            DepthFormat       = ERHIFormat::Unknown;
 	bool                  bOverrideDepth    = false;
 	bool                  bDepthTest        = false;
@@ -343,9 +353,9 @@ struct FMaterialServiceConfig
 	std::uint32_t MaxCompilesPerPump    = 8u;
 	/// @brief Max PSO creation jobs dispatched per `PumpAsyncCompilations` call during prewarm/async PSO (`0` = unlimited).
 	std::uint32_t MaxPsoCreatesPerPump  = 8u;
-	/// @brief When true and `IAsyncRuntime` is installed, SPIR-V jobs run asynchronously on worker threads.
+	/// @brief Requires a Runtime/Async server for SPIR-V jobs. Initialization fails if unavailable.
 	bool          bEnableAsyncCompile   = true;
-	/// @brief When true and `IAsyncRuntime` is installed, uncached graphics/compute PSOs requested at
+	/// @brief Requires a separate Runtime/Async server. Uncached graphics/compute PSOs requested at
 	///        runtime are created asynchronously on worker threads while serving the fallback / previous PSO.
 	///        Default `false` keeps immediate synchronous PSO creation for callers that expect a ready PSO
 	///        immediately after `IsPermutationReady() == true`.

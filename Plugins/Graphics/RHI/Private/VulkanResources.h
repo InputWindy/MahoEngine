@@ -102,6 +102,7 @@ struct FVulkanBuffer
 	VmaAllocation     Allocation = VK_NULL_HANDLE; ///< `VK_NULL_HANDLE` for placed/aliased buffers
 	void*             MappedData = nullptr;
 	std::uint64_t     Size       = 0;
+	std::uint64_t     HeapOffset = 0;
 	ERHIBufferUsage   Usage      = ERHIBufferUsage::None;
 	ERHIMemoryUsage   Memory     = ERHIMemoryUsage::GpuOnly;
 	bool              bAliased   = false;
@@ -175,8 +176,19 @@ struct FVulkanTexture
 	}
 };
 
+// Vulkan requires the active attachments and graphics pipeline to agree at draw time.
+struct FAttachmentSignature
+{
+	std::array<VkFormat, KMaxColorAttachments> Colors{};
+	VkFormat Depth = VK_FORMAT_UNDEFINED;
+	VkSampleCountFlagBits Samples = VK_SAMPLE_COUNT_1_BIT;
+	bool operator==(const FAttachmentSignature&) const noexcept = default;
+};
+
 struct FVulkanPipeline
 {
+	FAttachmentSignature Attachments{};
+	bool bWritesDepthStencil = false;
 	FResourcePin Lifetime;
 	VkPipeline       Pipeline            = VK_NULL_HANDLE;
 	VkPipelineLayout Layout              = VK_NULL_HANDLE;
@@ -288,26 +300,19 @@ public:
 		}
 	}
 
-	/// @brief Detaches EVERY still-live entry (and clears the pool), handing ownership to the caller.
-	///
-	/// This is the shutdown-side leak reclaimer: an upper layer that forgot to destroy a resource must
-	/// not turn into a VMA "all allocation must be freed before the allocator" assert. The caller frees
-	/// the entries through its normal deferred-release path, so the exact same `vkDestroy*` sequence
-	/// runs — only the trigger differs (a warning instead of a normal destroy call).
-	[[nodiscard]] std::vector<TEntry> DrainAll()
+	// Shutdown must reclaim every native object even under allocation pressure.
+	// The consumer never re-enters this pool and releases entries in place.
+	template <class F>
+	void DrainAll(F&& Release)
 	{
 		std::unique_lock Lock(Mutex);
-
-		std::vector<TEntry> Drained;
-		Drained.reserve(Slots.size() - FreeIndices.size());
 		for (FSlot& Slot : Slots)
 		{
-			if (Slot.Entry.Lifetime) { Drained.push_back(std::move(Slot.Entry)); }
+			if (Slot.Entry.Lifetime) Release(Slot.Entry);
 		}
 		AdvanceGeneration();
 		Slots.clear();
 		FreeIndices.clear();
-		return Drained;
 	}
 
 	void Clear()
@@ -428,7 +433,7 @@ public:
 	FVulkanResourceManager(const FVulkanResourceManager&)            = delete;
 	FVulkanResourceManager& operator=(const FVulkanResourceManager&) = delete;
 
-	void Initialize(FVulkanContext& InContext, std::size_t FramesInFlight);
+	[[nodiscard]] bool Initialize(FVulkanContext& InContext, std::size_t FramesInFlight);
 	/// @brief Frees every deferred object. The caller must have made the device idle first.
 	void Shutdown();
 

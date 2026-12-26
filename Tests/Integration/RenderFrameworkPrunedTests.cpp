@@ -16,7 +16,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -200,6 +203,181 @@ private:
     std::vector<std::string>& Log;
 };
 
+// Exercise lazy and dynamic attachment independently of pass order. Keep the
+// actual attach and record logs separate, so sorting one cannot hide a bug in the other.
+struct FHistory
+{
+    std::string Lifetime;
+    std::string Records;
+    std::weak_ptr<int> BlackboardEntry;
+    bool CleanAtDetach = true;
+};
+
+struct FAttachFailure {};
+struct FResizeFailure {};
+
+class FProbe final : public IRenderFeature
+{
+public:
+    FProbe(FHistory& Events, std::string_view Id, std::int32_t Priority)
+        : History(Events), Name(Id), Order(Priority) {}
+
+    std::string_view GetName() const noexcept override { return Name; }
+    std::int32_t GetOrder() const noexcept override { return Order; }
+    bool IsCompatible(const FResolvedRenderCaps&) const noexcept override { return Compatible; }
+
+    bool OnAttach(const FRenderContext&) override
+    {
+        History.Lifetime += Name;
+        if (Throw) throw FAttachFailure{};
+        return !Reject;
+    }
+    void OnResize(const FRenderContext& Ctx, FRHIExtent2D Extent) override
+    {
+        if (Throw) throw FResizeFailure{};
+        if (Ctx.CurrentExtent == Extent) ++Resizes;
+    }
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        History.Records += Name;
+        if (Name != "B") return;
+        History.BlackboardEntry = Ctx.Blackboard->Emplace<std::shared_ptr<int>>(std::make_shared<int>(42));
+        if (!Ctx.Builder.AddPass("Probe", [](IRDGPassBuilder&) -> FRDGExecuteFn
+            { return [](const FRDGPassContext&) {}; }, ERDGPassFlags::NeverCull)) Ctx.RequestAbort();
+    }
+    void OnDetach(const FRenderContext& Ctx) noexcept override
+    {
+        History.CleanAtDetach &= History.BlackboardEntry.expired()
+            && Ctx.RHI && Ctx.RHI->IsInitialized() && Ctx.RDG && Ctx.RDG->IsInitialized();
+        History.Lifetime += static_cast<char>(Name.front() - 'A' + 'a');
+    }
+
+    bool Compatible = true;
+    bool Throw = false;
+    bool Reject = false;
+    unsigned Resizes = 0;
+
+private:
+    FHistory& History;
+    std::string_view Name;
+    std::int32_t Order;
+};
+
+bool RunLifecycleTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
+{
+    auto Device = GetRHI();
+    auto RDG = GetRDGService();
+    CHECK(Device && RDG && !Device->IsInitialized() && !RDG->IsInitialized());
+    FRHIInitDesc DeviceDesc{};
+    DeviceDesc.ParallelWorkerSlots = Pool.GetParallelSlotCount();
+    CHECK(Device->Initialize(std::move(DeviceDesc)));
+
+    FHistory Events;
+    Events.Lifetime.reserve(64);
+    FProbe A(Events, "A", 10), B(Events, "B", 20), C(Events, "C", 1), D(Events, "D", 20);
+    FProbe E(Events, "E", 3), F(Events, "F", 30), G(Events, "G", 5);
+    int Live = 0;
+    bool Ordered = true;
+    TRenderFramework<ERenderProfile::HeadlessCompute> Renderer;
+    for (auto* Feature : {&B, &F, &D, &A, &E, &C}) CHECK(Renderer.AttachExternalFeature(Feature));
+    CHECK(Renderer.SetFeatureEnabled("E", false));
+    const auto Start = [&](bool DisableByProfile)
+    {
+        FRenderFrameworkDesc Desc{};
+        Desc.bBorrowInitializedRHI = true;
+        if (DisableByProfile) Desc.DeviceProfile.DisabledOptionalFeatures.insert("C");
+        return Renderer.Initialize(Pool, std::move(Desc));
+    };
+    const auto RolledBack = [&]
+    {
+        return Events.Lifetime == "ABFba" && Events.CleanAtDetach
+            && !Renderer.IsInitialized() && !Renderer.GetRDG() && !Renderer.GetRHI()
+            && Renderer.GetFeatureCount() == 6 && !Renderer.GetActiveFeatureCount()
+            && !RDG->IsInitialized() && Device->IsInitialized();
+    };
+
+    D.Compatible = false;
+    F.Reject = true;
+    CHECK(!Start(true) && !Renderer.GetLastError().empty() && RolledBack());
+    Events.Lifetime.clear();
+    F.Reject = false;
+    F.Throw = true;
+    bool Caught = false;
+    try { (void)Start(true); }
+    catch (const FAttachFailure&) { Caught = true; }
+    CHECK(Caught && RolledBack());
+
+    // Profile suppression and compatibility are recomputed. Only the explicit
+    // pre-initialize disable of E remains. Equal orders B and D are stable.
+    Events.Lifetime.clear();
+    F.Throw = false;
+    D.Compatible = true;
+    CHECK(Start(false) && Renderer.GetLastError().empty());
+    CHECK(Events.Lifetime == "CABDF" && Renderer.GetActiveFeatureCount() == 5);
+    CHECK(!Renderer.IsFeatureEnabled("E") && Renderer.IsFeatureEnabled("D") && Renderer.IsFeatureEnabled("C"));
+    CHECK(Renderer.AttachExternalFeature(&G) && !Renderer.AttachExternalFeature(&G));
+    E.Throw = true;
+    Caught = false;
+    try { (void)Renderer.SetFeatureEnabled("E", true); }
+    catch (const FAttachFailure&) { Caught = true; }
+    CHECK(Caught && !Renderer.IsFeatureEnabled("E") && Renderer.GetActiveFeatureCount() == 6);
+    E.Throw = false;
+    CHECK(Renderer.SetFeatureEnabled("E", true));
+    CHECK(Events.Lifetime == "CABDFGEE" && Renderer.GetActiveFeatureCount() == 7);
+
+    const auto Previous = Renderer.GetCurrentExtent();
+    constexpr FRHIExtent2D Next{82, 60};
+    B.Throw = true;
+    Caught = false;
+    try { (void)Renderer.NotifyResize(Next); }
+    catch (const FResizeFailure&) { Caught = true; }
+    CHECK(Caught && Renderer.GetCurrentExtent() == Previous && !F.Resizes);
+    B.Throw = false;
+    CHECK(Renderer.NotifyResize(Next) && F.Resizes == 1 && Renderer.GetCurrentExtent() == Next);
+
+    Tasks.Advance(3);
+    CHECK(Renderer.RenderFrame(Tasks) && Events.Records == "CEGABDF");
+    CHECK(!Events.BlackboardEntry.expired());
+    CHECK(Renderer.DetachExternalFeature(&B) && !Renderer.DetachExternalFeature(&B));
+    CHECK(Events.CleanAtDetach && Events.BlackboardEntry.expired());
+    CHECK(!Renderer.GetBlackboard().GetTypedEntryCount() && Renderer.GetFeatureCount() == 6);
+    CHECK(Renderer.AttachExternalFeature(&B));
+    CHECK(Events.Lifetime == "CABDFGEEbB");
+
+    Events.Lifetime.clear();
+    Events.Records.clear();
+    CHECK(Renderer.RenderFrame(Tasks) && Events.Records == "CEGADBF");
+    CHECK(Renderer.SetFeatureEnabled("G", false));
+    Renderer.Shutdown();
+    Renderer.Shutdown();
+    CHECK(Events.Lifetime == "begfdac" && Events.CleanAtDetach && Events.BlackboardEntry.expired());
+    CHECK(!Renderer.GetRHI() && !Renderer.GetRDG() && !Renderer.GetFeatureCount());
+    CHECK(!RDG->IsInitialized() && Device->IsInitialized() && !Device->GetValidationErrorCount());
+
+    // Reallocate both the ordered list and the lifetime list repeatedly. Every
+    // new feature records first and must be the first to detach until it is gone.
+    struct FReverseProbe final : IRenderFeature
+    {
+        FReverseProbe(int Index, int& Live, bool& Correct) : Id(Index), Count(Live), Ordered(Correct) {}
+        std::string_view GetName() const noexcept override { return "Reverse"; }
+        std::int32_t GetOrder() const noexcept override { return -Id; }
+        bool OnAttach(const FRenderContext&) override { return Count++ == Id; }
+        void OnRecord(const FRenderFrameContext&) override {}
+        void OnDetach(const FRenderContext&) noexcept override { Ordered &= --Count == Id; }
+        int Id;
+        int& Count;
+        bool& Ordered;
+    };
+    CHECK(Start(false));
+    for (int I = 0; I < 2048; ++I)
+        CHECK(Renderer.AddFeature<FReverseProbe>(I, Live, Ordered));
+    CHECK(Live == 2048 && Renderer.GetActiveFeatureCount() == 2048);
+    Renderer.Shutdown();
+    CHECK(Ordered && !Live);
+    Device->ShutdownDevice();
+    return true;
+}
+
 bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
     // Confirm Material, ShaderCompiler, and Window plugins are NOT installed in this binary at all!
@@ -302,6 +480,7 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(EventLog[8] == "Detach:HeadlessBlitOutput");
     CHECK(EventLog[9] == "Detach:HeadlessClear");
 
+    CHECK(RunLifecycleTests(Tasks, Pool));
     std::printf("MahoRenderFrameworkPrunedTests: ALL PASSED\n");
     return true;
 }

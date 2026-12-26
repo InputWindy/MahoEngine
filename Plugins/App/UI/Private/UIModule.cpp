@@ -3,6 +3,9 @@
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
 #include <UI/IUI.h>
+#include "ImGuiBackend.h"
+#include <cmath>
+#include <thread>
 
 #include <atomic>
 #include <cstddef>
@@ -60,6 +63,7 @@ struct FViewEntry
 	Maho::FUIViewDesc                    Desc;
 	std::vector<Maho::FUINode>           Children;
 	Maho::FUIInvalidationCache           LayoutCache;
+	bool                                 NeedsLayout = false;
 	Maho::FUILayoutContext               LayoutContext;
 	std::vector<Maho::FUIFontFaceDesc>   LayoutFaces;
 	Maho::FUIFocusRouter                 Router;
@@ -111,6 +115,10 @@ public:
 	void RequestStop(Maho::FModuleContext& Context) noexcept override;
 	void Shutdown(Maho::FModuleContext& Context) noexcept override;
 
+	bool Update(float Delta, const Maho::FUIUpdateOptions& Options) override;
+	bool SetFontData(std::span<const std::byte> Bytes) override;
+	std::shared_ptr<const Maho::FUIDrawPacket> GetDrawPacket() const override;
+	Maho::FUIInputCapture GetInputCapture() const override;
 	bool RegisterView(const Maho::FUIViewDesc& Desc) override;
 	bool UnregisterView(std::string_view ViewId) override;
 	bool SetViewVisible(std::string_view ViewId, bool bVisible) override;
@@ -163,6 +171,12 @@ private:
 	[[nodiscard]] bool EnsureLayoutLocked(FViewEntry& Entry);
 	static void RebuildRouterLocked(FViewEntry& Entry);
 
+	Maho::FServiceRegistry* Services = nullptr;
+	std::thread::id Driver;
+	std::vector<std::string> ViewOrder;
+	Maho::UIPrivate::FBackend Backend;
+	std::shared_ptr<const Maho::FUIDrawPacket> Output;
+	Maho::FUIInputCapture Capture;
 	std::atomic<bool>                                           Stopping{ false };
 	mutable std::shared_mutex                                   Mutex;
 	std::unordered_map<std::string, FViewEntry>                 Views;
@@ -174,6 +188,8 @@ bool FUIModule::Startup(Maho::FModuleContext& Context)
 {
 	{
 		const std::unique_lock Lock(Mutex);
+		Services = &Context.Services;
+		Driver = std::this_thread::get_id();
 		Stopping.store(false, std::memory_order_release);
 		FontFaces = Maho::UIMakeDefaultFontFallbackChain();
 	}
@@ -186,7 +202,7 @@ bool FUIModule::Startup(Maho::FModuleContext& Context)
 	}
 
 	LogMessage(Context.Services, Maho::ELogLevel::Info,
-		"declarative UI registry installed (renderer backend detached)");
+		"declarative UI installed");
 	return true;
 }
 
@@ -203,6 +219,10 @@ void FUIModule::Shutdown(Maho::FModuleContext& Context) noexcept
 		(void)Context.Services.Unregister<Maho::IUIService>(this);
 		{
 			const std::unique_lock Lock(Mutex);
+			Backend.CloseEditor(Context.Services);
+			Backend.Discard();
+			Output.reset();
+			ViewOrder.clear();
 			Views.clear();
 			Queues.clear();
 			FontFaces.clear();
@@ -212,9 +232,83 @@ void FUIModule::Shutdown(Maho::FModuleContext& Context) noexcept
 	catch (...) {}
 }
 
+bool FUIModule::SetFontData(std::span<const std::byte> Bytes)
+{
+	if (IsStopping() || std::this_thread::get_id() != Driver) return false;
+	const std::unique_lock Lock(Mutex);
+	return !IsStopping() && Backend.SetFont(Bytes);
+}
+
+std::shared_ptr<const Maho::FUIDrawPacket> FUIModule::GetDrawPacket() const
+{
+	const std::shared_lock Lock(Mutex);
+	return Output;
+}
+
+Maho::FUIInputCapture FUIModule::GetInputCapture() const
+{
+	const std::shared_lock Lock(Mutex);
+	return Capture;
+}
+
+bool FUIModule::Update(float Delta, const Maho::FUIUpdateOptions& Options)
+{
+	using namespace Maho;
+	if (IsStopping() || std::this_thread::get_id() != Driver || !std::isfinite(Delta) || Delta <= 0
+		|| !std::isfinite(Options.Width) || !std::isfinite(Options.Height)
+		|| Options.Width <= 0 || Options.Height <= 0 || !std::isfinite(Options.FontSize)
+		|| Options.FontSize < 1 || Options.FontSize > 256) return false;
+
+	const std::unique_lock Lock(Mutex);
+	if (IsStopping()) return false;
+	struct FRestore
+	{
+		ImGuiContext* Previous = ImGui::GetCurrentContext();
+		~FRestore() { ImGui::SetCurrentContext(Previous); }
+	} Restore;
+	try
+	{
+		if (!Backend.Begin(*Services, Delta, Options)) return false;
+		for (const auto& Key : ViewOrder)
+		{
+			auto& Entry = Views.at(Key);
+			const auto& Desc = Entry.Desc;
+			if (!Desc.bVisible || !IsScopeCompatible(Desc.RenderScope, Options.RenderScope)) continue;
+			const FUILayoutDocument* Layout = nullptr;
+			if (Entry.NeedsLayout)
+			{
+				FUILayoutContext LayoutContext;
+				LayoutContext.ViewportWidth = Desc.DefaultWidth;
+				LayoutContext.ViewportHeight = Desc.DefaultHeight;
+				LayoutContext.FontPixelSize = Options.FontSize;
+				LayoutContext.FontFaces = &FontFaces;
+				if (Entry.LayoutCache.Evaluate(Entry.Children, LayoutContext)) RebuildRouterLocked(Entry);
+				Layout = &Entry.LayoutCache.GetDocument();
+			}
+			Backend.Draw(Desc, Entry.Children, Layout);
+		}
+		auto Next = Backend.Finish(*Services);
+		if (!Next) return false;
+		for (auto& Event : Backend.Events) PushEventLocked(std::move(Event));
+		Output = std::move(Next);
+		Capture = Backend.Capture;
+		return true;
+	}
+	catch (...)
+	{
+		// Never enter a new frame on a context with a partially constructed window stack.
+		Backend.CloseEditor(*Services);
+		Backend.Discard();
+		throw;
+	}
+}
+
 bool FUIModule::RegisterView(const Maho::FUIViewDesc& Desc)
 {
-	if (IsStopping() || Desc.Id.empty())
+	if (IsStopping() || Desc.Id.empty() || Desc.Id.find('\0') != std::string::npos
+		|| !std::isfinite(Desc.DefaultPosX) || !std::isfinite(Desc.DefaultPosY)
+		|| !std::isfinite(Desc.DefaultWidth) || !std::isfinite(Desc.DefaultHeight)
+		|| Desc.DefaultWidth <= 0 || Desc.DefaultHeight <= 0)
 	{
 		return false;
 	}
@@ -230,8 +324,16 @@ bool FUIModule::RegisterView(const Maho::FUIViewDesc& Desc)
 		return false;
 	}
 
-	It->second.Desc                    = Desc;
-	It->second.Desc.Id                 = It->first;
+	try
+	{
+		It->second.Desc = Desc;
+		ViewOrder.push_back(Desc.Id);
+	}
+	catch (...)
+	{
+		Views.erase(It);
+		throw;
+	}
 	It->second.LayoutContext.FontFaces = nullptr;
 	return true;
 }
@@ -249,6 +351,7 @@ bool FUIModule::UnregisterView(std::string_view ViewId)
 	{
 		return false;
 	}
+	std::erase(ViewOrder, Key);
 	Queues.erase(Key);
 	return Views.erase(Key) != 0u;
 }
@@ -291,6 +394,28 @@ bool FUIModule::UpdateViewTree(std::string_view ViewId, std::vector<Maho::FUINod
 	{
 		return false;
 	}
+	// Limit recursion before the backend sees any part of this tree.
+	bool NeedsLayout = false;
+	const auto Valid = [&NeedsLayout](auto& Self, const auto& List, unsigned Depth) -> bool
+	{
+		if (Depth > Maho::KUILayoutMaxDepth) return false;
+		for (const auto& Node : List)
+		{
+			using W = Maho::EUIWidgetType;
+			const bool Container = Maho::UIIsLayoutContainer(Node.Type);
+			NeedsLayout |= Container;
+			if (!Node.Children.empty() && !Container && Node.Type != W::TreeNode && Node.Type != W::CollapsingHeader)
+				return false;
+			if (Node.Type > W::ScrollBox || Node.Id.find('\0') != std::string::npos
+				|| !std::isfinite(Node.Width) || !std::isfinite(Node.Height)
+				|| !std::isfinite(Node.FloatValue) || !std::isfinite(Node.Speed)
+				|| Node.GridColumnCount > 65536 || (Node.Type == Maho::EUIWidgetType::Image && !Node.Texture.IsValid())
+				|| (!Node.Children.empty() && !Self(Self, Node.Children, Depth + 1))) return false;
+		}
+		return true;
+	};
+	if (!Valid(Valid, Children, 0)) return false;
+	It->second.NeedsLayout = NeedsLayout;
 	It->second.Children = std::move(Children);
 	It->second.LayoutCache.Invalidate();
 	It->second.Router.Reset();

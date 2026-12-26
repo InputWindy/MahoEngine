@@ -1,7 +1,7 @@
 # Adapted from Maho2 Render/ShaderCompiler (73e19235e358), copyright (c) 2026 InputWindy.
 # MIT license, see LICENSE.Maho2.txt.
 #
-# Standalone ShaderCompiler plugin: isolates `shaderc` statically inside `MahoShaderCompiler`
+# Standalone ShaderCompiler plugin: isolates `shaderc` privately inside `MahoShaderCompiler`
 # so neither `RHI`, `RDG`, nor any feature plugin sees third-party compiler headers or binaries.
 #
 # Note on CRT matching: in Maho, both `Development` (RelWithDebInfo) and `Shipping` (Release)
@@ -56,7 +56,10 @@ maho_add_plugin(
 target_include_directories(MahoShaderCompiler PRIVATE "${_maho_shaderc_include}")
 target_link_libraries(MahoShaderCompiler PRIVATE "${_maho_shaderc_lib}")
 
+set(_maho_toolchain "${_maho_shaderc_lib}")
 if(_maho_shaderc_dll)
+    set(_maho_toolchain "${_maho_shaderc_dll}")
+    set_property(TARGET MahoShaderCompiler PROPERTY MAHO_RUNTIME_FILES "${_maho_shaderc_dll}")
     add_custom_command(TARGET MahoShaderCompiler POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${MAHO_BIN_DIR}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_maho_shaderc_dll}" "${MAHO_BIN_DIR}/shaderc_shared.dll"
@@ -68,3 +71,8 @@ if(MSVC)
     # Prebuilt LunarG shaderc libraries may reference vc140.pdb not shipped in the SDK.
     target_link_options(MahoShaderCompiler PRIVATE /IGNORE:4099)
 endif()
+
+# Distinguish SDK builds that share a version string.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_maho_toolchain}")
+file(SHA256 "${_maho_toolchain}" _maho_shaderc_id)
+target_compile_definitions(MahoShaderCompiler PRIVATE MAHO_SHADERC_BUILD_ID="${_maho_shaderc_id}")

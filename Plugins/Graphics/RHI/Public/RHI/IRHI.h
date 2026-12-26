@@ -344,8 +344,8 @@ enum class ERHITextureState : std::uint8_t
 	Undefined = 0,
 	ColorAttachment,
 	DepthStencilAttachment,
-	DepthReadOnly,
-	ShaderRead,
+	DepthReadOnly, ///< Read-only depth/stencil attachment, optionally sampled at the same time.
+	ShaderRead,    ///< Sampled by shaders without depth/stencil attachment access.
 	TransferSrc,
 	TransferDst,
 	Present,
@@ -644,6 +644,8 @@ struct FRHIRenderingDepthAttachment
 	std::uint32_t     ArrayLayer     = 0;
 	/// @brief When true, binds the depth/stencil attachment in read-only layout so shaders may
 	///        simultaneously depth-test and sample the same depth texture.
+	/// No depth/stencil clears or pipeline writes. Load any aspect whose prior value is needed.
+	/// Backends unable to preserve a read-only attachment report Unsupported on BeginRendering.
 	bool              bReadOnly      = false;
 };
 
@@ -681,6 +683,8 @@ protected:
 	~IRHIPassCommands() = default;
 
 public:
+	/// Starts with a full-target viewport and scissor. Draws must match color and depth
+	/// formats, attachment count and sample count. Apply custom rectangles after this call.
 	virtual void BeginRendering(const FRHIRenderingInfo& Info) = 0;
 	virtual void EndRendering()                                = 0;
 
@@ -727,10 +731,15 @@ public:
 		std::uint32_t GroupCountZ = 1) = 0;
 	virtual void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) = 0;
 
+	/// Copy and fill with zero bytes are no-ops. Source and destination memory
+	/// ranges must not overlap, including through different handles in the same heap.
 	virtual void CopyBuffer(FRHIBufferHandle Src, FRHIBufferHandle Dst, std::uint64_t SizeBytes,
 		std::uint64_t SrcOffset = 0, std::uint64_t DstOffset = 0) = 0;
+	/// The destination offset and size must be multiples of four.
 	virtual void FillBuffer(FRHIBufferHandle Dst, std::uint64_t Offset, std::uint64_t SizeBytes,
 		std::uint32_t Data) = 0;
+	/// Single-sample 2D base levels. Integer and depth formats require nearest
+	/// filtering. Depth formats must match exactly. Check format support on the device.
 	virtual void BlitTexture(FRHITextureHandle Src, FRHITextureHandle Dst, bool bLinearFilter = true) = 0;
 
 	// ── Asynchronous frame-recorded texture transfers ──────────────────────────────────────
@@ -963,8 +972,8 @@ struct FRHIValidationMessage
 ///     `IsSlotComplete`) are lock-free and safe from any thread. Cached swapchain queries
 ///     are thread-safe and do not dispatch to the RHI server.
 ///   - Presentation uses `HAL::FWindowSurface`. When the surface reports `Revoking` or `Lost` (including
-///     while idle), the RHI drains the presentation queue, destroys its swapchain and native graphics surface, and resets
-///     the `FWindowSurface` lease without requiring another frame or a window-service call.
+///     while idle), the RHI stops issuing images. After any already acquired images are released it
+///     drains presentation and drops the surface lease without waiting for another frame.
 ///   - RequestStop rejects new work and drives watcher shutdown and GPU drain asynchronously.
 ///     Borrowers must finish recording and release all references. Only final Shutdown after the
 ///     last lease destroys the pools, device and surface. Explicit ShutdownDevice requires quiescence.
@@ -991,14 +1000,14 @@ public:
 	///        presentation and switches to off-screen mode cleanly.
 	virtual bool AttachSurface(HAL::FWindowSurface&& Surface) = 0;
 
-	/// @brief Explicitly detaches the presentation surface: drains the presentation queue, destroys the swapchain
-	///        and native surface object, and resets the `HAL::FWindowSurface` lease.
+	/// @brief Stop issuing new images. Release every acquired slot to finish detachment.
+	/// A replacement surface can be attached once those slots have been released.
 	virtual void DetachSurface() = 0;
 
-	/// @brief True when a live presentation surface is currently attached and not revoked/lost.
+	/// @brief Snapshot of attachment state. False once revocation or loss is observed.
 	[[nodiscard]] virtual bool HasPresentationSurface() const noexcept = 0;
 
-	/// @brief Requests a swapchain resize to `Width x Height` (0x0 enters minimized/paused present).
+	/// @brief Either zero dimension pauses presentation until both are explicitly nonzero.
 	virtual bool Resize(std::uint32_t Width, std::uint32_t Height) = 0;
 
 	/// @brief Waits until all queued GPU work on every queue has completed.
@@ -1117,10 +1126,13 @@ public:
 
 	// ── Explicit frame-ordering epochs ─────────────────────────────────────────────────────
 
+	/// Completion is a published snapshot. Reusing a submitted frame slot or successfully
+	/// waiting for device idle advances it. Polling these queries alone makes no progress.
 	[[nodiscard]] virtual std::uint64_t GetCurrentFrameEpoch() const noexcept = 0;
 	[[nodiscard]] virtual std::uint64_t GetCompletedFrameEpoch() const noexcept = 0;
 	[[nodiscard]] virtual bool          IsFrameEpochComplete(std::uint64_t Epoch) const noexcept = 0;
 	[[nodiscard]] virtual bool          IsSlotComplete(std::size_t Slot) const noexcept = 0;
+	/// Frame and worker counts are zero before initialization and after shutdown.
 	[[nodiscard]] virtual std::size_t   GetFramesInFlight() const noexcept = 0;
 	/// Valid recording indices are [0, GetParallelWorkerSlots()) on the initialized device.
 	[[nodiscard]] virtual std::size_t   GetParallelWorkerSlots() const noexcept = 0;

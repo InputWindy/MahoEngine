@@ -410,8 +410,7 @@ public:
 	[[nodiscard]] FRDGTextureHandle ImportExternalTexture(std::string_view Name,
 		FRHITextureHandle Texture, const FRHITextureDesc& Desc,
 		ERHITextureState InitialState = ERHITextureState::ShaderRead) override;
-	[[nodiscard]] FRHIExtent2D GetTextureExtent(FRDGTextureHandle Handle) const noexcept override;
-	[[nodiscard]] ERHIFormat   GetTextureFormat(FRDGTextureHandle Handle) const noexcept override;
+	[[nodiscard]] std::optional<FRHITextureDesc> GetTextureDesc(FRDGTextureHandle Handle) const noexcept override;
 
 	FRDGBufferHandle CreateTransientBuffer(const FRHIBufferDesc& Desc,
 		std::span<const std::byte> InitialData) override;

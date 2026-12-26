@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <limits>
 #include <vector>
 
 namespace Maho::MaterialDetail
@@ -53,6 +54,12 @@ bool FMaterialParamBuffer::Initialize(IRHI* Rhi, std::size_t FramesInFlight,
 	ComputeRegionLayout(MaxInstancesValue, MaxParamVec4Value, MaxTextureRefsValue,
 		HeaderOffset, ParamOffset, TextureOffset, CustomOffset, BufferBytes);
 
+	if (BufferBytes / 4u > std::numeric_limits<std::uint32_t>::max()
+		|| BufferBytes > Shadow.max_size())
+	{
+		Shutdown(Rhi);
+		return false;
+	}
 	Shadow.assign(static_cast<std::size_t>(BufferBytes), std::byte{ 0 });
 	PerSlotDirty.assign(SlotCount, {});
 	for (std::size_t S = 0; S < SlotCount; ++S)
@@ -73,7 +80,7 @@ bool FMaterialParamBuffer::Initialize(IRHI* Rhi, std::size_t FramesInFlight,
 		{
 			FRHIBufferDesc Desc{};
 			Desc.SizeBytes = BufferBytes;
-			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
 			Desc.Memory    = ERHIMemoryUsage::CpuToGpu;
 			Desc.DebugName = "MaterialParamSSBO";
 			Buffers[S]     = Rhi->CreateBuffer(Desc);
@@ -126,6 +133,11 @@ bool FMaterialParamBuffer::Initialize(IRHI* Rhi, std::size_t FramesInFlight,
 				{
 					DefaultBindlessSlots[I] = Rhi->RegisterBindlessTexture(
 						DefaultTextures[I], ERHISamplerType::LinearRepeat);
+					if (DefaultBindlessSlots[I] == KInvalidBindlessIndex)
+					{
+						Shutdown(Rhi);
+						return false;
+					}
 				}
 			}
 		}
@@ -199,6 +211,11 @@ bool FMaterialParamBuffer::RebuildAndGrow(std::uint32_t NewInstances, std::uint3
 	ComputeRegionLayout(NewInstances, NewParamVec4s, NewTextureRefs,
 		NewHeaderOff, NewParamOff, NewTextureOff, NewCustomOff, NewTotalBytes);
 
+	if (NewInstances < MaxInstancesValue || NewParamVec4s < MaxParamVec4Value
+		|| NewTextureRefs < MaxTextureRefsValue || NewTotalBytes > Shadow.max_size()
+		|| NewTotalBytes / 4u > std::numeric_limits<std::uint32_t>::max()
+		|| (!Buffers.empty() && (Rhi == nullptr || !Rhi->IsInitialized()))) return false;
+
 	std::vector<std::byte> NewShadow(static_cast<std::size_t>(NewTotalBytes), std::byte{ 0 });
 	if (!Shadow.empty())
 	{
@@ -224,7 +241,7 @@ bool FMaterialParamBuffer::RebuildAndGrow(std::uint32_t NewInstances, std::uint3
 		{
 			FRHIBufferDesc Desc{};
 			Desc.SizeBytes = NewTotalBytes;
-			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst;
+			Desc.Usage     = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc;
 			Desc.Memory    = ERHIMemoryUsage::CpuToGpu;
 			Desc.DebugName = "MaterialParamSSBO.Resized";
 			NewBuffers[S]  = Rhi->CreateBuffer(Desc);

@@ -1,147 +1,214 @@
 // Copyright (c) 2026 Maho Engine contributors.
-// Integration test for `Plugins/Graphics/UIRenderFeature`:
-//   - Verifies both `IUIFeatureService` and `IUIRenderFeatureProvider` register cleanly.
-//   - Attaches `UIRenderFeature` to `TRenderFramework` alongside a clear background feature.
-//   - Builds a declarative UI view (panel, text, button, progress bar), renders via RDG,
-//     verifies MSDF atlas upload, non-empty vertex/index/glyph batch counts, non-background
-//     rendered pixels via GPU readback, and pointer click -> `FUIEvent` round-trip.
+// End-to-end UI packet -> render graph -> GPU readback. No native window required.
 #include <EntryPoint.h>
 #include <RenderFramework/RenderFramework.h>
 #include <Runtime/EngineBase.h>
-#include <UI/IUI.h>
 #include <UIRenderFeature/IUIRenderFeature.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
 {
-
 using namespace Maho;
 
-#define CHECK(Expr)                                                                               \
-    do                                                                                            \
-    {                                                                                             \
-        if (!(Expr))                                                                              \
-        {                                                                                         \
-            std::fprintf(stderr, "UIRenderFeatureTests FAILED at line %d: %s\n", __LINE__, #Expr);\
-            return false;                                                                         \
-        }                                                                                         \
-    } while (false)
+#define CHECK(Expr) do { if (!(Expr)) { \
+    std::fprintf(stderr, "UIRenderFeatureTests FAILED at line %d: %s\n", __LINE__, #Expr); \
+    return false; } } while (false)
 
-enum class EUiTestProfile : std::uint8_t
+struct FOffscreen : FEmptyRenderPolicy
 {
-    OffscreenUi = 1,
+    static constexpr bool bUseWindowSurface = false;
+    static constexpr bool bUseMaterial = false;
+    static constexpr bool bUseShaderCompiler = true;
+    static constexpr ERHIFormat DepthFormat = ERHIFormat::Unknown;
 };
 
-} // namespace
+using FRenderer = TRenderFrameworkWithPolicy<FOffscreen>;
+constexpr FUITextureHandle Icon{7, 2};
+constexpr FRHIExtent2D Extent{256, 192};
+constexpr float Tick = 1.0f / 60.0f;
 
-template <>
-struct Maho::TRenderTraits<EUiTestProfile::OffscreenUi>
-{
-    static constexpr bool            bUseWindowSurface         = false;
-    static constexpr bool            bUseMaterial              = false;
-    static constexpr bool            bUseShaderCompiler        = true;
-    static constexpr std::size_t     DefaultFramesInFlight     = 2;
-    static constexpr bool            bUseReverseZ              = false;
-    static constexpr ERHIFormat      ColorFormat               = ERHIFormat::R8G8B8A8_UNorm;
-    static constexpr ERHIFormat      DepthFormat               = ERHIFormat::Unknown;
-    static constexpr ERHISampleCount SampleCount               = ERHISampleCount::Count1;
-    static constexpr bool            bUseGpuTimings            = false;
-    static constexpr bool            bRequireBindless          = false;
-    static constexpr bool            bRequireAsyncCompute      = false;
-    static constexpr bool            bRequireMultiDrawIndirect = false;
-    static constexpr bool            bRequireMeshShaders       = false;
-    static constexpr bool            bRequireRayTracing        = false;
-    static constexpr bool            bPreferBindless           = false;
-    static constexpr bool            bPreferAsyncCompute       = false;
-    static constexpr bool            bPreferDirectSwapchain    = false;
-    static constexpr bool            bPreferTileTransient      = false;
-    static constexpr bool            bPreferMultiDrawIndirect  = false;
-    static constexpr bool            bPreferMeshShaders        = false;
-    static constexpr bool            bPreferRayTracing         = false;
-};
-
-namespace
-{
-
-class FBgClearFeature final : public IRenderFeature
+class FProducer final : public IRenderFeature
 {
 public:
-    std::size_t LastSlot = 0;
-    FRDGTextureHandle LastTarget{};
-    bool bPublishStaleTarget = false;
-    bool bPublishImage = false;
+    std::size_t Slot{};
+    FRDGTextureHandle Previous{};
+    bool Stale = false;
+    bool PublishIcon = false;
+    ERHISampleCount Samples = ERHISampleCount::Count1;
+    ERHISampleCount IconSamples = ERHISampleCount::Count1;
 
-    std::string_view GetName() const noexcept override { return "TestBgClear"; }
-    std::int32_t     GetOrder() const noexcept override { return 10; }
-
+    std::string_view GetName() const noexcept override { return "Test.Background"; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
         FRHITextureDesc Desc{};
-        Desc.Width     = Ctx.CurrentExtent.Width;
-        Desc.Height    = Ctx.CurrentExtent.Height;
-        Desc.Format    = Ctx.Caps->ColorFormat;
-        Desc.Usage     = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
+        Desc.Width = Extent.Width;
+        Desc.Height = Extent.Height;
+        Desc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc | ERHITextureUsage::Sampled;
         Desc.DebugName = "SceneColor";
         return Ctx.RDG->CreateOrResizeRenderTarget("SceneColor", Desc);
+    }
+    void OnDetach(const FRenderContext& Ctx) noexcept override
+    {
+        (void)Ctx.RDG->DestroyRenderTarget("SceneColor");
     }
 
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
-        const FRDGTextureHandle Rt = Ctx.Builder.ImportRenderTarget("SceneColor");
-        LastSlot = Ctx.Builder.GetSlot();
-        Ctx.Blackboard->SetTexture("SceneColor", bPublishStaleTarget ? LastTarget : Rt);
-        LastTarget = Rt;
-        if (!Clear(Ctx.Builder, "ClearSceneColor", Rt, 0.0f)) { Ctx.RequestAbort(); return; }
-        if (bPublishImage)
+        auto& Graph = Ctx.Builder;
+        Slot = Graph.GetSlot();
+        auto Target = Graph.ImportRenderTarget("SceneColor");
+        if (Samples != ERHISampleCount::Count1)
         {
-            FRHITextureDesc Icon{};
-            Icon.Width = Icon.Height = 8;
-            Icon.Format = ERHIFormat::R8G8B8A8_UNorm;
-            Icon.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled;
-            Icon.DebugName = "ImageSource";
-            const auto Src = Ctx.Builder.CreateTransientTexture(Icon);
-            Ctx.Blackboard->SetTexture("CurrentIcon", Src);
-            if (!Clear(Ctx.Builder, "ProduceImage", Src, 1.0f)) { Ctx.RequestAbort(); }
+            Ctx.Blackboard->SetTexture("Resolve", Target);
+            FRHITextureDesc Msaa{};
+            Msaa.Width = Extent.Width;
+            Msaa.Height = Extent.Height;
+            Msaa.SampleCount = Samples;
+            Msaa.DebugName = "Test.MSAA";
+            Target = Graph.CreateTransientTexture(Msaa);
         }
-    }
-
-    static bool Clear(FRDGGraphView& Graph, std::string_view Name, FRDGTextureHandle Rt, float Red)
-    {
-        const auto Ext = Graph.GetTextureExtent(Rt);
-        return Graph.AddPass(Name,
-            [Rt, Ext, Red](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+        Ctx.Blackboard->SetTexture("SceneColor", Stale ? Previous : Target);
+        Previous = Target;
+        const bool Clear = Graph.AddPass("Clear", [Target](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+        {
+            if (!Pass.WriteTexture(Target, ERHITextureState::ColorAttachment)) return {};
+            return [Target](const FRDGPassContext& C)
             {
-                if (!Pass.WriteTexture(Rt, ERHITextureState::ColorAttachment)) { return {}; }
-                return [Rt, Ext, Red](const FRDGPassContext& PassCtx)
-                {
-                    FRHIRenderingColorAttachment Att{};
-                    Att.Texture    = PassCtx.GetRHITexture(Rt);
-                    Att.LoadOp     = ERHILoadOp::Clear;
-                    Att.StoreOp    = ERHIStoreOp::Store;
-                    Att.ClearValue = { Red, 0.0f, 0.0f, 1.0f };
-                    FRHIRenderingInfo Info{};
-                    Info.RenderArea       = Ext;
-                    Info.ColorAttachments = std::span(&Att, 1);
-                    PassCtx.CommandList.BeginRendering(Info);
-                    PassCtx.CommandList.EndRendering();
-                };
-            });
+                FRHIRenderingColorAttachment Color{};
+                Color.Texture = C.GetRHITexture(Target);
+                Color.LoadOp = ERHILoadOp::Clear;
+                Color.ClearValue = {0, 0, 0, 1};
+                FRHIRenderingInfo Info{};
+                Info.RenderArea = Extent;
+                Info.ColorAttachments = std::span(&Color, 1);
+                C.CommandList.BeginRendering(Info);
+                C.CommandList.EndRendering();
+            };
+        });
+        if (!Clear || (PublishIcon && !ProduceIcon(Ctx))) Ctx.RequestAbort();
     }
 
-    void OnDetach(const FRenderContext& Ctx) noexcept override
+private:
+    bool ProduceIcon(const FRenderFrameContext& Ctx) const
     {
-        if (Ctx.RDG != nullptr && Ctx.RDG->IsInitialized())
+        FRHITextureDesc Desc{};
+        Desc.Width = Desc.Height = 8;
+        Desc.SampleCount = IconSamples;
+        Desc.Usage = ERHITextureUsage::Sampled | (IconSamples == ERHISampleCount::Count1
+            ? ERHITextureUsage::TransferDst : ERHITextureUsage::ColorAttachment);
+        Desc.DebugName = "ImageSource";
+        const auto Image = Ctx.Builder.CreateTransientTexture(Desc);
+        Ctx.Blackboard->SetTexture("CurrentIcon", Image);
+        if (IconSamples != ERHISampleCount::Count1) return Image.IsValid(); // Must reject before execution.
+
+        // Opaque red, green, blue and white quadrants reveal UV flips and channel order.
+        std::array<std::uint8_t, 8 * 8 * 4> Rgba{};
+        for (std::size_t Y = 0; Y < 8; ++Y)
         {
-            (void)Ctx.RDG->DestroyRenderTarget("SceneColor");
+            for (std::size_t X = 0; X < 8; ++X)
+            {
+                const auto Base = (Y * 8 + X) * 4;
+                Rgba[Base] = (X < 4) == (Y < 4) ? 255 : 0;
+                Rgba[Base + 1] = X >= 4 ? 255 : 0;
+                Rgba[Base + 2] = Y >= 4 ? 255 : 0;
+                Rgba[Base + 3] = 255;
+            }
         }
+        const auto Pixels = Ctx.Builder.CreateTransientBuffer(
+            {Rgba.size(), ERHIBufferUsage::TransferSrc, ERHIMemoryUsage::CpuToGpu, "Test.RGBA"},
+            std::as_bytes(std::span(Rgba)));
+        return Ctx.Builder.AddPass("ProduceImage", [=](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+        {
+            if (!Pass.ReadBuffer(Pixels, ERHIBufferState::TransferSrc)
+                || !Pass.WriteTexture(Image, ERHITextureState::TransferDst)) return {};
+            return [=](const FRDGPassContext& C)
+            {
+                C.CommandList.CopyBufferToTexture(C.GetRHIBuffer(Pixels), C.GetRHITexture(Image));
+            };
+        });
     }
 };
 
-class FUIRenderFeatureTestApp final : public Maho::FEngineBase
+class FAfterUI final : public IRenderFeature
+{
+public:
+    bool Cancel = false;
+    std::string_view GetName() const noexcept override { return "Test.AfterUI"; }
+    std::int32_t GetOrder() const noexcept override { return 1000; }
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        if (Cancel) { Ctx.RequestAbort(); return; }
+        const auto Output = Ctx.Blackboard->FindTexture("Resolve");
+        if (!Output.IsValid()) return;
+        const auto Source = Ctx.Blackboard->FindTexture("SceneColor");
+        if (!Ctx.Builder.AddPass("Resolve", [=](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+        {
+            constexpr auto Color = ERHITextureState::ColorAttachment;
+            if (!Pass.ReadTexture(Source, Color) || !Pass.WriteTexture(Source, Color)
+                || !Pass.WriteTexture(Output, Color)) return {};
+            return [=](const FRDGPassContext& C)
+            {
+                FRHIRenderingColorAttachment Att{};
+                Att.Texture = C.GetRHITexture(Source);
+                Att.LoadOp = ERHILoadOp::Load;
+                Att.ResolveTexture = C.GetRHITexture(Output);
+                FRHIRenderingInfo Info{};
+                Info.RenderArea = Extent;
+                Info.ColorAttachments = std::span(&Att, 1);
+                C.CommandList.BeginRendering(Info);
+                C.CommandList.EndRendering();
+            };
+        })) Ctx.RequestAbort();
+    }
+};
+
+struct FCapture
+{
+    std::vector<std::byte> Data;
+
+    bool Read(FRenderer& Renderer, std::size_t Slot)
+    {
+        std::uint32_t W{}, H{};
+        return Renderer.WaitForSubmissions()
+            && Renderer.GetRDG()->ReadbackRenderTarget("SceneColor", Slot, W, H, Data)
+            && W == Extent.Width && H == Extent.Height && Data.size() == W * H * 4;
+    }
+
+    bool Pixel(std::uint32_t X, std::uint32_t Y, int R, int G, int B) const
+    {
+        if (X >= Extent.Width || Y >= Extent.Height) return false;
+        const auto At = [&](unsigned C) { return std::to_integer<int>(Data[(Y * Extent.Width + X) * 4 + C]); };
+        if (std::abs(At(0) - R) <= 2 && std::abs(At(1) - G) <= 2 && std::abs(At(2) - B) <= 2 && At(3) == 255)
+            return true;
+        std::fprintf(stderr, "pixel(%u, %u) actual %d %d %d %d expected %d %d %d 255\n",
+            X, Y, At(0), At(1), At(2), At(3), R, G, B);
+        return false;
+    }
+};
+
+FUIViewDesc Overlay(std::string Id, float Width, float Height)
+{
+    FUIViewDesc View{};
+    View.Id = std::move(Id);
+    View.RenderScope = View.Id;
+    View.bOverlay = View.bNoPadding = true;
+    View.DefaultPosX = View.DefaultPosY = 0;
+    View.DefaultWidth = Width;
+    View.DefaultHeight = Height;
+    return View;
+}
+
+class FUIRenderFeatureTestApp final : public FEngineBase
 {
 protected:
     int OnRun() override { return RunTests() ? 0 : 1; }
@@ -149,241 +216,218 @@ protected:
 private:
     bool RunTests()
     {
-        auto UiSvc       = GetUIService();
-        auto UiFeatSvc   = GetUIFeatureService();
-        auto UiProvider  = GetUIRenderFeatureProvider();
-        CHECK(UiSvc && UiFeatSvc && UiProvider);
-
-        // Register a test UI view with a bright button and text label.
-        FUIViewDesc ViewDesc{};
-        ViewDesc.Id            = "TestHud";
-        ViewDesc.Title         = "HUD";
-        ViewDesc.RenderScope   = "Default";
-        ViewDesc.bVisible      = true;
-        ViewDesc.DefaultPosX   = 10.0f;
-        ViewDesc.DefaultPosY   = 10.0f;
-        ViewDesc.DefaultWidth  = 220.0f;
-        ViewDesc.DefaultHeight = 160.0f;
-        CHECK(UiSvc->RegisterView(ViewDesc));
-
-        std::vector<FUINode> Roots;
-        FUINode Root{};
-        Root.Type          = EUIWidgetType::VerticalBox;
-        Root.Id            = "root";
-        Root.LayoutSpacing = 4.0f;
-        Root.Anchor.MaxX   = 1.0f;
-        Root.Anchor.MaxY   = 1.0f;
-
-        FUINode Btn{};
-        Btn.Type          = EUIWidgetType::Button;
-        Btn.Id            = "build_btn";
-        Btn.Label         = "BUILD";
-        Btn.Height        = 40.0f;
-        Btn.bHasColorTint = true;
-        Btn.Vec4Value     = { 0.2f, 0.8f, 0.3f, 1.0f };
-        Root.Children.push_back(std::move(Btn));
-
-        FUINode Bar{};
-        Bar.Type       = EUIWidgetType::ProgressBar;
-        Bar.Id         = "prog";
-        Bar.Height     = 16.0f;
-        Bar.FloatValue = 0.75f;
-        Root.Children.push_back(std::move(Bar));
-
-        Roots.push_back(std::move(Root));
-        CHECK(UiSvc->UpdateViewTree("TestHud", std::move(Roots)));
-
-        // Initialize RenderFramework and attach UIRenderFeature.
-        TRenderFramework<EUiTestProfile::OffscreenUi> Renderer;
-        auto* Background = Renderer.AddFeature<FBgClearFeature>();
-        CHECK(Background);
-        FUIRenderFeatureConfig Cfg{};
-        Cfg.TargetBlackboardKey  = "SceneColor";
-        Cfg.RenderOrder          = 900;
-        Cfg.bFallbackToSwapchain = false;
-        UiProvider->SetConfig(Cfg);
-        CHECK(Renderer.AttachExternalFeature(UiProvider->GetRenderFeature()));
-
+        auto UI = GetUIService();
+        auto Provider = GetUIRenderFeatureProvider();
+        CHECK(UI && Provider);
+        FRenderer Renderer;
+        auto* Background = Renderer.AddFeature<FProducer>();
+        auto* Post = Renderer.AddFeature<FAfterUI>();
+        CHECK(Background && Post && Renderer.AttachExternalFeature(Provider->GetRenderFeature()));
         FRenderFrameworkDesc Desc{};
-        Desc.DebugName     = "UIRenderTest";
-        Desc.InitialExtent = { 256u, 256u };
+        Desc.DebugName = "UIRenderTest";
+        Desc.InitialExtent = Extent;
         CHECK(Renderer.Initialize(WorkerPool(), std::move(Desc)));
+        auto& Device = *Renderer.GetRHI();
+        auto& RDG = *Renderer.GetRDG();
+        auto& Tasks = TaskSystem();
+        CHECK(RDG.GetSlotCount() == 2);
+        const auto Render = [&] { return Renderer.RenderFrame(Tasks); };
+        const auto InitialUploads = Device.GetBlockingUploadCount();
+        Tasks.Advance(1);
+        CHECK(Render() && Renderer.WaitForSubmissions()); // No published UI tick.
+        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1);
 
-        // Verify font atlas metrics via IUIFeatureService.
-        FUIFontAtlasMetrics Metrics{};
-        CHECK(UiFeatSvc->GetFontAtlasMetrics(Metrics) && Metrics.bBuilt && Metrics.GlyphCount > 0u);
-        CHECK(UiFeatSvc->MeasureTextWidth("BUILD", 15.0f) > 0.0f);
+        CHECK(UI->RegisterView(Overlay("HUD", 128, 96)));
+        std::vector<FUINode> Hud;
+        FUIBuilder(Hud).ColoredText("Maho", {1, 0.5f, 0.25f, 1});
+        CHECK(UI->UpdateViewTree("HUD", std::move(Hud)));
+        FUIUpdateOptions Options{};
+        Options.Width = 128;
+        Options.Height = 96;
+        Options.RenderScope = "HUD";
+        CHECK(UI->Update(Tick, Options));
+        const auto Packet = UI->GetDrawPacket();
+        CHECK(Packet && !Packet->Vertices.empty() && !Packet->Indices.empty() && !Packet->Atlases.empty());
+        CHECK(Packet->Width == 128 && Packet->Height == 96);
 
-        // Simulate a click right on the button (View origin=(10,10), Title=26, Pad=6 -> button y=42..82).
-        UiProvider->UpdatePointer(FUIPointerInput{ 60.0f, 55.0f, true, true, false });
+        // A later feature can discard the entire declaration. Do not publish an
+        // atlas revision, overwrite another graph's resources or submit anything.
+        const auto Epoch = Device.GetCurrentFrameEpoch();
+        Post->Cancel = true;
+        CHECK(!Render() && Provider->GetLastFrameStats().DrawCalls > 0);
+        Post->Cancel = false;
+        CHECK(Device.GetBlockingUploadCount() == InitialUploads && Device.GetCurrentFrameEpoch() == Epoch);
+        const auto CancelledSlot = Background->Slot;
 
-        TaskSystem().Advance(1u);
-        CHECK(Renderer.RenderFrame(TaskSystem()));
-        CHECK(Renderer.WaitForSubmissions());
-
-        // Check stats, capture state, click event round-trip, and GPU pixels.
-        const FUIRenderStats Stats = UiProvider->GetLastFrameStats();
-        CHECK(Stats.ViewsRendered == 1u);
-        CHECK(Stats.SolidQuadCount > 0u);
-        CHECK(Stats.GlyphQuadCount > 0u);
-        CHECK(Stats.bAtlasUploaded && Stats.bPipelineReady);
-        CHECK(UiFeatSvc->WantCaptureMouse());
+        // Several outstanding graphs consume one frozen packet, rotating physical
+        // slots even within the same task frame. Only the first use per slot uploads.
+        for (unsigned I = 0; I != 24; ++I)
+        {
+            const auto Execution = Render();
+            CHECK(Execution && Execution.Slot == Background->Slot && Tasks.Frame() == 1);
+            CHECK((Execution.Slot == CancelledSlot) == (I % 2 == 1));
+            const auto Stats = Provider->GetLastFrameStats();
+            CHECK(Stats.PacketRevision == Packet->Revision && Stats.ViewsRendered == 1);
+            CHECK(Stats.TotalVertexCount == Packet->Vertices.size() && Stats.TotalIndexCount == Packet->Indices.size());
+            CHECK(Stats.DrawCalls && !Stats.ImageDrawCalls && Stats.AtlasUploads == (I < 2 ? 1u : 0u));
+        }
+        CHECK(Device.GetBlockingUploadCount() == InitialUploads + 2 && UI->GetDrawPacket() == Packet);
+        FCapture Capture;
+        CHECK(Capture.Read(Renderer, Background->Slot));
         FRDGGraphInspectSnapshot Snapshot{};
-        CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
-        CHECK(Snapshot.Passes.size() == 2 && Snapshot.Resources.size() == 5);
-        const auto& UiPass = Snapshot.Passes.back();
-        CHECK(UiPass.Name == "UI.Render");
-        CHECK(UiPass.Dependencies == std::vector<std::uint32_t>{0});
-        const std::vector<std::string> HudReads{
-            "SceneColor", "UIWhite1x1", "UIMsdfFontAtlas", "UIVertexBuffer", "UIIndexBuffer" };
-        CHECK(UiPass.ReadResources == HudReads);
-        CHECK(Snapshot.Stats.TransientBufferCount == 2);
-        for (const auto& Resource : Snapshot.Resources)
+        CHECK(RDG.GetLastCompiledGraphSnapshot(Snapshot) && Snapshot.Passes.size() == 2);
+        CHECK(Snapshot.Passes.back().Name == "UI.Render" && Snapshot.Stats.TransientBufferCount == 2);
+        CHECK(Snapshot.Passes.back().Dependencies == std::vector<std::uint32_t>{0});
+        CHECK(Snapshot.Passes.back().WriteResources == std::vector<std::string>{"SceneColor"});
+        CHECK(std::ranges::find(Snapshot.Passes.back().ReadResources, "UI.Atlas")
+            != Snapshot.Passes.back().ReadResources.end());
+        std::size_t GlyphPixels = 0;
+        for (std::size_t I = 0; I < Capture.Data.size(); I += 4)
+            if (Capture.Data[I] > std::byte{160} && Capture.Data[I + 1] < Capture.Data[I]
+                && Capture.Data[I + 2] < Capture.Data[I + 1]) ++GlyphPixels;
+        CHECK(GlyphPixels > 20 && Capture.Pixel(240, 180, 0, 0, 0));
+
+        auto Config = Provider->GetConfig();
+        Config.TargetBlackboardKey = "Absent";
+        Provider->SetConfig(Config);
+        CHECK(Render() && Renderer.WaitForSubmissions());
+        CHECK(!Provider->GetLastFrameStats().DrawCalls && Renderer.GetLastCompileStats().ExecutedPassCount == 1);
+        CHECK(Device.GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
+        Config.TargetBlackboardKey = "SceneColor";
+        Provider->SetConfig(Config);
+        Background->Stale = true;
+        CHECK(!Render() && !Renderer.GetLastError().empty());
+        Background->Stale = false;
+        CHECK(Render() && Renderer.WaitForSubmissions());
+
+        Tasks.Advance(2);
+        Options.RenderScope = "Empty";
+        CHECK(UI->Update(Tick, Options) && Render() && Renderer.WaitForSubmissions());
+        CHECK(!Provider->GetLastFrameStats().TotalVertexCount && Renderer.GetLastCompileStats().ExecutedPassCount == 1);
+
+        // Change the glyph set and size. A late cancellation must leave the slot
+        // dirty. The original CPU packet and its texture bytes remain readable.
+        std::vector<FUINode> Other;
+        FUIBuilder(Other).Text("XYZ!?");
+        CHECK(UI->UpdateViewTree("HUD", std::move(Other)));
+        Options.RenderScope = "HUD";
+        Options.FontSize = 36;
+        CHECK(UI->Update(Tick, Options));
+        auto NewPacket = UI->GetDrawPacket();
+        CHECK(NewPacket && NewPacket->Revision > Packet->Revision && !NewPacket->Atlases.empty());
+        CHECK(NewPacket->Atlases[0]->Revision > Packet->Atlases[0]->Revision);
+        CHECK(!Packet->Atlases[0]->RGBA.empty());
+        const auto Before = Device.GetBlockingUploadCount();
+        Post->Cancel = true;
+        CHECK(!Render() && Device.GetBlockingUploadCount() == Before);
+        Post->Cancel = false;
+        for (unsigned I = 0; I != 6; ++I)
         {
-            if (Resource.Name == "UIVertexBuffer" || Resource.Name == "UIIndexBuffer") CHECK(!Resource.bExternal);
+            CHECK(Render());
+            CHECK(Provider->GetLastFrameStats().AtlasUploads == (I < 2 ? 1u : 0u));
         }
-        CHECK(UiPass.WriteResources == std::vector<std::string>{"SceneColor"});
+        CHECK(Renderer.WaitForSubmissions() && !Device.GetValidationErrorCount());
 
-        std::vector<FUIEvent> Events;
-        UiSvc->DrainEvents("TestHud", Events);
-        CHECK(Events.size() == 1u);
-        CHECK(Events[0].Type == EUIEventType::Clicked && Events[0].NodeId == "build_btn");
+        // An 88-unit image is clipped by a smaller view and drawn at 2x. Test a
+        // transient producer, generation-sensitive binding, UV, RGB tint and alpha.
+        Tasks.Advance(3);
+        Options.FontSize = 15;
+        Options.RenderScope = "Icons";
+        auto View = Overlay("Icons", 76, 76);
+        View.DefaultPosX = View.DefaultPosY = 4;
+        CHECK(UI->RegisterView(View));
+        std::vector<FUINode> Nodes;
+        auto& Image = FUIBuilder(Nodes).Image("Icon", Icon, 88, 88);
+        Image.bHasColorTint = true;
+        Image.Vec4Value = {1.0f, 0.5f, 0.25f, 0.5f};
+        CHECK(UI->UpdateViewTree("Icons", std::move(Nodes)) && UI->Update(Tick, Options));
+        CHECK(!Provider->RegisterImageTexture({}, "CurrentIcon") && !Provider->RegisterImageTexture(Icon, ""));
+        CHECK(Provider->RegisterImageTexture({Icon.Index, Icon.Generation - 1}, "CurrentIcon"));
+        Background->PublishIcon = true;
+        CHECK(!Render()); // Same index, different generation.
+        CHECK(Provider->RegisterImageTexture(Icon, std::string("CurrentIcon")));
+        Background->PublishIcon = false;
+        CHECK(!Render()); // Missing producer.
+        Background->PublishIcon = true;
+        CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+        CHECK(Provider->GetLastFrameStats().ImageDrawCalls == 1);
+        CHECK(RDG.GetLastCompiledGraphSnapshot(Snapshot) && Snapshot.Passes.size() == 3);
+        CHECK(Snapshot.Passes[1].Name == "ProduceImage" && Snapshot.Passes[1].bAlive);
+        const std::vector<std::uint32_t> Dependencies{0, 1};
+        CHECK(Snapshot.Passes.back().Dependencies == Dependencies);
+        CHECK(Capture.Pixel(24, 24, 128, 0, 0));
+        CHECK(Capture.Pixel(112, 24, 0, 64, 0));
+        CHECK(Capture.Pixel(24, 112, 0, 0, 32));
+        CHECK(Capture.Pixel(112, 112, 128, 64, 32));
+        CHECK(Capture.Pixel(170, 24, 0, 0, 0) && Capture.Pixel(24, 170, 0, 0, 0));
 
-        CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == 2);
-        const auto Slot = Background->LastSlot;
-        std::uint32_t W = 0, H = 0;
-        std::vector<std::byte> Pixels;
-        CHECK(Renderer.GetRDG()->ReadbackRenderTarget("SceneColor", Slot, W, H, Pixels));
-        CHECK(W == 256u && H == 256u);
-
-        // Pixel inside panel/button area should be non-black (UI rendered over black background).
-        const std::size_t SampleIdx = (static_cast<std::size_t>(55u) * W + 60u) * 4u;
-        const int R = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[SampleIdx + 0u]));
-        const int G = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[SampleIdx + 1u]));
-        const int B = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[SampleIdx + 2u]));
-        CHECK((R + G + B) > 30);
-        CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
-
-        // No window or no visible UI must keep the background submission intact.
-        Cfg.TargetBlackboardKey = "Missing";
-        Cfg.bFallbackToSwapchain = true;
-        UiProvider->SetConfig(Cfg);
-        UiProvider->UpdatePointer(FUIPointerInput{ 60.0f, 55.0f, true, true, false });
-        TaskSystem().Advance(2u);
-        CHECK(Renderer.RenderFrame(TaskSystem()));
-        CHECK(Renderer.WaitForSubmissions());
-        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1u);
-        CHECK(UiProvider->GetLastFrameStats().ViewsRendered == 0u && !UiFeatSvc->WantCaptureMouse());
-        CHECK(Renderer.GetRHI()->GetLastPresentationResult() == ERHIPresentationResult::NotRequested);
-
-        Cfg.TargetBlackboardKey = "SceneColor";
-        UiProvider->SetConfig(Cfg);
-        UiFeatSvc->SetRenderScope("Empty");
-        TaskSystem().Advance(3u);
-        CHECK(Renderer.RenderFrame(TaskSystem()));
-        CHECK(Renderer.WaitForSubmissions());
-        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 1u);
-        CHECK(UiProvider->GetLastFrameStats().TotalIndexCount == 0u);
-
-        CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
-        CHECK(Snapshot.Passes.size() == 1 && Snapshot.Resources.size() == 1);
-
-        // A stale published target is an error even when optional fallback is enabled.
-        UiFeatSvc->SetRenderScope("Default");
-        Background->bPublishStaleTarget = true;
-        UiProvider->UpdatePointer(FUIPointerInput{ 60.0f, 55.0f, true, true, false });
-        const auto Epoch = Renderer.GetRHI()->GetCurrentFrameEpoch();
-        TaskSystem().Advance(4u);
-        CHECK(!Renderer.RenderFrame(TaskSystem()));
-        CHECK(!Renderer.GetLastError().empty());
-        CHECK(Renderer.GetRHI()->GetCurrentFrameEpoch() == Epoch);
-
-        // Retry within the same application frame. The aborted graph already used its slot.
-        const auto AbortedSlot = Background->LastSlot;
-        Background->bPublishStaleTarget = false;
-        CHECK(Renderer.RenderFrame(TaskSystem()));
-        CHECK(TaskSystem().Frame() == 4u && Background->LastSlot != AbortedSlot);
-        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
-        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 2u);
-        CHECK(UiProvider->GetLastFrameStats().GlyphQuadCount > 0u);
-        Events.clear();
-        UiSvc->DrainEvents("TestHud", Events);
-        CHECK(Events.empty());
-        CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
-
-        // A transient image must keep its producer alive. This overlay uses no white or font texture.
-        constexpr FUITextureHandle ImageId{ 7, 1 };
-        FUIViewDesc Overlay{};
-        Overlay.Id = "Icons";
-        Overlay.RenderScope = "Icons";
-        Overlay.bOverlay = Overlay.bNoPadding = Overlay.bVisible = true;
-        Overlay.DefaultPosX = Overlay.DefaultPosY = 0.0f;
-        Overlay.DefaultWidth = Overlay.DefaultHeight = 64.0f;
-        CHECK(UiSvc->RegisterView(Overlay));
-        FUINode Image{};
-        Image.Type = EUIWidgetType::Image;
-        Image.Id = "icon";
-        Image.Texture = ImageId;
-        Image.Width = Image.Height = 64.0f;
-        Image.Anchor.MaxX = Image.Anchor.MaxY = 1.0f;
-        CHECK(UiSvc->UpdateViewTree("Icons", { Image }));
-        UiFeatSvc->SetRenderScope("Icons");
-        CHECK(!UiProvider->RegisterImageTexture({}, "CurrentIcon"));
-        CHECK(!UiProvider->RegisterImageTexture(ImageId, ""));
-        CHECK(UiProvider->RegisterImageTexture(ImageId, std::string("CurrentIcon")));
-        TaskSystem().Advance(6u);
-        CHECK(!Renderer.RenderFrame(TaskSystem())); // No publisher this frame.
-        Background->bPublishImage = true;
-        TaskSystem().Advance(7u);
-        CHECK(Renderer.RenderFrame(TaskSystem()));
-        CHECK(Renderer.WaitForSubmissions());
-        CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
-        CHECK(Snapshot.Passes.size() == 3 && Snapshot.Stats.ExecutedPassCount == 3);
-        CHECK(Snapshot.Resources.size() == 4 && Snapshot.Passes[1].Name == "ProduceImage");
-        const std::vector<std::string> ImageReads{ "SceneColor", "ImageSource", "UIVertexBuffer", "UIIndexBuffer" };
-        const std::vector<std::uint32_t> ImageDeps{ 0, 1 };
-        CHECK(Snapshot.Passes.back().ReadResources == ImageReads);
-        CHECK(Snapshot.Passes.back().Dependencies == ImageDeps);
-        CHECK(Renderer.GetRDG()->ReadbackRenderTarget("SceneColor", Background->LastSlot, W, H, Pixels));
-        const auto IconPixel = (32u * W + 32u) * 4u;
-        CHECK(Pixels[IconPixel] == std::byte{255} && Pixels[IconPixel + 1] == std::byte{}
-            && Pixels[IconPixel + 2] == std::byte{});
-
-        CHECK(UiProvider->RegisterImageTexture(ImageId, "SceneColor"));
-        TaskSystem().Advance(8u);
-        CHECK(!Renderer.RenderFrame(TaskSystem())); // Render target and sampled input alias.
-        UiProvider->UnregisterImageTexture(ImageId);
-        TaskSystem().Advance(9u);
-        CHECK(!Renderer.RenderFrame(TaskSystem()));
-        CHECK(UiSvc->UnregisterView("Icons"));
-        Background->bPublishImage = false;
-        UiFeatSvc->SetRenderScope("Default");
-        CHECK(UiFeatSvc->SetFontFallbackFaces(UiFeatSvc->GetFontFallbackFaces()));
-        const auto UploadsBefore = Renderer.GetRHI()->GetBlockingUploadCount();
-        for (std::uint64_t Frame = 10; Frame < 16; ++Frame)
+        // Actual attachment samples can differ from the single-sample profile.
+        // Resolve after UI, then reuse the same provider on a single-sample target.
+        const auto Mask = Device.GetCapabilities().SupportedSampleCountsMask;
+        const auto Multi = (Mask & 4u) ? ERHISampleCount::Count4
+            : (Mask & 2u) ? ERHISampleCount::Count2 : ERHISampleCount::Count1;
+        if (Multi != ERHISampleCount::Count1)
         {
-            // Rebuild both slot-local atlases while previous frames are still in flight.
-            if (Frame == 12) CHECK(UiFeatSvc->SetFontFallbackFaces(UiFeatSvc->GetFontFallbackFaces()));
-            TaskSystem().Advance(Frame);
-            CHECK(Renderer.RenderFrame(TaskSystem()));
-            CHECK(UiProvider->GetLastFrameStats().bAtlasUploaded);
-            // The first two graphs after each font change fill both slots. Clean reuse uploads nothing.
-            const auto ExpectedUploads = Frame < 14 ? Frame - 9 : 4u;
-            CHECK(Renderer.GetRHI()->GetBlockingUploadCount() == UploadsBefore + ExpectedUploads);
+            Background->Samples = Multi;
+            CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+            CHECK(Capture.Pixel(24, 24, 128, 0, 0) && Capture.Pixel(112, 24, 0, 64, 0));
+            CHECK(RDG.GetCachedPipelineCount() >= 2);
+            Background->Samples = ERHISampleCount::Count1;
+            Background->IconSamples = Multi;
+            CHECK(!Render()); // A sampler2D cannot read a multisampled texture.
+            Background->IconSamples = ERHISampleCount::Count1;
+            CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+            CHECK(Capture.Pixel(24, 112, 0, 0, 32));
         }
-        CHECK(Renderer.WaitForSubmissions() && Renderer.GetRHI()->WaitIdle());
-        CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
+        else std::printf("UIRenderFeatureTests: multisampling unavailable on this device\n");
 
-        // Strict reverse teardown.
-        CHECK(Renderer.DetachExternalFeature(UiProvider->GetRenderFeature()));
+        CHECK(Provider->RegisterImageTexture(Icon, "SceneColor"));
+        CHECK(!Render()); // Cannot sample and overwrite the same target.
+        Provider->UnregisterImageTexture(Icon);
+        CHECK(!Render());
+        CHECK(Provider->RegisterImageTexture(Icon, "CurrentIcon"));
+
+        // Ensure a 32-bit absolute index actually reaches a sentinel *after*
+        // the 16-bit vertex boundary. It must survive all buffer allocations.
+        Tasks.Advance(4);
+        Options.Width = Options.Height = 2048;
+        Options.RenderScope = "Large";
+        CHECK(UI->RegisterView(Overlay("Large", 2048, 2048)));
+        std::vector<FUINode> Large;
+        FUIBuilder Canvas(FUIBuilder(Large).AddCanvas("Root").Children);
+        std::string Lines;
+        for (unsigned Row = 0; Row < 100; ++Row) Lines += std::string(188, 'W') + '\n';
+        auto& Text = Canvas.Text(Lines);
+        Text.Width = 2048;
+        Text.Height = 1700;
+        auto& Tail = Canvas.Image("Tail", Icon, 256, 256);
+        Tail.Anchor.OffsetLeft = Tail.Anchor.OffsetTop = 1760;
+        CHECK(UI->UpdateViewTree("Large", std::move(Large)) && UI->Update(Tick, Options));
+        const auto Big = UI->GetDrawPacket();
+        CHECK(Big && Big->Vertices.size() > 65536 && Big->Indices.size() > 65536);
+        CHECK(*std::max_element(Big->Indices.begin(), Big->Indices.end()) > 65535);
+        CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+        const auto Stats = Provider->GetLastFrameStats();
+        CHECK(Stats.TotalVertexCount == Big->Vertices.size() && Stats.TotalIndexCount == Big->Indices.size());
+        CHECK(Stats.ImageDrawCalls == 1 && Capture.Pixel(225, 169, 255, 0, 0));
+        std::printf("UI stress: %u vertices, %u indices, %u draws, %u samples in MSAA test\n",
+            Stats.TotalVertexCount, Stats.TotalIndexCount, Stats.DrawCalls, static_cast<unsigned>(Multi));
+
+        // Tear down while the final graphs may still be recording, then attach
+        // again. No texture, pipeline or stale slot survives across detach.
+        CHECK(Render() && Render());
+        CHECK(Renderer.DetachExternalFeature(Provider->GetRenderFeature()));
+        CHECK(Renderer.AttachExternalFeature(Provider->GetRenderFeature()));
+        CHECK(Render() && Capture.Read(Renderer, Background->Slot));
+        CHECK(Provider->GetLastFrameStats().AtlasUploads > 0 && Capture.Pixel(225, 169, 255, 0, 0));
+        CHECK(Device.WaitIdle() && Device.GetValidationErrorCount() == 0);
+        CHECK(Renderer.DetachExternalFeature(Provider->GetRenderFeature()));
         Renderer.Shutdown();
-        CHECK(UiSvc->UnregisterView("TestHud"));
-
+        CHECK(UI->UnregisterView("Large") && UI->UnregisterView("Icons") && UI->UnregisterView("HUD"));
         std::printf("MahoUIRenderFeatureTests: ALL PASSED\n");
         return true;
     }
 };
-
 } // namespace
 
 MAHO_IMPLEMENT_ENGINE(FUIRenderFeatureTestApp)
