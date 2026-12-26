@@ -309,12 +309,27 @@ endif()
 # A bare world requires only the ECS module. Exercise both provider choices.
 include(GameplayIsolationTests.cmake)
 
-# Preset values must compile without access to the ECS registry or any feature.
+# Compile each preset in isolation as well as together so another preset cannot mask a missing dependency.
 add_library(MahoGameplayComponentContracts OBJECT GameplayComponentContracts.cpp)
 maho_configure_target(MahoGameplayComponentContracts)
-target_link_libraries(MahoGameplayComponentContracts PRIVATE
-    Maho::SceneComponent Maho::PhysicsComponent Maho::NavigationComponent Maho::AnimationComponent
-    Maho::AIComponent Maho::AudioComponent Maho::ScriptComponent)
+target_compile_definitions(MahoGameplayComponentContracts PRIVATE MAHO_TEST_ALL_COMPONENTS)
+foreach(domain IN ITEMS Scene Physics Navigation Animation AI Audio Script)
+    get_target_property(component_type Maho::${domain}Component TYPE)
+    if(NOT component_type STREQUAL "INTERFACE_LIBRARY")
+        message(FATAL_ERROR "Maho::${domain}Component must remain a header-only contract")
+    endif()
+    set(isolated Maho${domain}ComponentContract)
+    add_library(${isolated} OBJECT GameplayComponentContracts.cpp)
+    maho_configure_target(${isolated})
+    string(TOUPPER "${domain}" upper)
+    target_compile_definitions(${isolated} PRIVATE MAHO_TEST_${upper}_COMPONENT)
+    target_link_libraries(${isolated} PRIVATE Maho::${domain}Component)
+    target_link_libraries(MahoGameplayComponentContracts PRIVATE Maho::${domain}Component)
+    add_dependencies(MahoGameplayComponentContracts ${isolated})
+endforeach()
+unset(component_type)
+unset(isolated)
+unset(upper)
 
 add_executable(MahoGameplayPruned2DTests GameplayPruned2DTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoGameplayPruned2DTests)

@@ -2,18 +2,17 @@
 add_subdirectory(ECS)
 add_subdirectory(GameplayFramework)
 
-# Contracts are available to other hosts even when no Gameplay world is selected.
-foreach(backend IN ITEMS SpatialAccel SpatialLease WorldPartition)
-    add_subdirectory(Features/SceneFeature/Backends/${backend})
-endforeach()
-foreach(backend IN ITEMS Physics Navigation AI Animation)
-    add_subdirectory(Features/${backend}Feature/Backends/${backend})
-endforeach()
-maho_optional_plugin(Audio Features/AudioFeature/Backends Maho::Asset)
-add_subdirectory(Features/ScriptFeature/Backends)
+# Each domain exports its data separately from its behavior and service contracts.
+function(maho_add_gameplay_component domain)
+    set(target Maho${domain}Component)
+    add_library(${target} INTERFACE)
+    add_library(Maho::${domain}Component ALIAS ${target})
+    target_include_directories(${target} INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Components")
+    target_compile_features(${target} INTERFACE cxx_std_20)
+    target_link_libraries(${target} INTERFACE ${ARGN})
+endfunction()
 
 # Consumers link only the presets that they explicitly use.
 foreach(domain IN ITEMS Scene Physics Navigation AI Animation Audio Script)
-    add_subdirectory(Components/${domain}Component)
     add_subdirectory(Features/${domain}Feature)
 endforeach()

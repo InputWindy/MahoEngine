@@ -1,6 +1,8 @@
 # NavigationFeature
 
-[导航后端](../../../../Docs/Navigation.md) 可供工具独立查询。需要 ECS 驱动时链接 `Maho::NavigationFeature`，将 `ECS Navigation` 加入应用的插件清单。仅定义数据时使用 `Maho::NavigationComponent`。组件见 [NavigationComponents.h](../../Components/NavigationComponent/Public/NavigationComponent/NavigationComponents.h)，后端协议见 [INavigation.h](Backends/Navigation/Public/Navigation/INavigation.h)。
+[导航后端](../../../../Docs/Navigation.md) 可供工具独立查询。需要 ECS 驱动时链接 `Maho::NavigationFeature`，将 `ECS Navigation` 加入应用的插件清单。仅定义数据时使用 `Maho::NavigationComponent`。组件见 [NavigationComponents.h](Components/NavigationComponent/NavigationComponents.h)，后端协议见 [INavigation.h](Backends/Navigation/Public/Navigation/INavigation.h)。
+
+下面的例子直接创建局部变换，应用还需显式链接 `Maho::SceneComponent`，无需挂载场景 Feature。
 
 ```cpp
 #include <GameplayFramework/GameplayFramework.h>

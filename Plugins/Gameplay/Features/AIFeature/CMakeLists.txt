@@ -1,4 +1,7 @@
 # Copyright (c) 2026 Maho Engine contributors.
+add_subdirectory(Backends/AI)
+maho_add_gameplay_component(AI Maho::AssetTypes)
+
 add_library(MahoAIFeature STATIC EXCLUDE_FROM_ALL Private/AIFeature.cpp)
 add_library(Maho::AIFeature ALIAS MahoAIFeature)
 maho_configure_target(MahoAIFeature)

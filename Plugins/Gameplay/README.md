@@ -1,6 +1,6 @@
 # Gameplay
 
-[项目规范](../../AGENTS.md)要求把实体存储、世界执行、领域数据和后端分开。项目可以只使用其中一部分。
+每个领域在 [Features](Features/) 下维护自己的组件、行为和可替换后端。三者按[项目规范](../../AGENTS.md)独立选用。ECS 和 GameplayFramework 不依赖任何具体领域。
 
 | 需要的能力 | 编译目标 | 宿主选择的逻辑模块 |
 |---|---|---|
@@ -16,11 +16,21 @@
 
 - [ECS](ECS/) 是独立、可替换的存储插件。它提供实体、组件列、分区组、查询、变更版本和任务访问声明。ECS 不引用 GameplayFramework、预设组件或领域后端。
 - [GameplayFramework](GameplayFramework/) 提供编译期模板。每个世界通过自己的服务表借用 [IECSRegistryFactory](ECS/Public/ECS/IECSRegistryFactory.h)，创建独立 Registry。驱动线程退出世界时先结束在途任务、解绑 Feature、关闭延迟子模块，再归还 Registry 和工厂借用。独立工具只需要工厂和 Registry，见[独立 ECS 宿主](../../Tests/Integration/ECSStandalone.cpp)。
-- [Components](Components/) 保存可平凡复制的数据。需要表示父子关系时使用 [FEntity](ECS/Types/ECS/Entity.h)。保存跨加载引用时使用 [FEntityGuid](ECS/Types/ECS/EntityGuid.h)。资产使用 `FAssetGuid`。组件不引用 Registry 或 Feature，不拥有后端对象。
-- [Features](Features/) 组织领域行为，通过 `Context.Registry` 读写自己声明的组件，通过 `Context.Services` 借用后端。世界时钟由[框架](GameplayFramework/Types/GameplayFramework/SimulationClock.h)管理，原点状态属于[场景组件](Components/SceneComponent/Public/SceneComponent/WorldOrigin.h)，重基、索引、分区流送和编辑租约由场景 Feature 按需组合。
+- [各领域的组件](Features/SceneFeature/Components/SceneComponent/)保存可平凡复制的数据。需要表示父子关系时使用 [FEntity](ECS/Types/ECS/Entity.h)。保存跨加载引用时使用 [FEntityGuid](ECS/Types/ECS/EntityGuid.h)。资产使用 [FAssetGuid](../Asset/Types/Asset/AssetTypes.h)。组件不引用 Registry 或 Feature，不拥有后端对象。
+- 每个 Feature 在 `Public/` 声明行为接口，在 `Private/` 通过 `Context.Registry` 读写组件、通过 `Context.Services` 借用后端。世界时钟由[框架](GameplayFramework/Types/GameplayFramework/SimulationClock.h)管理，原点状态属于[场景组件](Features/SceneFeature/Components/SceneComponent/WorldOrigin.h)，重基、索引、分区流送和编辑租约由场景 Feature 按需组合。
 - 后端位于各 Feature 目录的 `Backends/` 下。宿主只链接公共接口，通过 `maho_link_plugins` 选用实现。例如 `maho_link_plugins(MyApp ECS Physics OVERRIDES Physics=MyPhysics)`。替代实现仍发布同一服务，绑定到同一逻辑名。选择替代 ECS 时使用 `OVERRIDES ECS=MyStorage`。
 
-## 例子
+## 单独使用组件
+
+[SceneFeature 的构建文件](Features/SceneFeature/CMakeLists.txt)分别声明 `Maho::SceneComponent` 和 `Maho::SceneFeature`。只读取变换的工具可以单独链接前者，直接使用 `#include <SceneComponent/SceneComponents.h>`。组件的包含路径和目标名保持不变。
+
+```cmake
+target_link_libraries(MyTool PRIVATE Maho::SceneComponent Maho::PhysicsComponent)
+```
+
+这两个目标只提供数据和必需的值类型。工具不需要启动 ECS、场景或物理服务。物理、导航和音频在实现中私有使用场景组件。调用方自己读写变换时，也要显式链接 `Maho::SceneComponent`。
+
+## 挂载 Feature
 
 下面是只需要空间索引的三维宿主。独立使用物理、流送、编辑租约和渲染的配置互不影响。
 
@@ -53,7 +63,7 @@ bool RunWorld()
 
 | 领域 | 主要组件 | 按世界挂载的行为 |
 |---|---|---|
-| [Scene](Components/SceneComponent/Public/SceneComponent/SceneComponents.h) | 局部和世界变换、层级、包围盒、GUID、排序 | `TSceneFeature<Dim>` 处理父子关系、坐标和快照。可组合空间索引、流送和编辑租约 |
+| [Scene](Features/SceneFeature/Components/SceneComponent/SceneComponents.h) | 局部和世界变换、层级、包围盒、GUID、排序 | `TSceneFeature<Dim>` 处理父子关系、坐标和快照。可组合空间索引、流送和编辑租约 |
 | [Physics](Features/PhysicsFeature/README.md) | `FRigidBodyComponent`、`FColliderComponent` | `FPhysicsFeature` 同步根实体、推进固定步并写回位姿 |
 | [Navigation](Features/NavigationFeature/README.md) | `FNavAgentComponent` | `FNavigationFeature` 查询路径并缓存结果，项目决定如何移动 |
 | [AI](../../Docs/AI.md) | `FAIAgentComponent` | `FAIFeature` 注册程序、输入事实、发布状态与动作 |
@@ -73,7 +83,25 @@ bool RunWorld()
 
 [组件编译检查](../../Tests/Integration/GameplayComponentContracts.cpp)、[独立存储](../../Tests/Integration/GameplayStorageCases.h)、[空世界与实现替换](../../Tests/Integration/GameplayIsolationTests.cpp)、[裁剪世界](../../Tests/Integration/GameplayPruned2DTests.cpp)、[多后端](../../Tests/Integration/WorldBackendsTests.cpp)、[运动](../../Tests/Integration/MotionFeatureTests.cpp)、[决策与动画](../../Tests/Integration/DecisionFeatureTests.cpp)、[音频与脚本](../../Tests/Integration/MediaFeatureTests.cpp)和[场景压测](../../Tests/Integration/GameplayStress.cpp)覆盖不同组合。项目按需显式挂载 Feature。
 
-### 独立 ECS 与组件化验收
+`MahoGameplayComponentContracts` 先用七个独立目标逐一编译各领域的组件，再验证全部组件可以一起使用。单独编译时不允许看见其他领域组件。两种情况下都禁止引入 Core、Runtime、Registry、玩法框架、Feature 和后端服务头文件。
+
+### 组件迁入 Feature 后的验收
+
+Windows x64 的 Development 和 Shipping 各通过 110 项测试。另选 Gameplay、AI、物理、资产、Inspect、音频和脚本的 32 项测试，每个配置各重复 5 次，均通过。在独立的离线构建目录中，分别只构建七个单领域程序和一个混用程序，两个配置均能编译、链接并运行，未链接任何 Maho 库。其他平台本轮未执行。
+
+以 `gameengine` 的 `f393141` 为迁移前基线。对同机 Shipping 的四个压测程序各预热一次，交替交换新旧版本的运行顺序，记录 20 对样本。表中为每个版本 20 次结果的中位数，单位为 µs/Tick。决策和动画每次取 64 次 Tick 的 P50，其他负载每次取均值。音频和脚本只测世界更新，不含设备回调和实际混音。
+
+| 负载 | 活跃或单节点移动，迁移前 → 后 | 空闲，迁移前 → 后 |
+|---|---:|---:|
+| 2D 场景，8,192 个节点 | 14.033 → 13.653 | 3.796 → 3.892 |
+| 3D 场景，8,192 个节点 | 12.518 → 12.443 | 4.562 → 4.320 |
+| 物理步进和导航重算，1,024 个实体 | 592.15 → 594.55 | 2.8 → 2.9 |
+| 决策和动画，4,096 个实体 | 290.25 → 287.80 | 7.3 → 7.3 |
+| 音频和脚本，256 个实体 | 30.677 → 30.033 | 0.212 → 0.211 |
+
+四个程序的 `.text` 代码段各自与基线逐字节一致。场景每次移动一个节点时，2D 和 3D 每次平均仍分别更新 113 和 81 个节点。本轮未观察到持续的运行时性能回退。
+
+### 独立 ECS 与组件化验收（历史记录）
 
 下列记录来自[同步前的源版本](https://github.com/InputWindy/MahoEngine/commit/494bd92f92eef52c37828f9c1419d0a8eb0bc24e)。Windows x64 的 Development 和 Shipping 各通过 114 项测试，其中包含项目模板专属用例。另选 30 项在每种配置下各重复 5 次，均通过。同时在独立源码副本使用 MSVC 19.38 的 Development AddressSanitizer，六项场景与隔离测试各运行两次，四项再各运行十次，共 52 次通过。未开启泄漏检测。其余平台本轮未执行。
 

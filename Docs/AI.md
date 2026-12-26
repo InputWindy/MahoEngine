@@ -2,7 +2,7 @@
 
 应用通过 `maho_link_plugins(Host AI)` 选用默认实现，消费者只链接 `Maho::AI`。在服务借用期间创建世界，向世界注册不可变状态表，再为各实体建立实例。玩法在模拟前写入事实位，模拟后按动作 ID 和版本号消费决策。2D、2.5D 和 3D 共用同一份逻辑。距离、遮挡、移动和动画分别由项目选用的空间、导航和动画模块提供。AI 插件没有对这些模块的硬依赖。
 
-需要 ECS 驱动时，链接 `Maho::AIFeature`，清单选用 `ECS AI`。用 `Game.AddFeature<FAIFeature>()` 挂载，初始化后按资产标识调用 `RegisterProgram`，并为实体添加 [FAIAgentComponent](../Plugins/Gameplay/Components/AIComponent/Public/AIComponent/AIComponent.h)。项目写入事实位，在 Tick 之后读取状态、动作和版本。示例见[决策与动画联合测试](../Tests/Integration/DecisionFeatureTests.cpp)。
+需要 ECS 驱动时，链接 `Maho::AIFeature`，清单选用 `ECS AI`。用 `Game.AddFeature<FAIFeature>()` 挂载，初始化后按资产标识调用 `RegisterProgram`，并为实体添加 [FAIAgentComponent](../Plugins/Gameplay/Features/AIFeature/Components/AIComponent/AIComponent.h)。项目写入事实位，在 Tick 之后读取状态、动作和版本。示例见[决策与动画联合测试](../Tests/Integration/DecisionFeatureTests.cpp)。
 
 ## 取舍与依据
 

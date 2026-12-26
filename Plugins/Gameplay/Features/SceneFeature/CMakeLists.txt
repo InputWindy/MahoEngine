@@ -1,4 +1,9 @@
 # Copyright (c) 2026 Maho Engine contributors.
+foreach(backend IN ITEMS SpatialAccel SpatialLease WorldPartition)
+    add_subdirectory(Backends/${backend})
+endforeach()
+maho_add_gameplay_component(Scene Maho::EntityTypes Maho::Math)
+
 # Opt-in Gameplay feature compiled into its consumer. No module, factory or service.
 add_library(MahoWorldOriginTracker INTERFACE)
 add_library(Maho::WorldOriginTracker ALIAS MahoWorldOriginTracker)

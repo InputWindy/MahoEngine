@@ -1,14 +1,68 @@
 // Copyright (c) 2026 Maho Engine contributors.
+#if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_SCENE_COMPONENT)
 #include <SceneComponent/SceneComponents.h>
-#include <PhysicsComponent/PhysicsComponents.h>
-#include <NavigationComponent/NavigationComponents.h>
-#include <AnimationComponent/AnimationComponent.h>
-#include <AIComponent/AIComponent.h>
-#include <AudioComponent/AudioComponents.h>
-#include <ScriptComponent/ScriptComponent.h>
-
-#if __has_include(<ECS/IECS.h>) || __has_include(<GameplayFramework/GameplayFramework.h>) || __has_include(<SceneFeature/SceneFeature.h>)
-#error Component data depends on a registry, framework or feature
+static_assert(!Maho::FHierarchyComponent{}.Parent.IsValid());
+#elif __has_include(<SceneComponent/SceneComponents.h>)
+#error Unexpected dependency on SceneComponent
 #endif
 
-static_assert(!Maho::FHierarchyComponent{}.Parent.IsValid());
+#if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_PHYSICS_COMPONENT)
+#include <PhysicsComponent/PhysicsComponents.h>
+static_assert(requires { Maho::FRigidBodyComponent{}; Maho::FColliderComponent{}; });
+#elif __has_include(<PhysicsComponent/PhysicsComponents.h>)
+#error Unexpected dependency on PhysicsComponent
+#endif
+
+#if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_NAVIGATION_COMPONENT)
+#include <NavigationComponent/NavigationComponents.h>
+static_assert(requires { Maho::FNavAgentComponent{}; });
+#elif __has_include(<NavigationComponent/NavigationComponents.h>)
+#error Unexpected dependency on NavigationComponent
+#endif
+
+#if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_ANIMATION_COMPONENT)
+#include <AnimationComponent/AnimationComponent.h>
+static_assert(requires { Maho::FAnimationComponent{}; });
+#elif __has_include(<AnimationComponent/AnimationComponent.h>)
+#error Unexpected dependency on AnimationComponent
+#endif
+
+#if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_AI_COMPONENT)
+#include <AIComponent/AIComponent.h>
+static_assert(requires { Maho::FAIAgentComponent{}; });
+#elif __has_include(<AIComponent/AIComponent.h>)
+#error Unexpected dependency on AIComponent
+#endif
+
+#if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_AUDIO_COMPONENT)
+#include <AudioComponent/AudioComponents.h>
+static_assert(requires { Maho::FAudioSourceComponent{}; Maho::FAudioListenerComponent{}; });
+#elif __has_include(<AudioComponent/AudioComponents.h>)
+#error Unexpected dependency on AudioComponent
+#endif
+
+#if defined(MAHO_TEST_ALL_COMPONENTS) || defined(MAHO_TEST_SCRIPT_COMPONENT)
+#include <ScriptComponent/ScriptComponent.h>
+static_assert(requires { Maho::FScriptComponent{}; });
+#elif __has_include(<ScriptComponent/ScriptComponent.h>)
+#error Unexpected dependency on ScriptComponent
+#endif
+
+#if __has_include(<Core/Module/ServiceRegistry.h>) || __has_include(<Runtime/EngineBase.h>) \
+    || __has_include(<ECS/IECS.h>) || __has_include(<GameplayFramework/GameplayFramework.h>)
+#error Component data depends on Core, Runtime, an ECS registry or the gameplay framework
+#endif
+
+#if __has_include(<SceneFeature/SceneFeature.h>) || __has_include(<PhysicsFeature/PhysicsFeature.h>) \
+    || __has_include(<NavigationFeature/NavigationFeature.h>) || __has_include(<AnimationFeature/AnimationFeature.h>) \
+    || __has_include(<AIFeature/AIFeature.h>) || __has_include(<AudioFeature/AudioFeature.h>) \
+    || __has_include(<ScriptFeature/ScriptFeature.h>)
+#error Component data depends on a gameplay feature
+#endif
+
+#if __has_include(<Asset/IAsset.h>) || __has_include(<Physics/IPhysics.h>) || __has_include(<Navigation/INavigation.h>) \
+    || __has_include(<AI/IAI.h>) || __has_include(<Animation/IAnimation.h>) || __has_include(<Audio/IAudio.h>) \
+    || __has_include(<Script/IScript.h>) || __has_include(<SpatialAccel/ISpatialAccel.h>) \
+    || __has_include(<SpatialLease/ISpatialLease.h>) || __has_include(<WorldPartition/IWorldPartition.h>)
+#error Component data depends on a backend service
+#endif

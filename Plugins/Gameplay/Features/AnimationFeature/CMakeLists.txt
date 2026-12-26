@@ -1,4 +1,7 @@
 # Copyright (c) 2026 Maho Engine contributors.
+add_subdirectory(Backends/Animation)
+maho_add_gameplay_component(Animation Maho::AssetTypes)
+
 add_library(MahoAnimationFeature STATIC EXCLUDE_FROM_ALL Private/AnimationFeature.cpp)
 add_library(Maho::AnimationFeature ALIAS MahoAnimationFeature)
 maho_configure_target(MahoAnimationFeature)

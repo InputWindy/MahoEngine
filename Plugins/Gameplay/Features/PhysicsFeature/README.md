@@ -1,6 +1,8 @@
 # PhysicsFeature
 
-[刚体后端](../../../../Docs/Physics.md) 可以独立运行。需要 ECS 驱动时链接 `Maho::PhysicsFeature`，将 `ECS Physics` 加入应用的插件清单。仅定义数据时使用 `Maho::PhysicsComponent`。组件保存在 [PhysicsComponents.h](../../Components/PhysicsComponent/Public/PhysicsComponent/PhysicsComponents.h)，后端协议保存在 [IPhysics.h](Backends/Physics/Public/Physics/IPhysics.h)。
+[刚体后端](../../../../Docs/Physics.md) 可以独立运行。需要 ECS 驱动时链接 `Maho::PhysicsFeature`，将 `ECS Physics` 加入应用的插件清单。仅定义数据时使用 `Maho::PhysicsComponent`。组件保存在 [PhysicsComponents.h](Components/PhysicsComponent/PhysicsComponents.h)，后端协议保存在 [IPhysics.h](Backends/Physics/Public/Physics/IPhysics.h)。
+
+下面的例子直接创建局部变换，应用还需显式链接 `Maho::SceneComponent`，无需挂载场景 Feature。
 
 ```cpp
 #include <GameplayFramework/GameplayFramework.h>

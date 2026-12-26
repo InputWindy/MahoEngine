@@ -12,12 +12,13 @@
 
 ### Gameplay 的 Component、Feature 与 Backend
 
-[Gameplay](Plugins/Gameplay/README.md) 按 `ECS/`、`GameplayFramework/`、`Components/`、`Features/` 分组。ECS 是独立可替换的存储插件，只依赖基础能力。GameplayFramework 按世界向 ECS 借用工厂，管理独立的 Registry。框架和 ECS 不得依赖具体的 Component 或 Feature。组件如需引用实体，只引入实体句柄等值类型，不依赖 Registry、框架执行接口或服务。场景、物理、导航、动画、AI、音频与脚本遵循同一分工。
+[Gameplay](Plugins/Gameplay/README.md) 按 `ECS/`、`GameplayFramework/`、`Features/` 分组。ECS 是独立可替换的存储插件，只依赖基础能力。GameplayFramework 按世界向 ECS 借用工厂，管理独立的 Registry。框架和 ECS 不得依赖具体的 Component 或 Feature。
 
-- **Component 表达数据。** 通用预设放在 `Components/<领域>Component/`，项目专属数据留在项目中。组件必须能脱离 Feature 和后端实现单独引用，遵循 ECS 值类型契约。实体保存逻辑标识和可观察状态，服务凭证、后端实例和运行时资源由使用它们的 Feature 管理。
-- **Feature 组织行为。** 放在 `Features/<领域>Feature/`，由项目显式挂载。一个 Feature 可以组织多个 ECS System。按世界管理服务借用、实例、组件同步和失败清理，处理分区失活、实体销毁和逆序解绑。可以组合多个可选后端。框架只负责世界与 ECS 生命周期、时钟、任务接入和 Feature 执行协议。领域开关、具体服务查询和后端推进留给 Feature。
+- **按领域组织。** 场景、物理、导航、动画、AI、音频和脚本各自使用一个 `Features/<领域>Feature/` 目录。同一份 `CMakeLists.txt` 分别声明纯头文件目标 `Maho::<领域>Component` 和行为目标 `Maho::<领域>Feature`。项目专属数据和行为留在项目中。
+- **Component 表达数据。** 预设组件放在所属 Feature 的 `Components/<领域>Component/` 下，组件目标只公开 `Components/` 和必需的值类型依赖。组件遵循 ECS 值类型契约，保存实体句柄、逻辑标识和可观察状态，不持有服务凭证、后端实例或运行时资源。只用数据时直接依赖组件目标，无需 Registry、框架、Feature 或后端服务，也不注册模块。多个 Feature 可共享同一份组件定义。
+- **Feature 组织行为。** `Public/` 提供行为接口，`Private/` 实现一个或多个 ECS System。由项目显式挂载，按世界管理服务借用、实例、组件同步和失败清理，处理分区失活、实体销毁和逆序解绑。仅实现用到的其他领域组件声明为私有依赖。框架只负责世界与 ECS 生命周期、时钟、任务接入和 Feature 执行协议。领域开关、具体服务查询和后端推进留给 Feature。
 - **Backend 提供实现。** 放在所属 Feature 的 `Backends/` 下，公共契约与默认实现分离。后端可以独立用于工具、编辑器或无 Gameplay 世界的宿主。禁止反向依赖 Feature 或要求挂载组件。项目用 `maho_link_plugins` 在构建时按逻辑模块名选择唯一实现，替换时不改消费者。第三方代码仅保留在已获授权的后端私有边界内。
-- **验收。** 验证只用 ECS 的框架、后端独立使用和构建时替换、组件与 Feature 组合、多世界隔离、失败回滚和退出。对高频路径测量活跃与空闲负载，并记录实际平台和配置。
+- **验收。** 逐组验证组件单独引用，再验证多组混用、只用 ECS 的框架、后端独立使用和构建时替换、跨领域组件与 Feature 组合、多世界隔离、失败回滚和退出。对高频路径测量活跃与空闲负载，并记录实际平台和配置。
 
 ## Graphics 契约与验收
 
