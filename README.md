@@ -1,73 +1,51 @@
-# MahoEngine (`gameengine` — 模块化 C++20 游戏引擎主干)
+# MahoEngine · gameengine
 
-`gameengine` 是构建在 `master` 冻结微内核之上的 **MahoEngine 完整模块化游戏引擎主干**。它严格遵循 **“引擎提供纯机制、项目决定数据模型与玩法/渲染策略”** 的设计哲学，核心亮点是**左右对称、零固定阶段、编译期可裁剪的双框架**：`TGameplayFramework` + `TRenderFramework`。
+`gameengine` 是通用 C++20 游戏引擎的开发基线。这里维护跨项目插件、框架、公共样例和契约测试。具体游戏的宿主、资产和项目特化留在各自的模板分支。
 
-> **分支地图（面向人类开发者与 AI 代理）**
-> - **`master`**：已冻结的通用微内核基线（`Engine/Core` + `Engine/Runtime` + `Common` 8 插件 + `Window` + `Input`），不绑定任何游戏引擎概念。
-> - **`gameengine`（当前分支）**：**完整模块化游戏引擎主干**——集成图形渲染栈（Vulkan RHI / RDG / ShaderCompiler / Material / `TRenderFramework`）、世界与玩法栈（ECS / SpatialAccel / WorldPartition / SpatialLease / `TGameplayFramework`）、声明式 `UI`、离线与运行时 `Asset` 管线、Agent-First `Inspect` 自省与 MCP 桥接，以及语言无关 `Script` 抽象层（默认 Lua 5.4.7 后端）。
-> - **`feat/classic_rts`**：基于本分支构建的**游戏品类模板与扩展分支**——新增运行时 `Audio` 插件、`UIRenderFeature` 图形 UI 绘制后端，以及 2.5D 等距 RTS 模板 `Samples/ClassicRTS`。
+开发前阅读 [AGENTS.md](AGENTS.md) 中的冻结范围和 R0、R1。宿主继承 `FEngineBase`，由框架统一管理插件生命周期。应用在构建时选择实现，消费方只链接公共接口。
 
----
+## 选择模块
 
-## 1. 给 AI Coding Agent 的快速地图（Machine-First Quick Index）
+| 需求 | 入口 |
+|---|---|
+| 零插件宿主或一次性工具 | [MinimalApp](Samples/MinimalApp/) |
+| 独立 ECS 存储 | [Registry 工厂](Plugins/Gameplay/ECS/Public/ECS/IECSRegistryFactory.h) 和[独立工具测试](Tests/Integration/ECSStandalone.cpp) |
+| 2D、2.5D 和 3D 模拟 | [TGameplayFramework](Plugins/Gameplay/GameplayFramework/Public/GameplayFramework/GameplayFramework.h) 管理每个世界的 Registry、时钟与 Feature |
+| 场景、物理、导航、动画和决策 | [预设组件与后端](Plugins/Gameplay/README.md)，项目按需组合 |
+| 音频与脚本 | [AudioFeature](Plugins/Gameplay/Features/AudioFeature/README.md) 和 [ScriptFeature](Plugins/Gameplay/Features/ScriptFeature/README.md)，后端可独立使用 |
+| 窗口、输入和 UI | [Window 与 Input](Docs/WindowInput.md)、[声明式 UI](Docs/UI.md)，绘制交给 UIRenderFeature |
+| 渲染 | [TRenderFramework](Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderFramework.h) 组合绘制特性，参考 [PC 2D 和 3D 前向样例](Samples/GraphicsPC/README.md) |
 
-接手本分支任务时，请先核对以下边界与架构铁律：
+## 装配世界
 
-1. **强制规范**：先阅读 [AGENTS.md](AGENTS.md) 的 **R0（第三方库/原生 API 隔离、自研事前审批、异步与卸载规范）** 与 **R1（12 条架构原则）**。
-2. **严禁修改冻结区**：`Engine/Core`、`Engine/Runtime`、`Plugins/Common`（除纯头文件 `Math` 外的 8 个模块）、`Plugins/App/Window` 与 `Plugins/App/Input` 均已冻结，禁止扩接口或绕过公共契约。
-3. **两大对称编排框架（严禁硬编码阶段枚举或组件类型）**：
-   - **Gameplay 侧**：`TGameplayFramework<SpaceDim, GameType>`（[GameplayFramework.h](Plugins/World/GameplayFramework/Public/GameplayFramework/GameplayFramework.h)）通过 `TGameplayTraits` 编译期裁剪不需要的世界插件；业务拆为可插拔 `IGameplayFeature`，按 `GetOrder()` 向 `FTaskSystem` + `FMemoryAccessLedger` 提交任务自动推导并行 DAG。**引擎侧不定义具体 `Transform`/`Scene` ECS 组件**，项目侧参考见 [Samples/SceneReference](Samples/SceneReference/README.md)。
-   - **Render 侧**：`TRenderFramework<Profile>`（[RenderFramework.h](Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderFramework.h)）零固定 `ERenderStage`、零内置 Shader；渲染 Pass 拆为可插拔 `IRenderFeature`，通过每帧清空的 `FRenderBlackboard` 交换 RDG 句柄与瞬态数据。
-4. **插件三分离与替换**：每个插件分离 **接口目标**（如 `Maho::Script`）、**逻辑模块名**（如 `Script`）与 **默认实现**（如 `MahoScriptLua54`），宿主用 `maho_link_plugins(App ... [OVERRIDES Mod=Target])` 静态装配与替换。
-5. **Agent-First 运行时观测**：通过 `Plugins/Inspect` 与 [Tools/InspectMCP](Tools/InspectMCP/README.md) 可在不修改业务代码的前提下查询引擎各子系统快照、任务图关键路径、Chrome Trace 与渲染像素健康指标。
-6. **双配置验收标准**：常规提交须在 Windows 上同时通过 `windows-development`（DLL 动态链接）与 `windows-shipping`（静态链接）全量构建与 CTest（当前 **56/56**），Vulkan Validation Errors = 0。
+例如只需二维场景变换和层级时，使用以下宿主配置。
 
----
-
-## 2. 引擎模块全景图
-
-```text
-Maho/ (gameengine)
-├── Engine/
-│   ├── Core/                        # 冻结：五平台 HAL、FMemory、FModuleManager、FServiceRegistry
-│   └── Runtime/                     # 冻结：FEngineBase、Runtime/Async (TaskGraph/Ledger/ThreadedServer/Mailbox/TaskTrace)
-├── Plugins/
-│   ├── Common/                      # 冻结 8 模块 + 纯头文件 Math (IMath / SpaceTraits)
-│   │   └── Log, Paths, Config, VFS, Name, Reflect, Archive, Transaction, Math
-│   ├── App/                         # 应用交互层
-│   │   ├── Window/                  # 冻结：多窗口与跨帧呈现表面保护
-│   │   ├── Input/                   # 冻结：多消费者帧快照与动作映射
-│   │   └── UI/                      # 声明式布局、焦点/事件与 MSDF 字体图集（渲染后端可外挂）
-│   ├── Graphics/                    # 图形渲染层
-│   │   ├── RHI/                     # 后端无关 GPU 契约 + Vulkan 1.1+/1.3 默认实现（含移动端降级链）
-│   │   ├── ShaderCompiler/          # GLSL -> SPIR-V 反射与编译（shaderc PRIVATE 隔离）
-│   │   ├── RDG/                     # 两阶段编译 RAII Render Dependency Graph（Barrier/Aliasing/AsyncCompute）
-│   │   ├── Material/                # 可扩展材质 IR、DDC、ShaderMap 与 PSO 离线烘焙/预热
-│   │   └── RenderFramework/         # 无阶段 TRenderFramework + IRenderFeature + FRenderBlackboard
-│   ├── World/                       # 世界与玩法机制层（零硬编码组件）
-│   │   ├── WorldTypes/              # ESpaceDimType、句柄与基础世界类型
-│   │   ├── ECS/                     # Archetype ECS 与类型安全 Query
-│   │   ├── SpatialAccel/            # 动态 BVH 空间加速结构与 TSpatialSyncBridge
-│   │   ├── SpatialLease/            # 空间区域并发读写租约
-│   │   ├── WorldPartition/          # 大世界单元流送状态机与 FPartitionStreamingBridge
-│   │   ├── GameplayFramework/       # 无阶段 TGameplayFramework + IGameplayFeature + 自动 DAG
-│   │   └── Physics, Animation, Navigation, AI  # 公共机制接口预留（供项目或后续实现接入）
-│   ├── Asset/                       # 运行时异步资产流送与 .masset/.mpak 载入（LZ4 PRIVATE 隔离）
-│   ├── Script/                      # 语言无关脚本抽象层（IScriptRuntime / IScriptVM / IReflect 桥接）
-│   │   └── Backends/Lua54/          # 默认后端：Lua 5.4.7（FMemory 接管、严格沙箱、VFS require、热重载）
-│   └── Inspect/                     # Agent-First 全引擎状态自省、性能剖析、像素体检与 Live IPC
-├── Tools/
-│   ├── AssetCompiler/               # 单阶段离线资产编译器（Mesh/Texture BC7&ASTC/Audio/DataAsset -> .masset/.mpak）
-│   └── InspectMCP/                  # 连接 Plugins/Inspect Live IPC 的薄 MCP 服务桥接
-├── Samples/
-│   ├── MinimalApp/                  # 零插件最小底座示例与五端打包回归
-│   └── SceneReference/              # 项目侧自定义 Scene/Transform/Hierarchy ECS 插件参考示例
-└── Tests/                           # 单元测试、跨模块集成/替换契约测试与 E2E 测试（56 项）
+```cmake
+maho_add_application(NAME MyGame SOURCES Main.cpp)
+target_link_libraries(MyGame PRIVATE Maho::SceneFeature)
+maho_link_plugins(MyGame ECS)
 ```
 
----
+```cpp
+#include <GameplayFramework/GameplayFramework.h>
+#include <SceneFeature/SceneFeature.h>
 
-## 3. 快速构建与测试（Windows）
+bool RunSimulation()
+{
+    using namespace Maho;
+    constexpr auto Dim = ESpaceDimType::Space2D;
+    TGameplayFramework<Dim> Game;
+    auto* Scene = Game.AddFeature<TSceneFeature<Dim>>();
+    if (!Scene || !Game.Initialize()) { return false; }
+    return Game.Tick({}) == EGameplayTickResult::Success;
+}
+```
+
+在宿主启动插件后调用上述函数。增加空间索引时，在清单里声明 `SpatialAccel` 并显式启用 `FSceneFeatureDesc::bSpatialIndex`。后端替换用 `OVERRIDES` 指定目标，参考 [ECS 替换测试](Tests/Integration/GameplayIsolationTests.cmake)和[脚本替换测试](Tests/Integration/ScriptReplacementTests.cpp)。
+
+需要渲染时，用项目 Traits 分别实例化 Gameplay 和 Render 框架。先启动模拟再启动渲染，退出时反向清理。逻辑和渲染之间交接只读快照，接线示例见[渲染框架测试](Tests/Integration/RenderFrameworkTests.cpp)。
+
+## Windows 构建与测试
 
 ### 前置依赖
 - Visual Studio 2022（C++20 桌面工具集）+ Windows SDK + CMake 3.25+
@@ -88,70 +66,22 @@ cmake --build --preset windows-shipping
 ctest --preset windows-shipping --output-on-failure
 ```
 
----
+### 按宿主裁剪配置
 
-## 4. 如何基于 `gameengine` 组装游戏
+只构建应用时设置 `BUILD_TESTING=OFF`。零插件宿主、仅用 Window、Input 和 UI 的基础应用，以及只选 ECS 和 SpatialAccel 的服务器，都可以在没有 Vulkan SDK、shaderc 或第三方源码缓存的情况下配置。保留桌面测试时可用 `MAHO_TEST_EXTERNAL_PROVIDERS=OFF` 跳过选择外部实现的测试，替代实现、基础应用与无图形玩法测试仍可运行。完整测试保留默认设置。
 
-### 4.1 声明游戏宿主与插件清单
+```powershell
+cmake --preset windows-development -B Build/minimal -DBUILD_TESTING=OFF
+cmake --build Build/minimal --config Development --target MinimalApp
+.\Binaries\Windows\x64\Development\MinimalApp.exe
 
-在 `CMakeLists.txt` 中只选用你需要的插件（未选用的模块零运行时开销）：
-
-```cmake
-maho_add_application(NAME MyGame SOURCES Main.cpp)
-target_link_libraries(MyGame PRIVATE
-    Maho::Runtime Maho::Log Maho::VFS Maho::Reflect
-    Maho::Window Maho::Input Maho::UI
-    Maho::GameplayFramework Maho::RenderFramework Maho::Script)
-
-# 静态确定插件集合；可用 OVERRIDES 替换任意后端（如把 Lua54 换成自研 Python/JS/C# 后端）
-maho_link_plugins(MyGame
-    Log Paths Config VFS Reflect
-    Window Input UI
-    ShaderCompiler RHI RDG
-    ECS SpatialAccel Script)
+cmake --preset windows-development -B Build/pruned -DMAHO_TEST_EXTERNAL_PROVIDERS=OFF -DCMAKE_DISABLE_FIND_PACKAGE_Vulkan=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+cmake --build Build/pruned --config Development --target MinimalApp MahoPluginUITests MahoGameplayPruned2DTests MahoAssetReplacementTests MahoScriptReplacementTests
+ctest --test-dir Build/pruned -C Development -R '^(Build[.]ProviderSelection|E2E[.]BundledResource|Gameplay[.]Pruned2D|Integration[.](UI|AssetReplacement|ScriptReplacement))$' --output-on-failure
 ```
 
-### 4.2 特化对称的 Gameplay 与 Render 框架
 
-项目无需修改任何引擎头文件，只需特化 Traits 并挂载自己的 `IGameplayFeature` 与 `IRenderFeature`：
-
-```cpp
-// 1. 编译期裁剪的 Gameplay 框架（按 FMemoryAccessLedger 自动推导并行 DAG）
-using FMyGameplay = Maho::TGameplayFramework<Maho::ESpaceDimType::Space2D, EMyGameType::Action>;
-// 2. 零固定阶段的 Render 框架（Feature 间通过 FRenderBlackboard 交换 RDG 纹理句柄）
-using FMyRender   = Maho::TRenderFramework<EMyRenderProfile::Forward2D>;
-```
-
-- 项目侧组件定义与空间/流送桥接参考：[Samples/SceneReference](Samples/SceneReference/README.md)
-- 无阶段编排与编译期裁剪测试示例：[GameplayPruned2DTests.cpp](Tests/Integration/GameplayPruned2DTests.cpp)、[RenderFrameworkTests.cpp](Tests/Integration/RenderFrameworkTests.cpp)
-
-### 4.3 接入语言无关脚本层（默认 Lua 5.4.7）
-
-```cpp
-if (auto Script = Maho::GetScriptRuntime())
-{
-    Maho::FScriptVMDesc Desc;
-    Desc.SandboxMode            = Maho::EScriptSandboxMode::Strict;
-    Desc.MaxMemoryBytes         = 4u * 1024u * 1024u; // 由 FMemory 硬限流
-    Desc.MaxInstructionsPerCall = 100000u;            // 防死循环
-    auto Vm = Script->CreateVM(Desc);
-    // 支持 VFS require、ReloadModule 热重载、宿主 C++ 函数与 IReflectRegistry 实时结构体代理
-}
-```
-
-如需在未来切换为 Python、JavaScript 或 C# 后端，只需实现 `Maho::IScriptRuntime` / `Maho::IScriptVM` 并通过 `OVERRIDES Script=<YourBackendTarget>` 替换即可，详见 [ScriptReplacementTests.cpp](Tests/Integration/ScriptReplacementTests.cpp)。
-
----
-
-## 5. 当前已知缺口与扩展方向
-
-- **运行时音频与图形 UI 绘制后端**：已在 `feat/classic_rts` 分支中实现（`Plugins/Audio` 与 `Plugins/Graphics/UIRenderFeature`），验证成熟后合入主干。
-- **World 四大策略接口**：`Physics`、`Animation`、`Navigation`、`AI` 当前为公共契约头文件预留，便于不同品类按需接入或替换默认实现。
-- **移动端与 macOS 渲染后端**：当前 RHI 默认实现为 Vulkan 1.1+/1.3（覆盖 Windows / Linux / Android，含移动端三级降级链）；macOS / iOS 后续可扩展 Metal RHI 后端。
-
----
-
-## 6. 核心文档导航
+## 核心文档导航
 
 | 文档 | 说明 |
 |---|---|
@@ -160,5 +90,9 @@ if (auto Script = Maho::GetScriptRuntime())
 | [Docs/Async.md](Docs/Async.md) | 帧任务图 `FTaskGraph`、内存读写账本与专用线程 |
 | [Docs/UI.md](Docs/UI.md) | 声明式 UI 布局、事件系统与字体图集说明 |
 | [Docs/WindowInput.md](Docs/WindowInput.md) / [Docs/WindowSurface.md](Docs/WindowSurface.md) | 窗口呈现表面跨帧保护与输入动作映射 |
-| [Samples/SceneReference/README.md](Samples/SceneReference/README.md) | 项目侧 ECS 组件与 Scene 插件参考写法 |
+| [Gameplay](Plugins/Gameplay/README.md) | ECS、组件、Feature 和可替换后端 |
+| [世界后端](Docs/Phase1Reliability.md) | 物理、导航、动画和 AI 的能力与限制 |
+| [Shader 参数](Docs/ShaderParameters.md) | 参数声明、材质、附件和 Pass 接入 |
+| [RHI](Plugins/Graphics/RHI/README.md) / [RDG](Plugins/Graphics/RDG/README.md) | 设备抽象、图构建、资源生命周期和执行 |
+| [图形验收](Docs/GraphicsAcceptance.md) | 图形框架的历史冻结记录与测试方法 |
 | [Tools/InspectMCP/README.md](Tools/InspectMCP/README.md) | Agent-First 运行时观测与 MCP 桥接指南 |

@@ -10,6 +10,7 @@
 #include <RHI/IRHI.h>
 #include <RHI/RHIDeferredDestroy.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -17,12 +18,6 @@
 
 namespace Maho::MaterialDetail
 {
-
-struct FMaterialDirtyRange
-{
-	std::uint64_t OffsetBytes = 0;
-	std::uint64_t SizeBytes   = 0;
-};
 
 struct FMaterialSliceAlloc
 {
@@ -37,6 +32,7 @@ public:
 	void Reset(std::uint32_t InCapacity)
 	{
 		Capacity = InCapacity;
+		LiveSlices = 0;
 		FreeList.clear();
 		if (InCapacity > 0u)
 		{
@@ -46,6 +42,9 @@ public:
 
 	void Grow(std::uint32_t NewCapacity)
 	{
+		// RebuildAndGrow copies both allocators, even when only one grows.
+		// A vector copy need not preserve the spare slots reserved by Allocate.
+		ReserveReturns(NewCapacity > Capacity ? 1u : 0u);
 		if (NewCapacity <= Capacity)
 		{
 			return;
@@ -73,6 +72,8 @@ public:
 		{
 			if (FreeList[I].Count >= Count)
 			{
+				ReserveReturns(1u);
+				++LiveSlices;
 				OutOffset = FreeList[I].Offset;
 				FreeList[I].Offset += Count;
 				FreeList[I].Count  -= Count;
@@ -86,12 +87,13 @@ public:
 		return false;
 	}
 
-	void Free(std::uint32_t Offset, std::uint32_t Count)
+	void Free(std::uint32_t Offset, std::uint32_t Count) noexcept
 	{
 		if (Count == 0u)
 		{
 			return;
 		}
+		--LiveSlices;
 		std::size_t Pos = 0;
 		while (Pos < FreeList.size() && FreeList[Pos].Offset < Offset)
 		{
@@ -118,6 +120,15 @@ public:
 	[[nodiscard]] std::uint32_t GetCapacity() const noexcept { return Capacity; }
 
 private:
+	// Returning even a non-adjacent slice must not allocate during rollback.
+	void ReserveReturns(std::size_t Extra)
+	{
+		const auto Needed = FreeList.size() + LiveSlices + Extra;
+		if (FreeList.capacity() < Needed)
+			FreeList.reserve(std::max(Needed, FreeList.capacity() * 2u));
+	}
+
+	std::size_t                      LiveSlices = 0;
 	std::uint32_t                    Capacity = 0;
 	std::vector<FMaterialSliceAlloc> FreeList;
 };
@@ -151,11 +162,20 @@ public:
 
 	void WriteHeader(std::uint32_t InstanceIndex, const FMaterialGpuHeader& Header);
 	void WriteParams(std::uint32_t ParamVec4Offset, std::span<const FVec4> Values);
+	void WriteComponents(std::uint32_t ParamVec4Offset, std::uint32_t Component, std::span<const float> Values);
+	void WriteBool(std::uint32_t InstanceIndex, std::uint32_t Bit, bool Value);
 	void WriteTextureRef(std::uint32_t TextureRefIndex, FMaterialTextureRef Reference);
 	void WriteCustomData(std::uint32_t InstanceIndex, std::span<const FVec4> Values);
 
-	std::uint32_t FlushDirty(IRHI* Rhi, std::size_t Slot);
+	[[nodiscard]] bool HasSlot(std::size_t Slot) const noexcept { return Slot < PerSlotDirty.size(); }
+	[[nodiscard]] bool IsDirty(std::size_t Slot) const noexcept { return HasSlot(Slot) && PerSlotDirty[Slot].End != 0; }
+	[[nodiscard]] bool FlushDirty(IRHI& Rhi, std::size_t Slot);
 
+	[[nodiscard]] FRHIBufferDesc GetBufferDesc() const noexcept
+	{
+		return { BufferBytes, ERHIBufferUsage::Storage | ERHIBufferUsage::TransferDst | ERHIBufferUsage::TransferSrc,
+			ERHIMemoryUsage::CpuToGpu, "MaterialParamSSBO" };
+	}
 	[[nodiscard]] FRHIBufferHandle         GetBuffer(std::size_t Slot) const noexcept;
 	[[nodiscard]] FMaterialGlobalConstants MakeGlobalConstants() const noexcept;
 	[[nodiscard]] FRHITextureHandle        GetDefaultTexture(std::uint32_t Index) const noexcept;
@@ -176,11 +196,23 @@ private:
 		std::uint32_t NewTextureRefs, IRHI* Rhi, FRHIDeferredDestroyQueue* DeferredQueue);
 
 	void MarkDirtyAllSlots(std::uint64_t OffsetBytes, std::uint64_t SizeBytes);
-	void MarkDirtySlot(std::size_t Slot, std::uint64_t OffsetBytes, std::uint64_t SizeBytes);
+
+	// A bit per 64-byte block, one word per 4 KiB. Even an unconsumed slot
+	// stays bounded under arbitrary edits, and marking requires no allocation.
+	static constexpr std::size_t BlockBytes = 64;
+	struct FDirtyBlocks
+	{
+		explicit FDirtyBlocks(std::size_t Bytes)
+			: Words((Bytes - 1) / (BlockBytes * 64) + 1, UINT64_MAX), End(Words.size()) {}
+		std::vector<std::uint64_t> Words;
+		std::size_t First = 0;
+		std::size_t End;
+	};
 
 	std::vector<FRHIBufferHandle>                 Buffers;
 	std::vector<std::byte>                        Shadow;
-	std::vector<std::vector<FMaterialDirtyRange>> PerSlotDirty;
+	std::vector<FDirtyBlocks>                     PerSlotDirty;
+	std::vector<FRHIHostBufferWrite>              Writes; // Scratch for one synchronous batch.
 
 	FRHITextureHandle DefaultTextures[4]      = {};
 	std::uint32_t     DefaultBindlessSlots[4] = {

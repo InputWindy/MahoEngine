@@ -2,9 +2,9 @@
 // Build-time pruning verification test for `TRenderFramework<ERenderProfile::HeadlessCompute>`:
 //   - Links ONLY `Log + Config + RHI + RDG` (ZERO `Material`, ZERO `ShaderCompiler`, ZERO `Window`!).
 //   - Proves `TRenderFramework` is a pure, stage-free, shader-free mechanism scaffold:
-//       * `GetMaterial() == nullptr`, `GetShaderCompiler() == nullptr`, `GetRHI()->IsHeadless() == true`
+//       * `GetMaterial() == nullptr`, `GetShaderCompiler() == nullptr`, `!GetRHI()->HasPresentationSurface()`
 //       * Two `IRenderFeature`s collaborate via `FRenderBlackboard` (named RDG handles + typed struct)
-//         while `IRDGBuilder` compiles the GPU DAG, derives exact image barriers, and executes real
+//         while `FRDGBuilder` compiles the GPU DAG, derives exact image barriers, and executes real
 //         Vulkan clear + copy/blit + GPU pixel readback with 0 validation errors
 //       * Deterministic `GetOrder()` attach/record ordering & exact reverse-order `OnDetach()` teardown
 //       * Clean R0-3 / R1-10 `Shutdown()` and module unload.
@@ -16,7 +16,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -79,12 +82,12 @@ public:
         Desc.Usage     = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
         Desc.DebugName = "HeadlessTransientColor";
 
-        const FRDGTextureHandle TransientTex = Ctx.Builder->CreateTransientTexture(Desc);
+        const FRDGTextureHandle TransientTex = Ctx.Builder.CreateTransientTexture(Desc);
         Ctx.Blackboard->SetTexture("PrimaryColor", TransientTex);
         Ctx.Blackboard->Emplace<FBlackboardTag>(FBlackboardTag{ Ctx.FrameNumber });
 
         const FRHIExtent2D RenderArea = Ctx.TargetExtent;
-        (void)Ctx.Builder->AddPass("ClearPrimaryColor",
+        (void)Ctx.Builder.AddPass("ClearPrimaryColor",
             [TransientTex, Color, RenderArea](IRDGPassBuilder& PB) -> FRDGExecuteFn
             {
                 (void)PB.WriteTexture(TransientTex, ERHITextureState::ColorAttachment);
@@ -140,6 +143,9 @@ public:
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
         Log.push_back("Record:HeadlessBlitOutput");
+        LastFrame = Ctx.FrameNumber;
+        LastGraphId = Ctx.Builder.GetGraphId();
+        LastSlot = Ctx.Builder.GetSlot();
         const FRDGTextureHandle Src = Ctx.Blackboard->FindTexture("PrimaryColor");
         const FBlackboardTag*   Tag = Ctx.Blackboard->Find<FBlackboardTag>();
         if (!Src.IsValid() || Tag == nullptr || Tag->FrameSeen != Ctx.FrameNumber)
@@ -148,10 +154,10 @@ public:
             return;
         }
 
-        const FRDGTextureHandle Dst = Ctx.Builder->ImportRenderTarget(
+        const FRDGTextureHandle Dst = Ctx.Builder.ImportRenderTarget(
             "HeadlessOutputRT", ERHITextureState::Undefined);
 
-        (void)Ctx.Builder->AddPass("BlitToOutputRT",
+        (void)Ctx.Builder.AddPass("BlitToOutputRT",
             [Src, Dst](IRDGPassBuilder& PB) -> FRDGExecuteFn
             {
                 (void)PB.ReadTexture(Src, ERHITextureState::TransferSrc);
@@ -176,11 +182,14 @@ public:
         Log.push_back("Detach:HeadlessBlitOutput");
     }
 
+    std::uint64_t LastFrame = 0;
+    std::uint64_t LastGraphId = 0;
+    std::size_t   LastSlot = 0;
     std::uint32_t ResizeCount = 0;
     FRHIExtent2D  LastResizeExtent{};
 
 private:
-    bool CreateOrResizeOutput(IRDGService& Rdg, FRHIExtent2D Extent, ERHIFormat Format)
+    bool CreateOrResizeOutput(IRDGTargets& Rdg, FRHIExtent2D Extent, ERHIFormat Format)
     {
         FRHITextureDesc Desc{};
         Desc.Width     = Extent.Width;
@@ -193,6 +202,196 @@ private:
 
     std::vector<std::string>& Log;
 };
+
+// Exercise lazy and dynamic attachment independently of pass order. Keep the
+// actual attach and record logs separate, so sorting one cannot hide a bug in the other.
+struct FHistory
+{
+    std::string Lifetime;
+    std::string Records;
+    std::weak_ptr<int> BlackboardEntry;
+    bool CleanAtDetach = true;
+};
+
+struct FAttachFailure {};
+struct FResizeFailure {};
+
+class FProbe final : public IRenderFeature
+{
+public:
+    FProbe(FHistory& Events, std::string_view Id, std::int32_t Priority)
+        : History(Events), Name(Id), Order(Priority) {}
+
+    std::string_view GetName() const noexcept override { return Name; }
+    std::int32_t GetOrder() const noexcept override { return Order; }
+    bool IsCompatible(const FResolvedRenderCaps&) const noexcept override { return Compatible; }
+
+    bool OnAttach(const FRenderContext&) override
+    {
+        History.Lifetime += Name;
+        if (Throw) throw FAttachFailure{};
+        return !Reject;
+    }
+    void OnResize(const FRenderContext& Ctx, FRHIExtent2D Extent) override
+    {
+        if (Throw) throw FResizeFailure{};
+        if (Ctx.CurrentExtent == Extent) { ++Resizes; LastResize = Extent; }
+    }
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        History.Records += Name;
+        if (Name != "B") return;
+        History.BlackboardEntry = Ctx.Blackboard->Emplace<std::shared_ptr<int>>(std::make_shared<int>(42));
+        if (!Ctx.Builder.AddPass("Probe", [](IRDGPassBuilder&) -> FRDGExecuteFn
+            { return [](const FRDGPassContext&) {}; }, ERDGPassFlags::NeverCull)) Ctx.RequestAbort();
+    }
+    void OnDetach(const FRenderContext& Ctx) noexcept override
+    {
+        History.CleanAtDetach &= History.BlackboardEntry.expired()
+            && Ctx.RHI && Ctx.RHI->IsInitialized() && Ctx.RDG && Ctx.RDG->IsInitialized();
+        History.Lifetime += static_cast<char>(Name.front() - 'A' + 'a');
+    }
+
+    bool Compatible = true;
+    bool Throw = false;
+    bool Reject = false;
+    unsigned Resizes = 0;
+    FRHIExtent2D LastResize{};
+
+private:
+    FHistory& History;
+    std::string_view Name;
+    std::int32_t Order;
+};
+
+bool RunLifecycleTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
+{
+    auto Device = GetRHI();
+    auto RDG = GetRDGService();
+    CHECK(Device && RDG && !Device->IsInitialized() && !RDG->IsInitialized());
+    FRHIInitDesc DeviceDesc{};
+    DeviceDesc.ParallelWorkerSlots = Pool.GetParallelSlotCount();
+    CHECK(Device->Initialize(std::move(DeviceDesc)));
+
+    FHistory Events;
+    Events.Lifetime.reserve(64);
+    FProbe A(Events, "A", 10), B(Events, "B", 20), C(Events, "C", 1), D(Events, "D", 20);
+    FProbe E(Events, "E", 3), F(Events, "F", 30), G(Events, "G", 5);
+    int Live = 0;
+    bool Ordered = true;
+    TRenderFramework<ERenderProfile::HeadlessCompute> Renderer;
+    for (auto* Feature : {&B, &F, &D, &A, &E, &C}) CHECK(Renderer.AttachExternalFeature(Feature));
+    CHECK(Renderer.SetFeatureEnabled("E", false));
+    const auto Start = [&](bool DisableByProfile)
+    {
+        FRenderFrameworkDesc Desc{};
+        Desc.bBorrowInitializedRHI = true;
+        if (DisableByProfile) Desc.DeviceProfile.DisabledOptionalFeatures.insert("C");
+        return Renderer.Initialize(Pool, std::move(Desc));
+    };
+    const auto RolledBack = [&]
+    {
+        return Events.Lifetime == "ABFba" && Events.CleanAtDetach
+            && !Renderer.IsInitialized() && !Renderer.GetRDG() && !Renderer.GetRHI()
+            && Renderer.GetFeatureCount() == 6 && !Renderer.GetActiveFeatureCount()
+            && !RDG->IsInitialized() && Device->IsInitialized();
+    };
+
+    D.Compatible = false;
+    F.Reject = true;
+    CHECK(!Start(true) && !Renderer.GetLastError().empty() && RolledBack());
+    Events.Lifetime.clear();
+    F.Reject = false;
+    F.Throw = true;
+    bool Caught = false;
+    try { (void)Start(true); }
+    catch (const FAttachFailure&) { Caught = true; }
+    CHECK(Caught && RolledBack());
+
+    // Profile suppression and compatibility are recomputed. Only the explicit
+    // pre-initialize disable of E remains. Equal orders B and D are stable.
+    Events.Lifetime.clear();
+    F.Throw = false;
+    D.Compatible = true;
+    CHECK(Start(false) && Renderer.GetLastError().empty());
+    CHECK(Events.Lifetime == "CABDF" && Renderer.GetActiveFeatureCount() == 5);
+    CHECK(!Renderer.IsFeatureEnabled("E") && Renderer.IsFeatureEnabled("D") && Renderer.IsFeatureEnabled("C"));
+    CHECK(Renderer.AttachExternalFeature(&G) && !Renderer.AttachExternalFeature(&G));
+    E.Throw = true;
+    Caught = false;
+    try { (void)Renderer.SetFeatureEnabled("E", true); }
+    catch (const FAttachFailure&) { Caught = true; }
+    CHECK(Caught && !Renderer.IsFeatureEnabled("E") && Renderer.GetActiveFeatureCount() == 6);
+    E.Throw = false;
+    CHECK(Renderer.SetFeatureEnabled("E", true));
+    CHECK(Events.Lifetime == "CABDFGEE" && Renderer.GetActiveFeatureCount() == 7);
+
+    const auto Previous = Renderer.GetCurrentExtent();
+    constexpr FRHIExtent2D Next{82, 60};
+    B.Throw = true;
+    Caught = false;
+    try { (void)Renderer.NotifyResize(Next); }
+    catch (const FResizeFailure&) { Caught = true; }
+    CHECK(Caught && Renderer.GetCurrentExtent() == Previous && !F.Resizes);
+    Tasks.Advance(3);
+    CHECK(A.LastResize == Next && !Renderer.RenderFrame(Tasks) && Events.Records.empty());
+    CHECK(!Renderer.GetLastError().empty());
+    B.Throw = false;
+    // A resized and F did not. Even a request for the old size must notify everyone.
+    CHECK(Renderer.NotifyResize(Previous));
+    CHECK(A.LastResize == Previous && F.LastResize == Previous && A.Resizes == 2 && F.Resizes == 1);
+    B.Throw = true;
+    FRenderFrameParams ResizeParams{};
+    ResizeParams.TargetExtent = Next;
+    Caught = false;
+    try { (void)Renderer.RenderFrame(Tasks, ResizeParams); }
+    catch (const FResizeFailure&) { Caught = true; }
+    CHECK(Caught && !Renderer.RenderFrame(Tasks) && Events.Records.empty());
+    B.Throw = false;
+    CHECK(Renderer.NotifyResize(Next) && F.Resizes == 2 && Renderer.GetCurrentExtent() == Next);
+    CHECK(Renderer.GetLastError().empty());
+
+    CHECK(Renderer.RenderFrame(Tasks) && Events.Records == "CEGABDF");
+    CHECK(!Events.BlackboardEntry.expired());
+    CHECK(Renderer.DetachExternalFeature(&B) && !Renderer.DetachExternalFeature(&B));
+    CHECK(Events.CleanAtDetach && Events.BlackboardEntry.expired());
+    CHECK(!Renderer.GetBlackboard().GetTypedEntryCount() && Renderer.GetFeatureCount() == 6);
+    CHECK(Renderer.AttachExternalFeature(&B));
+    CHECK(Events.Lifetime == "CABDFGEEbB");
+
+    Events.Lifetime.clear();
+    Events.Records.clear();
+    CHECK(Renderer.RenderFrame(Tasks) && Events.Records == "CEGADBF");
+    CHECK(Renderer.SetFeatureEnabled("G", false));
+    Renderer.Shutdown();
+    Renderer.Shutdown();
+    CHECK(Events.Lifetime == "begfdac" && Events.CleanAtDetach && Events.BlackboardEntry.expired());
+    CHECK(!Renderer.GetRHI() && !Renderer.GetRDG() && !Renderer.GetFeatureCount());
+    CHECK(!RDG->IsInitialized() && Device->IsInitialized() && !Device->GetCounters().ValidationErrors);
+
+    // Reallocate both the ordered list and the lifetime list repeatedly. Every
+    // new feature records first and must be the first to detach until it is gone.
+    struct FReverseProbe final : IRenderFeature
+    {
+        FReverseProbe(int Index, int& Live, bool& Correct) : Id(Index), Count(Live), Ordered(Correct) {}
+        std::string_view GetName() const noexcept override { return "Reverse"; }
+        std::int32_t GetOrder() const noexcept override { return -Id; }
+        bool OnAttach(const FRenderContext&) override { return Count++ == Id; }
+        void OnRecord(const FRenderFrameContext&) override {}
+        void OnDetach(const FRenderContext&) noexcept override { Ordered &= --Count == Id; }
+        int Id;
+        int& Count;
+        bool& Ordered;
+    };
+    CHECK(Start(false));
+    for (int I = 0; I < 2048; ++I)
+        CHECK(Renderer.AddFeature<FReverseProbe>(I, Live, Ordered));
+    CHECK(Live == 2048 && Renderer.GetActiveFeatureCount() == 2048);
+    Renderer.Shutdown();
+    CHECK(Ordered && !Live);
+    Device->ShutdownDevice();
+    return true;
+}
 
 bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
@@ -212,94 +411,91 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     FRenderFrameworkDesc Desc{};
     Desc.DebugName     = "PrunedHeadlessRenderer";
     Desc.InitialExtent = { 64u, 64u };
+    Desc.FramesInFlight = 2;
     CHECK(Renderer.Initialize(Pool, std::move(Desc)));
     CHECK(Renderer.IsInitialized());
-    CHECK(Renderer.GetRHI() != nullptr && Renderer.GetRHI()->IsHeadless());
-    CHECK(Renderer.GetRDG() != nullptr);
+    CHECK(Renderer.GetRHI() != nullptr && !Renderer.GetRHI()->HasPresentationSurface());
+    CHECK(Renderer.GetRDG() && Renderer.GetRDG()->GetSlotCount() == 2);
     CHECK(Renderer.GetMaterial() == nullptr);
     CHECK(Renderer.GetShaderCompiler() == nullptr);
     CHECK(Renderer.GetActiveFeatureCount() == 2u);
+    CHECK(Tasks.Frame() == 0 && !Renderer.RenderFrame(Tasks));
+    CHECK(!Renderer.GetLastError().empty());
 
     // Ascending order attach: HeadlessClear (10) -> HeadlessBlitOutput (20)
     CHECK(EventLog.size() == 2u);
     CHECK(EventLog[0] == "Attach:HeadlessClear");
     CHECK(EventLog[1] == "Attach:HeadlessBlitOutput");
 
-    // Frame 1: clear to (0.25, 0.50, 0.75, 1.0) -> blit to HeadlessOutputRT -> GPU readback check!
+    const auto CheckOutput = [&](std::size_t Slot, std::uint32_t Width, std::uint32_t Height, int R, int G, int B)
     {
-        const FFrameAdvance Adv = Tasks.Advance(1);
-        FFrameTintPayload Payload{};
-        Payload.ClearColor = { 0.25f, 0.50f, 0.75f, 1.0f };
-
-        FRenderFrameParams Params{};
-        Params.UserFrameData = &Payload;
-        CHECK(Renderer.RenderFrame(Tasks, Adv, Params));
-        Tasks.Wait();
-        Renderer.GetRHI()->WaitIdle();
-
-        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 2u);
-        CHECK(EventLog.size() == 4u);
-        CHECK(EventLog[2] == "Record:HeadlessClear");
-        CHECK(EventLog[3] == "Record:HeadlessBlitOutput");
-
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Adv.Slot);
-        CHECK(OutTex.IsValid());
-
         std::uint32_t W = 0, H = 0;
         std::vector<std::byte> Pixels;
-        CHECK(Renderer.GetRHI()->ReadbackTexture(OutTex, W, H, Pixels, ERHITextureState::TransferDst));
-        CHECK(W == 64u && H == 64u && Pixels.size() == 64u * 64u * 4u);
+        CHECK(Renderer.GetRDG()->ReadbackRenderTarget("HeadlessOutputRT", Slot, W, H, Pixels));
+        CHECK(W == Width && H == Height && Pixels.size() == W * H * 4u);
+        CHECK(std::abs(std::to_integer<int>(Pixels[0]) - R) <= 2);
+        CHECK(std::abs(std::to_integer<int>(Pixels[1]) - G) <= 2);
+        CHECK(std::abs(std::to_integer<int>(Pixels[2]) - B) <= 2);
+        CHECK(std::to_integer<int>(Pixels[3]) == 255);
+        return true;
+    };
 
-        const int R = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[0]));
-        const int G = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[1]));
-        const int B = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[2]));
-        const int A = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[3]));
-        CHECK(std::abs(R - 64) <= 2);
-        CHECK(std::abs(G - 128) <= 2);
-        CHECK(std::abs(B - 191) <= 2);
-        CHECK(A == 255);
-    }
+    // Two graphs on the same task frame must keep separate targets without an intervening wait.
+    Tasks.Advance(1);
+    const FFrameTintPayload First{ { 0.25f, 0.50f, 0.75f, 1.0f } };
+    const FFrameTintPayload Second{ { 0.75f, 0.25f, 0.50f, 1.0f } };
+    FRenderFrameParams Render{};
+    Render.UserFrameData = &First;
+    CHECK(Renderer.RenderFrame(Tasks, Render));
+    const auto FirstSlot = BlitFeat->LastSlot;
+    const auto FirstId = BlitFeat->LastGraphId;
+    CHECK(BlitFeat->LastFrame == 1 && FirstSlot < 2);
+    Render.UserFrameData = &Second;
+    CHECK(Renderer.RenderFrame(Tasks, Render));
+    CHECK(Tasks.Frame() == 1 && BlitFeat->LastFrame == 1);
+    CHECK(BlitFeat->LastGraphId > FirstId && BlitFeat->LastSlot < 2 && BlitFeat->LastSlot != FirstSlot);
+    CHECK(Renderer.WaitForSubmissions());
+    FRDGGraphInspectSnapshot Snapshot{};
+    CHECK(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Snapshot));
+    CHECK(Snapshot.GraphId == BlitFeat->LastGraphId && Snapshot.Slot == BlitFeat->LastSlot);
+    CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 2u);
+    CHECK(EventLog.size() == 6u);
+    CHECK(EventLog[2] == "Record:HeadlessClear" && EventLog[4] == EventLog[2]);
+    CHECK(EventLog[3] == "Record:HeadlessBlitOutput" && EventLog[5] == EventLog[3]);
+    CHECK(CheckOutput(FirstSlot, 64, 64, 64, 128, 191));
+    CHECK(CheckOutput(BlitFeat->LastSlot, 64, 64, 191, 64, 128));
 
     // Frame 2: dynamic TargetExtent change triggers OnResize automatically!
     {
-        const FFrameAdvance Adv = Tasks.Advance(2);
+        Tasks.Advance(2);
         FFrameTintPayload Payload{};
         Payload.ClearColor = { 0.80f, 0.20f, 0.10f, 1.0f };
 
         FRenderFrameParams Params{};
         Params.TargetExtent  = { 128u, 96u };
         Params.UserFrameData = &Payload;
-        CHECK(Renderer.RenderFrame(Tasks, Adv, Params));
-        Tasks.Wait();
-        Renderer.GetRHI()->WaitIdle();
+        CHECK(Renderer.RenderFrame(Tasks, Params));
+        CHECK(Renderer.WaitForSubmissions());
 
         CHECK(BlitFeat->ResizeCount == 1u);
         CHECK(BlitFeat->LastResizeExtent.Width == 128u && BlitFeat->LastResizeExtent.Height == 96u);
         CHECK(Renderer.GetCurrentExtent().Width == 128u && Renderer.GetCurrentExtent().Height == 96u);
 
-        const FRHITextureHandle OutTex = Renderer.GetRDG()->GetRenderTargetTexture("HeadlessOutputRT", Adv.Slot);
-        std::uint32_t W = 0, H = 0;
-        std::vector<std::byte> Pixels;
-        CHECK(Renderer.GetRHI()->ReadbackTexture(OutTex, W, H, Pixels, ERHITextureState::TransferDst));
-        CHECK(W == 128u && H == 96u);
-        const int R = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[0]));
-        const int G = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[1]));
-        const int B = static_cast<int>(std::to_integer<std::uint8_t>(Pixels[2]));
-        CHECK(std::abs(R - 204) <= 2);
-        CHECK(std::abs(G - 51) <= 2);
-        CHECK(std::abs(B - 26) <= 2);
+        CHECK(BlitFeat->LastFrame == 2 && BlitFeat->LastGraphId > Snapshot.GraphId);
+        CHECK(CheckOutput(BlitFeat->LastSlot, 128, 96, 204, 51, 26));
     }
 
-    CHECK(Renderer.GetRHI()->GetValidationErrorCount() == 0u);
+    CHECK(Renderer.GetRHI()->GetCounters().ValidationErrors == 0u);
 
     Renderer.Shutdown();
     CHECK(!Renderer.IsInitialized());
 
     // Exact reverse-order detach: HeadlessBlitOutput (20) -> HeadlessClear (10)
-    CHECK(EventLog.size() == 8u);
-    CHECK(EventLog[6] == "Detach:HeadlessBlitOutput");
-    CHECK(EventLog[7] == "Detach:HeadlessClear");
+    CHECK(EventLog.size() == 10u);
+    CHECK(EventLog[8] == "Detach:HeadlessBlitOutput");
+    CHECK(EventLog[9] == "Detach:HeadlessClear");
 
+    CHECK(RunLifecycleTests(Tasks, Pool));
     std::printf("MahoRenderFrameworkPrunedTests: ALL PASSED\n");
     return true;
 }

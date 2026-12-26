@@ -6,7 +6,7 @@
 # Architectural guarantees:
 #   - Zero third-party dependencies (no Vulkan, no shaderc, no Math, no Animation, no Window).
 #   - All rendering domains (2D sprites, declarative UI, mobile forward 3D, PC GPU-driven) declare
-#     work through the same `IRDGBuilder` / `IRDGService` contract.
+#     work through the same `FRDGBuilder` / `IRDGService` contract.
 #   - Shader compilation is decoupled into the optional `ShaderCompiler` plugin.
 
 add_library(MahoRDGInterface INTERFACE)

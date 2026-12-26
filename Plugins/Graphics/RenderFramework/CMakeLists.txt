@@ -7,6 +7,7 @@ add_library(Maho::RenderFramework ALIAS MahoRenderFrameworkInterface)
 target_include_directories(MahoRenderFrameworkInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
 target_link_libraries(MahoRenderFrameworkInterface INTERFACE
     Maho::Core
+    Maho::Config
     Maho::Runtime
     Maho::RHI
     Maho::RDG

@@ -29,7 +29,7 @@ maho_add_plugin(
         Maho::Log
         Maho::Reflect
         Maho::Math
-        Maho::WorldTypes
+        Maho::WorldOriginTracker
         Maho::Asset
         Maho::RHI
         Maho::RDG

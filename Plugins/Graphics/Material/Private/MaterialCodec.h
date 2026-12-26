@@ -16,6 +16,7 @@
 namespace Maho
 {
 class FServiceRegistry;
+class IReflectRegistry;
 }
 
 namespace Maho::MaterialDetail
@@ -24,11 +25,10 @@ namespace Maho::MaterialDetail
 class FMaterialCodec
 {
 public:
-	/// @brief Registers Material IR types with `IReflectRegistry` (no-op if Reflect is not installed).
-	bool RegisterReflectionTypes(const FServiceRegistry& Services);
-
-	/// @brief Unregisters every type registered by this codec (called during module shutdown/rollback).
-	void UnregisterReflectionTypes(const FServiceRegistry& Services) noexcept;
+	/// The caller holds the registry lease throughout publication and any rollback.
+	[[nodiscard]] bool RegisterReflectionTypes(IReflectRegistry& Reflect) noexcept;
+	[[nodiscard]] bool UnregisterReflectionTypes(IReflectRegistry& Reflect) noexcept;
+	[[nodiscard]] bool HasRegisteredArrayOps() const noexcept;
 
 	[[nodiscard]] bool SerializeMaterial(const FServiceRegistry& Services, const FMaterialAsset& Asset,
 		EMaterialCodecFormat Format, std::vector<std::byte>& OutBytes) const;
@@ -50,7 +50,15 @@ public:
 		std::span<const std::byte> Bytes) const;
 
 private:
-	std::vector<const void*> RegisteredTypeIds;
+	bool PublishTypes(IReflectRegistry& Reflect);
+	bool RevokeTypes(IReflectRegistry& Reflect, std::size_t First) noexcept;
+
+	struct FRegistration
+	{
+		const void* TypeId;
+		bool bHasArrayOps;
+	};
+	std::vector<FRegistration> Registrations;
 };
 
 } // namespace Maho::MaterialDetail

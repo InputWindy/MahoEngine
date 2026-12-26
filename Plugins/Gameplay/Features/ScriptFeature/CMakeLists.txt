@@ -1,0 +1,7 @@
+# Copyright (c) 2026 Maho Engine contributors.
+add_library(MahoScriptFeature STATIC EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/Private/ScriptFeature.cpp")
+add_library(Maho::ScriptFeature ALIAS MahoScriptFeature)
+maho_configure_target(MahoScriptFeature)
+set_target_properties(MahoScriptFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(MahoScriptFeature PUBLIC "${CMAKE_CURRENT_LIST_DIR}/Public")
+target_link_libraries(MahoScriptFeature PUBLIC Maho::GameplayFramework Maho::ScriptComponent Maho::Script)

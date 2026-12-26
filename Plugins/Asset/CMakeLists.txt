@@ -10,11 +10,6 @@
 include(MahoThirdParty)
 maho_ensure_lz4()
 
-add_library(MahoAssetInterface INTERFACE)
-add_library(Maho::Asset ALIAS MahoAssetInterface)
-target_include_directories(MahoAssetInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
-target_link_libraries(MahoAssetInterface INTERFACE Maho::Core Maho::Runtime)
-
 maho_add_plugin(
     NAME MahoAsset
     MODULE Asset

@@ -26,7 +26,6 @@ void BuildMaterialEmitContext(
 	const IMaterialShadingModel& ShadingModel,
 	const FMaterialPassBindingLayout& PassBindings,
 	const std::vector<std::pair<std::string, std::int32_t>>& SortedStaticSwitches,
-	bool bBindless,
 	EShaderStageType Stage,
 	FMaterialEmitContext& OutCtx);
 

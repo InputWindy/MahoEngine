@@ -9,7 +9,7 @@
 #include "VulkanContext.h"
 
 #include <Core/Diagnostics/Fatal.h>
-#include <Log/ILog.h>
+#include "VulkanLog.h"
 
 #include <algorithm>
 #include <array>
@@ -145,11 +145,8 @@ bool FVulkanSwapchain::ChooseSurfaceFormat(VkFormat& OutFormat, VkColorSpaceKHR&
 		}
 	}
 
-	// No table entry is offered with the target color space: take what the surface reports first. The
-	// swapchain still works; only the present blit's implicit conversion differs from the ideal above.
-	OutFormat     = Formats[0].format;
-	OutColorSpace = Formats[0].colorSpace;
-	return true;
+	// Accept only formats represented by the public SDR contract.
+	return false;
 }
 
 bool FVulkanSwapchain::ChoosePresentMode(int VSync, VkPresentModeKHR& OutMode) const
@@ -188,7 +185,7 @@ bool FVulkanSwapchain::ChoosePresentMode(int VSync, VkPresentModeKHR& OutMode) c
 			return true;
 		}
 	}
-	return true;
+	return false;
 }
 
 bool FVulkanSwapchain::Recreate(std::uint32_t Width, std::uint32_t Height, int VSync)
@@ -205,7 +202,7 @@ bool FVulkanSwapchain::Recreate(std::uint32_t Width, std::uint32_t Height, int V
 	if (Width == 0 || Height == 0)
 	{
 		bMinimized = true;
-		MAHO_LOG_INFO("RHI.Swapchain", "swapchain released (0x0 / minimized); present is skipped");
+		MAHO_RHI_LOG(Info, "RHI.Swapchain", "swapchain released (0x0 / minimized); present is skipped");
 		return true;
 	}
 	return CreateObjects(Width, Height, VSync);
@@ -220,7 +217,7 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	VkSurfaceCapabilitiesKHR Capabilities{};
 	if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(PhysicalDevice, Surface, &Capabilities) != VK_SUCCESS)
 	{
-		MAHO_LOG_ERROR("RHI.Swapchain", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed");
+		MAHO_RHI_LOG(Error, "RHI.Swapchain", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed");
 		return false;
 	}
 
@@ -230,7 +227,7 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	{
 		bMinimized = true;
 		Extent     = VkExtent2D{ 0, 0 };
-		MAHO_LOG_INFO("RHI.Swapchain", "window minimized (surface extent 0x0); present is skipped");
+		MAHO_RHI_LOG(Info, "RHI.Swapchain", "window minimized (surface extent 0x0); present is skipped");
 		return true;
 	}
 
@@ -239,7 +236,7 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	{
 		bMinimized = true;
 		Extent     = VkExtent2D{ 0, 0 };
-		MAHO_LOG_INFO("RHI.Swapchain", "requested extent 0x0; treating the window as minimized");
+		MAHO_RHI_LOG(Info, "RHI.Swapchain", "requested extent 0x0; treating the window as minimized");
 		return true;
 	}
 
@@ -247,14 +244,14 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	VkColorSpaceKHR NewColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 	if (!ChooseSurfaceFormat(NewFormat, NewColorSpace))
 	{
-		MAHO_LOG_ERROR("RHI.Swapchain", "surface reports no formats");
+		MAHO_RHI_LOG(Error, "RHI.Swapchain", "surface does not expose a supported SDR format");
 		return false;
 	}
 
 	VkPresentModeKHR PresentMode = VK_PRESENT_MODE_FIFO_KHR;
 	if (!ChoosePresentMode(VSync, PresentMode))
 	{
-		MAHO_LOG_ERROR("RHI.Swapchain", "surface reports no present modes");
+		MAHO_RHI_LOG(Error, "RHI.Swapchain", "requested presentation mode is unavailable");
 		return false;
 	}
 
@@ -298,6 +295,7 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	CreateInfo.imageArrayLayers = 1;
 	// COLOR_ATTACHMENT supports direct rendering into the swapchain (mobile TBDR / 2D);
 	// TRANSFER_DST is requested when supported so offscreen present-blit keeps working seamlessly.
+	if (!(Capabilities.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) { return false; }
 	CreateInfo.imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	if ((Capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0)
 	{
@@ -322,14 +320,14 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 		if (Result == VK_ERROR_OUT_OF_DATE_KHR || Result == VK_SUBOPTIMAL_KHR
 			|| Result == VK_ERROR_SURFACE_LOST_KHR)
 		{
-			MAHO_LOG_INFO("RHI.Swapchain",
-				"vkCreateSwapchainKHR({}x{}) hit a transient surface state: {} (retrying next frame)",
-				NewExtent.width, NewExtent.height, static_cast<int>(Result));
+			MAHO_RHI_LOG(Info, "RHI.Swapchain", "vkCreateSwapchainKHR(" << NewExtent.width << "x"
+				<< NewExtent.height << ") hit a transient surface state: "
+				<< static_cast<int>(Result) << " (retrying next frame)");
 		}
 		else
 		{
-			MAHO_LOG_ERROR("RHI.Swapchain", "vkCreateSwapchainKHR({}x{}) failed: {}",
-				NewExtent.width, NewExtent.height, static_cast<int>(Result));
+			MAHO_RHI_LOG(Error, "RHI.Swapchain", "vkCreateSwapchainKHR(" << NewExtent.width << "x"
+				<< NewExtent.height << ") failed: " << static_cast<int>(Result));
 		}
 		DestroyObjects(); // idempotent: guarantees no stale format/extent is published for a dead swapchain
 		return false;
@@ -339,7 +337,7 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	if (vkGetSwapchainImagesKHR(Device, Swapchain, &ActualCount, nullptr) != VK_SUCCESS
 		|| ActualCount == 0)
 	{
-		MAHO_LOG_ERROR("RHI.Swapchain", "vkGetSwapchainImagesKHR returned no images");
+		MAHO_RHI_LOG(Error, "RHI.Swapchain", "vkGetSwapchainImagesKHR returned no images");
 		DestroyObjects();
 		return false;
 	}
@@ -370,7 +368,7 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 
 		if (vkCreateImageView(Device, &ViewInfo, nullptr, &Views[Index]) != VK_SUCCESS)
 		{
-			MAHO_LOG_ERROR("RHI.Swapchain", "vkCreateImageView(swapchain image {}) failed", Index);
+			MAHO_RHI_LOG(Error, "RHI.Swapchain", "vkCreateImageView(swapchain image " << Index << ") failed");
 			DestroyObjects();
 			return false;
 		}
@@ -385,7 +383,7 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 		if (vkCreateSemaphore(Device, &SemaphoreInfo, nullptr, &RenderFinishedSemaphores[Index])
 			!= VK_SUCCESS)
 		{
-			MAHO_LOG_ERROR("RHI.Swapchain", "vkCreateSemaphore(render finished {}) failed", Index);
+			MAHO_RHI_LOG(Error, "RHI.Swapchain", "vkCreateSemaphore(render finished " << Index << ") failed");
 			DestroyObjects();
 			return false;
 		}
@@ -395,12 +393,16 @@ bool FVulkanSwapchain::CreateObjects(std::uint32_t Width, std::uint32_t Height, 
 	ColorSpace   = NewColorSpace;
 	Extent       = NewExtent;
 	PreTransform = ReportedTransform;
+	VkFormatProperties Props{};
+	vkGetPhysicalDeviceFormatProperties(PhysicalDevice, NewFormat, &Props);
+	bBlitTarget = (CreateInfo.imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+		&& (Props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
 	ActiveVSync  = VSync;
 	bMinimized   = false;
 
-	MAHO_LOG_INFO("RHI.Swapchain", "created {}x{} ({} images, format={}, presentMode={}, vsync={})",
-		Extent.width, Extent.height, ActualCount, static_cast<int>(Format),
-		static_cast<int>(PresentMode), ActiveVSync);
+	MAHO_RHI_LOG(Info, "RHI.Swapchain", "created " << Extent.width << "x" << Extent.height << " ("
+		<< ActualCount << " images, format=" << static_cast<int>(Format) << ", presentMode="
+		<< static_cast<int>(PresentMode) << ", vsync=" << ActiveVSync << ")");
 	return true;
 }
 
@@ -438,17 +440,18 @@ void FVulkanSwapchain::DestroyObjects()
 	Extent       = VkExtent2D{ 0, 0 };
 	PreTransform = ERHISurfaceTransform::Identity;
 	ActiveVSync  = 1;
+	bBlitTarget  = false;
 	bMinimized   = false;
 }
 
-VkResult FVulkanSwapchain::Acquire(VkSemaphore Semaphore, std::uint32_t& OutImageIndex)
+VkResult FVulkanSwapchain::Acquire(VkSemaphore Semaphore, std::uint32_t& OutImageIndex, std::uint64_t TimeoutNs)
 {
 	OutImageIndex = 0;
 	if (!IsValid())
 	{
 		return VK_ERROR_OUT_OF_DATE_KHR;
 	}
-	return vkAcquireNextImageKHR(Context->GetDevice(), Swapchain, UINT64_MAX, Semaphore,
+	return vkAcquireNextImageKHR(Context->GetDevice(), Swapchain, TimeoutNs, Semaphore,
 		VK_NULL_HANDLE, &OutImageIndex);
 }
 

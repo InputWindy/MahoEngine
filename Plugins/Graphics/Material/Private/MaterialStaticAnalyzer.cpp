@@ -509,10 +509,12 @@ FMaterialHash128 ComputeStaticSwitchHash(
 	return H.Finalize128();
 }
 
-FMaterialHash128 ComputeEnvironmentHash(std::uint32_t ShaderCapabilityMask)
+FMaterialHash128 ComputeEnvironmentHash(std::uint32_t ShaderCapabilityMask,
+	std::string_view CompilerIdentity)
 {
 	FMaterialHasher H;
-	H.AppendText("MahoMaterialEnvV3");
+	H.AppendText("MahoMaterialEnvV4");
+	H.AppendText(CompilerIdentity);
 	H.AppendU32(KMaterialCompilerVersion);
 	H.AppendU32(KMaterialCoordinateConvention);
 	H.AppendU32(ShaderCapabilityMask);

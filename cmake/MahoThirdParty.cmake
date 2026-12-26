@@ -3,7 +3,9 @@
 #
 # Isolation guarantees (R0-1):
 #   - `maho_ensure_lua54()`: pure ANSI C Lua 5.4.7 VM (MIT), approved strictly as the PRIVATE
-#     implementation dependency of the default `Plugins/Script/Backends/Lua54` backend.
+#     implementation dependency of the default `Plugins/Gameplay/Features/ScriptFeature/Backends/Lua54` backend.
+#   - `maho_ensure_miniaudio()`: single-header C audio playback library (MIT-0 / Public Domain),
+#     approved strictly for `Plugins/Gameplay/Features/AudioFeature/Backends` private device backend (analogous to Vulkan in RHI).
 #   - `maho_ensure_lz4()`: tiny C library (BSD-2-Clause), permitted in both runtime (`MahoAsset`)
 #     and offline `Tools/AssetCompiler` for streaming chunk decompression/compression.
 #   - `maho_ensure_offline_dcc_deps()`: strictly offline-only (`Tools/AssetCompiler`), NEVER linked
@@ -59,6 +61,9 @@ function(maho_ensure_lz4)
     if(NOT maho_lz4_POPULATED)
         FetchContent_Populate(maho_lz4)
     endif()
+    if(NOT EXISTS "${maho_lz4_SOURCE_DIR}/lib/lz4.h")
+        message(FATAL_ERROR "Selected lz4 dependency is missing lib/lz4.h. Check MAHO_DEPS_CACHE_DIR or FETCHCONTENT_SOURCE_DIR_MAHO_LZ4.")
+    endif()
 
     add_library(maho_lz4_static STATIC
         "${maho_lz4_SOURCE_DIR}/lib/lz4.c"
@@ -84,6 +89,9 @@ function(maho_ensure_lua54)
     FetchContent_GetProperties(maho_lua54)
     if(NOT maho_lua54_POPULATED)
         FetchContent_Populate(maho_lua54)
+    endif()
+    if(NOT EXISTS "${maho_lua54_SOURCE_DIR}/lua.h")
+        message(FATAL_ERROR "Selected lua54 dependency is missing lua.h. Check MAHO_DEPS_CACHE_DIR or FETCHCONTENT_SOURCE_DIR_MAHO_LUA54.")
     endif()
 
     set(_lua_core_sources
@@ -136,6 +144,31 @@ function(maho_ensure_lua54)
         target_link_libraries(maho_lua54_static PRIVATE m)
     endif()
     add_library(Maho::ThirdParty::Lua54 ALIAS maho_lua54_static)
+endfunction()
+
+function(maho_ensure_miniaudio)
+    if(TARGET Maho::ThirdParty::MiniAudio)
+        return()
+    endif()
+
+    _maho_bind_local_source(MAHO_MINIAUDIO "miniaudio")
+    FetchContent_Declare(
+        maho_miniaudio
+        GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+        GIT_TAG        0.11.21
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_GetProperties(maho_miniaudio)
+    if(NOT maho_miniaudio_POPULATED)
+        FetchContent_Populate(maho_miniaudio)
+    endif()
+    if(NOT EXISTS "${maho_miniaudio_SOURCE_DIR}/miniaudio.h")
+        message(FATAL_ERROR "Selected miniaudio dependency is missing miniaudio.h. Check MAHO_DEPS_CACHE_DIR or FETCHCONTENT_SOURCE_DIR_MAHO_MINIAUDIO.")
+    endif()
+
+    add_library(maho_miniaudio_iface INTERFACE)
+    target_include_directories(maho_miniaudio_iface INTERFACE "${maho_miniaudio_SOURCE_DIR}")
+    add_library(Maho::ThirdParty::MiniAudio ALIAS maho_miniaudio_iface)
 endfunction()
 
 function(maho_ensure_offline_dcc_deps)

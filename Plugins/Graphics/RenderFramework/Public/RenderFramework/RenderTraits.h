@@ -13,7 +13,7 @@
 ///          `MAHO_BUILD_DEVELOPMENT` / `MAHO_BUILD_SHIPPING`, or project CMake defines).
 ///        - Controls binary pruning (`bUseWindowSurface`, `bUseMaterial`, `bUseShaderCompiler`),
 ///          pipeline conventions (`bUseReverseZ`, default surface formats), and inline frame-loop
-///          orchestration hooks (`OnBeginFrameInline`, `OnBeforeRecordInline`, `OnAfterSubmitInline`)
+///          orchestration hooks (`OnBeforeRecordInline`, `OnAfterRecordInline`, `OnAfterScheduleInline`)
 ///          so each shipping target compiles its own zero-overhead specialized frame pipeline.
 ///   2. Runtime Vertical / OCF Layer (`FRenderDeviceProfile`):
 ///        - Per-device tier overrides within the SAME platform binary (e.g., Android Low/Mid/High or
@@ -81,7 +81,6 @@ struct FEmptyRenderPolicy
 
     // ── Default hardware capability gates & preferences ───────────────────────────────────────────
     static constexpr bool bRequireBindless          = false;
-    static constexpr bool bRequireTimelineSemaphore = false;
     static constexpr bool bRequireAsyncCompute      = false;
     static constexpr bool bRequireMultiDrawIndirect = false;
     static constexpr bool bRequireMeshShaders       = false;
@@ -174,7 +173,8 @@ struct TEnableShaderCompiler : TBase
     static constexpr bool bUseShaderCompiler = true;
 };
 
-/// @brief Compiles out runtime `IShaderCompiler` (typically Shipping precompiled shader builds).
+/// Removes the framework's compiler lease. Material and features that compile
+/// shaders at runtime still require the compiler in the application manifest.
 template <typename TBase>
 struct TPruneShaderCompiler : TBase
 {
@@ -206,9 +206,9 @@ struct TMobileTBDRArch : TBase
     static constexpr bool        bPreferMultiDrawIndirect = false;
 };
 
-/// @brief Desktop Deferred / GPU-driven architectural defaults (HDR FP16, Bindless, AsyncCompute, MDI).
+/// @brief GPU-driven architectural defaults (HDR FP16, Bindless, AsyncCompute, MDI).
 template <typename TBase>
-struct TDesktopDeferredArch : TBase
+struct TGPUDrivenArch : TBase
 {
     static constexpr std::size_t DefaultFramesInFlight    = 2;
     static constexpr bool        bUseReverseZ             = true;
@@ -223,13 +223,13 @@ struct TDesktopDeferredArch : TBase
 };
 
 /// @brief Macro-selected platform architecture mixin:
-///        expands to `TMobileTBDRArch` on Android/iOS and `TDesktopDeferredArch` on Windows/macOS/Linux.
+///        expands to `TMobileTBDRArch` on Android/iOS and `TGPUDrivenArch` on Windows/macOS/Linux.
 #if MAHO_RENDER_TARGET_MOBILE
 template <typename TBase>
 using TPlatformDefaultArch = TMobileTBDRArch<TBase>;
 #else
 template <typename TBase>
-using TPlatformDefaultArch = TDesktopDeferredArch<TBase>;
+using TPlatformDefaultArch = TGPUDrivenArch<TBase>;
 #endif
 
 /// @brief Macro-selected shader compiler policy:
@@ -257,7 +257,7 @@ enum class ERenderProfile : std::uint16_t
     HeadlessCompute = 0, ///< RHI + RDG only (no WindowSurface, no Material, no ShaderCompiler)
     Canvas2D        = 1, ///< RHI + RDG + Material; 2D / UI oriented, no depth, prefers direct swapchain
     MobileForward3D = 2, ///< RHI + RDG + Material; Reverse-Z Forward 3D, prefers TBDR transient & direct swapchain
-    DesktopDeferred = 3, ///< RHI + RDG + Material; HDR FP16 + Reverse-Z, prefers Bindless & AsyncCompute
+    GPUDriven       = 3, ///< RHI + RDG + Material; HDR FP16 + Reverse-Z, prefers Bindless & AsyncCompute
     CustomPolicy    = 0xFFFF, ///< Sentinel profile used by `TRenderFrameworkWithPolicy<TPolicy>`
 };
 
@@ -287,7 +287,7 @@ struct TRenderTraits<ERenderProfile::Canvas2D>
     : TComposeRenderPolicy<
           RenderPolicyMixins::TWindowedSurface,
           RenderPolicyMixins::TEnableMaterial,
-          RenderPolicyMixins::TPruneShaderCompiler,
+          RenderPolicyMixins::TEnableShaderCompiler,
           RenderPolicyMixins::TCanvas2DDefaults>
 {
     static constexpr bool bPreferDirectSwapchain = true;
@@ -300,19 +300,19 @@ struct TRenderTraits<ERenderProfile::MobileForward3D>
     : TComposeRenderPolicy<
           RenderPolicyMixins::TWindowedSurface,
           RenderPolicyMixins::TEnableMaterial,
-          RenderPolicyMixins::TPruneShaderCompiler,
+          RenderPolicyMixins::TEnableShaderCompiler,
           RenderPolicyMixins::TMobileTBDRArch>
 {
 };
 
-/// @brief Desktop Deferred / GPU-driven 3D profile: HDR FP16 + Reverse-Z, prefers Bindless, AsyncCompute & MDI.
+/// @brief GPU-driven 3D profile: HDR FP16 + Reverse-Z, prefers Bindless, AsyncCompute & MDI.
 template <>
-struct TRenderTraits<ERenderProfile::DesktopDeferred>
+struct TRenderTraits<ERenderProfile::GPUDriven>
     : TComposeRenderPolicy<
           RenderPolicyMixins::TWindowedSurface,
           RenderPolicyMixins::TEnableMaterial,
-          RenderPolicyMixins::TPruneShaderCompiler,
-          RenderPolicyMixins::TDesktopDeferredArch>
+          RenderPolicyMixins::TEnableShaderCompiler,
+          RenderPolicyMixins::TGPUDrivenArch>
 {
 };
 
@@ -337,7 +337,6 @@ struct FRenderDeviceProfile
 
     // Runtime hard requirements & soft preferences (override compile-time policy defaults when set).
     std::optional<bool> bRequireBindless;
-    std::optional<bool> bRequireTimelineSemaphore;
     std::optional<bool> bRequireAsyncCompute;
     std::optional<bool> bRequireMultiDrawIndirect;
     std::optional<bool> bRequireMeshShaders;
@@ -359,7 +358,9 @@ struct FRenderDeviceProfile
     [[nodiscard]] bool IsFeatureDisabledByProfile(std::string_view Name) const noexcept
     {
         if (DisabledOptionalFeatures.empty()) { return false; }
-        return DisabledOptionalFeatures.find(std::string(Name)) != DisabledOptionalFeatures.end();
+        for (const auto& Entry : DisabledOptionalFeatures)
+            if (Entry == Name) return true;
+        return false;
     }
 
     /// @brief Materializes a concrete `FRenderDeviceProfile` seeded with compile-time `TTraits` defaults.
@@ -375,7 +376,6 @@ struct FRenderDeviceProfile
         P.SampleCount               = TTraits::SampleCount;
         P.bUseGpuTimings            = TTraits::bUseGpuTimings;
         P.bRequireBindless          = TTraits::bRequireBindless;
-        P.bRequireTimelineSemaphore = TTraits::bRequireTimelineSemaphore;
         P.bRequireAsyncCompute      = TTraits::bRequireAsyncCompute;
         P.bRequireMultiDrawIndirect = TTraits::bRequireMultiDrawIndirect;
         P.bRequireMeshShaders       = TTraits::bRequireMeshShaders;
@@ -400,6 +400,7 @@ struct FResolvedRenderCaps
     std::string     ActiveTierName                 = "Default";
     bool            bHardwareSatisfiesRequirements = true;
     bool            bBindlessActive                = false;
+    /// @brief Limits RDG queue assignment for every frame driven by this framework.
     bool            bAsyncComputeActive            = false;
     bool            bDirectSwapchainActive         = false;
     bool            bTileTransientActive           = false;
@@ -422,7 +423,6 @@ template <typename TTraits>
     const FRenderDeviceProfile& DeviceProfile = {})
 {
     const bool bReqBindless          = DeviceProfile.bRequireBindless.value_or(TTraits::bRequireBindless);
-    const bool bReqTimeline          = DeviceProfile.bRequireTimelineSemaphore.value_or(TTraits::bRequireTimelineSemaphore);
     const bool bReqAsyncCompute      = DeviceProfile.bRequireAsyncCompute.value_or(TTraits::bRequireAsyncCompute);
     const bool bReqMDI               = DeviceProfile.bRequireMultiDrawIndirect.value_or(TTraits::bRequireMultiDrawIndirect);
     const bool bReqMeshShaders       = DeviceProfile.bRequireMeshShaders.value_or(TTraits::bRequireMeshShaders);
@@ -459,13 +459,9 @@ template <typename TTraits>
     {
         AppendFailure("Bindless");
     }
-    if (bReqTimeline && !DeviceCaps.bTimelineSemaphore)
+    if (bReqAsyncCompute && !DeviceCaps.bSupportsAsyncComputeBatches)
     {
-        AppendFailure("TimelineSemaphore");
-    }
-    if (bReqAsyncCompute && !DeviceCaps.bHasDedicatedAsyncComputeQueue)
-    {
-        AppendFailure("DedicatedAsyncComputeQueue");
+        AppendFailure("AsyncComputeBatches");
     }
     if (bReqMDI && !DeviceCaps.bMultiDrawIndirect)
     {
@@ -482,12 +478,10 @@ template <typename TTraits>
 
     // Effective active paths: enabled when either required or preferred AND supported by the live GPU.
     Out.bBindlessActive          = (bReqBindless || bPrefBindless) && DeviceCaps.bBindless;
-    Out.bAsyncComputeActive      = (bReqAsyncCompute || bPrefAsyncCompute)
-        && DeviceCaps.bHasDedicatedAsyncComputeQueue && DeviceCaps.bTimelineSemaphore;
+    Out.bAsyncComputeActive      = (bReqAsyncCompute || bPrefAsyncCompute) && DeviceCaps.bSupportsAsyncComputeBatches;
     Out.bDirectSwapchainActive   = TTraits::bUseWindowSurface && bPrefDirectSwapchain
         && bHasPresentationSurface && DeviceCaps.bSupportsDirectSwapchainRender;
-    Out.bTileTransientActive     = bPrefTileTransient
-        && (DeviceCaps.bSupportsLazilyAllocatedMemory || DeviceCaps.bPreferTileBasedRendering);
+    Out.bTileTransientActive     = bPrefTileTransient && DeviceCaps.bSupportsLazilyAllocatedMemory;
     Out.bMultiDrawIndirectActive = (bReqMDI || bPrefMDI) && DeviceCaps.bMultiDrawIndirect;
     Out.bMeshShadersActive       = (bReqMeshShaders || bPrefMeshShaders) && DeviceCaps.bMeshShaders;
     Out.bRayTracingActive        = (bReqRayTracing || bPrefRayTracing) && DeviceCaps.bRayTracing;

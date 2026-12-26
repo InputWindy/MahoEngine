@@ -10,10 +10,10 @@
 ///     `bRequire*` gates fail fast in `Initialize()` with complete lease rollback; `bPrefer*` preferences
 ///     automatically intersect with `IRHI::GetCapabilities()` into read-only `FResolvedRenderCaps`.
 ///   - Sole pluggable extension point: `IRenderFeature` (`AddFeature<T>` / `AttachExternalFeature`),
-///     exchanging RDG handles and typed per-frame data via `FRenderBlackboard`, while `IRDGBuilder`
+///     exchanging RDG handles and typed per-frame data via `FRenderBlackboard`, while `FRDGBuilder`
 ///     handles all DAG compilation, barriers, VMA transient aliasing, and dead-pass culling.
 ///   - Strict reverse-order teardown (R0-3 / R1-9 / R1-10):
-///     `Shutdown()` waits GPU idle (if initialized) -> detaches features in reverse attach order
+///     `Shutdown()` drains CPU submissions and waits GPU idle (if initialized) -> detaches features in reverse attach order
 ///     -> `Material->Shutdown()` & lease reset -> `RDG->Shutdown()` & lease reset
 ///     -> `RHI->ShutdownDevice()` & lease reset -> `ShaderCompiler` lease reset.
 #pragma once
@@ -22,6 +22,8 @@
 #include <Material/IMaterial.h>
 #include <RDG/IRDG.h>
 #include <RHI/IRHI.h>
+#include <Config/IConfig.h>
+#include <optional>
 #include <RenderFramework/IRenderFeature.h>
 #include <RenderFramework/RenderBlackboard.h>
 #include <RenderFramework/RenderTraits.h>
@@ -52,13 +54,16 @@ struct FRenderFrameworkDesc
     FRHIExtent2D           InitialExtent    = { 1280u, 720u };
     /// @brief Optional window presentation surface lease (used ONLY when `TTraits::bUseWindowSurface == true`).
     HAL::FWindowSurface    Surface{};
-    /// @brief Material service configuration (used ONLY when `TTraits::bUseMaterial == true`).
+    /// @brief Material uses the RDG slot ring. A nonzero explicit depth must match the device.
     FMaterialServiceConfig MaterialConfig{};
     /// @brief Optional runtime device-tier / quality profile (VCLib Vertical / OCF analogue).
     ///        Unset fields automatically inherit from the compile-time `TPolicy` (zero-config R1-3).
     FRenderDeviceProfile   DeviceProfile{};
     /// @brief If true, skips `IRHI::Initialize` / `IRHI::ShutdownDevice` when caller already manages a shared device.
     bool                   bBorrowInitializedRHI = false;
+    /// For owned windowed devices. An explicit setting overrides Config.
+    /// Otherwise follow r.VSync when Config is installed, defaulting to on.
+    std::optional<bool>    VSync;
 };
 
 /// @brief Per-frame inputs passed to `TRenderFramework::RenderFrame`.
@@ -66,9 +71,13 @@ struct FRenderFrameParams
 {
     /// @brief Target extent for this frame (`{0, 0}` = use live swapchain extent or current extent).
     FRHIExtent2D TargetExtent{};
-    /// @brief Optional project-owned read-only frame extraction packet forwarded to every `IRenderFeature`.
+    /// @brief Read-only project packet borrowed for this RenderFrame call. Finish the
+    ///        producer before entry. Hooks and features copy recording inputs by value
+    ///        or capture shared ownership of an immutable snapshot, including its storage.
+    ///        The caller may reuse the packet on return, even while passes are recording.
+    ///        Task and render slots advance independently.
     const void*  UserFrameData          = nullptr;
-    /// @brief Automatically calls `Material->PumpAsyncCompilations` + `FlushDirtyParameters` when Material is enabled.
+    /// @brief Pump material compilation before recording and upload dirty parameters when the slot is ready.
     bool         bPumpMaterial          = true;
 };
 
@@ -124,11 +133,11 @@ public:
             {
                 if (It->bAttached)
                 {
-                    if (RhiLease && RhiLease->IsInitialized())
-                    {
-                        RhiLease->WaitIdle();
-                    }
+                    if (!RhiLease || !RhiLease->IsInitialized() || HasDeviceFailure()) return false;
+                    if (!WaitForSubmissions() || !DrainDevice()) return false;
                     const FRenderContext Ctx = BuildContext();
+                    Blackboard.Clear();
+                    std::erase(Attached, Feature);
                     It->Feature->OnDetach(Ctx);
                 }
                 Features.erase(It);
@@ -157,6 +166,7 @@ public:
     ///        `DeviceProfile.DisabledOptionalFeatures` and is hardware-compatible).
     bool SetFeatureEnabled(std::string_view FeatureName, bool bEnabled)
     {
+        if (bInitialized && HasDeviceFailure()) return false;
         for (FFeatureEntry& Entry : Features)
         {
             if (Entry.Feature == nullptr || Entry.Feature->GetName() != FeatureName) { continue; }
@@ -166,9 +176,9 @@ public:
                 LastError += FeatureName;
                 return false;
             }
+            if (!bInitialized) Entry.bRequestedEnabled = bEnabled;
             if (Entry.bEnabled == bEnabled) { return true; }
 
-            Entry.bEnabled = bEnabled;
             if (bInitialized && bEnabled && !Entry.bAttached)
             {
                 if (!Entry.Feature->IsCompatible(ResolvedCaps))
@@ -179,15 +189,15 @@ public:
                 }
                 Entry.bCompatible = true;
                 const FRenderContext Ctx = BuildContext();
-                if (!Entry.Feature->OnAttach(Ctx))
+                if (!Attach(Entry, Ctx))
                 {
                     Entry.bEnabled = false;
                     LastError = "IRenderFeature::OnAttach failed during lazy enable: ";
                     LastError += FeatureName;
                     return false;
                 }
-                Entry.bAttached = true;
             }
+            Entry.bEnabled = bEnabled;
             return true;
         }
         return false;
@@ -217,6 +227,12 @@ public:
             return false;
         }
         LastError.clear();
+        bAsyncFailure = bDeviceFailure = bResizeIncomplete = false;
+        for (auto& Entry : Features)
+        {
+            Entry.bEnabled = Entry.bRequestedEnabled;
+            Entry.bCompatible = true;
+        }
         LastCompileStats = {};
         LastGpuTimings.clear();
         DebugName              = std::move(InDesc.DebugName);
@@ -225,11 +241,17 @@ public:
         bOwnsRDGLifetime       = false;
         bOwnsMaterialLifetime  = false;
 
-        const std::size_t ProfileFrames   = ActiveDeviceProfile.FramesInFlight.value_or(FTraits::DefaultFramesInFlight);
-        const std::size_t RequestedFrames = (InDesc.FramesInFlight > 0)
-            ? InDesc.FramesInFlight
-            : ((ProfileFrames > 0) ? ProfileFrames : std::size_t{ 2 });
+        try { return Startup(Pool, std::move(InDesc), Services); }
+        catch (...)
+        {
+            RollbackInitialize();
+            throw;
+        }
+    }
 
+private:
+    bool Startup(const FWorkerPool& Pool, FRenderFrameworkDesc&& InDesc, const FServiceRegistry& Services)
+    {
         // 1. Optional runtime ShaderCompiler lease (compile-time pruned when bUseShaderCompiler == false).
         if constexpr (FTraits::bUseShaderCompiler)
         {
@@ -243,6 +265,39 @@ public:
         }
 
         // 2. Acquire and initialize IRHI.
+        RdgLease = Services.Acquire<IRDGService>();
+        if (!RdgLease)
+        {
+            LastError = "Failed to acquire IRDGService";
+            RollbackInitialize();
+            return false;
+        }
+
+        // A second host must not reinitialize services behind live builders.
+        // Parallel pipelines share one initialized service and use separate graphs.
+        if (RdgLease->IsInitialized())
+        {
+            LastError = "RDG already has an owner";
+            TeardownServices();
+            return false;
+        }
+        if constexpr (FTraits::bUseMaterial)
+        {
+            MaterialLease = Services.Acquire<IMaterialService>();
+            if (!MaterialLease)
+            {
+                LastError = "Failed to acquire IMaterialService";
+                RollbackInitialize();
+                return false;
+            }
+            if (MaterialLease->IsInitialized())
+            {
+                LastError = "Material already has an owner";
+                TeardownServices();
+                return false;
+            }
+        }
+
         RhiLease = Services.Acquire<IRHI>();
         if (!RhiLease)
         {
@@ -251,14 +306,48 @@ public:
             return false;
         }
 
-        if (!InDesc.bBorrowInitializedRHI || !RhiLease->IsInitialized())
+        if (RhiLease->IsInitialized() && !InDesc.bBorrowInitializedRHI)
+        {
+            LastError = "An initialized RHI must be borrowed explicitly";
+            TeardownServices();
+            return false;
+        }
+        if (RhiLease->IsInitialized() && HasDeviceFailure())
+        {
+            TeardownServices();
+            return false;
+        }
+        if (!RhiLease->IsInitialized())
         {
             FRHIInitDesc RhiDesc{};
-            RhiDesc.FramesInFlight      = RequestedFrames;
+            RhiDesc.FramesInFlight = InDesc.FramesInFlight != 0 ? InDesc.FramesInFlight
+                : ActiveDeviceProfile.FramesInFlight.value_or(FTraits::DefaultFramesInFlight);
+            if (RhiDesc.FramesInFlight == 0)
+            {
+                LastError = "FramesInFlight must be nonzero";
+                RollbackInitialize();
+                return false;
+            }
             RhiDesc.ParallelWorkerSlots = Pool.GetParallelSlotCount();
             if constexpr (FTraits::bUseWindowSurface)
             {
                 RhiDesc.Surface = std::move(InDesc.Surface);
+                if (!InDesc.VSync.has_value())
+                {
+                    VSyncConfig = GetCVarRegistry(Services);
+                    if (VSyncConfig)
+                    {
+                        VSyncSetting = VSyncConfig->RegisterInt("r.VSync", 1,
+                            "Synchronize presentation to display refresh", ECVarFlags::Shipping);
+                        if (!VSyncSetting)
+                        {
+                            LastError = "Could not register r.VSync";
+                            RollbackInitialize();
+                            return false;
+                        }
+                    }
+                }
+                RhiDesc.bVSync = VSyncSetting ? VSyncSetting->GetInt() != 0 : InDesc.VSync.value_or(true);
             }
             if (!RhiLease->Initialize(std::move(RhiDesc)))
             {
@@ -299,40 +388,26 @@ public:
             CurrentExtent = InDesc.InitialExtent;
         }
 
-        const std::size_t EffectiveFrames = RhiLease->GetFramesInFlight();
-
         // 4. Acquire and initialize IRDGService.
-        RdgLease = Services.Acquire<IRDGService>();
-        if (!RdgLease)
-        {
-            LastError = "Failed to acquire IRDGService";
-            RollbackInitialize();
-            return false;
-        }
-        if (!RdgLease->Initialize(Pool, EffectiveFrames))
+        if (!RdgLease->Initialize(Pool))
         {
             LastError = "IRDGService::Initialize failed";
             RollbackInitialize();
             return false;
         }
         bOwnsRDGLifetime = true;
+        const std::size_t RenderSlots = RdgLease->GetSlotCount();
+        if (RenderSlots == 0 || RenderSlots != RhiLease->GetFramesInFlight())
+        {
+            LastError = "RDG and RHI require matching nonzero slot counts";
+            RollbackInitialize();
+            return false;
+        }
 
         // 5. Optional IMaterialService (compile-time pruned when bUseMaterial == false).
         if constexpr (FTraits::bUseMaterial)
         {
-            MaterialLease = Services.Acquire<IMaterialService>();
-            if (!MaterialLease)
-            {
-                LastError = "Failed to acquire IMaterialService";
-                RollbackInitialize();
-                return false;
-            }
-            FMaterialServiceConfig MatCfg = InDesc.MaterialConfig;
-            if (MatCfg.FramesInFlight == 0u)
-            {
-                MatCfg.FramesInFlight = EffectiveFrames;
-            }
-            if (!MaterialLease->Initialize(MatCfg))
+            if (!MaterialLease->Initialize(InDesc.MaterialConfig))
             {
                 LastError = "IMaterialService::Initialize failed";
                 RollbackInitialize();
@@ -373,41 +448,37 @@ public:
                 Entry.bAttached = false;
                 continue;
             }
-            if (!Entry.Feature->OnAttach(Ctx))
+            if (!Attach(Entry, Ctx))
             {
                 LastError = "IRenderFeature::OnAttach failed: ";
                 LastError += Entry.Feature->GetName();
                 RollbackInitialize();
                 return false;
             }
-            Entry.bAttached = true;
         }
 
         bInitialized = true;
         return true;
     }
 
-    /// @brief Strict reverse-order teardown: wait GPU idle -> reverse `OnDetach()` -> shutdown Material
+public:
+    /// @brief Driver-thread checkpoint for all CPU recording and submission jobs since
+    ///        the last checkpoint, including retired slots. Does not wait for GPU idle
+    ///        or unrelated gameplay work. RenderFrame() reports scheduling only.
+    [[nodiscard]] bool WaitForSubmissions() noexcept
+    {
+        if (!bInitialized || !RdgLease) { return false; }
+        bAsyncFailure = !RdgLease->WaitForSubmissions();
+        (void)HasDeviceFailure();
+        return !bAsyncFailure;
+    }
+
+    /// @brief Strict reverse-order teardown: drain CPU submissions -> wait GPU idle -> reverse `OnDetach()` -> shutdown Material
     ///        -> shutdown RDG -> shutdown RHI -> release all `TServiceLease`s.
     void Shutdown() noexcept
     {
-        if (RhiLease && RhiLease->IsInitialized())
-        {
-            RhiLease->WaitIdle();
-        }
-
-        // 1. Detach all attached features in exact reverse order while Material / RDG / RHI are still live.
-        const FRenderContext Ctx = BuildContext();
-        for (auto It = Features.rbegin(); It != Features.rend(); ++It)
-        {
-            if (It->bAttached && It->Feature != nullptr)
-            {
-                It->Feature->OnDetach(Ctx);
-                It->bAttached = false;
-            }
-        }
+        ReleaseFeatures();
         Features.clear();
-        Blackboard.Clear();
 
         // 2. Tear down graphics services in exact reverse dependency order.
         TeardownServices();
@@ -417,11 +488,17 @@ public:
     [[nodiscard]] bool IsInitialized() const noexcept { return bInitialized; }
 
     /// @brief Explicitly notifies resize (updates swapchain if windowed and triggers `OnResize` on active features).
+    /// Once a resize has begun, a rejected device resize or throwing OnResize
+    /// blocks RenderFrame until NotifyResize succeeds, even at the old extent.
     bool NotifyResize(FRHIExtent2D NewExtent)
     {
-        if (!bInitialized) { return false; }
-        if (NewExtent == CurrentExtent) { return true; }
+        if (!bInitialized || HasDeviceFailure()) return false;
+        if (!bResizeIncomplete && NewExtent == CurrentExtent) return true;
+        if (!WaitForSubmissions() || !DrainDevice()) return false;
 
+        // The device or any earlier feature may already have changed size when
+        // a later callback fails. Only a full replay can reopen recording.
+        bResizeIncomplete = true;
         if constexpr (FTraits::bUseWindowSurface)
         {
             if (RhiLease && RhiLease->HasPresentationSurface())
@@ -434,27 +511,34 @@ public:
             }
         }
 
-        CurrentExtent = NewExtent;
         DispatchResize(NewExtent);
         return true;
     }
 
-    /// @brief Executes one full RDG-compiled render frame:
+    /// @brief Record one graph on the application's already advanced task system.
+    ///        Repeated calls in one task frame open independent graphs and rotate render slots.
     ///        1. Detects target/swapchain extent change and dispatches `OnResize`.
-    ///        2. Optionally pumps `IMaterialService` async compilations & dirty parameter uploads.
-    ///        3. Opens RAII `FRDGFrame`, clears `FRenderBlackboard`, invokes active `IRenderFeature::OnRecord`
+    ///        2. Opens a graph and optionally pumps material compilations.
+    ///        3. Clears `FRenderBlackboard`, invokes active `IRenderFeature::OnRecord`
     ///           in deterministic `GetOrder()` sequence.
-    ///        4. Calls `FRDGFrame::Submit()` (or cleanly aborts if any feature requested abort or errored).
+    ///        4. Schedules dirty material writes and executes the graph on Tasks unless recording failed.
     ///        5. Caches `FRDGCompileStats` and (if `bUseGpuTimings`) GPU pass timings.
-    bool RenderFrame(FTaskSystem& Tasks, const FFrameAdvance& Adv, const FRenderFrameParams& Params = {})
+    [[nodiscard]] FRDGExecution RenderFrame(FTaskSystem& Tasks, const FRenderFrameParams& Params = {})
     {
         if (!bInitialized || !RdgLease || !RhiLease)
         {
             LastError = "TRenderFramework::RenderFrame called while uninitialized";
-            return false;
+            return {};
+        }
+        if (HasDeviceFailure() || bResizeIncomplete) return {};
+        if (Tasks.Frame() == 0)
+        {
+            LastError = "RenderFrame requires an advanced task frame";
+            return {};
         }
 
         // 1. Resolve active frame extent & dispatch resize callbacks when changed.
+        if (VSyncSetting) RhiLease->SetVSync(VSyncSetting->GetInt() != 0);
         FRHIExtent2D EffectiveExtent = Params.TargetExtent;
         if (EffectiveExtent.Width == 0u || EffectiveExtent.Height == 0u)
         {
@@ -473,59 +557,55 @@ public:
 
         if (EffectiveExtent != CurrentExtent && EffectiveExtent.Width > 0u && EffectiveExtent.Height > 0u)
         {
-            CurrentExtent = EffectiveExtent;
+            if (!WaitForSubmissions() || !DrainDevice()) return {};
             DispatchResize(EffectiveExtent);
         }
 
-        // 2. Material per-frame pump (compile-time pruned when bUseMaterial == false).
+        // 2. Declaration selects a logical slot. Earlier recordings may still be using its resources.
+        const auto QueuePolicy = ResolvedCaps.bAsyncComputeActive
+            ? ERDGQueuePolicy::AllowAsyncCompute : ERDGQueuePolicy::GraphicsOnly;
+        FRDGBuilder Graph(*RdgLease, { QueuePolicy, ResolvedCaps.bUseGpuTimingsActive });
+        if (!Graph)
+        {
+            LastError = "Failed to open render graph";
+            return {};
+        }
         if constexpr (FTraits::bUseMaterial)
         {
-            if (MaterialLease && Params.bPumpMaterial)
-            {
-                MaterialLease->PumpAsyncCompilations(Adv.Slot);
-                MaterialLease->FlushDirtyParameters(Adv.Slot);
-            }
+            if (MaterialLease && Params.bPumpMaterial) MaterialLease->PumpAsyncCompilations();
         }
 
-        // 3. Open RAII RDG frame and record all active features into the unified DAG.
+        // 3. Record all active features into the unified DAG.
         //    Compile-time policy inline hooks (`bHasInlineFrameHooks == true`) compile directly into
         //    the hot frame orchestration loop with zero virtual dispatch.
-        FRDGFrame Frame = RdgLease->BeginFrame(Tasks, Adv);
-        if (!Frame)
-        {
-            LastError = "IRDGService::BeginFrame failed";
-            return false;
-        }
-
         Blackboard.Clear();
         bool bAbortRequested = false;
 
-        FRenderFrameContext FrameCtx{};
-        FrameCtx.RHI            = LeasePtr(RhiLease);
-        FrameCtx.RDG            = LeasePtr(RdgLease);
-        FrameCtx.Material       = GetMaterial();
-        FrameCtx.ShaderCompiler = GetShaderCompiler();
-        FrameCtx.Builder       = Frame.Get();
+        FRenderFrameContext FrameCtx{ Graph.View(), RdgLease->Pipelines() };
         FrameCtx.Blackboard    = &Blackboard;
         FrameCtx.Caps          = &ResolvedCaps;
         FrameCtx.TargetExtent  = CurrentExtent;
-        FrameCtx.FrameNumber   = Adv.Frame;
-        FrameCtx.Slot          = Adv.Slot;
+        FrameCtx.FrameNumber   = Tasks.Frame();
         FrameCtx.UserFrameData = Params.UserFrameData;
         FrameCtx.bRequestAbort = &bAbortRequested;
+        if constexpr (FTraits::bUseMaterial)
+        {
+            if (auto* Material = GetMaterial(); Material && Params.bPumpMaterial)
+                FrameCtx.Parameters = Material->GetParameterSnapshot(Graph.GetSlot());
+        }
 
         if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)
         {
             if constexpr (requires { FTraits::OnBeforeRecordInline(FrameCtx); })
             {
                 FTraits::OnBeforeRecordInline(FrameCtx);
-                if (bAbortRequested || Frame->HasBuildError())
+                if (bAbortRequested || Graph.HasBuildError())
                 {
-                    Frame.Abort();
+                    Graph.Abort();
                     LastError = bAbortRequested
                         ? "Frame aborted by inline render policy hook"
-                        : "IRDGBuilder reported a build error during inline policy pre-record";
-                    return false;
+                        : "FRDGBuilder reported a build error during inline policy pre-record";
+                    return {};
                 }
             }
         }
@@ -534,13 +614,13 @@ public:
         {
             if (!Entry.bAttached || !Entry.bEnabled || Entry.Feature == nullptr) { continue; }
             Entry.Feature->OnRecord(FrameCtx);
-            if (bAbortRequested || Frame->HasBuildError())
+            if (bAbortRequested || Graph.HasBuildError())
             {
-                Frame.Abort();
+                Graph.Abort();
                 LastError = bAbortRequested
                     ? "Frame aborted by IRenderFeature"
-                    : "IRDGBuilder reported a build error during feature recording";
-                return false;
+                    : "FRDGBuilder reported a build error during feature recording";
+                return {};
             }
         }
 
@@ -549,44 +629,76 @@ public:
             if constexpr (requires { FTraits::OnAfterRecordInline(FrameCtx); })
             {
                 FTraits::OnAfterRecordInline(FrameCtx);
-                if (bAbortRequested || Frame->HasBuildError())
+                if (bAbortRequested || Graph.HasBuildError())
                 {
-                    Frame.Abort();
+                    Graph.Abort();
                     LastError = bAbortRequested
                         ? "Frame aborted by inline render policy post-record hook"
-                        : "IRDGBuilder reported a build error during inline policy post-record";
-                    return false;
+                        : "FRDGBuilder reported a build error during inline policy post-record";
+                    return {};
                 }
             }
         }
 
-        // 4. Compile & submit the DAG.
-        if (!Frame.Submit())
+        // 4. Include parameter edits made by features. Never write a persistent buffer
+        // while an earlier graph is still recording commands against its slot.
+        if constexpr (FTraits::bUseMaterial)
         {
-            LastError = "FRDGFrame::Submit failed";
-            return false;
+            const auto Slot = Graph.GetSlot();
+            if (auto* Material = GetMaterial(); Params.bPumpMaterial && Material && Material->HasDirtyParameters(Slot))
+            {
+                const auto Revision = FrameCtx.Parameters.Revision;
+                if (!Graph.OnSlotReady([Material, Slot, Revision]
+                    {
+                        return Material->TryFlushDirtyParameters(Slot, Revision) == EMaterialFlushResult::Ready;
+                    }))
+                {
+                    LastError = "Failed to schedule material uploads";
+                    return {};
+                }
+            }
+        }
+        const auto Execution = Graph.Execute(Tasks);
+        if (!Execution)
+        {
+            LastError = "FRDGBuilder::Execute failed";
+            return {};
         }
 
         LastCompileStats = RdgLease->GetLastCompileStats();
         if (ResolvedCaps.bUseGpuTimingsActive)
         {
-            (void)RdgLease->GetLastFrameGpuTimings(LastGpuTimings);
+            // An optional diagnostic must never lose a scheduled submission
+            // handle, including on allocation failure.
+            try
+            {
+                if (!RdgLease->GetLastGraphGpuTimings(LastGpuTimings)) LastGpuTimings.clear();
+            }
+            catch (...) { LastGpuTimings.clear(); }
         }
 
         if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)
         {
-            if constexpr (requires { FTraits::OnAfterSubmitInline(FrameCtx, LastCompileStats); })
+            if constexpr (requires { FTraits::OnAfterScheduleInline(FrameCtx, LastCompileStats); })
             {
-                FTraits::OnAfterSubmitInline(FrameCtx, LastCompileStats);
+                static_assert(noexcept(FTraits::OnAfterScheduleInline(FrameCtx, LastCompileStats)),
+                    "Post-schedule hooks must be noexcept: the graph is already scheduled");
+                FTraits::OnAfterScheduleInline(FrameCtx, LastCompileStats);
             }
         }
-        return true;
+        return Execution;
     }
 
     // ── Direct Typed Accessors ────────────────────────────────────────────────────────────────────
 
-    [[nodiscard]] IRHI* GetRHI() noexcept { return LeasePtr(RhiLease); }
-    [[nodiscard]] const IRHI* GetRHI() const noexcept { return LeasePtr(RhiLease); }
+    [[nodiscard]] IRHIResources* GetRHI() noexcept
+    {
+        return RhiLease ? &RhiLease->ResourceAccess() : nullptr;
+    }
+    [[nodiscard]] const IRHIResources* GetRHI() const noexcept
+    {
+        return RhiLease ? &RhiLease->ResourceAccess() : nullptr;
+    }
 
     [[nodiscard]] IRDGService* GetRDG() noexcept { return LeasePtr(RdgLease); }
     [[nodiscard]] const IRDGService* GetRDG() const noexcept { return LeasePtr(RdgLease); }
@@ -619,7 +731,13 @@ public:
     [[nodiscard]] const FRDGCompileStats&               GetLastCompileStats() const noexcept { return LastCompileStats; }
     [[nodiscard]] const std::vector<FRDGPassGpuTiming>& GetLastGpuTimings() const noexcept { return LastGpuTimings; }
     [[nodiscard]] const FRenderBlackboard&              GetBlackboard() const noexcept { return Blackboard; }
-    [[nodiscard]] std::string_view                      GetLastError() const noexcept { return LastError; }
+    [[nodiscard]] std::string_view GetLastError() const noexcept
+    {
+        if (bDeviceFailure) return "GPU device fault or idle wait failed";
+        if (bResizeIncomplete) return "Incomplete resize. Call NotifyResize to resynchronize all features";
+        if (bAsyncFailure) return "RDG submission failed";
+        return LastError;
+    }
     [[nodiscard]] std::string_view                      GetDebugName() const noexcept { return DebugName; }
 
 private:
@@ -637,10 +755,23 @@ private:
         bool                            bCompatible     = true;
         bool                            bEnabled        = true;
         bool                            bAttached       = false;
+        bool                            bRequestedEnabled = true;
     };
+
+    bool Attach(FFeatureEntry& Entry, const FRenderContext& Ctx)
+    {
+        // Reserve first so a successful callback can never lose its matching cleanup.
+        if (Attached.size() == Attached.capacity()) Attached.reserve(2 * Attached.size() + 1);
+        if (!Entry.Feature->OnAttach(Ctx)) return false;
+        Attached.push_back(Entry.Feature);
+        Entry.bAttached = true;
+        return true;
+    }
 
     bool AttachFeatureInternal(IRenderFeature* Raw, std::unique_ptr<IRenderFeature> Owned)
     {
+        if (bInitialized && HasDeviceFailure()) return false;
+        if (Features.size() == Features.capacity()) Features.reserve(2 * Features.size() + 1);
         FFeatureEntry Entry{};
         Entry.Feature         = Raw;
         Entry.Owned           = std::move(Owned);
@@ -661,8 +792,7 @@ private:
                     LastError += Entry.Feature->GetName();
                     return false;
                 }
-                Features.push_back(std::move(Entry));
-                SortFeatures();
+                InsertSorted(std::move(Entry));
                 return true;
             }
 
@@ -670,29 +800,34 @@ private:
             {
                 Entry.bEnabled  = false;
                 Entry.bAttached = false;
-                Features.push_back(std::move(Entry));
-                SortFeatures();
+                InsertSorted(std::move(Entry));
                 return true;
             }
 
             const FRenderContext Ctx = BuildContext();
-            if (!Entry.Feature->OnAttach(Ctx))
+            if (!Attach(Entry, Ctx))
             {
                 LastError = "IRenderFeature::OnAttach failed: ";
                 LastError += Entry.Feature->GetName();
                 return false;
             }
-            Entry.bAttached = true;
         }
 
-        Features.push_back(std::move(Entry));
-        SortFeatures();
+        if (bInitialized) InsertSorted(std::move(Entry));
+        else Features.push_back(std::move(Entry));
         return true;
+    }
+
+    void InsertSorted(FFeatureEntry&& Entry)
+    {
+        const auto Position = std::upper_bound(Features.begin(), Features.end(), Entry.Feature->GetOrder(),
+            [](std::int32_t Order, const FFeatureEntry& E) { return Order < E.Feature->GetOrder(); });
+        Features.insert(Position, std::move(Entry));
     }
 
     void SortFeatures() noexcept
     {
-        std::stable_sort(Features.begin(), Features.end(),
+        std::sort(Features.begin(), Features.end(),
             [](const FFeatureEntry& A, const FFeatureEntry& B) noexcept
             {
                 const std::int32_t OrderA = (A.Feature != nullptr) ? A.Feature->GetOrder() : 0;
@@ -704,7 +839,9 @@ private:
 
     void DispatchResize(FRHIExtent2D NewExtent)
     {
-        const FRenderContext Ctx = BuildContext();
+        bResizeIncomplete = true;
+        FRenderContext Ctx = BuildContext();
+        Ctx.CurrentExtent = NewExtent;
         for (const FFeatureEntry& Entry : Features)
         {
             if (Entry.bAttached && Entry.Feature != nullptr)
@@ -712,25 +849,50 @@ private:
                 Entry.Feature->OnResize(Ctx, NewExtent);
             }
         }
+        CurrentExtent = NewExtent;
+        bResizeIncomplete = false;
     }
 
-    /// @brief Rolls back partial `Initialize()` state while preserving `LastError` for diagnostics.
+    bool HasDeviceFailure() noexcept
+    {
+        if (RhiLease && RhiLease->GetDeviceFault() != ERHIDeviceFault::None) bDeviceFailure = true;
+        return bDeviceFailure;
+    }
+
+    bool DrainDevice() noexcept
+    {
+        if (HasDeviceFailure()) return false;
+        try
+        {
+            if (RhiLease->WaitIdle()) return true;
+        }
+        catch (...) {}
+        bDeviceFailure = true;
+        return false;
+    }
+
+    // Traversal order and lifetime order are independent, including lazy/dynamic attaches.
+    void ReleaseFeatures() noexcept
+    {
+        if (bOwnsRDGLifetime)
+        {
+            if (!RdgLease->WaitForSubmissions()) bAsyncFailure = true;
+        }
+        const bool Safe = Attached.empty() || (RhiLease && RhiLease->IsInitialized() && DrainDevice());
+        Blackboard.Clear();
+        const auto Ctx = BuildContext();
+        for (auto It = Attached.rbegin(); It != Attached.rend(); ++It)
+        {
+            if (Safe) (*It)->OnDetach(Ctx);
+            else (*It)->OnDeviceFault();
+        }
+        Attached.clear();
+        for (auto& Entry : Features) Entry.bAttached = false;
+    }
+
     void RollbackInitialize() noexcept
     {
-        if (RhiLease && RhiLease->IsInitialized())
-        {
-            RhiLease->WaitIdle();
-        }
-        const FRenderContext Ctx = BuildContext();
-        for (auto It = Features.rbegin(); It != Features.rend(); ++It)
-        {
-            if (It->bAttached && It->Feature != nullptr)
-            {
-                It->Feature->OnDetach(Ctx);
-                It->bAttached = false;
-            }
-        }
-        Blackboard.Clear();
+        ReleaseFeatures();
         TeardownServices();
         bInitialized = false;
     }
@@ -760,6 +922,8 @@ private:
         }
         bOwnsRHIDeviceLifetime = false;
         RhiLease.Reset();
+        VSyncSetting = nullptr;
+        VSyncConfig.Reset();
 
         if constexpr (FTraits::bUseShaderCompiler)
         {
@@ -770,8 +934,8 @@ private:
     [[nodiscard]] FRenderContext BuildContext() const noexcept
     {
         FRenderContext Ctx{};
-        Ctx.RHI            = LeasePtr(RhiLease);
-        Ctx.RDG            = LeasePtr(RdgLease);
+        Ctx.RHI            = RhiLease ? &RhiLease->ResourceAccess() : nullptr;
+        Ctx.RDG            = RdgLease ? &RdgLease->Targets() : nullptr;
         Ctx.Material       = const_cast<IMaterialService*>(GetMaterial());
         Ctx.ShaderCompiler = const_cast<IShaderCompiler*>(GetShaderCompiler());
         Ctx.Caps           = &ResolvedCaps;
@@ -791,9 +955,15 @@ private:
     std::vector<FRDGPassGpuTiming> LastGpuTimings;
     FRenderBlackboard            Blackboard;
     std::string                  LastError;
+    bool                         bAsyncFailure = false;
+    bool                         bDeviceFailure = false;
+    bool                         bResizeIncomplete = false;
+    std::vector<IRenderFeature*> Attached;
 
     // Leases held in strict dependency order; released in reverse order inside TeardownServices().
     TServiceLease<IShaderCompiler>  ShaderCompilerLease;
+    TServiceLease<ICVarRegistry>    VSyncConfig;
+    IConsoleVariable*               VSyncSetting = nullptr;
     TServiceLease<IRHI>             RhiLease;
     TServiceLease<IRDGService>      RdgLease;
     TServiceLease<IMaterialService> MaterialLease;

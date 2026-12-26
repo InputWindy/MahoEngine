@@ -4,14 +4,14 @@
 /// @brief Driver-independent PSO baking recipes (`FMaterialPsoRecipe`, `FMaterialPsoCollection`)
 ///        and startup prewarm progress reporting (`FMaterialPsoPrewarmProgress`).
 ///
-/// Commercial games cannot ship only a driver-bound `VkPipelineCache` because driver binaries
-/// invalidate across GPU models and driver updates. Instead they pair:
+/// Native pipeline caches can become incompatible across GPUs or driver updates.
+/// The reusable material data and startup path include
 ///   1. **SPIR-V DDC** (`/Saved/MaterialDDC/<sha256>.mspirv`, hardware-independent)
 ///   2. **PSO Recipe Collection** (`FMaterialPsoCollection`, hardware- & driver-independent JSON/MARC)
 ///      recorded during QA runs or enumerated offline during Cook
 ///   3. **Loading-screen Prewarm** (`PrewarmPsoCollection` + `GetPrewarmProgress`) feeding both the
-///      live `ShaderMap` and `IRHI`'s persistent `VkPipelineCache` (`Load/SavePipelineCacheBytes`)
-///   4. **Async PSO creation** for any unrecorded runtime combination so gameplay stays stutter-free.
+///      live `ShaderMap` and the backend’s opaque pipeline cache (`Load/SavePipelineCacheBytes`)
+///   4. **Async PSO creation** for unrecorded runtime combinations.
 #pragma once
 
 #include <Material/MaterialIR.h>
@@ -25,7 +25,7 @@
 namespace Maho
 {
 
-inline constexpr std::uint32_t KMaterialPsoCollectionVersion = 1u;
+inline constexpr std::uint32_t KMaterialPsoCollectionVersion = 3u;
 
 /// @brief Reflect/Archive-friendly serializable stencil face state (mirrors `FRHIStencilFaceState`).
 struct FMaterialPsoStencilDesc
@@ -36,7 +36,6 @@ struct FMaterialPsoStencilDesc
 	std::uint32_t CompareOp   = static_cast<std::uint32_t>(ERHICompareOp::Always);
 	std::uint32_t CompareMask = 0xFFu;
 	std::uint32_t WriteMask   = 0xFFu;
-	std::uint32_t Reference   = 0u;
 
 	[[nodiscard]] static FMaterialPsoStencilDesc FromRhi(const FRHIStencilFaceState& In) noexcept
 	{
@@ -47,7 +46,6 @@ struct FMaterialPsoStencilDesc
 		Out.CompareOp   = static_cast<std::uint32_t>(In.CompareOp);
 		Out.CompareMask = In.CompareMask;
 		Out.WriteMask   = In.WriteMask;
-		Out.Reference   = In.Reference;
 		return Out;
 	}
 
@@ -60,7 +58,6 @@ struct FMaterialPsoStencilDesc
 		Out.CompareOp   = static_cast<ERHICompareOp>(CompareOp);
 		Out.CompareMask = CompareMask;
 		Out.WriteMask   = WriteMask;
-		Out.Reference   = Reference;
 		return Out;
 	}
 
@@ -71,7 +68,7 @@ struct FMaterialPsoStencilDesc
 ///        (lossless round-trip with `FMaterialPipelineTargetDesc`).
 struct FMaterialPsoTargetDesc
 {
-	std::uint32_t              ColorFormat            = static_cast<std::uint32_t>(ERHIFormat::R8G8B8A8_UNorm);
+	/// The array length is the color attachment count, including zero for depth-only.
 	std::vector<std::uint32_t> ColorFormats;
 	std::vector<std::uint32_t> ColorBlendModes;
 	bool                       bUsePerAttachmentBlend = false;
@@ -100,28 +97,20 @@ struct FMaterialPsoTargetDesc
 	float                      DepthBiasSlope    = 0.0f;
 	std::uint32_t              SampleCount       = static_cast<std::uint32_t>(ERHISampleCount::Count1);
 
-	std::uint32_t              PushConstantBytes          = 0;
-	std::uint32_t              UniformBindingCount        = 0;
-	std::uint32_t              SampledTextureBindingCount = 0;
-	std::uint32_t              StorageBufferBindingCount  = 0;
-	std::uint32_t              StorageImageBindingCount   = 0;
-
 	[[nodiscard]] static FMaterialPsoTargetDesc FromTargetDesc(const FMaterialPipelineTargetDesc& In)
 	{
 		FMaterialPsoTargetDesc Out{};
-		Out.ColorFormat = static_cast<std::uint32_t>(In.ColorFormat);
-		const std::uint32_t Count = (In.ColorAttachmentCount <= KMaxRHIColorAttachments)
-			? In.ColorAttachmentCount
-			: KMaxRHIColorAttachments;
+		if (!In.Targets.IsValid()) return {};
+		const std::uint32_t Count = In.Targets.ColorAttachmentCount;
 		Out.ColorFormats.reserve(Count);
 		Out.ColorBlendModes.reserve(Count);
 		for (std::uint32_t I = 0; I < Count; ++I)
 		{
-			Out.ColorFormats.push_back(static_cast<std::uint32_t>(In.ColorFormats[I]));
+			Out.ColorFormats.push_back(static_cast<std::uint32_t>(In.Targets.ColorFormats[I]));
 			Out.ColorBlendModes.push_back(static_cast<std::uint32_t>(In.ColorBlendModes[I]));
 		}
 		Out.bUsePerAttachmentBlend     = In.bUsePerAttachmentBlend;
-		Out.DepthFormat                = static_cast<std::uint32_t>(In.DepthFormat);
+		Out.DepthFormat                = static_cast<std::uint32_t>(In.Targets.DepthFormat);
 		Out.bOverrideDepth             = In.bOverrideDepth;
 		Out.bDepthTest                 = In.bDepthTest;
 		Out.bDepthWrite                = In.bDepthWrite;
@@ -140,32 +129,42 @@ struct FMaterialPsoTargetDesc
 		Out.bDepthBias                 = In.bDepthBias;
 		Out.DepthBiasConstant          = In.DepthBiasConstant;
 		Out.DepthBiasSlope             = In.DepthBiasSlope;
-		Out.SampleCount                = static_cast<std::uint32_t>(In.SampleCount);
-		Out.PushConstantBytes          = In.PushConstantBytes;
-		Out.UniformBindingCount        = In.UniformBindingCount;
-		Out.SampledTextureBindingCount = In.SampledTextureBindingCount;
-		Out.StorageBufferBindingCount  = In.StorageBufferBindingCount;
-		Out.StorageImageBindingCount   = In.StorageImageBindingCount;
+		Out.SampleCount                = static_cast<std::uint32_t>(In.Targets.SampleCount);
 		return Out;
 	}
 
 	[[nodiscard]] FMaterialPipelineTargetDesc ToTargetDesc() const noexcept
 	{
 		FMaterialPipelineTargetDesc Out{};
-		Out.ColorFormat = static_cast<ERHIFormat>(ColorFormat);
-		const std::uint32_t Count = (ColorFormats.size() <= KMaxRHIColorAttachments)
-			? static_cast<std::uint32_t>(ColorFormats.size())
-			: KMaxRHIColorAttachments;
-		Out.ColorAttachmentCount = Count;
-		for (std::uint32_t I = 0; I < Count; ++I)
+		// The archive stores 32-bit values. Validate before conversion so an
+		// invalid enum cannot wrap to a valid PSO key (e.g. 256 to Opaque).
+		constexpr auto MaxBlend = static_cast<std::uint32_t>(ERHIBlendModeType::PremultipliedAlpha);
+		const auto ValidStencil = [](const FMaterialPsoStencilDesc& Face)
 		{
-			Out.ColorFormats[I] = static_cast<ERHIFormat>(ColorFormats[I]);
+			constexpr auto MaxOp = static_cast<std::uint32_t>(ERHIStencilOp::DecrementAndWrap);
+			return Face.FailOp <= MaxOp && Face.PassOp <= MaxOp && Face.DepthFailOp <= MaxOp
+				&& Face.CompareOp <= static_cast<std::uint32_t>(ERHICompareOp::Never);
+		};
+		if (ColorFormats.size() > KMaxRHIColorAttachments || DepthFormat > UINT8_MAX || SampleCount > UINT8_MAX
+			|| DepthCompareOp > static_cast<std::uint32_t>(ERHICompareOp::Never)
+			|| Topology > static_cast<std::uint32_t>(ERHIPrimitiveTopology::PointList)
+			|| PolygonMode > static_cast<std::uint32_t>(ERHIPolygonMode::Wireframe)
+			|| CullMode > static_cast<std::uint32_t>(ERHICullMode::Front)
+			|| FrontFace > static_cast<std::uint32_t>(ERHIFrontFace::Clockwise)
+			|| BlendMode > MaxBlend || !ValidStencil(StencilFront) || !ValidStencil(StencilBack))
+			return {};
+		Out.Targets.ColorAttachmentCount = static_cast<std::uint32_t>(ColorFormats.size());
+		for (std::uint32_t I = 0; I < Out.Targets.ColorAttachmentCount; ++I)
+		{
+			if (ColorFormats[I] > UINT8_MAX || (I < ColorBlendModes.size() && ColorBlendModes[I] > MaxBlend))
+				return {};
+			Out.Targets.ColorFormats[I] = static_cast<ERHIFormat>(ColorFormats[I]);
 			Out.ColorBlendModes[I] = (I < ColorBlendModes.size())
 				? static_cast<ERHIBlendModeType>(ColorBlendModes[I])
 				: ERHIBlendModeType::Opaque;
 		}
 		Out.bUsePerAttachmentBlend     = bUsePerAttachmentBlend;
-		Out.DepthFormat                = static_cast<ERHIFormat>(DepthFormat);
+		Out.Targets.DepthFormat        = static_cast<ERHIFormat>(DepthFormat);
 		Out.bOverrideDepth             = bOverrideDepth;
 		Out.bDepthTest                 = bDepthTest;
 		Out.bDepthWrite                = bDepthWrite;
@@ -184,12 +183,7 @@ struct FMaterialPsoTargetDesc
 		Out.bDepthBias                 = bDepthBias;
 		Out.DepthBiasConstant          = DepthBiasConstant;
 		Out.DepthBiasSlope             = DepthBiasSlope;
-		Out.SampleCount                = static_cast<ERHISampleCount>(SampleCount);
-		Out.PushConstantBytes          = PushConstantBytes;
-		Out.UniformBindingCount        = UniformBindingCount;
-		Out.SampledTextureBindingCount = SampledTextureBindingCount;
-		Out.StorageBufferBindingCount  = StorageBufferBindingCount;
-		Out.StorageImageBindingCount   = StorageImageBindingCount;
+		Out.Targets.SampleCount        = static_cast<ERHISampleCount>(SampleCount);
 		return Out;
 	}
 };
@@ -211,9 +205,10 @@ struct FMaterialPsoRecipe
 	[[nodiscard]] FMaterialHash128 ComputeRecipeId() const noexcept
 	{
 		FMaterialHasher H;
-		H.AppendText("MahoMaterialPsoRecipeV1");
+		H.AppendText("MahoMaterialPsoRecipeV3");
 		H.AppendU64(MaterialGuid.High);
 		H.AppendU64(MaterialGuid.Low);
+		if (!MaterialGuid.IsValid()) H.AppendText(MaterialName);
 		H.AppendHash(MaterialIrHash);
 		H.AppendText(VertexFactoryName);
 		H.AppendText(PassName);
@@ -226,7 +221,6 @@ struct FMaterialPsoRecipe
 		H.AppendBool(bCompute);
 		if (!bCompute)
 		{
-			H.AppendU32(TargetDesc.ColorFormat);
 			H.AppendU32(static_cast<std::uint32_t>(TargetDesc.ColorFormats.size()));
 			for (const std::uint32_t Fmt : TargetDesc.ColorFormats)
 			{
@@ -254,7 +248,6 @@ struct FMaterialPsoRecipe
 					H.AppendU32(S.CompareOp);
 					H.AppendU32(S.CompareMask);
 					H.AppendU32(S.WriteMask);
-					H.AppendU32(S.Reference);
 				};
 				MixStencil(TargetDesc.StencilFront);
 				MixStencil(TargetDesc.StencilBack);
@@ -271,11 +264,6 @@ struct FMaterialPsoRecipe
 			H.AppendFloat(TargetDesc.DepthBiasConstant);
 			H.AppendFloat(TargetDesc.DepthBiasSlope);
 			H.AppendU32(TargetDesc.SampleCount);
-			H.AppendU32(TargetDesc.PushConstantBytes);
-			H.AppendU32(TargetDesc.UniformBindingCount);
-			H.AppendU32(TargetDesc.SampledTextureBindingCount);
-			H.AppendU32(TargetDesc.StorageBufferBindingCount);
-			H.AppendU32(TargetDesc.StorageImageBindingCount);
 		}
 		return H.Finalize128();
 	}

@@ -20,7 +20,7 @@ namespace Maho
 // ── Version & ABI constants ─────────────────────────────────────────────────────────────────
 
 inline constexpr std::uint32_t KMaterialAssetVersion         = 1u;
-inline constexpr std::uint32_t KMaterialCompilerVersion      = 3u; ///< bumped on emitter/ABI change
+inline constexpr std::uint32_t KMaterialCompilerVersion      = 5u; ///< bumped on emitter/ABI change
 inline constexpr std::uint32_t KMaterialCoordinateConvention = 1u; ///< RH, +Y up, -Z forward, Reverse-Z, col-major
 inline constexpr std::uint32_t KMaterialLayoutMagic          = 0x4D415448u; ///< "MATH"
 inline constexpr std::uint32_t KMaterialInvalidSlot          = 0xFFFFFFFFu;
@@ -169,7 +169,7 @@ enum class EMaterialParamSpaceType : std::uint8_t
 
 enum class EMaterialTextureSourceType : std::uint8_t
 {
-	Bindless2D = 0, ///< Set 1 bindless table slot (HighEnd) or Set 0 sampled slot (Desktop/Mobile)
+	Bindless2D = 0, ///< Bindless table index or logical sampled texture slot
 	VirtualSVT = 1,
 	VirtualRVT = 2,
 	Cube       = 3,
@@ -289,14 +289,12 @@ enum class EMaterialCodecFormat : std::uint8_t
 ///        topology, wireframe, and depth clamp.
 struct FMaterialPipelineTargetDesc
 {
-	/// @brief Legacy single-target color format. Ignored when `ColorAttachmentCount > 0`.
-	ERHIFormat                                             ColorFormat            = ERHIFormat::R8G8B8A8_UNorm;
-	std::array<ERHIFormat, KMaxRHIColorAttachments>        ColorFormats{};
-	std::uint32_t                                          ColorAttachmentCount   = 0;
+	/// Use the layout supplied by RDG during raster pass setup. Offline cooks
+	/// and prewarm requests without a graph supply the same layout explicitly.
+	FRHIRenderTargetLayout                                 Targets{};
 	std::array<ERHIBlendModeType, KMaxRHIColorAttachments> ColorBlendModes{};
 	bool                                                   bUsePerAttachmentBlend = false;
 
-	ERHIFormat            DepthFormat       = ERHIFormat::Unknown;
 	bool                  bOverrideDepth    = false;
 	bool                  bDepthTest        = false;
 	bool                  bDepthWrite       = false;
@@ -318,15 +316,6 @@ struct FMaterialPipelineTargetDesc
 	bool                  bDepthBias        = false;
 	float                 DepthBiasConstant = 0.0f;
 	float                 DepthBiasSlope    = 0.0f;
-	ERHISampleCount       SampleCount       = ERHISampleCount::Count1;
-
-	/// @brief Push-constant bytes for this pass (`0` = use template default).
-	std::uint32_t         PushConstantBytes          = 0;
-	/// @brief Extra Set 0 bindings beyond what the pass template declares (`0` = template default).
-	std::uint32_t         UniformBindingCount        = 0;
-	std::uint32_t         SampledTextureBindingCount = 0;
-	std::uint32_t         StorageBufferBindingCount  = 0;
-	std::uint32_t         StorageImageBindingCount   = 0;
 };
 
 struct FMaterialServiceConfig
@@ -337,22 +326,20 @@ struct FMaterialServiceConfig
 	std::uint32_t InitialMaxParamVec4   = 1024u;
 	/// @brief Initial texture-reference pool capacity in the SSBO (grows dynamically if needed).
 	std::uint32_t InitialMaxTextureRefs = 512u;
-	/// @brief Frame ring depth (`0` = query `IRHI::GetFramesInFlight()`, or `1` in CPU-only mode).
-	std::size_t   FramesInFlight        = 0u;
 	/// @brief Virtual directory for disk SPIR-V DDC (degrades to memory-only if VFS has no writable mount).
 	std::string   DdcVirtualDirectory   = "/Saved/MaterialDDC";
 	/// @brief Max SPIR-V compile jobs started/advanced per `PumpAsyncCompilations` call (`0` = unlimited).
 	std::uint32_t MaxCompilesPerPump    = 8u;
 	/// @brief Max PSO creation jobs dispatched per `PumpAsyncCompilations` call during prewarm/async PSO (`0` = unlimited).
 	std::uint32_t MaxPsoCreatesPerPump  = 8u;
-	/// @brief When true and `IAsyncRuntime` is installed, SPIR-V jobs run asynchronously on worker threads.
+	/// @brief Requires a Runtime/Async server for SPIR-V jobs. Initialization fails if unavailable.
 	bool          bEnableAsyncCompile   = true;
-	/// @brief When true and `IAsyncRuntime` is installed, uncached graphics/compute PSOs requested at
-	///        runtime are created asynchronously on worker threads while serving the fallback / previous PSO.
+	/// @brief Requires a separate Runtime/Async server. Uncached graphics/compute PSOs requested at
+	///        runtime are created asynchronously. Substitution requires an explicit AllowFallback request.
 	///        Default `false` keeps immediate synchronous PSO creation for callers that expect a ready PSO
 	///        immediately after `IsPermutationReady() == true`.
 	bool          bEnableAsyncPsoCreate = false;
-	/// @brief When true, every graphics/compute PSO requested through `GetOrFallback*Pipeline` is
+	/// @brief When true, every graphics/compute PSO requested through `Get*Pipeline` is
 	///        automatically recorded into the in-memory PSO recipe log for export (`ExportRecordedPsoCollection`).
 	bool          bRecordPsoRecipes     = false;
 	/// @brief Whether to register built-in minimal presets (`Unlit` shading model).
@@ -377,8 +364,8 @@ struct FMaterialServiceStats
 	std::uint32_t GraphicsPipelineCount   = 0;
 	std::uint32_t ComputePipelineCount    = 0;
 	std::uint32_t PendingCompiles         = 0;
-	std::uint32_t PendingPsoCreates       = 0; ///< In-flight async `VkPipeline` creations
-	std::uint32_t AsyncPsoBuilds          = 0; ///< Completed async `VkPipeline` creations
+	std::uint32_t PendingPsoCreates       = 0; ///< In-flight async pipeline creations
+	std::uint32_t AsyncPsoBuilds          = 0; ///< Completed async pipeline creations
 	std::uint32_t RecordedPsoRecipeCount  = 0; ///< Unique deduplicated PSO recipes recorded so far
 	std::uint32_t SsboResizeCount         = 0;
 };

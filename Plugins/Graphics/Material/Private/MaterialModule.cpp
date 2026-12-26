@@ -3,20 +3,18 @@
 /// @file
 /// @brief `MahoMaterial` plugin entry & `IMaterialService` default implementation.
 ///
-/// Key runtime guarantees:
-///   - Works identically with or without `IRHI`, `IShaderCompiler`, `IVirtualFileSystem`,
-///     `IReflectRegistry`, `IArchiveService`, or `IAsyncRuntime`.
-///   - Async SPIR-V compilation runs through a module-owned `FThreadedServer("MaterialCompile")`
-///     managed by `Runtime/Async` so `RequestStop` / `PollStop` drain cleanly without leaking tasks.
-///   - Hot-reload (`UpdateMaterial`) keeps the previous ready `JobIndex` serving valid PSOs until
-///     the newly compiled permutation reaches `Ready` and swaps cleanly at a frame boundary, retiring
-///     the old pipelines through `FRHIDeferredDestroyQueue`.
+/// Template access and version changes are serialized. Runtime/Async owns the source compiler
+/// and PSO server. Each receives only owned inputs and publishes to a preallocated result node.
+/// A hot reload pins the previous exact PSO per instance and target until its replacement is
+/// requested. Last-owner releases are deferred through the device's frame epoch.
 
+#include <Core/Diagnostics/Fatal.h>
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
 #include <Material/IMaterial.h>
 #include <RHI/IRHI.h>
 #include <RHI/RHIDeferredDestroy.h>
+#include <Reflect/IReflect.h>
 #include <Runtime/Async/Async.h>
 #include <ShaderCompiler/IShaderCompiler.h>
 
@@ -34,12 +32,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <list>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -64,12 +67,8 @@ inline constexpr std::size_t KInvalidJobIndex = std::numeric_limits<std::size_t>
 	return ".glsl";
 }
 
-[[nodiscard]] std::uint64_t HashTargetAndMasterSubKey(
-	const FMaterialAsset& Master,
-	const FMaterialPipelineTargetDesc& Target,
-	const FMaterialPassBindingLayout& Bindings,
-	const FVertexInputLayout& VertexLayout,
-	bool bBindless) noexcept
+// Called only after pass customization so the cache matches the final RHI state.
+[[nodiscard]] std::uint64_t GraphicsSubKey(const FRHIGraphicsPipelineDesc& Desc) noexcept
 {
 	std::uint64_t Hash = 14695981039346656037ull;
 	const auto    Mix  = [&Hash](std::uint64_t V) noexcept
@@ -89,64 +88,50 @@ inline constexpr std::size_t KInvalidJobIndex = std::numeric_limits<std::size_t>
 		Mix(static_cast<std::uint64_t>(S.CompareOp));
 		Mix(S.CompareMask);
 		Mix(S.WriteMask);
-		Mix(S.Reference);
 	};
 
-	Mix(static_cast<std::uint64_t>(Target.ColorFormat));
-	Mix(Target.ColorAttachmentCount);
-	for (std::uint32_t I = 0; I < Target.ColorAttachmentCount && I < KMaxRHIColorAttachments; ++I)
+	const FRHIRenderTargetLayout& Targets = Desc.Targets;
+	Mix(Targets.ColorAttachmentCount);
+	for (std::uint32_t I = 0; I < Targets.ColorAttachmentCount; ++I)
 	{
-		Mix(static_cast<std::uint64_t>(Target.ColorFormats[I]));
-		Mix(static_cast<std::uint64_t>(Target.ColorBlendModes[I]));
+		Mix(static_cast<std::uint64_t>(Targets.ColorFormats[I]));
+		Mix(static_cast<std::uint64_t>(Desc.ColorBlendModes[I]));
 	}
-	Mix(Target.bUsePerAttachmentBlend ? 1u : 0u);
-	Mix(static_cast<std::uint64_t>(Target.DepthFormat));
-	Mix(Target.bOverrideDepth ? 1u : 0u);
-	Mix((Target.bOverrideDepth ? Target.bDepthTest : Master.bDepthTest) ? 1u : 0u);
-	Mix((Target.bOverrideDepth ? Target.bDepthWrite : (Master.bDepthWrite && !Master.IsTranslucent())) ? 1u : 0u);
-	Mix(static_cast<std::uint64_t>(Target.DepthCompareOp));
-	Mix(Target.bStencilTest ? 1u : 0u);
-	if (Target.bStencilTest)
+	Mix(static_cast<std::uint64_t>(Targets.DepthFormat));
+	Mix(static_cast<std::uint64_t>(Targets.SampleCount));
+	Mix(Desc.bDepthTest);
+	Mix(Desc.bDepthWrite);
+	Mix(static_cast<std::uint64_t>(Desc.DepthCompareOp));
+	Mix(Desc.bStencilTest ? 1u : 0u);
+	if (Desc.bStencilTest)
 	{
-		MixStencil(Target.StencilFront);
-		MixStencil(Target.StencilBack);
+		MixStencil(Desc.StencilFront);
+		MixStencil(Desc.StencilBack);
 	}
-	const ERHICullMode EffectiveCull = Target.bOverrideCull
-		? Target.CullMode
-		: (Master.bTwoSided ? ERHICullMode::None : static_cast<ERHICullMode>(Master.CullMode));
-	const ERHIBlendModeType EffectiveBlend = Target.bOverrideBlend
-		? Target.BlendMode
-		: ToRHIBlendMode(Master.BlendMode);
-	Mix(static_cast<std::uint64_t>(EffectiveCull));
-	Mix(static_cast<std::uint64_t>(Target.FrontFace));
-	Mix(static_cast<std::uint64_t>(EffectiveBlend));
-	Mix(static_cast<std::uint64_t>(Target.Topology));
-	Mix(static_cast<std::uint64_t>(Target.PolygonMode));
-	Mix(Target.bDepthClamp ? 1u : 0u);
-	Mix(Target.bDepthBias ? 1u : 0u);
-	MixFloat(Target.DepthBiasConstant);
-	MixFloat(Target.DepthBiasSlope);
-	Mix(static_cast<std::uint64_t>(Target.SampleCount));
+	Mix(static_cast<std::uint64_t>(Desc.CullMode));
+	Mix(static_cast<std::uint64_t>(Desc.FrontFace));
+	Mix(static_cast<std::uint64_t>(Desc.Topology));
+	Mix(static_cast<std::uint64_t>(Desc.PolygonMode));
+	Mix(Desc.bDepthClamp ? 1u : 0u);
+	Mix(Desc.bDepthBias ? 1u : 0u);
+	MixFloat(Desc.DepthBiasConstant);
+	MixFloat(Desc.DepthBiasSlope);
 
-	const std::uint32_t PushBytes = Target.PushConstantBytes != 0 ? Target.PushConstantBytes : Bindings.PushConstantBytes;
-	const std::uint32_t UboCount  = Target.UniformBindingCount != 0 ? Target.UniformBindingCount : Bindings.UniformBindingCount;
-	const std::uint32_t TexCount  = Target.SampledTextureBindingCount != 0 ? Target.SampledTextureBindingCount : Bindings.SampledTextureBindingCount;
-	const std::uint32_t SsboCount = Target.StorageBufferBindingCount != 0 ? Target.StorageBufferBindingCount : Bindings.StorageBufferBindingCount;
-	const std::uint32_t ImgCount  = Target.StorageImageBindingCount != 0 ? Target.StorageImageBindingCount : Bindings.StorageImageBindingCount;
-	Mix(PushBytes);
-	Mix(UboCount);
-	Mix(TexCount);
-	Mix(SsboCount);
-	Mix(ImgCount);
-	Mix(bBindless ? 1u : 0u);
-
-	for (const FRHIVertexBinding& B : VertexLayout.Bindings)
+	Mix(Desc.Layout.PushConstantBytes);
+	Mix(Desc.Layout.UniformBindingCount);
+	Mix(Desc.Layout.SampledTextureBindingCount);
+	Mix(Desc.Layout.StorageBufferBindingCount);
+	Mix(Desc.Layout.StorageImageBindingCount);
+	Mix(Desc.Layout.bUseBindless);
+	Mix(Desc.VertexBindings.size());
+	for (const FRHIVertexBinding& B : Desc.VertexBindings)
 	{
 		Mix(B.Binding);
 		Mix(B.Stride);
 		Mix(B.bPerInstance ? 1u : 0u);
 	}
-	for (const FRHIVertexAttribute& A : VertexLayout.Attributes)
+	Mix(Desc.VertexAttributes.size());
+	for (const FRHIVertexAttribute& A : Desc.VertexAttributes)
 	{
 		Mix(A.Location);
 		Mix(A.Binding);
@@ -158,6 +143,7 @@ inline constexpr std::size_t KInvalidJobIndex = std::numeric_limits<std::size_t>
 
 struct FAsyncCompileResult
 {
+	std::atomic<bool> bComplete{ false };
 	std::size_t                JobIndex = KInvalidJobIndex;
 	std::uint64_t              SessionGeneration = 0;
 	bool                       bSuccess = false;
@@ -202,7 +188,6 @@ struct FAsyncPsoBuildRequest
 	std::uint64_t              SubKey            = 0;
 	std::uint64_t              SessionGeneration = 0;
 	bool                       bCompute          = false;
-	bool                       bFromPrewarm      = false;
 
 	// Owned copies so async worker never touches MaterialModule state.
 	std::vector<std::uint32_t>       VertexSpirv;
@@ -218,11 +203,11 @@ struct FAsyncPsoBuildRequest
 
 struct FAsyncPsoBuildResult
 {
+	std::atomic<bool> bComplete{ false };
 	std::size_t               JobIndex          = KInvalidJobIndex;
 	std::uint64_t             SubKey            = 0;
 	std::uint64_t             SessionGeneration = 0;
 	bool                      bCompute          = false;
-	bool                      bFromPrewarm      = false;
 	FRHIPipelineHandle        GraphicsHandle{};
 	FRHIComputePipelineHandle ComputeHandle{};
 };
@@ -247,15 +232,14 @@ struct FPrewarmEntry
 	EPrewarmEntryState          State      = EPrewarmEntryState::WaitingForShader;
 };
 
-[[nodiscard]] std::uint64_t ComputeComputeSubKey(const FMaterialPassBindingLayout& Bindings,
-	bool bBindless) noexcept
+[[nodiscard]] std::uint64_t ComputeSubKey(const FShaderLayout& Layout) noexcept
 {
-	return (static_cast<std::uint64_t>(Bindings.PushConstantBytes) << 32u)
-		| (static_cast<std::uint64_t>(Bindings.UniformBindingCount) << 24u)
-		| (static_cast<std::uint64_t>(Bindings.SampledTextureBindingCount) << 16u)
-		| (static_cast<std::uint64_t>(Bindings.StorageBufferBindingCount) << 8u)
-		| (static_cast<std::uint64_t>(Bindings.StorageImageBindingCount))
-		| (bBindless ? (1ull << 63u) : 0ull);
+	return (static_cast<std::uint64_t>(Layout.PushConstantBytes) << 32u)
+		| (static_cast<std::uint64_t>(Layout.UniformBindingCount) << 24u)
+		| (static_cast<std::uint64_t>(Layout.SampledTextureBindingCount) << 16u)
+		| (static_cast<std::uint64_t>(Layout.StorageBufferBindingCount) << 8u)
+		| (static_cast<std::uint64_t>(Layout.StorageImageBindingCount))
+		| (Layout.bUseBindless ? (1ull << 63u) : 0ull);
 }
 
 struct FMaterialRecord
@@ -270,8 +254,9 @@ struct FMaterialRecord
 
 	/// @brief Active job index per `(VFName + '\0' + PassName)`.
 	std::unordered_map<std::string, std::size_t> ActiveJobs;
-	/// @brief Hot-reload fallback job (previous good compiled job) kept until `ActiveJobs[key]` is Ready.
-	std::unordered_map<std::string, std::size_t> PreviousReadyJobs;
+	FMaterialHash128 DefaultSwitchHash{};
+	std::unordered_set<std::size_t> PrewarmedJobs;
+	std::unordered_set<std::uint32_t> InstanceSlots;
 };
 
 struct FInstanceRecord
@@ -293,6 +278,9 @@ struct FInstanceRecord
 	FMaterialHash128                          StaticSwitchHash{};
 	/// @brief Optional per-instance jobs when `StaticSwitchHash` differs from Master's defaults.
 	std::unordered_map<std::string, std::size_t> OverrideJobs;
+	// Keep the last *returned* exact pipeline per (VF, pass, target), across multiple reloads.
+	std::vector<FPsoBuildKey> LastGood;
+	std::unordered_set<std::uint32_t> Children;
 };
 
 [[nodiscard]] std::string MakePermKey(std::string_view VfName, std::string_view PassName)
@@ -315,64 +303,91 @@ public:
 		Services = &InContext.Services;
 		bStopping.store(false, std::memory_order_release);
 
-		// Optional reflection registration (no-op if Reflect plugin is not loaded).
-		(void)Codec.RegisterReflectionTypes(*Services);
-
-		// Do NOT hold a permanent `IAsyncRuntime` lease during Startup/Run — acquire/check it
-		// only while submitting or stopping, and release in `RequestStop` so module teardown
-		// never blocks the engine's HostServices lease counter.
-		if (!Services->Register<IMaterialService>(this))
+		auto Reflect = GetReflectRegistry(*Services);
+		Modules = &InContext.Modules;
+		ModuleThread = std::this_thread::get_id();
+		bReflectDiscovered = static_cast<bool>(Reflect);
+		try
 		{
-			Codec.UnregisterReflectionTypes(*Services);
-			Services = nullptr;
-			return false;
+			if (Reflect && !Modules->IsInstalled("Reflect")) HostReflect = std::move(Reflect);
+			auto& Original = HostReflect ? HostReflect : Reflect;
+			if ((!Original || Codec.RegisterReflectionTypes(*Original))
+				&& Services->Register<IMaterialService>(this))
+				return true;
 		}
-		return true;
+		catch (...) {} // Service publication can throw after the last descriptor.
+
+		// Failed instances receive no Shutdown. Revoke synchronously while the
+		// original registry is leased, before entering the nonblocking stop path.
+		auto& Original = HostReflect ? HostReflect : Reflect;
+		bReflectionRollbackFailed = Original && !Codec.UnregisterReflectionTypes(*Original);
+		return false;
 	}
 
 	void RequestStop(FModuleContext&) noexcept override
 	{
+		// Never wait for template callbacks, RHI work or an in-flight compiler here.
 		bStopping.store(true, std::memory_order_release);
-		if (const std::unique_lock Lock(Mutex, std::try_to_lock); Lock.owns_lock())
-		{
-			ShutdownLocked();
-		}
 	}
 
 	EModuleStopStatus PollStop(FModuleContext&) noexcept override
 	{
-		if (bCompileServerStarted && !CompileServer.IsIdle())
-		{
+		if (bReflectionRollbackFailed) return EModuleStopStatus::Failed;
+
+		// Pump and all template calls are serialized by Mutex. Once the gate is
+		// closed no new worker can be posted, including from an existing lease.
+		const std::unique_lock Lock(Mutex, std::try_to_lock);
+		if (!Lock || !CompileServer.IsIdle() || !PsoServer.IsIdle())
 			return EModuleStopStatus::Pending;
-		}
+
+		// Only value results remain. The manager fences existing leases before
+		// invoking Shutdown, where synchronous GPU cleanup is safe.
+		return EModuleStopStatus::Ready;
+	}
+
+	void Shutdown(FModuleContext& InContext) noexcept override
+	{
+		bStopping.store(true, std::memory_order_release);
+		try
 		{
 			const std::lock_guard Lock(Mutex);
 			ShutdownLocked();
 		}
-		return EModuleStopStatus::Ready;
-	}
-
-	void Shutdown(FModuleContext& InContext) override
-	{
-		bStopping.store(true, std::memory_order_release);
-		Shutdown();
-		InContext.Services.Unregister<IMaterialService>();
-		Codec.UnregisterReflectionTypes(InContext.Services);
-		if (bCompileServerStarted)
+		catch (...)
 		{
-			CompileServer.Shutdown();
-			bCompileServerStarted = false;
+			if (CompileServer.IsRunning() || PsoServer.IsRunning())
+				ReportFatal("Cannot unload Material with a live server thread");
+			// Server closures have drained and both threads have joined. CPU
+			// containers are instance-owned and will be destroyed by Core. Leave
+			// remaining GPU handles to device teardown and still revoke callbacks.
+			ReportError("Material synchronous resource cleanup failed");
 		}
+		// Old Material leases can still be serializing during PollStop. Only
+		// here have they drained, and it is safe to take Reflect's write lock.
+		bool bRevoked = false;
+		try
+		{
+			auto Reflect = HostReflect ? std::move(HostReflect)
+				: GetReflectRegistry(InContext.Services);
+			// An optional Reflect installed later can already have been torn
+			// down, in which case its registry and all entries are gone.
+			if (Reflect)
+			{
+				bRevoked = Codec.UnregisterReflectionTypes(*Reflect);
+				if (!bRevoked) // Retry transient failures, only for unresolved entries.
+					bRevoked = Codec.UnregisterReflectionTypes(*Reflect);
+			}
+			else bRevoked = !InContext.Modules.IsInstalled("Reflect");
+		}
+		catch (...) {}
+		if (!bRevoked)
+		{
+			if (Codec.HasRegisteredArrayOps())
+				ReportFatal("Cannot unload Material while Reflect may retain its array accessors");
+			ReportError("Could not remove Material reflection metadata");
+		}
+		// Core clears our service registration immediately after Shutdown.
 		Services = nullptr;
-	}
-
-	~FMaterialModule() override
-	{
-		if (bCompileServerStarted)
-		{
-			CompileServer.Shutdown();
-			bCompileServerStarted = false;
-		}
 	}
 
 	// ── IMaterialService: 1. Lifecycle ─────────────────────────────────────────────────────
@@ -389,10 +404,19 @@ public:
 			ShutdownLocked();
 		}
 
-		// Re-attempt reflection registration in case Reflect started after Material in the install batch.
-		if (Services != nullptr)
+		// Resolve a late optional provider only on the module driver. Never pin
+		// an optional plugin during reverse teardown. A host-owned registry may
+		// revoke its public service key early, so keep that original lease.
+		if (auto Reflect = GetReflectRegistry(*Services))
 		{
-			(void)Codec.RegisterReflectionTypes(*Services);
+			if (!bReflectDiscovered)
+			{
+				if (std::this_thread::get_id() != ModuleThread) return false;
+				if (!Modules->IsInstalled("Reflect")) HostReflect = std::move(Reflect);
+				bReflectDiscovered = true;
+			}
+			if (HostReflect && Reflect && &*HostReflect != &*Reflect) return false;
+			if (!Codec.RegisterReflectionTypes(HostReflect ? *HostReflect : *Reflect)) return false;
 		}
 
 		Config = InConfig;
@@ -402,6 +426,11 @@ public:
 		// optional dependency, so reverse-order module teardown can never deadlock).
 		auto  InitRhi = AcquireLiveRhi();
 		IRHI* RhiPtr  = InitRhi ? &*InitRhi : nullptr;
+		if (RhiPtr && RhiPtr->GetCapabilities().ShaderFormat != ERHIShaderFormat::SpirV)
+		{
+			LogError("The GLSL material compiler requires an RHI accepting SPIR-V");
+			return false;
+		}
 		bGpuReady            = (RhiPtr != nullptr);
 		bBindless            = bGpuReady && RhiPtr->GetCapabilities().bBindless;
 		ShaderCapabilityMask = 0u;
@@ -413,37 +442,51 @@ public:
 			if (Caps.bShaderBufferInt64Atomics)  ShaderCapabilityMask |= (1u << 2);
 			if (Caps.bShaderImageInt64Atomics)   ShaderCapabilityMask |= (1u << 3);
 		}
-		EnvHash              = ComputeEnvironmentHash(ShaderCapabilityMask);
+		auto Compiler = Services->Acquire<IShaderCompiler>();
+		CompilerIdentity = Compiler ? std::string(Compiler->GetCacheIdentity()) : std::string{};
+		EnvHash = ComputeEnvironmentHash(ShaderCapabilityMask, CompilerIdentity);
 
-		const std::size_t Frames = (Config.FramesInFlight > 0u)
-			? Config.FramesInFlight
-			: (bGpuReady ? RhiPtr->GetFramesInFlight() : 1u);
+		const std::size_t Frames = bGpuReady ? RhiPtr->GetFramesInFlight() : 1u;
 
-		if (!ParamBuffer.Initialize(RhiPtr, Frames,
-				Config.InitialMaxInstances, Config.InitialMaxParamVec4,
-				Config.InitialMaxTextureRefs, bGpuReady))
+		auto Rollback = [&]
 		{
-			bGpuReady = false;
+			// Nothing has been published to a caller or scheduled to run yet.
+			PsoServer.Shutdown();
+			CompileServer.Shutdown();
+			ParamBuffer.Shutdown(RhiPtr);
+			Ddc.Reset();
+			DeferredDestroy.reset();
+			ShadingModels.clear();
+			bGpuReady = bBindless = false;
+			bRecordPsoRecipes = bEnableAsyncPso = false;
 			return false;
-		}
-
-		DeferredDestroy.SetDelayFrames(static_cast<std::uint64_t>(Frames) + 1ull);
-		Ddc.Initialize(Services, Config.DdcVirtualDirectory);
-
-		// Spin up module-owned compile server via Runtime/Async if requested and available.
-		if ((Config.bEnableAsyncCompile || Config.bEnableAsyncPsoCreate) && !bCompileServerStarted)
+		};
+		try
 		{
-			bCompileServerStarted = CompileServer.Initialize();
+			// Explicit async requests must never silently turn into work on the driver.
+			if ((Config.bEnableAsyncCompile && !StartServer(CompileServer))
+				|| (Config.bEnableAsyncPsoCreate && !StartServer(PsoServer))) return Rollback();
+			if (!ParamBuffer.Initialize(RhiPtr, Frames,
+					Config.InitialMaxInstances, Config.InitialMaxParamVec4,
+					Config.InitialMaxTextureRefs, bGpuReady)) return Rollback();
+
+			DeferredDestroy.emplace(static_cast<std::uint64_t>(Frames) + 1ull);
+			Ddc.Initialize(Services, Config.DdcVirtualDirectory);
+
+			bRecordPsoRecipes   = Config.bRecordPsoRecipes;
+			bEnableAsyncPso     = Config.bEnableAsyncPsoCreate;
+			AsyncPsoBuildsCount = 0;
+
+			if (Config.bRegisterDefaultPresets)
+			{
+				ShadingModels[std::string(BuiltInUnlit.GetName())] = &BuiltInUnlit;
+			}
 		}
-
-		bRecordPsoRecipes   = Config.bRecordPsoRecipes;
-		bEnableAsyncPso     = Config.bEnableAsyncPsoCreate;
-		AsyncPsoBuildsCount = 0;
-
-		if (Config.bRegisterDefaultPresets)
+		catch (...)
 		{
-			ShadingModels[std::string(BuiltInUnlit.GetName())] = &BuiltInUnlit;
+			return Rollback();
 		}
+		if (bStopping) return Rollback();
 
 		bInitialized = true;
 		return true;
@@ -451,25 +494,21 @@ public:
 
 	void Shutdown() override
 	{
-		// Drain async compile server outside mutex to avoid deadlocks with completions.
-		if (bCompileServerStarted)
-		{
-			CompileServer.Flush();
-		}
 		const std::lock_guard Lock(Mutex);
+		if (bStopping) return;
 		ShutdownLocked();
 	}
 
 	bool IsInitialized() const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
-		return bInitialized;
+		return !bStopping && bInitialized;
 	}
 
 	bool IsGpuReady() const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
-		if (!bInitialized || !bGpuReady) return false;
+		if (bStopping || !bInitialized || !bGpuReady) return false;
 		return static_cast<bool>(AcquireLiveRhi());
 	}
 
@@ -477,32 +516,23 @@ public:
 
 	bool RegisterVertexFactory(const IMaterialVertexFactory* Factory) override
 	{
-		if (Factory == nullptr || Factory->GetName().empty())
-		{
-			return false;
-		}
 		const std::lock_guard Lock(Mutex);
-		const std::string     Name(Factory->GetName());
-		if (VertexFactories.contains(Name))
-		{
-			return false;
-		}
-		VertexFactories.emplace(Name, Factory);
-		EnqueueMissingPermutationsLocked();
-		return true;
+		return RegisterTemplateLocked(VertexFactories, Factory);
 	}
 
 	bool UnregisterVertexFactory(std::string_view Name) override
 	{
 		const std::lock_guard Lock(Mutex);
-		return VertexFactories.erase(std::string(Name)) > 0u;
+		return UnregisterTemplateLocked(VertexFactories, Name);
 	}
 
 	const IMaterialVertexFactory* FindVertexFactory(std::string_view Name) const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
-		const auto            It = VertexFactories.find(std::string(Name));
-		return (It != VertexFactories.end()) ? It->second : nullptr;
+		if (bStopping) return nullptr;
+		for (const auto& [RegisteredName, Value] : VertexFactories)
+			if (RegisteredName == Name) return Value;
+		return nullptr;
 	}
 
 	const IMaterialVertexFactory* FindVertexFactoryByRdgType(const void* RdgTypeId) const noexcept override
@@ -512,6 +542,7 @@ public:
 			return nullptr;
 		}
 		const std::lock_guard Lock(Mutex);
+		if (bStopping) return nullptr;
 		for (const auto& Pair : VertexFactories)
 		{
 			if (Pair.second->GetRdgTypeId() == RdgTypeId)
@@ -524,62 +555,44 @@ public:
 
 	bool RegisterShadingModel(const IMaterialShadingModel* Model) override
 	{
-		if (Model == nullptr || Model->GetName().empty())
-		{
-			return false;
-		}
 		const std::lock_guard Lock(Mutex);
-		const std::string     Name(Model->GetName());
-		if (ShadingModels.contains(Name))
-		{
-			return false;
-		}
-		ShadingModels.emplace(Name, Model);
-		EnqueueMissingPermutationsLocked();
-		return true;
+		return RegisterTemplateLocked(ShadingModels, Model);
 	}
 
 	bool UnregisterShadingModel(std::string_view Name) override
 	{
 		const std::lock_guard Lock(Mutex);
-		return ShadingModels.erase(std::string(Name)) > 0u;
+		return UnregisterTemplateLocked(ShadingModels, Name);
 	}
 
 	const IMaterialShadingModel* FindShadingModel(std::string_view Name) const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
-		const auto            It = ShadingModels.find(std::string(Name));
-		return (It != ShadingModels.end()) ? It->second : nullptr;
+		if (bStopping) return nullptr;
+		for (const auto& [RegisteredName, Value] : ShadingModels)
+			if (RegisteredName == Name) return Value;
+		return nullptr;
 	}
 
 	bool RegisterPassTemplate(const IMaterialPassTemplate* PassTemplate) override
 	{
-		if (PassTemplate == nullptr || PassTemplate->GetName().empty())
-		{
-			return false;
-		}
 		const std::lock_guard Lock(Mutex);
-		const std::string     Name(PassTemplate->GetName());
-		if (PassTemplates.contains(Name))
-		{
-			return false;
-		}
-		PassTemplates.emplace(Name, PassTemplate);
-		EnqueueMissingPermutationsLocked();
-		return true;
+		return RegisterTemplateLocked(PassTemplates, PassTemplate);
 	}
 
 	bool UnregisterPassTemplate(std::string_view Name) override
 	{
 		const std::lock_guard Lock(Mutex);
-		return PassTemplates.erase(std::string(Name)) > 0u;
+		return UnregisterTemplateLocked(PassTemplates, Name);
 	}
 
 	const IMaterialPassTemplate* FindPassTemplate(std::string_view Name) const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
-		const auto            It = PassTemplates.find(std::string(Name));
-		return (It != PassTemplates.end()) ? It->second : nullptr;
+		if (bStopping) return nullptr;
+		for (const auto& [RegisteredName, Value] : PassTemplates)
+			if (RegisteredName == Name) return Value;
+		return nullptr;
 	}
 
 	// ── IMaterialService: 3. L0 Master Materials ───────────────────────────────────────────
@@ -592,7 +605,7 @@ public:
 		{
 			if (OutDiag != nullptr)
 			{
-				*OutDiag = Analyzed.Diagnostic;
+				*OutDiag = std::move(Analyzed.Diagnostic);
 			}
 			return {};
 		}
@@ -603,38 +616,32 @@ public:
 			return {};
 		}
 
-		std::uint32_t SlotIdx = 0;
-		if (!FreeMaterialSlots.empty())
+		// Keep a recycled slot on the free list until commit. No rollback needs
+		// to allocate a free-list entry or reconstruct an empty record.
+		const bool bAppend = FreeMaterialSlots.empty();
+		const auto SlotIdx = bAppend ? static_cast<std::uint32_t>(Materials.size()) : FreeMaterialSlots.back();
+		auto& Rec = bAppend ? Materials.emplace_back() : Materials[SlotIdx];
+		try
 		{
-			SlotIdx = FreeMaterialSlots.back();
-			FreeMaterialSlots.pop_back();
+			Rec.Asset = Master;
+			Rec.Analysis = Analyzed.Analysis;
+			Rec.Layout = std::move(Analyzed.Layout);
+			Rec.IrHash = ComputeMaterialIrHash(Rec.Asset, Rec.Analysis, Rec.Layout);
+			Rec.DefaultSwitchHash = ComputeStaticSwitchHash(CollectMasterDefaultStaticSwitches(Master));
+			EnqueueMaterialPermutationsLocked(Rec);
 		}
-		else
+		catch (...)
 		{
-			SlotIdx = static_cast<std::uint32_t>(Materials.size());
-			Materials.emplace_back();
+			ReleaseBindingsLocked(Rec.ActiveJobs);
+			if (bAppend) Materials.pop_back();
+			throw;
 		}
 
-		FMaterialRecord& Rec = Materials[SlotIdx];
-		Rec.bAlive           = true;
-		if (Rec.Generation == 0u)
-		{
-			Rec.Generation = 1u;
-		}
-		Rec.Asset        = Master;
-		Rec.Analysis     = Analyzed.Analysis;
-		Rec.Layout       = std::move(Analyzed.Layout);
-		Rec.IrHash       = ComputeMaterialIrHash(Rec.Asset, Rec.Analysis, Rec.Layout);
+		if (!bAppend) FreeMaterialSlots.pop_back();
+		Rec.Generation = AllocateGenerationLocked();
 		Rec.ShadingBinId = NextShadingBinId++;
-		Rec.ActiveJobs.clear();
-		Rec.PreviousReadyJobs.clear();
-
-		EnqueueMaterialPermutationsLocked(Rec);
-
-		if (OutDiag != nullptr)
-		{
-			*OutDiag = Analyzed.Diagnostic;
-		}
+		Rec.bAlive = true;
+		if (OutDiag) *OutDiag = std::move(Analyzed.Diagnostic);
 		return FMaterialHandle{ SlotIdx, Rec.Generation };
 	}
 
@@ -646,7 +653,7 @@ public:
 		{
 			if (OutDiag != nullptr)
 			{
-				*OutDiag = Analyzed.Diagnostic;
+				*OutDiag = std::move(Analyzed.Diagnostic);
 			}
 			return false;
 		}
@@ -658,53 +665,131 @@ public:
 			return false;
 		}
 
-		const FMaterialHash128 NewIrHash   = ComputeMaterialIrHash(Master, Analyzed.Analysis, Analyzed.Layout);
-		const bool             bLayoutSame = (Rec->Layout.LayoutHash == Analyzed.Layout.LayoutHash);
+		FMaterialRecord Next;
+		Next.Asset = Master;
+		Next.Analysis = Analyzed.Analysis;
+		Next.Layout = std::move(Analyzed.Layout);
+		Next.IrHash = ComputeMaterialIrHash(Next.Asset, Next.Analysis, Next.Layout);
+		Next.DefaultSwitchHash = ComputeStaticSwitchHash(CollectMasterDefaultStaticSwitches(Master));
+		Next.ShadingBinId = Rec->ShadingBinId;
 
-		// Preserve currently-ready jobs as seamless hot-reload fallbacks!
-		for (const auto& Pair : Rec->ActiveJobs)
+		const bool SameLayout = Rec->Layout.LayoutHash == Next.Layout.LayoutHash;
+		const bool WriteValues = !SameLayout || !SamePackedDefaults(*Rec, Next);
+		auto Rhi = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
+		if (bGpuReady && !Rhi) return false;
+		IRHI* Device = Rhi ? &*Rhi : nullptr;
+
+		// Stage the complete replacement. A code-only edit normally needs only
+		// the new master jobs, not thousands of identical CPU parameter tables.
+		std::deque<FPackedInstance> Pending;
+		struct FSlices { std::uint32_t Params, Textures; };
+		std::vector<FSlices> Replacements;
+		auto Rollback = [&]
 		{
-			const FMaterialShaderJob* Job = ShaderMap.FindJob(Pair.second);
-			if (Job != nullptr && Job->State == EMaterialShaderJobState::Ready)
+			for (auto& Item : Pending) DiscardBindingsLocked(Item);
+			ReleaseBindingsLocked(Next.ActiveJobs);
+			for (const auto& Slice : Replacements)
 			{
-				Rec->PreviousReadyJobs[Pair.first] = Pair.second;
+				if (Slice.Params != KMaterialInvalidSlot)
+					ParamBuffer.ReleaseParamSlice(Slice.Params, Next.Layout.ParamVec4Count);
+				if (Slice.Textures != KMaterialInvalidSlot)
+					ParamBuffer.ReleaseTextureSlice(Slice.Textures, Next.Layout.TextureParamCount);
 			}
+		};
+		try
+		{
+			EnqueueMaterialPermutationsLocked(Next, false);
+			if (!SameLayout) Replacements.reserve(Rec->InstanceSlots.size());
+			for (const auto Index : Rec->InstanceSlots)
+			{
+				auto& Inst = Instances[Index];
+				if (!WriteValues && Inst.StaticSwitchHash == Next.DefaultSwitchHash && Inst.OverrideJobs.empty())
+					continue;
+				auto& Item = Pending.emplace_back();
+				if (WriteValues)
+					PackInstanceLocked(Item, Inst, Next);
+				else
+				{
+					Item.Instance = &Inst;
+					Item.Switches = Inst.ResolvedStaticSwitches;
+					Item.Hash = Inst.StaticSwitchHash;
+				}
+				PrepareBindingsLocked(Item, Next);
+				if (SameLayout) continue;
+				auto& Slice = Replacements.emplace_back(FSlices{KMaterialInvalidSlot, KMaterialInvalidSlot});
+				Slice.Params = ParamBuffer.AllocateParamSlice(Next.Layout.ParamVec4Count, Device, &*DeferredDestroy);
+				if (Slice.Params != KMaterialInvalidSlot)
+					Slice.Textures = ParamBuffer.AllocateTextureSlice(Next.Layout.TextureParamCount, Device, &*DeferredDestroy);
+				if (Slice.Textures == KMaterialInvalidSlot)
+				{
+					Rollback();
+					return false;
+				}
+				Item.Header.ParamVec4Offset = Slice.Params;
+				Item.Header.ParamVec4Count = Next.Layout.ParamVec4Count;
+				Item.Header.TextureRefOffset = Slice.Textures;
+				Item.Header.TextureRefCount = Next.Layout.TextureParamCount;
+			}
+			ShaderMap.ReserveRetirements(*DeferredDestroy);
+		}
+		catch (...)
+		{
+			Rollback();
+			throw;
 		}
 
-		Rec->Asset    = Master;
-		Rec->Analysis = Analyzed.Analysis;
-		Rec->Layout   = std::move(Analyzed.Layout);
-		Rec->IrHash   = NewIrHash;
-		Rec->ActiveJobs.clear();
-
-		EnqueueMaterialPermutationsLocked(*Rec);
-
-		// Re-sync existing instances of this Master (re-allocate slices if schema changed).
-		auto  RhiLeaseLocal = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
-		IRHI* RhiPtr        = RhiLeaseLocal ? &*RhiLeaseLocal : nullptr;
-		for (std::uint32_t I = 0; I < static_cast<std::uint32_t>(Instances.size()); ++I)
+		CancelPrewarmLocked(Handle);
+		Rec->Asset = std::move(Next.Asset);
+		Rec->Analysis = Next.Analysis;
+		Rec->Layout = std::move(Next.Layout);
+		Rec->IrHash = Next.IrHash;
+		Rec->DefaultSwitchHash = Next.DefaultSwitchHash;
+		Rec->ActiveJobs.swap(Next.ActiveJobs);
+		RetryFailedBindingsLocked(Rec->ActiveJobs);
+		ReleaseBindingsLocked(Next.ActiveJobs);
+		for (auto& Item : Pending)
 		{
-			FInstanceRecord& Inst = Instances[I];
-			if (!Inst.bAlive || Inst.ParentMaterial != Handle)
+			if (!SameLayout)
 			{
-				continue;
-			}
-			if (!bLayoutSame)
-			{
+				auto& Inst = *Item.Instance;
 				ParamBuffer.ReleaseParamSlice(Inst.ParamSliceOffset, Inst.ParamSliceCount);
 				ParamBuffer.ReleaseTextureSlice(Inst.TextureSliceOffset, Inst.TextureSliceCount);
-				Inst.ParamSliceCount    = Rec->Layout.ParamVec4Count;
-				Inst.TextureSliceCount  = Rec->Layout.TextureParamCount;
-				Inst.ParamSliceOffset   = ParamBuffer.AllocateParamSlice(Inst.ParamSliceCount, RhiPtr, &DeferredDestroy);
-				Inst.TextureSliceOffset = ParamBuffer.AllocateTextureSlice(Inst.TextureSliceCount, RhiPtr, &DeferredDestroy);
+				Inst.ParamSliceCount = Item.Header.ParamVec4Count;
+				Inst.TextureSliceCount = Item.Header.TextureRefCount;
+				Inst.ParamSliceOffset = Item.Header.ParamVec4Offset;
+				Inst.TextureSliceOffset = Item.Header.TextureRefOffset;
+				ReleaseLastGoodLocked(Inst);
 			}
-			Inst.OverrideJobs.clear();
-			SyncInstanceToGpuLocked(Inst, *Rec);
+			CommitInstanceLocked(Item, WriteValues);
+		}
+		for (const auto Index : Rec->InstanceSlots)
+		{
+			auto& Inst = Instances[Index];
+			std::erase_if(Inst.LastGood, [&](const auto& Previous)
+			{
+				const auto* Old = ShaderMap.FindJob(Previous.JobIndex);
+				if (!Old) return true;
+				const auto& Jobs = Inst.StaticSwitchHash == Rec->DefaultSwitchHash ? Rec->ActiveJobs : Inst.OverrideJobs;
+				const FMaterialShaderJob* New = nullptr;
+				for (const auto& Pair : Jobs)
+				{
+					const auto* Job = ShaderMap.FindJob(Pair.second);
+					if (Job && Job->VertexFactoryName == Old->VertexFactoryName && Job->PassName == Old->PassName)
+					{
+						New = Job;
+						break;
+					}
+				}
+				if (New && New->Key.PassTemplateHash == Old->Key.PassTemplateHash
+					&& New->Key.ShadingModelHash == Old->Key.ShadingModelHash) return false;
+				ReleaseJobLocked(Previous.JobIndex);
+				return true;
+			});
 		}
 
 		if (OutDiag != nullptr)
 		{
-			*OutDiag = Analyzed.Diagnostic;
+			*OutDiag = std::move(Analyzed.Diagnostic);
 		}
 		return true;
 	}
@@ -718,23 +803,14 @@ public:
 			return false;
 		}
 
-		// Refuse unregister while live instances still reference this Master.
-		for (const FInstanceRecord& Inst : Instances)
-		{
-			if (Inst.bAlive && Inst.ParentMaterial == Handle)
-			{
-				return false;
-			}
-		}
-
+		if (!Rec->InstanceSlots.empty()) return false;
+		ShaderMap.ReserveRetirements(*DeferredDestroy);
+		ReserveFreeSlot(FreeMaterialSlots);
+		CancelPrewarmLocked(Handle);
+		ReleaseBindingsLocked(Rec->ActiveJobs);
 		Rec->bAlive = false;
-		++Rec->Generation;
-		if (Rec->Generation == 0u)
-		{
-			Rec->Generation = 1u;
-		}
-		Rec->ActiveJobs.clear();
-		Rec->PreviousReadyJobs.clear();
+		Rec->Asset = {};
+		Rec->Layout = {};
 		FreeMaterialSlots.push_back(Handle.Index);
 		return true;
 	}
@@ -785,6 +861,7 @@ public:
 				}
 				Cur = Next->ParentInstance;
 			}
+			if (ResolvedMaster.IsValid() && ResolvedMaster != ParentInst->ParentMaterial) return {};
 			ResolvedMaster = ParentInst->ParentMaterial;
 		}
 
@@ -796,57 +873,58 @@ public:
 
 		auto                RhiLeaseLocal = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
 		IRHI*               RhiPtr        = RhiLeaseLocal ? &*RhiLeaseLocal : nullptr;
-		const std::uint32_t GpuIdx        = ParamBuffer.AllocateInstance(RhiPtr, &DeferredDestroy);
-		if (GpuIdx == KMaterialInvalidSlot)
-		{
-			return {};
-		}
-		const std::uint32_t ParamOff = ParamBuffer.AllocateParamSlice(
-			MasterRec->Layout.ParamVec4Count, RhiPtr, &DeferredDestroy);
-		if (ParamOff == KMaterialInvalidSlot)
-		{
-			ParamBuffer.ReleaseInstance(GpuIdx);
-			return {};
-		}
-		const std::uint32_t TexOff = ParamBuffer.AllocateTextureSlice(
-			MasterRec->Layout.TextureParamCount, RhiPtr, &DeferredDestroy);
-		if (TexOff == KMaterialInvalidSlot)
-		{
-			ParamBuffer.ReleaseParamSlice(ParamOff, MasterRec->Layout.ParamVec4Count);
-			ParamBuffer.ReleaseInstance(GpuIdx);
-			return {};
-		}
+		const bool bAppend = FreeInstanceSlots.empty();
+		const auto SlotIdx = bAppend ? static_cast<std::uint32_t>(Instances.size()) : FreeInstanceSlots.back();
+		auto& Inst = bAppend ? Instances.emplace_back() : Instances[SlotIdx];
+		Inst.ParentMaterial = ResolvedMaster;
+		Inst.ParentInstance = InstanceDesc.ParentInstance;
+		Inst.ParamSliceCount = MasterRec->Layout.ParamVec4Count;
+		Inst.TextureSliceCount = MasterRec->Layout.TextureParamCount;
+		Inst.GpuInstanceIndex = Inst.ParamSliceOffset = Inst.TextureSliceOffset = KMaterialInvalidSlot;
 
-		std::uint32_t SlotIdx = 0;
-		if (!FreeInstanceSlots.empty())
+		// Nothing can observe the links until the service lock is released. Remove
+		// both even if only the first insert succeeded. Buffer returns do not grow.
+		auto Rollback = [&]
 		{
-			SlotIdx = FreeInstanceSlots.back();
-			FreeInstanceSlots.pop_back();
-		}
-		else
+			ReleaseBindingsLocked(Inst.OverrideJobs);
+			if (Inst.ParentInstance.IsValid()) Instances[Inst.ParentInstance.Index].Children.erase(SlotIdx);
+			MasterRec->InstanceSlots.erase(SlotIdx);
+			if (Inst.TextureSliceOffset != KMaterialInvalidSlot)
+				ParamBuffer.ReleaseTextureSlice(Inst.TextureSliceOffset, Inst.TextureSliceCount);
+			if (Inst.ParamSliceOffset != KMaterialInvalidSlot)
+				ParamBuffer.ReleaseParamSlice(Inst.ParamSliceOffset, Inst.ParamSliceCount);
+			if (Inst.GpuInstanceIndex != KMaterialInvalidSlot) ParamBuffer.ReleaseInstance(Inst.GpuInstanceIndex);
+			if (bAppend) Instances.pop_back();
+		};
+		try
 		{
-			SlotIdx = static_cast<std::uint32_t>(Instances.size());
-			Instances.emplace_back();
-		}
+			Inst.Desc = InstanceDesc;
+			Inst.Desc.ParentMaterial = ResolvedMaster;
+			MasterRec->InstanceSlots.insert(SlotIdx);
+			if (Inst.ParentInstance.IsValid()) Instances[Inst.ParentInstance.Index].Children.insert(SlotIdx);
 
-		FInstanceRecord& Inst = Instances[SlotIdx];
-		Inst.bAlive           = true;
-		if (Inst.Generation == 0u)
-		{
-			Inst.Generation = 1u;
-		}
-		Inst.ParentMaterial     = ResolvedMaster;
-		Inst.ParentInstance     = InstanceDesc.ParentInstance;
-		Inst.Desc               = InstanceDesc;
-		Inst.Desc.ParentMaterial = ResolvedMaster;
-		Inst.GpuInstanceIndex   = GpuIdx;
-		Inst.ParamSliceOffset   = ParamOff;
-		Inst.ParamSliceCount    = MasterRec->Layout.ParamVec4Count;
-		Inst.TextureSliceOffset = TexOff;
-		Inst.TextureSliceCount  = MasterRec->Layout.TextureParamCount;
-		Inst.OverrideJobs.clear();
+			Inst.GpuInstanceIndex = ParamBuffer.AllocateInstance(RhiPtr, &*DeferredDestroy);
+			if (Inst.GpuInstanceIndex != KMaterialInvalidSlot)
+				Inst.ParamSliceOffset = ParamBuffer.AllocateParamSlice(Inst.ParamSliceCount, RhiPtr, &*DeferredDestroy);
+			if (Inst.ParamSliceOffset != KMaterialInvalidSlot)
+				Inst.TextureSliceOffset = ParamBuffer.AllocateTextureSlice(Inst.TextureSliceCount, RhiPtr, &*DeferredDestroy);
+			if (Inst.TextureSliceOffset == KMaterialInvalidSlot)
+			{
+				Rollback();
+				return {};
+			}
 
-		SyncInstanceToGpuLocked(Inst, *MasterRec);
+			Inst.Generation = AllocateGenerationLocked();
+			// A previous failed attempt may have computed the same switch hash in this slot.
+			InitializeInstanceLocked(Inst, *MasterRec);
+		}
+		catch (...)
+		{
+			Rollback();
+			throw;
+		}
+		if (!bAppend) FreeInstanceSlots.pop_back();
+		Inst.bAlive = true;
 		return FMaterialInstanceHandle{ SlotIdx, Inst.Generation };
 	}
 
@@ -864,32 +942,23 @@ public:
 			return false;
 		}
 
-		// Cycle check if parent instance changed.
-		if (InstanceDesc.ParentInstance.IsValid())
+		if (InstanceDesc.ParentMaterial.IsValid() && InstanceDesc.ParentMaterial != Inst->ParentMaterial)
+			return false;
+
+		if (InstanceDesc.ParentInstance != Inst->ParentInstance)
 		{
-			FMaterialInstanceHandle Cur   = InstanceDesc.ParentInstance;
-			std::uint32_t           Depth = 0;
+			auto Cur = InstanceDesc.ParentInstance;
+			std::uint32_t Depth = 0;
 			while (Cur.IsValid())
 			{
-				if (Cur == Handle || ++Depth >= KMaterialMaxInstanceDepth)
-				{
-					return false;
-				}
-				const FInstanceRecord* P = FindInstanceLocked(Cur);
-				if (P == nullptr || P->ParentMaterial != Inst->ParentMaterial)
-				{
-					return false;
-				}
+				if (Cur == Handle || ++Depth >= KMaterialMaxInstanceDepth) return false;
+				const auto* P = FindInstanceLocked(Cur);
+				if (!P || P->ParentMaterial != Inst->ParentMaterial) return false;
 				Cur = P->ParentInstance;
 			}
-			Inst->ParentInstance = InstanceDesc.ParentInstance;
+			if (Depth + SubtreeDepthLocked(*Inst) > KMaterialMaxInstanceDepth) return false;
 		}
-
-		Inst->Desc                = InstanceDesc;
-		Inst->Desc.ParentMaterial = Inst->ParentMaterial;
-		Inst->Desc.ParentInstance = Inst->ParentInstance;
-		SyncInstanceToGpuLocked(*Inst, *MasterRec);
-		PropagateChildrenSyncLocked(Handle);
+		ReplaceInstanceLocked(Handle, *MasterRec, InstanceDesc);
 		return true;
 	}
 
@@ -901,18 +970,44 @@ public:
 		{
 			return false;
 		}
+		auto& Master = Materials[Inst->ParentMaterial.Index];
+		ReserveFreeSlot(FreeInstanceSlots);
+		if (!Inst->Children.empty() || !Inst->OverrideJobs.empty() || !Inst->LastGood.empty())
+			ShaderMap.ReserveRetirements(*DeferredDestroy);
+		if (!Inst->Children.empty())
+		{
+			// Stage the entire new inheritance tree before returning any live slice.
+			std::deque<FPackedInstance> Orphans;
+			try
+			{
+				for (const auto Index : Inst->Children)
+				{
+					auto& Child = Instances[Index];
+					Child.ParentInstance = {};
+					PrepareSubtreeLocked(Orphans, Child, Master);
+				}
+			}
+			catch (...)
+			{
+				for (const auto Index : Inst->Children) Instances[Index].ParentInstance = Handle;
+				for (auto& Item : Orphans) DiscardBindingsLocked(Item);
+				throw;
+			}
+			for (const auto Index : Inst->Children) Instances[Index].Desc.ParentInstance = {};
+			for (auto& Item : Orphans) CommitInstanceLocked(Item);
+		}
+
+		Master.InstanceSlots.erase(Handle.Index);
+		if (Inst->ParentInstance.IsValid()) Instances[Inst->ParentInstance.Index].Children.erase(Handle.Index);
 		ParamBuffer.ReleaseParamSlice(Inst->ParamSliceOffset, Inst->ParamSliceCount);
 		ParamBuffer.ReleaseTextureSlice(Inst->TextureSliceOffset, Inst->TextureSliceCount);
 		ParamBuffer.ReleaseInstance(Inst->GpuInstanceIndex);
-
+		ReleaseBindingsLocked(Inst->OverrideJobs);
+		ReleaseLastGoodLocked(*Inst);
 		Inst->bAlive = false;
-		++Inst->Generation;
-		if (Inst->Generation == 0u)
-		{
-			Inst->Generation = 1u;
-		}
-		Inst->GpuInstanceIndex = KMaterialInvalidSlot;
-		Inst->OverrideJobs.clear();
+		Inst->Children.clear();
+		Inst->ResolvedStaticSwitches.clear();
+		Inst->Desc = {};
 		FreeInstanceSlots.push_back(Handle.Index);
 		return true;
 	}
@@ -931,8 +1026,10 @@ public:
 			return false;
 		}
 		UpsertOverride(Inst->Desc.Scalars, Name, Value);
-		SyncInstanceToGpuLocked(*Inst, *Master);
-		PropagateChildrenSyncLocked(Handle);
+		WriteUniformLocked(*Inst, &FMaterialInstanceAsset::Scalars, Name, [&](const FInstanceRecord& Target)
+		{
+			ParamBuffer.WriteComponents(Target.ParamSliceOffset + Slot->Vec4Offset, Slot->ComponentOffset, std::span(&Value, 1));
+		});
 		return true;
 	}
 
@@ -951,8 +1048,13 @@ public:
 			return false;
 		}
 		UpsertOverride(Inst->Desc.Vectors, Name, Value);
-		SyncInstanceToGpuLocked(*Inst, *Master);
-		PropagateChildrenSyncLocked(Handle);
+		const float Values[] = {Value.X, Value.Y, Value.Z, Value.W};
+		const unsigned Count = Slot->Type == EMaterialParamType::Float2 ? 2u
+			: (Slot->Type == EMaterialParamType::Float3 ? 3u : 4u);
+		WriteUniformLocked(*Inst, &FMaterialInstanceAsset::Vectors, Name, [&](const FInstanceRecord& Target)
+		{
+			ParamBuffer.WriteComponents(Target.ParamSliceOffset + Slot->Vec4Offset, Slot->ComponentOffset, std::span(Values, Count));
+		});
 		return true;
 	}
 
@@ -970,9 +1072,19 @@ public:
 		{
 			return false;
 		}
+		if (Slot->SpaceType == EMaterialParamSpaceType::StaticSwitch)
+		{
+			auto Next = Inst->Desc;
+			UpsertOverride(Next.Ints, Name, Value);
+			ReplaceInstanceLocked(Handle, *Master, std::move(Next));
+			return true;
+		}
 		UpsertOverride(Inst->Desc.Ints, Name, Value);
-		SyncInstanceToGpuLocked(*Inst, *Master);
-		PropagateChildrenSyncLocked(Handle);
+		const float Number = std::bit_cast<float>(Value);
+		WriteUniformLocked(*Inst, &FMaterialInstanceAsset::Ints, Name, [&](const FInstanceRecord& Target)
+		{
+			ParamBuffer.WriteComponents(Target.ParamSliceOffset + Slot->Vec4Offset, Slot->ComponentOffset, std::span(&Number, 1));
+		});
 		return true;
 	}
 
@@ -990,9 +1102,18 @@ public:
 		{
 			return false;
 		}
+		if (Slot->SpaceType == EMaterialParamSpaceType::StaticSwitch)
+		{
+			auto Next = Inst->Desc;
+			UpsertOverride(Next.Bools, Name, Value);
+			ReplaceInstanceLocked(Handle, *Master, std::move(Next));
+			return true;
+		}
 		UpsertOverride(Inst->Desc.Bools, Name, Value);
-		SyncInstanceToGpuLocked(*Inst, *Master);
-		PropagateChildrenSyncLocked(Handle);
+		WriteUniformLocked(*Inst, &FMaterialInstanceAsset::Bools, Name, [&](const FInstanceRecord& Target)
+		{
+			ParamBuffer.WriteBool(Target.GpuInstanceIndex, Slot->BoolBitIndex, Value);
+		});
 		return true;
 	}
 
@@ -1010,8 +1131,9 @@ public:
 			return false;
 		}
 		bool bFound = false;
-		for (FMaterialTextureOverride& O : Inst->Desc.Textures)
+		for (auto It = Inst->Desc.Textures.rbegin(); It != Inst->Desc.Textures.rend(); ++It)
 		{
+			auto& O = *It;
 			if (O.Name == Name)
 			{
 				O.PackedRef = Ref.Packed;
@@ -1023,8 +1145,10 @@ public:
 		{
 			Inst->Desc.Textures.push_back(FMaterialTextureOverride{ std::string(Name), {}, Ref.Packed });
 		}
-		SyncInstanceToGpuLocked(*Inst, *Master);
-		PropagateChildrenSyncLocked(Handle);
+		WriteUniformLocked(*Inst, &FMaterialInstanceAsset::Textures, Name, [&](const FInstanceRecord& Target)
+		{
+			ParamBuffer.WriteTextureRef(Target.TextureSliceOffset + Slot->TextureSlotIndex, Ref);
+		});
 		return true;
 	}
 
@@ -1042,23 +1166,28 @@ public:
 		{
 			return false;
 		}
-		const FMaterialMatrixOverride Entry = FMaterialMatrixOverride::FromMat4(std::string(Name), Value);
+		auto Entry = FMaterialMatrixOverride::FromMat4({}, Value);
 		bool bFound = false;
-		for (FMaterialMatrixOverride& O : Inst->Desc.Matrices)
+		for (auto It = Inst->Desc.Matrices.rbegin(); It != Inst->Desc.Matrices.rend(); ++It)
 		{
+			auto& O = *It;
 			if (O.Name == Name)
 			{
-				O      = Entry;
+				Entry.Name = std::move(O.Name);
+				O      = std::move(Entry);
 				bFound = true;
 				break;
 			}
 		}
 		if (!bFound)
 		{
-			Inst->Desc.Matrices.push_back(Entry);
+			Entry.Name = Name;
+			Inst->Desc.Matrices.push_back(std::move(Entry));
 		}
-		SyncInstanceToGpuLocked(*Inst, *Master);
-		PropagateChildrenSyncLocked(Handle);
+		WriteUniformLocked(*Inst, &FMaterialInstanceAsset::Matrices, Name, [&](const FInstanceRecord& Target)
+		{
+			ParamBuffer.WriteComponents(Target.ParamSliceOffset + Slot->Vec4Offset, Slot->ComponentOffset, Value.M);
+		});
 		return true;
 	}
 
@@ -1126,8 +1255,9 @@ public:
 		const IMaterialPassTemplate*  Pass  = nullptr;
 		bool                          bLocalBindless = false;
 		TServiceLease<IShaderCompiler> LocalCompiler;
+		const std::lock_guard Lock(Mutex);
+		if (bStopping) return false;
 		{
-			const std::lock_guard Lock(Mutex);
 			const auto            VfIt   = VertexFactories.find(std::string(VertexFactoryName));
 			const auto            ModIt  = ShadingModels.find(Master.ShadingModel);
 			const auto            PassIt = PassTemplates.find(std::string(PassName));
@@ -1169,14 +1299,26 @@ public:
 
 		const auto Switches     = CollectMasterDefaultStaticSwitches(Master);
 		const auto Stages       = Pass->GetRequiredStages(Master, Analyzed.Analysis);
+		if (!ValidStages(Stages))
+		{
+			OutDiag.Section = "Template";
+			OutDiag.Message = "invalid material shader stage combination";
+			return false;
+		}
 		const auto Anchors      = BuildCodeBlockAnchors(Master);
 		const auto PassBindings = Pass->GetBindingLayout(Master, bLocalBindless);
+		if (!PassBindings.IsValid(bLocalBindless))
+		{
+			OutDiag.Section = "Template";
+			OutDiag.Message = PassBindings.GetError().empty() ? "invalid material parameter layout" : PassBindings.GetError();
+			return false;
+		}
 
 		for (const EShaderStageType Stage : Stages)
 		{
 			FMaterialEmitContext Ctx{};
 			BuildMaterialEmitContext(Master, Analyzed.Analysis, Analyzed.Layout,
-				*VF, *Model, PassBindings, Switches, bLocalBindless, Stage, Ctx);
+				*VF, *Model, PassBindings, Switches, Stage, Ctx);
 
 			std::string Source;
 			std::string EmitError;
@@ -1248,305 +1390,96 @@ public:
 
 	// ── IMaterialService: 6. Per-Frame Runtime & Pipeline Retrieval ────────────────────────
 
-	void PumpAsyncCompilations(std::size_t) override
-	{
-		// 1. Harvest finished async SPIR-V compile results & async PSO creation results first.
-		std::vector<FAsyncCompileResult>  Completed;
-		std::vector<FAsyncPsoBuildResult> CompletedPsos;
-		{
-			const std::lock_guard CGuard(CompletedMutex);
-			Completed.swap(CompletedResults);
-			CompletedPsos.swap(CompletedPsoResults);
-		}
-
-		// 2. Apply completed results, flush deferred GPU destructions, and collect new jobs to launch.
-		struct FPendingLaunch
-		{
-			std::size_t                   JobIndex = KInvalidJobIndex;
-			std::uint64_t                 Gen      = 0;
-			FMaterialShaderKey            Key{};
-			std::vector<EShaderStageType> Stages;
-			std::string                   DebugName;
-			std::vector<FCodeBlockLineAnchor> Anchors;
-			std::vector<std::pair<EShaderStageType, std::string>> Sources;
-			bool                          bEmitFailed = false;
-			FMaterialCompileDiagnostic    EmitDiag{};
-		};
-		std::vector<FPendingLaunch>      Launches;
-		std::vector<FAsyncPsoBuildRequest> PsoLaunches;
-
-		{
-			const std::lock_guard Lock(Mutex);
-			if (!bInitialized || bStopping.load(std::memory_order_acquire))
-			{
-				return;
-			}
-
-			auto  RhiLeaseLocal = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
-			IRHI* RhiPtr        = RhiLeaseLocal ? &*RhiLeaseLocal : nullptr;
-			if (RhiPtr != nullptr)
-			{
-				(void)DeferredDestroy.Flush(*RhiPtr);
-			}
-
-			for (FAsyncCompileResult& Res : Completed)
-			{
-				if (Res.SessionGeneration != SessionGeneration)
-				{
-					continue;
-				}
-				ApplyCompileResultLocked(Res);
-			}
-
-			for (FAsyncPsoBuildResult& PsoRes : CompletedPsos)
-			{
-				ApplyPsoBuildResultLocked(PsoRes, RhiPtr);
-			}
-
-			const std::uint32_t Budget = (Config.MaxCompilesPerPump == 0u)
-				? std::numeric_limits<std::uint32_t>::max()
-				: Config.MaxCompilesPerPump;
-			std::uint32_t Dispatched = 0;
-
-			auto& Jobs = ShaderMap.Jobs();
-			for (std::size_t JobIdx = 0; JobIdx < Jobs.size() && Dispatched < Budget; ++JobIdx)
-			{
-				FMaterialShaderJob& Job = Jobs[JobIdx];
-				if (Job.State != EMaterialShaderJobState::Pending)
-				{
-					continue;
-				}
-
-				// Fast path: check DDC for all required stages before touching GLSL emission/shaderc!
-				bool                       bAllDdcHit = !Job.RequiredStages.empty();
-				std::vector<std::uint32_t> VSpirv, FSpirv, CSpirv;
-				for (const EShaderStageType Stage : Job.RequiredStages)
-				{
-					const FMaterialHash128 StageKey = Job.Key.ComputeStageDdcKey(static_cast<std::uint8_t>(Stage));
-					std::vector<std::uint32_t> Loaded;
-					if (!Ddc.Load(StageKey, Loaded))
-					{
-						bAllDdcHit = false;
-						break;
-					}
-					if (Stage == EShaderStageType::Vertex) VSpirv = std::move(Loaded);
-					else if (Stage == EShaderStageType::Fragment) FSpirv = std::move(Loaded);
-					else if (Stage == EShaderStageType::Compute) CSpirv = std::move(Loaded);
-				}
-
-				if (bAllDdcHit)
-				{
-					Job.VertexSpirv         = std::move(VSpirv);
-					Job.FragmentSpirv       = std::move(FSpirv);
-					Job.ComputeSpirv        = std::move(CSpirv);
-					Job.Diagnostic.bSuccess = true;
-					Job.State               = EMaterialShaderJobState::Ready;
-					RetireSupersededFallbackJobsLocked(JobIdx);
-					++Dispatched;
-					continue;
-				}
-
-				// Emit GLSL on the driving thread while template pointers are locked.
-				FPendingLaunch Launch{};
-				Launch.JobIndex  = JobIdx;
-				Launch.Gen       = SessionGeneration;
-				Launch.Key       = Job.Key;
-				Launch.Stages    = Job.RequiredStages;
-				Launch.DebugName = Job.DebugName;
-
-				if (!EmitJobSourcesLocked(JobIdx, Launch.Sources, Launch.Anchors, Launch.EmitDiag))
-				{
-					Job.State      = EMaterialShaderJobState::Failed;
-					Job.Diagnostic = std::move(Launch.EmitDiag);
-					++Dispatched;
-					continue;
-				}
-
-				Job.State = EMaterialShaderJobState::Compiling;
-				ShaderMap.RecordCompileAttempt();
-				Launches.push_back(std::move(Launch));
-				++Dispatched;
-			}
-
-			// Collect staged Prewarm & pending Async PSO builds up to `MaxPsoCreatesPerPump`.
-			CollectPsoBuildLaunchesLocked(RhiPtr, PsoLaunches);
-		}
-
-		// 3. Execute SPIR-V compilation asynchronously on `CompileServer` or inline.
-		for (FPendingLaunch& Launch : Launches)
-		{
-			auto RunCompile = [this, L = std::move(Launch)]() mutable
-			{
-				FAsyncCompileResult Res{};
-				Res.JobIndex          = L.JobIndex;
-				Res.SessionGeneration = L.Gen;
-				Res.bSuccess          = true;
-
-				auto Compiler = (Services != nullptr) ? Services->Acquire<IShaderCompiler>() : TServiceLease<IShaderCompiler>{};
-				if (!Compiler)
-				{
-					Res.bSuccess            = false;
-					Res.Diagnostic.bSuccess = false;
-					Res.Diagnostic.Section  = "Template";
-					Res.Diagnostic.Message  = "IShaderCompiler service is not installed";
-				}
-				else
-				{
-					for (const auto& Pair : L.Sources)
-					{
-						const EShaderStageType Stage      = Pair.first;
-						const std::string&     Source     = Pair.second;
-						const std::string      ShaderName = L.DebugName + MakeStageSuffix(Stage);
-						std::vector<std::uint32_t> Spirv;
-						std::string                ErrorLog;
-						if (!Compiler->CompileGlslStageToSpirvWithDiagnostics(
-								Source, Stage, L.DebugName, Spirv, ErrorLog))
-						{
-							Res.bSuccess = false;
-							(void)MapCompilerDiagnostics(L.Anchors, ErrorLog, ShaderName, Res.Diagnostic);
-							break;
-						}
-						const FMaterialHash128 StageKey = L.Key.ComputeStageDdcKey(static_cast<std::uint8_t>(Stage));
-						Ddc.Store(StageKey, std::span<const std::uint32_t>(Spirv));
-
-						if (Stage == EShaderStageType::Vertex) Res.VertexSpirv = std::move(Spirv);
-						else if (Stage == EShaderStageType::Fragment) Res.FragmentSpirv = std::move(Spirv);
-						else if (Stage == EShaderStageType::Compute) Res.ComputeSpirv = std::move(Spirv);
-					}
-					if (Res.bSuccess)
-					{
-						Res.Diagnostic.bSuccess = true;
-					}
-				}
-
-				const std::lock_guard CGuard(CompletedMutex);
-				CompletedResults.push_back(std::move(Res));
-			};
-
-			if (bCompileServerStarted && Config.bEnableAsyncCompile && !bStopping.load(std::memory_order_acquire))
-			{
-				if (!CompileServer.TryPost(std::move(RunCompile)))
-				{
-					// Server rejected (stopping): drop cleanly.
-				}
-			}
-			else
-			{
-				RunCompile();
-				// Apply immediately for synchronous mode so caller sees Ready right after Pump.
-				std::vector<FAsyncCompileResult> SyncDone;
-				{
-					const std::lock_guard CGuard(CompletedMutex);
-					SyncDone.swap(CompletedResults);
-				}
-				const std::lock_guard Lock(Mutex);
-				for (FAsyncCompileResult& R : SyncDone)
-				{
-					if (R.SessionGeneration == SessionGeneration)
-					{
-						ApplyCompileResultLocked(R);
-					}
-				}
-			}
-		}
-
-		// 4. Execute PSO creation requests asynchronously on `CompileServer` or inline.
-		for (FAsyncPsoBuildRequest& Req : PsoLaunches)
-		{
-			auto RunPsoBuild = [this, R = std::move(Req)]() mutable
-			{
-				FAsyncPsoBuildResult Res{};
-				Res.JobIndex          = R.JobIndex;
-				Res.SubKey            = R.SubKey;
-				Res.SessionGeneration = R.SessionGeneration;
-				Res.bCompute          = R.bCompute;
-				Res.bFromPrewarm      = R.bFromPrewarm;
-
-				auto LocalRhi = AcquireLiveRhi();
-				if (LocalRhi && !bStopping.load(std::memory_order_acquire))
-				{
-					if (R.bCompute)
-					{
-						R.ComputeDesc.ComputeSpirv = R.ComputeSpirv;
-						R.ComputeDesc.DebugName    = R.DebugName;
-						Res.ComputeHandle          = LocalRhi->CreateComputePipeline(R.ComputeDesc);
-					}
-					else
-					{
-						R.GraphicsDesc.VertexSpirv      = R.VertexSpirv;
-						R.GraphicsDesc.FragmentSpirv    = R.FragmentSpirv;
-						R.GraphicsDesc.VertexBindings   = R.VertexBindings;
-						R.GraphicsDesc.VertexAttributes = R.VertexAttributes;
-						R.GraphicsDesc.DebugName        = R.DebugName;
-						Res.GraphicsHandle              = LocalRhi->CreateGraphicsPipeline(R.GraphicsDesc);
-					}
-				}
-
-				const std::lock_guard CGuard(CompletedMutex);
-				CompletedPsoResults.push_back(std::move(Res));
-			};
-
-			const bool bUseAsyncWorker = bCompileServerStarted
-				&& (Config.bEnableAsyncCompile || bEnableAsyncPso)
-				&& !bStopping.load(std::memory_order_acquire);
-
-			if (bUseAsyncWorker)
-			{
-				if (!CompileServer.TryPost(std::move(RunPsoBuild)))
-				{
-					// Stopping: drop cleanly.
-				}
-			}
-			else
-			{
-				RunPsoBuild();
-				std::vector<FAsyncPsoBuildResult> SyncPsos;
-				{
-					const std::lock_guard CGuard(CompletedMutex);
-					SyncPsos.swap(CompletedPsoResults);
-				}
-				const std::lock_guard Lock(Mutex);
-				auto  LocalRhi = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
-				IRHI* RhiPtr   = LocalRhi ? &*LocalRhi : nullptr;
-				for (FAsyncPsoBuildResult& P : SyncPsos)
-				{
-					ApplyPsoBuildResultLocked(P, RhiPtr);
-				}
-			}
-		}
-	}
-
-	void FlushDirtyParameters(std::size_t FrameSlot) override
+	void PumpAsyncCompilations() override
 	{
 		const std::lock_guard Lock(Mutex);
-		if (!bInitialized)
+		if (!bInitialized || bStopping) return;
+
+		auto Rhi = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
+		IRHI* RhiPtr = Rhi ? &*Rhi : nullptr;
+		if (RhiPtr) (void)DeferredDestroy->Flush(*RhiPtr);
+		HarvestResultsLocked(RhiPtr);
+
+		// Submit PSOs before spending this pump's separate source-emission budget.
+		DispatchPsoBuildsLocked(RhiPtr);
+
+		std::uint32_t Remaining = Config.MaxCompilesPerPump == 0
+			? std::numeric_limits<std::uint32_t>::max() : Config.MaxCompilesPerPump;
+		for (auto& [Index, Job] : ShaderMap.Jobs())
 		{
-			return;
+			if (!Remaining || bStopping) break;
+			if (Job.State != EMaterialShaderJobState::Pending) continue;
+			--Remaining;
+			try
+			{
+				if (!ValidStages(Job.RequiredStages) || !Job.Bindings.IsValid(bBindless))
+				{
+					Job.State = EMaterialShaderJobState::Failed;
+					Job.Diagnostic.bSuccess = false;
+					Job.Diagnostic.Section = "Template";
+					Job.Diagnostic.Message = Job.Bindings.GetError().empty()
+						? "invalid material shader stage combination or parameter layout" : Job.Bindings.GetError();
+				}
+				else if (!LoadCachedStagesLocked(Job)) DispatchCompileLocked(Index, Job);
+			}
+			catch (...)
+			{
+				Job.State = EMaterialShaderJobState::Failed;
+				Job.Diagnostic.bSuccess = false;
+				Job.Diagnostic.Section = "Template";
+				Job.Diagnostic.Message = "exception preparing material shader";
+			}
 		}
-		auto  RhiLeaseLocal = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
-		IRHI* RhiPtr        = RhiLeaseLocal ? &*RhiLeaseLocal : nullptr;
-		(void)ParamBuffer.FlushDirty(RhiPtr, FrameSlot);
-		if (RhiPtr != nullptr)
-		{
-			(void)DeferredDestroy.Flush(*RhiPtr);
-		}
+		HarvestResultsLocked(RhiPtr);
 	}
 
-	FRHIPipelineHandle GetOrFallbackGraphicsPipeline(
+	bool HasDirtyParameters(std::size_t FrameSlot) const noexcept override
+	{
+		const std::lock_guard Lock(Mutex);
+		return !bStopping && bInitialized && bGpuReady && ParamBuffer.IsDirty(FrameSlot);
+	}
+
+	FMaterialParameterSnapshot GetParameterSnapshot(std::size_t FrameSlot) const noexcept override
+	{
+		const std::lock_guard Lock(Mutex);
+		if (bStopping || !bInitialized || !bGpuReady || !ParamBuffer.HasSlot(FrameSlot)) return {};
+		return { ParamBuffer.MakeGlobalConstants(), ParamBuffer.GetBuffer(FrameSlot),
+			ParameterRevisionLocked(), ParamBuffer.GetBufferDesc() };
+	}
+
+	EMaterialFlushResult TryFlushDirtyParameters(std::size_t FrameSlot, std::uint64_t ExpectedRevision) override
+	{
+		const std::lock_guard Lock(Mutex);
+		if (bStopping || !bInitialized || !ParamBuffer.HasSlot(FrameSlot)) return EMaterialFlushResult::Failed;
+		if (ExpectedRevision != 0 && ExpectedRevision != ParameterRevisionLocked())
+			return EMaterialFlushResult::StaleSnapshot;
+		if (!bGpuReady || !ParamBuffer.IsDirty(FrameSlot)) return EMaterialFlushResult::Ready;
+
+		auto Rhi = AcquireLiveRhi();
+		if (!Rhi) return EMaterialFlushResult::Failed;
+		if (!Rhi->IsSlotComplete(FrameSlot)) return EMaterialFlushResult::SlotBusy;
+		return ParamBuffer.FlushDirty(*Rhi, FrameSlot)
+			? EMaterialFlushResult::Ready : EMaterialFlushResult::Failed;
+	}
+
+	FRHIPipelineHandle GetGraphicsPipeline(
 		FMaterialInstanceHandle Instance,
 		std::string_view VertexFactoryName,
 		std::string_view PassName,
-		const FMaterialPipelineTargetDesc& TargetDesc) override
+		const FMaterialPipelineTargetDesc& TargetDesc,
+		EMaterialPipelinePolicy Policy) override
 	{
+		if (Policy != EMaterialPipelinePolicy::Exact && Policy != EMaterialPipelinePolicy::AllowFallback) return {};
+		if (!TargetDesc.Targets.IsValid()) return {};
 		const std::lock_guard Lock(Mutex);
 		auto                  RhiLeaseLocal = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
 		IRHI*                 RhiPtr        = RhiLeaseLocal ? &*RhiLeaseLocal : nullptr;
-		if (!bInitialized || RhiPtr == nullptr)
+		if (bStopping || !bInitialized || RhiPtr == nullptr)
 		{
 			return {};
 		}
 
-		const FInstanceRecord* Inst = FindInstanceLocked(Instance);
+		FInstanceRecord* Inst = FindInstanceLocked(Instance);
 		if (Inst == nullptr) return {};
 		FMaterialRecord* Master = FindMaterialLocked(Inst->ParentMaterial);
 		if (Master == nullptr) return {};
@@ -1568,23 +1501,17 @@ public:
 		}
 
 		const std::string PermKey = MakePermKey(VertexFactoryName, PassName);
-		std::size_t       JobIdx  = ResolveJobForInstanceLocked(*Inst, *Master, PermKey);
+		const auto JobIdx = ResolveJobForInstanceLocked(*Inst, *Master, PermKey);
+		if (JobIdx == KInvalidJobIndex) return {};
 
-		// Lazy-register if templates were registered or switches changed.
-		if (JobIdx == KInvalidJobIndex)
-		{
-			JobIdx = EnqueueSinglePermutationLocked(*Master, VF, Model, Pass,
-				Inst->ResolvedStaticSwitches, Inst->StaticSwitchHash,
-				(Inst->StaticSwitchHash == ComputeStaticSwitchHash(CollectMasterDefaultStaticSwitches(Master->Asset)))
-					? &Master->ActiveJobs
-					: const_cast<std::unordered_map<std::string, std::size_t>*>(&Inst->OverrideJobs));
-		}
-
-		const FMaterialPassBindingLayout Bindings = Pass.GetBindingLayout(Master->Asset, bBindless);
 		FVertexInputLayout               VertexLayout{};
 		VF.GetVertexInputLayout(VertexLayout);
-		const std::uint64_t SubKey = HashTargetAndMasterSubKey(
-			Master->Asset, TargetDesc, Bindings, VertexLayout, bBindless);
+		const auto* Job = ShaderMap.FindJob(JobIdx);
+		if (!Job || !Job->Bindings.IsValid(bBindless)
+			|| !StagesMatchPipeline(Job->RequiredStages, false, TargetDesc)) return {};
+		const auto Desc = BuildGraphicsPipelineDesc(*Master, Pass, TargetDesc, VertexLayout, *Job);
+		if (Desc.DepthCompareOp > ERHICompareOp::Never) return {};
+		const auto SubKey = GraphicsSubKey(Desc);
 
 		if (bRecordPsoRecipes)
 		{
@@ -1592,71 +1519,57 @@ public:
 				false, &TargetDesc);
 		}
 
-		auto TryBuildFromJob = [&](std::size_t CandidateIdx, bool bAllowAsyncDefer) -> FRHIPipelineHandle
+		auto TryBuildFromJob = [&]() -> FRHIPipelineHandle
 		{
-			FMaterialShaderJob* Job = ShaderMap.FindJob(CandidateIdx);
-			if (Job == nullptr || Job->State != EMaterialShaderJobState::Ready || Job->VertexSpirv.empty())
+			if (Job->State != EMaterialShaderJobState::Ready || Job->VertexSpirv.empty())
 			{
 				return {};
 			}
-			if (FRHIPipelineHandle Cached = ShaderMap.FindGraphicsPipeline(CandidateIdx, SubKey); Cached.IsValid())
+			if (FRHIPipelineHandle Cached = ShaderMap.FindGraphicsPipeline(JobIdx, SubKey); Cached.IsValid())
 			{
 				return Cached;
 			}
 
-			if (bAllowAsyncDefer && bEnableAsyncPso && bCompileServerStarted)
+			if (bEnableAsyncPso)
 			{
-				EnqueueAsyncGraphicsPsoLocked(CandidateIdx, SubKey, *Master, Pass, TargetDesc,
-					Bindings, VertexLayout, *Job, false);
+				EnqueueAsyncGraphicsPsoLocked(JobIdx, SubKey, Desc, *Job);
 				return {};
 			}
 
-			FRHIGraphicsPipelineDesc Desc = BuildGraphicsPipelineDesc(
-				*Master, Pass, TargetDesc, Bindings, VertexLayout, *Job, bBindless);
-
-			FRHIPipelineHandle Created = RhiPtr->CreateGraphicsPipeline(Desc);
-			if (Created.IsValid())
-			{
-				ShaderMap.StoreGraphicsPipeline(CandidateIdx, SubKey, Created);
-			}
-			return Created;
+			return CreateGraphicsPsoLocked(*RhiPtr, JobIdx, SubKey, Desc);
 		};
 
-		// 1. Active permutation Ready -> return cached PSO (or enqueue async build / build sync).
-		if (FRHIPipelineHandle Active = TryBuildFromJob(JobIdx, true); Active.IsValid())
+		const FPsoBuildKey Key{ JobIdx, SubKey, false };
+		if (auto Active = TryBuildFromJob(); Active.IsValid())
 		{
+			(void)LastGoodJobLocked(*Inst, Key, true);
 			return Active;
 		}
+		if (Policy == EMaterialPipelinePolicy::Exact) return {};
+		const auto Previous = LastGoodJobLocked(*Inst, Key, false);
+		if (auto Prev = ShaderMap.FindGraphicsPipeline(Previous, SubKey); Prev.IsValid()) return Prev;
 
-		// 2. Hot-reload grace: keep serving previous good Ready permutation while new one compiles or builds PSO!
-		const auto PrevIt = Master->PreviousReadyJobs.find(PermKey);
-		if (PrevIt != Master->PreviousReadyJobs.end())
-		{
-			if (FRHIPipelineHandle Prev = TryBuildFromJob(PrevIt->second, false); Prev.IsValid())
-			{
-				return Prev;
-			}
-		}
-
-		// 3. First-time compile / async PSO build fallback PSO (checkerboard / template-supplied fallback).
-		return GetOrCreateFallbackGraphicsPipelineLocked(*RhiPtr, *Master, VF, Model, Pass,
-			TargetDesc, Bindings, VertexLayout, SubKey);
+		// First-time compile / async PSO build fallback PSO (checkerboard / template-supplied fallback).
+		return GetOrCreateFallbackGraphicsPipelineLocked(*RhiPtr, JobIdx, *Master, VF, Model, Pass,
+			TargetDesc, VertexLayout, SubKey);
 	}
 
-	FRHIComputePipelineHandle GetOrFallbackComputePipeline(
+	FRHIComputePipelineHandle GetComputePipeline(
 		FMaterialInstanceHandle Instance,
 		std::string_view VertexFactoryName,
-		std::string_view PassName) override
+		std::string_view PassName,
+		EMaterialPipelinePolicy Policy) override
 	{
+		if (Policy != EMaterialPipelinePolicy::Exact && Policy != EMaterialPipelinePolicy::AllowFallback) return {};
 		const std::lock_guard Lock(Mutex);
 		auto                  RhiLeaseLocal = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
 		IRHI*                 RhiPtr        = RhiLeaseLocal ? &*RhiLeaseLocal : nullptr;
-		if (!bInitialized || RhiPtr == nullptr)
+		if (bStopping || !bInitialized || RhiPtr == nullptr)
 		{
 			return {};
 		}
 
-		const FInstanceRecord* Inst = FindInstanceLocked(Instance);
+		FInstanceRecord* Inst = FindInstanceLocked(Instance);
 		if (Inst == nullptr) return {};
 		FMaterialRecord* Master = FindMaterialLocked(Inst->ParentMaterial);
 		if (Master == nullptr) return {};
@@ -1669,7 +1582,6 @@ public:
 			return {};
 		}
 		const IMaterialVertexFactory& VF    = *VfIt->second;
-		const IMaterialShadingModel&  Model = *ModIt->second;
 		const IMaterialPassTemplate&  Pass  = *PassIt->second;
 		if (!Pass.ShouldCompile(Master->Asset, Master->Analysis, VF))
 		{
@@ -1677,18 +1589,13 @@ public:
 		}
 
 		const std::string PermKey = MakePermKey(VertexFactoryName, PassName);
-		std::size_t       JobIdx  = ResolveJobForInstanceLocked(*Inst, *Master, PermKey);
-		if (JobIdx == KInvalidJobIndex)
-		{
-			JobIdx = EnqueueSinglePermutationLocked(*Master, VF, Model, Pass,
-				Inst->ResolvedStaticSwitches, Inst->StaticSwitchHash,
-				(Inst->StaticSwitchHash == ComputeStaticSwitchHash(CollectMasterDefaultStaticSwitches(Master->Asset)))
-					? &Master->ActiveJobs
-					: const_cast<std::unordered_map<std::string, std::size_t>*>(&Inst->OverrideJobs));
-		}
+		const auto JobIdx = ResolveJobForInstanceLocked(*Inst, *Master, PermKey);
+		if (JobIdx == KInvalidJobIndex) return {};
 
-		const FMaterialPassBindingLayout Bindings = Pass.GetBindingLayout(Master->Asset, bBindless);
-		const std::uint64_t              SubKey   = ComputeComputeSubKey(Bindings, bBindless);
+		const auto* Job = ShaderMap.FindJob(JobIdx);
+		if (!Job || !Job->Bindings.IsValid(bBindless) || Job->RequiredStages.size() != 1 || Job->RequiredStages.front() != EShaderStageType::Compute)
+			return {};
+		const std::uint64_t              SubKey   = ComputeSubKey(Job->Bindings.Layout);
 
 		if (bRecordPsoRecipes)
 		{
@@ -1696,45 +1603,44 @@ public:
 				true, nullptr);
 		}
 
-		auto TryBuildCompute = [&](std::size_t CandidateIdx, bool bAllowAsyncDefer) -> FRHIComputePipelineHandle
+		auto TryBuildCompute = [&]() -> FRHIComputePipelineHandle
 		{
-			FMaterialShaderJob* Job = ShaderMap.FindJob(CandidateIdx);
-			if (Job == nullptr || Job->State != EMaterialShaderJobState::Ready || Job->ComputeSpirv.empty())
+			if (Job->State != EMaterialShaderJobState::Ready || Job->ComputeSpirv.empty())
 			{
 				return {};
 			}
-			if (FRHIComputePipelineHandle Cached = ShaderMap.FindComputePipeline(CandidateIdx, SubKey); Cached.IsValid())
+			if (FRHIComputePipelineHandle Cached = ShaderMap.FindComputePipeline(JobIdx, SubKey); Cached.IsValid())
 			{
 				return Cached;
 			}
-			if (bAllowAsyncDefer && bEnableAsyncPso && bCompileServerStarted)
+			if (bEnableAsyncPso)
 			{
-				EnqueueAsyncComputePsoLocked(CandidateIdx, SubKey, Bindings, *Job, false);
+				EnqueueAsyncComputePsoLocked(JobIdx, SubKey, *Job);
 				return {};
 			}
-			FRHIComputePipelineDesc Desc = BuildComputePipelineDesc(Bindings, *Job, bBindless);
+			FRHIComputePipelineDesc Desc = BuildComputePipelineDesc(*Job);
 
 			FRHIComputePipelineHandle Created = RhiPtr->CreateComputePipeline(Desc);
 			if (Created.IsValid())
 			{
-				ShaderMap.StoreComputePipeline(CandidateIdx, SubKey, Created);
+				try { ShaderMap.StoreComputePipeline(JobIdx, SubKey, Created); }
+				catch (...)
+				{
+					RhiPtr->DestroyComputePipeline(Created);
+					throw;
+				}
 			}
 			return Created;
 		};
 
-		if (FRHIComputePipelineHandle Active = TryBuildCompute(JobIdx, true); Active.IsValid())
+		const FPsoBuildKey Key{ JobIdx, SubKey, true };
+		if (auto Active = TryBuildCompute(); Active.IsValid())
 		{
+			(void)LastGoodJobLocked(*Inst, Key, true);
 			return Active;
 		}
-		const auto PrevIt = Master->PreviousReadyJobs.find(PermKey);
-		if (PrevIt != Master->PreviousReadyJobs.end())
-		{
-			if (FRHIComputePipelineHandle Prev = TryBuildCompute(PrevIt->second, false); Prev.IsValid())
-			{
-				return Prev;
-			}
-		}
-		return {};
+		if (Policy == EMaterialPipelinePolicy::Exact) return {};
+		return ShaderMap.FindComputePipeline(LastGoodJobLocked(*Inst, Key, false), SubKey);
 	}
 
 	bool IsPermutationReady(FMaterialInstanceHandle Instance,
@@ -1752,23 +1658,13 @@ public:
 		return Job != nullptr && Job->State == EMaterialShaderJobState::Ready;
 	}
 
-	FRHIBufferHandle GetMaterialParamSSBO(std::size_t FrameSlot) const noexcept override
-	{
-		const std::lock_guard Lock(Mutex);
-		return ParamBuffer.GetBuffer(FrameSlot);
-	}
-
-	FMaterialGlobalConstants GetGlobalConstants() const noexcept override
-	{
-		const std::lock_guard Lock(Mutex);
-		return ParamBuffer.MakeGlobalConstants();
-	}
-
-	std::uint32_t GetInstanceIndex(FMaterialInstanceHandle Instance) const noexcept override
+	std::uint32_t GetInstanceIndex(FMaterialInstanceHandle Instance,
+		FMaterialHandle ExpectedMaster) const noexcept override
 	{
 		const std::lock_guard  Lock(Mutex);
 		const FInstanceRecord* Inst = FindInstanceLocked(Instance);
-		return (Inst != nullptr) ? Inst->GpuInstanceIndex : KMaterialInvalidSlot;
+		return Inst && !bStopping && (!ExpectedMaster.IsValid() || Inst->ParentMaterial == ExpectedMaster)
+			? Inst->GpuInstanceIndex : KMaterialInvalidSlot;
 	}
 
 	std::uint32_t GetShadingBinId(FMaterialInstanceHandle Instance) const noexcept override
@@ -1816,22 +1712,22 @@ public:
 	FRHITextureHandle GetDefaultWhiteTexture() const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
-		return ParamBuffer.GetDefaultTexture(FMaterialTextureRef::KDefaultWhiteSlot);
+		return bStopping ? FRHITextureHandle{} : ParamBuffer.GetDefaultTexture(FMaterialTextureRef::KDefaultWhiteSlot);
 	}
 	FRHITextureHandle GetDefaultBlackTexture() const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
-		return ParamBuffer.GetDefaultTexture(FMaterialTextureRef::KDefaultBlackSlot);
+		return bStopping ? FRHITextureHandle{} : ParamBuffer.GetDefaultTexture(FMaterialTextureRef::KDefaultBlackSlot);
 	}
 	FRHITextureHandle GetDefaultNormalTexture() const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
-		return ParamBuffer.GetDefaultTexture(FMaterialTextureRef::KDefaultNormalSlot);
+		return bStopping ? FRHITextureHandle{} : ParamBuffer.GetDefaultTexture(FMaterialTextureRef::KDefaultNormalSlot);
 	}
 	FRHITextureHandle GetDefaultOrmTexture() const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
-		return ParamBuffer.GetDefaultTexture(FMaterialTextureRef::KDefaultOrmSlot);
+		return bStopping ? FRHITextureHandle{} : ParamBuffer.GetDefaultTexture(FMaterialTextureRef::KDefaultOrmSlot);
 	}
 	FMaterialTextureRef GetDefaultTextureRef(std::uint32_t DefaultSlotIndex) const noexcept override
 	{
@@ -1883,7 +1779,7 @@ public:
 	void SetPsoRecordingEnabled(bool bEnabled) override
 	{
 		const std::lock_guard Lock(Mutex);
-		bRecordPsoRecipes = bEnabled;
+		if (!bStopping) bRecordPsoRecipes = bEnabled;
 	}
 
 	bool IsPsoRecordingEnabled() const noexcept override
@@ -1913,7 +1809,7 @@ public:
 		FMaterialPsoCollection& OutCollection) const override
 	{
 		const std::lock_guard Lock(Mutex);
-		OutCollection.Version = KMaterialPsoCollectionVersion;
+		if (bStopping || OutCollection.Version != KMaterialPsoCollectionVersion) return 0;
 
 		std::unordered_set<FMaterialHash128, FMaterialHash128Hasher> SeenIds;
 		SeenIds.reserve(OutCollection.Recipes.size() + 32u);
@@ -1937,10 +1833,9 @@ public:
 				SeenSw.insert(ComputeStaticSwitchHash(DefSw));
 				SwitchSets.push_back(std::move(DefSw));
 			}
-			const FMaterialHandle MatHandle{ MatSlot, M.Generation };
-			for (const FInstanceRecord& Inst : Instances)
+			for (const auto Index : M.InstanceSlots)
 			{
-				if (!Inst.bAlive || Inst.ParentMaterial != MatHandle) continue;
+				const auto& Inst = Instances[Index];
 				if (SeenSw.insert(Inst.StaticSwitchHash).second)
 				{
 					SwitchSets.push_back(Inst.ResolvedStaticSwitches);
@@ -1952,10 +1847,13 @@ public:
 				const IMaterialVertexFactory& VF = *VfPair.second;
 				for (const FMaterialCookPassTarget& PT : PassTargets)
 				{
+					if (!PT.bCompute && !PT.TargetDesc.Targets.IsValid()) continue;
 					const auto PassIt = PassTemplates.find(PT.PassName);
 					if (PassIt == PassTemplates.end()) continue;
 					const IMaterialPassTemplate& Pass = *PassIt->second;
 					if (!Pass.ShouldCompile(M.Asset, M.Analysis, VF)) continue;
+					if (!StagesMatchPipeline(Pass.GetRequiredStages(M.Asset, M.Analysis), PT.bCompute, PT.TargetDesc))
+						continue;
 
 					for (const auto& Switches : SwitchSets)
 					{
@@ -1990,7 +1888,9 @@ public:
 	std::uint32_t PrewarmPsoCollection(const FMaterialPsoCollection& Collection) override
 	{
 		const std::lock_guard Lock(Mutex);
-		if (!bInitialized || bStopping.load(std::memory_order_acquire))
+		if (!bInitialized || bStopping.load(std::memory_order_acquire)
+			|| Collection.Version != KMaterialPsoCollectionVersion
+			|| Collection.Recipes.size() > std::numeric_limits<std::uint32_t>::max())
 		{
 			return 0u;
 		}
@@ -2000,15 +1900,28 @@ public:
 		PrewarmProgress       = FMaterialPsoPrewarmProgress{};
 		PrewarmProgress.Total = static_cast<std::uint32_t>(Collection.Recipes.size());
 
-		if (Collection.Recipes.empty())
+		if (Collection.Recipes.empty()) return 0u;
+		try { return PreparePrewarmLocked(Collection); }
+		catch (...)
 		{
-			return 0u;
+			// No PSO is dispatched until a subsequent pump. Discard all
+			// partial entries and settle the failed batch before rethrowing.
+			PrewarmEntries.clear();
+			PrewarmProgress.Failed += PrewarmProgress.Total - PrewarmProgress.Completed;
+			PrewarmProgress.Completed = PrewarmProgress.Total;
+			PrewarmProgress.bActive = false;
+			throw;
 		}
+	}
 
-		// Ensure CompileServer is available if async compile/PSO is desired.
-		if ((Config.bEnableAsyncCompile || bEnableAsyncPso) && !bCompileServerStarted)
+private:
+	std::uint32_t PreparePrewarmLocked(const FMaterialPsoCollection& Collection)
+	{
+
+		if (bGpuReady && (Config.bEnableAsyncCompile || bEnableAsyncPso) && !StartServer(PsoServer))
 		{
-			bCompileServerStarted = CompileServer.Initialize();
+			PrewarmProgress.Failed = PrewarmProgress.Completed = PrewarmProgress.Total;
+			return 0u;
 		}
 
 		std::unordered_set<FMaterialHash128, FMaterialHash128Hasher> BatchSeen;
@@ -2017,6 +1930,16 @@ public:
 
 		for (const FMaterialPsoRecipe& Recipe : Collection.Recipes)
 		{
+			const FMaterialPipelineTargetDesc TargetDesc = Recipe.bCompute
+				? FMaterialPipelineTargetDesc{}
+				: Recipe.TargetDesc.ToTargetDesc();
+			if (!Recipe.bCompute && !TargetDesc.Targets.IsValid())
+			{
+				++PrewarmProgress.Failed;
+				++PrewarmProgress.Completed;
+				continue;
+			}
+
 			if (!BatchSeen.insert(Recipe.ComputeRecipeId()).second)
 			{
 				++PrewarmProgress.Skipped;
@@ -2024,7 +1947,7 @@ public:
 				continue;
 			}
 
-			// Locate matching registered Master Material (by GUID first, then IR hash, then Name).
+			// A shader IR can be shared by different fixed-function states.
 			std::uint32_t    FoundSlot = std::numeric_limits<std::uint32_t>::max();
 			FMaterialRecord* Master    = FindMaterialByRecipeLocked(Recipe, FoundSlot);
 			if (Master == nullptr)
@@ -2054,6 +1977,13 @@ public:
 				continue;
 			}
 
+			if (!StagesMatchPipeline(Pass.GetRequiredStages(Master->Asset, Master->Analysis), Recipe.bCompute, TargetDesc))
+			{
+				++PrewarmProgress.Failed;
+				++PrewarmProgress.Completed;
+				continue;
+			}
+
 			// Canonicalize recipe static switches against Master defaults.
 			std::vector<std::pair<std::string, std::int32_t>> Switches =
 				CollectMasterDefaultStaticSwitches(Master->Asset);
@@ -2069,22 +1999,25 @@ public:
 				}
 			}
 			const FMaterialHash128 SwHash = ComputeStaticSwitchHash(Switches);
-			const FMaterialHash128 DefaultSwHash =
-				ComputeStaticSwitchHash(CollectMasterDefaultStaticSwitches(Master->Asset));
-
 			const std::size_t JobIdx = EnqueueSinglePermutationLocked(
-				*Master, VF, Model, Pass, Switches, SwHash,
-				(SwHash == DefaultSwHash) ? &Master->ActiveJobs : nullptr);
-
-			const FMaterialPassBindingLayout Bindings = Pass.GetBindingLayout(Master->Asset, bBindless);
-			const FMaterialPipelineTargetDesc TargetDesc = Recipe.bCompute
-				? FMaterialPipelineTargetDesc{}
-				: Recipe.TargetDesc.ToTargetDesc();
+				*Master, VF, Model, Pass, Switches, SwHash, nullptr);
+			ShaderMap.Retain(JobIdx);
+			try
+			{
+				if (!Master->PrewarmedJobs.insert(JobIdx).second) ReleaseJobLocked(JobIdx);
+			}
+			catch (...)
+			{
+				ReleaseJobLocked(JobIdx);
+				throw;
+			}
+			RetryFailedJobLocked(JobIdx);
+			const auto* Job = ShaderMap.FindJob(JobIdx);
 
 			std::uint64_t SubKey = 0;
 			if (Recipe.bCompute)
 			{
-				SubKey = ComputeComputeSubKey(Bindings, bBindless);
+				SubKey = ComputeSubKey(Job->Bindings.Layout);
 				if (ShaderMap.HasComputePipeline(JobIdx, SubKey))
 				{
 					++PrewarmProgress.CacheHits;
@@ -2096,7 +2029,14 @@ public:
 			{
 				FVertexInputLayout VertexLayout{};
 				VF.GetVertexInputLayout(VertexLayout);
-				SubKey = HashTargetAndMasterSubKey(Master->Asset, TargetDesc, Bindings, VertexLayout, bBindless);
+				const auto Desc = BuildGraphicsPipelineDesc(*Master, Pass, TargetDesc, VertexLayout, *Job);
+				if (Desc.DepthCompareOp > ERHICompareOp::Never)
+				{
+					++PrewarmProgress.Failed;
+					++PrewarmProgress.Completed;
+					continue;
+				}
+				SubKey = GraphicsSubKey(Desc);
 				if (ShaderMap.HasGraphicsPipeline(JobIdx, SubKey))
 				{
 					++PrewarmProgress.CacheHits;
@@ -2124,6 +2064,7 @@ public:
 		return Enqueued;
 	}
 
+public:
 	FMaterialPsoPrewarmProgress GetPrewarmProgress() const noexcept override
 	{
 		const std::lock_guard Lock(Mutex);
@@ -2133,11 +2074,8 @@ public:
 	void SetAsyncPsoCreationEnabled(bool bEnabled) override
 	{
 		const std::lock_guard Lock(Mutex);
-		bEnableAsyncPso = bEnabled;
-		if (bEnabled && bInitialized && !bCompileServerStarted && !bStopping.load(std::memory_order_acquire))
-		{
-			bCompileServerStarted = CompileServer.Initialize();
-		}
+		if (bStopping) return;
+		bEnableAsyncPso = bEnabled && bInitialized && StartServer(PsoServer);
 	}
 
 	bool IsAsyncPsoCreationEnabled() const noexcept override
@@ -2152,6 +2090,7 @@ public:
 		std::string_view PassName,
 		const FMaterialPipelineTargetDesc& TargetDesc) const override
 	{
+		if (!TargetDesc.Targets.IsValid()) return false;
 		const std::lock_guard  Lock(Mutex);
 		const FInstanceRecord* Inst = FindInstanceLocked(Instance);
 		if (Inst == nullptr) return false;
@@ -2164,19 +2103,15 @@ public:
 
 		const std::string PermKey = MakePermKey(VertexFactoryName, PassName);
 		std::size_t       JobIdx  = ResolveJobForInstanceLocked(*Inst, *Master, PermKey);
-		if (JobIdx == KInvalidJobIndex)
-		{
-			JobIdx = FindExistingJobForInstanceLocked(*Inst, *Master, VertexFactoryName, PassName);
-		}
+		if (JobIdx == KInvalidJobIndex) return false;
 		const FMaterialShaderJob* Job = ShaderMap.FindJob(JobIdx);
-		if (Job == nullptr || Job->State != EMaterialShaderJobState::Ready) return false;
+		if (Job == nullptr || Job->State != EMaterialShaderJobState::Ready
+			|| !StagesMatchPipeline(Job->RequiredStages, false, TargetDesc)) return false;
 
-		const FMaterialPassBindingLayout Bindings = PassIt->second->GetBindingLayout(Master->Asset, bBindless);
 		FVertexInputLayout               VertexLayout{};
 		VfIt->second->GetVertexInputLayout(VertexLayout);
-		const std::uint64_t SubKey = HashTargetAndMasterSubKey(
-			Master->Asset, TargetDesc, Bindings, VertexLayout, bBindless);
-		return ShaderMap.HasGraphicsPipeline(JobIdx, SubKey);
+		const auto Desc = BuildGraphicsPipelineDesc(*Master, *PassIt->second, TargetDesc, VertexLayout, *Job);
+		return Desc.DepthCompareOp <= ERHICompareOp::Never && ShaderMap.HasGraphicsPipeline(JobIdx, GraphicsSubKey(Desc));
 	}
 
 	bool IsComputePipelineReady(
@@ -2195,15 +2130,11 @@ public:
 
 		const std::string PermKey = MakePermKey(VertexFactoryName, PassName);
 		std::size_t       JobIdx  = ResolveJobForInstanceLocked(*Inst, *Master, PermKey);
-		if (JobIdx == KInvalidJobIndex)
-		{
-			JobIdx = FindExistingJobForInstanceLocked(*Inst, *Master, VertexFactoryName, PassName);
-		}
+		if (JobIdx == KInvalidJobIndex) return false;
 		const FMaterialShaderJob* Job = ShaderMap.FindJob(JobIdx);
 		if (Job == nullptr || Job->State != EMaterialShaderJobState::Ready) return false;
 
-		const FMaterialPassBindingLayout Bindings = PassIt->second->GetBindingLayout(Master->Asset, bBindless);
-		const std::uint64_t              SubKey   = ComputeComputeSubKey(Bindings, bBindless);
+		const std::uint64_t              SubKey   = ComputeSubKey(Job->Bindings.Layout);
 		return ShaderMap.HasComputePipeline(JobIdx, SubKey);
 	}
 
@@ -2230,7 +2161,7 @@ public:
 
 		const auto& Jobs = ShaderMap.Jobs();
 		OutSnapshot.Jobs.reserve(Jobs.size());
-		for (const FMaterialShaderJob& J : Jobs)
+		for (const auto& [Index, J] : Jobs)
 		{
 			if (J.State == EMaterialShaderJobState::Ready) { ++OutSnapshot.ReadyJobCount; }
 			else if (J.State == EMaterialShaderJobState::Failed) { ++OutSnapshot.FailedJobCount; }
@@ -2249,6 +2180,30 @@ public:
 private:
 	// ── Internal helpers (all called under `Mutex`) ────────────────────────────────────────
 
+	void LogError(std::string_view Message) const noexcept
+	{
+#if MAHO_WITH_LOGGING
+		try
+		{
+			if (auto Log = GetLog(*Services)) Log->LogRaw(ELogLevel::Error, "Material", Message);
+		}
+		catch (...) {} // Logging must not interrupt rollback or cleanup.
+#else
+		(void)Message;
+#endif
+	}
+
+	bool StartServer(FThreadedServer& Server) noexcept
+	{
+		try
+		{
+			if (!bStopping && Server.Initialize()) return true;
+		}
+		catch (...) {}
+		LogError("requested material async server unavailable");
+		return false;
+	}
+
 	[[nodiscard]] TServiceLease<IRHI> AcquireLiveRhi() const noexcept
 	{
 		if (Services == nullptr) return {};
@@ -2260,26 +2215,33 @@ private:
 		return {};
 	}
 
+	[[nodiscard]] std::uint64_t ParameterRevisionLocked() const noexcept
+	{
+		return (SessionGeneration << 32u) | ParamBuffer.GetResizeCount();
+	}
+
 	void ShutdownLocked()
 	{
+		// A partial Initialize may have started a server without reaching
+		// bInitialized. Workers publish only to their owned result nodes.
+		CompileServer.Shutdown();
+		PsoServer.Shutdown();
 		if (!bInitialized)
 		{
 			return;
 		}
 		++SessionGeneration;
-		std::vector<FAsyncPsoBuildResult> OrphanedPsos;
-		{
-			const std::lock_guard CGuard(CompletedMutex);
-			CompletedResults.clear();
-			OrphanedPsos.swap(CompletedPsoResults);
-		}
 
 		auto  TeardownRhi = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
 		IRHI* RhiPtr      = TeardownRhi ? &*TeardownRhi : nullptr;
+		if (RhiPtr && !RhiPtr->WaitIdle())
+		{
+			LogError("GPU drain failed, deferring remaining resources to device teardown");
+			RhiPtr = nullptr;
+		}
 		if (RhiPtr != nullptr)
 		{
-			RhiPtr->WaitIdle();
-			for (const FAsyncPsoBuildResult& P : OrphanedPsos)
+			for (const FAsyncPsoBuildResult& P : CompletedPsoResults)
 			{
 				if (P.bCompute)
 				{
@@ -2291,8 +2253,13 @@ private:
 				}
 			}
 			ShaderMap.ReleaseAllPipelines(RhiPtr);
-			(void)DeferredDestroy.FlushAllAfterWaitIdle(*RhiPtr);
+			(void)DeferredDestroy->FlushAllAfterWaitIdle(*RhiPtr);
 		}
+		// Following device failure the backend owns outstanding handles. Never replay
+		// a previous device's deferred retirements against a replacement device.
+		DeferredDestroy.reset();
+		CompletedPsoResults.clear();
+		CompletedResults.clear();
 		ParamBuffer.Shutdown(RhiPtr);
 		ShaderMap.Reset();
 		Ddc.Reset();
@@ -2320,37 +2287,62 @@ private:
 		bInitialized      = false;
 	}
 
+	std::uint32_t AllocateGenerationLocked() noexcept
+	{
+		const auto Value = NextHandleGeneration++;
+		if (!NextHandleGeneration) ++NextHandleGeneration;
+		return Value;
+	}
+
 	[[nodiscard]] FMaterialRecord* FindMaterialLocked(FMaterialHandle H) noexcept
 	{
-		if (!H.IsValid() || H.Index >= Materials.size()) return nullptr;
+		if (bStopping || !H.IsValid() || H.Index >= Materials.size()) return nullptr;
 		FMaterialRecord& R = Materials[H.Index];
 		return (R.bAlive && R.Generation == H.Generation) ? &R : nullptr;
 	}
 	[[nodiscard]] const FMaterialRecord* FindMaterialLocked(FMaterialHandle H) const noexcept
 	{
-		if (!H.IsValid() || H.Index >= Materials.size()) return nullptr;
+		if (bStopping || !H.IsValid() || H.Index >= Materials.size()) return nullptr;
 		const FMaterialRecord& R = Materials[H.Index];
 		return (R.bAlive && R.Generation == H.Generation) ? &R : nullptr;
 	}
 
 	[[nodiscard]] FInstanceRecord* FindInstanceLocked(FMaterialInstanceHandle H) noexcept
 	{
-		if (!H.IsValid() || H.Index >= Instances.size()) return nullptr;
+		if (bStopping || !H.IsValid() || H.Index >= Instances.size()) return nullptr;
 		FInstanceRecord& R = Instances[H.Index];
 		return (R.bAlive && R.Generation == H.Generation) ? &R : nullptr;
 	}
 	[[nodiscard]] const FInstanceRecord* FindInstanceLocked(FMaterialInstanceHandle H) const noexcept
 	{
-		if (!H.IsValid() || H.Index >= Instances.size()) return nullptr;
+		if (bStopping || !H.IsValid() || H.Index >= Instances.size()) return nullptr;
 		const FInstanceRecord& R = Instances[H.Index];
 		return (R.bAlive && R.Generation == H.Generation) ? &R : nullptr;
+	}
+
+	// Each packed field is independent of static switches and GPU instance
+	// indices. Stop at an overriding child. Its entire subtree inherits the
+	// child's value instead. The same depth bound as full resolution applies.
+	template <typename TList, typename TWrite>
+	void WriteUniformLocked(const FInstanceRecord& Instance, TList FMaterialInstanceAsset::* Overrides,
+		std::string_view Name, const TWrite& Write)
+	{
+		Write(Instance);
+		for (const auto Index : Instance.Children)
+		{
+			const auto& Child = Instances[Index];
+			const auto& Local = Child.Desc.*Overrides;
+			if (std::none_of(Local.begin(), Local.end(), [Name](const auto& Item) { return Item.Name == Name; }))
+				WriteUniformLocked(Child, Overrides, Name, Write);
+		}
 	}
 
 	template <typename TList, typename TVal>
 	static void UpsertOverride(TList& List, std::string_view Name, const TVal& Val)
 	{
-		for (auto& Item : List)
+		for (auto It = List.rbegin(); It != List.rend(); ++It)
 		{
+			auto& Item = *It;
 			if (Item.Name == Name)
 			{
 				Item.Value = Val;
@@ -2455,8 +2447,47 @@ private:
 		}
 	}
 
-	void SyncInstanceToGpuLocked(FInstanceRecord& Inst, FMaterialRecord& Master)
+	static void ReserveFreeSlot(std::vector<std::uint32_t>& Slots)
 	{
+		if (Slots.size() == Slots.capacity()) Slots.reserve(Slots.size() * 2 + 1);
+	}
+
+	static bool SamePackedDefaults(const FMaterialRecord& A, const FMaterialRecord& B)
+	{
+		if (A.DefaultSwitchHash != B.DefaultSwitchHash || A.Analysis.bIsMasked != B.Analysis.bIsMasked
+			|| A.Analysis.bIsTranslucent != B.Analysis.bIsTranslucent || A.Asset.bTwoSided != B.Asset.bTwoSided
+			|| std::bit_cast<std::uint32_t>(A.Asset.AlphaClipValue) != std::bit_cast<std::uint32_t>(B.Asset.AlphaClipValue))
+			return false;
+		const auto Same = [](const FMaterialParamDesc& X, const FMaterialParamDesc& Y)
+		{
+			// Preserve signed zero and the exact bits of integer-backed values.
+			const auto Equal = [](const FVec4& L, const FVec4& R) { return std::memcmp(&L, &R, sizeof(L)) == 0; };
+			return X.Name == Y.Name && X.Type == Y.Type && X.SpaceType == Y.SpaceType && X.bDeprecated == Y.bDeprecated
+				&& X.DefaultInt == Y.DefaultInt && X.DefaultBool == Y.DefaultBool && X.DefaultTextureSlot == Y.DefaultTextureSlot
+				&& Equal(X.DefaultFloat4, Y.DefaultFloat4) && Equal(X.DefaultMatCol0, Y.DefaultMatCol0)
+				&& Equal(X.DefaultMatCol1, Y.DefaultMatCol1) && Equal(X.DefaultMatCol2, Y.DefaultMatCol2)
+				&& Equal(X.DefaultMatCol3, Y.DefaultMatCol3);
+		};
+		return std::equal(A.Asset.Params.begin(), A.Asset.Params.end(), B.Asset.Params.begin(), B.Asset.Params.end(), Same);
+	}
+
+	struct FPackedInstance
+	{
+		FMaterialGpuHeader Header{};
+		FInstanceRecord* Instance = nullptr;
+		bool bRebind = false;
+		std::vector<FVec4> Values;
+		std::vector<FMaterialTextureRef> Textures;
+		decltype(FInstanceRecord::ResolvedStaticSwitches) Switches;
+		FMaterialHash128 Hash{};
+		std::optional<decltype(FInstanceRecord::OverrideJobs)> Jobs;
+	};
+
+	// Resolve without writing the shadow or changing the live job bindings.
+	// The caller owns all provisional job references until commit or rollback.
+	void PackInstanceLocked(FPackedInstance& Out, FInstanceRecord& Inst, const FMaterialRecord& Master)
+	{
+		Out.Instance = &Inst;
 		std::unordered_map<std::string, float>         Scalars;
 		std::unordered_map<std::string, FVec4>         Vectors;
 		std::unordered_map<std::string, std::int32_t>  Ints;
@@ -2466,7 +2497,9 @@ private:
 		ResolveInstanceOverridesLocked(Inst, Master, Scalars, Vectors, Ints, Bools, Textures, Matrices);
 
 		// Pack Uniform numeric values into a tightly packed vec4 vector.
-		std::vector<FVec4> ParamVec4s(Master.Layout.ParamVec4Count, FVec4{ 0.0f, 0.0f, 0.0f, 0.0f });
+		auto& ParamVec4s = Out.Values;
+		ParamVec4s.resize(Master.Layout.ParamVec4Count, FVec4{});
+		Out.Textures.resize(Master.Layout.TextureParamCount);
 		auto SetComp = [&](std::uint32_t LinearIdx, float V)
 		{
 			const std::uint32_t Row = LinearIdx / 4u;
@@ -2482,7 +2515,7 @@ private:
 		};
 
 		std::uint32_t                                     BoolBits = 0;
-		std::vector<std::pair<std::string, std::int32_t>> ResolvedSwitches;
+		auto& ResolvedSwitches = Out.Switches;
 
 		for (const FMaterialParamSlot& Slot : Master.Layout.Slots)
 		{
@@ -2509,7 +2542,7 @@ private:
 				const auto          It  = Textures.find(Slot.Name);
 				FMaterialTextureRef Ref{};
 				Ref.Packed = (It != Textures.end()) ? It->second : 0u;
-				ParamBuffer.WriteTextureRef(Inst.TextureSliceOffset + Slot.TextureSlotIndex, Ref);
+				Out.Textures[Slot.TextureSlotIndex] = Ref;
 				continue;
 			}
 			if (Slot.Type == EMaterialParamType::Bool)
@@ -2556,12 +2589,7 @@ private:
 			}
 		}
 
-		if (!ParamVec4s.empty())
-		{
-			ParamBuffer.WriteParams(Inst.ParamSliceOffset, ParamVec4s);
-		}
-
-		FMaterialGpuHeader Header{};
+		auto& Header = Out.Header;
 		Header.ParamVec4Offset  = Inst.ParamSliceOffset;
 		Header.ParamVec4Count   = Inst.ParamSliceCount;
 		Header.TextureRefOffset = Inst.TextureSliceOffset;
@@ -2575,102 +2603,248 @@ private:
 		Header.AlphaClipValue   = Master.Asset.AlphaClipValue;
 		Header.MaterialId       = Inst.ParentMaterial.Index;
 		Header.Generation       = Inst.Generation;
-		ParamBuffer.WriteHeader(Inst.GpuInstanceIndex, Header);
-
-		const FVec4 Custom[4] = {
-			Inst.Desc.CustomData0, Inst.Desc.CustomData1, Inst.Desc.CustomData2, Inst.Desc.CustomData3 };
-		ParamBuffer.WriteCustomData(Inst.GpuInstanceIndex, std::span<const FVec4>(Custom, 4u));
-
-		// Check whether StaticSwitch values changed; only StaticSwitch changes enqueue new shader keys.
 		std::sort(ResolvedSwitches.begin(), ResolvedSwitches.end(),
 			[](const auto& A, const auto& B) { return A.first < B.first; });
-		const FMaterialHash128 NewSwHash = ComputeStaticSwitchHash(ResolvedSwitches);
-		const FMaterialHash128 DefaultSwHash = ComputeStaticSwitchHash(CollectMasterDefaultStaticSwitches(Master.Asset));
+		Out.Hash = ComputeStaticSwitchHash(ResolvedSwitches);
+	}
 
-		if (NewSwHash != Inst.StaticSwitchHash)
+	void PrepareBindingsLocked(FPackedInstance& Next, const FMaterialRecord& Master)
+	{
+		Next.bRebind = true;
+		if (Next.Hash == Master.DefaultSwitchHash) return;
+		EnqueueInstanceOverridesLocked(Next.Hash, Next.Switches, Next.Jobs.emplace(), Master);
+	}
+
+	void DiscardBindingsLocked(FPackedInstance& Next)
+	{
+		if (Next.Jobs) ReleaseBindingsLocked(*Next.Jobs);
+	}
+
+	void CommitInstanceLocked(FPackedInstance& Next, bool bWriteValues = true)
+	{
+		auto& Inst = *Next.Instance;
+		if (bWriteValues)
 		{
-			Inst.ResolvedStaticSwitches = std::move(ResolvedSwitches);
-			Inst.StaticSwitchHash       = NewSwHash;
-			Inst.OverrideJobs.clear();
-			if (NewSwHash != DefaultSwHash)
+			const auto& Header = Next.Header;
+			ParamBuffer.WriteHeader(Inst.GpuInstanceIndex, Header);
+			if (!Next.Values.empty()) ParamBuffer.WriteParams(Header.ParamVec4Offset, Next.Values);
+			for (std::uint32_t I = 0; I < Next.Textures.size(); ++I)
+				ParamBuffer.WriteTextureRef(Header.TextureRefOffset + I, Next.Textures[I]);
+			const FVec4 Custom[] = {
+				Inst.Desc.CustomData0, Inst.Desc.CustomData1, Inst.Desc.CustomData2, Inst.Desc.CustomData3 };
+			ParamBuffer.WriteCustomData(Inst.GpuInstanceIndex, Custom);
+		}
+		if (!Next.bRebind) return;
+		if (Inst.StaticSwitchHash != Next.Hash) ReleaseLastGoodLocked(Inst);
+		ReleaseBindingsLocked(Inst.OverrideJobs);
+		if (Next.Jobs) Inst.OverrideJobs.swap(*Next.Jobs);
+		Inst.StaticSwitchHash = Next.Hash;
+		Inst.ResolvedStaticSwitches.swap(Next.Switches);
+		RetryFailedBindingsLocked(Inst.OverrideJobs);
+	}
+
+	void InitializeInstanceLocked(FInstanceRecord& Inst, const FMaterialRecord& Master)
+	{
+		FPackedInstance Next;
+		PackInstanceLocked(Next, Inst, Master);
+		try { PrepareBindingsLocked(Next, Master); }
+		catch (...) { DiscardBindingsLocked(Next); throw; }
+		CommitInstanceLocked(Next);
+	}
+
+	void EnqueueInstanceOverridesLocked(const FMaterialHash128& Hash,
+		const decltype(FInstanceRecord::ResolvedStaticSwitches)& Switches,
+		decltype(FInstanceRecord::OverrideJobs)& Jobs, const FMaterialRecord& Master)
+	{
+		if (Hash == Master.DefaultSwitchHash) return;
+		const auto Model = ShadingModels.find(Master.Asset.ShadingModel);
+		if (Model == ShadingModels.end()) return;
+		for (const auto& [Name, Factory] : VertexFactories)
+		{
+			for (const auto& [PassName, Pass] : PassTemplates)
 			{
-				const auto ModIt = ShadingModels.find(Master.Asset.ShadingModel);
-				if (ModIt != ShadingModels.end())
-				{
-					for (const auto& VfPair : VertexFactories)
-					{
-						for (const auto& PassPair : PassTemplates)
-						{
-							if (PassPair.second->ShouldCompile(Master.Asset, Master.Analysis, *VfPair.second))
-							{
-								(void)EnqueueSinglePermutationLocked(Master, *VfPair.second, *ModIt->second,
-									*PassPair.second, Inst.ResolvedStaticSwitches, Inst.StaticSwitchHash,
-									&Inst.OverrideJobs);
-							}
-						}
-					}
-				}
+				if (Pass->ShouldCompile(Master.Asset, Master.Analysis, *Factory))
+					(void)EnqueueSinglePermutationLocked(Master, *Factory, *Model->second, *Pass,
+						Switches, Hash, &Jobs);
 			}
 		}
 	}
 
-	void PropagateChildrenSyncLocked(FMaterialInstanceHandle ParentHandle)
+	std::uint32_t SubtreeDepthLocked(const FInstanceRecord& Parent) const
 	{
-		for (std::uint32_t I = 0; I < static_cast<std::uint32_t>(Instances.size()); ++I)
+		std::uint32_t Depth = 1;
+		for (const auto Index : Parent.Children)
+			Depth = std::max(Depth, 1u + SubtreeDepthLocked(Instances[Index]));
+		return Depth;
+	}
+
+	void PrepareSubtreeLocked(std::deque<FPackedInstance>& Pending, FInstanceRecord& Inst, const FMaterialRecord& Master)
+	{
+		auto& Item = Pending.emplace_back();
+		PackInstanceLocked(Item, Inst, Master);
+		if (Item.Hash != Inst.StaticSwitchHash) PrepareBindingsLocked(Item, Master);
+		for (const auto Index : Inst.Children) PrepareSubtreeLocked(Pending, Instances[Index], Master);
+	}
+
+	void ReplaceInstanceLocked(FMaterialInstanceHandle Handle, const FMaterialRecord& Master, FMaterialInstanceAsset Next)
+	{
+		auto& Inst = Instances[Handle.Index];
+		Next.ParentMaterial = Inst.ParentMaterial;
+		const auto Previous = Inst.ParentInstance;
+		const bool Reparent = Next.ParentInstance != Previous;
+		std::deque<FPackedInstance> Pending;
+		ShaderMap.ReserveRetirements(*DeferredDestroy);
+		if (Reparent && Next.ParentInstance.IsValid())
+			Instances[Next.ParentInstance.Index].Children.insert(Handle.Index);
+		static_assert(std::is_nothrow_swappable_v<FMaterialInstanceAsset>);
+		std::swap(Inst.Desc, Next);
+		Inst.ParentInstance = Inst.Desc.ParentInstance;
+		try { PrepareSubtreeLocked(Pending, Inst, Master); }
+		catch (...)
 		{
-			FInstanceRecord& Child = Instances[I];
-			if (Child.bAlive && Child.ParentInstance == ParentHandle)
-			{
-				if (FMaterialRecord* M = FindMaterialLocked(Child.ParentMaterial))
-				{
-					SyncInstanceToGpuLocked(Child, *M);
-					PropagateChildrenSyncLocked(FMaterialInstanceHandle{ I, Child.Generation });
-				}
-			}
+			if (Reparent && Inst.ParentInstance.IsValid()) Instances[Inst.ParentInstance.Index].Children.erase(Handle.Index);
+			Inst.ParentInstance = Previous;
+			std::swap(Inst.Desc, Next);
+			for (auto& Item : Pending) DiscardBindingsLocked(Item);
+			throw;
 		}
+		if (Reparent && Previous.IsValid()) Instances[Previous.Index].Children.erase(Handle.Index);
+		for (auto& Item : Pending) CommitInstanceLocked(Item);
 	}
 
 	[[nodiscard]] std::size_t ResolveJobForInstanceLocked(const FInstanceRecord& Inst,
 		const FMaterialRecord& Master, const std::string& PermKey) const noexcept
 	{
-		const auto OvIt = Inst.OverrideJobs.find(PermKey);
-		if (OvIt != Inst.OverrideJobs.end())
-		{
-			return OvIt->second;
-		}
-		const auto MIt = Master.ActiveJobs.find(PermKey);
-		return (MIt != Master.ActiveJobs.end()) ? MIt->second : KInvalidJobIndex;
+		const auto& Bindings = Inst.StaticSwitchHash == Master.DefaultSwitchHash
+			? Master.ActiveJobs : Inst.OverrideJobs;
+		const auto It = Bindings.find(PermKey);
+		return It == Bindings.end() ? KInvalidJobIndex : It->second;
 	}
 
-	[[nodiscard]] std::size_t FindExistingJobForInstanceLocked(const FInstanceRecord& Inst,
-		const FMaterialRecord& Master, std::string_view VertexFactoryName,
-		std::string_view PassName) const noexcept
+	void ReleaseJobLocked(std::size_t Index)
 	{
-		const auto VfIt   = VertexFactories.find(std::string(VertexFactoryName));
-		const auto ModIt  = ShadingModels.find(Master.Asset.ShadingModel);
-		const auto PassIt = PassTemplates.find(std::string(PassName));
-		if (VfIt == VertexFactories.end() || ModIt == ShadingModels.end() || PassIt == PassTemplates.end())
+		const auto* Job = ShaderMap.FindJob(Index);
+		if (!Job) return;
+		auto Rhi = Job->Uses == 1 && bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
+		if (ShaderMap.Release(Index, Rhi ? &*Rhi : nullptr, *DeferredDestroy))
 		{
-			return KInvalidJobIndex;
+			std::erase_if(PendingAsyncPsoRequests, [Index](const auto& Request) { return Request.JobIndex == Index; });
 		}
-		const FMaterialPassBindingLayout Bindings = PassIt->second->GetBindingLayout(Master.Asset, bBindless);
-		FMaterialHasher PassHashMix;
-		PassHashMix.AppendHash(PassIt->second->GetCodeHash());
-		PassHashMix.AppendU32(Bindings.MaterialGlobalsUboSlot);
-		PassHashMix.AppendU32(Bindings.MaterialParamSsboSlot);
-		PassHashMix.AppendU32(Bindings.MaterialTextureBaseSlot);
-		PassHashMix.AppendU32(Bindings.MaterialTextureSlotCount);
-		PassHashMix.AppendU32(Bindings.MaterialCubeTextureSlot);
-		PassHashMix.AppendU32(Bindings.MaterialArray2DTextureSlot);
+	}
 
-		FMaterialShaderKey Key{};
-		Key.MaterialIrHash    = Master.IrHash;
-		Key.StaticSwitchHash  = Inst.StaticSwitchHash;
-		Key.VertexFactoryHash = VfIt->second->GetCodeHash();
-		Key.ShadingModelHash  = ModIt->second->GetCodeHash();
-		Key.PassTemplateHash  = PassHashMix.Finalize128();
-		Key.EnvironmentHash   = EnvHash;
-		return ShaderMap.FindJobIndexByIdentity(Key.ComputeIdentity());
+	void ReleaseBindingsLocked(std::unordered_map<std::string, std::size_t>& Bindings)
+	{
+		for (const auto& [Name, Index] : Bindings) ReleaseJobLocked(Index);
+		Bindings.clear();
+	}
+
+	void ReleaseLastGoodLocked(FInstanceRecord& Inst)
+	{
+		for (const auto& Previous : Inst.LastGood) ReleaseJobLocked(Previous.JobIndex);
+		Inst.LastGood.clear();
+	}
+
+	// A successful lookup pins exactly the job that produced this target. Merely compiling a
+	// shader or producing a different target never displaces the last usable pipeline.
+	std::size_t LastGoodJobLocked(FInstanceRecord& Inst, FPsoBuildKey Key, bool bPromote)
+	{
+		const auto* Active = ShaderMap.FindJob(Key.JobIndex);
+		if (!Active) return KInvalidJobIndex;
+		for (auto& Previous : Inst.LastGood)
+		{
+			if (Previous.SubKey != Key.SubKey || Previous.bCompute != Key.bCompute) continue;
+			const auto* Job = ShaderMap.FindJob(Previous.JobIndex);
+			if (!Job || Job->VertexFactoryName != Active->VertexFactoryName || Job->PassName != Active->PassName)
+				continue;
+			if (bPromote && Previous.JobIndex != Key.JobIndex)
+			{
+				ReleaseJobLocked(Previous.JobIndex);
+				ShaderMap.Retain(Key.JobIndex);
+				Previous = Key;
+			}
+			return Previous.JobIndex;
+		}
+		if (!bPromote) return KInvalidJobIndex;
+		Inst.LastGood.push_back(Key);
+		ShaderMap.Retain(Key.JobIndex);
+		return Key.JobIndex;
+	}
+
+	void CancelPrewarmLocked(FMaterialHandle Handle)
+	{
+		auto& Master = Materials[Handle.Index];
+		for (auto& Entry : PrewarmEntries)
+		{
+			if (Entry.MaterialSlot != Handle.Index || Entry.MaterialGen != Handle.Generation
+				|| Entry.State == EPrewarmEntryState::Done) continue;
+			Entry.State = EPrewarmEntryState::Done;
+			++PrewarmProgress.Skipped;
+			++PrewarmProgress.Completed;
+		}
+		PrewarmProgress.bActive = PrewarmProgress.Completed < PrewarmProgress.Total;
+		for (const auto Index : Master.PrewarmedJobs) ReleaseJobLocked(Index);
+		Master.PrewarmedJobs.clear();
+	}
+
+	void InvalidateRemovedTemplatesLocked()
+	{
+		// Drop every binding to the removed object before its name can be registered again.
+		// Submitted workers contain only owned source / descriptors and monotonic job IDs.
+		for (std::uint32_t Slot = 0; Slot < Materials.size(); ++Slot)
+		{
+			auto& Master = Materials[Slot];
+			if (!Master.bAlive) continue;
+			const bool bNoModel = !ShadingModels.contains(Master.Asset.ShadingModel);
+			auto Removed = [&](std::size_t Index)
+			{
+				const auto* Job = ShaderMap.FindJob(Index);
+				return !Job || bNoModel || !PassTemplates.contains(Job->PassName)
+					|| !VertexFactories.contains(Job->VertexFactoryName);
+			};
+			auto DropRemoved = [&](std::size_t Index)
+			{
+				if (!Removed(Index)) return false;
+				ReleaseJobLocked(Index);
+				return true;
+			};
+			auto DropBinding = [&](const auto& Pair) { return DropRemoved(Pair.second); };
+			for (auto& Entry : PrewarmEntries)
+			{
+				if (Entry.MaterialSlot == Slot && Entry.MaterialGen == Master.Generation
+					&& Entry.State != EPrewarmEntryState::Done && Removed(Entry.JobIndex))
+				{
+					Entry.State = EPrewarmEntryState::Done;
+					++PrewarmProgress.Skipped;
+					++PrewarmProgress.Completed;
+				}
+			}
+			std::erase_if(Master.PrewarmedJobs, DropRemoved);
+			std::erase_if(Master.ActiveJobs, DropBinding);
+			for (auto Index : Master.InstanceSlots)
+			{
+				auto& Inst = Instances[Index];
+				std::erase_if(Inst.OverrideJobs, DropBinding);
+				std::erase_if(Inst.LastGood, [&](const auto& Key) { return DropRemoved(Key.JobIndex); });
+			}
+		}
+		PrewarmProgress.bActive = PrewarmProgress.Completed < PrewarmProgress.Total;
+	}
+
+	// A fresh owner, explicit update or prewarm may retry failed jobs. Defer the
+	// retry until all of an owner's bindings exist so a failed registration cannot
+	// reset the diagnostics of an existing owner sharing that job.
+	void RetryFailedJobLocked(std::size_t Index)
+	{
+		if (auto* Job = ShaderMap.FindJob(Index); Job && Job->State == EMaterialShaderJobState::Failed)
+		{
+			Job->State = EMaterialShaderJobState::Pending;
+			Job->Diagnostic = {};
+		}
+	}
+
+	void RetryFailedBindingsLocked(const std::unordered_map<std::string, std::size_t>& Bindings)
+	{
+		for (const auto& [Name, Index] : Bindings) RetryFailedJobLocked(Index);
 	}
 
 	std::size_t EnqueueSinglePermutationLocked(
@@ -2682,9 +2856,31 @@ private:
 		const FMaterialHash128& StaticSwitchHash,
 		std::unordered_map<std::string, std::size_t>* OutTargetMap)
 	{
-		const FMaterialPassBindingLayout Bindings = Pass.GetBindingLayout(Master.Asset, bBindless);
+		const auto PermKey = MakePermKey(VF.GetName(), Pass.GetName());
+		if (OutTargetMap)
+		{
+			// Registration freezes the callbacks. Adding an axis cannot replace
+			// existing bindings. Material and switch updates start with empty maps.
+			const auto Bound = OutTargetMap->find(PermKey);
+			if (Bound != OutTargetMap->end()) return Bound->second;
+		}
+		auto Bindings = Pass.GetBindingLayout(Master.Asset, bBindless);
 		FMaterialHasher PassHashMix;
 		PassHashMix.AppendHash(Pass.GetCodeHash());
+		PassHashMix.AppendText(Pass.GetName());
+		PassHashMix.AppendText(Model.GetName());
+		PassHashMix.AppendText(VF.GetName());
+		PassHashMix.AppendText(Bindings.GetDeclarations());
+		if (!Bindings.GetError().empty()) PassHashMix.AppendText(Bindings.GetError());
+		PassHashMix.AppendU32(Bindings.Layout.PushConstantBytes);
+		PassHashMix.AppendU32(Bindings.Layout.UniformBindingCount);
+		PassHashMix.AppendU32(Bindings.Layout.SampledTextureBindingCount);
+		PassHashMix.AppendU32(Bindings.Layout.StorageBufferBindingCount);
+		PassHashMix.AppendU32(Bindings.Layout.StorageImageBindingCount);
+		PassHashMix.AppendBool(Bindings.Layout.bUseBindless);
+		auto Stages = Pass.GetRequiredStages(Master.Asset, Master.Analysis);
+		PassHashMix.AppendU32(static_cast<std::uint32_t>(Stages.size()));
+		for (auto Stage : Stages) PassHashMix.AppendU32(static_cast<std::uint32_t>(Stage));
 		PassHashMix.AppendU32(Bindings.MaterialGlobalsUboSlot);
 		PassHashMix.AppendU32(Bindings.MaterialParamSsboSlot);
 		PassHashMix.AppendU32(Bindings.MaterialTextureBaseSlot);
@@ -2700,29 +2896,40 @@ private:
 		Key.PassTemplateHash  = PassHashMix.Finalize128();
 		Key.EnvironmentHash   = EnvHash;
 
-		auto Stages = Pass.GetRequiredStages(Master.Asset, Master.Analysis);
 		std::string DebugName = (Master.Asset.Name.empty() ? std::string("Material") : Master.Asset.Name)
 			+ "." + std::string(VF.GetName()) + "." + std::string(Pass.GetName());
 
-		const std::size_t JobIdx = ShaderMap.RegisterOrFindJob(
-			Key, std::string(VF.GetName()), std::string(Pass.GetName()),
-			bBindless, std::move(Stages), StaticSwitches, std::move(DebugName));
-		if (OutTargetMap != nullptr)
+		auto Register = [&]
 		{
-			(*OutTargetMap)[MakePermKey(VF.GetName(), Pass.GetName())] = JobIdx;
+			return ShaderMap.RegisterOrFindJob(Key, std::string(VF.GetName()), std::string(Pass.GetName()),
+				std::move(Bindings), std::move(Stages), StaticSwitches, std::move(DebugName));
+		};
+		if (!OutTargetMap) return Register();
+
+		// Allocate the owner's entry before creating a job. Once creation succeeds
+		// the first retain and publishing the index require no further allocation.
+		const auto Entry = OutTargetMap->emplace(PermKey, KInvalidJobIndex).first;
+		try
+		{
+			Entry->second = Register();
 		}
-		return JobIdx;
+		catch (...)
+		{
+			OutTargetMap->erase(Entry);
+			throw;
+		}
+		ShaderMap.Retain(Entry->second);
+		return Entry->second;
 	}
 
-	void EnqueueMaterialPermutationsLocked(FMaterialRecord& Master)
+	void EnqueueMaterialPermutationsLocked(FMaterialRecord& Master, bool bRetryFailed = true)
 	{
 		const auto ModIt = ShadingModels.find(Master.Asset.ShadingModel);
 		if (ModIt == ShadingModels.end())
 		{
 			return;
 		}
-		const auto             DefaultSwitches = CollectMasterDefaultStaticSwitches(Master.Asset);
-		const FMaterialHash128 DefaultSwHash   = ComputeStaticSwitchHash(DefaultSwitches);
+		const auto DefaultSwitches = CollectMasterDefaultStaticSwitches(Master.Asset);
 
 		for (const auto& VfPair : VertexFactories)
 		{
@@ -2731,10 +2938,46 @@ private:
 				if (PassPair.second->ShouldCompile(Master.Asset, Master.Analysis, *VfPair.second))
 				{
 					(void)EnqueueSinglePermutationLocked(Master, *VfPair.second, *ModIt->second,
-						*PassPair.second, DefaultSwitches, DefaultSwHash, &Master.ActiveJobs);
+						*PassPair.second, DefaultSwitches, Master.DefaultSwitchHash, &Master.ActiveJobs);
 				}
 			}
 		}
+		if (bRetryFailed) RetryFailedBindingsLocked(Master.ActiveJobs);
+	}
+
+	template <typename T>
+	bool RegisterTemplateLocked(std::unordered_map<std::string, const T*>& Registry, const T* Value)
+	{
+		if (bStopping || !bInitialized || !Value || Value->GetName().empty()) return false;
+		const auto [It, Inserted] = Registry.try_emplace(std::string(Value->GetName()), Value);
+		if (!Inserted) return false;
+		try
+		{
+			EnqueueMissingPermutationsLocked();
+		}
+		catch (...)
+		{
+			// The new axis was absent on entry. Only its bindings can have been added,
+			// and no worker can be dispatched before we release the service lock.
+			Registry.erase(It);
+			InvalidateRemovedTemplatesLocked();
+			throw;
+		}
+		return true;
+	}
+
+	template <typename T>
+	bool UnregisterTemplateLocked(std::unordered_map<std::string, const T*>& Registry, std::string_view Name)
+	{
+		if (!bInitialized || !DeferredDestroy) return false;
+		const auto It = std::find_if(Registry.begin(), Registry.end(),
+			[Name](const auto& Pair) { return Pair.first == Name; });
+		if (It == Registry.end()) return false;
+		// Reserve before removing the caller-owned template or any of its jobs.
+		ShaderMap.ReserveRetirements(*DeferredDestroy);
+		Registry.erase(It);
+		InvalidateRemovedTemplatesLocked();
+		return true;
 	}
 
 	void EnqueueMissingPermutationsLocked()
@@ -2744,7 +2987,12 @@ private:
 		{
 			if (M.bAlive)
 			{
-				EnqueueMaterialPermutationsLocked(M);
+				EnqueueMaterialPermutationsLocked(M, false);
+				for (auto Index : M.InstanceSlots)
+				{
+					auto& Inst = Instances[Index];
+					EnqueueInstanceOverridesLocked(Inst.StaticSwitchHash, Inst.ResolvedStaticSwitches, Inst.OverrideJobs, M);
+				}
 			}
 		}
 	}
@@ -2757,13 +3005,25 @@ private:
 		const FMaterialShaderJob* Job = ShaderMap.FindJob(JobIndex);
 		if (Job == nullptr) return false;
 
-		// Locate the owning Master (static-switch values are stored directly on `Job`).
+		// Uniform defaults and names do not affect the IR hash. Require an actual binding
+		// to this job, since two such masters can still select different pass layouts.
+		const auto PermKey = MakePermKey(Job->VertexFactoryName, Job->PassName);
+		const auto Bound = [&](const auto& Bindings)
+		{
+			auto It = Bindings.find(PermKey);
+			return It != Bindings.end() && It->second == JobIndex;
+		};
 		const FMaterialRecord* OwnerMaster = nullptr;
 		for (const FMaterialRecord& M : Materials)
 		{
 			if (!M.bAlive || M.IrHash != Job->Key.MaterialIrHash) continue;
-			OwnerMaster = &M;
-			break;
+			if (Bound(M.ActiveJobs) || M.PrewarmedJobs.contains(JobIndex)
+				|| std::any_of(M.InstanceSlots.begin(), M.InstanceSlots.end(),
+					[&](auto Slot) { return Bound(Instances[Slot].OverrideJobs); }))
+			{
+				OwnerMaster = &M;
+				break;
+			}
 		}
 		if (OwnerMaster == nullptr)
 		{
@@ -2783,15 +3043,14 @@ private:
 			return false;
 		}
 
-		const FMaterialPassBindingLayout PassBindings = PassIt->second->GetBindingLayout(
-			OwnerMaster->Asset, Job->bBindless);
+		const auto& PassBindings = Job->Bindings;
 		OutAnchors = BuildCodeBlockAnchors(OwnerMaster->Asset);
 		OutSources.clear();
 		for (const EShaderStageType Stage : Job->RequiredStages)
 		{
 			FMaterialEmitContext Ctx{};
 			BuildMaterialEmitContext(OwnerMaster->Asset, OwnerMaster->Analysis, OwnerMaster->Layout,
-				*VfIt->second, *ModIt->second, PassBindings, Switches, Job->bBindless, Stage, Ctx);
+				*VfIt->second, *ModIt->second, PassBindings, Switches, Stage, Ctx);
 
 			std::string Source;
 			std::string Err;
@@ -2807,6 +3066,172 @@ private:
 		return true;
 	}
 
+	void HarvestResultsLocked(IRHI* Rhi)
+	{
+		while (!CompletedResults.empty() && CompletedResults.front().bComplete.load(std::memory_order_acquire))
+		{
+			auto& Result = CompletedResults.front();
+			if (Result.SessionGeneration == SessionGeneration) ApplyCompileResultLocked(Result);
+			CompletedResults.pop_front();
+		}
+		while (!CompletedPsoResults.empty() && CompletedPsoResults.front().bComplete.load(std::memory_order_acquire))
+		{
+			ApplyPsoBuildResultLocked(CompletedPsoResults.front(), Rhi);
+			CompletedPsoResults.pop_front();
+		}
+	}
+
+	static bool ValidStages(std::span<const EShaderStageType> Stages) noexcept
+	{
+		using Stage = EShaderStageType;
+		if (Stages.size() == 1) return Stages[0] == Stage::Vertex || Stages[0] == Stage::Compute;
+		return Stages.size() == 2 && ((Stages[0] == Stage::Vertex && Stages[1] == Stage::Fragment)
+			|| (Stages[1] == Stage::Vertex && Stages[0] == Stage::Fragment));
+	}
+
+	// Only a depth-only pipeline may omit its fragment stage. A generated
+	// fallback must never make an incompatible pass appear to support color.
+	static bool StagesMatchPipeline(std::span<const EShaderStageType> Stages,
+		bool bCompute, const FMaterialPipelineTargetDesc& Target) noexcept
+	{
+		if (!ValidStages(Stages)) return false;
+		if (bCompute) return Stages.front() == EShaderStageType::Compute;
+		return Target.DepthCompareOp <= ERHICompareOp::Never
+			&& (Stages.size() == 2 || (Stages.front() == EShaderStageType::Vertex && !Target.Targets.ColorAttachmentCount));
+	}
+
+	bool LoadCachedStagesLocked(FMaterialShaderJob& Job)
+	{
+		if (CompilerIdentity.empty()) return false;
+		for (const EShaderStageType Stage : Job.RequiredStages)
+		{
+			auto& Words = Stage == EShaderStageType::Vertex ? Job.VertexSpirv
+				: Stage == EShaderStageType::Fragment ? Job.FragmentSpirv : Job.ComputeSpirv;
+			if (!Ddc.Load(Job.Key.ComputeStageDdcKey(static_cast<std::uint8_t>(Stage)), Words)) return false;
+		}
+		if (!Job.HasAllStages()) return false;
+		Job.Diagnostic.bSuccess = true;
+		Job.State = EMaterialShaderJobState::Ready;
+		return true;
+	}
+
+	void DispatchCompileLocked(std::size_t Index, FMaterialShaderJob& Job)
+	{
+		std::vector<FCodeBlockLineAnchor> Anchors;
+		std::vector<std::pair<EShaderStageType, std::string>> Sources;
+		if (!EmitJobSourcesLocked(Index, Sources, Anchors, Job.Diagnostic))
+		{
+			Job.State = EMaterialShaderJobState::Failed;
+			return;
+		}
+		auto& Result = CompletedResults.emplace_back();
+		Result.JobIndex = Index;
+		Result.SessionGeneration = SessionGeneration;
+		Job.State = EMaterialShaderJobState::Compiling;
+		ShaderMap.RecordCompileAttempt();
+		try
+		{
+			auto Compile = [this, &Result, Key = Job.Key, Name = Job.DebugName,
+				Sources = std::move(Sources), Anchors = std::move(Anchors)]() noexcept
+			{
+				try
+				{
+					auto Compiler = Services->Acquire<IShaderCompiler>();
+					if (!Compiler || Compiler->GetCacheIdentity() != CompilerIdentity)
+					{
+						Result.Diagnostic.Section = "Compiler";
+						Result.Diagnostic.Message = "shader compiler unavailable or changed";
+					}
+					else
+					{
+						Result.bSuccess = true;
+						for (const auto& [Stage, Source] : Sources)
+						{
+							auto& Words = Stage == EShaderStageType::Vertex ? Result.VertexSpirv
+								: Stage == EShaderStageType::Fragment ? Result.FragmentSpirv : Result.ComputeSpirv;
+							std::string Log;
+							if (bStopping || !Compiler->CompileGlslStageToSpirvWithDiagnostics(
+								Source, Stage, Name, Words, Log) || Words.size() < 5u || Words.front() != 0x07230203u)
+							{
+								Result.bSuccess = false;
+								(void)MapCompilerDiagnostics(Anchors, Log, Name + MakeStageSuffix(Stage), Result.Diagnostic);
+								break;
+							}
+							if (!CompilerIdentity.empty())
+								Ddc.Store(Key.ComputeStageDdcKey(static_cast<std::uint8_t>(Stage)), Words);
+						}
+					}
+				}
+				catch (...) { Result.bSuccess = false; }
+				Result.Diagnostic.bSuccess = Result.bSuccess;
+				Result.bComplete.store(true, std::memory_order_release);
+			};
+			if (!Config.bEnableAsyncCompile) Compile();
+			else if (!CompileServer.TryPost(std::move(Compile)))
+				Result.bComplete.store(true, std::memory_order_release);
+		}
+		catch (...) { Result.bComplete.store(true, std::memory_order_release); }
+	}
+
+	void DispatchPsoLocked(const FPsoBuildKey& Key, FAsyncPsoBuildRequest&& Request)
+	{
+		// The caller retains the request until both allocations succeed. After
+		// that even a rejected post has a completion node to settle its key.
+		auto& Result = CompletedPsoResults.emplace_back();
+		try
+		{
+			if (!InFlightPsoBuilds.insert(Key).second)
+			{
+				CompletedPsoResults.pop_back();
+				return;
+			}
+		}
+		catch (...)
+		{
+			CompletedPsoResults.pop_back();
+			throw;
+		}
+		Result.JobIndex = Request.JobIndex;
+		Result.SubKey = Request.SubKey;
+		Result.SessionGeneration = Request.SessionGeneration;
+		Result.bCompute = Request.bCompute;
+		try
+		{
+			auto Build = [this, &Result, R = std::move(Request)]() mutable noexcept
+			{
+				try
+				{
+					auto Rhi = AcquireLiveRhi();
+					if (Rhi && !bStopping)
+					{
+						if (R.bCompute)
+						{
+							R.ComputeDesc.ComputeShader = FRHIShaderBytecode::FromSpirV(R.ComputeSpirv);
+							R.ComputeDesc.DebugName = R.DebugName;
+							Result.ComputeHandle = Rhi->CreateComputePipeline(R.ComputeDesc);
+						}
+						else
+						{
+							R.GraphicsDesc.VertexShader = FRHIShaderBytecode::FromSpirV(R.VertexSpirv);
+							R.GraphicsDesc.FragmentShader = R.FragmentSpirv.empty()
+								? FRHIShaderBytecode{} : FRHIShaderBytecode::FromSpirV(R.FragmentSpirv);
+							R.GraphicsDesc.VertexBindings = R.VertexBindings;
+							R.GraphicsDesc.VertexAttributes = R.VertexAttributes;
+							R.GraphicsDesc.DebugName = R.DebugName;
+							Result.GraphicsHandle = Rhi->CreateGraphicsPipeline(R.GraphicsDesc);
+						}
+					}
+				}
+				catch (...) {} // Invalid handle settles the pending key and fails any waiting recipe.
+				Result.bComplete.store(true, std::memory_order_release);
+			};
+			if (!Config.bEnableAsyncCompile && !bEnableAsyncPso) Build();
+			else if (!PsoServer.TryPost(std::move(Build)))
+				Result.bComplete.store(true, std::memory_order_release);
+		}
+		catch (...) { Result.bComplete.store(true, std::memory_order_release); }
+	}
+
 	void ApplyCompileResultLocked(FAsyncCompileResult& Res)
 	{
 		FMaterialShaderJob* Job = ShaderMap.FindJob(Res.JobIndex);
@@ -2819,53 +3244,55 @@ private:
 			Job->ComputeSpirv  = std::move(Res.ComputeSpirv);
 			Job->Diagnostic    = std::move(Res.Diagnostic);
 			Job->State         = EMaterialShaderJobState::Ready;
-			RetireSupersededFallbackJobsLocked(Res.JobIndex);
 		}
 		else
 		{
 			Job->Diagnostic = std::move(Res.Diagnostic);
 			Job->State      = EMaterialShaderJobState::Failed;
-			MAHO_LOG_ERROR("Material", "shader compile failed for '{}' ({}:{}): {}",
-				Job->DebugName, Job->Diagnostic.Section, Job->Diagnostic.Line, Job->Diagnostic.Message);
+			Job->Diagnostic.bSuccess = false;
+			// A failed diagnostic allocation must not replay this completion on
+			// the next pump after the caller has already retried the job.
+			try
+			{
+				if (Job->Diagnostic.Message.empty()) Job->Diagnostic.Message = "compile failed, canceled or rejected";
+#if MAHO_WITH_LOGGING
+				LogError("shader compile failed for " + Job->DebugName + " (" + Job->Diagnostic.Section
+					+ ":" + std::to_string(Job->Diagnostic.Line) + "): " + Job->Diagnostic.Message);
+#endif
+			}
+			catch (...) {}
 		}
 	}
 
-	void RetireSupersededFallbackJobsLocked(std::size_t NewlyReadyJobIndex)
+	FRHIPipelineHandle CreateGraphicsPsoLocked(IRHI& Rhi, std::size_t JobIndex, std::uint64_t SubKey,
+		const FRHIGraphicsPipelineDesc& Desc, bool bFallback = false)
 	{
-		auto  RhiLeaseLocal = bGpuReady ? AcquireLiveRhi() : TServiceLease<IRHI>{};
-		IRHI* RhiPtr        = RhiLeaseLocal ? &*RhiLeaseLocal : nullptr;
-		for (FMaterialRecord& M : Materials)
+		const auto Created = Rhi.CreateGraphicsPipeline(Desc);
+		if (!Created.IsValid()) return {};
+		try { ShaderMap.StoreGraphicsPipeline(JobIndex, SubKey, Created, *DeferredDestroy, Rhi, bFallback); }
+		catch (...)
 		{
-			if (!M.bAlive) continue;
-			for (const auto& ActivePair : M.ActiveJobs)
-			{
-				if (ActivePair.second != NewlyReadyJobIndex) continue;
-				const auto PrevIt = M.PreviousReadyJobs.find(ActivePair.first);
-				if (PrevIt != M.PreviousReadyJobs.end())
-				{
-					const std::size_t OldJobIdx = PrevIt->second;
-					M.PreviousReadyJobs.erase(PrevIt);
-					if (OldJobIdx != NewlyReadyJobIndex)
-					{
-						ShaderMap.RetireJobPipelines(OldJobIdx, RhiPtr, &DeferredDestroy);
-					}
-				}
-			}
+			// No recording or submission can reference this unpublished handle.
+			Rhi.DestroyPipeline(Created);
+			throw;
 		}
+		return Created;
 	}
 
 	FRHIPipelineHandle GetOrCreateFallbackGraphicsPipelineLocked(
-		IRHI& Rhi,
+		IRHI& Rhi, std::size_t JobIndex,
 		const FMaterialRecord& Master,
 		const IMaterialVertexFactory& VF,
 		const IMaterialShadingModel& Model,
 		const IMaterialPassTemplate& Pass,
 		const FMaterialPipelineTargetDesc& TargetDesc,
-		const FMaterialPassBindingLayout& Bindings,
 		const FVertexInputLayout& VertexLayout,
 		std::uint64_t SubKey)
 	{
-		if (FRHIPipelineHandle Cached = ShaderMap.FindFallbackPipeline(SubKey); Cached.IsValid())
+		const auto* Job = ShaderMap.FindJob(JobIndex);
+		if (!Job || !Job->Bindings.IsValid(bBindless)
+			|| !StagesMatchPipeline(Job->RequiredStages, false, TargetDesc)) return {};
+		if (auto Cached = ShaderMap.FindGraphicsPipeline(JobIndex, SubKey, true); Cached.IsValid())
 		{
 			return Cached;
 		}
@@ -2875,13 +3302,12 @@ private:
 			return {};
 		}
 
-		const auto DefaultSw = CollectMasterDefaultStaticSwitches(Master.Asset);
 		std::string VertSrc;
 		std::string FragSrc;
 
 		FMaterialEmitContext VertCtx{};
 		BuildMaterialEmitContext(Master.Asset, Master.Analysis, Master.Layout,
-			VF, Model, Bindings, DefaultSw, bBindless, EShaderStageType::Vertex, VertCtx);
+			VF, Model, Job->Bindings, Job->StaticSwitches, EShaderStageType::Vertex, VertCtx);
 		if (!Pass.EmitFallbackStageGlsl(EShaderStageType::Vertex, VertCtx, VertSrc))
 		{
 			VertSrc = "#version 460\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
@@ -2889,83 +3315,60 @@ private:
 
 		FMaterialEmitContext FragCtx{};
 		BuildMaterialEmitContext(Master.Asset, Master.Analysis, Master.Layout,
-			VF, Model, Bindings, DefaultSw, bBindless, EShaderStageType::Fragment, FragCtx);
-		const std::uint32_t RtCount = TargetDesc.ColorAttachmentCount > 0 ? TargetDesc.ColorAttachmentCount : 1u;
-		if (!Pass.EmitFallbackStageGlsl(EShaderStageType::Fragment, FragCtx, FragSrc))
+			VF, Model, Job->Bindings, Job->StaticSwitches, EShaderStageType::Fragment, FragCtx);
+		const std::uint32_t RtCount = TargetDesc.Targets.ColorAttachmentCount;
+		if (RtCount > 0 && !Pass.EmitFallbackStageGlsl(EShaderStageType::Fragment, FragCtx, FragSrc))
 		{
 			FragSrc = "#version 460\n";
+			std::string Writes;
 			for (std::uint32_t I = 0; I < RtCount; ++I)
 			{
-				FragSrc += "layout(location = " + std::to_string(I) + ") out vec4 oFallbackColor" + std::to_string(I) + ";\n";
+				// A mixed MRT may contain IDs next to display colors. Keep the
+				// checkerboard on floating outputs and write zero to each integer lane.
+				const auto Format = TargetDesc.Targets.ColorFormats[I];
+				const bool Integer = IsIntegerColorFormat(Format);
+				const char* Type = Integer ? (Format == ERHIFormat::R32_UInt ? "uint" : "uvec2") : "vec4";
+				const auto Index = std::to_string(I);
+				const auto Name = "oFallbackColor" + Index;
+				FragSrc += "layout(location = " + Index + ") out " + Type + " " + Name + ";\n";
+				Writes += "    " + Name + " = ";
+				Writes += Integer ? std::string(Type) + "(0u);\n" : "col;\n";
 			}
 			FragSrc += "void main() {\n"
 					   "    ivec2 cell = ivec2(gl_FragCoord.xy) >> 4;\n"
 					   "    float checker = float((cell.x ^ cell.y) & 1);\n"
 					   "    vec4 col = vec4(mix(vec3(0.35), vec3(0.70), checker), 1.0);\n";
-			for (std::uint32_t I = 0; I < RtCount; ++I)
-			{
-				FragSrc += "    oFallbackColor" + std::to_string(I) + " = col;\n";
-			}
+			FragSrc += Writes;
 			FragSrc += "}\n";
 		}
 
-		std::vector<std::uint32_t> VertSpirv;
-		std::vector<std::uint32_t> FragSpirv;
-		if (!LocalCompiler->CompileGlslStageToSpirv(VertSrc, EShaderStageType::Vertex, "Material.Fallback.vert", VertSpirv))
+		FMaterialShaderJob FallbackJob{};
+		FallbackJob.DebugName = "Material.Fallback";
+		FallbackJob.Bindings.Layout = Job->Bindings.Layout;
+		// Share fallback bytecode by the actual emitted text, not by the master/job.
+		// A cold fallback remains synchronous because this call must return a usable PSO.
+		auto CompileFallback = [&](const std::string& Source, EShaderStageType Stage, auto& Words)
 		{
+			FMaterialHasher Hasher;
+			Hasher.AppendText("MahoMaterialFallbackV1");
+			Hasher.AppendHash(EnvHash);
+			Hasher.AppendU32(static_cast<std::uint32_t>(Stage));
+			Hasher.AppendText(Source);
+			const auto Key = Hasher.Finalize128();
+			if (!CompilerIdentity.empty() && Ddc.Load(Key, Words)) return true;
+			if (!LocalCompiler->CompileGlslStageToSpirv(Source, Stage, "Material.Fallback", Words))
+				return false;
+			if (!CompilerIdentity.empty()) Ddc.Store(Key, Words);
+			return true;
+		};
+		if (LocalCompiler->GetCacheIdentity() != CompilerIdentity
+			|| !CompileFallback(VertSrc, EShaderStageType::Vertex, FallbackJob.VertexSpirv)
+			|| (RtCount > 0 && !CompileFallback(FragSrc, EShaderStageType::Fragment, FallbackJob.FragmentSpirv)))
 			return {};
-		}
-		const bool bNeedsFrag = (TargetDesc.ColorAttachmentCount > 0 || TargetDesc.ColorFormat != ERHIFormat::Unknown);
-		if (bNeedsFrag && !LocalCompiler->CompileGlslStageToSpirv(FragSrc, EShaderStageType::Fragment, "Material.Fallback.frag", FragSpirv))
-		{
-			return {};
-		}
 
-		FRHIGraphicsPipelineDesc Desc{};
-		Desc.VertexSpirv                = VertSpirv;
-		Desc.FragmentSpirv              = FragSpirv;
-		Desc.VertexBindings             = VertexLayout.Bindings;
-		Desc.VertexAttributes           = VertexLayout.Attributes;
-		Desc.ColorFormat                = TargetDesc.ColorFormat;
-		Desc.ColorFormats               = TargetDesc.ColorFormats;
-		Desc.ColorAttachmentCount       = TargetDesc.ColorAttachmentCount;
-		Desc.ColorBlendModes            = TargetDesc.ColorBlendModes;
-		Desc.bUsePerAttachmentBlend     = TargetDesc.bUsePerAttachmentBlend;
-		Desc.DepthFormat                = TargetDesc.DepthFormat;
-		Desc.PushConstantBytes          = TargetDesc.PushConstantBytes != 0 ? TargetDesc.PushConstantBytes : Bindings.PushConstantBytes;
-		Desc.UniformBindingCount        = TargetDesc.UniformBindingCount != 0 ? TargetDesc.UniformBindingCount : Bindings.UniformBindingCount;
-		Desc.SampledTextureBindingCount = TargetDesc.SampledTextureBindingCount != 0 ? TargetDesc.SampledTextureBindingCount : Bindings.SampledTextureBindingCount;
-		Desc.StorageBufferBindingCount  = TargetDesc.StorageBufferBindingCount != 0 ? TargetDesc.StorageBufferBindingCount : Bindings.StorageBufferBindingCount;
-		Desc.StorageImageBindingCount   = TargetDesc.StorageImageBindingCount != 0 ? TargetDesc.StorageImageBindingCount : Bindings.StorageImageBindingCount;
-		Desc.BlendMode                  = TargetDesc.bOverrideBlend ? TargetDesc.BlendMode : ToRHIBlendMode(Master.Asset.BlendMode);
-		Desc.bAlphaBlend                = (Desc.BlendMode != ERHIBlendModeType::Opaque);
-		Desc.bDepthTest                 = TargetDesc.bOverrideDepth ? TargetDesc.bDepthTest : Master.Asset.bDepthTest;
-		Desc.bDepthWrite                = TargetDesc.bOverrideDepth
-			? TargetDesc.bDepthWrite
-			: (Master.Asset.bDepthWrite && !Master.Asset.IsTranslucent());
-		Desc.DepthCompareOp             = TargetDesc.DepthCompareOp;
-		Desc.bStencilTest               = TargetDesc.bStencilTest;
-		Desc.StencilFront               = TargetDesc.StencilFront;
-		Desc.StencilBack                = TargetDesc.StencilBack;
-		Desc.Topology                   = TargetDesc.Topology;
-		Desc.PolygonMode                = TargetDesc.PolygonMode;
-		Desc.CullMode                   = TargetDesc.bOverrideCull
-			? TargetDesc.CullMode
-			: (Master.Asset.bTwoSided ? ERHICullMode::None : static_cast<ERHICullMode>(Master.Asset.CullMode));
-		Desc.FrontFace                  = TargetDesc.FrontFace;
-		Desc.bDepthClamp                = TargetDesc.bDepthClamp;
-		Desc.SampleCount                = TargetDesc.SampleCount;
-		Desc.bUseBindlessSet1           = bBindless;
-		Desc.DebugName                  = "Material.Fallback";
-
-		Pass.CustomizeGraphicsPipelineDesc(Master.Asset, TargetDesc, Desc);
-
-		FRHIPipelineHandle Fallback = Rhi.CreateGraphicsPipeline(Desc);
-		if (Fallback.IsValid())
-		{
-			ShaderMap.StoreFallbackPipeline(SubKey, Fallback);
-		}
-		return Fallback;
+		const auto Desc = BuildGraphicsPipelineDesc(
+			Master, Pass, TargetDesc, VertexLayout, FallbackJob);
+		return CreateGraphicsPsoLocked(Rhi, JobIndex, SubKey, Desc, true);
 	}
 
 	// ── PSO Descriptor, Recording, Prewarm & Async PSO helpers (called under `Mutex`) ──────
@@ -2974,29 +3377,21 @@ private:
 		const FMaterialRecord& Master,
 		const IMaterialPassTemplate& Pass,
 		const FMaterialPipelineTargetDesc& TargetDesc,
-		const FMaterialPassBindingLayout& Bindings,
 		const FVertexInputLayout& VertexLayout,
-		const FMaterialShaderJob& Job,
-		bool bUseBindless)
+		const FMaterialShaderJob& Job)
 	{
 		FRHIGraphicsPipelineDesc Desc{};
-		Desc.VertexSpirv                = Job.VertexSpirv;
-		Desc.FragmentSpirv              = Job.FragmentSpirv;
 		Desc.VertexBindings             = VertexLayout.Bindings;
 		Desc.VertexAttributes           = VertexLayout.Attributes;
-		Desc.ColorFormat                = TargetDesc.ColorFormat;
-		Desc.ColorFormats               = TargetDesc.ColorFormats;
-		Desc.ColorAttachmentCount       = TargetDesc.ColorAttachmentCount;
-		Desc.ColorBlendModes            = TargetDesc.ColorBlendModes;
-		Desc.bUsePerAttachmentBlend     = TargetDesc.bUsePerAttachmentBlend;
-		Desc.DepthFormat                = TargetDesc.DepthFormat;
-		Desc.PushConstantBytes          = TargetDesc.PushConstantBytes != 0 ? TargetDesc.PushConstantBytes : Bindings.PushConstantBytes;
-		Desc.UniformBindingCount        = TargetDesc.UniformBindingCount != 0 ? TargetDesc.UniformBindingCount : Bindings.UniformBindingCount;
-		Desc.SampledTextureBindingCount = TargetDesc.SampledTextureBindingCount != 0 ? TargetDesc.SampledTextureBindingCount : Bindings.SampledTextureBindingCount;
-		Desc.StorageBufferBindingCount  = TargetDesc.StorageBufferBindingCount != 0 ? TargetDesc.StorageBufferBindingCount : Bindings.StorageBufferBindingCount;
-		Desc.StorageImageBindingCount   = TargetDesc.StorageImageBindingCount != 0 ? TargetDesc.StorageImageBindingCount : Bindings.StorageImageBindingCount;
-		Desc.BlendMode                  = TargetDesc.bOverrideBlend ? TargetDesc.BlendMode : ToRHIBlendMode(Master.Asset.BlendMode);
-		Desc.bAlphaBlend                = (Desc.BlendMode != ERHIBlendModeType::Opaque);
+		if (TargetDesc.bUsePerAttachmentBlend)
+		{
+			Desc.ColorBlendModes = TargetDesc.ColorBlendModes;
+		}
+		else
+		{
+			Desc.ColorBlendModes.fill(TargetDesc.bOverrideBlend
+				? TargetDesc.BlendMode : ToRHIBlendMode(Master.Asset.BlendMode));
+		}
 		Desc.bDepthTest                 = TargetDesc.bOverrideDepth ? TargetDesc.bDepthTest : Master.Asset.bDepthTest;
 		Desc.bDepthWrite                = TargetDesc.bOverrideDepth
 			? TargetDesc.bDepthWrite
@@ -3015,28 +3410,24 @@ private:
 		Desc.bDepthBias                 = TargetDesc.bDepthBias;
 		Desc.DepthBiasConstant          = TargetDesc.DepthBiasConstant;
 		Desc.DepthBiasSlope             = TargetDesc.DepthBiasSlope;
-		Desc.SampleCount                = TargetDesc.SampleCount;
-		Desc.bUseBindlessSet1           = bUseBindless;
 		Desc.DebugName                  = Job.DebugName;
 
 		Pass.CustomizeGraphicsPipelineDesc(Master.Asset, TargetDesc, Desc);
+		Desc.Targets = TargetDesc.Targets;
+		Desc.NormalizeInactiveState();
+		Desc.Layout = Job.Bindings.Layout;
+		Desc.VertexShader = FRHIShaderBytecode::FromSpirV(Job.VertexSpirv);
+		Desc.FragmentShader = Job.FragmentSpirv.empty() ? FRHIShaderBytecode{} : FRHIShaderBytecode::FromSpirV(Job.FragmentSpirv);
 		return Desc;
 	}
 
 	[[nodiscard]] static FRHIComputePipelineDesc BuildComputePipelineDesc(
-		const FMaterialPassBindingLayout& Bindings,
-		const FMaterialShaderJob& Job,
-		bool bUseBindless) noexcept
+		const FMaterialShaderJob& Job) noexcept
 	{
 		FRHIComputePipelineDesc Desc{};
-		Desc.ComputeSpirv               = Job.ComputeSpirv;
-		Desc.PushConstantBytes          = Bindings.PushConstantBytes;
-		Desc.UniformBindingCount        = Bindings.UniformBindingCount;
-		Desc.SampledTextureBindingCount = Bindings.SampledTextureBindingCount;
-		Desc.StorageBufferBindingCount  = Bindings.StorageBufferBindingCount;
-		Desc.StorageImageBindingCount   = Bindings.StorageImageBindingCount;
-		Desc.bUseBindlessSet1           = bUseBindless;
-		Desc.DebugName                  = Job.DebugName;
+		Desc.ComputeShader = FRHIShaderBytecode::FromSpirV(Job.ComputeSpirv);
+		Desc.Layout = Job.Bindings.Layout;
+		Desc.DebugName = Job.DebugName;
 		return Desc;
 	}
 
@@ -3078,61 +3469,51 @@ private:
 		FMaterialPsoRecipe Recipe = MakePsoRecipe(
 			Master, Switches, VertexFactoryName, PassName, bCompute, TargetDesc);
 		const FMaterialHash128 Id = Recipe.ComputeRecipeId();
-		if (RecordedPsoIds.insert(Id).second)
-		{
-			RecordedPsoRecipes.push_back(std::move(Recipe));
-		}
+		const auto [It, Added] = RecordedPsoIds.insert(Id);
+		if (!Added) return;
+		try { RecordedPsoRecipes.push_back(std::move(Recipe)); }
+		catch (...) { RecordedPsoIds.erase(It); throw; }
 	}
 
 	[[nodiscard]] FMaterialRecord* FindMaterialByRecipeLocked(
 		const FMaterialPsoRecipe& Recipe, std::uint32_t& OutSlot) noexcept
 	{
-		if (Recipe.MaterialGuid.IsValid())
+		FMaterialRecord* Found = nullptr;
+		for (std::uint32_t I = 0; I < Materials.size(); ++I)
 		{
-			for (std::uint32_t I = 0; I < static_cast<std::uint32_t>(Materials.size()); ++I)
-			{
-				if (Materials[I].bAlive && Materials[I].Asset.Guid == Recipe.MaterialGuid)
-				{
-					OutSlot = I;
-					return &Materials[I];
-				}
-			}
+			auto& Candidate = Materials[I];
+			if (!Candidate.bAlive) continue;
+			const bool Match = Recipe.MaterialGuid.IsValid() ? Candidate.Asset.Guid == Recipe.MaterialGuid
+				: !Recipe.MaterialName.empty() ? Candidate.Asset.Name == Recipe.MaterialName
+				: Recipe.MaterialIrHash.IsValid() && Candidate.IrHash == Recipe.MaterialIrHash;
+			if (!Match) continue;
+			if (Found) return nullptr; // Do not guess among duplicate identities.
+			Found = &Candidate;
+			OutSlot = I;
 		}
-		if (Recipe.MaterialIrHash.IsValid())
-		{
-			for (std::uint32_t I = 0; I < static_cast<std::uint32_t>(Materials.size()); ++I)
-			{
-				if (Materials[I].bAlive && Materials[I].IrHash == Recipe.MaterialIrHash)
-				{
-					OutSlot = I;
-					return &Materials[I];
-				}
-			}
-		}
-		if (!Recipe.MaterialName.empty())
-		{
-			for (std::uint32_t I = 0; I < static_cast<std::uint32_t>(Materials.size()); ++I)
-			{
-				if (Materials[I].bAlive && Materials[I].Asset.Name == Recipe.MaterialName)
-				{
-					OutSlot = I;
-					return &Materials[I];
-				}
-			}
-		}
-		return nullptr;
+		return Found;
 	}
 
-	void EnqueueAsyncGraphicsPsoLocked(
-		std::size_t JobIndex,
-		std::uint64_t SubKey,
-		const FMaterialRecord& Master,
-		const IMaterialPassTemplate& Pass,
-		const FMaterialPipelineTargetDesc& TargetDesc,
-		const FMaterialPassBindingLayout& Bindings,
-		const FVertexInputLayout& VertexLayout,
-		const FMaterialShaderJob& Job,
-		bool bFromPrewarm)
+	static void CaptureGraphicsInputs(FAsyncPsoBuildRequest& Request, const FRHIGraphicsPipelineDesc& Desc,
+		const FMaterialShaderJob& Job)
+	{
+		Request.VertexSpirv = Job.VertexSpirv;
+		Request.FragmentSpirv = Job.FragmentSpirv;
+		Request.VertexBindings.assign(Desc.VertexBindings.begin(), Desc.VertexBindings.end());
+		Request.VertexAttributes.assign(Desc.VertexAttributes.begin(), Desc.VertexAttributes.end());
+		Request.DebugName = Desc.DebugName;
+		Request.GraphicsDesc = Desc;
+		// Borrowed spans never cross the template lifetime boundary. The server rebinds
+		// the descriptor to its owned storage after the last move.
+		Request.GraphicsDesc.VertexBindings = {};
+		Request.GraphicsDesc.VertexAttributes = {};
+		Request.GraphicsDesc.VertexShader = {};
+		Request.GraphicsDesc.FragmentShader = {};
+		Request.GraphicsDesc.DebugName = {};
+	}
+
+	void EnqueueAsyncGraphicsPsoLocked(std::size_t JobIndex, std::uint64_t SubKey,
+		const FRHIGraphicsPipelineDesc& Desc, const FMaterialShaderJob& Job)
 	{
 		const FPsoBuildKey BuildKey{ JobIndex, SubKey, false };
 		if (InFlightPsoBuilds.contains(BuildKey) || ShaderMap.HasGraphicsPipeline(JobIndex, SubKey))
@@ -3152,23 +3533,14 @@ private:
 		Req.SubKey            = SubKey;
 		Req.SessionGeneration = SessionGeneration;
 		Req.bCompute          = false;
-		Req.bFromPrewarm      = bFromPrewarm;
-		Req.VertexSpirv       = Job.VertexSpirv;
-		Req.FragmentSpirv     = Job.FragmentSpirv;
-		Req.VertexBindings    = VertexLayout.Bindings;
-		Req.VertexAttributes  = VertexLayout.Attributes;
-		Req.DebugName         = Job.DebugName;
-		Req.GraphicsDesc      = BuildGraphicsPipelineDesc(
-			Master, Pass, TargetDesc, Bindings, VertexLayout, Job, bBindless);
+		CaptureGraphicsInputs(Req, Desc, Job);
 		PendingAsyncPsoRequests.push_back(std::move(Req));
 	}
 
 	void EnqueueAsyncComputePsoLocked(
 		std::size_t JobIndex,
 		std::uint64_t SubKey,
-		const FMaterialPassBindingLayout& Bindings,
-		const FMaterialShaderJob& Job,
-		bool bFromPrewarm)
+		const FMaterialShaderJob& Job)
 	{
 		const FPsoBuildKey BuildKey{ JobIndex, SubKey, true };
 		if (InFlightPsoBuilds.contains(BuildKey) || ShaderMap.HasComputePipeline(JobIndex, SubKey))
@@ -3188,42 +3560,34 @@ private:
 		Req.SubKey            = SubKey;
 		Req.SessionGeneration = SessionGeneration;
 		Req.bCompute          = true;
-		Req.bFromPrewarm      = bFromPrewarm;
 		Req.ComputeSpirv      = Job.ComputeSpirv;
 		Req.DebugName         = Job.DebugName;
-		Req.ComputeDesc       = BuildComputePipelineDesc(Bindings, Job, bBindless);
+		Req.ComputeDesc       = BuildComputePipelineDesc(Job);
+		Req.ComputeDesc.ComputeShader = {};
+		Req.ComputeDesc.DebugName = {};
 		PendingAsyncPsoRequests.push_back(std::move(Req));
 	}
 
-	void CollectPsoBuildLaunchesLocked(IRHI* RhiPtr, std::vector<FAsyncPsoBuildRequest>& OutLaunches)
+	void DispatchPsoBuildsLocked(IRHI* RhiPtr)
 	{
 		const std::uint32_t PsoBudget = (Config.MaxPsoCreatesPerPump == 0u)
 			? std::numeric_limits<std::uint32_t>::max()
 			: Config.MaxPsoCreatesPerPump;
 		std::uint32_t Dispatched = 0;
 
-		// 1. Drain any runtime async PSO build requests queued by `GetOrFallback*Pipeline`.
+		// 1. Drain any runtime async PSO build requests queued by `Get*Pipeline`.
 		while (!PendingAsyncPsoRequests.empty() && Dispatched < PsoBudget)
 		{
-			FAsyncPsoBuildRequest Req = std::move(PendingAsyncPsoRequests.front());
-			PendingAsyncPsoRequests.erase(PendingAsyncPsoRequests.begin());
-			if (RhiPtr == nullptr)
-			{
-				continue;
-			}
+			auto& Req = PendingAsyncPsoRequests.front();
 			const FPsoBuildKey BuildKey{ Req.JobIndex, Req.SubKey, Req.bCompute };
-			if (InFlightPsoBuilds.contains(BuildKey))
+			if (RhiPtr && !InFlightPsoBuilds.contains(BuildKey)
+				&& !(Req.bCompute ? ShaderMap.HasComputePipeline(Req.JobIndex, Req.SubKey)
+				                  : ShaderMap.HasGraphicsPipeline(Req.JobIndex, Req.SubKey)))
 			{
-				continue;
+				DispatchPsoLocked(BuildKey, std::move(Req));
+				++Dispatched;
 			}
-			if (Req.bCompute ? ShaderMap.HasComputePipeline(Req.JobIndex, Req.SubKey)
-				             : ShaderMap.HasGraphicsPipeline(Req.JobIndex, Req.SubKey))
-			{
-				continue;
-			}
-			InFlightPsoBuilds.insert(BuildKey);
-			OutLaunches.push_back(std::move(Req));
-			++Dispatched;
+			PendingAsyncPsoRequests.pop_front();
 		}
 
 		// 2. Advance staged Prewarm entries once their shader jobs reach Ready or Failed.
@@ -3290,15 +3654,12 @@ private:
 				continue;
 			}
 
-			const FMaterialPassBindingLayout Bindings =
-				PassIt->second->GetBindingLayout(Master->Asset, bBindless);
 
 			FAsyncPsoBuildRequest Req{};
 			Req.JobIndex          = Entry.JobIndex;
 			Req.SubKey            = Entry.SubKey;
 			Req.SessionGeneration = SessionGeneration;
 			Req.bCompute          = Entry.bCompute;
-			Req.bFromPrewarm      = true;
 			Req.DebugName         = Job->DebugName;
 
 			if (Entry.bCompute)
@@ -3311,7 +3672,9 @@ private:
 					continue;
 				}
 				Req.ComputeSpirv = Job->ComputeSpirv;
-				Req.ComputeDesc  = BuildComputePipelineDesc(Bindings, *Job, bBindless);
+				Req.ComputeDesc  = BuildComputePipelineDesc(*Job);
+				Req.ComputeDesc.ComputeShader = {};
+				Req.ComputeDesc.DebugName = {};
 			}
 			else
 			{
@@ -3324,17 +3687,15 @@ private:
 				}
 				FVertexInputLayout VertexLayout{};
 				VfIt->second->GetVertexInputLayout(VertexLayout);
-				Req.VertexSpirv      = Job->VertexSpirv;
-				Req.FragmentSpirv    = Job->FragmentSpirv;
-				Req.VertexBindings   = VertexLayout.Bindings;
-				Req.VertexAttributes = VertexLayout.Attributes;
-				Req.GraphicsDesc     = BuildGraphicsPipelineDesc(
-					*Master, *PassIt->second, Entry.TargetDesc, Bindings, VertexLayout, *Job, bBindless);
+				const auto Desc = BuildGraphicsPipelineDesc(
+					*Master, *PassIt->second, Entry.TargetDesc, VertexLayout, *Job);
+				CaptureGraphicsInputs(Req, Desc, *Job);
 			}
 
+			// Dispatch each prepared recipe immediately. Failure preparing the
+			// next one cannot strand earlier recipes without a submitted build.
+			DispatchPsoLocked(BuildKey, std::move(Req));
 			Entry.State = EPrewarmEntryState::WaitingForPso;
-			InFlightPsoBuilds.insert(BuildKey);
-			OutLaunches.push_back(std::move(Req));
 			++Dispatched;
 		}
 
@@ -3344,46 +3705,33 @@ private:
 	void ApplyPsoBuildResultLocked(FAsyncPsoBuildResult& Res, IRHI* RhiPtr)
 	{
 		const FPsoBuildKey BuildKey{ Res.JobIndex, Res.SubKey, Res.bCompute };
-		InFlightPsoBuilds.erase(BuildKey);
-
 		const bool bValid = Res.bCompute ? Res.ComputeHandle.IsValid() : Res.GraphicsHandle.IsValid();
-
-		// Stale session or duplicate build: retire cleanly via DeferredDestroy so nothing leaks.
-		if (Res.SessionGeneration != SessionGeneration)
-		{
-			if (bValid && RhiPtr != nullptr)
-			{
-				const std::uint64_t Epoch = RhiPtr->GetCurrentFrameEpoch();
-				if (Res.bCompute) DeferredDestroy.EnqueueComputePipeline(Res.ComputeHandle, Epoch, *RhiPtr);
-				else              DeferredDestroy.EnqueuePipeline(Res.GraphicsHandle, Epoch, *RhiPtr);
-			}
-			return;
-		}
+		const bool bCurrent = Res.SessionGeneration == SessionGeneration && ShaderMap.FindJob(Res.JobIndex);
 
 		bool bStored = false;
-		if (bValid)
+		if (bValid && RhiPtr != nullptr)
 		{
 			const bool bAlreadyCached = Res.bCompute
 				? ShaderMap.HasComputePipeline(Res.JobIndex, Res.SubKey)
 				: ShaderMap.HasGraphicsPipeline(Res.JobIndex, Res.SubKey);
-			if (bAlreadyCached)
+			if (!bCurrent || bAlreadyCached)
 			{
-				if (RhiPtr != nullptr)
-				{
-					const std::uint64_t Epoch = RhiPtr->GetCurrentFrameEpoch();
-					if (Res.bCompute) DeferredDestroy.EnqueueComputePipeline(Res.ComputeHandle, Epoch, *RhiPtr);
-					else              DeferredDestroy.EnqueuePipeline(Res.GraphicsHandle, Epoch, *RhiPtr);
-				}
-				bStored = true;
+				const std::uint64_t Epoch = RhiPtr->GetCurrentFrameEpoch();
+				if (Res.bCompute) DeferredDestroy->EnqueueComputePipeline(Res.ComputeHandle, Epoch, *RhiPtr);
+				else              DeferredDestroy->EnqueuePipeline(Res.GraphicsHandle, Epoch, *RhiPtr);
 			}
 			else
 			{
 				if (Res.bCompute) ShaderMap.StoreComputePipeline(Res.JobIndex, Res.SubKey, Res.ComputeHandle);
-				else              ShaderMap.StoreGraphicsPipeline(Res.JobIndex, Res.SubKey, Res.GraphicsHandle);
+				else ShaderMap.StoreGraphicsPipeline(Res.JobIndex, Res.SubKey, Res.GraphicsHandle, *DeferredDestroy, *RhiPtr);
 				++AsyncPsoBuildsCount;
-				bStored = true;
 			}
+			bStored = bCurrent;
 		}
+
+		// Until storage or retirement succeeds the result node owns the handle.
+		// An allocation failure leaves it and its key intact for the next pump.
+		InFlightPsoBuilds.erase(BuildKey);
 
 		// Settle any Prewarm entries waiting on this `(JobIndex, SubKey, bCompute)`.
 		for (FPrewarmEntry& Entry : PrewarmEntries)
@@ -3405,6 +3753,11 @@ private:
 	// ── State ──────────────────────────────────────────────────────────────────────────────
 
 	FServiceRegistry*             Services = nullptr;
+	bool                          bReflectionRollbackFailed = false;
+	bool                          bReflectDiscovered = false;
+	FModuleManager*               Modules = nullptr;
+	std::thread::id               ModuleThread{};
+	TServiceLease<IReflectRegistry> HostReflect;
 	std::atomic<bool>             bStopping{ false };
 	mutable std::mutex            Mutex;
 	bool                          bInitialized      = false;
@@ -3415,22 +3768,25 @@ private:
 	std::uint32_t                 ShaderCapabilityMask = 0;
 	std::uint64_t                 SessionGeneration = 0;
 	std::uint32_t                 NextShadingBinId  = 1;
+	std::uint32_t                 NextHandleGeneration = 1;
 	std::uint32_t                 AsyncPsoBuildsCount = 0;
 	FMaterialHash128              EnvHash{};
 	FMaterialServiceConfig        Config{};
 
+	std::string CompilerIdentity;
 	FThreadedServer CompileServer{ "MaterialCompile" };
-	bool            bCompileServerStarted = false;
+	FThreadedServer PsoServer{ "MaterialPSO" };
 
-	mutable std::mutex                CompletedMutex;
-	std::vector<FAsyncCompileResult>  CompletedResults;
-	std::vector<FAsyncPsoBuildResult> CompletedPsoResults;
+	// Stable nodes allocated by the driver before dispatch. Workers never allocate to
+	// publish completion, and never contend with Shutdown or Pump for the service lock.
+	std::list<FAsyncCompileResult> CompletedResults;
+	std::list<FAsyncPsoBuildResult> CompletedPsoResults;
 
 	FMaterialCodec             Codec;
 	FMaterialParamBuffer       ParamBuffer;
 	FMaterialDdc               Ddc;
 	FMaterialShaderMapRegistry ShaderMap;
-	FRHIDeferredDestroyQueue   DeferredDestroy;
+	std::optional<FRHIDeferredDestroyQueue> DeferredDestroy;
 	FBuiltInUnlitShadingModel  BuiltInUnlit;
 
 	std::unordered_map<std::string, const IMaterialVertexFactory*> VertexFactories;
@@ -3447,7 +3803,7 @@ private:
 	std::unordered_set<FMaterialHash128, FMaterialHash128Hasher> RecordedPsoIds;
 	std::vector<FPrewarmEntry>                                  PrewarmEntries;
 	FMaterialPsoPrewarmProgress                                 PrewarmProgress{};
-	std::vector<FAsyncPsoBuildRequest>                          PendingAsyncPsoRequests;
+	std::deque<FAsyncPsoBuildRequest>                           PendingAsyncPsoRequests;
 	std::unordered_set<FPsoBuildKey, FPsoBuildKeyHasher>        InFlightPsoBuilds;
 };
 

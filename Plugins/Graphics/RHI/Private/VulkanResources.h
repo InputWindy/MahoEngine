@@ -1,17 +1,13 @@
 // Adapted from Maho2 RHI (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
-/// @brief Generation-checked handle pools, Set 0 layout cache, per-slot deferred destruction and
+/// @brief Generation-checked handle pools, Set 0 layout cache, fence-based deferred destruction and
 ///        buffer/texture/pipeline creation for `RHI.dll` (`FVulkanResourceManager`).
 /// @note PRIVATE to `RHI.dll`. Nothing here crosses the DLL boundary: the upper layer only ever holds
 ///       an 8-byte `{Index, Generation}` value handle, so no module can `delete` another module's GPU
 ///       object.
-/// @note Deferred destruction is the core dangling-reference defence. A destroyed resource is removed
-///       from its pool IMMEDIATELY (its generation bumps, so new recordings cannot resolve the stale
-///       handle) while the underlying `Vk*` object waits two full ring cycles before it is freed.
-///       Two cycles are required, not one: the pending entry is pushed into the CURRENT slot's queue,
-///       so only after that slot has been fenced twice has every other slot also been fenced at least
-///       once — i.e. every submit that could still reference the object has provably completed.
+/// @note Removal immediately invalidates the public handle. The native resource remains owned
+///       until recording references are gone and the relevant graphics and async work has completed.
 #pragma once
 
 #if defined(_MSC_VER)
@@ -24,6 +20,7 @@
 
 #include "VulkanTypes.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -33,6 +30,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -41,7 +39,7 @@ namespace Maho::RHI
 
 class FVulkanContext;
 
-/// @brief Hard ceiling for one texture's mip chain (`CreateTexture` clamps to it).
+/// @brief Hard ceiling for one texture's mip chain (`CreateTexture` rejects larger requests).
 ///
 /// A fixed ceiling is what lets the per-mip storage views live in a value type: the array is part of the
 /// texture entry instead of a heap allocation, so a `GetTexture` copy stays a plain memcpy of PODs plus
@@ -79,28 +77,39 @@ struct FVulkanAttachmentSubViews
 	}
 };
 
+// The last token releases no Vulkan objects itself. Only the RHI server can destroy
+// a retired entry once command recordings and any placed children have let go.
+struct FResourceLifetime {};
+using FResourcePin = std::shared_ptr<FResourceLifetime>;
+
 /// @brief A VMA-backed transient aliasing memory heap (placed buffers & images bind to offsets inside it).
 struct FVulkanAliasingHeap
 {
+	FResourcePin Lifetime;
 	VmaAllocation Allocation     = VK_NULL_HANDLE;
 	VkDeviceMemory Memory        = VK_NULL_HANDLE;
 	VkDeviceSize  BaseOffset     = 0;
 	std::uint64_t SizeBytes      = 0;
-	std::uint32_t MemoryTypeBits = 0;
-	/// @brief Actual single-bit mask (`1u << Info.memoryType`) chosen by VMA for this heap.
-	std::uint32_t ActualMemoryTypeMask = 0;
+	ERHIHeapClass HeapClass = ERHIHeapClass::Standalone;
 };
 
 /// @brief A live `VkBuffer` plus the data every recording thread needs (a value copy is enough).
 struct FVulkanBuffer
 {
+	FResourcePin Lifetime;
+	FResourcePin HeapLifetime;
 	VkBuffer          Buffer     = VK_NULL_HANDLE;
 	VmaAllocation     Allocation = VK_NULL_HANDLE; ///< `VK_NULL_HANDLE` for placed/aliased buffers
 	void*             MappedData = nullptr;
 	std::uint64_t     Size       = 0;
+	std::uint64_t     HeapOffset = 0;
 	ERHIBufferUsage   Usage      = ERHIBufferUsage::None;
 	ERHIMemoryUsage   Memory     = ERHIMemoryUsage::GpuOnly;
 	bool              bAliased   = false;
+	[[nodiscard]] bool IsReadback() const noexcept
+	{
+		return Memory == ERHIMemoryUsage::GpuToCpu && MappedData;
+	}
 
 	/// @brief `vkGetBufferDeviceAddress` result captured at creation (`0` when BDA is unavailable).
 	///
@@ -111,6 +120,8 @@ struct FVulkanBuffer
 
 struct FVulkanTexture
 {
+	FResourcePin Lifetime;
+	FResourcePin HeapLifetime;
 	VkImage           Image      = VK_NULL_HANDLE;
 	VkImageView       View       = VK_NULL_HANDLE;
 	/// @brief Depth-only sampled view for combined depth-stencil formats (sampling D24S8 in shaders requires
@@ -122,6 +133,7 @@ struct FVulkanTexture
 	std::uint32_t     MipLevels   = 1;
 	ERHIFormat        Format      = ERHIFormat::Unknown;
 	VkFormat          VkFormat    = VK_FORMAT_UNDEFINED;
+	VkFormatFeatureFlags FormatFeatures = 0;
 	VkImageAspectFlags Aspect     = VK_IMAGE_ASPECT_COLOR_BIT;
 	ERHITextureUsage  Usage       = ERHITextureUsage::None;
 	ERHISampleCount   SampleCount = ERHISampleCount::Count1;
@@ -169,19 +181,32 @@ struct FVulkanTexture
 	}
 };
 
+// Vulkan requires the active attachments and graphics pipeline to agree at draw time.
+struct FAttachmentSignature
+{
+	std::array<VkFormat, KMaxColorAttachments> Colors{};
+	VkFormat Depth = VK_FORMAT_UNDEFINED;
+	VkSampleCountFlagBits Samples = VK_SAMPLE_COUNT_1_BIT;
+	bool operator==(const FAttachmentSignature&) const noexcept = default;
+};
+
 struct FVulkanPipeline
 {
+	FAttachmentSignature Attachments{};
+	bool bWritesDepthStencil = false;
+	bool bUsesStencil = false;
+	FResourcePin Lifetime;
 	VkPipeline       Pipeline            = VK_NULL_HANDLE;
 	VkPipelineLayout Layout              = VK_NULL_HANDLE;
 	/// @brief The Set 0 layout the pipeline was created with (bound by every Set 0 flush).
 	VkDescriptorSetLayout SetLayout      = VK_NULL_HANDLE;
-	std::uint32_t    UniformBindingCount = 0;
-	std::uint32_t    SampledTextureBindingCount = 0;
-	std::uint32_t    StorageBufferBindingCount  = 0;
-	std::uint32_t    StorageImageBindingCount   = 0;
-	std::uint32_t    PushConstantBytes   = 0;
-	/// @brief `true` when the pipeline layout includes Set 1 (the global Bindless texture table).
-	bool             bUseBindlessSet1    = false;	/// @brief `true` for a compute pipeline (`VK_PIPELINE_BIND_POINT_COMPUTE`).
+	FShaderLayout    Bindings{};
+	// Stage union. The shared layout may also contain inactive slots.
+	std::uint32_t    RequiredDescriptors = 0;
+	std::uint32_t    WritableBuffers = 0;
+	bool             bPhysicalAddresses = false;
+	std::array<VkFormat, KMaxStorageImageBindings> ImageFormats{};
+	std::uint64_t    RequiredVertexBindings = 0;
 	bool             bCompute            = false;
 };
 
@@ -195,6 +220,7 @@ public:
 
 	[[nodiscard]] FHandle Add(TEntry Entry)
 	{
+		Entry.Lifetime = std::make_shared<FResourceLifetime>();
 		std::unique_lock Lock(Mutex);
 
 		std::uint32_t Index = 0;
@@ -207,16 +233,20 @@ public:
 		else
 		{
 			Index = static_cast<std::uint32_t>(Slots.size());
+			// A later Remove cannot fail while returning this index.
+			if (FreeIndices.capacity() <= Slots.size())
+			{
+				FreeIndices.reserve((std::max)(std::size_t{16}, Slots.size() * 2));
+			}
 			Slots.emplace_back();
 			Slots.back().Entry = std::move(Entry);
-			Slots.back().Generation = 1;
 		}
 
 		FSlot& Slot = Slots[Index];
-		if (Slot.Generation == 0)
-		{
-			Slot.Generation = 1; // 0 is reserved for "invalid handle".
-		}
+		// Share a generation across distinct indices, advancing only when one
+		// from that batch is reused. The sequence survives device recreation.
+		if (Slot.Generation == Generation) { AdvanceGeneration(); }
+		Slot.Generation = Generation;
 		return FHandle{ Index, Slot.Generation };
 	}
 
@@ -228,7 +258,7 @@ public:
 			return false;
 		}
 		const FSlot& Slot = Slots[Handle.Index];
-		if (Slot.Generation == 0 || Slot.Generation != Handle.Generation)
+		if (!Slot.Entry.Lifetime || Slot.Generation != Handle.Generation)
 		{
 			return false;
 		}
@@ -237,7 +267,7 @@ public:
 	}
 
 	/// @brief Invalidates the slot and hands the entry back for deferred destruction.
-	[[nodiscard]] bool Remove(FHandle Handle, TEntry& Out)
+	[[nodiscard]] bool Remove(FHandle Handle, TEntry& Out, [[maybe_unused]] bool External = false)
 	{
 		std::unique_lock Lock(Mutex);
 		if (Handle.Index >= Slots.size())
@@ -245,19 +275,18 @@ public:
 			return false;
 		}
 		FSlot& Slot = Slots[Handle.Index];
-		if (Slot.Generation == 0 || Slot.Generation != Handle.Generation)
+		if (!Slot.Entry.Lifetime || Slot.Generation != Handle.Generation)
 		{
 			return false;
 		}
 
-		Out = Slot.Entry;
-		++Slot.Generation;
-		if (Slot.Generation == 0)
+		if constexpr (std::is_same_v<TEntry, FVulkanTexture>)
 		{
-			Slot.Generation = 1;
+			if (Slot.Entry.bExternalSwapchain != External) { return false; }
 		}
-		Slot.Entry = TEntry{};
 		FreeIndices.push_back(Handle.Index);
+		Out = std::move(Slot.Entry);
+		Slot.Entry = {};
 		return true;
 	}
 
@@ -271,63 +300,41 @@ public:
 	void ForEachLive(TFn&& Fn) const
 	{
 		std::shared_lock Lock(Mutex);
-		std::vector<bool> IsFree(Slots.size(), false);
-		for (const std::uint32_t FreeIdx : FreeIndices)
+		for (const FSlot& Slot : Slots)
 		{
-			if (FreeIdx < IsFree.size())
-			{
-				IsFree[FreeIdx] = true;
-			}
-		}
-		for (std::size_t I = 0; I < Slots.size(); ++I)
-		{
-			if (!IsFree[I] && Slots[I].Generation != 0)
-			{
-				Fn(Slots[I].Entry);
-			}
+			if (Slot.Entry.Lifetime) { Fn(Slot.Entry); }
 		}
 	}
 
-	/// @brief Detaches EVERY still-live entry (and clears the pool), handing ownership to the caller.
-	///
-	/// This is the shutdown-side leak reclaimer: an upper layer that forgot to destroy a resource must
-	/// not turn into a VMA "all allocation must be freed before the allocator" assert. The caller frees
-	/// the entries through its normal deferred-release path, so the exact same `vkDestroy*` sequence
-	/// runs — only the trigger differs (a warning instead of a normal destroy call).
-	[[nodiscard]] std::vector<TEntry> DrainAll()
+	// Shutdown must reclaim every native object even under allocation pressure.
+	// The consumer never re-enters this pool and releases entries in place.
+	template <class F>
+	void DrainAll(F&& Release)
 	{
 		std::unique_lock Lock(Mutex);
-
-		std::vector<TEntry> Drained;
-		Drained.reserve(Slots.size() - FreeIndices.size());
 		for (FSlot& Slot : Slots)
 		{
-			if (Slot.Generation == 0)
-			{
-				continue;
-			}
-			Drained.push_back(Slot.Entry);
-			Slot.Entry = TEntry{};
-			++Slot.Generation;
-			if (Slot.Generation == 0)
-			{
-				Slot.Generation = 1;
-			}
+			if (Slot.Entry.Lifetime) Release(Slot.Entry);
 		}
-
+		AdvanceGeneration();
 		Slots.clear();
 		FreeIndices.clear();
-		return Drained;
 	}
 
 	void Clear()
 	{
 		std::unique_lock Lock(Mutex);
+		AdvanceGeneration();
 		Slots.clear();
 		FreeIndices.clear();
 	}
 
 private:
+	void AdvanceGeneration() noexcept
+	{
+		if (++Generation == 0) { ++Generation; }
+	}
+	std::uint32_t Generation = 1;
 	struct FSlot
 	{
 		TEntry        Entry{};
@@ -432,7 +439,7 @@ public:
 	FVulkanResourceManager(const FVulkanResourceManager&)            = delete;
 	FVulkanResourceManager& operator=(const FVulkanResourceManager&) = delete;
 
-	void Initialize(FVulkanContext& InContext, std::size_t FramesInFlight);
+	[[nodiscard]] bool Initialize(FVulkanContext& InContext, std::size_t FramesInFlight);
 	/// @brief Frees every deferred object. The caller must have made the device idle first.
 	void Shutdown();
 
@@ -442,7 +449,7 @@ public:
 	[[nodiscard]] bool               DestroyBuffer(FRHIBufferHandle Handle);
 	/// @brief `vkGetBufferDeviceAddress` of a live buffer (`0` when BDA is off or the handle is stale).
 	[[nodiscard]] std::uint64_t      GetBufferDeviceAddress(FRHIBufferHandle Handle) const noexcept;
-	[[nodiscard]] bool               UploadBuffer(FRHIBufferHandle Handle, std::span<const std::byte> Data,
+	[[nodiscard]] bool               WriteHostBuffer(FRHIBufferHandle Handle, std::span<const std::byte> Data,
 		std::uint64_t DestinationOffset);
 
 	[[nodiscard]] FRHITextureHandle  CreateTexture(const FRHITextureDesc& Desc);
@@ -459,17 +466,8 @@ public:
 
 	[[nodiscard]] VkRenderPass       GetOrCreateRenderPass(const FVulkanRenderPassKey& Key) const;
 	[[nodiscard]] VkFramebuffer      GetOrCreateFramebuffer(const FVulkanFramebufferKey& Key) const;
-	[[nodiscard]] bool               UploadTexture(FRHITextureHandle Handle,
-		std::span<const std::byte> PixelData, const FRHITextureCopyRegion& Region,
-		ERHITextureState FinalState);
-
-	/// @brief One-shot, blocking mip-chain generation (`IRHI::GenerateTextureMipmaps`).
-	///
-	/// Records the SAME per-level barrier + blit sequence `IRHICommandList::GenerateMipmaps` records
-	/// (`RecordMipmapChain`), but into a transient upload command buffer that is submitted on the shared
-	/// upload fence — so an init-time upload / bake can build mips without owning a command list.
-	[[nodiscard]] bool GenerateTextureMipmaps(FRHITextureHandle Handle,
-		ERHITextureState CurrentState, ERHITextureState FinalState);
+	[[nodiscard]] bool               UploadTextureBlocking(FRHITextureHandle Handle,
+		std::span<const std::byte> PixelData);
 
 	[[nodiscard]] FRHIPipelineHandle CreateGraphicsPipeline(const FRHIGraphicsPipelineDesc& Desc);
 	[[nodiscard]] bool               DestroyPipeline(FRHIPipelineHandle Handle);
@@ -482,10 +480,7 @@ public:
 
 	[[nodiscard]] FRHIMemoryRequirements GetTextureMemoryRequirements(const FRHITextureDesc& Desc);
 	[[nodiscard]] FRHIMemoryRequirements GetBufferMemoryRequirements(const FRHIBufferDesc& Desc);
-	[[nodiscard]] FRHIAliasingHeapHandle CreateAliasingHeap(std::uint64_t SizeBytes,
-		std::uint32_t MemoryTypeBits);
-	[[nodiscard]] std::uint32_t          GetAliasingHeapMemoryTypeMask(
-		FRHIAliasingHeapHandle Heap) const noexcept;
+	[[nodiscard]] FRHIAliasingHeapHandle CreateAliasingHeap(const FRHIMemoryRequirements& Requirements);
 	[[nodiscard]] bool                   DestroyAliasingHeap(FRHIAliasingHeapHandle Handle);
 	[[nodiscard]] FRHITextureHandle      CreateAliasedTexture(FRHIAliasingHeapHandle Heap,
 		std::uint64_t HeapOffset, const FRHITextureDesc& Desc);
@@ -498,31 +493,26 @@ public:
 
 	/// @brief Copies mip 0 of `Handle` back as tightly packed RGBA8 (the AI / agent capture path).
 	///
-	/// Runs entirely on the caller's (RHI) thread: device idle, transient `GpuToCpu` staging buffer,
+	/// Uses a transient `GpuToCpu` staging buffer,
 	/// `CurrentState -> TransferSrc -> copy -> CurrentState`, fence wait, then a `BGRA -> RGBA` swap for
 	/// the two B8G8R8A8 formats. The texture is left EXACTLY in `CurrentState`, so the render graph's own
 	/// layout tracking is never disturbed by a capture.
 	[[nodiscard]] bool ReadbackTexture(FRHITextureHandle Handle, std::uint32_t& OutWidth,
-		std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8, ERHITextureState CurrentState);
+		std::uint32_t& OutHeight, std::vector<std::byte>& OutRgba8, ERHITextureState CurrentState,
+		VkSemaphore Wait, std::uint64_t WaitValue);
 
-	// ── Persistent pipeline cache (Wave 2C / W2C.3) ───────────────────────────────────────
-	//
-	// The DEVICE owns the `VkPipelineCache` (created in `FVulkanContext::CreatePipelineCache`); this
-	// class owns everything AROUND it: the two `vkCreate*Pipelines` calls that pass it, the hit / creation
-	// counters, and the `header + payload` container the upper layer persists. Splitting it that way is
-	// what keeps the cache alive across a `Resources.Shutdown()` (it is a device child, not a resource).
-
-	/// @brief Validates a `header + payload` container and merges its payload into the live cache.
-	///
-	/// Every rejection reason is enumerated in `IRHI::LoadPipelineCacheBytes`; this is its implementation
-	/// (the module only marshals it onto the RHI thread).
+	/// The context owns the cache. All cache access is serialized on the RHI server.
 	[[nodiscard]] bool LoadPipelineCacheBytes(std::span<const std::byte> CacheBytes);
-
-	/// @brief Serializes the live cache into a validated `header + payload` container.
-	[[nodiscard]] bool SavePipelineCacheBytes(std::vector<std::byte>& OutCacheBytes) const;
-
-	/// @brief Fills the counter / size / identity snapshot (`IRHI::GetPipelineCacheStats`).
-	void GetPipelineCacheStats(FRHIPipelineCacheStats& OutStats) const;
+	[[nodiscard]] bool SavePipelineCacheBytes(std::vector<std::byte>& OutCacheBytes);
+	/// Inspect each counter without queuing work to the server or touching the device.
+	void GetPipelineCacheStats(FRHIPipelineCacheStats& OutStats) const noexcept
+	{
+		OutStats.CreatedPipelineCount = CreatedPipelineCount.load(std::memory_order_relaxed);
+		OutStats.RejectedLoadCount = RejectedLoadCount.load(std::memory_order_relaxed);
+		OutStats.LastSavedBytes = LastSavedBytes.load(std::memory_order_relaxed);
+		OutStats.LastLoadedBytes = LastLoadedBytes.load(std::memory_order_relaxed);
+		OutStats.bCacheValid = bCacheValid.load(std::memory_order_relaxed);
+	}
 
 	// ── Lookup used by the recording path (value copies, no lock held by the caller) ───────
 
@@ -532,19 +522,15 @@ public:
 	[[nodiscard]] bool GetComputePipeline(FRHIComputePipelineHandle Handle,
 		FVulkanPipeline& Out) const;
 
-	/// @brief Set 0 layout for the `(U, S, SB, SI)` tuple, created on FIRST use and then shared.
-	///
-	/// The tuple is the pipeline's declaration of its own Set 0 shape; the four counts each fill one
-	/// fixed group of the binding table (0..3 UBO, 4..11 sampled, 12..19 SSBO, 20..23 storage image), so a
-	/// compute pipeline and a graphics pipeline that need the same subset share ONE layout object.
-	/// @note Called on the RHI thread at pipeline-creation time only (the recording path uses the layout
-	///       the pipeline already carries), so the map's lock is never on a hot recording path.
-	[[nodiscard]] VkDescriptorSetLayout GetSetLayout(std::uint32_t UniformBindingCount,
-		std::uint32_t SampledTextureBindingCount, std::uint32_t StorageBufferBindingCount,
-		std::uint32_t StorageImageBindingCount) const;
+	/// The four resource counts select the shared graphics/compute descriptor layout.
+	[[nodiscard]] VkDescriptorSetLayout GetSetLayout(const FShaderLayout& BindingsDesc) const;
 
 	/// @brief One of the six built-in shared samplers (`VK_NULL_HANDLE` before `Initialize`).
-	[[nodiscard]] VkSampler GetSampler(ERHISamplerType Type) const;
+	[[nodiscard]] VkSampler GetSampler(const FVulkanTexture& Texture, ERHISamplerType Type) const;
+	[[nodiscard]] bool HasReadbackAddresses() const noexcept
+	{
+		return ReadbackAddresses.load(std::memory_order_acquire) != 0;
+	}
 
 	// ── Global Bindless texture table (Set 1, HighEnd only) ───────────────────────────────
 
@@ -555,18 +541,17 @@ public:
 
 	// ── Deferred destruction ─────────────────────────────────────────────────────────────
 
-	void SetActiveSlot(std::size_t Slot);
-	void FlushDeferredDeletes(std::size_t Slot);
+	void SetSubmittedEpochs(std::uint64_t Frame, std::uint64_t Async) noexcept
+	{
+		SubmittedFrame = Frame;
+		SubmittedAsync = Async;
+	}
+	void FlushDeferredDeletes(std::uint64_t CompletedFrame, std::uint64_t CompletedAsync);
 	void FlushAllDeferredDeletes();
 
 	[[nodiscard]] std::size_t GetPendingDeleteCount() const;
 
-	/// @brief BLOCKING one-shot uploads performed so far (staging copy + fence wait).
-	///
-	/// A `CpuToGpu` (persistently mapped) write is a plain `memcpy` and is NOT counted; only the staging path
-	/// is, because only it waits for the device. This is the machine-checkable half of the GPU-driven
-	/// "steady state never synchronizes" gate — a regression asserts the counter does not move across a
-	/// frame window instead of trusting a profiler screenshot.
+	/// Counts submitted blocking texture uploads. Mapped writes and recorded copies do not count.
 	[[nodiscard]] std::uint64_t BlockingUploadCount() const noexcept
 	{
 		return BlockingUploadCounter.load(std::memory_order_relaxed);
@@ -581,6 +566,7 @@ public:
 	void GetResourceInspectStats(FRHIResourceInspectStats& OutStats) const;
 
 private:
+	std::atomic<std::uint32_t> ReadbackAddresses{0};
 	enum class EDeferredType : std::uint8_t
 	{
 		Buffer = 0,
@@ -592,38 +578,67 @@ private:
 
 	struct FDeferredDelete
 	{
+		std::uint64_t       Frame = 0;
+		std::uint64_t       Async = 0;
 		EDeferredType       Type = EDeferredType::Buffer;
 		FVulkanBuffer       Buffer{};
 		FVulkanTexture      Texture{};
 		FVulkanPipeline     Pipeline{};
 		FVulkanAliasingHeap AliasingHeap{};
+
+		bool Pinned() const noexcept
+		{
+			switch (Type)
+			{
+			case EDeferredType::Buffer: return Buffer.Lifetime.use_count() > 1;
+			case EDeferredType::Texture: return Texture.Lifetime.use_count() > 1;
+			case EDeferredType::AliasingHeap: return AliasingHeap.Lifetime.use_count() > 1;
+			default: return Pipeline.Lifetime.use_count() > 1;
+			}
+		}
 	};
 
+	// Native creation precedes publication. Roll back if either the lifetime
+	// token or a handle-pool allocation cannot be obtained.
+	template<class TEntry, class TTag>
+	TRHIHandle<TTag> Publish(TVulkanHandlePool<TEntry, TTag>& Pool, TEntry& Entry, EDeferredType Type)
+	{
+		try
+		{
+			const auto Handle = Pool.Add(Entry);
+			if constexpr (std::is_same_v<TEntry, FVulkanBuffer>)
+				BufferCreates.fetch_add(1, std::memory_order_relaxed);
+			else if constexpr (std::is_same_v<TEntry, FVulkanTexture>)
+			{
+				if (!Entry.bExternalSwapchain) TextureCreates.fetch_add(1, std::memory_order_relaxed);
+			}
+			else if constexpr (std::is_same_v<TEntry, FVulkanAliasingHeap>)
+				HeapCreates.fetch_add(1, std::memory_order_relaxed);
+			return Handle;
+		}
+		catch (...)
+		{
+			FDeferredDelete Failed{};
+			Failed.Type = Type;
+			if constexpr (std::is_same_v<TEntry, FVulkanTexture>)
+			{
+				if (Entry.bExternalSwapchain) { return {}; }
+				Failed.Texture = std::move(Entry);
+			}
+			else if constexpr (std::is_same_v<TEntry, FVulkanBuffer>) { Failed.Buffer = std::move(Entry); }
+			else if constexpr (std::is_same_v<TEntry, FVulkanPipeline>) { Failed.Pipeline = std::move(Entry); }
+			else { Failed.AliasingHeap = std::move(Entry); }
+			ReleaseDeferred(Failed, false);
+			return {};
+		}
+	}
+	bool ReserveRetirement() noexcept;
 	void PushDeferred(FDeferredDelete&& Entry);
-	void ReleaseDeferred(FDeferredDelete& Entry);
-	/// @brief `vkGetPipelineCacheData` size in bytes (`0` when there is no cache / the query failed).
-	///
-	/// The ONE sampling point the hit heuristic uses: called immediately before and after a PSO
-	/// creation, so "the payload did not grow" means the driver already had that pipeline resident.
-	[[nodiscard]] std::uint64_t QueryPipelineCacheBytes() const noexcept;
-	/// @brief Publishes the "a PSO was created through the cache" counters (`Before` = payload bytes).
-	void NotePipelineCreated(std::uint64_t CacheBytesBefore) noexcept;
-
-	/// @brief Queue-family sharing recipe for a resource the ASYNC COMPUTE queue may also touch.
-	///
-	/// Wave 2C / W2C.3. On a device with a dedicated compute-only family, a resource created
-	/// `VK_SHARING_MODE_EXCLUSIVE` belongs to one family and touching it from the other one REQUIRES a
-	/// release/acquire ownership transfer on every hand-off — bookkeeping the RHI deliberately does not
-	/// keep. Declaring both families CONCURRENT is the only form that is correct without it, so that is
-	/// what happens here.
-	///
-	/// @param OutFamilies         Receives `{graphics, compute}` when the recipe is CONCURRENT.
-	/// @param bComputeCapableUse  `false` for a resource the compute family cannot legally use at all (a
-	///        colour / depth ATTACHMENT, or a depth image): those stay EXCLUSIVE, because declaring a
-	///        compute-only family on an image with `COLOR_ATTACHMENT` usage is `VUID-VkImageCreateInfo-
-	///        pQueueFamilyIndices-07701`-class illegal.
-	/// @return The number of families to declare: `0` == `VK_SHARING_MODE_EXCLUSIVE` (the historical
-	///         behaviour, and the only behaviour on a single-family device), `2` == CONCURRENT.
+	void ReleaseDeferred(FDeferredDelete& Entry, bool bPublished = true);
+	/// @brief Use both queue families for buffers and images that can also be accessed on compute.
+	/// Attachment-only images stay exclusive. Additional sampling, storage or transfer use
+	/// can cross families even when the image is also a colour or depth attachment.
+	/// @return 0 for exclusive sharing or 2 for distinct graphics and compute families.
 	[[nodiscard]] std::uint32_t GetSharedQueueFamilies(std::array<std::uint32_t, 2>& OutFamilies,
 		bool bComputeCapableUse) const noexcept;
 
@@ -631,20 +646,15 @@ private:
 	[[nodiscard]] bool CreateUploadPool();
 	[[nodiscard]] bool CreateBindlessTable();
 	void               DestroyBindlessTable();
-	[[nodiscard]] bool CopyThroughStaging(FVulkanBuffer& Destination, std::span<const std::byte> Data,
-		std::uint64_t DestinationOffset);
 	/// @brief Reads `OutData.size()` bytes out of a `GpuOnly` buffer through a staging copy + fence wait.
 	[[nodiscard]] bool CopyBackThroughStaging(const FVulkanBuffer& Source,
 		std::span<std::byte> OutData, std::uint64_t SourceOffset);
-	/// @brief Records `Undefined -> TransferDst -> copy -> FinalState` for one image and submits it.
-	/// @param Region The region with its `Extent` ALREADY resolved (the caller expands `{0,0,0}`).
-	[[nodiscard]] bool CopyThroughStagingToImage(const FVulkanTexture& Destination,
-		std::span<const std::byte> PixelData, const FRHITextureCopyRegion& Region,
-		ERHITextureState FinalState);
-
 	FVulkanContext*         Context          = nullptr;
 	VkDevice                Device           = VK_NULL_HANDLE;
 	VmaAllocator            Allocator        = VK_NULL_HANDLE;
+	std::uint64_t           PlacementGeneration = 0;
+	std::uint32_t           LocalMemoryTypes = 0;
+	[[nodiscard]] FRHIMemoryRequirements QueryPlacement(VkBuffer Buffer, VkImage Image) const noexcept;
 
 	/// @brief Set 0 layouts, keyed by the packed `(U, S, SB, SI)` tuple and created on first use.
 	///
@@ -673,34 +683,38 @@ private:
 	std::vector<std::uint32_t>  BindlessFreeList;
 	std::uint32_t               BindlessNextSlot      = 0;
 
-	/// @brief Slots released THIS frame, per ring slot, waiting out the two-cycle quarantine.
-	/// A released slot must NOT return to `BindlessFreeList` immediately: a frame still in flight may have a
-	/// descriptor bound that points at it, and re-writing that descriptor would make the in-flight draw
-	/// sample the NEW texture. These two vectors mirror `Pending` / `Quarantine` exactly, so a slot becomes
-	/// reusable only after every ring slot has been fenced at least once since the release — the same
-	/// guarantee every other GPU resource here gets.
-	std::vector<std::vector<std::uint32_t>> PendingBindless;
-	std::vector<std::vector<std::uint32_t>> QuarantineBindless;
+	// A bindless index carries no generation. Do not overwrite it until all
+	// queues that could have consumed its old descriptor have completed.
+	struct FRetiredDescriptor
+	{
+		std::uint32_t Index;
+		std::uint64_t Frame;
+		std::uint64_t Async;
+	};
+	std::vector<FResourcePin> BindlessPins;
+	std::vector<FRetiredDescriptor> RetiredDescriptors;
 
-	// One-shot upload machinery (only used by GpuOnly `UploadBuffer` / `UploadTexture`, always on the
-	// RHI thread). The single fence serialises one-shot transfers against each other, never against a
-	// frame submit.
 	VkCommandPool UploadCommandPool = VK_NULL_HANDLE;
 	VkFence       UploadFence       = VK_NULL_HANDLE;
+	// A failed wait cannot prove retirement. The command pool and this staging allocation
+	// survive until the module has drained the device or confirmed device loss.
+	VkBuffer      PendingStaging = VK_NULL_HANDLE;
+	VmaAllocation PendingAllocation = VK_NULL_HANDLE;
+	bool SubmitTransfer(const VkSubmitInfo& Submit, VkBuffer Staging, VmaAllocation Allocation, bool Readback = false);
 
 	/// @brief The two blocking-operation counters (see the accessors above).
 	std::atomic<std::uint64_t> BlockingUploadCounter{ 0 };
 	std::atomic<std::uint64_t> BlockingReadbackCounter{ 0 };
 
-	/// @brief Pipeline-cache observables (Wave 2C / W2C.3), written on the RHI thread only.
-	///
-	/// Atomics rather than plain integers because `GetPipelineCacheStats` may be read from any thread
-	/// (a stats HUD thread, an automated regression) while the RHI thread is creating PSOs.
-	std::atomic<std::uint32_t> CachedPipelineCounter{ 0 };
-	std::atomic<std::uint32_t> CacheHitCounter{ 0 };
-	std::atomic<std::uint32_t> CacheLoadedPayloadBytes{ 0 };
-	std::atomic<std::uint32_t> CacheRejectedLoadCounter{ 0 };
-	std::atomic<bool>          bCacheLoadedFromBytes{ false };
+	// Written on the RHI server, sampled directly by inspection threads.
+	std::atomic<std::uint64_t> BufferCreates{ 0 }, BufferDestroys{ 0 };
+	std::atomic<std::uint64_t> TextureCreates{ 0 }, TextureDestroys{ 0 };
+	std::atomic<std::uint64_t> HeapCreates{ 0 }, HeapDestroys{ 0 };
+	std::atomic<std::uint64_t> PlacementProbes{ 0 };
+
+	std::atomic<std::uint64_t> CreatedPipelineCount{ 0 }, RejectedLoadCount{ 0 };
+	std::atomic<std::uint64_t> LastSavedBytes{ 0 }, LastLoadedBytes{ 0 };
+	std::atomic<bool> bCacheValid{false};
 
 	TVulkanHandlePool<FVulkanBuffer, FRHIBufferTag>             Buffers;
 	TVulkanHandlePool<FVulkanTexture, FRHITextureTag>           Textures;
@@ -710,9 +724,12 @@ private:
 	TVulkanHandlePool<FVulkanAliasingHeap, FRHIAliasingHeapTag> AliasingHeaps;
 
 	mutable std::mutex                    DeferredMutex;
-	std::vector<std::vector<FDeferredDelete>> Pending;
-	std::vector<std::vector<FDeferredDelete>> Quarantine;
-	std::size_t                           ActiveSlot = 0;
+	std::vector<FDeferredDelete> Pending;
+	std::size_t Quarantined = 0;
+	std::uint64_t SubmittedFrame = 0;
+	std::uint64_t SubmittedAsync = 0;
+	std::uint64_t FinishedFrame = 0;
+	std::uint64_t FinishedAsync = 0;
 };
 
 } // namespace Maho::RHI

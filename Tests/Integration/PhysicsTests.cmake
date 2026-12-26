@@ -1,0 +1,10 @@
+# The contract suite uses only public services. A replacement changes the plugin selection.
+add_executable(MahoPhysicsTests PhysicsTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoPhysicsTests)
+target_link_libraries(MahoPhysicsTests PRIVATE Maho::Runtime Maho::Physics)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(MahoPhysicsTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+maho_link_plugins(MahoPhysicsTests Physics)
+add_test(NAME Integration.Physics COMMAND MahoPhysicsTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoPhysicsTests>")
+set_tests_properties(Integration.Physics PROPERTIES TIMEOUT 60)

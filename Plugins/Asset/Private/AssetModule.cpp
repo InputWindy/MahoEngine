@@ -572,6 +572,7 @@ public:
 
                 if (Slot.State == Maho::EAssetLoadState::Ready && Slot.Asset)
                 {
+                    LoadGen = Slot.LoadGen;
                     bAlreadyReady = true;
                     ExistingAsset = Slot.Asset;
                 }
@@ -667,7 +668,7 @@ public:
                 FAssetIOCompletion Immediate{};
                 Immediate.Handle        = Handle;
                 Immediate.Guid          = Guid;
-                Immediate.LoadGen       = 0; // immediate-callback marker
+                Immediate.LoadGen       = LoadGen;
                 Immediate.bAlreadyReady = true;
                 Immediate.bSucceeded    = true;
                 Immediate.Asset         = std::move(ExistingAsset);
@@ -891,6 +892,7 @@ public:
             if (Handle.Index >= Slots.size()) { return false; }
             FSlot& Slot = Slots[Handle.Index];
             if (!Slot.bInUse || Slot.Generation != Handle.Generation) { return false; }
+            if (Slot.RefCount != 1u) { return false; }
             if (Slot.State != Maho::EAssetLoadState::Queued && Slot.State != Maho::EAssetLoadState::Loading)
             {
                 return false;
@@ -1073,6 +1075,8 @@ public:
 
     std::size_t CollectGarbage(std::uint64_t TargetBytes) override
     {
+        // Custom object destructors may call back into Asset. Release after the lock.
+        std::vector<std::shared_ptr<Maho::IAssetObject>> Retired;
         std::lock_guard Lock(Mutex);
 
         std::uint64_t CurrentBytes = 0;
@@ -1109,6 +1113,8 @@ public:
                 return A.LastUseSeq < B.LastUseSeq;
             });
 
+        Retired.reserve(Candidates.size());
+        FreeSlots.reserve(FreeSlots.size() + Candidates.size());
         std::size_t Evicted = 0;
         for (const FEvictCandidate& Cand : Candidates)
         {
@@ -1121,7 +1127,7 @@ public:
             S.bInUse = false;
             S.Guid   = {};
             S.VirtualPath.clear();
-            S.Asset.reset();
+            Retired.push_back(std::move(S.Asset));
             S.Error.clear();
             S.PendingCallbacks.clear();
             S.State = Maho::EAssetLoadState::Unloaded;
@@ -1377,6 +1383,16 @@ private:
 
     void FinalizeAssetCompletion(FAssetIOCompletion&& Done)
     {
+        // A cache hit is also delivered through the mailbox. Reject stale work before
+        // invoking consumer or factory code, then revalidate after external finalization.
+        {
+            std::lock_guard Lock(Mutex);
+            if (Done.Handle.Index >= Slots.size()) { return; }
+            const FSlot& Slot = Slots[Done.Handle.Index];
+            if (!Slot.bInUse || Slot.Generation != Done.Handle.Generation
+                || Slot.LoadGen != Done.LoadGen) { return; }
+        }
+
         if (Done.bAlreadyReady)
         {
             if (Done.DirectCallback)
@@ -1492,7 +1508,9 @@ private:
             }
         }
 
-        if (Done.bSucceeded && AssetObj && Factory)
+        // Callback ownership has been drained even if the old slot was recycled.
+        if (!AssetObj) { return; }
+        if (Done.bSucceeded && Factory)
         {
             try
             {

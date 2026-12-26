@@ -19,7 +19,16 @@
 #	pragma warning(pop)
 #endif
 
+// Vulkan pulls Xlib into the private backend. Keep its generic macros from
+// replacing IRHI enumerators and the queue-status locals below.
+#if defined(VK_USE_PLATFORM_XLIB_KHR)
+#	undef None
+#	undef Always
+#	undef Status
+#endif
+
 #include <RHI/IRHI.h>
+#include <RHI/SpirVBindings.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -28,6 +37,9 @@
 namespace Maho::RHI
 {
 
+// Private shader layout. Public callers address zero-based slots per resource class.
+inline constexpr std::uint32_t KMaxBindlessTextures = 4096;
+
 /// @brief Color attachments a single `BeginRendering` may bind (mirrors `KMaxRHIColorAttachments`).
 inline constexpr std::uint32_t KMaxColorAttachments = KMaxRHIColorAttachments;
 
@@ -35,7 +47,7 @@ inline constexpr std::uint32_t KMaxColorAttachments = KMaxRHIColorAttachments;
 ///        honest without a heap allocation per slot.
 inline constexpr std::size_t KMaxFramesInFlight = 16;
 
-/// @brief Timestamp queries ONE ring slot owns (`IRHI::GetMaxTimestampQueriesPerSlot`).
+/// @brief Timestamp queries ONE ring slot owns (two queries per GPU interval).
 ///
 /// 512 covers up to 256 passes per frame at two queries per pass.
 inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
@@ -107,21 +119,6 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	default:                            break;
 	}
 	return ERHIFormat::Unknown;
-}
-
-/// @brief True for the two UNSIGNED INTEGER colour formats (`R32_UInt` / `R32G32_UInt`).
-///
-/// Two rules hang off this predicate and nowhere else, which is exactly why it lives next to the format
-/// table instead of being re-derived at each call site:
-///   - a Vulkan colour attachment with an integer format may NOT be blended, so `CreateGraphicsPipeline`
-///     forces `blendEnable = VK_FALSE` regardless of what the caller asked for;
-///   - its clear value is the UNION's `uint32` arm, not the `float32` one (see `BeginRendering`).
-///
-/// @note Deliberately NOT "a format whose components are integers": `D24_UNorm_S8_UInt` is a depth
-///       format, and a UNORM format is filtered / blended like a float one.
-[[nodiscard]] inline bool IsIntegerColorFormat(ERHIFormat Format) noexcept
-{
-	return Format == ERHIFormat::R32_UInt || Format == ERHIFormat::R32G32_UInt;
 }
 
 /// @brief Bytes per pixel of the colour formats a CPU-side pixel copy can address (`0` == this format
@@ -277,12 +274,6 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	return GetFormatBytesPerPixel(Format);
 }
 
-/// @brief True for the two depth formats the RHI exposes.
-[[nodiscard]] inline bool IsDepthFormat(ERHIFormat Format) noexcept
-{
-	return Format == ERHIFormat::D32_SFloat || Format == ERHIFormat::D24_UNorm_S8_UInt;
-}
-
 /// @brief Aspect mask for barriers / image views: depth formats carry the depth aspect, and the
 ///        combined depth-stencil format carries BOTH (a barrier must cover every aspect it owns).
 [[nodiscard]] inline VkImageAspectFlags GetAspectFlags(ERHIFormat Format) noexcept
@@ -293,6 +284,14 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	case ERHIFormat::D24_UNorm_S8_UInt: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 	default:                            return VK_IMAGE_ASPECT_COLOR_BIT;
 	}
+}
+
+// Shared between the allocation and recording paths. Attachment-only images
+// are exclusive to graphics, even when a different queue family is available.
+[[nodiscard]] constexpr bool CanUseOnCompute(ERHITextureUsage Usage) noexcept
+{
+	return HasFlag(Usage, ERHITextureUsage::Sampled) || HasFlag(Usage, ERHITextureUsage::Storage)
+		|| HasFlag(Usage, ERHITextureUsage::TransferSrc) || HasFlag(Usage, ERHITextureUsage::TransferDst);
 }
 
 [[nodiscard]] inline VkImageUsageFlags ToVkImageUsage(ERHITextureUsage Usage) noexcept
@@ -323,19 +322,7 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	{
 		Flags |= VK_IMAGE_USAGE_STORAGE_BIT;
 	}
-	// Vulkan spec VUID-VkImageCreateInfo-usage-00963: TRANSIENT_ATTACHMENT_BIT may only be combined
-	// with attachment usages (COLOR / DEPTH_STENCIL / INPUT). Silently strip it if caller also asked
-	// for Sampled / Transfer / Storage so callers don't trigger a validation error on fallback paths.
-	if ((Bits & static_cast<std::uint32_t>(ERHITextureUsage::Transient)) != 0)
-	{
-		constexpr VkImageUsageFlags KNonTransientMask = VK_IMAGE_USAGE_SAMPLED_BIT
-			| VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-		if ((Flags & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0
-			&& (Flags & KNonTransientMask) == 0)
-		{
-			Flags |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
-		}
-	}
+	if (HasFlag(Usage, ERHITextureUsage::Transient)) Flags |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	return Flags;
 }
 
@@ -370,6 +357,10 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	if ((Bits & static_cast<std::uint32_t>(ERHIBufferUsage::Indirect)) != 0)
 	{
 		Flags |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+	}
+	if (HasFlag(Usage, ERHIBufferUsage::DeviceAddress))
+	{
+		Flags |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 	}
 	return Flags;
 }
@@ -415,7 +406,6 @@ inline constexpr std::uint32_t KMaxTimestampQueriesPerSlot = 512;
 	Out.compareOp   = ToVkCompareOp(Face.CompareOp);
 	Out.compareMask = Face.CompareMask;
 	Out.writeMask   = Face.WriteMask;
-	Out.reference   = Face.Reference;
 	return Out;
 }
 
@@ -586,9 +576,9 @@ struct FVulkanStateMapping
 		Mapping.Layout       = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 		break;
 	case ERHITextureState::StorageWrite:
-		// A storage image is ALWAYS in GENERAL: a shader may read what it just wrote, so the access mask
-		// has to carry READ too, and the stage is the compute (and fragment) shader that touches it.
-		Mapping.Stage2       = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+		// A storage image in GENERAL can also be read through the same descriptor.
+		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 		Mapping.Layout       = VK_IMAGE_LAYOUT_GENERAL;
 		break;
@@ -628,7 +618,7 @@ struct FVulkanBufferStateMapping
 		break;
 	case ERHIBufferState::StorageReadWrite:
 		Mapping.Stage2       = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
-			| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+			| VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 		Mapping.Access2      = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 		break;
 	case ERHIBufferState::VertexInput:
@@ -652,16 +642,11 @@ struct FVulkanBufferStateMapping
 	return Mapping;
 }
 
-/// @brief Records one image layout transition with Vulkan 1.3 Synchronization2.
-///
-/// @param BaseMipLevel / LevelCount The subresource the barrier covers. They default to "every mip"
-///        (the right thing for a whole-texture transition), and a mip-chain builder passes EXACTLY one
-///        level because mip `i-1` is a transfer source while mip `i` is a transfer destination in the
-///        same blit.
 /// @brief Mask of Synchronization2 pipeline stages legal on a compute-only queue family.
 inline constexpr VkPipelineStageFlags2 KComputeOnlyQueueStages =
 	VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT
 	| VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT
+	| VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
 	| VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
 	| VK_PIPELINE_STAGE_2_TRANSFER_BIT
 	| VK_PIPELINE_STAGE_2_COPY_BIT
@@ -669,15 +654,26 @@ inline constexpr VkPipelineStageFlags2 KComputeOnlyQueueStages =
 	| VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
 	| VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
 
-[[nodiscard]] inline VkPipelineStageFlags2 FilterStagesForQueue(VkPipelineStageFlags2 Stages,
-	bool bComputeOnlyQueue) noexcept
+// The timeline wait carries visibility from the producer queue. A local
+// barrier must keep the image layout but cannot name graphics-only accesses
+// on a compute family. Mixed scopes (e.g. depth sampling) retain shader reads.
+template <typename TMapping>
+[[nodiscard]] inline TMapping ScopeForQueue(TMapping Mapping, bool bComputeOnlyQueue) noexcept
 {
-	if (!bComputeOnlyQueue)
+	if (bComputeOnlyQueue)
 	{
-		return Stages;
+		Mapping.Stage2 &= KComputeOnlyQueueStages;
+		Mapping.Access2 &= ~(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+			| VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+			| VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT);
+		if (Mapping.Stage2 == 0)
+		{
+			// Execution scope only for a layout owned by a graphics access.
+			Mapping.Stage2  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+			Mapping.Access2 = 0;
+		}
 	}
-	const VkPipelineStageFlags2 Filtered = Stages & KComputeOnlyQueueStages;
-	return (Filtered != 0) ? Filtered : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+	return Mapping;
 }
 
 /// @brief Dispatch table for dynamic-rendering / synchronization2 functions that differ between
@@ -688,8 +684,6 @@ struct FVulkanDynamicFunctions
 	PFN_vkCmdEndRendering         CmdEndRendering         = nullptr;
 	PFN_vkCmdPipelineBarrier2     CmdPipelineBarrier2     = nullptr;
 	PFN_vkQueueSubmit2            QueueSubmit2            = nullptr;
-	PFN_vkWaitSemaphores          WaitSemaphores          = nullptr;
-	PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue = nullptr;
 	bool                          bUseDynamicRendering    = false;
 	bool                          bUseSync2               = false;
 };
@@ -734,21 +728,42 @@ struct FVulkanDynamicFunctions
 	return Out;
 }
 
+// A descriptor can outlive a rendering scope or even a command list. Pick the
+// layout from immutable image usage, never from the list currently recording.
+// Depth attachments can use the same read-only layout for both kinds of read,
+// with distinct synchronization scopes. Sample-only depth images cannot.
+[[nodiscard]] constexpr VkImageLayout SampledLayout(ERHITextureUsage Usage) noexcept
+{
+	return HasFlag(Usage, ERHITextureUsage::DepthStencilAttachment)
+		? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+/// @brief Records one image layout transition with Vulkan 1.3 Synchronization2.
+///
+/// @param BaseMipLevel / LevelCount The subresource the barrier covers. They default to "every mip"
+///        (the right thing for a whole-texture transition), and a mip-chain builder passes EXACTLY one
+///        level because mip `i-1` is a transfer source while mip `i` is a transfer destination in the
+///        same blit.
 inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	VkImageAspectFlags Aspect, ERHITextureState OldState, ERHITextureState NewState,
 	std::uint32_t BaseMipLevel = 0, std::uint32_t LevelCount = VK_REMAINING_MIP_LEVELS,
 	std::uint32_t BaseArrayLayer = 0, std::uint32_t LayerCount = VK_REMAINING_ARRAY_LAYERS,
-	bool bComputeOnlyQueue = false, const FVulkanDynamicFunctions* DynFns = nullptr)
+	bool bComputeOnlyQueue = false, const FVulkanDynamicFunctions* DynFns = nullptr,
+	VkPipelineStageFlags2 AcquireStage = 0, ERHITextureUsage Usage = ERHITextureUsage::None)
 {
 	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE)
 	{
 		return false;
 	}
 
-	const FVulkanStateMapping Source      = MapTextureState(OldState);
-	const FVulkanStateMapping Destination = MapTextureState(NewState);
-	const VkPipelineStageFlags2 SrcStage2 = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
-	const VkPipelineStageFlags2 DstStage2 = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
+	auto Source      = ScopeForQueue(MapTextureState(OldState), bComputeOnlyQueue);
+	auto Destination = ScopeForQueue(MapTextureState(NewState), bComputeOnlyQueue);
+	if (OldState == ERHITextureState::ShaderRead) Source.Layout = SampledLayout(Usage);
+	if (NewState == ERHITextureState::ShaderRead) Destination.Layout = SampledLayout(Usage);
+	// Chain the initial layout transition to the WSI semaphore wait. A
+	// TOP_OF_PIPE source alone would not intersect a later, narrow wait.
+	const VkPipelineStageFlags2 SrcStage2 = Source.Stage2 | AcquireStage;
+	const VkPipelineStageFlags2 DstStage2 = Destination.Stage2;
 
 	if (DynFns != nullptr && DynFns->bUseSync2 && DynFns->CmdPipelineBarrier2 != nullptr)
 	{
@@ -798,83 +813,6 @@ inline bool RecordImageBarrier(VkCommandBuffer CommandBuffer, VkImage Image,
 	return true;
 }
 
-/// @brief Records the WHOLE mip chain generation for one image (both tiers).
-///
-/// Shared by `IRHICommandList::GenerateMipmaps` (recorded into a frame / pass list) and
-/// `IRHI::GenerateTextureMipmaps` (a one-shot upload-thread list), so the two can never drift into two
-/// subtly different barrier sequences.
-///
-/// @param MipLevels  `0` / `1` means "no chain": one `CurrentState -> FinalState` transition per call.
-/// @note Every barrier names exactly one mip level (`LevelCount == 1`): mip `i-1` is
-///       `TRANSFER_SRC_OPTIMAL` while mip `i` is `TRANSFER_DST_OPTIMAL` in the same blit, so a barrier
-///       covering both at once would be a layout mismatch.
-inline bool RecordMipmapChain(VkCommandBuffer CommandBuffer, VkImage Image,
-	VkImageAspectFlags Aspect, std::uint32_t Width, std::uint32_t Height, std::uint32_t MipLevels,
-	ERHITextureState CurrentState, ERHITextureState FinalState,
-	const FVulkanDynamicFunctions* DynFns = nullptr)
-{
-	if (CommandBuffer == VK_NULL_HANDLE || Image == VK_NULL_HANDLE || Width == 0 || Height == 0)
-	{
-		return false;
-	}
-
-	const std::uint32_t Levels = (MipLevels == 0) ? 1u : MipLevels;
-	if (Levels <= 1)
-	{
-		if (CurrentState != FinalState)
-		{
-			(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState, FinalState,
-				0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-		}
-		return true;
-	}
-
-	// Entry: mip 0 keeps its contents (they are the SOURCE of the chain), mips 1..N-1 have never been
-	// written, so "discard whatever was there" is their correct source state.
-	if (CurrentState != ERHITextureState::TransferDst)
-	{
-		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, CurrentState,
-			ERHITextureState::TransferDst, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-	}
-	for (std::uint32_t Mip = 1; Mip < Levels; ++Mip)
-	{
-		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::Undefined,
-			ERHITextureState::TransferDst, Mip, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-	}
-
-	for (std::uint32_t Mip = 1; Mip < Levels; ++Mip)
-	{
-		const std::uint32_t SourceWidth  = (std::max)(1u, Width >> (Mip - 1u));
-		const std::uint32_t SourceHeight = (std::max)(1u, Height >> (Mip - 1u));
-		const std::uint32_t DestWidth    = (std::max)(1u, Width >> Mip);
-		const std::uint32_t DestHeight   = (std::max)(1u, Height >> Mip);
-
-		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferDst,
-			ERHITextureState::TransferSrc, Mip - 1u, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-
-		VkImageBlit Blit{};
-		Blit.srcSubresource = VkImageSubresourceLayers{ Aspect, Mip - 1u, 0, 1 };
-		Blit.srcOffsets[0]  = VkOffset3D{ 0, 0, 0 };
-		Blit.srcOffsets[1]  = VkOffset3D{ static_cast<std::int32_t>(SourceWidth),
-			static_cast<std::int32_t>(SourceHeight), 1 };
-		Blit.dstSubresource = VkImageSubresourceLayers{ Aspect, Mip, 0, 1 };
-		Blit.dstOffsets[0]  = VkOffset3D{ 0, 0, 0 };
-		Blit.dstOffsets[1]  = VkOffset3D{ static_cast<std::int32_t>(DestWidth),
-			static_cast<std::int32_t>(DestHeight), 1 };
-		vkCmdBlitImage(CommandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Image,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Blit, VK_FILTER_LINEAR);
-
-		// mip i-1 is finished: nothing will read it as a transfer source again.
-		(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferSrc, FinalState,
-			Mip - 1u, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-	}
-
-	// The last level was only ever a destination, and no source read follows it.
-	(void)RecordImageBarrier(CommandBuffer, Image, Aspect, ERHITextureState::TransferDst, FinalState,
-		Levels - 1u, 1, 0, VK_REMAINING_ARRAY_LAYERS, false, DynFns);
-	return true;
-}
-
 /// @brief Records a full-mip-0 blit from `Source` into `Destination` (different extents are scaled).
 ///
 /// The caller owns both layouts (`TransferSrc` on the source, `TransferDst` on the destination): this
@@ -906,6 +844,18 @@ inline bool RecordTextureBlit(VkCommandBuffer CommandBuffer, VkImage Source, VkI
 	return true;
 }
 
+// Batch host visibility once at the end of a list that wrote readback memory.
+// The caller separately waits for completion and invalidates non-coherent mappings.
+inline void RecordHostReadBarrier(VkCommandBuffer Commands, VkPipelineStageFlags Writers) noexcept
+{
+	VkMemoryBarrier Barrier{};
+	Barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	if (Writers & VK_PIPELINE_STAGE_TRANSFER_BIT) Barrier.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+	if (Writers & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) Barrier.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+	Barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	vkCmdPipelineBarrier(Commands, Writers, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &Barrier, 0, nullptr, 0, nullptr);
+}
+
 /// @brief Records one BUFFER stage/access dependency (Synchronization2 or Vulkan 1.1 legacy fallback).
 inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
 	ERHIBufferState OldState, ERHIBufferState NewState, bool bComputeOnlyQueue = false,
@@ -916,10 +866,10 @@ inline bool RecordBufferBarrier(VkCommandBuffer CommandBuffer, VkBuffer Buffer,
 		return false;
 	}
 
-	const FVulkanBufferStateMapping Source      = MapBufferState(OldState);
-	const FVulkanBufferStateMapping Destination = MapBufferState(NewState);
-	const VkPipelineStageFlags2     SrcStage2   = FilterStagesForQueue(Source.Stage2, bComputeOnlyQueue);
-	const VkPipelineStageFlags2     DstStage2   = FilterStagesForQueue(Destination.Stage2, bComputeOnlyQueue);
+	const auto Source      = ScopeForQueue(MapBufferState(OldState), bComputeOnlyQueue);
+	const auto Destination = ScopeForQueue(MapBufferState(NewState), bComputeOnlyQueue);
+	const VkPipelineStageFlags2 SrcStage2 = Source.Stage2;
+	const VkPipelineStageFlags2 DstStage2 = Destination.Stage2;
 
 	if (DynFns != nullptr && DynFns->bUseSync2 && DynFns->CmdPipelineBarrier2 != nullptr)
 	{
@@ -976,7 +926,8 @@ inline bool RecordMemoryAliasingBarrier(VkCommandBuffer CommandBuffer, bool bCom
 	}
 
 	const VkPipelineStageFlags2 Stage2 = bComputeOnlyQueue
-		? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)
+		? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT
+			| VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)
 		: VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 	const VkAccessFlags2 SrcAccess2 = VK_ACCESS_2_MEMORY_WRITE_BIT;
 	const VkAccessFlags2 DstAccess2 = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -1007,9 +958,7 @@ inline bool RecordMemoryAliasingBarrier(VkCommandBuffer CommandBuffer, bool bCom
 	Legacy.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 	Legacy.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 
-	const VkPipelineStageFlags LegacyStage = bComputeOnlyQueue
-		? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
-		: VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	const VkPipelineStageFlags LegacyStage = ToLegacyPipelineStages(Stage2);
 	vkCmdPipelineBarrier(CommandBuffer, LegacyStage, LegacyStage, 0, 1, &Legacy, 0, nullptr, 0, nullptr);
 	return true;
 }

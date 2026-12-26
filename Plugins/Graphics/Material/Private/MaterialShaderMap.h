@@ -5,6 +5,7 @@
 #pragma once
 
 #include <Material/MaterialShaderABI.h>
+#include <Material/MaterialTemplates.h>
 #include <Material/MaterialTypes.h>
 #include <RHI/IRHI.h>
 #include <RHI/RHIDeferredDestroy.h>
@@ -13,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -29,12 +31,14 @@ enum class EMaterialShaderJobState : std::uint8_t
 
 struct FMaterialShaderJob
 {
+	// One use per active master/override binding, prewarm pin or last returned exact target.
+	std::size_t                  Uses = 0;
 	FMaterialShaderKey           Key{};
 	FMaterialHash128             Identity{};
 	std::string                  VertexFactoryName;
 	std::string                  PassName;
 	std::string                  DebugName;
-	bool                         bBindless = false;
+	FMaterialPassBindingLayout    Bindings{};
 	std::vector<EShaderStageType> RequiredStages;
 	std::vector<std::pair<std::string, std::int32_t>> StaticSwitches;
 
@@ -62,6 +66,7 @@ struct FMaterialPipelineEntry
 {
 	std::uint64_t      SubKey = 0;
 	FRHIPipelineHandle Handle{};
+	bool               bFallback = false;
 };
 
 struct FMaterialComputePipelineEntry
@@ -75,13 +80,15 @@ class FMaterialShaderMapRegistry
 public:
 	std::size_t RegisterOrFindJob(const FMaterialShaderKey& Key,
 		std::string VertexFactoryName, std::string PassName,
-		bool bBindless, std::vector<EShaderStageType> RequiredStages,
+		FMaterialPassBindingLayout&& Bindings, std::vector<EShaderStageType> RequiredStages,
 		std::vector<std::pair<std::string, std::int32_t>> StaticSwitches,
 		std::string DebugName);
 
 	[[nodiscard]] FMaterialShaderJob*       FindJob(std::size_t JobIndex) noexcept;
 	[[nodiscard]] const FMaterialShaderJob* FindJob(std::size_t JobIndex) const noexcept;
-	[[nodiscard]] std::size_t               FindJobIndexByIdentity(const FMaterialHash128& Identity) const noexcept;
+	void Retain(std::size_t Index);
+	/// True if the last use disappeared. The owner can then cancel any undispatched PSO requests.
+	bool Release(std::size_t Index, IRHI* Rhi, FRHIDeferredDestroyQueue& Deferred);
 
 	void RecordCompileAttempt() noexcept { ++CompileAttempts; }
 	void RecordPipelineHit() noexcept { ++PipelineCacheHits; }
@@ -91,21 +98,23 @@ public:
 	[[nodiscard]] std::uint32_t GetCompileAttempts() const noexcept { return CompileAttempts; }
 	[[nodiscard]] std::uint32_t GetPipelineCacheHits() const noexcept { return PipelineCacheHits; }
 
-	[[nodiscard]] FRHIPipelineHandle FindGraphicsPipeline(std::size_t JobIndex, std::uint64_t SubKey) noexcept;
+	[[nodiscard]] FRHIPipelineHandle FindGraphicsPipeline(std::size_t JobIndex, std::uint64_t SubKey,
+		bool bFallback = false) noexcept;
 	[[nodiscard]] bool               HasGraphicsPipeline(std::size_t JobIndex, std::uint64_t SubKey) const noexcept;
 	void                             StoreGraphicsPipeline(std::size_t JobIndex, std::uint64_t SubKey,
-		FRHIPipelineHandle Handle);
+		FRHIPipelineHandle Handle, FRHIDeferredDestroyQueue& Deferred, const IRHI& Rhi, bool bFallback = false);
 
 	[[nodiscard]] FRHIComputePipelineHandle FindComputePipeline(std::size_t JobIndex, std::uint64_t SubKey) noexcept;
 	[[nodiscard]] bool                      HasComputePipeline(std::size_t JobIndex, std::uint64_t SubKey) const noexcept;
 	void                                    StoreComputePipeline(std::size_t JobIndex, std::uint64_t SubKey,
 		FRHIComputePipelineHandle Handle);
 
-	[[nodiscard]] FRHIPipelineHandle FindFallbackPipeline(std::uint64_t SubKey) noexcept;
-	void                             StoreFallbackPipeline(std::uint64_t SubKey, FRHIPipelineHandle Handle);
-
 	[[nodiscard]] std::size_t GetGraphicsPipelineCount() const noexcept;
 	[[nodiscard]] std::size_t GetComputePipelineCount() const noexcept;
+
+	/// Under the material lock, prepare for a batch of releases before detaching
+	/// any bindings. The same lock serializes all producers of this queue.
+	void ReserveRetirements(FRHIDeferredDestroyQueue& Deferred) const;
 
 	/// @brief Retires pipelines of one job via epoch-gated deferred destruction (used during hot-reload cleanup).
 	void RetireJobPipelines(std::size_t JobIndex, IRHI* Rhi, FRHIDeferredDestroyQueue* DeferredQueue);
@@ -114,8 +123,8 @@ public:
 	void ReleaseAllPipelines(IRHI* Rhi);
 	void Reset();
 
-	[[nodiscard]] std::vector<FMaterialShaderJob>& Jobs() noexcept { return JobList; }
-	[[nodiscard]] const std::vector<FMaterialShaderJob>& Jobs() const noexcept { return JobList; }
+	[[nodiscard]] auto& Jobs() noexcept { return JobList; }
+	[[nodiscard]] const auto& Jobs() const noexcept { return JobList; }
 
 private:
 	struct FHash128Hasher
@@ -127,12 +136,14 @@ private:
 		}
 	};
 
-	std::vector<FMaterialShaderJob>                                           JobList;
+	// Monotonic IDs avoid aliasing late completions. Keep registration order for pump budgets.
+	std::size_t NextJobIndex = 0;
+	std::map<std::size_t, FMaterialShaderJob> JobList;
 	std::unordered_map<FMaterialHash128, std::size_t, FHash128Hasher>         JobIndexByIdentity;
 	std::unordered_map<std::size_t, std::vector<FMaterialPipelineEntry>>      GraphicsPipelines;
 	std::unordered_map<std::size_t, std::vector<FMaterialComputePipelineEntry>> ComputePipelines;
-	std::vector<FMaterialPipelineEntry>                                       FallbackPipelines;
 
+	std::size_t CachedPipelineCount = 0; // Includes fallback graphics PSOs, unlike public stats.
 	std::uint32_t CompileAttempts   = 0;
 	std::uint32_t PipelineCacheHits = 0;
 };

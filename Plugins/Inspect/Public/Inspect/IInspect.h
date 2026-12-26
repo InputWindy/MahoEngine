@@ -7,8 +7,8 @@
 ///   - Zero third-party dependencies, zero platform SDK headers, zero GUI/Editor coupling.
 ///   - Optional by construction: upper plugins/projects query `GetInspectService()` and silently skip
 ///     registration when `Inspect` is not linked (e.g. Shipping builds).
-///   - Thread-safe profiling API (`RecordScope`, `RecordCounter`, `MarkFrameEnd`) with bounded ring
-///     storage so it can stay enabled continuously without unbounded memory growth.
+///   - Thread-safe profiling via `RecordScope` and `RecordCounter` with bounded ring storage.
+///     The module startup thread marks frame boundaries and captures complete snapshots.
 ///   - Automatically attaches to `FTaskTrace` (`FTaskGraph` + `FThreadedServer`) on startup and
 ///     detaches cleanly before module unload (R0-3).
 ///   - Safe main-thread marshalling: `MainThread`-affinity topic queries issued from the live IPC
@@ -47,7 +47,8 @@ public:
 	[[nodiscard]] virtual FInspectConfig GetConfig() const = 0;
 
 	/// @brief Executes pending `MainThread`-affinity queries queued by the live IPC server.
-	///        Call once per frame at a safe frame boundary (after Tick / RDG Submit).
+	///        Call on the module startup thread, serialized with device startup and shutdown.
+	///        Off-thread pump calls do nothing. /render/rhi and /runtime/overview run on the main thread.
 	/// @return Number of queued queries executed during this pump.
 	virtual std::size_t PumpMainThread(std::size_t MaxQueries = 0) = 0;
 
@@ -94,6 +95,7 @@ public:
 	/// @brief Marks the end of `FrameNumber`, aggregates CPU Tasks + ThreadedServers + Main Scopes
 	///        + RDG GPU Timings into a unified `FInspectFrameSummary`, computes the Critical Path,
 	///        and triggers spike capture (and optional FlightRecorder dump) if duration exceeds threshold.
+	///        Main thread only, serialized with device startup and shutdown. Off-thread calls do nothing.
 	virtual void MarkFrameEnd(std::uint64_t FrameNumber) = 0;
 
 	[[nodiscard]] virtual std::uint64_t GetCurrentFrameNumber() const noexcept = 0;
@@ -106,7 +108,7 @@ public:
 
 	/// @brief Captures a comprehensive offline FlightRecorder JSON snapshot (runtime, profile summary,
 	///        recent frames, critical paths, spikes, RHI/RDG/Material/Asset/Worlds/Logs) to `FilePath`.
-	///        Call on the main thread for complete consistency across all MainThread topics.
+	///        Main thread only, serialized with device startup and shutdown. Off-thread calls fail.
 	virtual bool WriteFlightRecorderSnapshot(const std::filesystem::path& FilePath,
 		std::string* OutError = nullptr) = 0;
 

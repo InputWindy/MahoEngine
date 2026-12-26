@@ -1,5 +1,32 @@
 # Maho 项目协作准则
 
+## 游戏项目开发范式
+
+新建游戏模板时先装配两个框架，再逐项定义组件和消费组件的实现。框架负责生命周期与执行机制，项目决定数据模型、功能组合和后端选择。此流程适用于游戏项目，工具和无渲染宿主仍可按需裁剪。冻结范围、R0 和 R1 继续适用。
+
+1. **先确定两个框架。** 项目在 `FEngineBase` 派生宿主中分别持有 [TGameplayFramework](Plugins/Gameplay/GameplayFramework/Public/GameplayFramework/GameplayFramework.h) 和 [TRenderFramework](Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderFramework.h) 的项目特化。Gameplay 选择空间维度、时间步策略和按需挂载的 Feature，Render 独立选择渲染档位和设备要求。优先复用已有 Traits，在项目侧声明差异。宿主统一驱动两者，先初始化 Gameplay 再初始化 Render，退出时逆序清理，部分启动失败也须安全释放借用。场景和 Feature 复用所属框架。
+2. **再定义 Gameplay Component。** 先复用已有组件，按实际需求增加符合 ECS 契约的数据。组件使用逻辑资产标识，避免重复保存变换等已有数据。具体后端资源、GPU 句柄、PSO、命令和服务借用不得进入组件。通用组件可跨项目复用，专属组件留在项目内。
+3. **用 Feature 组织行为。** `IGameplayFeature` 通过 Gameplay 的 ECS 和世界服务处理模拟与场景更新。`IRenderFeature` 管理所属渲染资源，向 RDG 声明资源、Pass 和输出。一个组件可由多个 Feature 消费，一个 Feature 也可组合多种组件。后端依赖公共契约，具体实现按 R1 由项目选择。新增玩法优先组合组件、Feature 和已有后端。
+4. **用只读快照交接。** 等场景数据生产完成后，由 Gameplay 提取本次绘制所需的独立数据。渲染端不得在录制时回读可变 ECS，也不得把游戏侧借用传入在途任务。声明 Pass 时按值冻结数据，跨 Pass 共享可用 `Graph.AllocObject<T>`。游戏对象和分区的存续由 Gameplay 决定，显存驻留和渲染 LOD 由 Render 决定。更换渲染管线时复用同一场景数据。
+5. **按接入阶段验收。** 先验证两个框架的装配、启动、交接和退出，再逐项验证组件及后端的行为和失败清理。接入真实场景后分别核对结果正确性、可靠性和性能。空图提交只验证框架接线。
+
+### Gameplay 的 Component、Feature 与 Backend
+
+[Gameplay](Plugins/Gameplay/README.md) 按 `ECS/`、`GameplayFramework/`、`Components/`、`Features/` 分组。ECS 是独立可替换的存储插件，只依赖基础能力。GameplayFramework 按世界向 ECS 借用工厂，管理独立的 Registry。框架和 ECS 不得依赖具体的 Component 或 Feature。组件如需引用实体，只引入实体句柄等值类型，不依赖 Registry、框架执行接口或服务。场景、物理、导航、动画、AI、音频与脚本遵循同一分工。
+
+- **Component 表达数据。** 通用预设放在 `Components/<领域>Component/`，项目专属数据留在项目中。组件必须能脱离 Feature 和后端实现单独引用，遵循 ECS 值类型契约。实体保存逻辑标识和可观察状态，服务凭证、后端实例和运行时资源由使用它们的 Feature 管理。
+- **Feature 组织行为。** 放在 `Features/<领域>Feature/`，由项目显式挂载。一个 Feature 可以组织多个 ECS System。按世界管理服务借用、实例、组件同步和失败清理，处理分区失活、实体销毁和逆序解绑。可以组合多个可选后端。框架只负责世界与 ECS 生命周期、时钟、任务接入和 Feature 执行协议。领域开关、具体服务查询和后端推进留给 Feature。
+- **Backend 提供实现。** 放在所属 Feature 的 `Backends/` 下，公共契约与默认实现分离。后端可以独立用于工具、编辑器或无 Gameplay 世界的宿主。禁止反向依赖 Feature 或要求挂载组件。项目用 `maho_link_plugins` 在构建时按逻辑模块名选择唯一实现，替换时不改消费者。第三方代码仅保留在已获授权的后端私有边界内。
+- **验收。** 验证只用 ECS 的框架、后端独立使用和构建时替换、组件与 Feature 组合、多世界隔离、失败回滚和退出。对高频路径测量活跃与空闲负载，并记录实际平台和配置。
+
+## Graphics 契约与验收
+
+本分支同步公共图形接口。PC GPU Driven 管线的专项解冻限于开发者已批准的工作，不扩大到其他任务。本次同步不新增解冻范围，也不将专项验收标为完成。以下为上一轮冻结记录。
+
+**2026-12-26 已冻结 `Plugins/Graphics`。** 冻结范围包括 RHI、RDG、ShaderCompiler、Material、RenderFramework 和 UIRenderFeature 的公共契约、默认实现、依赖与构建接入。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展公共接口或改变既有行为契约须先由开发者明确解冻相应范围。[图形冻结与验收](Docs/GraphicsAcceptance.md)记录 67 个文件的清单摘要、实测工况和平台边界。
+
+RHI 提供图形 API 抽象与设备操作，RDG 根据图、Pass 与资源声明编排依赖、录制和提交。图内光栅附件通过 `RenderTargetBindingSlots` 声明，由 RDG 推导格式和采样数。项目通过 `TRenderFramework` 的策略和 Feature 组织具体绘制。[PC 2D 与 3D 前向样例](Samples/GraphicsPC/README.md)和集成测试可在冻结契约上继续迭代。本轮实测为 Windows PC，其他平台仍按各自验证记录处理。未扩大图形 API 或第三方依赖的授权范围。
+
 ## 窗口呈现表面 · 重新冻结
 
 **2026-12-24 已重新冻结 Core HAL 和 Window。** [窗口呈现表面](Docs/WindowSurface.md)的原生目标访问、跨帧使用保护、销毁协调、可呈现状态、线程协作和 Apple 呈现图层均纳入冻结基线。两处移动端入口接线已完成，所有临时解冻均已结束。当前 [Engine 清单](Docs/EngineAcceptance.md) 和 [Window 清单](Docs/WindowInput.md) 包含本次变更。
@@ -30,9 +57,11 @@ Diag 与 FileWatch 未纳入本次基线。现有单目录变化监听使用 Cor
 
 ### R0-1 — Maho、标准 C++ 库与原生 API 的使用边界
 
-除下述 RHI 私有后端例外，应用、插件和工具只允许使用 Maho 已提供的公共基础能力与标准 C++ 库。不得绕过 Maho 直接调用平台 API、引入第三方库，或在上层自行补建缺失的基础能力。
+除下述图形 API 和既有获批依赖外，应用、插件和工具只允许使用 Maho 已提供的公共基础能力与标准 C++ 库。不得绕过 Maho 直接调用平台 API、引入第三方库，或在上层自行补建缺失的基础能力。
 
 标准库无法覆盖的平台差异统一由 Core HAL 适配。窗口系统、宿主视图和系统生命周期操作仅允许在 HAL 私有实现及既有宿主入口职责内执行。其他系统原生适配仍限 HAL 私有实现。公共头文件不得引入平台 SDK 头文件。Linux 桌面经开发者批准可使用系统 X11、XInput2 和 XRandR，覆盖 X11 与 XWayland。平台适配不得引入第三方库或改变 Runtime 现有的原生入口职责。
+
+**后端依赖隔离。** 保留已获批准的私有实现依赖，包括 UI 的 Dear ImGui、Audio 的 miniaudio 和 Script 的 Lua。公共接口、组件和调用方不得直接使用这些库。既有图形编译和资产工具依赖沿用各自边界。引入新依赖仍需单独批准。
 
 **图形 API 例外。** 仅 RHI 的私有后端可直接使用开发者批准的图形 API。不得借此操作窗口系统、改宿主视图、消费原生事件或在公共头暴露 SDK 类型。第三方库仍须单独批准。此例外不改变 `WithWindow` 的同步短借约束。
 

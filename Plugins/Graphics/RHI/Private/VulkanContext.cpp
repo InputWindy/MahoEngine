@@ -17,11 +17,12 @@
 #include "VulkanContext.h"
 
 #include <Core/Diagnostics/Fatal.h>
-#include <Log/ILog.h>
+#include "VulkanLog.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,7 +35,7 @@ namespace
 
 constexpr const char* KValidationLayerName = "VK_LAYER_KHRONOS_validation";
 
-[[nodiscard]] const char* VkResultToString(VkResult Result)
+[[maybe_unused, nodiscard]] const char* VkResultToString(VkResult Result)
 {
 	switch (Result)
 	{
@@ -69,12 +70,22 @@ FVulkanContext::~FVulkanContext()
 	Shutdown();
 }
 
-void FVulkanContext::WaitDeviceIdle() const
+VkResult FVulkanContext::WaitDeviceIdle() const
 {
-	if (Device != VK_NULL_HANDLE)
+	return Device ? vkDeviceWaitIdle(Device) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+bool FVulkanContext::CheckExecution(VkResult Result) const noexcept
+{
+	if (Result == VK_SUCCESS)
 	{
-		(void)vkDeviceWaitIdle(Device);
+		return true;
 	}
+	const auto Failure = Result == VK_ERROR_DEVICE_LOST
+		? ERHIDeviceFault::DeviceLost : ERHIDeviceFault::ExecutionFailed;
+	auto Expected = ERHIDeviceFault::None;
+	Fault.compare_exchange_strong(Expected, Failure, std::memory_order_release);
+	return false;
 }
 
 bool FVulkanContext::LoaderInstanceVersion(std::uint32_t& OutVersion) const
@@ -244,6 +255,7 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 	VkPhysicalDeviceProperties Properties{};
 	vkGetPhysicalDeviceProperties(Physical, &Properties);
 	Support.ApiVersion            = Properties.apiVersion;
+	Support.Limits                = Properties.limits;
 	Support.MaxPushConstantBytes  = Properties.limits.maxPushConstantsSize;
 	Support.MaxTextureDimension2D = Properties.limits.maxImageDimension2D;
 	Support.MaxColorAttachments   = (std::min)(Properties.limits.maxColorAttachments, KMaxColorAttachments);
@@ -261,8 +273,8 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 		&& Properties.limits.maxSamplerAnisotropy > 1.0f;
 	Support.MaxSamplerAnisotropy         = (std::max)(1.0f, Properties.limits.maxSamplerAnisotropy);
 	Support.bExtendedStorageImageFormats = CoreFeatures.shaderStorageImageExtendedFormats == VK_TRUE;
-	Support.bMultiDrawIndirect           = CoreFeatures.multiDrawIndirect == VK_TRUE
-		&& CoreFeatures.drawIndirectFirstInstance == VK_TRUE;
+	Support.bMultiDrawIndirect           = CoreFeatures.multiDrawIndirect == VK_TRUE;
+	Support.bDrawIndirectFirstInstance   = CoreFeatures.drawIndirectFirstInstance == VK_TRUE;
 	Support.bTextureCompressionBC        = CoreFeatures.textureCompressionBC == VK_TRUE;
 	Support.bTextureCompressionETC2      = CoreFeatures.textureCompressionETC2 == VK_TRUE;
 	Support.bTextureCompressionASTC      = CoreFeatures.textureCompressionASTC_LDR == VK_TRUE;
@@ -281,12 +293,6 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 			break;
 		}
 	}
-	// Heuristic TBDR hint: lazily-allocated memory or known mobile TBDR vendor IDs (ARM/Qualcomm/ImgTec/Apple).
-	const bool bKnownMobileVendor = Properties.vendorID == 0x13B5u /* ARM Mali */
-		|| Properties.vendorID == 0x5143u /* Qualcomm Adreno */
-		|| Properties.vendorID == 0x1010u /* Imagination PowerVR */
-		|| Properties.vendorID == 0x106Bu /* Apple */;
-	Support.bPreferTileBasedRendering = Support.bLazilyAllocatedMemory || bKnownMobileVendor;
 
 	const bool bCanQuery12 = ApiCeiling >= VK_API_VERSION_1_2 && Properties.apiVersion >= VK_API_VERSION_1_2;
 	const bool bCanQuery13 = ApiCeiling >= VK_API_VERSION_1_3 && Properties.apiVersion >= VK_API_VERSION_1_3;
@@ -366,7 +372,29 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 
 	if (bCanQuery12)
 	{
-		Support.bBindless = Features12.descriptorIndexing == VK_TRUE
+		// Update-after-bind limits also count the ordinary set 0 when both
+		// layouts are present. A combined sampler consumes both descriptor classes.
+		VkPhysicalDeviceVulkan12Properties P12{};
+		P12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+		VkPhysicalDeviceProperties2 P2{};
+		P2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+		P2.pNext = &P12;
+		vkGetPhysicalDeviceProperties2(Physical, &P2);
+		constexpr auto Sampled = KMaxBindlessTextures + KMaxSampledTextureBindings;
+		constexpr auto Resources = Sampled + KMaxUniformBindings + KMaxStorageBufferBindings + KMaxStorageImageBindings;
+		Support.bBindless = P12.maxUpdateAfterBindDescriptorsInAllPools >= KMaxBindlessTextures
+			&& P12.maxPerStageDescriptorUpdateAfterBindSamplers >= Sampled
+			&& P12.maxPerStageDescriptorUpdateAfterBindSampledImages >= Sampled
+			&& P12.maxDescriptorSetUpdateAfterBindSamplers >= Sampled
+			&& P12.maxDescriptorSetUpdateAfterBindSampledImages >= Sampled
+			&& P12.maxPerStageUpdateAfterBindResources >= Resources
+			&& P12.maxPerStageDescriptorUpdateAfterBindUniformBuffers >= KMaxUniformBindings
+			&& P12.maxDescriptorSetUpdateAfterBindUniformBuffers >= KMaxUniformBindings
+			&& P12.maxPerStageDescriptorUpdateAfterBindStorageBuffers >= KMaxStorageBufferBindings
+			&& P12.maxDescriptorSetUpdateAfterBindStorageBuffers >= KMaxStorageBufferBindings
+			&& P12.maxPerStageDescriptorUpdateAfterBindStorageImages >= KMaxStorageImageBindings
+			&& P12.maxDescriptorSetUpdateAfterBindStorageImages >= KMaxStorageImageBindings
+			&& Features12.descriptorIndexing == VK_TRUE
 			&& Features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE
 			&& Features12.runtimeDescriptorArray == VK_TRUE
 			&& Features12.descriptorBindingPartiallyBound == VK_TRUE
@@ -412,13 +440,14 @@ bool FVulkanContext::CreateProbeInstance(VkInstance& OutInstance, std::uint32_t&
 	std::uint32_t LoaderVersion = VK_API_VERSION_1_0;
 	if (!LoaderInstanceVersion(LoaderVersion))
 	{
-		MAHO_LOG_ERROR("RHI", "vkEnumerateInstanceVersion failed; the Vulkan loader is unusable");
+		MAHO_RHI_LOG(Error, "RHI", "vkEnumerateInstanceVersion failed; the Vulkan loader is unusable");
 		return false;
 	}
 	if (LoaderVersion < VK_API_VERSION_1_1)
 	{
-		MAHO_LOG_ERROR("RHI", "Vulkan loader only supports {}.{}, RHI needs at least 1.1",
-			VK_API_VERSION_MAJOR(LoaderVersion), VK_API_VERSION_MINOR(LoaderVersion));
+		MAHO_RHI_LOG(Error, "RHI", "Vulkan loader only supports "
+			<< VK_API_VERSION_MAJOR(LoaderVersion) << "."
+			<< VK_API_VERSION_MINOR(LoaderVersion) << ", RHI needs at least 1.1");
 		return false;
 	}
 
@@ -452,7 +481,7 @@ bool FVulkanContext::CreateProbeInstance(VkInstance& OutInstance, std::uint32_t&
 	if (Result != VK_SUCCESS)
 	{
 		OutInstance = VK_NULL_HANDLE;
-		MAHO_LOG_ERROR("RHI", "probe vkCreateInstance failed: {}", VkResultToString(Result));
+		MAHO_RHI_LOG(Error, "RHI", "probe vkCreateInstance failed: " << VkResultToString(Result));
 		return false;
 	}
 	return true;
@@ -469,17 +498,17 @@ FVulkanContext::FProbeCandidate FVulkanContext::ProbeHardware() const
 		return Best;
 	}
 
+	const auto ReleaseProbe = [](VkInstance InstanceToRelease) noexcept { vkDestroyInstance(InstanceToRelease, nullptr); };
+	const std::unique_ptr<std::remove_pointer_t<VkInstance>, decltype(ReleaseProbe)> ProbeOwner(Probe, ReleaseProbe);
 	std::uint32_t Count = 0;
 	if (vkEnumeratePhysicalDevices(Probe, &Count, nullptr) != VK_SUCCESS || Count == 0)
 	{
-		MAHO_LOG_ERROR("RHI", "no Vulkan physical device found");
-		vkDestroyInstance(Probe, nullptr);
+		MAHO_RHI_LOG(Error, "RHI", "no Vulkan physical device found");
 		return Best;
 	}
 	std::vector<VkPhysicalDevice> Devices(Count);
 	if (vkEnumeratePhysicalDevices(Probe, &Count, Devices.data()) != VK_SUCCESS)
 	{
-		vkDestroyInstance(Probe, nullptr);
 		return Best;
 	}
 
@@ -495,10 +524,9 @@ FVulkanContext::FProbeCandidate FVulkanContext::ProbeHardware() const
 
 		if (Properties.apiVersion < VK_API_VERSION_1_1)
 		{
-			MAHO_LOG_ERROR("RHI",
-				"skipping adapter '{}' (api {}.{}): Vulkan 1.1+ is required",
-				Properties.deviceName, VK_API_VERSION_MAJOR(Properties.apiVersion),
-				VK_API_VERSION_MINOR(Properties.apiVersion));
+			MAHO_RHI_LOG(Error, "RHI", "skipping adapter '" << Properties.deviceName << "' (api "
+				<< VK_API_VERSION_MAJOR(Properties.apiVersion) << "."
+				<< VK_API_VERSION_MINOR(Properties.apiVersion) << "): Vulkan 1.1+ is required");
 			continue;
 		}
 
@@ -518,15 +546,15 @@ FVulkanContext::FProbeCandidate FVulkanContext::ProbeHardware() const
 		Best.Support     = Support;
 	}
 
-	vkDestroyInstance(Probe, nullptr);
-
 	if (Best.bFound)
 	{
-		MAHO_LOG_INFO("RHI", "probed adapter '{}' (api {}.{}, coreDyn={} khrDyn={} coreSync2={} khrSync2={})",
-			Best.AdapterName, VK_API_VERSION_MAJOR(Best.ApiVersion),
-			VK_API_VERSION_MINOR(Best.ApiVersion),
-			Best.Support.bCore13DynamicRendering, Best.Support.bKhrDynamicRendering,
-			Best.Support.bCore13Synchronization2, Best.Support.bKhrSynchronization2);
+		MAHO_RHI_LOG(Info, "RHI", "probed adapter '" << Best.AdapterName << "' (api "
+			<< VK_API_VERSION_MAJOR(Best.ApiVersion) << "."
+			<< VK_API_VERSION_MINOR(Best.ApiVersion) << ", coreDyn="
+			<< Best.Support.bCore13DynamicRendering << " khrDyn="
+			<< Best.Support.bKhrDynamicRendering << " coreSync2="
+			<< Best.Support.bCore13Synchronization2 << " khrSync2="
+			<< Best.Support.bKhrSynchronization2 << ")");
 	}
 	return Best;
 }
@@ -556,7 +584,8 @@ bool FVulkanContext::CreateInstance(bool bEnableValidation,
 	CreateInfo.enabledLayerCount       = static_cast<std::uint32_t>(Layers.size());
 	CreateInfo.ppEnabledLayerNames     = Layers.empty() ? nullptr : Layers.data();
 #if defined(VK_KHR_portability_enumeration) && (MAHO_PLATFORM_MACOS || MAHO_PLATFORM_IOS)
-	if (HasInstanceExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+	if (std::any_of(Extensions.begin(), Extensions.end(), [](const char* Name)
+		{ return std::strcmp(Name, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0; }))
 	{
 		CreateInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
 	}
@@ -566,9 +595,8 @@ bool FVulkanContext::CreateInstance(bool bEnableValidation,
 	if (Result != VK_SUCCESS)
 	{
 		Instance = VK_NULL_HANDLE;
-		MAHO_LOG_ERROR("RHI", "vkCreateInstance(api {}.{}) failed: {}",
-			VK_API_VERSION_MAJOR(ApiVersion), VK_API_VERSION_MINOR(ApiVersion),
-			VkResultToString(Result));
+		MAHO_RHI_LOG(Error, "RHI", "vkCreateInstance(api " << VK_API_VERSION_MAJOR(ApiVersion) << "."
+			<< VK_API_VERSION_MINOR(ApiVersion) << ") failed: " << VkResultToString(Result));
 		return false;
 	}
 	return true;
@@ -587,7 +615,7 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 {
 	if (Instance == VK_NULL_HANDLE || !bWsiEnabled)
 	{
-		MAHO_LOG_ERROR("RHI", "CreateSurfaceFromNative called without a WSI-enabled Vulkan instance");
+		MAHO_RHI_LOG(Error, "RHI", "CreateSurfaceFromNative called without a WSI-enabled Vulkan instance");
 		return false;
 	}
 
@@ -598,7 +626,7 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 	{
 		if (Native.Window == nullptr || Native.Instance == nullptr)
 		{
-			MAHO_LOG_ERROR("RHI", "Win32 native surface missing HWND or HINSTANCE");
+			MAHO_RHI_LOG(Error, "RHI", "Win32 native surface missing HWND or HINSTANCE");
 			return false;
 		}
 		VkWin32SurfaceCreateInfoKHR CreateInfo{};
@@ -610,14 +638,14 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 		if (Result != VK_SUCCESS)
 		{
 			Surface = VK_NULL_HANDLE;
-			MAHO_LOG_ERROR("RHI", "vkCreateWin32SurfaceKHR failed: {}", VkResultToString(Result));
+			MAHO_RHI_LOG(Error, "RHI", "vkCreateWin32SurfaceKHR failed: " << VkResultToString(Result));
 			return false;
 		}
 		if (PhysicalDevice != VK_NULL_HANDLE && GraphicsFamily != UINT32_MAX
 			&& !DeviceSupportsSurface(PhysicalDevice, GraphicsFamily))
 		{
-			MAHO_LOG_ERROR("RHI", "chosen queue family {} cannot present to new Win32 surface",
-				GraphicsFamily);
+			MAHO_RHI_LOG(Error, "RHI", "chosen queue family "
+				<< GraphicsFamily << " cannot present to new Win32 surface");
 			DestroySurface();
 			return false;
 		}
@@ -628,7 +656,7 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 	{
 		if (Native.Window == nullptr || Native.Instance == nullptr)
 		{
-			MAHO_LOG_ERROR("RHI", "Xlib native surface missing Window or Display");
+			MAHO_RHI_LOG(Error, "RHI", "Xlib native surface missing Window or Display");
 			return false;
 		}
 		VkXlibSurfaceCreateInfoKHR CreateInfo{};
@@ -640,14 +668,14 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 		if (Result != VK_SUCCESS)
 		{
 			Surface = VK_NULL_HANDLE;
-			MAHO_LOG_ERROR("RHI", "vkCreateXlibSurfaceKHR failed: {}", VkResultToString(Result));
+			MAHO_RHI_LOG(Error, "RHI", "vkCreateXlibSurfaceKHR failed: " << VkResultToString(Result));
 			return false;
 		}
 		if (PhysicalDevice != VK_NULL_HANDLE && GraphicsFamily != UINT32_MAX
 			&& !DeviceSupportsSurface(PhysicalDevice, GraphicsFamily))
 		{
-			MAHO_LOG_ERROR("RHI", "chosen queue family {} cannot present to new Xlib surface",
-				GraphicsFamily);
+			MAHO_RHI_LOG(Error, "RHI", "chosen queue family "
+				<< GraphicsFamily << " cannot present to new Xlib surface");
 			DestroySurface();
 			return false;
 		}
@@ -658,7 +686,7 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 	{
 		if (Native.Window == nullptr)
 		{
-			MAHO_LOG_ERROR("RHI", "Android native surface missing ANativeWindow");
+			MAHO_RHI_LOG(Error, "RHI", "Android native surface missing ANativeWindow");
 			return false;
 		}
 		VkAndroidSurfaceCreateInfoKHR CreateInfo{};
@@ -669,14 +697,14 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 		if (Result != VK_SUCCESS)
 		{
 			Surface = VK_NULL_HANDLE;
-			MAHO_LOG_ERROR("RHI", "vkCreateAndroidSurfaceKHR failed: {}", VkResultToString(Result));
+			MAHO_RHI_LOG(Error, "RHI", "vkCreateAndroidSurfaceKHR failed: " << VkResultToString(Result));
 			return false;
 		}
 		if (PhysicalDevice != VK_NULL_HANDLE && GraphicsFamily != UINT32_MAX
 			&& !DeviceSupportsSurface(PhysicalDevice, GraphicsFamily))
 		{
-			MAHO_LOG_ERROR("RHI", "chosen queue family {} cannot present to new Android surface",
-				GraphicsFamily);
+			MAHO_RHI_LOG(Error, "RHI", "chosen queue family "
+				<< GraphicsFamily << " cannot present to new Android surface");
 			DestroySurface();
 			return false;
 		}
@@ -687,7 +715,7 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 	{
 		if (Native.Layer == nullptr)
 		{
-			MAHO_LOG_ERROR("RHI", "Apple native surface missing CAMetalLayer");
+			MAHO_RHI_LOG(Error, "RHI", "Apple native surface missing CAMetalLayer");
 			return false;
 		}
 		VkMetalSurfaceCreateInfoEXT CreateInfo{};
@@ -698,14 +726,14 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 		if (Result != VK_SUCCESS)
 		{
 			Surface = VK_NULL_HANDLE;
-			MAHO_LOG_ERROR("RHI", "vkCreateMetalSurfaceEXT failed: {}", VkResultToString(Result));
+			MAHO_RHI_LOG(Error, "RHI", "vkCreateMetalSurfaceEXT failed: " << VkResultToString(Result));
 			return false;
 		}
 		if (PhysicalDevice != VK_NULL_HANDLE && GraphicsFamily != UINT32_MAX
 			&& !DeviceSupportsSurface(PhysicalDevice, GraphicsFamily))
 		{
-			MAHO_LOG_ERROR("RHI", "chosen queue family {} cannot present to new Metal surface",
-				GraphicsFamily);
+			MAHO_RHI_LOG(Error, "RHI", "chosen queue family "
+				<< GraphicsFamily << " cannot present to new Metal surface");
 			DestroySurface();
 			return false;
 		}
@@ -714,7 +742,7 @@ bool FVulkanContext::CreateSurfaceFromNative(const HAL::FNativeWindow& Native)
 #endif
 
 	(void)Native;
-	MAHO_LOG_ERROR("RHI", "windowed RHI on this platform has no matching Vulkan surface implementation");
+	MAHO_RHI_LOG(Error, "RHI", "windowed RHI on this platform has no matching Vulkan surface implementation");
 	return false;
 }
 
@@ -723,7 +751,7 @@ bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred, const 
 	std::uint32_t Count = 0;
 	if (vkEnumeratePhysicalDevices(Instance, &Count, nullptr) != VK_SUCCESS || Count == 0)
 	{
-		MAHO_LOG_ERROR("RHI", "no Vulkan physical device found for the real instance");
+		MAHO_RHI_LOG(Error, "RHI", "no Vulkan physical device found for the real instance");
 		return false;
 	}
 	std::vector<VkPhysicalDevice> Devices(Count);
@@ -773,8 +801,8 @@ bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred, const 
 
 	if (Best.Device == VK_NULL_HANDLE)
 	{
-		MAHO_LOG_ERROR("RHI", "no physical device satisfies Vulkan 1.1+ + {}",
-			bWsiEnabled ? "swapchain present" : "headless compute");
+		MAHO_RHI_LOG(Error, "RHI", "no physical device satisfies Vulkan 1.1+ + "
+			<< (bWsiEnabled ? "swapchain present" : "headless compute"));
 		return false;
 	}
 
@@ -792,16 +820,15 @@ bool FVulkanContext::PickPhysicalDevice(const FProbeCandidate& Preferred, const 
 	{
 		ComputeFamily          = Dedicated;
 		bDedicatedComputeQueue = true;
-		MAHO_LOG_INFO("RHI", "dedicated async-compute queue family {} found (graphics is {})", Dedicated,
-			GraphicsFamily);
+		MAHO_RHI_LOG(Info, "RHI", "dedicated async-compute queue family "
+			<< Dedicated << " found (graphics is " << GraphicsFamily << ")");
 	}
 	else
 	{
 		ComputeFamily          = GraphicsFamily;
 		bDedicatedComputeQueue = false;
-		MAHO_LOG_INFO("RHI",
-			"no dedicated async-compute queue active (masked={}); async compute shares main family {}",
-			Mask.bDisableAsyncCompute, GraphicsFamily);
+		MAHO_RHI_LOG(Info, "RHI", "no dedicated async-compute queue active (masked="
+			<< Mask.bDisableAsyncCompute << "); async compute shares main family " << GraphicsFamily);
 	}
 	return true;
 }
@@ -968,11 +995,8 @@ bool FVulkanContext::CreateLogicalDevice(const FVulkanCapabilityMask& Mask)
 	CoreFeatures.depthClamp               = HardwareSupport.bDepthClamp ? VK_TRUE : VK_FALSE;
 	CoreFeatures.fillModeNonSolid         = HardwareSupport.bFillModeNonSolid ? VK_TRUE : VK_FALSE;
 	CoreFeatures.independentBlend         = HardwareSupport.bIndependentBlend ? VK_TRUE : VK_FALSE;
-	if (HardwareSupport.bMultiDrawIndirect)
-	{
-		CoreFeatures.multiDrawIndirect         = VK_TRUE;
-		CoreFeatures.drawIndirectFirstInstance = VK_TRUE;
-	}
+	CoreFeatures.multiDrawIndirect         = HardwareSupport.bMultiDrawIndirect ? VK_TRUE : VK_FALSE;
+	CoreFeatures.drawIndirectFirstInstance = HardwareSupport.bDrawIndirectFirstInstance ? VK_TRUE : VK_FALSE;
 
 	VkDeviceCreateInfo CreateInfo{};
 	CreateInfo.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -987,7 +1011,7 @@ bool FVulkanContext::CreateLogicalDevice(const FVulkanCapabilityMask& Mask)
 	if (Result != VK_SUCCESS)
 	{
 		Device = VK_NULL_HANDLE;
-		MAHO_LOG_ERROR("RHI", "vkCreateDevice failed: {}", VkResultToString(Result));
+		MAHO_RHI_LOG(Error, "RHI", "vkCreateDevice failed: " << VkResultToString(Result));
 		return false;
 	}
 
@@ -1010,8 +1034,8 @@ bool FVulkanContext::CreateLogicalDevice(const FVulkanCapabilityMask& Mask)
 		}
 		else
 		{
-			MAHO_LOG_WARN("RHI", "vkGetDeviceQueue(compute family {}) returned null; falling back",
-				ComputeFamily);
+			MAHO_RHI_LOG(Warn, "RHI", "vkGetDeviceQueue(compute family "
+				<< ComputeFamily << ") returned null; falling back");
 			ComputeFamily          = GraphicsFamily;
 			bDedicatedComputeQueue = false;
 		}
@@ -1059,20 +1083,6 @@ void FVulkanContext::ResolveDynamicFunctions()
 	}
 	DynFns.bUseSync2 = (DynFns.CmdPipelineBarrier2 != nullptr && DynFns.QueueSubmit2 != nullptr);
 
-	if (bUsingCore12Timeline)
-	{
-		DynFns.WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
-			vkGetDeviceProcAddr(Device, "vkWaitSemaphores"));
-		DynFns.GetSemaphoreCounterValue = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
-			vkGetDeviceProcAddr(Device, "vkGetSemaphoreCounterValue"));
-	}
-	else if (bUsingKhrTimeline)
-	{
-		DynFns.WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(
-			vkGetDeviceProcAddr(Device, "vkWaitSemaphoresKHR"));
-		DynFns.GetSemaphoreCounterValue = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
-			vkGetDeviceProcAddr(Device, "vkGetSemaphoreCounterValueKHR"));
-	}
 }
 
 bool FVulkanContext::CreatePipelineCache()
@@ -1092,7 +1102,7 @@ bool FVulkanContext::CreatePipelineCache()
 	if (Result != VK_SUCCESS)
 	{
 		PipelineCache = VK_NULL_HANDLE;
-		MAHO_LOG_ERROR("RHI", "vkCreatePipelineCache failed: {}", VkResultToString(Result));
+		MAHO_RHI_LOG(Error, "RHI", "vkCreatePipelineCache failed: " << VkResultToString(Result));
 		return false;
 	}
 	return true;
@@ -1123,7 +1133,7 @@ bool FVulkanContext::CreateAllocator()
 	if (Result != VK_SUCCESS)
 	{
 		Allocator = VK_NULL_HANDLE;
-		MAHO_LOG_ERROR("RHI", "vmaCreateAllocator failed: {}", VkResultToString(Result));
+		MAHO_RHI_LOG(Error, "RHI", "vmaCreateAllocator failed: " << VkResultToString(Result));
 		return false;
 	}
 	return true;
@@ -1133,14 +1143,26 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 {
 	Caps                                = FRHICapabilities{};
 	Caps.ApiVersion                     = ApiVersion;
-	Caps.bDynamicRendering              = DynFns.bUseDynamicRendering;
-	Caps.bUsingRenderPassFallback       = !DynFns.bUseDynamicRendering;
-	Caps.bSynchronization2              = DynFns.bUseSync2;
+	Caps.bNativeRenderingScopes         = DynFns.bUseDynamicRendering;
+	Caps.ShaderFormat                   = ERHIShaderFormat::SpirV;
+	Caps.bSamplerAnisotropy             = HardwareSupport.bSamplerAnisotropy;
+	const auto& Limits                  = HardwareSupport.Limits;
+	Caps.MaxIndirectDrawCount           = HardwareSupport.bMultiDrawIndirect ? Limits.maxDrawIndirectCount : 1u;
+	Caps.MaxUniformBufferRange          = Limits.maxUniformBufferRange;
+	Caps.MinUniformBufferOffsetAlignment = Limits.minUniformBufferOffsetAlignment;
+	Caps.MaxStorageBufferRange          = Limits.maxStorageBufferRange;
+	Caps.MinStorageBufferOffsetAlignment = Limits.minStorageBufferOffsetAlignment;
+	Caps.MaxComputeWorkGroupCount       = std::to_array(Limits.maxComputeWorkGroupCount);
+	Caps.MaxComputeWorkGroupSize        = std::to_array(Limits.maxComputeWorkGroupSize);
+	Caps.MaxComputeWorkGroupInvocations = Limits.maxComputeWorkGroupInvocations;
+	Caps.bFineGrainedBarriers           = DynFns.bUseSync2;
 	Caps.bBindless                      = !Mask.bDisableBindless && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBindless;
 	Caps.bBufferDeviceAddress           = !Mask.bDisableBufferDeviceAddress && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBufferDeviceAddress;
-	Caps.bRayTracing                    = HardwareSupport.bRayTracing;
-	Caps.bMeshShaders                   = HardwareSupport.bMeshShaders;
+	// Enumeration alone does not enable these extensions or expose their commands.
+	Caps.bRayTracing                    = false;
+	Caps.bMeshShaders                   = false;
 	Caps.bExtendedStorageImageFormats   = HardwareSupport.bExtendedStorageImageFormats;
+	Caps.bDrawIndirectFirstInstance     = HardwareSupport.bDrawIndirectFirstInstance;
 	Caps.bMultiDrawIndirect             = HardwareSupport.bMultiDrawIndirect;
 	Caps.bDrawIndirectCount             = !Mask.bDisableDrawIndirectCount && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bDrawIndirectCount;
 	Caps.bShaderBufferInt64Atomics      = ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bShaderBufferInt64Atomics;
@@ -1153,19 +1175,19 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 	Caps.bIndependentBlend              = HardwareSupport.bIndependentBlend;
 	Caps.MaxColorAttachments            = HardwareSupport.MaxColorAttachments;
 	Caps.SupportedSampleCountsMask      = HardwareSupport.SupportedSampleCountsMask;
-	Caps.bHasDedicatedAsyncComputeQueue = bDedicatedComputeQueue;
-	Caps.bTimelineSemaphore             = (bUsingCore12Timeline || bUsingKhrTimeline) && (DynFns.WaitSemaphores != nullptr);
+	Caps.bSupportsAsyncComputeBatches = bDedicatedComputeQueue
+		&& (bUsingCore12Timeline || bUsingKhrTimeline);
 	Caps.MaxBindlessTextures            = Caps.bBindless ? KMaxBindlessTextures : 0u;
 	Caps.MaxPushConstantBytes           = HardwareSupport.MaxPushConstantBytes;
 	Caps.MaxTextureDimension2D          = HardwareSupport.MaxTextureDimension2D;
 	Caps.bSupportsLazilyAllocatedMemory = HardwareSupport.bLazilyAllocatedMemory;
-	Caps.bSupportsDirectSwapchainRender = true;
-	Caps.bPreferTileBasedRendering      = HardwareSupport.bPreferTileBasedRendering;
+	Caps.bSupportsDirectSwapchainRender = bWsiEnabled;
 }
 
 bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask& CapabilityMask,
 	bool bEnableValidation, const HAL::FNativeWindow* InitialNative, std::size_t InFramesInFlight)
 {
+	Fault.store(ERHIDeviceFault::None, std::memory_order_release);
 	if (IsInitialized())
 	{
 		return true;
@@ -1174,8 +1196,12 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 	bHeadless      = bHeadlessMode;
 	bWsiEnabled    = !bHeadlessMode;
 	FramesInFlight = InFramesInFlight;
-	ValidationErrors.store(0, std::memory_order_relaxed);
-	ValidationWarnings.store(0, std::memory_order_relaxed);
+	{
+		const std::lock_guard Lock(ValidationLogMutex);
+		RecentValidationMessages.clear();
+		ValidationErrors.store(0, std::memory_order_relaxed);
+		ValidationWarnings.store(0, std::memory_order_relaxed);
+	}
 
 	const FProbeCandidate Probe = ProbeHardware();
 	if (!Probe.bFound)
@@ -1193,7 +1219,7 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 		&& HasInstanceExtension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 	if (bEnableValidation && !bUseValidation)
 	{
-		MAHO_LOG_WARN("RHI", "r.RHI.Validation=1 but VK_LAYER_KHRONOS_validation/VK_EXT_debug_utils "
+		MAHO_RHI_LOG(Warn, "RHI", "r.RHI.Validation=1 but VK_LAYER_KHRONOS_validation/VK_EXT_debug_utils "
 			"is unavailable; continuing without validation");
 	}
 #else
@@ -1216,18 +1242,18 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 		InstanceExtensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
 #elif defined(VK_USE_PLATFORM_METAL_EXT)
 		InstanceExtensions.push_back(VK_EXT_METAL_SURFACE_EXTENSION_NAME);
-#if defined(VK_KHR_portability_enumeration)
-		if (HasInstanceExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
-		{
-			InstanceExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-		}
-#endif
 #else
-		MAHO_LOG_ERROR("RHI", "windowed RHI on this platform has no surface extension");
+		MAHO_RHI_LOG(Error, "RHI", "windowed RHI on this platform has no surface extension");
 		return false;
 #endif
 	}
 
+#if defined(VK_KHR_portability_enumeration) && (MAHO_PLATFORM_MACOS || MAHO_PLATFORM_IOS)
+	if (HasInstanceExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+	{
+		InstanceExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+	}
+#endif
 	if (!CreateInstance(bUseValidation, InstanceExtensions))
 	{
 		return false;
@@ -1236,7 +1262,7 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 
 	if (bUseValidation && !CreateValidationMessenger())
 	{
-		MAHO_LOG_WARN("RHI", "VK_EXT_debug_utils messenger creation failed; validation is silent");
+		MAHO_RHI_LOG(Warn, "RHI", "VK_EXT_debug_utils messenger creation failed; validation is silent");
 		bValidationEnabled = false;
 	}
 
@@ -1265,7 +1291,7 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 
 	if (!CreatePipelineCache())
 	{
-		MAHO_LOG_WARN("RHI", "no persistent VkPipelineCache on this device; PSO hit statistics are off");
+		MAHO_RHI_LOG(Warn, "RHI", "no persistent VkPipelineCache on this device");
 	}
 	if (!CreateAllocator())
 	{
@@ -1273,16 +1299,14 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 		return false;
 	}
 
-	MAHO_LOG_INFO("RHI", "device ready: '{}' api={}.{} wsi={} dynamicRendering={} renderPassFallback={} "
-		"sync2={} timeline={} bindless={} bda={} raytracing={} meshshaders={} validation={} "
-		"lazilyAllocated={} tbdrHint={} dedicatedAsyncCompute={}",
-		AdapterName,
-		VK_API_VERSION_MAJOR(ApiVersion), VK_API_VERSION_MINOR(ApiVersion),
-		bWsiEnabled, Caps.bDynamicRendering, Caps.bUsingRenderPassFallback,
-		Caps.bSynchronization2, Caps.bTimelineSemaphore, Caps.bBindless,
-		Caps.bBufferDeviceAddress, Caps.bRayTracing, Caps.bMeshShaders, bValidationEnabled,
-		Caps.bSupportsLazilyAllocatedMemory, Caps.bPreferTileBasedRendering,
-		Caps.bHasDedicatedAsyncComputeQueue);
+	MAHO_RHI_LOG(Info, "RHI", "device ready: '" << AdapterName << "' api="
+		<< VK_API_VERSION_MAJOR(ApiVersion) << "." << VK_API_VERSION_MINOR(ApiVersion) << " wsi="
+		<< bWsiEnabled << " dynamicRendering=" << Caps.bNativeRenderingScopes << " renderPassFallback="
+		<< !Caps.bNativeRenderingScopes << " sync2=" << Caps.bFineGrainedBarriers << " asyncBatches="
+		<< Caps.bSupportsAsyncComputeBatches << " bindless=" << Caps.bBindless << " bda="
+		<< Caps.bBufferDeviceAddress << " raytracing=" << Caps.bRayTracing << " meshshaders="
+		<< Caps.bMeshShaders << " validation=" << bValidationEnabled << " lazilyAllocated="
+		<< Caps.bSupportsLazilyAllocatedMemory << " dedicatedAsyncCompute=" << bDedicatedComputeQueue);
 	return true;
 }
 
@@ -1340,32 +1364,18 @@ VKAPI_ATTR VkBool32 VKAPI_CALL FVulkanContext::DebugCallback(
 	const char* Message = Data->pMessage != nullptr ? Data->pMessage : "";
 	const char* IdName  = Data->pMessageIdName != nullptr ? Data->pMessageIdName : "Vulkan";
 
-	if ((Severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0)
+	const bool Error = (Severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0;
+	if (!Error && !(Severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT)) return VK_FALSE;
+	(Error ? Context->ValidationErrors : Context->ValidationWarnings).fetch_add(1, std::memory_order_relaxed);
+	try
 	{
-		Context->ValidationErrors.fetch_add(1, std::memory_order_relaxed);
-		{
-			const std::lock_guard Lock(Context->ValidationLogMutex);
-			if (Context->RecentValidationMessages.size() >= 64u)
-			{
-				Context->RecentValidationMessages.pop_front();
-			}
-			Context->RecentValidationMessages.push_back(FRHIValidationMessage{ true, IdName, Message });
-		}
-		MAHO_LOG_ERROR("RHI.Validation", "[{}] {}", IdName, Message);
+		const std::lock_guard Lock(Context->ValidationLogMutex);
+		Context->RecentValidationMessages.push_back(FRHIValidationMessage{ Error, IdName, Message });
+		if (Context->RecentValidationMessages.size() > 64u) Context->RecentValidationMessages.pop_front();
 	}
-	else if ((Severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0)
-	{
-		Context->ValidationWarnings.fetch_add(1, std::memory_order_relaxed);
-		{
-			const std::lock_guard Lock(Context->ValidationLogMutex);
-			if (Context->RecentValidationMessages.size() >= 64u)
-			{
-				Context->RecentValidationMessages.pop_front();
-			}
-			Context->RecentValidationMessages.push_back(FRHIValidationMessage{ false, IdName, Message });
-		}
-		MAHO_LOG_WARN("RHI.Validation", "[{}] {}", IdName, Message);
-	}
+	catch (...) { ReportError("RHI could not retain a validation message"); }
+	if (Error) { MAHO_RHI_LOG(Error, "RHI.Validation", "[" << IdName << "] " << Message); }
+	else { MAHO_RHI_LOG(Warn, "RHI.Validation", "[" << IdName << "] " << Message); }
 
 	(void)Type;
 #if !MAHO_WITH_LOGGING
@@ -1385,7 +1395,7 @@ void FVulkanContext::Shutdown()
 {
 	if (Device != VK_NULL_HANDLE)
 	{
-		(void)vkDeviceWaitIdle(Device);
+		// The owner has drained the device or confirmed device loss before teardown.
 	}
 
 	if (Allocator != VK_NULL_HANDLE)

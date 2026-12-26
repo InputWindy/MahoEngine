@@ -3,8 +3,8 @@
 /// @file
 /// @brief `VkSurfaceKHR` / `VkSwapchainKHR` ownership: format & present-mode selection, dynamic
 ///        Resize, `r.VSync` hot switching, and the 0x0 minimized-window defence.
-/// @note PRIVATE to `RHI.dll`. Every entry point runs on the RHI server thread; the caller guarantees
-///       the device is idle before `Recreate` (the module does a `vkDeviceWaitIdle`).
+/// @note Runs on the RHI server thread. Before recreating a live swapchain, the module
+///       retires acquired images and drains the graphics queue that presents them.
 /// @note `RenderFinishedSemaphores` is sized by `SwapchainImages.size()` — NEVER by the frame ring
 ///       depth `K`: a semaphore is signalled per PRESENTED IMAGE, and Vulkan 1.3 Validation reports a
 ///       hard error for a render-finished semaphore that is still signalled when it is re-waited.
@@ -43,7 +43,7 @@ public:
 	/// @return true when the swapchain is either valid again or legitimately minimized.
 	bool Recreate(std::uint32_t Width, std::uint32_t Height, int VSync);
 
-	[[nodiscard]] VkResult Acquire(VkSemaphore Semaphore, std::uint32_t& OutImageIndex);
+	[[nodiscard]] VkResult Acquire(VkSemaphore Semaphore, std::uint32_t& OutImageIndex, std::uint64_t TimeoutNs);
 	[[nodiscard]] VkResult Present(VkQueue Queue, std::uint32_t ImageIndex);
 
 	[[nodiscard]] bool         IsValid() const noexcept { return Swapchain != VK_NULL_HANDLE && !bMinimized; }
@@ -52,6 +52,7 @@ public:
 	[[nodiscard]] VkExtent2D   GetExtent() const noexcept { return Extent; }
 	[[nodiscard]] ERHISurfaceTransform GetPreTransform() const noexcept { return PreTransform; }
 	[[nodiscard]] int          GetVSync() const noexcept { return ActiveVSync; }
+	[[nodiscard]] bool         SupportsBlitTarget() const noexcept { return bBlitTarget; }
 	[[nodiscard]] std::size_t  GetImageCount() const noexcept { return Images.size(); }
 	[[nodiscard]] VkImage      GetImage(std::uint32_t Index) const;
 	[[nodiscard]] VkImageView  GetImageView(std::uint32_t Index) const;
@@ -71,6 +72,7 @@ private:
 	VkExtent2D     Extent{ 0, 0 };
 	ERHISurfaceTransform PreTransform = ERHISurfaceTransform::Identity;
 	int            ActiveVSync   = 1;
+	bool           bBlitTarget   = false;
 	bool           bMinimized    = false;
 
 	std::vector<VkImage>     Images;

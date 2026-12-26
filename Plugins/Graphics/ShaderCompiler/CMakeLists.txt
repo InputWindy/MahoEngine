@@ -1,23 +1,18 @@
 # Adapted from Maho2 Render/ShaderCompiler (73e19235e358), copyright (c) 2026 InputWindy.
 # MIT license, see LICENSE.Maho2.txt.
 #
-# Standalone ShaderCompiler plugin: isolates `shaderc` statically inside `MahoShaderCompiler`
+# Standalone ShaderCompiler plugin: isolates `shaderc` privately inside `MahoShaderCompiler`
 # so neither `RHI`, `RDG`, nor any feature plugin sees third-party compiler headers or binaries.
 #
 # Note on CRT matching: in Maho, both `Development` (RelWithDebInfo) and `Shipping` (Release)
 # use the release CRT (`/MD` on MSVC), matching `shaderc_combined.lib`.
 
-add_library(MahoShaderCompilerInterface INTERFACE)
-add_library(Maho::ShaderCompiler ALIAS MahoShaderCompilerInterface)
-target_include_directories(MahoShaderCompilerInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
-target_link_libraries(MahoShaderCompilerInterface INTERFACE Maho::Core)
-
 find_package(Vulkan REQUIRED)
 get_filename_component(_maho_vk_root "${Vulkan_INCLUDE_DIRS}" DIRECTORY)
 
-set(_maho_shaderc_lib "")
 set(_maho_shaderc_dll "")
 if(WIN32)
+    set(_maho_shaderc_lib "")
     # Prefer shaderc_shared.lib (C ABI import library -> shaderc_shared.dll):
     # shaderc_combined.lib is built with a specific MSVC STL minor version (e.g. 14.44+)
     # whose internal vectorized helpers (__std_search_1, __std_remove_8, ...) fail to link
@@ -40,9 +35,10 @@ else()
         HINTS "${_maho_vk_root}/lib" "${_maho_vk_root}/Lib" "$ENV{VULKAN_SDK}/lib")
 endif()
 
-if(NOT _maho_shaderc_lib)
+find_path(_maho_shaderc_include shaderc/shaderc.hpp HINTS ${Vulkan_INCLUDE_DIRS} "$ENV{VULKAN_SDK}/Include" NO_CACHE)
+if(NOT _maho_shaderc_include OR NOT _maho_shaderc_lib OR NOT EXISTS "${_maho_shaderc_lib}")
     message(FATAL_ERROR
-        "MahoShaderCompiler requires shaderc_shared or shaderc_combined (from the Vulkan SDK). "
+        "Selected ShaderCompiler provider requires shaderc headers and a target shaderc library. "
         "Checked '${_maho_vk_root}/Lib' and VULKAN_SDK.")
 endif()
 
@@ -52,15 +48,20 @@ maho_add_plugin(
     DEFAULT
     SOURCES
         Private/ShaderCompilerModule.cpp
+        Private/ShaderProgram.cpp
     PRIVATE_DEPS
         Maho::ShaderCompiler
         Maho::Log
+        Maho::VFS
 )
 
-target_include_directories(MahoShaderCompiler PRIVATE "${Vulkan_INCLUDE_DIRS}")
+target_include_directories(MahoShaderCompiler PRIVATE "${_maho_shaderc_include}")
 target_link_libraries(MahoShaderCompiler PRIVATE "${_maho_shaderc_lib}")
 
+set(_maho_toolchain "${_maho_shaderc_lib}")
 if(_maho_shaderc_dll)
+    set(_maho_toolchain "${_maho_shaderc_dll}")
+    set_property(TARGET MahoShaderCompiler PROPERTY MAHO_RUNTIME_FILES "${_maho_shaderc_dll}")
     add_custom_command(TARGET MahoShaderCompiler POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${MAHO_BIN_DIR}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_maho_shaderc_dll}" "${MAHO_BIN_DIR}/shaderc_shared.dll"
@@ -72,3 +73,8 @@ if(MSVC)
     # Prebuilt LunarG shaderc libraries may reference vc140.pdb not shipped in the SDK.
     target_link_options(MahoShaderCompiler PRIVATE /IGNORE:4099)
 endif()
+
+# Distinguish SDK builds that share a version string.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_maho_toolchain}")
+file(SHA256 "${_maho_toolchain}" _maho_shaderc_id)
+target_compile_definitions(MahoShaderCompiler PRIVATE MAHO_SHADERC_BUILD_ID="${_maho_shaderc_id}")

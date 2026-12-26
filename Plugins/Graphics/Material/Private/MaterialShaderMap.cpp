@@ -17,7 +17,7 @@ namespace Maho::MaterialDetail
 
 std::size_t FMaterialShaderMapRegistry::RegisterOrFindJob(const FMaterialShaderKey& Key,
 	std::string VertexFactoryName, std::string PassName,
-	bool bBindless, std::vector<EShaderStageType> RequiredStages,
+	FMaterialPassBindingLayout&& Bindings, std::vector<EShaderStageType> RequiredStages,
 	std::vector<std::pair<std::string, std::int32_t>> StaticSwitches,
 	std::string DebugName)
 {
@@ -28,43 +28,68 @@ std::size_t FMaterialShaderMapRegistry::RegisterOrFindJob(const FMaterialShaderK
 		return Found->second;
 	}
 
-	const std::size_t Index = JobList.size();
+	const std::size_t Index = NextJobIndex++;
 	FMaterialShaderJob Job{};
 	Job.Key               = Key;
 	Job.Identity          = Identity;
 	Job.VertexFactoryName = std::move(VertexFactoryName);
 	Job.PassName          = std::move(PassName);
 	Job.DebugName         = std::move(DebugName);
-	Job.bBindless         = bBindless;
+	Job.Bindings          = std::move(Bindings);
 	Job.RequiredStages    = std::move(RequiredStages);
 	Job.StaticSwitches    = std::move(StaticSwitches);
 	Job.State             = EMaterialShaderJobState::Pending;
 
-	JobList.push_back(std::move(Job));
-	JobIndexByIdentity.emplace(Identity, Index);
+	const auto Entry = JobList.emplace(Index, std::move(Job)).first;
+	try
+	{
+		JobIndexByIdentity.emplace(Identity, Index);
+	}
+	catch (...)
+	{
+		JobList.erase(Entry);
+		throw;
+	}
 	return Index;
 }
 
 FMaterialShaderJob* FMaterialShaderMapRegistry::FindJob(std::size_t JobIndex) noexcept
 {
-	return (JobIndex < JobList.size()) ? &JobList[JobIndex] : nullptr;
+	const auto It = JobList.find(JobIndex);
+	return It == JobList.end() ? nullptr : &It->second;
 }
 
 const FMaterialShaderJob* FMaterialShaderMapRegistry::FindJob(std::size_t JobIndex) const noexcept
 {
-	return (JobIndex < JobList.size()) ? &JobList[JobIndex] : nullptr;
+	const auto It = JobList.find(JobIndex);
+	return It == JobList.end() ? nullptr : &It->second;
 }
 
-std::size_t FMaterialShaderMapRegistry::FindJobIndexByIdentity(const FMaterialHash128& Identity) const noexcept
+void FMaterialShaderMapRegistry::Retain(std::size_t Index)
 {
-	const auto It = JobIndexByIdentity.find(Identity);
-	return (It != JobIndexByIdentity.end()) ? It->second : std::numeric_limits<std::size_t>::max();
+	++JobList.at(Index).Uses;
+}
+
+bool FMaterialShaderMapRegistry::Release(std::size_t Index, IRHI* Rhi, FRHIDeferredDestroyQueue& Deferred)
+{
+	auto It = JobList.find(Index);
+	if (It == JobList.end() || It->second.Uses == 0) return false;
+	if (It->second.Uses > 1)
+	{
+		--It->second.Uses;
+		return false;
+	}
+	// Preserve the last use and both lookups if queue preparation fails.
+	RetireJobPipelines(Index, Rhi, &Deferred);
+	JobIndexByIdentity.erase(It->second.Identity);
+	JobList.erase(It);
+	return true;
 }
 
 std::uint32_t FMaterialShaderMapRegistry::CountPendingOrCompiling() const noexcept
 {
 	std::uint32_t Count = 0;
-	for (const FMaterialShaderJob& Job : JobList)
+	for (const auto& [Index, Job] : JobList)
 	{
 		if (Job.State == EMaterialShaderJobState::Pending || Job.State == EMaterialShaderJobState::Compiling)
 		{
@@ -77,7 +102,7 @@ std::uint32_t FMaterialShaderMapRegistry::CountPendingOrCompiling() const noexce
 std::uint32_t FMaterialShaderMapRegistry::CountReady() const noexcept
 {
 	std::uint32_t Count = 0;
-	for (const FMaterialShaderJob& Job : JobList)
+	for (const auto& [Index, Job] : JobList)
 	{
 		if (Job.State == EMaterialShaderJobState::Ready)
 		{
@@ -88,7 +113,7 @@ std::uint32_t FMaterialShaderMapRegistry::CountReady() const noexcept
 }
 
 FRHIPipelineHandle FMaterialShaderMapRegistry::FindGraphicsPipeline(std::size_t JobIndex,
-	std::uint64_t SubKey) noexcept
+	std::uint64_t SubKey, bool bFallback) noexcept
 {
 	const auto It = GraphicsPipelines.find(JobIndex);
 	if (It == GraphicsPipelines.end())
@@ -97,7 +122,7 @@ FRHIPipelineHandle FMaterialShaderMapRegistry::FindGraphicsPipeline(std::size_t 
 	}
 	for (const FMaterialPipelineEntry& Entry : It->second)
 	{
-		if (Entry.SubKey == SubKey)
+		if (Entry.SubKey == SubKey && Entry.bFallback == bFallback)
 		{
 			++PipelineCacheHits;
 			return Entry.Handle;
@@ -116,7 +141,7 @@ bool FMaterialShaderMapRegistry::HasGraphicsPipeline(std::size_t JobIndex,
 	}
 	for (const FMaterialPipelineEntry& Entry : It->second)
 	{
-		if (Entry.SubKey == SubKey && Entry.Handle.IsValid())
+		if (Entry.SubKey == SubKey && !Entry.bFallback && Entry.Handle.IsValid())
 		{
 			return true;
 		}
@@ -125,22 +150,24 @@ bool FMaterialShaderMapRegistry::HasGraphicsPipeline(std::size_t JobIndex,
 }
 
 void FMaterialShaderMapRegistry::StoreGraphicsPipeline(std::size_t JobIndex, std::uint64_t SubKey,
-	FRHIPipelineHandle Handle)
+	FRHIPipelineHandle Handle, FRHIDeferredDestroyQueue& Deferred, const IRHI& Rhi, bool bFallback)
 {
-	if (!Handle.IsValid())
-	{
-		return;
-	}
+	if (!Handle.IsValid()) return;
+
+	// A placeholder shares its job's lifetime, but must never satisfy a ready lookup.
+	// On promotion the old handle can still be referenced by an in-flight draw.
 	auto& List = GraphicsPipelines[JobIndex];
 	for (FMaterialPipelineEntry& Entry : List)
 	{
 		if (Entry.SubKey == SubKey)
 		{
-			Entry.Handle = Handle;
+			if (Entry.Handle != Handle) Deferred.EnqueuePipeline(Entry.Handle, Rhi.GetCurrentFrameEpoch(), Rhi);
+			Entry = { SubKey, Handle, bFallback };
 			return;
 		}
 	}
-	List.push_back(FMaterialPipelineEntry{ SubKey, Handle });
+	List.push_back({ SubKey, Handle, bFallback });
+	++CachedPipelineCount;
 }
 
 FRHIComputePipelineHandle FMaterialShaderMapRegistry::FindComputePipeline(std::size_t JobIndex,
@@ -197,35 +224,7 @@ void FMaterialShaderMapRegistry::StoreComputePipeline(std::size_t JobIndex, std:
 		}
 	}
 	List.push_back(FMaterialComputePipelineEntry{ SubKey, Handle });
-}
-
-FRHIPipelineHandle FMaterialShaderMapRegistry::FindFallbackPipeline(std::uint64_t SubKey) noexcept
-{
-	for (const FMaterialPipelineEntry& Entry : FallbackPipelines)
-	{
-		if (Entry.SubKey == SubKey)
-		{
-			return Entry.Handle;
-		}
-	}
-	return {};
-}
-
-void FMaterialShaderMapRegistry::StoreFallbackPipeline(std::uint64_t SubKey, FRHIPipelineHandle Handle)
-{
-	if (!Handle.IsValid())
-	{
-		return;
-	}
-	for (FMaterialPipelineEntry& Entry : FallbackPipelines)
-	{
-		if (Entry.SubKey == SubKey)
-		{
-			Entry.Handle = Handle;
-			return;
-		}
-	}
-	FallbackPipelines.push_back(FMaterialPipelineEntry{ SubKey, Handle });
+	++CachedPipelineCount;
 }
 
 std::size_t FMaterialShaderMapRegistry::GetGraphicsPipelineCount() const noexcept
@@ -233,7 +232,7 @@ std::size_t FMaterialShaderMapRegistry::GetGraphicsPipelineCount() const noexcep
 	std::size_t Total = 0;
 	for (const auto& Pair : GraphicsPipelines)
 	{
-		Total += Pair.second.size();
+		for (const auto& Entry : Pair.second) Total += !Entry.bFallback;
 	}
 	return Total;
 }
@@ -248,15 +247,25 @@ std::size_t FMaterialShaderMapRegistry::GetComputePipelineCount() const noexcept
 	return Total;
 }
 
+void FMaterialShaderMapRegistry::ReserveRetirements(FRHIDeferredDestroyQueue& Deferred) const
+{
+	Deferred.ReserveAdditional(CachedPipelineCount);
+}
+
 void FMaterialShaderMapRegistry::RetireJobPipelines(std::size_t JobIndex, IRHI* Rhi,
 	FRHIDeferredDestroyQueue* DeferredQueue)
 {
 	const auto GIt = GraphicsPipelines.find(JobIndex);
+	const auto CIt = ComputePipelines.find(JobIndex);
+	const auto Count = (GIt == GraphicsPipelines.end() ? 0u : GIt->second.size())
+		+ (CIt == ComputePipelines.end() ? 0u : CIt->second.size());
+	const bool bLive = Count && Rhi && Rhi->IsInitialized();
+	if (bLive && DeferredQueue) DeferredQueue->ReserveAdditional(Count);
+	const auto Epoch = bLive && DeferredQueue ? Rhi->GetCurrentFrameEpoch() : 0;
 	if (GIt != GraphicsPipelines.end())
 	{
-		if (Rhi != nullptr && Rhi->IsInitialized())
+		if (bLive)
 		{
-			const std::uint64_t Epoch = Rhi->GetCurrentFrameEpoch();
 			for (const FMaterialPipelineEntry& E : GIt->second)
 			{
 				if (DeferredQueue != nullptr)
@@ -272,12 +281,10 @@ void FMaterialShaderMapRegistry::RetireJobPipelines(std::size_t JobIndex, IRHI* 
 		GraphicsPipelines.erase(GIt);
 	}
 
-	const auto CIt = ComputePipelines.find(JobIndex);
 	if (CIt != ComputePipelines.end())
 	{
-		if (Rhi != nullptr && Rhi->IsInitialized())
+		if (bLive)
 		{
-			const std::uint64_t Epoch = Rhi->GetCurrentFrameEpoch();
 			for (const FMaterialComputePipelineEntry& E : CIt->second)
 			{
 				if (DeferredQueue != nullptr)
@@ -292,6 +299,7 @@ void FMaterialShaderMapRegistry::RetireJobPipelines(std::size_t JobIndex, IRHI* 
 		}
 		ComputePipelines.erase(CIt);
 	}
+	CachedPipelineCount -= Count;
 }
 
 void FMaterialShaderMapRegistry::ReleaseAllPipelines(IRHI* Rhi)
@@ -312,14 +320,10 @@ void FMaterialShaderMapRegistry::ReleaseAllPipelines(IRHI* Rhi)
 				Rhi->DestroyComputePipeline(E.Handle);
 			}
 		}
-		for (const FMaterialPipelineEntry& E : FallbackPipelines)
-		{
-			Rhi->DestroyPipeline(E.Handle);
-		}
 	}
 	GraphicsPipelines.clear();
 	ComputePipelines.clear();
-	FallbackPipelines.clear();
+	CachedPipelineCount = 0;
 }
 
 void FMaterialShaderMapRegistry::Reset()
@@ -328,7 +332,7 @@ void FMaterialShaderMapRegistry::Reset()
 	JobIndexByIdentity.clear();
 	GraphicsPipelines.clear();
 	ComputePipelines.clear();
-	FallbackPipelines.clear();
+	CachedPipelineCount = 0;
 	CompileAttempts   = 0;
 	PipelineCacheHits = 0;
 }

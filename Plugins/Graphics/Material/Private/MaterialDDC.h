@@ -25,15 +25,15 @@ namespace Maho::MaterialDetail
 struct FMaterialDdcHeader
 {
 	std::uint32_t Magic                = 0x5650534Du; ///< "MSPV"
-	std::uint32_t Version              = 2u;
+	std::uint32_t Version              = 3u;
 	std::uint32_t CoordinateConvention = KMaterialCoordinateConvention;
 	std::uint32_t CompilerVersion      = KMaterialCompilerVersion;
 	std::uint32_t WordCount            = 0;
 	std::uint32_t Checksum             = 0; ///< FNV-1a 32 over SPIR-V words
-	std::uint32_t Reserved[2]          = {};
+	FMaterialHash128 Key{};
 };
 
-static_assert(sizeof(FMaterialDdcHeader) == 32, "FMaterialDdcHeader must be 32 bytes");
+static_assert(sizeof(FMaterialDdcHeader) == 40, "FMaterialDdcHeader must be 40 bytes");
 
 struct FMaterialDdcCounters
 {

@@ -34,6 +34,30 @@
 namespace Maho
 {
 
+/// Ready also covers a clean slot or a CPU-only service. SlotBusy can be retried after
+/// render slot admission. Failed preserves pending uploads for the next attempt.
+enum class EMaterialFlushResult : std::uint8_t { Ready, SlotBusy, Failed, StaleSnapshot };
+
+/// Exact never substitutes a checker or a previously compiled variant.
+enum class EMaterialPipelinePolicy : std::uint8_t { Exact, AllowFallback };
+
+/// One physical allocation and the matching offsets. Revision changes on resize or restart.
+struct FMaterialParameterSnapshot
+{
+	FMaterialGlobalConstants Constants{};
+	FRHIBufferHandle         Buffer{};
+	std::uint64_t            Revision = 0;
+	FRHIBufferDesc           BufferDesc{};
+};
+
+/// Service calls are internally synchronized. Serialize Initialize/Shutdown, pumping and GPU
+/// resource use on the renderer's driving thread, after CPU recording using old handles ends.
+/// The owner must keep the RHI device alive through Shutdown. Other threads may edit instances,
+/// query, analyze or CompileCheck under a lease. Serialize edits with recording if their values
+/// must be visible to one frame. Stop rejects new work even through existing leases. Synchronous
+/// cleanup runs only after all leases return. Allocation failures may propagate from non-noexcept
+/// calls. Template callbacks must be deterministic, non-reentrant and must not throw.
+
 class IMaterialService
 {
 protected:
@@ -42,8 +66,14 @@ protected:
 public:
 	// ── 1. Lifecycle (GPU optional) ────────────────────────────────────────────────────────
 
-	/// @brief Initializes the material service. Always succeeds even without `IRHI` / `IVirtualFileSystem`
-	///        (CPU-only mode with `IsGpuReady() == false` and in-memory DDC).
+	/// @brief Initializes the service. Supports operation without IRHI / IVirtualFileSystem
+	///        (CPU-only mode and in-memory DDC). Requested async servers must start successfully.
+	///        A standalone host without Runtime/Async must disable both async options explicitly.
+	///        If optional Reflect first appears after startup, run its first Initialize on the
+	///        module driver. Keep the same provider until teardown. A host-supplied registry
+	///        must outlive Material even if its public service registration is withdrawn.
+	///        The host must serialize ownership changes for the same reflected type IDs
+	///        with Material startup, initialization and teardown. Never replace live entries.
 	[[nodiscard]] virtual bool Initialize(const FMaterialServiceConfig& Config = {}) = 0;
 	virtual void               Shutdown() = 0;
 	[[nodiscard]] virtual bool IsInitialized() const noexcept = 0;
@@ -52,7 +82,12 @@ public:
 	// ── 2. Three-axis template registration (pipeline extensibility) ───────────────────────
 
 	/// @brief Registers a shader-side vertex factory. Caller retains ownership and must unregister
-	///        before destroying the object (or before module unload).
+	///        before destroying the object (or before module unload). Applies to all three axes.
+	///        Registration freezes the name, code hash and implementation until unregister.
+	///        Unregister serializes with active calls, including CompileCheck. Never wait for
+	///        the unregistering thread from within a callback. Success
+	///        fences all internal uses, including CompileCheck. External users of Find* pointers
+	///        must independently serialize their use with unregister, shutdown and module unload.
 	virtual bool RegisterVertexFactory(const IMaterialVertexFactory* Factory) = 0;
 	virtual bool UnregisterVertexFactory(std::string_view Name) = 0;
 	[[nodiscard]] virtual const IMaterialVertexFactory* FindVertexFactory(
@@ -87,6 +122,9 @@ public:
 
 	// ── 4. L2 Material Instances & L3 CustomData (0 recompiles on value edits) ─────────────
 
+	/// Handles expire on destruction or service restart. An empty ParentInstance in UpdateInstance
+	/// detaches from the parent while keeping the same master. Destroy detaches immediate children
+	/// and recomputes their subtrees. Reparenting across masters or beyond the depth limit fails.
 	virtual FMaterialInstanceHandle CreateInstance(const FMaterialInstanceAsset& InstanceDesc) = 0;
 	virtual bool UpdateInstance(FMaterialInstanceHandle Handle,
 		const FMaterialInstanceAsset& InstanceDesc) = 0;
@@ -144,41 +182,49 @@ public:
 
 	/// @brief Starts / harvests asynchronous SPIR-V compile jobs (bounded by `MaxCompilesPerPump`)
 	///        and flushes epoch-completed deferred GPU destructions.
-	virtual void PumpAsyncCompilations(std::size_t FrameSlot) = 0;
+	virtual void PumpAsyncCompilations() = 0;
+
+	/// @brief Thread-safe snapshot of pending GPU parameter writes. False for invalid slots and CPU-only mode.
+	///        Does not wait or upload. Query after parameter edits, before scheduling a slot-ready upload.
+	[[nodiscard]] virtual bool HasDirtyParameters(std::size_t FrameSlot) const noexcept = 0;
 
 	/// @brief Uploads coalesced dirty byte ranges of the unified `MaterialParamSSBO` for `FrameSlot`.
-	virtual void FlushDirtyParameters(std::size_t FrameSlot) = 0;
+	/// Caller must finish prior CPU recording for this slot before attempting upload.
+	/// Pass the captured snapshot revision to reject an intervening resize/restart. StaleSnapshot
+	/// preserves dirty ranges. Discard that recording and capture fresh constants and buffer.
+	/// Zero is for callers that serialize the entire capture/upload/record sequence with edits.
+	[[nodiscard]] virtual EMaterialFlushResult TryFlushDirtyParameters(std::size_t FrameSlot,
+		std::uint64_t ExpectedRevision = 0) = 0;
 
-	/// @brief Returns the graphics PSO for `(Instance, VFName, PassName, TargetDesc)`.
-	///        While compiling for the first time, returns a valid fallback PSO; during hot-reload,
-	///        returns the previous good PSO until the new one is ready.
-	///        Returns invalid handle if `ShouldCompile` is false or GPU is not ready.
-	[[nodiscard]] virtual FRHIPipelineHandle GetOrFallbackGraphicsPipeline(
+	/// Captures matching GPU buffer and global constants under one lock. Invalid slot, CPU-only
+	/// and stopped services return an empty snapshot. Do not use a snapshot after a stale flush.
+	[[nodiscard]] virtual FMaterialParameterSnapshot GetParameterSnapshot(
+		std::size_t FrameSlot) const noexcept = 0;
+
+	/// Request the current permutation and target. Exact returns an empty handle if unavailable
+	/// (including queued compilation). AllowFallback explicitly permits the previous valid PSO
+	/// or a supported graphics fallback. Neither policy changes the requested target layout.
+	[[nodiscard]] virtual FRHIPipelineHandle GetGraphicsPipeline(
 		FMaterialInstanceHandle Instance,
 		std::string_view VertexFactoryName,
 		std::string_view PassName,
-		const FMaterialPipelineTargetDesc& TargetDesc) = 0;
+		const FMaterialPipelineTargetDesc& TargetDesc,
+		EMaterialPipelinePolicy Policy = EMaterialPipelinePolicy::Exact) = 0;
 
-	/// @brief Returns the compute PSO for a compute-based pass template (e.g. VisBuffer shading),
-	///        or fallback / invalid handle if not applicable.
-	[[nodiscard]] virtual FRHIComputePipelineHandle GetOrFallbackComputePipeline(
+	/// Compute has no generic fallback. AllowFallback permits a previous valid PSO.
+	[[nodiscard]] virtual FRHIComputePipelineHandle GetComputePipeline(
 		FMaterialInstanceHandle Instance,
 		std::string_view VertexFactoryName,
-		std::string_view PassName) = 0;
+		std::string_view PassName,
+		EMaterialPipelinePolicy Policy = EMaterialPipelinePolicy::Exact) = 0;
 
 	/// @brief True once the latest shader permutation for `(Instance, VFName, PassName)` is compiled & ready.
 	[[nodiscard]] virtual bool IsPermutationReady(FMaterialInstanceHandle Instance,
 		std::string_view VertexFactoryName, std::string_view PassName) const = 0;
 
-	/// @brief Unified `MaterialParamSSBO` for `FrameSlot` (invalid handle in CPU-only mode).
-	[[nodiscard]] virtual FRHIBufferHandle GetMaterialParamSSBO(std::size_t FrameSlot) const noexcept = 0;
-
-	/// @brief Current SSBO word offsets & capacities for embedding into frame UBO / push constants.
-	[[nodiscard]] virtual FMaterialGlobalConstants GetGlobalConstants() const noexcept = 0;
-
-	/// @brief Header index of `Instance` in `MaterialParamSSBO` (`KMaterialInvalidSlot` if stale).
+	/// Header index or KMaterialInvalidSlot for a stale handle or a different requested master.
 	[[nodiscard]] virtual std::uint32_t GetInstanceIndex(
-		FMaterialInstanceHandle Instance) const noexcept = 0;
+		FMaterialInstanceHandle Instance, FMaterialHandle ExpectedMaster = {}) const noexcept = 0;
 
 	/// @brief Shading bin id of `Instance` (pipeline-facing routing id).
 	[[nodiscard]] virtual std::uint32_t GetShadingBinId(
@@ -214,7 +260,7 @@ public:
 
 	// ── 9. PSO Baking, Offline Cook Enumeration, Prewarm & Async PSO Creation ──────────────
 
-	/// @brief Enables or disables runtime PSO recipe recording on `GetOrFallback*Pipeline`.
+	/// @brief Enables or disables runtime PSO recipe recording on `Get*Pipeline`.
 	virtual void SetPsoRecordingEnabled(bool bEnabled) = 0;
 	[[nodiscard]] virtual bool IsPsoRecordingEnabled() const noexcept = 0;
 
@@ -226,7 +272,7 @@ public:
 	/// @brief Pure-CPU offline Cook enumerator: scans all registered Master Materials and live
 	///        Instance static-switch variants against registered `(VF, PassTemplate)` pairs and
 	///        supplied `PassTargets`, appending every `ShouldCompile == true` recipe (deduplicated).
-	///        Works cleanly without GPU (`IsGpuReady() == false`).
+	///        Skips graphics targets with invalid layouts. Works without a GPU.
 	virtual std::size_t CollectCookPsoRecipes(
 		std::span<const FMaterialCookPassTarget> PassTargets,
 		FMaterialPsoCollection& OutCollection) const = 0;
@@ -237,6 +283,10 @@ public:
 		EMaterialCodecFormat Format, std::span<const std::byte> Bytes) const = 0;
 
 	/// @brief Enqueues a baked/recorded PSO collection for staged loading-screen prewarm.
+	///        Invalid graphics layouts are counted as failed before enqueueing.
+	///        If preparing the batch throws, uncompleted recipes count as failed.
+	///        The batch is finished and can be retried. A pump interrupted during
+	///        PSO preparation may be resumed with another pump.
 	///        Each call to `PumpAsyncCompilations` advances SPIR-V DDC loads/compiles and RHI PSO
 	///        creation up to `MaxCompilesPerPump` / `MaxPsoCreatesPerPump`.
 	///        Call `GetPrewarmProgress()` to drive a loading bar; pair with
@@ -247,8 +297,9 @@ public:
 	[[nodiscard]] virtual FMaterialPsoPrewarmProgress GetPrewarmProgress() const noexcept = 0;
 
 	/// @brief Enables/disables asynchronous RHI PSO creation for unrecorded runtime misses.
-	///        When enabled, `GetOrFallback*Pipeline` dispatches `RHI->Create*Pipeline` on the async
-	///        server while returning the fallback / previous PSO until ready.
+	///        When enabled, `Get*Pipeline` dispatches `RHI->Create*Pipeline` on the async
+	///        server. While pending, only AllowFallback may substitute a PSO. Check
+	///        IsAsyncPsoCreationEnabled after enabling. Failure leaves it false.
 	virtual void SetAsyncPsoCreationEnabled(bool bEnabled) = 0;
 	[[nodiscard]] virtual bool IsAsyncPsoCreationEnabled() const noexcept = 0;
 

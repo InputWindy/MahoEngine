@@ -40,14 +40,56 @@ struct FWorkerCommandBucket
 	/// It lives here rather than in the command list because the list is reused across ring cycles: the
 	/// pool is a property of the SLOT, the list only records into it.
 	VkQueryPool                   TimestampQueryPool = VK_NULL_HANDLE;
-	/// @brief The slot's "highest query index written this round + 1" counter (shared by the slot).
-	///
-	/// `vkGetQueryPoolResults` may only be called on queries that were RESET (validation
-	/// `VUID-vkGetQueryPoolResults-None-09401`), so the readback is narrowed to exactly the range the
-	/// previous round actually wrote instead of blindly sweeping the whole pool on the very first frame.
-	std::atomic<std::uint32_t>*   TimestampHighWater = nullptr;
 	/// @brief Lists recorded from this bucket; owned here so a pool and its lists die together.
 	std::vector<std::unique_ptr<class FVulkanCommandList>> Lists;
+};
+
+// Capture the lifetime token in the same lookup that produces the native object.
+// The common working set stays inline. A list reuses any spill capacity.
+struct FRecordedResources
+{
+	explicit FRecordedResources(FVulkanResourceManager& In) noexcept : Owner(In) {}
+
+	FVulkanResourceManager& Owner;
+	mutable std::array<FResourcePin, 16> Inline{};
+	mutable std::size_t Count = 0;
+	mutable std::vector<FResourcePin> Spill;
+
+	bool Retain(const FResourcePin& Pin) const noexcept
+	{
+		for (auto I = Count; I != 0; --I)
+		{
+			if (Inline[I - 1] == Pin) { return true; }
+		}
+		if (Count != Inline.size()) { Inline[Count++] = Pin; return true; }
+		if (!Spill.empty() && Spill.back() == Pin) { return true; }
+		try { Spill.push_back(Pin); }
+		catch (...) { return false; }
+		return true;
+	}
+
+	void Release() noexcept
+	{
+		while (Count) { Inline[--Count].reset(); }
+		Spill.clear();
+	}
+
+	bool GetBuffer(FRHIBufferHandle H, FVulkanBuffer& Out) const
+	{
+		return Owner.GetBuffer(H, Out) && Retain(Out.Lifetime);
+	}
+	bool GetTexture(FRHITextureHandle H, FVulkanTexture& Out) const
+	{
+		return Owner.GetTexture(H, Out) && Retain(Out.Lifetime);
+	}
+	bool GetPipeline(FRHIPipelineHandle H, FVulkanPipeline& Out) const
+	{
+		return Owner.GetPipeline(H, Out) && Retain(Out.Lifetime);
+	}
+	bool GetComputePipeline(FRHIComputePipelineHandle H, FVulkanPipeline& Out) const
+	{
+		return Owner.GetComputePipeline(H, Out) && Retain(Out.Lifetime);
+	}
 };
 
 class FVulkanCommandList final : public IRHICommandList
@@ -56,23 +98,33 @@ public:
 	FVulkanCommandList(FVulkanContext& InContext, FVulkanResourceManager& InResources,
 		FWorkerCommandBucket& InBucket,
 		VkCommandBuffer InCommandBuffer, FRHICommandListHandle InHandle,
-		bool bInComputeOnlyQueue = false);
+		bool bInComputeOnlyQueue = false, std::atomic<bool>* InFailedStandalone = nullptr);
 	~FVulkanCommandList() override = default;
 
 	FVulkanCommandList(const FVulkanCommandList&)            = delete;
 	FVulkanCommandList& operator=(const FVulkanCommandList&) = delete;
 
-	[[nodiscard]] FRHICommandListHandle GetHandle() const noexcept override { return Handle; }
-	[[nodiscard]] VkCommandBuffer       GetNativeCommandBuffer() const noexcept { return CommandBuffer; }
+	[[nodiscard]] FRHIRecordingResult GetRecordingResult() const noexcept override
+	{
+		return { Handle, RecordingError, bEnded && !bConsumed && RecordingError == ERHIRecordingError::None };
+	}
 
 	/// @brief Re-stamps the handle with the CURRENT slot generation.
 	/// @note A list object is reused every ring cycle (its `VkCommandBuffer` is reset, not recreated), so
 	///       the generation it was born with is stale from the second cycle on. Re-stamping here is what
 	///       makes `FRHICommandListHandle` genuinely generation-checked instead of accidentally frozen.
-	void RefreshGeneration(std::uint32_t Generation) noexcept { Handle.Generation = Generation; }
+	void RefreshGeneration(std::uint32_t Generation) noexcept
+	{
+		Handle.Generation = Generation;
+		ResetIntervals = FirstInterval = WrittenIntervals = 0;
+		bIntervalOpen = false;
+		bConsumed = false;
+		RecordingError = ERHIRecordingError::None;
+		bEnded = bRecording = bRendering = bHasBoundPipeline = false;
+	}
 
 	void Begin() override;
-	void End() override;
+	[[nodiscard]] FRHIRecordingResult End() override;
 
 	void TransitionTexture(FRHITextureHandle Texture, ERHITextureState OldState,
 		ERHITextureState NewState) override;
@@ -96,8 +148,7 @@ public:
 	void BindSampledTexture(std::uint32_t Binding, FRHITextureHandle Texture,
 		ERHISamplerType Sampler = ERHISamplerType::LinearRepeat) override;
 
-	void PushConstants(FRHIPipelineHandle Pipeline, std::uint32_t Offset, std::uint32_t SizeBytes,
-		const void* Data) override;
+	void PushConstants(std::uint32_t Offset, std::span<const std::byte> Data) override;
 
 	void Draw(std::uint32_t VertexCount, std::uint32_t InstanceCount = 1,
 		std::uint32_t FirstVertex = 0, std::uint32_t FirstInstance = 0) override;
@@ -115,11 +166,8 @@ public:
 	void BindComputePipeline(FRHIComputePipelineHandle Pipeline) override;
 	void BindStorageBuffer(std::uint32_t Binding, FRHIBufferHandle Buffer, std::uint64_t Offset = 0,
 		std::uint64_t Range = 0) override;
-	void BindStorageTexture(std::uint32_t Binding, FRHITextureHandle Texture) override;
-	void BindStorageTextureMip(std::uint32_t Binding, FRHITextureHandle Texture,
-		std::uint32_t MipLevel) override;
-	void PushComputeConstants(FRHIComputePipelineHandle Pipeline, std::uint32_t Offset,
-		std::uint32_t SizeBytes, const void* Data) override;
+	void BindStorageTexture(std::uint32_t Binding, FRHITextureHandle Texture,
+		std::uint32_t MipLevel = 0) override;
 	void Dispatch(std::uint32_t GroupCountX, std::uint32_t GroupCountY = 1,
 		std::uint32_t GroupCountZ = 1) override;
 	void DispatchIndirect(FRHIBufferHandle ArgBuffer, std::uint64_t Offset = 0) override;
@@ -154,16 +202,26 @@ public:
 	void CopyTextureToBuffer(FRHITextureHandle Src, FRHIBufferHandle Dst,
 		const FRHITextureCopyRegion& Region = {}, std::uint64_t DstBufferOffset = 0) override;
 
-	void ResetTimestampQueries(std::uint32_t First, std::uint32_t Count) override;
-	void WriteTimestamp(std::uint32_t QueryIndex, bool bBottomOfPipe) override;
+	void ResetGpuIntervals(std::uint32_t Count) override;
+	void WriteGpuTimestamp(std::uint32_t Interval, ERHITimestampPoint Point) override;
 
 private:
+	void Fail(ERHIRecordingError Error = ERHIRecordingError::InvalidArgument) noexcept
+	{
+		if (RecordingError == ERHIRecordingError::None) RecordingError = Error;
+	}
+	[[nodiscard]] bool CanRecord() noexcept
+	{
+		if (!bRecording) Fail(ERHIRecordingError::InvalidState);
+		return RecordingError == ERHIRecordingError::None;
+	}
+	[[nodiscard]] bool PrepareDrawOrDispatch(VkPipelineBindPoint Point, bool bIndexed = false);
+
 	struct FPendingUniform
 	{
 		FVulkanBuffer Buffer{};
 		std::uint64_t Offset = 0;
 		std::uint64_t Range  = 0;
-		bool          bBound = false;
 	};
 
 	/// @brief One deferred combined-image-sampler binding of Set 0.
@@ -171,7 +229,6 @@ private:
 	{
 		FVulkanTexture Texture{};
 		VkSampler      Sampler = VK_NULL_HANDLE;
-		bool           bBound  = false;
 	};
 
 	/// @brief One deferred STORAGE_BUFFER binding of Set 0 (slots 0..7 -> bindings 12..19).
@@ -180,7 +237,6 @@ private:
 		FVulkanBuffer Buffer{};
 		std::uint64_t Offset = 0;
 		std::uint64_t Range  = 0;
-		bool          bBound = false;
 	};
 
 	/// @brief One deferred STORAGE_IMAGE binding of Set 0 (slots 0..3 -> bindings 20..23).
@@ -189,26 +245,62 @@ private:
 		FVulkanTexture Texture{};
 		/// @brief Which mip level's single-level view this binding points at (`0` for the plain call).
 		std::uint32_t  MipLevel = 0;
-		bool           bBound   = false;
 	};
 
 	[[nodiscard]] bool ResolveTexture(FRHITextureHandle Texture, FVulkanTexture& Out) const;
 	/// @brief Writes every bound uniform + sampled texture + SSBO + storage image into one transient
 	///        Set 0 and binds it on the CURRENT bind point (graphics or compute).
 	void               FlushPendingDescriptors();
-	void               ResetPendingBindings();
+	void               ResetPendingBindings() noexcept;
 	[[nodiscard]] bool EnsureDescriptorPool();
 
 	FVulkanContext&         Context;
-	FVulkanResourceManager& Resources;
+	FRecordedResources      Resources;
 	FWorkerCommandBucket&   Bucket;
 
 	VkCommandBuffer       CommandBuffer     = VK_NULL_HANDLE;
 	FRHICommandListHandle Handle{};
+	ERHIRecordingError    RecordingError    = ERHIRecordingError::None;
+	friend class FCommandListSubmission;
+	std::uint32_t ResetIntervals = 0;
+	std::uint32_t FirstInterval = 0;
+	std::uint32_t WrittenIntervals = 0;
+	bool bIntervalOpen = false;
+	friend class FVulkanCommandListManager;
+	void ReleaseReferences() noexcept
+	{
+		Resources.Release();
+		ResetPendingBindings();
+		BoundPipeline = {};
+	}
+	// A failed End requests automatic recycling. A valid unsubmitted list
+	// remains available until explicitly discarded or accepted by the queue.
+	void FinalizeFailure() noexcept
+	{
+		if (FailedStandalone && !bConsumed)
+		{
+			ReleaseReferences();
+			bFailedStandalone.store(true, std::memory_order_release);
+			FailedStandalone->store(true, std::memory_order_release);
+		}
+	}
+	std::atomic<bool>* const FailedStandalone;
+	std::atomic<bool> bFailedStandalone{false};
+	FVulkanCommandList*    NextReserved      = nullptr;
+	bool                  bConsumed         = false;
+	bool                  bEnded            = false;
+	std::uint64_t         IndexCapacity = 0;
+	VkPipelineStageFlags  ReadbackWriters = 0;
+	std::uint32_t         BoundReadbacks = 0;
+	std::uint64_t         BoundVertexBindings = 0;
 	bool                  bRecording        = false;
 	bool                  bRendering        = false;
 	bool                  bComputeOnlyQueue = false;
 
+	FAttachmentSignature ActiveAttachments{};
+	VkImage ActiveDepth = VK_NULL_HANDLE;
+	bool bReadOnlyDepth = false;
+	bool bStencilReferenceSet = false;
 	FVulkanPipeline BoundPipeline{};
 	bool            bHasBoundPipeline = false;
 	/// @brief The bind point `BoundPipeline` was bound with (`GRAPHICS` until a dispatch binds one).
@@ -218,7 +310,31 @@ private:
 	std::array<FPendingSampledTexture, KMaxSampledTextureBindings> PendingSampledTextures{};
 	std::array<FPendingStorageBuffer, KMaxStorageBufferBindings>   PendingStorageBuffers{};
 	std::array<FPendingStorageImage, KMaxStorageImageBindings>     PendingStorageImages{};
+	std::uint32_t                                                 BoundDescriptors = 0;
 	bool                                                          bDescriptorsDirty = false;
+};
+
+/// Server-thread preflight for one submission, shared by all its queue batches.
+/// The lists themselves hold the temporary links. No per-submit allocation or quadratic scan.
+/// Preflight failures (including allocation exceptions) undo every reservation.
+class FCommandListSubmission final
+{
+public:
+	FCommandListSubmission() = default;
+	FCommandListSubmission(const FCommandListSubmission&) = delete;
+	FCommandListSubmission& operator=(const FCommandListSubmission&) = delete;
+	~FCommandListSubmission() noexcept;
+
+	[[nodiscard]] VkCommandBuffer Reserve(FVulkanCommandList& List) noexcept;
+	[[nodiscard]] bool HasCompleteIntervals() const noexcept { return Reserved == Written; }
+	[[nodiscard]] std::uint32_t IntervalCount() const noexcept { return Written; }
+	void Commit() noexcept { bCommitted = true; }
+
+private:
+	FVulkanCommandList* Head = nullptr;
+	bool bCommitted = false;
+	std::uint32_t Reserved = 0;
+	std::uint32_t Written = 0;
 };
 
 class FVulkanCommandListManager
@@ -235,11 +351,11 @@ public:
 	/// @brief Destroys every pool. The caller must have made the device idle first.
 	void Shutdown();
 
-	/// @brief Waits nothing (the module already waited the slot fence), resets every worker bucket.
-	void BeginFrameSlot(std::size_t Slot);
+	/// @brief Waits nothing (the module already waited the slot fence), resets the worker buckets used by this slot.
+	[[nodiscard]] VkResult BeginFrameSlot(std::size_t Slot);
 
 	/// @brief Hands out the bucket-local list for `(Slot, ParallelWorkerSlot)`; allocation only grows.
-	[[nodiscard]] IRHICommandList* Acquire(std::size_t Slot, std::size_t ParallelWorkerSlot);
+	[[nodiscard]] IRHICommandList* Acquire(std::size_t Slot, std::size_t Worker, ERHIQueueType Queue);
 
 	/// @brief Installs the per-slot TIMESTAMP query pools into every worker bucket of that slot.
 	///
@@ -248,53 +364,28 @@ public:
 	/// it must write into is handed to it through the bucket it already records from.
 	void SetTimestampPools(std::span<const VkQueryPool> Pools);
 
-	/// @brief Installs the per-slot "highest query written" counters (one atomic per ring slot).
-	void SetTimestampHighWater(std::span<std::atomic<std::uint32_t>*> Counters);
-
 	/// @brief Resolves a value handle back to its `VkCommandBuffer` (O(1), generation checked).
 	[[nodiscard]] bool Resolve(FRHICommandListHandle Handle, std::size_t Slot,
-		VkCommandBuffer& OutCommandBuffer) const;
+		VkCommandBuffer& OutCommandBuffer, FCommandListSubmission& Submission) const;
 
-	// ── Dedicated async-compute recording bucket (Wave 2C / W2C.3) ─────────────────────────
-	//
-	// A command buffer may only be submitted to a queue of the family its POOL was created for, and the
-	// async compute queue is a DIFFERENT family on a device that has a compute-only one. The async list
-	// therefore needs a pool of its own, created for `Context::GetComputeFamily()`; that is the whole
-	// reason this bucket exists instead of reusing a frame bucket.
-
-	/// @brief Creates the async pools (for the compute family) — one standalone bucket plus
-	///        `FramesInFlight` per-slot buckets so multi-frame RDG async compute never collides.
+	/// @brief Independent lists are allocated lazily. Frame worker pools are
+	///        only needed when the device can execute async compute batches.
 	[[nodiscard]] bool InitializeAsync();
 	void               ShutdownAsync();
 
 	/// @brief Hands out the next standalone async list (`SubmitAsyncCompute` path).
 	[[nodiscard]] IRHICommandList* AcquireAsync();
 
-	/// @brief Lock-free per-`(Slot, ParallelWorkerSlot)` async list for parallel RDG recording.
-	[[nodiscard]] IRHICommandList* AcquireAsyncForWorker(std::size_t Slot,
-		std::size_t ParallelWorkerSlot);
-
-	/// @brief Resets the standalone async pool (caller must verify all standalone async fences idle).
-	void ResetAsyncPool();
+	/// @brief Server only. Discard never touches a reserved or submitted recording.
+	[[nodiscard]] bool DiscardAsync(FRHICommandListHandle Handle) noexcept;
+	void CompleteAsync(FRHICommandListHandle Handle) noexcept;
+	void ReleaseSlotReferences(std::size_t Slot) noexcept;
 
 	/// @brief Resolves an async handle (either per-slot async or standalone `0xFF` sentinel) to its
 	///        command buffer.
 	[[nodiscard]] bool ResolveAsync(FRHICommandListHandle Handle,
-		VkCommandBuffer& OutCommandBuffer) const;
-
-	[[nodiscard]] VkCommandPool GetAsyncCommandPool() const noexcept
-	{
-		return !AsyncSlotBuckets.empty() ? AsyncSlotBuckets[0].CommandPool : AsyncBucket.CommandPool;
-	}
-	[[nodiscard]] std::size_t GetAsyncCommandListCount() const noexcept
-	{
-		std::size_t Total = AsyncBucket.Lists.size();
-		for (const FWorkerCommandBucket& Bucket : AsyncSlotBuckets)
-		{
-			Total += Bucket.Lists.size();
-		}
-		return Total;
-	}
+		VkCommandBuffer& OutCommandBuffer, FCommandListSubmission& Submission,
+		std::size_t ExpectedSlot = SIZE_MAX) const;
 
 	[[nodiscard]] std::uint32_t GetSlotGeneration(std::size_t Slot) const noexcept
 	{
@@ -314,14 +405,20 @@ private:
 	std::vector<FWorkerCommandBucket> Buckets;
 	std::vector<std::uint32_t>        SlotGenerations;
 
-	/// @brief Per-frame-slot async-compute buckets (reset safely on `BeginFrameSlot(Slot)` after both
-	///        `InFlightFences[Slot]` and `SlotAsyncTimelineValue[Slot]` have completed on the GPU).
+	/// @brief Optional compute buckets covered by the final frame fence.
 	std::vector<FWorkerCommandBucket> AsyncSlotBuckets;
-	std::vector<std::uint32_t>        AsyncSlotGenerations;
 
-	/// @brief Fallback standalone async-compute bucket (used if `FramesInFlight == 0`).
-	FWorkerCommandBucket AsyncBucket;
-	std::uint32_t        AsyncGeneration = 0;
+	// One pool per concurrently outstanding standalone list. A completed
+	// submission can recycle independently of every other live recording.
+	std::vector<std::unique_ptr<FWorkerCommandBucket>> Standalone;
+	std::vector<std::uint32_t> FreeStandalone;
+	std::atomic<bool> FailedStandalone{false};
+	std::uint32_t Generation = 0;
+	std::uint32_t NextGeneration() noexcept
+	{
+		if (++Generation == 0) { ++Generation; }
+		return Generation;
+	}
 };
 
 } // namespace Maho::RHI

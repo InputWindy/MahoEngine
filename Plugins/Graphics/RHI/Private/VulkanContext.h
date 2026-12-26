@@ -55,6 +55,8 @@ struct FVulkanDeviceSupport
 	bool             bSamplerAnisotropy           = false;
 	float            MaxSamplerAnisotropy         = 1.0f;
 	bool             bExtendedStorageImageFormats = false;
+	VkPhysicalDeviceLimits Limits{};
+	bool             bDrawIndirectFirstInstance   = false;
 	bool             bMultiDrawIndirect           = false;
 	bool             bDrawIndirectCount           = false;
 	bool             bShaderBufferInt64Atomics    = false;
@@ -68,7 +70,6 @@ struct FVulkanDeviceSupport
 	bool             bTimelineSemaphore           = false;
 	bool             bKhrTimelineSemaphore        = false;
 	bool             bLazilyAllocatedMemory       = false;
-	bool             bPreferTileBasedRendering    = false;
 	std::uint32_t    MaxColorAttachments          = 4;
 	std::uint32_t    SupportedSampleCountsMask    = 1u;
 	std::uint32_t    MaxPushConstantBytes         = 128;
@@ -140,7 +141,12 @@ public:
 
 	void CopyRecentValidationMessages(std::vector<FRHIValidationMessage>& OutMessages) const;
 
-	void WaitDeviceIdle() const;
+	[[nodiscard]] VkResult WaitDeviceIdle() const;
+	[[nodiscard]] bool CheckExecution(VkResult Result) const noexcept;
+	[[nodiscard]] ERHIDeviceFault GetFault() const noexcept { return Fault.load(std::memory_order_acquire); }
+
+private:
+	mutable std::atomic<ERHIDeviceFault> Fault{ ERHIDeviceFault::None };
 
 private:
 	struct FProbeCandidate

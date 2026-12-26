@@ -6,6 +6,7 @@
 #include "MaterialGlslEmitter.h"
 
 #include "MaterialTemplate.h"
+#include <RHI/SpirVBindings.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -19,27 +20,6 @@ namespace Maho::MaterialDetail
 
 namespace
 {
-
-[[nodiscard]] std::string SanitizeIdentifier(std::string_view Name)
-{
-	std::string Out;
-	Out.reserve(Name.size() + 1u);
-	for (const char Ch : Name)
-	{
-		const bool bAlpha = (Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z');
-		const bool bDigit = (Ch >= '0' && Ch <= '9');
-		Out.push_back((bAlpha || bDigit || Ch == '_') ? Ch : '_');
-	}
-	if (Out.empty())
-	{
-		Out = "Unnamed";
-	}
-	if (Out.front() >= '0' && Out.front() <= '9')
-	{
-		Out.insert(Out.begin(), '_');
-	}
-	return Out;
-}
 
 [[nodiscard]] std::string BuildParamValueExpr(const FMaterialParamSlot& Slot)
 {
@@ -98,52 +78,42 @@ namespace
 }
 
 void EmitParameterAbiGlsl(const FMaterialParamLayout& Layout,
-	const FMaterialPassBindingLayout& Bindings, bool bBindless,
-	EShaderStageType Stage, std::string& Out)
+	const FMaterialPassBindingLayout& Bindings, EShaderStageType Stage, std::string& Out)
 {
-	const std::uint32_t UboSlot   = std::min<std::uint32_t>(Bindings.MaterialGlobalsUboSlot, KMaxUniformBindings - 1u);
-	const std::uint32_t SsboSlot  = std::min<std::uint32_t>(Bindings.MaterialParamSsboSlot, KMaxStorageBufferBindings - 1u);
-	const std::uint32_t SsboBind  = KStorageBufferBindingBase + SsboSlot;
-	const std::uint32_t TexBase   = std::min<std::uint32_t>(Bindings.MaterialTextureBaseSlot, KMaxSampledTextureBindings - 1u);
-	const std::uint32_t TexMaxCnt = KMaxSampledTextureBindings - TexBase;
-	const std::uint32_t TexCount  = std::min<std::uint32_t>(Bindings.MaterialTextureSlotCount, TexMaxCnt);
-
-	Out.clear();
-	Out += "// ── Unified Dynamic MaterialParamSSBO ABI (Set 0 Binding " + std::to_string(SsboBind) + ") ──\n";
-	Out += "layout(std430, set = 0, binding = " + std::to_string(SsboBind) + ") readonly buffer MahoMaterialParamSSBO {\n";
+	// A single target mapping is shared with the typed ShaderCompiler and RHI.
+	// The material pass layout has already been checked, so no slot clamping.
+	using namespace SpirVBindings;
+	const auto At = [](std::uint32_t Binding, std::uint32_t Set = ResourceSet)
+	{
+		return "set = " + std::to_string(Set) + ", binding = " + std::to_string(Binding);
+	};
+	const bool bBindless = Bindings.Layout.bUseBindless;
+	const auto TexCount = bBindless ? 0u : Bindings.MaterialTextureSlotCount;
+	const auto Ssbo = At(StorageBuffer(Bindings.MaterialParamSsboSlot));
+	Out.assign(Bindings.GetDeclarations());
+	Out += "layout(std430, " + Ssbo + ") readonly buffer MahoMaterialParamSSBO {\n";
 	Out += "    uint Words[];\n";
 	Out += "} uMahoMaterial;\n\n";
 
 	if (bBindless)
 	{
-		Out += "layout(set = 1, binding = 0) uniform sampler2D uMahoBindlessTextures[];\n\n";
+		Out += "layout(" + At(BindlessTexture, BindlessSet) + ") uniform sampler2D uMahoBindlessTextures[];\n\n";
 	}
-	else if (TexCount > 0u)
+	for (std::uint32_t I = 0; I < TexCount; ++I)
 	{
-		for (std::uint32_t I = 0; I < TexCount; ++I)
-		{
-			const std::uint32_t Binding = KMaxUniformBindings + TexBase + I;
-			Out += "layout(set = 0, binding = " + std::to_string(Binding)
-				+ ") uniform sampler2D uMahoMaterialTex" + std::to_string(I) + ";\n";
-		}
-		Out += "\n";
+		const auto Binding = SampledTexture(Bindings.MaterialTextureBaseSlot + I);
+		Out += "layout(" + At(Binding) + ") uniform sampler2D uMahoMaterialTex" + std::to_string(I) + ";\n";
 	}
 
-	const bool bHasCubeSlot = (Bindings.MaterialCubeTextureSlot < KMaxSampledTextureBindings);
-	const bool bHasArrSlot  = (Bindings.MaterialArray2DTextureSlot < KMaxSampledTextureBindings);
+	const bool bHasCubeSlot = Bindings.MaterialCubeTextureSlot != KMaterialInvalidSlot;
+	const bool bHasArrSlot  = Bindings.MaterialArray2DTextureSlot != KMaterialInvalidSlot;
 	if (bHasCubeSlot)
 	{
-		const std::uint32_t Binding = KMaxUniformBindings + Bindings.MaterialCubeTextureSlot;
-		Out += "layout(set = 0, binding = " + std::to_string(Binding) + ") uniform samplerCube uMahoMaterialCube;\n";
+		Out += "layout(" + At(SampledTexture(Bindings.MaterialCubeTextureSlot)) + ") uniform samplerCube uMahoMaterialCube;\n";
 	}
 	if (bHasArrSlot)
 	{
-		const std::uint32_t Binding = KMaxUniformBindings + Bindings.MaterialArray2DTextureSlot;
-		Out += "layout(set = 0, binding = " + std::to_string(Binding) + ") uniform sampler2DArray uMahoMaterialTexArray;\n";
-	}
-	if (bHasCubeSlot || bHasArrSlot)
-	{
-		Out += "\n";
+		Out += "layout(" + At(SampledTexture(Bindings.MaterialArray2DTextureSlot)) + ") uniform sampler2DArray uMahoMaterialTexArray;\n";
 	}
 
 	Out += "struct FMahoMaterialGlobals {\n";
@@ -153,10 +123,17 @@ void EmitParameterAbiGlsl(const FMaterialParamLayout& Layout,
 
 	Out += "// Pipelines may define `MAHO_MATERIAL_GLOBALS_DEFINED` and provide `MahoGetMaterialGlobals()`.\n";
 	Out += "#ifndef MAHO_MATERIAL_GLOBALS_DEFINED\n";
-	Out += "layout(std140, set = 0, binding = " + std::to_string(UboSlot) + ") uniform MahoDefaultMaterialGlobalsUBO {\n";
-	Out += "    FMahoMaterialGlobals uMahoGlobals;\n";
-	Out += "};\n";
-	Out += "FMahoMaterialGlobals MahoGetMaterialGlobals() { return uMahoGlobals; }\n";
+	if (Bindings.MaterialGlobalsUboSlot != KMaterialInvalidSlot)
+	{
+		Out += "layout(std140, " + At(Uniform(Bindings.MaterialGlobalsUboSlot)) + ") uniform MahoDefaultMaterialGlobalsUBO {\n";
+		Out += "    FMahoMaterialGlobals uMahoGlobals;\n";
+		Out += "};\n";
+		Out += "FMahoMaterialGlobals MahoGetMaterialGlobals() { return uMahoGlobals; }\n";
+	}
+	else
+	{
+		Out += "#error Pass must supply MahoGetMaterialGlobals\n";
+	}
 	Out += "#endif\n\n";
 
 	Out += "uint MahoSafeInstance(uint instId) {\n";
@@ -264,7 +241,7 @@ void EmitParameterAbiGlsl(const FMaterialParamLayout& Layout,
 	Out += "\n";
 
 	// Stage-agnostic instance expression: templates may override `MAHO_INSTANCE_ID` (e.g. `mv.InstanceId`
-	// in a vertex/WPO block, `uPush.InstanceId` in compute, or default `mp.InstanceId` in fragment).
+	// in a vertex/WPO block, `Params.InstanceId` in compute, or default `mp.InstanceId` in fragment).
 	Out += "// ── Frozen Parameter Accessor Macros ──\n";
 	Out += "#ifndef MAHO_INSTANCE_ID\n";
 	Out += "#define MAHO_INSTANCE_ID (mp.InstanceId)\n";
@@ -275,7 +252,7 @@ void EmitParameterAbiGlsl(const FMaterialParamLayout& Layout,
 		{
 			continue;
 		}
-		const std::string Ident = SanitizeIdentifier(Slot.Name);
+		const std::string Ident = MaterialParameterIdentifier(Slot.Name);
 		const std::string Expr  = BuildParamValueExpr(Slot);
 		Out += "#define PARAM_FOR_" + Ident + "(instId) (" + Expr + ")\n";
 		Out += "#define PARAM_" + Ident + " PARAM_FOR_" + Ident + "(MAHO_INSTANCE_ID)\n";
@@ -293,10 +270,10 @@ void BuildMaterialEmitContext(
 	const IMaterialShadingModel& ShadingModel,
 	const FMaterialPassBindingLayout& PassBindings,
 	const std::vector<std::pair<std::string, std::int32_t>>& SortedStaticSwitches,
-	bool bBindless,
 	EShaderStageType Stage,
 	FMaterialEmitContext& OutCtx)
 {
+	const bool bBindless = PassBindings.Layout.bUseBindless;
 	OutCtx = FMaterialEmitContext{};
 	OutCtx.Master         = &Master;
 	OutCtx.Analysis       = &Analysis;
@@ -317,7 +294,7 @@ void BuildMaterialEmitContext(
 	// 2. Static switch defines (supports both Bool 0/1 and Int/Enum tiers)
 	for (const auto& Sw : SortedStaticSwitches)
 	{
-		OutCtx.StaticSwitchDefinesGlsl += "#define STATIC_" + SanitizeIdentifier(Sw.first)
+		OutCtx.StaticSwitchDefinesGlsl += "#define STATIC_" + MaterialParameterIdentifier(Sw.first)
 			+ " " + std::to_string(Sw.second) + "\n";
 	}
 	if (!OutCtx.StaticSwitchDefinesGlsl.empty())
@@ -326,7 +303,7 @@ void BuildMaterialEmitContext(
 	}
 
 	// 3. Unified dynamic SSBO parameter ABI + PARAM_* macros
-	EmitParameterAbiGlsl(Layout, PassBindings, bBindless, Stage, OutCtx.ParameterAbiGlsl);
+	EmitParameterAbiGlsl(Layout, PassBindings, Stage, OutCtx.ParameterAbiGlsl);
 
 	// 4. Author code blocks wrapped with deterministic `#line` bases (`#line LineBase` sets the next
 	// line in shaderc's glslang preprocessor to `LineBase`, so line 1 of author code == LineBase).

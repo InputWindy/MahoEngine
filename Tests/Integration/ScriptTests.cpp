@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Language-agnostic contract & integration tests for `Plugins/Script` (default Lua 5.4 backend).
+/// @brief Language-agnostic contract & integration tests for `Plugins/Gameplay/Features/ScriptFeature/Backends` (default Lua 5.4 backend).
 ///
 /// Exercises:
 ///   1. Backend discovery & capability negotiation (`FScriptBackendInfo`).

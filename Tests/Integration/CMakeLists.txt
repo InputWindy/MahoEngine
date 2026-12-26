@@ -1,3 +1,5 @@
+include(AITests.cmake)
+
 add_library(MahoTestContracts INTERFACE)
 target_include_directories(MahoTestContracts INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 maho_add_plugin(NAME TestProvider MODULE Provider DEFAULT SOURCES Provider.cpp
@@ -122,68 +124,201 @@ if(MAHO_PLATFORM STREQUAL "MacOS")
 endif()
 
 add_frontend_contract(UI UI)
+add_frontend_contract(UIInput Input UI)
 target_link_libraries(MahoPluginUITests PRIVATE Threads::Threads)
 
-# Full RHI (Vulkan 1.3 Core + VMA) + ShaderCompiler (shaderc) + RDG integration suite.
-add_executable(MahoRHIRDGTests RHIRDGTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
-maho_configure_target(MahoRHIRDGTests)
-target_link_libraries(MahoRHIRDGTests PRIVATE
-    Maho::Runtime Maho::Log Maho::Paths Maho::Config Maho::Window
-    Maho::RHI Maho::ShaderCompiler Maho::RDG)
-if(MAHO_PLATFORM STREQUAL "MacOS")
-    target_sources(MahoRHIRDGTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
-endif()
-maho_link_plugins(MahoRHIRDGTests RDG ShaderCompiler RHI Window Config Paths Log)
-add_test(NAME Integration.RHIRDG COMMAND MahoRHIRDGTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIRDGTests>")
-set_tests_properties(Integration.RHIRDG PROPERTIES TIMEOUT 90)
+# Exercise RDG's private cache publication and rollback without a GPU or a
+# global allocator override. Only the value-type handles come from the RHI API.
+add_executable(MahoRDGPipelineCacheTests RDGPipelineCacheTests.cpp)
+maho_configure_target(MahoRDGPipelineCacheTests)
+target_include_directories(MahoRDGPipelineCacheTests PRIVATE "${MAHO_ROOT}/Plugins/Graphics/RDG/Private")
+target_link_libraries(MahoRDGPipelineCacheTests PRIVATE Maho::Core Maho::RHI)
+add_test(NAME Integration.RDGPipelineCache COMMAND MahoRDGPipelineCacheTests)
+set_tests_properties(Integration.RDGPipelineCache PROPERTIES TIMEOUT 15)
 
-# Pipeline-extensible Material mechanism layer tests (pure-CPU + 2D/UI, 3D Forward, 3D MRT Deferred, Compute GPU).
-add_executable(MahoMaterialTests MaterialTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
-maho_configure_target(MahoMaterialTests)
-target_link_libraries(MahoMaterialTests PRIVATE
-    Maho::Runtime Maho::Log Maho::Paths Maho::Config Maho::VFS Maho::Reflect Maho::Archive
-    Maho::Math Maho::Window Maho::RHI Maho::ShaderCompiler Maho::RDG Maho::Material)
-if(MAHO_PLATFORM STREQUAL "MacOS")
-    target_sources(MahoMaterialTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
-endif()
-maho_link_plugins(MahoMaterialTests Log Paths Config VFS Reflect Archive Window RHI ShaderCompiler RDG Material)
-add_test(NAME Integration.Material COMMAND MahoMaterialTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMaterialTests>")
-set_tests_properties(Integration.Material PROPERTIES TIMEOUT 90)
+if(MAHO_TEST_EXTERNAL_PROVIDERS)
+    # Full RHI (Vulkan 1.3 Core + VMA) + ShaderCompiler (shaderc) + RDG integration suite.
+    add_executable(MahoRHIRDGTests RHIRDGTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoRHIRDGTests)
+    target_link_libraries(MahoRHIRDGTests PRIVATE
+        Maho::Runtime Maho::Log Maho::Paths Maho::Config Maho::Window
+        Maho::RHI Maho::ShaderCompiler Maho::RDG)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoRHIRDGTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoRHIRDGTests RDG ShaderCompiler RHI Window Config Paths Log)
+    add_test(NAME Integration.RHIRDG COMMAND MahoRHIRDGTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIRDGTests>")
+    set_tests_properties(Integration.RHIRDG PROPERTIES TIMEOUT 90
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+    include(RHIFailureTests.cmake)
 
-# RenderFramework build-time pruning verification: links ONLY Log + Paths + Config + RHI + RDG (ZERO Material/ShaderCompiler/Window).
-add_executable(MahoRenderFrameworkPrunedTests RenderFrameworkPrunedTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
-maho_configure_target(MahoRenderFrameworkPrunedTests)
-target_link_libraries(MahoRenderFrameworkPrunedTests PRIVATE Maho::Runtime Maho::RenderFramework)
-if(MAHO_PLATFORM STREQUAL "MacOS")
-    target_sources(MahoRenderFrameworkPrunedTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
-endif()
-maho_link_plugins(MahoRenderFrameworkPrunedTests RDG RHI Config Paths Log)
-add_test(NAME Integration.RenderFrameworkPruned COMMAND MahoRenderFrameworkPrunedTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRenderFrameworkPrunedTests>")
-set_tests_properties(Integration.RenderFrameworkPruned PROPERTIES TIMEOUT 90)
+    foreach(name IN ITEMS ShaderCompiler ShaderParameters RenderFrameworkFault)
+        set(host Maho${name}Tests)
+        add_executable(${host} ${name}Tests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+        maho_configure_target(${host})
+        target_link_libraries(${host} PRIVATE Maho::Runtime)
+        if(MAHO_PLATFORM STREQUAL "MacOS")
+            target_sources(${host} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+        endif()
+    endforeach()
+    target_link_libraries(MahoShaderParametersTests PRIVATE Maho::RHI Maho::RDG Maho::ShaderCompiler)
+    maho_link_plugins(MahoShaderParametersTests RDG RHI ShaderCompiler Log Config Paths)
+    add_test(NAME Integration.ShaderParameters COMMAND MahoShaderParametersTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoShaderParametersTests>")
+    set_tests_properties(Integration.ShaderParameters PROPERTIES TIMEOUT 90
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+    target_link_libraries(MahoShaderCompilerTests PRIVATE Maho::ShaderCompiler Maho::VFS)
+    target_link_libraries(MahoRenderFrameworkFaultTests PRIVATE Maho::RenderFramework)
+    maho_link_plugins(MahoShaderCompilerTests ShaderCompiler VFS Log)
+    add_test(NAME Integration.ShaderCompiler COMMAND MahoShaderCompilerTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoShaderCompilerTests>")
+    set_tests_properties(Integration.ShaderCompiler PROPERTIES TIMEOUT 45)
+    maho_link_plugins(MahoRenderFrameworkFaultTests RDG RHI Config Paths Log OVERRIDES RHI=MahoRHIFaultTest)
+    foreach(borrow IN ITEMS 0 1)
+        add_test(NAME Integration.RenderFrameworkFault.${borrow} COMMAND MahoRenderFrameworkFaultTests
+            WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRenderFrameworkFaultTests>")
+        set_tests_properties(Integration.RenderFrameworkFault.${borrow} PROPERTIES TIMEOUT 45
+            ENVIRONMENT "MAHO_TEST_RHI_FAILURE=Idle;MAHO_TEST_BORROW_RHI=${borrow}")
+    endforeach()
 
-# RenderFramework full profile, capability negotiation, rollback & symmetric Gameplay<->Render hand-off tests.
-add_executable(MahoRenderFrameworkTests RenderFrameworkTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
-maho_configure_target(MahoRenderFrameworkTests)
-target_link_libraries(MahoRenderFrameworkTests PRIVATE
-    Maho::Runtime Maho::GameplayFramework Maho::RenderFramework)
-if(MAHO_PLATFORM STREQUAL "MacOS")
-    target_sources(MahoRenderFrameworkTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
-endif()
-maho_link_plugins(MahoRenderFrameworkTests Log Paths Config VFS Reflect Archive RHI ShaderCompiler RDG Material SpatialAccel ECS)
-add_test(NAME Integration.RenderFramework COMMAND MahoRenderFrameworkTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRenderFrameworkTests>")
-set_tests_properties(Integration.RenderFramework PROPERTIES TIMEOUT 90)
+    add_executable(MahoRHILifetimeStress RHILifetimeStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoRHILifetimeStress)
+    target_link_libraries(MahoRHILifetimeStress PRIVATE Maho::Runtime Maho::RHI Maho::Config)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoRHILifetimeStress PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoRHILifetimeStress RHI Config Paths Log)
+    add_test(NAME Integration.RHILifetimeStress COMMAND MahoRHILifetimeStress
+             WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHILifetimeStress>")
+    set_tests_properties(Integration.RHILifetimeStress PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
-# Math & WorldTypes foundation tests.
+    add_executable(MahoRDGQueueStress RDGQueueStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoRDGQueueStress)
+    target_link_libraries(MahoRDGQueueStress PRIVATE
+        Maho::Runtime Maho::Log Maho::Paths Maho::Config Maho::Window
+        Maho::RHI Maho::ShaderCompiler Maho::RDG)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoRDGQueueStress PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoRDGQueueStress RDG ShaderCompiler RHI Window Config Paths Log)
+    add_test(NAME Integration.RDGQueueStress COMMAND MahoRDGQueueStress WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRDGQueueStress>")
+    set_tests_properties(Integration.RDGQueueStress PROPERTIES TIMEOUT 75
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+
+    add_executable(MahoRDGGraphStress RDGGraphStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoRDGGraphStress)
+    target_link_libraries(MahoRDGGraphStress PRIVATE Maho::Runtime Maho::RHI Maho::RDG)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoRDGGraphStress PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoRDGGraphStress RDG RHI Config Paths Log)
+    add_test(NAME Integration.RDGGraphStress COMMAND MahoRDGGraphStress
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRDGGraphStress>")
+    set_tests_properties(Integration.RDGGraphStress PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+
+    # Pipeline-extensible Material mechanism layer tests (pure-CPU + 2D/UI, 3D Forward, 3D MRT Deferred, Compute GPU).
+    add_executable(MahoMaterialTests MaterialTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoMaterialTests)
+    target_link_libraries(MahoMaterialTests PRIVATE
+        Maho::Runtime Maho::Log Maho::Paths Maho::Config Maho::VFS Maho::Reflect Maho::Archive
+        Maho::Math Maho::Window Maho::RHI Maho::ShaderCompiler Maho::RDG Maho::Material)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoMaterialTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoMaterialTests Log Paths Config VFS Reflect Archive Window RHI ShaderCompiler RDG Material)
+    add_test(NAME Integration.Material COMMAND MahoMaterialTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMaterialTests>")
+    set_tests_properties(Integration.Material PROPERTIES TIMEOUT 90)
+
+    add_executable(MahoMaterialLifecycleTests MaterialLifecycleTests.cpp)
+    maho_configure_target(MahoMaterialLifecycleTests)
+    target_link_libraries(MahoMaterialLifecycleTests PRIVATE Maho::Runtime Maho::Material Maho::Reflect)
+    maho_link_plugins(MahoMaterialLifecycleTests Log Reflect Material)
+    add_test(NAME Integration.MaterialLifecycle COMMAND MahoMaterialLifecycleTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMaterialLifecycleTests>")
+    add_test(NAME Integration.MaterialLifecycle.Blocked COMMAND MahoMaterialLifecycleTests blocked
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMaterialLifecycleTests>")
+    set_tests_properties(Integration.MaterialLifecycle Integration.MaterialLifecycle.Blocked PROPERTIES TIMEOUT 30)
+
+    # Project-level PC pipelines exercise the same public framework in offscreen mode.
+    function(maho_add_pc_graphics_test name pipeline)
+        set(target "MahoPC${name}Tests")
+        set(samples "${MAHO_ROOT}/Samples/GraphicsPC")
+        add_executable(${target} "PC${name}Tests.cpp" "${samples}/${pipeline}/${pipeline}.cpp"
+            "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+        maho_configure_target(${target})
+        target_include_directories(${target} PRIVATE "${samples}")
+        target_link_libraries(${target} PRIVATE Maho::Runtime Maho::RenderFramework Maho::Math)
+        if(MAHO_PLATFORM STREQUAL "MacOS")
+            target_sources(${target} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+        endif()
+        maho_link_plugins(${target} Log Paths Config VFS Reflect Archive RHI ShaderCompiler RDG Material)
+        add_test(NAME Integration.PC${name} COMMAND ${target}
+            WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>")
+        add_test(NAME Integration.PC${name}.Stress COMMAND ${target} --stress
+            WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>")
+        set_tests_properties(Integration.PC${name} Integration.PC${name}.Stress PROPERTIES
+            TIMEOUT 120 RESOURCE_LOCK GraphicsPC
+            ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+    endfunction()
+    maho_add_pc_graphics_test(Canvas Canvas2D)
+    maho_add_pc_graphics_test(Forward Forward3D)
+
+    # RenderFramework build-time pruning verification: links ONLY Log + Paths + Config + RHI + RDG (ZERO Material/ShaderCompiler/Window).
+    add_executable(MahoRenderFrameworkPrunedTests RenderFrameworkPrunedTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoRenderFrameworkPrunedTests)
+    target_link_libraries(MahoRenderFrameworkPrunedTests PRIVATE Maho::Runtime Maho::RenderFramework)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoRenderFrameworkPrunedTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoRenderFrameworkPrunedTests RDG RHI Config Paths Log)
+    add_test(NAME Integration.RenderFrameworkPruned COMMAND MahoRenderFrameworkPrunedTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRenderFrameworkPrunedTests>")
+    set_tests_properties(Integration.RenderFrameworkPruned PROPERTIES TIMEOUT 90)
+
+    # RenderFramework full profile, capability negotiation, rollback & symmetric Gameplay<->Render hand-off tests.
+    add_executable(MahoRenderFrameworkTests RenderFrameworkTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoRenderFrameworkTests)
+    target_link_libraries(MahoRenderFrameworkTests PRIVATE
+        Maho::Runtime Maho::GameplayFramework Maho::RenderFramework)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoRenderFrameworkTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoRenderFrameworkTests Log Paths Config VFS Reflect Archive RHI ShaderCompiler RDG Material ECS)
+    add_test(NAME Integration.RenderFramework COMMAND MahoRenderFrameworkTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRenderFrameworkTests>")
+    set_tests_properties(Integration.RenderFramework PROPERTIES TIMEOUT 90)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/PhysicsTests.cmake")
+
+# Math, entity identity and world origin foundation tests.
 add_executable(MahoMathTests MathTests.cpp)
 maho_configure_target(MahoMathTests)
-target_link_libraries(MahoMathTests PRIVATE Maho::Math Maho::WorldTypes)
+target_link_libraries(MahoMathTests PRIVATE Maho::Math Maho::EntityTypes Maho::WorldOriginTracker)
 add_test(NAME Gameplay.Math COMMAND MahoMathTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMathTests>")
 set_tests_properties(Gameplay.Math PROPERTIES TIMEOUT 30)
 
-# Gameplay v2 build-time pruning verification: links ONLY ECS + SpatialAccel (ZERO WorldPartition/SpatialLease/Scene).
+include(AnimationTests.cmake)
+include(NavigationTests.cmake)
+include(WorldBackendsTests.cmake)
+include(MotionFeatureTests.cmake)
+include(DecisionFeatureTests.cmake)
+if(MAHO_TEST_EXTERNAL_PROVIDERS)
+    include(MediaFeatureTests.cmake)
+endif()
+
+# A bare world requires only the ECS module. Exercise both provider choices.
+include(GameplayIsolationTests.cmake)
+
+# Preset values must compile without access to the ECS registry or any feature.
+add_library(MahoGameplayComponentContracts OBJECT GameplayComponentContracts.cpp)
+maho_configure_target(MahoGameplayComponentContracts)
+target_link_libraries(MahoGameplayComponentContracts PRIVATE
+    Maho::SceneComponent Maho::PhysicsComponent Maho::NavigationComponent Maho::AnimationComponent
+    Maho::AIComponent Maho::AudioComponent Maho::ScriptComponent)
+
 add_executable(MahoGameplayPruned2DTests GameplayPruned2DTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoGameplayPruned2DTests)
-target_link_libraries(MahoGameplayPruned2DTests PRIVATE Maho::Runtime Maho::GameplayFramework)
+target_link_libraries(MahoGameplayPruned2DTests PRIVATE Maho::Runtime Maho::GameplayFramework Maho::SceneSpatialBridge)
 if(MAHO_PLATFORM STREQUAL "MacOS")
     target_sources(MahoGameplayPruned2DTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
@@ -192,29 +327,54 @@ add_test(NAME Gameplay.Pruned2D COMMAND MahoGameplayPruned2DTests WORKING_DIRECT
 set_tests_properties(Gameplay.Pruned2D PROPERTIES TIMEOUT 60)
 
 # Gameplay v2 full mechanism contract + concurrency + fault-injection + OpenWorld E2E tests
-# (also exercises the project-side `Samples/SceneReference` sample plugin on top of pure engine mechanisms).
+# Exercises the optional scene feature without a scene module or a sample dependency.
 add_executable(MahoGameplayWorldTests GameplayWorldTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoGameplayWorldTests)
-target_link_libraries(MahoGameplayWorldTests PRIVATE Maho::Runtime Maho::GameplayFramework Maho::SceneReference)
+target_link_libraries(MahoGameplayWorldTests PRIVATE Maho::Runtime Maho::SceneFeature)
 if(MAHO_PLATFORM STREQUAL "MacOS")
     target_sources(MahoGameplayWorldTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
-maho_link_plugins(MahoGameplayWorldTests Scene SpatialAccel WorldPartition SpatialLease ECS)
+maho_link_plugins(MahoGameplayWorldTests SpatialAccel WorldPartition SpatialLease ECS)
 add_test(NAME Gameplay.WorldE2E COMMAND MahoGameplayWorldTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayWorldTests>")
 set_tests_properties(Gameplay.WorldE2E PROPERTIES TIMEOUT 60)
 
-# Asset Pipeline E2E: Single-pass offline DCC -> .masset/.mpak (Texture BC7/ASTC, StaticMesh+LOD+Meshlets,
-# SkeletalMesh+Skeleton+Animation, Audio PCM pages, DataAsset, 2-level DDC) + Runtime AssetIO async streaming.
-add_executable(MahoAssetPipelineTests AssetPipelineTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
-maho_configure_target(MahoAssetPipelineTests)
-target_link_libraries(MahoAssetPipelineTests PRIVATE
-    Maho::Runtime Maho::Log Maho::VFS Maho::Asset Maho::AssetCompiler Maho::GameplayFramework)
+add_executable(MahoGameplayStress GameplayStress.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(MahoGameplayStress)
+target_link_libraries(MahoGameplayStress PRIVATE Maho::Runtime Maho::SceneFeature)
 if(MAHO_PLATFORM STREQUAL "MacOS")
-    target_sources(MahoAssetPipelineTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    target_sources(MahoGameplayStress PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
 endif()
-maho_link_plugins(MahoAssetPipelineTests Log VFS Asset ECS SpatialAccel WorldPartition)
-add_test(NAME Integration.AssetPipeline COMMAND MahoAssetPipelineTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAssetPipelineTests>")
-set_tests_properties(Integration.AssetPipeline PROPERTIES TIMEOUT 120)
+maho_link_plugins(MahoGameplayStress SpatialAccel WorldPartition SpatialLease ECS)
+add_test(NAME Gameplay.Stress COMMAND MahoGameplayStress WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayStress>")
+add_test(NAME Gameplay.StressBoundaries COMMAND MahoGameplayStress --boundaries WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGameplayStress>")
+set_tests_properties(Gameplay.Stress Gameplay.StressBoundaries PROPERTIES TIMEOUT 180)
+
+if(MAHO_TEST_EXTERNAL_PROVIDERS)
+    add_executable(MahoWorldAssetTests WorldAssetTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoWorldAssetTests)
+    target_link_libraries(MahoWorldAssetTests PRIVATE Maho::Runtime Maho::SceneFeature Maho::VFS Maho::Asset)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoWorldAssetTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoWorldAssetTests VFS Asset SpatialAccel ECS)
+    add_test(NAME Gameplay.WorldAssets COMMAND MahoWorldAssetTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoWorldAssetTests>")
+    set_tests_properties(Gameplay.WorldAssets PROPERTIES TIMEOUT 60)
+endif()
+
+if(MAHO_TEST_EXTERNAL_PROVIDERS AND TARGET Maho::AssetCompiler)
+    # Asset Pipeline E2E: Single-pass offline DCC -> .masset/.mpak (Texture BC7/ASTC, StaticMesh+LOD+Meshlets,
+    # SkeletalMesh+Skeleton+Animation, Audio PCM pages, DataAsset, 2-level DDC) + Runtime AssetIO async streaming.
+    add_executable(MahoAssetPipelineTests AssetPipelineTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoAssetPipelineTests)
+    target_link_libraries(MahoAssetPipelineTests PRIVATE
+        Maho::Runtime Maho::Log Maho::VFS Maho::Asset Maho::AssetCompiler Maho::SceneFeature)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoAssetPipelineTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoAssetPipelineTests Log VFS Asset ECS WorldPartition)
+    add_test(NAME Integration.AssetPipeline COMMAND MahoAssetPipelineTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAssetPipelineTests>")
+    set_tests_properties(Integration.AssetPipeline PROPERTIES TIMEOUT 120)
+endif()
 
 # Asset plugin build-time replacement contract test (R1-4).
 maho_add_plugin(NAME AlternativeAssetProvider MODULE Asset SOURCES AlternativeAssetProvider.cpp
@@ -229,20 +389,22 @@ maho_link_plugins(MahoAssetReplacementTests VFS Asset OVERRIDES Asset=Alternativ
 add_test(NAME Integration.AssetReplacement COMMAND MahoAssetReplacementTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAssetReplacementTests>")
 set_tests_properties(Integration.AssetReplacement PROPERTIES TIMEOUT 45)
 
-# Agent-First Observability & Introspection E2E test (TaskGraph/ThreadedServer trace, CriticalPath,
-# Spike capture, ECS<->Reflect, SpatialAccel, WorldPartition, RHI/RDG/Material/Asset, PNG health, Live IPC).
-add_executable(MahoInspectTests InspectTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
-maho_configure_target(MahoInspectTests)
-target_link_libraries(MahoInspectTests PRIVATE
-    Maho::Runtime Maho::Log Maho::Reflect Maho::Inspect Maho::Asset
-    Maho::RHI Maho::RDG Maho::Material Maho::ECS Maho::SpatialAccel Maho::WorldPartition)
-if(MAHO_PLATFORM STREQUAL "MacOS")
-    target_sources(MahoInspectTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+if(MAHO_TEST_EXTERNAL_PROVIDERS)
+    # Agent-First Observability & Introspection E2E test (TaskGraph/ThreadedServer trace, CriticalPath,
+    # Spike capture, ECS<->Reflect, SpatialAccel, WorldPartition, RHI/RDG/Material/Asset, PNG health, Live IPC).
+    add_executable(MahoInspectTests InspectTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoInspectTests)
+    target_link_libraries(MahoInspectTests PRIVATE
+        Maho::Runtime Maho::Log Maho::Reflect Maho::Inspect Maho::Asset
+        Maho::RHI Maho::RDG Maho::Material Maho::ECS Maho::SpatialAccel Maho::WorldPartition)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoInspectTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoInspectTests Log Paths Config VFS Name Reflect Archive
+        ShaderCompiler RHI RDG Material Asset ECS SpatialAccel WorldPartition Inspect)
+    add_test(NAME Integration.Inspect COMMAND MahoInspectTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoInspectTests>")
+    set_tests_properties(Integration.Inspect PROPERTIES TIMEOUT 90)
 endif()
-maho_link_plugins(MahoInspectTests Log Paths Config VFS Name Reflect Archive
-    ShaderCompiler RHI RDG Material Asset ECS SpatialAccel WorldPartition Inspect)
-add_test(NAME Integration.Inspect COMMAND MahoInspectTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoInspectTests>")
-set_tests_properties(Integration.Inspect PROPERTIES TIMEOUT 90)
 
 # Inspect plugin build-time replacement contract test (R1-4).
 maho_add_plugin(NAME AlternativeInspectProvider MODULE Inspect SOURCES AlternativeInspectProvider.cpp
@@ -257,19 +419,21 @@ maho_link_plugins(MahoInspectReplacementTests Inspect OVERRIDES Inspect=Alternat
 add_test(NAME Integration.InspectReplacement COMMAND MahoInspectReplacementTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoInspectReplacementTests>")
 set_tests_properties(Integration.InspectReplacement PROPERTIES TIMEOUT 45)
 
-# Script abstraction layer + default Lua 5.4 backend contract test (eval, 0-based marshalling,
-# bytecode, VFS require + hot-reload, host functions, object/closure handles, IReflect bridge,
-# strict sandbox, instruction & FMemory limits, multi-VM isolation).
-add_executable(MahoScriptTests ScriptTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
-maho_configure_target(MahoScriptTests)
-target_link_libraries(MahoScriptTests PRIVATE
-    Maho::Runtime Maho::Log Maho::VFS Maho::Reflect Maho::Script)
-if(MAHO_PLATFORM STREQUAL "MacOS")
-    target_sources(MahoScriptTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+if(MAHO_TEST_EXTERNAL_PROVIDERS)
+    # Script abstraction layer + default Lua 5.4 backend contract test (eval, 0-based marshalling,
+    # bytecode, VFS require + hot-reload, host functions, object/closure handles, IReflect bridge,
+    # strict sandbox, instruction & FMemory limits, multi-VM isolation).
+    add_executable(MahoScriptTests ScriptTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoScriptTests)
+    target_link_libraries(MahoScriptTests PRIVATE
+        Maho::Runtime Maho::Log Maho::VFS Maho::Reflect Maho::Script)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoScriptTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoScriptTests Log VFS Reflect Script)
+    add_test(NAME Integration.Script COMMAND MahoScriptTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoScriptTests>")
+    set_tests_properties(Integration.Script PROPERTIES TIMEOUT 60)
 endif()
-maho_link_plugins(MahoScriptTests Log VFS Reflect Script)
-add_test(NAME Integration.Script COMMAND MahoScriptTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoScriptTests>")
-set_tests_properties(Integration.Script PROPERTIES TIMEOUT 60)
 
 # Script plugin build-time replacement contract test (R1-4: swap Lua54 for an alternative language backend).
 maho_add_plugin(NAME AlternativeScriptBackend MODULE Script SOURCES AlternativeScriptBackend.cpp
@@ -283,3 +447,36 @@ endif()
 maho_link_plugins(MahoScriptReplacementTests Script OVERRIDES Script=AlternativeScriptBackend)
 add_test(NAME Integration.ScriptReplacement COMMAND MahoScriptReplacementTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoScriptReplacementTests>")
 set_tests_properties(Integration.ScriptReplacement PROPERTIES TIMEOUT 45)
+
+if(MAHO_TEST_EXTERNAL_PROVIDERS)
+    # Runtime Audio plugin integration test (software mixer, 2D spatialization, voice stealing, .masset AudioClip, miniaudio/null fallback).
+    add_executable(MahoAudioTests AudioTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoAudioTests)
+    target_link_libraries(MahoAudioTests PRIVATE Maho::Runtime Maho::Audio)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoAudioTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoAudioTests Log Audio)
+    add_test(NAME Integration.Audio COMMAND MahoAudioTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAudioTests>")
+    set_tests_properties(Integration.Audio PROPERTIES TIMEOUT 45)
+
+    # Core host exercise with controlled Async admission, rollback and outstanding leases.
+    add_executable(MahoAudioStopTests AudioStopTests.cpp)
+    maho_configure_target(MahoAudioStopTests)
+    target_link_libraries(MahoAudioStopTests PRIVATE Maho::Runtime Maho::Audio)
+    maho_link_plugins(MahoAudioStopTests Audio)
+    add_test(NAME Integration.AudioStop COMMAND MahoAudioStopTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAudioStopTests>")
+    set_tests_properties(Integration.AudioStop PROPERTIES TIMEOUT 45)
+
+    # Consume frozen UI packets through actual RDG/RHI draws.
+    add_executable(MahoUIRenderFeatureTests UIRenderFeatureTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoUIRenderFeatureTests)
+    target_link_libraries(MahoUIRenderFeatureTests PRIVATE
+        Maho::Runtime Maho::UI Maho::Input Maho::Window Maho::RenderFramework Maho::UIRenderFeature)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoUIRenderFeatureTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoUIRenderFeatureTests Log Paths Config Window Input UI ShaderCompiler RHI RDG UIRenderFeature)
+    add_test(NAME Integration.UIRenderFeature COMMAND MahoUIRenderFeatureTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoUIRenderFeatureTests>")
+    set_tests_properties(Integration.UIRenderFeature PROPERTIES TIMEOUT 60)
+endif()
