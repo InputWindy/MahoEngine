@@ -100,6 +100,9 @@ ctest --test-dir Build/pruned -C Development -R '^(Build[.]ProviderSelection|E2E
 
 | 文档 | 说明 |
 |---|---|
+| [第一阶段可靠性验收](Docs/Phase1Reliability.md) | 实测、故障处理、已知边界和复测命令 |
+| [RHI 公共契约](Plugins/Graphics/RHI/README.md) | 能力、录制、提交、呈现与停止语义 |
+| [Physics](Docs/Physics.md) / [Navigation](Docs/Navigation.md) / [Animation](Docs/Animation.md) / [AI](Docs/AI.md) | 2D、2.5D 和 3D 世界的独立默认后端 |
 | [Samples/ClassicRTS/README.md](Samples/ClassicRTS/README.md) | ClassicRTS 文件读取和启动验证 |
 | [Samples/MinimalApp/SceneReference/README.md](Samples/MinimalApp/SceneReference/README.md) | 收拢后的项目侧参考 Scene 插件说明 |
 | [AGENTS.md](AGENTS.md) | 冻结范围、R0 强制开发约束与 R1 全局架构原则 |
