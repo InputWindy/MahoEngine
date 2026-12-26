@@ -173,6 +173,8 @@ maho_link_plugins(MahoRenderFrameworkTests Log Paths Config VFS Reflect Archive 
 add_test(NAME Integration.RenderFramework COMMAND MahoRenderFrameworkTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRenderFrameworkTests>")
 set_tests_properties(Integration.RenderFramework PROPERTIES TIMEOUT 90)
 
+include("${CMAKE_CURRENT_LIST_DIR}/PhysicsTests.cmake")
+
 # Math & WorldTypes foundation tests.
 add_executable(MahoMathTests MathTests.cpp)
 maho_configure_target(MahoMathTests)
