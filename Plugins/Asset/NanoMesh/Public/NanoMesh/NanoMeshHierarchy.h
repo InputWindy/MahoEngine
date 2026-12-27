@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -550,7 +551,7 @@ inline void BvhSortNodes(const std::vector<FNanoHierarchyBuildNode>& Nodes,
 	return Stats.IsCovering() && CoverCount == ClusterCount;
 }
 
-/// @brief The CPU twin of one frame's node traversal inputs (`GPUDriven`'s cull feeds the same values).
+/// @brief One object-space hierarchy query for an affine instance and a single view.
 struct FNanoHierarchyCullView
 {
 	/// @brief World -> clip of the view (`uViewProj`).
@@ -562,13 +563,13 @@ struct FNanoHierarchyCullView
 	/// @brief Camera world position (the Cluster-LOD cut's distance denominator).
 	FVec3 CameraPos{};
 
-	/// @brief The normalized screen-space error budget (`SetLodErrorThreshold`).
+	/// @brief Finite, nonnegative error budget (normalized screen space for perspective).
 	float LodErrorThreshold = 0.005f;
 
-	/// @brief Per-view LOD scale (`FGPUDrivenViewDesc::LodScale`; `1` = the main view).
+	/// @brief Per-view error scale. Use 1 / world units per texel for an orthographic texel budget.
 	float LodScale = 1.0f;
 
-	/// @brief `true` for a CSM / orthographic caster: LOD is then a pure object-space compare.
+	/// @brief `true` when world units project uniformly, e.g. directional shadows.
 	bool bOrthographic = false;
 };
 
@@ -622,54 +623,35 @@ struct FNanoHierarchyCullStats
 	return Groups * KNanoMeshTraversalGroupSize;
 }
 
+/// @brief Conservative object-to-world length scale for a finite affine
+/// transform. Returns zero for a collapsed linear part and NaN for invalid input.
+/// The square root of the maximum absolute row sum of M^T M bounds the
+/// largest singular value. Rotation does not inflate it and shear cannot
+/// shrink the culling radius below the transformed sphere.
+[[nodiscard]] inline double NanoMeshInstanceScale(const FMat4& Model) noexcept
+{
+	for (float Value : Model.M)
+		if (!std::isfinite(Value)) return std::numeric_limits<double>::quiet_NaN();
+	if (Model.At(0, 3) != 0.f || Model.At(1, 3) != 0.f || Model.At(2, 3) != 0.f || Model.At(3, 3) != 1.f)
+		return std::numeric_limits<double>::quiet_NaN();
+	double Bound = 0;
+	for (int I = 0; I < 3; ++I)
+	{
+		double Row = 0;
+		for (int J = 0; J < 3; ++J)
+		{
+			double Dot = 0;
+			for (int K = 0; K < 3; ++K)
+				Dot += static_cast<double>(Model.At(I, K)) * Model.At(J, K);
+			Row += std::abs(Dot);
+		}
+		Bound = (std::max)(Bound, Row);
+	}
+	return std::sqrt(Bound);
+}
+
 namespace NanoMeshHierarchyDetail
 {
-
-/// @brief The Cluster-LOD cut of ONE cluster, byte-identical to `KClusterLodCutGlsl::PassesClusterLodCut`.
-///
-/// It is repeated here (not shared with `GPUDriven`) because `NanoMesh` may not include a consumer's header;
-/// the two copies are pinned together by the acceptance test that compares this twin's accepted set with the
-/// GPU's visible count for the same asset + camera.
-[[nodiscard]] inline bool PassesLodCutCpu(const FNanoCluster& Cluster, const FMat4& Model,
-	const FVec3& SharedCenterAsset, float SharedRadiusAsset, const FNanoHierarchyCullView& View) noexcept
-{
-	if (Cluster.Bounds.Radius > 0.0f && View.LodErrorThreshold >= 1.0f)
-	{
-		return true; // a threshold of 1 keeps everything: the escape hatch every caller relies on
-	}
-
-	// A CSM / ortho view: the projected scale is constant, so the cut degenerates to an OBJECT-SPACE compare
-	// (NM-18). That is the whole point: `abs(ViewProj[1][1])` is meaningless for an orthographic matrix.
-	if (View.bOrthographic)
-	{
-		const float Scale = (std::max)(View.LodScale, 0.0f);
-		const float SelfProj   = (Cluster.SelfError <= 0.0f) ? 0.0f : (Cluster.SelfError * Scale);
-		const float ParentProj = (Cluster.ParentError >= 1.0e29f) ? 1.0e30f : (Cluster.ParentError * Scale);
-		return (SelfProj <= View.LodErrorThreshold) && (ParentProj > View.LodErrorThreshold);
-	}
-
-	float MaxScale = 1.0f;
-	{
-		const float Sx = std::sqrt(Model.At(0, 0) * Model.At(0, 0) + Model.At(0, 1) * Model.At(0, 1)
-			+ Model.At(0, 2) * Model.At(0, 2));
-		const float Sy = std::sqrt(Model.At(1, 0) * Model.At(1, 0) + Model.At(1, 1) * Model.At(1, 1)
-			+ Model.At(1, 2) * Model.At(1, 2));
-		const float Sz = std::sqrt(Model.At(2, 0) * Model.At(2, 0) + Model.At(2, 1) * Model.At(2, 1)
-			+ Model.At(2, 2) * Model.At(2, 2));
-		MaxScale = (std::max)((std::max)(Sx, Sy), Sz);
-	}
-
-	const FVec4 Shared = Model * FVec4{ SharedCenterAsset.X, SharedCenterAsset.Y, SharedCenterAsset.Z, 1.0f };
-	const float Radius = SharedRadiusAsset * MaxScale;
-	const FVec3 Center{ Shared.X, Shared.Y, Shared.Z };
-	const float Dist = (std::max)((Center - View.CameraPos).Length() - Radius, 1.0e-3f);
-	const float ProjScale = (std::max)(std::fabs(View.ViewProj.At(1, 1)), 0.1f) * View.LodScale;
-	const float K = (MaxScale * ProjScale) / Dist;
-
-	const float SelfProj   = (Cluster.SelfError <= 0.0f) ? 0.0f : (Cluster.SelfError * K);
-	const float ParentProj = (Cluster.ParentError >= 1.0e29f) ? 1.0e30f : (Cluster.ParentError * K);
-	return (SelfProj <= View.LodErrorThreshold) && (ParentProj > View.LodErrorThreshold);
-}
 
 /// @brief A conservative sphere-vs-frustum test (`true` = at least partly inside).
 [[nodiscard]] inline bool SpherePassesFrustum(const FVec4* Planes, const FVec3& Center,
@@ -702,14 +684,14 @@ namespace NanoMeshHierarchyDetail
 ///
 /// @param Asset        The asset (its `HierarchyNodes` is walked; an empty table falls back to the flat cut).
 /// @param View         The view (threshold + per-view LOD scale + frustum).
-/// @param Model        Object-to-world of the instance.
+/// @param Model        Finite affine object-to-world with nonzero scale. Invalid inputs emit nothing.
 /// @param OutClusters  Appended with accepted CLUSTER indices (never cleared; ascending per leaf band).
 /// @param InstanceCount How many instances of this asset the scene draws (`1` for a single object). It is a
 ///                     pure REPORTING input: it feeds `FNanoHierarchyCullStats::FlatThreads` so the
 ///                     ">= 5x fewer threads" assertion can be evaluated without a GPU.
 /// @param OutStats     Optional counters.
 /// @return `true` when the walk used the node layer, `false` when it fell back to the flat cluster list
-///         (a legacy asset without a node table).
+///         (no node table, or an invalid traversal range in an in-memory asset).
 [[nodiscard]] inline bool TraverseNanoMeshHierarchy(const FNanoMeshAsset& Asset,
 	const FNanoHierarchyCullView& View, const FMat4& Model, std::vector<std::uint32_t>& OutClusters,
 	std::uint32_t InstanceCount = 1u, FNanoHierarchyCullStats* OutStats = nullptr)
@@ -721,10 +703,39 @@ namespace NanoMeshHierarchyDetail
 		static_cast<std::uint32_t>(Asset.HierarchyNodes.size()),
 		static_cast<std::uint32_t>(Asset.Clusters.size()), InstanceCount);
 
-	const FVec3 SharedCenter = Asset.TotalBounds.Center;
-	const float SharedRadius = Asset.TotalBounds.Radius;
+	const float MaxScale = static_cast<float>(NanoMeshInstanceScale(Model));
+	if (!(MaxScale > 0.0f) || !std::isfinite(MaxScale)
+		|| !(View.LodErrorThreshold >= 0.0f) || !std::isfinite(View.LodErrorThreshold)
+		|| !(View.LodScale >= 0.0f) || !std::isfinite(View.LodScale))
+	{
+		if (OutStats) *OutStats = Stats;
+		return Asset.HasHierarchy();
+	}
+	// A replacement and all its children must use the same scale. A separate
+	// distance per node can prune one side of the cut at a transition.
+	float ErrorScale = MaxScale * View.LodScale;
+	if (!View.bOrthographic)
+	{
+		const auto& C = Asset.TotalBounds.Center;
+		const auto World = Model * FVec4{C.X, C.Y, C.Z, 1.0f};
+		const FVec3 Center{World.X, World.Y, World.Z};
+		const float Distance = (std::max)((Center - View.CameraPos).Length()
+			- Asset.TotalBounds.Radius * MaxScale, 1.0e-3f);
+		const FVec3 Vertical{View.ViewProj.At(0, 1), View.ViewProj.At(1, 1), View.ViewProj.At(2, 1)};
+		ErrorScale *= Vertical.Length() / Distance;
+	}
+	if (!std::isfinite(ErrorScale))
+	{
+		if (OutStats) *OutStats = Stats;
+		return Asset.HasHierarchy();
+	}
+	const auto OverlapsCut = [&](float Self, float Parent)
+	{
+		return Self * ErrorScale <= View.LodErrorThreshold
+			&& (Parent == KNanoMeshRootParentError || Parent * ErrorScale > View.LodErrorThreshold);
+	};
 
-	const auto EmitBand = [&Asset, &View, &Model, &OutClusters, &Stats, SharedCenter, SharedRadius](
+	const auto EmitBand = [&Asset, &View, &Model, &OutClusters, &Stats, &OverlapsCut, MaxScale](
 		std::uint32_t First, std::uint32_t Count)
 	{
 		for (std::uint32_t Offset = 0; Offset < Count; ++Offset)
@@ -736,70 +747,32 @@ namespace NanoMeshHierarchyDetail
 			}
 			++Stats.ClustersVisited;
 			const FNanoCluster& Cluster = Asset.Clusters[Index];
-			if (View.bOrthographic)
-			{
-				// Orthographic / CSM view: the node layer already applied the LOD window, so the cluster only
-				// has to pass the object-space cut (NM-18).
-				if (NanoMeshHierarchyDetail::PassesLodCutCpu(Cluster, Model, SharedCenter, SharedRadius, View))
-				{
-					OutClusters.push_back(static_cast<std::uint32_t>(Index));
-					++Stats.ClustersAccepted;
-				}
-				continue;
-			}
-
-			// The instance-space sphere, exactly like the shader derives it from `LocalBounds`.
+			if (!OverlapsCut(Cluster.SelfError, Cluster.ParentError)) continue;
 			const FVec4 World = Model * FVec4{ Cluster.Bounds.Center.X, Cluster.Bounds.Center.Y,
 				Cluster.Bounds.Center.Z, 1.0f };
 			const FVec3 Center{ World.X, World.Y, World.Z };
-			float MaxScale = 1.0f;
-			{
-				const float Sx = std::sqrt(Model.At(0, 0) * Model.At(0, 0) + Model.At(0, 1) * Model.At(0, 1)
-					+ Model.At(0, 2) * Model.At(0, 2));
-				const float Sy = std::sqrt(Model.At(1, 0) * Model.At(1, 0) + Model.At(1, 1) * Model.At(1, 1)
-					+ Model.At(1, 2) * Model.At(1, 2));
-				const float Sz = std::sqrt(Model.At(2, 0) * Model.At(2, 0) + Model.At(2, 1) * Model.At(2, 1)
-					+ Model.At(2, 2) * Model.At(2, 2));
-				MaxScale = (std::max)((std::max)(Sx, Sy), Sz);
-			}
 			if (!NanoMeshHierarchyDetail::SpherePassesFrustum(View.FrustumPlanes, Center,
 					Cluster.Bounds.Radius * MaxScale))
 			{
 				continue;
 			}
-			if (NanoMeshHierarchyDetail::PassesLodCutCpu(Cluster, Model, SharedCenter, SharedRadius, View))
-			{
-				OutClusters.push_back(static_cast<std::uint32_t>(Index));
-				++Stats.ClustersAccepted;
-			}
+			OutClusters.push_back(static_cast<std::uint32_t>(Index));
+			++Stats.ClustersAccepted;
 		}
 	};
 
-	if (!Asset.HasHierarchy())
+	const auto Start = OutClusters.size();
+	const auto FlatCut = [&]()
 	{
-		// No node layer (a hand-built or legacy asset): walk every cluster, which is exactly the flat path.
-		for (std::uint32_t Cluster = 0; Cluster < Asset.Clusters.size(); ++Cluster)
-		{
-			const std::size_t Index = static_cast<std::size_t>(Cluster);
-			++Stats.ClustersVisited;
-			const FVec4 World = Model * FVec4{ Asset.Clusters[Index].Bounds.Center.X,
-				Asset.Clusters[Index].Bounds.Center.Y, Asset.Clusters[Index].Bounds.Center.Z, 1.0f };
-			const FVec3 Center{ World.X, World.Y, World.Z };
-			if (NanoMeshHierarchyDetail::SpherePassesFrustum(View.FrustumPlanes, Center,
-					Asset.Clusters[Index].Bounds.Radius)
-				&& NanoMeshHierarchyDetail::PassesLodCutCpu(Asset.Clusters[Index], Model, SharedCenter,
-					SharedRadius, View))
-			{
-				OutClusters.push_back(static_cast<std::uint32_t>(Index));
-				++Stats.ClustersAccepted;
-			}
-		}
-		if (OutStats != nullptr)
-		{
-			*OutStats = Stats;
-		}
+		// A hand-built table may be malformed even if its root is valid.
+		// Never append a partial tree result to the reference selection.
+		OutClusters.resize(Start);
+		Stats.ClustersVisited = Stats.ClustersAccepted = Stats.LeavesAccepted = 0;
+		EmitBand(0u, static_cast<std::uint32_t>(Asset.Clusters.size()));
+		if (OutStats) *OutStats = Stats;
 		return false;
-	}
+	};
+	if (!Asset.HasHierarchy()) return FlatCut();
 
 	// Iterative walk: an explicit stack (a 4-wide tree is at most `4 * depth` deep, so the stack is small and
 	// the function stays allocation-light in the steady state). Depth is tracked so the stats can report it.
@@ -819,27 +792,15 @@ namespace NanoMeshHierarchyDetail
 	{
 		const FFrame Frame = Stack.back();
 		Stack.pop_back();
-		if (Frame.NodeIndex >= Asset.HierarchyNodes.size())
-		{
-			continue;
-		}
+		if (Stats.NodesVisited >= Asset.HierarchyNodes.size()) return FlatCut();
 		const FNanoHierarchyNode& Node = Asset.HierarchyNodes[Frame.NodeIndex];
+		if (!Node.IsValid()) return FlatCut();
 		++Stats.NodesVisited;
 		Stats.MaxDepth = (std::max)(Stats.MaxDepth, Frame.Depth + 1u);
 
 		// (a) whole-subtree frustum reject: one sphere test replaces every cluster below it.
 		const FVec4 NodeWorld = Model * FVec4{ Node.Bounds.X, Node.Bounds.Y, Node.Bounds.Z, 1.0f };
 		const FVec3 NodeCenter{ NodeWorld.X, NodeWorld.Y, NodeWorld.Z };
-		float MaxScale = 1.0f;
-		{
-			const float Sx = std::sqrt(Model.At(0, 0) * Model.At(0, 0) + Model.At(0, 1) * Model.At(0, 1)
-				+ Model.At(0, 2) * Model.At(0, 2));
-			const float Sy = std::sqrt(Model.At(1, 0) * Model.At(1, 0) + Model.At(1, 1) * Model.At(1, 1)
-				+ Model.At(1, 2) * Model.At(1, 2));
-			const float Sz = std::sqrt(Model.At(2, 0) * Model.At(2, 0) + Model.At(2, 1) * Model.At(2, 1)
-				+ Model.At(2, 2) * Model.At(2, 2));
-			MaxScale = (std::max)((std::max)(Sx, Sy), Sz);
-		}
 		if (!NanoMeshHierarchyDetail::SpherePassesFrustum(View.FrustumPlanes, NodeCenter,
 				Node.Bounds.W * MaxScale))
 		{
@@ -847,37 +808,32 @@ namespace NanoMeshHierarchyDetail
 			continue;
 		}
 
-		// (b) the LOD window of the SUBTREE: if the coarsest representation here is already finer than the
-		// budget asks for, no cluster below can pass the `Parent > T` half of the cut.
-		const float NodeScale = (std::max)(View.LodScale, 0.0f);
-		if (!View.bOrthographic && Node.MaxParentLODError < 1.0e29f)
+		if (!OverlapsCut(Node.MinLODError, Node.MaxParentLODError))
 		{
-			const float Dist = (std::max)((NodeCenter - View.CameraPos).Length() - Node.Bounds.W * MaxScale,
-				1.0e-3f);
-			const float ProjScale = (std::max)(std::fabs(View.ViewProj.At(1, 1)), 0.1f) * NodeScale;
-			const float K = (MaxScale * ProjScale) / Dist;
-			if (Node.MaxParentLODError * K <= View.LodErrorThreshold)
-			{
-				++Stats.NodesRejected;
-				continue;
-			}
+			++Stats.NodesRejected;
+			continue;
 		}
 
 		if (Node.IsLeaf())
 		{
+			if (Node.FirstCluster > Asset.Clusters.size()
+				|| Node.ClusterCount > Asset.Clusters.size() - Node.FirstCluster
+				|| Node.ClusterCount > Asset.Clusters.size() - Stats.ClustersVisited) return FlatCut();
 			++Stats.LeavesAccepted;
 			EmitBand(Node.FirstCluster, Node.ClusterCount);
 			continue;
 		}
 
+		// Flattening writes parents before children. Validate before pushing
+		// so cycles, wraparound and oversized fanout cannot grow the stack.
+		if (Node.NumChildren > KNanoMeshMaxHierarchyFanout
+			|| Node.ChildrenStartIndex <= Frame.NodeIndex
+			|| Node.ChildrenStartIndex < Asset.HierarchyRootCount
+			|| Node.ChildrenStartIndex > Asset.HierarchyNodes.size()
+			|| Node.NumChildren > Asset.HierarchyNodes.size() - Node.ChildrenStartIndex)
+			return FlatCut();
 		for (std::uint32_t Child = Node.NumChildren; Child-- > 0u;)
-		{
-			const std::size_t ChildIndex = static_cast<std::size_t>(Node.ChildrenStartIndex) + Child;
-			if (ChildIndex < Asset.HierarchyNodes.size())
-			{
-				Stack.push_back(FFrame{ static_cast<std::uint32_t>(ChildIndex), Frame.Depth + 1u });
-			}
-		}
+			Stack.push_back(FFrame{ Node.ChildrenStartIndex + Child, Frame.Depth + 1u });
 	}
 
 	if (OutStats != nullptr)

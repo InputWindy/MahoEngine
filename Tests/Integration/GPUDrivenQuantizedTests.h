@@ -211,9 +211,11 @@ void TestQuantizedMeshes(FRun& Run)
     const auto Tables=Upload.VertexDecodeUploadBytes;
     EXPECT(Cold==Good->Vertices.size()*32 && Upload.TangentUploadBytes==Good->Vertices.size()*16);
     EXPECT(Tables>0 && Upload.QuantizedPoolBytes>=Cold+Tables);
+    EXPECT(Upload.DeviceResidentBytes>=Upload.QuantizedPoolBytes+Good->Indices.size()*4);
+    EXPECT(Upload.DeviceCopyBytes>=Cold+Tables && Upload.DeviceCopyRanges>0);
     const auto First=Run.Pixels;
     Draw(true);
-    EXPECT(Run.Pixels==First);
+    EXPECT(Run.Pixels==First && !Upload.DeviceCopyBytes && !Upload.DeviceCopyRanges);
     Run.View.Sun[0]=-1;
     Draw(false);
     const auto Opposite=Run.Pixels;
@@ -326,11 +328,13 @@ void TestQuantizedMeshes(FRun& Run)
     Sparse->Vertices.back().UV0[1]=-3.f;
     Run.View.Scene=Sparse;
     Draw(true,false,true);
+    EXPECT(Upload.DeviceCopyBytes==4096 && Upload.DeviceCopyRanges==1);
     EXPECT(Upload.EncodedVertices==4096 && Upload.VertexUploadBytes==4096 && !Upload.IndexUploadBytes
         && !Upload.VertexDecodeUploadBytes && !Upload.ResidentBuffersCreated);
     Run.View.Scene=std::make_shared<FScene>(*PlainLarge);
     Draw(false,false,true);
-    EXPECT(!Upload.EncodedVertices && !Upload.ResidentUploadBytes && !Upload.ResidentBuffersCreated);
+    EXPECT(!Upload.EncodedVertices && !Upload.ResidentUploadBytes && !Upload.ResidentBuffersCreated
+        && !Upload.DeviceCopyBytes && !Upload.DeviceCopyRanges);
     std::printf("GPUDriven equal-size layout switch bytes=%u sparse UV=4096 unchanged=0\n",Wide*16+64);
     // Compare the fixed-function inputs too. Skin must use the current
     // palette; terrain needs only its centre height. Require both covered

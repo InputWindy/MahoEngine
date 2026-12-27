@@ -292,6 +292,7 @@ void TestVirtualGeometry(FRun& Run)
     const auto Cook = CreateNanoMeshBuilder();
     FNanoMeshAsset Built;
     EXPECT(Cook && Cook->BuildClusterHierarchy(Input, Options, Built));
+    TestNanoMeshCuts(*Cook, Built);
     EXPECT(Built.LodCount == 2 && Built.Pages.size() > Built.RootPageCount && !Built.HierarchyNodes.empty());
     std::vector<std::byte> BytesV3;
     EXPECT(FNanoMeshCodec::Encode(Built, BytesV3));
@@ -339,6 +340,19 @@ void TestVirtualGeometry(FRun& Run)
     if (!Mapped) std::fprintf(stderr, "NanoMesh failed at candidate %u, pages %zu: %s\n",
                               Anchor, Built.Pages.size(), Error.c_str());
     EXPECT(Mapped);
+    {
+        // Feed the same decoded section to both paths. The light's selection
+        // sees the entire resident DAG, independent of camera page demand.
+        std::vector<FSurface> Rows;
+        for (const auto& Material : Source->Materials) Rows.emplace_back(FSurface{Material});
+        auto Shadow = CreateShadowCasters(Device.ResourceAccess(),*Source,Rows,Cluster,Error,{&Binding,1});
+        EXPECT(Shadow && Error.empty());
+        FRDGBuilder Draft(*Run.Assets.Renderer.GetRDG());
+        VirtualShadow::FPageGeometry Packet;
+        EXPECT(Shadow->Import(Draft.View(),Packet));
+        EXPECT(Packet.ClusterCount==Built.Clusters.size() && Packet.IndexCount==Built.Indices.size());
+        Draft.Abort();
+    }
     EXPECT(Expanded.QuantizationBounds.size() == Source->QuantizationBounds.size() + 1);
     EXPECT(Expanded.VertexDomains.size() == Expanded.Vertices.size());
     const auto Domain = static_cast<std::uint16_t>(Source->QuantizationBounds.size());
@@ -388,10 +402,59 @@ void TestVirtualGeometry(FRun& Run)
     }
     EXPECT(PrepareVirtualGeometry(Expanded, BiasedTree, Pages, FirstRevision + 6, Geometry, Error));
     View.Scene = Geometry.Scene;
+    Geometry.FeedbackDestination = Native.Buffer;
+    const auto ClusterWork = [&]
+    {
+        EXPECT(Device.ReadbackBuffer(Native.Buffer, std::as_writable_bytes(std::span(Words))));
+        return Words.at(3);
+    };
     DrawChecked("cooked base LOD scale", Cluster, {static_cast<std::uint32_t>(CoarseCut.size())});
+    const auto CoarseWork = ClusterWork();
     View.LodScale = 2;
     DrawChecked("cooked fine LOD scale", Cluster, {static_cast<std::uint32_t>(Fine.size())});
+    const auto FineWork = ClusterWork();
+    EXPECT(CoarseWork >= CoarseCut.size() && CoarseWork < FineWork && FineWork <= Built.Clusters.size());
     View.LodScale = 1;
+    // Publication must reject a split anchor instead of using different
+    // projection metrics on either side of a DAG replacement boundary.
+    auto BadAnchor = Expanded;
+    BadAnchor.Candidates[Tree.Clusters.front().Candidate].Center[0] += .25f;
+    EXPECT(!PrepareVirtualGeometry(BadAnchor, BiasedTree, Pages, FirstRevision + 7, Geometry, Error));
+    EXPECT(View.Scene == Geometry.Scene);
+    {
+        // Both sides must agree exactly, even before any optional pages
+        // arrive. A one-ULP gap drops geometry; overlap draws it twice.
+        const auto Packet = Geometry.Packet;
+        const auto Reject = [&](const FVirtualTree& Bad)
+        {
+            EXPECT(!PrepareVirtualGeometry(Expanded, Bad, {}, FirstRevision + 7, Geometry, Error));
+            EXPECT(!Error.empty() && Geometry.Packet == Packet && View.Scene == Geometry.Scene);
+        };
+        auto Bad = BiasedTree;
+        const auto Child = std::ranges::find_if(Bad.Cuts, [](const auto& C) { return C.Group != KVirtualRoot; });
+        EXPECT(Child != Bad.Cuts.end());
+        Child->MinSize = std::nextafter(.5f, 1.f);
+        Reject(Bad);
+        Child->MinSize = std::nextafter(.5f, 0.f);
+        Reject(Bad);
+        Child->MinSize = .5f;
+        Child->MaxSize = 1.f; // No finer replacement to take over.
+        Reject(Bad);
+        Child->MaxSize = std::numeric_limits<float>::max();
+        const auto Parent = std::ranges::find(Bad.Cuts, Child->Group, &FVirtualCut::GeneratedBy);
+        EXPECT(Parent != Bad.Cuts.end());
+        Parent->MinSize = 0.f; // Excludes zero at the root.
+        Reject(Bad);
+        Parent->MinSize = -1.f;
+        for (auto& C : Bad.Cuts)
+            if (C.GeneratedBy == Child->Group)
+            {
+                C.GeneratedBy = KVirtualRoot;
+                C.MaxSize = std::numeric_limits<float>::max();
+            }
+        Reject(Bad);
+    }
+    Geometry.FeedbackDestination = {};
     // A new stream opens a subrange in VFS. Its first publication must not
     // touch the cold tail, even if those bytes are absent from the file.
     const auto AcquireFiles = [] { return GetService<IVirtualFileSystem>(); };
@@ -559,6 +622,26 @@ void TestVirtualGeometry(FRun& Run)
     PairScene->Candidates.insert(PairScene->Candidates.begin() + SecondId + 1, Second);
     RigidBatch.Count += 2;
     for (auto& Batch : PairScene->Batches) if (Batch.First >= SecondId) Batch.First += 2;
+    {
+        // Two sections sharing one object, one asset and its physical pages
+        // still have separate projection words and replacement groups.
+        auto Other = Binding;
+        Other.Candidate = SecondId + 1;
+        const std::array Sections{Binding, Other};
+        FScene SharedScene;
+        FVirtualTree SharedTree;
+        FVirtualGeometry Shared;
+        EXPECT(BuildNanoMeshTree(*PairScene, Sections, SharedScene, SharedTree, Error));
+        EXPECT(PrepareVirtualGeometry(SharedScene, SharedTree, {}, ++Revision, Shared, Error));
+        const auto Packet = Shared.Packet;
+        const auto Count = Built.Clusters.size();
+        EXPECT(SharedTree.Cuts.size() == 2 * Count && SharedTree.GroupCount > 0);
+        // Keep both sides and thresholds intact, but swap their owners.
+        for (std::size_t I = 0; I < Count; ++I)
+            std::swap(SharedTree.Cuts[I].GeneratedBy, SharedTree.Cuts[Count + I].GeneratedBy);
+        EXPECT(!PrepareVirtualGeometry(SharedScene, SharedTree, {}, ++Revision, Shared, Error));
+        EXPECT(!Error.empty() && Shared.Packet == Packet);
+    }
     const FVirtualFile NarrowFile{SecondId, "/NanoStreaming/Narrow", 0, NarrowBytes.size(), 0.f};
     EXPECT(Files->WriteFile(NarrowFile.Path, NarrowBytes));
     auto SharedFile = File;

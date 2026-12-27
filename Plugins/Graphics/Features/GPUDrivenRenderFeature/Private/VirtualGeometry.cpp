@@ -93,7 +93,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
     const auto NumPages = static_cast<std::uint32_t>(Data.Parents.size());
     const auto Width = std::max({NodeCount, NumInstances, NumPages, NumCandidates,
                                  static_cast<std::uint32_t>(Data.Clusters.size()), 4u});
-    const auto QueueWords = 4ull + 2ull * NodeCount + Data.Clusters.size();
+    const auto QueueWords = 4ull + 2ull * NodeCount + Data.Clusters.size() + NumInstances;
     if ((Width + 63ull) / 64u > Caps.MaxComputeWorkGroupCount[0] || QueueWords > UINT32_MAX
         || Caps.MaxPushConstantBytes < 96u || !NodeCount || !NumCandidates || !NumInstances) return false;
 
@@ -125,7 +125,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
         FReset::FParameters{Work, Hits, Ownership, Mask, NumPages, NumCandidates},
         Dispatch2D({std::max({4u, NumPages, NumCandidates}), 1}), Flags)) return false;
     if (!Graph.AddPass("GPUDriven.NanoInstanceCull", Pipelines.GetOrCreateComputePipeline(Programs->Instances),
-        FInstances::FParameters{Instances, Nodes, Work, View.ViewProjection, NumInstances, View.VisibilityMask, Displacement},
+        FInstances::FParameters{Instances, Nodes, Work, View.ViewProjection, NumInstances, View.VisibilityMask, Displacement, View.LodScale},
         Dispatch2D({NumInstances, 1}), Flags)) return false;
 
     const auto Arguments = Pipelines.GetOrCreateComputePipeline(Programs->Arguments);
@@ -151,7 +151,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
     if (!DispatchQueue(2u)
         || !Graph.AddPass("GPUDriven.NanoClusterCull", Pipelines.GetOrCreateComputePipeline(Programs->Clusters),
             FClusters::FParameters{Clusters, Work, Mask, Hits, View.ViewProjection, Eye, View.VisibilityMask, NodeCount,
-                Displacement, View.LodScale, Args},
+                Displacement, Args},
             Indirect, Flags)) return false;
     if (!Graph.AddPass("GPUDriven.StreamingFeedback", Pipelines.GetOrCreateComputePipeline(Programs->Feedback),
         FFeedback::FParameters{Hits, Work, Feedback, static_cast<std::uint32_t>(Input.Packet->Revision),

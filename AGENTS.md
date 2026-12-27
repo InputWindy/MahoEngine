@@ -43,7 +43,7 @@
 
 ## Graphics 与 Gameplay 冻结范围
 
-**2026-12-27 Graphics 已重新冻结。** `VirtualShadowMap` 和 `GPUDrivenRenderFeature` 已恢复冻结。VSM 负责阴影分辨率、页缓存和 SMRT 采样，GPU Driven 提供视图、几何与光照输入并消费可见度。RHI 的顶点裁剪距离查询与启用已一并纳入[冻结基线](Docs/GraphicsAcceptance.md)。本轮所有临时解冻均已结束，其他模块的冻结范围不变。
+**2026-12-27 几何管线已重新冻结。** `GPUDrivenRenderFeature`、`NanoMesh` 和 `VirtualShadowMap` 的专项解冻已结束。GPU Driven 管理几何的设备本地驻留、提交确认和主视图层次选择。NanoMesh 提供离线构建、替换组与误差契约。实时方向光 VSM 按各级纹素独立选择投影 LOD，管理阴影分辨率、页缓存和 SMRT 采样。上述公共契约、默认实现、依赖和构建接线均已纳入[冻结基线](Docs/GraphicsAcceptance.md)。RHI 的顶点裁剪距离能力和其他模块的冻结范围不变。
 
 **GPU Driven 既有基线。** [GPUDrivenRenderFeature](Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[VirtualShadowMap](Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](Plugins/Graphics/SurfaceCache/README.md)、Material 的量化顶点和纯位置工厂、RHI / RDG / ShaderCompiler 的 64 位存储缓冲和立方体采样，以及 SceneFeature 的 SpatialAccel 只读导出均已冻结。组件后端消费 Gameplay 只读快照，取数协议由 Material 管理，图与 Pass 由 RDG 编排。
 
@@ -51,7 +51,7 @@
 
 - **[Graphics](Docs/GraphicsAcceptance.md)。** RHI 提供图形设备操作。RDG 按图、Pass 和资源声明编排依赖、录制和提交，通过 `RenderTargetBindingSlots` 推导附件格式和采样数。Material 统一维护 [VertexFactory](Docs/ShaderParameters.md#vertexfactory)、几何布局、取数代码和材质变体，复用 Shader 参数协议。RDG 只按声明处理输入资源和绑定，不登记工厂。项目通过 `TRenderFramework` 的策略和 Feature 选择可见性、LOD、Section、实例和材质。
 - **[Gameplay](Docs/GameplayAcceptance.md)。** 覆盖独立 ECS、GameplayFramework 及 Features 中九个领域的组件、行为、公开值类型、快照、后端和图形适配。独立引用、后端替换和跨世界隔离继续适用。Gameplay 不持有图内资源，不决定具体绘制流程。
-- **项目侧开发。** 可在冻结目录之外用现有公共接口增加项目组件、Feature、后端、工厂、着色器和样例。资产层仅将本轮新增的 [NanoMesh](Plugins/Asset/NanoMesh/README.md)、[StreamingCore](Plugins/Asset/StreamingCore/README.md) 及其构建接线纳入同一冻结约束。其他 Asset 能力、资产编译器、样例和其他模块的原有范围保持不变。Windows 日常验收同时覆盖 Development 和 Shipping。各平台实测范围以验收记录为准。
+- **项目侧开发。** 可在冻结目录之外用现有公共接口增加项目组件、Feature、后端、工厂、着色器和样例。资产层仅将 [NanoMesh](Plugins/Asset/NanoMesh/README.md)、[StreamingCore](Plugins/Asset/StreamingCore/README.md) 及其构建接线纳入同一冻结约束。其他 Asset 能力、资产编译器、样例和其他模块的原有范围保持不变。Windows 日常验收同时覆盖 Development 和 Shipping。各平台实测范围以验收记录为准。
 
 ## 窗口呈现表面 · 重新冻结
 

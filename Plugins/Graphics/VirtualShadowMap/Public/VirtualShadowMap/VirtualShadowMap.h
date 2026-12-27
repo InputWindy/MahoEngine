@@ -164,6 +164,9 @@ struct FClipmapResolution
     float Border = .05f;         // fraction of page width, [0,.5]
     float TargetLoad = .85f;     // target share of physical pages, (0,1]
     std::uint32_t MaxPressureLevels = 2;   // [0,4], zero disables dynamic resolution
+    // Maximum projected geometric error per shadow texel. Zero keeps the
+    // finest representation. Changes invalidate cached depth automatically.
+    float MaxGeometryErrorTexels = .5f;
 };
 
 struct FLiveRequest

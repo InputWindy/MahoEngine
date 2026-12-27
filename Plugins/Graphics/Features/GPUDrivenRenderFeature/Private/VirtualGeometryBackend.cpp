@@ -1,6 +1,7 @@
 // Adapted from Maho2 GPUDriven and NanoMesh (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 #include "VirtualGeometryData.h"
+#include "NanoMeshDomain.h"
 #include <GPUDriven/VirtualStreaming.h>
 #include <Runtime/Async/TaskSystem.h>
 #include <atomic>
@@ -45,47 +46,6 @@ bool ValidDomains(const FScene& Scene)
     return Scene.QuantizationBounds.size() <= std::size_t{UINT16_MAX} + 1u
         && Scene.VertexDomains.size() == Scene.Vertices.size()
         && std::ranges::all_of(Scene.VertexDomains, [&](auto Id) { return Id < Scene.QuantizationBounds.size(); });
-}
-
-// The NMC3 directory contains every cluster sphere even when only roots
-// are available. Give every page of a file exactly the same position grid.
-// Account for the power-of-two disk grid's half step and floating rounding.
-bool NanoBounds(const FNanoMeshAsset& Asset, FQuantizedBounds& Bounds)
-{
-    if (Asset.Clusters.empty()) return false;
-    std::array<double, 3> Low{KMaximum, KMaximum, KMaximum}, High{-KMaximum, -KMaximum, -KMaximum};
-    for (const auto& C : Asset.Clusters)
-    {
-        const auto& S = C.Bounds;
-        const FShaderFloat3 P{S.Center.X, S.Center.Y, S.Center.Z};
-        if (!Finite(P) || !std::isfinite(S.Radius) || S.Radius < 0) return false;
-        for (unsigned I = 0; I < 3; ++I)
-        {
-            Low[I] = std::min(Low[I], double(P[I]) - S.Radius);
-            High[I] = std::max(High[I], double(P[I]) + S.Radius);
-        }
-    }
-    double Span = 0, Magnitude = 0;
-    for (unsigned I = 0; I < 3; ++I)
-    {
-        Span = std::max(Span, High[I] - Low[I]);
-        Magnitude = std::max({Magnitude, std::abs(Low[I]), std::abs(High[I])});
-    }
-    // One full step at the precision limit bounds the half step after
-    // rounding the permitted precision down to the next power of two.
-    const double Padding = std::max({5.e-4, Span / ((1u << KNanoMeshMaxPositionQuantizationBits) - 2u),
-                                     Magnitude / (INT32_MAX - 1.)})
-        + 8. * std::numeric_limits<float>::epsilon() * Magnitude;
-    for (unsigned I = 0; I < 3; ++I)
-    {
-        if (Low[I] - Padding < -KMaximum || High[I] + Padding > KMaximum) return false;
-        Bounds.Min[I] = std::nextafter(static_cast<float>(Low[I] - Padding), -KMaximum);
-        const double Delta = High[I] + Padding - Bounds.Min[I];
-        if (Delta > KMaximum) return false;
-        Bounds.Extent[I] = std::nextafter(static_cast<float>(Delta), KMaximum);
-        if (double(Bounds.Min[I]) + Bounds.Extent[I] > KMaximum) return false;
-    }
-    return true;
 }
 
 bool ClusterShape(const FShaderMatrix4& M, std::span<const FStaticMeshVertex> Vertices,
@@ -269,13 +229,14 @@ struct FPublication
         for (const auto& Cut : Tree.Cuts)
         {
             if (!std::isfinite(Cut.MinSize) || !std::isfinite(Cut.MaxSize) || Cut.MinSize > Cut.MaxSize
-                || (Cut.GeneratedBy != KVirtualRoot && Cut.GeneratedBy >= Tree.GroupCount)) return false;
+                || (Cut.GeneratedBy == KVirtualRoot ? Cut.MaxSize != KMaximum : Cut.GeneratedBy >= Tree.GroupCount))
+                return false;
             if (Cut.Group == KVirtualRoot)
             {
-                if (Cut.Page != KVirtualRoot) return false;
+                if (Cut.Page != KVirtualRoot || Cut.MinSize >= 0) return false;
                 continue;
             }
-            if (Cut.Group >= Tree.GroupCount || Cut.Page >= Resident.size()) return false;
+            if (Cut.Group >= Tree.GroupCount || Cut.Page >= Resident.size() || Cut.MinSize < 0) return false;
             Mapped[Cut.Page] = true;
             auto& Parts = Data.PageGroups[Cut.Group];
             if (Parts.empty() || Parts.back() != Cut.Page) Parts.push_back(Cut.Page);
@@ -292,6 +253,22 @@ struct FPublication
         for (auto G = Tree.GroupCount; G > 0; --G)
             if (!Ready[G - 1])
                 for (const auto Child : Dependencies[G - 1]) Ready[Child] = Reached[Child] = false;
+        // The fine side opens strictly above the coarse side's inclusive
+        // limit. Check both sides even for cold pages. Equal consecutive
+        // limits are legal (e.g. zero error forces the finest resident cut).
+        enum : unsigned { Fine = 1, Coarse = 2 };
+        struct FBoundary { std::uint32_t Owner = KVirtualRoot; float Size = 0; unsigned Sides = 0; };
+        std::vector<FBoundary> Boundaries(Tree.GroupCount);
+        const auto Join = [&](std::uint32_t Group, std::uint32_t Owner, float Size, unsigned Side)
+        {
+            auto& B = Boundaries[Group];
+            if (B.Sides && (B.Owner != Owner || B.Size != Size)) return false;
+            B = {Owner, Size, B.Sides | Side};
+            return true;
+        };
+        // One projection per instance, including sections sharing an object.
+        const auto ProjectionBase = static_cast<std::uint32_t>(4 + Count*2 + Tree.Clusters.size());
+        std::vector<bool> Anchored(Tree.Instances.size());
         std::vector<bool> Assigned(Tree.Clusters.size());
         std::vector<FShaderFloat3> Scales;
         Scales.reserve(Tree.Instances.size());
@@ -364,12 +341,24 @@ struct FPublication
                 CandidateClusters[C.Candidate] = Index;
                 auto& Item = Data.Clusters[Index];
                 Item = {C.Center, KVirtualRoot, C.HalfSize, Draw.VisibilityMask, V};
-                Item.ObjectCenter = XYZ(Draw.Center);
-                Item.ObjectHalf = XYZ(Draw.HalfSize);
+                const auto ObjectCenter = XYZ(Draw.Center);
+                const auto ObjectHalf = XYZ(Draw.HalfSize);
                 Include[Index] = Live;
                 if (!Tree.Cuts.empty())
                 {
+                    auto& Root = Data.Instances[Owner];
+                    if (!Anchored[Owner])
+                    {
+                        Root.AnchorCenter = ObjectCenter;
+                        Root.AnchorHalf = ObjectHalf;
+                        Anchored[Owner] = true;
+                    }
+                    else if (Root.AnchorCenter!=ObjectCenter || Root.AnchorHalf!=ObjectHalf) return false;
+                    Item.ProjectionWord = ProjectionBase + Owner;
                     const auto& Cut = Tree.Cuts[Index];
+                    if ((Cut.Group != KVirtualRoot && !Join(Cut.Group, Owner, Cut.MinSize, Fine))
+                        || (Cut.GeneratedBy != KVirtualRoot && !Join(Cut.GeneratedBy, Owner, Cut.MaxSize, Coarse)))
+                        return false;
                     if (std::isfinite(C.SphereRadius) && C.SphereRadius >= *std::ranges::max_element(C.HalfSize))
                         Item.SphereRadius = C.SphereRadius;
                     Item.Page = Cut.Page;
@@ -390,14 +379,16 @@ struct FPublication
                     for (unsigned Axis = 0; Axis < 3; ++Axis)
                     {
                         if (Scale[Axis] == 0) continue;
-                        const float Pad = Item.ObjectHalf[Axis] - C.HalfSize[Axis]
-                            - std::abs(Item.ObjectCenter[Axis] - C.Center[Axis]);
+                        const float Pad = ObjectHalf[Axis] - C.HalfSize[Axis]
+                            - std::abs(ObjectCenter[Axis] - C.Center[Axis]);
                         Limit = std::min(Limit, std::max(0.f, Pad) / Scale[Axis]);
                     }
                 }
                 Data.Instances[Owner].VisibilityMask |= Item.VisibilityMask;
             }
         }
+        if (!std::ranges::all_of(Boundaries, [](const FBoundary& B) { return B.Sides == (Fine | Coarse); }))
+            return false;
         // Cooked node spheres predate both quantizers. Cover the actual
         // resident children from the leaves up, keeping the original center
         // and the screen-size metric of replacement-tree nodes unchanged.
@@ -411,8 +402,18 @@ struct FPublication
                         N.HalfSize[I] = std::max(N.HalfSize[I],
                             std::abs(N.Center[I] - Child.Center[I]) + Child.HalfSize[I]);
                 };
-                for (unsigned I = 0; I < N.ClusterCount; ++I) Cover(Data.Clusters[N.FirstCluster + I]);
-                for (unsigned I = 0; I < N.ChildCount; ++I) Cover(Data.Nodes[N.FirstChild + I]);
+                N.ProjectionWord = ProjectionBase + It->Root;
+                // A node with explicit refinement must still request its page.
+                // Otherwise no descendant can draw or emit feedback at or
+                // below the smallest exclusive size threshold of the subtree.
+                N.MinSize = N.Page==KVirtualRoot ? KMaximum : -1.f;
+                auto IncludeChild = [&](const auto& Child)
+                {
+                    Cover(Child);
+                    N.MinSize = std::min(N.MinSize,Child.MinSize);
+                };
+                for (unsigned I = 0; I < N.ClusterCount; ++I) IncludeChild(Data.Clusters[N.FirstCluster + I]);
+                for (unsigned I = 0; I < N.ChildCount; ++I) IncludeChild(Data.Nodes[N.FirstChild + I]);
                 if (!ValidBox(N)) return false;
             }
         return Queue.size() == Count && std::ranges::find(Assigned, false) == Assigned.end()
@@ -684,7 +685,7 @@ struct FCookedPool
         PageBase = static_cast<std::uint32_t>(Tree.Parents.size());
         if (Out.QuantizationBounds.size() > UINT16_MAX) return false;
         Domain = static_cast<std::uint16_t>(Out.QuantizationBounds.size());
-        if (!NanoBounds(Asset, Out.QuantizationBounds.emplace_back())) return false;
+        if (!Private::NanoBounds(Asset, Out.QuantizationBounds.emplace_back())) return false;
         Out.Indices.insert(Out.Indices.end(), Asset.Indices.begin(), Asset.Indices.end());
         if (!Sparse && !AppendVertices(Asset, Out.Vertices, &Out.QuantizationBounds.back())) return false;
         if (!Sparse) Out.VertexDomains.resize(Out.Vertices.size(), Domain);

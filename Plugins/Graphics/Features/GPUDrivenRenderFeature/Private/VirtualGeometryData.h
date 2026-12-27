@@ -17,7 +17,10 @@ struct FVirtualNodeData
     std::uint32_t FirstChild, ChildCount, FirstCluster, ClusterCount;
     std::uint32_t ChildrenResident;
     float WorldScale = 0;
-    std::uint32_t Reserved[2]{};
+    // The instance writes its LOD metric once, after the queue storage.
+    // Non-cooked replacement trees keep using their per-node metric.
+    std::uint32_t ProjectionWord = 0;
+    float MinSize = -1;
 };
 struct FVirtualClusterData
 {
@@ -26,22 +29,24 @@ struct FVirtualClusterData
     FShaderFloat3 HalfSize;
     std::uint32_t VisibilityMask;
     FShaderFloat4 Cone;
-    FShaderFloat3 ObjectCenter{};
+    std::uint32_t ProjectionWord = 0;
     float MinSize = -1;
-    FShaderFloat3 ObjectHalf{};
     float MaxSize = std::numeric_limits<float>::max();
     std::uint32_t Page = KVirtualRoot;
     float WorldScale = 0;
     float SphereRadius = 0;
     std::uint32_t SphereSlot = 0;
+    std::uint32_t Reserved = 0;
 };
 struct FVirtualRootData
 {
     std::uint32_t Root;
     std::uint32_t VisibilityMask;
+    FShaderFloat3 AnchorCenter{}, AnchorHalf{};
 };
-static_assert(sizeof(FVirtualRootData) == 8 && sizeof(FVirtualNodeData) == 64 && sizeof(FVirtualClusterData) == 96);
-static_assert(offsetof(FVirtualNodeData, ChildrenResident) == 48 && offsetof(FVirtualClusterData, Cone) == 32);
+static_assert(sizeof(FVirtualRootData) == 32 && sizeof(FVirtualNodeData) == 64 && sizeof(FVirtualClusterData) == 80);
+static_assert(offsetof(FVirtualNodeData, ProjectionWord) == 56 && offsetof(FVirtualClusterData, ProjectionWord) == 48
+    && offsetof(FVirtualClusterData, SphereSlot) == 72 && offsetof(FVirtualRootData, AnchorHalf) == 20);
 
 inline constexpr std::uint32_t KVirtualFeedbackHeader = 4;
 

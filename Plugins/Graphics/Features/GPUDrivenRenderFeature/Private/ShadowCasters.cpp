@@ -3,7 +3,9 @@
 #include <GPUDriven/ShadowCasters.h>
 #include <GPUDriven/GPUDrivenRenderFeature.h>
 #include <Material/MaterialTypes.h>
-#include "SceneBuffers.h"
+#include <NanoMesh/NanoMeshHierarchy.h>
+#include "NanoMeshDomain.h"
+#include "GeometryUpload.h"
 
 #include <algorithm>
 #include <array>
@@ -37,7 +39,8 @@ struct FCluster
     FShaderFloat3 Max{-MaxFloat, -MaxFloat, -MaxFloat};
     U32 IndexCount = 0;
     U32 MaterialRow = 0;
-    U32 Reserved[3]{};
+    float SelfError = 0, ParentError = 0;
+    U32 Reserved = 0;
 
     void Include(const FShaderFloat3& Point)
     {
@@ -85,18 +88,36 @@ public:
     FBuilder(const FScene& Source, std::span<const FSurface> Rows, const FRHICapabilities& Limits, FGeometry& Result)
         : Scene(Source), Surfaces(Rows), Caps(Limits), Out(Result) {}
 
-    bool Build(U32 Mask, std::string& Error)
+    bool Build(U32 Mask, std::span<const FNanoSection> Sections, std::string& Error)
     {
         const auto Fail = [&](const char* Reason) { Error = Reason; return false; };
         if (!Mask || std::ranges::none_of(Scene.Candidates,
-                [Mask](const auto& C) { return (C.VisibilityMask & Mask) != 0; })) return true;
+                [Mask](const auto& C) { return (C.VisibilityMask & Mask) != 0; }))
+            return Sections.empty() || Fail("No selected shadow candidate for NanoMesh");
         if (Scene.bRequiresVirtualCut) return Fail("A shadow caster cannot use an unresolved virtual cut");
-        if (Surfaces.size() > UINT32_MAX || Scene.VertexDomains.size() != Scene.Vertices.size()
+        if (Surfaces.size() > UINT32_MAX || Scene.Candidates.size() > UINT32_MAX
+            || Scene.VertexDomains.size() != Scene.Vertices.size()
             || Scene.QuantizationBounds.size() > std::size_t{UINT16_MAX} + 1
             || !std::ranges::equal(Scene.Materials, Surfaces, {}, std::identity{}, &FSurface::Material))
             return Fail("Invalid shadow caster surface or quantization table");
 
-        std::vector<const FCandidate*> Selected;
+        std::unordered_map<U32,const FNanoMeshAsset*> Hierarchies;
+        for (const auto& Section : Sections)
+        {
+            if (Section.Candidate >= Scene.Candidates.size() || !Section.Asset || !Section.Asset->IsValid()
+                || !Hierarchies.emplace(Section.Candidate,Section.Asset).second)
+                return Fail("Invalid or duplicate NanoMesh shadow section");
+            const auto& C = Scene.Candidates[Section.Candidate];
+            if (!(C.VisibilityMask & Mask) || C.Draw.MaterialIndex >= Surfaces.size()
+                || Surfaces[C.Draw.MaterialIndex].Blend == ESurfaceBlend::Translucent
+                || C.Center[3] != -1 || C.HalfSize[3] != MaxFloat)
+                return Fail("NanoMesh shadows require a selected rigid section without other LODs");
+        }
+        struct FSelection { const FCandidate* Draw; const FNanoMeshAsset* Asset; };
+        std::vector<FSelection> Selected;
+        // Every selected object supplies one complete, fine-to-coarse
+        // sequence. Several material sections can share the same window.
+        std::unordered_map<U32,const FCandidate*> Last;
         std::size_t Count = 0;
         RowsBySurface.assign(Surfaces.size(), UINT32_MAX);
         for (std::size_t I = 0; I < Scene.Candidates.size(); ++I)
@@ -109,18 +130,39 @@ public:
             if (I < Batch.First || I - Batch.First >= Batch.Count || C.Draw.MaterialIndex >= Surfaces.size()
                 || !std::isfinite(C.Center[3]) || !std::isfinite(C.HalfSize[3]) || C.HalfSize[3] <= C.Center[3])
                 return Fail("Invalid shadow caster batch range, material or LOD interval");
-            // The renderer collapses the proxy's min/max and bias into
-            // nonoverlapping intervals. Exactly its finest one has no upper cap.
-            if (C.HalfSize[3] != MaxFloat || Surfaces[C.Draw.MaterialIndex].Blend == ESurfaceBlend::Translucent)
-                continue;
+            if (C.Draw.ObjectIndex >= Scene.Objects.size()
+                || !(C.Center[3] == -1 || C.Center[3] > 0) || !(C.HalfSize[3] > 0))
+                return Fail("Invalid shadow object or LOD boundary");
+            auto& Previous = Last[C.Draw.ObjectIndex];
+            if (!Previous)
+            {
+                if (C.HalfSize[3] != MaxFloat) return Fail("Missing finest shadow LOD");
+            }
+            else
+            {
+                const bool Same = C.Center[3] == Previous->Center[3];
+                if (C.HalfSize[3] != (Same ? Previous->HalfSize[3] : Previous->Center[3]))
+                    return Fail("Shadow LOD windows must be ordered and continuous");
+                for (unsigned K = 0; K < 3; ++K)
+                    if (C.HalfSize[K] != Previous->HalfSize[K])
+                        return Fail("Shadow LOD windows must share a projection scale");
+            }
+            Previous = &C;
+            if (Surfaces[C.Draw.MaterialIndex].Blend == ESurfaceBlend::Translucent) continue;
             if (!Material(C.Draw.MaterialIndex)) return Fail("Invalid shadow caster material or mask texture binding");
-            if (!C.IndexCount || C.IndexCount % 3 || C.IndexCount > UINT32_MAX - Count
-                || C.Draw.ObjectIndex >= Scene.Objects.size() || C.Draw.VertexOffset >= Scene.Vertices.size()
+            if (!C.IndexCount || C.IndexCount % 3
+                || C.Draw.VertexOffset >= Scene.Vertices.size()
                 || C.Draw.IndexOffset >= Scene.Indices.size() || C.IndexCount > Scene.Indices.size() - C.Draw.IndexOffset)
                 return Fail("Invalid shadow caster object or geometry range");
-            Count += C.IndexCount;
-            Selected.push_back(&C);
+            const auto It = Hierarchies.find(static_cast<U32>(I));
+            const auto* Asset = It == Hierarchies.end() ? nullptr : It->second;
+            const auto Size = Asset ? Asset->Indices.size() : C.IndexCount;
+            if (Size > UINT32_MAX - Count) return Fail("Shadow index range overflow");
+            Count += Size;
+            Selected.push_back({&C,Asset});
         }
+        for (const auto& Entry : Last)
+            if (Entry.second->Center[3] != -1) return Fail("Missing coarsest shadow LOD");
         if (!Count) return true;
         const auto Limit = Caps.MaxStorageBufferRange;
         const auto VertexLimit = std::min<U64>(Limit / sizeof(FVertex), UINT32_MAX / 4u);
@@ -132,9 +174,14 @@ public:
         Out.Vertices.reserve(std::min({Count, Scene.Vertices.size(), static_cast<std::size_t>(VertexLimit)}));
         Out.Indices.reserve(Count);
         Out.Clusters.reserve(Selected.size() + Count / (3 * MaxTriangles));
-        for (const auto* C : Selected)
+        for (const auto& [C, Asset] : Selected)
         {
-            if (!Section(*C, VertexLimit))
+            if (Asset)
+            {
+                if (!NanoSection(*C,*Asset,VertexLimit))
+                    return Fail("Invalid NanoMesh shadow hierarchy, vertex or device limit");
+            }
+            else if (!Section(*C, VertexLimit))
                 return Fail("Invalid shadow caster vertex, transform, index or storage range");
             if (Out.Clusters.size() > Limit / sizeof(FCluster) || Out.Clusters.size() > UINT32_MAX / 12u)
                 return Fail("Shadow caster cluster table exceeds device limits");
@@ -193,7 +240,12 @@ private:
         FQuantizedNormal Normal;
         FQuantizedUV UV;
         if (!QuantizeVertex(Scene.Vertices[Source], Box, Position, Normal, UV)) return false;
-        const auto P = DecodeQuantizedPosition(Position, Box);
+        Remap[Source] = static_cast<U32>(Out.Vertices.size());
+        return AppendVertex(DecodeQuantizedPosition(Position,Box),UV,M);
+    }
+
+    bool AppendVertex(const FShaderFloat3& P, FQuantizedUV UV, const FShaderMatrix4& M)
+    {
         FVertex V{};
         for (unsigned K = 0; K < 3; ++K)
         {
@@ -202,13 +254,131 @@ private:
             V.Position[K] = X;
         }
         V.UV = U32{UV.X} | (U32{UV.Y} << 16);
-        Remap[Source] = static_cast<U32>(Out.Vertices.size());
         Out.Vertices.push_back(V);
         return true;
     }
 
+    // A hard cut must never select just some children of a replacement.
+    // All members on each side share one threshold. Level and strict
+    // monotonicity also exclude cycles, even for a packed, page-ordered DAG.
+    static bool Complete(const FNanoMeshAsset& A)
+    {
+        struct FLink { float Error = 0; U32 Level = 0, Sides = 0; };
+        std::vector<FLink> Links;
+        auto Join = [&](U32 Group, float Error, U32 Level, U32 Side)
+        {
+            if (Group >= A.Clusters.size()) return false;
+            if (Group >= Links.size()) Links.resize(std::size_t(Group)+1);
+            auto& L = Links[Group];
+            if (L.Sides && (Error != L.Error || Level != L.Level)) return false;
+            L = {Error,Level,L.Sides|Side};
+            return true;
+        };
+        std::size_t Offset = 0;
+        for (const auto& C : A.Clusters)
+        {
+            if (C.VertexOffset || C.FirstIndex != Offset || !C.IndexCount || C.IndexCount%3
+                || C.IndexCount>3u*KNanoMeshMaxClusterTriangles || C.IndexCount>A.Indices.size()-Offset
+                || C.LodLevel>=KNanoMeshMaxLodLevels || !(C.SelfError>=0 && C.ParentError>C.SelfError)
+                || C.ParentError>KNanoMeshRootParentError) return false;
+            Offset += C.IndexCount;
+            if (C.GroupId == KNanoMeshInvalidGroup)
+            {
+                if (C.ParentError != KNanoMeshRootParentError) return false;
+            }
+            else if (!Join(C.GroupId,C.ParentError,C.LodLevel,1)) return false;
+            if (C.LodLevel==0)
+            {
+                if (C.SelfError!=0 || C.GeneratingGroupId!=KNanoMeshInvalidGroup) return false;
+            }
+            else if (!Join(C.GeneratingGroupId,C.SelfError,C.LodLevel-1,2)) return false;
+        }
+        return Offset == A.Indices.size() && std::ranges::all_of(Links,[](const FLink& L){return L.Sides==3;});
+    }
+
+    bool NanoSection(const FCandidate& C, const FNanoMeshAsset& A, U64 VertexLimit)
+    {
+        const auto& Draw = C.Draw;
+        const auto& M = Scene.Objects[Draw.ObjectIndex].World;
+        const auto Domain = Scene.VertexDomains[Draw.VertexOffset];
+        if (M[3]!=0 || M[7]!=0 || M[11]!=0 || M[15]!=1 || Domain>=Scene.QuantizationBounds.size()
+            || A.Positions.empty() || A.Positions.size()>UINT32_MAX
+            || (!A.UV0.empty() && A.UV0.size()!=A.Positions.size())
+            || (A.UV0.empty() && Surfaces[Draw.MaterialIndex].Blend==ESurfaceBlend::Masked)
+            || !Complete(A)) return false;
+        FQuantizedBounds Box = Scene.QuantizationBounds[Domain];
+        if (!A.Pages.empty() && !Private::NanoBounds(A,Box)) return false;
+        for (unsigned K=0; K<3; ++K)
+            if (!std::isfinite(Box.Min[K]) || !(Box.Extent[K]>=0)
+                || double(Box.Min[K])+Box.Extent[K]>MaxFloat) return false;
+
+        FMat4 Model;
+        std::ranges::copy(M,Model.M);
+        const double Scale = NanoMeshInstanceScale(Model);
+        if (!(Scale>0 && std::isfinite(Scale))) return false;
+        std::vector<U32> Local(A.Positions.size(),UINT32_MAX);
+        for (const auto& Src : A.Clusters)
+        {
+            auto& Cluster = Out.Clusters.emplace_back();
+            Cluster.MaterialRow = RowsBySurface[Draw.MaterialIndex];
+            Cluster.FirstIndex = static_cast<U32>(Out.Indices.size());
+            Cluster.IndexCount = Src.IndexCount;
+            Cluster.SelfError = static_cast<float>(Src.SelfError*Scale);
+            if (!std::isfinite(Cluster.SelfError) || (Src.SelfError>0 && !Cluster.SelfError)) return false;
+            if (Src.GroupId != KNanoMeshInvalidGroup)
+            {
+                Cluster.ParentError = static_cast<float>(Src.ParentError*Scale);
+                if (!std::isfinite(Cluster.ParentError) || Cluster.ParentError<=Cluster.SelfError) return false;
+            }
+            for (const auto I : std::span(A.Indices).subspan(Src.FirstIndex,Src.IndexCount))
+            {
+                if (I>=Local.size()) return false;
+                if (Local[I]==UINT32_MAX)
+                {
+                    if (Out.Vertices.size()>=VertexLimit) return false;
+                    const auto& V=A.Positions[I];
+                    if (!V.IsFinite()) return false;
+                    FShaderFloat3 Position{V.X,V.Y,V.Z};
+                    // Snap shared positions to the main mesh grid. Simplified
+                    // silhouettes can extend outside the original domain.
+                    FQuantizedPosition Q;
+                    if (QuantizePosition(Position,Box,Q)) Position=DecodeQuantizedPosition(Q,Box);
+                    else if (!A.Pages.empty()) return false;
+                    FQuantizedUV UV{};
+                    if (!A.UV0.empty() && (!QuantizedVertexDetail::EncodeHalf(A.UV0[I].X,UV.X)
+                                        || !QuantizedVertexDetail::EncodeHalf(A.UV0[I].Y,UV.Y))) return false;
+                    Local[I]=static_cast<U32>(Out.Vertices.size());
+                    if (!AppendVertex(Position,UV,M)) return false;
+                }
+                Out.Indices.push_back(Local[I]);
+                Cluster.Include(Out.Vertices[Local[I]].Position);
+            }
+            Expand(Cluster);
+        }
+        return true;
+    }
+
+    // An authored screen hint is a fraction of a reference view. Convert
+    // every window of the object with the same diameter, so the intervals
+    // meet exactly even when neighbouring LODs have different sections.
+    static bool Window(const FCandidate& C, float& Min, float& Max)
+    {
+        Min = Max = 0;
+        if (C.Center[3] == -1 && C.HalfSize[3] == MaxFloat) return true;
+        const auto& H = C.HalfSize;
+        const double Width = std::hypot(double(H[0]),H[1],H[2]) * (2./1024.);
+        if (!(Width > 0 && std::isfinite(Width)) || !(H[3]>0)
+            || !(C.Center[3] == -1 || C.Center[3] > 0)) return false;
+        if (H[3] != MaxFloat) Min = static_cast<float>(Width / H[3]);
+        if (C.Center[3] > 0) Max = static_cast<float>(Width / C.Center[3]);
+        return std::isfinite(Min) && std::isfinite(Max) && (H[3]==MaxFloat || Min>0)
+            && (C.Center[3]==-1 || Max>Min);
+    }
+
     bool Section(const FCandidate& C, U64 VertexLimit)
     {
+        float Min, Max;
+        if (!Window(C,Min,Max)) return false;
         const auto& Draw = C.Draw;
         const auto& M = Scene.Objects[Draw.ObjectIndex].World;
         if (Object != Draw.ObjectIndex)
@@ -273,6 +443,8 @@ private:
             auto& Cluster = Out.Clusters.emplace_back();
             Cluster.MaterialRow = RowsBySurface[Draw.MaterialIndex];
             Cluster.FirstIndex = static_cast<U32>(Out.Indices.size());
+            Cluster.SelfError = Min;
+            Cluster.ParentError = Max;
             Cluster.IndexCount = (End-First)*3;
             for (U32 T = First; T < End; ++T)
             {
@@ -284,16 +456,21 @@ private:
                     Cluster.Include(Out.Vertices[Id].Position);
                 }
             }
-            // Bounds enclose the exact uploaded world float positions. Expand
-            // by one representable step, including on planar and mirrored meshes.
-            for (unsigned K = 0; K < 3; ++K)
-            {
-                Cluster.Min[K] = std::nextafter(Cluster.Min[K], -MaxFloat);
-                Cluster.Max[K] = std::nextafter(Cluster.Max[K], MaxFloat);
-            }
+            Expand(Cluster);
             First = End;
         }
         return true;
+    }
+
+    // Bounds enclose the exact uploaded world float positions, including
+    // planar and mirrored meshes. Expand by one representable step.
+    static void Expand(FCluster& Cluster)
+    {
+        for (unsigned K = 0; K < 3; ++K)
+        {
+            Cluster.Min[K] = std::nextafter(Cluster.Min[K], -MaxFloat);
+            Cluster.Max[K] = std::nextafter(Cluster.Max[K], MaxFloat);
+        }
     }
 
     const FScene& Scene;
@@ -323,6 +500,8 @@ public:
     void OnDeviceFault() noexcept override
     {
         Buffers = {};
+        Transfer.OnDeviceFault();
+        Pins.OnDeviceFault();
         Textures.clear();
         Lost = true;
     }
@@ -330,23 +509,29 @@ public:
     bool Upload(FGeometry& Source)
     {
         if (Source.Clusters.empty()) return true;
-        std::array<FRHIHostBufferWrite,4> Writes{};
+        std::vector<FRHIHostBufferWrite> Writes;
         const auto Prepare = [&](unsigned I, std::string_view Name, U Usage, const auto& Data)
         {
             const auto Bytes = std::as_bytes(std::span(Data));
             auto& B = Buffers[I];
-            B.Desc = {Bytes.size(), Usage, ERHIMemoryUsage::CpuToGpu, Name};
+            B.Desc = {Bytes.size(), Usage | U::TransferDst, ERHIMemoryUsage::GpuOnly, Name};
             B.Handle = RHI.CreateBuffer(B.Desc);
-            Writes[I] = {B.Handle, Bytes};
+            Writes.push_back({B.Handle, Bytes});
             return B.Handle.IsValid();
         };
         if (!Prepare(0,"GPUDriven.ShadowVertices", U::Storage, Source.Vertices)
             || !Prepare(1,"GPUDriven.ShadowIndices", U::Index, Source.Indices)
             || !Prepare(2,"GPUDriven.ShadowClusters", U::Storage, Source.Clusters)
-            || !Prepare(3,"GPUDriven.ShadowMaterials", U::Storage, Source.Materials)
-            || !RHI.WriteHostBuffers(Writes)) return false;
+            || !Prepare(3,"GPUDriven.ShadowMaterials", U::Storage, Source.Materials)) return false;
+        const std::array Targets{&Buffers[0],&Buffers[1],&Buffers[2],&Buffers[3]};
+        if (!Transfer.Prepare(RHI,Targets,Writes)) return false;
         Textures = std::move(Source.Textures);
-        return true;
+        return Writes.empty();
+    }
+
+    void Observe(const FRDGExecution& Execution) const noexcept override
+    {
+        Transfer.Observe(Execution);
     }
 
     bool Import(FRDGGraphView& Graph, VirtualShadow::FPageGeometry& Out) const override
@@ -355,6 +540,8 @@ public:
         VirtualShadow::FPageGeometry Next{};
         if (Buffers[0].Handle.IsValid())
         {
+            std::uint64_t Bytes = 0, Ranges = 0;
+            if (!Transfer.Record(Graph,Pins,"GPUDriven.UploadShadowGeometry",Bytes,Ranges)) return false;
             Next.Vertices = Buffers[0].Import(Graph);
             Next.Indices = Buffers[1].Import(Graph, ERHIBufferState::IndexInput);
             Next.Clusters = Buffers[2].Import(Graph);
@@ -388,12 +575,15 @@ private:
     bool Lost = false;
     IRHIResources& RHI;
     std::array<Private::FBuffer,4> Buffers{};
+    mutable Private::FGeometryPins Pins;
+    mutable Private::FGeometryUpload Transfer;
     std::vector<FSurfaceImage> Textures;
 };
 } // namespace
 
 std::unique_ptr<IShadowCasters> CreateShadowCasters(IRHIResources& Device, const FScene& Scene,
-    std::span<const FSurface> Surfaces, std::uint32_t Mask, std::string& Error)
+    std::span<const FSurface> Surfaces, std::uint32_t Mask, std::string& Error,
+    std::span<const FNanoSection> Sections)
 {
     Error.clear();
     if (!Device.IsInitialized())
@@ -402,11 +592,11 @@ std::unique_ptr<IShadowCasters> CreateShadowCasters(IRHIResources& Device, const
         return {};
     }
     FGeometry Geometry;
-    if (!FBuilder(Scene,Surfaces,Device.GetCapabilities(),Geometry).Build(Mask,Error)) return {};
+    if (!FBuilder(Scene,Surfaces,Device.GetCapabilities(),Geometry).Build(Mask,Sections,Error)) return {};
     auto Casters = std::make_unique<FShadowCasters>(Device);
     if (!Casters->Upload(Geometry))
     {
-        Error = "Shadow caster buffer creation or host write failed";
+        Error = "Shadow caster device buffer creation or staging failed";
         return {};
     }
     return Casters;

@@ -5,6 +5,19 @@
 
 namespace Maho::GPUDriven::Private
 {
+// One registration per provider. The provider owns it, and the geometry
+// feature borrows a weak reference only if the shadow feature imports it.
+struct FShadowObserver
+{
+    const IShadowCasters* Producer;
+    std::uint64_t Graph = 0;
+};
+
+struct FShadowImports
+{
+    std::vector<std::weak_ptr<FShadowObserver>>& Observers;
+};
+
 // Capture indices are the identities in this graph, irrespective of the order
 // in which the geometry producer declared depth and colour passes.
 template<class Fn>

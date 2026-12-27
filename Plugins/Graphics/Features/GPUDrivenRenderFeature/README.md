@@ -39,6 +39,20 @@ Context.Blackboard->Emplace<FView>(View);
 - 文件页安装时只编码一次，CPU 页面保留可选切线供不同材质使用。按飞行槽匹配强引用和地址，驱逐无需清空旧范围。布局变化即使字节容量相同也会重写各平面。
 - `EncodedVertices` 统计普通几何的 CPU 重编码数。`QuantizedPoolBytes` 为本槽量化缓冲容量，包含表头、域及选用的切线，不含索引和蒙皮。`VertexDecodeUploadBytes` 单列解码元数据。`VertexUploadBytes` 包含顶点和可选切线，后者另见 `TangentUploadBytes`。以上上传量都计入 `ResidentUploadBytes`。
 
+## 几何驻留与提交确认
+
+主视图和捕获共享量化顶点、蒙皮顶点、索引、空间层次和 NanoMesh 记录。它们与独立的阴影顶点、索引、簇和材质表均放在 `GpuOnly` 缓冲中。频繁变化的对象、候选、批次窗口和材质行映射表仍在对应槽位就绪后由主机更新。发生几何变化时，生产方将变化区间打包到一份主机缓冲，RDG 声明复制 Pass，按目标地址合并相邻区间。共享同一次上传的各个槽位分别保活源缓冲，直到对应槽位再次就绪或所有者完成排空。
+
+```cpp
+auto Execution = Renderer.RenderFrame(Tasks, Params);
+if (!Execution) return false;
+GeometryFeature.Observe(Execution);
+```
+
+在同一驱动线程上，每次成功返回执行凭证后、下一次声明前立即调用 `FGPUDrivenRenderFeature::Observe`，无需等待。它把结果转交给本图实际导入的投影几何。同一提供方用于多个视图时只确认一次。独立调用 `IShadowCasters::Import` 的宿主自行调用该提供方的 `Observe`。各视图的 `ILiveShadowMap::Observe` 仍由宿主单独调用。保持提供方、RDG 和设备有效直到完成确认、排空及资源释放。
+
+提交仍在进行、执行失败或缺少确认时，下一次使用会重试未确认的复制。只有提交获接纳后才能复用设备数据。宿主照常检查异步提交和设备错误。`DeviceResidentBytes` 统计主场景设备本地缓冲的容量，排除暂存、主机表和独立阴影提供方。`DeviceCopyBytes`、`DeviceCopyRanges` 统计本图声明的设备复制字节和区间数，含重试，不与逻辑更新量 `ResidentUploadBytes` 相加。
+
 ## 由项目组装绘制链路
 
 项目按需挂载下表中的 Feature。顺序只约束图声明。RDG 根据实际读写确定 GPU 依赖和资源寿命。使用默认实现时，几何、阴影、延迟光照和透明四步由同一个目标提供，后三步的接口见 [SceneFeatures.h](Public/GPUDriven/SceneFeatures.h)。显示阶段和 UI 有各自独立的构建目标。
@@ -89,11 +103,16 @@ Context.Blackboard->Emplace<FView>(View);
 - [NanoMesh](../../../Asset/NanoMesh/README.md) 提供 `Maho::NanoMeshTypes`、`Maho::NanoMesh` 和可替换构建器。离线按材质区段构建簇、层次、简化误差和压缩页。带必选校验的 NMC3 使用独立标识。旧 NSM3 数据需重新构建。
 - [StreamingCore](../../../Asset/StreamingCore/README.md) 的 CPU 目标包括页分配、反馈排序和实例表。可选的 `Maho::StreamingGPU` 提供 RDG 脏行散射和非阻塞读回环。GPUDriven 不会替调用方等待 GPU 或从回调线程访问 ECS。
 - 实时方向光在声明颜色视图时设置 `FView::LiveShadows`、`Lighting` 和有效的 `Sun`。宿主选择 `ILiveShadowMap` 及 [IShadowCasters](Public/GPUDriven/ShadowCasters.h)。默认实现分别由 `Maho::VirtualShadowMap` 的 `CreateLive` 与本绘制目标的 `CreateShadowCasters` 提供。绘制端在主深度与遮挡复测完成后导入投影几何，使用当前视图的真实深度反馈，在光照前完成页表和图集更新。当前图的 `FOutput::LiveShadow.Counters` 可用于诊断，`LiveShadow.Shadows.GraphPageTable` 交给后续光照。
-- 投影层掩码独立于相机层，允许屏幕外的遮挡物投影。默认投影数据按变化构建一次，复用现有量化位置、实例变换、半精度 UV 和材质行。将刚体、刚体实例及静态植被的最高可用 LOD 按空间聚为每簇至多 128 个三角形。遮罩裁剪使用 UV 变换、基色纹理 alpha、颜色透明度与阈值。半透明表面不投影。当前实现逐实例展开，适合常驻静态批次。骨骼、样条、地形、风摆和虚拟几何切面需要另行提供匹配的投影几何。
+- 投影层掩码独立于相机层，屏幕外的遮挡物也能投影。对同一份原始 `FScene`，将 `std::span<const FNanoSection>` 分别交给 `BuildNanoMeshTree` 和 `CreateShadowCasters(Device.ResourceAccess(), *Scene, Surfaces, Mask, Error, Sections)`。传入投影端的区段只包含选中的非半透明刚体。同一区段在完整 NanoMesh 层次和手工 LOD 中二选一。相机的 `NormalizedError`、`OneSided` 和当前页驻留切面不限制光源选择。
+- 默认投影实现按实例展开完整的静态几何，常驻全部投影层级。NanoMesh 误差按实例线性变换的保守尺度换到世界空间。手工 LOD 用同一物体的包围盒对角线和 1024 像素参考视图折算屏幕阈值，各层按从细到粗的连续区间提供。遮罩使用半精度 UV、UV 变换、基色贴图 alpha、颜色透明度与阈值。半透明表面不投影。骨骼、样条、地形、风摆及只提供流送冷页的场景需要独立的投影提供方。
 - `FLiveShadows::Resolution` 和 `Filter` 分别选择 [VSM](../../VirtualShadowMap/README.md) 的分辨率策略和光源采样。默认按实际视图的深度、投影与屏幕尺寸选择 Clipmap，方向光采用 4 × 4 SMRT。需硬阴影时设置 `Filter.Rays = 0`。延迟光照只通过 `Maho::VirtualShadowSampling` 消费可见比例，投影校验、页表、滤波和跨级查找均归 VSM。
 - 由宿主在执行后调用提供方的 `Observe`，独立视图用各自的实例。投影数据、遮罩图像及 bindless 槽保活到最后一次使用退休，正常退出先排空再释放。设备故障时分别调用投影数据和页提供方的 `OnDeviceFault`。更新版本及局部失效的规则见 [VirtualShadowMap](../../VirtualShadowMap/README.md)。参见[当前图接入测试](../../../../Tests/Integration/GPUDrivenLiveShadowTests.h)。
 - [VirtualShadowMap](../../VirtualShadowMap/README.md) 的纯数据目标为 `Maho::VirtualShadowMapTypes`，提供方接口为 `Maho::VirtualShadowMapInterface`，默认提供方为 `Maho::VirtualShadowMap`。上游 Feature 通过 `IVirtualShadowMap::Record` 提交接收点、光源、遮挡数据和世界空间投射三角形或图内缓冲。输出的 `Shadows` 交给同图的光照。方向光、点光六面和聚光使用独立页表区间，128×128 物理页按驻留和失效状态更新。同一实例一次只允许一张尚未执行的图。执行后用 `Observe` 关联图，只有接纳的结果可以复用。独立图集使用不同实例，局部失效覆盖变化前后包围盒。可选 `MarkDepth` 在后续 Pass 根据真实深度计算接收掩码与页需求。参见 [VSM 接入测试](../../../../Tests/Integration/GPUDrivenVirtualShadowTests.h)。
 - [SurfaceCache](../../SurfaceCache/Public/SurfaceCache/SurfaceCache.h) 在 CPU 构建网格卡片和天空 SH、立方体各级 mip。项目选用默认 `Maho::SurfaceCache` 或自行装配 `ISurfaceCache`。首次 `Upload` 后，使用同一组持久纹理进行按预算的 `Relight` 或 `ReadOnly`。通过 `FSurfaceCache::Provider` 交付同图卡片、深度、辐射图集和天空。也可单独选择 [屏幕探针和混合反射](../../SurfaceCache/Public/SurfaceCache/ScreenSpace.h)。历史和当前目标不能共用同一资源。只读视图可以共享图集。需要不同光照结果时分别持有驻留集，或先消费前一版结果再更新。覆盖球能排除较远对象，卡片查询仍会遍历对象表。VoxelSDF 单列，当前路径不依赖它。参见 [图集与屏幕空间测试](../../../../Tests/Integration/GPUDrivenSurfaceCacheTests.h)。
+
+## 主视图的层次选择
+
+同一实例的 NanoMesh 替换组共用投影包围盒，在每个视图中只计算一次投影尺寸。发布时向上汇总子树的最小可见尺寸。GPU 遍历可以提前跳过整棵过细的子树，簇级再按 `(MinSize, MaxSize]` 选择，保留缺页反馈和整组就绪检查。组的粗细两侧必须属于同一实例并共享切换阈值。投影数据从逐簇移到实例后，GPU 簇记录从 96 字节减至 80 字节。普通替换树仍按各节点自己的阈值细分。
 
 ## 流送与资源寿命
 

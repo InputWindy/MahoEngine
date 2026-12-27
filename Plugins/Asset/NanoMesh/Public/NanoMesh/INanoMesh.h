@@ -257,6 +257,16 @@ struct FNanoMeshBuildOptions
 	/// (it runs AFTER the page table, on the final cluster order), so turning it off is a pure diagnostic
 	/// switch -- it changes no other field of the asset.
 	bool bBuildHierarchy = true;
+
+	/// Opt in only for independent open surfaces (e.g. alpha-tested foliage cards).
+	/// Never enable for separately indexed seams or edges that meet other sections.
+	/// Edges between groups remain locked. Open boundary contraction preserves a
+	/// connected component's last triangle and accounts for the boundary in LOD error.
+	bool bSimplifyOpenEdges = false;
+
+	/// Minimum fractional triangle savings [0,1] before committing the next
+	/// level. Zero permits any strictly positive reduction.
+	float MinLevelReduction = 0.0f;
 };
 
 /// @brief A bounding sphere (a center and a non-negative radius).
@@ -829,6 +839,8 @@ public:
     virtual ~INanoMeshBuilder() = default;
     [[nodiscard]] virtual bool BuildClusterHierarchy(const FNanoMeshBuildInput& Input,
         const FNanoMeshBuildOptions& Options, FNanoMeshAsset& OutAsset) const = 0;
+    // Replace OutClusterIndices with a complete cut at a finite, nonnegative
+    // object-space error. Invalid budgets return an empty selection.
     virtual void SelectCut(const FNanoMeshAsset& Asset, float ErrorThreshold,
         std::vector<std::uint32_t>& OutClusterIndices) const = 0;
 };

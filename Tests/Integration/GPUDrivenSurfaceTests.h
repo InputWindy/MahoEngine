@@ -77,6 +77,7 @@ void TestSurfaceModels(FRun& Run, std::optional<FGPUDrivenRenderFeature>& Featur
     if (!Renderer.AttachExternalFeature(&*Feature))
         throw std::runtime_error(std::string(Feature->GetAttachError()));
     SurfaceAssets.Attached = &*Feature;
+    FRun::FScopedObserver Observer{Run,*Feature};
     WaitForPrograms(*Feature, *Renderer.GetMaterial());
     TestDepthCaptures(Run, Surfaces);
     const auto Source = BuildScene(EScene::All);

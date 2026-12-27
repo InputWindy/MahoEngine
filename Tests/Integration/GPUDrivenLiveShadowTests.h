@@ -186,6 +186,7 @@ void TestLiveShadows(FRun& Run)
     Feature.emplace(Surfaces);
     EXPECT(Renderer.AttachExternalFeature(&*Feature));
     Owned.Attached = &*Feature;
+    FRun::FScopedObserver Observer{Run,*Feature};
     WaitForPrograms(*Feature,*Renderer.GetMaterial());
 
     const auto Scene = Test::MakeScene();
@@ -206,6 +207,83 @@ void TestLiveShadows(FRun& Run)
     const auto Opaque = Casters(Test::Solid);
     const auto Overflow = Casters(Base | Test::Solid);
     const auto Glass = Casters(Test::Glass);
+    std::unique_ptr<IShadowCasters> Nano, Authored, Scaled;
+    {
+        // Two exact representations of the same masked quad. The transition
+        // equals one level-zero shadow texel, independent of camera LOD.
+        const auto Leaf = std::ranges::find(Scene->Candidates,Test::Leaf,&FCandidate::VisibilityMask);
+        EXPECT(Leaf!=Scene->Candidates.end());
+        const auto Id = static_cast<std::uint32_t>(Leaf-Scene->Candidates.begin());
+        FNanoMeshAsset A;
+        A.Positions={{-.36f,-.4f,0},{.36f,-.4f,0},{.36f,.4f,0},{-.36f,.4f,0},{0,0,0}};
+        A.UV0={{0,.5f},{1,.5f},{1,.5f},{0,.5f},{.5f,.5f}};
+        A.Indices={0,1,4,1,2,4,2,3,4,3,0,4,0,1,2,0,2,3};
+        A.Clusters.resize(2);
+        A.Clusters[0].IndexCount=12;
+        A.Clusters[0].GroupId=0;
+        A.Clusters[0].ParentError=1.f/256;
+        auto& Root=A.Clusters[1];
+        Root.FirstIndex=12;
+        Root.IndexCount=6;
+        Root.SelfError=1.f/256;
+        Root.LodLevel=1;
+        Root.GeneratingGroupId=0;
+        const std::array Parts{FNanoSection{Id,&A},FNanoSection{Id,&A}};
+        std::string Error;
+        const auto Build = [&](const FScene& Data)
+        {
+            return CreateShadowCasters(Device.ResourceAccess(),Data,Surfaces,Test::Leaf,Error,
+                std::span(Parts).first(1));
+        };
+        Nano=Build(*Scene);
+        EXPECT(Nano && Error.empty());
+        auto Data=*Scene;
+        Data.Objects[Leaf->Draw.ObjectIndex].World[10]=2;
+        Scaled=Build(Data);
+        EXPECT(Scaled && Error.empty());
+        EXPECT(!CreateShadowCasters(Device.ResourceAccess(),Data,Surfaces,Test::Leaf,Error,Parts));
+        EXPECT(!CreateShadowCasters(Device.ResourceAccess(),Data,Surfaces,Test::Solid,Error,Parts));
+        Root.SelfError*=2;
+        EXPECT(!Build(Data));
+        Root.SelfError/=2;
+        A.Indices.back()=99;
+        EXPECT(!Build(Data));
+        A.Indices.back()=3;
+        Root.GeneratingGroupId=KNanoMeshInvalidGroup;
+        EXPECT(!Build(Data));
+        Root.GeneratingGroupId=0;
+        A.UV0.clear();
+        EXPECT(!Build(Data));
+
+        auto& High=Data.Candidates[Id];
+        const auto BuildAuthored = [&]()
+        {
+            return CreateShadowCasters(Device.ResourceAccess(),Data,Surfaces,Test::Leaf,Error);
+        };
+        High.HalfSize[3]=.5f;
+        EXPECT(!BuildAuthored());
+        High.HalfSize[3]=std::numeric_limits<float>::max();
+        High.Center[3]=.5f;
+        EXPECT(!BuildAuthored());
+        auto Low=*Leaf;
+        Low.HalfSize[3]=.5f;
+        Low.IndexCount=3;
+        auto& Batch=Data.Batches[Low.Batch];
+        EXPECT(Batch.First+Batch.Count==Data.Candidates.size());
+        ++Batch.Count;
+        Data.Candidates.push_back(Low);
+        Authored=BuildAuthored();
+        EXPECT(Authored && Error.empty());
+        auto& CoarseSection=Data.Candidates.back();
+        for (const float Edge : {.4f,.6f})
+        {
+            CoarseSection.HalfSize[3]=Edge;
+            EXPECT(!BuildAuthored());
+        }
+        CoarseSection.HalfSize[3]=.5f;
+        CoarseSection.HalfSize[0]*=2;
+        EXPECT(!BuildAuthored());
+    }
     {
         std::string Error;
         auto Invalid = Surfaces;
@@ -249,6 +327,12 @@ void TestLiveShadows(FRun& Run)
         Bad.ClipToWorld[10]=0;
         VirtualShadow::FLiveResult Result;
         EXPECT(Bad.Depth.IsValid() && !Probe.Maps[0]->Record(Ctx,Bad,Result) && !Result.Counters.IsValid());
+        Bad.ClipToWorld=FVertexObjectData::Identity;
+        for (float Invalid : {-1.f,std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::infinity()})
+        {
+            Bad.Resolution.MaxGeometryErrorTexels=Invalid;
+            EXPECT(!Probe.Maps[0]->Record(Ctx,Bad,Result) && !Result.Counters.IsValid());
+        }
         Graph.Abort();
     }
     {
@@ -330,6 +414,28 @@ void TestLiveShadows(FRun& Run)
     EXPECT(Hit.Counts[2]==4 && !Hit.Counts[0] && !Hit.Counts[3] && !Hit.Counts[6] && !Hit.Counts[7]);
     EXPECT(Hit.Published()==4 && Samples()==Lit);
     for (unsigned I=0; I<4; ++I) EXPECT((Hit.Pages[I]&0xfffffu)==(Cold.Pages[I]&0xfffffu));
+    {
+        const auto Check = [&](const IShadowCasters* Source, float Error, unsigned Triangles)
+        {
+            if (Source!=Shadows.Casters) ++Shadows.Revision;
+            Shadows.Casters=Source;
+            Shadows.Resolution.MaxGeometryErrorTexels=Error;
+            const auto Cut=Sample();
+            EXPECT(Cut.Counts[2]==0 && Cut.Counts[3]==4 && Cut.Counts[7]==Triangles);
+            EXPECT(Cut.Published()==4 && !Cut.Counts[4] && !Cut.Counts[5]);
+            if (Source!=Authored.get() || !Error) EXPECT(Samples()==Lit);
+            const auto Cached=Sample();
+            EXPECT(Cached.Counts[2]==4 && !Cached.Counts[3] && !Cached.Counts[7]);
+        };
+        Check(Nano.get(),0,16);
+        Check(Nano.get(),1,8);
+        Check(Nano.get(),.999f,16);
+        Check(Scaled.get(),1,16);
+        Check(Scaled.get(),2,8);
+        Check(Authored.get(),0,8);
+        Check(Authored.get(),1,4);
+        Check(Original.get(),.5f,8);
+    }
     // An idle page is not published. Revisit it without a redraw, but
     // preserve invalidations even while its receiver is out of view.
     const auto Idle = Sample(0);

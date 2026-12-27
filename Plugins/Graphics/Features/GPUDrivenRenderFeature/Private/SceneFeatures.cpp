@@ -30,6 +30,17 @@ void FShadowRenderFeature::OnRecord(const FRenderFrameContext& Context)
         Request.Invalidate = Live->Invalidate;
         if (!Live->Casters->Import(Context.Builder, Request.Geometry)
             || !Live->Provider->Record(Context, Request, Output.LiveShadow)) return false;
+        if (auto* Imports = Context.Blackboard->Find<Private::FShadowImports>())
+        {
+            auto& Entry = Live->Casters->Registration;
+            if (!Entry) Entry = std::make_shared<Private::FShadowObserver>(Live->Casters);
+            const auto Graph = Context.Builder.GetGraphId();
+            if (Entry->Graph != Graph)
+            {
+                Imports->Observers.emplace_back(Entry);
+                Entry->Graph = Graph;
+            }
+        }
         return true;
     };
     if (!Private::VisitColorViews(Context, Record)) Context.RequestAbort();

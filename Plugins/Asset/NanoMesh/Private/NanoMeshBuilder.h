@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -329,12 +330,14 @@ struct FGroupVertex
 {
 	FVec3                        Position{};
 	NanoMeshQuadric::FQuadricAttr Quadric{};
+	NanoMeshQuadric::FQuadric Surface{};
 
 	/// @brief The asset vertex this one came from (the index it keeps while it does not move).
 	std::uint32_t SourceIndex = 0;
 
 	/// @brief `true` when the vertex is part of the group's seam: it may not move or be collapsed.
 	bool bLocked = false;
+	bool bBoundary = false;
 
 	/// @brief `true` once the vertex has left its source position (it then needs a fresh asset slot).
 	bool bMoved = false;
@@ -393,6 +396,7 @@ struct FGroupResult
 	std::vector<std::vector<float>> NewAttributes; ///< [stream], flat, aligned with `NewPositions`.
 	std::vector<std::uint32_t>      Tris;          ///< Tagged: `KNewVertexTag` set == "new local vertex".
 	FNanoBoundingSphere             GroupBounds{};
+	float                           SortingRadius = 0.f;
 	float                           GroupError = 0.0f;
 	bool                            bValid     = false;
 };
@@ -475,71 +479,58 @@ struct FVertexClusterTable
 
 // ── triangle chunking ───────────────────────────────────────────────────────────────────────────
 
+struct FMortonTriangle
+{
+	std::uint64_t Code;
+	std::uint32_t Triangle;
+};
+
 /// @brief Packs an ordered triangle stream into chunks bounded by triangle AND vertex count.
 ///
 /// "Ordered" is the caller's spatial order (Morton), so each chunk is a spatially compact island -- which is
 /// what makes a cluster's bounding sphere and normal cone tight enough to be useful. The unique-vertex count
 /// is kept in a small SORTED vector (at most `MaxVertices` entries) instead of a hash map: the chunk is
 /// bounded, so a binary search beats hashing and is a total order by construction.
-inline void ChunkTriangles(const std::vector<std::uint32_t>& Tris, std::uint32_t MaxTriangles,
-	std::uint32_t MaxVertices, std::vector<std::vector<std::uint32_t>>& OutChunks)
+inline void ChunkTriangles(std::span<const std::uint32_t> Tris, std::span<const FMortonTriangle> Order,
+	std::uint32_t MaxTriangles, std::uint32_t MaxVertices, std::vector<std::vector<std::uint32_t>>& OutChunks)
 {
 	OutChunks.clear();
-	const std::size_t TriangleCount = Tris.size() / 3u;
-
-	std::vector<std::uint32_t> Current;
-	std::vector<std::uint32_t> Unique; // sorted, distinct vertices of `Current`
-	std::uint32_t              CurrentTriangles = 0;
-
-	const auto CloseChunk = [&OutChunks, &Current, &Unique, &CurrentTriangles]()
+	std::vector<std::uint32_t> Unique;
+	Unique.reserve(MaxVertices);
+	for (std::size_t First = 0; First < Order.size();)
 	{
-		if (!Current.empty())
+		// Avoid filling a cluster across a jump to a distant Morton octant.
+		// The MSB at which the endpoints differ has exactly one transition.
+		std::size_t End = (std::min)(First + MaxTriangles, Order.size());
+		if (End < Order.size())
 		{
-			OutChunks.push_back(std::move(Current));
+			const auto Bit = std::bit_floor(Order[First].Code ^ Order[End - 1].Code);
+			if (Bit)
+			{
+				const auto Boundary = Order[End - 1].Code & ~(Bit - 1);
+				const auto Split = std::lower_bound(Order.begin() + First, Order.begin() + End, Boundary,
+					[](const FMortonTriangle& Entry, std::uint64_t Code) { return Entry.Code < Code; });
+				End = static_cast<std::size_t>(Split - Order.begin());
+			}
 		}
-		Current.clear();
 		Unique.clear();
-		CurrentTriangles = 0u;
-	};
-
-	for (std::size_t Triangle = 0; Triangle < TriangleCount; ++Triangle)
-	{
-		std::uint32_t NewVertices[3] = { 0u, 0u, 0u };
-		std::uint32_t NewCount       = 0u;
-		for (std::size_t Corner = 0; Corner < 3u; ++Corner)
+		auto& Current = OutChunks.emplace_back();
+		Current.reserve((End - First) * 3u);
+		for (; First < End; ++First)
 		{
-			const std::uint32_t Vertex = Tris[Triangle * 3u + Corner];
-			bool                bKnown = std::binary_search(Unique.begin(), Unique.end(), Vertex);
-			for (std::uint32_t Seen = 0u; !bKnown && Seen < NewCount; ++Seen)
+			const auto Corners = Tris.subspan(static_cast<std::size_t>(Order[First].Triangle) * 3u, 3u);
+			for (const auto Vertex : Corners)
 			{
-				bKnown = (NewVertices[Seen] == Vertex);
+				auto It = std::lower_bound(Unique.begin(), Unique.end(), Vertex);
+				if (It == Unique.end() || *It != Vertex)
+					Unique.insert(It, Vertex);
 			}
-			if (!bKnown)
-			{
-				NewVertices[NewCount] = Vertex;
-				++NewCount;
-			}
+			// Retry this entire triangle in the next chunk, including any
+			// vertices it happened to share with the current one.
+			if (Unique.size() > MaxVertices) break;
+			Current.insert(Current.end(), Corners.begin(), Corners.end());
 		}
-
-		if (CurrentTriangles > 0u
-			&& (CurrentTriangles + 1u > MaxTriangles
-				|| Unique.size() + static_cast<std::size_t>(NewCount) > MaxVertices))
-		{
-			CloseChunk();
-		}
-
-		for (std::uint32_t New = 0u; New < NewCount; ++New)
-		{
-			Unique.insert(std::lower_bound(Unique.begin(), Unique.end(), NewVertices[New]), NewVertices[New]);
-		}
-		for (std::size_t Corner = 0; Corner < 3u; ++Corner)
-		{
-			Current.push_back(Tris[Triangle * 3u + Corner]);
-		}
-		++CurrentTriangles;
 	}
-
-	CloseChunk();
 }
 
 // ── the builder ─────────────────────────────────────────────────────────────────────────────────
@@ -576,6 +567,8 @@ public:
 		MaxRootPageBytes = ClampU64(Options.MaxRootPageBytes, NanoMeshEncoder::KMinRootPageBytes,
 			KNanoMeshMaxRootPageBytesCeiling);
 		bAllowGroupsToSpanPages = Options.bAllowGroupsToSpanPages;
+		bSimplifyOpenEdges = Options.bSimplifyOpenEdges;
+		MinLevelReduction = ClampF(Options.MinLevelReduction, 0.0f, 1.0f);
 
 		if (Options.TaskSystem && !Options.TaskSystem->Frame())
         {
@@ -585,7 +578,8 @@ public:
         }
         Tasks = Options.TaskSystem;
 
-		if (!ValidateInput(Input))
+		if (!std::isfinite(Options.TargetReduction) || !std::isfinite(Options.MinLevelReduction)
+			|| CheckCancelled() || !ValidateInput(Input))
 		{
 			OutAsset.Clear();
 			Asset = nullptr;
@@ -601,9 +595,9 @@ public:
 			BuildHierarchy();
 		}
 		(void)CheckCancelled();
-		if (bCancelled == 0)
+		if (bCancelled == 0 && !bHierarchyFailed)
 		{
-			Finalize(Input.Positions);
+			Finalize();
 			// The page table is derived from the FINISHED DAG (it needs `LodCount` and the contiguous group
 			// runs), and it RE-PACKS `Clusters` / `Indices` in page order -- so it has to be the last step.
 			BuildPageTable(ClampU32(Options.MaxClustersPerPage, 1u, KMaxClustersPerPage));
@@ -687,7 +681,7 @@ private:
 			// `>= 2^31` vertices would make the new-vertex tag ambiguous: refuse instead of aliasing.
 			return false;
 		}
-		if (Input.Indices.empty() || (Input.Indices.size() % 3u) != 0u)
+		if (Input.Indices.empty() || Input.Indices.size() > UINT32_MAX || (Input.Indices.size() % 3u) != 0u)
 		{
 			return false;
 		}
@@ -751,7 +745,9 @@ private:
 		}
 		for (const FVec3& Position : Input.Positions)
 		{
-			if (!IsFinite(Position))
+			// Clustering uses float centroids and squared distances. Leave
+			// room for the distance between opposite object-space positions.
+			if (!IsFinite(Position) || !(Position.LengthSq() <= std::numeric_limits<float>::max() / 4.f))
 			{
 				return false;
 			}
@@ -784,11 +780,9 @@ private:
 			const FVec3& P0 = Input.Positions[Input.Indices[Corner + 0u]];
 			const FVec3& P1 = Input.Positions[Input.Indices[Corner + 1u]];
 			const FVec3& P2 = Input.Positions[Input.Indices[Corner + 2u]];
-			if ((P1 - P0).Cross(P2 - P0).LengthSq() > KCollapseAreaEpsilon * KCollapseAreaEpsilon)
-			{
-				bAnyRealTriangle = true;
-				break;
-			}
+			const float AreaSq = (P1 - P0).Cross(P2 - P0).LengthSq();
+			if (!std::isfinite(AreaSq)) return false;
+			bAnyRealTriangle |= AreaSq > KCollapseAreaEpsilon * KCollapseAreaEpsilon;
 		}
 		return bAnyRealTriangle;
 	}
@@ -1049,8 +1043,6 @@ private:
 
 	void BuildLevelZero(const std::span<const std::uint32_t>& Indices)
 	{
-		const std::size_t TriangleCount = Indices.size() / 3u;
-
 		FVec3 Low{ std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
 			std::numeric_limits<float>::max() };
 		FVec3 High{ std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(),
@@ -1066,45 +1058,8 @@ private:
 		}
 		const FVec3 Span{ High.X - Low.X, High.Y - Low.Y, High.Z - Low.Z };
 
-		struct FMortonTriangle
-		{
-			std::uint64_t Code     = 0;
-			std::uint32_t Triangle = 0;
-		};
-
-		std::vector<FMortonTriangle> Sorted(TriangleCount);
-		for (std::size_t Triangle = 0; Triangle < TriangleCount; ++Triangle)
-		{
-			const std::uint32_t I0 = Indices[Triangle * 3u + 0u];
-			const std::uint32_t I1 = Indices[Triangle * 3u + 1u];
-			const std::uint32_t I2 = Indices[Triangle * 3u + 2u];
-			const FVec3 Centroid =
-				(Asset->Positions[I0] + Asset->Positions[I1] + Asset->Positions[I2]) / 3.0f;
-			Sorted[Triangle].Code     = MortonCodeOf(Centroid, Low, Span);
-			Sorted[Triangle].Triangle = static_cast<std::uint32_t>(Triangle);
-		}
-
-		std::sort(Sorted.begin(), Sorted.end(),
-			[](const FMortonTriangle& Left, const FMortonTriangle& Right)
-			{
-				if (Left.Code != Right.Code)
-				{
-					return Left.Code < Right.Code;
-				}
-				return Left.Triangle < Right.Triangle;
-			});
-
-		std::vector<std::uint32_t> Ordered(TriangleCount * 3u);
-		for (std::size_t Slot = 0; Slot < TriangleCount; ++Slot)
-		{
-			const std::uint32_t Source = Sorted[Slot].Triangle;
-			Ordered[Slot * 3u + 0u] = Indices[static_cast<std::size_t>(Source) * 3u + 0u];
-			Ordered[Slot * 3u + 1u] = Indices[static_cast<std::size_t>(Source) * 3u + 1u];
-			Ordered[Slot * 3u + 2u] = Indices[static_cast<std::size_t>(Source) * 3u + 2u];
-		}
-
 		std::vector<std::vector<std::uint32_t>> Chunks;
-		ChunkTriangles(Ordered, MaxTriangles, MaxVertices, Chunks);
+		MakeChunks(Indices, Low, Span, Chunks);
 
 		Level.clear();
 		Level.reserve(Chunks.size());
@@ -1201,6 +1156,27 @@ private:
 				return;
 			}
 
+			// Do not duplicate an irreducible level and its page data up to MaxLevels.
+			std::uint64_t Before = 0, After = 0, Positions = Asset->Positions.size();
+			for (std::size_t I = 0; I < Plans.size(); ++I)
+			{
+				std::size_t Corners = 0;
+				for (std::size_t K = 0; K < Plans[I].ChildCount; ++K)
+					Corners += Level[Plans[I].FirstChild + K].Tris.size();
+				Before += Corners;
+				After += Results[I].bValid ? Results[I].Tris.size() : Corners;
+				Positions += Results[I].NewPositions.size();
+			}
+			// Compare at the option's precision. A level saving exactly one
+			// tenth must satisfy a 0.1f minimum even though 0.1f > 0.1.
+			if (After >= Before || static_cast<float>(static_cast<double>(Before - After)
+				/ static_cast<double>(Before)) < MinLevelReduction) break;
+			if (After + Asset->Indices.size() > UINT32_MAX || Positions >= KNewVertexTag)
+			{
+				bHierarchyFailed = 1;
+				return;
+			}
+
 			// ── the DETERMINISTIC merge: strictly in `(group, cluster order)` ─────────────────
 			std::vector<FWorkingCluster> NextLevel;
 			NextLevel.reserve(Plans.size());
@@ -1234,10 +1210,19 @@ private:
 						}
 					}
 					Result.GroupBounds = MakeSphere(ChildPoints);
+					Result.SortingRadius = Result.GroupBounds.Radius;
 					Result.GroupError  = 0.0f;
 				}
 
-				const float MonotonicError = (std::max)(ChildMaxError, Result.GroupError) + KMonotonicStep;
+				const float Error = (std::max)(ChildMaxError, Result.GroupError);
+				const float MonotonicError = (std::max)(Error + KMonotonicStep,
+					std::nextafter(Error, KNanoMeshRootParentError));
+				if (!(MonotonicError < KNanoMeshRootParentError) || !std::isfinite(Result.GroupError)
+					|| !std::isfinite(Result.GroupBounds.Radius) || !IsFinite(Result.GroupBounds.Center))
+				{
+					bHierarchyFailed = 1;
+					return;
+				}
 
 				const std::uint32_t GroupAssetIndex = static_cast<std::uint32_t>(Asset->Groups.size());
 				{
@@ -1457,31 +1442,22 @@ private:
 		return Plans;
 	}
 
-	/// @brief Re-emits a triangle stream in Morton order around one group's own bounds.
-	[[nodiscard]] std::vector<std::uint32_t> SortTrianglesSpatially(const std::vector<std::uint32_t>& Tris,
-		const FNanoBoundingSphere& Bounds) const
+	void MakeChunks(std::span<const std::uint32_t> Indices, const FVec3& Low,
+		const FVec3& Span, std::vector<std::vector<std::uint32_t>>& Chunks) const
 	{
-		struct FMortonTriangle
-		{
-			std::uint64_t Code     = 0;
-			std::uint32_t Triangle = 0;
-		};
-
-		const std::size_t TriangleCount = Tris.size() / 3u;
-		const float       Extent        = (std::max)(Bounds.Radius * 2.0f, 1.0e-6f);
-		const FVec3       Low = Bounds.Center - FVec3{ Bounds.Radius, Bounds.Radius, Bounds.Radius };
-		const FVec3       Span{ Extent, Extent, Extent };
-
+		const std::size_t TriangleCount = Indices.size() / 3u;
 		std::vector<FMortonTriangle> Sorted(TriangleCount);
 		for (std::size_t Triangle = 0; Triangle < TriangleCount; ++Triangle)
 		{
-			const FVec3 Centroid = (Asset->Positions[Tris[Triangle * 3u + 0u]]
-									   + Asset->Positions[Tris[Triangle * 3u + 1u]]
-									   + Asset->Positions[Tris[Triangle * 3u + 2u]])
-				/ 3.0f;
+			const std::uint32_t I0 = Indices[Triangle * 3u + 0u];
+			const std::uint32_t I1 = Indices[Triangle * 3u + 1u];
+			const std::uint32_t I2 = Indices[Triangle * 3u + 2u];
+			const FVec3 Centroid =
+				(Asset->Positions[I0] + Asset->Positions[I1] + Asset->Positions[I2]) / 3.0f;
 			Sorted[Triangle].Code     = MortonCodeOf(Centroid, Low, Span);
 			Sorted[Triangle].Triangle = static_cast<std::uint32_t>(Triangle);
 		}
+
 		std::sort(Sorted.begin(), Sorted.end(),
 			[](const FMortonTriangle& Left, const FMortonTriangle& Right)
 			{
@@ -1492,15 +1468,7 @@ private:
 				return Left.Triangle < Right.Triangle;
 			});
 
-		std::vector<std::uint32_t> Result(Tris.size());
-		for (std::size_t Slot = 0; Slot < TriangleCount; ++Slot)
-		{
-			const std::size_t Source = static_cast<std::size_t>(Sorted[Slot].Triangle) * 3u;
-			Result[Slot * 3u + 0u] = Tris[Source + 0u];
-			Result[Slot * 3u + 1u] = Tris[Source + 1u];
-			Result[Slot * 3u + 2u] = Tris[Source + 2u];
-		}
-		return Result;
+		ChunkTriangles(Indices, Sorted, MaxTriangles, MaxVertices, Chunks);
 	}
 
 	/// @brief Appends one cluster (bounds / cone / packed cone included) and returns its asset index.
@@ -1636,8 +1604,12 @@ private:
 				}
 				if (RunEnd - RunBegin == 1u)
 				{
-					Mesh.Vertices[static_cast<std::size_t>(EdgeKeys[RunBegin] >> 32)].bLocked = true;
-					Mesh.Vertices[static_cast<std::size_t>(EdgeKeys[RunBegin] & 0xFFFFFFFFu)].bLocked = true;
+					const auto Edge = EdgeKeys[RunBegin];
+					for (const auto Id : {std::uint32_t(Edge >> 32), std::uint32_t(Edge)})
+					{
+						Mesh.Vertices[Id].bBoundary = true;
+						if (!bSimplifyOpenEdges) Mesh.Vertices[Id].bLocked = true;
+					}
 				}
 				RunBegin = RunEnd;
 			}
@@ -1695,6 +1667,11 @@ private:
 			Mesh.Vertices[I0].Quadric.AddPlain(TriangleQuadric);
 			Mesh.Vertices[I1].Quadric.AddPlain(TriangleQuadric);
 			Mesh.Vertices[I2].Quadric.AddPlain(TriangleQuadric);
+			NanoMeshQuadric::FQuadric Plane;
+			Plane.AddTriangle(P0, P1, P2);
+			Mesh.Vertices[I0].Surface.Add(Plane);
+			Mesh.Vertices[I1].Surface.Add(Plane);
+			Mesh.Vertices[I2].Surface.Add(Plane);
 
 			for (std::size_t StreamIndex = 0; StreamIndex < Streams.size(); ++StreamIndex)
 			{
@@ -1804,6 +1781,15 @@ private:
 							NanoMeshQuadric::FEdgeQuadric::Make(P0, P1, FaceNormal, Weight);
 						Mesh.Vertices[A].Quadric.Pos.AddEdge(Edge, P0);
 						Mesh.Vertices[B].Quadric.Pos.AddEdge(Edge, P1);
+						if (bSimplifyOpenEdges && RunEnd - RunBegin == 1u)
+						{
+							for (const auto Id : {A, B})
+							{
+								auto& Metric = Mesh.Vertices[Id].Surface;
+								Metric.AddEdge(Edge, Mesh.Vertices[Id].Position);
+								Metric.A += Edge.A;
+							}
+						}
 					}
 				}
 				RunBegin = RunEnd;
@@ -1818,7 +1804,7 @@ private:
 		}
 		GroupRadius = std::sqrt(GroupRadius);
 
-		// 5) Collapse interior edges in quadric-cost order until the reduction target is met.
+		// 5) Collapse eligible edges in quadric-cost order until the reduction target is met.
 		std::uint32_t Target = static_cast<std::uint32_t>(
 			std::lround(static_cast<double>(LocalTriangles) * (1.0 - static_cast<double>(Reduction))));
 		Target = (std::max)(Target, (std::min)(static_cast<std::uint32_t>(LocalTriangles), KMinGroupTriangles));
@@ -1835,6 +1821,9 @@ private:
 			{
 				break;
 			}
+			// A successful contraction changes both endpoints' quadrics. Never
+			// reuse a stale target from the same batch for either endpoint.
+			std::vector<std::uint8_t> Used(Mesh.Vertices.size(), 0u);
 			bool bProgress = false;
 			for (const FCollapseCandidate& Candidate : Candidates)
 			{
@@ -1842,9 +1831,11 @@ private:
 				{
 					break;
 				}
+				if (Used[Candidate.Survivor] || Used[Candidate.Removed]) continue;
 				float Applied = 0.0f;
 				if (TryCollapse(Mesh, Candidate.Survivor, Candidate.Removed, Candidate.Position, Applied))
 				{
+					Used[Candidate.Survivor] = Used[Candidate.Removed] = 1u;
 					MaxCost   = (std::max)(MaxCost, Applied);
 					bProgress = true;
 				}
@@ -1911,7 +1902,8 @@ private:
 			}
 		}
 
-		// The joint sphere of the group: its INPUT vertices plus everything it produced (`ComputeGroupBounds`).
+		// Establish spatial order around the final positions. Keep the ordering
+		// independent of the extent needed to cover the original positions.
 		std::vector<FVec3> Points;
 		Points.reserve(Mesh.Vertices.size() + Out.NewPositions.size());
 		for (const FGroupVertex& Vertex : Mesh.Vertices)
@@ -1923,7 +1915,19 @@ private:
 			Points.push_back(Position);
 		}
 		Out.GroupBounds = MakeSphere(Points);
-		Out.bValid      = !Out.Tris.empty();
+		Out.SortingRadius = Out.GroupBounds.Radius;
+		// A moved vertex's old position may be outside the simplified mesh.
+		// The published bound must cover both sides of this replacement.
+		float MaxDistanceSq = Out.SortingRadius * Out.SortingRadius;
+		for (const auto& Vertex : Mesh.Vertices)
+		{
+			const auto Delta = Asset->Positions[Vertex.SourceIndex] - Out.GroupBounds.Center;
+			MaxDistanceSq = (std::max)(MaxDistanceSq, Delta.LengthSq());
+		}
+		for (const auto& V : Out.NewPositions)
+			MaxDistanceSq = (std::max)(MaxDistanceSq, (V - Out.GroupBounds.Center).LengthSq());
+		Out.GroupBounds.Radius = std::nextafter(std::sqrt(MaxDistanceSq), std::numeric_limits<float>::infinity());
+		Out.bValid = !Out.Tris.empty();
 	}
 
 	[[nodiscard]] static FVec3 ComputeCentroid(const FSimplificationMesh& Mesh) noexcept
@@ -1980,10 +1984,11 @@ private:
 			{
 				++RunEnd;
 			}
-			if (RunEnd - RunBegin != 2u)
+			const bool Open = RunEnd - RunBegin == 1u;
+			if (RunEnd - RunBegin != 2u && !(Open && bSimplifyOpenEdges))
 			{
 				RunBegin = RunEnd;
-				continue; // an open border edge or a non-manifold fan is never collapsible
+				continue; // only manifold edges and explicitly enabled open edges
 			}
 			const std::uint32_t A = static_cast<std::uint32_t>(EdgeKeys[RunBegin] >> 32);
 			const std::uint32_t B = static_cast<std::uint32_t>(EdgeKeys[RunBegin] & 0xFFFFFFFFu);
@@ -1994,15 +1999,14 @@ private:
 			}
 			const FGroupVertex& VA = Mesh.Vertices[A];
 			const FGroupVertex& VB = Mesh.Vertices[B];
-			if (!VA.bAlive || !VB.bAlive || VA.bLocked || VB.bLocked)
+			if (!VA.bAlive || !VB.bAlive || VA.bLocked || VB.bLocked
+				|| (VA.bBoundary && VB.bBoundary && !Open))
 			{
-				continue; // the seam lock: a boundary vertex never moves and never disappears
+				continue; // group seams and chords spanning two boundary vertices are locked
 			}
 
 			NanoMeshQuadric::FQuadricAttr Merged = VA.Quadric;
 			Merged.AddPlain(VB.Quadric);
-
-			const std::size_t BaseA = static_cast<std::size_t>(A) * NumAttributes;
 
 			FCollapseCandidate Candidate;
 			Candidate.Survivor = A;
@@ -2015,19 +2019,23 @@ private:
 			// simplification, so a plain data pointer captures exactly the same state with no `this`.
 			const float* const AttributeWeightData = AttributeWeights.data();
 
-			const auto Consider = [&Merged, &Candidate, &Mesh, &GroupCenter, GroupRadius,
-									  BaseA, AttributeWeightData](const FVec3& Point) -> void
+			const auto Consider = [&Merged, &Candidate, &GroupCenter, GroupRadius, AttributeWeightData,
+				&VA, &VB](const FVec3& Point)
 			{
 				if (!IsFinite(Point))
 				{
 					return;
 				}
-				if ((Point - GroupCenter).LengthSq() > GroupRadius * GroupRadius * 4.0f + 1.0e-6f)
+				if ((!VA.bBoundary && VB.bBoundary && !SamePosition(Point, VB.Position))
+					|| (VA.bBoundary && !VB.bBoundary && !SamePosition(Point, VA.Position))
+					|| (Point - (VA.Position + VB.Position) * .5f).LengthSq()
+						> (VA.Position - VB.Position).LengthSq() + 1.0e-9f
+					|| (Point - GroupCenter).LengthSq() > GroupRadius * GroupRadius * 4.0f + 1.0e-6f)
 				{
 					return; // never trust a quadric solution that leaves the neighbourhood
 				}
-				const float Evaluate = static_cast<float>(Merged.Evaluate(Point,
-					Mesh.Attributes.data() + BaseA, AttributeWeightData));
+				const float Evaluate = static_cast<float>(Merged.CalcAttributesAndEvaluate(
+					Point, nullptr, AttributeWeightData));
 				if (Evaluate < Candidate.Cost)
 				{
 					Candidate.Cost     = Evaluate;
@@ -2040,8 +2048,7 @@ private:
 			Consider((VA.Position + VB.Position) * 0.5f);
 
 			NanoMeshQuadric::FQuadricAttrOptimizer Optimizer;
-			Optimizer.AddQuadric(VA.Quadric, AttributeWeights.data());
-			Optimizer.AddQuadric(VB.Quadric, AttributeWeights.data());
+			Optimizer.AddQuadric(Merged, AttributeWeights.data());
 			FVec3 Optimal;
 			if (Optimizer.OptimizeVolume(Optimal) || Optimizer.Optimize(Optimal))
 			{
@@ -2078,9 +2085,9 @@ private:
 
 	/// @brief Validates and applies ONE half-edge collapse `Removed -> Survivor` at `Target`.
 	///
-	/// Rejected (returns false, mesh untouched) when: either endpoint is locked or dead, the edge is not shared
-	/// by exactly two triangles, the link condition fails, a triangle would degenerate or flip, or a LOCKED
-	/// vertex would lose its last incident triangle (the crack guard).
+	/// Checks both endpoints against the current topology. An interior edge has two
+	/// incident faces. The opt-in open edge path requires a single incident face and
+	/// limits the local oriented area change. Neither path may erase an isolated island.
 	bool TryCollapse(FSimplificationMesh& Mesh, std::uint32_t Survivor, std::uint32_t Removed,
 		const FVec3& Target, float& OutCost) const
 	{
@@ -2140,9 +2147,11 @@ private:
 				Remapped.push_back(Triangle);
 			}
 		}
-		if (Shared.size() != 2u)
+		const bool Open = Shared.size() == 1u && bSimplifyOpenEdges;
+		if (Remapped.empty() || (!Open && Shared.size() != 2u)
+			|| (SurvivorVertex.bBoundary && RemovedVertex.bBoundary) != Open)
 		{
-			return false; // interior manifold edge only
+			return false;
 		}
 
 		std::vector<std::uint32_t> Thirds;
@@ -2158,7 +2167,7 @@ private:
 				}
 			}
 		}
-		if (Thirds.size() != 2u || Thirds[0] == Thirds[1])
+		if (Thirds.size() != Shared.size() || (!Open && Thirds[0] == Thirds[1]))
 		{
 			return false;
 		}
@@ -2204,13 +2213,24 @@ private:
 				NeighboursRemoved.begin(), NeighboursRemoved.end(), std::back_inserter(Common));
 			for (const std::uint32_t Vertex : Common)
 			{
-				if (Vertex != Thirds[0] && Vertex != Thirds[1])
+				if (Vertex != Thirds[0] && (Open || Vertex != Thirds[1]))
 				{
 					return false;
 				}
 			}
 		}
 
+		// Retain the coverage of an open silhouette. Sum oriented areas over
+		// the local patch, including the face that would disappear.
+		FVec3 Before{}, After{};
+		if (Open)
+		{
+			const std::size_t Base = 3u * static_cast<std::size_t>(Shared.front());
+			const auto& P = Mesh.Vertices[Mesh.Tris[Base]].Position;
+			const auto& Q = Mesh.Vertices[Mesh.Tris[Base + 1]].Position;
+			const auto& R = Mesh.Vertices[Mesh.Tris[Base + 2]].Position;
+			Before = (Q - P).Cross(R - P);
+		}
 		for (const std::uint32_t Triangle : Remapped)
 		{
 			const std::size_t Base = static_cast<std::size_t>(Triangle) * 3u;
@@ -2220,7 +2240,7 @@ private:
 			{
 				const std::uint32_t Vertex = Mesh.Tris[Base + Corner];
 				OldPoints[Corner] = Mesh.Vertices[Vertex].Position;
-				NewPoints[Corner] = (Vertex == Survivor) ? Target : Mesh.Vertices[Vertex].Position;
+				NewPoints[Corner] = (Vertex == Survivor || Vertex == Removed) ? Target : Mesh.Vertices[Vertex].Position;
 			}
 			const FVec3 NewCross = (NewPoints[1] - NewPoints[0]).Cross(NewPoints[2] - NewPoints[0]);
 			if (!(NewCross.Length() > KCollapseAreaEpsilon))
@@ -2228,15 +2248,26 @@ private:
 				return false;
 			}
 			const FVec3 OldCross = (OldPoints[1] - OldPoints[0]).Cross(OldPoints[2] - OldPoints[0]);
+			if (Open)
+			{
+				Before += OldCross;
+				After += NewCross;
+			}
 			if (OldCross.Length() > KCollapseAreaEpsilon && OldCross.Dot(NewCross) <= KCollapseFlipDot)
 			{
 				return false;
 			}
 		}
+		// Reject a change over 10% in the signed area vector. This guards
+		// against thin leaves disappearing even on coplanar patches.
+		if (Open && (Before - After).LengthSq() > 0.01f * Before.LengthSq())
+		{
+			return false;
+		}
 
 		for (const std::uint32_t Third : Thirds)
 		{
-			if (Mesh.Vertices[Third].bLocked && Mesh.TriangleCountOfVertex[Third] <= 1u)
+			if (Mesh.TriangleCountOfVertex[Third] <= 1u)
 			{
 				return false;
 			}
@@ -2247,6 +2278,8 @@ private:
 		const FVec3 RemovedPosition  = RemovedVertex.Position;
 		SurvivorVertex.Position      = Target;
 		SurvivorVertex.Quadric.AddPlain(RemovedVertex.Quadric);
+		SurvivorVertex.Surface.Add(RemovedVertex.Surface);
+		SurvivorVertex.bBoundary |= RemovedVertex.bBoundary;
 		if (!SamePosition(Target, PreviousPosition))
 		{
 			SurvivorVertex.bMoved = true;
@@ -2289,7 +2322,11 @@ private:
 		Mesh.TrianglesOfVertex[Removed].clear();
 		Mesh.Vertices[Removed].bAlive = false;
 
-		const double Applied = SurvivorVertex.Quadric.Pos.Evaluate(Target);
+		// Attributes rank candidates. The exported object-space LOD error is
+		// the area-weighted RMS distance to incident source planes, independent
+		// of material data, local tessellation density and normalization scale.
+		const auto& Surface = SurvivorVertex.Surface;
+		const double Applied = Surface.A > 0.0 ? Surface.Evaluate(Target) / Surface.A : 0.0;
 		OutCost = static_cast<float>((Applied > 0.0) ? Applied : 0.0);
 		return true;
 	}
@@ -2334,8 +2371,7 @@ private:
 		// endpoints of the collapse edge to know the admissible interval, so keep the original here.
 		std::vector<float> SurvivorOriginal(Solved);
 
-		NanoMeshQuadric::FQuadricAttr Merged = Mesh.Vertices[Survivor].Quadric;
-		Merged.AddPlain(Mesh.Vertices[Removed].Quadric);
+		const auto& Merged = Mesh.Vertices[Survivor].Quadric;
 		(void)Merged.CalcAttributesAndEvaluate(Mesh.Vertices[Survivor].Position, Solved.data(),
 			AttributeWeights.data());
 
@@ -2439,9 +2475,12 @@ private:
 		}
 
 		// 3) Spatial order inside the group, then chunk into parent clusters of legal size.
-		const std::vector<std::uint32_t> SortedParent = SortTrianglesSpatially(GlobalTris, Result.GroupBounds);
+		const auto& Bounds = Result.GroupBounds;
+		const float R = Result.SortingRadius;
+		const float Extent = (std::max)(R * 2.0f, 1.0e-6f);
+		const FVec3 Low = Bounds.Center - FVec3{ R, R, R };
 		std::vector<std::vector<std::uint32_t>> Chunks;
-		ChunkTriangles(SortedParent, MaxTriangles, MaxVertices, Chunks);
+		MakeChunks(GlobalTris, Low, {Extent, Extent, Extent}, Chunks);
 
 		for (std::vector<std::uint32_t>& Chunk : Chunks)
 		{
@@ -2826,10 +2865,10 @@ private:
 
 	// ── final bookkeeping ────────────────────────────────────────────────────────────────────────
 
-	void Finalize(const std::span<const FVec3>& Positions)
+	void Finalize()
 	{
-		std::vector<FVec3> Points(Positions.begin(), Positions.end());
-		Asset->TotalBounds = MakeSphere(Points);
+		// A quadric optimum can lie outside the input bounds.
+		Asset->TotalBounds = MakeSphere(Asset->Positions);
 		std::uint32_t HighestLevel = 0;
 		for (const FNanoCluster& Cluster : Asset->Clusters)
 		{
@@ -2894,6 +2933,8 @@ private:
 	std::uint32_t MaxGroupSize      = 32;
 	std::uint64_t MaxRootPageBytes  = 1ull << 20;
 	bool          bAllowGroupsToSpanPages = false;
+	bool          bSimplifyOpenEdges = false;
+	float         MinLevelReduction = 0;
 	int           bCancelled        = 0;
 
 	/// @brief W3-4: `1` when the node layer could not be built (the asset keeps the flat cluster path).
@@ -2921,14 +2962,15 @@ inline void SelectCut(const FNanoMeshAsset& Asset, float ErrorThreshold,
 	std::vector<std::uint32_t>& OutClusterIndices)
 {
 	OutClusterIndices.clear();
-	if (!(ErrorThreshold >= 0.0f))
+	if (!(ErrorThreshold >= 0.0f) || !std::isfinite(ErrorThreshold))
 	{
 		return;
 	}
 	for (std::size_t Cluster = 0; Cluster < Asset.Clusters.size(); ++Cluster)
 	{
 		const FNanoCluster& Record = Asset.Clusters[Cluster];
-		if (Record.SelfError <= ErrorThreshold && Record.ParentError > ErrorThreshold)
+		if (Record.SelfError <= ErrorThreshold
+			&& (Record.ParentError == KNanoMeshRootParentError || Record.ParentError > ErrorThreshold))
 		{
 			OutClusterIndices.push_back(static_cast<std::uint32_t>(Cluster));
 		}

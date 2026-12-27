@@ -416,9 +416,10 @@ struct FQuadric
 		Nyz += Edge.Nyz;
 
 		const QScalar ADist = A0 * Dist;
-		// `Quadric.h:318`: `dn += a * -p0 - aDist * n` -- note it is the POSITION, not the normal.
-		Dn += Q0 * (-A0) - Edge.Normal * ADist;
-		D2 += A0 * Q0.LengthSq() - ADist * Dist;
+		// Weighted distance to the plane through this edge. Translation
+		// along the edge must leave its cost unchanged.
+		Dn += Edge.Normal * ADist;
+		D2 += ADist * Dist;
 	}
 
 	/// @brief `Quadric.cpp:137-182`: `p^T Q p` clamped to `>= 0` (a tiny negative is round-off, not error).
@@ -562,13 +563,13 @@ struct FQuadricAttr
 			A1 = std::isfinite(A1) ? A1 : 0.0f;
 			A2 = std::isfinite(A2) ? A2 : 0.0f;
 
-			QVec3 Gradient{};
 			if (!bInvertible)
 			{
 				// A sliver triangle has no well-defined gradient: leave the component out of the cost rather
 				// than feeding it a huge bogus one.
 				G[Index] = QVec3{};
 				D[Index] = static_cast<QScalar>(A0);
+				Rd2 += D[Index] * D[Index];
 				continue;
 			}
 			QScalar B[3] = { static_cast<QScalar>(A1) - static_cast<QScalar>(A0),
@@ -607,6 +608,13 @@ struct FQuadricAttr
 		Pos.Dn  = Rdn * Area;
 		Pos.D2  = Rd2 * Area;
 		Pos.A   = Area;
+		// The cross block and its constant must carry the same area as
+		// the position and attribute diagonal blocks.
+		for (std::uint32_t Index = 0; Index < NumAttributes; ++Index)
+		{
+			G[Index] = G[Index] * Area;
+			D[Index] *= Area;
+		}
 	}
 
 	/// @brief `Quadric.cpp:446-477`: plain accumulation (`Add(q, NumAttributes)`), no re-basing.
@@ -712,7 +720,8 @@ struct FQuadricAttr
 			}
 			const QScalar Pgd = P.Dot(G[Index]) + D[Index];
 			const QScalar S   = Pgd / Pos.A;
-			OutAttributes[Index] = static_cast<float>(S / static_cast<QScalar>(AttributeWeights[Index]));
+			if (OutAttributes)
+				OutAttributes[Index] = static_cast<float>(S / static_cast<QScalar>(AttributeWeights[Index]));
 			Q -= Pgd * S;
 		}
 		Q = (Q > 0.0 && std::isfinite(Q)) ? Q : 0.0;

@@ -253,6 +253,7 @@ struct FBinCasters
         MAHO_SHADER_VALUE(std::uint32_t, Capacity)
         MAHO_SHADER_VALUE(std::uint32_t, ClusterCount)
         MAHO_SHADER_VALUE(std::uint32_t, Pages)
+        MAHO_SHADER_VALUE(float, BaseError)
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source = R"glsl(#version 460
 #include <Maho/Parameters.glsl>
@@ -276,10 +277,15 @@ void main(){
         vec3 lo=uintBitsToFloat(uvec3(Clusters[c],Clusters[c+1u],Clusters[c+2u]));
         vec3 hi=uintBitsToFloat(uvec3(Clusters[c+4u],Clusters[c+5u],Clusters[c+6u]));
         vec3 center=lo*.5+hi*.5, ext=hi*.5-lo*.5;
+        // Identical thresholds for every page in one orthographic level.
+        // Select whole replacement groups, including across tile borders.
+        vec2 error=uintBitsToFloat(uvec2(Clusters[c+9u],Clusters[c+10u]));
         uint activeLevels=Counters[10];
         while(activeLevels!=0u){
             uint level=uint(findLSB(activeLevels));
             activeLevels&=activeLevels-1u;
+            float budget=Params.BaseError*float(1u<<level);
+            if(budget<error.x || (error.y>0. && budget>=error.y))continue;
             uint p=level*44u;
             mat4 m=mat4(columnAt(p),columnAt(p+4u),columnAt(p+8u),columnAt(p+12u));
             vec3 uvz=(m*vec4(center,1)).xyz;

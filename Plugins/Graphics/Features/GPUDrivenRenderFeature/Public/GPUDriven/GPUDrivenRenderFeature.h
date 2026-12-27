@@ -111,8 +111,8 @@ struct FCaptures
     std::span<const FView> Views;
 };
 
-// Planned host writes for this graph's scene admission, excluding uniforms,
-// transient buffers and external providers. Main view only. No GPU readback.
+// Planned uploads for this graph, excluding uniforms,
+// transient material data and external providers. Main view only. No GPU readback.
 // Consume the numbers as submitted work only after successful admission.
 struct FSceneUploadStats
 {
@@ -124,6 +124,9 @@ struct FSceneUploadStats
     std::uint64_t EncodedVertices = 0;
     std::uint64_t TangentUploadBytes = 0, VertexDecodeUploadBytes = 0, QuantizedPoolBytes = 0;
     std::uint64_t GeometryUploadWindows = 0, ResidentBuffersCreated = 0;
+    // Device copies include retries, even if no new host data was written.
+    // DeviceResidentBytes excludes staging and host-visible table storage.
+    std::uint64_t DeviceCopyBytes = 0, DeviceCopyRanges = 0, DeviceResidentBytes = 0;
 };
 
 // Shared images are in FRenderViews. This entry contains only GPUDriven data.
@@ -171,6 +174,11 @@ public:
     [[nodiscard]] bool WasReleased() const noexcept;
     bool OnAttach(const FRenderContext& Context) override;
     void OnRecord(const FRenderFrameContext& Context) override;
+    // On the driver, pass each successful RenderFrame result immediately,
+    // before the next declaration. No wait. Also observes attached shadow
+    // casters (not the VSM page cache). Without confirmation, staging may
+    // repeat since the graph may have failed after admission.
+    void Observe(const FRDGExecution& Execution) noexcept;
     void OnDetach(const FRenderContext& Context) noexcept override;
     void OnDeviceFault() noexcept override;
 private:

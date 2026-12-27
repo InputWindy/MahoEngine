@@ -7,7 +7,8 @@
 #include <RenderScene/RenderSceneGraphics.h>
 #include "Culling.h"
 #include "Programs.h"
-#include "SceneBuffers.h"
+#include "GeometryUpload.h"
+#include <GPUDriven/ShadowCasters.h>
 #include "SpatialCull.h"
 #include "Occlusion.h"
 #include "VirtualGeometry.h"
@@ -61,6 +62,7 @@ FRDGBufferHandle Storage(FRDGGraphView& Graph, std::string_view Name, std::uint6
 // captures a feature, mutable scene, service pointer or producer span.
 struct FResident : Private::FSceneBuffers
 {
+    Private::FGeometryUpload Transfer;
     std::shared_ptr<const FScene> Scene;
     std::shared_ptr<const FHierarchy> Tree;
     std::shared_ptr<const FVirtualRecords> Nano;
@@ -78,7 +80,7 @@ struct FResident : Private::FSceneBuffers
     }
 
     bool Plan(IRHIResources& RHI, const FRHICapabilities& Caps, const FPrograms& Programs,
-              std::span<const FSurface> Surfaces, const FResident* Previous,
+              std::span<const FSurface> Surfaces, FResident* Previous,
               std::vector<FRHIHostBufferWrite>& Writes, FSceneUploadStats& Stats)
     {
         const auto& S = *Scene;
@@ -152,6 +154,9 @@ struct FResident : Private::FSceneBuffers
         Images.erase(Duplicate.begin(), Duplicate.end());
         Device = &RHI;
         Writes.reserve(Buffers().size());
+        // The CPU copy can be newer than the last successful GPU transfer
+        // after rejection. A replacement then initializes all live windows.
+        const bool Published = !Previous || Previous->Transfer.Ready();
         // Borrow each allocation independently. In particular, changing the
         // candidate count must not invalidate stable geometry windows.
         const auto Allocate = [&](Private::FBuffer FResident::* Field, std::string_view Name, U Usage, std::uint64_t Size)
@@ -165,7 +170,13 @@ struct FResident : Private::FSceneBuffers
                 To.Owned = false;
                 return true;
             }
-            To.Desc = {Size, Usage, ERHIMemoryUsage::CpuToGpu, Name};
+            // Dynamic object, command and material tables remain host-written
+            // at admission. Geometry and its spatial/NanoMesh hierarchy are
+            // consumed repeatedly on the device.
+            const bool Local = Field != &FResident::Objects && Field != &FResident::Candidates
+                && Field != &FResident::Windows && Field != &FResident::Rows;
+            To.Desc = {Size, Local ? Usage | U::TransferDst : Usage,
+                Local ? ERHIMemoryUsage::GpuOnly : ERHIMemoryUsage::CpuToGpu, Name};
             To.Handle = RHI.CreateBuffer(To.Desc);
             To.Owned = To.Handle.IsValid();
             Stats.ResidentBuffersCreated += To.Owned;
@@ -176,7 +187,8 @@ struct FResident : Private::FSceneBuffers
                               std::span<const std::byte> Old, std::uint64_t Offset = 0)
         {
             if (Current.empty()) return;
-            if (To.Owned || Current.size() != Old.size())
+            if (To.Owned || Current.size() != Old.size()
+                || (!Published && To.Desc.Memory == ERHIMemoryUsage::GpuOnly))
             {
                 Writes.push_back({To.Handle, Current, Offset});
                 return;
@@ -217,7 +229,7 @@ struct FResident : Private::FSceneBuffers
 
         // An allocation can have the same size with different plane offsets.
         // Writes always refer to this packet's persistent storage, never stack data.
-        const bool Reuse = Previous && !Vertices.Owned && Layout == Previous->Layout;
+        const bool Reuse = Published && Previous && !Vertices.Owned && Layout == Previous->Layout;
         constexpr auto Word = sizeof(std::uint32_t);
         const auto Upload = [&](const FQuantizedStreams& Packed, std::uint32_t Base, const FQuantizedStreams* Prior)
         {
@@ -295,7 +307,7 @@ struct FResident : Private::FSceneBuffers
                 const bool Matched = Cursor < Prior.size() && Prior[Cursor].VertexBase == Window.VertexBase
                     && Prior[Cursor].Geometry == Window.Geometry;
                 const bool WriteVertices = !Reuse || !Matched;
-                const bool WriteIndices = Indices.Owned || !Matched || Prior[Cursor].IndexBase != Window.IndexBase;
+                const bool WriteIndices = !Published || Indices.Owned || !Matched || Prior[Cursor].IndexBase != Window.IndexBase;
                 if (WriteVertices) Upload(Chunk.Packed, Window.VertexBase, nullptr);
                 if (WriteIndices)
                     Writes.push_back({Indices.Handle, Bytes(Chunk.Indices), Window.IndexBase * sizeof(std::uint32_t)});
@@ -355,7 +367,7 @@ struct FResident : Private::FSceneBuffers
             if (Write.Buffer == SkinVertices.Handle) Stats.VertexUploadBytes += Write.Data.size();
             if (Write.Buffer == Indices.Handle) Stats.IndexUploadBytes += Write.Data.size();
         }
-        return true;
+        return Transfer.Prepare(RHI,Buffers(),Writes);
     }
 };
 
@@ -632,6 +644,9 @@ struct FGPUDrivenRenderFeature::FState
     FVisibilityPasses Visibility;
     IRHIResources* Device = nullptr;
     std::vector<std::shared_ptr<FResident>> Slots;
+    Private::FGeometryPins Pins;
+    std::uint64_t Declared = 0;
+    std::vector<std::weak_ptr<Private::FShadowObserver>> Casters;
     bool Released = true;
 
     std::shared_ptr<FResident> Prepare(const FRenderFrameContext& Context, const FView& View,
@@ -656,7 +671,7 @@ struct FGPUDrivenRenderFeature::FState
 
         std::shared_ptr<FResident> Resources;
         std::vector<FRHIHostBufferWrite> Writes;
-        const FResident* Previous = nullptr;
+        FResident* Previous = nullptr;
         // Mutable streaming cuts use a separate high-water allocation per
         // flight slot. Sharing those would force a full copy at every change.
         if (!Nano || !Nano->BaseScene)
@@ -734,13 +749,18 @@ struct FGPUDrivenRenderFeature::FState
         std::shared_ptr<FResident> Pool;
         if (!S.Batches.empty())
         {
-            Pool = Prepare(Context, View, Main.Uploads);
-            if (!Pool) return false;
+            auto& Stats = Main.Uploads;
+            Pool = Prepare(Context, View, Stats);
+            if (!Pool || !Pool->Transfer.Record(Graph,Pins,"GPUDriven.UploadGeometry",
+                    Stats.DeviceCopyBytes,Stats.DeviceCopyRanges)) return false;
+            for (const auto* Buffer : Pool->Buffers())
+                if (Buffer->Desc.Memory == ERHIMemoryUsage::GpuOnly)
+                    Stats.DeviceResidentBytes += Buffer->Desc.SizeBytes;
         }
         else
         {
             const auto Index = Graph.GetSlot();
-            if (!S.Candidates.empty() || Index >= Slots.size()) return false;
+            if (!S.Candidates.empty() || Index >= Slots.size() || !Pins.Hold(Graph,{})) return false;
             if (Slots[Index] && !Graph.OnSlotReady([this, Index]
                 {
                     Slots[Index].reset();
@@ -782,6 +802,10 @@ struct FGPUDrivenRenderFeature::FState
             Context.Blackboard->Emplace<FCaptureOutputs>(std::move(Result));
         }
         Context.Blackboard->Emplace<FOutput>(Main);
+        Declared = Graph.GetGraphId();
+        Casters.clear();
+        if (View.LiveShadows || Captures)
+            Context.Blackboard->Emplace<Private::FShadowImports>(Private::FShadowImports{Casters});
         return true;
     }
 
@@ -1022,15 +1046,31 @@ bool FGPUDrivenRenderFeature::OnAttach(const FRenderContext& Context)
 
 void FGPUDrivenRenderFeature::OnRecord(const FRenderFrameContext& Context)
 {
+    State->Declared = 0;
     const auto* View = Context.Blackboard ? Context.Blackboard->Find<FView>() : nullptr;
     if (!Context.Caps || !State->Device || !View || !ValidView(*View) || !State->Record(Context, *View))
         Context.RequestAbort();
 }
 
+void FGPUDrivenRenderFeature::Observe(const FRDGExecution& Execution) noexcept
+{
+    auto& S = *State;
+    if (!Execution || Execution.GraphId != S.Declared || Execution.Slot >= S.Slots.size()) return;
+    S.Declared = 0;
+    if (auto& Packet = S.Slots[Execution.Slot]) Packet->Transfer.Observe(Execution);
+    for (const auto& Observer : S.Casters)
+        if (const auto Entry = Observer.lock(); Entry && Entry->Graph == Execution.GraphId)
+            Entry->Producer->Observe(Execution);
+    S.Casters.clear();
+}
+
 void FGPUDrivenRenderFeature::OnDetach(const FRenderContext& Context) noexcept
 {
     auto& S = *State;
+    S.Declared = 0;
+    S.Casters.clear();
     S.Slots.clear();
+    S.Pins = {};
     S.Released = S.Programs.Release(Context);
     S.Device = nullptr;
     S.Clear = {};
@@ -1045,7 +1085,14 @@ void FGPUDrivenRenderFeature::OnDeviceFault() noexcept
 {
     auto& S = *State;
     for (const auto& Resident : S.Slots)
-        if (Resident) Resident->Device = nullptr;
+        if (Resident)
+        {
+            Resident->Device = nullptr;
+            Resident->Transfer.OnDeviceFault();
+        }
+    S.Pins.OnDeviceFault();
+    S.Declared = 0;
+    S.Casters.clear();
     S.Slots.clear();
     S.Programs.OnDeviceFault();
     S.Device = nullptr;

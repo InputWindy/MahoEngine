@@ -15,7 +15,11 @@ inline constexpr std::uint32_t PageSize = 128, RootPages = 128, Mips = 8, TableS
 
 // Immutable world-space caster packet for one graph. Storage words are uint32.
 // Vertex = xyz float bits + half2 UV. Indices are absolute uint32 (IndexInput).
-// Cluster = min.xyz, firstIndex, max.xyz, indexCount, material row, three pads.
+// Cluster = min.xyz, firstIndex, max.xyz, indexCount, material row,
+// world-space self error, parent error, padding. Errors are binary32.
+// Keep [self, parent) for the level's world texel budget. Parent zero
+// means unbounded. Flat geometry uses two zeros. The producer must
+// publish complete cuts, including their coarsest and finest coverage.
 // Material = UV scale.xy/offset.xy, opacity, cutoff, bindless albedo (UINT_MAX
 // for white), masked flag. All index/range values must fit the supplied arrays.
 // Producers validate the contents and keep images and their registrations alive

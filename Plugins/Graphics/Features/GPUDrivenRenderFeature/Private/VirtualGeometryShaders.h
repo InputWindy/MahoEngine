@@ -87,15 +87,23 @@ struct FInstances
         MAHO_SHADER_VALUE(std::uint32_t, NumInstances)
         MAHO_SHADER_VALUE(std::uint32_t, ViewMask)
         MAHO_SHADER_VALUE(float, Displacement)
+        MAHO_SHADER_VALUE(float, LodScale)
     MAHO_END_SHADER_PARAMETERS()
 
     inline static const std::string Source = std::string(KClip) + KNodeBox + R"glsl(
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i >= Params.NumInstances || (Instances[i * 2u + 1u] & Params.ViewMask) == 0u) return;
-    uint root = Instances[2u * i];
+    uint row = i * 8u;
+    if (i >= Params.NumInstances || (Instances[row+1u] & Params.ViewMask) == 0u) return;
+    uint root = Instances[row];
     uint at = root * 16u;
     if (projectBox(nodePoint(at), nodePoint(at+4u) + Params.Displacement * uintBitsToFloat(Nodes[at+13u])) < 0.0) return;
+    uint metric = Nodes[at+14u];
+    if (metric!=0u) {
+        vec3 center = uintBitsToFloat(uvec3(Instances[row+2u], Instances[row+3u], Instances[row+4u]));
+        vec3 extent = uintBitsToFloat(uvec3(Instances[row+5u], Instances[row+6u], Instances[row+7u]));
+        Work[metric] = floatBitsToUint(lodSize(projectBox(center, extent, false), Params.LodScale));
+    }
     uint slot = atomicAdd(Work[0], 1u);
     Work[4u + slot] = root;
 }
@@ -147,6 +155,8 @@ void main() {
     uint src = Params.Selector, dst = src ^ 1u;
     if (i >= Work[src]) return;
     uint at = Work[4u + src * Params.NumNodes + i] * 16u;
+    uint metric = Nodes[at+14u];
+    if (metric!=0u && uintBitsToFloat(Work[metric])<=uintBitsToFloat(Nodes[at+15u])) return;
     float size = projectBox(nodePoint(at), nodePoint(at+4u) + Params.Displacement * uintBitsToFloat(Nodes[at+13u]));
     if (size < 0.0) return;
     size = lodSize(size, Params.LodScale);
@@ -181,7 +191,6 @@ struct FClusters
         MAHO_SHADER_VALUE(std::uint32_t, ViewMask)
         MAHO_SHADER_VALUE(std::uint32_t, NumNodes)
         MAHO_SHADER_VALUE(float, Displacement)
-        MAHO_SHADER_VALUE(float, LodScale)
         MAHO_INDIRECT_BUFFER(Args)
     MAHO_END_SHADER_PARAMETERS()
 
@@ -192,19 +201,20 @@ vec3 clusterPoint(uint i) {
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= Work[2]) return;
-    uint at = Work[4u + 2u * Params.NumNodes + i] * 24u;
+    uint at = Work[4u + 2u * Params.NumNodes + i] * 20u;
     if ((Clusters[at+7u] & Params.ViewMask) == 0u) return;
     vec3 center = clusterPoint(at), extent = clusterPoint(at+4u);
-    float margin = Params.Displacement * uintBitsToFloat(Clusters[at+21u]);
+    float margin = Params.Displacement * uintBitsToFloat(Clusters[at+16u]);
     if (projectBox(center, extent + margin) < 0.0) return;
     // Every member of a replacement group uses the same object projection.
     // Its coarse and fine ranges meet at one exclusive/inclusive boundary.
     // Visibility was already decided with the decoded cluster's padded box.
-    float size = lodSize(projectBox(clusterPoint(at+12u), clusterPoint(at+16u), false), Params.LodScale);
-    if (size <= uintBitsToFloat(Clusters[at+15u])) return;
-    uint page = Clusters[at+20u];
+    uint metric = Clusters[at+12u];
+    float size = metric==0u ? 0.0 : uintBitsToFloat(Work[metric]);
+    if (size <= uintBitsToFloat(Clusters[at+13u])) return;
+    uint page = Clusters[at+15u];
     if (page != 0xffffffffu) atomicAdd(Hits[page], 1u);
-    if (Clusters[at+3u] == 0xffffffffu || size > uintBitsToFloat(Clusters[at+19u])) return;
+    if (Clusters[at+3u] == 0xffffffffu || size > uintBitsToFloat(Clusters[at+14u])) return;
     float cutoff = uintBitsToFloat(Clusters[at+11u]);
     if (margin == 0.0 && cutoff >= 0.0) {
         vec3 normal = clusterPoint(at+8u);
@@ -224,14 +234,14 @@ void main() {
             if (dot(ray, normal) > cutoff * length(ray) + length(extent)) return;
         }
     }
-    if (Params.Eye.w > 0.0 && Clusters[at+23u] != 0u) {
+    if (Params.Eye.w > 0.0 && Clusters[at+18u] != 0u) {
         // The one-based slot counts from the end. Only selected clusters
         // are consumed in the subsequent cull so other slots need no clear.
-        uint dst = uint(Mask.length()) - 4u * Clusters[at+23u];
+        uint dst = uint(Mask.length()) - 4u * Clusters[at+18u];
         Mask[dst] = Clusters[at];
         Mask[dst+1u] = Clusters[at+1u];
         Mask[dst+2u] = Clusters[at+2u];
-        Mask[dst+3u] = Clusters[at+22u];
+        Mask[dst+3u] = Clusters[at+17u];
     }
     Mask[Clusters[at+3u]] = 1u;
 }

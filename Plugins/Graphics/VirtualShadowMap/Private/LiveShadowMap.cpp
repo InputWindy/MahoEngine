@@ -30,6 +30,7 @@ bool SetupClipmap(const FLiveRequest& R, unsigned Width, FDirectional& Light, fl
         || !Positive(Settings.MinDepthRange) || !(std::abs(Settings.QualityBias)<=16)
         || !(Settings.Border>=0 && Settings.Border<=.5f)
         || Settings.MaxPressureLevels>4
+        || !(Settings.MaxGeometryErrorTexels>=0 && std::isfinite(Settings.MaxGeometryErrorTexels))
         || !(Settings.TargetLoad>0 && Settings.TargetLoad<=1)
         || !R.Filter.IsValid()) return false;
     // Perspective and parallel projections, without an oblique near plane.
@@ -77,6 +78,7 @@ struct FHistory
 {
     std::vector<FShadowProjection> Projections;
     std::uint64_t Revision = 0;
+    float GeometryError = 0;
 };
 
 // An exact integral scroll preserves a page in light space. Never reuse
@@ -217,11 +219,15 @@ public:
         if (!SetupClipmap(R,Depth->Width,Sun,MinLod)) return false;
         auto H=std::make_shared<FHistory>();
         H->Revision=R.Revision;
+        H->GeometryError=Settings.MaxGeometryErrorTexels;
+        const double Budget0=4.*Settings.NearRadius*H->GeometryError/(PageSize*RootPages);
+        if (std::ldexp(Budget0,int(Levels)-1)>std::numeric_limits<float>::max()) return false;
         // Observe can be called immediately after dispatch. Recheck a
         // pending submission once without imposing a host or device wait.
         if (InFlight && InFlight.GetStatus()==ERDGSubmitStatus::Accepted) Accepted=true;
         const bool KeepLayout=Accepted && Last.Projections.size()==Levels;
-        const bool Reuse=KeepLayout && R.Revision && Last.Revision==R.Revision;
+        const bool Reuse=KeepLayout && R.Revision && Last.Revision==R.Revision
+            && Last.GeometryError==H->GeometryError;
         std::vector<std::array<unsigned,3>> Scroll(Levels);
         std::vector<FRect> Invalid;
         for (const auto& Box:R.Invalidate)
@@ -308,7 +314,7 @@ public:
             Draws=Temp(Capacity*8ull,"VSM.PageDraws");
             if (!G.AddPass("VSM.BinCasters",Pipes.GetOrCreateComputePipeline(Bin),
                 FBinCasters::FParameters{Projections,R.Geometry.Clusters,Table,Commands,Draws,Counts,
-                    Rejected,Marks,Side,Capacity,N,Pages},Dispatch2D({std::min(N,MaxThreads),1}))
+                    Rejected,Marks,Side,Capacity,N,Pages,static_cast<float>(Budget0)},Dispatch2D({std::min(N,MaxThreads),1}))
                 || !G.AddPass("VSM.Revoke",Pipes.GetOrCreateComputePipeline(Revoke),
                     FRevokePages::FParameters{Rejected,Marks,State,Table,Counts,Jobs,Slots,Pages},Dispatch2D({Slots,1}))) return false;
         }

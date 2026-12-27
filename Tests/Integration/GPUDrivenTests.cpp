@@ -4,6 +4,7 @@
 #include <Core/Module/ServiceRegistry.h>
 #include <EntryPoint.h>
 #include <NanoMesh/NanoMeshCodec.h>
+#include <NanoMesh/NanoMeshHierarchy.h>
 #include <StreamingCore/Readback.h>
 #include <VirtualShadowMap/VirtualShadowMap.h>
 #include <SurfaceCache/SurfaceCache.h>
@@ -278,7 +279,7 @@ class FCountProbe final : public IRenderFeature, public FSceneUploadStats
     FRHIBufferDesc Desc{2 * sizeof(FCounts) + 16, ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuToCpu, "Test.Counts"};
     FRHIBufferHandle Buffer{};
 public:
-    enum class EReject { None, BeforeExecute, AfterUpload };
+    enum class EReject { None, BeforeExecute, AfterUpload, Recording };
     EReject Reject = EReject::None;
     bool DidReject = false;
     bool HasLate = false;
@@ -304,6 +305,14 @@ public:
         if (Reject == EReject::AfterUpload)
         {
             if (!Ctx.Builder.OnSlotReady([this] { DidReject = true; return false; })) Ctx.RequestAbort();
+            return;
+        }
+        if (Reject == EReject::Recording)
+        {
+            if (!Ctx.Builder.AddPass("Test.CancelGeometry",[](IRDGPassBuilder&) -> FRDGExecuteFn
+            {
+                return [](const FRDGPassContext&) { throw std::runtime_error("geometry recording fault"); };
+            }, ERDGPassFlags::NeverCull)) Ctx.RequestAbort();
             return;
         }
         const auto Src = Out->Counts, Second = Out->LateCounts;
@@ -486,6 +495,17 @@ struct FRun
     FTaskSystem& Tasks;
     FView View{};
     std::vector<std::byte> Pixels;
+    FGPUDrivenRenderFeature* Other = nullptr;
+    struct FScopedObserver
+    {
+        FRun& Run;
+        FScopedObserver(FRun& Host, FGPUDrivenRenderFeature& Feature) : Run(Host)
+        {
+            EXPECT(!Run.Other && !Run.Assets.Attached);
+            Run.Other = &Feature;
+        }
+        ~FScopedObserver() { Run.Other = nullptr; }
+    };
 
     FRDGExecution Enqueue(std::uint32_t Mask, float Scale, float Offset)
     {
@@ -502,6 +522,9 @@ struct FRun
             std::fprintf(stderr, "GPUDriven mask %u submission failed: %.*s\n", Mask, static_cast<int>(Error.size()), Error.data());
         }
         EXPECT(Result);
+        auto* Feature = Other ? Other : Assets.Attached;
+        EXPECT(Feature);
+        Feature->Observe(Result);
         return Result;
     }
 
@@ -671,6 +694,26 @@ struct FRun
         Draw(Static, {2});
         Pixel(-.18f, Blue);
         Pixel(.18f, Blue);
+
+        // Admission wrote host tables, but recording prevented all copies.
+        // Reuse the exact same packet from the other slot and verify that
+        // collapsing all triangles replaced the previous index buffer.
+        auto ChangedIndices = std::make_shared<FScene>(*Original.front());
+        std::ranges::fill(ChangedIndices->Indices,0u);
+        View.Scene = ChangedIndices;
+        Probe.Reject = EReject::Recording;
+        const auto Fault = Enqueue(Static,1,0);
+        EXPECT(!Renderer.GetRDG()->WaitForSubmissions() && Fault.GetStatus()==ERDGSubmitStatus::Failed);
+        EXPECT(Fault.GetFailure().Stage==ERDGFailureStage::Recording && Probe.DeviceCopyBytes);
+        Probe.Reject = EReject::None;
+        Draw(Static,{2});
+        EXPECT(Probe.DeviceCopyBytes && Probe.DeviceCopyRanges);
+        Pixel(-.18f,Clear);
+        Pixel(.18f,Clear);
+        Draw(Static,{2});
+        EXPECT(!Probe.DeviceCopyBytes && !Probe.DeviceCopyRanges);
+        Pixel(-.18f,Clear);
+        Pixel(.18f,Clear);
 
         View.LodScale = 0.f;
         Reject(EReject::None);
@@ -914,6 +957,7 @@ struct FRun
 #include "GPUDrivenDepthTests.h"
 #include "GPUDrivenQuantizedTests.h"
 #include "GPUDrivenSurfaceTests.h"
+#include "NanoMeshCutTests.h"
 #include "GPUDrivenVirtualGeometryTests.h"
 #include "GPUDrivenLightingTests.h"
 #include "GPUDrivenVisibilityTests.h"

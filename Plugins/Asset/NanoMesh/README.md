@@ -17,6 +17,15 @@ if (!Builder->BuildClusterHierarchy(Input, Options, Asset)
     return false;
 ```
 
+## 几何选级与误差
+
+- 每个三角簇保留 `SelfError` 和 `ParentError`。同一组合并的全部子簇与替代簇共享交接误差。对象空间预算满足 `SelfError <= Budget < ParentError` 时选中该簇，根的上界视作无穷。零预算只保留原始三角。误差取折叠点到局部源平面的加权均方根距离，与子级最大误差合并后严格递增，用于选级，不能当作整个表面的最大偏移保证。
+- 默认保留网格边界。只有独立的开放表面（例如单独的遮罩叶片）可启用 `bSimplifyOpenEdges`。该模式保留组间共享顶点，限制单次折叠的局部有向面积变化不超过 10%，外轮廓仍可能变化。具有重合但分别编号的接缝、与其他区段拼接的边界必须保持默认值。遮罩投影须提供实际 UV，并在目标纹素尺度下检查投影覆盖。
+- `TargetReduction` 是组内尝试的减面比例。`MinLevelReduction` 是整级实际收益门限，例如 `0.1f` 表示下一层至少需减少 10% 的三角形。默认遇到完全无法减少的层就停止。Morton 排序在空间跳变处切分，簇同时受 `MaxClusterTriangles` 和 `MaxClusterVertices` 约束。
+- [NanoMeshHierarchy.h](Public/NanoMesh/NanoMeshHierarchy.h) 的 `TraverseNanoMeshHierarchy` 使用同一投影尺度剪枝节点和筛选簇，再按视锥剔除。正交投影设置 `bOrthographic=true`、`LodScale=1 / 每纹素世界长度`，以纹素数作为 `LodErrorThreshold`。`NanoMeshInstanceScale` 给出有限仿射变换下的长度放大上界。透视模式使用同一资产的整体球和视图的垂直投影尺度。调用方保留输入资产到查询返回，结果追加到调用方提供的容器。
+- 构建要求位置、三角形叉积的平方长度和空间距离可由单精度浮点数表示。位置平方长度以最大有限值的四分之一为上限，给相反坐标间的距离留出范围。遍历内存层次时，遇到向前驱节点回连、子区间越界或超出访问总量的记录会撤销本次部分结果，沿用线性切面并返回 `false`。
+- [选级测试](../../../Tests/Integration/NanoMeshCutTests.h) 对照树遍历、线性筛选和直接切面，覆盖阈值边界、缩放、剪切、非有限输入、开边 UV 和投影面积保持。
+
 ## NMC3 数据布局
 
 本项目使用带强制校验的 `NMC3` 标签。此前的 `NSM3` 数据需要重新构建。页目录中的 `FileOffset` 相对有效载荷开头。读取压缩块时使用 `DiskBytes`。`ByteSize` 仅描述展开后的索引字节数。头与元数据使用现有 `ComputeAssetHash64` 进行错误检测。每页目录保存对应压缩块校验值的低 32 位。
