@@ -2,6 +2,8 @@
 
 方向光、点光和聚光的虚拟阴影页提供方。源自 [Maho2 VirtualShadowMap](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/VirtualShadowMap)，授权见 [LICENSE.Maho2.txt](../../../LICENSE.Maho2.txt)。
 
+项目在多条管线间共用阴影时，使用 [ShadowRenderFeature](../Features/ShadowRenderFeature/README.md) 的 `FVSMTraits` 接入。下面是直接使用虚拟阴影提供方的约定。
+
 | CMake 目标 | 适用场合 |
 | --- | --- |
 | `Maho::VirtualShadowMapTypes` | 绘制端只读取 [FVirtualShadows](Public/VirtualShadowMap/Types.h) 和投影数据 |

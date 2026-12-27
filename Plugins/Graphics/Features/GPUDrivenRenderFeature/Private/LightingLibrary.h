@@ -375,42 +375,6 @@ vec3 GDSurfaceCacheCardRadiance(vec3 WorldPos, vec3 N, out float OutWeight)
 }
 )glsl";
 
-// Directional cascades from Maho2 GPUDriven. Keep the PCF taps inside
-// the selected quadrant and compare each nearest depth sample separately.
-inline constexpr char Cascades[] = R"glsl(
-const vec2 KGDShadowPoisson[9] = vec2[9](
-  vec2( 0.0000,  0.0000), vec2(-0.9420, -0.3990), vec2( 0.9456, -0.7682),
-  vec2( 0.3449,  0.2939), vec2(-0.9150,  0.4571), vec2( 0.5148, -0.1299),
-  vec2(-0.1906, -0.9100), vec2(-0.5316,  0.8539), vec2( 0.7552,  0.6977));
-vec4 cascadeRow(int i) { return uintBitsToFloat(CascadeData[i]); }
-float cascadeVisibility(vec3 world, vec3 normal) {
-    vec4 settings=cascadeRow(16);
-    vec4 bias=cascadeRow(17);
-    vec2 texel=1.0/vec2(textureSize(CascadeDepth,0));
-    for (int level=0; level<int(settings.x); ++level) {
-        int i=4*level;
-        mat4 light=mat4(cascadeRow(i),cascadeRow(i+1),cascadeRow(i+2),cascadeRow(i+3));
-        vec3 axis=normalize(vec3(light[0].z,light[1].z,light[2].z));
-        float cosine=clamp(abs(dot(normal,axis)),0.0,1.0);
-        float offset=(bias.y+bias.z*float(level))*(1.0+1.5*(1.0-cosine));
-        vec4 clip=light*vec4(world+normal*offset,1.0);
-        if (clip.w<=1e-5) continue;
-        vec3 ndc=clip.xyz/clip.w;
-        if (!(all(lessThanEqual(abs(ndc.xy),vec2(.97))) && ndc.z>=0.0 && ndc.z<=1.0)) continue;
-        vec2 origin=.5*vec2(level&1,level>>1);
-        vec2 base=origin+(ndc.xy+1.0)*.25;
-        float lit=0;
-        for (int tap=0;tap<9;++tap) {
-            vec2 uv=clamp(base+KGDShadowPoisson[tap]*texel,origin+.5*texel,origin+.5-.5*texel);
-            lit+=ndc.z<=textureLod(CascadeDepth,uv,0).r+bias.x ? 1.0 : 0.0;
-        }
-        float slope=clamp(cosine*1.25+.25,0.0,1.0);
-        return mix(1.0,max(lit/9.0,settings.w),slope*settings.y);
-    }
-    return 1.0;
-}
-)glsl";
-
 // Common point / spot emitter with the smooth finite-radius window.
 inline constexpr char Local[] = R"glsl(
 struct MegaLight

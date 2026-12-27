@@ -170,19 +170,18 @@ FOutputRenderFeature::~FOutputRenderFeature() = default;
 
 bool FOutputRenderFeature::OnAttach(const FRenderContext& Ctx)
 {
-    if (State || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.RDG || !Ctx.ShaderCompiler
+    if (State || !Ctx.Caps || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.RDG || !Ctx.ShaderCompiler
         || (Config.Encoding != EOutputEncoding::Linear && Config.Encoding != EOutputEncoding::SRGB)) return false;
     if (Config.bPresent)
     {
-        if (Config.Encoding != EOutputEncoding::SRGB || !Ctx.RHI->HasPresentationSurface()
-            || !Ctx.RHI->GetCapabilities().bSupportsDirectSwapchainRender) return false;
+        if (Config.Encoding != EOutputEncoding::SRGB) return false;
     }
     else if (Config.TargetName.empty() || Ctx.RDG->HasRenderTarget(Config.TargetName)) return false;
 
     auto Next = std::make_unique<FState>();
     std::string Error;
     Next->Shader = Ctx.ShaderCompiler->Compile<FEncode>(Error);
-    if (!Next->Shader || Next->Shader.GetProgram().Format != Ctx.RHI->GetCapabilities().ShaderFormat) return false;
+    if (!Next->Shader || Next->Shader.GetProgram().Format != Ctx.Caps->Raw.ShaderFormat) return false;
     if (!Config.bPresent && !SetTarget(*Ctx.RDG, Config.TargetName, Ctx.CurrentExtent)) return false;
     State = std::move(Next);
     return true;

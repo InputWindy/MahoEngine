@@ -4,7 +4,7 @@
 
 #include "LightingLibrary.h"
 #include <RDG/IRDG.h>
-#include <VirtualShadowMap/Sampling.h>
+#include <GPUDriven/Detail/LightingResolve.h>
 #include <string>
 #include <type_traits>
 
@@ -47,8 +47,7 @@ void main() {
 
 // Rows 0..3 inverse VP, 4..7 VP, 8 eye/near, 9 sun/far, 10 radiance/log scale,
 // 11..12 integer sampling settings, 13..21 sky SH, 22..23 card parameters,
-// 24 fog colour and density, 25 falloff, start distance and base height.
-inline constexpr std::uint32_t LightingRows = 26;
+// 24 fog colour and density, 25 falloff, start distance, base height and ambient lift.
 inline constexpr char Common[] = R"glsl(
 vec4 row(uint i) { return uintBitsToFloat(LightingData[i]); }
 mat4 matrixAt(uint i) { return mat4(row(i),row(i+1u),row(i+2u),row(i+3u)); }
@@ -152,15 +151,6 @@ void main() {
 )glsl";
 };
 
-MAHO_BEGIN_SHADER_PARAMETERS(FSurfaceParameters)
-    MAHO_UNIFORM_BUFFER(LightingData, LightingRows)
-    MAHO_SAMPLED_TEXTURE_2D(BaseMetal, NearestClamp)
-    MAHO_SAMPLED_TEXTURE_2D(NormalRoughness, NearestClamp)
-    MAHO_SAMPLED_TEXTURE_2D(ReverseDepth, NearestClamp)
-    MAHO_SAMPLED_UINT_TEXTURE_2D(SurfaceData, NearestClamp)
-MAHO_END_SHADER_PARAMETERS()
-MAHO_BEGIN_SHADER_PARAMETERS(FUnused)
-MAHO_END_SHADER_PARAMETERS()
 MAHO_BEGIN_SHADER_PARAMETERS(FSource)
     MAHO_READ_BUFFER(Previous)
 MAHO_END_SHADER_PARAMETERS()
@@ -245,82 +235,21 @@ void main() {
 )glsl";
 };
 
-MAHO_BEGIN_SHADER_PARAMETERS(FLocalInputs)
-    MAHO_READ_BUFFER(LightTable)
-    MAHO_READ_BUFFER(LightLists)
-MAHO_END_SHADER_PARAMETERS()
-MAHO_BEGIN_SHADER_PARAMETERS(FCardInputs)
-    MAHO_READ_BUFFER(CardTable)
-    MAHO_READ_BUFFER(CardSets)
-    MAHO_SAMPLED_TEXTURE_2D(CardRadiance, LinearClamp)
-    MAHO_SAMPLED_TEXTURE_2D(CardDepth, NearestClamp)
-MAHO_END_SHADER_PARAMETERS()
-MAHO_BEGIN_SHADER_PARAMETERS(FSkyInputs)
-    MAHO_SAMPLED_TEXTURE_CUBE(SkyCube, LinearClamp)
-MAHO_END_SHADER_PARAMETERS()
-MAHO_BEGIN_SHADER_PARAMETERS(FCascadeInputs)
-    MAHO_UNIFORM_BUFFER(CascadeData, 18)
-    MAHO_SAMPLED_TEXTURE_2D(CascadeDepth, NearestClamp)
-MAHO_END_SHADER_PARAMETERS()
-// Optional data disappears from the shader metadata as well as the source.
-// An unlit background or a sun-only graph needs no substitute textures.
-template<bool HasLocal, bool HasCards, bool HasShadows, bool HasSky, bool HasCascades>
-struct TResolve
+std::string BuildFragmentSource(bool HasLocal, bool HasCards, bool HasSky, const char* ShadowSource)
 {
-    using FLights = std::conditional_t<HasLocal, FLocalInputs, FUnused>;
-    using FGi = std::conditional_t<HasCards, FCardInputs, FUnused>;
-    using FSky = std::conditional_t<HasSky, FSkyInputs, FUnused>;
-    using FCsm = std::conditional_t<HasCascades, FCascadeInputs, FUnused>;
-    using FVsm = std::conditional_t<HasShadows, VirtualShadow::FSamplingInputs, FUnused>;
-    MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
-        MAHO_INCLUDE_SHADER_PARAMETERS(FSurfaceParameters, SurfaceInputs)
-        MAHO_INCLUDE_SHADER_PARAMETERS(FLights, Lights)
-        MAHO_INCLUDE_SHADER_PARAMETERS(FGi, Gi)
-        MAHO_INCLUDE_SHADER_PARAMETERS(FVsm, Vsm)
-        MAHO_INCLUDE_SHADER_PARAMETERS(FCsm, Csm)
-        MAHO_INCLUDE_SHADER_PARAMETERS(FSky, SkyInputs)
-        MAHO_RENDER_TARGET_BINDING_SLOTS()
-    MAHO_END_SHADER_PARAMETERS()
-
-    static constexpr auto VertexSource = R"glsl(#version 460
-#include <Maho/Parameters.glsl>
-void main() {
-    vec2 p=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
-    gl_Position=vec4(p*2.0-1.0,0.0,1.0);
-}
-)glsl";
-    static inline const auto FragmentSource = std::string(Header) + Common + Surface + UnifiedBrdf + Sky + HeightFog
+    return std::string(Header) + Common + Surface + UnifiedBrdf + Sky + HeightFog
         + (HasLocal ? std::string("#define DIRECT_LOCAL\n") + Local : "")
         + (HasCards ? std::string("#define INDIRECT_CARDS\n") + Cards : "")
         + (HasSky ? "#define ENVIRONMENT_CUBE\n" : "")
-        + (HasCascades ? std::string("#define CASCADE_SHADOW\n") + Cascades : "")
-        + (HasShadows ? std::string("#define VIRTUAL_SHADOW\n") + VirtualShadow::SamplingSource() : "")
+        + ShadowSource
         + R"glsl(
 layout(location=0) out vec4 Color;
-float ambientLift() {
-#ifdef CASCADE_SHADOW
-    return cascadeRow(16).z;
-#else
-    return 0.0;
-#endif
-}
-float sunShadow(SurfacePoint s) {
-#ifdef VIRTUAL_SHADOW
-    return VsmSunVisibility(s.world,s.n,gl_FragCoord.xy);
-#elif defined(CASCADE_SHADOW)
-    return cascadeVisibility(s.world,s.n)*(1.0-.5*ambientLift());
-#else
-    return 1.0;
-#endif
-}
 #ifdef DIRECT_LOCAL
 vec3 directLocal(SurfacePoint s,uint i) {
     MegaLight light=loadLight(i);
     vec3 c=KDMegaLightContribution(light,s.world,s.n,s.v,s.base,s.rough,s.metal);
-#ifdef VIRTUAL_SHADOW
     if (light.Meta.w!=0u && dot(c,c)>0.0)
-        c*=VsmLocalVisibility(light.Meta.w,s.world,gl_FragCoord.xy);
-#endif
+        c*=SampleLocalShadow(light.Meta.w,s.world,gl_FragCoord.xy);
     return c;
 }
 vec3 localIrradiance(SurfacePoint s,ivec2 p) {
@@ -359,7 +288,8 @@ void main() {
     float total;
     incident+=GDSurfaceCacheCardRadiance(s.world,s.n,total)*row(23u).x;
 #endif
-    incident = max(incident,vec3(0))*s.ao*(1.0+ambientLift());
+    float ambientLift=row(25u).w;
+    incident = max(incident,vec3(0))*s.ao*(1.0+ambientLift);
     vec3 c=incident*s.base*(1.0-s.metal);
     float nv=clamp(dot(s.n,s.v),0.0,1.0);
     float fresnel=.02+.98*pow(1.0-nv,5.0);
@@ -375,7 +305,7 @@ void main() {
 #endif
     vec3 sun=row(10u).xyz;
     if (any(greaterThan(sun,vec3(0)))) {
-        float visibility = sunShadow(s);
+        float visibility = SampleDirectionalShadow(s.world,s.n,gl_FragCoord.xy)*(1.0-.5*ambientLift);
         vec3 L = row(9u).xyz;
         float nl=clamp(dot(s.n,L),-1.0,1.0);
         vec3 h = L+s.v;
@@ -400,5 +330,5 @@ void main() {
     Color=vec4(max(GDApplyHeightFog(c+s.emission,s.world),vec3(0)),1);
 }
 )glsl";
-};
+}
 } // namespace Maho::GPUDriven::LightingShaders

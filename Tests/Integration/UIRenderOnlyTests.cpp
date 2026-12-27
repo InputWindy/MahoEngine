@@ -131,6 +131,37 @@ struct FOutputFault final : IRenderFeature
     }
 };
 
+bool CheckFeatureContracts(FResolvedRenderCaps Caps)
+{
+    const auto Present = FOutputTraits::ForConfig({.Encoding = EOutputEncoding::SRGB, .bPresent = true});
+    const auto Bloom = FPostProcessTraits::ForConfig({.BloomStrength = 1.f});
+    if (!CheckRenderRequirements(FOutputTraits::Requirements, Caps) || CheckRenderRequirements(Present, Caps))
+        return false;
+    Caps.Raw.bSupportsDirectSwapchainRender = Caps.bDirectSwapchainActive = true;
+    if (CheckRenderRequirements(Present, Caps)) return false; // no live surface
+    Caps.bUseWindowSurface = true;
+    if (!CheckRenderRequirements(Present, Caps)) return false;
+    Caps.bDirectSwapchainActive = false;
+    if (CheckRenderRequirements(Present, Caps)) return false;
+    Caps.Raw.MaxPushConstantBytes = 12;
+    if (!CheckRenderRequirements(FPostProcessTraits::Requirements, Caps)
+        || !CheckRenderRequirements(FUIRenderTraits::Requirements, Caps)
+        || CheckRenderRequirements(Bloom, Caps) || CheckRenderRequirements(FOutputTraits::Requirements, Caps))
+        return false;
+    Caps.Raw.MaxPushConstantBytes = 16;
+    if (!CheckRenderRequirements(Bloom, Caps)) return false;
+    Caps.Raw.MaxPushConstantBytes = 20;
+    if (!CheckRenderRequirements(FOutputTraits::Requirements, Caps)) return false;
+    Caps.Raw.ShaderFormat = ERHIShaderFormat::Dxil;
+    if (CheckRenderRequirements(FUIRenderTraits::Requirements, Caps)
+        || CheckRenderRequirements(Bloom, Caps) || CheckRenderRequirements(FOutputTraits::Requirements, Caps))
+        return false;
+    Caps.Raw.ShaderFormat = ERHIShaderFormat::SpirV;
+    Caps.bUseShaderCompiler = false;
+    return !CheckRenderRequirements(FUIRenderTraits::Requirements, Caps)
+        && !CheckRenderRequirements(Bloom, Caps) && !CheckRenderRequirements(FOutputTraits::Requirements, Caps);
+}
+
 class FDrawOnlyApp final : public FEngineBase
 {
     int OnRun() override
@@ -141,6 +172,7 @@ class FDrawOnlyApp final : public FEngineBase
         if (!Renderer.AttachExternalFeature(&Canvas)
             || !Renderer.AddFeature<FOutputRenderFeature>(FOutputConfig{.Encoding = EOutputEncoding::SRGB})
             || !Renderer.Initialize(WorkerPool(), {.InitialExtent = Extent})) return 1;
+        if (!CheckFeatureContracts(Renderer.GetResolvedCaps())) return 31;
         auto& RDG = *Renderer.GetRDG();
         TaskSystem().Advance(1);
         const auto Slots = RDG.GetSlotCount();
@@ -217,7 +249,8 @@ class FDrawOnlyApp final : public FEngineBase
         if (!Input || !Fault || !Draw || !Renderer.AttachExternalFeature(&Transform)) return 9;
         if (Renderer.AddFeature<FOutputRenderFeature>()
             || Renderer.AddFeature<FOutputRenderFeature>(
-                FOutputConfig{.Encoding = EOutputEncoding::SRGB, .bPresent = true})) return 10;
+                FOutputConfig{.Encoding = EOutputEncoding::SRGB, .bPresent = true})
+            || Renderer.GetLastError().find("WindowSurface") == std::string_view::npos) return 10;
 
         using FPixel = std::array<int, 4>;
         const auto Check = [&](FRHIExtent2D Size, FPixel Background, FPixel UI, unsigned Passes)

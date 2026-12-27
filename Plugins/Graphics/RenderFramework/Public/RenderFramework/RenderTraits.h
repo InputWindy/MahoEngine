@@ -28,7 +28,7 @@
 #pragma once
 
 #include <Core/Base/Platform.h>
-#include <RHI/IRHI.h>
+#include <RenderFramework/RenderRequirements.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -335,7 +335,7 @@ struct FRenderDeviceProfile
     std::optional<ERHISampleCount> SampleCount;
     std::optional<bool>            bUseGpuTimings;
 
-    // Runtime hard requirements & soft preferences (override compile-time policy defaults when set).
+    // A tier may add hard requirements. Only preferences override build defaults.
     std::optional<bool> bRequireBindless;
     std::optional<bool> bRequireAsyncCompute;
     std::optional<bool> bRequireMultiDrawIndirect;
@@ -391,30 +391,6 @@ struct FRenderDeviceProfile
     }
 };
 
-/// @brief Immutable result of intersecting compile-time `TPolicy` x runtime `FRenderDeviceProfile`
-///        x live `FRHICapabilities`. Every `IRenderFeature` reads this single resolved struct.
-struct FResolvedRenderCaps
-{
-    FRHICapabilities Raw{};
-
-    std::string     ActiveTierName                 = "Default";
-    bool            bHardwareSatisfiesRequirements = true;
-    bool            bBindlessActive                = false;
-    /// @brief Limits RDG queue assignment for every frame driven by this framework.
-    bool            bAsyncComputeActive            = false;
-    bool            bDirectSwapchainActive         = false;
-    bool            bTileTransientActive           = false;
-    bool            bMultiDrawIndirectActive       = false;
-    bool            bMeshShadersActive             = false;
-    bool            bRayTracingActive              = false;
-    bool            bUseGpuTimingsActive           = false;
-    bool            bReverseZ                      = true;
-    ERHIFormat      ColorFormat                    = ERHIFormat::R8G8B8A8_UNorm;
-    ERHIFormat      DepthFormat                    = ERHIFormat::Unknown;
-    ERHISampleCount EffectiveSampleCount           = ERHISampleCount::Count1;
-    std::string     FailureReason;
-};
-
 /// @brief Resolves `TTraits x FRenderDeviceProfile x FRHICapabilities` into `FResolvedRenderCaps`.
 template <typename TTraits>
 [[nodiscard]] inline FResolvedRenderCaps ResolveRenderCaps(
@@ -422,11 +398,11 @@ template <typename TTraits>
     bool bHasPresentationSurface,
     const FRenderDeviceProfile& DeviceProfile = {})
 {
-    const bool bReqBindless          = DeviceProfile.bRequireBindless.value_or(TTraits::bRequireBindless);
-    const bool bReqAsyncCompute      = DeviceProfile.bRequireAsyncCompute.value_or(TTraits::bRequireAsyncCompute);
-    const bool bReqMDI               = DeviceProfile.bRequireMultiDrawIndirect.value_or(TTraits::bRequireMultiDrawIndirect);
-    const bool bReqMeshShaders       = DeviceProfile.bRequireMeshShaders.value_or(TTraits::bRequireMeshShaders);
-    const bool bReqRayTracing        = DeviceProfile.bRequireRayTracing.value_or(TTraits::bRequireRayTracing);
+    const bool bReqBindless          = TTraits::bRequireBindless || DeviceProfile.bRequireBindless.value_or(false);
+    const bool bReqAsyncCompute      = TTraits::bRequireAsyncCompute || DeviceProfile.bRequireAsyncCompute.value_or(false);
+    const bool bReqMDI               = TTraits::bRequireMultiDrawIndirect || DeviceProfile.bRequireMultiDrawIndirect.value_or(false);
+    const bool bReqMeshShaders       = TTraits::bRequireMeshShaders || DeviceProfile.bRequireMeshShaders.value_or(false);
+    const bool bReqRayTracing        = TTraits::bRequireRayTracing || DeviceProfile.bRequireRayTracing.value_or(false);
 
     const bool bPrefBindless         = DeviceProfile.bPreferBindless.value_or(TTraits::bPreferBindless);
     const bool bPrefAsyncCompute     = DeviceProfile.bPreferAsyncCompute.value_or(TTraits::bPreferAsyncCompute);
@@ -438,43 +414,14 @@ template <typename TTraits>
 
     FResolvedRenderCaps Out{};
     Out.Raw                   = DeviceCaps;
+    Out.bUseMaterial           = TTraits::bUseMaterial;
+    Out.bUseShaderCompiler     = TTraits::bUseShaderCompiler;
+    Out.bUseWindowSurface      = TTraits::bUseWindowSurface && bHasPresentationSurface;
     Out.ActiveTierName        = DeviceProfile.TierName;
     Out.bReverseZ             = DeviceProfile.bUseReverseZ.value_or(TTraits::bUseReverseZ);
     Out.ColorFormat           = DeviceProfile.ColorFormat.value_or(TTraits::ColorFormat);
     Out.DepthFormat           = DeviceProfile.DepthFormat.value_or(TTraits::DepthFormat);
     Out.bUseGpuTimingsActive  = DeviceProfile.bUseGpuTimings.value_or(TTraits::bUseGpuTimings);
-
-    const auto AppendFailure = [&](const char* ReqName)
-    {
-        Out.bHardwareSatisfiesRequirements = false;
-        if (!Out.FailureReason.empty())
-        {
-            Out.FailureReason += "; ";
-        }
-        Out.FailureReason += "Missing required GPU capability: ";
-        Out.FailureReason += ReqName;
-    };
-
-    if (bReqBindless && !DeviceCaps.bBindless)
-    {
-        AppendFailure("Bindless");
-    }
-    if (bReqAsyncCompute && !DeviceCaps.bSupportsAsyncComputeBatches)
-    {
-        AppendFailure("AsyncComputeBatches");
-    }
-    if (bReqMDI && !DeviceCaps.bMultiDrawIndirect)
-    {
-        AppendFailure("MultiDrawIndirect");
-    }
-    if (bReqMeshShaders && !DeviceCaps.bMeshShaders)
-    {
-        AppendFailure("MeshShaders");
-    }
-    if (bReqRayTracing && !DeviceCaps.bRayTracing)
-    {
-        AppendFailure("RayTracing");
-    }
 
     // Effective active paths: enabled when either required or preferred AND supported by the live GPU.
     Out.bBindlessActive          = (bReqBindless || bPrefBindless) && DeviceCaps.bBindless;
@@ -485,6 +432,14 @@ template <typename TTraits>
     Out.bMultiDrawIndirectActive = (bReqMDI || bPrefMDI) && DeviceCaps.bMultiDrawIndirect;
     Out.bMeshShadersActive       = (bReqMeshShaders || bPrefMeshShaders) && DeviceCaps.bMeshShaders;
     Out.bRayTracingActive        = (bReqRayTracing || bPrefRayTracing) && DeviceCaps.bRayTracing;
+
+    FRenderRequirements Required{};
+    Required.Bindless = bReqBindless;
+    Required.AsyncCompute = bReqAsyncCompute;
+    Required.MultiDrawIndirect = bReqMDI;
+    Required.MeshShaders = bReqMeshShaders;
+    Required.RayTracing = bReqRayTracing;
+    Out.bHardwareSatisfiesRequirements = CheckRenderRequirements(Required, Out, &Out.FailureReason);
 
     // Clamp requested MSAA sample count down to highest supported power-of-two sample count.
     const ERHISampleCount DesiredSamples = DeviceProfile.SampleCount.value_or(TTraits::SampleCount);

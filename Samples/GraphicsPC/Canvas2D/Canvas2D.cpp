@@ -209,14 +209,9 @@ struct FBatch
 };
 } // namespace
 
-bool FCanvasFeature::IsCompatible(const FResolvedRenderCaps& Caps) const noexcept
-{
-    return Caps.EffectiveSampleCount == ERHISampleCount::Count1;
-}
-
 bool FCanvasFeature::OnAttach(const FRenderContext& Ctx)
 {
-    if (Material || !Ctx.RHI || !Ctx.Material || !Ctx.Material->IsGpuReady()
+    if (Material || !Ctx.RHI || !Ctx.Caps || !Ctx.Material || !Ctx.Material->IsGpuReady()
         || !Ctx.Material->FindShadingModel("Unlit")) return false;
     RHI = Ctx.RHI;
     Material = Ctx.Material;
@@ -224,7 +219,9 @@ bool FCanvasFeature::OnAttach(const FRenderContext& Ctx)
     try
     {
         const auto Asset = MakeMaster();
-        const bool Bindless = RHI->GetCapabilities().bBindless;
+        // Match Material's device-level binding ABI even when policy disables
+        // bindless. Sprite atlases are explicitly bound on both paths.
+        const bool Bindless = Ctx.Caps->Raw.bBindless;
         Bindings = SpritePass.GetBindingLayout(Asset, QuadFactory, Bindless);
         if (Bindings.IsValid(Bindless) && Bindings.GetParameterBindings().size() == SpriteFields.size())
         {

@@ -7,10 +7,8 @@
 //        - `bRequire*` hard gates fail fast in `Initialize()` with complete lease/device rollback
 //          and clean subsequent re-initialization.
 //   3. `IRenderFeature` compatibility & lifecycle:
-//        - Optional incompatible feature (`IsCompatible() == false, IsRequired() == false`) is skipped
-//          without failing `Initialize()` and never receives `OnAttach` / `OnRecord` / `OnDetach`
-//        - Required incompatible feature (`IsCompatible() == false, IsRequired() == true`) fails
-//          `Initialize()` and cleanly detaches any previously attached features in reverse order
+//        - An unsupported optional feature stays dormant and exposes the missing capabilities.
+//        - Unsupported required features fail before any feature has registered resources.
 //        - External non-owning feature (`AttachExternalFeature` / `DetachExternalFeature`)
 //        - Frame abort requested by a feature cleanly aborts the graph without GPU errors.
 //   4. Full `RHI + ShaderCompiler + RDG + Material` integration:
@@ -141,15 +139,19 @@ using namespace Maho;
         }                                                                                         \
     } while (false)
 
-// Optional incompatible feature (always returns IsCompatible == false, IsRequired == false).
-class FOptionalIncompatibleFeature final : public IRenderFeature
+// A device with a real texture limit cannot meet this test policy.
+template<bool Mandatory>
+struct TUnsupportedTraits
 {
-public:
-    std::string_view GetName() const noexcept override { return "OptionalIncompatible"; }
-    std::int32_t     GetOrder() const noexcept override { return 5; }
-    bool             IsCompatible(const FResolvedRenderCaps&) const noexcept override { return false; }
-    bool             IsRequired() const noexcept override { return false; }
+    static constexpr std::string_view Name = Mandatory ? "RequiredIncompatible" : "OptionalIncompatible";
+    static constexpr std::int32_t Order = Mandatory ? 50 : 5;
+    static constexpr bool Required = Mandatory;
+    static constexpr FRenderRequirements Requirements{.MinTextureDimension2D = UINT32_MAX};
+};
 
+template<bool Mandatory>
+struct TUnsupportedFeature final : TRenderFeatureBase<TUnsupportedTraits<Mandatory>>
+{
     bool OnAttach(const FRenderContext&) override { bAttachCalled = true; return true; }
     void OnRecord(const FRenderFrameContext&) override { bRecordCalled = true; }
     void OnDetach(const FRenderContext&) noexcept override { bDetachCalled = true; }
@@ -159,16 +161,8 @@ public:
     bool bDetachCalled = false;
 };
 
-// Required incompatible feature (IsCompatible == false, IsRequired == true -> triggers Initialize rollback).
-class FRequiredIncompatibleFeature final : public IRenderFeature
-{
-public:
-    std::string_view GetName() const noexcept override { return "RequiredIncompatible"; }
-    std::int32_t     GetOrder() const noexcept override { return 50; }
-    bool             IsCompatible(const FResolvedRenderCaps&) const noexcept override { return false; }
-    bool             IsRequired() const noexcept override { return true; }
-    void             OnRecord(const FRenderFrameContext&) override {}
-};
+using FOptionalIncompatibleFeature = TUnsupportedFeature<false>;
+using FRequiredIncompatibleFeature = TUnsupportedFeature<true>;
 
 // External feature that records lifecycle events and renders a solid clear using UserFrameData.
 class FPacketClearFeature final : public IRenderFeature
@@ -385,6 +379,157 @@ bool TestPureCapabilityNegotiation()
     CHECK(Failed.FailureReason.find("RayTracing") != std::string::npos);
     CHECK(Failed.FailureReason.find("Bindless") != std::string::npos);
     CHECK(Failed.FailureReason.find("AsyncComputeBatches") != std::string::npos);
+
+    // Runtime profiles may add requirements but cannot relax the project's build contract.
+    using FStrict = TRenderTraits<EMyRenderProfile::ImpossibleHardReq>;
+    FRenderDeviceProfile Relaxed{};
+    Relaxed.bRequireBindless = Relaxed.bRequireAsyncCompute = Relaxed.bRequireMultiDrawIndirect = false;
+    Relaxed.bRequireMeshShaders = Relaxed.bRequireRayTracing = false;
+    Relaxed.bPreferBindless = Relaxed.bPreferAsyncCompute = Relaxed.bPreferMultiDrawIndirect = false;
+    Relaxed.bPreferMeshShaders = Relaxed.bPreferRayTracing = false;
+    const auto Missing = ResolveRenderCaps<FStrict>(LowEnd, false, Relaxed);
+    CHECK(!Missing.bHardwareSatisfiesRequirements);
+    for (const auto* Token : {"Bindless", "AsyncComputeBatches", "MultiDrawIndirect", "MeshShaders", "RayTracing"})
+        CHECK(Missing.FailureReason.find(Token) != std::string::npos);
+    Capable.bBindless = Capable.bMultiDrawIndirect = Capable.bMeshShaders = Capable.bRayTracing = true;
+    const auto Enforced = ResolveRenderCaps<FStrict>(Capable, false, Relaxed);
+    CHECK(Enforced.bHardwareSatisfiesRequirements && Enforced.FailureReason.empty());
+    CHECK(Enforced.bBindlessActive && Enforced.bAsyncComputeActive && Enforced.bMultiDrawIndirectActive
+        && Enforced.bMeshShadersActive && Enforced.bRayTracingActive);
+    return true;
+}
+
+bool TestFeatureRequirements()
+{
+    using FPolicy = TRenderTraits<ERenderProfile::GPUDriven>;
+    FRHICapabilities Device{};
+    Device.bBindless = Device.bMultiDrawIndirect = Device.bSupportsAsyncComputeBatches = true;
+    Device.bMeshShaders = Device.bRayTracing = Device.bSupportsDirectSwapchainRender = true;
+    Device.bDrawIndirectCount = Device.bDrawIndirectFirstInstance = true;
+    Device.bShaderBufferInt64Atomics = Device.bExtendedStorageImageFormats = true;
+    Device.ShaderFormat = ERHIShaderFormat::SpirV;
+    Device.SupportedSampleCountsMask = 1 | 4;
+    Device.MaxIndirectDrawCount = 16384;
+    Device.MaxVertexClipDistances = 4;
+    Device.MaxTextureDimension2D = 8192;
+    Device.MaxColorAttachments = 3;
+    Device.MaxPushConstantBytes = 128;
+    Device.MaxBindlessTextures = 4096;
+    Device.MaxComputeWorkGroupInvocations = 128;
+    Device.MaxComputeWorkGroupSize = {64, 8, 2};
+    Device.MaxComputeWorkGroupCount = {65535, 1024, 512};
+    Device.MaxUniformBufferRange = 65536;
+    Device.MaxStorageBufferRange = 1ull << 33; // Verify 64-bit range comparisons.
+
+    FRenderDeviceProfile Tier{};
+    Tier.bPreferBindless = Tier.bPreferMultiDrawIndirect = Tier.bPreferAsyncCompute = true;
+    Tier.bPreferMeshShaders = Tier.bPreferRayTracing = Tier.bPreferDirectSwapchain = true;
+    Tier.SampleCount = ERHISampleCount::Count4;
+    Tier.DepthFormat = ERHIFormat::D32_SFloat;
+    Tier.bUseReverseZ = true;
+    const auto All = ResolveRenderCaps<FPolicy>(Device, true, Tier);
+    FRenderRequirements R{};
+    R.Material = R.ShaderCompiler = R.WindowSurface = R.DirectSwapchain = true;
+    R.Bindless = R.MultiDrawIndirect = R.AsyncCompute = R.MeshShaders = R.RayTracing = true;
+    R.DrawIndirectCount = R.DrawIndirectFirstInstance = true;
+    R.ShaderBufferInt64Atomics = R.ExtendedStorageImageFormats = true;
+    R.ReverseZ = true;
+    R.SampleCount = ERHISampleCount::Count4;
+    R.DepthFormat = ERHIFormat::D32_SFloat;
+    R.ShaderFormat = ERHIShaderFormat::SpirV;
+    R.MinIndirectDrawCount = Device.MaxIndirectDrawCount;
+    R.MinVertexClipDistances = Device.MaxVertexClipDistances;
+    R.MinTextureDimension2D = Device.MaxTextureDimension2D;
+    R.MinColorAttachments = Device.MaxColorAttachments;
+    R.MinPushConstantBytes = Device.MaxPushConstantBytes;
+    R.MinBindlessTextures = Device.MaxBindlessTextures;
+    R.MinComputeWorkGroupInvocations = Device.MaxComputeWorkGroupInvocations;
+    R.MinComputeWorkGroupSize = Device.MaxComputeWorkGroupSize;
+    R.MinComputeWorkGroupCount = Device.MaxComputeWorkGroupCount;
+    R.MinUniformBufferRange = Device.MaxUniformBufferRange;
+    R.MinStorageBufferRange = Device.MaxStorageBufferRange;
+    std::string Reason;
+    CHECK(CheckRenderRequirements({}, {}));
+    CHECK(CheckRenderRequirements(R, All, &Reason) && Reason.empty());
+
+    // Start at every exact minimum, then remove just one prerequisite at a time.
+    const auto Reject = [&](const auto& Drop)
+    {
+        auto Caps = All;
+        Drop(Caps);
+        Reason.clear();
+        return !CheckRenderRequirements(R, Caps) && !CheckRenderRequirements(R, Caps, &Reason) && !Reason.empty();
+    };
+    for (auto Flag : {&FResolvedRenderCaps::bUseMaterial, &FResolvedRenderCaps::bUseShaderCompiler,
+        &FResolvedRenderCaps::bUseWindowSurface, &FResolvedRenderCaps::bDirectSwapchainActive,
+        &FResolvedRenderCaps::bBindlessActive, &FResolvedRenderCaps::bMultiDrawIndirectActive,
+        &FResolvedRenderCaps::bAsyncComputeActive, &FResolvedRenderCaps::bMeshShadersActive,
+        &FResolvedRenderCaps::bRayTracingActive, &FResolvedRenderCaps::bReverseZ})
+        CHECK(Reject([=](auto& C) { C.*Flag = false; }));
+    for (auto Flag : {&FRHICapabilities::bBindless, &FRHICapabilities::bMultiDrawIndirect,
+        &FRHICapabilities::bSupportsAsyncComputeBatches, &FRHICapabilities::bSupportsDirectSwapchainRender,
+        &FRHICapabilities::bMeshShaders, &FRHICapabilities::bRayTracing, &FRHICapabilities::bDrawIndirectCount,
+        &FRHICapabilities::bDrawIndirectFirstInstance, &FRHICapabilities::bShaderBufferInt64Atomics,
+        &FRHICapabilities::bExtendedStorageImageFormats})
+        CHECK(Reject([=](auto& C) { C.Raw.*Flag = false; }));
+    for (auto Limit : {&FRHICapabilities::MaxIndirectDrawCount, &FRHICapabilities::MaxVertexClipDistances,
+        &FRHICapabilities::MaxTextureDimension2D, &FRHICapabilities::MaxColorAttachments,
+        &FRHICapabilities::MaxPushConstantBytes, &FRHICapabilities::MaxBindlessTextures,
+        &FRHICapabilities::MaxComputeWorkGroupInvocations})
+        CHECK(Reject([=](auto& C) { --(C.Raw.*Limit); }));
+    CHECK(Reject([](auto& C) { --C.Raw.MaxUniformBufferRange; }));
+    CHECK(Reject([](auto& C) { --C.Raw.MaxStorageBufferRange; }));
+    for (std::size_t Axis = 0; Axis < 3; ++Axis)
+    {
+        CHECK(Reject([=](auto& C) { --C.Raw.MaxComputeWorkGroupSize[Axis]; }));
+        CHECK(Reject([=](auto& C) { --C.Raw.MaxComputeWorkGroupCount[Axis]; }));
+    }
+    CHECK(Reject([](auto& C) { C.Raw.ShaderFormat = ERHIShaderFormat::Dxil; }));
+    CHECK(Reject([](auto& C) { C.DepthFormat = ERHIFormat::Unknown; }));
+    CHECK(Reject([](auto& C) { C.EffectiveSampleCount = ERHISampleCount::Count1; }));
+
+    // Policy decisions, hardware limits and explicit forward depth must remain distinct.
+    Tier.bPreferMultiDrawIndirect = false;
+    Device.bDrawIndirectCount = false;
+    Device.MaxTextureDimension2D = 4096;
+    const auto Mixed = ResolveRenderCaps<FPolicy>(Device, true, Tier);
+    Reason.clear();
+    CHECK(!CheckRenderRequirements(R, Mixed, &Reason));
+    for (const auto* Token : {"MultiDrawIndirect", "DrawIndirectCount", "MaxTextureDimension2D",
+                              "disabled", "unsupported"})
+        CHECK(Reason.find(Token) != std::string::npos);
+    CHECK(Reason.find("8192") != std::string::npos && Reason.find("4096") != std::string::npos);
+    CHECK(CheckRenderRequirements({}, Mixed, &Reason) && Reason.empty());
+    // The count alone selects MDI above one draw, even when the flag is omitted.
+    R = {};
+    R.MinIndirectDrawCount = 1;
+    CHECK(CheckRenderRequirements(R, Mixed));
+    R.MinIndirectDrawCount = 2;
+    CHECK(!CheckRenderRequirements(R, Mixed, &Reason));
+    CHECK(Reason.find("MultiDrawIndirect") != std::string::npos && Reason.find("disabled") != std::string::npos);
+    auto SingleDraw = All;
+    SingleDraw.Raw.bMultiDrawIndirect = false;
+    CHECK(!CheckRenderRequirements(R, SingleDraw, &Reason));
+    CHECK(Reason.find("MultiDrawIndirect") != std::string::npos && Reason.find("unsupported") != std::string::npos);
+    CHECK(CheckRenderRequirements(R, All, &Reason) && Reason.empty());
+
+    // A positive slot count alone also requires an active bindless path.
+    R = {};
+    R.MinBindlessTextures = 1;
+    Tier.bPreferBindless = false;
+    CHECK(!CheckRenderRequirements(R, ResolveRenderCaps<FPolicy>(Device, true, Tier)));
+    R = {};
+    R.ReverseZ = false;
+    CHECK(!CheckRenderRequirements(R, Mixed));
+    Tier.bUseReverseZ = false;
+    CHECK(CheckRenderRequirements(R, ResolveRenderCaps<FPolicy>(Device, true, Tier)));
+    R = {};
+    R.DirectSwapchain = true;
+    CHECK(!CheckRenderRequirements(R, ResolveRenderCaps<FPolicy>(Device, false, Tier)));
+    R = {};
+    R.SampleCount = ERHISampleCount::Count4;
+    Device.SupportedSampleCountsMask = 1;
+    CHECK(!CheckRenderRequirements(R, ResolveRenderCaps<FPolicy>(Device, true, Tier)));
     return true;
 }
 
@@ -399,27 +544,42 @@ bool TestRequiredFeatureRollbackAndRecovery(const FWorkerPool& Pool)
         CHECK(!Renderer.GetRHI() && !Renderer.GetRDG());
     }
     std::vector<std::string> Log;
-    {
-        TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
-        auto* GoodFeat = Renderer.AddFeature<FPacketClearFeature>(Log);
-        auto* BadFeat  = Renderer.AddFeature<FRequiredIncompatibleFeature>();
-        CHECK(GoodFeat != nullptr && BadFeat != nullptr);
+    FRequiredIncompatibleFeature Bad;
+    TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
+    CHECK(Renderer.AddFeature<FPacketClearFeature>(Log));
+    CHECK(Renderer.AttachExternalFeature(&Bad));
 
+    // Putting the bad feature last must not allow any earlier feature to attach.
+    const auto HasCause = [&]
+    {
+        const auto Why = Renderer.GetLastError();
+        return Why.find(Bad.GetName()) != std::string_view::npos
+            && Why.find("MaxTextureDimension2D") != std::string_view::npos;
+    };
+    const auto Start = [&]
+    {
         FRenderFrameworkDesc Desc{};
-        Desc.DebugName     = "RollbackTest";
-        Desc.InitialExtent = { 64u, 64u };
-        // GoodFeat (Order 10) attaches first, then BadFeat (Order 50) fails IsCompatible+IsRequired ->
-        // MUST roll back: detach GoodFeat, shutdown Material/RDG/RHI, and release all leases cleanly!
-        CHECK(!Renderer.Initialize(Pool, std::move(Desc)));
-        CHECK(!Renderer.IsInitialized());
-        CHECK(!Renderer.GetLastError().empty());
-        CHECK(Log.size() == 2u);
-        CHECK(Log[0] == "Attach:PacketClear");
-        CHECK(Log[1] == "Detach:PacketClear");
-        CHECK(Renderer.GetRHI() == nullptr);
-        CHECK(Renderer.GetRDG() == nullptr);
-        CHECK(Renderer.GetMaterial() == nullptr);
-    }
+        Desc.DebugName = "RollbackTest";
+        Desc.InitialExtent = {64u, 64u};
+        Desc.DeviceProfile.DisabledOptionalFeatures.insert(std::string(Bad.GetName()));
+        return Renderer.Initialize(Pool, std::move(Desc));
+    };
+    CHECK(!Start() && !Renderer.IsInitialized() && HasCause());
+    CHECK(Log.empty() && !Bad.bAttachCalled && !Bad.bDetachCalled);
+    CHECK(!Renderer.GetRHI() && !Renderer.GetRDG() && !Renderer.GetMaterial() && !Renderer.GetShaderCompiler());
+    CHECK(Renderer.GetFeatureCount() == 2 && !Renderer.GetActiveFeatureCount());
+    CHECK(Renderer.DetachExternalFeature(&Bad));
+    CHECK(Start() && Renderer.GetLastError().empty());
+    CHECK(Log.size() == 1 && Log.front() == "Attach:PacketClear");
+
+    // Neither late registration path may leave an incompatible entry behind.
+    CHECK(!Renderer.AttachExternalFeature(&Bad) && HasCause());
+    CHECK(!Renderer.AddFeature<FRequiredIncompatibleFeature>() && HasCause());
+    CHECK(!Renderer.DetachExternalFeature(&Bad) && !Bad.bAttachCalled && !Bad.bDetachCalled);
+    CHECK(Renderer.GetFeatureCount() == 1 && Renderer.GetActiveFeatureCount() == 1);
+    CHECK(Renderer.IsFeatureEnabled("PacketClear") && Log.size() == 1);
+    Renderer.Shutdown();
+    CHECK(Log.size() == 2 && Log.back() == "Detach:PacketClear");
     return true;
 }
 
@@ -468,6 +628,12 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
     CHECK(Renderer.GetFeatureCount() == 2u);
     CHECK(Renderer.GetActiveFeatureCount() == 1u); // OptionalIncompatible was skipped cleanly!
     CHECK(!OptSkip->bAttachCalled);
+    CHECK(Renderer.GetFeatureIncompatibility(OptSkip->GetName()).find("MaxTextureDimension2D")
+          != std::string_view::npos);
+    CHECK(!Renderer.SetFeatureEnabled(OptSkip->GetName(), true));
+    CHECK(Renderer.GetLastError().find(OptSkip->GetName()) != std::string_view::npos);
+    CHECK(!Renderer.IsFeatureEnabled(OptSkip->GetName()) && !OptSkip->bAttachCalled);
+    CHECK(Renderer.GetFeatureIncompatibility(ClearFeat.GetName()).empty());
     CHECK(ClearFeat.bMaterialWasAlive);
 
     // 3. Frame 1: Gameplay extracts FProjectRenderPacket -> RenderFramework executes RDG clear -> GPU readback!
@@ -538,7 +704,8 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
     CHECK(ClearFeat.bMaterialAliveOnDetach);
 
     Renderer.Shutdown();
-    CHECK(!OptSkip->bDetachCalled);
+    CHECK(!OptSkip->bAttachCalled && !OptSkip->bRecordCalled && !OptSkip->bDetachCalled);
+    CHECK(Renderer.GetFeatureIncompatibility(OptSkip->GetName()).empty());
     Gameplay.Shutdown();
     return true;
 }
@@ -1035,6 +1202,7 @@ protected:
     int OnRun() override
     {
         if (!TestPureCapabilityNegotiation()) { return 1; }
+        if (!TestFeatureRequirements()) { return 1; }
         if (!TestHeadlessGPUDrivenProfile()) { return 1; }
         if (!TestRequiredFeatureRollbackAndRecovery(WorkerPool())) { return 1; }
         if (!TestSymmetricGameplayAndRenderFrameworks(TaskSystem(), WorkerPool())) { return 1; }

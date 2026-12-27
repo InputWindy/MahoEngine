@@ -196,10 +196,11 @@ struct FAtlasBindings
         }
     }
 
-    FRDGTextureHandle Bind(FRDGGraphView& Graph, IRHIResources& Device, FSlot& Slot,
+    FRDGTextureHandle Bind(const FRenderFrameContext& Ctx, IRHIResources& Device, FSlot& Slot,
         const FUIDrawPacket& Packet, std::uint32_t Index)
     {
-        if (Index >= Packet.Atlases.size() || !Packet.Atlases[Index]) return {};
+        auto& Graph = Ctx.Builder;
+        if (!Ctx.Caps || Index >= Packet.Atlases.size() || !Packet.Atlases[Index]) return {};
         if (Imported.empty())
         {
             Imported.resize(Packet.Atlases.size());
@@ -208,7 +209,7 @@ struct FAtlasBindings
         if (Imported[Index].IsValid()) return Imported[Index];
 
         const auto& Atlas = *Packet.Atlases[Index];
-        const auto Limit = Device.GetCapabilities().MaxTextureDimension2D;
+        const auto Limit = Ctx.Caps->Raw.MaxTextureDimension2D;
         if (!Atlas.Width || !Atlas.Height || Atlas.Width > Limit || Atlas.Height > Limit
             || Atlas.RGBA.size() % 4 || Atlas.RGBA.size() / 4 != std::uint64_t{Atlas.Width} * Atlas.Height) return {};
 
@@ -396,7 +397,7 @@ struct FUIRenderFeature::FImpl
 
             const bool Image = Cmd.Image.IsValid();
             const auto Texture = Image ? ResolveImage(Ctx, Cmd.Image)
-                : Textures.Bind(Graph, *Device, Slots[Graph.GetSlot()], Packet, Cmd.AtlasIndex);
+                : Textures.Bind(Ctx, *Device, Slots[Graph.GetSlot()], Packet, Cmd.AtlasIndex);
             if (!Texture.IsValid() || Texture == Target) return false;
             if (!Draw.Batches.empty())
             {
@@ -464,7 +465,7 @@ std::int32_t FUIRenderFeature::GetOrder() const noexcept { return Impl->Config.R
 
 bool FUIRenderFeature::OnAttach(const FRenderContext& Ctx)
 {
-    if (Impl->Device || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.RDG || !Ctx.RDG->GetSlotCount()
+    if (Impl->Device || !Ctx.Caps || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.RDG || !Ctx.RDG->GetSlotCount()
         || !Ctx.ShaderCompiler || (Impl->Config.VertexEncoding != EOutputEncoding::Linear
             && Impl->Config.VertexEncoding != EOutputEncoding::SRGB))
         return false;
@@ -478,7 +479,7 @@ bool FUIRenderFeature::OnAttach(const FRenderContext& Ctx)
     {
         std::string Error;
         auto Shader = Ctx.ShaderCompiler->Compile<FUIShader>(Error);
-        if (!Shader || Shader.GetProgram().Format != Ctx.RHI->GetCapabilities().ShaderFormat) return false;
+        if (!Shader || Shader.GetProgram().Format != Ctx.Caps->Raw.ShaderFormat) return false;
         Impl->Slots = std::vector<FSlot>(Ctx.RDG->GetSlotCount());
         Impl->PendingShader = std::move(Shader);
         Impl->Device = Ctx.RHI;

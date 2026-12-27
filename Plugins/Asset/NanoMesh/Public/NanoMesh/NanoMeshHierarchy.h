@@ -604,7 +604,7 @@ struct FNanoHierarchyCullStats
 	const std::uint64_t Work = static_cast<std::uint64_t>(ClusterCount) * InstanceCount;
 	const std::uint64_t Groups = (Work + KNanoMeshTraversalGroupSize - 1u) / KNanoMeshTraversalGroupSize;
 	const std::uint64_t Threads = Groups * KNanoMeshTraversalGroupSize;
-	return static_cast<std::uint32_t>((std::min)(Threads, 0xFFFFFFFFull));
+	return static_cast<std::uint32_t>((std::min)(Threads, std::uint64_t{UINT32_MAX}));
 }
 
 /// @brief How many threads the NODE-LAYER traversal launches for the same scene.

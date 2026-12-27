@@ -20,13 +20,37 @@ struct FOutputConfig
     bool bPresent = false;
 };
 
+struct FOutputTraits
+{
+    static constexpr std::string_view Name = "Output";
+    static constexpr std::int32_t Order = 1000;
+    static constexpr bool Required = true;
+    static constexpr FRenderRequirements Requirements = []
+    {
+        FRenderRequirements R{};
+        R.ShaderCompiler = true;
+        R.ShaderFormat = ERHIShaderFormat::SpirV;
+        R.MinColorAttachments = 1;
+        R.MinPushConstantBytes = sizeof(FShaderFloat4) + sizeof(std::uint32_t);
+        return R;
+    }();
+
+    [[nodiscard]] static constexpr FRenderRequirements ForConfig(const FOutputConfig& Config) noexcept
+    {
+        auto R = Requirements;
+        R.WindowSurface = Config.bPresent;
+        R.DirectSwapchain = Config.bPresent;
+        return R;
+    }
+};
+
 // One terminal writer per graph. Consumes Main.DisplayColor after UI and writes
 // Main.OutputColor. Captures are left untouched. Device display encoding occurs
 // on RGB only, after linear coverage multiplication, including for premultiplied
 // canvas content. Sampling encoded bytes as sRGB recovers the linear result.
 // Attach, resize and record on the framework driver. Bad inputs abort the graph.
 // On resize, allocation failure rejects the resize through the framework.
-class FOutputRenderFeature final : public IRenderFeature
+class FOutputRenderFeature final : public TRenderFeatureBase<FOutputTraits>
 {
 public:
     explicit FOutputRenderFeature(FOutputConfig Config = {});
@@ -34,9 +58,10 @@ public:
     FOutputRenderFeature(const FOutputRenderFeature&) = delete;
     FOutputRenderFeature& operator=(const FOutputRenderFeature&) = delete;
 
-    std::string_view GetName() const noexcept override { return "Output"; }
-    std::int32_t GetOrder() const noexcept override { return 1000; }
-    bool IsRequired() const noexcept override { return true; }
+    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override
+    {
+        return FOutputTraits::ForConfig(Config);
+    }
     bool OnAttach(const FRenderContext& Context) override;
     void OnResize(const FRenderContext& Context, FRHIExtent2D Extent) override;
     void OnRecord(const FRenderFrameContext& Context) override;

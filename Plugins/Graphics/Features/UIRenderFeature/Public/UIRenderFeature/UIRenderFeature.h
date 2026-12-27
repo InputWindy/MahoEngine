@@ -13,12 +13,28 @@
 namespace Maho
 {
 
+struct FUIRenderTraits
+{
+    static constexpr std::string_view Name = "UIRenderFeature";
+    static constexpr std::int32_t Order = 900;
+    static constexpr bool Required = false;
+    static constexpr FRenderRequirements Requirements = []
+    {
+        FRenderRequirements R{};
+        R.ShaderCompiler = true;
+        R.ShaderFormat = ERHIShaderFormat::SpirV;
+        R.MinColorAttachments = 1;
+        R.MinPushConstantBytes = sizeof(FShaderFloat2) + sizeof(std::uint32_t);
+        return R;
+    }();
+};
+
 struct FUIRenderFeatureConfig
 {
     /// Straight-alpha vertex tints. Linear is the default for numeric UI colors.
     /// SRGB decodes authored RGB before interpolation. Alpha and coverage stay linear.
     EOutputEncoding VertexEncoding = EOutputEncoding::Linear;
-    std::int32_t RenderOrder = 900;
+    std::int32_t RenderOrder = FUIRenderTraits::Order;
     /// UI-only. Start a new DisplayColor on the specified straight-alpha
     /// linear RGBA [0,1] background. A terminal output feature is still needed.
     /// Unset for an overlay on an existing DisplayColor.
@@ -45,7 +61,7 @@ struct FUIRenderStats
 /// Invalid geometry, conflicting producers, missing outputs or unbound visible
 /// images abort this graph. Callers can reuse a snapshot across
 /// graphs without advancing UI. Neither input nor a UI service is consulted.
-class FUIRenderFeature final : public IRenderFeature
+class FUIRenderFeature final : public TRenderFeatureBase<FUIRenderTraits>
 {
 public:
     explicit FUIRenderFeature(FUIRenderFeatureConfig Config = {});
@@ -62,7 +78,6 @@ public:
     void UnregisterImageTexture(FUITextureHandle Image) noexcept;
     [[nodiscard]] FUIRenderStats GetLastFrameStats() const noexcept;
 
-    [[nodiscard]] std::string_view GetName() const noexcept override { return "UIRenderFeature"; }
     [[nodiscard]] std::int32_t GetOrder() const noexcept override;
     bool OnAttach(const FRenderContext& Context) override;
     void OnRecord(const FRenderFrameContext& Context) override;

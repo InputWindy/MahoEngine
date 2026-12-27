@@ -345,7 +345,7 @@ void TestVirtualGeometry(FRun& Run)
         // sees the entire resident DAG, independent of camera page demand.
         std::vector<FSurface> Rows;
         for (const auto& Material : Source->Materials) Rows.emplace_back(FSurface{Material});
-        auto Shadow = CreateShadowCasters(Device.ResourceAccess(),*Source,Rows,Cluster,Error,{&Binding,1});
+        auto Shadow = CreateVirtualCasters(Device.ResourceAccess(),{*Source,Rows,Cluster},Error,{&Binding,1});
         EXPECT(Shadow && Error.empty());
         FRDGBuilder Draft(*Run.Assets.Renderer.GetRDG());
         VirtualShadow::FPageGeometry Packet;

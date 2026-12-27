@@ -1,0 +1,66 @@
+// Copyright (c) 2026 Maho Engine contributors.
+#include <ShadowRenderFeature/VSM.h>
+#include <Math/IMath.h>
+
+#include <algorithm>
+
+namespace Maho::Shadow
+{
+template<bool WithTextures>
+bool TVirtualShadowBackend<WithTextures>::Record(const FRenderFrameContext& Context, const FVSMRequest& Input,
+    const FRenderViewResources* View, std::size_t Index, FVSMSampling& Out) const
+{
+    if (!Input.Matches(Context.Builder)) return false;
+    const auto* Live = Input.Live;
+    if (Input.Prebuilt) return !Live && BindSampling(Context, *Input.Prebuilt, Out);
+    if (!Live || !Live->Provider || !Live->Casters || !Context.Blackboard || Out.IsEnabled()
+        || !View || !View->SceneDepth.ReverseZ || !View->SceneDepth.Texture.IsValid()) return false;
+
+    FMat4 VP, Inverse;
+    std::ranges::copy(Live->ViewProjection, VP.M);
+    if (!VP.TryInverse(Inverse)) return false;
+    auto* Feedback = Context.Blackboard->Find<FVSMFeedback>();
+    if (!Feedback) Feedback = &Context.Blackboard->Emplace<FVSMFeedback>();
+    if (Index > Feedback->Captures.size()) Feedback->Captures.resize(Index);
+    const VirtualShadow::FPageGeometry* Shared = nullptr;
+    const auto Conflict = [&](const FVSMFeedback::FView& V)
+    {
+        if (V.Source == Live->Casters) Shared = &V.Geometry;
+        return V.Writer == Live->Provider;
+    };
+    if (Conflict(Feedback->Main) || std::ranges::any_of(Feedback->Captures, Conflict)) return false;
+    auto& Slot = Index ? Feedback->Captures[Index-1] : Feedback->Main;
+    if (Slot.Writer) return false;
+
+    VirtualShadow::FLiveRequest Request;
+    Request.Camera = Live->Camera;
+    Request.Direction = Live->Direction;
+    Request.Resolution = Live->Resolution;
+    Request.Filter = Live->Filter;
+    Request.Depth = View->SceneDepth.Texture;
+    std::ranges::copy(Inverse.M, Request.ClipToWorld.begin());
+    Request.Revision = Live->Revision;
+    Request.Invalidate = Live->Invalidate;
+    VirtualShadow::FLiveResult Result;
+    if (Shared) Request.Geometry = *Shared;
+    else if (!Live->Casters->Import(Context.Builder, Request.Geometry)) return false;
+    // A project may enable bindless for other passes. The untextured
+    // shadow policy still forbids inputs that would select that variant.
+    if constexpr (!WithTextures)
+    {
+        if (!Request.Geometry.Textures.empty()) return false;
+    }
+    if (!Live->Provider->Record(Context, Request, Result) || !Result.Counters.IsValid()
+        || !Result.Shadows.GraphPageTable.IsValid() || !BindSampling(Context, Result.Shadows, Out))
+        return false;
+    Slot.Counters = Result.Counters;
+    Slot.PageTable = Result.Shadows.GraphPageTable;
+    Slot.Writer = Live->Provider;
+    Slot.Source = Live->Casters;
+    Slot.Geometry = Request.Geometry;
+    return true;
+}
+
+template class TVirtualShadowBackend<false>;
+template class TVirtualShadowBackend<true>;
+} // namespace Maho::Shadow

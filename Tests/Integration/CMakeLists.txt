@@ -286,15 +286,50 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     maho_add_pc_graphics_test(Canvas Canvas2D)
     maho_add_pc_graphics_test(Forward Forward3D)
 
+    add_executable(MahoShadowFeatureTests ShadowFeatureTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoShadowFeatureTests)
+    target_link_libraries(MahoShadowFeatureTests PRIVATE Maho::Runtime Maho::RenderFramework Maho::CascadedShadowBackend)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoShadowFeatureTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoShadowFeatureTests Log Paths Config RHI ShaderCompiler RDG)
+    add_test(NAME Graphics.ShadowFeature COMMAND MahoShadowFeatureTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoShadowFeatureTests>")
+    set_tests_properties(Graphics.ShadowFeature PROPERTIES TIMEOUT 120 RESOURCE_LOCK GraphicsPC
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+
+    # Each executable instantiates only its chosen lighting shader layouts.
+    function(maho_test_lighting_policy name mode)
+        set(target "MahoLighting${name}Tests")
+        add_executable(${target} LightingPolicyTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+        maho_configure_target(${target})
+        target_compile_definitions(${target} PRIVATE MAHO_TEST_SHADOW_MODE=${mode})
+        target_link_libraries(${target} PRIVATE Maho::Runtime Maho::GPUDrivenRenderFeature ${ARGN})
+        if(MAHO_PLATFORM STREQUAL "MacOS")
+            target_sources(${target} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+        endif()
+        maho_link_plugins(${target} Log Paths Config RHI ShaderCompiler RDG)
+        add_test(NAME Graphics.Lighting.${name} COMMAND ${target}
+            WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>")
+        set_tests_properties(Graphics.Lighting.${name} PROPERTIES TIMEOUT 120 RESOURCE_LOCK GraphicsPC
+            ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+    endfunction()
+    maho_test_lighting_policy(None 0)
+    maho_test_lighting_policy(CSM 1 Maho::CascadedShadowBindings)
+    maho_test_lighting_policy(VSM 2 Maho::VirtualShadowBindings)
+    maho_test_lighting_policy(Custom 3)
+    maho_test_lighting_policy(Mixed 4 Maho::CascadedShadowBindings Maho::VirtualShadowBindings)
+
     add_executable(MahoGPUDrivenTests GPUDrivenTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
     maho_configure_target(MahoGPUDrivenTests)
     # White-box admission test for mixed old/new allocation ownership.
-    target_sources(MahoGPUDrivenTests PRIVATE GPUDrivenAdmissionTests.cpp)
-    set_source_files_properties(GPUDrivenAdmissionTests.cpp PROPERTIES
+    target_sources(MahoGPUDrivenTests PRIVATE GPUDrivenAdmissionTests.cpp ShadowVertexTests.cpp)
+    set_source_files_properties(GPUDrivenAdmissionTests.cpp ShadowVertexTests.cpp PROPERTIES
         INCLUDE_DIRECTORIES "${MAHO_ROOT}/Plugins/Graphics/Features/GPUDrivenRenderFeature/Private")
     target_link_libraries(MahoGPUDrivenTests PRIVATE Maho::Runtime Maho::PostProcessRenderFeature Maho::OutputRenderFeature Maho::GPUDrivenBackend
         Maho::GPUDrivenRenderFeature Maho::RenderScene Maho::RenderSceneGraphics Maho::SpatialAccel Maho::NanoMesh Maho::StreamingGPU Maho::VFS
-        Maho::SurfaceCache Maho::VirtualShadowMap)
+        Maho::SurfaceCache Maho::VirtualShadowMap Maho::GPUDrivenShadowCasters Maho::GPUDrivenCascadeCasters
+        Maho::CascadedShadowBackend Maho::VirtualShadowBackend)
     if(MAHO_PLATFORM STREQUAL "MacOS")
         target_sources(MahoGPUDrivenTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
     endif()

@@ -95,7 +95,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
                                  static_cast<std::uint32_t>(Data.Clusters.size()), 4u});
     const auto QueueWords = 4ull + 2ull * NodeCount + Data.Clusters.size() + NumInstances;
     if ((Width + 63ull) / 64u > Caps.MaxComputeWorkGroupCount[0] || QueueWords > UINT32_MAX
-        || Caps.MaxPushConstantBytes < 96u || !NodeCount || !NumCandidates || !NumInstances) return false;
+        || !NodeCount || !NumCandidates || !NumInstances) return false;
 
     const auto Allocate = [&](std::string_view Name, std::uint64_t Words, U Usage = U::None) -> FRDGBufferHandle
     {

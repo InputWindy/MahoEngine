@@ -2,7 +2,7 @@
 // MIT license, see LICENSE.Maho2.txt.
 #pragma once
 
-#include <RDG/PassParameters.h>
+#include <ShadowRenderFeature/Image.h>
 
 #include <array>
 #include <cmath>
@@ -31,15 +31,7 @@ struct FPageGeometry
     std::span<const FRDGTextureHandle> Textures;
 };
 
-// A sampled external image starts in ShaderRead. Its owner retains the image
-// through completion of every graph using it. Or provide one graph-local image
-// from an earlier pass via the blackboard. Only one form may be set.
-struct FImage
-{
-    FRHITextureHandle Texture{};
-    FRHITextureDesc Desc{};
-    FRDGTextureHandle GraphTexture{};
-};
+using Shadow::FImage;
 
 // Same 176-byte row layout as the Maho2 virtual shadow map producer.
 // WorldToShadowUv maps relative positions to [0,1] UV and reverse Z.

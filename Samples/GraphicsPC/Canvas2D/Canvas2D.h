@@ -46,6 +46,24 @@ struct FFrame
     ECanvasSpace Space = ECanvasSpace::SceneLinear;
 };
 
+struct FCanvasTraits
+{
+    static constexpr std::string_view Name = "PCCanvas";
+    static constexpr std::int32_t Order = 0;
+    static constexpr bool Required = true;
+    static constexpr FRenderRequirements Requirements = []
+    {
+        FRenderRequirements R{};
+        R.Material = true;
+        R.SampleCount = ERHISampleCount::Count1;
+        R.ShaderFormat = ERHIShaderFormat::SpirV;
+        R.MinColorAttachments = 1;
+        R.MinPushConstantBytes = sizeof(FShaderFloat2);
+        R.MinUniformBufferRange = sizeof(FMaterialGlobalConstants);
+        return R;
+    }();
+};
+
 // All operations run on the render driver. Populate between frames, after attach
 // and after prior CPU submissions. The feature owns its textures, master and
 // instances. Atlas indices and material handles are valid for this attachment
@@ -53,16 +71,13 @@ struct FFrame
 // RenderFrame calls through IMaterialService. Each slot receives its own values.
 // Pump until IsPermutationReady before drawing. A missing exact PSO, invalid
 // packet or stale instance cancels the graph. Retry with fresh inputs.
-class FCanvasFeature final : public IRenderFeature
+class FCanvasFeature final : public TRenderFeatureBase<FCanvasTraits>
 {
 public:
     FCanvasFeature() = default;
     FCanvasFeature(const FCanvasFeature&) = delete;
     FCanvasFeature& operator=(const FCanvasFeature&) = delete;
 
-    [[nodiscard]] std::string_view GetName() const noexcept override { return "PCCanvas"; }
-    [[nodiscard]] bool IsRequired() const noexcept override { return true; }
-    [[nodiscard]] bool IsCompatible(const FResolvedRenderCaps& Caps) const noexcept override;
     bool OnAttach(const FRenderContext& Ctx) override;
     void OnRecord(const FRenderFrameContext& Ctx) override;
     void OnDetach(const FRenderContext& Ctx) noexcept override;

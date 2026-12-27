@@ -4,7 +4,7 @@
 
 #include <RDG/PassParameters.h>
 #include <SurfaceCache/CardTypes.h>
-#include <VirtualShadowMap/Types.h>
+#include <ShadowRenderFeature/Image.h>
 
 #include <array>
 #include <cstdint>
@@ -38,7 +38,7 @@ struct FMegaLights
     std::uint32_t Seed = 0;
 };
 
-using FLightingImage = VirtualShadow::FImage;
+using FLightingImage = Shadow::FImage;
 
 using SurfaceCache::FSurfaceCard;
 using SurfaceCache::FSurfaceCardSet;
@@ -54,22 +54,6 @@ struct FSurfaceCache
     // the card tables and sky (no other card images, spans or SkySH allowed).
     const SurfaceCache::FBinding* Provider = nullptr;
     float SpecularScale = 1;
-};
-
-using VirtualShadow::FShadowProjection;
-using VirtualShadow::FVirtualShadows;
-
-// Directional PCF receiver. One to four light clip matrices, ordered from
-// finest to coarsest, address a 2x2 atlas in row-major order. Unlike camera
-// and virtual shadow depth, this conventional depth increases from 0 to 1.
-// The first projected cascade covering the receiver wins.
-struct FSunCascades
-{
-    FLightingImage Atlas{};
-    std::span<const FShaderMatrix4> WorldToClip;
-    float Strength = 1, AmbientLift = 0;
-    float DepthBias = .0002f, NormalOffset = .015f, OffsetPerLevel = .025f;
-    float MinimumVisibility = 0; // set .2 for the original Maho2 art direction
 };
 
 // Borrowed only during graph declaration. FView::Sun supplies the direction
@@ -89,10 +73,6 @@ struct FLighting
     float Near = .1f, Far = 1000;
     FMegaLights Mega{};
     const FSurfaceCache* SurfaceCache = nullptr;
-    // Select at most one shadow source. Only the virtual map supports
-    // local shadow projections.
-    const FVirtualShadows* Shadows = nullptr;
-    const FSunCascades* Cascades = nullptr;
     // Maho2 exponential height fog, evaluated after emission in linear light.
     // Height is relative world Y. Distances are metres, density and falloff
     // are inverse metres. All fields are finite and only base height may be
@@ -100,6 +80,9 @@ struct FLighting
     FShaderFloat3 FogColor{.50f,.54f,.56f};
     float FogDensity = 0;
     float FogHeightFalloff = .2f, FogStartDistance = 20, FogBaseHeight = 0;
+    // Ambient response belongs to the receiver, independent of shadow technique.
+    float AmbientLift = 0;
+    bool bRequireShadows = false; // reject a missing sampling packet on this view
 };
 
 struct FLightingOutput

@@ -12,7 +12,10 @@
 #include <SpatialAccel/ISpatialAccel.h>
 #include <GPUDriven/GPUDrivenRenderFeature.h>
 #include <GPUDriven/ShadowCasters.h>
+#include <GPUDriven/CascadeCasters.h>
 #include <GPUDriven/SceneFeatures.h>
+#include <ShadowRenderFeature/CSM.h>
+#include <ShadowRenderFeature/VSM.h>
 #include <OutputRenderFeature/OutputRenderFeature.h>
 #include <PostProcessRenderFeature/PostProcessRenderFeature.h>
 #include <RenderFramework/RenderFramework.h>
@@ -34,16 +37,45 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 void TestGPUDrivenAdmission(Maho::IRHI& Device);
+void CheckShadowVertices();
 
 namespace
 {
 using namespace Maho;
 using namespace Maho::Gameplay;
 using namespace Maho::GPUDriven;
+namespace Sh = Maho::Shadow;
+using VirtualShadow::FShadowProjection;
+using VirtualShadow::FVirtualShadows;
+using FCSMPolicy = Sh::TCSMTraits<>;
+using FShadowPipeline = Sh::TShadowPipeline<FCSMPolicy::FSamplingPolicy, Sh::FVSMTraits::FSamplingPolicy>;
+using FLightingFeature = TDeferredLightingRenderFeature<FShadowPipeline>;
+using FCascadesOnly = Sh::TShadowPipeline<FCSMPolicy::FSamplingPolicy>;
+
+// These are project choices, both expressed entirely at compile time.
+// The host compares the resolved device with the whole candidate once.
+using FVirtualOnly = Sh::TShadowPipeline<Sh::FVSMSampling>;
+constexpr auto VirtualPath = CombineRenderRequirements(Sh::FVSMTraits::Requirements,
+    TDeferredLightingTraits<FVirtualOnly>::Requirements);
+constexpr auto CascadePath = CombineRenderRequirements(FCSMPolicy::Requirements,
+    TDeferredLightingTraits<FCascadesOnly>::Requirements);
+static_assert(VirtualPath.MultiDrawIndirect && VirtualPath.Bindless && VirtualPath.MinVertexClipDistances == 4);
+static_assert(!CascadePath.MultiDrawIndirect && !CascadePath.Bindless && CascadePath.MinUniformBufferRange == 416);
+static_assert(CascadePath.MinTextureDimension2D == 2048 && VirtualPath.DepthFormat == ERHIFormat::D32_SFloat);
+static_assert(FLightingFeature::ResolveVariantCount == 18);
+static_assert(FCascadesOnly::Supports<FCSMPolicy> && !FCascadesOnly::Supports<Sh::FVSMTraits>);
+
+template<class Pipeline, class Sampling>
+concept CCanSample = requires(const typename Pipeline::FSampling& Packet) { Packet.template Get<Sampling>(); };
+static_assert(CCanSample<FShadowPipeline, Sh::FCSMSampling> && CCanSample<FShadowPipeline, Sh::FVSMSampling>);
+static_assert(CCanSample<FCascadesOnly, Sh::FCSMSampling> && !CCanSample<FCascadesOnly, Sh::FVSMSampling>);
+static_assert(std::is_same_v<Sh::FVSMTraits::FSamplingPolicy, Sh::FPrebuiltVSMTraits::FSamplingPolicy>);
+static_assert(std::is_same_v<Sh::FVSMTraits::FSamplingPolicy, Sh::FUntexturedVSMTraits::FSamplingPolicy>);
 
 #define EXPECT(Expr) do { if (!(Expr)) { \
     std::fprintf(stderr, "GPUDriven failed at line %d: %s\n", __LINE__, #Expr); \
@@ -226,7 +258,7 @@ std::shared_ptr<const FScene> BuildScene(EScene Set)
     EXPECT(Road.OverrideMaterials.SetMaterial(0, Override));
     Add(Road, Spline, .48f);
 
-    const FHeightSource Tile{Height, 2, 2, 0, 0, {1.8f, 1.4f}};
+    const FHeightSource Tile{Height, 2, 2, 0, 0, {1.8f, 1.4f}, 1, 0, {}};
     auto& Terrain = Add(FLandscapeProxy{Height, Ground, {}, 1, 1}, Landscape);
     Terrain.RelativePosition = {-.9f, -.7f, 0};
     Terrain.RelativeWorldAabb = {{-.9f, -.7f, 0}, {.9f, .7f, 1}};
@@ -364,11 +396,17 @@ public:
         }, ERDGPassFlags::NeverCull)) Ctx.RequestAbort();
     }
 
-    void CheckCaptures(IRHI& Device)
+    using FHalfPixel = std::array<std::uint16_t,4>;
+    std::array<FHalfPixel,2> ReadCaptures(IRHI& Device) const
     {
-        using FHalfPixel = std::array<std::uint16_t,4>;
         std::array<FHalfPixel,2> Results{};
         EXPECT(Device.ReadbackBuffer(Buffer, std::as_writable_bytes(std::span(Results)), 2 * sizeof(FCounts)));
+        return Results;
+    }
+
+    void CheckCaptures(IRHI& Device) const
+    {
+        const auto Results = ReadCaptures(Device);
         EXPECT((Results[0] == FHalfPixel{0,0x3c00,0,0x3c00} && Results[1] == FHalfPixel{}));
     }
 
@@ -469,6 +507,180 @@ struct FAssets
     }
 };
 
+static_assert(std::is_same_v<Sh::TShadowRequests<Sh::FPrebuiltVSMTraits>::FRequest,
+                             VirtualShadow::FVirtualShadows>);
+
+// Count callbacks independently of the actual page provider. Rejection must
+// happen in framework preflight, before any producer initialization.
+struct FVSMProbe final : TRenderFeatureBase<Sh::FVSMTraits>
+{
+    bool Attached = false;
+    bool OnAttach(const FRenderContext&) override { Attached = true; return false; }
+    void OnRecord(const FRenderFrameContext& Ctx) override { Ctx.RequestAbort(); }
+};
+
+void CheckVirtualShadowRequirements(auto& Renderer)
+{
+    const auto& Mobile = Renderer.GetResolvedCaps();
+    const auto& Live = Sh::FVSMTraits::Requirements;
+    EXPECT(CheckRenderRequirements(FCSMPolicy::Requirements, Mobile));
+    EXPECT(!CheckRenderRequirements(Live, Mobile));
+    FVSMProbe Probe;
+    const auto Registered = Renderer.GetFeatureCount();
+    EXPECT(!Renderer.AttachExternalFeature(&Probe));
+    EXPECT(!Probe.Attached && Renderer.GetFeatureCount() == Registered);
+    EXPECT(Renderer.GetLastError().find("Shadow.VSM") != std::string_view::npos);
+    EXPECT(Renderer.GetLastError().find("MultiDrawIndirect") != std::string_view::npos);
+    EXPECT(Renderer.GetLastError().find("Bindless") != std::string_view::npos);
+
+    // Profile restrictions must still win on hardware that supports MDI.
+    auto Caps = Mobile;
+    auto& Device = Caps.Raw;
+    Device.bBindless = Device.bMultiDrawIndirect = true;
+    Device.bDrawIndirectCount = Device.bDrawIndirectFirstInstance = true;
+    Device.MaxBindlessTextures = 1;
+    Device.MaxIndirectDrawCount = 2;
+    Device.ShaderFormat = ERHIShaderFormat::SpirV;
+    Device.MaxVertexClipDistances = 4;
+    Device.MaxPushConstantBytes = 84;
+    Device.MaxComputeWorkGroupInvocations = 64;
+    Device.MaxComputeWorkGroupSize = {64, 8, 1};
+    Device.MaxComputeWorkGroupCount = {256, 1, 1};
+    Device.MaxStorageBufferRange = VirtualShadow::TableStride * 20ull;
+    Device.MaxUniformBufferRange = VirtualShadow::SamplingRows * 16;
+    Caps.bBindlessActive = true;
+    std::string Missing;
+    EXPECT(!CheckRenderRequirements(Live, Caps, &Missing));
+    EXPECT(Missing.find("MultiDrawIndirect") != std::string::npos);
+    Caps.bMultiDrawIndirectActive = true;
+    EXPECT(CheckRenderRequirements(Live, Caps));
+    for (const auto Format : {ERHIFormat::Unknown, ERHIFormat::R8G8B8A8_UNorm})
+    {
+        Caps.DepthFormat = Format;
+        EXPECT(!CheckRenderRequirements(Live, Caps));
+        EXPECT(CheckRenderRequirements(Sh::FPrebuiltVSMTraits::Requirements, Caps));
+    }
+    Caps.DepthFormat = ERHIFormat::D24_UNorm_S8_UInt;
+    EXPECT(CheckRenderRequirements(Live, Caps));
+    Caps.DepthFormat = ERHIFormat::D32_SFloat;
+    EXPECT(CheckRenderRequirements(Live, Caps));
+    Device.MaxBindlessTextures = 0;
+    EXPECT(!CheckRenderRequirements(Live, Caps, &Missing));
+    EXPECT(Missing.find("MaxBindlessTextures") != std::string::npos);
+    Device.MaxBindlessTextures = 1;
+    Caps.bBindlessActive = false;
+    EXPECT(!CheckRenderRequirements(Live, Caps));
+    const auto& Plain = Sh::FUntexturedVSMTraits::Requirements;
+    EXPECT(CheckRenderRequirements(Plain, Caps));
+    Device.MaxVertexClipDistances = 3;
+    EXPECT(!CheckRenderRequirements(Plain, Caps, &Missing));
+    EXPECT(Missing.find("MaxVertexClipDistances") != std::string::npos);
+    Device.MaxVertexClipDistances = 4;
+    Device.MaxPushConstantBytes = 83;
+    EXPECT(!CheckRenderRequirements(Plain, Caps));
+    Device.MaxPushConstantBytes = 84;
+    Device.MaxComputeWorkGroupSize[1] = 7;
+    EXPECT(!CheckRenderRequirements(Plain, Caps));
+    Device.MaxTextureDimension2D = VirtualShadow::PageSize;
+
+    // Existing shadow data only requires resources to bind the sampling packet.
+    Caps.bUseShaderCompiler = false;
+    Caps.bMultiDrawIndirectActive = false;
+    Device.MaxVertexClipDistances = 0;
+    Device.MaxPushConstantBytes = 0;
+    EXPECT(!CheckRenderRequirements(Plain, Caps));
+    EXPECT(CheckRenderRequirements(Sh::FPrebuiltVSMTraits::Requirements, Caps));
+    --Device.MaxUniformBufferRange;
+    EXPECT(!CheckRenderRequirements(Sh::FPrebuiltVSMTraits::Requirements, Caps));
+}
+
+void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceImage& Image,
+    const FGPUDrivenRenderFeature& Feature, const FLightingFeature& Lighting,
+    const FTranslucencyRenderFeature& Translucency)
+{
+    const auto Geometry = Feature.GetRequirements();
+    const auto Light = Lighting.GetRequirements();
+    const auto Blend = Translucency.GetRequirements();
+    EXPECT(Geometry.MinBindlessTextures == Image.BindlessIndex + 1u && Geometry.MinTextureDimension2D == 2);
+    auto Limit = Caps;
+    Limit.Raw.ShaderFormat = ERHIShaderFormat::Dxil;
+    for (const auto& R : {Geometry, Light, Blend})
+    {
+        EXPECT(CheckRenderRequirements(R, Caps));
+        EXPECT(!CheckRenderRequirements(R, Limit));
+    }
+
+    Limit = Caps;
+    EXPECT(Limit.Raw.bMultiDrawIndirect);
+    Limit.bMultiDrawIndirectActive = false;
+    std::string Missing;
+    EXPECT(!CheckRenderRequirements(Geometry, Limit, &Missing));
+    EXPECT(Missing.find("MultiDrawIndirect") != std::string::npos && Missing.find("disabled") != std::string::npos);
+    EXPECT(!CheckRenderRequirements(Blend, Limit));
+    EXPECT(CheckRenderRequirements(Light, Limit));
+    Limit = Caps;
+    Limit.Raw.bDrawIndirectCount = false;
+    EXPECT(!CheckRenderRequirements(Geometry, Limit));
+    EXPECT(CheckRenderRequirements(Blend, Limit));
+
+    Limit = Caps;
+    Limit.Raw.MaxPushConstantBytes = 96;
+    EXPECT(CheckRenderRequirements(Geometry, Limit));
+    Limit.Raw.MaxPushConstantBytes = 95;
+    EXPECT(!CheckRenderRequirements(Geometry, Limit));
+    Limit.Raw.MaxPushConstantBytes = 88;
+    EXPECT(CheckRenderRequirements(Blend, Limit));
+    Limit.Raw.MaxPushConstantBytes = 87;
+    EXPECT(!CheckRenderRequirements(Blend, Limit));
+    // A consumer needs the selected sampling layouts, never the device
+    // features used only by rasterization, page generation or skinning.
+    const auto Bare = TDeferredLightingRenderFeature<Sh::TShadowPipeline<>>{}.GetRequirements();
+    const auto Cascaded = TDeferredLightingRenderFeature<FCascadesOnly>{}.GetRequirements();
+    Limit = Caps;
+    Limit.bBindlessActive = Limit.bMultiDrawIndirectActive = false;
+    Limit.Raw.bDrawIndirectCount = Limit.Raw.bDrawIndirectFirstInstance = false;
+    Limit.Raw.MaxVertexClipDistances = 0;
+    Limit.Raw.MaxUniformBufferRange = VirtualShadow::SamplingRows * sizeof(FShaderFloat4);
+    Limit.Raw.MaxStorageBufferRange = VirtualShadow::TableStride * sizeof(std::uint32_t);
+    Limit.Raw.MaxTextureDimension2D = VirtualShadow::PageSize;
+    EXPECT(CheckRenderRequirements(Light, Limit));
+    --Limit.Raw.MaxStorageBufferRange;
+    EXPECT(!CheckRenderRequirements(Light, Limit));
+    ++Limit.Raw.MaxStorageBufferRange;
+    --Limit.Raw.MaxTextureDimension2D;
+    EXPECT(!CheckRenderRequirements(Light, Limit));
+    ++Limit.Raw.MaxTextureDimension2D;
+    --Limit.Raw.MaxUniformBufferRange;
+    EXPECT(!CheckRenderRequirements(Light, Limit));
+    Limit.Raw.MaxUniformBufferRange = 416;
+    EXPECT(CheckRenderRequirements(Bare, Limit) && CheckRenderRequirements(Cascaded, Limit));
+    Limit.Raw.MaxUniformBufferRange = 415;
+    EXPECT(!CheckRenderRequirements(Bare, Limit) && !CheckRenderRequirements(Cascaded, Limit));
+
+    // Check each optional texture independently using declarations only. Never
+    // submit the synthetic slot or dimensions to the material service.
+    for (auto Field : {&FSurface::Albedo, &FSurface::NormalMap, &FSurface::ORM, &FSurface::EmissionMap})
+    {
+        FSurface Surface{Ground};
+        auto& Texture = Surface.*Field;
+        Texture = Image;
+        Texture.BindlessIndex = FMaterialTextureRef::KSlotMask;
+        Texture.Desc.Height = 257;
+        const FGPUDrivenRenderFeature Configured({Surface});
+        const auto R = Configured.GetRequirements();
+        EXPECT(R.MinBindlessTextures == FMaterialTextureRef::KSlotMask + 1u && R.MinTextureDimension2D == 257);
+        Limit = Caps;
+        Limit.Raw.MaxBindlessTextures = R.MinBindlessTextures;
+        Limit.Raw.MaxTextureDimension2D = 257;
+        EXPECT(CheckRenderRequirements(R, Limit));
+        --Limit.Raw.MaxBindlessTextures;
+        EXPECT(!CheckRenderRequirements(R, Limit));
+        ++Limit.Raw.MaxBindlessTextures;
+        Limit.Raw.MaxTextureDimension2D = 256;
+        EXPECT(!CheckRenderRequirements(R, Limit));
+    }
+}
+
 void WaitForPrograms(FGPUDrivenRenderFeature& Feature, IMaterialService& Material)
 {
     const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -489,10 +701,62 @@ void WaitForPrograms(FGPUDrivenRenderFeature& Feature, IMaterialService& Materia
     }
 }
 
+// A project chooses the shadow source independently of the renderer.
+// Requests borrow the test's data only for the current graph declaration.
+struct FTestShadowInput final : IRenderFeature
+{
+    enum class EMode { Full, Untextured, PrebuiltOnly, MismatchedCSM };
+    EMode Mode = EMode::Full;
+    const FVirtualShadows* Prebuilt = nullptr;
+    Sh::FLiveVSM* Live = nullptr;
+    const Sh::FCascades* Cascades = nullptr;
+
+    std::string_view GetName() const noexcept override { return "Test.ShadowInput"; }
+    std::int32_t GetOrder() const noexcept override { return 10; }
+    void Reset() noexcept { Mode = EMode::Full; Prebuilt = nullptr; Live = nullptr; Cascades = nullptr; }
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        if (!Ctx.Blackboard) return Ctx.RequestAbort();
+        auto& Board = *Ctx.Blackboard;
+        if (Live)
+        {
+            const auto* View = Board.Find<FView>();
+            if (!View || !View->Lighting) return Ctx.RequestAbort();
+            Live->ViewProjection = View->ViewProjection;
+            Live->Camera = View->Lighting->Camera;
+            Live->Direction = {-View->Sun[0], -View->Sun[1], -View->Sun[2]};
+        }
+        if (Mode == EMode::PrebuiltOnly)
+        {
+            if (Live || !Prebuilt) return Ctx.RequestAbort();
+            Board.Emplace<Sh::TShadowRequests<Sh::FPrebuiltVSMTraits>>().Main = Prebuilt;
+        }
+        else if (Live || Prebuilt)
+        {
+            auto& Request = Board.Emplace<Sh::FVSMRequest>(Sh::FVSMRequest{Prebuilt, Live});
+            if (Mode == EMode::Untextured)
+                Board.Emplace<Sh::TShadowRequests<Sh::FUntexturedVSMTraits>>().Main = &Request;
+            else
+                Board.Emplace<Sh::TShadowRequests<Sh::FVSMTraits>>().Main = &Request;
+        }
+        if (Mode == EMode::MismatchedCSM)
+        {
+            if (!Cascades || Live || Prebuilt) return Ctx.RequestAbort();
+            Board.Emplace<Sh::TShadowRequests<Sh::FPrebuiltCSMTraits>>().Main = Cascades;
+        }
+        else if (Cascades)
+        {
+            auto& Request = Board.Emplace<Sh::FCSMRequest>(Sh::FCSMRequest{*Cascades});
+            Board.Emplace<Sh::TShadowRequests<FCSMPolicy>>().Main = &Request;
+        }
+    }
+};
+
 struct FRun
 {
     FAssets& Assets;
     FTaskSystem& Tasks;
+    FTestShadowInput& ShadowInput;
     FView View{};
     std::vector<std::byte> Pixels;
     FGPUDrivenRenderFeature* Other = nullptr;
@@ -964,6 +1228,7 @@ struct FRun
 #include "GPUDrivenSurfaceCacheTests.h"
 #include "GPUDrivenVirtualShadowTests.h"
 #include "GPUDrivenLiveShadowTests.h"
+#include "GPUDrivenShadowSceneTests.h"
 
 class FGPUDrivenTests final : public FEngineBase
 {
@@ -973,8 +1238,35 @@ class FGPUDrivenTests final : public FEngineBase
         EXPECT(Device);
         std::optional<FGPUDrivenRenderFeature> Feature;
         FCountProbe Probe;
-        FShadowRenderFeature Shadow;
-        FDeferredLightingRenderFeature Lighting;
+        FTestShadowInput ShadowInput;
+        FShadowPipeline::TProducer<Sh::FVSMTraits> VSM;
+        FShadowPipeline::TProducer<Sh::FPrebuiltVSMTraits> PrebuiltVSM;
+        FShadowPipeline::TProducer<Sh::FUntexturedVSMTraits> UntexturedVSM;
+        {
+            // Exercise the actual mobile policy on the same capable device
+            // used below for GPU-driven rendering. No live producer is needed.
+            using FMobilePolicy = TExtendRenderPolicy<TRenderTraits<ERenderProfile::MobileForward3D>,
+                RenderPolicyMixins::THeadlessSurface>;
+            TRenderFramework<ERenderProfile::MobileForward3D, FMobilePolicy> Mobile;
+            FRenderFrameworkDesc MobileDesc;
+            MobileDesc.DebugName = "MobileShadowAdmission";
+            MobileDesc.InitialExtent = {Side, Side};
+            EXPECT(Mobile.AttachExternalFeature(&PrebuiltVSM));
+            EXPECT(Mobile.Initialize(WorkerPool(), std::move(MobileDesc)));
+            EXPECT(!Mobile.GetResolvedCaps().bMultiDrawIndirectActive);
+            EXPECT(!CheckRenderRequirements(VirtualPath, Mobile.GetResolvedCaps()));
+            EXPECT(CheckRenderRequirements(CascadePath, Mobile.GetResolvedCaps()));
+            CheckVirtualShadowRequirements(Mobile);
+            EXPECT(!Mobile.AttachExternalFeature(&VSM));
+            EXPECT(Mobile.GetLastError().find("Shadow.VSM") != std::string_view::npos);
+            EXPECT(Mobile.GetLastError().find("MultiDrawIndirect") != std::string_view::npos);
+            EXPECT(Mobile.GetFeatureCount() == 1 && Mobile.GetActiveFeatureCount() == 1);
+            Mobile.Shutdown();
+            EXPECT(!Device->IsInitialized());
+        }
+        FShadowPipeline::TProducer<FCSMPolicy> CSM;
+        FCascadesOnly::TProducer<Sh::FPrebuiltCSMTraits> MismatchedCSM;
+        FLightingFeature Lighting;
         FTranslucencyRenderFeature Translucency;
         FPostProcessConfig Transform;
         Transform.ToneMapping = EToneMapping::Clamp;
@@ -993,9 +1285,16 @@ class FGPUDrivenTests final : public FEngineBase
         }
         const auto& Caps = Renderer.GetResolvedCaps();
         EXPECT(Caps.bBindlessActive && Caps.bMultiDrawIndirectActive && Caps.bReverseZ);
+        EXPECT(CheckRenderRequirements(VirtualPath, Caps) && CheckRenderRequirements(CascadePath, Caps));
         EXPECT(!Device->HasPresentationSurface() && Renderer.GetRDG()->GetSlotCount() == 2);
         FRHIResourceInspectStats Before{}, After{};
         Device->GetResourceInspectStats(Before);
+        // Flat dispatch must saturate identically on LP64 and LLP64.
+        EXPECT(ComputeFlatCullThreads(0, 4) == 0);
+        EXPECT(ComputeFlatCullThreads(65, 1) == 128);
+        EXPECT(ComputeFlatCullThreads(UINT32_MAX, UINT32_MAX) == UINT32_MAX);
+        CheckShadowVertices();
+        CheckShadowScenePackets(Renderer, *Device);
         TestGPUDrivenAdmission(*Device);
         auto& Material = *Renderer.GetMaterial();
         const auto Initial = Material.GetStats();
@@ -1012,7 +1311,10 @@ class FGPUDrivenTests final : public FEngineBase
             {Left, {1, 0, 0, 1}, {}, Assets.Albedo}, {Right, {0, 1, 0, 1}}, {Override, {0, 0, 1, 1}},
             {Coarse, {1, 1, 0, 1}}, {Ground, {1, 1, 1, 1}, Assets.Albedo}
         });
-        EXPECT(Renderer.AttachExternalFeature(&Shadow));
+        CheckGPUDrivenRequirements(Caps, Assets.Albedo, *Feature, Lighting, Translucency);
+        EXPECT(Renderer.AttachExternalFeature(&ShadowInput));
+        EXPECT(Renderer.AttachExternalFeature(&VSM));
+        EXPECT(Renderer.AttachExternalFeature(&CSM));
         EXPECT(Renderer.AttachExternalFeature(&Lighting));
         EXPECT(Renderer.AttachExternalFeature(&Translucency));
         EXPECT(Renderer.AttachExternalFeature(&Post));
@@ -1020,7 +1322,7 @@ class FGPUDrivenTests final : public FEngineBase
         Assets.Attach(*Feature, Probe);
         WaitForPrograms(*Feature, Material);
         EXPECT(Material.GetStats().InstanceCount == Initial.InstanceCount + Materials.size());
-        FRun Run{Assets, TaskSystem()};
+        FRun Run{Assets, TaskSystem(), ShadowInput, {}, {}};
         Run.Fixed();
         Run.Rigid();
         std::printf("GPUDriven TestOcclusion\n");
@@ -1041,18 +1343,26 @@ class FGPUDrivenTests final : public FEngineBase
         Run.Grid();
         Run.SameFactory();
         std::printf("GPUDriven CheckLighting\n");
+        EXPECT(Renderer.AttachExternalFeature(&PrebuiltVSM));
+        EXPECT(Renderer.AttachExternalFeature(&MismatchedCSM));
         CheckLighting(Run);
+        EXPECT(Renderer.DetachExternalFeature(&MismatchedCSM));
+        EXPECT(Renderer.DetachExternalFeature(&PrebuiltVSM));
         std::printf("GPUDriven CheckSurfaceCache\n");
         CheckSurfaceCache(Run);
         TestLargeMaterial(Run);
         TestSurfaceModels(Run, Feature);
+        EXPECT(Renderer.AttachExternalFeature(&UntexturedVSM));
         TestLiveShadows(Run);
+        EXPECT(Renderer.DetachExternalFeature(&UntexturedVSM));
         EXPECT(Assets.Release());
         EXPECT(Renderer.DetachExternalFeature(&Output));
         EXPECT(Renderer.DetachExternalFeature(&Post));
         EXPECT(Renderer.DetachExternalFeature(&Translucency));
         EXPECT(Renderer.DetachExternalFeature(&Lighting));
-        EXPECT(Renderer.DetachExternalFeature(&Shadow));
+        EXPECT(Renderer.DetachExternalFeature(&CSM));
+        EXPECT(Renderer.DetachExternalFeature(&VSM));
+        EXPECT(Renderer.DetachExternalFeature(&ShadowInput));
         EXPECT(Feature->WasReleased() && !Feature->IsReady() && !Renderer.GetFeatureCount());
         EXPECT(!Renderer.GetRDG()->HasRenderTarget("Output.Color"));
         const auto Restored = Material.GetStats();

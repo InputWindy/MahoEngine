@@ -12,6 +12,8 @@
 #include <RenderFramework/RenderFramework.h>
 #include <Runtime/EngineBase.h>
 
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -224,7 +226,10 @@ public:
 
     std::string_view GetName() const noexcept override { return Name; }
     std::int32_t GetOrder() const noexcept override { return Order; }
-    bool IsCompatible(const FResolvedRenderCaps&) const noexcept override { return Compatible; }
+    FRenderRequirements GetRequirements() const noexcept override
+    {
+        return {.MinTextureDimension2D = Compatible ? 1u : UINT32_MAX};
+    }
 
     bool OnAttach(const FRenderContext&) override
     {
@@ -264,6 +269,115 @@ private:
     std::int32_t Order;
 };
 
+struct FFullServices
+{
+    static constexpr std::string_view Name = "FullServices";
+    static constexpr std::int32_t Order = 5;
+    static constexpr bool Required = true;
+    static constexpr FRenderRequirements Requirements{.Material = true, .ShaderCompiler = true, .WindowSurface = true};
+};
+
+struct FServiceProbe final : TRenderFeatureBase<FFullServices>
+{
+    bool OnAttach(const FRenderContext&) override { Attached = true; return true; }
+    void OnRecord(const FRenderFrameContext&) override {}
+    bool Attached = false;
+};
+
+// The rejected branch must not instantiate a constructor or a linked backend.
+struct FCompiledOut final : TRenderFeatureBase<FFullServices>
+{
+    FCompiledOut() = delete;
+    void OnRecord(const FRenderFrameContext&) override {}
+};
+
+using FPrunedRenderer = TRenderFramework<ERenderProfile::HeadlessCompute>;
+static_assert(!FPrunedRenderer::SupportsFeature<FServiceProbe>());
+static_assert(TRenderFramework<ERenderProfile::Canvas2D>::SupportsFeature<FServiceProbe>());
+
+// No graphics resources are owned by these probes. Their sole purpose is to
+// count work strictly attributable to capability preflight and callback dispatch.
+struct FMetrics
+{
+    int Live = 0;
+    bool Ordered = true;
+    unsigned Queries = 0;
+    unsigned Recordings = 0;
+};
+
+struct FReverseProbe final : IRenderFeature
+{
+    FReverseProbe(int Index, FMetrics& Stats) : Id(Index), Counts(Stats), Name("Reverse." + std::to_string(Id)) {}
+    std::string_view GetName() const noexcept override { return Name; }
+    std::int32_t GetOrder() const noexcept override { return -Id; }
+    FRenderRequirements GetRequirements() const noexcept override
+    {
+        ++Counts.Queries;
+        return {.MinTextureDimension2D = 64, .MinColorAttachments = 1};
+    }
+    bool OnAttach(const FRenderContext&) override { return Counts.Live++ == Id; }
+    void OnRecord(const FRenderFrameContext&) override { ++Counts.Recordings; }
+    void OnDetach(const FRenderContext&) noexcept override { Counts.Ordered &= --Counts.Live == Id; }
+    int Id;
+    FMetrics& Counts;
+    std::string Name;
+};
+
+bool MeasureFeatureDispatch(FPrunedRenderer& Renderer, FTaskSystem& Tasks, FMetrics& Counts,
+                            std::vector<std::string>& Events)
+{
+    using FClock = std::chrono::steady_clock;
+    constexpr unsigned Warmup = 16, GraphCount = 128;
+    constexpr int Probes = 2048;
+    CHECK(Renderer.AddFeature<FClearColorFeature>(Events));
+    CHECK(Renderer.AddFeature<FBlitToOutputFeature>(Events));
+    const auto Batch = [&](unsigned Active)
+    {
+        Tasks.Advance(Tasks.Frame() + 1);
+        const auto Queries = Counts.Queries;
+        Events.clear();
+        for (unsigned I = 0; I < Warmup; ++I) CHECK(Renderer.RenderFrame(Tasks));
+        CHECK(Renderer.WaitForSubmissions());
+        Counts.Recordings = 0;
+        std::array<FRDGExecution, GraphCount> Results;
+        const auto Start = FClock::now();
+        for (auto& Result : Results)
+        {
+            Result = Renderer.RenderFrame(Tasks);
+            CHECK(Result);
+        }
+        const auto Scheduled = FClock::now();
+        CHECK(Renderer.WaitForSubmissions());
+        const auto End = FClock::now();
+        for (const auto& Result : Results) CHECK(Result.GetStatus() == ERDGSubmitStatus::Accepted);
+        CHECK(Renderer.GetLastCompileStats().ExecutedPassCount == 2);
+        CHECK(Counts.Queries == Queries && Counts.Recordings == GraphCount * Active);
+        std::printf("FeatureDispatch active_probes=%u graphs=%u steady_queries=%u records=%u "
+                    "schedule_avg_us=%.2f submission_tail_us=%.2f\n", Active, GraphCount,
+                    Counts.Queries - Queries, Counts.Recordings,
+                    std::chrono::duration<double, std::micro>(Scheduled - Start).count() / GraphCount,
+                    std::chrono::duration<double, std::micro>(End - Scheduled).count());
+        return true;
+    };
+    CHECK(Batch(0));
+
+    // Dynamic reverse-order insertion reallocates both feature and lifetime
+    // lists. Cold time includes registration, sorting, checking and attachment.
+    const auto Start = FClock::now();
+    for (int I = 0; I < Probes; ++I) CHECK(Renderer.AddFeature<FReverseProbe>(I, Counts));
+    const auto Cold = std::chrono::duration<double, std::micro>(FClock::now() - Start).count();
+    CHECK(Counts.Live == Probes && Counts.Queries >= static_cast<unsigned>(Probes));
+    CHECK(Renderer.GetActiveFeatureCount() == static_cast<std::size_t>(Probes + 2));
+    std::printf("FeaturePreflight probes=%d cold_queries=%u registration_total_us=%.2f\n", Probes, Counts.Queries, Cold);
+    CHECK(Batch(Probes));
+    CHECK(Renderer.SetFeatureEnabled("Reverse.0", false));
+    CHECK(Batch(Probes - 1));
+    CHECK(Renderer.SetFeatureEnabled("Reverse.0", true));
+    CHECK(Batch(Probes));
+    CHECK(!Renderer.GetRHI()->GetCounters().ValidationErrors);
+    return true;
+}
+
 bool RunLifecycleTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
     auto Device = GetRHI();
@@ -277,15 +391,18 @@ bool RunLifecycleTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     Events.Lifetime.reserve(64);
     FProbe A(Events, "A", 10), B(Events, "B", 20), C(Events, "C", 1), D(Events, "D", 20);
     FProbe E(Events, "E", 3), F(Events, "F", 30), G(Events, "G", 5);
-    int Live = 0;
-    bool Ordered = true;
-    TRenderFramework<ERenderProfile::HeadlessCompute> Renderer;
+    FProbe OtherD(Events, "D", 2);
+    FMetrics Counts;
+    std::vector<std::string> PerfEvents;
+    PerfEvents.reserve(512);
+    FPrunedRenderer Renderer;
     for (auto* Feature : {&B, &F, &D, &A, &E, &C}) CHECK(Renderer.AttachExternalFeature(Feature));
     CHECK(Renderer.SetFeatureEnabled("E", false));
     const auto Start = [&](bool DisableByProfile)
     {
         FRenderFrameworkDesc Desc{};
         Desc.bBorrowInitializedRHI = true;
+        Desc.InitialExtent = {64, 64};
         if (DisableByProfile) Desc.DeviceProfile.DisabledOptionalFeatures.insert("C");
         return Renderer.Initialize(Pool, std::move(Desc));
     };
@@ -316,7 +433,29 @@ bool RunLifecycleTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(Start(false) && Renderer.GetLastError().empty());
     CHECK(Events.Lifetime == "CABDF" && Renderer.GetActiveFeatureCount() == 5);
     CHECK(!Renderer.IsFeatureEnabled("E") && Renderer.IsFeatureEnabled("D") && Renderer.IsFeatureEnabled("C"));
+    CHECK(Renderer.GetFeatureIncompatibility("D").empty());
+    OtherD.Compatible = false;
+    CHECK(Renderer.AttachExternalFeature(&OtherD));
+    CHECK(!Renderer.SetFeatureEnabled("D", false));
+    CHECK(Renderer.IsFeatureEnabled(D) && !Renderer.IsFeatureEnabled(OtherD));
+    CHECK(Renderer.GetFeatureIncompatibility(D).empty());
+    CHECK(Renderer.GetFeatureIncompatibility(OtherD).find("MaxTextureDimension2D") != std::string_view::npos);
+    CHECK(!Renderer.SetFeatureEnabled(OtherD, true));
+    CHECK(Renderer.SetFeatureEnabled(D, false) && Renderer.SetFeatureEnabled(D, true));
+    CHECK(Renderer.DetachExternalFeature(&OtherD) && Renderer.IsFeatureEnabled("D"));
+    G.Compatible = false;
     CHECK(Renderer.AttachExternalFeature(&G) && !Renderer.AttachExternalFeature(&G));
+    CHECK(!Renderer.IsFeatureEnabled("G") && Renderer.GetActiveFeatureCount() == 5);
+    CHECK(Renderer.GetFeatureIncompatibility("G").find("MaxTextureDimension2D") != std::string_view::npos);
+    CHECK(!Renderer.SetFeatureEnabled("G", true) && Events.Lifetime == "CABDF");
+    CHECK(Renderer.GetLastError().find("MaxTextureDimension2D") != std::string_view::npos);
+    G.Compatible = true;
+    CHECK(Renderer.SetFeatureEnabled("G", true) && Renderer.GetFeatureIncompatibility("G").empty());
+    // Explicitly disabled at registration. Recheck when the first enable is requested.
+    E.Compatible = false;
+    CHECK(!Renderer.SetFeatureEnabled("E", true) && Events.Lifetime == "CABDFG");
+    CHECK(Renderer.GetFeatureIncompatibility("E").find("MaxTextureDimension2D") != std::string_view::npos);
+    E.Compatible = true;
     E.Throw = true;
     Caught = false;
     try { (void)Renderer.SetFeatureEnabled("E", true); }
@@ -369,26 +508,10 @@ bool RunLifecycleTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(!Renderer.GetRHI() && !Renderer.GetRDG() && !Renderer.GetFeatureCount());
     CHECK(!RDG->IsInitialized() && Device->IsInitialized() && !Device->GetCounters().ValidationErrors);
 
-    // Reallocate both the ordered list and the lifetime list repeatedly. Every
-    // new feature records first and must be the first to detach until it is gone.
-    struct FReverseProbe final : IRenderFeature
-    {
-        FReverseProbe(int Index, int& Live, bool& Correct) : Id(Index), Count(Live), Ordered(Correct) {}
-        std::string_view GetName() const noexcept override { return "Reverse"; }
-        std::int32_t GetOrder() const noexcept override { return -Id; }
-        bool OnAttach(const FRenderContext&) override { return Count++ == Id; }
-        void OnRecord(const FRenderFrameContext&) override {}
-        void OnDetach(const FRenderContext&) noexcept override { Ordered &= --Count == Id; }
-        int Id;
-        int& Count;
-        bool& Ordered;
-    };
     CHECK(Start(false));
-    for (int I = 0; I < 2048; ++I)
-        CHECK(Renderer.AddFeature<FReverseProbe>(I, Live, Ordered));
-    CHECK(Live == 2048 && Renderer.GetActiveFeatureCount() == 2048);
+    CHECK(MeasureFeatureDispatch(Renderer, Tasks, Counts, PerfEvents));
     Renderer.Shutdown();
-    CHECK(Ordered && !Live);
+    CHECK(Counts.Ordered && !Counts.Live);
     Device->ShutdownDevice();
     return true;
 }
@@ -400,7 +523,16 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(!GetShaderCompiler());
 
     std::vector<std::string> EventLog;
-    TRenderFramework<ERenderProfile::HeadlessCompute> Renderer;
+    FServiceProbe Missing;
+    FPrunedRenderer Renderer;
+    // Type erasure cannot bypass service pruning. Reject this request even
+    // before a device exists, preserving the registration list for reuse.
+    CHECK(!Renderer.AddFeature<FCompiledOut>() && !Renderer.GetFeatureCount());
+    IRenderFeature* Erased = &Missing;
+    CHECK(!Renderer.AttachExternalFeature(Erased) && !Missing.Attached && !Renderer.GetFeatureCount());
+    CHECK(Renderer.GetLastError().find("FullServices") != std::string_view::npos);
+    for (const auto* Service : {"Material", "ShaderCompiler", "WindowSurface"})
+        CHECK(Renderer.GetLastError().find(Service) != std::string_view::npos);
 
     // Register out of order (Order 20 before Order 10) to prove deterministic GetOrder() sorting.
     auto* BlitFeat  = Renderer.AddFeature<FBlitToOutputFeature>(EventLog);

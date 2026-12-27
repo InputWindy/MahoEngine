@@ -81,7 +81,7 @@ struct FLightingProbe final : IRenderFeature
 // boundary. Normalise each pixel by its own unshadowed BRDF.
 void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& Pool, const auto& Measure)
 {
-    Light.Shadows=nullptr;
+    Run.ShadowInput.Prebuilt=nullptr;
     Measure();
     const auto Unshadowed=Run.Pixels;
     constexpr unsigned Edge=Side/2+12, Rows=24;
@@ -94,7 +94,7 @@ void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& P
     Shadow.NearRadius=8;
     Shadow.Filter.RayNear=1.8f;
     Shadow.Filter.Steps=16;
-    Light.Shadows=&Shadow;
+    Run.ShadowInput.Prebuilt=&Shadow;
     // The coarse projection shifts the virtual edge and halves the depth
     // scale. A raw coarse depth of .375 would leak light if compared to the
     // fine receiver depth of .5625 at 1.5 m. Only the blocked side has
@@ -170,7 +170,7 @@ void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& P
     EXPECT(Transition(1.5f,10,0)==0);
     const float Mixed=Transition(1.5f,10,16);
     EXPECT(std::abs(Mixed-Far)<.75f);
-    Light.Shadows=nullptr;
+    Run.ShadowInput.Prebuilt=nullptr;
 
     // A different receiver requesting L0 can put a valid page into L1
     // under pressure. Our pixel requests L1 and must skip that page for L2.
@@ -209,7 +209,7 @@ void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& P
     Pages[Stride+Address]=Valid|1025u;
     Pages[2*Stride+Address]=Valid;
     FVirtualShadows Pressured{Levels,Pages,{},Pool,3,Radius};
-    Light.Shadows=&Pressured;
+    Run.ShadowInput.Prebuilt=&Pressured;
     for (unsigned Rays : {0u,4u})
     {
         Pressured.Filter.Rays=Rays;
@@ -218,7 +218,7 @@ void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& P
         Pages[Stride-1]=1;
         EXPECT(Measure()==0);
     }
-    Light.Shadows=nullptr;
+    Run.ShadowInput.Prebuilt=nullptr;
     Light.Camera=SavedCamera;
 }
 
@@ -232,13 +232,14 @@ void CheckLighting(FRun& Run)
     {
         FRenderer& Owner;
         FLightingProbe& Pass;
-        FView& View;
+        FRun& Host;
         ~FGuard()
         {
-            View = {};
+            Host.View = {};
+            Host.ShadowInput.Reset();
             if (!Owner.DetachExternalFeature(&Pass)) Owner.Shutdown();
         }
-    } Guard{Renderer, Probe, Run.View};
+    } Guard{Renderer, Probe, Run};
     FLighting Light;
     Run.View = {};
     Run.View.Scene = BuildScene(EScene::All);
@@ -315,6 +316,14 @@ void CheckLighting(FRun& Run)
     Light.SkySH[0] = {1,1,1};
     const int Sky = Measure();
     EXPECT(Sky>=71 && Sky<=73);
+    Light.AmbientLift=1;
+    EXPECT(std::abs(Measure()-2*Sky)<=1);
+    for (const float Invalid : {-1.f,1.01f,std::numeric_limits<float>::quiet_NaN()})
+    {
+        Light.AmbientLift=Invalid;
+        RejectLighting();
+    }
+    Light.AmbientLift=0;
     Light.SkySH[0] = {};
     std::vector<FLocalLight> Lights(1);
     Lights.front().Position = {.18f,0,1.5f};
@@ -379,13 +388,96 @@ void CheckLighting(FRun& Run)
     Light.SunRadiance = {.5f,.5f,.5f};
     const int Sun = Measure();
     EXPECT(Sun>4);
-    Light.Shadows = &Shadow;
+    {
+        // Two otherwise identical captures consume different shadow backends
+        // in one graph. The main view remains unshadowed across both orders.
+        struct FShadowCaptures final : IRenderFeature
+        {
+            FLighting Light;
+            std::array<FView,2> Views{};
+            std::array<const Sh::FVSMRequest*,2> Virtual{};
+            std::array<const Sh::FCSMRequest*,2> Cascaded{};
+            std::int32_t GetOrder() const noexcept override { return -1; }
+            std::string_view GetName() const noexcept override { return "Test.ShadowCaptures"; }
+            void OnRecord(const FRenderFrameContext& Ctx) override
+            {
+                auto& Board=*Ctx.Blackboard;
+                const auto* Main=Board.Find<FView>();
+                if (!Main) return Ctx.RequestAbort();
+                Views.fill(*Main);
+                for (auto& View : Views) View.Lighting=&Light;
+                Board.Emplace<FCaptures>(FCaptures{Views});
+                Board.Emplace<Sh::TShadowRequests<Sh::FVSMTraits>>().Captures=Virtual;
+                Board.Emplace<Sh::TShadowRequests<FCSMPolicy>>().Captures=Cascaded;
+            }
+        } Captures;
+        std::array Projections{FVertexObjectData::Identity,FVertexObjectData::Identity};
+        Projections[0][12]=2; // use the lit upper-right tile
+        const Sh::FCSMRequest Lit{{Probe.Cascade,Projections}};
+        const Sh::FVSMRequest Blocked{&Shadow};
+        Captures.Light=Light;
+        Captures.Light.bRequireShadows=true;
+        Captures.Virtual[0]=&Blocked;
+        Captures.Cascaded[1]=&Lit;
+        // Grid() detaches the diagnostic probe before measuring throughput.
+        // Own a fresh readback resource for just these mixed-view graphs.
+        FCountProbe Readback;
+        EXPECT(Renderer.AttachExternalFeature(&Readback));
+        struct FReadGuard
+        {
+            FRenderer& Owner;
+            FCountProbe& Pass;
+            ~FReadGuard() { if (!Owner.DetachExternalFeature(&Pass)) Owner.Shutdown(); }
+        } ReadGuard{Renderer, Readback};
+        EXPECT(Renderer.AttachExternalFeature(&Captures));
+        struct FCaptureGuard
+        {
+            FRenderer& Owner;
+            FShadowCaptures& Producer;
+            ~FCaptureGuard() { if (!Owner.DetachExternalFeature(&Producer)) Owner.Shutdown(); }
+        } CaptureGuard{Renderer,Captures};
+        Light.bRequireShadows=true;
+        RejectLighting(); // capture packets cannot satisfy the main view
+        Light.bRequireShadows=false;
+        EXPECT(Measure()==Sun);
+        const auto First=Readback.ReadCaptures(Device);
+        EXPECT(First[0][1]==0 && First[1][1]>0 && First[1][1]<=0x3c00);
+        Captures.Virtual[0]=nullptr;
+        RejectLighting(); // one required capture has no packet
+        Captures.Virtual[0]=&Blocked;
+        Captures.Virtual[1]=&Blocked;
+        RejectLighting(); // both backends try to publish capture 1
+        Captures.Virtual[0]=nullptr;
+        std::swap(Captures.Cascaded[0],Captures.Cascaded[1]);
+        EXPECT(Measure()==Sun);
+        const auto Second=Readback.ReadCaptures(Device);
+        EXPECT(First[0]==Second[1] && First[1]==Second[0]);
+    }
+    Light.bRequireShadows = true;
+    RejectLighting(); // a required main-view sampling packet is absent
+    Run.ShadowInput.Prebuilt = &Shadow;
+    // Only the sampling-only backend receives a request, with no live map.
+    Run.ShadowInput.Mode = FTestShadowInput::EMode::PrebuiltOnly;
+    EXPECT(Measure()==0);
+    std::ranges::fill(Table,0u);
+    EXPECT(Measure()==Sun);
+    std::ranges::fill(Table,0xc8000000u);
+    Run.ShadowInput.Mode = FTestShadowInput::EMode::Full;
     std::array<FShaderMatrix4,4> Matrices;
     Matrices.fill(FVertexObjectData::Identity);
-    FSunCascades Csm{Probe.Cascade,Matrices};
-    Light.Cascades=&Csm;
-    RejectLighting(); // ambiguous receiver
-    Light.Shadows=nullptr;
+    Sh::FCascades Csm{Probe.Cascade,Matrices};
+    Run.ShadowInput.Cascades=&Csm;
+    RejectLighting(); // two independent writers for the same view
+    Run.ShadowInput.Prebuilt=nullptr;
+    // A valid CSM atlas was published into a different pipeline's output.
+    // Even an optional consumer must reject the mismatch, never read it as
+    // an absent shadow. The same input works on the next matching graph.
+    Light.bRequireShadows=false;
+    Run.ShadowInput.Mode = FTestShadowInput::EMode::MismatchedCSM;
+    RejectLighting();
+    Run.ShadowInput.Mode = FTestShadowInput::EMode::Full;
+    EXPECT(Measure()==0);
+    Light.bRequireShadows=true;
     Csm.WorldToClip={};
     RejectLighting();
     Csm.WorldToClip=Matrices;
@@ -405,9 +497,11 @@ void CheckLighting(FRun& Run)
     EXPECT(Measure()==0);
     Matrices[3][12]=2;
     EXPECT(Measure()==Sun); // no projected coverage
-    Light.Cascades=nullptr;
+    Run.ShadowInput.Cascades=nullptr;
+    Light.bRequireShadows=false;
     CheckSunPenumbra(Run,Light,Probe.Pool,Measure);
-    Light.Shadows=&Shadow;
+    Run.ShadowInput.Prebuilt=&Shadow;
+    Light.bRequireShadows=true;
     Shadow.Filter.SourceAngle=std::numeric_limits<float>::quiet_NaN();
     RejectLighting();
     Shadow.Filter.SourceAngle=-.5f;

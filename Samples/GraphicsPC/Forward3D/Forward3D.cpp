@@ -282,17 +282,18 @@ bool FForwardFeature::UpdateProgram(std::size_t Program, std::string Source)
 FForwardFeature::FForwardFeature(FScene InScene) : Scene(std::move(InScene))
 {
     if (Scene.SurfacePrograms.empty()) Scene.SurfacePrograms.emplace_back(StandardSurface());
-    for (auto& Tex : Scene.Textures) Tex.Desc.DebugName = "PCForward.Bindless";
+    // SetAlbedo can select any registered texture after attachment.
+    auto& R = ConfigRequirements;
+    for (auto& Tex : Scene.Textures)
+    {
+        Tex.Desc.DebugName = "PCForward.Bindless";
+        if (!Tex.Handle.IsValid() || Tex.BindlessIndex > FMaterialTextureRef::KSlotMask) continue;
+        R.MinBindlessTextures = std::max(R.MinBindlessTextures, Tex.BindlessIndex + 1u);
+        R.MinTextureDimension2D = std::max({R.MinTextureDimension2D, Tex.Desc.Width, Tex.Desc.Height});
+    }
 }
 
-bool FForwardFeature::IsCompatible(const FResolvedRenderCaps& Caps) const noexcept
-{
-    return Caps.bBindlessActive && Caps.bReverseZ
-        && Caps.DepthFormat == FPolicy::DepthFormat
-        && Caps.EffectiveSampleCount == FPolicy::SampleCount;
-}
-
-bool FForwardFeature::ValidScene(const FRHICapabilities& Caps) const
+bool FForwardFeature::ValidScene() const
 {
     if (Scene.Objects.empty() || Scene.Objects.size() > UINT32_MAX
         || Scene.Indices.empty() || Scene.Indices.size() > UINT32_MAX || Scene.Indices.size() % 3
@@ -311,8 +312,7 @@ bool FForwardFeature::ValidScene(const FRHICapabilities& Caps) const
             || Surface.Albedo >= Scene.Textures.size() || Surface.Normal >= Scene.Textures.size()
             || Surface.OcclusionRoughnessMetallic >= Scene.Textures.size()) return false;
     for (const auto& Tex : Scene.Textures)
-        if (!Tex.Handle.IsValid() || Tex.BindlessIndex >= Caps.MaxBindlessTextures
-            || Tex.BindlessIndex > FMaterialTextureRef::KSlotMask
+        if (!Tex.Handle.IsValid() || Tex.BindlessIndex > FMaterialTextureRef::KSlotMask
             || !Tex.Desc.HasValidUsage() || !Tex.Desc.Width || !Tex.Desc.Height || !Tex.Desc.MipLevels
             || Tex.Desc.Depth != 1 || Tex.Desc.Format == ERHIFormat::Unknown
             || IsIntegerColorFormat(Tex.Desc.Format) || IsDepthFormat(Tex.Desc.Format)
@@ -325,8 +325,7 @@ bool FForwardFeature::ValidScene(const FRHICapabilities& Caps) const
 bool FForwardFeature::OnAttach(const FRenderContext& Context)
 {
     if (Material || !Context.RHI || !Context.Material || !Context.Caps
-        || !Context.Material->IsGpuReady() || !IsCompatible(*Context.Caps)
-        || !ValidScene(Context.Caps->Raw)) return false;
+        || !Context.Material->IsGpuReady() || !ValidScene()) return false;
     Material = Context.Material;
     bReleased = false;
     try

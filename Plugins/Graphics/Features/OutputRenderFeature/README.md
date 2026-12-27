@@ -6,6 +6,8 @@
 2. 项目按需挂接 [UIRenderFeature](../UIRenderFeature/Public/UIRenderFeature/UIRenderFeature.h)，在显示线性光中叠加屏幕 UI。输入顶点颜色按 `VertexEncoding` 解释。直通 alpha 始终为线性值。
 3. 在同图挂接一个 [FOutputRenderFeature](Public/OutputRenderFeature/OutputRenderFeature.h)。默认顺序 1000，位于后处理 800 和 UI 900 之后。输出发布至 `Main.OutputColor`。纯深度主视图跳过输出，其他相机保留自己的图内结果。采样和写入使用不同的图像，缺输入、尺寸不符、错误格式、重复终端或图间混用句柄都会中止本图。
 
+[装配检查](../../RenderFramework/README.md) 区分窗口与离屏输出。`bPresent = true` 要求项目编入窗口支持、设备有实际表面，且直接绘制交换链路径生效。`GPUDriven` 档位默认关闭该偏好，若选择直接呈现，请在项目 Traits 或 `Desc.DeviceProfile.bPreferDirectSwapchain` 显式开启。离屏宿主无需开启。
+
 ## 纯 UI
 
 工具或独立界面可以只挂两个 Feature。这里假设 `Renderer` 使用支持窗口的策略，且项目在声明 UI 之前向黑板发布 `FUIDrawSnapshot`。

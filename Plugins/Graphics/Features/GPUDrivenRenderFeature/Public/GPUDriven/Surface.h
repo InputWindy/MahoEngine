@@ -1,0 +1,38 @@
+// Copyright (c) 2026 Maho Engine contributors.
+#pragma once
+
+#include <GPUDriven/Backend.h>
+#include <RHI/IRHI.h>
+
+namespace Maho::GPUDriven
+{
+// Materials are immutable for an attachment. The owner retains all external
+// images and registrations until the framework drains and detaches the feature.
+// Each slot must name the supplied texture. External images enter in ShaderRead
+// state. The owner passes their actual descriptions, including dimensions.
+struct FSurfaceImage
+{
+    FRHITextureHandle Texture{};
+    FRHITextureDesc Desc{};
+    std::uint32_t BindlessIndex = KInvalidBindlessIndex;
+};
+
+enum class ESurfaceModel : std::uint8_t { DefaultLit, StylizedToon, SubsurfaceFoliage, Unlit, WaterOptical };
+enum class ESurfaceBlend : std::uint8_t { Opaque, Masked, Translucent };
+
+struct FSurface
+{
+    FAssetGuid Material{};
+    FVec4 Color{1,1,1,1};
+    FSurfaceImage Albedo{};
+    FSurfaceImage NormalMap{}; // RGB tangent-space normal, sampled in linear space.
+    float Roughness = .5f, Metallic = 0;
+    ESurfaceModel Model = ESurfaceModel::DefaultLit;
+    ESurfaceBlend Blend = ESurfaceBlend::Opaque;
+    float AlphaCutoff = .5f; // Masked uses Color.a times the base texture alpha
+    FVec4 UVScaleOffset{1,1,0,0};
+    FShaderFloat3 Emission{};
+    FShaderFloat3 ShadowTint{.25f,.25f,.35f};
+    FSurfaceImage ORM{}, EmissionMap{}; // linear multipliers on AO/roughness/metal and emission
+};
+} // namespace Maho::GPUDriven

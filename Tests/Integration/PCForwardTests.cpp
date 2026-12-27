@@ -125,6 +125,33 @@ struct FTextures
     }
 };
 
+void CheckForwardRequirements(const FResolvedRenderCaps& Caps, const FTextures& Textures)
+{
+    // Synthetic metadata for admission only. The largest dimension and the
+    // highest sparse slot belong to different textures, including unused slots
+    // that SetAlbedo can select later.
+    FScene Scene;
+    Scene.Textures.assign(Textures.Items.begin(), Textures.Items.begin() + 2);
+    Scene.Textures[0].BindlessIndex = 63;
+    Scene.Textures[1].BindlessIndex = 2;
+    Scene.Textures[1].Desc.Width = 513;
+    const FForwardFeature Feature(std::move(Scene));
+    const auto R = Feature.GetRequirements();
+    EXPECT(R.MinBindlessTextures == 64 && R.MinTextureDimension2D == 513);
+    auto Limit = Caps;
+    Limit.Raw.MaxBindlessTextures = 64;
+    Limit.Raw.MaxTextureDimension2D = 513;
+    EXPECT(CheckRenderRequirements(R, Limit));
+    Limit.Raw.MaxBindlessTextures = 63;
+    EXPECT(!CheckRenderRequirements(R, Limit));
+    Limit.Raw.MaxBindlessTextures = 64;
+    Limit.Raw.MaxTextureDimension2D = 512;
+    EXPECT(!CheckRenderRequirements(R, Limit));
+    Limit.Raw.MaxTextureDimension2D = 513;
+    Limit.Raw.ShaderFormat = ERHIShaderFormat::Dxil;
+    EXPECT(!CheckRenderRequirements(R, Limit));
+}
+
 void Cube(FScene& Scene)
 {
     // Four independent vertices per face retain hard normals and UV seams.
@@ -876,6 +903,7 @@ class FForwardTests final : public FEngineBase
         FRHIResourceInspectStats During{};
         Device.GetResourceInspectStats(During);
         EXPECT(During.BindlessOccupiedCount == OriginalDescriptors + TextureCount);
+        CheckForwardRequirements(Renderer.GetResolvedCaps(), Textures);
 
         for (auto Format : {ERHIFormat::R32_UInt, ERHIFormat::R32G32_UInt,
             ERHIFormat::D32_SFloat, ERHIFormat::Unknown})
@@ -919,7 +947,9 @@ class FForwardTests final : public FEngineBase
         EXPECT(Large.Buffer != Mat.GetParameterSnapshot(1).Buffer);
         auto Unsupported = Renderer.GetResolvedCaps();
         Unsupported.bBindlessActive = false;
-        EXPECT(!Feature->IsCompatible(Unsupported));
+        std::string Missing;
+        EXPECT(!CheckRenderRequirements(Feature->GetRequirements(), Unsupported, &Missing));
+        EXPECT(Missing.find("Bindless") != std::string::npos && Missing.find("disabled") != std::string::npos);
         const auto Compile = Clock::now();
         WaitForShaders(*Feature, Mat);
         std::printf("PCForward texture_upload_us=%.3f cold_attach_us=%.3f shader_wait_us=%.3f\n",

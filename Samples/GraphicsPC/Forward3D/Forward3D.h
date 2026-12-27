@@ -85,10 +85,32 @@ struct FScene
     bool bOpaqueBackground = false;
 };
 
+struct FForwardTraits
+{
+    static constexpr std::string_view Name = "PCForward";
+    static constexpr std::int32_t Order = 0;
+    static constexpr bool Required = true;
+    static constexpr FRenderRequirements Requirements = []
+    {
+        FRenderRequirements R{};
+        R.Material = true;
+        R.Bindless = true;
+        R.ReverseZ = true;
+        R.DepthFormat = FPolicy::DepthFormat;
+        R.SampleCount = FPolicy::SampleCount;
+        R.ShaderFormat = ERHIShaderFormat::SpirV;
+        R.MinColorAttachments = 1;
+        R.MinPushConstantBytes = sizeof(FView);
+        R.MinBindlessTextures = 1;
+        R.MinUniformBufferRange = sizeof(FMaterialGlobalConstants);
+        return R;
+    }();
+};
+
 // All calls are serialized with the framework on the driver. The feature owns
 // the material instances, masters and geometry. Each graph publishes sampled
 // HDR scene color and reverse depth. The output feature owns the final target.
-class FForwardFeature final : public IRenderFeature
+class FForwardFeature final : public TRenderFeatureBase<FForwardTraits>
 {
 public:
     static constexpr std::string_view PassName = "PCForward.Opaque";
@@ -104,9 +126,7 @@ public:
     FForwardFeature(const FForwardFeature&) = delete;
     FForwardFeature& operator=(const FForwardFeature&) = delete;
 
-    std::string_view GetName() const noexcept override { return "PCForward"; }
-    bool IsRequired() const noexcept override { return true; }
-    bool IsCompatible(const FResolvedRenderCaps& Caps) const noexcept override;
+    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override { return ConfigRequirements; }
     bool OnAttach(const FRenderContext& Context) override;
     void OnRecord(const FRenderFrameContext& Context) override;
     void OnDetach(const FRenderContext& Context) noexcept override;
@@ -123,10 +143,11 @@ public:
 
 private:
     bool CreateResources(const FRenderContext& Context);
-    bool ValidScene(const FRHICapabilities& Caps) const;
+    bool ValidScene() const;
     void Reset() noexcept;
 
     FScene Scene;
+    FRenderRequirements ConfigRequirements = FForwardTraits::Requirements;
     IMaterialService* Material = nullptr; // protected by the framework's lease while attached
     struct FBatch
     {

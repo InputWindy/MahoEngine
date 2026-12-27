@@ -1,47 +1,16 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #pragma once
 
-#include <GPUDriven/Backend.h>
+#include <GPUDriven/Surface.h>
 #include <GPUDriven/Lighting.h>
 #include <GPUDriven/Visibility.h>
 #include <GPUDriven/VirtualGeometry.h>
 #include <GPUDriven/Hierarchy.h>
-#include <VirtualShadowMap/VirtualShadowMap.h>
 #include <RenderFramework/IRenderFeature.h>
 #include <RenderFramework/RenderResources.h>
 
 namespace Maho::GPUDriven
 {
-// Materials are immutable for an attachment. The owner retains all external
-// images and registrations until the framework drains and detaches the feature.
-// Each slot must name the supplied texture. External images enter in ShaderRead
-// state. The owner passes their actual descriptions, including dimensions.
-struct FSurfaceImage
-{
-    FRHITextureHandle Texture{};
-    FRHITextureDesc Desc{};
-    std::uint32_t BindlessIndex = KInvalidBindlessIndex;
-};
-
-enum class ESurfaceModel : std::uint8_t { DefaultLit, StylizedToon, SubsurfaceFoliage, Unlit, WaterOptical };
-enum class ESurfaceBlend : std::uint8_t { Opaque, Masked, Translucent };
-
-struct FSurface
-{
-    FAssetGuid Material{};
-    FVec4 Color{1,1,1,1};
-    FSurfaceImage Albedo{};
-    FSurfaceImage NormalMap{}; // RGB tangent-space normal, sampled in linear space.
-    float Roughness = .5f, Metallic = 0;
-    ESurfaceModel Model = ESurfaceModel::DefaultLit;
-    ESurfaceBlend Blend = ESurfaceBlend::Opaque;
-    float AlphaCutoff = .5f; // Masked uses Color.a times the base texture alpha
-    FVec4 UVScaleOffset{1,1,0,0};
-    FShaderFloat3 Emission{};
-    FShaderFloat3 ShadowTint{.25f,.25f,.35f};
-    FSurfaceImage ORM{}, EmissionMap{}; // linear multipliers on AO/roughness/metal and emission
-};
-
 struct FHeightTexture
 {
     FAssetGuid Heightmap{};
@@ -62,21 +31,6 @@ struct FDepthTarget
     bool ReverseZ = true, Clear = true;
 };
 
-class IShadowCasters;
-
-// Borrow during declaration. Direction comes from FView::Sun, clipmap origin
-// from Lighting.Camera. The owner observes the submission before reusing the
-// provider, and holds all resources until retirement. Each view has its own atlas.
-struct FLiveShadows
-{
-    VirtualShadow::ILiveShadowMap* Provider = nullptr;
-    const IShadowCasters* Casters = nullptr;
-    VirtualShadow::FClipmapResolution Resolution{};
-    VirtualShadow::FShadowFilter Filter{2.e-7f,4,4,1.f};
-    std::uint64_t Revision = 0;
-    std::span<const VirtualShadow::FBounds> Invalidate;
-};
-
 // Publish on the graph blackboard before drawing. The host policy alone
 // interprets UserFrameData. The driver borrows the view during
 // declaration only. Use relative coordinates and [0,1] clip depth. Color
@@ -94,7 +48,6 @@ struct FView
     const FLighting* Lighting = nullptr;
     const FOcclusion* Occlusion = nullptr;
     const FDepthTarget* DepthOnly = nullptr;
-    const FLiveShadows* LiveShadows = nullptr; // mutually exclusive with prebuilt shadows and CSM
     float LodScale = 1.f; // positive, larger values request finer detail
 };
 
@@ -148,7 +101,6 @@ struct FOutput
     FVisibilityOutput Visibility{}, LateVisibility{};
     FLightingOutput Lighting{};
     FSceneUploadStats Uploads{};
-    VirtualShadow::FLiveResult LiveShadow{}; // borrowed only during graph declaration
 };
 
 struct FCaptureOutputs
@@ -156,18 +108,49 @@ struct FCaptureOutputs
     std::vector<FOutput> Views; // same order as FCaptures
 };
 
+struct FGPUDrivenTraits
+{
+    static constexpr std::string_view Name = "GPUDriven";
+    static constexpr std::int32_t Order = 0;
+    static constexpr bool Required = true;
+    static constexpr FRenderRequirements Requirements = []
+    {
+        FRenderRequirements R{};
+        R.Material = true;
+        R.ShaderCompiler = true;
+        R.Bindless = true;
+        R.MultiDrawIndirect = true;
+        R.DrawIndirectCount = true;
+        R.DrawIndirectFirstInstance = true;
+        R.ReverseZ = true;
+        R.DepthFormat = ERHIFormat::D32_SFloat;
+        R.SampleCount = ERHISampleCount::Count1;
+        R.ShaderFormat = ERHIShaderFormat::SpirV;
+        R.MinIndirectDrawCount = 1;
+        R.MinColorAttachments = 3;
+        // The always-registered visibility resolve layout is larger than the
+        // direct draw (80 bytes) and section culling (88 bytes) layouts.
+        R.MinPushConstantBytes = sizeof(FShaderMatrix4) + 2 * sizeof(FShaderFloat4);
+        R.MinBindlessTextures = 1;
+        R.MinComputeWorkGroupInvocations = 64;
+        R.MinComputeWorkGroupSize = {64, 1, 1};
+        R.MinComputeWorkGroupCount = {1, 1, 1};
+        R.MinUniformBufferRange = sizeof(FMaterialGlobalConstants);
+        R.MinStorageBufferRange = sizeof(FCandidate);
+        return R;
+    }();
+};
+
 // One attachment per material service. Calls are serialized on the render
 // framework driver. The implementing code must outlive the registration.
-class FGPUDrivenRenderFeature final : public IRenderFeature
+class FGPUDrivenRenderFeature final : public TRenderFeatureBase<FGPUDrivenTraits>
 {
 public:
     explicit FGPUDrivenRenderFeature(std::vector<FSurface> Surfaces);
     ~FGPUDrivenRenderFeature() override;
     FGPUDrivenRenderFeature(const FGPUDrivenRenderFeature&) = delete;
     FGPUDrivenRenderFeature& operator=(const FGPUDrivenRenderFeature&) = delete;
-    [[nodiscard]] std::string_view GetName() const noexcept override { return "GPUDriven"; }
-    [[nodiscard]] bool IsRequired() const noexcept override { return true; }
-    [[nodiscard]] bool IsCompatible(const FResolvedRenderCaps& Caps) const noexcept override;
+    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override;
     [[nodiscard]] bool IsReady() const;
     // Driver-only. Valid until the next attach attempt or destruction.
     [[nodiscard]] std::string_view GetAttachError() const noexcept;
@@ -175,9 +158,8 @@ public:
     bool OnAttach(const FRenderContext& Context) override;
     void OnRecord(const FRenderFrameContext& Context) override;
     // On the driver, pass each successful RenderFrame result immediately,
-    // before the next declaration. No wait. Also observes attached shadow
-    // casters (not the VSM page cache). Without confirmation, staging may
-    // repeat since the graph may have failed after admission.
+    // before the next declaration. No wait. Unconfirmed uploads are
+    // repeated since the graph may have failed after admission.
     void Observe(const FRDGExecution& Execution) noexcept;
     void OnDetach(const FRenderContext& Context) noexcept override;
     void OnDeviceFault() noexcept override;

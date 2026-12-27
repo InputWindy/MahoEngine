@@ -72,7 +72,7 @@ static_assert(sizeof(FSnapshot)==80);
 struct FProbe final : IRenderFeature
 {
     std::array<std::unique_ptr<VirtualShadow::ILiveShadowMap>,3> Maps;
-    FRHIBufferDesc Desc{sizeof(FSnapshot),ERHIBufferUsage::TransferDst,ERHIMemoryUsage::GpuToCpu,"Test.LiveShadow"};
+    FRHIBufferDesc Desc{sizeof(FSnapshot)+64,ERHIBufferUsage::TransferDst,ERHIMemoryUsage::GpuToCpu,"Test.LiveShadow"};
     FRHIBufferHandle Readback{};
     bool Declared = false, Capture = true;
     enum class EReject { None, Abort, Admission } Reject = EReject::None;
@@ -121,16 +121,27 @@ struct FProbe final : IRenderFeature
     }
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
-        const auto* Out = Ctx.Blackboard->Find<FOutput>();
-        const auto* View = Ctx.Blackboard->Find<FView>();
-        if (!Out || !View) return Ctx.RequestAbort();
-        const auto Counts = Out->LiveShadow.Counters, Table = Out->LiveShadow.Shadows.GraphPageTable;
-        if (!View->LiveShadows)
+        const auto* Inputs = Ctx.Blackboard->Find<Sh::TShadowRequests<Sh::FVSMTraits>>();
+        const auto* Plain = Ctx.Blackboard->Find<Sh::TShadowRequests<Sh::FUntexturedVSMTraits>>();
+        const auto* Main = Inputs ? Inputs->Main : Plain ? Plain->Main : nullptr;
+        const auto* Out = Ctx.Blackboard->Find<Sh::FVSMFeedback>();
+        if (!Main || !Main->Live)
         {
-            if (Counts.IsValid() || Table.IsValid()) Ctx.RequestAbort();
+            if (Out) Ctx.RequestAbort();
             return;
         }
+        if (!Out) return Ctx.RequestAbort();
+        const auto Counts = Out->Main.Counters, Table = Out->Main.PageTable;
         if (!Counts.IsValid() || !Table.IsValid()) return Ctx.RequestAbort();
+        FRDGBufferHandle CaptureCounts{};
+        if (Inputs && !Inputs->Captures.empty())
+        {
+            if (Inputs->Captures.size()!=1 || Out->Captures.size()!=1) return Ctx.RequestAbort();
+            CaptureCounts=Out->Captures[0].Counters;
+            const auto CaptureTable=Out->Captures[0].PageTable;
+            if (!CaptureCounts.IsValid() || CaptureCounts==Counts
+                || !CaptureTable.IsValid() || CaptureTable==Table) return Ctx.RequestAbort();
+        }
         Declared = true;
         if (Reject==EReject::Abort) return Ctx.RequestAbort();
         if (Reject==EReject::Admission)
@@ -143,12 +154,15 @@ struct FProbe final : IRenderFeature
         if (!Dst.IsValid() || !Ctx.Builder.AddPass("Test.CopyLiveShadow",[=](IRDGPassBuilder& Pass)->FRDGExecuteFn
         {
             if (!Pass.ReadBuffer(Counts,ERHIBufferState::TransferSrc)
+                || (CaptureCounts.IsValid() && !Pass.ReadBuffer(CaptureCounts,ERHIBufferState::TransferSrc))
                 || !Pass.ReadBuffer(Table,ERHIBufferState::TransferSrc)
                 || !Pass.WriteBuffer(Dst,ERHIBufferState::TransferDst)) return {};
             return [=](const FRDGPassContext& C)
             {
                 const auto Target = C.GetRHIBuffer(Dst);
                 C.CommandList.CopyBuffer(C.GetRHIBuffer(Counts),Target,64);
+                if (CaptureCounts.IsValid())
+                    C.CommandList.CopyBuffer(C.GetRHIBuffer(CaptureCounts),Target,64,0,sizeof(FSnapshot));
                 constexpr auto N = VirtualShadow::RootPages;
                 for (unsigned I=0; I<2; ++I)
                 {
@@ -159,6 +173,50 @@ struct FProbe final : IRenderFeature
         },ERDGPassFlags::NeverCull)) Ctx.RequestAbort();
     }
 };
+
+struct FCountedCasters final : Sh::IVirtualCasters
+{
+    Sh::IVirtualCasters& Source;
+    mutable unsigned Imports = 0, Submissions = 0;
+    explicit FCountedCasters(Sh::IVirtualCasters& Value) : Source(Value) {}
+
+    void OnDeviceFault() noexcept override { Source.OnDeviceFault(); }
+    bool Import(FRDGGraphView& G, VirtualShadow::FPageGeometry& Out) const override
+    {
+        ++Imports;
+        return Source.Import(G,Out);
+    }
+    void OnSubmission(const FRDGExecution& Execution) const noexcept override
+    {
+        ++Submissions;
+        Source.Observe(Execution);
+    }
+};
+
+// Register the main and capture requests together before the geometry pass.
+// Each camera owns a page cache but they share the same caster snapshot.
+struct FSharedViews final : IRenderFeature
+{
+    FView Capture;
+    Sh::FLiveVSM Primary, Secondary;
+    Sh::FVSMRequest MainRequest{nullptr,&Primary}, CaptureRequest{nullptr,&Secondary};
+    std::array<const Sh::FVSMRequest*,1> CaptureRequests{&CaptureRequest};
+    std::string_view GetName() const noexcept override { return "Test.SharedCasters"; }
+    std::int32_t GetOrder() const noexcept override { return -1; }
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        auto& Board=*Ctx.Blackboard;
+        const auto* View=Board.Find<FView>();
+        if (!View) return Ctx.RequestAbort();
+        Capture=*View;
+        Board.Emplace<FCaptures>(FCaptures{{&Capture,1}});
+        auto& Requests=Board.Emplace<Sh::TShadowRequests<Sh::FVSMTraits>>();
+        Requests.Main=&MainRequest;
+        Requests.Captures=CaptureRequests;
+    }
+};
+
+#include "GPUDrivenShadowAdapterTests.h"
 } // namespace LiveShadowTest
 
 void TestLiveShadows(FRun& Run)
@@ -176,7 +234,7 @@ void TestLiveShadows(FRun& Run)
     constexpr FPixel Full{255,255,255,255}, Hole{255,255,255,0};
     constexpr std::array Texels{Full,Full,Hole,Hole};
     EXPECT(Image.Texture.IsValid() && Device.UploadTextureBlocking(Image.Texture,std::as_bytes(std::span(Texels))));
-    Image.BindlessIndex = Device.RegisterBindlessTexture(Image.Texture);
+    Image.BindlessIndex = Device.RegisterBindlessTexture(Image.Texture, ERHISamplerType::LinearClamp);
     EXPECT(Image.BindlessIndex != KInvalidBindlessIndex);
     std::vector<FSurface> Surfaces{{Left,{1,1,1,1},Image},{Right,{0,1,0,1}},
         {Override,{1,0,0,1}},{Coarse,{1,1,1,.9f}},{Ground,{1,1,1,1}}};
@@ -194,7 +252,7 @@ void TestLiveShadows(FRun& Run)
     {
         std::string Error;
         const auto Before = Device.GetCounters();
-        auto Geometry = CreateShadowCasters(Device.ResourceAccess(),*Scene,Surfaces,Mask,Error);
+        auto Geometry = CreateVirtualCasters(Device.ResourceAccess(),{*Scene,Surfaces,Mask},Error);
         if (!Geometry) std::fprintf(stderr,"Live shadow casters: %s\n",Error.c_str());
         EXPECT(Geometry && Before.Readbacks == Device.GetCounters().Readbacks
             && Before.BlockingUploads == Device.GetCounters().BlockingUploads);
@@ -207,7 +265,7 @@ void TestLiveShadows(FRun& Run)
     const auto Opaque = Casters(Test::Solid);
     const auto Overflow = Casters(Base | Test::Solid);
     const auto Glass = Casters(Test::Glass);
-    std::unique_ptr<IShadowCasters> Nano, Authored, Scaled;
+    std::unique_ptr<Sh::IVirtualCasters> Nano, Authored, Scaled;
     {
         // Two exact representations of the same masked quad. The transition
         // equals one level-zero shadow texel, independent of camera LOD.
@@ -232,17 +290,22 @@ void TestLiveShadows(FRun& Run)
         std::string Error;
         const auto Build = [&](const FScene& Data)
         {
-            return CreateShadowCasters(Device.ResourceAccess(),Data,Surfaces,Test::Leaf,Error,
+            return CreateVirtualCasters(Device.ResourceAccess(),{Data,Surfaces,Test::Leaf},Error,
                 std::span(Parts).first(1));
         };
+        auto Invisible = Surfaces;
+        Invisible[0].Albedo = {};
+        Invisible[0].Color.W = 0;
+        EXPECT(CreateVirtualCasters(Device.ResourceAccess(),{*Scene,Invisible,Test::Leaf},Error,
+            std::span(Parts).first(1)));
         Nano=Build(*Scene);
         EXPECT(Nano && Error.empty());
         auto Data=*Scene;
         Data.Objects[Leaf->Draw.ObjectIndex].World[10]=2;
         Scaled=Build(Data);
         EXPECT(Scaled && Error.empty());
-        EXPECT(!CreateShadowCasters(Device.ResourceAccess(),Data,Surfaces,Test::Leaf,Error,Parts));
-        EXPECT(!CreateShadowCasters(Device.ResourceAccess(),Data,Surfaces,Test::Solid,Error,Parts));
+        EXPECT(!CreateVirtualCasters(Device.ResourceAccess(),{Data,Surfaces,Test::Leaf},Error,Parts));
+        EXPECT(!CreateVirtualCasters(Device.ResourceAccess(),{Data,Surfaces,Test::Solid},Error,Parts));
         Root.SelfError*=2;
         EXPECT(!Build(Data));
         Root.SelfError/=2;
@@ -258,7 +321,7 @@ void TestLiveShadows(FRun& Run)
         auto& High=Data.Candidates[Id];
         const auto BuildAuthored = [&]()
         {
-            return CreateShadowCasters(Device.ResourceAccess(),Data,Surfaces,Test::Leaf,Error);
+            return CreateVirtualCasters(Device.ResourceAccess(),{Data,Surfaces,Test::Leaf},Error);
         };
         High.HalfSize[3]=.5f;
         EXPECT(!BuildAuthored());
@@ -288,10 +351,15 @@ void TestLiveShadows(FRun& Run)
         std::string Error;
         auto Invalid = Surfaces;
         Invalid[0].Albedo.BindlessIndex = KInvalidBindlessIndex;
-        EXPECT(!CreateShadowCasters(Device.ResourceAccess(),*Scene,Invalid,Test::Leaf,Error) && !Error.empty());
+        EXPECT(CreateCascadeCasters(Device.ResourceAccess(),{*Scene,Invalid,Test::Leaf},Error));
+        auto Extrema = Surfaces;
+        Extrema[0].UVScaleOffset.X = Extrema[0].UVScaleOffset.Z = std::numeric_limits<float>::max();
+        EXPECT(!CreateCascadeCasters(Device.ResourceAccess(),{*Scene,Extrema,Test::Leaf},Error));
+        EXPECT(!CreateVirtualCasters(Device.ResourceAccess(),{*Scene,Extrema,Test::Leaf},Error));
+        EXPECT(!CreateVirtualCasters(Device.ResourceAccess(),{*Scene,Invalid,Test::Leaf},Error) && !Error.empty());
         auto Damaged = *Scene;
         Damaged.Indices[0] = UINT32_MAX;
-        EXPECT(!CreateShadowCasters(Device.ResourceAccess(),Damaged,Surfaces,Test::Leaf,Error) && !Error.empty());
+        EXPECT(!CreateVirtualCasters(Device.ResourceAccess(),{Damaged,Surfaces,Test::Leaf},Error) && !Error.empty());
         FRDGBuilder Draft(*Renderer.GetRDG());
         auto& Graph = Draft.View();
         VirtualShadow::FPageGeometry Packet;
@@ -310,13 +378,14 @@ void TestLiveShadows(FRun& Run)
         ~FGuard()
         {
             Host.View = {};
+            Host.ShadowInput.Reset();
             if (!Host.Assets.Renderer.DetachExternalFeature(&Pass)) Host.Assets.Renderer.Shutdown();
         }
     } Guard{Run,Probe};
 
     {
         // A direct caller can supply a singular inverse without going
-        // through GPUDriven's camera inversion. Reject before recording.
+        // through the VSM backend's camera inversion. Reject before recording.
         auto& Rdg=*Renderer.GetRDG();
         FRDGBuilder Graph(Rdg);
         const FRenderFrameContext Ctx{Graph.View(),Rdg.Pipelines(),nullptr,&Renderer.GetResolvedCaps()};
@@ -351,7 +420,7 @@ void TestLiveShadows(FRun& Run)
     FLighting Light;
     Light.Camera = {0,0,1.5f};
     Light.SunRadiance.fill(.5f);
-    FLiveShadows Shadows;
+    Sh::FLiveVSM Shadows;
     Shadows.Provider = Probe.Maps[0].get();
     Shadows.Casters = Original.get();
     Shadows.Resolution.NearRadius = 16;
@@ -363,17 +432,18 @@ void TestLiveShadows(FRun& Run)
     Run.View.Scene = Scene;
     Run.View.Sun = {0,0,1,1};
     Run.View.Lighting = &Light;
+    Test::CheckSnapshotShadows(Run, Probe, Surfaces);
     const auto Sample = [&](std::uint32_t Mask = Test::Receiver,float ProjectionScale=1.f)
     {
         Probe.Declared = false;
         const auto Before = Device.GetCounters();
         const auto Submitted = Run.Enqueue(Mask,ProjectionScale,0);
         EXPECT(Renderer.WaitForSubmissions() && Submitted.GetStatus()==ERDGSubmitStatus::Accepted);
-        EXPECT(Probe.Declared == bool(Run.View.LiveShadows));
+        EXPECT(Probe.Declared == bool(Run.ShadowInput.Live));
         if (Probe.Declared)
         {
-            EXPECT(Shadows.Provider->Observe(Submitted));
-            EXPECT(!Shadows.Provider->Observe(Submitted));
+            EXPECT(Shadows.Observe(Submitted));
+            EXPECT(!Shadows.Observe(Submitted));
         }
         const auto After = Device.GetCounters();
         EXPECT(After.Readbacks == Before.Readbacks && After.BlockingUploads == Before.BlockingUploads);
@@ -399,7 +469,8 @@ void TestLiveShadows(FRun& Run)
     Sample();
     const auto Bright = Samples();
     EXPECT(std::ranges::all_of(Bright,[](auto V){ return V>4; }));
-    Run.View.LiveShadows = &Shadows;
+    Run.ShadowInput.Live = &Shadows;
+    Light.bRequireShadows = true;
     EXPECT(Sample(0).Counts[1] == 0);
     const auto Cold = Sample();
     const auto Lit = Samples();
@@ -415,7 +486,7 @@ void TestLiveShadows(FRun& Run)
     EXPECT(Hit.Published()==4 && Samples()==Lit);
     for (unsigned I=0; I<4; ++I) EXPECT((Hit.Pages[I]&0xfffffu)==(Cold.Pages[I]&0xfffffu));
     {
-        const auto Check = [&](const IShadowCasters* Source, float Error, unsigned Triangles)
+        const auto Check = [&](const Sh::IVirtualCasters* Source, float Error, unsigned Triangles)
         {
             if (Source!=Shadows.Casters) ++Shadows.Revision;
             Shadows.Casters=Source;
@@ -569,6 +640,25 @@ void TestLiveShadows(FRun& Run)
         EXPECT(Probe.Declared==Declared);
         Probe.Reject = Test::FProbe::EReject::None;
     };
+    // Bindless is active for this pipeline, but this shadow policy cannot
+    // silently select the textured path. Reuse the same map after rejection.
+    Run.ShadowInput.Mode = FTestShadowInput::EMode::Untextured;
+    Shadows.Casters = Original.get();
+    ++Shadows.Revision;
+    Reject(Test::FProbe::EReject::None,false);
+    Shadows.Casters = Opaque.get();
+    ++Shadows.Revision;
+    const auto Plain = Sample();
+    EXPECT(Plain.Published()==4 && Plain.Counts[3]==4 && Plain.Counts[0]==4);
+    EXPECT((Samples()==std::array<unsigned,4>{}));
+    Run.ShadowInput.Mode = FTestShadowInput::EMode::Full;
+    const FVirtualShadows Prebuilt{};
+    Run.ShadowInput.Prebuilt = &Prebuilt;
+    Reject(Test::FProbe::EReject::None,false); // cannot bind live and prebuilt data at once
+    Run.ShadowInput.Prebuilt = nullptr;
+    Shadows.Casters = nullptr;
+    Reject(Test::FProbe::EReject::None,false);
+    Shadows.Casters = Opaque.get();
     Shadows.Filter.DepthBias = -1.f;
     Reject(Test::FProbe::EReject::None,false);
     Shadows.Filter.DepthBias = 1.f/65536.f;
@@ -605,6 +695,55 @@ void TestLiveShadows(FRun& Run)
     EXPECT(Resolved.Counts[1]==4 && Resolved.Counts[0]==4 && Samples()==Lit);
     Run.View.Visibility = nullptr;
 
+    {
+        Test::FCountedCasters Shared(*Original);
+        Test::FSharedViews Pair;
+        Pair.Primary=Shadows;
+        Pair.Primary.Casters=&Shared;
+        Pair.Primary.Revision=0;
+        Pair.Secondary=Pair.Primary;
+        EXPECT(Renderer.AttachExternalFeature(&Pair));
+        struct FPairGuard
+        {
+            FRenderer& Owner;
+            Test::FSharedViews& Producer;
+            FTestShadowInput& Inputs;
+            Sh::FLiveVSM* Saved;
+            ~FPairGuard()
+            {
+                Inputs.Live=Saved;
+                if (!Owner.DetachExternalFeature(&Producer)) Owner.Shutdown();
+            }
+        } PairGuard{Renderer,Pair,Run.ShadowInput,std::exchange(Run.ShadowInput.Live,nullptr)};
+        // Sharing the page writer is invalid. The aborted graph must not
+        // poison either the next caster import or the main cache reservation.
+        Reject(Test::FProbe::EReject::None,false);
+        EXPECT(Shared.Submissions==0);
+        Pair.Secondary.Provider=Probe.Maps[1].get();
+        for (unsigned I=0; I<2; ++I)
+        {
+            const auto Before=Shared.Imports;
+            Probe.Declared=false;
+            const auto Graph=Run.Enqueue(Test::Receiver,1,0);
+            EXPECT(Probe.Declared && Shared.Imports==Before+1);
+            EXPECT(Renderer.WaitForSubmissions() && Graph.GetStatus()==ERDGSubmitStatus::Accepted);
+            auto& First=I ? Pair.Secondary : Pair.Primary;
+            auto& Second=I ? Pair.Primary : Pair.Secondary;
+            EXPECT(First.Observe(Graph));
+            EXPECT(Second.Observe(Graph));
+            EXPECT(Shared.Submissions==I+1);
+            Run.Read(Graph.Slot);
+            Test::FSnapshot Main;
+            std::array<std::uint32_t,16> Capture{};
+            EXPECT(Device.ReadbackBuffer(Probe.Readback,std::as_writable_bytes(std::span(&Main,1))));
+            EXPECT(Device.ReadbackBuffer(Probe.Readback,std::as_writable_bytes(std::span(Capture)),sizeof(Main)));
+            // The same four requests fit the main 2x2 pool, while the
+            // independent one-page capture must report three misses.
+            EXPECT(Main.Counts[1]==4 && !Main.Counts[4] && Main.Published()==4 && Samples()==Lit);
+            EXPECT(Capture[1]==4 && Capture[4]==3 && Capture[3]==1);
+        }
+    }
+
     // Drive multiple in-flight graphs without counter copies, host reads
     // or waits between submissions. Verify the retired image only once.
     Shadows.Revision = 0;
@@ -613,10 +752,10 @@ void TestLiveShadows(FRun& Run)
     const auto Submit = [&]
     {
         const auto G = Run.Enqueue(Test::Receiver,1,0);
-        (void)Shadows.Provider->Observe(G);
+        (void)Shadows.Observe(G);
         return G;
     };
-    constexpr unsigned Warmup=72, Frames=32;
+    constexpr unsigned Warmup=72, Frames=96;
     for (unsigned I=0; I<Warmup; ++I) Submit();
     EXPECT(Renderer.WaitForSubmissions());
     FRHIResourceInspectStats Before{},After{};
@@ -624,14 +763,55 @@ void TestLiveShadows(FRun& Run)
     const auto Initial = Renderer.GetRDG()->GetTransientStats();
     const auto Counters = Device.GetCounters();
     std::array<FRDGExecution,Frames> Graphs;
+    std::array<std::uint32_t,Frames> PendingIntervals{};
+    std::array<double,Frames> VsmUs{}, RasterUs{};
+    unsigned SampleCount=0;
     const auto Start = std::chrono::steady_clock::now();
-    for (auto& G : Graphs) G = Submit();
+    for (unsigned Frame=0; Frame<Frames; ++Frame)
+    {
+        Graphs[Frame] = Submit();
+        PendingIntervals[Frame]=Renderer.GetLastCompileStats().TimedPassCount;
+        // Timestamps arrive asynchronously. Count only complete snapshots
+        // from this measured batch, once per source graph. Several distinct
+        // reset passes share a name and contribute separately to the sum.
+        const auto& Timings=Renderer.GetLastGpuTimings();
+        if (Timings.empty() || !Timings.front().GraphId) continue;
+        const auto Id=Timings.front().GraphId;
+        const auto It=std::ranges::find(Graphs,Id,&FRDGExecution::GraphId);
+        if (It==Graphs.end()) continue;
+        const auto Index=static_cast<std::size_t>(It-Graphs.begin());
+        if (Timings.size()!=PendingIntervals[Index]) continue;
+        bool Marked=false, Rasterized=false;
+        double Total=0, Raster=0;
+        for (const auto& T : Timings)
+        {
+            if (T.GraphId!=Id || !T.PassName.starts_with("VSM.")) continue;
+            Total+=T.DurationMs;
+            if (T.PassName=="VSM.MarkDepth") Marked=true;
+            if (T.PassName=="VSM.PhysicalPageRaster") { Rasterized=true; Raster+=T.DurationMs; }
+        }
+        if (!Marked || !Rasterized) continue;
+        PendingIntervals[Index]=0;
+        VsmUs[SampleCount]=Total*1000;
+        RasterUs[SampleCount]=Raster*1000;
+        ++SampleCount;
+    }
     EXPECT(Renderer.WaitForSubmissions());
     const auto Us = std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-Start).count()/Frames;
     Device.GetResourceInspectStats(After);
     Run.CheckSteady("live-vsm",Before,After,Initial,Renderer.GetRDG()->GetTransientStats(),Counters,Graphs);
     Run.Read(Graphs.back().Slot);
     EXPECT(Samples()==Lit && !Device.GetCounters().ValidationErrors && !Device.GetCounters().ValidationWarnings);
-    std::printf("GPUDriven live VSM requested=%u hits=%u partial_redraw=%u misses=%u graphs=%u cpu_submit_avg_us=%.2f\n",
-                Cold.Counts[1],Hit.Counts[2],Patch.Counts[3],Small.Counts[4],Frames,Us);
+    std::printf("GPUDriven live VSM requested=%u hits=%u partial_redraw=%u misses=%u graphs=%u cpu_submit_avg_us=%.2f "
+                "gpu_samples=%u ",Cold.Counts[1],Hit.Counts[2],Patch.Counts[3],Small.Counts[4],Frames,Us,SampleCount);
+    if (!SampleCount)
+        std::printf("gpu_vsm_sum_p50_us=n/a gpu_vsm_sum_p95_us=n/a gpu_raster_p50_us=n/a gpu_raster_p95_us=n/a\n");
+    else
+    {
+        std::ranges::sort(std::span(VsmUs).first(SampleCount));
+        std::ranges::sort(std::span(RasterUs).first(SampleCount));
+        const auto P50=SampleCount/2, P95=SampleCount*95/100;
+        std::printf("gpu_vsm_sum_p50_us=%.2f gpu_vsm_sum_p95_us=%.2f gpu_raster_p50_us=%.2f gpu_raster_p95_us=%.2f\n",
+                    VsmUs[P50],VsmUs[P95],RasterUs[P50],RasterUs[P95]);
+    }
 }

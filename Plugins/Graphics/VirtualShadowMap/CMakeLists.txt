@@ -2,7 +2,7 @@
 add_library(MahoVirtualShadowMapTypes INTERFACE)
 add_library(Maho::VirtualShadowMapTypes ALIAS MahoVirtualShadowMapTypes)
 target_include_directories(MahoVirtualShadowMapTypes INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
-target_link_libraries(MahoVirtualShadowMapTypes INTERFACE Maho::RDG)
+target_link_libraries(MahoVirtualShadowMapTypes INTERFACE Maho::RDG Maho::ShadowImage)
 
 add_library(MahoVirtualShadowMapInterface INTERFACE)
 add_library(Maho::VirtualShadowMapInterface ALIAS MahoVirtualShadowMapInterface)

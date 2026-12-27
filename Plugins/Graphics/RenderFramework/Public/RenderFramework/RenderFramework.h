@@ -95,6 +95,16 @@ public:
     TRenderFramework(const TRenderFramework&) = delete;
     TRenderFramework& operator=(const TRenderFramework&) = delete;
 
+    /// Compile-time service pruning only. Device and per-instance requirements
+    /// are checked during preflight even for types that pass this query.
+    template<class TFeature>
+        requires std::derived_from<TFeature, IRenderFeature> && requires { typename TFeature::FFeatureTraits; }
+    [[nodiscard]] static constexpr bool SupportsFeature() noexcept
+    {
+        using T = typename TFeature::FFeatureTraits;
+        return T::Requirements.template FitsBuild<FTraits>();
+    }
+
     /// @brief Registers an owned `IRenderFeature` constructed in-place.
     ///        Can be called before `Initialize()` (attached during `Initialize()`) or after `Initialize()`
     ///        (checked for compatibility & attached immediately; returns `nullptr` if required & incompatible
@@ -103,13 +113,25 @@ public:
         requires std::derived_from<TFeature, IRenderFeature>
     TFeature* AddFeature(TArgs&&... Args)
     {
-        auto Owned = std::make_unique<TFeature>(std::forward<TArgs>(Args)...);
-        TFeature* Raw = Owned.get();
-        if (!AttachFeatureInternal(Raw, std::move(Owned)))
+        constexpr bool Pruned = []
         {
+            if constexpr (requires { typename TFeature::FFeatureTraits; })
+                return TFeature::FFeatureTraits::Required && !SupportsFeature<TFeature>();
+            else
+                return false;
+        }();
+        if constexpr (Pruned)
+        {
+            using T = typename TFeature::FFeatureTraits;
+            ReportPruned(T::Name, T::Requirements);
             return nullptr;
         }
-        return Raw;
+        else
+        {
+            auto Owned = std::make_unique<TFeature>(std::forward<TArgs>(Args)...);
+            TFeature* Raw = Owned.get();
+            return AttachFeatureInternal(Raw, std::move(Owned)) ? Raw : nullptr;
+        }
     }
 
     /// @brief Attaches a non-owning external `IRenderFeature*`. Caller retains ownership and must keep
@@ -160,6 +182,22 @@ public:
         return Count;
     }
 
+    /// Name lookups require a unique registration. Use the instance overloads
+    /// when several views install the same feature type. Diagnostics are only
+    /// valid until the next framework mutation. Disabled by choice has no error.
+    [[nodiscard]] std::string_view GetFeatureIncompatibility(std::string_view Name) const noexcept
+    {
+        const auto* Feature = FindUniqueFeature(Name);
+        return Feature ? GetFeatureIncompatibility(*Feature) : std::string_view{};
+    }
+
+    [[nodiscard]] std::string_view GetFeatureIncompatibility(const IRenderFeature& Feature) const noexcept
+    {
+        for (const auto& Entry : Features)
+            if (Entry.Feature == &Feature && Entry.Incompatibility) return *Entry.Incompatibility;
+        return {};
+    }
+
     /// @brief Runtime OCF-style toggle for an optional `IRenderFeature` by name.
     ///        Required features (`IsRequired() == true`) cannot be disabled.
     ///        Disabling an attached optional feature suppresses `OnRecord()` with zero pass cost;
@@ -167,10 +205,20 @@ public:
     ///        `DeviceProfile.DisabledOptionalFeatures` and is hardware-compatible).
     bool SetFeatureEnabled(std::string_view FeatureName, bool bEnabled)
     {
+        const auto* Feature = FindUniqueFeature(FeatureName);
+        if (Feature) return SetFeatureEnabled(*Feature, bEnabled);
+        LastError = "Expected one registered IRenderFeature named ";
+        LastError += FeatureName;
+        return false;
+    }
+
+    bool SetFeatureEnabled(const IRenderFeature& Feature, bool bEnabled)
+    {
         if (bInitialized && HasDeviceFailure()) return false;
         for (FFeatureEntry& Entry : Features)
         {
-            if (Entry.Feature == nullptr || Entry.Feature->GetName() != FeatureName) { continue; }
+            if (Entry.Feature != &Feature) continue;
+            const auto FeatureName = Feature.GetName();
             if (!bEnabled && Entry.Feature->IsRequired())
             {
                 LastError = "Cannot disable required IRenderFeature: ";
@@ -180,19 +228,12 @@ public:
             if (!bInitialized) Entry.bRequestedEnabled = bEnabled;
             if (Entry.bEnabled == bEnabled) { return true; }
 
-            if (bInitialized && bEnabled && !Entry.bAttached)
+            if (bInitialized && bEnabled)
             {
-                if (!Entry.Feature->IsCompatible(ResolvedCaps))
+                LastError.clear();
+                if (!CheckFeature(Entry, true)) return false;
+                if (!Entry.bAttached && !Attach(Entry, BuildContext()))
                 {
-                    Entry.bCompatible = false;
-                    Entry.bEnabled    = false;
-                    return false;
-                }
-                Entry.bCompatible = true;
-                const FRenderContext Ctx = BuildContext();
-                if (!Attach(Entry, Ctx))
-                {
-                    Entry.bEnabled = false;
                     LastError = "IRenderFeature::OnAttach failed during lazy enable: ";
                     LastError += FeatureName;
                     return false;
@@ -206,13 +247,14 @@ public:
 
     [[nodiscard]] bool IsFeatureEnabled(std::string_view FeatureName) const noexcept
     {
-        for (const FFeatureEntry& Entry : Features)
-        {
-            if (Entry.Feature != nullptr && Entry.Feature->GetName() == FeatureName)
-            {
-                return Entry.bEnabled && Entry.bCompatible;
-            }
-        }
+        const auto* Feature = FindUniqueFeature(FeatureName);
+        return Feature && IsFeatureEnabled(*Feature);
+    }
+
+    [[nodiscard]] bool IsFeatureEnabled(const IRenderFeature& Feature) const noexcept
+    {
+        for (const auto& Entry : Features)
+            if (Entry.Feature == &Feature) return Entry.bEnabled;
         return false;
     }
 
@@ -232,7 +274,7 @@ public:
         for (auto& Entry : Features)
         {
             Entry.bEnabled = Entry.bRequestedEnabled;
-            Entry.bCompatible = true;
+            Entry.Incompatibility.reset();
         }
         LastCompileStats = {};
         LastGpuTimings.clear();
@@ -369,6 +411,18 @@ private:
             return false;
         }
 
+        // Preflight the complete set before RDG, material initialization or
+        // any feature callback. No earlier feature sees a partial assembly.
+        SortFeatures();
+        for (auto& Entry : Features)
+        {
+            if (!CheckFeature(Entry, false))
+            {
+                RollbackInitialize();
+                return false;
+            }
+        }
+
         // Determine initial active extent.
         if constexpr (FTraits::bUseWindowSurface)
         {
@@ -418,38 +472,11 @@ private:
             bOwnsMaterialLifetime = true;
         }
 
-        // 6. Filter compatibility, apply OCF DeviceProfile optional-feature toggles, and attach in GetOrder() order.
-        SortFeatures();
+        // 6. Attach the preflighted features in declaration order.
         const FRenderContext Ctx = BuildContext();
-        for (FFeatureEntry& Entry : Features)
+        for (auto& Entry : Features)
         {
-            if (Entry.Feature == nullptr) { continue; }
-            if (!Entry.Feature->IsCompatible(ResolvedCaps))
-            {
-                if (Entry.Feature->IsRequired())
-                {
-                    LastError = "Required IRenderFeature incompatible with resolved GPU capabilities: ";
-                    LastError += Entry.Feature->GetName();
-                    RollbackInitialize();
-                    return false;
-                }
-                Entry.bCompatible = false;
-                Entry.bEnabled    = false;
-                Entry.bAttached   = false;
-                continue;
-            }
-            Entry.bCompatible = true;
-            if (!Entry.Feature->IsRequired() && ActiveDeviceProfile.IsFeatureDisabledByProfile(Entry.Feature->GetName()))
-            {
-                Entry.bEnabled  = false;
-                Entry.bAttached = false;
-                continue;
-            }
-            if (!Entry.bEnabled)
-            {
-                Entry.bAttached = false;
-                continue;
-            }
+            if (!Entry.bEnabled) continue;
             if (!Attach(Entry, Ctx))
             {
                 LastError = "IRenderFeature::OnAttach failed: ";
@@ -756,11 +783,23 @@ private:
         IRenderFeature*                 Feature         = nullptr;
         std::unique_ptr<IRenderFeature> Owned;
         std::uint64_t                   RegistrationSeq = 0;
-        bool                            bCompatible     = true;
+        std::unique_ptr<std::string>    Incompatibility; // only allocated on failure
         bool                            bEnabled        = true;
         bool                            bAttached       = false;
         bool                            bRequestedEnabled = true;
     };
+
+    [[nodiscard]] const IRenderFeature* FindUniqueFeature(std::string_view Name) const noexcept
+    {
+        const IRenderFeature* Match = nullptr;
+        for (const auto& Entry : Features)
+        {
+            if (Entry.Feature->GetName() != Name) continue;
+            if (Match) return nullptr;
+            Match = Entry.Feature;
+        }
+        return Match;
+    }
 
     bool Attach(FFeatureEntry& Entry, const FRenderContext& Ctx)
     {
@@ -772,51 +811,67 @@ private:
         return true;
     }
 
+    void ReportPruned(std::string_view Name, const FRenderRequirements& R)
+    {
+        LastError = "Required IRenderFeature ";
+        LastError += Name;
+        LastError += " needs compiled-out services";
+        if (R.Material && !FTraits::bUseMaterial) LastError += " Material";
+        if (R.ShaderCompiler && !FTraits::bUseShaderCompiler) LastError += " ShaderCompiler";
+        if ((R.WindowSurface || R.DirectSwapchain) && !FTraits::bUseWindowSurface) LastError += " WindowSurface";
+    }
+
+    // Optional incompatibility is tolerated only during registration. A user
+    // explicitly requesting activation must receive the actual failure.
+    bool CheckFeature(FFeatureEntry& Entry, bool ExplicitEnable)
+    {
+        const auto& Feature = *Entry.Feature;
+        std::string Missing;
+        if (!CheckRenderRequirements(Feature.GetRequirements(), ResolvedCaps, &Missing))
+        {
+            Entry.Incompatibility = std::make_unique<std::string>(std::move(Missing));
+            Entry.bEnabled = false;
+            if (!ExplicitEnable && !Feature.IsRequired()) return true;
+            LastError = "Incompatible IRenderFeature ";
+            LastError += Feature.GetName();
+            LastError += " (tier ";
+            LastError += ResolvedCaps.ActiveTierName;
+            LastError += ") - ";
+            LastError += *Entry.Incompatibility;
+            return false;
+        }
+        Entry.Incompatibility.reset();
+        if (!ExplicitEnable && !Feature.IsRequired() && ActiveDeviceProfile.IsFeatureDisabledByProfile(Feature.GetName()))
+            Entry.bEnabled = false;
+        return true;
+    }
+
     bool AttachFeatureInternal(IRenderFeature* Raw, std::unique_ptr<IRenderFeature> Owned)
     {
         if (bInitialized && HasDeviceFailure()) return false;
-        if (Features.size() == Features.capacity()) Features.reserve(2 * Features.size() + 1);
+        LastError.clear();
         FFeatureEntry Entry{};
-        Entry.Feature         = Raw;
-        Entry.Owned           = std::move(Owned);
-        Entry.RegistrationSeq = NextFeatureSeq++;
-        Entry.bCompatible     = true;
-        Entry.bEnabled        = true;
-        Entry.bAttached       = false;
-
-        if (bInitialized)
+        Entry.Feature = Raw;
+        Entry.Owned = std::move(Owned);
+        if (!bInitialized && Raw->IsRequired())
         {
-            if (!Entry.Feature->IsCompatible(ResolvedCaps))
+            const auto Requirements = Raw->GetRequirements();
+            if (!Requirements.template FitsBuild<FTraits>())
             {
-                Entry.bCompatible = false;
-                Entry.bEnabled    = false;
-                if (Entry.Feature->IsRequired())
-                {
-                    LastError = "Required IRenderFeature incompatible with resolved GPU capabilities: ";
-                    LastError += Entry.Feature->GetName();
-                    return false;
-                }
-                InsertSorted(std::move(Entry));
-                return true;
-            }
-
-            if (!Entry.Feature->IsRequired() && ActiveDeviceProfile.IsFeatureDisabledByProfile(Entry.Feature->GetName()))
-            {
-                Entry.bEnabled  = false;
-                Entry.bAttached = false;
-                InsertSorted(std::move(Entry));
-                return true;
-            }
-
-            const FRenderContext Ctx = BuildContext();
-            if (!Attach(Entry, Ctx))
-            {
-                LastError = "IRenderFeature::OnAttach failed: ";
-                LastError += Entry.Feature->GetName();
+                ReportPruned(Raw->GetName(), Requirements);
                 return false;
             }
         }
-
+        if (bInitialized && !CheckFeature(Entry, false)) return false;
+        // Reserve before OnAttach. All subsequent moves are nonthrowing.
+        if (Features.size() == Features.capacity()) Features.reserve(2 * Features.size() + 1);
+        if (bInitialized && Entry.bEnabled && !Attach(Entry, BuildContext()))
+        {
+            LastError = "IRenderFeature::OnAttach failed: ";
+            LastError += Raw->GetName();
+            return false;
+        }
+        Entry.RegistrationSeq = NextFeatureSeq++;
         if (bInitialized) InsertSorted(std::move(Entry));
         else Features.push_back(std::move(Entry));
         return true;

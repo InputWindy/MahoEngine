@@ -10,6 +10,7 @@ struct FShadowProbe final : IRenderFeature
     VirtualShadow::FStats Stats;
     VirtualShadow::FPage First{};
     FVirtualShadows Shadows;
+    Sh::FVSMRequest Sampling;
     FLighting Light;
     std::uint32_t Rays = 0;
     unsigned ProjectionCount = 0;
@@ -43,7 +44,9 @@ struct FShadowProbe final : IRenderFeature
         Shadows.Filter.Rays = Rays;
         Shadows.Filter.RayNear = .01f;
         Shadows.Filter.LocalSourceRadius = .01f;
-        Light.Shadows = &Shadows;
+        Sampling.Prebuilt = &Shadows;
+        Ctx.Blackboard->Emplace<Sh::TShadowRequests<Sh::FVSMTraits>>().Main = &Sampling;
+        Light.bRequireShadows = true;
         View->Lighting = &Light;
     }
     void OnDetach(const FRenderContext&) noexcept override { Provider->Shutdown(); Provider.reset(); }

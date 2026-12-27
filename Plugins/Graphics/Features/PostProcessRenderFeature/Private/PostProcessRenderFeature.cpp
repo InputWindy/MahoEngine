@@ -38,7 +38,7 @@ struct TRaster
     {
         Shader = Ctx.ShaderCompiler->Compile<S>(Error);
         if (!Shader) return false;
-        if (Shader.GetProgram().Format == Ctx.RHI->GetCapabilities().ShaderFormat) return true;
+        if (Shader.GetProgram().Format == Ctx.Caps->Raw.ShaderFormat) return true;
         Error = "PostProcess shader format does not match the device";
         return false;
     }
@@ -108,7 +108,7 @@ FPostProcessRenderFeature::~FPostProcessRenderFeature() = default;
 bool FPostProcessRenderFeature::OnAttach(const FRenderContext& Ctx)
 {
     Error.clear();
-    if (Programs || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.ShaderCompiler || !IsValid(Config))
+    if (Programs || !Ctx.Caps || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.ShaderCompiler || !IsValid(Config))
     {
         Error = "PostProcess requires a single attachment, shader compiler and valid exposure and bloom settings";
         return false;

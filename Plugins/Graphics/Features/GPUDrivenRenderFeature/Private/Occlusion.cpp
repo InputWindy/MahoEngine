@@ -1,6 +1,7 @@
 // Adapted from Maho2 GPUDriven (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 #include "Occlusion.h"
+#include "DispatchLimits.h"
 
 #include <algorithm>
 #include <bit>
@@ -94,6 +95,10 @@ bool FOcclusionPasses::Record(const FRenderFrameContext& Context,
         || Target->MipLevels != Expected.MipLevels || Target->Format != Expected.Format
         || !HasFlag(Target->Usage, ERHITextureUsage::Sampled)) return false;
 
+    // All following mips are smaller and use the same group shape.
+    static_assert(FDepthMin::GroupSize.X == FReduce::GroupSize.X && FDepthMin::GroupSize.Y == FReduce::GroupSize.Y
+        && FDepthMin::GroupSize.Z == FReduce::GroupSize.Z);
+    if (!Context.Caps || !FitsDispatch2D<FDepthMin>(*Context.Caps, {Target->Width, Target->Height})) return false;
     const auto Seed = Context.Pipelines.GetOrCreateComputePipeline(Base);
     if (!Graph.AddPass("GPUDriven.HZB.Seed", Seed, FDepthMin::FParameters{Depth, {Pyramid, 0}},
         Dispatch2D({Target->Width, Target->Height}), ERDGPassFlags::NeverCull)) return false;

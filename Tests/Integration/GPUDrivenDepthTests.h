@@ -30,7 +30,7 @@ struct FDepthViews final : IRenderFeature
     std::array<FDepthTarget,4> Targets{};
     std::array<FView,4> Views{};
     FLighting Lighting;
-    FSunCascades Cascades;
+    Sh::FCSMRequest Request;
     std::array<FShaderMatrix4,4> Projections{};
     std::string_view GetName() const noexcept override { return "Test.DepthViews"; }
     std::int32_t GetOrder() const noexcept override { return -1; }
@@ -65,12 +65,15 @@ struct FDepthViews final : IRenderFeature
         if (Mode==ECase::Overflow) Targets[3].Width=UINT32_MAX;
         if (Mode==ECase::MissingHeight) Targets[3].Height=0;
         if (Mode==ECase::WithLighting) Views[3].Lighting=&Lighting;
+        auto& Cascades=Request.Cascades;
         Cascades.Atlas.GraphTexture=Texture;
         Cascades.WorldToClip=Projections;
         Cascades.NormalOffset=Cascades.OffsetPerLevel=0;
         Lighting.Camera={.18f,0,1.5f};
         Lighting.SunRadiance.fill(.5f);
-        Lighting.Cascades=Whole ? nullptr : &Cascades;
+        Lighting.bRequireShadows=!Whole;
+        if (!Whole)
+            Ctx.Blackboard->Emplace<Sh::TShadowRequests<FCSMPolicy>>().Main=&Request;
         if (Mode==ECase::Reclear) Targets[2].Clear=true;
         if (Mode==ECase::MixedZ) Targets[1].ReverseZ=true;
         if (Mode==ECase::MainReclear) Main->DepthOnly=&Targets[0];

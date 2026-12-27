@@ -7,7 +7,7 @@
 ///     Zero hard-coded `ERenderStage` enum, zero built-in shaders, zero scene data models.
 ///   - Each feature encapsulates one coherent rendering capability (e.g. Shadows, BasePass, 2D Sprites,
 ///     PostProcess, UI Overlay, Compute Bake):
-///       * `IsCompatible(Caps)` filters optional features cleanly against resolved GPU capabilities.
+///       * `GetRequirements()` declares minimum capabilities for centralized validation before attachment.
 ///       * `OnAttach(Context)` registers persistent RDG render targets and
 ///         `IMaterial*` templates while services are guaranteed live.
 ///       * `OnResize(Context, NewExtent)` rebuilds resolution-dependent persistent render targets.
@@ -84,17 +84,13 @@ public:
     ///        computed automatically by `FRDGBuilder`.
     [[nodiscard]] virtual std::int32_t GetOrder() const noexcept { return 0; }
 
-    /// @brief Runtime hardware compatibility check against `FResolvedRenderCaps`.
-    ///        If `false` and `IsRequired() == false`, the feature is cleanly skipped (never attached or recorded).
-    ///        If `false` and `IsRequired() == true`, `Initialize()` / attachment fails fast with rollback.
-    [[nodiscard]] virtual bool IsCompatible(const FResolvedRenderCaps& Caps) const noexcept
-    {
-        (void)Caps;
-        return true;
-    }
+    /// Extra requirements beyond the framework's core RHI/RDG contract.
+    /// Queried on the driver during registration, preflight and explicit enable.
+    /// Keep them stable while attached. This must not inspect or modify the device.
+    [[nodiscard]] virtual FRenderRequirements GetRequirements() const noexcept { return {}; }
 
-    /// @brief Whether hardware incompatibility (`IsCompatible() == false`) should fail initialization
-    ///        rather than silently skipping this optional feature.
+    /// Required features reject the entire combination. Optional ones remain
+    /// disabled and expose the reason via GetFeatureIncompatibility.
     [[nodiscard]] virtual bool IsRequired() const noexcept { return false; }
 
     /// @brief Called once when attached to an initialized framework (register RDG targets and Material templates).
@@ -126,6 +122,19 @@ public:
     {
         (void)Context;
     }
+};
+
+// Production features declare their minimum contract once. A configuration
+// selected in the constructor may add requirements via GetRequirements().
+template<class TTraits>
+class TRenderFeatureBase : public IRenderFeature
+{
+public:
+    using FFeatureTraits = TTraits;
+    [[nodiscard]] std::string_view GetName() const noexcept override { return TTraits::Name; }
+    [[nodiscard]] std::int32_t GetOrder() const noexcept override { return TTraits::Order; }
+    [[nodiscard]] bool IsRequired() const noexcept override { return TTraits::Required; }
+    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override { return TTraits::Requirements; }
 };
 
 } // namespace Maho

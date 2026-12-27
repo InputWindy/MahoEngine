@@ -1,14 +1,14 @@
 // Adapted from Maho2 GPUDriven 73e19235e358, copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
-#include "Lighting.h"
+#include "DispatchLimits.h"
 #include "LightingShaders.h"
 #include <GPUDriven/GPUDrivenRenderFeature.h>
+#include <GPUDriven/SceneFeatures.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -42,6 +42,7 @@ struct FGpuLight
     FWords Meta{};
 };
 
+static_assert(sizeof(FGpuView) == TDeferredLightingTraits<Shadow::TShadowPipeline<>>::Requirements.MinUniformBufferRange);
 static_assert(sizeof(FGpuView) == LightingRows * 16 && sizeof(FGpuLight) == 64);
 static_assert(sizeof(FSurfaceCard) == 112 && sizeof(FSurfaceCardSet) == 80);
 
@@ -66,20 +67,11 @@ FShaderFloat4 Extend(const FShaderFloat3& V, float W)
 }
 FShaderFloat3 Pack(FVec3 V) { return {V.X,V.Y,V.Z}; }
 
-struct FResources
-{
-    FSurfaceParameters Surface;
-    FLocalInputs LocalInputs;
-    VirtualShadow::FSamplingInputs ShadowInputs;
-    FCascadeInputs CascadeInputs;
-    FCardInputs CardInputs;
-    FSkyInputs SkyInputs;
-};
-
-bool BuildView(const FRenderFrameContext& Ctx, const FView& View, FGpuView& Data, std::vector<FGpuLight>& Lights)
+bool BuildView(const FRenderFrameContext& Ctx, const FView& View, const FLightingPasses::FMatch& Matches,
+               FGpuView& Data, std::vector<FGpuLight>& Lights)
 {
     const auto& L = *View.Lighting;
-    if (L.Shadows && L.Cascades) return false;
+    if (!(L.AmbientLift >= 0 && L.AmbientLift <= 1)) return false;
     if (!Finite(L.Camera) || !Radiance(L.SunRadiance) || !Positive(L.Near) || !Positive(L.Far)
         || L.Near < .001f || L.Far <= L.Near || !Nonnegative(L.SkyScale) || !(std::abs(L.CosThetaAO) <= 1)
         || !Radiance(L.FogColor) || !Nonnegative(L.FogDensity) || !Nonnegative(L.FogHeightFalloff)
@@ -102,7 +94,7 @@ bool BuildView(const FRenderFrameContext& Ctx, const FView& View, FGpuView& Data
     }
     Data.Scale = {0, L.SkyScale, L.CosThetaAO, 0};
     Data.FogColorDensity = Extend(L.FogColor,L.FogDensity);
-    Data.FogParams = {L.FogHeightFalloff,L.FogStartDistance,L.FogBaseHeight,0};
+    Data.FogParams = {L.FogHeightFalloff,L.FogStartDistance,L.FogBaseHeight,L.AmbientLift};
     const auto& M = L.Mega;
     const bool Mega = L.Path == ELightPath::MegaLights;
     if (Mega && (!M.Candidates || M.Candidates > 64 || !M.SpatialSamples || M.SpatialSamples > 16
@@ -116,13 +108,7 @@ bool BuildView(const FRenderFrameContext& Ctx, const FView& View, FGpuView& Data
             || !Positive(1.f/Light.Radius) || !Radiance(Light.Radiance)
             || (Light.Type != ELocalLight::Point && Light.Type != ELocalLight::Spot)) return false;
         const auto Id = Light.ShadowProjection;
-        if (Id)
-        {
-            using VirtualShadow::ELocal;
-            const auto Kind = Light.Type==ELocalLight::Point ? ELocal::Point : ELocal::Spot;
-            if (!L.Shadows || !VirtualShadow::MatchesLocalLight(*L.Shadows, Id, Kind, Light.Position, Light.Radius))
-                return false;
-        }
+        if (Id && !Matches(Light)) return false;
         FGpuLight G{};
         G.Center = Extend(Light.Position, 1.f/Light.Radius);
         G.Radiance = Extend(Light.Radiance, 0);
@@ -267,56 +253,20 @@ bool BuildCards(const FRenderFrameContext& Ctx, const FSurfaceCache& Cache, FGpu
     return Inputs.CardTable.IsValid() && Inputs.CardSets.IsValid();
 }
 
-bool BuildCascades(const FRenderFrameContext& Ctx, const FSunCascades& Source, FCascadeInputs& Inputs)
-{
-    struct FData
-    {
-        std::array<FShaderMatrix4,4> Projections{};
-        FShaderFloat4 Settings{}, Bias{};
-    } U;
-    static_assert(sizeof(FData)==18*16);
-    const auto Count=Source.WorldToClip.size();
-    if (!Count || Count>4 || sizeof(U)>Ctx.Caps->Raw.MaxUniformBufferRange
-        || !(Source.Strength>=0 && Source.Strength<=1 && Source.AmbientLift>=0 && Source.AmbientLift<=1
-        && Source.MinimumVisibility>=0 && Source.MinimumVisibility<=1) || !std::isfinite(Source.DepthBias)
-        || !Nonnegative(Source.NormalOffset) || !Nonnegative(Source.OffsetPerLevel)) return false;
-    U.Settings={float(Count),Source.Strength,Source.AmbientLift,Source.MinimumVisibility};
-    U.Bias={Source.DepthBias,Source.NormalOffset,Source.OffsetPerLevel,0};
-    for (std::size_t I=0; I<Count; ++I)
-    {
-        const auto& M=Source.WorldToClip[I];
-        if (!Finite(M) || !Positive(M[2]*M[2]+M[6]*M[6]+M[10]*M[10])) return false;
-        U.Projections[I]=M;
-    }
-    auto& Graph=Ctx.Builder;
-    Inputs.CascadeDepth=Sampled(Graph,Source.Atlas,"GPUDriven.CascadeDepth");
-    const auto D=Graph.GetTextureDesc(Inputs.CascadeDepth);
-    if (!D || !D->Width || D->Width!=D->Height || D->Width%2 || D->Dimension!=ERHITextureDimension::Texture2D
-        || D->SampleCount!=ERHISampleCount::Count1
-        || !(D->Format==ERHIFormat::D32_SFloat || D->Format==ERHIFormat::R32_SFloat)) return false;
-    Inputs.CascadeData=Upload(Graph,std::span(&U,1),EBuffer::Uniform,"GPUDriven.CascadeData");
-    return Inputs.CascadeData.IsValid();
-}
-
 template<class S, class P>
 bool Dispatch(const FRenderFrameContext& Ctx, std::string_view Name, const TCompiledShader<S>& Shader, P Args,
               FRHIExtent2D Extent)
 {
+    if (!FitsDispatch2D<S>(*Ctx.Caps, Extent)) return false;
     const auto Flags = Ctx.Caps->bAsyncComputeActive ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None;
     return Ctx.Builder.AddPass(Name, Ctx.Pipelines.GetOrCreateComputePipeline(Shader), std::move(Args),
                                Dispatch2D(Extent), Flags);
 }
 
-template<std::size_t I>
-using TFinal = TResolve<(I&1)!=0,(I%6)>=2,(I/6)==1,(I%6)>=4,(I/6)==2>;
-
-template<std::size_t... I>
-auto FinalShaders(std::index_sequence<I...>) -> std::tuple<TCompiledShader<TFinal<I>>...>;
-
-template<std::size_t... I>
-auto FinalPipelines(std::index_sequence<I...>) -> std::tuple<TGraphicsPipeline<TFinal<I>>...>;
 } // namespace
 
+namespace LightingShaders
+{
 struct FLightingPasses::FPrograms
 {
     TCompiledShader<FReset> Reset;
@@ -324,39 +274,6 @@ struct FLightingPasses::FPrograms
     TCompiledShader<FCluster> Cluster;
     TCompiledShader<TMega<false>> Sample;
     TCompiledShader<TMega<true>> Reuse;
-    decltype(FinalShaders(std::make_index_sequence<18>{})) Final;
-    // Prepared graphics pipelines own their shader words and attachment variants.
-    // The driver alone touches this attachment-local cache.
-    mutable decltype(FinalPipelines(std::make_index_sequence<18>{})) Pipelines;
-
-    template<std::size_t I = 0>
-    bool Shade(const FRenderFrameContext& Ctx, unsigned Mask, const FResources& Bind, FTexture Target) const
-    {
-        if (I != Mask)
-        {
-            if constexpr (I < 17) return Shade<I+1>(Ctx, Mask, Bind, Target);
-            else return false;
-        }
-        typename TFinal<I>::FParameters P{};
-        P.SurfaceInputs = Bind.Surface;
-        if constexpr (I&1) P.Lights = Bind.LocalInputs;
-        if constexpr ((I%6)>=2) P.Gi = Bind.CardInputs;
-        if constexpr ((I/6)==1) P.Vsm = Bind.ShadowInputs;
-        if constexpr ((I/6)==2) P.Csm = Bind.CascadeInputs;
-        if constexpr ((I%6)>=4) P.SkyInputs = Bind.SkyInputs;
-        P.RenderTargets[0] = {Target, ERHILoadOp::DontCare, ERHIStoreOp::Store};
-        auto& Pso = std::get<I>(Pipelines);
-        if (!Pso.IsValid())
-        {
-            FRHIGraphicsPipelineState Raster{};
-            Raster.bDepthTest = Raster.bDepthWrite = false;
-            Raster.CullMode = ERHICullMode::None;
-            Raster.DebugName = "GPUDriven.Lighting";
-            Pso = Ctx.Pipelines.PrepareGraphicsPipeline(std::get<I>(Final), Raster);
-            if (!Pso.IsValid()) return false;
-        }
-        return Ctx.Builder.AddPass("GPUDriven.Lighting", Pso, P, [](FGraphicsPassContext& Cmd) { Cmd.Draw(3); });
-    }
 };
 
 bool FLightingPasses::Initialize(const FRenderContext& Ctx, std::string& Error)
@@ -369,14 +286,13 @@ bool FLightingPasses::Initialize(const FRenderContext& Ctx, std::string& Error)
         return static_cast<bool>(Program);
     };
     if (!Compile(All->Reset) || !Compile(All->Clear) || !Compile(All->Cluster)
-        || !Compile(All->Sample) || !Compile(All->Reuse)
-        || !std::apply([&](auto&... Variant) { return (Compile(Variant) && ...); }, All->Final)) return false;
+        || !Compile(All->Sample) || !Compile(All->Reuse)) return false;
     Programs = std::move(All);
     return true;
 }
 
-bool FLightingPasses::Record(const FRenderFrameContext& Ctx, const FView& View, const FRenderViewResources& From,
-                             FRDGTextureHandle FinalColor, FLightingOutput& Output) const
+bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View, const FRenderViewResources& From,
+                             FRDGTextureHandle FinalColor, FLightingOutput& Output, const FMatch& Matches, FResources& Bind) const
 {
     if (!Programs || !Ctx.Caps || !View.Lighting || !View.Scene || !View.Scene->Snapshot
         || !FinalColor.IsValid() || FinalColor == From.GBuffer.BaseColorMetallic || !Ctx.TargetExtent.Width || !Ctx.TargetExtent.Height)
@@ -398,17 +314,15 @@ bool FLightingPasses::Record(const FRenderFrameContext& Ctx, const FView& View, 
         || !IsInput(G.SurfaceData, ERHIFormat::R32G32_UInt)) return false;
     FGpuView U{};
     std::vector<FGpuLight> Lights;
-    FResources Bind{};
-    if (!BuildView(Ctx, View, U, Lights) || sizeof(U) > Caps.MaxUniformBufferRange
+    if (!BuildView(Ctx, View, Matches, U, Lights)
         || Lights.size()*sizeof(FGpuLight) > Caps.MaxStorageBufferRange) return false;
     if (L.SurfaceCache && !BuildCards(Ctx, *L.SurfaceCache, U, Bind)) return false;
-    if (L.Cascades && !BuildCascades(Ctx, *L.Cascades, Bind.CascadeInputs)) return false;
-    if (L.Shadows && !VirtualShadow::BindSampling(Graph, Caps, *L.Shadows, Bind.ShadowInputs)) return false;
     const auto Params = Upload(Graph, std::span(&U,1), EBuffer::Uniform, "GPUDriven.LightView");
     Bind.Surface = {Params, From.GBuffer.BaseColorMetallic, From.GBuffer.NormalRoughness, From.SceneDepth.Texture, From.GBuffer.SurfaceData};
     FLightingOutput Result{};
     if (!Lights.empty())
     {
+        if (Caps.MaxPushConstantBytes < sizeof(std::uint32_t)) return false;
         const auto Table = Upload(Graph, Lights, EBuffer::Storage, "GPUDriven.LocalLights");
         const auto Count = static_cast<std::uint32_t>(Lights.size());
         Result.Counters = Storage(Graph, 9, "GPUDriven.LightCounters");
@@ -439,11 +353,9 @@ bool FLightingPasses::Record(const FRenderFrameContext& Ctx, const FView& View, 
         }
     }
     const bool HasSky = L.SurfaceCache && L.SurfaceCache->Provider;
-    // Two local-light modes, three GI sources and three shadow sources.
-    const unsigned Mask = (Lights.empty() ? 0u : 1u) + (HasSky ? 4u : L.SurfaceCache ? 2u : 0u)
-        + (L.Shadows ? 6u : L.Cascades ? 12u : 0u);
-    if (!Programs->Shade(Ctx, Mask, Bind, FinalColor)) return false;
+    Bind.Mode = (Lights.empty() ? 0u : 1u) + (HasSky ? 4u : L.SurfaceCache ? 2u : 0u);
     Output = Result;
     return true;
 }
+} // namespace LightingShaders
 } // namespace Maho::GPUDriven

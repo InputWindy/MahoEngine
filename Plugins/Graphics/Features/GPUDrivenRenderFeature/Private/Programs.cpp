@@ -275,7 +275,7 @@ FMaterialAsset MakeMaster()
     return Asset;
 }
 
-bool ValidSurfaces(std::span<const FSurface> Surfaces, const FRHICapabilities& Caps)
+bool ValidSurfaces(std::span<const FSurface> Surfaces)
 {
     if (Surfaces.empty() || Surfaces.size() > UINT32_MAX) return false;
     std::unordered_set<FAssetGuid, FAssetGuidHasher> Seen;
@@ -290,7 +290,7 @@ bool ValidSurfaces(std::span<const FSurface> Surfaces, const FRHICapabilities& C
             return true;
         }
         const auto& D = Surface.Desc;
-        if (Surface.BindlessIndex >= Caps.MaxBindlessTextures || Surface.BindlessIndex > FMaterialTextureRef::KSlotMask
+        if (Surface.BindlessIndex > FMaterialTextureRef::KSlotMask
             || !D.Width || !D.Height || !D.MipLevels || D.Depth != 1 || D.ArrayLayers != 1 || !D.HasValidUsage()
             || D.Dimension != ERHITextureDimension::Texture2D || D.SampleCount != ERHISampleCount::Count1
             || !HasFlag(D.Usage, ERHITextureUsage::Sampled) || D.Format == ERHIFormat::Unknown
@@ -324,8 +324,7 @@ bool ValidSurfaces(std::span<const FSurface> Surfaces, const FRHICapabilities& C
 bool FPrograms::Initialize(const FRenderContext& Context, std::span<const FSurface> Surfaces, std::string& Error)
 {
     if (Material || !Context.Material || !Context.Material->IsGpuReady() || !Context.Caps
-        || !Context.Caps->bBindlessActive || Context.Caps->Raw.MaxPushConstantBytes < sizeof(FPassParameters)
-        || !Context.Material->FindShadingModel("Unlit") || !ValidSurfaces(Surfaces, Context.Caps->Raw)) return false;
+        || !Context.Material->FindShadingModel("Unlit") || !ValidSurfaces(Surfaces)) return false;
     Material = Context.Material;
     // The feature owns the one rollback path, including partial registration.
     return Register(Surfaces, Error);

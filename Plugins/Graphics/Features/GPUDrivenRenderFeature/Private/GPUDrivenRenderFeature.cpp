@@ -2,13 +2,12 @@
 // MIT license, see LICENSE.Maho2.txt.
 #include <GPUDriven/GPUDrivenRenderFeature.h>
 #include <GPUDriven/SceneFeatures.h>
-#include "ViewResources.h"
+#include <GPUDriven/Detail/ViewResources.h>
 #include "Translucency.h"
 #include <RenderScene/RenderSceneGraphics.h>
 #include "Culling.h"
 #include "Programs.h"
 #include "GeometryUpload.h"
-#include <GPUDriven/ShadowCasters.h>
 #include "SpatialCull.h"
 #include "Occlusion.h"
 #include "VirtualGeometry.h"
@@ -634,6 +633,7 @@ void FTranslucencyRenderFeature::OnRecord(const FRenderFrameContext& Context)
 struct FGPUDrivenRenderFeature::FState
 {
     std::vector<FSurface> Surfaces;
+    FRenderRequirements ConfigRequirements = FGPUDrivenTraits::Requirements;
     std::string AttachError;
     FPrograms Programs;
     TCompiledShader<FClearCounts> Clear;
@@ -646,7 +646,6 @@ struct FGPUDrivenRenderFeature::FState
     std::vector<std::shared_ptr<FResident>> Slots;
     Private::FGeometryPins Pins;
     std::uint64_t Declared = 0;
-    std::vector<std::weak_ptr<Private::FShadowObserver>> Casters;
     bool Released = true;
 
     std::shared_ptr<FResident> Prepare(const FRenderFrameContext& Context, const FView& View,
@@ -713,8 +712,6 @@ struct FGPUDrivenRenderFeature::FState
         if (Captures && Context.Blackboard->Contains<FCaptureOutputs>()) return false;
         const auto SharesWrites = [](const FView& A, const FView& BView)
         {
-            if (A.LiveShadows && BView.LiveShadows
-                && A.LiveShadows->Provider == BView.LiveShadows->Provider) return true;
             const auto* X = A.Occlusion;
             const auto* Y = BView.Occlusion;
             if (X && Y && (X->Current == Y->Current || X->Current == Y->Previous
@@ -803,9 +800,6 @@ struct FGPUDrivenRenderFeature::FState
         }
         Context.Blackboard->Emplace<FOutput>(Main);
         Declared = Graph.GetGraphId();
-        Casters.clear();
-        if (View.LiveShadows || Captures)
-            Context.Blackboard->Emplace<Private::FShadowImports>(Private::FShadowImports{Casters});
         return true;
     }
 
@@ -820,7 +814,7 @@ struct FGPUDrivenRenderFeature::FState
         auto Extent = Context.TargetExtent;
         if (const auto* D = View.DepthOnly)
         {
-            if (View.LiveShadows || View.Lighting || View.Visibility || View.Occlusion || !D->Texture.IsValid()) return false;
+            if (View.Lighting || View.Visibility || View.Occlusion || !D->Texture.IsValid()) return false;
             const auto Info = Graph.GetTextureDesc(D->Texture);
             if (!Info || Info->Format != ERHIFormat::D32_SFloat || !HasFlag(Info->Usage, T::DepthStencilAttachment)
                 || Info->Dimension != ERHITextureDimension::Texture2D || Info->ArrayLayers != 1
@@ -840,7 +834,6 @@ struct FGPUDrivenRenderFeature::FState
         }
         else
         {
-            if (View.LiveShadows && !View.Lighting) return false;
             const auto MakeTarget = [&](std::string_view Name)
             {
                 return Graph.CreateTransientTexture({Context.TargetExtent.Width, Context.TargetExtent.Height, 1,
@@ -987,18 +980,23 @@ FGPUDrivenRenderFeature::FGPUDrivenRenderFeature(std::vector<FSurface> Surfaces)
     : State(std::make_unique<FState>())
 {
     State->Surfaces = std::move(Surfaces);
+    auto& R = State->ConfigRequirements;
+    // Slots can be sparse. The packed material slot mask excludes the invalid
+    // sentinel and bounds the addition. Malformed images fail surface validation.
+    for (const auto& S : State->Surfaces)
+        for (const auto* Image : {&S.Albedo, &S.NormalMap, &S.ORM, &S.EmissionMap})
+        {
+            if (!Image->Texture.IsValid() || Image->BindlessIndex > FMaterialTextureRef::KSlotMask) continue;
+            R.MinBindlessTextures = std::max(R.MinBindlessTextures, Image->BindlessIndex + 1u);
+            R.MinTextureDimension2D = std::max({R.MinTextureDimension2D, Image->Desc.Width, Image->Desc.Height});
+        }
 }
 
 FGPUDrivenRenderFeature::~FGPUDrivenRenderFeature() = default;
 
-bool FGPUDrivenRenderFeature::IsCompatible(const FResolvedRenderCaps& Caps) const noexcept
+FRenderRequirements FGPUDrivenRenderFeature::GetRequirements() const noexcept
 {
-    const auto& D = Caps.Raw;
-    return Caps.bBindlessActive && Caps.bMultiDrawIndirectActive && Caps.bReverseZ && D.bDrawIndirectCount
-        && D.bDrawIndirectFirstInstance && D.MaxIndirectDrawCount && D.MaxComputeWorkGroupCount[0]
-        && D.MaxComputeWorkGroupInvocations >= 64 && D.MaxComputeWorkGroupSize[0] >= 64
-        && D.MaxColorAttachments >= 3 && D.MaxStorageBufferRange >= sizeof(FCandidate) && D.MaxPushConstantBytes >= sizeof(FPassParameters)
-        && Caps.EffectiveSampleCount == ERHISampleCount::Count1 && Caps.DepthFormat == ERHIFormat::D32_SFloat;
+    return State->ConfigRequirements;
 }
 
 bool FGPUDrivenRenderFeature::IsReady() const
@@ -1014,8 +1012,7 @@ bool FGPUDrivenRenderFeature::OnAttach(const FRenderContext& Context)
 {
     auto& S = *State;
     S.AttachError = "Missing or incompatible service, device, or target";
-    if (S.Device || !Context.RHI || !Context.RDG || !Context.ShaderCompiler || !Context.Caps
-        || !IsCompatible(*Context.Caps)) return false;
+    if (S.Device || !Context.RHI || !Context.RDG || !Context.ShaderCompiler || !Context.Caps) return false;
     S.Device = Context.RHI;
     S.Released = false;
     try
@@ -1058,17 +1055,12 @@ void FGPUDrivenRenderFeature::Observe(const FRDGExecution& Execution) noexcept
     if (!Execution || Execution.GraphId != S.Declared || Execution.Slot >= S.Slots.size()) return;
     S.Declared = 0;
     if (auto& Packet = S.Slots[Execution.Slot]) Packet->Transfer.Observe(Execution);
-    for (const auto& Observer : S.Casters)
-        if (const auto Entry = Observer.lock(); Entry && Entry->Graph == Execution.GraphId)
-            Entry->Producer->Observe(Execution);
-    S.Casters.clear();
 }
 
 void FGPUDrivenRenderFeature::OnDetach(const FRenderContext& Context) noexcept
 {
     auto& S = *State;
     S.Declared = 0;
-    S.Casters.clear();
     S.Slots.clear();
     S.Pins = {};
     S.Released = S.Programs.Release(Context);
@@ -1092,7 +1084,6 @@ void FGPUDrivenRenderFeature::OnDeviceFault() noexcept
         }
     S.Pins.OnDeviceFault();
     S.Declared = 0;
-    S.Casters.clear();
     S.Slots.clear();
     S.Programs.OnDeviceFault();
     S.Device = nullptr;

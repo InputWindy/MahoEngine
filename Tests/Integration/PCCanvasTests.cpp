@@ -501,6 +501,14 @@ class FPCCanvasTests final : public FEngineBase
         std::printf("PCCanvas cold_initialize_us=%.2f material_ddc=default\n", Micros(Start, FClock::now()));
         REQUIRE(Renderer.GetMaterial() && Renderer.GetRHI() && Renderer.GetRDG());
         REQUIRE(!Renderer.GetRHI()->HasPresentationSurface());
+        // Explicit atlas bindings work with no bindless table at all.
+        auto NoTable = Renderer.GetResolvedCaps();
+        NoTable.Raw.bBindless = NoTable.bBindlessActive = false;
+        NoTable.Raw.MaxBindlessTextures = 0;
+        const auto Requirements = Canvas.GetRequirements();
+        REQUIRE(CheckRenderRequirements(Requirements, NoTable));
+        NoTable.Raw.ShaderFormat = ERHIShaderFormat::Dxil;
+        REQUIRE(!CheckRenderRequirements(Requirements, NoTable));
         REQUIRE(!Renderer.AttachExternalFeature(&Conflict));
         REQUIRE(!Renderer.AttachExternalFeature(&Encoded)); // Target name already owned.
         REQUIRE(!Renderer.AttachExternalFeature(&Invalid));

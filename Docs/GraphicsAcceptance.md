@@ -1,5 +1,116 @@
 # Graphics 冻结与验收
 
+## 2026-12-28 Graphics 重新冻结
+
+[Graphics 冻结范围](../AGENTS.md#graphics-与-gameplay-冻结范围) 覆盖 `Plugins/Graphics` 的公共契约、实现、依赖和构建接入。RenderFramework 能力校验和阴影专项均已结束。基线包括按 Traits 声明硬件需求、编译期组合阴影生成与光照采样、同图多视图混用 CSM 与 VSM，以及从同一份 Gameplay 快照准备两种投影输入。项目可通过现有接口组合后端。Gameplay 继续只交付与渲染后端无关的只读数据。
+
+本轮最终回归以紧接下文的 130 项测试为准。后续各节保留对应开发阶段的实测配置、样本和限制。Android 仅交叉编译，未做移动端实机验收。
+
+## 2026-12-28 同一 Gameplay 场景的 CSM 与 VSM 输入
+
+[实现与装配示例](../Plugins/Graphics/Features/ShadowRenderFeature/README.md#同一份场景输入) 由渲染侧用同一份 Gameplay 快照和匹配的资产构建一次 `FScene`。两个可独立链接的几何适配器消费 `FShadowScene`，按投影内容建立各自的驻留数据。每个视图通过所选 Traits 的 `Prepare` 得到本图请求。CSM 按级选 LOD，VSM 对每个投影包赋予独立的缓存版本。本次输入适配没有修改 Gameplay、RHI、RDG、Material 或 VirtualShadowMap 的实现。
+
+### 正确性和恢复
+
+- Windows x64 Development 和 Shipping 全量 CTest 分别通过 130/130，耗时 75.03 和 54.90 秒。另将 `Graphics.ShadowFeature`、`Graphics.GPUDriven` 及 5 个 `Graphics.Lighting.*` 分别连续运行 3 次，两种配置都通过。专项未出现图形验证层错误或警告，故障注入有预期的录制错误日志。
+- [三视图测试](../Tests/Integration/GPUDrivenShadowAdapterTests.h) 同图绘制实时 VSM 主视图、实时 CSM 捕获与无阴影捕获，对照主视图两侧像素和捕获视图的 HDR 像素。保持同一快照与版本不变，验证 UV 翻转、正常采样、无纹理透明度低于及等于阈值、超界坐标的钳制采样。每次更换投影包均重画 4 页，重复使用时命中 4 页。覆盖跨图请求、CSM 分辨率错配、首图取消、准入拒绝、并行录制失败与随后成功提交。
+- [几何测试](../Tests/Integration/GPUDrivenShadowSceneTests.h) 对同一批静态、动态、实例、植被、HLOD、骨骼、样条和地形对象，核对 CSM 近远级的索引数 108、60 以及 VSM 的 26 个簇与 156 个索引。覆盖空投影层、实例级材质覆盖、地形数据缺失和损坏的区间。非刚性路径另有[手算世界坐标与 UV 检查](../Tests/Integration/ShadowVertexTests.cpp)。本轮没有逐一对这八类代理做双后端像素比对。
+- [级联投影](../Tests/Integration/CascadeProjectionTests.h) 覆盖正交、透视、偏轴、无限远、正反深度、极向光、整纹素对齐和失败时保持输出不变。MSVC x64 AddressSanitizer 单独运行顶点和投影测试 10 轮，未报告内存错误。另用本地临时程序在同一检查器下验证 65536 个随机旋转、偏轴、反向无限远视锥，固定种子 314159，每级检查两侧截面共 8 个角点及向光源延伸的 8 个位置，四级共 4194304 个探测点，均在采样范围内。该附加试验未加入 CTest。
+- Android ARM64 API 26、NDK 27.2 两种配置均交叉编译了两个场景适配器及两个实时生成后端。以 NDK 编译参数对 `GPUDrivenTests.cpp`、`ShadowVertexTests.cpp`、`ShadowFeatureTests.cpp` 及 5 种光照组合做语法和模板实例化检查。检查中修正了材质行不完整类型和 Clang 对模板内立即函数的处理差异。CSM 适配器的 Android 编译参数和 Windows 项目依赖均未引入 VSM。未在 Android 真机运行，本轮未测 Linux、macOS 或 iOS。
+
+### 三轮计时的中位数
+
+Windows 离屏 Vulkan，RTX 5070。各列属于独立负载，不能直接相加。
+
+| 配置 | CSM 建包 ms | VSM 建包 ms | 两包重试导入 µs/图 | 四级投影 µs/视图 | 三视图送图 µs/图 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Development | 5.241 | 5.342 | 2.73 | 0.485 | 2162.65 |
+| Shipping | 5.301 | 5.899 | 2.23 | 0.345 | 272.30 |
+
+- 建包使用已构建的 8192 实例、24576 个候选区间。计入 CPU 顶点变换、LOD 整理、设备缓冲分配及暂存写入，不含场景解析和 GPU 复制。首次测试发现等尺寸实例在不同位置会形成略有不同的浮点边界。现在保留精确边界，在逐级选定 LOD 后合并连续且状态相同的区间。此数据集的 CSM 输出 2 个绘制区间，VSM 输出 24576 个簇。64 次重试导入包含建图、导入、检查与弃图，无 GPU 执行。
+- 投影测试连续拟合 4096 个四级视图。三视图测试使用 128×128 遮罩场景，预热 72 图后计时 96 图，包含任务推进、渲染声明、提交与批尾等待接收，不含主机像素读回。稳定批次 RHI 缓冲、纹理、堆的创建和销毁均为 0，无新增阻塞上传或主机读回。此处为调用方的平均耗时，不能代表复杂场景的 GPU 阴影成本。
+- 两条路径展开实例并持有各自的设备缓冲。完整换包成本仍存在，重复视图可复用。地形需要同版本 CPU 高度样本。匹配遮罩边界时由提供方将 VSM 贴图注册为 `LinearClamp`。风摆、仅提供冷页的几何与分块增量更新不在本次适配内。
+
+## 2026-12-28 阴影生产与光照采样的编译期组合
+
+[阴影管线](../Plugins/Graphics/Features/ShadowRenderFeature/README.md) 通过 `TShadowPipeline<...>` 选择布局，生产者 Traits 决定请求与输出，`TDeferredLightingRenderFeature` 使用同一管线类型。共同接口不枚举 CSM 和 VSM。实时 VSM、无纹理 VSM 和预建 VSM 共用采样布局，实时与预建 CSM 共用另一种布局。可选能力的最低要求在编译时合并，挂载时由 RenderFramework 对照实际设备和策略。
+
+### 验收范围
+
+- Windows x64 Development 和 Shipping 分别通过 130/130 项测试，耗时 78.64 和 67.30 秒。每种配置另将 `Graphics.ShadowFeature`、`Graphics.GPUDriven` 和五种 `Graphics.Lighting.*` 分别连续运行 3 次。开发配置开启同步验证，专项日志未出现验证层错误。GPU Driven 故障注入会产生预期的录制失败诊断。
+- [独立光照测试](../Tests/Integration/LightingPolicyTests.cpp) 分五个可执行文件编译。校验 Windows 两种配置的链接清单与二进制中的采样源码。未选虚拟采样的程序不链接虚拟采样库，未选级联采样的程序不链接级联绑定库。五个宿主均不链接实时页或级联深度生成端。固定 GBuffer 的中心像素读回为 80，预建 CSM 和 VSM 遮挡时为 0，自定义 512 字节参数块指定 0.25 可见度后，读回值满足四倍还原亮度的误差要求。测试还覆盖缺失、类型错配、晚写、空源码、源码抛异常、失败后重新挂载与恢复。
+- [混合视图测试](../Tests/Integration/GPUDrivenLightingTests.h) 在同图的两个捕获视图上交换两种算法，并核对 HDR 读回、主视图隔离、重复发布和可选光照下的错配拒绝。独立级联测试验证上一张图的输出不可再次绑定，首次读取后不能写入。局部光投影继续校验光源类型、首投影、位置和半径。
+- Android ARM64 API 26 的两种配置均交叉编译了受影响的图形库。采用各配置 NDK 编译参数对五种光照测试实例做了 C++ 语法及模板实例化检查。未在 Android 设备运行，未在本次专项验证 Linux、macOS 或 iOS。
+
+### 裁剪与耗时
+
+RTX 5070 离屏 Vulkan，表中数字均为三轮的中位数。挂载计时从设备和 RDG 已初始化后开始，包含光照共用计算着色器和所选解析着色器编译，不含首次实际绘制时创建的图形管线。每种采样布局对应 6 个解析变体，无阴影变体始终保留。挂载仍为同步耗时，不能把它计作稳定每图开销。
+
+| 编入的采样布局 | 解析变体 | Development 挂载 ms | Shipping 挂载 ms | Shipping 无阴影 µs/图 | Shipping 启用采样 µs/图 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 无阴影 | 6 | 524.29 | 458.77 | 72.65 | — |
+| 仅 CSM | 12 | 864.93 | 837.46 | 75.74 | 84.38 |
+| 仅 VSM | 12 | 1411.98 | 1227.90 | 70.00 | 85.80 |
+| 自定义可见度 | 12 | 787.40 | 736.29 | 77.11 | 72.49 |
+| CSM 与 VSM | 18 | 1688.34 | 1714.50 | 74.22 | 82.85 |
+
+上表送图测试用固定 16×16 GBuffer，先渲染无阴影视图，再启用对应的预建采样。混合程序在计时批次使用与仅 CSM 程序相同的输入。每次切换预热 72 图，连续计时 128 图，测 `RenderFrame` 的平均返回时间，包含槽复用等待。循环内不读回，不显式等待 GPU，批次结束检查每次提交状态和像素。这个小场景仅测装配和送图路径，不能外推到游戏帧率或实际阴影生成成本。
+
+最初只预热 16 图时，有阴影的四个配置在关闭阴影后都触发了临时资源销毁断言。逐图计数确认，最后一次使用阴影后已额外提交一张无阴影图，随后在预热的第 63 图回收闲置条目，符合 [RDG 的 64 图闲置回收约定](../Plugins/Graphics/RDG/README.md)。现单独记录切换时的回收数量和最后回收序号。所有稳定批次的 RDG 临时纹理、缓冲和堆创建及销毁均为 0。未改动 RDG 回收策略。
+
+同轮 Shipping 真实生成测试中，4 页实时 VSM 的 GPU 分段耗时之和 P50 / P95 为 53.54 / 61.09 µs，4 级 256² CSM 双区间深度图集为 8.00 / 9.02 µs。数字为各轮分位数的中位数，场景和统计范围不同，不作算法间快慢比较。
+
+## 2026-12-28 RenderFeature 需求校验专项
+
+[装配契约](../Plugins/Graphics/RenderFramework/README.md) 已覆盖七种正式 Feature 和两个 PC 样例。框架统一检查编译服务、设备硬件、项目启用策略与数值上限。项目自行选择实时生成、预建采样和质量预算。
+
+### 兼容性与恢复
+
+- Windows x64 Development 和 Shipping 分别通过 125/125 项 CTest，用时 55.48 和 45.72 秒。每种配置另跑 10 个相关测试各 3 轮，覆盖 RenderFramework、裁剪、两种设备故障、Canvas、Forward、Shadow、GPU Driven、独立 UI 和 UI 集成。故障注入产生预期的设备和录制失败日志。Development 的阴影与 GPU Driven 测试启用同步验证，专项日志未出现验证层报错。
+- [框架测试](../Tests/Integration/RenderFrameworkTests.cpp) 从各项上限恰好满足开始，逐项降低数值或移除能力，验证硬件缺失与项目禁用的诊断、硬需求不可降低、预检失败零挂载、回滚、重试与运行中插入失败。[裁剪测试](../Tests/Integration/RenderFrameworkPrunedTests.cpp) 使用删除构造函数的类型验证编译裁剪，另测外部指针、同名实例隔离、延迟挂载失败与重新启用。
+- [阴影](../Tests/Integration/ShadowFeatureTests.cpp) 和 [GPU Driven](../Tests/Integration/GPUDrivenTests.cpp) 在同一台 PC 验证移动档位默认允许 CSM 和预建 VSM，同时拒绝实时 VSM。另测反向深度、纹理投影与无纹理路径、裁剪距离、工作组、绘制上限、固定纹理最高索引和最大边长。[输出与 UI](../Tests/Integration/UIRenderOnlyTests.cpp) 验证直接呈现必须具备真实窗口表面与生效能力，分别核对 UI、色调映射、Bloom 与输出的推送常量边界。合成能力测试只验证契约。
+- Android ARM64 的 Development 与 Shipping 均交叉编译通过 CSM、VSM、实时虚拟页、GPU Driven、投影几何、后处理、输出、UI 及相关依赖。原有 `Programs.cpp` 的 `UiGroup` 缺省初始化警告仍在。未运行 Android 真机，本轮未在 Linux、macOS 或 iOS 上验收。
+
+### 冷启动与连续送图
+
+在 RTX 5070 上，额外将 `Integration.RenderFrameworkPruned` 独立重复 10 轮。每轮在已初始化的宿主中按逆序动态插入 2,048 个探针，每个探针在注册时只查询一次需求，显式重新启用时再校验该实例。冷装配包括构造、排序、校验与挂载。各批预热 16 图，计时 128 图，每图保留相同的两个 RDG Pass。下表列出各轮均值的中位数。2,048 项一列合并切换前、恢复后两批。
+
+| 配置 | 2,048 项冷装配总耗时 | 0 个探针 | 2,048 个探针 | 禁用 1 个后 |
+| --- | ---: | ---: | ---: | ---: |
+| Development | 2.909 ms | 93.11 µs/图 | 85.35 µs/图 | 87.26 µs/图 |
+| Shipping | 2.647 ms | 48.74 µs/图 | 45.08 µs/图 | 47.45 µs/图 |
+
+所有绘制批次的探针需求查询增量均为 0。每批 2,048 个探针对应 262,144 次实际录制回调。送图时间包含框架调用、RDG 执行和槽复用等待，受队列与系统负载影响，不能将两列之差解释为校验本身的开销。可选算法的视图尺寸、资源范围和调度组数仍按实际数据检查。
+
+Shipping 的三轮真实绘制测试中，4,096 份材质、8,192 个实例的 GPU Driven 负载预热 72 图后连续提交 64 图，每轮平均 CPU 提交时间的中位数为 564.90 µs。三个批次均无 RHI 缓冲、纹理和堆的新建与销毁。4 页实时 VSM 的 GPU 分段计时之和 P50 / P95 为 53.95 / 61.47 µs，4 级 256² CSM 双绘制区间的深度图集为 7.87 / 8.64 µs。两组均取各轮分位数的中位数，负载不同，不能直接比较算法快慢。
+
+## 2026-12-28 独立阴影 Feature 专项验收
+
+[ShadowRenderFeature](../Plugins/Graphics/Features/ShadowRenderFeature/README.md) 按 Traits 选择 CSM 或 VSM。GPU Driven 的几何阶段不管理投影几何、页缓存或级联图集，延迟光照按视图消费统一的可见度。
+
+### 构建和故障覆盖
+
+- Windows x64 Development（动态）和 Shipping（静态）各通过 125/125 项 CTest，耗时 56.27 和 46.28 秒。另各执行 `ctest --preset windows-<配置> -R "^Graphics[.](ShadowFeature|GPUDriven)$" --repeat until-fail:3 -V`，两项均连续三轮通过。Development 开启 Vulkan 验证及同步验证，阴影测试未报告验证错误或警告。录制失败注入的 RDG 诊断符合预期。
+- [独立 CSM](../Tests/Integration/ShadowFeatureTests.cpp) 采用无窗口移动档位，关闭 Bindless、多绘制间接和异步计算。Shipping 链接清单不含 Material、GPU Driven、Gameplay 和虚拟阴影实现。测试逐像素核对深度、遮罩和强度，覆盖预制图集、实时绘制、空场景、双槽交错、跨图误用、延后发布视图、19 组非法输入后恢复和单级策略越界。实时 D32 图集在 1、2、3 至 4 级分别占 1、2、4 个方形块。
+- [混合视图](../Tests/Integration/GPUDrivenLightingTests.h) 交换 VSM 和 CSM 后读回两张捕获的 HDR 像素，验证主视图隔离、缺失必需输入、重复发布、局部光投影和滤波。[实时 VSM](../Tests/Integration/GPUDrivenLiveShadowTests.h) 拒绝同图共写一个页缓存，核对不同视图共用投影几何只导入、通知一次，交换观察顺序也一致。4 页冷绘后 4 页命中，局部编辑重画 1 页，单页池缺失 3 页，预算溢出时不发布残缺页。
+- Android ARM64 API 26，NDK 27.2，Development、Shipping 交叉编译通过 `MahoCascadedShadowBackend`、`MahoVirtualShadowBackend`、`MahoVirtualShadowMap`、`MahoGPUDrivenShadowCasters`、`MahoGPUDrivenRenderFeature` 及其依赖。修正 [NanoMesh](../Plugins/Asset/NanoMesh/Public/NanoMesh/NanoMeshHierarchy.h) 中 `std::min` 对 LP64 的类型推导错误，验证空负载、向上取整和极值饱和。该缺陷修复不改变接口或冻结状态。未运行移动设备，也未在本轮验证 Linux 和 Apple 平台。
+
+### 阴影性能
+
+Windows Shipping，RTX 5070，离屏 Vulkan。表中每格为三轮各自 P50 和 P95 的中位数，单位微秒。每组预热后连续送入 128 张图，接收端 640×360，每个级联块 256²。CPU 计时包含 `RenderFrame` 和槽复用，GPU 计时只统计当前批次已返回的完整时间戳。采样测试额外核对多个位置和深度，不能直接推算游戏帧率。
+
+| CSM 输入 | CPU P50 / P95 | GPU 深度图集 P50 / P95 | GPU 接收端 P50 / P95 |
+| --- | ---: | ---: | ---: |
+| 1 级，不透明与遮罩 | 74.70 / 171.00 | 7.58 / 8.38 | 8.96 / 9.38 |
+| 4 级，不透明与遮罩 | 81.00 / 174.50 | 7.94 / 8.67 | 19.04 / 19.55 |
+| 4 级，512 个面预分两组 | 75.40 / 142.50 | 6.21 / 6.75 | 19.04 / 19.42 |
+| 4 级，相同面交错提交 | 77.50 / 143.80 | 6.18 / 6.62 | 19.04 / 19.46 |
+| 4 级，512 个独立阈值 | 118.10 / 218.50 | 24.51 / 25.15 | 19.04 / 25.12 |
+
+交错提交对照使用完全相同的几何、纹理和阈值。按索引顺序合并相邻且状态相同的三角形区间后，图集 GPU P50 从 24.58 降到 6.18 微秒，CPU P50 从 120.00 降到 77.50 微秒。512 个独立阈值仍需每级 512 次绘制，Development 验证层下该压力组 CPU P95 为 6051.40 微秒。上述热测的 RDG 物理纹理、缓冲、堆均零创建零销毁，无阻塞上传和计时内读回。
+
+实时 VSM 的 4 页测试使用 `Revision=0` 强制重画，预热 72 图后连送 96 图。VSM 各 Pass 的 GPU 耗时之和 P50 / P95 为 52.61 / 60.22 微秒，其中页光栅为 5.79 / 6.27 微秒。求和包含可重叠的区间。此处测量合成负载，未重新测量浮空岛或移动真机。
+
 ## 2026-12-27 GPU 本地几何、NanoMesh 层次选择与阴影 LOD 验收及重新冻结
 
 **[GPU Driven](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[NanoMesh](../Plugins/Asset/NanoMesh/README.md) 和 [VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md) 已重新冻结。** 冻结覆盖几何驻留与提交确认、层次构建和选级、实时方向光阴影 LOD 的公共契约、默认实现、依赖和构建接线。后续改动遵守[冻结约束](../AGENTS.md#graphics-与-gameplay-冻结范围)。RHI、RDG、Material、StreamingCore、Gameplay、Engine 保持原冻结状态。
