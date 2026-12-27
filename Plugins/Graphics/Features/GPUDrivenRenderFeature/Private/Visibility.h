@@ -19,6 +19,7 @@ struct FVisibilityInputs
     bool Load = false;
     std::span<const std::uint32_t> MaterialRows{};
     std::uint32_t MaxRigidCorners = 0;
+    FRDGRenderTargetBindingSlots Targets{};
 };
 
 [[nodiscard]] const IMaterialVertexFactory& VisibilityFactory() noexcept;

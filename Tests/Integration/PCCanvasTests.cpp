@@ -2,6 +2,7 @@
 // Off-screen PC renderer. The workload uses real material instances, RGBA8
 // atlas uploads, rasterization and GPU timestamps. No readbacks inside a sample.
 #include <Canvas2D/Canvas2D.h>
+#include "PCColorChecks.h"
 #include <EntryPoint.h>
 #include <Runtime/EngineBase.h>
 
@@ -21,6 +22,7 @@ using namespace Maho;
 using namespace Maho::PCCanvas;
 using FClock = std::chrono::steady_clock;
 using FPixel = std::array<int, 4>;
+constexpr char ColorName[] = "PCCanvas.Color";
 
 #define REQUIRE(Expr) do { if (!(Expr)) throw std::runtime_error( \
     std::string("PCCanvas line ") + std::to_string(__LINE__) + " failed " #Expr); } while (false)
@@ -201,10 +203,9 @@ void CheckRendering(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Ta
     Capture.Check(16, 35, {255, 0, 0, 255});
     Capture.Check(3, 44, {0, 0, 0, 0});
 
-    REQUIRE(Renderer.GetBlackboard().HasTexture(ColorName));
     FRDGGraphInspectSnapshot Graph;
     REQUIRE(RDG.GetLastCompiledGraphSnapshot(Graph) && Graph.GraphId == First.GraphId);
-    REQUIRE(Graph.Passes.size() == 1 && Graph.Passes.front().Name == PassName && Graph.Passes.front().bAlive);
+    REQUIRE(PCColorChecks::CheckGraph(Renderer.GetBlackboard(), Graph, PassName, ColorName, false));
     const auto& Reads = Graph.Passes.front().ReadResources;
     REQUIRE(std::count(Reads.begin(), Reads.end(), "PCCanvas.Table") == 1);
     REQUIRE(std::count(Reads.begin(), Reads.end(), "PCCanvas.Globals") == 1);
@@ -214,7 +215,7 @@ void CheckRendering(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Ta
     REQUIRE(!Render()); // stale handle, even when its index is reused
     Sprites[0].Material = Plain;
     Sprites.back().OverlayAtlas = 2;
-    REQUIRE(!Render() && !Renderer.GetBlackboard().HasTexture(ColorName));
+    REQUIRE(!Render() && !Renderer.GetBlackboard().Contains<FRenderViews>());
     Sprites.back().OverlayAtlas = 1;
     REQUIRE(!Renderer.RenderFrame(Tasks, {.UserFrameData = &Packet, .bPumpMaterial = false}));
     REQUIRE(Mat.SetInstanceScalar(Crossfade, "Overlay", 1.f));
@@ -232,6 +233,59 @@ void CheckRendering(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Ta
     CheckOverlappingPackets(Renderer, Canvas, Tasks, Plain);
     REQUIRE(Canvas.DestroyInstance(Plain) && Canvas.DestroyInstance(Crossfade) && Canvas.DestroyInstance(Half));
     REQUIRE(Mat.GetStats().InstanceCount == 0 && Mat.GetStats().GraphicsPipelineCount == 1);
+}
+
+void CheckColorSpaces(FRenderer& Renderer, FTaskSystem& Tasks)
+{
+    // Reinhard is applied to straight RGB (4, 2, .25), then coverage is
+    // restored. Premature saturation or mapping premultiplied RGB fails here.
+    FFrame Frame{{}, {2, 1, .125f, .5f}};
+    const auto Render = [&]
+    {
+        const auto G = Renderer.RenderFrame(Tasks, {.UserFrameData = &Frame});
+        WaitAccepted(Tasks, G);
+        return FCapture(Renderer, G.Slot);
+    };
+    Render().Check(0, 0, {102, 85, 26, 128});
+    REQUIRE(Renderer.GetLastCompileStats().ExecutedPassCount == 3);
+    Frame.Space = ECanvasSpace::DisplayLinear;
+    Frame.Clear = {.5f, .25f, .125f, .5f};
+    Render().Check(0, 0, {128, 64, 32, 128});
+    const auto* Views = Renderer.GetBlackboard().Find<FRenderViews>();
+    REQUIRE(Views && !Views->Main.SceneColor.Texture.IsValid() && Views->Main.DisplayColor.Texture.IsValid());
+    REQUIRE(Renderer.GetLastCompileStats().ExecutedPassCount == 2);
+    Frame.Space = ECanvasSpace::SceneLinear;
+    Frame.Clear = {0, 0, 0, 0};
+    Render().Check(0, 0, {0, 0, 0, 0});
+    REQUIRE(Renderer.GetLastCompileStats().ExecutedPassCount == 3);
+}
+
+void CheckEncodedOutput(FRenderer& Renderer, FTaskSystem& Tasks)
+{
+    REQUIRE(Renderer.NotifyResize({97, 65}));
+    // The explicitly display-linear route must bypass exposure and bloom.
+    // Only RGB is encoded. Alpha stays at .5 regardless of the output curve.
+    FFrame Frame{{}, {.5f, .25f, .125f, .5f}, ECanvasSpace::DisplayLinear};
+    const auto Draw = [&]
+    {
+        const auto G = Renderer.RenderFrame(Tasks, {.UserFrameData = &Frame});
+        WaitAccepted(Tasks, G);
+        const auto* Views = Renderer.GetBlackboard().Find<FRenderViews>();
+        REQUIRE(Views && Views->Main.OutputColor.Encoding == EOutputEncoding::SRGB);
+        return FCapture(Renderer, G.Slot);
+    };
+    Draw().Check(96, 64, {188, 137, 99, 128});
+    REQUIRE(Renderer.GetLastCompileStats().ExecutedPassCount == 2);
+
+    // The constant image survives the half-size blur unchanged, including
+    // the unpaired row and column. A peak of 2 gives excess 1. With strength
+    // 1 and exposure -2 EV the result is 0.75 before output encoding.
+    Frame.Space = ECanvasSpace::SceneLinear;
+    Frame.Clear = {2, 0, 0, 1};
+    const auto Bloom = Draw();
+    REQUIRE(Renderer.GetLastCompileStats().ExecutedPassCount == 6);
+    Bloom.Check(0, 0, {225, 0, 0, 255});
+    Bloom.Check(96, 64, {225, 0, 0, 255});
 }
 
 constexpr std::uint32_t Extent = 1024;
@@ -310,7 +364,7 @@ void Measure(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Tasks,
     const FFrame Packet{Grid.Sprites};
     const auto Draws = Grid.Sprites.size() / RunSize;
     const auto Updates = Stride ? Grid.Sprites.size() / Stride : 0;
-    std::vector<double> Update, Render, Wait, Gpu;
+    std::vector<double> Update, Render, Wait, Gpu, Total;
     std::vector<std::uint64_t> MeasuredGraphs;
     std::vector<FRDGPassGpuTiming> Timings;
     std::size_t Slot = SIZE_MAX;
@@ -330,7 +384,7 @@ void Measure(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Tasks,
         Slot = Result.Slot;
         REQUIRE(Canvas.GetDrawCount() == Draws);
         const auto& Stats = Renderer.GetLastCompileStats();
-        REQUIRE(Stats.ExecutedPassCount == 1 && Stats.TransientBufferCount == 2);
+        REQUIRE(Stats.ExecutedPassCount == 3 && Stats.TransientBufferCount == 2 && Stats.TransientTextureCount == 2);
         if (I < Warmup)
         {
             WarmupUs = Micros(Start, T3);
@@ -339,6 +393,7 @@ void Measure(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Tasks,
         if (I < Warmup + Samples)
         {
             REQUIRE(Stats.Transient.BufferCreates == 0 && Stats.Transient.BufferReuses == 2);
+            REQUIRE(Stats.Transient.TextureCreates == 0 && Stats.Transient.TextureReuses == 2);
             Update.push_back(Micros(T0, T1));
             Render.push_back(Micros(T1, T2));
             Wait.push_back(Micros(T2, T3));
@@ -348,11 +403,9 @@ void Measure(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Tasks,
         // Read from RDG after the join, not the framework's earlier cached copy.
         if (HardwareTiming && I >= Warmup + Ring)
         {
-            REQUIRE(RDG.GetLastGraphGpuTimings(Timings) && Timings.size() == 1);
-            const auto& T = Timings.front();
-            REQUIRE(T.GraphId == MeasuredGraphs.at(Gpu.size()) && T.PassName == PassName);
-            REQUIRE(std::isfinite(T.DurationMs) && T.DurationMs >= 0);
-            Gpu.push_back(T.DurationMs * 1000);
+            REQUIRE(RDG.GetLastGraphGpuTimings(Timings));
+            Total.push_back(PCColorChecks::TotalGpuUs(Timings, MeasuredGraphs.at(Gpu.size()), PassName));
+            Gpu.push_back(Timings.front().DurationMs * 1000);
         }
     }
     REQUIRE(Renderer.WaitForSubmissions() && Update.size() == Samples);
@@ -373,7 +426,11 @@ void Measure(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Tasks,
     PrintDistribution("update", Update);
     PrintDistribution("render", Render);
     PrintDistribution("submit_wait", Wait);
-    if (HardwareTiming) PrintDistribution("gpu", Gpu);
+    if (HardwareTiming)
+    {
+        PrintDistribution("gpu", Gpu);
+        PrintDistribution("gpu_sum", Total);
+    }
     else std::printf(" gpu_timing=unavailable");
     std::printf("\n");
 }
@@ -422,6 +479,13 @@ class FPCCanvasTests final : public FEngineBase
     int OnRun() override try
     {
         FCanvasFeature Canvas, Conflict;
+        FPostProcessRenderFeature Post(FPostProcessConfig{.ToneMapping = EToneMapping::Clamp});
+        FPostProcessRenderFeature Film(FPostProcessConfig{.ToneMapping = EToneMapping::Reinhard});
+        FOutputRenderFeature Output(FOutputConfig{.TargetName = ColorName, .Encoding = EOutputEncoding::Linear});
+        FOutputRenderFeature Encoded(FOutputConfig{.TargetName = ColorName, .Encoding = EOutputEncoding::SRGB});
+        FPostProcessRenderFeature Bloom(FPostProcessConfig{
+            .ToneMapping = EToneMapping::Clamp, .ExposureEV = -2.f, .BloomStrength = 1.f});
+        FPostProcessRenderFeature Invalid(FPostProcessConfig{.ExposureEV = 25.f});
         FRenderer Renderer;
         const auto Start = FClock::now();
         FRenderFrameworkDesc Desc;
@@ -430,13 +494,17 @@ class FPCCanvasTests final : public FEngineBase
         Desc.MaterialConfig.InitialMaxInstances = 16;
         Desc.MaterialConfig.InitialMaxParamVec4 = 32;
         REQUIRE(Renderer.AttachExternalFeature(&Canvas));
+        REQUIRE(Renderer.AttachExternalFeature(&Post));
+        REQUIRE(Renderer.AttachExternalFeature(&Output));
         if (!Renderer.Initialize(WorkerPool(), std::move(Desc)))
             throw std::runtime_error(std::string(Renderer.GetLastError()));
         std::printf("PCCanvas cold_initialize_us=%.2f material_ddc=default\n", Micros(Start, FClock::now()));
         REQUIRE(Renderer.GetMaterial() && Renderer.GetRHI() && Renderer.GetRDG());
         REQUIRE(!Renderer.GetRHI()->HasPresentationSurface());
         REQUIRE(!Renderer.AttachExternalFeature(&Conflict));
-        REQUIRE(Renderer.GetActiveFeatureCount() == 1);
+        REQUIRE(!Renderer.AttachExternalFeature(&Encoded)); // Target name already owned.
+        REQUIRE(!Renderer.AttachExternalFeature(&Invalid));
+        REQUIRE(Renderer.GetActiveFeatureCount() == 3);
         auto& Tasks = TaskSystem();
         Tasks.Advance(1);
         CheckRendering(Renderer, Canvas, Tasks, "first_attach");
@@ -465,12 +533,20 @@ class FPCCanvasTests final : public FEngineBase
             REQUIRE(Last && Renderer.DetachExternalFeature(&Canvas));
             REQUIRE(Last.GetStatus() == ERDGSubmitStatus::Accepted);
         }
-        REQUIRE(Canvas.WasCleanupSuccessful() && !Renderer.GetRDG()->HasRenderTarget(ColorName));
+        REQUIRE(Canvas.WasCleanupSuccessful() && Renderer.GetRDG()->HasRenderTarget(ColorName));
         REQUIRE(!Mat.FindVertexFactory(FactoryName) && !Mat.FindPassTemplate(PassName));
         REQUIRE(Mat.GetStats().InstanceCount == 0 && Mat.GetStats().MaterialCount == 0);
         REQUIRE(Renderer.NotifyResize({96, 64}) && Renderer.AttachExternalFeature(&Canvas));
         CheckRendering(Renderer, Canvas, Tasks, "reattach");
+        REQUIRE(Renderer.DetachExternalFeature(&Post) && Renderer.AttachExternalFeature(&Film));
+        CheckColorSpaces(Renderer, Tasks);
+        REQUIRE(Renderer.DetachExternalFeature(&Output) && !Renderer.GetRDG()->HasRenderTarget(ColorName));
+        REQUIRE(Renderer.DetachExternalFeature(&Film));
+        REQUIRE(Renderer.AttachExternalFeature(&Bloom) && Renderer.AttachExternalFeature(&Encoded));
+        CheckEncodedOutput(Renderer, Tasks);
         REQUIRE(Renderer.DetachExternalFeature(&Canvas) && Canvas.WasCleanupSuccessful());
+        REQUIRE(Renderer.DetachExternalFeature(&Encoded) && !Renderer.GetRDG()->HasRenderTarget(ColorName));
+        REQUIRE(Renderer.DetachExternalFeature(&Bloom) && Renderer.GetFeatureCount() == 0);
         REQUIRE(Renderer.GetRHI()->GetCounters().ValidationErrors == 0);
         Renderer.Shutdown();
         REQUIRE(!Renderer.GetRHI() && !Renderer.GetRDG() && !Renderer.GetMaterial());

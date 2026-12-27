@@ -3,6 +3,7 @@
 
 #include <GPUDriven/Lighting.h>
 #include <RenderFramework/IRenderFeature.h>
+#include <RenderFramework/RenderResources.h>
 
 #include <memory>
 #include <string>
@@ -10,7 +11,7 @@
 namespace Maho::GPUDriven
 {
 struct FView;
-struct FOutput;
+
 
 // Driver-only. The feature owns immutable programs. All graph resources and
 // the lifetime of this view are local to Record. No history or pending work
@@ -20,7 +21,7 @@ class FLightingPasses final
 public:
     FLightingPasses() = default;
     [[nodiscard]] bool Initialize(const FRenderContext&, std::string& Error);
-    [[nodiscard]] bool Record(const FRenderFrameContext&, const FView&, const FOutput&,
+    [[nodiscard]] bool Record(const FRenderFrameContext&, const FView&, const FRenderViewResources&,
         FRDGTextureHandle FinalColor, FLightingOutput&) const;
 private:
     struct FPrograms;

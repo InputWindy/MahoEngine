@@ -34,9 +34,18 @@
 - **渲染场景后端和绘制分离。** [IRenderScene](Plugins/Gameplay/Features/RenderFeature/Public/Backend/RenderScene/IRenderScene.h) 维护单个世界的代理集合，按批提交变更，发布独立、不可变的 [RenderSceneTypes](Plugins/Gameplay/Features/RenderFeature/Public/DrawTypes/RenderScene/RenderSceneTypes.h) 快照。后端可由工具独立使用，可按逻辑模块 `RenderScene` 替换。逻辑资产和排序数据随快照交接。图形适配按项目选择接入 Graphics 公共接口，在本图解析资源。图内句柄不得跨图复用。具体绘制、可见性策略、LOD 和 RDG Pass 归图形侧 `Maho::IRenderFeature`。
 - **UI 的分工。** UIFeature 管理声明式视图树、绑定、交互和按世界的上下文。组件只保存实体关联、可见性等值数据。`UIFeature/Public/DrawTypes/` 通过 `Maho::UIDrawTypes` 单独公开绘制快照。`Public/Backend/` 公开后端协议，默认 ImGui 适配代码放在 `Private/ImGui/`，通过 Input 和 Window 处理交互。UIRenderFeature 只处理项目指定的绘制包、目标、纹理、GPU 资源和 RDG Pass，不驱动 UI、输入或业务事件。验证跨世界隔离、后端替换与卸载、快照复用和真实绘制。
 
+### 多管线的图内资源和输出
+
+- **按可复用职责拆分。** 2D、3D 前向和 GPU Driven 共用图内资源、后处理与输出协议。项目选择和组装 Feature，允许独立使用、替换、裁剪或融合。单个效果可以声明多个 Pass。GPU Driven 管理几何上传、可见性、LOD、间接命令与材质解析。阴影、延迟光照、透明合成和显示输出按职责另外挂载。前向可复用光照计算，无需提供延迟 GBuffer。简单画布可直接生成显示线性颜色。
+- **一张图按视图交接。** 用 [RenderResources.h](Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h) 和 `FRenderBlackboard` 交接主视图和独立采集结果。视图仅发布本图有效的资源。深度须声明方向，法线、速度及其他辅助资源按需交付。读取旧颜色产生新结果时用不同的图内纹理，只有符合附件混合约定的叠加才原地 Load。黑板发布不会保活 Pass，离屏结果须有真实消费者或外部写入。闭包只捕获声明期冻结的数据。
+- **颜色只转换一次。** SceneColor 使用场景线性 RGB，保留 HDR 高光。DisplayColor 使用完成曝光和色调映射的显示线性 RGB。输出端按目标格式执行唯一一次显示编码，明确直通与预乘 Alpha，颜色转换不作用于 Alpha。屏幕 UI 默认在显示线性阶段合成，场景内精灵可以参与曝光。捕获、无窗口和仅深度用途无需呈现。
+- **框架不固定绘制阶段。** Feature 的顺序只确定声明时生产者和消费者的先后。资源访问、剪枝、屏障、显存复用和提交由 RDG 统一处理。RHI 不选择场景或显示策略。缺失必要输入、输出冲突或能力不足须明确失败，禁止隐式截断、额外同步和静默回退。
+
 ## Graphics 与 Gameplay 冻结范围
 
-**2026-12-27 GPU Driven 验收后重新冻结。** 本轮临时开放已全部结束。[GPUDrivenRenderFeature](Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[VirtualShadowMap](Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](Plugins/Graphics/SurfaceCache/README.md)、Material 的量化顶点和纯位置工厂、RHI / RDG / ShaderCompiler 的 64 位存储缓冲和立方体采样，以及 SceneFeature 的 SpatialAccel 只读导出均已冻结。组件后端消费 Gameplay 只读快照，取数协议由 Material 管理，图与 Pass 由 RDG 编排。
+**2026-12-27 Graphics 已重新冻结。** 实时 VSM、GPU Driven 绘制职责拆分、按视图交接资源、共用后处理、UI 合成、显示输出及其构建接线已纳入[冻结基线](Docs/GraphicsAcceptance.md)。本轮 Graphics 的局部解冻全部结束，其他模块的冻结范围保持不变。
+
+**GPU Driven 既有基线。** [GPUDrivenRenderFeature](Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[VirtualShadowMap](Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](Plugins/Graphics/SurfaceCache/README.md)、Material 的量化顶点和纯位置工厂、RHI / RDG / ShaderCompiler 的 64 位存储缓冲和立方体采样，以及 SceneFeature 的 SpatialAccel 只读导出均已冻结。组件后端消费 Gameplay 只读快照，取数协议由 Material 管理，图与 Pass 由 RDG 编排。
 
 **冻结范围包括 `Plugins/Graphics` 和 `Plugins/Gameplay`。** 覆盖两个目录的公共契约、默认实现、依赖、构建接入和随附后端。此前针对 PC GPU Driven、UI 拆分和 VertexFactory 的图形局部解冻均已结束。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展公共接口、改变既有行为或依赖边界，须先由开发者明确解冻对应范围。
 

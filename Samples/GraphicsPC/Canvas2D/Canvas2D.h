@@ -19,7 +19,6 @@ struct FTraits : TExtendRenderPolicy<TRenderTraits<ERenderProfile::Canvas2D>,
 };
 using FRenderer = TRenderFramework<ERenderProfile::Canvas2D, FTraits>;
 
-inline constexpr std::string_view ColorName = "PCCanvas.Color";
 inline constexpr std::string_view FactoryName = "PCCanvas.Quad";
 inline constexpr std::string_view PassName = "PCCanvas.Sprites";
 
@@ -33,13 +32,18 @@ struct FSprite
     std::uint32_t OverlayAtlas = 0;
 };
 
+// Choose scene-linear HDR for world effects or display-linear for a canvas
+// whose artwork should bypass exposure and tone mapping.
+enum class ECanvasSpace : std::uint8_t { SceneLinear, DisplayLinear };
+
 // Pass via FRenderFrameParams::UserFrameData. The span is consumed synchronously.
-// Later entries cover earlier entries. Empty lists still clear and publish ColorName.
+// Later entries cover earlier entries. Empty lists still clear and publish a color.
 // Both the clear value and the output use premultiplied alpha.
 struct FFrame
 {
     std::span<const FSprite> Sprites;
     FRHIClearColor Clear{0, 0, 0, 0};
+    ECanvasSpace Space = ECanvasSpace::SceneLinear;
 };
 
 // All operations run on the render driver. Populate between frames, after attach
@@ -60,7 +64,6 @@ public:
     [[nodiscard]] bool IsRequired() const noexcept override { return true; }
     [[nodiscard]] bool IsCompatible(const FResolvedRenderCaps& Caps) const noexcept override;
     bool OnAttach(const FRenderContext& Ctx) override;
-    void OnResize(const FRenderContext& Ctx, FRHIExtent2D Size) override;
     void OnRecord(const FRenderFrameContext& Ctx) override;
     void OnDetach(const FRenderContext& Ctx) noexcept override;
     void OnDeviceFault() noexcept override;
@@ -85,7 +88,7 @@ private:
     std::vector<FMaterialInstanceHandle> Instances;
     std::vector<FAtlas> Atlases;
     FMaterialPassBindingLayout Bindings;
-    bool bFactory = false, bPass = false, bTarget = false, bClean = true;
+    bool bFactory = false, bPass = false, bClean = true;
     std::size_t DrawCount = 0;
 
     bool Record(const FRenderFrameContext& Ctx, const FFrame& Frame);

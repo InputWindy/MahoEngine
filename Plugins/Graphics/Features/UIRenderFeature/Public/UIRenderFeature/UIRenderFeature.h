@@ -2,11 +2,12 @@
 #pragma once
 
 #include <RenderFramework/IRenderFeature.h>
+#include <RenderFramework/RenderResources.h>
 #include <UIDrawTypes/UIDrawTypes.h>
 
 #include <cstdint>
 #include <memory>
-#include <string>
+#include <optional>
 #include <string_view>
 
 namespace Maho
@@ -14,12 +15,14 @@ namespace Maho
 
 struct FUIRenderFeatureConfig
 {
-    /// Publish a written, loadable color attachment at this key before UI.
-    std::string TargetBlackboardKey = "SceneColor";
+    /// Straight-alpha vertex tints. Linear is the default for numeric UI colors.
+    /// SRGB decodes authored RGB before interpolation. Alpha and coverage stay linear.
+    EOutputEncoding VertexEncoding = EOutputEncoding::Linear;
     std::int32_t RenderOrder = 900;
-    /// Explicit direct output clears the swapchain. It cannot be combined with a present source.
-    bool bDrawToSwapchain = false;
-    FRHIClearColor SwapchainClear{};
+    /// UI-only. Start a new DisplayColor on the specified straight-alpha
+    /// linear RGBA [0,1] background. A terminal output feature is still needed.
+    /// Unset for an overlay on an existing DisplayColor.
+    std::optional<FRHIClearColor> CanvasClear;
 };
 
 /// Per-graph declaration counts, independent of GPU completion. AtlasUploads counts
@@ -36,8 +39,11 @@ struct FUIRenderStats
 
 /// Attach to one TRenderFramework. All methods run serially on its driver.
 /// Publish an immutable FUIDrawSnapshot in this graph's blackboard before OnRecord.
-/// Missing or empty snapshots emit no pass. Invalid geometry, missing outputs or
-/// unbound visible images abort this graph. Callers can reuse a snapshot across
+/// For an overlay, first publish a written, loadable FRenderViews::Main.DisplayColor.
+/// Blend in display-linear light before the terminal encoding and screen transform.
+/// Missing or empty snapshots skip an overlay, or only clear a UI-only canvas.
+/// Invalid geometry, conflicting producers, missing outputs or unbound visible
+/// images abort this graph. Callers can reuse a snapshot across
 /// graphs without advancing UI. Neither input nor a UI service is consulted.
 class FUIRenderFeature final : public IRenderFeature
 {
@@ -49,7 +55,9 @@ public:
 
     /// Copy a blackboard key for this image generation. Each consuming graph
     /// must publish its own single-sample, linearly filterable 2D sampled image.
-    /// Registration may throw on allocation failure. Bindings survive detach.
+    /// Its sampled RGB must be linear (sRGB images use sRGB views), alpha straight.
+    /// Atlas bytes are linear RGBA. Registration can throw on allocation failure.
+    /// Bindings survive detach.
     [[nodiscard]] bool RegisterImageTexture(FUITextureHandle Image, std::string_view Key);
     void UnregisterImageTexture(FUITextureHandle Image) noexcept;
     [[nodiscard]] FUIRenderStats GetLastFrameStats() const noexcept;

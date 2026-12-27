@@ -80,15 +80,17 @@ struct FScene
     // Exact skips submission when compilation has not caught up. Projects
     // editing live may opt into the material service's fallback policy.
     EMaterialPipelinePolicy PipelinePolicy = EMaterialPipelinePolicy::Exact;
+    // Transparent exports preserve zero coverage outside opaque geometry.
+    // Set this for an opaque black background and full-scene effects.
+    bool bOpaqueBackground = false;
 };
 
 // All calls are serialized with the framework on the driver. The feature owns
-// the material instances, masters and the named per-slot color target.
-// Its templates and target name are exclusive to this feature while attached.
+// the material instances, masters and geometry. Each graph publishes sampled
+// HDR scene color and reverse depth. The output feature owns the final target.
 class FForwardFeature final : public IRenderFeature
 {
 public:
-    static constexpr std::string_view ColorName = "PCForward.Color";
     static constexpr std::string_view PassName = "PCForward.Opaque";
     [[nodiscard]] static const IMaterialPassTemplate& OpaqueTemplate() noexcept;
 
@@ -106,7 +108,6 @@ public:
     bool IsRequired() const noexcept override { return true; }
     bool IsCompatible(const FResolvedRenderCaps& Caps) const noexcept override;
     bool OnAttach(const FRenderContext& Context) override;
-    void OnResize(const FRenderContext& Context, FRHIExtent2D Extent) override;
     void OnRecord(const FRenderFrameContext& Context) override;
     void OnDetach(const FRenderContext& Context) noexcept override;
     void OnDeviceFault() noexcept override;
@@ -138,7 +139,7 @@ private:
     std::vector<FMaterialInstanceHandle> Instances;
     std::array<FRHIBufferDesc, 3> Descriptors{};
     std::array<FRHIBufferHandle, 3> Buffers{};
-    bool bFactory = false, bModel = false, bPass = false, bTarget = false;
+    bool bFactory = false, bModel = false, bPass = false;
     bool bReleased = true;
 };
 

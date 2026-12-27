@@ -58,7 +58,7 @@ struct FShadowFeedback final : IRenderFeature
     FRHIBufferDesc Desc{20, ERHIBufferUsage::TransferDst,ERHIMemoryUsage::GpuToCpu,"Test.VSMFeedback"};
     FRHIBufferHandle Readback{};
     std::string_view GetName() const noexcept override { return "Test.VSMFeedback"; }
-    std::int32_t GetOrder() const noexcept override { return 2; }
+    std::int32_t GetOrder() const noexcept override { return 602; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
         Readback = Ctx.RHI->CreateBuffer(Desc);
@@ -71,11 +71,11 @@ struct FShadowFeedback final : IRenderFeature
         Recorded = false;
         if (!Enabled) return;
         const auto* Result = Ctx.Blackboard->Find<VirtualShadow::FResult>();
-        const auto* Out = Ctx.Blackboard->Find<FOutput>();
+        const auto* Out = Ctx.Blackboard->Find<FRenderViews>();
         if (!Result || !Out) return Ctx.RequestAbort();
         if (Result->Pages.empty()) return;
         VirtualShadow::FFeedback Feedback;
-        if (!Source->Provider->MarkDepth(Ctx,*Result,{Out->Depth,FVertexObjectData::Identity},Feedback))
+        if (!Source->Provider->MarkDepth(Ctx,*Result,{Out->Main.SceneDepth.Texture,FVertexObjectData::Identity},Feedback))
             return Ctx.RequestAbort();
         const auto Src = Feedback.Records;
         const auto Dst = Ctx.Builder.ImportExternalBuffer(Desc.DebugName,Readback,Desc,ERHIBufferState::TransferDst);

@@ -86,7 +86,7 @@ struct FScreenCheck final : IRenderFeature
     FRHIBufferDesc Desc{40,ERHIBufferUsage::TransferDst,ERHIMemoryUsage::GpuToCpu,"Test.Probes"};
     FRHIBufferHandle Readback{};
     std::string_view GetName() const noexcept override { return "Test.ScreenSpace"; }
-    std::int32_t GetOrder() const noexcept override { return 5; }
+    std::int32_t GetOrder() const noexcept override { return 605; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
         std::string Error;
@@ -106,9 +106,9 @@ struct FScreenCheck final : IRenderFeature
     void OnDeviceFault() noexcept override { Readback={}; }
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
-        const auto* Input=Ctx.Blackboard->Find<FOutput>();
+        const auto* Input=Ctx.Blackboard->Find<FRenderViews>();
         if (!Input) return Ctx.RequestAbort();
-        SC::FScreenView V{Input->Depth,Input->Color,Input->NormalRoughness};
+        SC::FScreenView V{Input->Main.SceneDepth.Texture,Input->Main.SceneColor.Texture,Input->Main.GBuffer.NormalRoughness};
         V.SkySH[0]={.886227f,.886227f,.886227f};
         V.PreviousViewProjection[0]=1;
         V.PreviousViewProjection[5]=-1;

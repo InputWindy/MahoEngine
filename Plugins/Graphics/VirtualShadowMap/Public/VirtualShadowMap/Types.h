@@ -12,6 +12,20 @@ namespace Maho::VirtualShadow
 {
 inline constexpr std::uint32_t PageSize = 128, RootPages = 128, Mips = 8, TableStride = 21845;
 
+// Immutable world-space caster packet for one graph. Storage words are uint32.
+// Vertex = xyz float bits + half2 UV. Indices are absolute uint32 (IndexInput).
+// Cluster = min.xyz, firstIndex, max.xyz, indexCount, material row, three pads.
+// Material = UV scale.xy/offset.xy, opacity, cutoff, bindless albedo (UINT_MAX
+// for white), masked flag. All index/range values must fit the supplied arrays.
+// Producers validate the contents and keep images and their registrations alive
+// through completion. Textures declares every sampled bindless albedo to RDG.
+struct FPageGeometry
+{
+    FRDGBufferHandle Vertices{}, Indices{}, Clusters{}, Materials{};
+    std::uint32_t VertexCount = 0, IndexCount = 0, ClusterCount = 0, MaterialCount = 0;
+    std::span<const FRDGTextureHandle> Textures;
+};
+
 // A sampled external image starts in ShaderRead. Its owner retains the image
 // through completion of every graph using it. Or provide one graph-local image
 // from an earlier pass via the blackboard. Only one form may be set.

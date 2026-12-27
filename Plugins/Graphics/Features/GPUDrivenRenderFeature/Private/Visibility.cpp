@@ -102,10 +102,10 @@ bool ResolveTiles(const FRenderFrameContext& Context, const FView& View, const F
     const auto Args = Compact ? Results.ShadeArguments : Results.MaterialBins;
     const auto Bins = Compact ? Results.ShadePixels : Results.TileBins;
     const auto Load = Inputs.Load ? ERHILoadOp::Load : ERHILoadOp::Clear;
-    FRDGRenderTargetBindingSlots Targets{};
-    Targets[0] = {Output.Color, Load, ERHIStoreOp::Store, {0, 0, 0, 0}};
-    Targets[1] = {Output.NormalRoughness, Load, ERHIStoreOp::Store, {0, 0, 0, 0}};
-    Targets[2] = {Output.SurfaceData, Load, ERHIStoreOp::Store, {0, 0, 0, 0}};
+    auto Targets = Inputs.Targets;
+    Targets.DepthStencil = {};
+    for (unsigned I=0; I<3; ++I) Targets[I].Load = Load;
+    Targets[1].Clear = {0, 0, 0, 0};
 
     constexpr std::array<std::uint32_t, 6> IndexData{0, 1, 2, 2, 1, 3};
     const auto Quad = Graph.CreateTransientBuffer({sizeof(IndexData), U::Index, ERHIMemoryUsage::CpuToGpu,
@@ -303,7 +303,7 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
 
     FRDGRenderTargetBindingSlots Targets{};
     Targets[0] = {V.Ids, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 0, 0}};
-    Targets.DepthStencil = {Output.Depth, Inputs.Load ? ERHILoadOp::Load : ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
+    Targets.DepthStencil = {Inputs.Targets.DepthStencil.Texture, Inputs.Load ? ERHILoadOp::Load : ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
     if (!Graph.AddPass("GPUDriven.VisBuffer", S.Raster, FHardware::FParameters{Pool, Data, View.ViewProjection,
         Identity, Commands, Counts, Targets},
         [Ranges](FGraphicsPassContext& Cmd, const FHardware::FParameters& P)

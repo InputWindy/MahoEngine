@@ -26,6 +26,7 @@
 #include <optional>
 #include <RenderFramework/IRenderFeature.h>
 #include <RenderFramework/RenderBlackboard.h>
+#include <RenderFramework/RenderResources.h>
 #include <RenderFramework/RenderTraits.h>
 #include <Runtime/Async/TaskSystem.h>
 #include <Runtime/Async/WorkerPool.h>
@@ -69,7 +70,7 @@ struct FRenderFrameworkDesc
 /// @brief Per-frame inputs passed to `TRenderFramework::RenderFrame`.
 struct FRenderFrameParams
 {
-    /// @brief Target extent for this frame (`{0, 0}` = use live swapchain extent or current extent).
+    /// @brief Logical view extent for this frame (`{0, 0}` = use live swapchain extent or current extent).
     FRHIExtent2D TargetExtent{};
     /// @brief Read-only project packet borrowed for this RenderFrame call. Finish the
     ///        producer before entry. Hooks and features copy recording inputs by value
@@ -373,7 +374,8 @@ private:
         {
             if (RhiLease->HasPresentationSurface())
             {
-                const FRHIExtent2D SwapExtent = RhiLease->GetSwapchainExtent();
+                const auto Surface = RhiLease->GetSwapchainInfo();
+                const auto SwapExtent = LogicalViewExtent(Surface.Extent, Surface.Transform);
                 CurrentExtent = (SwapExtent.Width > 0u && SwapExtent.Height > 0u)
                     ? SwapExtent
                     : InDesc.InitialExtent;
@@ -503,7 +505,8 @@ public:
         {
             if (RhiLease && RhiLease->HasPresentationSurface())
             {
-                if (!RhiLease->Resize(NewExtent.Width, NewExtent.Height))
+                const auto Physical = LogicalViewExtent(NewExtent, RhiLease->GetSwapchainInfo().Transform);
+                if (!RhiLease->Resize(Physical.Width, Physical.Height))
                 {
                     LastError = "IRHI::Resize failed";
                     return false;
@@ -546,7 +549,8 @@ public:
             {
                 if (RhiLease->HasPresentationSurface())
                 {
-                    EffectiveExtent = RhiLease->GetSwapchainExtent();
+                    const auto Surface = RhiLease->GetSwapchainInfo();
+                    EffectiveExtent = LogicalViewExtent(Surface.Extent, Surface.Transform);
                 }
             }
             if (EffectiveExtent.Width == 0u || EffectiveExtent.Height == 0u)

@@ -10,6 +10,10 @@
 #include <GPUDriven/VirtualStreaming.h>
 #include <SpatialAccel/ISpatialAccel.h>
 #include <GPUDriven/GPUDrivenRenderFeature.h>
+#include <GPUDriven/ShadowCasters.h>
+#include <GPUDriven/SceneFeatures.h>
+#include <OutputRenderFeature/OutputRenderFeature.h>
+#include <PostProcessRenderFeature/PostProcessRenderFeature.h>
 #include <RenderFramework/RenderFramework.h>
 #include <RenderScene/IRenderScene.h>
 #include <Runtime/EngineBase.h>
@@ -271,7 +275,7 @@ std::shared_ptr<const FScene> BuildScene(EScene Set)
 using FCounts = std::array<std::uint32_t, 4>; // Rigid, Skin, Spline, Landscape.
 class FCountProbe final : public IRenderFeature, public FSceneUploadStats
 {
-    FRHIBufferDesc Desc{2 * sizeof(FCounts) + 8, ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuToCpu, "Test.Counts"};
+    FRHIBufferDesc Desc{2 * sizeof(FCounts) + 16, ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuToCpu, "Test.Counts"};
     FRHIBufferHandle Buffer{};
 public:
     enum class EReject { None, BeforeExecute, AfterUpload };
@@ -280,7 +284,7 @@ public:
     bool HasLate = false;
     FCounts Late{};
     std::string_view GetName() const noexcept override { return "GPUDriven.TestCounts"; }
-    std::int32_t GetOrder() const noexcept override { return 1; }
+    std::int32_t GetOrder() const noexcept override { return 601; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
         Buffer = Ctx.RHI->CreateBuffer(Desc);
@@ -306,13 +310,20 @@ public:
         HasLate = Second.IsValid();
         const auto Dst = Ctx.Builder.ImportExternalBuffer("Test.Counts", Buffer, Desc, ERHIBufferState::TransferDst);
         const auto Bytes = Out->BatchCount * sizeof(std::uint32_t);
-        if (const auto* Captures = Ctx.Blackboard->Find<FCaptureOutputs>();
-            Captures && !std::ranges::all_of(Captures->Views,
-                [](const FOutput& V) { return !V.Color.IsValid() && V.Depth.IsValid(); }))
+        const auto* Images = Ctx.Blackboard->Find<FRenderViews>();
+        if (!Images || !Images->Main.SceneDepth.Texture.IsValid()) return Ctx.RequestAbort();
+        const auto& Captures = Images->Captures;
+        if (!std::ranges::all_of(Captures, [](const auto& V) { return V.bDepthOnly && V.SceneDepth.Texture.IsValid(); }))
         {
-            if (Captures->Views.size() != 2) return Ctx.RequestAbort();
-            const std::array Targets{Captures->Views[0].Color, Captures->Views[1].Color};
-            if (Targets[0] == Targets[1] || Targets[0] == Out->Color || Targets[1] == Out->Color)
+            if (Captures.size() != 2) return Ctx.RequestAbort();
+            const std::array Targets{Captures[0].SceneColor.Texture, Captures[1].SceneColor.Texture};
+            for (const auto Target : Targets)
+            {
+                const auto CaptureDesc = Ctx.Builder.GetTextureDesc(Target);
+                if (!CaptureDesc || CaptureDesc->Format != ERHIFormat::R16G16B16A16_SFloat) return Ctx.RequestAbort();
+            }
+            if (Targets[0] == Targets[1] || Targets[0] == Images->Main.SceneColor.Texture
+                || Targets[1] == Images->Main.SceneColor.Texture)
                 return Ctx.RequestAbort();
             if (!Ctx.Builder.AddPass("Test.Captures", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
             {
@@ -326,7 +337,7 @@ public:
                     Region.Extent = {1,1,1};
                     for (unsigned I = 0; I < 2; ++I)
                         C.CommandList.CopyTextureToBuffer(C.GetRHITexture(Targets[I]), C.GetRHIBuffer(Dst),
-                            Region, 2 * sizeof(FCounts) + I * 4);
+                            Region, 2 * sizeof(FCounts) + I * 8);
                 };
             }, ERDGPassFlags::NeverCull)) return Ctx.RequestAbort();
         }
@@ -346,9 +357,10 @@ public:
 
     void CheckCaptures(IRHI& Device)
     {
-        std::array<FPixel,2> Results{};
+        using FHalfPixel = std::array<std::uint16_t,4>;
+        std::array<FHalfPixel,2> Results{};
         EXPECT(Device.ReadbackBuffer(Buffer, std::as_writable_bytes(std::span(Results)), 2 * sizeof(FCounts)));
-        EXPECT(Results[0] == Green && Results[1] == Clear);
+        EXPECT((Results[0] == FHalfPixel{0,0x3c00,0,0x3c00} && Results[1] == FHalfPixel{}));
     }
 
     void Check(IRHI& Device, const FScene& Scene, FCounts Expected)
@@ -496,7 +508,7 @@ struct FRun
     void Read(std::size_t Slot)
     {
         std::uint32_t W{}, H{};
-        EXPECT(Assets.Renderer.GetRDG()->ReadbackRenderTarget(FGPUDrivenRenderFeature::ColorName, Slot, W, H, Pixels));
+        EXPECT(Assets.Renderer.GetRDG()->ReadbackRenderTarget("Output.Color", Slot, W, H, Pixels));
         EXPECT(W == Side && H == Side && Pixels.size() == W * H * sizeof(FPixel));
     }
 
@@ -907,6 +919,7 @@ struct FRun
 #include "GPUDrivenVisibilityTests.h"
 #include "GPUDrivenSurfaceCacheTests.h"
 #include "GPUDrivenVirtualShadowTests.h"
+#include "GPUDrivenLiveShadowTests.h"
 
 class FGPUDrivenTests final : public FEngineBase
 {
@@ -916,12 +929,18 @@ class FGPUDrivenTests final : public FEngineBase
         EXPECT(Device);
         std::optional<FGPUDrivenRenderFeature> Feature;
         FCountProbe Probe;
+        FShadowRenderFeature Shadow;
+        FDeferredLightingRenderFeature Lighting;
+        FTranslucencyRenderFeature Translucency;
+        FPostProcessConfig Transform;
+        Transform.ToneMapping = EToneMapping::Clamp;
+        FPostProcessRenderFeature Post(Transform);
+        FOutputRenderFeature Output;
         FRenderer Renderer;
         FRenderFrameworkDesc Desc;
         Desc.DebugName = "GPUDriven";
         Desc.InitialExtent = {Side, Side};
         Desc.FramesInFlight = 2;
-        Desc.DeviceProfile.ColorFormat = ERHIFormat::R8G8B8A8_UNorm;
         if (!Renderer.Initialize(WorkerPool(), std::move(Desc)))
         {
             const auto Error = Renderer.GetLastError();
@@ -949,6 +968,11 @@ class FGPUDrivenTests final : public FEngineBase
             {Left, {1, 0, 0, 1}, {}, Assets.Albedo}, {Right, {0, 1, 0, 1}}, {Override, {0, 0, 1, 1}},
             {Coarse, {1, 1, 0, 1}}, {Ground, {1, 1, 1, 1}, Assets.Albedo}
         });
+        EXPECT(Renderer.AttachExternalFeature(&Shadow));
+        EXPECT(Renderer.AttachExternalFeature(&Lighting));
+        EXPECT(Renderer.AttachExternalFeature(&Translucency));
+        EXPECT(Renderer.AttachExternalFeature(&Post));
+        EXPECT(Renderer.AttachExternalFeature(&Output));
         Assets.Attach(*Feature, Probe);
         WaitForPrograms(*Feature, Material);
         EXPECT(Material.GetStats().InstanceCount == Initial.InstanceCount + Materials.size());
@@ -978,9 +1002,15 @@ class FGPUDrivenTests final : public FEngineBase
         CheckSurfaceCache(Run);
         TestLargeMaterial(Run);
         TestSurfaceModels(Run, Feature);
+        TestLiveShadows(Run);
         EXPECT(Assets.Release());
+        EXPECT(Renderer.DetachExternalFeature(&Output));
+        EXPECT(Renderer.DetachExternalFeature(&Post));
+        EXPECT(Renderer.DetachExternalFeature(&Translucency));
+        EXPECT(Renderer.DetachExternalFeature(&Lighting));
+        EXPECT(Renderer.DetachExternalFeature(&Shadow));
         EXPECT(Feature->WasReleased() && !Feature->IsReady() && !Renderer.GetFeatureCount());
-        EXPECT(!Renderer.GetRDG()->HasRenderTarget(FGPUDrivenRenderFeature::ColorName));
+        EXPECT(!Renderer.GetRDG()->HasRenderTarget("Output.Color"));
         const auto Restored = Material.GetStats();
         EXPECT(Restored.InstanceCount == Initial.InstanceCount && Restored.MaterialCount == Initial.MaterialCount);
         EXPECT(Restored.VertexFactoryCount == Initial.VertexFactoryCount

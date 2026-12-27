@@ -16,10 +16,10 @@ target_link_libraries(MahoGPUDrivenBackend PUBLIC Maho::GPUDrivenTypes Maho::Run
 
 # Consumers of prepared scenes need not link the default implementation.
 add_library(MahoGPUDrivenRenderFeature STATIC EXCLUDE_FROM_ALL
-    Private/GPUDrivenRenderFeature.cpp Private/Programs.cpp Private/Occlusion.cpp
-    Private/VirtualGeometry.cpp Private/Lighting.cpp Private/Visibility.cpp)
+    Private/GPUDrivenRenderFeature.cpp Private/SceneFeatures.cpp Private/Programs.cpp Private/Occlusion.cpp
+    Private/VirtualGeometry.cpp Private/ShadowCasters.cpp Private/Lighting.cpp Private/Visibility.cpp)
 add_library(Maho::GPUDrivenRenderFeature ALIAS MahoGPUDrivenRenderFeature)
 maho_configure_target(MahoGPUDrivenRenderFeature)
 set_target_properties(MahoGPUDrivenRenderFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(MahoGPUDrivenRenderFeature PUBLIC Maho::GPUDrivenTypes Maho::RenderFramework
+target_link_libraries(MahoGPUDrivenRenderFeature PUBLIC Maho::GPUDrivenTypes Maho::RenderFramework Maho::VirtualShadowMapInterface
     PRIVATE Maho::RenderSceneGraphics)

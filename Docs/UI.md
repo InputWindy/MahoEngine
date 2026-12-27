@@ -12,14 +12,16 @@
 | 独立工具 | `Maho::UI` | `UI`，可选 `Input`、`Window` 和 `Log` |
 | 按世界更新 | `Maho::UIFeature` | `ECS UI`，输入同上 |
 | 只传递或保存快照 | `Maho::UIDrawTypes` | 无 |
-| 只绘制 | `Maho::UIRenderFeature` | 使用渲染框架选定的图形模块，无需 UI、输入或世界 |
+| 绘制到显示线性图像 | `Maho::UIRenderFeature` | 使用渲染框架选定的图形模块，无需 UI、输入或世界 |
+| 编码并输出到窗口或离屏目标 | `Maho::OutputRenderFeature` | 始终与场景共用同一终端，纯 UI 可单独挂接 |
 
 绘制快照归 `UIFeature/Public/DrawTypes/` 维护，和 `Public/Components/` 一样有独立的头文件目标。只读写快照的工具链接 `Maho::UIDrawTypes`，使用 `#include <UIDrawTypes/UIDrawTypes.h>` 即可。[独立编译检查](../Tests/Integration/UIDrawTypesContract.cpp)验证该目标只公开绘制数据，且无需任何运行时模块。
 
-完整应用把模块及其必需依赖合并到一次构建声明。绘制特性随消费者静态链接，无需加载绘制模块。以下清单对应[离屏集成测试](../Tests/Integration/UIRenderFeatureTests.cpp)。
+完整应用把模块及其必需依赖合并到一次构建声明。绘制特性随消费者静态链接，无需加载绘制模块。以下示例包含 UI 逻辑、绘制和终端输出。若还要对场景光照进行曝光与色调映射，再链接 `Maho::PostProcessRenderFeature` 并挂接对应特性。
 
 ```cmake
-target_link_libraries(MyApp PRIVATE Maho::Runtime Maho::UIFeature Maho::UIRenderFeature)
+target_link_libraries(MyApp PRIVATE Maho::Runtime Maho::UIFeature
+    Maho::UIRenderFeature Maho::OutputRenderFeature)
 maho_link_plugins(MyApp Log Paths Config Window Input ECS UI ShaderCompiler RHI RDG)
 ```
 
@@ -89,7 +91,26 @@ const auto Capture = Logic->Views().GetInputCapture();
 
 ## 交给渲染框架
 
-在渲染框架初始化前调用 `Renderer.AddFeature<FUIRenderFeature>()` 并检查返回值。项目可以在更早的特性中填入黑板，也可以在项目的渲染策略中定义以下钩子。示例约定 `UserFrameData` 指向本图的 `FUIDrawSnapshot`，项目有其他输入时可改用包含该成员的结构。
+### 场景叠加与纯 UI
+
+两个入口共用[视图资源协议](../Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h)。在渲染框架初始化前挂接特性。示例的 `Renderer` 已选用支持窗口和 Shader 编译的策略，`UIOnly` 表示整个主视图只画界面。
+
+```cpp
+FUIRenderFeatureConfig Draw{};
+if (UIOnly) Draw.CanvasClear = FRHIClearColor{0.04f, 0.04f, 0.04f, 1.f};
+if (!Renderer.AddFeature<FUIRenderFeature>(Draw)
+    || !Renderer.AddFeature<FOutputRenderFeature>(FOutputConfig{
+        .Encoding = EOutputEncoding::SRGB, .bPresent = true}))
+    return false;
+```
+
+- 场景叠加使用默认配置。3D 或需要场景效果的 2D 先发布 HDR `Main.SceneColor`，再由[后处理](../Plugins/Graphics/Features/PostProcessRenderFeature/README.md)生成独立的 `Main.DisplayColor`。已按显示亮度绘制的画布可以直接发布 `Main.DisplayColor`。UI 默认顺序为 900，在后处理 800 之后加载该附件并叠加，界面不参加曝光和辉光。有效的纯深度主视图跳过叠加。
+- 纯 UI 指定 `CanvasClear`。底色为 [0,1] 内的线性 RGBA，输入使用直通 alpha。UI 在没有其他视图生产者的图内创建一张 RGBA16F 的 `Main.DisplayColor`，在附件加载时清为预乘底色。没有可见绘制时只声明清屏。无需场景或后处理，也无需项目创建额外的底图。
+- [共享输出](../Plugins/Graphics/Features/OutputRenderFeature/README.md)默认顺序为 1000，读取单采样且可采样的 `Main.DisplayColor`，发布 `Main.OutputColor`。交换链旋转和最终 RGB 编码只在输出阶段处理。该特性独占本图的呈现声明，项目和其他特性不得另行调用 `ImportSwapchainTexture` 或 `SetPresentSource`。离屏时省略 `bPresent`，在提交完成后按目标名和槽读取结果。默认目标名为 `Output.Color`，默认编码为 `Linear`，检查显示字节时显式指定 `SRGB`。
+
+### 发布与重放快照
+
+项目可以在更早的特性中填入黑板，也可以在项目的渲染策略中定义以下钩子。示例约定 `UserFrameData` 指向本图的 `FUIDrawSnapshot`，项目有其他输入时可改用包含该成员的结构。
 
 ```cpp
 static constexpr bool bHasInlineFrameHooks = true;
@@ -103,9 +124,9 @@ static void OnBeforeRecordInline(FRenderFrameContext& Ctx)
 
 项目在驱动线程调用 `Renderer.RenderFrame(Tasks, {.UserFrameData = &Frozen})` 并检查结果。指针指向的对象须在调用过程中有效，黑板复制只读共享引用。每次建图重新选择输入。完整的无 UI 宿主示例见[纯绘制测试](../Tests/Integration/UIRenderOnlyTests.cpp)。
 
-1. 默认绘制顺序为 900。之前的 Pass 写入可加载的二维颜色附件，并通过 `Blackboard->SetTexture("SceneColor", Target)` 发布。可配置 `TargetBlackboardKey`。RDG 根据实际附件推导格式和采样数，UI 后可解析多采样目标。
-2. 没有快照或绘制包为空时跳过。非空包缺少目标、几何无效、可见图像缺失时中止本图。仅在显式设置 `bDrawToSwapchain` 时直接清屏绘制，不能再指定其他呈现源。
-3. `RegisterImageTexture(Handle, Key)` 关联纹理索引、代次和黑板键。各图分别发布可线性采样的单采样二维颜色纹理。跨图只传数据，禁止把图内资源句柄塞进快照。
+1. 非空叠加包要求 `Main.DisplayColor` 是本图已写入、可加载且与当前视图同尺寸的二维颜色附件，不能与 `Main.SceneColor` 使用同一句柄。缺少目标、无效几何或可见图像缺失时中止本图。没有快照或绘制包为空时跳过叠加。自定义多采样附件可在 UI 之后解析，须在共享输出前发布解析后的显示颜色。见[离屏集成测试](../Tests/Integration/UIRenderFeatureTests.cpp)。
+2. 顶点色为直通 alpha。`VertexEncoding` 默认按线性 RGB 解读，选择 `EOutputEncoding::SRGB` 时先解码 RGB 再插值。图集字节为线性 RGBA。混合在线性光下完成，alpha 不参与 sRGB 编解码。黑底上覆盖 50% 白色，sRGB 读回的三个颜色分量应接近 188。
+3. `RegisterImageTexture(Handle, Key)` 关联纹理索引、代次和黑板键。各图分别发布可线性采样的单采样二维颜色纹理，采样结果为线性 RGB 和直通 alpha。sRGB 图像使用相应的 sRGB 格式。跨图只传数据，禁止把图内资源句柄塞进快照。
 4. 快照包含逻辑坐标顶点、32 位绝对索引、裁剪命令和不可变 RGBA 字形页。版本号仅在同一上下文内有意义。宿主分配包、页及控制块。即便世界已销毁、后端动态库已卸载，宿主仍能重放旧包。持有分配代码的宿主须活到所有强弱引用释放。
 5. 几何交给 RDG 临时缓冲。字体页按槽和页对象复用，换序不会重复上传。每槽首次使用或页面内容变化仍可能阻塞上传。`GetLastFrameStats()` 记录建图数量和实际上传数，GPU 完成需由提交与回读确认。
 
@@ -123,7 +144,7 @@ maho_link_plugins(MyTool UI OVERRIDES UI=ProjectUI)
 
 [替代后端](../Tests/Integration/AlternativeUIBackend.cpp) 与默认实现运行相同的[独立上下文](../Tests/Integration/UITests.cpp)和[世界测试](../Tests/Integration/UIFeatureTests.cpp)。[输入测试](../Tests/Integration/UIInputTests.cpp)覆盖事件、会话隔离和 2,000 按钮。可从二进制目录执行 `MahoPluginUIInputTests.exe <受信任的中文字体路径>` 追加字形扩容检查。
 
-## 本次拆分验收
+## UI 逻辑与绘制拆分时的验收记录
 
 Windows x64 的 Development 与 Shipping 分别通过 114/114 项。另用 `ctest --preset windows-development -R '^(Integration|Gameplay)[.]UI' --repeat until-fail:10 --output-on-failure` 和对应 Shipping 命令，各通过 70 次。独立 MSVC AddressSanitizer 构建中 7 项各通过 3 次。另在关闭 Vulkan、无外部源码缓存的构建中编译并运行 `UIWithoutImGui`，未生成默认 UI 后端目标。
 

@@ -8,7 +8,8 @@ add_library(MahoVirtualShadowMapInterface INTERFACE)
 add_library(Maho::VirtualShadowMapInterface ALIAS MahoVirtualShadowMapInterface)
 target_link_libraries(MahoVirtualShadowMapInterface INTERFACE Maho::VirtualShadowMapTypes Maho::RenderFramework)
 
-add_library(MahoVirtualShadowMap STATIC EXCLUDE_FROM_ALL Private/VirtualShadowMap.cpp)
+add_library(MahoVirtualShadowMap STATIC EXCLUDE_FROM_ALL
+    Private/VirtualShadowMap.cpp Private/LiveShadowMap.cpp Private/PageRaster.cpp)
 add_library(Maho::VirtualShadowMap ALIAS MahoVirtualShadowMap)
 maho_configure_target(MahoVirtualShadowMap)
 set_target_properties(MahoVirtualShadowMap PROPERTIES POSITION_INDEPENDENT_CODE ON)

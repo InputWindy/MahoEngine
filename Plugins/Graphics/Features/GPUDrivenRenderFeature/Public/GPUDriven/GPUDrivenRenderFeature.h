@@ -6,7 +6,9 @@
 #include <GPUDriven/Visibility.h>
 #include <GPUDriven/VirtualGeometry.h>
 #include <GPUDriven/Hierarchy.h>
+#include <VirtualShadowMap/VirtualShadowMap.h>
 #include <RenderFramework/IRenderFeature.h>
+#include <RenderFramework/RenderResources.h>
 
 namespace Maho::GPUDriven
 {
@@ -60,6 +62,22 @@ struct FDepthTarget
     bool ReverseZ = true, Clear = true;
 };
 
+class IShadowCasters;
+
+// Borrow during declaration. Direction comes from FView::Sun, clipmap origin
+// from Lighting.Camera. The owner observes the submission before reusing the
+// provider, and holds all resources until retirement. Each view has its own atlas.
+struct FLiveShadows
+{
+    VirtualShadow::ILiveShadowMap* Provider = nullptr;
+    const IShadowCasters* Casters = nullptr;
+    float NearRadius = 64, DepthScale = 8;
+    std::uint32_t Levels = 4, Dilation = 0;
+    float DepthBias = 1.f / 65536.f;
+    std::uint64_t Revision = 0;
+    std::span<const VirtualShadow::FBounds> Invalidate;
+};
+
 // Publish on the graph blackboard before drawing. The host policy alone
 // interprets UserFrameData. The driver borrows the view during
 // declaration only. Use relative coordinates and [0,1] clip depth. Color
@@ -77,6 +95,7 @@ struct FView
     const FLighting* Lighting = nullptr;
     const FOcclusion* Occlusion = nullptr;
     const FDepthTarget* DepthOnly = nullptr;
+    const FLiveShadows* LiveShadows = nullptr; // mutually exclusive with prebuilt shadows and CSM
     float LodScale = 1.f; // positive, larger values request finer detail
 };
 
@@ -108,22 +127,26 @@ struct FSceneUploadStats
     std::uint64_t GeometryUploadWindows = 0, ResidentBuffersCreated = 0;
 };
 
+// Shared images are in FRenderViews. This entry contains only GPUDriven data.
 // Graph-local handles for downstream passes. Counts has one uint per batch.
 // No draw statistics are read back on the render path. Counts and
-// LateCounts describe the primary bucket. Direct includes masked draws.
-// Visibility resolves opaque draws only, with a separate alpha-test pass.
-// Forward translucent draws are not part of either count.
+// LateCounts describe the primary bucket. Direct colour raster includes
+// masked draws, even with a visibility request when there is no rigid opaque
+// work to resolve. Depth-only and actual visibility resolves count opaque
+// only, excluding their separate alpha-test passes. TranslucentCount is
+// absent for an empty ordered subset, otherwise it counts GPU survivors.
 struct FOutput
 {
-    FRDGTextureHandle Color{}, Depth{};
     FRDGBufferHandle Counts{}, Visible{}, Commands{};
     std::uint32_t BatchCount = 0;
-    FRDGTextureHandle NormalRoughness{}, SurfaceData{}, Pyramid{};
+    FRDGTextureHandle Pyramid{};
+    FRDGBufferHandle TranslucentCount{}; // optional, one uint after ordered GPU culling
     FRDGBufferHandle HierarchyMask{}, LateCounts{}, LateVisible{}, LateCommands{};
     FVirtualGeometryOutput VirtualGeometry{};
     FVisibilityOutput Visibility{}, LateVisibility{};
     FLightingOutput Lighting{};
     FSceneUploadStats Uploads{};
+    VirtualShadow::FLiveResult LiveShadow{}; // borrowed only during graph declaration
 };
 
 struct FCaptureOutputs
@@ -136,7 +159,6 @@ struct FCaptureOutputs
 class FGPUDrivenRenderFeature final : public IRenderFeature
 {
 public:
-    static constexpr std::string_view ColorName = "GPUDriven.Color";
     explicit FGPUDrivenRenderFeature(std::vector<FSurface> Surfaces);
     ~FGPUDrivenRenderFeature() override;
     FGPUDrivenRenderFeature(const FGPUDrivenRenderFeature&) = delete;
@@ -149,7 +171,6 @@ public:
     [[nodiscard]] std::string_view GetAttachError() const noexcept;
     [[nodiscard]] bool WasReleased() const noexcept;
     bool OnAttach(const FRenderContext& Context) override;
-    void OnResize(const FRenderContext& Context, FRHIExtent2D Extent) override;
     void OnRecord(const FRenderFrameContext& Context) override;
     void OnDetach(const FRenderContext& Context) noexcept override;
     void OnDeviceFault() noexcept override;

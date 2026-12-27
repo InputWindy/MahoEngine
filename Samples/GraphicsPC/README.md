@@ -1,11 +1,18 @@
 # PC 离屏渲染样例
 
-两个项目各自使用 `TRenderFramework`。可以单独构建和运行，每个可执行文件有自己的引擎、设备和插件清单。两个示例都把结果写到具名目标，方便读回。此处没有窗口、交换链、垂直同步和呈现开销。
+两个项目各自使用 `TRenderFramework`。可以单独构建和运行，每个可执行文件有自己的引擎、设备和插件清单。两个绘制 Feature 都把结果交给与 GPU Driven 共用的后处理和输出 Feature，由后者管理供读回的具名目标。此处没有窗口、交换链、垂直同步和呈现开销。
 
 | 管线 | 渲染器与功能 | 可运行的接入代码 |
 |---|---|---|
 | 2D 精灵 | [PCCanvas::FRenderer 和 FCanvasFeature](Canvas2D/Canvas2D.h) | [PCCanvasTests.cpp](../../Tests/Integration/PCCanvasTests.cpp) |
 | 3D 前向 | [PCForward::FRenderer 和 FForwardFeature](Forward3D/Forward3D.h) | [PCForwardTests.cpp](../../Tests/Integration/PCForwardTests.cpp) |
+
+## 逐图资源交接
+
+- 项目挂载绘制 Feature、`FPostProcessRenderFeature` 和 `FOutputRenderFeature`。绘制阶段在本图 [FRenderViews](../../Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h) 的 `Main` 发布单采样、可采样的 RGBA16F 线性颜色。后处理按配置读取 `SceneColor`，曝光和色调映射后发布独立的 `DisplayColor`。输出将显示线性颜色写入指定的离屏 RGBA8 目标并发布 `OutputColor`，颜色编码只应用于 RGB。
+- Canvas 保留预乘透明度。`FFrame::Space` 默认 `SceneLinear`，可逐图选 `DisplayLinear`，此时直接发布 `DisplayColor`，跳过曝光、Bloom 和色调映射。图集与画笔颜色都使用线性 RGB。前向着色保留超过 1 的亮度，额外发布可采样的反向 Z `SceneDepth`。前向场景默认保留透明背景，需要不透明黑底时设置 `FScene::bOpaqueBackground`。
+- 具名目标 `PCCanvas.Color` 和 `PCForward.Color` 由各自测试宿主设置。目标随输出 Feature 挂载、重设尺寸和解挂。绘制端可以独立替换或重新挂载。跨图只保留应用侧输入与持久资源，本图的 RDG 句柄不得留到下一张图。
+- 基准测试采用线性 RGBA8 读回，Canvas 使用 Clamp，Forward 使用 Reinhard。额外检查 HDR 输入、解预乘后映射、显示线性旁路、sRGB 编码、奇数尺寸 Bloom 和失败恢复。`gpu_us_*` 统计绘制 Pass，`gpu_sum_us_*` 统计同图绘制、色调映射和输出三个 Pass 的 GPU 时间之和。计时批次内无图像读回。
 
 ## 接入
 

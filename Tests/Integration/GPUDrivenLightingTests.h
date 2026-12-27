@@ -12,7 +12,7 @@ struct FLightingProbe final : IRenderFeature
     bool HasCounters = false;
 
     std::string_view GetName() const noexcept override { return "GPUDriven.TestLighting"; }
-    std::int32_t GetOrder() const noexcept override { return 2; }
+    std::int32_t GetOrder() const noexcept override { return 602; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
         std::array<std::uint32_t,128*128> Depth{};
@@ -50,7 +50,10 @@ struct FLightingProbe final : IRenderFeature
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
         const auto* Out = Ctx.Blackboard->Find<FOutput>();
-        if (!Out || !Out->Lighting.Color.IsValid() || Out->Lighting.Color != Out->Color) return Ctx.RequestAbort();
+        const auto* Images = Ctx.Blackboard->Find<FRenderViews>();
+        if (!Images || !Out || !Images->Main.SceneColor.Texture.IsValid()
+            || !Images->Main.GBuffer.BaseColorMetallic.IsValid()
+            || Images->Main.GBuffer.BaseColorMetallic == Images->Main.SceneColor.Texture) return Ctx.RequestAbort();
         const auto Src = Out->Lighting.Counters;
         HasCounters = Src.IsValid();
         if (!HasCounters) return;

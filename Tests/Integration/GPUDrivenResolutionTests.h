@@ -10,7 +10,7 @@ void TestLargeMaterial(FRun& Run)
         FRHIBufferDesc Desc{1024, ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuToCpu, "Test.BinArgs"};
         FRHIBufferHandle Buffer{};
         unsigned Words{};
-        std::int32_t GetOrder() const noexcept override { return 1; }
+        std::int32_t GetOrder() const noexcept override { return 601; }
         std::string_view GetName() const noexcept override { return "Test.LargeMaterial"; }
         bool OnAttach(const FRenderContext& Ctx) override
         {
@@ -60,7 +60,7 @@ void TestLargeMaterial(FRun& Run)
             const auto Graph = Renderer.RenderFrame(Run.Tasks, {.TargetExtent=Extent, .UserFrameData=&View});
             EXPECT(Graph && Renderer.WaitForSubmissions() && Graph.GetStatus() == ERDGSubmitStatus::Accepted);
             std::uint32_t W{}, H{};
-            EXPECT(Renderer.GetRDG()->ReadbackRenderTarget(FGPUDrivenRenderFeature::ColorName, Graph.Slot,
+            EXPECT(Renderer.GetRDG()->ReadbackRenderTarget("Output.Color", Graph.Slot,
                                                             W, H, Run.Pixels));
             EXPECT(W == Extent.Width && H == Extent.Height && Run.Pixels.size() == W*H*4ull);
             const auto& Caps = Device.GetCapabilities();

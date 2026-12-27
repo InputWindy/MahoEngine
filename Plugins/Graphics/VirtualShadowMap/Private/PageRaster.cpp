@@ -1,0 +1,230 @@
+// Copyright (c) 2026 Maho Engine contributors.
+#include "PageRaster.h"
+
+#include <RHI/SpirVBindings.h>
+#include <ShaderCompiler/GlslParameters.h>
+
+#include <optional>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace Maho::VirtualShadow::Detail
+{
+namespace
+{
+static_assert(PageSize == 128 && sizeof(FRHIDrawIndexedIndirectCommand) == 20);
+
+MAHO_BEGIN_SHADER_PARAMETERS(FClearInputs)
+    MAHO_READ_BUFFER(PageJobs)
+    MAHO_SHADER_VALUE(std::uint32_t, PagesXY)
+MAHO_END_SHADER_PARAMETERS()
+
+MAHO_BEGIN_SHADER_PARAMETERS(FDrawInputs)
+    MAHO_READ_BUFFER(PageJobs)
+    MAHO_READ_BUFFER(PageDraws)
+    MAHO_READ_BUFFER(PageVertices)
+    MAHO_READ_BUFFER(PageMaterials)
+    MAHO_SHADER_VALUE(std::uint32_t, PagesXY)
+    MAHO_INDEX_BUFFER(Indices)
+    MAHO_INDIRECT_BUFFER(Commands)
+    MAHO_INDIRECT_BUFFER(Counters)
+    MAHO_TEXTURE_READS(Textures)
+MAHO_END_SHADER_PARAMETERS()
+
+// Transform homogeneous page clip coordinates into the full atlas viewport.
+// Preserve clip Z and W for perspective lights and UV interpolation.
+constexpr auto Vertex = R"glsl(
+layout(location=0) flat out uvec2 Tile;
+#ifndef CLEAR_PAGES
+layout(location=1) out vec2 UV;
+layout(location=2) flat out uint Material;
+vec4 columnAt(uint i) {
+    return uintBitsToFloat(uvec4(PageJobs[i],PageJobs[i+1u],PageJobs[i+2u],PageJobs[i+3u]));
+}
+#endif
+void main() {
+    uint instance = uint(gl_InstanceIndex);
+    uint vertex = uint(gl_VertexIndex);
+    uint dim = Params.PagesXY;
+#ifdef CLEAR_PAGES
+    uint slot = instance;
+#else
+    uint slot = PageDraws[2u*instance];
+    Material = PageDraws[2u*instance+1u]*8u;
+#endif
+    Tile = uvec2(slot % dim, slot / dim);
+    uint job = 17u*slot;
+    if (PageJobs[job] == 0u) {
+        gl_Position = vec4(2,2,2,1);
+        return;
+    }
+#ifdef CLEAR_PAGES
+    vec2 corner = vec2((vertex << 1u) & 2u, vertex & 2u);
+    vec4 p = vec4(corner*2.0-1.0,0,1);
+#else
+    uint i = vertex*4u;
+    vec3 world = uintBitsToFloat(uvec3(PageVertices[i],PageVertices[i+1u],PageVertices[i+2u]));
+    UV = unpackHalf2x16(PageVertices[i+3u]);
+    mat4 matrix = mat4(columnAt(job+1u),columnAt(job+5u),columnAt(job+9u),columnAt(job+13u));
+    vec4 p = matrix * vec4(world,1);
+#endif
+    p.xy = (p.xy + p.w*(vec2(Tile)*2.0+1.0-float(dim))) / float(dim);
+    gl_Position = p;
+}
+)glsl";
+
+constexpr auto Fragment = R"glsl(
+layout(location=0) flat in uvec2 Tile;
+#ifndef CLEAR_PAGES
+layout(location=1) in vec2 UV;
+layout(location=2) flat in uint Material;
+#endif
+layout(location=0) out uint DepthBits;
+void main() {
+    // Both the oversized clear triangle and the caster triangles can cross
+    // page boundaries. Discard before reading any material or writing depth.
+    if (any(notEqual(uvec2(gl_FragCoord.xy) >> 7u, Tile))) discard;
+#ifdef CLEAR_PAGES
+    DepthBits = 0u;
+#else
+    uint i = Material;
+    if (PageMaterials[i+7u] != 0u) {
+        float alpha = uintBitsToFloat(PageMaterials[i+4u]);
+        uint slot = PageMaterials[i+6u];
+        if (slot != 0xffffffffu) {
+#ifdef MASK_TEXTURES
+            vec4 transform = uintBitsToFloat(uvec4(PageMaterials[i],PageMaterials[i+1u],
+                                                   PageMaterials[i+2u],PageMaterials[i+3u]));
+            vec2 uv = UV*transform.xy + transform.zw;
+            alpha *= texture(Albedo[nonuniformEXT(slot)], uv).a;
+#else
+            discard;
+#endif
+        }
+        if (alpha < uintBitsToFloat(PageMaterials[i+5u])) discard;
+    }
+    DepthBits = floatBitsToUint(gl_FragCoord.z);
+#endif
+}
+)glsl";
+
+// As in Material, all fixed slots come from the parameter declaration. Only
+// the device-wide bindless table has its own shared shader ABI.
+template<class P>
+bool Compile(IShaderCompiler& Compiler, bool Clear, bool Bindless, FShaderProgram& Out, std::string& Error)
+{
+    std::string Header = "#version 460\n";
+    if (Clear) Header += "#define CLEAR_PAGES\n";
+    if (Bindless) Header += "#extension GL_EXT_nonuniform_qualifier : require\n#define MASK_TEXTURES\n";
+    Out = {};
+    Out.Format = ERHIShaderFormat::SpirV;
+    Out.Layout.bUseBindless = Bindless;
+    if (!GlslParameters::Emit(GetShaderFields<P>(), GlslParameters::ESlots::Fixed, Out.Layout,
+                              Out.Bindings, Header, Error)) return false;
+    if (!Compiler.CompileGlslStageToSpirvWithDiagnostics(Header + Vertex, EShaderStageType::Vertex,
+            "VSM.PageVertex", Out.Vertex, Error)) return false;
+    if (Bindless)
+        Header += "layout(set=" + std::to_string(SpirVBindings::BindlessSet)
+            + ",binding=" + std::to_string(SpirVBindings::BindlessTexture) + ") uniform sampler2D Albedo[];\n";
+    return Compiler.CompileGlslStageToSpirvWithDiagnostics(Header + Fragment, EShaderStageType::Fragment,
+        "VSM.PageFragment", Out.Fragment, Error);
+}
+
+FRHIPipelineHandle Resolve(IRDGPipelineCache& Cache, const FShaderProgram& Program,
+    const FRHIRenderTargetLayout& Targets, std::string_view Name)
+{
+    FRHIGraphicsPipelineDesc Desc{};
+    Desc.VertexShader = FRHIShaderBytecode::FromSpirV(Program.Vertex);
+    Desc.FragmentShader = FRHIShaderBytecode::FromSpirV(Program.Fragment);
+    Desc.Layout = Program.Layout;
+    Desc.Targets = Targets;
+    Desc.DebugName = Name;
+    Desc.CullMode = ERHICullMode::None;
+    Desc.bDepthTest = Desc.bDepthWrite = true;
+    Desc.DepthCompareOp = ERHICompareOp::GreaterOrEqual;
+    return Cache.GetOrCreateGraphicsPipeline(Desc);
+}
+} // namespace
+
+bool FPageRaster::Initialize(const FRenderContext& Ctx, std::string& Error)
+{
+    if (!Ctx.ShaderCompiler || !Ctx.Caps || Ctx.Caps->Raw.ShaderFormat != ERHIShaderFormat::SpirV
+        || Ctx.Caps->Raw.MaxPushConstantBytes < sizeof(std::uint32_t))
+    {
+        Error = "VSM page raster requires a shader compiler, SPIR-V and a page dimension constant";
+        return false;
+    }
+    auto& Compiler = *Ctx.ShaderCompiler;
+    return Compile<FClearInputs>(Compiler, true, false, Clear, Error)
+        && Compile<FDrawInputs>(Compiler, false, false, Solid, Error)
+        && (!Ctx.Caps->bBindlessActive || Compile<FDrawInputs>(Compiler, false, true, Textured, Error));
+}
+
+bool FPageRaster::Record(const FRenderFrameContext& Ctx, const FPageGeometry& Geometry,
+    FRDGTextureHandle Atlas, bool Load, std::uint32_t PoolPagesXY, FRDGBufferHandle Jobs,
+    FRDGBufferHandle Draws, FRDGBufferHandle Commands, FRDGBufferHandle Counters,
+    std::uint32_t MaxCommands) const
+{
+    auto& G = Ctx.Builder;
+    if (!Ctx.Caps || !G || !PoolPagesXY || PoolPagesXY > 1024 || Clear.Fragment.empty()) return false;
+    const auto& Caps = Ctx.Caps->Raw;
+    const auto Desc = G.GetTextureDesc(Atlas);
+    const auto Dim = PoolPagesXY * PageSize;
+    const auto Slots = PoolPagesXY * PoolPagesXY;
+    if (!Desc || Desc->Format != ERHIFormat::R32_UInt || Desc->Width != Dim || Desc->Height != Dim
+        || Desc->SampleCount != ERHISampleCount::Count1 || G.GetBufferSize(Jobs) < Slots*17ull*4)
+        return false;
+    const bool HasDraws = Geometry.ClusterCount != 0;
+    const bool Bindless = !Geometry.Textures.empty();
+    if (HasDraws && (!Caps.bDrawIndirectCount || !Caps.bDrawIndirectFirstInstance
+        || (MaxCommands > 1 && !Caps.bMultiDrawIndirect) || !MaxCommands || MaxCommands > Caps.MaxIndirectDrawCount
+        || !Geometry.VertexCount || !Geometry.IndexCount || !Geometry.MaterialCount
+        || G.GetBufferSize(Geometry.Vertices) < Geometry.VertexCount*16ull
+        || G.GetBufferSize(Geometry.Indices) < Geometry.IndexCount*4ull
+        || G.GetBufferSize(Geometry.Materials) < Geometry.MaterialCount*32ull
+        || G.GetBufferSize(Draws) < MaxCommands*8ull || G.GetBufferSize(Commands) < MaxCommands*20ull
+        || G.GetBufferSize(Counters) < 4 || (Bindless && (!Ctx.Caps->bBindlessActive || Textured.Fragment.empty()))))
+        return false;
+
+    const auto Depth = G.CreateTransientTexture({Dim,Dim,1,Ctx.Caps->DepthFormat,
+        ERHITextureUsage::DepthStencilAttachment,"VSM.PageDepth"});
+    if (!Depth.IsValid()) return false;
+    FRDGRenderTargetBindingSlots Targets{};
+    Targets[0] = {Atlas, Load ? ERHILoadOp::Load : ERHILoadOp::DontCare, ERHIStoreOp::Store};
+    Targets.DepthStencil = {Depth, ERHILoadOp::Clear, ERHIStoreOp::DontCare, 0.f};
+    return G.AddPass("VSM.PhysicalPageRaster", Targets,
+        [&](IRDGPassBuilder& Pass, const FRHIRenderTargetLayout& Layout) -> FRDGExecuteFn
+    {
+        const auto ClearPSO = Resolve(Ctx.Pipelines, Clear, Layout, "VSM.ClearDirtyPages");
+        auto ClearData = G.PrepareInputs(Pass, FClearInputs{Jobs, PoolPagesXY}, Clear.Bindings, {});
+        if (!ClearPSO.IsValid() || !ClearData) return {};
+        FRHIPipelineHandle DrawPSO{};
+        std::optional<TRDGPassInputs<FDrawInputs>> Batch;
+        if (HasDraws)
+        {
+            const auto& Shader = Bindless ? Textured : Solid;
+            DrawPSO = Resolve(Ctx.Pipelines, Shader, Layout, "VSM.PageCasters");
+            FDrawInputs Inputs{Jobs, Draws, Geometry.Vertices, Geometry.Materials, PoolPagesXY,
+                Geometry.Indices, Commands, Counters, {}};
+            Inputs.Textures.assign(Geometry.Textures.begin(), Geometry.Textures.end());
+            Batch = G.PrepareInputs(Pass, std::move(Inputs), Shader.Bindings, {});
+            if (!DrawPSO.IsValid() || !Batch) return {};
+        }
+        return [ClearPSO, ClearData = std::move(*ClearData), Slots, DrawPSO, Batch = std::move(Batch),
+                Commands, Counters, MaxCommands](const FRDGPassContext& Context)
+        {
+            // RDG opens the full viewport and scissor once for this scope.
+            auto& Cmd = Context.CommandList;
+            Cmd.BindPipeline(ClearPSO);
+            ClearData.Bind(Context);
+            Cmd.Draw(3, Slots);
+            if (!Batch) return;
+            Cmd.BindPipeline(DrawPSO);
+            Batch->Bind(Context);
+            Cmd.DrawIndexedIndirectCount(Context.GetRHIBuffer(Commands, ERHIBufferState::IndirectRead), 0,
+                Context.GetRHIBuffer(Counters, ERHIBufferState::IndirectRead), 0, MaxCommands);
+        };
+    }, ERDGPassFlags::NeverCull);
+}
+} // namespace Maho::VirtualShadow::Detail

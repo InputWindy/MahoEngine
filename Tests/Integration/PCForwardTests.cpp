@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include <Forward3D/Forward3D.h>
+#include "PCColorChecks.h"
 
 #include <EntryPoint.h>
 #include <Math/IMath.h>
@@ -30,6 +31,7 @@ using Pixel = std::array<std::uint8_t, 4>;
     std::fprintf(stderr, "PCForward failed at line %d: %s\n", __LINE__, #Expr); \
     throw std::runtime_error(#Expr); } } while (false)
 
+constexpr char ColorName[] = "PCForward.Color";
 constexpr unsigned Resolution = 1024;
 constexpr unsigned FirstPattern = 8;
 constexpr unsigned TextureCount = 32;
@@ -258,7 +260,7 @@ struct FRun
         EXPECT(Result.GetStatus() == ERDGSubmitStatus::Accepted);
         EXPECT(Result.GetSubmitResult().Presentation == ERHIPresentationResult::NotRequested);
         EXPECT(!Renderer.GetMaterial()->HasDirtyParameters(Result.Slot));
-        EXPECT(Renderer.GetLastCompileStats().ExecutedPassCount == 1);
+        EXPECT(Renderer.GetLastCompileStats().ExecutedPassCount == 3);
         return WaitUs;
     }
 
@@ -272,7 +274,7 @@ struct FRun
     {
         std::uint32_t Width{}, Height{};
         std::vector<std::byte> Data;
-        EXPECT(Renderer.GetRDG()->ReadbackRenderTarget(FForwardFeature::ColorName, SlotIndex, Width, Height, Data));
+        EXPECT(Renderer.GetRDG()->ReadbackRenderTarget(ColorName, SlotIndex, Width, Height, Data));
         EXPECT(Width == Height && Width == Renderer.GetCurrentExtent().Width && Width >= Side * 8);
         EXPECT(Data.size() == Width * Height * sizeof(Pixel));
         std::vector<Pixel> SamplesAtCenters;
@@ -347,12 +349,19 @@ struct FRun
         EXPECT(First[3][0] > 100 && First[3][1] > 100);
         FRDGGraphInspectSnapshot Graph;
         EXPECT(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Graph));
-        EXPECT(Graph.Passes.size() == 1 && Graph.Passes.front().Name == FForwardFeature::PassName);
+        EXPECT(PCColorChecks::CheckGraph(Renderer.GetBlackboard(), Graph, FForwardFeature::PassName, ColorName, true));
         const auto& Pass = Graph.Passes.front();
         EXPECT(Pass.bAlive && Pass.ReadResources.size() == TextureCount + 5 && Pass.WriteResources.size() == 2);
         EXPECT(std::ranges::count(Pass.ReadResources, "PCForward.Bindless") == TextureCount);
         EXPECT(std::ranges::count(Pass.WriteResources, "PCForward.Depth") == 1);
-        EXPECT(Renderer.GetBlackboard().HasTexture(FForwardFeature::ColorName));
+        // Use only a known ambient term. Green must stay at 4.0 through
+        // forward shading, then become 4/(1+4) once in the shared post pass.
+        auto Hdr = ViewData;
+        Hdr.Sun[3] = Hdr.Lamp[3] = 0.f;
+        Hdr.EyeAmbient[3] = 4.f;
+        Draw(Hdr);
+        const auto Witness = Read(Slot);
+        EXPECT(std::abs(int(Witness[0][1]) - 204) <= 1 && Witness[0][0] == 0 && Witness[0][2] == 0);
 
         // Exclude only the nearest cube. Now the later red cube must be visible.
         Draw(View(3.f));
@@ -605,7 +614,7 @@ FMeasuredScene Measure(FRun& Run, std::vector<FSurfaceState>& History, EEdit Mod
     }
     const auto WarmUs = Micros(Start);
 
-    FTimes Update, Render, Wait, GPU;
+    FTimes Update, Render, Wait, GPU, Total;
     const bool Timed = Renderer.GetRHI()->GetMaxGpuIntervalsPerSlot() > 0;
     std::array<std::uint64_t, Slots> Expected{};
     std::vector<FRDGPassGpuTiming> Times;
@@ -631,13 +640,18 @@ FMeasuredScene Measure(FRun& Run, std::vector<FSurfaceState>& History, EEdit Mod
             Render.Values.push_back(RenderUs);
             Wait.Values.push_back(WaitUs);
         }
+        if (Frame < Samples)
+        {
+            const auto& Stats = Renderer.GetLastCompileStats();
+            EXPECT(Stats.TransientTextureCount == 3 && Stats.Transient.TextureCreates == 0);
+            EXPECT(Stats.TransientBufferCount == 1 && Stats.Transient.BufferCreates == 0);
+        }
         auto& Previous = Expected[Graph.Slot];
         if (Timed && Previous != 0)
         {
             EXPECT(Renderer.GetRDG()->GetLastGraphGpuTimings(Times));
-            EXPECT(Times.size() == 1 && Times[0].GraphId == Previous);
-            EXPECT(Times[0].PassName == FForwardFeature::PassName && Times[0].DurationMs >= 0);
-            GPU.Values.push_back(Times[0].DurationMs * 1000);
+            Total.Values.push_back(PCColorChecks::TotalGpuUs(Times, Previous, FForwardFeature::PassName));
+            GPU.Values.push_back(Times.front().DurationMs * 1000);
         }
         Previous = Frame < Samples ? Graph.GraphId : 0;
     }
@@ -659,6 +673,7 @@ FMeasuredScene Measure(FRun& Run, std::vector<FSurfaceState>& History, EEdit Mod
     Render.Print("render");
     Wait.Print("submit_wait");
     GPU.Print("gpu");
+    Total.Print("gpu_sum");
     std::printf("\n");
 
     // Both trailing graphs used the last measured state. Only now perform
@@ -810,7 +825,7 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
     // checkpoint per graph. Both trailing graphs are outside the sample set.
     if (Renderer.GetRHI()->GetMaxGpuIntervalsPerSlot())
     {
-        FTimes GPU;
+        FTimes GPU, Total;
         std::array<std::uint64_t, Slots> Previous{};
         std::vector<FRDGPassGpuTiming> Times;
         for (unsigned I = 0; I < Samples + Slots; ++I)
@@ -822,7 +837,7 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
             if (Id)
             {
                 EXPECT(Renderer.GetRDG()->GetLastGraphGpuTimings(Times));
-                EXPECT(Times.size() == 1 && Times.front().GraphId == Id && Times.front().DurationMs >= 0);
+                Total.Values.push_back(PCColorChecks::TotalGpuUs(Times, Id, FForwardFeature::PassName));
                 GPU.Values.push_back(Times.front().DurationMs * 1000);
             }
             Id = I < Samples ? Result.GraphId : 0;
@@ -831,6 +846,7 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
         std::printf("PCForward mode=programs_timed instances=%u programs=%u gpu_samples=%zu",
             Count, Programs, GPU.Values.size());
         GPU.Print("gpu");
+        Total.Print("gpu_sum");
         std::printf("\n");
     }
 }
@@ -867,7 +883,7 @@ class FForwardTests final : public FEngineBase
             auto Invalid = MakeScene(Textures, 2);
             Invalid.Textures[0].Desc.Format = Format;
             Feature.emplace(std::move(Invalid));
-            EXPECT(!Textures.Attach(*Feature) && Renderer.GetFeatureCount() == 0);
+            EXPECT(!Textures.Attach(*Feature) && Renderer.GetFeatureCount() == 2);
         }
         auto Scene = MakeScene(Textures, Side);
         std::vector<FSurfaceState> History;
@@ -877,12 +893,12 @@ class FForwardTests final : public FEngineBase
         Feature.emplace(std::move(Scene));
 
         // Reserve the real pass. Attachment must unwind its already acquired
-        // target, factory and model while preserving the pre-existing registration.
+        // factory and model while preserving the output and existing template.
         const auto* Reserved = &FForwardFeature::OpaqueTemplate();
         EXPECT(Mat.RegisterPassTemplate(Reserved));
         EXPECT(!Textures.Attach(*Feature));
-        EXPECT(Feature->WasReleased() && !Feature->IsReady() && Renderer.GetFeatureCount() == 0);
-        EXPECT(!Renderer.GetRDG()->HasRenderTarget(FForwardFeature::ColorName));
+        EXPECT(Feature->WasReleased() && !Feature->IsReady() && Renderer.GetFeatureCount() == 2);
+        EXPECT(Renderer.GetRDG()->HasRenderTarget(ColorName));
         EXPECT(Mat.FindPassTemplate(Reserved->GetName()) == Reserved);
         const auto RolledBack = Mat.GetStats();
         EXPECT(RolledBack.VertexFactoryCount == Initial.VertexFactoryCount
@@ -894,7 +910,7 @@ class FForwardTests final : public FEngineBase
         EXPECT(Textures.Attach(*Feature));
         const auto AttachUs = Micros(Attach);
         EXPECT(!Renderer.SetFeatureEnabled(Feature->GetName(), false));
-        EXPECT(Renderer.GetActiveFeatureCount() == 1);
+        EXPECT(Renderer.GetActiveFeatureCount() == 3);
         const auto Large = Mat.GetParameterSnapshot(0);
         EXPECT(Large.Revision != Small.Revision && Large.Buffer != Small.Buffer);
         EXPECT(Large.BufferDesc.SizeBytes > Small.BufferDesc.SizeBytes);
@@ -927,7 +943,7 @@ class FForwardTests final : public FEngineBase
         for (std::size_t I = 0; I < Cases.size(); ++I)
             CheckMeasuredScene(Run, Textures, Cases[I], I == 0 ? Baseline : Cases[I - 1].Centers[0]);
         EXPECT(Feature->WasReleased() && !Feature->IsReady());
-        EXPECT(!Renderer.GetRDG()->HasRenderTarget(FForwardFeature::ColorName));
+        EXPECT(Renderer.GetRDG()->HasRenderTarget(ColorName));
         const auto Restored = Mat.GetStats();
         EXPECT(Restored.InstanceCount == Initial.InstanceCount && Restored.MaterialCount == Initial.MaterialCount);
         EXPECT(Restored.VertexFactoryCount == Initial.VertexFactoryCount
@@ -955,7 +971,10 @@ class FForwardTests final : public FEngineBase
         auto Device = GetRHI();
         EXPECT(Device);
         std::optional<FForwardFeature> Feature;
+        FPostProcessRenderFeature Post(FPostProcessConfig{.ToneMapping = EToneMapping::Reinhard});
+        FOutputRenderFeature Output(FOutputConfig{.TargetName = ColorName, .Encoding = EOutputEncoding::Linear});
         FRenderer Renderer;
+        EXPECT(Renderer.AttachExternalFeature(&Post) && Renderer.AttachExternalFeature(&Output));
         FRenderFrameworkDesc Desc;
         Desc.DebugName = "PCForward";
         Desc.InitialExtent = {Resolution, Resolution};
@@ -978,8 +997,10 @@ class FForwardTests final : public FEngineBase
         try { ExerciseScene(*Device, Renderer, Feature, Before.BindlessOccupiedCount, Side); }
         catch (FEarlyExit) { Unwound = true; }
         EXPECT(Unwound == Stress && Device->IsInitialized());
-        EXPECT(Feature && Feature->WasReleased() && Renderer.GetFeatureCount() == 0);
-        EXPECT(!Renderer.GetRDG()->HasRenderTarget(FForwardFeature::ColorName));
+        EXPECT(Feature && Feature->WasReleased() && Renderer.GetFeatureCount() == 2);
+        EXPECT(Renderer.GetRDG()->HasRenderTarget(ColorName));
+        EXPECT(Renderer.DetachExternalFeature(&Output) && !Renderer.GetRDG()->HasRenderTarget(ColorName));
+        EXPECT(Renderer.DetachExternalFeature(&Post) && Renderer.GetFeatureCount() == 0);
         EXPECT(Renderer.GetMaterial()->GetStats().InstanceCount == 0);
         Device->GetResourceInspectStats(After);
         EXPECT(After.BindlessOccupiedCount == Before.BindlessOccupiedCount);

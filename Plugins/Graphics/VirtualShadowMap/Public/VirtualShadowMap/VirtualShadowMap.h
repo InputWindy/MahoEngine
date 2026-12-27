@@ -140,4 +140,46 @@ public:
 };
 
 [[nodiscard]] std::unique_ptr<IVirtualShadowMap> Create(const FRenderContext&, const FConfig&, std::string& Error);
+// Current-view directional shadows. CPU receiver lists are unnecessary. The
+// graph reconstructs visible receivers, assigns pages and emits indexed draws.
+// The provider owns its atlas. An instance may have one unobserved recording.
+// Same driver, RDG resource domain and stop rules as IVirtualShadowMap.
+struct FLiveConfig
+{
+    std::uint32_t PoolPagesXY = 32;
+    std::uint32_t MaxCommands = 1u << 20;
+};
+
+struct FLiveRequest
+{
+    FDirectional Sun{};
+    FDepthInput Depth{}; // live receiver depth is single-sample D32 or R32 float
+    FPageGeometry Geometry{};
+    // A nonzero key identifies all caster geometry, masks and textures.
+    // Change it on replacement or invalidate both old and new world bounds.
+    std::uint64_t Revision = 0;
+    std::span<const FBounds> Invalidate;
+};
+
+struct FLiveResult
+{
+    FVirtualShadows Shadows{};
+    // 16 GPU uint32 words, also TransferSrc. 0 issued draws, 1 requested,
+    // 2 hits, 3 raster pages, 4 pool misses, 5 incomplete pages discarded,
+    // 6 requested draws, 7 submitted triangles, remaining words internal.
+    // Work totals are modulo 2^32. Missing pages are never published.
+    FRDGBufferHandle Counters{};
+};
+
+class ILiveShadowMap
+{
+public:
+    virtual ~ILiveShadowMap() = default;
+    // Borrow inputs during declaration. Abandon the graph on false.
+    [[nodiscard]] virtual bool Record(const FRenderFrameContext&, const FLiveRequest&, FLiveResult&) = 0;
+    [[nodiscard]] virtual bool Observe(const FRDGExecution&) noexcept = 0;
+    virtual void Shutdown() noexcept = 0;
+    virtual void OnDeviceFault() noexcept = 0;
+};
+[[nodiscard]] std::unique_ptr<ILiveShadowMap> CreateLive(const FRenderContext&, const FLiveConfig&, std::string& Error);
 } // namespace Maho::VirtualShadow

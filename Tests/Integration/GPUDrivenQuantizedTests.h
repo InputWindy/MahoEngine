@@ -33,7 +33,7 @@ struct FQuantizedPixels final : IRenderFeature
     FRHIBufferHandle Readback{};
     TCompiledShader<FInspectDepthAtlas> Shader;
     std::string_view GetName() const noexcept override { return "Test.QuantizedPixels"; }
-    std::int32_t GetOrder() const noexcept override { return 2; }
+    std::int32_t GetOrder() const noexcept override { return 602; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
         std::string Error;
@@ -50,14 +50,14 @@ struct FQuantizedPixels final : IRenderFeature
     void OnDeviceFault() noexcept override { Readback={}; }
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
-        const auto* Main=Ctx.Blackboard->Find<FOutput>();
-        const auto* Captures=Ctx.Blackboard->Find<FCaptureOutputs>();
-        if (!Main || !Captures || Captures->Views.size()!=1 || Captures->Views[0].Color.IsValid()
-            || Captures->Views[0].Depth==Main->Depth) return Ctx.RequestAbort();
+        const auto* Images=Ctx.Blackboard->Find<FRenderViews>();
+        if (!Images || Images->Captures.size()!=1 || !Images->Captures.front().bDepthOnly
+            || Images->Captures.front().SceneColor.Texture.IsValid()
+            || Images->Captures.front().SceneDepth.Texture==Images->Main.SceneDepth.Texture) return Ctx.RequestAbort();
         auto& G=Ctx.Builder;
         const auto Program=Ctx.Pipelines.GetOrCreateComputePipeline(Shader);
         const auto Dst=G.ImportExternalBuffer(Desc.DebugName,Readback,Desc,ERHIBufferState::TransferDst);
-        const std::array Sources{Captures->Views[0].Depth, Main->Depth};
+        const std::array Sources{Images->Captures.front().SceneDepth.Texture, Images->Main.SceneDepth.Texture};
         std::array<FRDGBufferHandle,2> Copies{};
         for (unsigned I=0; I<2; ++I)
         {

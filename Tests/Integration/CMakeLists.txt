@@ -270,7 +270,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
             "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
         maho_configure_target(${target})
         target_include_directories(${target} PRIVATE "${samples}")
-        target_link_libraries(${target} PRIVATE Maho::Runtime Maho::RenderFramework Maho::Math)
+        target_link_libraries(${target} PRIVATE Maho::Runtime Maho::RenderFramework Maho::Math Maho::PostProcessRenderFeature Maho::OutputRenderFeature)
         if(MAHO_PLATFORM STREQUAL "MacOS")
             target_sources(${target} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
         endif()
@@ -292,7 +292,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     target_sources(MahoGPUDrivenTests PRIVATE GPUDrivenAdmissionTests.cpp)
     set_source_files_properties(GPUDrivenAdmissionTests.cpp PROPERTIES
         INCLUDE_DIRECTORIES "${MAHO_ROOT}/Plugins/Graphics/Features/GPUDrivenRenderFeature/Private")
-    target_link_libraries(MahoGPUDrivenTests PRIVATE Maho::Runtime Maho::GPUDrivenBackend
+    target_link_libraries(MahoGPUDrivenTests PRIVATE Maho::Runtime Maho::PostProcessRenderFeature Maho::OutputRenderFeature Maho::GPUDrivenBackend
         Maho::GPUDrivenRenderFeature Maho::RenderScene Maho::RenderSceneGraphics Maho::SpatialAccel Maho::NanoMesh Maho::StreamingGPU Maho::VFS
         Maho::SurfaceCache Maho::VirtualShadowMap)
     if(MAHO_PLATFORM STREQUAL "MacOS")
@@ -542,7 +542,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     # Independent draw consumer without UI, Gameplay, Input or Window.
     add_executable(MahoUIRenderOnlyTests UIRenderOnlyTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
     maho_configure_target(MahoUIRenderOnlyTests)
-    target_link_libraries(MahoUIRenderOnlyTests PRIVATE Maho::Runtime Maho::UIRenderFeature)
+    target_link_libraries(MahoUIRenderOnlyTests PRIVATE Maho::Runtime Maho::PostProcessRenderFeature Maho::OutputRenderFeature Maho::UIRenderFeature)
     if(MAHO_PLATFORM STREQUAL "MacOS")
         target_sources(MahoUIRenderOnlyTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
     endif()

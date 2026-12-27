@@ -1,5 +1,53 @@
 # Graphics 冻结与验收
 
+## 2026-12-27 多管线共享 HDR、后处理与输出验收及重新冻结
+
+**整个 `Plugins/Graphics` 已恢复冻结。** 本次冻结包含实时方向光 VSM、GPU Driven 拆分、视图资源、共享后处理、UI 合成与输出，以及相应的公共接口、默认实现、依赖和构建接线。冻结期间仅允许验收、测试、缺陷修复和文档维护。新增能力、扩展接口、改变既有行为或依赖边界须先明确解冻。详见[项目准则](../AGENTS.md#多管线的图内资源和输出)。
+
+[RenderResources.h](../Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h) 定义本图主视图与捕获视图的资源语义。[2D 与前向样例](../Samples/GraphicsPC/README.md) 和 [GPU Driven](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md) 共同使用 [后处理](../Plugins/Graphics/Features/PostProcessRenderFeature/README.md)、可选的 [UI](UI.md) 与 [输出](../Plugins/Graphics/Features/OutputRenderFeature/README.md)。实时 VSM 由独立阴影步骤接入。Engine、Gameplay、RHI 和 RDG 的实现与协议均未修改。
+
+### 仓库回归
+
+Windows x64、Vulkan，Development 动态链接、Shipping 静态链接全量各 **124/124** 通过。两套配置另各连续运行三轮 `Graphics.GPUDriven`、`Integration.PCCanvas`、`Integration.PCForward`、`Integration.UIRenderOnly` 和 `Integration.UIRenderFeature`，均通过。
+
+- 真实读回覆盖超过 1 的场景亮度、预乘、显示线性画布直通、奇数尺寸 Bloom、纯 UI、线性混合后一次 sRGB 编码。检查主图和采集图隔离、仅深度跳过、错误格式、资源别名、重复输出及失败后的下一图恢复。7 × 3 的四种方向有编译期坐标检查，旋转屏幕与窗口呈现未做此次实机验收。
+- [双层透明测试](../Tests/Integration/GPUDrivenSurfaceTests.h) 对换前后深度，检查两种绘制路径下的混合结果和等深次序。8 位线性读回在两路径均为 (64,127,0) 与 (127,64,0)。[共享检查](../Tests/Integration/PCColorChecks.h) 同时核对三步中间纹理、存活 Pass 次序和图标识。
+- Shipping 各轮 1,024 实例、预热 8 图、采样 48 图。取三轮 GPU 绘制、映射、输出合计时间 P50 的中位数，Canvas 更新全部实例为 39.84 µs，Forward 不改材质为 68.06 µs，更新 1,024 份材质参数与纹理为 67.81 µs。此处没有启用 Bloom。图规模和材质不同，不据此比较两条管线的效率。
+- 两套配置另各连续三轮通过 `Integration.PCCanvas.Stress` 和 `Integration.PCForward.Stress`。同样取各轮 GPU 三步合计 P50 的中位数，Shipping 更新全部 4,096 个实例时 Canvas 为 47.04 µs，Forward 更新全部材质参数与纹理为 96.58 µs。Forward 的 16 个着色程序组合为 104.29 µs。
+
+### 大型三维场景离屏验证
+
+在独立测试宿主中装配完整链路，使用 951 个网格、126 份材质和 96 张纹理。项目资产及机器相关报告均留在仓库外。RTX 5070，1,800 × 1,200，双槽，含半透明、HZB、硬件可见性和实时方向光 VSM。手动曝光 −0.5 EV、ACES 拟合、半分辨率 Bloom 强度 0.08、阈值 1。离屏输出为线性 RGBA8，展示时转换到 sRGB。全景三个通道均为 255 的比例从旧版 4.505% 降至 0%。另做独立项目效果对照，按主深度填入天空渐变，去除测试材质中重复的自发光项。该组不计入性能和主路径的图像对比。
+
+- 两套配置各输出 89 张诊断图。其中 85 对 RGBA 逐像素一致，另外 4 对只在全景的两个等深点有差异。13 个机位首图及 8 个移动机位深度逐位相同。重复请求的 1,497 页全部命中，无缺页和不完整页。8 个近景的局部失效与原图相同，移动后与新版本号全量重画相同。
+- 开启透明，分别固定 48 帧。两个局部机位的颜色、Alpha 和深度无变化。全景相对首图最多变化 2 个 RGB 像素，Alpha 和深度相同。禁用半透明，分别开关 VSM 与 HZB，每组 48 帧。两个像素各自的深度位模式不变，实际可见三角形在不同物体之间变化，材质行相同，基色在光照前已有差异。非透明指令按 GPU 原子压实次序执行，等深先到者胜出。本轮未改变不透明几何的等深裁决规则。透明排序按段中心，不能保证相交三角形的逐像素顺序。
+
+Shipping 三进程，逐机位预热 12 帧，每段 64 帧，13 个机位静止，前 8 个近景另测移动和局部失效。整帧用段内墙钟均值，包含主机提交与批末排空。GPU 使用按图匹配的各 Pass 时长之和，先算每段均值，再分别取轮次及近景机位中位数。有效 GPU 时间戳覆盖 5,440/5,568 帧，缺失帧未按零计入。计时段无显式读回、阻塞上传和验证错误。静止段无新建缓冲、纹理和堆，仍有旧资源退休，移动和局部失效阶段各创建 48 个缓冲。
+
+| 近景负载 | 整帧 ms | VSM GPU ms | 后处理 GPU ms | 输出 GPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| 静止 | 10.262 | 0.127 | 0.074 | 0.012 |
+| 每帧平移 2.5 mm | 10.420 | 0.131 | 0.072 | 0.012 |
+| 每帧局部失效 | 10.987 | 0.476 | 0.074 | 0.012 |
+
+首个机位的首次提交及排空中位 403.98 ms，另有投影数据准备 1.70 秒。全景切入时 38.14 ms，稳定后 13.59 ms。另以旧版与新版交替复跑两组，每组近景静止整帧中位数由 10.230 到 10.539 ms、10.066 到 10.272 ms。差值含排序、HDR 中间图、后处理和输出，也受系统负载与 GPU 频率影响，不能单独归因于后处理。
+
+## 2026-12-27 实时方向光页验收
+
+此前为实时方向光页局部开放的 [VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md) 和 [GPUDrivenRenderFeature](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md) 已随本轮共享输出验收恢复冻结。Windows x64 Development 和 Shipping 全量各 124/124，通过后分别再连续运行三轮 `Graphics.GPUDriven`。日常回归用 [GPUDrivenLiveShadowTests](../Tests/Integration/GPUDrivenLiveShadowTests.h) 复现，无需外部场景。
+
+- 以主深度决定页需求。验证四页首次分配、再次全命中、整页平移复用、单页编辑和移除、遮罩纹理与 UV 改变、空集清除旧深度、仅投影层可见的物体、页池与命令容量不足。注入放弃声明和拒绝提交，检查后继图恢复。连续提交测试预热 72 图后采集 32 图，检查资源及读回计数，最后检查输出。
+- 独立三维场景使用 RTX 5070、Vulkan 离屏 1800 × 1200、双槽、4 级方向光和 32 × 32 物理页。13 个机位的重复需求合计 1,497 页全部命中，池不足和不完整页均为零。8 个近景局部失效后与原图比较，平移 3 cm 后再与同位置全量重画比较，主深度与 RGB 均一致。独立 CPU 抽查 180 个稳定样点的明暗关系并另查 4 个遮罩孔洞，全部符合预期。资产和测量工具仅在本机。
+- 3 个 Shipping 进程各预热每机位 12 帧，每段 64 帧。共计时 5,568 帧，5,440 帧有对应 GPU 时间戳。下表取各轮整段墙钟均值、对应图的 VSM 各 Pass 耗时和的均值，再分别取轮次和近景机位中位数。墙钟包含提交与批末排空。计时段未发生显式读回、阻塞上传或验证错误。静止段没有新建缓冲、纹理和堆，存在旧资源退休。
+
+| 近景负载 | 整帧 ms | VSM GPU 合计 ms |
+| --- | ---: | ---: |
+| 静止 | 9.416 | 0.133 |
+| 每帧移动 2.5 mm | 9.443 | 0.137 |
+| 每帧局部重画 1 至 2 页 | 9.732 | 0.466 |
+
+投影数据按刚体实例展开，构建中位 1.76 秒。第一张图含场景初始化，中位 475.49 ms。全景切入重画 326 页，首图中位 32.85 ms，稳定后 12.30 ms。极大跨页三角形的光栅开销仍需按项目测量。全景两处相邻像素的 RGB 可在同机位重复绘制时变化，在关闭 VSM 和 HZB 的 48 帧对照中仍能复现，深度未变。根因尚未确定。以上计时限于该机器和场景，不设置跨设备阈值。
+
 ## 2026-12-27 GPU Driven 量化与冻结
 
 本次将 [Material 量化工厂](ShaderParameters.md#量化顶点与深度)、[GPU Driven](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](../Plugins/Graphics/SurfaceCache/README.md) 及其构建接线纳入冻结。资产层本轮新增的 [NanoMesh](../Plugins/Asset/NanoMesh/README.md) 和 [StreamingCore](../Plugins/Asset/StreamingCore/README.md) 同步冻结。SpatialAccel 只读导出、64 位存储参数和立方体采样已在前一轮验收。Engine、其余 Gameplay 和 Graphics 的冻结范围保持不变。

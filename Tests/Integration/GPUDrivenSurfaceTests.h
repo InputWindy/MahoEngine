@@ -58,6 +58,12 @@ void TestSurfaceModels(FRun& Run, std::optional<FGPUDrivenRenderFeature>& Featur
     Reference.Roughness = .5f; // .75 * 170/255
     Reference.Metallic = .2f;  // .50 * 102/255
     Surfaces.push_back(Reference);
+    const auto RedAlphaRow = static_cast<unsigned>(Surfaces.size());
+    Alpha.Material = {4,3};
+    Alpha.Color = {1,0,0,.5f};
+    Alpha.Albedo = {};
+    Alpha.Blend = ESurfaceBlend::Translucent;
+    Surfaces.push_back(Alpha);
     constexpr unsigned Rows = 4096;
     const auto Offset = static_cast<unsigned>(Surfaces.size());
     for (unsigned I = 0; I < Rows; ++I)
@@ -81,14 +87,14 @@ void TestSurfaceModels(FRun& Run, std::optional<FGPUDrivenRenderFeature>& Featur
     Light.SkySH[0] = {1,1,1};
     Light.Camera = {-.18f,0,1.5f};
     FVisibility Raster{};
-    const auto Draw = [&](unsigned Row, bool Resolve = false, float Layer = 0.f)
+    const auto Draw = [&](unsigned Row, bool Resolve = false, float Layer = 0.f, unsigned Background = 3)
     {
         auto Scene = std::make_shared<FScene>(*Source);
         for (std::size_t I = Materials.size(); I < Surfaces.size(); ++I)
             Scene->Materials.push_back(Surfaces[I].Material);
         for (auto& C : Scene->Candidates)
         {
-            if (C.VisibilityMask == Static) C.Draw.MaterialIndex = Layer ? 3 : Row;
+            if (C.VisibilityMask == Static) C.Draw.MaterialIndex = Layer ? Background : Row;
             if (Layer && C.VisibilityMask == Dynamic)
             {
                 C.Draw.MaterialIndex = Row;
@@ -136,6 +142,53 @@ void TestSurfaceModels(FRun& Run, std::optional<FGPUDrivenRenderFeature>& Featur
         EXPECT(Draw(6,Resolve,.2f) == Red);   // behind opaque
         const auto Mixed = Draw(6,Resolve,.8f);
         EXPECT(Mixed[0] >= 127 && Mixed[0] <= 128 && Mixed[1] >= 127 && Mixed[1] <= 128 && !Mixed[2]);
+    }
+    // Two partially transparent draws. Changing depth, not submission order,
+    // must swap the front layer. Equal-depth ties repeat across both slots.
+    View.Lighting = &Light;
+    for (bool Resolve : {true, false})
+    {
+        const auto Near = Draw(6, Resolve, .8f, RedAlphaRow);
+        const auto Far = Draw(6, Resolve, .2f, RedAlphaRow);
+        std::printf("GPUDriven layers resolve=%d near=%u,%u,%u far=%u,%u,%u\n", int(Resolve),
+            Near[0], Near[1], Near[2], Far[0], Far[1], Far[2]);
+        EXPECT(Near[0] == 64 && Near[1] >= 127 && Near[1] <= 128 && !Near[2]);
+        EXPECT(Far[0] >= 127 && Far[0] <= 128 && Far[1] == 64 && !Far[2]);
+        const auto Tie = Draw(6, Resolve, .5f, RedAlphaRow);
+        EXPECT(Tie == Near || Tie == Far);
+        for (unsigned I = 0; I < 5; ++I) EXPECT(Draw(6, Resolve, .5f, RedAlphaRow) == Tie);
+    }
+    // Reject a bad handoff at its consumer, even when the replacement texture
+    // is a valid colour attachment. A subsequent well-formed graph recovers.
+    struct FReplace final : IRenderFeature
+    {
+        int Mode = 0;
+        bool Entered = false;
+        std::string_view GetName() const noexcept override { return "Test.ReplaceScene"; }
+        std::int32_t GetOrder() const noexcept override { return Mode == 0 ? 150 : 350; }
+        void OnRecord(const FRenderFrameContext& Ctx) override
+        {
+            auto& Images = Ctx.Blackboard->Find<FRenderViews>()->Main;
+            auto& G = Images.GBuffer;
+            Entered = true;
+            if (Mode == 0) G.NormalRoughness = G.BaseColorMetallic;
+            if (Mode == 1) Images.SceneColor.Texture = G.BaseColorMetallic;
+            if (Mode == 2) Images.SceneColor.Texture = Ctx.Builder.CreateTransientTexture({Side,Side,1,
+                ERHIFormat::R8G8B8A8_UNorm, ERHITextureUsage::Sampled | ERHITextureUsage::ColorAttachment, "Bad.LDR"});
+            if (Mode == 3) Images.SceneColor.Alpha = ERenderAlpha::Premultiplied;
+        }
+    } Replace;
+    for (int I = 0; I < 4; ++I)
+    {
+        Replace.Mode = I;
+        Replace.Entered = false;
+        EXPECT(Renderer.AttachExternalFeature(&Replace));
+        const auto Number = Run.Tasks.Frame() + 1;
+        EXPECT(Run.Tasks.Advance(Number).Frame == Number);
+        const auto Rejected = Renderer.RenderFrame(Run.Tasks, {.UserFrameData = &View});
+        EXPECT(Renderer.DetachExternalFeature(&Replace));
+        EXPECT(Replace.Entered && !Rejected);
+        EXPECT(Draw(6, false, .8f, RedAlphaRow)[0] == 64);
     }
     // Exercise sparse physical row numbers, not just four reused values.
     // All 4096 populated bins must survive the multi-block prefix scan.

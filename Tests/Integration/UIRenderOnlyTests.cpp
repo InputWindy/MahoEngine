@@ -2,13 +2,18 @@
 // This consumer has no gameplay, input or UI backend in its build manifest.
 #include <EntryPoint.h>
 #include <RenderFramework/RenderFramework.h>
+#include <PostProcessRenderFeature/PostProcessRenderFeature.h>
+#include <OutputRenderFeature/OutputRenderFeature.h>
 #include <Runtime/EngineBase.h>
 #include <UIRenderFeature/UIRenderFeature.h>
 
+#include <array>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
-#include <span>
+#include <vector>
 
 #if __has_include(<UI/UI.h>) || __has_include(<UI/IUIBackend.h>) || __has_include(<UIFeature/UIFeature.h>) \
     || __has_include(<GameplayFramework/GameplayFramework.h>) || __has_include(<ECS/IECS.h>) \
@@ -31,24 +36,8 @@ struct FOffscreen : FEmptyRenderPolicy
 
     static void OnBeforeRecordInline(FRenderFrameContext& Ctx)
     {
-        const auto Color = Ctx.Builder.ImportRenderTarget("SceneColor");
-        Ctx.Blackboard->SetTexture("SceneColor", Color);
-        Ctx.Blackboard->Emplace<FUIDrawSnapshot>(*static_cast<const FUIDrawSnapshot*>(Ctx.UserFrameData));
-        if (!Ctx.Builder.AddPass("Clear", [Color](IRDGPassBuilder& Pass) -> FRDGExecuteFn
-        {
-            if (!Pass.WriteTexture(Color, ERHITextureState::ColorAttachment)) return {};
-            return [Color](const FRDGPassContext& C)
-            {
-                FRHIRenderingColorAttachment Target{};
-                Target.Texture = C.GetRHITexture(Color);
-                Target.LoadOp = ERHILoadOp::Clear;
-                FRHIRenderingInfo Info{};
-                Info.RenderArea = Extent;
-                Info.ColorAttachments = std::span(&Target, 1);
-                C.CommandList.BeginRendering(Info);
-                C.CommandList.EndRendering();
-            };
-        })) Ctx.RequestAbort();
+        if (Ctx.UserFrameData)
+            Ctx.Blackboard->Emplace<FUIDrawSnapshot>(*static_cast<const FUIDrawSnapshot*>(Ctx.UserFrameData));
     }
 };
 
@@ -69,20 +58,90 @@ FUIDrawSnapshot Triangle(std::byte Red)
     return Packet;
 }
 
+struct FHDRProducer final : IRenderFeature
+{
+    FUIDrawSnapshot Overlay;
+    FRHIClearColor Light{4, 2, 1, 1};
+    bool DepthOnly = false;
+    ERenderAlpha Alpha = ERenderAlpha::Opaque;
+
+    std::string_view GetName() const noexcept override { return "Test.HDR"; }
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        const auto Size = Ctx.TargetExtent;
+        auto& Views = Ctx.Blackboard->Emplace<FRenderViews>();
+        Ctx.Blackboard->Emplace<FUIDrawSnapshot>(Overlay);
+        FRDGRenderTargetBindingSlots Targets{};
+        if (DepthOnly)
+        {
+            Views.Main.bDepthOnly = true;
+            Views.Main.SceneDepth.Texture = Ctx.Builder.CreateTransientTexture({Size.Width, Size.Height, 1,
+                ERHIFormat::D32_SFloat, ERHITextureUsage::DepthStencilAttachment, "Test.DepthOnly"});
+            Targets.DepthStencil = {Views.Main.SceneDepth.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store};
+            if (!Ctx.Builder.AddPass("Test.DepthOnly", Targets,
+                [](IRDGPassBuilder& Pass, const FRHIRenderTargetLayout&) -> FRDGExecuteFn
+                {
+                    Pass.SetFlags(ERDGPassFlags::NeverCull);
+                    return [](const FRDGPassContext&) {};
+                })) Ctx.RequestAbort();
+            return;
+        }
+        const auto Target = Ctx.Builder.CreateTransientTexture({Size.Width, Size.Height, 1,
+            ERHIFormat::R16G16B16A16_SFloat, ERHITextureUsage::Sampled | ERHITextureUsage::ColorAttachment, "Test.HDR"});
+        Views.Main.SceneColor = {Target, Alpha};
+        Views.Captures.emplace_back().SceneColor = Views.Main.SceneColor;
+        Targets[0] = {Target, ERHILoadOp::Clear, ERHIStoreOp::Store, Light};
+        if (!Ctx.Builder.AddPass("Test.HDR", Targets, [](IRDGPassBuilder&, const FRHIRenderTargetLayout&) -> FRDGExecuteFn
+        {
+            return [](const FRDGPassContext&) {};
+        })) Ctx.RequestAbort();
+    }
+};
+
+struct FOutputFault final : IRenderFeature
+{
+    enum class EKind { None, Missing, Stale, Alias, SceneAlias, AlreadyEncoded, WrongExtent, NoSampler, BadAlpha };
+    EKind Kind = EKind::None;
+    FRDGTextureHandle Previous{};
+
+    std::string_view GetName() const noexcept override { return "Test.OutputFault"; }
+    std::int32_t GetOrder() const noexcept override { return 950; }
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        auto& View = Ctx.Blackboard->Find<FRenderViews>()->Main;
+        auto& Color = View.DisplayColor;
+        using U = ERHITextureUsage;
+        switch (Kind)
+        {
+        case EKind::None: Previous = Color.Texture; break;
+        case EKind::Missing: Color.Texture = {}; break;
+        case EKind::Stale: Color.Texture = Previous; break;
+        case EKind::Alias: Color.Texture = Ctx.Builder.ImportRenderTarget("Output.Color"); break;
+        case EKind::SceneAlias: Color.Texture = View.SceneColor.Texture; break;
+        case EKind::AlreadyEncoded: View.OutputColor.Texture = Color.Texture; break;
+        case EKind::WrongExtent:
+            Color.Texture = Ctx.Builder.CreateTransientTexture({2, 2, 1, ERHIFormat::R8G8B8A8_UNorm, U::Sampled, "Test.Small"});
+            break;
+        case EKind::NoSampler:
+            Color.Texture = Ctx.Builder.CreateTransientTexture({Extent.Width, Extent.Height, 1,
+                ERHIFormat::R8G8B8A8_UNorm, U::ColorAttachment, "Test.NoSampler"});
+            break;
+        case EKind::BadAlpha: Color.Alpha = static_cast<ERenderAlpha>(255); break;
+        }
+    }
+};
+
 class FDrawOnlyApp final : public FEngineBase
 {
     int OnRun() override
     {
+        FPostProcessRenderFeature Transform({.ToneMapping = EToneMapping::Reinhard, .ExposureEV = -1.f});
+        FUIRenderFeature Canvas({.CanvasClear = FRHIClearColor{}});
         TRenderFrameworkWithPolicy<FOffscreen> Renderer;
-        auto* Draw = Renderer.AddFeature<FUIRenderFeature>();
-        if (!Draw || !Renderer.Initialize(WorkerPool(), {.InitialExtent = Extent})) return 1;
-        FRHITextureDesc Color{};
-        Color.Width = Extent.Width;
-        Color.Height = Extent.Height;
-        Color.Format = ERHIFormat::R8G8B8A8_UNorm;
-        Color.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc;
+        if (!Renderer.AttachExternalFeature(&Canvas)
+            || !Renderer.AddFeature<FOutputRenderFeature>(FOutputConfig{.Encoding = EOutputEncoding::SRGB})
+            || !Renderer.Initialize(WorkerPool(), {.InitialExtent = Extent})) return 1;
         auto& RDG = *Renderer.GetRDG();
-        if (!RDG.CreateOrResizeRenderTarget("SceneColor", Color)) return 2;
         TaskSystem().Advance(1);
         const auto Slots = RDG.GetSlotCount();
         const auto First = Triangle(std::byte{255});
@@ -95,7 +154,7 @@ class FDrawOnlyApp final : public FEngineBase
             for (std::size_t I = 0; I < 2 * Slots; ++I)
             {
                 if (!Renderer.RenderFrame(TaskSystem(), {.UserFrameData = Source})) return 4;
-                const auto Stats = Draw->GetLastFrameStats();
+                const auto Stats = Canvas.GetLastFrameStats();
                 if (Stats.DrawCalls != 1 || Stats.TotalIndexCount != 3 || Stats.AtlasUploads != (I < Slots ? 1u : 0u)
                     || Renderer.GetLastCompileStats().ExecutedPassCount != 2) return 5;
             }
@@ -115,7 +174,7 @@ class FDrawOnlyApp final : public FEngineBase
             for (std::size_t I = 0; I < Slots; ++I)
             {
                 if (!Renderer.RenderFrame(TaskSystem(), {.UserFrameData = Source})) return 7;
-                const auto Stats = Draw->GetLastFrameStats();
+                const auto Stats = Canvas.GetLastFrameStats();
                 if (Stats.AtlasUploads != (Source == &AB && !Warmed ? 1u : 0u)
                     || Stats.DrawCalls != (*Source)->Commands.size())
                 {
@@ -127,6 +186,110 @@ class FDrawOnlyApp final : public FEngineBase
         }
         if (!Renderer.WaitForSubmissions() || Renderer.GetRHI()->GetCounters().ValidationErrors) return 6;
         std::printf("UI draw-only: %zu graphs, %zu uploads, no UI backend\n", 11 * Slots, 4 * Slots);
+        // A 50% white triangle over a black UI-only canvas must reach sRGB 188.
+        // Encoding first and blending in the target would produce 128.
+        auto Half = std::make_shared<FUIDrawPacket>(*First);
+        auto White = std::make_shared<FUIDrawAtlas>(*First->Atlases.front());
+        White->RGBA.assign(4, std::byte{255});
+        Half->Atlases.front() = std::move(White);
+        for (auto& V : Half->Vertices) V.Color = 0x80FFFFFFu;
+        const FUIDrawSnapshot HalfWhite = std::move(Half);
+        for (const auto* Snapshot : {&HalfWhite, static_cast<const FUIDrawSnapshot*>(nullptr)})
+        {
+            auto Graph = Renderer.RenderFrame(TaskSystem(), {.UserFrameData = Snapshot});
+            if (!Graph || !Renderer.WaitForSubmissions() || Renderer.GetLastCompileStats().ExecutedPassCount != 2) return 19;
+            std::uint32_t W = 0, H = 0;
+            std::vector<std::byte> Bytes;
+            if (!RDG.ReadbackRenderTarget("Output.Color", Graph.Slot, W, H, Bytes)
+                || W != Extent.Width || H != Extent.Height || Bytes.size() != W*H*4) return 20;
+            for (std::size_t I = 0; I < 3; ++I)
+                if (std::abs(std::to_integer<int>(Bytes[I]) - (Snapshot ? 188 : 0)) > 2
+                    || Bytes[Bytes.size()-4+I] != std::byte{}) return 21;
+            if (Bytes[3] != std::byte{255} || Bytes.back() != std::byte{255}) return 22;
+        }
+
+        // Full scene -> exposure -> screen UI -> one sRGB conversion. Keep
+        // the same terminal output. A malformed input may never be submitted.
+        if (!Renderer.DetachExternalFeature(&Canvas)) return 2;
+        auto* Input = Renderer.AddFeature<FHDRProducer>();
+        auto* Fault = Renderer.AddFeature<FOutputFault>();
+        auto* Draw = Renderer.AddFeature<FUIRenderFeature>();
+        if (!Input || !Fault || !Draw || !Renderer.AttachExternalFeature(&Transform)) return 9;
+        if (Renderer.AddFeature<FOutputRenderFeature>()
+            || Renderer.AddFeature<FOutputRenderFeature>(
+                FOutputConfig{.Encoding = EOutputEncoding::SRGB, .bPresent = true})) return 10;
+
+        using FPixel = std::array<int, 4>;
+        const auto Check = [&](FRHIExtent2D Size, FPixel Background, FPixel UI, unsigned Passes)
+        {
+            const auto Graph = Renderer.RenderFrame(TaskSystem(), {.TargetExtent = Size});
+            if (!Graph || !Renderer.WaitForSubmissions() || Renderer.GetLastCompileStats().ExecutedPassCount != Passes)
+                return false;
+            const auto* V = Renderer.GetBlackboard().Find<FRenderViews>();
+            if (!V || V->Captures.size() != 1 || V->Captures[0].DisplayColor.Texture.IsValid()
+                || V->Captures[0].OutputColor.Texture.IsValid() || V->Main.OutputColor.Encoding != EOutputEncoding::SRGB
+                || V->Main.OutputColor.Alpha != Input->Alpha
+                || V->Main.DisplayColor.Texture == V->Main.OutputColor.Texture
+                || V->Main.SceneColor.Texture == V->Main.DisplayColor.Texture
+                || V->Main.OutputColor.Texture != Renderer.GetBlackboard().FindTexture("Output.Color")) return false;
+            std::uint32_t W = 0, H = 0;
+            std::vector<std::byte> Bytes;
+            if (!RDG.ReadbackRenderTarget("Output.Color", Graph.Slot, W, H, Bytes)
+                || W != Size.Width || H != Size.Height || Bytes.size() != W * H * 4) return false;
+            const auto Pixel = [&](std::size_t Offset, FPixel Expected)
+            {
+                for (std::size_t I = 0; I < 4; ++I)
+                {
+                    const int Value = std::to_integer<int>(Bytes[Offset+I]);
+                    if (std::abs(Value-Expected[I]) <= 2) continue;
+                    std::fprintf(stderr, "Output byte %zu: %d, expected %d\n", Offset+I, Value, Expected[I]);
+                    return false;
+                }
+                return true;
+            };
+            return Pixel(Bytes.size()-4, Background) && Pixel(0, UI);
+        };
+
+        // Reinhard((4,2,1)*.5) = (2/3,1/2,1/3). Overlay red=128/255 is
+        // unaffected by EV=-1, and reaches 188 in the terminal target.
+        constexpr FPixel Scene{213,188,156,255}, Tint{188,0,0,255};
+        Input->Overlay = Second;
+        Input->DepthOnly = true;
+        if (!Renderer.RenderFrame(TaskSystem()) || !Renderer.WaitForSubmissions()
+            || Renderer.GetLastCompileStats().ExecutedPassCount != 1 || Draw->GetLastFrameStats().DrawCalls
+            || Renderer.GetBlackboard().HasTexture("Output.Color")) return 23;
+        Input->DepthOnly = false;
+        if (!Check(Extent, Scene, Tint, 4)) return 11;
+        using E = FOutputFault::EKind;
+        for (auto Kind : {E::Missing, E::Stale, E::Alias, E::SceneAlias, E::AlreadyEncoded, E::WrongExtent, E::NoSampler, E::BadAlpha})
+        {
+            const auto Epoch = Renderer.GetRHI()->GetCurrentFrameEpoch();
+            Fault->Kind = Kind;
+            if (Renderer.RenderFrame(TaskSystem()) || Renderer.GetRHI()->GetCurrentFrameEpoch() != Epoch) return 12;
+            Fault->Kind = E::None;
+            if (!Check(Extent, Scene, Tint, 4)) return 13;
+        }
+
+        // Reassociate in linear light before encoding. Do not encode alpha.
+        Input->Alpha = ERenderAlpha::Premultiplied;
+        Input->Light = {2, 1, .5f, .5f};
+        Input->Overlay.reset();
+        constexpr FPixel Partial{156,137,113,128};
+        if (!Check({17,11}, Partial, Partial, 3)) return 14;
+        Input->Light = {1, 1, 1, 0};
+        if (!Check({1,1}, {}, {}, 3)) return 15;
+
+        Input->Light = {4,2,1,1};
+        Input->Alpha = ERenderAlpha::Opaque;
+        if (!Renderer.DetachExternalFeature(&Transform)
+            || !Renderer.AddFeature<FPostProcessRenderFeature>(FPostProcessConfig{
+                .ToneMapping = EToneMapping::Reinhard, .ExposureEV = -1.f, .BloomStrength = 1.f})) return 16;
+        // Uniform bloom adds (3,1.5,.75), including the odd/one-pixel edges.
+        constexpr FPixel Glow{228,209,182,255};
+        if (!Check({1,1}, Glow, Glow, 6) || !Check({17,11}, Glow, Glow, 6)) return 17;
+        const auto Counters = Renderer.GetRHI()->GetCounters();
+        if (Counters.ValidationErrors || Counters.ValidationWarnings) return 18;
+        std::puts("HDR + UI + output: encoding, alpha, bloom, resize and cancellation passed");
         return 0;
     }
 };

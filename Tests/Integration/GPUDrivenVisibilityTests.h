@@ -15,7 +15,7 @@ class FVisibilityProbe final : public IRenderFeature
     FRHIBufferHandle Buffer{};
 public:
     std::string_view GetName() const noexcept override { return "GPUDriven.TestVisibility"; }
-    std::int32_t GetOrder() const noexcept override { return 2; }
+    std::int32_t GetOrder() const noexcept override { return 602; }
     bool OnAttach(const FRenderContext& Context) override
     {
         Buffer = Context.RHI->CreateBuffer(Desc);

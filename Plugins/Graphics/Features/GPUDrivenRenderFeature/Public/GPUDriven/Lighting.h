@@ -104,7 +104,6 @@ struct FLighting
 
 struct FLightingOutput
 {
-    FRDGTextureHandle Color{};
     FRDGBufferHandle LightGrid{}; // 16 x 9 x 24 (offset, count) pairs + 32 light masks (1024 bits) per cell
     FRDGBufferHandle Reservoirs{}; // final selected light, M, weight, target, 4 words per pixel
     // [0..4] lights, occupied cells, assigned indices, assignments beyond 32, max occupancy.

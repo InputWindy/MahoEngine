@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "Canvas2D.h"
+#include <RenderFramework/RenderResources.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -202,16 +202,6 @@ FMaterialAsset MakeMaster()
     return M;
 }
 
-bool Resize(IRDGTargets& Targets, FRHIExtent2D Size)
-{
-    FRHITextureDesc Desc;
-    Desc.Width = Size.Width;
-    Desc.Height = Size.Height;
-    Desc.DebugName = ColorName;
-    Desc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc | ERHITextureUsage::Sampled;
-    return Size.Width && Size.Height && Targets.CreateOrResizeRenderTarget(ColorName, Desc);
-}
-
 struct FBatch
 {
     FRDGTextureHandle Base, Overlay;
@@ -221,13 +211,13 @@ struct FBatch
 
 bool FCanvasFeature::IsCompatible(const FResolvedRenderCaps& Caps) const noexcept
 {
-    return Caps.ColorFormat == FTraits::ColorFormat && Caps.EffectiveSampleCount == ERHISampleCount::Count1;
+    return Caps.EffectiveSampleCount == ERHISampleCount::Count1;
 }
 
 bool FCanvasFeature::OnAttach(const FRenderContext& Ctx)
 {
-    if (Material || !Ctx.RHI || !Ctx.RDG || !Ctx.Material || !Ctx.Material->IsGpuReady()
-        || !Ctx.Material->FindShadingModel("Unlit") || Ctx.RDG->HasRenderTarget(ColorName)) return false;
+    if (Material || !Ctx.RHI || !Ctx.Material || !Ctx.Material->IsGpuReady()
+        || !Ctx.Material->FindShadingModel("Unlit")) return false;
     RHI = Ctx.RHI;
     Material = Ctx.Material;
     bClean = false;
@@ -241,8 +231,7 @@ bool FCanvasFeature::OnAttach(const FRenderContext& Ctx)
             bFactory = Material->RegisterVertexFactory(&QuadFactory);
             bPass = bFactory && Material->RegisterPassTemplate(&SpritePass);
             if (bPass) Master = Material->RegisterMaterial(Asset);
-            bTarget = Master.IsValid() && Resize(*Ctx.RDG, Ctx.CurrentExtent);
-            if (bTarget) return true;
+            if (Master.IsValid()) return true;
         }
     }
     catch (...)
@@ -252,11 +241,6 @@ bool FCanvasFeature::OnAttach(const FRenderContext& Ctx)
     }
     OnDetach(Ctx);
     return false;
-}
-
-void FCanvasFeature::OnResize(const FRenderContext& Ctx, FRHIExtent2D Size)
-{
-    if (!Resize(*Ctx.RDG, Size)) throw std::runtime_error("Unable to resize PCCanvas.Color");
 }
 
 std::optional<std::uint32_t> FCanvasFeature::AddAtlas(FRHIExtent2D Size, std::span<const std::byte> Pixels)
@@ -317,12 +301,12 @@ void FCanvasFeature::Reset() noexcept
     Instances.clear();
     Atlases.clear();
     DrawCount = 0;
-    bFactory = bPass = bTarget = false;
+    bFactory = bPass = false;
 }
 
 void FCanvasFeature::OnDeviceFault() noexcept { Reset(); }
 
-void FCanvasFeature::OnDetach(const FRenderContext& Ctx) noexcept
+void FCanvasFeature::OnDetach(const FRenderContext&) noexcept
 {
     bClean = true;
     const auto Release = [this](auto Fn) noexcept
@@ -330,7 +314,6 @@ void FCanvasFeature::OnDetach(const FRenderContext& Ctx) noexcept
         try { if (!Fn()) bClean = false; }
         catch (...) { bClean = false; }
     };
-    if (bTarget) Release([&] { return Ctx.RDG->DestroyRenderTarget(ColorName); });
     for (const auto& A : Atlases) RHI->DestroyTexture(A.Texture);
     for (auto H : Instances) Release([&] { return Material->DestroyInstance(H); });
     if (Master.IsValid()) Release([&] { return Material->UnregisterMaterial(Master); });
@@ -349,16 +332,27 @@ void FCanvasFeature::OnRecord(const FRenderFrameContext& Ctx)
 bool FCanvasFeature::Record(const FRenderFrameContext& Ctx, const FFrame& Frame)
 {
     auto& Graph = Ctx.Builder;
-    FRDGRenderTargetBindingSlots Slots;
-    Slots[0] = {Graph.ImportRenderTarget(ColorName), ERHILoadOp::Clear, ERHIStoreOp::Store, Frame.Clear};
-    if (!Slots[0].Texture.IsValid() || !Ctx.Blackboard || !Ctx.TargetExtent.Width || !Ctx.TargetExtent.Height
-        || Graph.GetTextureExtent(Slots[0].Texture) != Ctx.TargetExtent) return false;
+    if (!Ctx.Blackboard || Ctx.Blackboard->Contains<FRenderViews>() || !Ctx.TargetExtent.Width
+        || !Ctx.TargetExtent.Height || Frame.Space > ECanvasSpace::DisplayLinear) return false;
+    const bool Scene = Frame.Space == ECanvasSpace::SceneLinear;
+    const auto Color = Graph.CreateTransientTexture({Ctx.TargetExtent.Width, Ctx.TargetExtent.Height, 1,
+        ERHIFormat::R16G16B16A16_SFloat, ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled,
+        Scene ? "PCCanvas.SceneColor" : "PCCanvas.DisplayColor"});
+    if (!Color.IsValid()) return false;
+    FRDGRenderTargetBindingSlots Slots{};
+    Slots[0] = {Color, ERHILoadOp::Clear, ERHIStoreOp::Store, Frame.Clear};
+    const auto Publish = [&]
+    {
+        auto& Main = Ctx.Blackboard->Emplace<FRenderViews>().Main;
+        if (Scene) Main.SceneColor = {Color, ERenderAlpha::Premultiplied};
+        else Main.DisplayColor = {Color, ERenderAlpha::Premultiplied};
+    };
 
     if (Frame.Sprites.empty())
     {
         if (!Graph.AddPass(PassName, Slots, [](IRDGPassBuilder&, const FRHIRenderTargetLayout&) -> FRDGExecuteFn
             { return [](const FRDGPassContext&) {}; })) return false;
-        Ctx.Blackboard->SetTexture(ColorName, Slots[0].Texture);
+        Publish();
         return true;
     }
 
@@ -445,7 +439,7 @@ bool FCanvasFeature::Record(const FRenderFrameContext& Ctx, const FFrame& Frame)
         });
     if (!Added) return false;
     DrawCount = Count;
-    Ctx.Blackboard->SetTexture(ColorName, Slots[0].Texture);
+    Publish();
     return true;
 }
 } // namespace Maho::PCCanvas

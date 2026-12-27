@@ -444,21 +444,27 @@ bool FLightingPasses::Initialize(const FRenderContext& Ctx, std::string& Error)
     return true;
 }
 
-bool FLightingPasses::Record(const FRenderFrameContext& Ctx, const FView& View, const FOutput& From,
+bool FLightingPasses::Record(const FRenderFrameContext& Ctx, const FView& View, const FRenderViewResources& From,
                              FRDGTextureHandle FinalColor, FLightingOutput& Output) const
 {
     if (!Programs || !Ctx.Caps || !View.Lighting || !View.Scene || !View.Scene->Snapshot
-        || !FinalColor.IsValid() || FinalColor == From.Color || !Ctx.TargetExtent.Width || !Ctx.TargetExtent.Height)
+        || !FinalColor.IsValid() || FinalColor == From.GBuffer.BaseColorMetallic || !Ctx.TargetExtent.Width || !Ctx.TargetExtent.Height)
         return false;
     const auto& L = *View.Lighting;
     auto& Graph = Ctx.Builder;
     const auto& Caps = Ctx.Caps->Raw;
-    for (const auto Input : {From.Color, From.NormalRoughness, From.Depth, From.SurfaceData, FinalColor})
+    const auto& G = From.GBuffer;
+    const auto IsInput = [&](FRDGTextureHandle Handle, ERHIFormat Format)
     {
-        const auto Desc = Graph.GetTextureDesc(Input);
-        if (!Desc || Desc->Width != Ctx.TargetExtent.Width || Desc->Height != Ctx.TargetExtent.Height
-            || Desc->SampleCount != ERHISampleCount::Count1) return false;
-    }
+        const auto Desc = Graph.GetTextureDesc(Handle);
+        return Desc && Desc->Format == Format && Desc->Width == Ctx.TargetExtent.Width
+            && Desc->Height == Ctx.TargetExtent.Height && Desc->Dimension == ERHITextureDimension::Texture2D
+            && Desc->ArrayLayers == 1 && Desc->Depth == 1 && Desc->SampleCount == ERHISampleCount::Count1
+            && Desc->HasValidUsage() && HasFlag(Desc->Usage, ERHITextureUsage::Sampled);
+    };
+    if (G.BaseColorMetallic == G.NormalRoughness || !IsInput(G.BaseColorMetallic, ERHIFormat::R16G16B16A16_SFloat)
+        || !IsInput(G.NormalRoughness, ERHIFormat::R16G16B16A16_SFloat)
+        || !IsInput(G.SurfaceData, ERHIFormat::R32G32_UInt)) return false;
     FGpuView U{};
     std::vector<FGpuLight> Lights;
     FResources Bind{};
@@ -468,7 +474,7 @@ bool FLightingPasses::Record(const FRenderFrameContext& Ctx, const FView& View, 
     if (L.Cascades && !BuildCascades(Ctx, *L.Cascades, Bind.CascadeInputs)) return false;
     if (L.Shadows && !BuildShadows(Ctx, *L.Shadows, U, Bind.ShadowInputs)) return false;
     const auto Params = Upload(Graph, std::span(&U,1), EBuffer::Uniform, "GPUDriven.LightView");
-    Bind.Surface = {Params, From.Color, From.NormalRoughness, From.Depth, From.SurfaceData};
+    Bind.Surface = {Params, From.GBuffer.BaseColorMetallic, From.GBuffer.NormalRoughness, From.SceneDepth.Texture, From.GBuffer.SurfaceData};
     FLightingOutput Result{};
     if (!Lights.empty())
     {
@@ -506,7 +512,6 @@ bool FLightingPasses::Record(const FRenderFrameContext& Ctx, const FView& View, 
     const unsigned Mask = (Lights.empty() ? 0u : 1u) + (HasSky ? 4u : L.SurfaceCache ? 2u : 0u)
         + (L.Shadows ? 6u : L.Cascades ? 12u : 0u);
     if (!Programs->Shade(Ctx, Mask, Bind, FinalColor)) return false;
-    Result.Color = FinalColor;
     Output = Result;
     return true;
 }

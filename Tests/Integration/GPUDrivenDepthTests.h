@@ -87,7 +87,7 @@ struct FReadDepthAtlas final : IRenderFeature
     TCompiledShader<FInspectDepthAtlas> Shader;
     bool Visited=false;
     std::string_view GetName() const noexcept override { return "Test.ReadDepthAtlas"; }
-    std::int32_t GetOrder() const noexcept override { return 2; }
+    std::int32_t GetOrder() const noexcept override { return 602; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
         std::string Error;
@@ -114,13 +114,17 @@ struct FReadDepthAtlas final : IRenderFeature
         const auto* Inputs=Ctx.Blackboard->Find<FCaptures>();
         if (!Main || !Outputs || !Inputs || Inputs->Views.empty()
             || Outputs->Views.size()!=Inputs->Views.size()) return Ctx.RequestAbort();
-        const auto Atlas=Outputs->Views.front().Depth;
-        if (!Atlas.IsValid() || Atlas==Main->Depth) return Ctx.RequestAbort();
-        for (const auto& View : Outputs->Views)
+        const auto* Images=Ctx.Blackboard->Find<FRenderViews>();
+        if (!Images || Images->Captures.size()!=Outputs->Views.size()) return Ctx.RequestAbort();
+        const auto Atlas=Images->Captures.front().SceneDepth.Texture;
+        if (!Atlas.IsValid() || Atlas==Images->Main.SceneDepth.Texture) return Ctx.RequestAbort();
+        for (std::size_t I=0; I<Images->Captures.size(); ++I)
         {
-            if (View.Depth!=Atlas || View.Color.IsValid() || View.Lighting.Color.IsValid()
-                || View.NormalRoughness.IsValid() || View.SurfaceData.IsValid()
-                || !View.Counts.IsValid() || View.BatchCount!=Main->BatchCount) return Ctx.RequestAbort();
+            const auto& V=Images->Captures[I];
+            const auto& Out=Outputs->Views[I];
+            if (!V.bDepthOnly || V.SceneDepth.Texture!=Atlas || V.SceneColor.Texture.IsValid() || Out.Lighting.Counters.IsValid()
+                || V.GBuffer.NormalRoughness.IsValid() || V.GBuffer.SurfaceData.IsValid()
+                || !Out.Counts.IsValid() || Out.BatchCount!=Main->BatchCount) return Ctx.RequestAbort();
         }
         auto& G=Ctx.Builder;
         const auto Samples=G.CreateTransientBuffer({Desc.SizeBytes,ERHIBufferUsage::Storage|ERHIBufferUsage::TransferSrc,

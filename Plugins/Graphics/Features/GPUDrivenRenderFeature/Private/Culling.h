@@ -173,8 +173,18 @@ bool visibleLevel(vec4 center, vec4 halfSize, uint base) {
 #endif
 }
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= Params.NumCandidates) return;
+    uint lane = gl_GlobalInvocationID.x;
+    if (lane >= Params.NumCandidates) return;
+    // For sorted transparency Windows holds draw-order candidate IDs.
+    // Reserve one indirect slot per draw. Rejected draws execute zero
+    // instances and never access a stale firstInstance or material row.
+    bool ordered = Params.BlendMask == 4u;
+    uint i = lane;
+    if (ordered) {
+        i = Windows[lane];
+        uint start = lane * 5u;
+        for (uint k=0u;k<5u;++k) Commands[start+k] = 0u;
+    }
 #if MASKS > 0
     if (Selected[i] == 0u) return;
 #endif
@@ -189,7 +199,9 @@ void main() {
     if ((Params.BlendMask & (1u << (material >> 30u))) == 0u) return;
     if (!visibleLevel(load4(base), load4(base + 4u), base)) return;
     uint batch = Candidates[base + 14u];
-    uint dst = Windows[batch] + atomicAdd(Counts[batch], 1u);
+    uint dst = lane;
+    if (ordered) atomicAdd(Counts[0], 1u);
+    else dst = Windows[batch] + atomicAdd(Counts[batch], 1u);
     uint row = 4u * dst;
     Visible[row] = Candidates[base + 8u];
     Visible[row + 1u] = Candidates[base + 9u];

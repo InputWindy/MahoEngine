@@ -1,11 +1,13 @@
 // Adapted from Maho2 GPUDriven (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 #include <GPUDriven/GPUDrivenRenderFeature.h>
+#include <GPUDriven/SceneFeatures.h>
+#include "ViewResources.h"
+#include "Translucency.h"
 #include <RenderScene/RenderSceneGraphics.h>
 #include "Culling.h"
 #include "Programs.h"
 #include "SceneBuffers.h"
-#include "Lighting.h"
 #include "SpatialCull.h"
 #include "Occlusion.h"
 #include "VirtualGeometry.h"
@@ -40,11 +42,7 @@ constexpr auto OpaqueMask = BlendBit(ESurfaceBlend::Opaque);
 constexpr auto MaskedMask = BlendBit(ESurfaceBlend::Masked);
 constexpr auto TranslucentMask = BlendBit(ESurfaceBlend::Translucent);
 
-FRHITextureDesc ColorTarget(const FRenderContext& Context, FRHIExtent2D Extent)
-{
-    return {Extent.Width, Extent.Height, 1, Context.Caps->ColorFormat,
-        T::ColorAttachment | T::Sampled | T::TransferSrc, FGPUDrivenRenderFeature::ColorName};
-}
+static_assert(TranslucentMask == 4u); // CullSource ordered-slot mode
 
 template<class V>
 FRDGBufferHandle Uniform(FRDGGraphView& Graph, const V& Data)
@@ -70,7 +68,7 @@ struct FResident : Private::FSceneBuffers
     std::vector<std::shared_ptr<const FQuantizedStreams>> Prefix;
     std::vector<FSurfaceImage> Images;
     std::vector<std::uint32_t> Ranges;
-    std::vector<std::uint32_t> BatchBlends, TaggedRows;
+    std::vector<std::uint32_t> BatchBlends, TaggedRows, Transparent;
     std::uint32_t Blends = 0, DeformedBlends = 0;
     std::uint32_t MaxRigidCorners = 0;
 
@@ -125,6 +123,8 @@ struct FResident : Private::FSceneBuffers
                     WithTangents |= Surfaces[D.MaterialIndex].NormalMap.Texture.IsValid();
                 const auto Mode = Surfaces[D.MaterialIndex].Blend;
                 if (Mode > ESurfaceBlend::Translucent) return false;
+                if (Mode == ESurfaceBlend::Translucent)
+                    Transparent.push_back(static_cast<std::uint32_t>(&Item - S.Candidates.data()));
                 BatchMask |= BlendBit(Mode);
                 if (Batch.Geometry == EGeometry::Rigid && Mode == ESurfaceBlend::Opaque)
                     MaxRigidCorners = std::max(MaxRigidCorners, Item.IndexCount);
@@ -365,6 +365,23 @@ struct FInputs
     std::vector<FRDGTextureHandle> Textures;
 };
 
+// Borrowed during OnRecord only. The resident is held by the slot or the
+// admission callback. No pointer here is captured by a command recorder.
+struct FTransparentInputs
+{
+    FInputs Resources;
+    FRDGBufferHandle Candidates, Rows;
+};
+struct FTransparentViews
+{
+    const FResident* Pool{};
+    const FPrograms* Programs{};
+    const FCullPasses* Cull{};
+    const TCompiledShader<FClearCounts>* Clear{};
+    std::vector<FTransparentInputs> Inputs;
+    bool Recorded = false;
+};
+
 bool ValidView(const FView& View)
 {
     const auto Finite = [](float V) { return std::isfinite(V); };
@@ -415,7 +432,8 @@ struct FDraw
 
 bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPrograms& Programs,
                 const FInputs& Resources, const FOutput& Output, const FRDGRenderTargetBindingSlots& Targets,
-                const FResident& Pool, std::uint32_t BlendMask)
+                const FResident& Pool, std::uint32_t BlendMask,
+                std::span<const Private::FTransparentRun> Runs = {})
 {
     auto& Graph = Context.Builder;
     const auto& Scene = *View.Scene;
@@ -431,7 +449,7 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
     {
         if (!Pass.ReadBuffer(Resources.Globals, B::UniformRead) || !Pass.ReadBuffer(Resources.Table)
             || !Pass.ReadBuffer(Output.Visible) || !Pass.ReadBuffer(Output.Commands, B::IndirectRead)
-            || !Pass.ReadBuffer(Output.Counts, B::IndirectRead)) return {};
+            || (!Translucent && !Pass.ReadBuffer(Output.Counts, B::IndirectRead))) return {};
         if (!View.DepthOnly || BlendMask == MaskedMask)
             for (const auto Image : Resources.Textures)
                 if (!Pass.ReadTexture(Image)) return {};
@@ -442,9 +460,11 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
                 return {};
         std::array<FRHIPipelineHandle, 4> Pipelines{};
         std::vector<FDraw> Draws;
-        Draws.reserve(Scene.Batches.size());
-        for (std::uint32_t BatchIndex = 0; BatchIndex < Scene.Batches.size(); ++BatchIndex)
+        const auto RunCount = Translucent ? Runs.size() : Scene.Batches.size();
+        Draws.reserve(RunCount);
+        for (std::uint32_t I = 0; I < RunCount; ++I)
         {
+            const auto BatchIndex = Translucent ? Runs[I].Batch : I;
             const auto& Batch = Scene.Batches[BatchIndex];
             if (!(Pool.BatchBlends[BatchIndex] & BlendMask)) continue;
             if (BlendMask == OpaqueMask && View.Visibility && Batch.Geometry == EGeometry::Rigid) continue;
@@ -459,7 +479,8 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
                 auto Inputs = Binding.PrepareGeometry(Graph, Pass, Factory, Values);
                 if (!Inputs) return false;
                 Draws.push_back({PSO, Binding.MaterialGlobalsUboSlot, Binding.MaterialParamSsboSlot,
-                    Binding.GetParameterBindings()[2].Slot, Batch.First, Batch.Count, BatchIndex, std::move(*Inputs)});
+                    Binding.GetParameterBindings()[2].Slot, Translucent ? Runs[I].First : Batch.First,
+                    Translucent ? Runs[I].Count : Batch.Count, BatchIndex, std::move(*Inputs)});
                 return true;
             };
             const auto EmitGeometry = [&](auto Full, auto Position, auto Cutout, const auto& Values)
@@ -512,12 +533,13 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
             }
             }
         }
-        return [Draws = std::move(Draws), Output, Depth, Globals = Resources.Globals, Table = Resources.Table,
+        return [Draws = std::move(Draws), Depth, Globals = Resources.Globals, Table = Resources.Table,
+                Indirect = Output.Commands, CountBuffer = Output.Counts, Visible = Output.Visible, Translucent,
                 Push = FPassParameters{View.ViewProjection, Sun}](const FRDGPassContext& Ctx)
         {
             auto& Cmd = Ctx.CommandList;
-            const auto Commands = Ctx.GetRHIBuffer(Output.Commands, B::IndirectRead);
-            const auto Counts = Ctx.GetRHIBuffer(Output.Counts, B::IndirectRead);
+            const auto Commands = Ctx.GetRHIBuffer(Indirect, B::IndirectRead);
+            const auto Counts = Translucent ? FRHIBufferHandle{} : Ctx.GetRHIBuffer(CountBuffer, B::IndirectRead);
             if (Depth.Width)
             {
                 Cmd.SetViewport(float(Depth.X), float(Depth.Y), float(Depth.Width), float(Depth.Height));
@@ -532,17 +554,70 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
                     Cmd.BindPipeline(Bound);
                     Cmd.BindUniformBuffer(Draw.UniformSlot, Ctx.GetRHIBuffer(Globals, B::UniformRead));
                     Cmd.BindStorageBuffer(Draw.TableSlot, Ctx.GetRHIBuffer(Table, B::ShaderRead));
-                    Cmd.BindStorageBuffer(Draw.VisibleSlot, Ctx.GetRHIBuffer(Output.Visible, B::ShaderRead));
+                    Cmd.BindStorageBuffer(Draw.VisibleSlot, Ctx.GetRHIBuffer(Visible, B::ShaderRead));
                     Cmd.PushConstants(0, std::as_bytes(std::span(&Push, 1)));
                 }
                 std::visit([&](const auto& Inputs) { Inputs.Bind(Ctx); }, Draw.Geometry);
-                Cmd.DrawIndexedIndirectCount(Commands, std::uint64_t{Draw.First} * CommandStride,
+                const auto Offset = std::uint64_t{Draw.First} * CommandStride;
+                if (Translucent) Cmd.DrawIndexedIndirect(Commands, Offset, Draw.Count);
+                else Cmd.DrawIndexedIndirectCount(Commands, Offset,
                     Counts, sizeof(std::uint32_t) * Draw.BatchIndex, Draw.Count);
             }
         };
     });
 }
 } // namespace
+
+void FTranslucencyRenderFeature::OnRecord(const FRenderFrameContext& Context)
+{
+    auto* Shared = Context.Blackboard ? Context.Blackboard->Find<FTransparentViews>() : nullptr;
+    if (!Shared || Shared->Recorded) return Context.RequestAbort();
+    Shared->Recorded = true;
+    if (!Shared->Pool) return;
+    const auto Record = [&](const FView& View, FOutput& Geometry, const FRenderViewResources& Images,
+                            std::size_t Index)
+    {
+        if (Index >= Shared->Inputs.size() || !Images.SceneColor.Texture.IsValid()
+            || Images.DisplayColor.Texture.IsValid() || Images.OutputColor.Texture.IsValid()
+            || !Images.SceneDepth.ReverseZ || View.Scene != Shared->Pool->Scene) return false;
+        const auto Color = Images.SceneColor.Texture;
+        const auto Desc = Context.Builder.GetTextureDesc(Color);
+        if (!Desc || !IsSampledViewColor(*Desc, Context.TargetExtent, Images.SceneColor.Alpha)
+            || Desc->Format != ERHIFormat::R16G16B16A16_SFloat || !HasFlag(Desc->Usage, T::ColorAttachment)
+            || Images.SceneColor.Alpha != ERenderAlpha::Opaque || Color == Images.GBuffer.BaseColorMetallic
+            || Color == Images.GBuffer.NormalRoughness || Color == Images.GBuffer.SurfaceData) return false;
+        const auto& Source = Shared->Inputs[Index];
+        std::vector<std::uint32_t> Order;
+        std::vector<Private::FTransparentRun> Runs;
+        if (!Private::OrderTranslucency(View, Shared->Pool->Transparent, Order, Runs)) return false;
+        if (Order.empty()) return true;
+        auto& Graph = Context.Builder;
+        const auto Count = static_cast<std::uint32_t>(Order.size());
+        const auto Bytes = std::as_bytes(std::span(Order));
+        const auto Indices = Graph.CreateTransientBuffer({Bytes.size(), U::Storage, ERHIMemoryUsage::CpuToGpu,
+            "Translucency.Order"}, Bytes);
+        const auto VisibleCount = Storage(Graph, "Translucency.VisibleCount", sizeof(std::uint32_t), U::TransferSrc);
+        if (!Graph.AddPass("Translucency.ResetCount", Context.Pipelines.GetOrCreateComputePipeline(*Shared->Clear),
+            FClearCounts::FParameters{VisibleCount, 1u}, Dispatch2D({1,1}))) return false;
+        Geometry.TranslucentCount = VisibleCount;
+        FOutput Work{};
+        Work.Commands = Storage(Graph, "Translucency.Commands", Order.size()*CommandStride, U::Indirect);
+        Work.Visible = Storage(Graph, "Translucency.Visible", Order.size()*sizeof(FPulledDraw), U::None);
+        const auto Extent = Context.TargetExtent;
+        const auto Flags = Context.Caps->bAsyncComputeActive ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None;
+        const FCullData Data{Source.Candidates, Indices, Source.Rows, VisibleCount, Work.Visible, Work.Commands,
+            View.ViewProjection, View.VisibilityMask, Count, {float(Extent.Width),float(Extent.Height)},
+            TranslucentMask, View.LodScale};
+        if (!Shared->Cull->Record(Context, Data, Geometry, Geometry.Pyramid, {}, Flags)) return false;
+        FRDGRenderTargetBindingSlots Targets{};
+        Targets[0] = {Images.SceneColor.Texture, ERHILoadOp::Load, ERHIStoreOp::Store};
+        Targets.DepthStencil = {Images.SceneDepth.Texture, ERHILoadOp::Load, ERHIStoreOp::Store};
+        Targets.DepthStencil.ReadOnly = true;
+        return DrawDirect(Context, View, *Shared->Programs, Source.Resources, Work, Targets,
+                          *Shared->Pool, TranslucentMask, Runs);
+    };
+    if (!Private::VisitColorViews(Context, Record)) Context.RequestAbort();
+}
 
 struct FGPUDrivenRenderFeature::FState
 {
@@ -555,10 +630,8 @@ struct FGPUDrivenRenderFeature::FState
     FOcclusionPasses Occlusion;
     FVirtualGeometryPasses VirtualGeometry;
     FVisibilityPasses Visibility;
-    FLightingPasses Lighting;
     IRHIResources* Device = nullptr;
     std::vector<std::shared_ptr<FResident>> Slots;
-    bool OwnsColor = false;
     bool Released = true;
 
     std::shared_ptr<FResident> Prepare(const FRenderFrameContext& Context, const FView& View,
@@ -616,7 +689,7 @@ struct FGPUDrivenRenderFeature::FState
         const auto& S = *View.Scene;
         const auto& Params = Context.Parameters;
         if (!Params.Revision || !Params.Buffer.IsValid() || !Context.Blackboard
-            || Context.Blackboard->Contains<FOutput>() || Context.Blackboard->HasTexture(ColorName)) return false;
+            || Context.Blackboard->Contains<FOutput>() || Context.Blackboard->Contains<FRenderViews>()) return false;
         const auto Published = Gameplay::FRenderSceneGraphics::FindScene(Context);
         if (Published ? Published != S.Snapshot : !Gameplay::FRenderSceneGraphics::Publish(Context, S.Snapshot))
             return false;
@@ -625,6 +698,8 @@ struct FGPUDrivenRenderFeature::FState
         if (Captures && Context.Blackboard->Contains<FCaptureOutputs>()) return false;
         const auto SharesWrites = [](const FView& A, const FView& BView)
         {
+            if (A.LiveShadows && BView.LiveShadows
+                && A.LiveShadows->Provider == BView.LiveShadows->Provider) return true;
             const auto* X = A.Occlusion;
             const auto* Y = BView.Occlusion;
             if (X && Y && (X->Current == Y->Current || X->Current == Y->Previous
@@ -672,38 +747,46 @@ struct FGPUDrivenRenderFeature::FState
                     return true;
                 })) return false;
         }
+        auto& Views = Context.Blackboard->Emplace<FRenderViews>();
+        auto& Transparent = Context.Blackboard->Emplace<FTransparentViews>();
+        if (Pool && !Pool->Transparent.empty())
+        {
+            Transparent.Pool = Pool.get();
+            Transparent.Programs = &Programs;
+            Transparent.Cull = &Cull;
+            Transparent.Clear = &Clear;
+            Transparent.Inputs.resize(1 + (Captures ? Captures->Views.size() : 0));
+        }
         FCaptureOutputs Result;
         if (Captures)
         {
             Result.Views.resize(Captures->Views.size());
+            Views.Captures.resize(Result.Views.size());
             for (std::size_t I = 0; I < Captures->Views.size(); ++I)
             {
                 const auto& Capture = Captures->Views[I];
-                if (Capture.DepthOnly && !RecordView(Context, Capture, Pool.get(), {}, Result.Views[I])) return false;
+                if (Capture.DepthOnly && !RecordView(Context, Capture, Pool.get(), Views.Captures[I], Result.Views[I], nullptr)) return false;
             }
         }
-        const auto Color = View.DepthOnly ? FRDGTextureHandle{} : Graph.ImportRenderTarget(ColorName);
-        if (!RecordView(Context, View, Pool.get(), Color, Main)) return false;
+        if (!RecordView(Context, View, Pool.get(), Views.Main, Main,
+            Transparent.Pool ? &Transparent.Inputs.front() : nullptr)) return false;
         if (Captures)
         {
             for (std::size_t I = 0; I < Captures->Views.size(); ++I)
             {
                 const auto& Capture = Captures->Views[I];
                 if (Capture.DepthOnly) continue;
-                const auto Target = Graph.CreateTransientTexture({Context.TargetExtent.Width,
-                    Context.TargetExtent.Height, 1, Context.Caps->ColorFormat, T::ColorAttachment | T::Sampled
-                    | T::TransferSrc, "GPUDriven.Capture"});
-                if (!RecordView(Context, Capture, Pool.get(), Target, Result.Views[I])) return false;
+                if (!RecordView(Context, Capture, Pool.get(), Views.Captures[I], Result.Views[I],
+                    Transparent.Pool ? &Transparent.Inputs[I+1] : nullptr)) return false;
             }
             Context.Blackboard->Emplace<FCaptureOutputs>(std::move(Result));
         }
-        if (Main.Color.IsValid()) Context.Blackboard->SetTexture(ColorName, Main.Color);
         Context.Blackboard->Emplace<FOutput>(Main);
         return true;
     }
 
     bool RecordView(const FRenderFrameContext& Context, const FView& View, const FResident* Pool,
-        FRDGTextureHandle FinalColor, FOutput& Output)
+        FRenderViewResources& Images, FOutput& Output, FTransparentInputs* Transparent)
     {
         auto& Graph = Context.Builder;
         const auto& Params = Context.Parameters;
@@ -713,7 +796,7 @@ struct FGPUDrivenRenderFeature::FState
         auto Extent = Context.TargetExtent;
         if (const auto* D = View.DepthOnly)
         {
-            if (View.Lighting || View.Visibility || View.Occlusion || !D->Texture.IsValid()) return false;
+            if (View.LiveShadows || View.Lighting || View.Visibility || View.Occlusion || !D->Texture.IsValid()) return false;
             const auto Info = Graph.GetTextureDesc(D->Texture);
             if (!Info || Info->Format != ERHIFormat::D32_SFloat || !HasFlag(Info->Usage, T::DepthStencilAttachment)
                 || Info->Dimension != ERHITextureDimension::Texture2D || Info->ArrayLayers != 1
@@ -726,21 +809,24 @@ struct FGPUDrivenRenderFeature::FState
                 Extent = {D->Width, D->Height};
             }
             else Extent = {Info->Width, Info->Height};
-            Output.Depth = D->Texture;
-            Targets.DepthStencil = {Output.Depth, D->Clear ? ERHILoadOp::Clear : ERHILoadOp::Load,
+            Images.bDepthOnly = true;
+            Images.SceneDepth = {D->Texture, D->ReverseZ};
+            Targets.DepthStencil = {Images.SceneDepth.Texture, D->Clear ? ERHILoadOp::Clear : ERHILoadOp::Load,
                                     ERHIStoreOp::Store, D->ReverseZ ? 0.f : 1.f};
         }
         else
         {
-            if (!FinalColor.IsValid()) return false;
+            if (View.LiveShadows && !View.Lighting) return false;
             const auto MakeTarget = [&](std::string_view Name)
             {
                 return Graph.CreateTransientTexture({Context.TargetExtent.Width, Context.TargetExtent.Height, 1,
                     ERHIFormat::R16G16B16A16_SFloat, T::ColorAttachment | T::Sampled, Name});
             };
-            Output.Color = View.Lighting ? MakeTarget("GPUDriven.BaseMetal") : FinalColor;
-            Output.NormalRoughness = MakeTarget("GPUDriven.NormalRoughness");
-            Output.SurfaceData = Graph.CreateTransientTexture({Context.TargetExtent.Width, Context.TargetExtent.Height, 1,
+            if (View.Lighting) Images.GBuffer.BaseColorMetallic = MakeTarget("GPUDriven.BaseMetal");
+            else Images.SceneColor.Texture = Graph.CreateTransientTexture({Extent.Width, Extent.Height, 1,
+                ERHIFormat::R16G16B16A16_SFloat, T::ColorAttachment | T::Sampled | T::TransferSrc, "GPUDriven.SceneColor"});
+            Images.GBuffer.NormalRoughness = MakeTarget("GPUDriven.NormalRoughness");
+            Images.GBuffer.SurfaceData = Graph.CreateTransientTexture({Extent.Width, Extent.Height, 1,
                 ERHIFormat::R32G32_UInt, T::ColorAttachment | T::Sampled, "GPUDriven.SurfaceData"});
             if (View.Occlusion)
             {
@@ -751,23 +837,17 @@ struct FGPUDrivenRenderFeature::FState
                 if (H.Previous.IsValid()) Previous = Graph.ImportExternalTexture("GPUDriven.Previous", H.Previous, Desc);
                 if (!Output.Pyramid.IsValid() || (H.Previous.IsValid() && !Previous.IsValid())) return false;
             }
-            Output.Depth = Graph.CreateTransientTexture({Context.TargetExtent.Width, Context.TargetExtent.Height,
+            Images.SceneDepth.Texture = Graph.CreateTransientTexture({Context.TargetExtent.Width, Context.TargetExtent.Height,
                 1, Context.Caps->DepthFormat, T::DepthStencilAttachment | T::Sampled, "GPUDriven.Depth"});
-            Targets[0] = {Output.Color, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
-            Targets[1] = {Output.NormalRoughness, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,1,1}};
-            Targets[2] = {Output.SurfaceData, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
-            Targets.DepthStencil = {Output.Depth, ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
+            Targets[0] = {View.Lighting ? Images.GBuffer.BaseColorMetallic : Images.SceneColor.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
+            Targets[1] = {Images.GBuffer.NormalRoughness, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,1,1}};
+            Targets[2] = {Images.GBuffer.SurfaceData, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
+            Targets.DepthStencil = {Images.SceneDepth.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
         }
-        const auto FinishOpaque = [&]
+        const auto FinishDepth = [&]
         {
-            if (View.Occlusion && (S.Batches.empty() || !Previous.IsValid())
-                && !Occlusion.Record(Context, Output.Depth, Output.Pyramid)) return false;
-            if (View.Lighting)
-            {
-                if (!Lighting.Record(Context, View, Output, FinalColor, Output.Lighting)) return false;
-                Output.Color = FinalColor;
-            }
-            return true;
+            return !View.Occlusion || (!S.Batches.empty() && Previous.IsValid())
+                || Occlusion.Record(Context, Images.SceneDepth.Texture, Output.Pyramid);
         };
         if (S.Batches.empty())
         {
@@ -776,7 +856,7 @@ struct FGPUDrivenRenderFeature::FState
                 [](IRDGPassBuilder&, const FRHIRenderTargetLayout&) -> FRDGExecuteFn
                 {
                     return [](const FRDGPassContext&) {};
-                }) && FinishOpaque();
+                }) && FinishDepth();
         }
         else
         {
@@ -835,7 +915,7 @@ struct FGPUDrivenRenderFeature::FState
                 if (!CullBucket(Pass, OpaqueMask, Previous, Retest)
                     || !Visibility.Record(Context, View, Pass, {Programs.Service(), Programs.Instance(),
                         Resources.Globals, Resources.Table, Resources.Objects, Resources.Vertices, Resources.Indices,
-                        Resources.Textures, Late, Programs.Slots(), Pool->MaxRigidCorners})) return false;
+                        Resources.Textures, Late, Programs.Slots(), Pool->MaxRigidCorners, Targets})) return false;
                 LoadTargets();
                 if ((Pool->DeformedBlends & OpaqueMask)
                     && !DrawDirect(Context, View, Programs, Resources, Pass, Targets, *Pool, OpaqueMask)) return false;
@@ -862,7 +942,7 @@ struct FGPUDrivenRenderFeature::FState
             if (!Phase(Output, false)) return false;
             if (Previous.IsValid())
             {
-                if (!Occlusion.Record(Context, Output.Depth, Output.Pyramid)) return false;
+                if (!Occlusion.Record(Context, Images.SceneDepth.Texture, Output.Pyramid)) return false;
                 FOutput Late = Output;
                 Late.Visibility = {};
                 LoadTargets();
@@ -872,21 +952,8 @@ struct FGPUDrivenRenderFeature::FState
                 Output.LateVisible = Late.Visible;
                 Output.LateCommands = Late.Commands;
             }
-            if (!FinishOpaque()) return false;
-            if (Pool->Blends & TranslucentMask)
-            {
-                // Forward blend only once, after lighting. The current
-                // pyramid can reject hidden draws without deferring any to
-                // another pass. Fixed-function depth tests include late draws.
-                FRDGRenderTargetBindingSlots ColorOnly{};
-                ColorOnly[0] = {FinalColor, ERHILoadOp::Load, ERHIStoreOp::Store};
-                ColorOnly.DepthStencil = {Output.Depth, ERHILoadOp::Load, ERHIStoreOp::Store};
-                ColorOnly.DepthStencil.ReadOnly = true;
-                FOutput Translucent{};
-                if (!CullBucket(Translucent, TranslucentMask, Output.Pyramid, {})
-                    || !DrawDirect(Context, View, Programs, Resources, Translucent, ColorOnly, *Pool, TranslucentMask))
-                    return false;
-            }
+            if (!FinishDepth()) return false;
+            if (Transparent) *Transparent = {std::move(Resources), Candidates, Rows};
         }
         return true;
     }
@@ -907,14 +974,12 @@ bool FGPUDrivenRenderFeature::IsCompatible(const FResolvedRenderCaps& Caps) cons
         && D.bDrawIndirectFirstInstance && D.MaxIndirectDrawCount && D.MaxComputeWorkGroupCount[0]
         && D.MaxComputeWorkGroupInvocations >= 64 && D.MaxComputeWorkGroupSize[0] >= 64
         && D.MaxColorAttachments >= 3 && D.MaxStorageBufferRange >= sizeof(FCandidate) && D.MaxPushConstantBytes >= sizeof(FPassParameters)
-        && Caps.EffectiveSampleCount == ERHISampleCount::Count1 && Caps.DepthFormat == ERHIFormat::D32_SFloat
-        && (Caps.ColorFormat == ERHIFormat::R16G16B16A16_SFloat || Caps.ColorFormat == ERHIFormat::R8G8B8A8_UNorm
-            || Caps.ColorFormat == ERHIFormat::B8G8R8A8_UNorm);
+        && Caps.EffectiveSampleCount == ERHISampleCount::Count1 && Caps.DepthFormat == ERHIFormat::D32_SFloat;
 }
 
 bool FGPUDrivenRenderFeature::IsReady() const
 {
-    return State->Device && State->OwnsColor && State->Programs.IsReady();
+    return State->Device && State->Programs.IsReady();
 }
 
 std::string_view FGPUDrivenRenderFeature::GetAttachError() const noexcept { return State->AttachError; }
@@ -926,7 +991,7 @@ bool FGPUDrivenRenderFeature::OnAttach(const FRenderContext& Context)
     auto& S = *State;
     S.AttachError = "Missing or incompatible service, device, or target";
     if (S.Device || !Context.RHI || !Context.RDG || !Context.ShaderCompiler || !Context.Caps
-        || !IsCompatible(*Context.Caps) || Context.RDG->HasRenderTarget(ColorName)) return false;
+        || !IsCompatible(*Context.Caps)) return false;
     S.Device = Context.RHI;
     S.Released = false;
     try
@@ -938,12 +1003,11 @@ bool FGPUDrivenRenderFeature::OnAttach(const FRenderContext& Context)
         S.Hierarchy = Context.ShaderCompiler->Compile<FBvhCull>(Diagnostic);
         if (S.Clear && S.Hierarchy && !S.Slots.empty() && S.Cull.Initialize(*Context.ShaderCompiler, Diagnostic)
             && S.Occlusion.Initialize(Context) && S.VirtualGeometry.Initialize(Context)
-            && S.Lighting.Initialize(Context, Diagnostic) && S.Visibility.Initialize(Context, Diagnostic)
+            && S.Visibility.Initialize(Context, Diagnostic)
             && S.Programs.Initialize(Context, S.Surfaces, Diagnostic))
         {
-            S.OwnsColor = Context.RDG->CreateOrResizeRenderTarget(ColorName, ColorTarget(Context, Context.CurrentExtent));
-            if (S.OwnsColor) { Diagnostic.clear(); return true; }
-            Diagnostic = "Cannot create GPUDriven color target";
+            Diagnostic.clear();
+            return true;
         }
         if (Diagnostic.empty()) Diagnostic = "Invalid GPUDriven program, material, or resource declaration";
     }
@@ -954,12 +1018,6 @@ bool FGPUDrivenRenderFeature::OnAttach(const FRenderContext& Context)
     }
     OnDetach(Context);
     return false;
-}
-
-void FGPUDrivenRenderFeature::OnResize(const FRenderContext& Context, FRHIExtent2D Extent)
-{
-    if (!State->OwnsColor || !Context.RDG->CreateOrResizeRenderTarget(ColorName, ColorTarget(Context, Extent)))
-        throw std::runtime_error("GPUDriven target resize failed");
 }
 
 void FGPUDrivenRenderFeature::OnRecord(const FRenderFrameContext& Context)
@@ -973,14 +1031,7 @@ void FGPUDrivenRenderFeature::OnDetach(const FRenderContext& Context) noexcept
 {
     auto& S = *State;
     S.Slots.clear();
-    bool Clean = true;
-    if (S.OwnsColor)
-    {
-        try { Clean = Context.RDG->DestroyRenderTarget(ColorName); }
-        catch (...) { Clean = false; }
-    }
-    S.Released = S.Programs.Release(Context) && Clean;
-    S.OwnsColor = false;
+    S.Released = S.Programs.Release(Context);
     S.Device = nullptr;
     S.Clear = {};
     S.Cull = {};
@@ -988,7 +1039,6 @@ void FGPUDrivenRenderFeature::OnDetach(const FRenderContext& Context) noexcept
     S.Occlusion = {};
     S.VirtualGeometry = {};
     S.Visibility = {};
-    S.Lighting = {};
 }
 
 void FGPUDrivenRenderFeature::OnDeviceFault() noexcept
@@ -998,7 +1048,6 @@ void FGPUDrivenRenderFeature::OnDeviceFault() noexcept
         if (Resident) Resident->Device = nullptr;
     S.Slots.clear();
     S.Programs.OnDeviceFault();
-    S.OwnsColor = false;
     S.Device = nullptr;
     S.Clear = {};
     S.Cull = {};
@@ -1006,6 +1055,5 @@ void FGPUDrivenRenderFeature::OnDeviceFault() noexcept
     S.Occlusion = {};
     S.VirtualGeometry = {};
     S.Visibility = {};
-    S.Lighting = {};
 }
 } // namespace Maho::GPUDriven

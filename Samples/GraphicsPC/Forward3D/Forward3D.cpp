@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "Forward3D.h"
+#include <RenderFramework/RenderResources.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <span>
-#include <stdexcept>
 #include <utility>
 
 namespace Maho::PCForward
@@ -93,7 +93,7 @@ vec3 Evaluate(Surface s, vec3 world) {
     vec3 color = s.Emission + Params.EyeAmbient.w * s.AO * s.Albedo;
     color += Direct(s, V, normalize(Params.Sun.xyz)) * Params.Sun.w;
     color += Direct(s, V, delta * inversesqrt(distance2)) * (Params.Lamp.w / (1.0 + distance2));
-    return color / (1.0 + color);
+    return color;
 }
 )";
 
@@ -258,16 +258,6 @@ FMaterialAsset BuildMaster(const std::string& Source, std::size_t Index)
     return Master;
 }
 
-FRHITextureDesc ColorTarget(FRHIExtent2D Extent)
-{
-    FRHITextureDesc Desc{};
-    Desc.Width = Extent.Width;
-    Desc.Height = Extent.Height;
-    Desc.Format = FPolicy::ColorFormat;
-    Desc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc | ERHITextureUsage::Sampled;
-    Desc.DebugName = FForwardFeature::ColorName;
-    return Desc;
-}
 } // namespace
 
 const IMaterialPassTemplate& FForwardFeature::OpaqueTemplate() noexcept
@@ -298,7 +288,7 @@ FForwardFeature::FForwardFeature(FScene InScene) : Scene(std::move(InScene))
 bool FForwardFeature::IsCompatible(const FResolvedRenderCaps& Caps) const noexcept
 {
     return Caps.bBindlessActive && Caps.bReverseZ
-        && Caps.ColorFormat == FPolicy::ColorFormat && Caps.DepthFormat == FPolicy::DepthFormat
+        && Caps.DepthFormat == FPolicy::DepthFormat
         && Caps.EffectiveSampleCount == FPolicy::SampleCount;
 }
 
@@ -334,7 +324,7 @@ bool FForwardFeature::ValidScene(const FRHICapabilities& Caps) const
 
 bool FForwardFeature::OnAttach(const FRenderContext& Context)
 {
-    if (Material || !Context.RHI || !Context.RDG || !Context.Material || !Context.Caps
+    if (Material || !Context.RHI || !Context.Material || !Context.Caps
         || !Context.Material->IsGpuReady() || !IsCompatible(*Context.Caps)
         || !ValidScene(Context.Caps->Raw)) return false;
     Material = Context.Material;
@@ -354,9 +344,6 @@ bool FForwardFeature::OnAttach(const FRenderContext& Context)
 
 bool FForwardFeature::CreateResources(const FRenderContext& Context)
 {
-    if (Context.RDG->HasRenderTarget(ColorName)) return false;
-    bTarget = Context.RDG->CreateOrResizeRenderTarget(ColorName, ColorTarget(Context.CurrentExtent));
-    if (!bTarget) return false;
     bFactory = Material->RegisterVertexFactory(&Factory);
     if (!bFactory) return false;
     bModel = Material->RegisterShadingModel(&Model);
@@ -482,32 +469,31 @@ bool FForwardFeature::SetTint(std::size_t Surface, const FVec4& Tint)
     return Surface < Instances.size() && Material->SetInstanceCustomData(Instances[Surface], Tint, {}, {}, {});
 }
 
-void FForwardFeature::OnResize(const FRenderContext& Context, FRHIExtent2D Extent)
-{
-    if (!Context.RDG->CreateOrResizeRenderTarget(ColorName, ColorTarget(Extent)))
-        throw std::runtime_error("PCForward color target resize failed");
-}
-
 void FForwardFeature::OnRecord(const FRenderFrameContext& Context)
 {
     const auto& Snapshot = Context.Parameters;
-    if (!Context.UserFrameData || !Snapshot.Revision || !Snapshot.Buffer.IsValid() || Batches.empty())
+    if (!Context.Blackboard || Context.Blackboard->Contains<FRenderViews>() || !Context.UserFrameData
+        || !Snapshot.Revision || !Snapshot.Buffer.IsValid() || Batches.empty()
+        || !Context.TargetExtent.Width || !Context.TargetExtent.Height)
     {
         Context.RequestAbort();
         return;
     }
     auto& Graph = Context.Builder;
     const auto View = *static_cast<const FView*>(Context.UserFrameData);
-    const auto Color = Graph.ImportRenderTarget(ColorName);
+    const auto Color = Graph.CreateTransientTexture({Context.TargetExtent.Width, Context.TargetExtent.Height, 1,
+        ERHIFormat::R16G16B16A16_SFloat, ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled,
+        "PCForward.SceneColor"});
     FRHITextureDesc Depth{};
     Depth.Width = Context.TargetExtent.Width;
     Depth.Height = Context.TargetExtent.Height;
     Depth.Format = FPolicy::DepthFormat;
-    Depth.Usage = ERHITextureUsage::DepthStencilAttachment;
+    Depth.Usage = ERHITextureUsage::DepthStencilAttachment | ERHITextureUsage::Sampled;
     Depth.DebugName = "PCForward.Depth";
     FRDGRenderTargetBindingSlots Targets{};
-    Targets[0] = {Color, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 0, 0}};
-    Targets.DepthStencil = {Graph.CreateTransientTexture(Depth), ERHILoadOp::Clear, ERHIStoreOp::DontCare, 0.f};
+    Targets[0] = {Color, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 0, Scene.bOpaqueBackground ? 1.f : 0.f}};
+    Targets.DepthStencil = {Graph.CreateTransientTexture(Depth), ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
+    if (!Color.IsValid() || !Targets.DepthStencil.Texture.IsValid()) return Context.RequestAbort();
 
     // The framework captured this pair under one lock. It conditionally flushes
     // the same revision at slot admission, before this recording can execute.
@@ -574,7 +560,9 @@ void FForwardFeature::OnRecord(const FRenderFrameContext& Context)
         Context.RequestAbort();
         return;
     }
-    Context.Blackboard->SetTexture(ColorName, Color);
+    auto& Main = Context.Blackboard->Emplace<FRenderViews>().Main;
+    Main.SceneColor = {Color, Scene.bOpaqueBackground ? ERenderAlpha::Opaque : ERenderAlpha::Premultiplied};
+    Main.SceneDepth = {Targets.DepthStencil.Texture, true};
 }
 
 void FForwardFeature::Reset() noexcept
@@ -584,7 +572,7 @@ void FForwardFeature::Reset() noexcept
     Masters.clear();
     Batches.clear();
     Material = nullptr;
-    bFactory = bModel = bPass = bTarget = false;
+    bFactory = bModel = bPass = false;
 }
 
 void FForwardFeature::OnDeviceFault() noexcept
@@ -611,7 +599,6 @@ void FForwardFeature::OnDetach(const FRenderContext& Context) noexcept
     if (bPass) Release([&] { return Material->UnregisterPassTemplate(PassName); });
     if (bModel) Release([&] { return Material->UnregisterShadingModel(Model.GetName()); });
     if (bFactory) Release([&] { return Material->UnregisterVertexFactory(Factory.GetName()); });
-    if (bTarget) Release([&] { return Context.RDG->DestroyRenderTarget(ColorName); });
     Reset();
 }
 

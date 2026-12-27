@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -31,11 +32,13 @@ layout(location = 0) out vec2 UV;
 layout(location = 1) out vec4 Color;
 void main()
 {
-    vec2 ndc = (inPos / Params.Projection.xy) * 2.0 - 1.0;
-    vec2 rotated = ndc.x * Params.Projection.zw + ndc.y * vec2(-Params.Projection.w, Params.Projection.z);
-    gl_Position = vec4(rotated, 0.0, 1.0);
+    gl_Position = vec4((inPos / Params.CanvasSize) * 2.0 - 1.0, 0.0, 1.0);
     UV = inUV;
     Color = unpackUnorm4x8(inColor);
+    if (Params.DecodeVertex != 0u) {
+        vec3 c = Color.rgb;
+        Color.rgb = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c,vec3(0.04045)));
+    }
 }
 )";
 
@@ -47,25 +50,6 @@ layout(location = 0) out vec4 outColor;
 void main() { outColor = texture(Image, UV) * Color; }
 )";
 
-struct FProjection
-{
-    float Width, Height;
-    float Cos = 1, Sin = 0;
-
-    FProjection(const FUIDrawPacket& Packet, ERHISurfaceTransform Transform)
-        : Width(Packet.Width), Height(Packet.Height)
-    {
-        switch (Transform)
-        {
-        case ERHISurfaceTransform::Rotate90:  Cos = 0; Sin = 1; break;
-        case ERHISurfaceTransform::Rotate180: Cos = -1; break;
-        case ERHISurfaceTransform::Rotate270: Cos = 0; Sin = -1; break;
-        default: break;
-        }
-    }
-};
-static_assert(sizeof(FProjection) == 16);
-
 struct FScissor
 {
     std::uint32_t X, Y, Width, Height;
@@ -74,25 +58,16 @@ struct FScissor
 
 // Project the half-open rectangle into framebuffer coordinates. Clamp before
 // conversion so negative or oversized client clips cannot wrap to large ints.
-FScissor ProjectClip(const FUIDrawCommand& Cmd, const FProjection& P, FRHIExtent2D Extent)
+FScissor ProjectClip(const FUIDrawCommand& Cmd, const FUIDrawPacket& Packet, FRHIExtent2D Extent)
 {
     if (Cmd.Left >= Cmd.Right || Cmd.Top >= Cmd.Bottom) return {};
-    const auto Project = [&](double X, double Y)
-    {
-        X = X / P.Width - 0.5;
-        Y = Y / P.Height - 0.5;
-        return std::pair{
-            std::clamp(X * P.Cos - Y * P.Sin + 0.5, 0.0, 1.0) * Extent.Width,
-            std::clamp(X * P.Sin + Y * P.Cos + 0.5, 0.0, 1.0) * Extent.Height };
-    };
-    const auto [X0, Y0] = Project(Cmd.Left, Cmd.Top);
-    const auto [X1, Y1] = Project(Cmd.Right, Cmd.Bottom);
-    if (X0 == X1 || Y0 == Y1) return {};
+    const auto X = [&](double N) { return std::clamp(N / Packet.Width, 0.0, 1.0) * Extent.Width; };
+    const auto Y = [&](double N) { return std::clamp(N / Packet.Height, 0.0, 1.0) * Extent.Height; };
     // Include exactly the pixels whose centers lie inside the clip.
     const auto Edge = [](double N) { return static_cast<std::uint32_t>(std::ceil(N - 0.5)); };
-    const auto X = Edge(std::min(X0, X1));
-    const auto Y = Edge(std::min(Y0, Y1));
-    return {X, Y, Edge(std::max(X0, X1)) - X, Edge(std::max(Y0, Y1)) - Y};
+    const auto Left = Edge(X(Cmd.Left));
+    const auto Top = Edge(Y(Cmd.Top));
+    return {Left, Top, Edge(X(Cmd.Right)) - Left, Edge(Y(Cmd.Bottom)) - Top};
 }
 
 bool IsColor2D(const FRHITextureDesc& D)
@@ -117,7 +92,8 @@ MAHO_BEGIN_PASS_PARAMETERS(FDrawPass)
     MAHO_RENDER_TARGET_BINDING_SLOTS()
     MAHO_VERTEX_BUFFER(0, Vertices)
     MAHO_INDEX_BUFFER(Indices)
-    MAHO_SHADER_VALUE(FShaderFloat4, Projection)
+    MAHO_SHADER_VALUE(FShaderFloat2, CanvasSize)
+    MAHO_SHADER_VALUE(std::uint32_t, DecodeVertex)
     MAHO_DRAW_LIST(FBatch, Batches)
 MAHO_END_PASS_PARAMETERS()
 
@@ -353,36 +329,59 @@ struct FUIRenderFeature::FImpl
     bool Record(const FRenderFrameContext& Ctx, const FUIDrawSnapshot& Source)
     {
         auto& Graph = Ctx.Builder;
+        auto* Views = Ctx.Blackboard->Find<FRenderViews>();
+        if (Graph.GetPresentSource().IsValid() || (Views && Views->Main.OutputColor.Texture.IsValid())) return false;
+        const auto Extent = Ctx.TargetExtent;
+        FRDGTextureHandle Target{};
+        FDrawPass Draw{};
+        if (Config.CanvasClear)
+        {
+            if (Views) return false;
+            Target = Graph.CreateTransientTexture({Extent.Width, Extent.Height, 1, ERHIFormat::R16G16B16A16_SFloat,
+                ERHITextureUsage::Sampled | ERHITextureUsage::ColorAttachment, "UI.DisplayColor"});
+            if (!Target.IsValid()) return false;
+            Ctx.Blackboard->Emplace<FRenderViews>().Main.DisplayColor = {Target, ERenderAlpha::Premultiplied};
+            const auto C = *Config.CanvasClear;
+            Draw.RenderTargets[0] = {Target, ERHILoadOp::Clear, ERHIStoreOp::Store, {C.R*C.A, C.G*C.A, C.B*C.A, C.A}};
+        }
+        else
+        {
+            if (!Views) return false;
+            const auto& Main = Views->Main;
+            if (Main.bDepthOnly)
+            {
+                const auto Depth = Graph.GetTextureDesc(Main.SceneDepth.Texture);
+                return Depth && IsDepthFormat(Depth->Format)
+                    && !Main.SceneColor.Texture.IsValid() && !Main.DisplayColor.Texture.IsValid();
+            }
+            const auto Display = Main.DisplayColor;
+            if (Display.Texture == Main.SceneColor.Texture
+                || (Display.Alpha != ERenderAlpha::Opaque && Display.Alpha != ERenderAlpha::Premultiplied)) return false;
+            Target = Display.Texture;
+            const auto Published = Graph.GetTextureDesc(Target);
+            if (!Published || !IsColor2D(*Published) || !HasFlag(Published->Usage, ERHITextureUsage::ColorAttachment)
+                || HasFlag(Published->Usage, ERHITextureUsage::Transient)
+                || Published->Width != Extent.Width || Published->Height != Extent.Height) return false;
+            Draw.RenderTargets[0] = {Target, ERHILoadOp::Load, ERHIStoreOp::Store};
+        }
+
+        const auto Empty = [&]
+        {
+            return !Config.CanvasClear || Graph.AddPass("UI.Clear", Draw.RenderTargets,
+                [](IRDGPassBuilder&, const FRHIRenderTargetLayout&) -> FRDGExecuteFn
+                {
+                    return [](const FRDGPassContext&) {};
+                });
+        };
+        if (!Source || Source->Commands.empty()) return Empty();
         const auto& Packet = *Source;
         if (!(Packet.Width > 0 && Packet.Height > 0) || !std::isfinite(Packet.Width)
             || !std::isfinite(Packet.Height) || Packet.Vertices.size() > UINT32_MAX
             || Packet.Indices.size() > UINT32_MAX || Packet.Commands.size() > UINT32_MAX
             || Graph.GetSlot() >= Slots.size()) return false;
 
-        FRDGTextureHandle Target{};
-        const bool Load = !Config.bDrawToSwapchain;
-        if (Load) Target = Ctx.Blackboard->FindTexture(Config.TargetBlackboardKey);
-        FRHIExtent2D Extent{};
-        if (Load)
-        {
-            const auto Published = Graph.GetTextureDesc(Target);
-            if (!Published || !IsColor2D(*Published) || !HasFlag(Published->Usage, ERHITextureUsage::ColorAttachment)
-                || HasFlag(Published->Usage, ERHITextureUsage::Transient)) return false;
-            Extent = {Published->Width, Published->Height};
-        }
-        else
-        {
-            Extent = Graph.GetSwapchainExtent();
-            if (Graph.GetPresentSource().IsValid()
-                || !Device->HasPresentationSurface() || !Device->GetCapabilities().bSupportsDirectSwapchainRender
-                || !Extent.Width || !Extent.Height || Graph.GetSwapchainFormat() == ERHIFormat::Unknown) return false;
-        }
-
-        const auto Transform = (!Load || Target == Graph.GetPresentSource())
-            ? Graph.GetSwapchainTransform() : ERHISurfaceTransform::Identity;
-        const FProjection Projection(Packet, Transform);
-        FDrawPass Draw{};
-        Draw.Projection = {Projection.Width, Projection.Height, Projection.Cos, Projection.Sin};
+        Draw.CanvasSize = {Packet.Width, Packet.Height};
+        Draw.DecodeVertex = Config.VertexEncoding == EOutputEncoding::SRGB;
         FUIRenderStats Stats{};
         FAtlasBindings Textures;
         Draw.Batches.reserve(Packet.Commands.size());
@@ -392,7 +391,7 @@ struct FUIRenderFeature::FImpl
             if (Cmd.FirstIndex > Packet.Indices.size() || Cmd.IndexCount > Packet.Indices.size() - Cmd.FirstIndex
                 || Cmd.IndexCount % 3 || !std::isfinite(Cmd.Left) || !std::isfinite(Cmd.Top)
                 || !std::isfinite(Cmd.Right) || !std::isfinite(Cmd.Bottom)) return false;
-            const auto Clip = ProjectClip(Cmd, Projection, Extent);
+            const auto Clip = ProjectClip(Cmd, Packet, Extent);
             if (!Clip.Width || !Clip.Height) continue;
 
             const bool Image = Cmd.Image.IsValid();
@@ -412,7 +411,7 @@ struct FUIRenderFeature::FImpl
             Draw.Batches.push_back({Texture, Clip, Cmd.FirstIndex, Cmd.IndexCount});
             if (Image) ++Stats.ImageDrawCalls;
         }
-        if (Draw.Batches.empty()) return true;
+        if (Draw.Batches.empty()) return Empty();
         if (!IsSameObject(Validated, Source))
         {
             if (std::any_of(Packet.Indices.begin(), Packet.Indices.end(),
@@ -425,10 +424,7 @@ struct FUIRenderFeature::FImpl
             Validated = Source;
         }
 
-        if (!Load) Target = Graph.ImportSwapchainTexture();
-        if (!Target.IsValid() || !PreparePipeline(Ctx.Pipelines)) return false;
-        Draw.RenderTargets[0] = {Target, Load ? ERHILoadOp::Load : ERHILoadOp::Clear, ERHIStoreOp::Store,
-            Config.SwapchainClear};
+        if (!PreparePipeline(Ctx.Pipelines)) return false;
         Draw.Vertices = Geometry(Graph, std::as_bytes(std::span(Packet.Vertices)), ERHIBufferUsage::Vertex, "UI.Vertices");
         Draw.Indices = Geometry(Graph, std::as_bytes(std::span(Packet.Indices)), ERHIBufferUsage::Index, "UI.Indices");
         if (!Draw.Vertices.IsValid() || !Draw.Indices.IsValid()) return false;
@@ -469,8 +465,15 @@ std::int32_t FUIRenderFeature::GetOrder() const noexcept { return Impl->Config.R
 bool FUIRenderFeature::OnAttach(const FRenderContext& Ctx)
 {
     if (Impl->Device || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.RDG || !Ctx.RDG->GetSlotCount()
-        || !Ctx.ShaderCompiler || (!Impl->Config.bDrawToSwapchain && Impl->Config.TargetBlackboardKey.empty()))
+        || !Ctx.ShaderCompiler || (Impl->Config.VertexEncoding != EOutputEncoding::Linear
+            && Impl->Config.VertexEncoding != EOutputEncoding::SRGB))
         return false;
+    if (Impl->Config.CanvasClear)
+    {
+        const auto C = *Impl->Config.CanvasClear;
+        for (const auto V : {C.R, C.G, C.B, C.A})
+            if (!(V >= 0 && V <= 1)) return false;
+    }
     try
     {
         std::string Error;
@@ -490,8 +493,10 @@ void FUIRenderFeature::OnRecord(const FRenderFrameContext& Ctx)
     try
     {
         const auto* Source = Ctx.Blackboard ? Ctx.Blackboard->Find<FUIDrawSnapshot>() : nullptr;
-        if (!Source || !*Source || (*Source)->Commands.empty()) return;
-        if (!Impl->Device || !Ctx.Builder || !Impl->Record(Ctx, *Source)) Ctx.RequestAbort();
+        if (!Impl->Config.CanvasClear && (!Source || !*Source || (*Source)->Commands.empty())) return;
+        const FUIDrawSnapshot Empty;
+        if (!Impl->Device || !Ctx.Builder || !Ctx.Blackboard || !Impl->Record(Ctx, Source ? *Source : Empty))
+            Ctx.RequestAbort();
     }
     catch (...) { Ctx.RequestAbort(); }
 }

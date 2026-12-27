@@ -58,6 +58,7 @@ public:
     FRDGTextureHandle Previous{};
     bool Stale = false;
     bool PublishTarget = true;
+    bool SceneAlias = false;
     bool PublishIcon = false;
     ERHISampleCount Samples = ERHISampleCount::Count1;
     ERHISampleCount IconSamples = ERHISampleCount::Count1;
@@ -74,12 +75,12 @@ public:
         Desc.Height = Extent.Height;
         Desc.Format = Format;
         Desc.Usage = ERHITextureUsage::ColorAttachment | ERHITextureUsage::TransferSrc | ERHITextureUsage::Sampled;
-        Desc.DebugName = "SceneColor";
-        return Targets.CreateOrResizeRenderTarget("SceneColor", Desc);
+        Desc.DebugName = "Test.Display";
+        return Targets.CreateOrResizeRenderTarget("Test.Display", Desc);
     }
     void OnDetach(const FRenderContext& Ctx) noexcept override
     {
-        (void)Ctx.RDG->DestroyRenderTarget("SceneColor");
+        (void)Ctx.RDG->DestroyRenderTarget("Test.Display");
     }
 
     void OnRecord(const FRenderFrameContext& Ctx) override
@@ -88,7 +89,7 @@ public:
             Ctx.Blackboard->Emplace<FUIDrawSnapshot>(*static_cast<const FUIDrawSnapshot*>(Ctx.UserFrameData));
         auto& Graph = Ctx.Builder;
         Slot = Graph.GetSlot();
-        auto Target = Graph.ImportRenderTarget("SceneColor");
+        auto Target = Graph.ImportRenderTarget("Test.Display");
         if (Samples != ERHISampleCount::Count1)
         {
             Ctx.Blackboard->SetTexture("Resolve", Target);
@@ -99,7 +100,14 @@ public:
             Msaa.DebugName = "Test.MSAA";
             Target = Graph.CreateTransientTexture(Msaa);
         }
-        if (PublishTarget) Ctx.Blackboard->SetTexture("SceneColor", Stale ? Previous : Target);
+        if (PublishTarget)
+        {
+            auto& Main = Ctx.Blackboard->Emplace<FRenderViews>().Main;
+            Main.DisplayColor = {Stale ? Previous : Target, ERenderAlpha::Opaque};
+            if (SceneAlias) Main.SceneColor.Texture = Target;
+            // Deliberate self-sampling probe through the registered image API.
+            Ctx.Blackboard->SetTexture("Test.Display", Target);
+        }
         Previous = Target;
         const bool Clear = Graph.AddPass("Clear", [Target](IRDGPassBuilder& Pass) -> FRDGExecuteFn
         {
@@ -172,7 +180,9 @@ public:
         if (Cancel) { Ctx.RequestAbort(); return; }
         const auto Output = Ctx.Blackboard->FindTexture("Resolve");
         if (!Output.IsValid()) return;
-        const auto Source = Ctx.Blackboard->FindTexture("SceneColor");
+        const auto* Views = Ctx.Blackboard->Find<FRenderViews>();
+        if (!Views) return Ctx.RequestAbort();
+        const auto Source = Views->Main.DisplayColor.Texture;
         if (!Ctx.Builder.AddPass("Resolve", [=](IRDGPassBuilder& Pass) -> FRDGExecuteFn
         {
             constexpr auto Color = ERHITextureState::ColorAttachment;
@@ -202,7 +212,7 @@ struct FCapture
     {
         std::uint32_t W{}, H{};
         return Renderer.WaitForSubmissions()
-            && Renderer.GetRDG()->ReadbackRenderTarget("SceneColor", Slot, W, H, Data)
+            && Renderer.GetRDG()->ReadbackRenderTarget("Test.Display", Slot, W, H, Data)
             && W == Extent.Width && H == Extent.Height && Data.size() == W * H * 4;
     }
 
@@ -258,8 +268,8 @@ private:
     {
         FUIContext UI;
         CHECK(UI.Initialize());
-        FUIRenderFeature External;
-        FUIRenderFeature Direct({.bDrawToSwapchain = true});
+        FUIRenderFeature External({.VertexEncoding = EOutputEncoding::SRGB});
+        FUIRenderFeature CanvasFeature({.CanvasClear = FRHIClearColor{}});
         FRenderer Renderer;
         auto* Background = Renderer.AddFeature<FProducer>();
         auto* Post = Renderer.AddFeature<FAfterUI>();
@@ -326,7 +336,7 @@ private:
         CHECK(RDG.GetLastCompiledGraphSnapshot(Snapshot) && Snapshot.Passes.size() == 2);
         CHECK(Snapshot.Passes.back().Name == "UI.Render" && Snapshot.Stats.TransientBufferCount == 2);
         CHECK(Snapshot.Passes.back().Dependencies == std::vector<std::uint32_t>{0});
-        CHECK(Snapshot.Passes.back().WriteResources == std::vector<std::string>{"SceneColor"});
+        CHECK(Snapshot.Passes.back().WriteResources == std::vector<std::string>{"Test.Display"});
         CHECK(std::ranges::find(Snapshot.Passes.back().ReadResources, "UI.Atlas")
             != Snapshot.Passes.back().ReadResources.end());
         std::size_t GlyphPixels = 0;
@@ -341,6 +351,9 @@ private:
         Background->Stale = true;
         CHECK(!Render() && !Renderer.GetLastError().empty());
         Background->Stale = false;
+        Background->SceneAlias = true;
+        CHECK(!Render() && !OverlayDraw->GetLastFrameStats().DrawCalls);
+        Background->SceneAlias = false;
         CHECK(Render() && Renderer.WaitForSubmissions());
 
         Tasks.Advance(2);
@@ -446,7 +459,7 @@ private:
         }
         else std::printf("UIRenderFeatureTests: multisampling unavailable on this device\n");
 
-        CHECK(OverlayDraw->RegisterImageTexture(Icon, "SceneColor"));
+        CHECK(OverlayDraw->RegisterImageTexture(Icon, "Test.Display"));
         CHECK(!Render()); // Cannot sample and overwrite the same target.
         OverlayDraw->UnregisterImageTexture(Icon);
         CHECK(!Render());
@@ -584,13 +597,12 @@ private:
             CHECK((Input == Hidden) ? Green == 0 : Green > 20);
         }
 
-        // An explicit swapchain request must fail on this offscreen device
-        // even though the producer published a valid color target.
+        // A UI-only canvas must never replace a published display target.
         CHECK(Renderer.SetFeatureEnabled("UIRenderFeature", false));
-        CHECK(Renderer.AttachExternalFeature(&Direct));
+        CHECK(Renderer.AttachExternalFeature(&CanvasFeature));
         Frozen = Blue;
         CHECK(!Render());
-        CHECK(Renderer.DetachExternalFeature(&Direct));
+        CHECK(Renderer.DetachExternalFeature(&CanvasFeature));
 
         // Tear down while the final graphs may still be recording, then attach
         // again. No texture, pipeline or stale slot survives across detach.
@@ -603,6 +615,12 @@ private:
         CHECK(Renderer.AttachExternalFeature(&External));
         CHECK(Render() && Capture.Read(Renderer, Background->Slot));
         CHECK(External.GetLastFrameStats().AtlasUploads > 0 && Capture.Pixel(225, 169, 255, 0, 0));
+        // Encoded vertex tint must be decoded before blending. Half opacity
+        // attenuates linear red/blue but remains independent of the sRGB curve.
+        auto Tinted = std::make_shared<FUIDrawPacket>(*SolidTriangle(std::byte{255}, std::byte{255}));
+        for (auto& V : Tinted->Vertices) V.Color = 0x80FF0080u;
+        Frozen = std::move(Tinted);
+        CHECK(Render() && Capture.Read(Renderer, Background->Slot) && Capture.Pixel(24, 24, 28, 0, 128));
         CHECK(WaitForTestDevice() && Device.GetCounters().ValidationErrors == 0);
         CHECK(Renderer.DetachExternalFeature(&External));
         Renderer.Shutdown();
