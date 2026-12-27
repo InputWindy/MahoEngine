@@ -116,6 +116,7 @@ bool ResolveSlots(std::span<const FShaderField> Fields, FShaderProgram& Program,
 		const auto Kind = Fields[I].Kind;
 		if (!B.Active || GetShaderValueLayout(Kind).Size) continue;
 		if (Program.Compute.empty() && (Kind == EShaderField::WriteBuffer || Kind == EShaderField::ReadWriteBuffer
+			|| Kind == EShaderField::WriteBufferU64 || Kind == EShaderField::ReadWriteBufferU64
 			|| Kind == EShaderField::ReadTexture || Kind == EShaderField::WriteTexture || Kind == EShaderField::ReadWriteTexture))
 		{
 			Error = "graphics shaders cannot use storage images or writable buffers: " + std::string(Fields[I].Name);

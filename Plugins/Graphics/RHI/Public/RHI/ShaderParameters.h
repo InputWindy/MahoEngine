@@ -12,7 +12,10 @@ enum class EShaderField : std::uint8_t
 {
     Float, Float2, Float3, Float4, UInt, Int, Matrix4,
     SampledTexture, SampledUIntTexture, ReadTexture, WriteTexture, ReadWriteTexture,
-    UniformBuffer, ReadBuffer, WriteBuffer, ReadWriteBuffer
+    UniformBuffer, ReadBuffer, WriteBuffer, ReadWriteBuffer,
+    // Unsigned 64-bit std430 arrays. Shader source declares the required
+    // extensions. Hosts must check bShaderBufferInt64Atomics before use.
+    ReadBufferU64, WriteBufferU64, ReadWriteBufferU64
 };
 
 // GPU value layout is independent of the host ABI, including vec3 tail packing.
@@ -48,7 +51,8 @@ struct FShaderField
 
     [[nodiscard]] constexpr bool HasValidTextureDimension() const noexcept
     {
-        return Dimension == ERHITextureDimension::Texture2D || Dimension == ERHITextureDimension::Texture3D;
+        return Dimension == ERHITextureDimension::Texture2D || Dimension == ERHITextureDimension::Texture3D
+            || (Kind == EShaderField::SampledTexture && Dimension == ERHITextureDimension::TextureCube);
     }
     [[nodiscard]] constexpr bool HasValidSampler() const noexcept
     {

@@ -1,0 +1,999 @@
+// Copyright (c) 2026 Maho Engine contributors.
+// Production component backend, material programs, RDG culling, indirect draws
+// and device readback. Only the downstream count probe is test-specific.
+#include <Core/Module/ServiceRegistry.h>
+#include <EntryPoint.h>
+#include <NanoMesh/NanoMeshCodec.h>
+#include <StreamingCore/Readback.h>
+#include <VirtualShadowMap/VirtualShadowMap.h>
+#include <SurfaceCache/SurfaceCache.h>
+#include <GPUDriven/VirtualStreaming.h>
+#include <SpatialAccel/ISpatialAccel.h>
+#include <GPUDriven/GPUDrivenRenderFeature.h>
+#include <RenderFramework/RenderFramework.h>
+#include <RenderScene/IRenderScene.h>
+#include <Runtime/EngineBase.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+void TestGPUDrivenAdmission(Maho::IRHI& Device);
+
+namespace
+{
+using namespace Maho;
+using namespace Maho::Gameplay;
+using namespace Maho::GPUDriven;
+
+#define EXPECT(Expr) do { if (!(Expr)) { \
+    std::fprintf(stderr, "GPUDriven failed at line %d: %s\n", __LINE__, #Expr); \
+    throw std::runtime_error(#Expr); } } while (false)
+
+struct FPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::GPUDriven>, RenderPolicyMixins::THeadlessSurface>
+{
+    static constexpr bool bRequireBindless = true;
+    static constexpr bool bRequireMultiDrawIndirect = true;
+    static constexpr bool bHasInlineFrameHooks = true;
+    static void OnBeforeRecordInline(FRenderFrameContext& Ctx)
+    {
+        if (!Ctx.Blackboard || !Ctx.UserFrameData) return Ctx.RequestAbort();
+        Ctx.Blackboard->Emplace<FView>(*static_cast<const FView*>(Ctx.UserFrameData));
+        Ctx.UserFrameData = nullptr;
+    }
+};
+using FRenderer = TRenderFramework<ERenderProfile::GPUDriven, FPolicy>;
+using FPixel = std::array<std::uint8_t, 4>;
+constexpr unsigned Side = 128;
+constexpr FAssetGuid Mesh{1, 1}, Skinned{1, 2}, Skeleton{1, 3}, Pose{1, 4}, Height{1, 5}, InstanceStreamId{1, 6};
+constexpr FAssetGuid Left{2, 1}, Right{2, 2}, Override{2, 3}, Coarse{2, 4}, Ground{2, 5};
+constexpr std::array Materials{Left, Right, Override, Coarse, Ground};
+constexpr FPixel Red{255, 0, 0, 255}, Green{0, 255, 0, 255}, Blue{0, 0, 255, 255};
+constexpr FPixel Yellow{255, 255, 0, 255}, Cyan{0, 255, 255, 255}, Clear{};
+constexpr std::array GridColors{Red, Green, Blue, Yellow};
+enum ELayer : std::uint32_t
+{
+    Skin = 1, Spline = 2, Landscape = 4, Static = 8, Dynamic = 16, Instances = 32, Foliage = 64, Cluster = 128
+};
+
+FRenderSceneSnapshot Publish(std::span<const FRenderProxy> Proxies)
+{
+    auto Service = GetService<IRenderSceneService>();
+    EXPECT(Service);
+    auto* Scene = Service->CreateScene(ESpaceDimType::Space3D);
+    EXPECT(Scene);
+    const bool Applied = Scene->Apply({{}, Proxies, {}});
+    auto Snapshot = Scene->Snapshot();
+    Service->DestroyScene(Scene);
+    EXPECT(Applied && Snapshot && Snapshot->Size() == Proxies.size());
+    return Snapshot;
+}
+
+// The fine mesh has one quad per slot. Coarse geometry uses the third
+// material on a single quad, so a stale section or LOD changes the image.
+template<class T>
+T MakeMesh(bool Fine)
+{
+    T Data;
+    const auto Quad = [&](float X0, float X1)
+    {
+        const auto First = static_cast<std::uint32_t>(Data.Vertices.size());
+        for (const FVec2 P : {FVec2{X0, -.4f}, FVec2{X1, -.4f}, FVec2{X1, .4f}, FVec2{X0, .4f}})
+        {
+            auto& V = Data.Vertices.emplace_back();
+            V.Position[0] = P.X;
+            V.Position[1] = P.Y;
+            V.Normal[1] = 0;
+            V.Normal[2] = 1;
+        }
+        for (const auto I : {0u, 1u, 2u, 0u, 2u, 3u}) Data.Indices.push_back(First + I);
+    };
+    if (Fine) { Quad(-.36f, 0); Quad(0, .36f); }
+    else Quad(-.36f, .36f);
+    return Data;
+}
+
+constexpr unsigned Columns = Side / 2;
+constexpr unsigned GridSize = Side * Columns;
+
+// A fine quad occupies two by one pixels, with one pixel for each material.
+// Mirror the Y pattern so either viewport origin yields the same RGBA bytes.
+unsigned Pattern(unsigned Column, unsigned Row)
+{
+    return Column ^ std::min(Row, Side - 1 - Row);
+}
+
+enum class EScene { Fixed, All, Grid, Pair };
+
+std::shared_ptr<const FScene> BuildScene(EScene Set)
+{
+    FMeshAssetMeta Meta;
+    Meta.BoundsMin[0] = -.36f;
+    Meta.BoundsMax[0] = .36f;
+    Meta.BoundsMin[1] = -.4f;
+    Meta.BoundsMax[1] = .4f;
+    Meta.BoundingRadius = .54f;
+    Meta.MaterialSlots = {{"Left", Left}, {"Right", Right}, {"Far", Coarse}};
+    Meta.Lods = {
+        {0, 8, 12, 0, 1.f, {{0, 6, 0}, {6, 6, 1}}},
+        {1, 4, 6, 0, .25f, {{0, 6, 2}}}
+    };
+    const auto Backend = CreateBackend();
+    EXPECT(Backend);
+    std::string Error;
+    const std::array RigidData{MakeMesh<FStaticMeshLodPayload>(true), MakeMesh<FStaticMeshLodPayload>(false)};
+    if (Set == EScene::Grid)
+    {
+        Meta.Lods[1].ScreenSizeHint = .01f;
+        std::vector<FMeshInstance> Cells(GridSize);
+        for (unsigned I = 0; I < GridSize; ++I)
+        {
+            auto& Item = Cells[I];
+            const auto X = I % Columns, Y = I / Columns;
+            Item.LocalTransform.Position = {(2. * X + 1.) / Columns - 1., (2. * Y + 1.) / Side - 1., .5};
+            Item.LocalTransform.Scale = {.035f, .015f, 1};
+            const auto Bits = Pattern(X, Y);
+            if (Bits & 1u) EXPECT(Item.OverrideMaterials.SetMaterial(0, Override));
+            if (Bits & 2u) EXPECT(Item.OverrideMaterials.SetMaterial(1, Coarse));
+        }
+        const FMeshInstanceStreamView StreamView{InstanceStreamId, 4, Cells};
+        FInstancedStaticMeshProxy Grid{};
+        Grid.Mesh = Mesh;
+        Grid.Instances = {InstanceStreamId, 0, GridSize, StreamView.Revision};
+        FRenderProxy Proxy{};
+        Proxy.Object = 1;
+        Proxy.Payload = Grid;
+        Proxy.VisibilityMask = Instances;
+        Proxy.RelativeWorldAabb = {{-1, -1, .5f}, {1, 1, .5f}};
+        const FMeshSource Source{Mesh, 0, &Meta, RigidData, {}};
+        auto Scene = Backend->Build({Publish({&Proxy, 1}), {&Source, 1}, {&StreamView, 1}, {}, {}, Materials}, Error);
+        if (!Scene) std::fprintf(stderr, "GPUDriven grid build failed: %s\n", Error.c_str());
+        EXPECT(Scene && Scene->Batches.size() == 1 && Scene->Objects.size() == GridSize);
+        EXPECT(Scene->Candidates.size() == GridSize * 3);
+        return Scene;
+    }
+    auto SkinMeta = Meta;
+    SkinMeta.bIsSkinned = true;
+    SkinMeta.SkeletonGuid = Skeleton;
+    const std::array SkinData{MakeMesh<FSkinnedMeshLodPayload>(true), MakeMesh<FSkinnedMeshLodPayload>(false)};
+    const std::array Sources{
+        FMeshSource{Skinned, 0, &SkinMeta, {}, SkinData},
+        FMeshSource{Mesh, 0, &Meta, RigidData, {}},
+        FMeshSource{Mesh, 17, &Meta, RigidData, {}}
+    };
+
+    std::vector<FRenderProxy> Proxies;
+    const auto Add = [&](FRenderProxyPayload Payload, ELayer Layer, float X = 0.f) -> FRenderProxy&
+    {
+        auto& P = Proxies.emplace_back();
+        P.Object = Proxies.size();
+        P.Payload = std::move(Payload);
+        P.RelativePosition = {0, 0, .5f};
+        P.RelativeWorldAabb = {{X - .36f, -.4f, .5f}, {X + .36f, .4f, .5f}};
+        P.VisibilityMask = Layer;
+        return P;
+    };
+    // Neither object is translated along X. Only the two different vertex
+    // deformations can move the source mesh to opposite halves of the view.
+    auto Bone = FVertexObjectData::Identity;
+    Bone[12] = -.48f;
+    const FPoseSource Palette{Pose, 9, Skeleton, {&Bone, 1}, {}};
+    FSkeletalMeshProxy Actor{};
+    Actor.Mesh = Skinned;
+    Actor.Pose = Pose;
+    Actor.PoseRevision = Palette.Revision;
+    EXPECT(Actor.OverrideMaterials.SetMaterial(1, Override));
+    Add(Actor, Skin, -.48f);
+    if (Set == EScene::Pair)
+    {
+        // Same PSO, different object, pose and material. Both draws must
+        // refresh their per-object bindings inside the single rendering scope.
+        Actor.PoseRevision = 10;
+        Actor.OverrideMaterials = {};
+        EXPECT(Actor.OverrideMaterials.SetMaterial(0, Coarse));
+        Add(Actor, Skin, .48f).RelativePosition.X = .20f;
+        auto Other = FVertexObjectData::Identity;
+        Other[12] = .28f;
+        const std::array Poses{Palette, FPoseSource{Pose, 10, Skeleton, {&Other, 1}, {}}};
+        auto Pair = Backend->Build({Publish(Proxies), Sources, {}, Poses, {}, Materials}, Error);
+        EXPECT(Pair && Pair->Batches.size() == 2);
+        return Pair;
+    }
+    FSplineMeshProxy Road{};
+    Road.Mesh = Mesh;
+    Road.Segment.Start = {.12f, 0, 0};
+    Road.Segment.End = {.84f, 0, 0};
+    Road.Segment.StartTangent = Road.Segment.EndTangent = {.72f, 0, 0};
+    EXPECT(Road.OverrideMaterials.SetMaterial(0, Override));
+    Add(Road, Spline, .48f);
+
+    const FHeightSource Tile{Height, 2, 2, 0, 0, {1.8f, 1.4f}};
+    auto& Terrain = Add(FLandscapeProxy{Height, Ground, {}, 1, 1}, Landscape);
+    Terrain.RelativePosition = {-.9f, -.7f, 0};
+    Terrain.RelativeWorldAabb = {{-.9f, -.7f, 0}, {.9f, .7f, 1}};
+
+    std::array<FMeshInstance, 3> Items{};
+    const FMeshInstanceStreamView StreamView{InstanceStreamId, 3, Items};
+    const bool IncludeRigid = Set == EScene::All;
+    if (IncludeRigid)
+    {
+        Add(FStaticMeshProxy{Mesh}, Static);
+        FDynamicMeshProxy Runtime{};
+        Runtime.Mesh = Mesh;
+        Runtime.GeometryRevision = 17;
+        EXPECT(Runtime.OverrideMaterials.SetMaterial(0, Override));
+        Add(Runtime, Dynamic);
+
+        // Item zero is deliberately outside the declared range. Item one
+        // inherits the batch override. Item two replaces that same slot.
+        Items[1].LocalTransform.Position.X = -.48;
+        Items[2].LocalTransform.Position.X = .48;
+        EXPECT(Items[2].OverrideMaterials.SetMaterial(1, Left));
+        const auto Group = [&](auto Proxy, ELayer Layer)
+        {
+            Proxy.Mesh = Mesh;
+            Proxy.Instances = {InstanceStreamId, 1, 2, StreamView.Revision};
+            EXPECT(Proxy.OverrideMaterials.SetMaterial(1, Override));
+            if (Layer == Foliage) EXPECT(Proxy.OverrideMaterials.SetMaterial(0, Right));
+            Add(Proxy, Layer).RelativeWorldAabb = {{-.84f, -.4f, .5f}, {.84f, .4f, .5f}};
+        };
+        Group(FInstancedStaticMeshProxy{}, Instances);
+        Group(FFoliageProxy{}, Foliage);
+        FHLODProxy Merged{};
+        Merged.Mesh = Mesh;
+        Merged.Cluster = 1;
+        Merged.Lod.Min = 1;
+        Add(Merged, Cluster);
+    }
+    auto Scene = Backend->Build({Publish(Proxies), Sources, {&StreamView, 1}, {&Palette, 1}, {&Tile, 1}, Materials}, Error);
+    if (!Scene) std::fprintf(stderr, "GPUDriven scene build failed: %s\n", Error.c_str());
+    EXPECT(Scene && Scene->Batches.size() == (IncludeRigid ? 4u : 3u));
+    return Scene;
+}
+
+// A blank image alone cannot distinguish GPU culling from raster clipping.
+// Observe the actual per-batch counter via a later pass on the graphics queue.
+// No host read or wait enters the production feature.
+using FCounts = std::array<std::uint32_t, 4>; // Rigid, Skin, Spline, Landscape.
+class FCountProbe final : public IRenderFeature, public FSceneUploadStats
+{
+    FRHIBufferDesc Desc{2 * sizeof(FCounts) + 8, ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuToCpu, "Test.Counts"};
+    FRHIBufferHandle Buffer{};
+public:
+    enum class EReject { None, BeforeExecute, AfterUpload };
+    EReject Reject = EReject::None;
+    bool DidReject = false;
+    bool HasLate = false;
+    FCounts Late{};
+    std::string_view GetName() const noexcept override { return "GPUDriven.TestCounts"; }
+    std::int32_t GetOrder() const noexcept override { return 1; }
+    bool OnAttach(const FRenderContext& Ctx) override
+    {
+        Buffer = Ctx.RHI->CreateBuffer(Desc);
+        return Buffer.IsValid();
+    }
+
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        const auto* Out = Ctx.Blackboard->Find<FOutput>();
+        if (!Out || !Out->BatchCount || Out->BatchCount > FCounts{}.size()) return Ctx.RequestAbort();
+        static_cast<FSceneUploadStats&>(*this) = Out->Uploads;
+        if (Reject == EReject::BeforeExecute)
+        {
+            DidReject = true;
+            return Ctx.RequestAbort();
+        }
+        if (Reject == EReject::AfterUpload)
+        {
+            if (!Ctx.Builder.OnSlotReady([this] { DidReject = true; return false; })) Ctx.RequestAbort();
+            return;
+        }
+        const auto Src = Out->Counts, Second = Out->LateCounts;
+        HasLate = Second.IsValid();
+        const auto Dst = Ctx.Builder.ImportExternalBuffer("Test.Counts", Buffer, Desc, ERHIBufferState::TransferDst);
+        const auto Bytes = Out->BatchCount * sizeof(std::uint32_t);
+        if (const auto* Captures = Ctx.Blackboard->Find<FCaptureOutputs>();
+            Captures && !std::ranges::all_of(Captures->Views,
+                [](const FOutput& V) { return !V.Color.IsValid() && V.Depth.IsValid(); }))
+        {
+            if (Captures->Views.size() != 2) return Ctx.RequestAbort();
+            const std::array Targets{Captures->Views[0].Color, Captures->Views[1].Color};
+            if (Targets[0] == Targets[1] || Targets[0] == Out->Color || Targets[1] == Out->Color)
+                return Ctx.RequestAbort();
+            if (!Ctx.Builder.AddPass("Test.Captures", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+            {
+                if (!P.ReadTexture(Targets[0], ERHITextureState::TransferSrc)
+                    || !P.ReadTexture(Targets[1], ERHITextureState::TransferSrc)
+                    || !P.WriteBuffer(Dst, ERHIBufferState::TransferDst)) return {};
+                return [=](const FRDGPassContext& C)
+                {
+                    FRHITextureCopyRegion Region{};
+                    Region.TextureOffset = {int(.59f * Side), Side / 2, 0};
+                    Region.Extent = {1,1,1};
+                    for (unsigned I = 0; I < 2; ++I)
+                        C.CommandList.CopyTextureToBuffer(C.GetRHITexture(Targets[I]), C.GetRHIBuffer(Dst),
+                            Region, 2 * sizeof(FCounts) + I * 4);
+                };
+            }, ERDGPassFlags::NeverCull)) return Ctx.RequestAbort();
+        }
+        if (!Ctx.Builder.AddPass("Test.CopyCounts", [=](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+        {
+            if ((Second.IsValid() && !Pass.ReadBuffer(Second, ERHIBufferState::TransferSrc))
+                || !Pass.ReadBuffer(Src, ERHIBufferState::TransferSrc)
+                || !Pass.WriteBuffer(Dst, ERHIBufferState::TransferDst)) return {};
+            return [=](const FRDGPassContext& C)
+            {
+                C.CommandList.CopyBuffer(C.GetRHIBuffer(Src), C.GetRHIBuffer(Dst), Bytes);
+                if (Second.IsValid()) C.CommandList.CopyBuffer(C.GetRHIBuffer(Second),
+                    C.GetRHIBuffer(Dst), Bytes, 0, sizeof(FCounts));
+            };
+        }, ERDGPassFlags::NeverCull)) Ctx.RequestAbort();
+    }
+
+    void CheckCaptures(IRHI& Device)
+    {
+        std::array<FPixel,2> Results{};
+        EXPECT(Device.ReadbackBuffer(Buffer, std::as_writable_bytes(std::span(Results)), 2 * sizeof(FCounts)));
+        EXPECT(Results[0] == Green && Results[1] == Clear);
+    }
+
+    void Check(IRHI& Device, const FScene& Scene, FCounts Expected)
+    {
+        std::array<FCounts, 2> Read{};
+        EXPECT(Device.ReadbackBuffer(Buffer, std::as_writable_bytes(std::span(Read))));
+        const auto& Actual = Read.front();
+        Late = HasLate ? Read.back() : FCounts{};
+        for (std::size_t I = 0; I < Scene.Batches.size(); ++I)
+        {
+            const auto Geometry = static_cast<unsigned>(Scene.Batches[I].Geometry);
+            if (Actual[I] != Expected[Geometry])
+                std::fprintf(stderr, "Batch %zu geometry %u draws %u expected %u\n", I, Geometry, Actual[I], Expected[Geometry]);
+            EXPECT(Actual[I] == Expected[Geometry]);
+            Expected[Geometry] = 0;
+        }
+        EXPECT(Expected == FCounts{});
+    }
+
+    void OnDetach(const FRenderContext& Ctx) noexcept override
+    {
+        Ctx.RHI->DestroyBuffer(Buffer);
+        Buffer = {};
+    }
+    void OnDeviceFault() noexcept override { Buffer = {}; }
+};
+
+// Keep the image owners outside the feature and release only after a drain,
+// including during exception unwinding. Renderer and features outlive this guard.
+struct FAssets
+{
+    IRHI& Device;
+    FRenderer& Renderer;
+    FHeightTexture HeightImage{Height};
+    FSurfaceImage Albedo{};
+    FGPUDrivenRenderFeature* Attached = nullptr;
+    FCountProbe* Probe = nullptr;
+
+    ~FAssets() noexcept
+    {
+        if (!Release()) std::fprintf(stderr, "GPUDriven assets retained for device teardown\n");
+    }
+
+    void Upload()
+    {
+        const auto Image = [&](auto& Dest, const std::array<FPixel, 4>& Pixels, std::string_view Name)
+        {
+            Dest.Desc = {2, 2, 1, ERHIFormat::R8G8B8A8_UNorm, ERHITextureUsage::Sampled | ERHITextureUsage::TransferDst, Name};
+            Dest.Texture = Device.CreateTexture(Dest.Desc);
+            EXPECT(Dest.Texture.IsValid());
+            EXPECT(Device.UploadTextureBlocking(Dest.Texture, std::as_bytes(std::span(Pixels))));
+        };
+        // The gradient crosses the two deformed meshes at reverse depth .5.
+        constexpr FPixel Low{64, 0, 0, 255}, High{192, 0, 0, 255};
+        Image(HeightImage, {Low, High, Low, High}, "Test.Height");
+        Image(Albedo, {Cyan, Cyan, Cyan, Cyan}, "Test.Albedo");
+        Albedo.BindlessIndex = Device.RegisterBindlessTexture(Albedo.Texture);
+        EXPECT(Albedo.BindlessIndex != KInvalidBindlessIndex);
+    }
+
+    void Attach(FGPUDrivenRenderFeature& Feature, FCountProbe& Counts)
+    {
+        EXPECT(!Attached && !Probe);
+        if (!Renderer.AttachExternalFeature(&Feature))
+        {
+            const auto Error = Feature.GetAttachError();
+            std::fprintf(stderr, "GPUDriven attach failed: %.*s\n", int(Error.size()), Error.data());
+            throw std::runtime_error("GPUDriven attach failed");
+        }
+        Attached = &Feature;
+        EXPECT(Renderer.AttachExternalFeature(&Counts));
+        Probe = &Counts;
+    }
+
+    bool Release() noexcept
+    {
+        if (Probe && !Renderer.DetachExternalFeature(Probe)) return false;
+        Probe = nullptr;
+        if (Attached && !Renderer.DetachExternalFeature(Attached)) return false;
+        Attached = nullptr;
+        if (!Albedo.Texture.IsValid() && !HeightImage.Texture.IsValid()) return true;
+        if (!Device.IsInitialized() || Device.GetDeviceFault() != ERHIDeviceFault::None) return false;
+        try
+        {
+            if (Albedo.BindlessIndex != KInvalidBindlessIndex)
+            {
+                Device.UnregisterBindlessTexture(Albedo.BindlessIndex);
+                Albedo.BindlessIndex = KInvalidBindlessIndex;
+            }
+            if (Albedo.Texture.IsValid()) Device.DestroyTexture(Albedo.Texture);
+            Albedo.Texture = {};
+            if (HeightImage.Texture.IsValid()) Device.DestroyTexture(HeightImage.Texture);
+            HeightImage.Texture = {};
+            return true;
+        }
+        catch (...) { return false; }
+    }
+};
+
+void WaitForPrograms(FGPUDrivenRenderFeature& Feature, IMaterialService& Material)
+{
+    const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!Feature.IsReady())
+    {
+        Material.PumpAsyncCompilations();
+        if (!Material.GetStats().PendingCompiles || std::chrono::steady_clock::now() > Deadline)
+        {
+            if (Feature.IsReady()) return;
+            FMaterialServiceInspectSnapshot Info;
+            Material.GetInspectSnapshot(Info);
+            for (const auto& Job : Info.Jobs)
+                std::fprintf(stderr, "%s %s %s\n", Job.DebugName.c_str(), Job.Diagnostic.Message.c_str(),
+                    Job.Diagnostic.RawCompilerLog.c_str());
+            throw std::runtime_error("GPUDriven shader compilation failed or timed out");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+struct FRun
+{
+    FAssets& Assets;
+    FTaskSystem& Tasks;
+    FView View{};
+    std::vector<std::byte> Pixels;
+
+    FRDGExecution Enqueue(std::uint32_t Mask, float Scale, float Offset)
+    {
+        auto& Renderer = Assets.Renderer;
+        View.VisibilityMask = Mask;
+        View.ViewProjection[0] = View.ViewProjection[5] = Scale;
+        View.ViewProjection[12] = Offset;
+        const auto Number = Tasks.Frame() + 1;
+        EXPECT(Tasks.Advance(Number).Frame == Number);
+        auto Result = Renderer.RenderFrame(Tasks, {.UserFrameData = &View});
+        if (!Result)
+        {
+            const auto Error = Renderer.GetLastError();
+            std::fprintf(stderr, "GPUDriven mask %u submission failed: %.*s\n", Mask, static_cast<int>(Error.size()), Error.data());
+        }
+        EXPECT(Result);
+        return Result;
+    }
+
+    void Read(std::size_t Slot)
+    {
+        std::uint32_t W{}, H{};
+        EXPECT(Assets.Renderer.GetRDG()->ReadbackRenderTarget(FGPUDrivenRenderFeature::ColorName, Slot, W, H, Pixels));
+        EXPECT(W == Side && H == Side && Pixels.size() == W * H * sizeof(FPixel));
+    }
+
+    void Draw(std::uint32_t Mask, FCounts Expected, float Scale = 1, float Offset = 0)
+    {
+        auto& Device = Assets.Device;
+        const auto Before = Device.GetCounters();
+        const auto Result = Enqueue(Mask, Scale, Offset);
+        EXPECT(Assets.Renderer.WaitForSubmissions());
+        EXPECT(Result.GetStatus() == ERDGSubmitStatus::Accepted);
+        EXPECT(Result.GetSubmitResult().Presentation == ERHIPresentationResult::NotRequested);
+        const auto After = Device.GetCounters();
+        EXPECT(Before.BlockingUploads == After.BlockingUploads && Before.Readbacks == After.Readbacks);
+        // The synchronous color capture follows all graphics commands, including
+        // Test.CopyCounts. Only now may the mapped counter buffer be read.
+        Read(Result.Slot);
+        Assets.Probe->Check(Device, *View.Scene, Expected);
+        EXPECT(Device.GetCounters().ValidationErrors == 0);
+    }
+
+    void Pixel(float X, FPixel Expected) const
+    {
+        const auto Index = static_cast<unsigned>((X + 1.f) * .5f * Side);
+        EXPECT(Index < Side);
+        const auto Start = (Side / 2 * Side + Index) * sizeof(FPixel);
+        for (unsigned I = 0; I < 4; ++I)
+        {
+            const unsigned Actual = std::to_integer<unsigned>(Pixels[Start + I]);
+            if (Actual != Expected[I])
+                std::fprintf(stderr, "Mask %u x=%g channel %u value %u expected %u\n",
+                    View.VisibilityMask, X, I, Actual, unsigned(Expected[I]));
+            EXPECT(Actual == Expected[I]);
+        }
+    }
+
+    void Fixed()
+    {
+        View.Scene = BuildScene(EScene::Fixed);
+        View.Heights = {&Assets.HeightImage, 1};
+        Draw(Skin, {0, 2, 0, 0});
+        Pixel(-.66f, Red);
+        Pixel(-.30f, Blue);
+        Pixel(.18f, Clear);
+        Draw(Spline, {0, 0, 2, 0});
+        Pixel(-.18f, Clear);
+        Pixel(.30f, Blue);
+        Pixel(.66f, Green);
+        Draw(Landscape, {0, 0, 0, 1});
+        Pixel(-.66f, Cyan);
+        Pixel(.66f, Cyan);
+        Pixel(.95f, Clear);
+        Draw(Skin | Spline | Landscape, {0, 2, 2, 1});
+        Pixel(-.66f, Red);
+        Pixel(-.30f, Blue);
+        Pixel(.30f, Cyan);
+        Pixel(.66f, Cyan);
+        Draw(Skin | Spline, {0, 1, 1, 0}, .5f);
+        Pixel(-.24f, Yellow);
+        Pixel(.24f, Yellow);
+        Draw(Static, {});
+        EXPECT(std::ranges::all_of(Pixels, [](auto B) { return B == std::byte{}; }));
+        Draw(Skin | Spline | Landscape, {}, 1, 3);
+        EXPECT(std::ranges::all_of(Pixels, [](auto B) { return B == std::byte{}; }));
+        // The skin is fully outside. The spline straddles the left edge.
+        Draw(Skin | Spline, {0, 0, 2, 0}, 1, -1.2f);
+        Pixel(-.9f, Blue);
+        Pixel(-.54f, Green);
+    }
+
+    void Rigid()
+    {
+        View.Scene = BuildScene(EScene::All);
+        Draw(Static, {2});
+        Pixel(-.18f, Red);
+        Pixel(.18f, Green);
+        // The same cyan texture is a tangent-space (-1,1,1) normal on the
+        // left section and albedo on the terrain. The right has a flat normal.
+        View.Sun = {-1, 0, 0, 1};
+        Draw(Static, {2});
+        Pixel(-.18f, {147, 0, 0, 255});
+        Pixel(.18f, {0, 0, 0, 255});
+        View.Sun = {0, 0, 1, 0};
+        Draw(Dynamic, {2});
+        Pixel(-.18f, Blue);
+        Pixel(.18f, Green);
+        Draw(Instances, {4});
+        Pixel(-.66f, Red);
+        Pixel(-.30f, Blue);
+        Pixel(.30f, Red);
+        Pixel(.66f, Red);
+        Pixel(0, Clear);
+        Draw(Foliage, {4});
+        Pixel(-.66f, Green);
+        Pixel(-.30f, Blue);
+        Pixel(.30f, Green);
+        Pixel(.66f, Red);
+        Draw(Cluster, {1});
+        Pixel(.18f, Yellow);
+        View.LodScale = .5f;
+        Draw(Instances, {2});
+        Pixel(-.48f, Yellow);
+        View.LodScale = 1.f;
+        Draw(Instances, {2}, .5f);
+        Pixel(-.24f, Yellow);
+        Pixel(.24f, Yellow);
+        Draw(Instances, {2}, 1, 1.2f);
+        Pixel(.54f, Red);
+        Pixel(.90f, Blue);
+        // Changing the first batch changes every fixed stream's base instance.
+        Draw(Skin | Spline | Landscape, {0, 2, 2, 1});
+        Pixel(-.66f, Red);
+        Pixel(-.30f, Blue);
+        Pixel(.66f, Cyan);
+    }
+
+    void Recovery()
+    {
+        auto& Probe = *Assets.Probe;
+        using EReject = FCountProbe::EReject;
+        auto& Renderer = Assets.Renderer;
+        const auto Reject = [&](EReject Stage)
+        {
+            Probe.Reject = Stage;
+            Probe.DidReject = false;
+            const auto Number = Tasks.Frame() + 1;
+            EXPECT(Tasks.Advance(Number).Frame == Number);
+            EXPECT(!Renderer.RenderFrame(Tasks, {.UserFrameData = &View}));
+            EXPECT(Probe.DidReject == (Stage != EReject::None));
+            Probe.Reject = EReject::None;
+        };
+
+        // Give both slots independent, same-size packets. A rejected graph
+        // must not leak writes into the older view or poison a subsequent draw.
+        std::array<std::shared_ptr<const FScene>, 2> Original;
+        for (auto& Scene : Original)
+        {
+            Scene = BuildScene(EScene::All);
+            View.Scene = Scene;
+            Draw(Static, {2});
+        }
+        const auto Changed = [&]
+        {
+            auto Scene = std::make_shared<FScene>(*Original.front());
+            for (auto& C : Scene->Candidates) C.Draw.MaterialIndex = 2;
+            View.Scene = std::move(Scene);
+        };
+        Changed();
+        const std::weak_ptr<const FScene> Abandoned = View.Scene;
+        Reject(EReject::BeforeExecute);
+        for (const auto& Scene : Original)
+        {
+            View.Scene = Scene;
+            Draw(Static, {2});
+            Pixel(-.18f, Red);
+        }
+        EXPECT(Abandoned.expired());
+
+        Changed();
+        Reject(EReject::AfterUpload);
+        Draw(Static, {2});
+        Pixel(-.18f, Blue);
+        Pixel(.18f, Blue);
+
+        View.LodScale = 0.f;
+        Reject(EReject::None);
+        View.LodScale = std::numeric_limits<float>::infinity();
+        Reject(EReject::None);
+        View.LodScale = 1.f;
+        // A foreign scene with an invalid window and a missing heightmap
+        // must both stop declaration. Reusing the previous view remains safe.
+        auto Invalid = std::make_shared<FScene>(*Original.front());
+        ++Invalid->Batches.front().Count;
+        View.Scene = Invalid;
+        Reject(EReject::None);
+        View.Scene = Original.front();
+        View.Heights = {};
+        Reject(EReject::None);
+        View.Heights = {&Assets.HeightImage, 1};
+        Draw(Static, {2});
+        Pixel(-.18f, Red);
+        Pixel(.18f, Green);
+    }
+
+    void CheckGrid(int Offset, unsigned Rotation = 0) const
+    {
+        for (unsigned Y = 0; Y < Side; ++Y)
+        {
+            for (unsigned X = 0; X < Side; ++X)
+            {
+                const int Source = static_cast<int>(X) - Offset * static_cast<int>(Side / 2);
+                auto Expected = Clear;
+                if (Source >= 0 && Source < static_cast<int>(Side))
+                {
+                    const auto Bits = Pattern(static_cast<unsigned>(Source) / 2, Y);
+                    const auto Row = (Source & 1) ? (Bits & 2u ? 3u : 1u) : (Bits & 1u ? 2u : 0u);
+                    Expected = GridColors[(Row + Rotation) % GridColors.size()];
+                }
+                const auto Index = (Y * Side + X) * sizeof(FPixel);
+                if (!std::equal(Expected.begin(), Expected.end(), Pixels.begin() + Index,
+                    [](auto A, auto B) { return A == std::to_integer<unsigned>(B); }))
+                {
+                    std::fprintf(stderr, "Grid pixel (%u,%u) at offset %d rotation %u differs\n", X, Y, Offset, Rotation);
+                    throw std::runtime_error("GPUDriven grid mismatch");
+                }
+            }
+        }
+    }
+
+    void Grid()
+    {
+        using Clock = std::chrono::steady_clock;
+        const auto Start = Clock::now();
+        View.Scene = BuildScene(EScene::Grid);
+        const double BuildUs = std::chrono::duration<double, std::micro>(Clock::now() - Start).count();
+        View.Heights = {};
+        Draw(Instances, {2 * GridSize});
+        CheckGrid(0);
+        for (int Offset : {-1, 1})
+        {
+            Draw(Instances, {GridSize}, 1, static_cast<float>(Offset));
+            CheckGrid(Offset);
+        }
+        Draw(Instances, {}, 1, 3);
+        EXPECT(std::ranges::all_of(Pixels, [](auto B) { return B == std::byte{}; }));
+
+        // Exclude the test pass from the hot graph. Warm past idle retirement
+        // of the different allocations used by the preceding mesh tests.
+        auto& Renderer = Assets.Renderer;
+        auto& Device = Assets.Device;
+        EXPECT(Renderer.DetachExternalFeature(Assets.Probe));
+        Assets.Probe = nullptr;
+        constexpr unsigned Warmup = 72, Frames = 64;
+        constexpr std::array Offsets{1.f, -1.f, 0.f, 0.f};
+        for (unsigned I = 0; I < Warmup; ++I) Enqueue(Instances, 1, Offsets[I % Offsets.size()]);
+        EXPECT(Renderer.WaitForSubmissions());
+
+        FRHIResourceInspectStats Before{}, After{};
+        Device.GetResourceInspectStats(Before);
+        const auto Counters = Device.GetCounters();
+        const auto Initial = Renderer.GetRDG()->GetTransientStats();
+        std::array<FRDGExecution, Frames> Submitted;
+        std::array<double, Frames> DriverUs;
+        double DrawMs = 0;
+        unsigned Timed = 0;
+        const auto Begin = Clock::now();
+        for (unsigned I = 0; I < Frames; ++I)
+        {
+            const auto Call = Clock::now();
+            Submitted[I] = Enqueue(Instances, 1, Offsets[I % Offsets.size()]);
+            DriverUs[I] = std::chrono::duration<double, std::micro>(Clock::now() - Call).count();
+            for (const auto& Sample : Renderer.GetLastGpuTimings())
+            {
+                if (Sample.GraphId >= Submitted.front().GraphId && Sample.PassName == "GPUDriven.Opaque")
+                {
+                    DrawMs += Sample.DurationMs;
+                    ++Timed;
+                }
+            }
+        }
+        EXPECT(Renderer.WaitForSubmissions());
+        const auto SubmitUs = std::chrono::duration<double, std::micro>(Clock::now() - Begin).count() / Frames;
+        const auto Final = Renderer.GetRDG()->GetTransientStats();
+        Device.GetResourceInspectStats(After);
+        std::ranges::sort(DriverUs);
+        std::printf("GPUDriven instances=%u candidates=%zu warmup=%u graphs=%u grid_build_us=%.2f "
+            "advance_render_p50_us=%.2f advance_render_p95_us=%.2f cpu_submit_avg_us=%.2f "
+            "gpu_draw_samples=%u gpu_draw_avg_us=%.2f\n", GridSize, View.Scene->Candidates.size(), Warmup, Frames,
+            BuildUs, DriverUs[Frames / 2], DriverUs[Frames * 95 / 100], SubmitUs, Timed, Timed ? DrawMs * 1000 / Timed : 0.);
+        CheckSteady("resident", Before, After, Initial, Final, Counters, Submitted);
+        Read(Submitted.back().Slot);
+        CheckGrid(0);
+        DynamicGrid(View.Scene);
+    }
+
+    void CheckSteady(const char* Mode, const FRHIResourceInspectStats& Before, const FRHIResourceInspectStats& After,
+        const FRDGTransientStats& Initial, const FRDGTransientStats& Final, FRHICounters Counters,
+        std::span<const FRDGExecution> Submitted) const
+    {
+        const auto& Device = Assets.Device;
+        const auto Delta = [](std::uint64_t End, std::uint64_t StartValue)
+        {
+            return static_cast<unsigned long long>(End - StartValue);
+        };
+        std::printf("GPUDriven mode=%s RDG reuses buffer=%llu texture=%llu heap=%llu RHI creates/destroys "
+            "buffer=%llu/%llu texture=%llu/%llu heap=%llu/%llu probes=%llu\n", Mode,
+            Delta(Final.BufferReuses, Initial.BufferReuses), Delta(Final.TextureReuses, Initial.TextureReuses),
+            Delta(Final.HeapReuses, Initial.HeapReuses), Delta(After.BufferCreates, Before.BufferCreates),
+            Delta(After.BufferDestroys, Before.BufferDestroys), Delta(After.TextureCreates, Before.TextureCreates),
+            Delta(After.TextureDestroys, Before.TextureDestroys), Delta(After.HeapCreates, Before.HeapCreates),
+            Delta(After.HeapDestroys, Before.HeapDestroys), Delta(After.PlacementProbes, Before.PlacementProbes));
+        for (const auto& Result : Submitted) EXPECT(Result.GetStatus() == ERDGSubmitStatus::Accepted);
+        EXPECT(Device.GetCounters().BlockingUploads == Counters.BlockingUploads);
+        EXPECT(Device.GetCounters().Readbacks == Counters.Readbacks);
+        const auto Stable = [](const auto& A, const auto& B)
+        {
+            return A.BufferCreates == B.BufferCreates && A.BufferDestroys == B.BufferDestroys
+                && A.TextureCreates == B.TextureCreates && A.TextureDestroys == B.TextureDestroys
+                && A.HeapCreates == B.HeapCreates && A.HeapDestroys == B.HeapDestroys;
+        };
+        EXPECT(Stable(Before, After) && Before.PlacementProbes == After.PlacementProbes);
+        EXPECT(Stable(Initial, Final) && Final.BufferReuses > Initial.BufferReuses && Final.TextureReuses > Initial.TextureReuses);
+    }
+
+    // A new scene for every submission. Cycling three permutations through
+    // two slots makes even a stale per-slot upload produce a different image.
+    void DynamicGrid(std::shared_ptr<const FScene> Base)
+    {
+        using Clock = std::chrono::steady_clock;
+        auto& Renderer = Assets.Renderer;
+        auto& Device = Assets.Device;
+        EXPECT(Base && Base->Objects.size() == GridSize && Base->Candidates.size() == GridSize * 3);
+        const auto Rotation = [](unsigned I) { return 1u + I % 3u; };
+        const auto Replace = [&](unsigned I)
+        {
+            auto Next = std::make_shared<FScene>(*Base);
+            for (auto& Candidate : Next->Candidates)
+            {
+                auto& Row = Candidate.Draw.MaterialIndex;
+                Row = (Row + Rotation(I)) % static_cast<unsigned>(GridColors.size());
+            }
+            View.Scene = std::move(Next);
+        };
+        constexpr unsigned Warmup = 8, Frames = 64;
+        for (unsigned I = 0; I < Warmup; ++I)
+        {
+            Replace(I);
+            Enqueue(Instances, 1, 0);
+        }
+        EXPECT(Renderer.WaitForSubmissions());
+        FRHIResourceInspectStats Before{}, After{};
+        Device.GetResourceInspectStats(Before);
+        const auto Counters = Device.GetCounters();
+        const auto Initial = Renderer.GetRDG()->GetTransientStats();
+        std::array<FRDGExecution, Frames> Submitted;
+        std::array<std::weak_ptr<const FScene>, 2> Residents;
+        double CopyUs = 0;
+        const auto Begin = Clock::now();
+        for (unsigned I = 0; I < Frames; ++I)
+        {
+            const auto Start = Clock::now();
+            Replace(Warmup + I);
+            CopyUs += std::chrono::duration<double, std::micro>(Clock::now() - Start).count();
+            Submitted[I] = Enqueue(Instances, 1, 0);
+            EXPECT(Submitted[I].Slot < Residents.size());
+            Residents[Submitted[I].Slot] = View.Scene;
+        }
+        EXPECT(Renderer.WaitForSubmissions());
+        const auto TotalUs = std::chrono::duration<double, std::micro>(Clock::now() - Begin).count();
+        const auto Final = Renderer.GetRDG()->GetTransientStats();
+        Device.GetResourceInspectStats(After);
+        std::printf("GPUDriven mode=replaced instances=%u warmup=%u graphs=%u scene_copy_edit_avg_us=%.2f "
+            "cpu_submit_avg_us=%.2f\n", GridSize, Warmup, Frames, CopyUs / Frames, (TotalUs - CopyUs) / Frames);
+        CheckSteady("replaced", Before, After, Initial, Final, Counters, Submitted);
+
+        // Inspect both final images after the measurement. Reading the older
+        // slot first catches accidental overwrites of an in-flight scene.
+        EXPECT(Submitted[Frames - 2].Slot != Submitted.back().Slot);
+        for (unsigned I = Frames - 2; I < Frames; ++I)
+        {
+            Read(Submitted[I].Slot);
+            CheckGrid(0, Rotation(Warmup + I));
+        }
+        Empty(Residents);
+    }
+
+    void SameFactory()
+    {
+        View.Scene = BuildScene(EScene::Pair);
+        const auto Result = Enqueue(Skin, 1, 0);
+        EXPECT(Assets.Renderer.WaitForSubmissions() && Result.GetStatus() == ERDGSubmitStatus::Accepted);
+        Read(Result.Slot);
+        Pixel(-.66f, Red);
+        Pixel(-.30f, Blue);
+        Pixel(0, Clear);
+        Pixel(.30f, Yellow);
+        Pixel(.66f, Green);
+    }
+
+    void Empty(const std::array<std::weak_ptr<const FScene>, 2>& Residents)
+    {
+        // Each accepted empty graph clears one slot and drops its resident.
+        // Empty graphs have no counter pass.
+        std::string Error;
+        auto Backend = CreateBackend();
+        EXPECT(Backend);
+        View.Scene = Backend->Build({Publish({}), {}, {}, {}, {}, Materials}, Error);
+        EXPECT(View.Scene && View.Scene->Batches.empty() && !Residents[0].expired() && !Residents[1].expired());
+        for (unsigned I = 0; I < 2; ++I)
+        {
+            const auto ClearGraph = Enqueue(Instances, 1, 0);
+            EXPECT(Assets.Renderer.WaitForSubmissions() && ClearGraph.GetStatus() == ERDGSubmitStatus::Accepted);
+            Read(ClearGraph.Slot);
+            EXPECT(std::ranges::all_of(Pixels, [](auto B) { return B == std::byte{}; }));
+            EXPECT(ClearGraph.Slot < Residents.size() && Residents[ClearGraph.Slot].expired());
+            EXPECT(Residents[1 - ClearGraph.Slot].expired() == (I == 1));
+        }
+    }
+};
+
+#include "GPUDrivenOcclusionTests.h"
+#include "GPUDrivenStreamingTests.h"
+#include "GPUDrivenResolutionTests.h"
+#include "GPUDrivenDepthTests.h"
+#include "GPUDrivenQuantizedTests.h"
+#include "GPUDrivenSurfaceTests.h"
+#include "GPUDrivenVirtualGeometryTests.h"
+#include "GPUDrivenLightingTests.h"
+#include "GPUDrivenVisibilityTests.h"
+#include "GPUDrivenSurfaceCacheTests.h"
+#include "GPUDrivenVirtualShadowTests.h"
+
+class FGPUDrivenTests final : public FEngineBase
+{
+    int OnRun() override
+    {
+        auto Device = GetRHI();
+        EXPECT(Device);
+        std::optional<FGPUDrivenRenderFeature> Feature;
+        FCountProbe Probe;
+        FRenderer Renderer;
+        FRenderFrameworkDesc Desc;
+        Desc.DebugName = "GPUDriven";
+        Desc.InitialExtent = {Side, Side};
+        Desc.FramesInFlight = 2;
+        Desc.DeviceProfile.ColorFormat = ERHIFormat::R8G8B8A8_UNorm;
+        if (!Renderer.Initialize(WorkerPool(), std::move(Desc)))
+        {
+            const auto Error = Renderer.GetLastError();
+            std::fprintf(stderr, "GPUDriven initialization failed: %.*s\n", static_cast<int>(Error.size()), Error.data());
+            return 1;
+        }
+        const auto& Caps = Renderer.GetResolvedCaps();
+        EXPECT(Caps.bBindlessActive && Caps.bMultiDrawIndirectActive && Caps.bReverseZ);
+        EXPECT(!Device->HasPresentationSurface() && Renderer.GetRDG()->GetSlotCount() == 2);
+        FRHIResourceInspectStats Before{}, After{};
+        Device->GetResourceInspectStats(Before);
+        TestGPUDrivenAdmission(*Device);
+        auto& Material = *Renderer.GetMaterial();
+        const auto Initial = Material.GetStats();
+        FAssets Assets{*Device, Renderer};
+        Assets.Upload();
+        {
+            auto Conflict = Assets.Albedo;
+            Conflict.Texture = Assets.HeightImage.Texture;
+            FGPUDrivenRenderFeature Bad({FSurface{Ground, {}, Assets.Albedo, Conflict}});
+            EXPECT(!Renderer.AttachExternalFeature(&Bad));
+            EXPECT(Bad.WasReleased() && !Renderer.GetFeatureCount());
+        }
+        Feature.emplace(std::vector<FSurface>{
+            {Left, {1, 0, 0, 1}, {}, Assets.Albedo}, {Right, {0, 1, 0, 1}}, {Override, {0, 0, 1, 1}},
+            {Coarse, {1, 1, 0, 1}}, {Ground, {1, 1, 1, 1}, Assets.Albedo}
+        });
+        Assets.Attach(*Feature, Probe);
+        WaitForPrograms(*Feature, Material);
+        EXPECT(Material.GetStats().InstanceCount == Initial.InstanceCount + Materials.size());
+        FRun Run{Assets, TaskSystem()};
+        Run.Fixed();
+        Run.Rigid();
+        std::printf("GPUDriven TestOcclusion\n");
+        TestOcclusion(Run);
+        std::printf("GPUDriven TestVirtualGeometry\n");
+        TestVirtualGeometry(Run);
+        std::printf("GPUDriven TestStreaming\n");
+        TestStreaming(Run);
+        std::printf("GPUDriven TestCaptures\n");
+        TestCaptures(Run);
+        TestDepthCaptures(Run);
+        TestQuantizedMeshes(Run);
+        std::printf("GPUDriven TestVirtualShadows\n");
+        TestVirtualShadows(Run);
+        std::printf("GPUDriven TestVisibility\n");
+        TestVisibility(Run);
+        Run.Recovery();
+        Run.Grid();
+        Run.SameFactory();
+        std::printf("GPUDriven CheckLighting\n");
+        CheckLighting(Run);
+        std::printf("GPUDriven CheckSurfaceCache\n");
+        CheckSurfaceCache(Run);
+        TestLargeMaterial(Run);
+        TestSurfaceModels(Run, Feature);
+        EXPECT(Assets.Release());
+        EXPECT(Feature->WasReleased() && !Feature->IsReady() && !Renderer.GetFeatureCount());
+        EXPECT(!Renderer.GetRDG()->HasRenderTarget(FGPUDrivenRenderFeature::ColorName));
+        const auto Restored = Material.GetStats();
+        EXPECT(Restored.InstanceCount == Initial.InstanceCount && Restored.MaterialCount == Initial.MaterialCount);
+        EXPECT(Restored.VertexFactoryCount == Initial.VertexFactoryCount
+            && Restored.ShadingModelCount == Initial.ShadingModelCount && Restored.PassTemplateCount == Initial.PassTemplateCount);
+        Device->GetResourceInspectStats(After);
+        EXPECT(After.BindlessOccupiedCount == Before.BindlessOccupiedCount);
+        EXPECT(Device->GetCounters().ValidationErrors == 0 && Device->GetCounters().ValidationWarnings == 0);
+        Renderer.Shutdown();
+        EXPECT(!Device->IsInitialized());
+        std::printf("GPUDriven passed 8 proxy kinds, draw counts, RGBA, reverse depth and cleanup\n");
+        return 0;
+    }
+};
+} // namespace
+
+MAHO_IMPLEMENT_ENGINE(FGPUDrivenTests)

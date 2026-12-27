@@ -76,6 +76,13 @@ consteval bool ValidInputs()
     return true;
 }
 
+// Depth variants only publish the position and, for cutouts, UV0.
+inline constexpr std::string_view Depth = R"glsl(
+FVertexFactoryOutput VFDepthOutput(vec3 p, vec2 uv) {
+    return FVertexFactoryOutput(p, p, vec3(0), vec4(0), uv, vec2(0), vec4(1), 0u);
+}
+)glsl";
+
 // Supply nonsingular transforms. Cofactors give the inverse-transpose
 // direction without an inverse. Reflections flip tangent handedness too.
 inline constexpr std::string_view Common = R"glsl(

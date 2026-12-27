@@ -36,11 +36,13 @@
 
 ## Graphics 与 Gameplay 冻结范围
 
-**2026-12-27 已重新冻结 `Plugins/Graphics`，同时冻结 `Plugins/Gameplay`。** 覆盖两个目录的公共契约、默认实现、依赖、构建接入和随附后端。此前针对 PC GPU Driven、UI 拆分和 VertexFactory 的图形局部解冻均已结束。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展公共接口、改变既有行为或依赖边界，须先由开发者明确解冻对应范围。
+**2026-12-27 GPU Driven 验收后重新冻结。** 本轮临时开放已全部结束。[GPUDrivenRenderFeature](Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[VirtualShadowMap](Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](Plugins/Graphics/SurfaceCache/README.md)、Material 的量化顶点和纯位置工厂、RHI / RDG / ShaderCompiler 的 64 位存储缓冲和立方体采样，以及 SceneFeature 的 SpatialAccel 只读导出均已冻结。组件后端消费 Gameplay 只读快照，取数协议由 Material 管理，图与 Pass 由 RDG 编排。
+
+**冻结范围包括 `Plugins/Graphics` 和 `Plugins/Gameplay`。** 覆盖两个目录的公共契约、默认实现、依赖、构建接入和随附后端。此前针对 PC GPU Driven、UI 拆分和 VertexFactory 的图形局部解冻均已结束。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展公共接口、改变既有行为或依赖边界，须先由开发者明确解冻对应范围。
 
 - **[Graphics](Docs/GraphicsAcceptance.md)。** RHI 提供图形设备操作。RDG 按图、Pass 和资源声明编排依赖、录制和提交，通过 `RenderTargetBindingSlots` 推导附件格式和采样数。Material 统一维护 [VertexFactory](Docs/ShaderParameters.md#vertexfactory)、几何布局、取数代码和材质变体，复用 Shader 参数协议。RDG 只按声明处理输入资源和绑定，不登记工厂。项目通过 `TRenderFramework` 的策略和 Feature 选择可见性、LOD、Section、实例和材质。
 - **[Gameplay](Docs/GameplayAcceptance.md)。** 覆盖独立 ECS、GameplayFramework 及 Features 中九个领域的组件、行为、公开值类型、快照、后端和图形适配。独立引用、后端替换和跨世界隔离继续适用。Gameplay 不持有图内资源，不决定具体绘制流程。
-- **项目侧开发。** 可在冻结目录之外用现有公共接口增加项目组件、Feature、后端、工厂、着色器和样例。冻结不扩大到独立的 Asset 插件、资产编译器或样例，也不改变其他模块的原有冻结范围。Windows 日常验收同时覆盖 Development 和 Shipping。各平台实测范围以验收记录为准。
+- **项目侧开发。** 可在冻结目录之外用现有公共接口增加项目组件、Feature、后端、工厂、着色器和样例。资产层仅将本轮新增的 [NanoMesh](Plugins/Asset/NanoMesh/README.md)、[StreamingCore](Plugins/Asset/StreamingCore/README.md) 及其构建接线纳入同一冻结约束。其他 Asset 能力、资产编译器、样例和其他模块的原有范围保持不变。Windows 日常验收同时覆盖 Development 和 Shipping。各平台实测范围以验收记录为准。
 
 ## 窗口呈现表面 · 重新冻结
 

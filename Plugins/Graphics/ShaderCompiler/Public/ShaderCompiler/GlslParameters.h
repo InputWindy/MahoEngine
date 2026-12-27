@@ -82,6 +82,9 @@ constexpr const char* ImageFormat(ERHIFormat Format) noexcept
 	case Kind::WriteTexture:
 	case Kind::ReadWriteTexture:
 		return Assign(Layout.StorageImageBindingCount, KMaxStorageImageBindings, SpirVBindings::StorageImage);
+	case Kind::ReadBufferU64:
+	case Kind::WriteBufferU64:
+	case Kind::ReadWriteBufferU64:
 	case Kind::ReadBuffer:
 	case Kind::WriteBuffer:
 	case Kind::ReadWriteBuffer:
@@ -142,7 +145,8 @@ enum class ESlots { Fixed, Deferred };
 			if (!F.HasValidTextureDimension()) return Fail("unsupported sampled texture dimension", Name);
 			if (!F.HasValidSampler()) return Fail("invalid sampler for texture type", Name);
 			Header += F.Kind == Kind::SampledUIntTexture ? ") uniform usampler" : ") uniform sampler";
-			Header += F.Dimension == ERHITextureDimension::Texture3D ? "3D " : "2D ";
+			Header += F.Dimension == ERHITextureDimension::TextureCube ? "Cube "
+				: F.Dimension == ERHITextureDimension::Texture3D ? "3D " : "2D ";
 			Header += Name + ";\n";
 			break;
 		case Kind::ReadTexture:
@@ -168,13 +172,19 @@ enum class ESlots { Fixed, Deferred };
 			Header += ",std140) uniform MahoUniform" + Index + " { uvec4 " + Name
 				+ "[" + std::to_string(F.UniformVectors) + "]; };\n";
 			break;
+		case Kind::ReadBufferU64:
+		case Kind::WriteBufferU64:
+		case Kind::ReadWriteBufferU64:
 		case Kind::ReadBuffer:
 		case Kind::WriteBuffer:
 		case Kind::ReadWriteBuffer:
 			Header += ",std430) ";
-			if (F.Kind == Kind::ReadBuffer) Header += "readonly ";
-			if (F.Kind == Kind::WriteBuffer) Header += "writeonly ";
-			Header += "buffer MahoStorage" + Index + " { uint " + Name + "[]; };\n";
+			if (F.Kind == Kind::ReadBuffer || F.Kind == Kind::ReadBufferU64) Header += "readonly ";
+			if (F.Kind == Kind::WriteBuffer || F.Kind == Kind::WriteBufferU64) Header += "writeonly ";
+			Header += "buffer MahoStorage" + Index;
+			Header += (F.Kind == Kind::ReadBufferU64 || F.Kind == Kind::WriteBufferU64
+				|| F.Kind == Kind::ReadWriteBufferU64) ? " { uint64_t " : " { uint ";
+			Header += Name + "[]; };\n";
 			break;
 		default: return Fail("unknown shader parameter type", Name);
 		}

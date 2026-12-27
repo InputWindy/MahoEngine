@@ -183,7 +183,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
             target_sources(${host} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
         endif()
     endforeach()
-    target_link_libraries(MahoShaderParametersTests PRIVATE Maho::RHI Maho::RDG Maho::ShaderCompiler)
+    target_link_libraries(MahoShaderParametersTests PRIVATE Maho::RHI Maho::RDG Maho::ShaderCompiler Maho::StreamingGPU)
     maho_link_plugins(MahoShaderParametersTests RDG RHI ShaderCompiler Log Config Paths)
     add_test(NAME Integration.ShaderParameters COMMAND MahoShaderParametersTests
         WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoShaderParametersTests>")
@@ -286,6 +286,24 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     maho_add_pc_graphics_test(Canvas Canvas2D)
     maho_add_pc_graphics_test(Forward Forward3D)
 
+    add_executable(MahoGPUDrivenTests GPUDrivenTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoGPUDrivenTests)
+    # White-box admission test for mixed old/new allocation ownership.
+    target_sources(MahoGPUDrivenTests PRIVATE GPUDrivenAdmissionTests.cpp)
+    set_source_files_properties(GPUDrivenAdmissionTests.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${MAHO_ROOT}/Plugins/Graphics/Features/GPUDrivenRenderFeature/Private")
+    target_link_libraries(MahoGPUDrivenTests PRIVATE Maho::Runtime Maho::GPUDrivenBackend
+        Maho::GPUDrivenRenderFeature Maho::RenderScene Maho::RenderSceneGraphics Maho::SpatialAccel Maho::NanoMesh Maho::StreamingGPU Maho::VFS
+        Maho::SurfaceCache Maho::VirtualShadowMap)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoGPUDrivenTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoGPUDrivenTests Log Paths Config VFS Reflect Archive RHI ShaderCompiler RDG Material RenderScene SpatialAccel)
+    add_test(NAME Graphics.GPUDriven COMMAND MahoGPUDrivenTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGPUDrivenTests>")
+    set_tests_properties(Graphics.GPUDriven PROPERTIES TIMEOUT 120 RESOURCE_LOCK GraphicsPC
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+
     # RenderFramework build-time pruning verification: links ONLY Log + Paths + Config + RHI + RDG (ZERO Material/ShaderCompiler/Window).
     add_executable(MahoRenderFrameworkPrunedTests RenderFrameworkPrunedTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
     maho_configure_target(MahoRenderFrameworkPrunedTests)
@@ -331,6 +349,16 @@ endif()
 # A bare world requires only the ECS module. Exercise both provider choices.
 include(GameplayIsolationTests.cmake)
 include(RenderSceneTests.cmake)
+
+add_executable(MahoStreamingCoreTests StreamingCoreTests.cpp)
+maho_configure_target(MahoStreamingCoreTests)
+target_link_libraries(MahoStreamingCoreTests PRIVATE Maho::StreamingCore)
+add_test(NAME Asset.StreamingCore COMMAND MahoStreamingCoreTests)
+
+add_executable(MahoGPUDrivenBackendTests GPUDrivenBackendTests.cpp)
+maho_configure_target(MahoGPUDrivenBackendTests)
+target_link_libraries(MahoGPUDrivenBackendTests PRIVATE Maho::GPUDrivenBackend)
+add_test(NAME Graphics.GPUDrivenBackend COMMAND MahoGPUDrivenBackendTests)
 
 # The UI snapshot is independently usable by tools without either framework.
 add_library(MahoUIDrawTypesContract OBJECT UIDrawTypesContract.cpp)

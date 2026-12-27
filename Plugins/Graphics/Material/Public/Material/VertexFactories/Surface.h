@@ -115,7 +115,7 @@ MAHO_END_SHADER_PARAMETERS()
 struct FLandscapeVertexFactory final : TStandardVertexFactory<FLandscapeVertexFactory, FLandscapeVertexParameters>
 {
     static constexpr std::string_view Name = "Landscape";
-    static constexpr std::string_view Source = R"glsl(
+    static constexpr std::string_view HeightSource = R"glsl(
 mat4 VFTileMatrix(uint i) {
     return mat4(uintBitsToFloat(VFTile[i]),      uintBitsToFloat(VFTile[i + 1u]),
                 uintBitsToFloat(VFTile[i + 2u]), uintBitsToFloat(VFTile[i + 3u]));
@@ -132,6 +132,8 @@ FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
     vec4 shape = uintBitsToFloat(VFTile[10]);
     vec3 position = vec3(vec2(grid) * shape.xy, VFHeight(texel) * shape.z + shape.w);
 
+)glsl";
+    static constexpr std::array<std::string_view, 2> Source{HeightSource, R"glsl(
     // Central differences inside the tile, one-sided at its boundary. Use
     // the actual distance on each axis and never sample another atlas tile.
     ivec2 lo = offset + max(grid - ivec2(1), ivec2(0));
@@ -146,6 +148,17 @@ FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
     result.UV1 = (vec2(texel) + 0.5) / vec2(textureSize(VFHeightmap, 0));
     return result;
 }
-)glsl";
+)glsl"};
+};
+
+// One centre sample per vertex. No neighbour or history fetch.
+template<bool Clip>
+struct TLandscapeDepthFactory final : TStandardVertexFactory<TLandscapeDepthFactory<Clip>, FLandscapeVertexParameters>
+{
+    static constexpr std::string_view Name = Clip ? "Landscape.PositionUV" : "Landscape.Position";
+    static constexpr std::array<std::string_view, 4> Source{
+        VertexFactoryDetail::Depth, FLandscapeVertexFactory::HeightSource,
+        "vec3 p = (VFTileMatrix(0u) * vec4(position,1)).xyz;\n",
+        Clip ? "return VFDepthOutput(p, vec2(grid)/vec2(quads)); }\n" : "return VFDepthOutput(p, vec2(0)); }\n"};
 };
 } // namespace Maho

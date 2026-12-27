@@ -111,25 +111,29 @@ struct FSkinVertexFactory final : TStandardVertexFactory<FSkinVertexFactory, FSk
         {"VFBonePair23",  5, 0, ERHIVertexFormat::UInt32, 52},
         {"VFBoneWeights", 6, 0, ERHIVertexFormat::UNorm16x4, 56}
     }};
-    static constexpr std::array<std::string_view, 2> Source{MeshVertexDetail::ObjectSource, R"glsl(
+    static constexpr std::string_view SkinBegin = R"glsl(
 vec4 VFBoneColumn(uint i) {
     return uintBitsToFloat(uvec4(VFBones[i], VFBones[i + 1u], VFBones[i + 2u], VFBones[i + 3u]));
-}
-vec4 VFPreviousBoneColumn(uint i) {
-    return uintBitsToFloat(uvec4(VFPreviousBones[i], VFPreviousBones[i + 1u],
-                                 VFPreviousBones[i + 2u], VFPreviousBones[i + 3u]));
 }
 FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
     uvec4 joints = uvec4(VFBonePair01 & 65535u, VFBonePair01 >> 16u,
                          VFBonePair23 & 65535u, VFBonePair23 >> 16u);
     vec4 weights = VFBoneWeights / dot(VFBoneWeights, vec4(1.0));
     mat4 skin = mat4(0.0);
-    mat4 previousSkin = mat4(0.0);
+)glsl";
+    static constexpr std::string_view Influences = R"glsl(
     for (int k = 0; k < 4; ++k) {
         if (weights[k] == 0.0) continue;
         uint i = joints[k] * 16u;
         skin += weights[k] * mat4(VFBoneColumn(i), VFBoneColumn(i + 4u),
                                   VFBoneColumn(i + 8u), VFBoneColumn(i + 12u));
+)glsl";
+    static constexpr std::array<std::string_view, 6> Source{MeshVertexDetail::ObjectSource, R"glsl(
+vec4 VFPreviousBoneColumn(uint i) {
+    return uintBitsToFloat(uvec4(VFPreviousBones[i], VFPreviousBones[i + 1u],
+                                 VFPreviousBones[i + 2u], VFPreviousBones[i + 3u]));
+}
+)glsl", SkinBegin, "mat4 previousSkin = mat4(0.0);\n", Influences, R"glsl(
         previousSkin += weights[k] * mat4(VFPreviousBoneColumn(i), VFPreviousBoneColumn(i + 4u),
                                           VFPreviousBoneColumn(i + 8u), VFPreviousBoneColumn(i + 12u));
     }
@@ -137,6 +141,34 @@ FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
                              VFObjectMatrix(0u) * skin, VFObjectMatrix(4u) * previousSkin, VFObject[8].x);
 }
 )glsl"};
+};
+
+// Depth needs only the current bone palette. The source stride and bone
+// indices are identical to the surface pass; no normal or tangent binding.
+MAHO_BEGIN_SHADER_PARAMETERS(FSkinDepthParameters)
+    MAHO_VERTEX_BUFFER(0, Vertices)
+    MAHO_INDEX_BUFFER(Indices)
+    MAHO_UNIFORM_BUFFER(VFObject, 9)
+    MAHO_READ_BUFFER(VFBones)
+MAHO_END_SHADER_PARAMETERS()
+
+template<bool Clip>
+struct TSkinDepthFactory final : TStandardVertexFactory<TSkinDepthFactory<Clip>, FSkinDepthParameters>
+{
+    static constexpr std::string_view Name = Clip ? "Skin.PositionUV" : "Skin.Position";
+    static constexpr auto Streams = FSkinVertexFactory::Streams;
+    static constexpr auto Inputs = [] {
+        const auto& A = FSkinVertexFactory::Inputs;
+        if constexpr (Clip) return std::array{A[0], A[3], A[4], A[5], A[6]};
+        else return std::array{A[0], A[4], A[5], A[6]};
+    }();
+    static constexpr std::array<std::string_view, 6> Source{
+        MeshVertexDetail::ObjectSource, VertexFactoryDetail::Depth,
+        FSkinVertexFactory::SkinBegin, FSkinVertexFactory::Influences,
+        R"glsl(
+    }
+    vec3 p = (VFObjectMatrix(0u) * skin * vec4(VFPosition, 1)).xyz;
+)glsl", Clip ? "return VFDepthOutput(p, VFUV0); }\n" : "return VFDepthOutput(p, vec2(0)); }\n"};
 };
 
 // A local Hermite segment with normalized-parameter tangents. Pack the source
@@ -175,13 +207,10 @@ MAHO_BEGIN_SHADER_PARAMETERS(FSplineVertexParameters)
     MAHO_UNIFORM_BUFFER(VFSpline, 10)
 MAHO_END_SHADER_PARAMETERS()
 
-struct FSplineVertexFactory final : TStandardVertexFactory<FSplineVertexFactory, FSplineVertexParameters>
+namespace MeshVertexDetail
 {
-    static constexpr std::string_view Name = "Spline";
-    static constexpr auto Streams = MeshVertexDetail::Streams;
-    static constexpr auto Inputs = MeshVertexDetail::Inputs;
-    static constexpr std::array<std::string_view, 2> Source{MeshVertexDetail::ObjectSource, R"glsl(
-vec3 VFSplinePosition(uint i, out mat3 jacobian) {
+inline constexpr std::string_view SplineSource = R"glsl(
+vec3 VFSplinePosition(vec3 position, uint i, out mat3 jacobian) {
     vec4 start = uintBitsToFloat(VFSpline[i]);
     vec4 end = uintBitsToFloat(VFSpline[i + 1u]);
     vec4 d0 = uintBitsToFloat(VFSpline[i + 2u]);
@@ -190,7 +219,7 @@ vec3 VFSplinePosition(uint i, out mat3 jacobian) {
     uint x = VFSpline[i + 4u].w;
     uint y = (x + 1u) % 3u;
     uint z = (x + 2u) % 3u;
-    float t = (VFPosition[x] - d0.w) * d1.w;
+    float t = (position[x] - d0.w) * d1.w;
 
     vec3 delta = end.xyz - start.xyz;
     vec3 a = d0.xyz + d1.xyz - 2.0 * delta;
@@ -217,15 +246,25 @@ vec3 VFSplinePosition(uint i, out mat3 jacobian) {
     vec3 zr = c * vertical - s * side;
     vec3 dy = c * ds + s * dv + dr * zr;
     vec3 dz = c * dv - s * ds - dr * yr;
-    jacobian[x] = (velocity + VFPosition[y] * dy + VFPosition[z] * dz) * d1.w;
+    jacobian[x] = (velocity + position[y] * dy + position[z] * dz) * d1.w;
     jacobian[y] = yr;
     jacobian[z] = zr;
-    return center + VFPosition[y] * yr + VFPosition[z] * zr;
+    return center + position[y] * yr + position[z] * zr;
 }
+)glsl";
+} // namespace MeshVertexDetail
+
+struct FSplineVertexFactory final : TStandardVertexFactory<FSplineVertexFactory, FSplineVertexParameters>
+{
+    static constexpr std::string_view Name = "Spline";
+    static constexpr auto Streams = MeshVertexDetail::Streams;
+    static constexpr auto Inputs = MeshVertexDetail::Inputs;
+    static constexpr std::array<std::string_view, 3> Source{MeshVertexDetail::ObjectSource,
+        MeshVertexDetail::SplineSource, R"glsl(
 FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
     mat3 jacobian, unused;
-    vec3 current = VFSplinePosition(0u, jacobian);
-    vec3 previous = VFSplinePosition(5u, unused);
+    vec3 current = VFSplinePosition(VFPosition, 0u, jacobian);
+    vec3 previous = VFSplinePosition(VFPosition, 5u, unused);
     // The differential includes curvature and changing roll away from the
     // centerline. Use it for both the inverse-transpose normal and tangent.
     mat4 frame = mat4(jacobian);

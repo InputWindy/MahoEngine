@@ -239,10 +239,13 @@ inline bool ValidateBindings(std::span<const FShaderField> FieldsToBind,
             if (!Field.UniformVectors || Field.UniformVectors > UINT32_MAX / 16
                 || !Accept(Expected.UniformBindingCount, KMaxUniformBindings)) return false;
             break;
+        case K::ReadBufferU64:
+        case K::WriteBufferU64:
+        case K::ReadWriteBufferU64:
         case K::ReadBuffer:
         case K::WriteBuffer:
         case K::ReadWriteBuffer:
-            if ((!Program && Field.Kind != K::ReadBuffer)
+            if ((!Program && Field.Kind != K::ReadBuffer && Field.Kind != K::ReadBufferU64)
                 || !Accept(Expected.StorageBufferBindingCount, KMaxStorageBufferBindings)) return false;
             break;
         default:
@@ -388,6 +391,10 @@ struct FSetup
 
     static bool Matches(const FRHITextureDesc& Desc, const FShaderField& Field)
     {
+        if (Desc.Dimension == ERHITextureDimension::TextureCube)
+            return Desc.Dimension == Field.Dimension && Field.Kind == EShaderField::SampledTexture
+                && (Desc.ArrayLayers == 1 || Desc.ArrayLayers == 6) && Desc.Width == Desc.Height
+                && Desc.Depth == 1 && Desc.SampleCount == ERHISampleCount::Count1;
         return Desc.Dimension == Field.Dimension && Desc.ArrayLayers == 1
             && Desc.SampleCount == ERHISampleCount::Count1
             && (Desc.Dimension == ERHITextureDimension::Texture3D ? Desc.Depth > 0 : Desc.Depth == 1);
@@ -424,9 +431,14 @@ struct FSetup
         using B = ERHIBufferState;
         if (Field.Kind == EShaderField::UniformBuffer)
             return Graph.GetBufferSize(Buffer) >= 16u * Field.UniformVectors && Pass.ReadBuffer(Buffer, B::UniformRead);
-        if (Graph.GetBufferSize(Buffer) < 4) return false;
-        if (Field.Kind == EShaderField::ReadBuffer) return Pass.ReadBuffer(Buffer);
-        return (Field.Kind != EShaderField::ReadWriteBuffer || Pass.ReadBuffer(Buffer, B::StorageReadWrite))
+        using K = EShaderField;
+        const bool Wide = Field.Kind == K::ReadBufferU64 || Field.Kind == K::WriteBufferU64
+            || Field.Kind == K::ReadWriteBufferU64;
+        const auto Bytes = Graph.GetBufferSize(Buffer);
+        if (Wide ? (Bytes < 8 || Bytes % 8) : Bytes < 4) return false;
+        if (Field.Kind == K::ReadBuffer || Field.Kind == K::ReadBufferU64) return Pass.ReadBuffer(Buffer);
+        const bool ReadWrite = Field.Kind == K::ReadWriteBuffer || Field.Kind == K::ReadWriteBufferU64;
+        return (!ReadWrite || Pass.ReadBuffer(Buffer, B::StorageReadWrite))
             && Pass.WriteBuffer(Buffer, B::StorageReadWrite);
     }
 
@@ -443,8 +455,8 @@ struct FSetup
         }
         else if constexpr (M::Role == ERole::Indirect)
             return Pass.ReadBuffer(Item, ERHIBufferState::IndirectRead);
-        if (!Raster && !InputsOnly) return false;
-        if constexpr (M::Role == ERole::Targets)
+        else if (!Raster && !InputsOnly) return false;
+        else if constexpr (M::Role == ERole::Targets)
         {
             if (!Raster || HasTargets || (Item.DepthStencil.ReadOnly && Raster->WritesDepth)) return false;
             const auto Resolved = ResolveTargets(Graph, Item);

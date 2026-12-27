@@ -81,10 +81,12 @@ return true;
 | `MAHO_SHADER_VALUE(float, EV)` | `Params.EV` | 另支持 32 位有符号及无符号整数、`FShaderFloat2/3/4`、列主序 `FShaderMatrix4`。按 GPU 字段偏移写入，忽略 C++ 结构体填充 |
 | `MAHO_SAMPLED_TEXTURE_2D(Image, LinearClamp)` | `texture(Image, UV)` | 单层单采样二维纹理，浮点采样。纹理格式须支持选择的过滤方式 |
 | `MAHO_SAMPLED_UINT_TEXTURE_2D(Visibility, NearestClamp)` | `texelFetch(Visibility, p, 0).xy` | `usampler2D`，支持 `R32_UInt` 和 `R32G32_UInt`。整数只允许 `NearestClamp` 或 `NearestRepeat` |
+| `MAHO_SAMPLED_TEXTURE_CUBE(Sky, LinearClamp)` | `textureLod(Sky, Direction, Lod)` | 整个单采样浮点立方体。六个正方形面，描述符层数允许 1 或 6。不能绑定二维纹理或存储图像 |
 | `MAHO_SAMPLED_TEXTURE_3D(Clipmap, LinearClamp)` | `texture(Clipmap, UVW)` | 单采样体纹理。整数页表用 `MAHO_SAMPLED_UINT_TEXTURE_3D` |
 | `MAHO_READ_TEXTURE_2D(InImage, R32_SFloat)` | `imageLoad(InImage, p)` | 计算只读存储图像，要求 `Storage` 用途。体纹理用 `MAHO_READ_TEXTURE_3D` |
 | `MAHO_WRITE_TEXTURE_2D(OutImage, R8G8B8A8_UNorm)` | `imageStore(OutImage, p, c)` | 计算只写。原地读写用 `MAHO_READ_WRITE_TEXTURE_2D`。体纹理用 `MAHO_WRITE_TEXTURE_3D` 或 `MAHO_READ_WRITE_TEXTURE_3D` |
 | `MAHO_UNIFORM_BUFFER(Globals, 4)` | `Globals[3].x` | 从偏移 0 读取 4 个 std140 的 uvec4，实际范围至少 64 字节 |
+| `MAHO_READ_BUFFER_U64(Pairs)` | `Pairs[i]` | std430 的 uint64_t 数组。写与读写对应 `MAHO_WRITE_BUFFER_U64`、`MAHO_READ_WRITE_BUFFER_U64`，字节数须为 8 的正整数倍。着色器在参数头前启用 64 位类型。使用缓冲原子前检查 `bShaderBufferInt64Atomics`，启用 GL_EXT_shader_atomic_int64 |
 | `MAHO_READ_BUFFER(Data)` | `Data[i]` | std430 的 uint 数组。写和读写分别用 `MAHO_WRITE_BUFFER` 和 `MAHO_READ_WRITE_BUFFER` |
 | `MAHO_INCLUDE_SHADER_PARAMETERS(T, Name)` | 直接使用子字段名 | 按值嵌入 |
 | `MAHO_SHARED_PARAMETERS(T, Name)` | 直接使用子字段名 | 指向同一张图中 `Graph.AllocObject<T>()` 分配的只读快照 |
@@ -170,11 +172,31 @@ bool AddBlit(FRDGGraphView& Graph, const TGraphicsPipeline<FBlit>& Blit,
 | Spline | 静态流沿两次 Hermite 曲线变形，通过局部微分变换法线和切线 |
 | Landscape | 索引生成网格坐标，读取同一张高度图的第 0 级，按相邻采样计算法线 |
 | Sprite | 按实例读取精灵记录，用 `Draw(6, count, 0, first)` 展开四边形 |
+| Quantized、QuantizedSpline | 32 位硬件索引，顶点号已含基址。刚体另取对象表，样条使用同一 Hermite 实现 |
+| QuantizedGPUScene | 按可见项取索引和量化顶点，非索引绘制或计算调用 |
 | GPUScene | 按可见项读取对象、Section、索引和顶点 |
 | Meshlet | 按可见项读取网格簇，用局部三角形字节索引和顶点重映射表取数 |
 | Deformed | 读取上游已生成的变形顶点，包括上次局部位置 |
 
-后三种支持 Vertex 和 Compute 两个阶段。图形绘制时从顶点号 0 开始，实例号已经包含起始实例偏移。Compute 由调用方提供对应的角点序号和可见项序号。上游负责可见性、LOD、Section、实例级材质覆盖和上传范围校验，确保矩阵可逆、样条正则、索引和骨骼表访问合法。RDG 校验声明与资源，不读取 GPU 缓冲区内容。
+后四种支持 Vertex 和 Compute 两个阶段。图形绘制时从顶点号 0 开始，实例号已经包含起始实例偏移。Compute 由调用方提供对应的角点序号和可见项序号。上游负责可见性、LOD、Section、实例级材质覆盖和上传范围校验，确保矩阵可逆、样条正则、索引和骨骼表访问合法。RDG 校验声明与资源，不读取 GPU 缓冲区内容。
+
+### 量化顶点与深度
+
+[Quantized.h](../Plugins/Graphics/Material/Public/Material/VertexFactories/Quantized.h) 中的 `FQuantizedVertexLayout::Make` 检查 32 位字寻址、容量和域数，并返回 GPU 字节数。调用方还须检查设备的存储缓冲区范围，验证索引及域编号。单个只读 `VFVertices` 缓冲按以下顺序存放，小端，所有起始偏移都以 32 位字为单位。
+
+| 数据 | 大小及含义 |
+| --- | --- |
+| 表头 | 16 字节，依次指向法线、UV、切线、域表。切线偏移为零表示无该流 |
+| 位置 | 从第 4 个字开始。每顶点 8 字节，前三个 UNorm16 表示盒内 XYZ，第四个 uint16 为域号 |
+| 法线与 UV | 两条独立的 4 字节流。八面体法线使用 SNorm16×2，UV 使用二进制半精度，允许负值与平铺 |
+| 可选切线 | 每顶点 16 字节，保留原始方向和手性。无流时表面工厂从法线构造正交基 |
+| 域表 | 每域 24 字节，依次为 float3 最小点和 float3 跨度。每池最多 65,536 个域，零跨度轴还原为最小点 |
+
+[CPU 编解码](../Plugins/Graphics/Material/Public/Material/VertexFactories/QuantizedCodec.h) 遇到非有限输入、位置越界、零法线和舍入后溢出的 UV 会返回失败。有效位置的每轴量化误差上界为该轴跨度除以 131070，另计浮点运算舍入。相邻页须对共享顶点给出相同坐标和域。CPU 编码器将位置记录的第四个分量清零，由组池方填入域号。
+
+`TQuantizedVertexFactory` 和 `TQuantizedSplineFactory` 用 `EQuantizedFetch` 选择表面、纯位置或位置加 UV。后两种只保证 `WorldPosition` 及所选的 `UV0`。纯位置不读取法线、切线、UV 和历史变换。蒙皮深度工厂只绑定位置、骨骼索引、权重、当前调色板及对象变换。地形深度只取中心高度。两者裁剪变体都会附加 UV。深度路径与颜色共用几何池，8 字节表示量化位置流的每顶点大小，实际访存还包含索引、解码表、变换与各自的变形输入。
+
+### 图内绑定示例
 
 下面的声明把视图放在 UBO 槽 0，Local 的对象数据放在槽 1，材质全局参数放在槽 2。布局可以在初始化时准备，图内资源每张图单独传入。
 
@@ -203,7 +225,7 @@ Inputs->Bind(Context);
 // 绑定视图、材质表及其他 Pass 资源后，按 Section 绘制。
 ```
 
-`PrepareGeometry` 失败时终止本次 Setup。成功的输入只在该图该 Pass 中使用，录制无需再访问工厂或可变代理。完整调用见 [Canvas2D](../Samples/GraphicsPC/Canvas2D/Canvas2D.cpp) 和 [Forward3D](../Samples/GraphicsPC/Forward3D/Forward3D.cpp)，两者保留项目专用顶点格式。新增的[工厂测试](../Tests/Integration/VertexFactoryTests.h)已接入 [Material 集成测试](../Tests/Integration/MaterialTests.cpp)。[本轮验收](GraphicsAcceptance.md)覆盖 Shader 编译与九种工厂的实际 GPU 回读。下文数据仅对应此前版本。
+`PrepareGeometry` 失败时终止本次 Setup。成功的输入只在该图该 Pass 中使用，录制无需再访问工厂或可变代理。完整调用见 [Canvas2D](../Samples/GraphicsPC/Canvas2D/Canvas2D.cpp) 和 [Forward3D](../Samples/GraphicsPC/Forward3D/Forward3D.cpp)，两者保留项目专用顶点格式。新增的[工厂测试](../Tests/Integration/VertexFactoryTests.h)已接入 [Material 集成测试](../Tests/Integration/MaterialTests.cpp)。[验收记录](GraphicsAcceptance.md)包含原有九种工厂的 GPU 回读，以及量化与深度工厂的集成测试。下文数据仅对应此前版本。
 
 ## 通用参数系统首次验收
 

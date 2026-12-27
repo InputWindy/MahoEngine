@@ -455,6 +455,12 @@ bool TestSpatialAccelV2()
     CHECK(Tree->IsValid(NewH));
     CHECK(Tree->Remove(NewH));
 
+    std::vector<FSpatialBvhNode> Flat(1);
+    CHECK(Tree->ExportHierarchy(Flat) && Flat.empty());
+    const auto Single = Tree->Insert(FAabb3{{0,0,0}, {1,1,1}}, 1234, 8);
+    CHECK(Tree->ExportHierarchy(Flat) && Flat.size() == 1 && Flat[0].End == 1);
+    CHECK(Flat[0].UserData == 1234 && Flat[0].LayerBits == 8 && Flat[0].Proxy.Index == Single.Index);
+    CHECK(Tree->Remove(Single) && Flat[0].Proxy.Generation == Single.Generation);
     // Insert 600 primitives in 3D to exercise Balance() rotations thoroughly!
     std::vector<FSpatialProxyHandle> Handles;
     Handles.reserve(600);
@@ -472,6 +478,26 @@ bool TestSpatialAccelV2()
     const FSpatialIndexStats Stats = Tree->GetStats();
     CHECK(Stats.LiveCount == 600u);
     CHECK(Stats.MaxDepth <= 16u); // Balanced BVH for 600 leaves must not degenerate (log2(600) ~= 10)
+
+    CHECK(Tree->ExportHierarchy(Flat) && Flat.size() == 1199 && Flat.front().End == Flat.size());
+    std::size_t Exported = 0;
+    for (std::size_t I = 0; I < Flat.size(); ++I)
+    {
+        const auto& Node = Flat[I];
+        CHECK(Node.End > I && Node.End <= Flat.size() && Node.Bounds.IsValid());
+        if (Node.Proxy.IsValid())
+        {
+            std::uint64_t User = 0;
+            CHECK(Node.End == I + 1 && Tree->GetUserData(Node.Proxy, User) && Node.UserData == User);
+            ++Exported;
+        }
+        else
+        {
+            CHECK(I + 1 < Node.End && Flat[I + 1].End < Node.End);
+            CHECK(Flat[Flat[I + 1].End].End == Node.End);
+        }
+    }
+    CHECK(Exported == Handles.size());
 
     // Update unambiguous return: small move stays inside loose box -> SkippedNoReinsert; big jump -> Reinserted
     CHECK(Tree->Update(Handles[0], FAabb3{ { 0.05f, 0.0f, -10.0f }, { 1.05f, 1.0f, -9.0f } })

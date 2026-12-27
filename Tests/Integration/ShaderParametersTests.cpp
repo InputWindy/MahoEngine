@@ -4,6 +4,7 @@
 #include <RDG/IRDG.h>
 #include <Runtime/EngineBase.h>
 #include <ShaderCompiler/IShaderCompiler.h>
+#include <StreamingCore/InstanceScatter.h>
 
 #include <algorithm>
 #include <array>
@@ -220,6 +221,53 @@ FBlitPass BlitTo(FRDGTextureHandle Input, FRDGTextureHandle Output, FShaderFloat
 }
 
 constexpr auto Fullscreen = [](FGraphicsPassContext& Cmd) { Cmd.Draw(3); };
+
+struct FCubeCS
+{
+    static constexpr FShaderGroupSize GroupSize{1, 1, 1};
+    MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
+        MAHO_SAMPLED_TEXTURE_CUBE(Sky, NearestClamp)
+        MAHO_WRITE_BUFFER(Faces)
+    MAHO_END_SHADER_PARAMETERS()
+    static constexpr auto Source = R"glsl(#version 450
+#include <Maho/Parameters.glsl>
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec3 d = vec3(0.0);
+    d[i / 2] = (i & 1) == 0 ? 1.0 : -1.0;
+    Faces[i] = uint(round(textureLod(Sky, d, 0.0).r * 255.0));
+}
+)glsl";
+};
+
+struct FAtomicDepthCS
+{
+    static constexpr FShaderGroupSize GroupSize{64, 1, 1};
+    MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
+        MAHO_READ_BUFFER_U64(Samples)
+        MAHO_READ_WRITE_BUFFER_U64(DepthId)
+    MAHO_END_SHADER_PARAMETERS()
+    static constexpr auto Source = R"glsl(#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#include <Maho/Parameters.glsl>
+void main() { atomicMax(DepthId[0], Samples[gl_GlobalInvocationID.x]); }
+)glsl";
+};
+
+struct FStoreDepthCS
+{
+    static constexpr FShaderGroupSize GroupSize{1, 1, 1};
+    MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
+        MAHO_READ_BUFFER_U64(DepthId)
+        MAHO_WRITE_BUFFER_U64(Result)
+    MAHO_END_SHADER_PARAMETERS()
+    static constexpr auto Source = R"glsl(#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include <Maho/Parameters.glsl>
+void main() { Result[0] = DepthId[0]; }
+)glsl";
+};
 
 struct FBufferCS
 {
@@ -744,6 +792,140 @@ class FParametersApp final : public FEngineBase
                 CHECK(Graph.GetRenderTargetLayout(Slots));
             }
             CHECK(!Graph.HasBuildError());
+        }
+        {
+            const auto Sample = Cache.GetOrCreateComputePipeline(Compile<FCubeCS>(Compiler));
+            CHECK(Sample.IsValid());
+            const FRHIBufferDesc Desc{24, ERHIBufferUsage::Storage | ERHIBufferUsage::TransferSrc,
+                ERHIMemoryUsage::GpuOnly, "CubeSamples"};
+            const auto Result = Device.CreateBuffer(Desc);
+            CHECK(Result.IsValid());
+            for (unsigned Layers : {0u, 1u, 6u})
+            {
+                FRDGBuilder Graph(RDG);
+                constexpr std::array<std::uint32_t, 6> Tags{17, 32, 45, 68, 99, 203};
+                const auto Input = Graph.CreateTransientBuffer({24, ERHIBufferUsage::TransferSrc,
+                    ERHIMemoryUsage::CpuToGpu, "FaceTags"}, std::as_bytes(std::span(Tags)));
+                const auto Image = Graph.CreateTransientTexture({1, 1, 1, ERHIFormat::R8G8B8A8_UNorm,
+                    ERHITextureUsage::Sampled | ERHITextureUsage::TransferDst, "Sky", 1, Layers ? Layers : 1,
+                    Layers ? ERHITextureDimension::TextureCube : ERHITextureDimension::Texture2D});
+                const auto Out = Graph.ImportExternalBuffer("CubeSamples", Result, Desc, ERHIBufferState::Undefined);
+                CHECK(Graph.AddPass("UploadFaces", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+                {
+                    if (!P.ReadBuffer(Input, ERHIBufferState::TransferSrc)
+                        || !P.WriteTexture(Image, ERHITextureState::TransferDst)) return {};
+                    return [=](const FRDGPassContext& C)
+                    {
+                        FRHITextureCopyRegion Region{};
+                        Region.LayerCount = 6;
+                        C.CommandList.CopyBufferToTexture(C.GetRHIBuffer(Input), C.GetRHITexture(Image), Region);
+                    };
+                }));
+                const bool Added = Graph.AddPass("ReadFaces", Sample, FCubeCS::FParameters{Image, Out},
+                    Dispatch2D({6, 1}), ERDGPassFlags::NeverCull);
+                if (!Layers) { CHECK(!Added && Graph.HasBuildError()); continue; }
+                CHECK(Added);
+                Execute(Graph);
+                CHECK(Device.WaitIdle());
+                std::array<std::uint32_t, 6> Actual{};
+                CHECK(Device.ReadbackBuffer(Result, std::as_writable_bytes(std::span(Actual))));
+                CHECK(Actual == Tags);
+            }
+            Device.DestroyBuffer(Result);
+        }
+        {
+            using namespace Streaming;
+            const auto Scatter = Cache.GetOrCreateComputePipeline(Compile<FInstanceScatter>(Compiler));
+            CHECK(Scatter.IsValid());
+            FUnifiedInstanceTable Table;
+            FUnifiedInstanceDesc Instance{};
+            std::vector<FUnifiedInstanceHandle> Live;
+            for (unsigned I = 0; I < 4096; ++I)
+            {
+                Instance.CustomData[4] = Instance.Center[0] = float(I + 1);
+                Live.push_back(Table.AddInstance(Instance));
+                CHECK(Live.back().IsValid());
+            }
+            constexpr auto UsageMask = ERHIBufferUsage::Storage | ERHIBufferUsage::TransferSrc;
+            const FRHIBufferDesc BoundsDesc{4096 * 32, UsageMask, ERHIMemoryUsage::GpuOnly, "Bounds"};
+            const FRHIBufferDesc MetaDesc{4096 * 64, UsageMask, ERHIMemoryUsage::GpuOnly, "Meta"};
+            const auto Bounds = Device.CreateBuffer(BoundsDesc);
+            const auto Meta = Device.CreateBuffer(MetaDesc);
+            const auto User = Device.CreateBuffer(MetaDesc);
+            CHECK(Bounds.IsValid() && Meta.IsValid() && User.IsValid());
+            for (unsigned Iter = 0; Iter < 2; ++Iter)
+            {
+                if (Iter)
+                {
+                    Instance.Center[0] = Instance.CustomData[4] = 9000;
+                    CHECK(Table.UpdateInstance(Live[0], Instance) && Table.RemoveInstance(Live[127]));
+                    CHECK(Table.GetPendingUploadBytes() == 2 * KUnifiedInstanceScatterBytesPerRow);
+                }
+                FRDGBuilder Graph(RDG);
+                const auto A = Graph.ImportExternalBuffer("Bounds", Bounds, BoundsDesc);
+                const auto B = Graph.ImportExternalBuffer("Meta", Meta, MetaDesc);
+                const auto C = Graph.ImportExternalBuffer("Custom", User, MetaDesc);
+                auto Limited = Device.GetCapabilities();
+                Limited.MaxComputeWorkGroupCount[0] = 0;
+                CHECK(!RecordInstanceScatter(Graph, Scatter, Limited, Table, {A,B,C}, EUpload::Dirty));
+                Limited = Device.GetCapabilities();
+                Limited.MaxStorageBufferRange = 128;
+                CHECK(!RecordInstanceScatter(Graph, Scatter, Limited, Table, {A,B,C}, EUpload::Dirty));
+                CHECK(!RecordInstanceScatter(Graph, Scatter, Device.GetCapabilities(), Table, {A,A,C}, EUpload::Dirty));
+                CHECK(RecordInstanceScatter(Graph, Scatter, Device.GetCapabilities(), Table, {A,B,C}, Iter ? EUpload::Dirty : EUpload::Full));
+                Execute(Graph);
+                Table.ClearDirty();
+                CHECK(Device.WaitIdle());
+                std::vector<FUnifiedInstanceBoundsGpu> Actual(4096);
+                std::vector<FUnifiedInstanceCustomDataGpu> Custom(4096);
+                CHECK(Device.ReadbackBuffer(Bounds, std::as_writable_bytes(std::span(Actual))));
+                CHECK(Device.ReadbackBuffer(User, std::as_writable_bytes(std::span(Custom))));
+                for (unsigned I = 0; I < Actual.size(); ++I)
+                {
+                    const float Value = Iter && I == 0 ? 9000.f : Iter && I == 127 ? 0.f : float(I + 1);
+                    CHECK(Actual[I].CenterRadius[0] == Value && Custom[I].Data[4] == Value);
+                }
+            }
+            Device.DestroyBuffer(User);
+            Device.DestroyBuffer(Meta);
+            Device.DestroyBuffer(Bounds);
+        }
+        if (Device.GetCapabilities().bShaderBufferInt64Atomics)
+        {
+            const auto Sort = Cache.GetOrCreateComputePipeline(Compile<FAtomicDepthCS>(Compiler));
+            const auto Store = Cache.GetOrCreateComputePipeline(Compile<FStoreDepthCS>(Compiler));
+            CHECK(Sort.IsValid() && Store.IsValid());
+            const FRHIBufferDesc Desc{8, ERHIBufferUsage::Storage | ERHIBufferUsage::TransferSrc,
+                ERHIMemoryUsage::GpuOnly, "Selected"};
+            const auto Result = Device.CreateBuffer(Desc);
+            CHECK(Result.IsValid());
+            for (const auto BufferBytes : {4u, 12u, 8u})
+            {
+                FRDGBuilder Graph(RDG);
+                std::array<std::uint64_t, 64> Pairs{};
+                for (std::uint64_t I = 0; I < Pairs.size(); ++I) Pairs[I] = ((I % 7) << 32) | I;
+                const auto Bytes = std::as_bytes(std::span(Pairs));
+                const auto Source = Graph.CreateTransientBuffer({Bytes.size(), ERHIBufferUsage::Storage,
+                    ERHIMemoryUsage::CpuToGpu, "Pairs"}, Bytes);
+                const auto Winner = Graph.CreateTransientBuffer({BufferBytes, ERHIBufferUsage::Storage,
+                    ERHIMemoryUsage::CpuToGpu, "Winner"}, Bytes.first(BufferBytes));
+                const bool Added = Graph.AddPass("DepthId", Sort, FAtomicDepthCS::FParameters{Source, Winner},
+                    Dispatch2D({64, 1}));
+                if (BufferBytes != 8)
+                {
+                    CHECK(!Added && Graph.HasBuildError());
+                    continue;
+                }
+                const auto Out = Graph.ImportExternalBuffer("Selected", Result, Desc, ERHIBufferState::Undefined);
+                CHECK(Added && Graph.AddPass("Selected", Store, FStoreDepthCS::FParameters{Winner, Out},
+                    Dispatch2D({1, 1}), ERDGPassFlags::NeverCull));
+                Execute(Graph);
+                CHECK(Device.WaitIdle());
+                std::uint64_t Actual = 0;
+                CHECK(Device.ReadbackBuffer(Result, std::as_writable_bytes(std::span(&Actual, 1))));
+                CHECK(Actual == ((6ull << 32) | 62u));
+            }
+            Device.DestroyBuffer(Result);
         }
         {
             const auto Pipeline = Cache.GetOrCreateComputePipeline(Compile<FBufferCS>(Compiler));

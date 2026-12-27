@@ -193,6 +193,7 @@ inline constexpr auto Fields = []
 #define MAHO_READ_TEXTURE_2D(Name, Format) MAHO_DETAIL_IMAGE(Name, Format, ReadTexture, Texture2D)
 #define MAHO_WRITE_TEXTURE_2D(Name, Format) MAHO_DETAIL_IMAGE(Name, Format, WriteTexture, Texture2D)
 #define MAHO_READ_WRITE_TEXTURE_2D(Name, Format) MAHO_DETAIL_IMAGE(Name, Format, ReadWriteTexture, Texture2D)
+#define MAHO_SAMPLED_TEXTURE_CUBE(Name, Sampler) MAHO_DETAIL_SAMPLED(Name, Sampler, SampledTexture, TextureCube)
 #define MAHO_SAMPLED_TEXTURE_3D(Name, Sampler) MAHO_DETAIL_SAMPLED(Name, Sampler, SampledTexture, Texture3D)
 #define MAHO_SAMPLED_UINT_TEXTURE_3D(Name, Sampler) MAHO_DETAIL_SAMPLED(Name, Sampler, SampledUIntTexture, Texture3D)
 #define MAHO_READ_TEXTURE_3D(Name, Format) MAHO_DETAIL_IMAGE(Name, Format, ReadTexture, Texture3D)
@@ -208,6 +209,12 @@ inline constexpr auto Fields = []
     MAHO_DETAIL_MEMBER(::Maho::FRDGBufferHandle, Name, Shader, 0, ::Maho::EShaderField::WriteBuffer)
 #define MAHO_READ_WRITE_BUFFER(Name) \
     MAHO_DETAIL_MEMBER(::Maho::FRDGBufferHandle, Name, Shader, 0, ::Maho::EShaderField::ReadWriteBuffer)
+#define MAHO_READ_BUFFER_U64(Name) \
+    MAHO_DETAIL_MEMBER(::Maho::FRDGBufferHandle, Name, Shader, 0, ::Maho::EShaderField::ReadBufferU64)
+#define MAHO_WRITE_BUFFER_U64(Name) \
+    MAHO_DETAIL_MEMBER(::Maho::FRDGBufferHandle, Name, Shader, 0, ::Maho::EShaderField::WriteBufferU64)
+#define MAHO_READ_WRITE_BUFFER_U64(Name) \
+    MAHO_DETAIL_MEMBER(::Maho::FRDGBufferHandle, Name, Shader, 0, ::Maho::EShaderField::ReadWriteBufferU64)
 #define MAHO_INCLUDE_SHADER_PARAMETERS(Type, Name) MAHO_DETAIL_MEMBER(Type, Name, Include, 0, {})
 #define MAHO_SHARED_PARAMETERS(Type, Name) MAHO_DETAIL_MEMBER(const Type*, Name, Shared, 0, {})
 #define MAHO_DRAW_LIST(Type, Name) MAHO_DETAIL_MEMBER(std::vector<Type>, Name, Draws, 0, {})

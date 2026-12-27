@@ -119,6 +119,26 @@ bool Check(const IShaderCompiler& Compiler, const T& VF, bool Pulling = false)
     return Compile(Compiler, VF, EShaderStageType::Vertex)
         && (!Pulling || Compile(Compiler, VF, EShaderStageType::Compute));
 }
+// Inspect the generated source before any optimization can discard a fetch.
+template<template<EQuantizedFetch> class Factory>
+bool CheckQuantized(const IShaderCompiler& Compiler)
+{
+    const Factory<EQuantizedFetch::Position> Depth;
+    const Factory<EQuantizedFetch::PositionUV> Clip;
+    const Factory<EQuantizedFetch::Surface> Full;
+    const auto HasPlanes = [](const auto& VF, bool UV, bool Basis)
+    {
+        std::string Code;
+        VF.EmitGlsl(EShaderStageType::Vertex, FMaterialEmitContext{}, Code);
+        return Code.find("unpackUnorm2x16") != Code.npos
+            && (Code.find("unpackHalf2x16") != Code.npos) == UV
+            && (Code.find("unpackSnorm2x16") != Code.npos) == Basis
+            && (Code.find("VFQuantizedTangent") != Code.npos) == Basis;
+    };
+    return Check(Compiler, Depth) && Check(Compiler, Clip) && Check(Compiler, Full)
+        && Depth.GetCodeHash() != Clip.GetCodeHash() && Depth.GetCodeHash() != Full.GetCodeHash()
+        && HasPlanes(Depth, false, false) && HasPlanes(Clip, true, false) && HasPlanes(Full, true, true);
+}
 } // namespace VertexFactoryTest
 
 inline bool CheckVertexFactories(const IShaderCompiler& Compiler)
@@ -132,7 +152,12 @@ inline bool CheckVertexFactories(const IShaderCompiler& Compiler)
         && Check(Compiler, FSkinVertexFactory{}) && Check(Compiler, FSplineVertexFactory{})
         && Check(Compiler, FSpriteVertexFactory{}) && Check(Compiler, FLandscapeVertexFactory{})
         && Check(Compiler, FGPUSceneVertexFactory{}, true) && Check(Compiler, FMeshletVertexFactory{}, true)
-        && Check(Compiler, FDeformedVertexFactory{}, true);
+        && Check(Compiler, FDeformedVertexFactory{}, true)
+        && VertexFactoryTest::CheckQuantized<TQuantizedVertexFactory>(Compiler)
+        && VertexFactoryTest::CheckQuantized<TQuantizedSplineFactory>(Compiler)
+        && Check(Compiler, FQuantizedGPUSceneFactory{}, true)
+        && Check(Compiler, TSkinDepthFactory<false>{}) && Check(Compiler, TSkinDepthFactory<true>{})
+        && Check(Compiler, TLandscapeDepthFactory<false>{}) && Check(Compiler, TLandscapeDepthFactory<true>{});
 }
 
 // Exercise the dynamic material path without submitting an incomplete draw.

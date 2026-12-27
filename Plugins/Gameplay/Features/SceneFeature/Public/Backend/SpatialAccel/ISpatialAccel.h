@@ -78,6 +78,19 @@ struct FSpatialHit
     float               Distance   = 0.0f; ///< Euclidean world distance (`ParamT * |Ray.Direction|`)
 };
 
+// Immutable value copy in depth-first order. A leaf has a valid proxy
+// and exact bounds. An internal node conservatively bounds its two children
+// at I + 1 and Nodes[I + 1].End. End skips the subtree (one past the last
+// node), so readers never need the source tree, a stack or a live handle.
+struct FSpatialBvhNode
+{
+    FAabb3 Bounds{};
+    std::uint32_t End = 0;
+    FSpatialProxyHandle Proxy{};
+    std::uint64_t UserData = 0;
+    std::uint64_t LayerBits = 0;
+};
+
 struct FSpatialIndexStats
 {
     std::uint32_t LiveCount             = 0;
@@ -146,6 +159,11 @@ public:
         std::uint64_t LayerMask = KSpatialAllLayersMask) const = 0;
 
     [[nodiscard]] virtual FSpatialIndexStats GetStats() const noexcept = 0;
+
+    // Same concurrent reader contract as QueryAabb. No mutation during export.
+    // Replaces caller-owned values on success (empty tree -> empty vector).
+    // Failure, including allocation failure, preserves the previous snapshot.
+    [[nodiscard]] virtual bool ExportHierarchy(std::vector<FSpatialBvhNode>& Out) const noexcept = 0;
 
     // ── Inline 2D conveniences ────────────────────────────────────────────────────────────────
 

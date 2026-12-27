@@ -557,6 +557,44 @@ public:
         OutPairs.erase(std::unique(OutPairs.begin(), OutPairs.end()), OutPairs.end());
     }
 
+    [[nodiscard]] bool ExportHierarchy(std::vector<FSpatialBvhNode>& Out) const noexcept override try
+    {
+        std::vector<FSpatialBvhNode> Values;
+        if (Root != KNullNode)
+        {
+            const auto Count = std::uint64_t{LiveCount} * 2 - 1;
+            if (Count > UINT32_MAX || Count > Values.max_size()) return false;
+            Values.reserve(static_cast<std::size_t>(Count));
+            struct FVisit { std::uint32_t Source, Parent; };
+            std::vector<FVisit> Work{{Root, KNullNode}};
+            while (!Work.empty())
+            {
+                const auto [Source, Parent] = Work.back();
+                Work.pop_back();
+                const auto Next = static_cast<std::uint32_t>(Values.size());
+                if (Source == KNullNode)
+                {
+                    Values[Parent].End = Next;
+                    continue;
+                }
+                const auto& N = Nodes[Source];
+                if (N.IsLeaf())
+                {
+                    Values.push_back({N.ExactBounds, Next + 1, N.ProxyHandle, N.UserData, N.LayerBits});
+                    continue;
+                }
+                Values.push_back({N.FatBounds});
+                Work.push_back({KNullNode, Next});
+                Work.push_back({N.Right, KNullNode});
+                Work.push_back({N.Left, KNullNode});
+            }
+            if (Values.size() != Count) return false;
+        }
+        Out.swap(Values);
+        return true;
+    }
+    catch (...) { return false; }
+
     [[nodiscard]] FSpatialIndexStats GetStats() const noexcept override
     {
         FSpatialIndexStats S{};
