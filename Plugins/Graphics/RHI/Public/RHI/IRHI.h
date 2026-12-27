@@ -165,6 +165,7 @@ struct FRHICapabilities
 	bool             bSupportsAsyncComputeBatches = false;
 	bool             bSupportsLazilyAllocatedMemory = false; ///< True when LAZILY_ALLOCATED memory exists (mobile TBDR on-chip transient)
 	bool             bSupportsDirectSwapchainRender = false; ///< Device path enabled. Actual acquisition can still fail.
+	std::uint32_t    MaxVertexClipDistances        = 0; ///< Enabled user clip planes per vertex. Zero means unavailable.
 };
 
 /// @brief Sentinel returned by `IRHI::RegisterBindlessTexture` when registration fails or Bindless is off.

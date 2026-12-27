@@ -56,6 +56,7 @@ struct FVulkanDeviceSupport
 	float            MaxSamplerAnisotropy         = 1.0f;
 	bool             bExtendedStorageImageFormats = false;
 	VkPhysicalDeviceLimits Limits{};
+	std::uint32_t    MaxVertexClipDistances        = 0;
 	bool             bDrawIndirectFirstInstance   = false;
 	bool             bMultiDrawIndirect           = false;
 	bool             bDrawIndirectCount           = false;

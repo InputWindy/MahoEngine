@@ -96,7 +96,7 @@ inline bool MarkReceivers(const FRequest& R, FSnapshot& S, FStats& Stats, unsign
         {
             const auto& Base = S.Lights.front();
             const float DistanceRatio = Distance(Point,Base.LightParams) / R.Sun->NearRadius;
-            const float Level = std::log2(std::max(1.f,DistanceRatio)) + Base.Params[0] + Base.Params[1];
+            const float Level = std::log2(std::max(1.e-8f,DistanceRatio)) + Base.Params[0] + Base.Params[1];
             if (!std::isfinite(Level)) return false;
             const auto Index = static_cast<unsigned>(std::clamp(Level,0.f,float(R.Sun->Levels-1)));
             if (!Mark(Marks,S.Lights[Index],Point,R,Limit)) return false;

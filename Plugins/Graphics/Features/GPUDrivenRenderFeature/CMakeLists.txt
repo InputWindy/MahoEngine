@@ -22,4 +22,4 @@ add_library(Maho::GPUDrivenRenderFeature ALIAS MahoGPUDrivenRenderFeature)
 maho_configure_target(MahoGPUDrivenRenderFeature)
 set_target_properties(MahoGPUDrivenRenderFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(MahoGPUDrivenRenderFeature PUBLIC Maho::GPUDrivenTypes Maho::RenderFramework Maho::VirtualShadowMapInterface
-    PRIVATE Maho::RenderSceneGraphics)
+    PRIVATE Maho::RenderSceneGraphics Maho::VirtualShadowSampling)

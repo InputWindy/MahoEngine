@@ -14,22 +14,22 @@ void FShadowRenderFeature::OnRecord(const FRenderFrameContext& Context)
         const auto* Live = View.LiveShadows;
         if (!Live) return true;
         if (!Live->Provider || !Live->Casters || !View.Lighting || View.Lighting->Shadows || View.Lighting->Cascades
-            || !(View.Sun[3] > 0) || !(Live->DepthBias >= 0 && Live->DepthBias < 1)
+            || !(View.Sun[3] > 0)
             || !Images.SceneDepth.ReverseZ || Output.LiveShadow.Counters.IsValid()) return false;
         FMat4 VP, Inverse;
         std::ranges::copy(View.ViewProjection, VP.M);
         if (!VP.TryInverse(Inverse)) return false;
         VirtualShadow::FLiveRequest Request;
-        Request.Sun = {View.Lighting->Camera, {-View.Sun[0],-View.Sun[1],-View.Sun[2]},
-            Live->Levels, Live->NearRadius, Live->DepthScale};
-        Request.Depth.Depth = Images.SceneDepth.Texture;
-        Request.Depth.Dilation = Live->Dilation;
-        std::ranges::copy(Inverse.M, Request.Depth.ClipToWorld.begin());
+        Request.Camera = View.Lighting->Camera;
+        Request.Direction = {-View.Sun[0],-View.Sun[1],-View.Sun[2]};
+        Request.Resolution = Live->Resolution;
+        Request.Filter = Live->Filter;
+        Request.Depth = Images.SceneDepth.Texture;
+        std::ranges::copy(Inverse.M, Request.ClipToWorld.begin());
         Request.Revision = Live->Revision;
         Request.Invalidate = Live->Invalidate;
         if (!Live->Casters->Import(Context.Builder, Request.Geometry)
             || !Live->Provider->Record(Context, Request, Output.LiveShadow)) return false;
-        Output.LiveShadow.Shadows.DepthBias = Live->DepthBias;
         return true;
     };
     if (!Private::VisitColorViews(Context, Record)) Context.RequestAbort();

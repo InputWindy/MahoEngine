@@ -25,7 +25,6 @@ using EBuffer = ERHIBufferUsage;
 constexpr std::uint32_t GridWords = 16 * 9 * 24 * (32 + 2);
 constexpr std::uint32_t MaxGridLights = 1024;
 constexpr std::uint32_t MaxMegaLights = 4096;
-constexpr std::uint32_t MaxProjections = 41;
 
 struct FGpuView
 {
@@ -43,14 +42,7 @@ struct FGpuLight
     FWords Meta{};
 };
 
-struct FGpuShadow
-{
-    FShaderFloat4 Params{}, Trace{}, Tuning{}, Sun{};
-    std::array<FShadowProjection, MaxProjections> Projections{};
-};
-
 static_assert(sizeof(FGpuView) == LightingRows * 16 && sizeof(FGpuLight) == 64);
-static_assert(sizeof(FGpuShadow) == 455 * 16 && sizeof(FShadowProjection) == 176);
 static_assert(sizeof(FSurfaceCard) == 112 && sizeof(FSurfaceCardSet) == 80);
 
 bool Finite(const auto& Values)
@@ -78,7 +70,7 @@ struct FResources
 {
     FSurfaceParameters Surface;
     FLocalInputs LocalInputs;
-    FShadowInputs ShadowInputs;
+    VirtualShadow::FSamplingInputs ShadowInputs;
     FCascadeInputs CascadeInputs;
     FCardInputs CardInputs;
     FSkyInputs SkyInputs;
@@ -87,7 +79,7 @@ struct FResources
 bool BuildView(const FRenderFrameContext& Ctx, const FView& View, FGpuView& Data, std::vector<FGpuLight>& Lights)
 {
     const auto& L = *View.Lighting;
-    if (L.Shadows && (L.Cascades || L.Shadows->Projections.size()>MaxProjections)) return false;
+    if (L.Shadows && L.Cascades) return false;
     if (!Finite(L.Camera) || !Radiance(L.SunRadiance) || !Positive(L.Near) || !Positive(L.Far)
         || L.Near < .001f || L.Far <= L.Near || !Nonnegative(L.SkyScale) || !(std::abs(L.CosThetaAO) <= 1)
         || !Radiance(L.FogColor) || !Nonnegative(L.FogDensity) || !Nonnegative(L.FogHeightFalloff)
@@ -124,22 +116,12 @@ bool BuildView(const FRenderFrameContext& Ctx, const FView& View, FGpuView& Data
             || !Positive(1.f/Light.Radius) || !Radiance(Light.Radiance)
             || (Light.Type != ELocalLight::Point && Light.Type != ELocalLight::Spot)) return false;
         const auto Id = Light.ShadowProjection;
-        if (Id && (!L.Shadows || Id <= L.Shadows->SunLevels || Id > L.Shadows->Projections.size())) return false;
         if (Id)
         {
-            const auto Table = L.Shadows->Projections;
-            const auto& First = Table[Id-1];
-            const auto Point = Light.Type==ELocalLight::Point;
-            if (!(First.Meta[3] & (Point ? 4u : 8u))
-                || First.LightParams!=Extend(Light.Position, Light.Radius)) return false;
-            if (Point)
-            {
-                // A point emitter always references the +X face of a full
-                // six-projection group, including when two cubes are adjacent.
-                auto Start=Id-1u;
-                while (Start>L.Shadows->SunLevels && (Table[Start-1].Meta[3]&4u)) --Start;
-                if ((Id-1u-Start)%6u) return false;
-            }
+            using VirtualShadow::ELocal;
+            const auto Kind = Light.Type==ELocalLight::Point ? ELocal::Point : ELocal::Spot;
+            if (!L.Shadows || !VirtualShadow::MatchesLocalLight(*L.Shadows, Id, Kind, Light.Position, Light.Radius))
+                return false;
         }
         FGpuLight G{};
         G.Center = Extend(Light.Position, 1.f/Light.Radius);
@@ -316,57 +298,6 @@ bool BuildCascades(const FRenderFrameContext& Ctx, const FSunCascades& Source, F
     return Inputs.CascadeData.IsValid();
 }
 
-bool BuildShadows(const FRenderFrameContext& Ctx, const FVirtualShadows& Shadows, const FGpuView& Data,
-                  FShadowInputs& Inputs)
-{
-    auto& Graph = Ctx.Builder;
-    if (Shadows.Projections.empty() || Shadows.Projections.size() > MaxProjections
-        || Shadows.SunLevels > 17 || Shadows.SunLevels > Shadows.Projections.size() || !Positive(Shadows.NearRadius)
-        || !std::isfinite(Shadows.DepthBias) || Shadows.Rays > 16 || !Shadows.Steps || Shadows.Steps > 32
-        || !Positive(Shadows.RayNear) || !Positive(Shadows.PixelScale) || !Positive(Shadows.SlopeClamp)
-        || Shadows.GraphPageTable.IsValid() != Shadows.PageTable.empty()
-        || Shadows.PageTable.size_bytes() > Ctx.Caps->Raw.MaxStorageBufferRange
-        || sizeof(FGpuShadow) > Ctx.Caps->Raw.MaxUniformBufferRange) return false;
-    Inputs.PhysicalDepth = Sampled(Graph, Shadows.PhysicalPool, "GPUDriven.ShadowDepth");
-    const auto Depth = Graph.GetTextureDesc(Inputs.PhysicalDepth);
-    if (!Depth || Depth->Format != ERHIFormat::R32_UInt || Depth->Width%128 || Depth->Height%128) return false;
-    const std::uint64_t TableBytes = Shadows.GraphPageTable.IsValid()
-        ? Graph.GetBufferSize(Shadows.GraphPageTable) : Shadows.PageTable.size_bytes();
-    // All eight mip levels belong to the projection. A truncated last
-    // level must never land inside another light's mip-zero allocation.
-    if (TableBytes != Shadows.Projections.size()*VirtualShadow::TableStride*sizeof(std::uint32_t)
-        || TableBytes > Ctx.Caps->Raw.MaxStorageBufferRange) return false;
-    FGpuShadow U{};
-    U.Params = {static_cast<float>(Shadows.Projections.size()), static_cast<float>(Shadows.SunLevels),
-                Shadows.NearRadius, Shadows.SunLevels ? 1.f : 0.f};
-    U.Trace = {Shadows.RayNear, static_cast<float>(Shadows.Rays), static_cast<float>(Shadows.Steps), Shadows.DepthBias};
-    U.Tuning = {Shadows.SlopeClamp, Shadows.PixelScale, Shadows.Rays ? 1.f : 0.f, 1};
-    U.Sun = Data.SunFar;
-    unsigned CubeFace=0;
-    for (std::size_t I = 0; I < Shadows.Projections.size(); ++I)
-    {
-        const auto& P = Shadows.Projections[I];
-        if (!Finite(P.WorldToShadowUv) || !Finite(P.ShadowViewToClip) || !Finite(P.Params) || !Finite(P.LightParams)
-            || P.Meta[0]!=I*VirtualShadow::TableStride || P.Meta[1]!=0 || P.Meta[2]!=16384
-            || !(std::abs(P.Params[0]+P.Params[1])<=64)) return false;
-        const auto Kind=P.Meta[3]&~1u;
-        if ((I<Shadows.SunLevels) != (Kind==2u)) return false;
-        if (Kind==4u)
-        {
-            if (!(P.LightParams[3]>0) || (CubeFace && P.LightParams!=Shadows.Projections[I-CubeFace].LightParams))
-                return false;
-            CubeFace=(CubeFace+1u)%6u;
-        }
-        else if (CubeFace || (Kind!=2u && Kind!=8u)) return false;
-        U.Projections[I] = P;
-    }
-    if (CubeFace) return false;
-    Inputs.ShadowData = Upload(Graph, std::span(&U,1), EBuffer::Uniform, "GPUDriven.ShadowData");
-    Inputs.VsmPageTable = Shadows.GraphPageTable.IsValid() ? Shadows.GraphPageTable
-        : Upload(Graph, Shadows.PageTable, EBuffer::Storage, "GPUDriven.ShadowPages");
-    return Inputs.ShadowData.IsValid() && Inputs.VsmPageTable.IsValid();
-}
-
 template<class S, class P>
 bool Dispatch(const FRenderFrameContext& Ctx, std::string_view Name, const TCompiledShader<S>& Shader, P Args,
               FRHIExtent2D Extent)
@@ -472,7 +403,7 @@ bool FLightingPasses::Record(const FRenderFrameContext& Ctx, const FView& View, 
         || Lights.size()*sizeof(FGpuLight) > Caps.MaxStorageBufferRange) return false;
     if (L.SurfaceCache && !BuildCards(Ctx, *L.SurfaceCache, U, Bind)) return false;
     if (L.Cascades && !BuildCascades(Ctx, *L.Cascades, Bind.CascadeInputs)) return false;
-    if (L.Shadows && !BuildShadows(Ctx, *L.Shadows, U, Bind.ShadowInputs)) return false;
+    if (L.Shadows && !VirtualShadow::BindSampling(Graph, Caps, *L.Shadows, Bind.ShadowInputs)) return false;
     const auto Params = Upload(Graph, std::span(&U,1), EBuffer::Uniform, "GPUDriven.LightView");
     Bind.Surface = {Params, From.GBuffer.BaseColorMetallic, From.GBuffer.NormalRoughness, From.SceneDepth.Texture, From.GBuffer.SurfaceData};
     FLightingOutput Result{};

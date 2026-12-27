@@ -5,20 +5,36 @@
 | CMake 目标 | 适用场合 |
 | --- | --- |
 | `Maho::VirtualShadowMapTypes` | 绘制端只读取 [FVirtualShadows](Public/VirtualShadowMap/Types.h) 和投影数据 |
+| `Maho::VirtualShadowSampling` | 独立的 [采样与绑定](Public/VirtualShadowMap/Sampling.h)，只依赖数据协议，可供不同渲染管线共用 |
 | `Maho::VirtualShadowMapInterface` | 上层通过 [ILiveShadowMap 或 IVirtualShadowMap](Public/VirtualShadowMap/VirtualShadowMap.h) 编排，或实现其他页分配与投影策略 |
 | `Maho::VirtualShadowMap` | 使用 `Maho::VirtualShadow::CreateLive` 或 `Create` 构造默认实例，分配独立的物理深度池 |
 
 ## 当前视图的方向光
 
-在设备和图资源域内创建一个 `CreateLive(Context, Config, Error)` 实例。默认图集是 32 × 32 页，每页 128 × 128，R32_UInt 常驻占 64 MiB，另有图内深度附件、命令及临时缓冲。按设备限制设置 `PoolPagesXY` 与 `MaxCommands`。要求支持带数量的间接索引绘制、非零 firstInstance 和相应的多绘制能力。需要采样遮罩贴图时还须有已启用的 bindless。检查工厂结果和每次声明结果。
+在同一设备和图资源域内创建 `CreateLive(Context, Config, Error)` 实例。每个视图使用独立实例。图集默认有 32 × 32 个 128² 物理页，R32_UInt 常驻 64 MiB，另有图内深度附件、命令及临时缓冲。实时路径要求间接计数绘制、非零 firstInstance、相应的多绘制能力和至少四个可用的顶点裁剪距离。遮罩贴图另需启用 bindless。检查创建结果和每次声明结果。
 
-- 在接收面深度完成后、光照之前声明 `ILiveShadowMap::Record`。提供单采样反向 Z 的 D32 或 R32 浮点采样纹理、裁剪到场景空间矩阵、方向光和 [FPageGeometry](Public/VirtualShadowMap/Types.h)。生产方验证索引、材质与簇范围，保证包围盒覆盖顶点。空几何仍须清除失效页。
-- `MarkDepth` 从本图深度标记需求。保留仍被请求的物理页，按虚拟地址顺序将缺页与空槽配对。分配在 GPU 上按位图和前缀计数完成。只有缺页或失效页参加几何分类。按投影层将簇包围盒投到页表，压紧间接命令，在一个作用域里清脏页并绘制。输出的 `Shadows` 在同图光照时使用，主路径无反馈读回。
-- `Revision = 0` 每图重绘。非零版本一致且投影兼容时，复用上一张已接纳图中仍被请求的页，支持整页平移。局部变化可维持版本并传入前后两个包围盒。坐标相对场景原点。提交前保留所有未确认的失效区域。跨原点、几何、材质、贴图或投影策略变更时须同步更新数据和版本，避免旧内容继续生效。
-- `Counters` 的前八个 uint32 依次为已发出命令、请求页、命中页、安排重画页、池不足页、命令不完整页、所需命令和已发出三角形。命令数与三角形数使用 32 位计数。完整发布页数为请求数减去两种缺页。命令超预算时整页撤销并清除其缓存与绘制任务，已发命令中可能含作废任务。并行竞争命令预算时不保证哪一页完整。监控两种缺页以调整容量。
-- 实例由同一驱动线程串行使用，一次只允许一张未观察的图。声明失败须放弃图。执行后用该图的 `Observe` 交接结果。Pending 允许再次观察或直接开始下一次重建，只有 Accepted 能复用。资源和实现保活到在途图全部退出，然后调用 `Shutdown`。设备故障不能排空时改用 `OnDeviceFault`。
+1. 在主深度完成后、光照之前调用 `ILiveShadowMap::Record`。提供单采样反向 Z 的 D32 或 R32 浮点深度、`ClipToWorld`、相机位置、光传播方向和 [FPageGeometry](Public/VirtualShadowMap/Types.h)。相机、几何和裁剪逆矩阵共用同一相对坐标系。支持常规近裁面的透视和正交视图。生产方保证顶点、索引、材质、簇范围和包围盒有效。
+2. `VSM.MarkDepth` 根据深度纹理尺寸和投影估算屏幕像素的世界尺寸。每个接收点直接选级，按页边距和太阳光锥覆盖范围标记邻页。标记同时记录沿光向最远的接收深度，向外取整。`VSM.Coarsen` 和 `VSM.Pressure` 在 GPU 上决定当图预算，无需等待读回。
+3. 通过位图和前缀计数按虚拟地址分配，先用空闲槽，再按闲置时间分组淘汰。只有脏层参与簇分类。先用脏页位图筛选，再检查投影包围盒与页的分离轴，剔除整个簇都在接收面之后的情况。一个作用域内清理并间接绘制所有脏页。顶点阶段按四个页平面裁剪，片元阶段复核页归属。空几何同样清除失效页。
+4. 在同图消费 `FLiveResult::Shadows`。执行后将该图的 `FRDGExecution` 交给 `Observe`。只有已接纳的图可复用。若提交仍在进行，可再次观察。下次声明也会无等待地复查一次，仍未接纳时重建。每实例由同一驱动线程串行使用，最多一个尚未观察的声明。失败时放弃整张图。保持 RDG 服务借用及外部资源直至在途使用结束，排空后 `Shutdown`，设备故障无法排空时改用 `OnDeviceFault`。
 
-[实时路径验收](../../../Tests/Integration/GPUDrivenLiveShadowTests.h) 覆盖贴图裁剪、滚动复用、局部失效、稳定分配、池和命令容量耗尽、拒绝提交、弃图及多图在途。极大三角形跨越多个物理页时，片元边界裁剪仍可能产生额外光栅开销。
+### Clipmap 与预算
+
+默认单位为米，`FClipmapResolution` 使用 17 级。`NearRadius` 为 1.28，最细正交全幅是半径四倍，16,384² 虚拟纹素，约 0.3125 毫米每纹素。每级宽度翻倍。`MinDepthRange` 独立指定最小光向半深度，投影为深度对齐预留余量。按场景设置末级覆盖范围和投射器高度。
+
+- `QualityBias` 默认 −0.5。透视视图考虑视距、水平视野和实际渲染宽度，正交视图按可见宽度设置选层下限。偏移增加一级约令纹素宽度翻倍，受几何覆盖下限和总层数限制。
+- `Border` 默认为页宽的 5%。太阳软阴影同时按光锥扩展，最大横向偏移限制为主级一页。标记和采样共用 [选层公式](Public/VirtualShadowMap/Clipmap.h)。
+- `TargetLoad` 默认 85%，`MaxPressureLevels` 默认 2，设 0 禁用。按原始需求计算候选档的实际页数。超预算时当图选可容纳的最精细整档。更精细一档连续十张已接纳图的需求不超过目标的 90% 后恢复一级。
+- `Revision=0` 每图重画。非零版本相同且投影相容时支持整页滚动和跨图复用。最远接收深度扩张到缓存覆盖之外时自动重画。`RetainGraphs` 默认 8，未请求页不对当前图发布，有压力立即可驱逐。局部编辑同时提交旧、新包围盒，闲置页也要失效。几何、形变、遮罩、贴图或原点更换须更新版本或提供完整失效范围，提交前保留尚未确认的失效记录。静态和动态投射器共用图集，持续变形区域按页重画。
+- `Counters` 的 16 个 uint32 字段见 [FLiveResult](Public/VirtualShadowMap/VirtualShadowMap.h)。0～7 为命令、请求、命中、安排重画、池不足、命令不完整、所需命令和已发三角形，8～15 记录原始需求、实际降档、脏层、上次及目标档、闲置候选、驱逐与恢复计数。完整发布数为请求减两类缺页。超出最大降档仍可能缺页。命令不足时整页撤销，禁止复用不完整结果。命令及三角形计数为 32 位，命令竞争时不保证哪一页完整。
+
+### 采样和软阴影
+
+`Maho::VirtualShadowSampling` 无需链接默认图集实现。声明 `FSamplingInputs`、在图内用 `BindSampling` 绑定，并将 `SamplingSource()` 拼接到参数声明之后。使用 `VsmSunVisibility` 或 `VsmLocalVisibility` 得到可见比例。独立提供方须遵循 [页表与深度协议](Public/VirtualShadowMap/Types.h)，方向光各级须共用正交光照基底。压力档保存在实时表首级未使用的最后一个 mip 字中。跨页重查映射，目标页未驻留时查找可用的粗级并在相应投影下重新计算深度。所有级都缺失时该接收点按无遮挡处理。
+
+`FShadowFilter` 控制采样。实时方向光默认太阳全角 0.5357°，4 条射线、每条 4 步。`Rays=0` 或零光源角度选择硬阴影。`RayNear` 和 `RayLengthScale` 决定射线长度下限与视距比例。显式点光及聚光可指定 `LocalSourceRadius`。采样沿光源圆盘方向分散，按平方间隔靠近接触面，使用世界空间斜率偏置和可复现的像素采样序列。单层深度无法还原隐藏的多层遮挡，宽光源受最大追踪范围约束，低采样仍可能看见噪点。
+
+[实时路径验收](../../../Tests/Integration/GPUDrivenLiveShadowTests.h) 和 [采样验收](../../../Tests/Integration/GPUDrivenLightingTests.h) 覆盖接触硬化、跨页与跨级、变焦、遮罩、压力恢复、滚动、局部失效、闲置复用、拒绝提交、弃图和多图在途。技术背景见 [Epic 虚拟阴影贴图说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine?application_version=5.6)。
 
 ## 显式接收点与局部灯
 

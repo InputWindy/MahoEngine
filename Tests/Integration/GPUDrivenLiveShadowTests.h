@@ -4,7 +4,8 @@
 
 namespace LiveShadowTest
 {
-constexpr std::uint32_t Receiver = 1, Leaf = 2, Glass = 4, Distant = 8, Patch = 16, Solid = 32;
+constexpr std::uint32_t Receiver = 1, Leaf = 2, Glass = 4, Distant = 8, Patch = 16, Solid = 32,
+    Behind = 64, DeepReceiver = 128;
 
 // Only the green receiver is in the camera mask. At radius 16 each sun
 // page spans half a metre. The receiver crosses both page axes. A small
@@ -44,6 +45,8 @@ std::shared_ptr<const FScene> MakeScene()
     Add(Distant, Override, {5,5,.75f});
     Add(Patch, Override, {-.18f,.2f,.85f}, .25f);
     Add(Solid, Override, {0,0,.9f});
+    Add(Behind, Override, {0,0,-5.f});
+    Add(DeepReceiver, Right, {0,0,-10.f});
     const FMeshSource Source{Mesh,0,&Meta,{&Quad,1},{}};
     const auto Backend = CreateBackend();
     EXPECT(Backend);
@@ -81,6 +84,13 @@ struct FProbe final : IRenderFeature
         std::string Error;
         try
         {
+            auto Reduced = *Context.Caps;
+            Reduced.Raw.MaxVertexClipDistances = 3;
+            auto Unsupported = Context;
+            Unsupported.Caps = &Reduced;
+            EXPECT(!VirtualShadow::CreateLive(Unsupported,Configs[0],Error)
+                && Error.find("clip distances")!=std::string::npos);
+            Error.clear();
             for (unsigned I=0; I<Maps.size(); ++I)
             {
                 Maps[I] = VirtualShadow::CreateLive(Context,Configs[I],Error);
@@ -192,6 +202,7 @@ void TestLiveShadows(FRun& Run)
     constexpr auto Base = Test::Leaf | Test::Glass | Test::Distant;
     const auto Original = Casters(Base);
     const auto Edited = Casters(Base | Test::Patch);
+    const auto Behind = Casters(Test::Behind);
     const auto Opaque = Casters(Test::Solid);
     const auto Overflow = Casters(Base | Test::Solid);
     const auto Glass = Casters(Test::Glass);
@@ -225,26 +236,54 @@ void TestLiveShadows(FRun& Run)
         }
     } Guard{Run,Probe};
 
+    {
+        // A direct caller can supply a singular inverse without going
+        // through GPUDriven's camera inversion. Reject before recording.
+        auto& Rdg=*Renderer.GetRDG();
+        FRDGBuilder Graph(Rdg);
+        const FRenderFrameContext Ctx{Graph.View(),Rdg.Pipelines(),nullptr,&Renderer.GetResolvedCaps()};
+        VirtualShadow::FLiveRequest Bad{};
+        Bad.Depth=Ctx.Builder.CreateTransientTexture({32,32,1,ERHIFormat::R32_SFloat,
+            ERHITextureUsage::Sampled|ERHITextureUsage::ColorAttachment,"Test.InvalidDepthTransform"});
+        Bad.ClipToWorld=FVertexObjectData::Identity;
+        Bad.ClipToWorld[10]=0;
+        VirtualShadow::FLiveResult Result;
+        EXPECT(Bad.Depth.IsValid() && !Probe.Maps[0]->Record(Ctx,Bad,Result) && !Result.Counters.IsValid());
+        Graph.Abort();
+    }
+    {
+        auto& Rdg=*Renderer.GetRDG();
+        FRDGBuilder Graph(Rdg);
+        const FRenderFrameContext Ctx{Graph.View(),Rdg.Pipelines(),nullptr,&Renderer.GetResolvedCaps()};
+        VirtualShadow::FLiveRequest Tiny{};
+        Tiny.Depth=Ctx.Builder.CreateTransientTexture({32,32,1,ERHIFormat::R32_SFloat,
+            ERHITextureUsage::Sampled|ERHITextureUsage::ColorAttachment,"Test.RescaledProjection"});
+        Tiny.ClipToWorld=FVertexObjectData::Identity;
+        for (auto& Value:Tiny.ClipToWorld) Value*=1.e-10f;
+        VirtualShadow::FLiveResult Result;
+        EXPECT(Probe.Maps[0]->Record(Ctx,Tiny,Result) && Result.Counters.IsValid());
+        Graph.Abort();
+    }
     FLighting Light;
     Light.Camera = {0,0,1.5f};
     Light.SunRadiance.fill(.5f);
     FLiveShadows Shadows;
     Shadows.Provider = Probe.Maps[0].get();
     Shadows.Casters = Original.get();
-    Shadows.NearRadius = 16;
-    Shadows.DepthScale = 2;
-    Shadows.Levels = 1;
-    Shadows.Dilation = 0;
+    Shadows.Resolution.NearRadius = 16;
+    Shadows.Resolution.Levels = 1;
+    Shadows.Resolution.Border = 0;
+    Shadows.Filter.Rays = 0;
     Shadows.Revision = 1;
     Run.View = {};
     Run.View.Scene = Scene;
     Run.View.Sun = {0,0,1,1};
     Run.View.Lighting = &Light;
-    const auto Sample = [&](std::uint32_t Mask = Test::Receiver)
+    const auto Sample = [&](std::uint32_t Mask = Test::Receiver,float ProjectionScale=1.f)
     {
         Probe.Declared = false;
         const auto Before = Device.GetCounters();
-        const auto Submitted = Run.Enqueue(Mask,1,0);
+        const auto Submitted = Run.Enqueue(Mask,ProjectionScale,0);
         EXPECT(Renderer.WaitForSubmissions() && Submitted.GetStatus()==ERDGSubmitStatus::Accepted);
         EXPECT(Probe.Declared == bool(Run.View.LiveShadows));
         if (Probe.Declared)
@@ -291,6 +330,20 @@ void TestLiveShadows(FRun& Run)
     EXPECT(Hit.Counts[2]==4 && !Hit.Counts[0] && !Hit.Counts[3] && !Hit.Counts[6] && !Hit.Counts[7]);
     EXPECT(Hit.Published()==4 && Samples()==Lit);
     for (unsigned I=0; I<4; ++I) EXPECT((Hit.Pages[I]&0xfffffu)==(Cold.Pages[I]&0xfffffu));
+    // An idle page is not published. Revisit it without a redraw, but
+    // preserve invalidations even while its receiver is out of view.
+    const auto Idle = Sample(0);
+    EXPECT(!Idle.Published() && Idle.Counts[13]==4 && !Idle.Counts[14]);
+    EXPECT(Sample().Counts[2]==4 && Samples()==Lit);
+    const VirtualShadow::FBounds HiddenEdit{{-.28f,.09f,.8f},{-.08f,.31f,.9f}};
+    Shadows.Invalidate = {&HiddenEdit,1};
+    EXPECT(Sample(0).Counts[13]==3);
+    Shadows.Invalidate = {};
+    const auto Revisit=Sample();
+    EXPECT(Revisit.Counts[2]==3 && Revisit.Counts[3]==1 && Samples()==Lit);
+    for (unsigned I=0; I<9; ++I) Sample(0);
+    EXPECT(Sample().Counts[3]==4 && Samples()==Lit);
+
     // Scrolling by a complete page changes virtual addresses, not the
     // physical identities of the visible world tiles. The camera also
     // changes the BRDF, so only compare illumination after scrolling back.
@@ -314,6 +367,65 @@ void TestLiveShadows(FRun& Run)
     EXPECT(Removed.Counts[2]==3 && Removed.Counts[3]==1 && Removed.Counts[0]==1 && Samples()==Lit);
     Shadows.Invalidate = {};
     EXPECT(Sample().Counts[2]==4 && Samples()==Lit);
+
+    // A cold, over-budget receiver set must select a complete coarse
+    // map before rasterization. Holding this view must not oscillate as
+    // the coarser level becomes cheaper. Check the final image as well.
+    const auto Baseline=Shadows.Resolution;
+    Shadows.Resolution.NearRadius=4;
+    Shadows.Resolution.Levels=5;
+    Shadows.Resolution.QualityBias=-12;
+    Shadows.Resolution.TargetLoad=1;
+    const auto CutView=Sample();
+    EXPECT(CutView.Counts[8]>16 && CutView.Counts[9]==2 && CutView.Counts[1]==4);
+    EXPECT(CutView.Counts[10]==4 && !CutView.Counts[4] && !CutView.Counts[5] && Samples()==Lit);
+    for (unsigned I=0; I<24; ++I)
+    {
+        const auto Still=Sample();
+        EXPECT(Still.Counts[9]==2 && Still.Counts[2]==4 && !Still.Counts[3] && Samples()==Lit);
+    }
+    for (unsigned I=1; I<=20; ++I)
+    {
+        const auto Room=Sample(0);
+        EXPECT(Room.Counts[9]==2-I/10 && !Room.Counts[8] && !Room.Counts[4]);
+    }
+    Shadows.Resolution.MaxPressureLevels=0;
+    const auto Fixed=Sample();
+    EXPECT(!Fixed.Counts[9] && Fixed.Counts[4]==Fixed.Counts[8]-4 && Fixed.Counts[4]>0);
+    Shadows.Resolution=Baseline;
+    // A perspective matrix looking down -Z with a slightly rotated
+    // camera. The homogeneous row of its inverse can contain roundoff.
+    const auto Identity=Run.View.ViewProjection;
+    Run.View.ViewProjection={1,.012f,-.000001f,.01f, -.012f,1,.000002f,-.02f,
+        .01f,-.02f,.0001f,-1.f, -.015f,.03f,.11985f,1.5f};
+    Shadows.Resolution.Levels=17;
+    Shadows.Resolution.TargetLoad=1;
+    Shadows.Resolution.NearRadius=1.28f;
+    const auto Wide=Sample();
+    EXPECT(Wide.Counts[8] && !Wide.Counts[4] && !Wide.Counts[5] && Wide.Counts[10]>1);
+    const auto Zoom=Sample(Test::Receiver,2.f);
+    EXPECT(Zoom.Counts[8] && !Zoom.Counts[4] && !Zoom.Counts[5]);
+    EXPECT(Zoom.Counts[10]*2u==Wide.Counts[10]);
+    Run.View.ViewProjection=Identity;
+    Shadows.Resolution=Baseline;
+    EXPECT(Sample().Counts[1]==4 && Samples()==Lit);
+
+    // A caster behind every receiver is skipped. Looking through to a
+    // deeper receiver must expand that very same cached tile's coverage.
+    // The update also exercises the mask with an empty indirect list.
+    Run.View.ViewProjection[10]=1.f/16;
+    Run.View.ViewProjection[14]=.8f;
+    Shadows.Casters=Behind.get();
+    ++Shadows.Revision;
+    const auto FrontOnly=Sample();
+    EXPECT(FrontOnly.Counts[1]==4 && !FrontOnly.Counts[0] && Samples()==Bright);
+    const auto BehindView=Sample(Test::DeepReceiver);
+    EXPECT(BehindView.Counts[1]==4 && !BehindView.Counts[2] && BehindView.Counts[0]==4);
+    EXPECT((Samples()==std::array<unsigned,4>{}));
+    EXPECT(Sample(Test::DeepReceiver).Counts[2]==4);
+    EXPECT(Sample().Counts[2]==4 && Samples()==Bright);
+    Run.View.ViewProjection=Identity;
+    ++Shadows.Revision;
 
     // A missing physical page must remain unshadowed. Its three peers
     // must not alias the only available tile.
@@ -351,12 +463,21 @@ void TestLiveShadows(FRun& Run)
         EXPECT(Probe.Declared==Declared);
         Probe.Reject = Test::FProbe::EReject::None;
     };
-    Shadows.DepthBias = -1.f;
+    Shadows.Filter.DepthBias = -1.f;
     Reject(Test::FProbe::EReject::None,false);
-    Shadows.DepthBias = 1.f/65536.f;
-    Shadows.Dilation = 2;
+    Shadows.Filter.DepthBias = 1.f/65536.f;
+    Shadows.Resolution.Border = 2;
     Reject(Test::FProbe::EReject::None,false);
-    Shadows.Dilation = 0;
+    Shadows.Resolution.Border = 0;
+    Shadows.Resolution.TargetLoad = 0;
+    Reject(Test::FProbe::EReject::None,false);
+    Shadows.Resolution=Baseline;
+    Shadows.Resolution.MaxPressureLevels = 5;
+    Reject(Test::FProbe::EReject::None,false);
+    Shadows.Resolution=Baseline;
+    Shadows.Resolution.QualityBias = std::numeric_limits<float>::quiet_NaN();
+    Reject(Test::FProbe::EReject::None,false);
+    Shadows.Resolution=Baseline;
     ++Shadows.Revision;
     Reject(Test::FProbe::EReject::Abort,true);
     Reject(Test::FProbe::EReject::Admission,true);

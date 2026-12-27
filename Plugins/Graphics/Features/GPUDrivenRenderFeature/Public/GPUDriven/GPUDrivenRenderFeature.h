@@ -71,9 +71,8 @@ struct FLiveShadows
 {
     VirtualShadow::ILiveShadowMap* Provider = nullptr;
     const IShadowCasters* Casters = nullptr;
-    float NearRadius = 64, DepthScale = 8;
-    std::uint32_t Levels = 4, Dilation = 0;
-    float DepthBias = 1.f / 65536.f;
+    VirtualShadow::FClipmapResolution Resolution{};
+    VirtualShadow::FShadowFilter Filter{2.e-7f,4,4,1.f};
     std::uint64_t Revision = 0;
     std::span<const VirtualShadow::FBounds> Invalidate;
 };

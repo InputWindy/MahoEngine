@@ -17,6 +17,7 @@
 
 ## 着色器与能力选择
 
+- `FRHICapabilities::MaxVertexClipDistances` 是设备已启用的逐顶点用户裁剪距离数量上限，0 表示不可用。着色器的使用方在创建管线前核对所需数量。后端只查询并启用设备能力，裁剪平面的选择与坐标变换由绘制方定义。
 - [通用 Shader 参数](../../../Docs/ShaderParameters.md)由 C++ 字段生成着色器声明，图形和计算管线共用 `FShaderLayout`。常量写入作用于当前管线，偏移与长度按 4 字节对齐。模板参考值只由 `SetStencilReference` 动态指定。存储纹理用 `BindStorageTexture`，省略 mip 时绑定第 0 级。
 
 - 在初始化成功后读取 `FRHICapabilities::ShaderFormat`。当前默认实现接收 `SpirV`。`Dxil` 和 `MetalLibrary` 是可区分的编码值，当前后端不支持，传入会创建失败。API 版本和原生渲染、屏障路径仅用于诊断。

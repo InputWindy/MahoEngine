@@ -35,6 +35,10 @@ MAHO_END_SHADER_PARAMETERS()
 // Transform homogeneous page clip coordinates into the full atlas viewport.
 // Preserve clip Z and W for perspective lights and UV interpolation.
 constexpr auto Vertex = R"glsl(
+out gl_PerVertex {
+    vec4 gl_Position;
+    float gl_ClipDistance[4];
+};
 layout(location=0) flat out uvec2 Tile;
 #ifndef CLEAR_PAGES
 layout(location=1) out vec2 UV;
@@ -57,6 +61,7 @@ void main() {
     uint job = 17u*slot;
     if (PageJobs[job] == 0u) {
         gl_Position = vec4(2,2,2,1);
+        for (int k=0;k<4;++k) gl_ClipDistance[k]=-1.;
         return;
     }
 #ifdef CLEAR_PAGES
@@ -69,6 +74,12 @@ void main() {
     mat4 matrix = mat4(columnAt(job+1u),columnAt(job+5u),columnAt(job+9u),columnAt(job+13u));
     vec4 p = matrix * vec4(world,1);
 #endif
+    // Clip in page space, before the viewport transform. Large casters
+    // may otherwise shade most of the atlas once per overlapping tile.
+    gl_ClipDistance[0]=p.w+p.x;
+    gl_ClipDistance[1]=p.w-p.x;
+    gl_ClipDistance[2]=p.w+p.y;
+    gl_ClipDistance[3]=p.w-p.y;
     p.xy = (p.xy + p.w*(vec2(Tile)*2.0+1.0-float(dim))) / float(dim);
     gl_Position = p;
 }
@@ -82,8 +93,7 @@ layout(location=2) flat in uint Material;
 #endif
 layout(location=0) out uint DepthBits;
 void main() {
-    // Both the oversized clear triangle and the caster triangles can cross
-    // page boundaries. Discard before reading any material or writing depth.
+    // Keep a final tile ownership check for subpixel clip-plane rounding.
     if (any(notEqual(uvec2(gl_FragCoord.xy) >> 7u, Tile))) discard;
 #ifdef CLEAR_PAGES
     DepthBits = 0u;
@@ -149,7 +159,12 @@ FRHIPipelineHandle Resolve(IRDGPipelineCache& Cache, const FShaderProgram& Progr
 
 bool FPageRaster::Initialize(const FRenderContext& Ctx, std::string& Error)
 {
-    if (!Ctx.ShaderCompiler || !Ctx.Caps || Ctx.Caps->Raw.ShaderFormat != ERHIShaderFormat::SpirV
+    if (!Ctx.Caps || Ctx.Caps->Raw.MaxVertexClipDistances<4)
+    {
+        Error = "VSM live raster requires four enabled vertex clip distances";
+        return false;
+    }
+    if (!Ctx.ShaderCompiler || Ctx.Caps->Raw.ShaderFormat != ERHIShaderFormat::SpirV
         || Ctx.Caps->Raw.MaxPushConstantBytes < sizeof(std::uint32_t))
     {
         Error = "VSM page raster requires a shader compiler, SPIR-V and a page dimension constant";

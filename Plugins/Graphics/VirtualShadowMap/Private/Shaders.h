@@ -3,6 +3,7 @@
 #pragma once
 
 #include <VirtualShadowMap/VirtualShadowMap.h>
+#include <VirtualShadowMap/Clipmap.h>
 
 namespace Maho::VirtualShadow::Detail
 {
@@ -45,8 +46,9 @@ struct TMarkDepth
     MAHO_END_SHADER_PARAMETERS()
     static inline const std::string Source = std::string(R"glsl(#version 460
 #include <Maho/Parameters.glsl>
+)glsl") + ClipmapSource + R"glsl(
 float sceneDepth(ivec2 pixel) {
-)glsl") + (Bits ? "return uintBitsToFloat(texelFetch(Depth,pixel,0).x);" : "return texelFetch(Depth,pixel,0).x;")
+)glsl" + (Bits ? "return uintBitsToFloat(texelFetch(Depth,pixel,0).x);" : "return texelFetch(Depth,pixel,0).x;")
         + R"glsl(
 }
 vec4 readVector(uint i) {
@@ -72,7 +74,7 @@ void main() {
         bool sun = i < Params.SunLevels;
         bool mask = (ProjectionData[base+35u] & 1u) != 0u;
         if (sun) {
-            float level = log2(max(1.0,distanceToLight/light.w)) + bias;
+            float level = VsmClipmapLod(distanceToLight,light.w,parameters);
             if (uint(clamp(level,0.0,float(Params.SunLevels-1u))) != i) continue;
         } else if (distanceToLight > light.w) continue;
         mat4 proj = mat4(readVector(base),readVector(base+4u),readVector(base+8u),readVector(base+12u));

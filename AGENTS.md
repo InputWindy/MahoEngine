@@ -43,7 +43,7 @@
 
 ## Graphics 与 Gameplay 冻结范围
 
-**2026-12-27 Graphics 已重新冻结。** 实时 VSM、GPU Driven 绘制职责拆分、按视图交接资源、共用后处理、UI 合成、显示输出及其构建接线已纳入[冻结基线](Docs/GraphicsAcceptance.md)。本轮 Graphics 的局部解冻全部结束，其他模块的冻结范围保持不变。
+**2026-12-27 Graphics 已重新冻结。** `VirtualShadowMap` 和 `GPUDrivenRenderFeature` 已恢复冻结。VSM 负责阴影分辨率、页缓存和 SMRT 采样，GPU Driven 提供视图、几何与光照输入并消费可见度。RHI 的顶点裁剪距离查询与启用已一并纳入[冻结基线](Docs/GraphicsAcceptance.md)。本轮所有临时解冻均已结束，其他模块的冻结范围不变。
 
 **GPU Driven 既有基线。** [GPUDrivenRenderFeature](Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[VirtualShadowMap](Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](Plugins/Graphics/SurfaceCache/README.md)、Material 的量化顶点和纯位置工厂、RHI / RDG / ShaderCompiler 的 64 位存储缓冲和立方体采样，以及 SceneFeature 的 SpatialAccel 只读导出均已冻结。组件后端消费 Gameplay 只读快照，取数协议由 Material 管理，图与 Pass 由 RDG 编排。
 

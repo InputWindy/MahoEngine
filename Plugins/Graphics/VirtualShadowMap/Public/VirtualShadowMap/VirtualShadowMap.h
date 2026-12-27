@@ -25,7 +25,6 @@ struct FDirectional
     float NearRadius = 4, DepthScale = 8, LodBias = 0;
 };
 
-enum class ELocal { Point, Spot };
 struct FLocal
 {
     FShaderFloat3 Position{};
@@ -148,12 +147,33 @@ struct FLiveConfig
 {
     std::uint32_t PoolPagesXY = 32;
     std::uint32_t MaxCommands = 1u << 20;
+    // Idle pages are evictable immediately. Zero drops them on the next graph.
+    std::uint32_t RetainGraphs = 8;
+};
+
+// World units (defaults in metres). Resolution follows the current depth
+// extent and projection. Every level doubles the previous level's width.
+// Keep the last level wide enough for all receivers, and the light-space
+// depth interval long enough for elevated or off-screen casters.
+struct FClipmapResolution
+{
+    std::uint32_t Levels = 17;
+    float NearRadius = 1.28f;    // finest full width = 4 * radius
+    float MinDepthRange = 256;   // minimum half-depth, independent of XY
+    float QualityBias = -.5f;    // one step up doubles world texel size
+    float Border = .05f;         // fraction of page width, [0,.5]
+    float TargetLoad = .85f;     // target share of physical pages, (0,1]
+    std::uint32_t MaxPressureLevels = 2;   // [0,4], zero disables dynamic resolution
 };
 
 struct FLiveRequest
 {
-    FDirectional Sun{};
-    FDepthInput Depth{}; // live receiver depth is single-sample D32 or R32 float
+    FShaderFloat3 Camera{};
+    FShaderFloat3 Direction{0,0,-1}; // light travel
+    FClipmapResolution Resolution{};
+    FShadowFilter Filter{2.e-7f,4,4,1.f};
+    FRDGTextureHandle Depth{}; // single-sample reverse D32 or R32 float
+    FShaderMatrix4 ClipToWorld{};
     FPageGeometry Geometry{};
     // A nonzero key identifies all caster geometry, masks and textures.
     // Change it on replacement or invalidate both old and new world bounds.
@@ -166,7 +186,10 @@ struct FLiveResult
     FVirtualShadows Shadows{};
     // 16 GPU uint32 words, also TransferSrc. 0 issued draws, 1 requested,
     // 2 hits, 3 raster pages, 4 pool misses, 5 incomplete pages discarded,
-    // 6 requested draws, 7 submitted triangles, remaining words internal.
+    // 6 requested draws, 7 submitted triangles, 8 full-resolution requests,
+    // 9 applied coarsening levels, 10 dirty levels (mask), 11 previous and
+    // 12 target coarsening, 13 idle candidates, 14 evictions from those
+    // candidates, 15 consecutive graphs with room to restore resolution.
     // Work totals are modulo 2^32. Missing pages are never published.
     FRDGBufferHandle Counters{};
 };
@@ -177,6 +200,8 @@ public:
     virtual ~ILiveShadowMap() = default;
     // Borrow inputs during declaration. Abandon the graph on false.
     [[nodiscard]] virtual bool Record(const FRenderFrameContext&, const FLiveRequest&, FLiveResult&) = 0;
+    // A pending result can be observed again. The next live declaration
+    // rechecks it once without waiting and rebuilds unless accepted.
     [[nodiscard]] virtual bool Observe(const FRDGExecution&) noexcept = 0;
     virtual void Shutdown() noexcept = 0;
     virtual void OnDeviceFault() noexcept = 0;

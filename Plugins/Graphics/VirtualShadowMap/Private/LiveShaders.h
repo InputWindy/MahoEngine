@@ -21,6 +21,8 @@ struct FKeepPages
         MAHO_SHADER_VALUE(std::uint32_t, KeepLayout)
         MAHO_SHADER_VALUE(std::uint32_t, Reuse)
         MAHO_SHADER_VALUE(std::uint32_t, Edits)
+        MAHO_SHADER_VALUE(std::uint32_t, Retain)
+        MAHO_SHADER_VALUE(std::uint32_t, Pages)
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source = R"glsl(#version 460
 #include <Maho/Parameters.glsl>
@@ -33,13 +35,27 @@ bool keep(uint slot) {
     ivec2 xy=ivec2(page%128u,page/128u)+ivec2(Scroll[3u*level+1u],Scroll[3u*level+2u]);
     if(any(lessThan(xy,ivec2(0))) || any(greaterThanEqual(xy,ivec2(128)))) return false;
     uint address=level*21845u+uint(xy.y)*128u+uint(xy.x);
-    if (Feedback[address*5u]==0u) return false;
-    bool refresh=Params.Reuse==0u;
+    uint slots=Params.Side*Params.Side;
+    uint offset=Counters[9]*Params.Pages;
+    uint farthest=Feedback[offset+level*16384u+uint(xy.y)*128u+uint(xy.x)];
+    bool used=farthest!=0u;
+    bool refresh=Params.Reuse==0u || farthest>Cache[slots*2u+2u+slot];
     for(uint j=0u;j<Params.Edits&&!refresh;++j){
         uint b=4u*(level*Params.Edits+j);
         if(uint(xy.x)>=Invalid[b] && uint(xy.y)>=Invalid[b+1u] &&
            uint(xy.x)<=Invalid[b+2u] && uint(xy.y)<=Invalid[b+3u]) refresh=true;
     }
+    if(!used){
+        // Never cache an invalidated page, even if it was outside the
+        // receiver set at the moment the geometry changed.
+        uint age=Cache[slots+slot];
+        if(refresh||age>=Params.Retain)return false;
+        Cache[slot]=address+1u;
+        Cache[slots+slot]=age+1u;
+        atomicAdd(Counters[13],1u);
+        return true;
+    }
+    Cache[slots+slot]=0u;
     Cache[slot]=address+1u;
     // Repaint invalidated pages in the original slot. Repacking identical
     // geometry at another atlas origin changes subpixel rounding on edges.
@@ -68,25 +84,37 @@ struct FPageMasks
         MAHO_READ_BUFFER(Feedback)
         MAHO_READ_BUFFER(Table)
         MAHO_READ_BUFFER(Cache)
+        MAHO_READ_BUFFER(Counters)
         MAHO_WRITE_BUFFER(Masks)
         MAHO_SHADER_VALUE(std::uint32_t, Pages)
         MAHO_SHADER_VALUE(std::uint32_t, Slots)
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source = R"glsl(#version 460
 #include <Maho/Parameters.glsl>
-shared uint bits[4];
+// Six 64-bit masks per block: requests, free slots, then idle slots
+// by age (>4, 3-4, 2, 1). Empty slots and older entries go first.
+shared uint bits[12];
 void main(){
     uint lane=gl_LocalInvocationIndex, i=gl_GlobalInvocationID.x;
-    if(lane<4u)bits[lane]=0u;
+    if(lane<12u)bits[lane]=0u;
     barrier();
     uint word=lane>>5u, bit=1u<<(lane&31u);
     if(i<Params.Pages){
         uint addr=(i/16384u)*21845u+(i%16384u);
-        if(Feedback[addr*5u]!=0u && Table[addr]==0u)atomicOr(bits[word],bit);
+        if(Feedback[i+(Counters[9]*Params.Pages)]!=0u && Table[addr]==0u)atomicOr(bits[word],bit);
     }
-    if(i<Params.Slots && Cache[i]==0u)atomicOr(bits[word+2u],bit);
+    if(i<Params.Slots){
+        if(Cache[i]==0u)atomicOr(bits[word+2u],bit);
+        else {
+            uint age=Cache[Params.Slots+i];
+            if(age!=0u){
+                uint offset=age>4u ? 4u : age>2u ? 6u : age==2u ? 8u : 10u;
+                atomicOr(bits[word+offset],bit);
+            }
+        }
+    }
     barrier();
-    if(lane<4u)Masks[gl_WorkGroupID.x*4u+lane]=bits[lane];
+    if(lane<12u)Masks[gl_WorkGroupID.x*12u+lane]=bits[lane];
 }
 )glsl";
 };
@@ -106,7 +134,7 @@ struct FPageRanks
 #include <Maho/Parameters.glsl>
 shared uint totals[64];
 uint pop(uint block,uint list) {
-    uint b=block*4u+list*2u;
+    uint b=block*12u+list*2u;
     return uint(bitCount(Masks[b])+bitCount(Masks[b+1u]));
 }
 void main(){
@@ -119,10 +147,10 @@ void main(){
     uint rank=0u;
     for(uint i=0u;i<lane;++i)rank+=totals[i];
     for(uint i=begin;i<end;++i){
-        Ranks[2u*i+list]=rank;
+        Ranks[6u*i+list]=rank;
         rank+=pop(i,list);
     }
-    if(lane==63u)Ranks[2u*n+list]=rank;
+    if(lane==63u)Ranks[6u*n+list]=rank;
 }
 )glsl";
 };
@@ -140,34 +168,44 @@ struct FAssignPages
         MAHO_READ_WRITE_BUFFER(Table)
         MAHO_READ_WRITE_BUFFER(Counters)
         MAHO_READ_WRITE_BUFFER(Jobs)
+        MAHO_READ_WRITE_BUFFER(Dirty)
         MAHO_SHADER_VALUE(std::uint32_t, Side)
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source = R"glsl(#version 460
 #include <Maho/Parameters.glsl>
 uint allocateSlot(uint i) {
     uint block=i>>6u, word=(i>>5u)&1u;
-    uint rank=Ranks[2u*block];
-    if(word!=0u)rank+=uint(bitCount(Masks[4u*block]));
-    rank+=uint(bitCount(Masks[4u*block+word]&((1u<<(i&31u))-1u)));
+    uint rank=Ranks[6u*block];
+    if(word!=0u)rank+=uint(bitCount(Masks[12u*block]));
+    rank+=uint(bitCount(Masks[12u*block+word]&((1u<<(i&31u))-1u)));
     uint lo=0u, hi=(Params.Side*Params.Side+63u)/64u;
-    if(rank>=Ranks[2u*hi+1u])return 0xffffffffu;
+    uint list=1u;
+    while(list<6u){
+        uint count=Ranks[6u*hi+list];
+        if(rank<count)break;
+        rank-=count;
+        ++list;
+    }
+    if(list==6u)return 0xffffffffu;
+    if(list>1u)atomicAdd(Counters[14],1u);
     while(lo+1u<hi){
         uint mid=(lo+hi)>>1u;
-        if(Ranks[2u*mid+1u]<=rank)lo=mid;else hi=mid;
+        if(Ranks[6u*mid+list]<=rank)lo=mid;else hi=mid;
     }
-    rank-=Ranks[2u*lo+1u];
-    uint bits=Masks[lo*4u+2u], first=uint(bitCount(bits)), slot=lo*64u;
-    if(rank>=first){rank-=first;slot+=32u;bits=Masks[lo*4u+3u];}
+    rank-=Ranks[6u*lo+list];
+    uint start=lo*12u+list*2u;
+    uint bits=Masks[start], first=uint(bitCount(bits)), slot=lo*64u;
+    if(rank>=first){rank-=first;slot+=32u;bits=Masks[start+1u];}
     for(uint j=0u;j<rank;++j)bits&=bits-1u;
     return slot+uint(findLSB(bits));
 }
 void main(){
     uint i=gl_GlobalInvocationID.x, level=i/16384u, page=i%16384u;
     uint addr=level*21845u+page;
-    // Retain only keeps pages requested by this view. Masks contains
+    // Retain only publishes pages requested by this view. Masks contains
     // the remaining requests, so allocation need not rescan the depth marks.
     uint prior=Table[addr];
-    if(prior==0u && (Masks[4u*(i>>6u)+((i>>5u)&1u)]&(1u<<(i&31u)))==0u)return;
+    if(prior==0u && (Masks[12u*(i>>6u)+((i>>5u)&1u)]&(1u<<(i&31u)))==0u)return;
     atomicAdd(Counters[1],1u);
     if((prior&0x04000000u)!=0u)return;
     uint slot=(prior&1023u)+((prior>>10u)&1023u)*Params.Side;
@@ -178,7 +216,10 @@ void main(){
     uint j=slot*17u;
     uint px=page%128u,py=page/128u;
     Cache[slot]=addr+1u;
+    Cache[Params.Side*Params.Side+slot]=0u;
+    Cache[Params.Side*Params.Side*2u+2u+slot]=257u; // empty geometry covers all receivers
     Table[addr]=0xc8000000u | (slot%Params.Side) | ((slot/Params.Side)<<10u);
+    atomicOr(Dirty[Params.Side*Params.Side+(i>>5u)],1u<<(i&31u));
     Jobs[j]=addr+1u;
     for(uint c=0u;c<16u;c+=4u){
         uint b=level*44u+c;
@@ -207,10 +248,11 @@ struct FBinCasters
         MAHO_WRITE_BUFFER(Draws)
         MAHO_READ_WRITE_BUFFER(Counters)
         MAHO_READ_WRITE_BUFFER(Rejected)
+        MAHO_READ_BUFFER(Feedback)
         MAHO_SHADER_VALUE(std::uint32_t, Side)
         MAHO_SHADER_VALUE(std::uint32_t, Capacity)
-        MAHO_SHADER_VALUE(std::uint32_t, Levels)
         MAHO_SHADER_VALUE(std::uint32_t, ClusterCount)
+        MAHO_SHADER_VALUE(std::uint32_t, Pages)
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source = R"glsl(#version 460
 #include <Maho/Parameters.glsl>
@@ -234,21 +276,45 @@ void main(){
         vec3 lo=uintBitsToFloat(uvec3(Clusters[c],Clusters[c+1u],Clusters[c+2u]));
         vec3 hi=uintBitsToFloat(uvec3(Clusters[c+4u],Clusters[c+5u],Clusters[c+6u]));
         vec3 center=lo*.5+hi*.5, ext=hi*.5-lo*.5;
-        for(uint level=0u;level<Params.Levels;++level) {
-            if((Counters[10]&(1u<<level))==0u)continue;
+        uint activeLevels=Counters[10];
+        while(activeLevels!=0u){
+            uint level=uint(findLSB(activeLevels));
+            activeLevels&=activeLevels-1u;
             uint p=level*44u;
             mat4 m=mat4(columnAt(p),columnAt(p+4u),columnAt(p+8u),columnAt(p+12u));
             vec3 uvz=(m*vec4(center,1)).xyz;
             mat3 mag=mat3(abs(m[0].xyz),abs(m[1].xyz),abs(m[2].xyz));
-            vec3 span=mag*ext+2.e-6*(vec3(1)+abs(m[3].xyz)+mag*(abs(center)+ext));
+            vec3 eps=2.e-6*(vec3(1)+abs(m[3].xyz)+mag*(abs(center)+ext));
+            vec3 span=mag*ext+eps;
             if(any(lessThan(uvz+span,vec3(0)))||any(greaterThan(uvz-span,vec3(1))))continue;
             uvec2 a=uvec2(clamp((uvz.xy-span.xy)*128.,vec2(0),vec2(127)));
             uvec2 b=uvec2(clamp((uvz.xy+span.xy)*128.,vec2(0),vec2(127)));
-            for(uint y=a.y;y<=b.y;++y)for(uint x=a.x;x<=b.x;++x) {
-                uint entry=Table[level*21845u+y*128u+x];
-                if((entry&0xc4000000u)!=0xc0000000u)continue;
-                uint slot=(entry&1023u)+((entry>>10u)&1023u)*Params.Side;
-                emitDraw(slot,c);
+            // Also test the normals of all three projected box edges.
+            // Together with the XY bounds these are the separating axes
+            // of the projected 3D box and the square page.
+            vec3 u=vec3(m[0].x,m[1].x,m[2].x);
+            vec3 v=vec3(m[0].y,m[1].y,m[2].y);
+            vec3 d=abs(u.yzx*v.zxy-u.zxy*v.yzx);
+            vec3 radius=d.yzx*ext.zxy+d.zxy*ext.yzx
+                +(eps.x+1./256.)*abs(v)+(eps.y+1./256.)*abs(u);
+            uint base=Counters[9]*Params.Pages+level*16384u;
+            // Intersect a row with the dirty-page mask before loading the
+            // table. Wide bounds otherwise visit thousands of empty pages.
+            for(uint y=a.y;y<=b.y;++y)for(uint w=a.x>>5u;w<=(b.x>>5u);++w) {
+                uint bits=Rejected[Params.Side*Params.Side+level*512u+y*4u+w];
+                if(w==(a.x>>5u))bits&=0xffffffffu<<(a.x&31u);
+                if(w==(b.x>>5u))bits&=0xffffffffu>>(31u-(b.x&31u));
+                while(bits!=0u){
+                    uint x=w*32u+uint(findLSB(bits));
+                    bits&=bits-1u;
+                    float farthest=1.-float(Feedback[base+y*128u+x]-1u)/256.;
+                    if(uvz.z+span.z<farthest)continue;
+                    vec2 delta=(vec2(x,y)+.5)/128.-uvz.xy;
+                    if(any(greaterThan(abs(delta.x*v-delta.y*u),radius)))continue;
+                    uint entry=Table[level*21845u+y*128u+x];
+                    uint slot=(entry&1023u)+((entry>>10u)&1023u)*Params.Side;
+                    emitDraw(slot,c);
+                }
             }
         }
     }
@@ -263,17 +329,25 @@ struct FRevokePages
     static constexpr FShaderGroupSize GroupSize{64,1,1};
     MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
         MAHO_READ_BUFFER(Rejected)
+        MAHO_READ_BUFFER(Feedback)
         MAHO_READ_WRITE_BUFFER(Cache)
         MAHO_READ_WRITE_BUFFER(Table)
         MAHO_READ_WRITE_BUFFER(Counters)
         MAHO_READ_WRITE_BUFFER(Jobs)
         MAHO_SHADER_VALUE(std::uint32_t, Slots)
+        MAHO_SHADER_VALUE(std::uint32_t, Pages)
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source = R"glsl(#version 460
 #include <Maho/Parameters.glsl>
 void main(){
     uint slot=gl_GlobalInvocationID.x;
-    if(slot>=Params.Slots||Rejected[slot]==0u)return;
+    if(slot>=Params.Slots||Jobs[17u*slot]==0u)return;
+    if(Rejected[slot]==0u){
+        uint a=Cache[slot]-1u;
+        uint i=Counters[9]*Params.Pages+(a/21845u)*16384u+a%21845u;
+        Cache[Params.Slots*2u+2u+slot]=Feedback[i];
+        return;
+    }
     Jobs[17u*slot]=0u;
     Table[Cache[slot]-1u]=0u;
     Cache[slot]=0u;

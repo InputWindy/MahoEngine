@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "LiveShaders.h"
+#include "LiveResolution.h"
 #include "PageRaster.h"
 #include "Projection.h"
 #include "Shaders.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <numbers>
 
 namespace Maho::VirtualShadow
 {
@@ -16,6 +18,60 @@ using namespace Detail;
 using U = ERHIBufferUsage;
 using T = ERHITextureUsage;
 using FRect = std::array<unsigned,4>;
+
+// The inverse projection maps a unit NDC offset to a world vector on
+// the near plane. Divide by its perpendicular distance to the camera to
+// recover tan(FovX/2), even for an off-centre frustum or projection jitter.
+bool SetupClipmap(const FLiveRequest& R, unsigned Width, FDirectional& Light, float& MinLod)
+{
+    const auto& Settings=R.Resolution;
+    const auto& M=R.ClipToWorld;
+    if (!Finite(M) || !Finite(R.Camera) || !Positive(Settings.NearRadius)
+        || !Positive(Settings.MinDepthRange) || !(std::abs(Settings.QualityBias)<=16)
+        || !(Settings.Border>=0 && Settings.Border<=.5f)
+        || Settings.MaxPressureLevels>4
+        || !(Settings.TargetLoad>0 && Settings.TargetLoad<=1)
+        || !R.Filter.IsValid()) return false;
+    // Perspective and parallel projections, without an oblique near plane.
+    // Matrix inversion leaves small residuals in the homogeneous row.
+    const double W=double(M[11])+M[15];
+    if (!(W>0) || std::max(std::abs(M[3]),std::abs(M[7]))>16*std::numeric_limits<float>::epsilon()*W)
+        return false;
+    const FAxis X{M[0],M[1],M[2]}, Y{M[4],M[5],M[6]};
+    auto Normal=Cross(X,Y);
+    const double Length=std::hypot(Normal[0],Normal[1],Normal[2]);
+    if (!(Length>0)) return false;
+    for (auto& Value:Normal) Value/=Length;
+    // Check that varying clip depth actually moves the receiver off
+    // the near plane, including for callers outside the scene feature.
+    // The homogeneous derivative has a constant numerator.
+    double Separation=0, Magnitude=0;
+    for (unsigned K=0;K<3;++K)
+    {
+        const double A=double(M[8+K])*M[15], B=double(M[12+K])*M[11];
+        Separation+=Normal[K]*(A-B);
+        Magnitude+=std::abs(Normal[K])*(std::abs(A)+std::abs(B));
+    }
+    if (std::abs(Separation)<=16*std::numeric_limits<double>::epsilon()*Magnitude) return false;
+    double Pixel=2.*std::hypot(X[0],X[1],X[2])/(Width*W);
+    const bool Perspective=M[11]!=0;
+    if (Perspective)
+    {
+        double Depth=0;
+        for (unsigned K=0;K<3;++K)
+            Depth+=Normal[K]*((double(M[K+8])+M[K+12])/W-R.Camera[K]);
+        if (!(std::abs(Depth)>1.e-12)) return false;
+        Pixel/=std::abs(Depth);
+    }
+    const auto Bias=std::log2(Pixel*Resolution/4.)+Settings.QualityBias;
+    if (!std::isfinite(Bias)) return false;
+    // The first transition occurs at one radius. At any larger distance
+    // the chosen projection covers the receiver plus the grid snap.
+    Light={R.Camera,R.Direction,Settings.Levels,Settings.NearRadius,8.f,
+        Perspective ? static_cast<float>(1.+std::max(0.,Bias)) : 1.f};
+    MinLod=Perspective?0.f:static_cast<float>(std::max(0.,Bias-std::log2(double(Settings.NearRadius))));
+    return true;
+}
 
 struct FHistory
 {
@@ -81,7 +137,9 @@ class FLiveProvider final : public ILiveShadowMap
     FRHIBufferHandle Cache{};
     FRHITextureHandle Atlas{};
     TCompiledShader<FReset> Reset;
-    TCompiledShader<TMarkDepth<false>> Mark;
+    TCompiledShader<FMarkLive> Mark;
+    TCompiledShader<FPressure> Pressure;
+    TCompiledShader<FCoarsen> Coarsen;
     TCompiledShader<FKeepPages> Keep;
     TCompiledShader<FPageMasks> Masks;
     TCompiledShader<FPageRanks> Ranks;
@@ -92,6 +150,7 @@ class FLiveProvider final : public ILiveShadowMap
     FHistory Last;
     std::weak_ptr<const FHistory> Declaration;
     std::uint64_t Pending = 0;
+    FRDGExecution InFlight;
     bool Accepted = false;
 
 public:
@@ -113,16 +172,17 @@ public:
             return false;
         }
         auto& Compiler=*Ctx.ShaderCompiler;
-        if (!(Reset=Compiler.Compile<FReset>(Error)) || !(Mark=Compiler.Compile<TMarkDepth<false>>(Error))
+        if (!Raster.Initialize(Ctx,Error)) return false;
+        if (!(Reset=Compiler.Compile<FReset>(Error)) || !(Mark=Compiler.Compile<FMarkLive>(Error))
+            || !(Pressure=Compiler.Compile<FPressure>(Error)) || !(Coarsen=Compiler.Compile<FCoarsen>(Error))
             || !(Keep=Compiler.Compile<FKeepPages>(Error)) || !(Masks=Compiler.Compile<FPageMasks>(Error))
             || !(Ranks=Compiler.Compile<FPageRanks>(Error)) || !(Assign=Compiler.Compile<FAssignPages>(Error))
-            || !(Bin=Compiler.Compile<FBinCasters>(Error)) || !(Revoke=Compiler.Compile<FRevokePages>(Error))
-            || !Raster.Initialize(Ctx,Error)) return false;
+            || !(Bin=Compiler.Compile<FBinCasters>(Error)) || !(Revoke=Compiler.Compile<FRevokePages>(Error))) return false;
         Config=Options;
         Device=Ctx.RHI;
         const auto Pixels=PageSize*Side;
         AtlasDesc={Pixels,Pixels,1,ERHIFormat::R32_UInt,T::ColorAttachment|T::Sampled|T::TransferSrc,"VSM.LivePool"};
-        CacheDesc={4ull*Side*Side,U::Storage,ERHIMemoryUsage::GpuOnly,"VSM.SlotAddresses"};
+        CacheDesc={4ull*(3u*Side*Side+2u),U::Storage,ERHIMemoryUsage::GpuOnly,"VSM.SlotAddresses"};
         Atlas=Device->CreateTexture(AtlasDesc);
         Cache=Device->CreateBuffer(CacheDesc);
         if (Atlas.IsValid() && Cache.IsValid()) return true;
@@ -135,13 +195,15 @@ public:
         Out={};
         auto& G=Ctx.Builder;
         if (!Device || !Ctx.Caps || !G || !Declaration.expired() || G.GetGraphId()==Pending
-            || !R.Sun.Levels || R.Sun.Levels>17 || R.Depth.Dilation>1 || !Finite(R.Depth.ClipToWorld)) return false;
-        const unsigned Levels=R.Sun.Levels, Entries=Levels*TableStride, N=R.Geometry.ClusterCount;
+            || !R.Resolution.Levels || R.Resolution.Levels>17) return false;
+        const auto& Settings=R.Resolution;
+        const unsigned Levels=Settings.Levels, Entries=Levels*TableStride, N=R.Geometry.ClusterCount;
         const auto& Caps=Ctx.Caps->Raw;
         const auto Limit=Caps.MaxStorageBufferRange;
-        const auto Depth=G.GetTextureDesc(R.Depth.Depth);
+        const auto Depth=G.GetTextureDesc(R.Depth);
         const unsigned Side=Config.PoolPagesXY, Slots=Side*Side, Capacity=Config.MaxCommands;
-        if (!Depth || Depth->SampleCount!=ERHISampleCount::Count1 || !HasFlag(Depth->Usage,T::Sampled)
+        if (!Depth || Depth->Dimension!=ERHITextureDimension::Texture2D || Depth->Depth!=1
+            || Depth->ArrayLayers!=1 || Depth->SampleCount!=ERHISampleCount::Count1 || !HasFlag(Depth->Usage,T::Sampled)
             || (Depth->Format!=ERHIFormat::D32_SFloat && Depth->Format!=ERHIFormat::R32_SFloat)
             || !Depth->Width || !Depth->Height || (Depth->Width+7ull)/8>Caps.MaxComputeWorkGroupCount[0]
             || (Depth->Height+7ull)/8>Caps.MaxComputeWorkGroupCount[1]
@@ -150,8 +212,14 @@ public:
             || (N && (N*48ull>Limit || G.GetBufferSize(R.Geometry.Clusters)<N*48ull
                        || N>UINT32_MAX/Slots))) return false;
 
+        FDirectional Sun{};
+        float MinLod=0;
+        if (!SetupClipmap(R,Depth->Width,Sun,MinLod)) return false;
         auto H=std::make_shared<FHistory>();
         H->Revision=R.Revision;
+        // Observe can be called immediately after dispatch. Recheck a
+        // pending submission once without imposing a host or device wait.
+        if (InFlight && InFlight.GetStatus()==ERDGSubmitStatus::Accepted) Accepted=true;
         const bool KeepLayout=Accepted && Last.Projections.size()==Levels;
         const bool Reuse=KeepLayout && R.Revision && Last.Revision==R.Revision;
         std::vector<std::array<unsigned,3>> Scroll(Levels);
@@ -164,11 +232,17 @@ public:
         for (unsigned I=0;I<Levels;++I)
         {
             auto& P=H->Projections.emplace_back();
-            if (!Directional(R.Sun,I,P)) return false;
+            const double Radius=std::ldexp(double(Sun.NearRadius),int(I));
+            // Snapping the Z centre consumes at most one eighth of the
+            // half-range. Keep the advertised minimum on both sides.
+            Sun.DepthScale=static_cast<float>(std::max(8.,(8./7.)*Settings.MinDepthRange/Radius));
+            if (!Directional(Sun,I,P)) return false;
+            P.Meta[3]|=16u; // directional pressure metadata at TableStride-1
+            P.Params[3]=MinLod;
             auto& M=P.WorldToShadowUv;
             // Avoid invalidating every page for sub-texel motion along the
             // light direction. Leave at least twice the receiver radius.
-            if (R.Sun.DepthScale>=4.f) M[14]=static_cast<float>(std::round(double(M[14])*8.)*.125);
+            M[14]=static_cast<float>(std::round(double(M[14])*8.)*.125);
             if (KeepLayout) Scroll[I]=ScrollDelta(Last.Projections[I].WorldToShadowUv,M);
             for (const auto& Box:R.Invalidate) Invalid.push_back(ProjectEdit(Box,M));
         }
@@ -185,15 +259,19 @@ public:
         {
             return G.CreateTransientBuffer({Bytes,U::Storage|Extra,ERHIMemoryUsage::GpuOnly,Name});
         };
-        const auto Marks=Temp(Entries*20ull,"VSM.Feedback");
+        const unsigned Pages=Levels*16384u, PageBlocks=Pages/64u, SlotBlocks=(Slots+63u)/64u;
+        const auto MaxShift=std::min(Settings.MaxPressureLevels,Levels-1u);
+        const auto Budget=std::max(1u,static_cast<unsigned>(Slots*Settings.TargetLoad));
+        const auto MarkWords=Pages*(1u+MaxShift)+MaxShift;
+        const auto Marks=Temp(MarkWords*4ull,"VSM.Feedback");
         const auto Table=Temp(Entries*4ull,"VSM.LiveTable",U::TransferSrc);
         const auto Counts=Temp(64,"VSM.Stats",U::Indirect|U::TransferSrc);
-        const unsigned Pages=Levels*16384u, PageBlocks=Pages/64u, SlotBlocks=(Slots+63u)/64u;
         const unsigned Blocks=std::max(PageBlocks,SlotBlocks);
-        const auto Bits=Temp(Blocks*16ull,"VSM.Masks");
-        const auto Starts=Temp((Blocks+1)*8ull,"VSM.Ranks");
+        const auto Bits=Temp(Blocks*48ull,"VSM.Masks");
+        const auto Starts=Temp((Blocks+1)*24ull,"VSM.Ranks");
         const auto Jobs=Temp(Slots*68ull,"VSM.Jobs");
-        const auto Rejected=Temp(Slots*4ull,"VSM.Incomplete");
+        const unsigned DirtyWords=Slots+Pages/32u;
+        const auto Rejected=Temp(DirtyWords*4ull,"VSM.IncompleteAndDirtyRows");
         if (!State.IsValid() || !Pool.IsValid()) return false;
         auto& Pipes=Ctx.Pipelines;
         const auto MaxThreads=std::min(Caps.MaxComputeWorkGroupCount[0],65535u)*64u;
@@ -202,19 +280,26 @@ public:
             return G.AddPass("VSM.Reset",Pipes.GetOrCreateComputePipeline(Reset),
                 FReset::FParameters{Buffer,Words},Dispatch2D({std::min(Words,MaxThreads),1}));
         };
-        if (!Zero(Rejected,Slots) || !Zero(Marks,Entries*5u) || !Zero(Table,Entries) || !Zero(Counts,16) || (!Accepted && !Zero(State,Slots))
+        const float Cone=R.Filter.Rays ? std::tan(R.Filter.SourceAngle*(std::numbers::pi_v<float>/360.f)) : 0.f;
+        if (!Zero(Rejected,DirtyWords) || !Zero(Marks,MarkWords) || !Zero(Table,Entries) || !Zero(Counts,16)
+            || (!Accepted && !Zero(State,3u*Slots+2u))
             || !G.AddPass("VSM.MarkDepth",Pipes.GetOrCreateComputePipeline(Mark),
-                TMarkDepth<false>::FParameters{{R.Depth.Depth},Projections,Marks,R.Depth.ClipToWorld,
-                    Levels,Levels,R.Depth.Dilation,.001f},Dispatch2D({Depth->Width,Depth->Height}))
+                FMarkLive::FParameters{R.Depth,Projections,Marks,Counts,R.ClipToWorld,
+                    Levels,Settings.Border,Cone,R.Filter.RayNear,R.Filter.RayLengthScale},Dispatch2D({Depth->Width,Depth->Height}))
+            || (MaxShift && !G.AddPass("VSM.Coarsen",Pipes.GetOrCreateComputePipeline(Coarsen),
+                FCoarsen::FParameters{Projections,Marks,Counts,State,Levels,Slots,Budget,MaxShift},
+                Dispatch2D({Pages,1})))
+            || !G.AddPass("VSM.Pressure",Pipes.GetOrCreateComputePipeline(Pressure),
+                FPressure::FParameters{State,Counts,Marks,Table,Slots,Pages,Budget,MaxShift},Dispatch2D({1,1}))
             || !G.AddPass("VSM.Retain",Pipes.GetOrCreateComputePipeline(Keep),
                 FKeepPages::FParameters{Marks,Delta,Edits,State,Table,Counts,Jobs,
-                    Side,unsigned(KeepLayout),unsigned(Reuse),static_cast<unsigned>(R.Invalidate.size())},Dispatch2D({Slots,1}))
+                    Side,unsigned(KeepLayout),unsigned(Reuse),static_cast<unsigned>(R.Invalidate.size()),Config.RetainGraphs,Pages},Dispatch2D({Slots,1}))
             || !G.AddPass("VSM.Masks",Pipes.GetOrCreateComputePipeline(Masks),
-                FPageMasks::FParameters{Marks,Table,State,Bits,Pages,Slots},Dispatch2D({Blocks*64u,1}))
+                FPageMasks::FParameters{Marks,Table,State,Counts,Bits,Pages,Slots},Dispatch2D({Blocks*64u,1}))
             || !G.AddPass("VSM.Ranks",Pipes.GetOrCreateComputePipeline(Ranks),
-                FPageRanks::FParameters{Bits,Starts,PageBlocks,SlotBlocks},Dispatch2D({128,1}))
+                FPageRanks::FParameters{Bits,Starts,PageBlocks,SlotBlocks},Dispatch2D({384,1}))
             || !G.AddPass("VSM.Allocate",Pipes.GetOrCreateComputePipeline(Assign),
-                FAssignPages::FParameters{Projections,Bits,Starts,State,Table,Counts,Jobs,Side},
+                FAssignPages::FParameters{Projections,Bits,Starts,State,Table,Counts,Jobs,Rejected,Side},
                 Dispatch2D({Pages,1}))) return false;
         FRDGBufferHandle Commands{},Draws{};
         if (N)
@@ -223,9 +308,9 @@ public:
             Draws=Temp(Capacity*8ull,"VSM.PageDraws");
             if (!G.AddPass("VSM.BinCasters",Pipes.GetOrCreateComputePipeline(Bin),
                 FBinCasters::FParameters{Projections,R.Geometry.Clusters,Table,Commands,Draws,Counts,
-                    Rejected,Side,Capacity,Levels,N},Dispatch2D({std::min(N,MaxThreads),1}))
+                    Rejected,Marks,Side,Capacity,N,Pages},Dispatch2D({std::min(N,MaxThreads),1}))
                 || !G.AddPass("VSM.Revoke",Pipes.GetOrCreateComputePipeline(Revoke),
-                    FRevokePages::FParameters{Rejected,State,Table,Counts,Jobs,Slots},Dispatch2D({Slots,1}))) return false;
+                    FRevokePages::FParameters{Rejected,Marks,State,Table,Counts,Jobs,Slots,Pages},Dispatch2D({Slots,1}))) return false;
         }
         if (!Raster.Record(Ctx,R.Geometry,Pool,Accepted,Side,Jobs,Draws,Commands,Counts,Capacity)) return false;
 
@@ -233,9 +318,11 @@ public:
         Out.Shadows.GraphPageTable=Table;
         Out.Shadows.PhysicalPool={{},AtlasDesc,Pool};
         Out.Shadows.SunLevels=Levels;
-        Out.Shadows.NearRadius=R.Sun.NearRadius;
+        Out.Shadows.NearRadius=Settings.NearRadius;
+        Out.Shadows.Filter=R.Filter;
         Out.Counters=Counts;
         Last=*H;
+        InFlight={};
         Pending=G.GetGraphId();
         Declaration=H;
         Accepted=false;
@@ -249,7 +336,8 @@ public:
         if (Status==ERDGSubmitStatus::Invalid) return false;
         Declaration.reset();
         Accepted=Status==ERDGSubmitStatus::Accepted;
-        if (Status!=ERDGSubmitStatus::Pending) Pending=0;
+        if (Status==ERDGSubmitStatus::Pending) InFlight=Execution;
+        else { Pending=0; InFlight={}; }
         return Accepted;
     }
 
@@ -267,6 +355,7 @@ public:
         Device=nullptr;
         Declaration.reset();
         Pending=0;
+        InFlight={};
         Accepted=false;
     }
 };

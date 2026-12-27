@@ -5,6 +5,7 @@
 #include <RDG/PassParameters.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <span>
 
@@ -43,13 +44,41 @@ struct FShadowProjection
     FShaderMatrix4 WorldToShadowUv{};
     FShaderMatrix4 ShadowViewToClip{};
     std::array<std::uint32_t, 4> Meta{}; // page table base, mip, level texels, flags
-    FShaderFloat4 Params{};              // LOD bias, global bias, clipmap level, ray length
+    FShaderFloat4 Params{};              // LOD bias, global bias, clipmap level, orthographic minimum LOD
     FShaderFloat4 LightParams{};         // xyz origin, w radius
 };
 
-// Projection I has Meta[0] = I * TableStride. Both CPU and graph
-// tables contain exactly TableStride words per projection, eight
-// consecutive square levels of 128, 64, ... 1 page per side.
+enum class ELocal { Point, Spot };
+
+// Distances are in the same units as the shadow projections. Directional
+// visibility follows the apparent angular diameter of the sun in degrees.
+struct FShadowFilter
+{
+    float DepthBias = .0005f; // minimum bias in reverse-Z units
+    std::uint32_t Rays = 0;   // 0 = hard shadow, [1,16] = SMRT
+    std::uint32_t Steps = 4;  // samples per ray, in addition to the shared receiver
+    float RayNear = .1f;      // minimum trace length
+    float SlopeClamp = 2;     // maximum receiver slope in light space
+    float SourceAngle = .5357f; // [0,90], 0 = punctual
+    float RayLengthScale = 1; // max(RayNear, view distance * scale), cone radius capped at one page
+    float LocalSourceRadius = 0; // point/spot emitter radius, 0 = punctual
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return DepthBias >= 0 && DepthBias < 1 && Rays <= 16 && Steps >= 1 && Steps <= 32
+            && RayNear > 0 && std::isfinite(RayNear) && SlopeClamp > 0 && std::isfinite(SlopeClamp)
+            && SourceAngle >= 0 && SourceAngle <= 90 && RayLengthScale >= 0 && std::isfinite(RayLengthScale)
+            && LocalSourceRadius >= 0 && std::isfinite(LocalSourceRadius);
+    }
+};
+
+// Projection I has Meta[0] = I * TableStride. Both CPU and graph tables
+// contain exactly TableStride words per projection, eight consecutive
+// square levels of 128, 64, ... 1 page per side. For a live directional
+// clipmap all sun projections set Meta[3] bit 4 (0x10). Only mip 0 is
+// sampled in these levels. Word TableStride-1 of the FIRST projection
+// instead contains the graph's uint pressure shift [0,4] in whole levels.
+// Other tables use no pressure word and retain their usual mip layout.
 struct FVirtualShadows
 {
     std::span<const FShadowProjection> Projections;
@@ -58,12 +87,8 @@ struct FVirtualShadows
     FImage PhysicalPool{}; // R32_UInt, floatBitsToUint(reverse Z), 128 x 128 texels per page
     std::uint32_t SunLevels = 0;  // first N projections form the directional clipmap
     float NearRadius = 1;
-    float DepthBias = .0005f;
-    std::uint32_t Rays = 0;       // zero selects single-tap, [1,16] selects SMRT
-    std::uint32_t Steps = 4;
-    float RayNear = .1f;
-    float SlopeClamp = 2;
-    float PixelScale = .001f;
+    float PixelScale = .001f; // local-light mip selection, same as the producer
+    FShadowFilter Filter{};
 };
 
 static_assert(sizeof(FShadowProjection) == 176);

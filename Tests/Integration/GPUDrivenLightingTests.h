@@ -15,8 +15,14 @@ struct FLightingProbe final : IRenderFeature
     std::int32_t GetOrder() const noexcept override { return 602; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
-        std::array<std::uint32_t,128*128> Depth{};
-        Depth.fill(0x3f400000u); // Reverse depth 0.75
+        // Fine blocker, coarse blocker, unused page, clear sky. The fine
+        // blocker and sky are deliberately not physical neighbours in X.
+        std::vector<std::uint32_t> Depth(256*256);
+        for (unsigned Y=0; Y<128; ++Y)
+        {
+            std::fill_n(Depth.data()+Y*256,128,0x3f400000u);     // 0.75
+            std::fill_n(Depth.data()+Y*256+128,128,0x3ec00000u); // 0.375
+        }
         std::array<float,16*16> Atlas{};
         // Top left is blocked, top right lit, bottom left straddles a
         // vertical blocker, bottom right blocked. No adjacent tile bleed.
@@ -24,7 +30,7 @@ struct FLightingProbe final : IRenderFeature
         for (unsigned X=0; X<16; ++X)
             Atlas[Y*16+X]=(Y<8 ? X>=8 : X>=4 && X<8) ? .75f : .25f;
         Cascade.Desc={16,16,1,ERHIFormat::R32_SFloat,ERHITextureUsage::TransferDst|ERHITextureUsage::Sampled,"Test.Cascade"};
-        Pool.Desc = {128,128,1,ERHIFormat::R32_UInt, ERHITextureUsage::TransferDst | ERHITextureUsage::Sampled, "Test.PhysicalShadow"};
+        Pool.Desc = {256,256,1,ERHIFormat::R32_UInt, ERHITextureUsage::TransferDst | ERHITextureUsage::Sampled, "Test.PhysicalShadow"};
         try
         {
             Readback = Ctx.RHI->CreateBuffer(Desc);
@@ -69,6 +75,152 @@ struct FLightingProbe final : IRenderFeature
         }, ERDGPassFlags::NeverCull)) Ctx.RequestAbort();
     }
 };
+
+// The green quad is a horizontal receiver at Z = 0.5 m. A half plane
+// above it ends exactly between two screen pixels and on a virtual page
+// boundary. Normalise each pixel by its own unshadowed BRDF.
+void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& Pool, const auto& Measure)
+{
+    Light.Shadows=nullptr;
+    Measure();
+    const auto Unshadowed=Run.Pixels;
+    constexpr unsigned Edge=Side/2+12, Rows=24;
+    constexpr float EdgeWorld=2.f*Edge/Side-1.f;
+    constexpr unsigned Stride=VirtualShadow::TableStride;
+    constexpr unsigned Valid=0xc8000000u;
+    std::array<FShadowProjection,2> P{};
+    std::vector<std::uint32_t> Table(2*Stride);
+    FVirtualShadows Shadow{P,Table,{},Pool,2};
+    Shadow.NearRadius=8;
+    Shadow.Filter.RayNear=1.8f;
+    Shadow.Filter.Steps=16;
+    Light.Shadows=&Shadow;
+    // The coarse projection shifts the virtual edge and halves the depth
+    // scale. A raw coarse depth of .375 would leak light if compared to the
+    // fine receiver depth of .5625 at 1.5 m. Only the blocked side has
+    // coarse coverage. The clear side always needs its own fine page.
+    for (unsigned I=0; I<2; ++I)
+    {
+        const unsigned Boundary=I ? 40u : 64u;
+        auto& M=P[I].WorldToShadowUv;
+        M=FVertexObjectData::Identity;
+        M[0]=M[5]=I ? 1.f/64 : 1.f/32;
+        M[10]=I ? 1.f/16 : 1.f/8;
+        M[12]=float(Boundary)/128-EdgeWorld*M[0];
+        M[13]=.5f;
+        auto& V=P[I].ShadowViewToClip;
+        V=FVertexObjectData::Identity;
+        V[0]=V[5]=2*M[0];
+        V[10]=M[10];
+        V[14]=.5f;
+        P[I].Meta={I*Stride,0,16384,2};
+        P[I].LightParams={EdgeWorld,0,1.5f,8};
+        P[I].Params[2]=float(I);
+        for (unsigned Y=62; Y<66; ++Y)
+        for (unsigned X=Boundary-2; X<Boundary+2; ++X)
+        {
+            if (X<Boundary) Table[I*Stride+Y*128+X]=Valid | I;
+            else if (!I) Table[I*Stride+Y*128+X]=Valid | 1025u; // physical (1,1)
+        }
+    }
+
+    const auto Transition=[&](float Gap,float Angle,unsigned Rays)
+    {
+        Shadow.Filter.SourceAngle=Angle;
+        Shadow.Filter.Rays=Rays;
+        P[0].WorldToShadowUv[14]=.75f-(Gap+.5f)*P[0].WorldToShadowUv[10];
+        P[1].WorldToShadowUv[14]=.375f-(Gap+.5f)*P[1].WorldToShadowUv[10];
+        Measure();
+        // Sum fractional coverage in pixel units, averaging over rows.
+        // This checks both sides of the edge without assuming a ray sequence.
+        float DarkSide=0,LitSide=0;
+        for (unsigned Y=Side/2-Rows/2; Y<Side/2+Rows/2; ++Y)
+        for (unsigned X=Edge-10; X<Edge+10; ++X)
+        {
+            const unsigned Index=(Y*Side+X)*4+1;
+            const int Full=std::to_integer<int>(Unshadowed[Index]);
+            const int GreenValue=std::to_integer<int>(Run.Pixels[Index]);
+            EXPECT(Full>10 && Full<254 && GreenValue<=Full);
+            if (!Rays || Angle==0 || X==Edge-10 || X==Edge+9)
+                EXPECT(GreenValue==(X<Edge ? 0 : Full));
+            const float Fraction=float(std::min(GreenValue,Full-GreenValue))/float(Full);
+            (X<Edge ? DarkSide : LitSide)+=Fraction/Rows;
+        }
+        if (Rays && Angle==10 && Gap==1.5f) EXPECT(DarkSide>.5f && LitSide>.5f);
+        return DarkSide+LitSide;
+    };
+    EXPECT(Transition(1.5f,10,0)==0);
+    EXPECT(Transition(1.5f,0,16)==0);
+    // For a disk source the integral of fractional coverage is roughly
+    // 4/(3*pi) times the penumbra radius in pixels, here 1.19 and 3.56.
+    const float Contact=Transition(.03125f,10,16);
+    const float Close=Transition(.5f,10,16);
+    const float Far=Transition(1.5f,10,16);
+    const float Narrow=Transition(1.5f,3.333f,16);
+    std::printf("GPUDriven SMRT fractional px contact=%.3f close=%.3f far=%.3f narrow=%.3f\n",
+                Contact,Close,Far,Narrow);
+    EXPECT(Contact<.4f && Close>.45f && Close<2.f);
+    EXPECT(Far>2.f && Far<5.f && Far>Close*1.7f);
+    EXPECT(Narrow>.45f && std::abs(Narrow-Close)<.7f);
+
+    // Remove only the blocked fine pages. Rays traverse two clipmaps and
+    // must test the same physical plane with a different UV and reverse Z.
+    for (unsigned Y=62; Y<66; ++Y)
+        Table[Y*128+62]=Table[Y*128+63]=0;
+    EXPECT(Transition(1.5f,10,0)==0);
+    const float Mixed=Transition(1.5f,10,16);
+    EXPECT(std::abs(Mixed-Far)<.75f);
+    Light.Shadows=nullptr;
+
+    // A different receiver requesting L0 can put a valid page into L1
+    // under pressure. Our pixel requests L1 and must skip that page for L2.
+    // At z = 4.2 the blocker is outside L1 (ends at 3.5) but maps to .75
+    // in L2. Both transforms use the live producer's page and depth snaps.
+    const auto SavedCamera=Light.Camera;
+    Light.Camera={.18f,0,.8f};
+    const int Lit=Measure();
+    EXPECT(Lit>10);
+    constexpr float Radius=.175f;
+    std::array<FShadowProjection,3> Levels{};
+    std::vector<std::uint32_t> Pages(3*Stride);
+    for (unsigned I=0; I<3; ++I)
+    {
+        auto& Level=Levels[I];
+        const float Width=4*Radius*float(1u<<I);
+        auto& M=Level.WorldToShadowUv;
+        M[1]=M[4]=1/Width; // light travels along -Z, axes are +Y and +X
+        M[10]=.25f/Width;
+        M[12]=.5f;
+        M[13]=.5f-std::round(Light.Camera[0]*128/Width)/128;
+        M[14]=std::round((.5f-Light.Camera[2]*M[10])*8)/8;
+        M[15]=1;
+        auto& V=Level.ShadowViewToClip;
+        V[0]=V[5]=2/Width;
+        V[10]=-M[10];
+        V[14]=.5f;
+        V[15]=1;
+        Level.Meta={I*Stride,0,16384,2u|16u};
+        Level.Params={1,0,float(I),0};
+        Level.LightParams={Light.Camera[0],0,Light.Camera[2],Radius};
+    }
+    // The selected pixel at (0.1796875, 0.0078125, 0.5) lies in
+    // virtual page (64,64) on both L1 and L2 with room for the solar cone.
+    constexpr unsigned Address=64*128+64;
+    Pages[Stride+Address]=Valid|1025u;
+    Pages[2*Stride+Address]=Valid;
+    FVirtualShadows Pressured{Levels,Pages,{},Pool,3,Radius};
+    Light.Shadows=&Pressured;
+    for (unsigned Rays : {0u,4u})
+    {
+        Pressured.Filter.Rays=Rays;
+        Pages[Stride-1]=0;
+        EXPECT(Measure()==Lit);
+        Pages[Stride-1]=1;
+        EXPECT(Measure()==0);
+    }
+    Light.Shadows=nullptr;
+    Light.Camera=SavedCamera;
+}
 
 void CheckLighting(FRun& Run)
 {
@@ -254,7 +406,21 @@ void CheckLighting(FRun& Run)
     Matrices[3][12]=2;
     EXPECT(Measure()==Sun); // no projected coverage
     Light.Cascades=nullptr;
+    CheckSunPenumbra(Run,Light,Probe.Pool,Measure);
     Light.Shadows=&Shadow;
+    Shadow.Filter.SourceAngle=std::numeric_limits<float>::quiet_NaN();
+    RejectLighting();
+    Shadow.Filter.SourceAngle=-.5f;
+    RejectLighting();
+    Shadow.Filter.SourceAngle=91.f;
+    RejectLighting();
+    Shadow.Filter={};
+    Shadow.Filter.RayLengthScale=-1;
+    RejectLighting();
+    Shadow.Filter={};
+    Shadow.Filter.LocalSourceRadius=std::numeric_limits<float>::infinity();
+    RejectLighting();
+    Shadow.Filter={};
     Shadow.PageTable=std::span(Table).first(16384);
     RejectLighting(); // truncated mip chain
     std::array Twin{Projection,Projection};
@@ -265,15 +431,20 @@ void CheckLighting(FRun& Run)
     Shadow.SunLevels=2;
     RejectLighting();
     Twin[1].Meta[0]=VirtualShadow::TableStride;
+    Twin[1].WorldToShadowUv[10]=0; // singular depth transform
+    RejectLighting();
+    Twin[1].WorldToShadowUv[10]=-1; // reversed light basis across levels
+    RejectLighting();
+    Twin[1].WorldToShadowUv=Projection.WorldToShadowUv;
     EXPECT(Measure()==0);
     Shadow.PageTable=Table;
     Shadow.Projections={&Projection,1};
     Shadow.SunLevels=1;
     EXPECT(Measure()==0);
-    Shadow.Rays = 3;
-    Shadow.RayNear = .01f;
+    Shadow.Filter.Rays = 3;
+    Shadow.Filter.RayNear = .01f;
     EXPECT(Measure()==0); // The full cone remains behind the 0.75 blocker.
-    Shadow.Rays = 0;
+    Shadow.Filter.Rays = 0;
     std::ranges::fill(Table,0u);
     EXPECT(Measure()==Sun);
     std::ranges::fill(Table,0xc8000000u);

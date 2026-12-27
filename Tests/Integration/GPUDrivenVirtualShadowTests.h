@@ -40,8 +40,9 @@ struct FShadowProbe final : IRenderFeature
             || (!Result.LocalProjection.empty() && Result.LocalProjection[0] != Result.Shadows.SunLevels+1))
             return Ctx.RequestAbort();
         Shadows = Result.Shadows;
-        Shadows.Rays = Rays;
-        Shadows.RayNear = .01f;
+        Shadows.Filter.Rays = Rays;
+        Shadows.Filter.RayNear = .01f;
+        Shadows.Filter.LocalSourceRadius = .01f;
         Light.Shadows = &Shadows;
         View->Lighting = &Light;
     }
@@ -272,9 +273,17 @@ void TestVirtualShadows(FRun& Run)
     Run.View.Sun[3]=0;
     EXPECT(Measure()==0 && Probe.ProjectionCount==6);
     EXPECT(Probe.First.Address/VirtualShadow::TableStride==5 && Probe.First.Mip==4);
+    // Keep the source disk away from the page boundary at the light axis.
+    // This fixture deliberately requests just the receiver's single page.
+    Local.Position={.14f,-.04f,1.5f};
+    Light.Position=Local.Position;
+    Probe.Rays=4;
+    EXPECT(Measure()==0); // area emitter behind the same blocker
     Local.Type = VirtualShadow::ELocal::Spot;
     Light.Type = ELocalLight::Spot;
     EXPECT(Measure()==0 && Probe.ProjectionCount==1 && Probe.First.Mip>0);
+    Probe.Rays=0;
+    EXPECT(Measure()==0);
     Request.ReceiverMasks=false;
     EXPECT(Measure()==0 && Probe.First.Mip==0);
     Request.Casters={};

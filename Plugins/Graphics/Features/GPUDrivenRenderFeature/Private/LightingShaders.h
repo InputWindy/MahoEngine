@@ -4,6 +4,7 @@
 
 #include "LightingLibrary.h"
 #include <RDG/IRDG.h>
+#include <VirtualShadowMap/Sampling.h>
 #include <string>
 #include <type_traits>
 
@@ -261,12 +262,6 @@ MAHO_BEGIN_SHADER_PARAMETERS(FCascadeInputs)
     MAHO_UNIFORM_BUFFER(CascadeData, 18)
     MAHO_SAMPLED_TEXTURE_2D(CascadeDepth, NearestClamp)
 MAHO_END_SHADER_PARAMETERS()
-MAHO_BEGIN_SHADER_PARAMETERS(FShadowInputs)
-    MAHO_UNIFORM_BUFFER(ShadowData, 455)
-    MAHO_READ_BUFFER(VsmPageTable)
-    MAHO_SAMPLED_UINT_TEXTURE_2D(PhysicalDepth, NearestClamp)
-MAHO_END_SHADER_PARAMETERS()
-
 // Optional data disappears from the shader metadata as well as the source.
 // An unlit background or a sun-only graph needs no substitute textures.
 template<bool HasLocal, bool HasCards, bool HasShadows, bool HasSky, bool HasCascades>
@@ -276,7 +271,7 @@ struct TResolve
     using FGi = std::conditional_t<HasCards, FCardInputs, FUnused>;
     using FSky = std::conditional_t<HasSky, FSkyInputs, FUnused>;
     using FCsm = std::conditional_t<HasCascades, FCascadeInputs, FUnused>;
-    using FVsm = std::conditional_t<HasShadows, FShadowInputs, FUnused>;
+    using FVsm = std::conditional_t<HasShadows, VirtualShadow::FSamplingInputs, FUnused>;
     MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
         MAHO_INCLUDE_SHADER_PARAMETERS(FSurfaceParameters, SurfaceInputs)
         MAHO_INCLUDE_SHADER_PARAMETERS(FLights, Lights)
@@ -299,7 +294,7 @@ void main() {
         + (HasCards ? std::string("#define INDIRECT_CARDS\n") + Cards : "")
         + (HasSky ? "#define ENVIRONMENT_CUBE\n" : "")
         + (HasCascades ? std::string("#define CASCADE_SHADOW\n") + Cascades : "")
-        + (HasShadows ? std::string("#define VIRTUAL_SHADOW\n") + VirtualShadows : "")
+        + (HasShadows ? std::string("#define VIRTUAL_SHADOW\n") + VirtualShadow::SamplingSource() : "")
         + R"glsl(
 layout(location=0) out vec4 Color;
 float ambientLift() {
@@ -311,7 +306,7 @@ float ambientLift() {
 }
 float sunShadow(SurfacePoint s) {
 #ifdef VIRTUAL_SHADOW
-    return GDVsmShadowFactor(s.world,s.n);
+    return VsmSunVisibility(s.world,s.n,gl_FragCoord.xy);
 #elif defined(CASCADE_SHADOW)
     return cascadeVisibility(s.world,s.n)*(1.0-.5*ambientLift());
 #else
@@ -324,7 +319,7 @@ vec3 directLocal(SurfacePoint s,uint i) {
     vec3 c=KDMegaLightContribution(light,s.world,s.n,s.v,s.base,s.rough,s.metal);
 #ifdef VIRTUAL_SHADOW
     if (light.Meta.w!=0u && dot(c,c)>0.0)
-        c*=GDVsmLocalLightShadow(light.Meta.w,s.world,s.n,light.WorldPositionInvRadius.xyz);
+        c*=VsmLocalVisibility(light.Meta.w,s.world,gl_FragCoord.xy);
 #endif
     return c;
 }

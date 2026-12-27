@@ -273,6 +273,8 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 		&& Properties.limits.maxSamplerAnisotropy > 1.0f;
 	Support.MaxSamplerAnisotropy         = (std::max)(1.0f, Properties.limits.maxSamplerAnisotropy);
 	Support.bExtendedStorageImageFormats = CoreFeatures.shaderStorageImageExtendedFormats == VK_TRUE;
+	Support.MaxVertexClipDistances = CoreFeatures.shaderClipDistance
+		? (std::min)(Properties.limits.maxClipDistances, Properties.limits.maxCombinedClipAndCullDistances) : 0u;
 	Support.bMultiDrawIndirect           = CoreFeatures.multiDrawIndirect == VK_TRUE;
 	Support.bDrawIndirectFirstInstance   = CoreFeatures.drawIndirectFirstInstance == VK_TRUE;
 	Support.bTextureCompressionBC        = CoreFeatures.textureCompressionBC == VK_TRUE;
@@ -995,6 +997,7 @@ bool FVulkanContext::CreateLogicalDevice(const FVulkanCapabilityMask& Mask)
 	CoreFeatures.depthClamp               = HardwareSupport.bDepthClamp ? VK_TRUE : VK_FALSE;
 	CoreFeatures.fillModeNonSolid         = HardwareSupport.bFillModeNonSolid ? VK_TRUE : VK_FALSE;
 	CoreFeatures.independentBlend         = HardwareSupport.bIndependentBlend ? VK_TRUE : VK_FALSE;
+	CoreFeatures.shaderClipDistance       = HardwareSupport.MaxVertexClipDistances ? VK_TRUE : VK_FALSE;
 	CoreFeatures.multiDrawIndirect         = HardwareSupport.bMultiDrawIndirect ? VK_TRUE : VK_FALSE;
 	CoreFeatures.drawIndirectFirstInstance = HardwareSupport.bDrawIndirectFirstInstance ? VK_TRUE : VK_FALSE;
 
@@ -1163,6 +1166,7 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 	Caps.bMeshShaders                   = false;
 	Caps.bExtendedStorageImageFormats   = HardwareSupport.bExtendedStorageImageFormats;
 	Caps.bDrawIndirectFirstInstance     = HardwareSupport.bDrawIndirectFirstInstance;
+	Caps.MaxVertexClipDistances         = HardwareSupport.MaxVertexClipDistances;
 	Caps.bMultiDrawIndirect             = HardwareSupport.bMultiDrawIndirect;
 	Caps.bDrawIndirectCount             = !Mask.bDisableDrawIndirectCount && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bDrawIndirectCount;
 	Caps.bShaderBufferInt64Atomics      = ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bShaderBufferInt64Atomics;
