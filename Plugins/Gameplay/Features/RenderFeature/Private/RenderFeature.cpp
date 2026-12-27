@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Maho Engine contributors.
-#include <RenderFeature/RenderFeature.h>
+#include "MeshMaterialBindings.h"
 #include <RenderScene/IRenderScene.h>
 #include <SceneComponent/SceneComponents.h>
 
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <unordered_map>
 #include <utility>
@@ -56,18 +57,18 @@ template <ESpaceDimType Dim, class... Ts>
 struct TRenderBindings<Dim, std::variant<Ts...>>
 {
     using FWorld = TWorldTransformComponent<Dim>;
-    static_assert(sizeof...(Ts) <= 8);
+    using FKindMask = std::bitset<sizeof...(Ts)>;
 
     struct FBinding
     {
-        std::uint8_t ActiveKinds = 0;
+        FKindMask ActiveKinds{};
         bool bQueued = false;
     };
     struct FCandidate
     {
         FEntity Entity;
         FBinding* Binding;
-        std::uint8_t NextKinds = 0;
+        FKindMask NextKinds{};
     };
     struct FColumns
     {
@@ -84,6 +85,8 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
     IECSRegistry* Registry = nullptr;
     TServiceLease<IRenderSceneService> Service;
     IRenderScene* Scene = nullptr;
+    FMeshMaterialBindings* Materials = nullptr;
+    std::unique_ptr<FMeshMaterialBindings> LocalMaterials;
     std::uint64_t Version = 0;
     std::uint64_t Visibility = 0;
     std::uint64_t Cursor = 0;
@@ -109,7 +112,20 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
             || !Registry->RegisterComponent<FRenderSortComponent>()
             || !(Registry->RegisterComponent<TRenderComponent<Ts>>() && ...)) { return false; }
         Scene = Service->CreateScene(Dim);
-        return Scene != nullptr;
+        if (!Scene) { return false; }
+        if (auto* Host = Context.Submodules)
+        {
+            if (!Host->IsRegistered<FMeshMaterialBindings>()
+                && !Host->RegisterLazyType<FMeshMaterialBindings>()) { return false; }
+            Materials = Host->Require<FMeshMaterialBindings>();
+        }
+        else
+        {
+            // A directly driven feature has no host beyond this attachment.
+            LocalMaterials = std::make_unique<FMeshMaterialBindings>();
+            Materials = LocalMaterials.get();
+        }
+        return Materials != nullptr;
     }
 
     // Node addresses survive a rehash. No node is erased until Apply has finished.
@@ -123,15 +139,48 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
         return Pending.back();
     }
 
+    template <CMeshComponent T>
+    void ReconcileMaterials(const IECSRegistry& Reg, bool Rescan)
+    {
+        Materials->Prune<T>(Reg, Events, Rescan);
+        // The normal extraction query excludes sleeping partitions and rows
+        // without a transform. A mesh change there still retires old overrides.
+        if (Rescan || !Materials->HasOverrides<T>()) { return; }
+        const void* Required[] = {TypeToken<T>()};
+        FChangeFilterDesc Filter{Required[0], Version, true};
+        FEntityQueryDesc Query{};
+        Query.WithAll = Required;
+        Query.bIncludeInactive = true;
+        Query.ChangedFilters = {&Filter, 1};
+        Reg.QueryChunksConstRaw(Query, Chunks);
+        for (const auto& Chunk : Chunks)
+        {
+            const auto Rows = Chunk.GetEntities();
+            if (Rows.empty() || (Chunk.bActive && Reg.HasComponent<FWorld>(Rows.front()))) { continue; }
+            for (const auto Entity : Rows)
+            {
+                (void)Materials->ReconcileInstance(Entity, Reg.GetComponentConst<T>(Entity));
+            }
+        }
+    }
+
     bool CollectChanges(const IECSRegistry& Reg)
     {
         bool Overflow = false;
-        if (!Bindings.empty() && Cursor != Reg.GetLifecycleEventSequence())
+        if ((!Bindings.empty() || !Materials->Empty()) && Cursor != Reg.GetLifecycleEventSequence())
         {
             auto ReadCursor = Cursor;
             Reg.ReadLifecycleEvents(ReadCursor, Events, nullptr, &Overflow);
         }
 
+        if (!Materials->Empty())
+        {
+            const auto Reconcile = [&]<class C>()
+            {
+                if constexpr (CMeshComponent<C>) { ReconcileMaterials<C>(Reg, !Version || Overflow); }
+            };
+            (Reconcile.template operator()<TRenderComponent<Ts>>(), ...);
+        }
         const void* Required[] = {TypeToken<FWorld>()};
         const void* Kinds[] = {TypeToken<TRenderComponent<Ts>>()...};
         FEntityQueryDesc Query{};
@@ -229,13 +278,48 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
             Proxy.SortingLayer = Sort->SortingLayer;
             Proxy.OrderInLayer = Sort->OrderInLayer;
         }
-        const auto Add = [&](const auto* Component)
+        const auto Add = [&]<class T>(const TRenderComponent<T>* Component)
         {
-            if (!Component || !Component->VisibilityMask) { return true; }
+            if (!Component) { return true; }
+            if constexpr (CMeshComponent<TRenderComponent<T>>)
+            {
+                auto Overrides = Materials->ReconcileInstance(Entity, Component);
+                if (!Component->VisibilityMask) { return true; }
+                auto& Mesh = Proxy.Payload.emplace<T>();
+                Mesh.Mesh = Component->Mesh;
+                Mesh.OverrideMaterials = std::move(Overrides);
+                Mesh.Lod = Component->Lod;
+                if constexpr (std::same_as<T, FSkeletalMeshProxy>)
+                {
+                    Mesh.Pose = Component->Pose;
+                    Mesh.PoseRevision = Component->PoseRevision;
+                }
+                else if constexpr (std::derived_from<T, FInstancedStaticMeshProxy>)
+                {
+                    Mesh.Instances = Component->Instances;
+                }
+                else if constexpr (std::same_as<T, FDynamicMeshProxy>)
+                {
+                    Mesh.GeometryRevision = Component->GeometryRevision;
+                }
+                else if constexpr (std::same_as<T, FSplineMeshProxy>)
+                {
+                    Mesh.Segment = Component->Segment;
+                }
+                else if constexpr (std::same_as<T, FHLODProxy>)
+                {
+                    Mesh.Cluster = Component->Cluster;
+                    Mesh.Layer = Component->Layer;
+                }
+            }
+            else
+            {
+                if (!Component->VisibilityMask) { return true; }
+                Proxy.Payload = Component->Proxy;
+            }
             if (!Valid) { return false; }
             Proxy.VisibilityMask = Component->VisibilityMask;
-            Proxy.Payload = Component->Proxy;
-            Row.NextKinds |= static_cast<std::uint8_t>(1u << Proxy.Payload.index());
+            Row.NextKinds.set(Proxy.Payload.index());
             Upserts.push_back(Proxy);
             return true;
         };
@@ -253,7 +337,7 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
             auto& Binding = *Row.Binding;
             Binding.bQueued = false;
             if (Accepted) { Binding.ActiveKinds = Row.NextKinds; }
-            if (!Binding.ActiveKinds) { Bindings.erase(Row.Entity); }
+            if (Binding.ActiveKinds.none()) { Bindings.erase(Row.Entity); }
         }
         Pending.clear();
         Chunks.clear();
@@ -271,11 +355,11 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
             if (!CollectChanges(*Registry)) { Finish(false); return false; }
             for (auto& Row : Pending)
             {
-                const auto Lost = static_cast<unsigned>(Row.Binding->ActiveKinds & ~Row.NextKinds);
-                if (!Lost) { continue; }
+                const auto Lost = Row.Binding->ActiveKinds & ~Row.NextKinds;
+                if (Lost.none()) { continue; }
                 for (std::size_t Kind = 0; Kind < sizeof...(Ts); ++Kind)
                 {
-                    if (Lost & (1u << Kind))
+                    if (Lost[Kind])
                     {
                         Removals.push_back({Row.Entity.Pack(), static_cast<ERenderProxyKind>(Kind)});
                     }
@@ -322,6 +406,29 @@ void TRenderFeature<Dim>::OnTick(const FGameplayTickContext& Context)
 {
     if (!State || Context.Dimension != Dim || Context.Registry != State->Registry
         || !State->Update(Context, Stats)) { Context.Fail(); }
+}
+
+template <ESpaceDimType Dim>
+FMeshMaterialOverrides TRenderFeature<Dim>::ReadMaterials(FEntity Entity, FMeshComponentKind Kind) const noexcept
+{
+    if (!State) { return {}; }
+    const auto& Reg = *State->Registry;
+    return std::visit([&]<class T>(std::type_identity<T>)
+    {
+        return State->Materials->Read(Entity, Reg.template GetComponentConst<T>(Entity));
+    }, Kind);
+}
+
+template <ESpaceDimType Dim>
+bool TRenderFeature<Dim>::WriteMaterials(FEntity Entity, FMeshComponentKind Kind,
+                                        const FMeshMaterialOverrides& Values) noexcept
+{
+    if (!State) { return false; }
+    auto& Reg = *State->Registry;
+    return std::visit([&]<class T>(std::type_identity<T>)
+    {
+        return State->Materials->template Write<T>(Reg, Entity, Values);
+    }, Kind);
 }
 
 template <ESpaceDimType Dim>

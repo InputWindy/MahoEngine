@@ -33,11 +33,6 @@ struct FRenderSceneUpdate
         {
             return V.Texture.IsValid() && V.UV.IsFinite() && V.Tint.IsFinite();
         }
-        else if constexpr (std::is_same_v<T, FStaticMeshProxy>) { return V.Mesh.IsValid(); }
-        else if constexpr (std::is_same_v<T, FSkeletalMeshProxy>)
-        {
-            return V.Mesh.IsValid() && (V.Pose.IsValid() || V.PoseRevision == 0);
-        }
         else if constexpr (std::is_same_v<T, FLightProxy>)
         {
             return V.Kind <= ELightKind::Spot && V.Color.IsFinite()
@@ -54,12 +49,13 @@ struct FRenderSceneUpdate
                 && (V.Projection == ECameraProjection::Orthographic ? V.OrthoHeight > 0
                     : V.NearPlane > 0 && V.VerticalFovRad > 0 && V.VerticalFovRad < KPi);
         }
-        else
+        else if constexpr (std::is_same_v<T, FDecalProxy>)
         {
             return V.Material.IsValid() && V.HalfExtents.IsFinite()
                 && V.HalfExtents.X > 0 && V.HalfExtents.Y > 0 && V.HalfExtents.Z > 0
                 && V.Opacity >= 0 && V.Opacity <= 1;
         }
+        else { return V.IsValid(); }
     }, P.Payload);
 }
 

@@ -152,9 +152,58 @@ bool AddBlit(FRDGGraphView& Graph, const TGraphicsPipeline<FBlit>& Blit,
 
 [UIRenderFeature](../Plugins/Graphics/Features/UIRenderFeature/Private/UIRenderFeature.cpp) 在一个光栅 Pass 中声明投影、顶点、索引、目标和一个 `MAHO_DRAW_LIST(FBatch, Batches)`。图会收集所有批次的纹理依赖。录制遍历冻结后的 `P.Batches`，用 `Cmd.BindDrawParameters(Batch)` 绑定当前批次的字段。传入复制品或来自其他 Pass 的批次会失败。连续相同纹理可复用绑定。
 
-[Material](../Plugins/Graphics/Material/Public/Material/MaterialTemplates.h) 用 `FMaterialPassBindingLayout::FromParameters<P>(bBindless)` 生成模板字段，并为材质表、全局参数和纹理保留独立区域。材质变体之间保留固定槽位，保证同一模板能共用绑定规则。材质表达式与实例数据仍由 Material 管理。布局和生成代码参与 DDC 校验。实际绑定、变体和回读验证见 [MaterialTests.cpp](../Tests/Integration/MaterialTests.cpp)。
+[Material](../Plugins/Graphics/Material/Public/Material/MaterialTemplates.h) 用 `FMaterialPassBindingLayout::FromParameters<P>(Factory, bBindless)` 生成布局。各类槽位依次分给 Pass 字段、工厂字段和材质资源。顶点流和索引流走固定输入。字段重名、保留名、写入型几何资源或槽位超限都会使布局无效。布局和生成代码参与 DDC 校验。同一模板和工厂组合的不同材质变体保留相同的槽位。
 
 相关契约见 [RHI](../Plugins/Graphics/RHI/README.md) 和 [RDG](../Plugins/Graphics/RDG/README.md)。
+
+## VertexFactory
+
+项目按需注册 [IMaterialVertexFactory](../Plugins/Graphics/Material/Public/Material/VertexFactory.h)。每种几何布局和取数方式共享一个只读工厂，由注册方保活至成功注销。Pass 模板在 `ShouldCompile` 中选择允许的组合，组装 Shader 时先写入 `ParameterAbiGlsl`，再写入 `VertexFactoryGlsl`。项目可以用 `TMaterialVertexFactory<P>` 定义专有顶点格式。CPU 上传数据、图内句柄和服务借用均不保存在工厂内。
+
+[通用工厂](../Plugins/Graphics/Material/Public/Material/VertexFactories.h) 统一生成 `GetVertexFactoryOutput(uint vertexId, uint instanceId)`。结果含本次及上次世界位置、世界法线、带手性的切线、两组 UV、颜色和材质表索引。Pass 负责投影、插值与着色。
+
+| 工厂 | 几何来源与约定 |
+|---|---|
+| Local | 静态、动态或合并网格共用 48 字节顶点和 32 位索引，按 Section 传入对象变换与材质行 |
+| Instanced | 实例网格和植被共用静态流，按绝对实例号读取对象表 |
+| Skin | 64 字节顶点，四个骨骼索引和权重，读取当前与上次骨骼矩阵 |
+| Spline | 静态流沿两次 Hermite 曲线变形，通过局部微分变换法线和切线 |
+| Landscape | 索引生成网格坐标，读取同一张高度图的第 0 级，按相邻采样计算法线 |
+| Sprite | 按实例读取精灵记录，用 `Draw(6, count, 0, first)` 展开四边形 |
+| GPUScene | 按可见项读取对象、Section、索引和顶点 |
+| Meshlet | 按可见项读取网格簇，用局部三角形字节索引和顶点重映射表取数 |
+| Deformed | 读取上游已生成的变形顶点，包括上次局部位置 |
+
+后三种支持 Vertex 和 Compute 两个阶段。图形绘制时从顶点号 0 开始，实例号已经包含起始实例偏移。Compute 由调用方提供对应的角点序号和可见项序号。上游负责可见性、LOD、Section、实例级材质覆盖和上传范围校验，确保矩阵可逆、样条正则、索引和骨骼表访问合法。RDG 校验声明与资源，不读取 GPU 缓冲区内容。
+
+下面的声明把视图放在 UBO 槽 0，Local 的对象数据放在槽 1，材质全局参数放在槽 2。布局可以在初始化时准备，图内资源每张图单独传入。
+
+```cpp
+#include <Material/MaterialTemplates.h>
+#include <Material/VertexFactories.h>
+
+MAHO_BEGIN_SHADER_PARAMETERS(FViewParameters)
+    MAHO_UNIFORM_BUFFER(ViewConstants, 4)
+MAHO_END_SHADER_PARAMETERS()
+
+// Factory 由宿主持有，与材质注册和 PSO 选择一致。
+const FLocalVertexFactory Factory;
+const auto Layout = FMaterialPassBindingLayout::FromParameters<FViewParameters>(Factory, bBindless);
+if (!Layout.IsValid(bBindless)) return false;
+
+// 在 AddPass 的 Setup 回调内。Graph 是 FRDGGraphView&。
+auto Inputs = Layout.PrepareGeometry(Graph, Pass, Factory,
+    FLocalVertexFactory::FParameters{Vertices, Indices, Object});
+if (!Inputs) return {};
+// 同一回调继续声明视图和材质资源，冻结所需参数。
+
+// 录制回调按值捕获 Inputs，在相匹配的 PSO 上绑定。
+Cmd.BindPipeline(PSO);
+Inputs->Bind(Context);
+// 绑定视图、材质表及其他 Pass 资源后，按 Section 绘制。
+```
+
+`PrepareGeometry` 失败时终止本次 Setup。成功的输入只在该图该 Pass 中使用，录制无需再访问工厂或可变代理。完整调用见 [Canvas2D](../Samples/GraphicsPC/Canvas2D/Canvas2D.cpp) 和 [Forward3D](../Samples/GraphicsPC/Forward3D/Forward3D.cpp)，两者保留项目专用顶点格式。新增的[工厂测试](../Tests/Integration/VertexFactoryTests.h)已接入 [Material 集成测试](../Tests/Integration/MaterialTests.cpp)。[本轮验收](GraphicsAcceptance.md)覆盖 Shader 编译与九种工厂的实际 GPU 回读。下文数据仅对应此前版本。
 
 ## 通用参数系统首次验收
 

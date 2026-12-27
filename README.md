@@ -96,5 +96,6 @@ ctest --test-dir Build/pruned -C Development -R '^(Build[.]ProviderSelection|E2E
 | [世界后端](Docs/Phase1Reliability.md) | 物理、导航、动画和 AI 的能力与限制 |
 | [Shader 参数](Docs/ShaderParameters.md) | 参数声明、材质、附件和 Pass 接入 |
 | [RHI](Plugins/Graphics/RHI/README.md) / [RDG](Plugins/Graphics/RDG/README.md) | 设备抽象、图构建、资源生命周期和执行 |
-| [图形验收](Docs/GraphicsAcceptance.md) | 图形框架的历史冻结记录与测试方法 |
+| [Graphics 验收](Docs/GraphicsAcceptance.md) | 图形冻结基线、VertexFactory GPU 回读和测试方法 |
+| [Gameplay 验收](Docs/GameplayAcceptance.md) | ECS、框架和九个领域的冻结基线、网格迁移与压测 |
 | [Tools/InspectMCP/README.md](Tools/InspectMCP/README.md) | Agent-First 运行时观测与 MCP 桥接指南 |

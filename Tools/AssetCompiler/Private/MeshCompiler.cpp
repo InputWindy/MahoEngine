@@ -9,6 +9,7 @@
 ///          `<Stem>.skeleton.masset` & `<Stem>.anim_<N>.masset` assets with linked GUID dependencies.
 #include "CompilerInternal.h"
 
+#include <assimp/DefaultIOSystem.h>
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
@@ -19,7 +20,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Maho::AssetCompiler::Detail
@@ -27,6 +31,101 @@ namespace Maho::AssetCompiler::Detail
 
 namespace
 {
+
+// Assimp resolves external buffers and material libraries itself. Keep its actual read
+// set (including failed lookups before a fallback) in the local DDC, never in a .masset.
+class FMeshSourceIO final : public Assimp::DefaultIOSystem
+{
+    struct FInput
+    {
+        bool Present = false;
+        std::uint64_t Hash = 0;
+    };
+
+public:
+    explicit FMeshSourceIO(std::string MainFile) : Source(std::move(MainFile)) {}
+
+    bool Exists(const char* File) const override
+    {
+        const bool Found = Assimp::DefaultIOSystem::Exists(File);
+        if (!Found && File) { Observe(File, false); }
+        return Found;
+    }
+
+    Assimp::IOStream* Open(const char* File, const char* Mode) override
+    {
+        auto* Stream = Assimp::DefaultIOSystem::Open(File, Mode);
+        if (Mode[0] == 'r') { Observe(File, Stream != nullptr); }
+        return Stream;
+    }
+
+    bool WriteInputs(FAssetBinaryWriter& W) const
+    {
+        if (!Cacheable) { return false; }
+        W.WriteU32(static_cast<std::uint32_t>(Inputs.size()));
+        for (const auto& [File, Input] : Inputs)
+        {
+            W.WriteString(File);
+            W.WriteU8(Input.Present ? 1u : 0u);
+            W.WriteU64(Input.Hash);
+        }
+        return true;
+    }
+
+    static bool MatchInputs(FAssetBinaryReader& R)
+    {
+        std::uint32_t Count = 0;
+        if (!R.ReadU32(Count) || Count > KAssetMaxDependencies) { return false; }
+        try
+        {
+            Assimp::DefaultIOSystem IO;
+            for (std::uint32_t I = 0; I < Count; ++I)
+            {
+                std::string File;
+                std::uint8_t Present = 0;
+                std::uint64_t Expected = 0, Actual = 0;
+                if (!R.ReadString(File) || File.empty() || !R.ReadU8(Present) || Present > 1u
+                    || !R.ReadU64(Expected)) { return false; }
+                if (!Present)
+                {
+                    if (IO.Exists(File.c_str())) { return false; }
+                }
+                else if (!HashInput(File, Actual) || Actual != Expected) { return false; }
+            }
+        }
+        catch (...) { return false; }
+        return true;
+    }
+
+private:
+    static bool HashInput(const std::string& File, std::uint64_t& Hash)
+    {
+        std::vector<std::byte> Bytes;
+        std::string Ignored;
+        if (!ReadPhysicalFile(Utf8ToPath(File), Bytes, Ignored)) { return false; }
+        Hash = ComputeAssetHash64(Bytes.data(), Bytes.size());
+        return true;
+    }
+
+    void Observe(const char* File, bool Present) const noexcept
+    {
+        if (!Cacheable || Source == File) { return; } // Already covered by the primary key.
+        try
+        {
+            auto [It, Added] = Inputs.try_emplace(File, FInput{Present, 0});
+            if (Inputs.size() > KAssetMaxDependencies || It->second.Present != Present
+                || (Added && Present && !HashInput(It->first, It->second.Hash)))
+            {
+                Cacheable = false;
+            }
+        }
+        catch (...) { Cacheable = false; } // An untrackable input only disables cache storage.
+    }
+
+    std::string Source;
+    mutable std::map<std::string, FInput> Inputs;
+    mutable bool Cacheable = true;
+};
 
 void ConvertAiMatrixToColumnMajor(const aiMatrix4x4& M, float Out[16]) noexcept
 {
@@ -86,7 +185,9 @@ void OptimizeVertexIndexBuffers(std::vector<TVertex>& Vertices, std::vector<std:
     if (Vertices.empty() || Indices.size() < 3u) { return; }
 
     // 1. Weld identical vertices via meshoptimizer remap
-    std::vector<std::uint32_t> Remap(Indices.size());
+    // The remap is indexed by source vertex. Decimation can leave more
+    // source vertices than indices, especially with shared source accessors.
+    std::vector<std::uint32_t> Remap(Vertices.size());
     const std::size_t UniqueVertices = meshopt_generateVertexRemap(
         Remap.data(), Indices.data(), Indices.size(),
         Vertices.data(), Vertices.size(), sizeof(TVertex));
@@ -115,11 +216,11 @@ void OptimizeVertexIndexBuffers(std::vector<TVertex>& Vertices, std::vector<std:
 }
 
 template <typename TVertex>
-[[nodiscard]] FMeshletPayload BuildMeshletsForLod(const std::vector<TVertex>& Vertices,
-    const std::vector<std::uint32_t>& Indices)
+[[nodiscard]] bool AppendMeshlets(const std::vector<TVertex>& Vertices,
+    const std::vector<std::uint32_t>& Indices, std::uint32_t BaseVertex, FMeshletPayload& Out)
 {
-    FMeshletPayload Out{};
-    if (Vertices.empty() || Indices.size() < 3u) { return Out; }
+    const auto VertexOffset = static_cast<std::uint32_t>(Out.MeshletVertices.size());
+    const auto TriangleOffset = static_cast<std::uint32_t>(Out.MeshletTriangles.size());
 
     static constexpr std::size_t KMaxVerts = 64u;
     static constexpr std::size_t KMaxTris  = 124u;
@@ -127,39 +228,33 @@ template <typename TVertex>
 
     const std::size_t MaxMeshlets = meshopt_buildMeshletsBound(Indices.size(), KMaxVerts, KMaxTris);
     std::vector<meshopt_Meshlet> RawMeshlets(MaxMeshlets);
-    Out.MeshletVertices.resize(MaxMeshlets * KMaxVerts);
-    Out.MeshletTriangles.resize(MaxMeshlets * KMaxTris * 3u);
+    Out.MeshletVertices.resize(VertexOffset + MaxMeshlets * KMaxVerts);
+    Out.MeshletTriangles.resize(TriangleOffset + MaxMeshlets * KMaxTris * 3u);
 
     const std::size_t Count = meshopt_buildMeshlets(
-        RawMeshlets.data(), Out.MeshletVertices.data(), Out.MeshletTriangles.data(),
+        RawMeshlets.data(), Out.MeshletVertices.data() + VertexOffset, Out.MeshletTriangles.data() + TriangleOffset,
         Indices.data(), Indices.size(),
         &Vertices[0].Position[0], Vertices.size(), sizeof(TVertex),
         KMaxVerts, KMaxTris, KConeWeight);
 
-    if (Count == 0u)
-    {
-        Out.MeshletVertices.clear();
-        Out.MeshletTriangles.clear();
-        return Out;
-    }
+    if (!Count) { return false; }
 
     const meshopt_Meshlet& Last = RawMeshlets[Count - 1u];
-    Out.MeshletVertices.resize(Last.vertex_offset + Last.vertex_count);
-    Out.MeshletTriangles.resize(Last.triangle_offset + ((Last.triangle_count * 3u + 3u) & ~3u));
-    Out.Meshlets.resize(Count);
+    Out.MeshletVertices.resize(VertexOffset + Last.vertex_offset + Last.vertex_count);
+    Out.MeshletTriangles.resize(TriangleOffset + Last.triangle_offset + ((Last.triangle_count * 3u + 3u) & ~3u));
 
     for (std::size_t I = 0; I < Count; ++I)
     {
         const meshopt_Meshlet& M = RawMeshlets[I];
         const meshopt_Bounds Bounds = meshopt_computeMeshletBounds(
-            &Out.MeshletVertices[M.vertex_offset],
-            &Out.MeshletTriangles[M.triangle_offset],
+            &Out.MeshletVertices[VertexOffset + M.vertex_offset],
+            &Out.MeshletTriangles[TriangleOffset + M.triangle_offset],
             M.triangle_count,
             &Vertices[0].Position[0], Vertices.size(), sizeof(TVertex));
 
-        FMeshletDesc& Dst   = Out.Meshlets[I];
-        Dst.VertexOffset    = M.vertex_offset;
-        Dst.TriangleOffset  = M.triangle_offset;
+        FMeshletDesc& Dst   = Out.Meshlets.emplace_back();
+        Dst.VertexOffset    = VertexOffset + M.vertex_offset;
+        Dst.TriangleOffset  = TriangleOffset + M.triangle_offset;
         Dst.VertexCount     = M.vertex_count;
         Dst.TriangleCount   = M.triangle_count;
         Dst.Center[0]       = Bounds.center[0];
@@ -167,7 +262,12 @@ template <typename TVertex>
         Dst.Center[2]       = Bounds.center[2];
         Dst.Radius          = Bounds.radius;
     }
-    return Out;
+    // Bounds use section-local vertices. Only the stored references use LOD indices.
+    for (std::size_t I = VertexOffset; I < Out.MeshletVertices.size(); ++I)
+    {
+        Out.MeshletVertices[I] += BaseVertex;
+    }
+    return true;
 }
 
 template <typename TVertex>
@@ -255,6 +355,199 @@ struct FWeightAccum
     }
 };
 
+// A section is a draw range. Keep indices local through all meshoptimizer
+// operations. Joining sections earlier would mix slots or require a full-mesh
+// scratch buffer per section.
+template <typename TPayload>
+bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
+    const std::unordered_map<std::string, std::int32_t>& BoneNameToIdx,
+    FMeshAssetMeta& MeshMeta, std::vector<FAssetChunkWriteInput>& MeshChunks, std::string& OutError)
+{
+    constexpr bool Skinned = std::is_same_v<TPayload, FSkinnedMeshLodPayload>;
+    struct FSection
+    {
+        std::uint32_t MaterialSlot;
+        TPayload Original;
+    };
+    std::vector<FSection> Sections;
+    const float Scale = Meta.ScaleFactor;
+    for (unsigned M = 0; M < Scene.mNumMeshes; ++M)
+    {
+        const aiMesh* Mesh = Scene.mMeshes[M];
+        if (!(Mesh->mPrimitiveTypes & aiPrimitiveType_TRIANGLE)) { continue; }
+        if (Mesh->mMaterialIndex >= MeshMeta.MaterialSlots.size() || Sections.size() >= KMaxMeshSections)
+        {
+            OutError = "Invalid mesh section count or material slot";
+            return false;
+        }
+
+        std::vector<FWeightAccum> Weights;
+        if constexpr (Skinned)
+        {
+            Weights.resize(Mesh->mNumVertices);
+            for (unsigned B = 0; B < Mesh->mNumBones; ++B)
+            {
+                const aiBone* Bone = Mesh->mBones[B];
+                const auto It = BoneNameToIdx.find(Bone->mName.C_Str());
+                if (It == BoneNameToIdx.end()) { continue; }
+                const std::uint16_t BoneIdx = static_cast<std::uint16_t>(It->second);
+                for (unsigned W = 0; W < Bone->mNumWeights; ++W)
+                {
+                    const aiVertexWeight& VW = Bone->mWeights[W];
+                    if (VW.mVertexId < Mesh->mNumVertices)
+                    {
+                        Weights[VW.mVertexId].Add(BoneIdx, VW.mWeight);
+                    }
+                }
+            }
+        }
+
+        TPayload Data;
+        Data.Vertices.reserve(Mesh->mNumVertices);
+        Data.Indices.reserve(static_cast<std::size_t>(Mesh->mNumFaces) * 3u);
+        for (unsigned V = 0; V < Mesh->mNumVertices; ++V)
+        {
+            auto& Vert = Data.Vertices.emplace_back();
+            Vert.Position[0] = Mesh->mVertices[V].x * Scale;
+            Vert.Position[1] = Mesh->mVertices[V].y * Scale;
+            Vert.Position[2] = Mesh->mVertices[V].z * Scale;
+            if (Mesh->HasNormals())
+            {
+                Vert.Normal[0] = Mesh->mNormals[V].x;
+                Vert.Normal[1] = Mesh->mNormals[V].y;
+                Vert.Normal[2] = Mesh->mNormals[V].z;
+            }
+            if (Mesh->HasTangentsAndBitangents())
+            {
+                Vert.Tangent[0] = Mesh->mTangents[V].x;
+                Vert.Tangent[1] = Mesh->mTangents[V].y;
+                Vert.Tangent[2] = Mesh->mTangents[V].z;
+                // Compute handedness sign from cross(N, T) . B
+                const aiVector3D Cross = Mesh->HasNormals()
+                    ? (Mesh->mNormals[V] ^ Mesh->mTangents[V])
+                    : aiVector3D(0, 0, 1);
+                const float Dot = Cross * Mesh->mBitangents[V];
+                Vert.Tangent[3] = (Dot < 0.0f) ? -1.0f : 1.0f;
+            }
+            if (Mesh->HasTextureCoords(0))
+            {
+                Vert.UV0[0] = Mesh->mTextureCoords[0][V].x;
+                Vert.UV0[1] = Mesh->mTextureCoords[0][V].y;
+            }
+            if constexpr (Skinned) { Weights[V].Pack(Vert.BoneIndices, Vert.BoneWeights); }
+        }
+
+        for (unsigned F = 0; F < Mesh->mNumFaces; ++F)
+        {
+            const aiFace& Face = Mesh->mFaces[F];
+            if (Face.mNumIndices == 3u)
+            {
+                for (unsigned Corner = 0; Corner < 3u; ++Corner)
+                {
+                    if (Face.mIndices[Corner] >= Mesh->mNumVertices)
+                    {
+                        OutError = "Invalid mesh section vertex index";
+                        return false;
+                    }
+                    Data.Indices.push_back(Face.mIndices[Corner]);
+                }
+            }
+        }
+
+        if (Data.Indices.empty()) { continue; }
+        OptimizeVertexIndexBuffers(Data.Vertices, Data.Indices);
+        Sections.push_back({Mesh->mMaterialIndex, std::move(Data)});
+    }
+    if (Sections.empty())
+    {
+        OutError = "Mesh contains no triangle sections";
+        return false;
+    }
+
+    // Preserve the skinned source LOD. Static simplification locks the borders
+    // between sections. A section that cannot shrink keeps its original range.
+    const auto LodCount = !Skinned && Meta.bGenerateLods ? std::clamp(Meta.LodCount, 1u, 4u) : 1u;
+    static constexpr float KLodScreenHints[] = {1.0f, 0.45f, 0.20f, 0.08f};
+    for (std::uint32_t Level = 0; Level < LodCount; ++Level)
+    {
+        TPayload Lod;
+        FMeshletPayload Meshlets;
+        FMeshLodDesc Desc;
+        Desc.LodIndex = Level;
+        Desc.ScreenSizeHint = KLodScreenHints[Level];
+        Desc.Submeshes.reserve(Sections.size());
+        for (const auto& Section : Sections)
+        {
+            const auto& Source = Section.Original;
+            const auto* Data = &Source;
+            TPayload Reduced;
+            if (Level && Source.Indices.size() >= 12u)
+            {
+                const auto Target = std::max<std::size_t>(1, (Source.Indices.size() / 3u) >> Level) * 3u;
+                Reduced.Indices.resize(Source.Indices.size());
+                const auto Result = meshopt_simplify(Reduced.Indices.data(), Source.Indices.data(),
+                    Source.Indices.size(), Source.Vertices.front().Position, Source.Vertices.size(),
+                    sizeof(Source.Vertices.front()), Target, 0.05f,
+                    Sections.size() > 1u ? meshopt_SimplifyLockBorder : 0, nullptr);
+                if (Result >= 3u && Result < Source.Indices.size())
+                {
+                    Reduced.Indices.resize(Result);
+                    Reduced.Vertices = Source.Vertices;
+                    OptimizeVertexIndexBuffers(Reduced.Vertices, Reduced.Indices);
+                    Data = &Reduced;
+                }
+            }
+
+            // Match the binary reader's maximum POD array length before any
+            // offset is narrowed to the asset's 32-bit addressing.
+            if (Data->Vertices.size() > KAssetMaxPodElements - Lod.Vertices.size()
+                || Data->Indices.size() > KAssetMaxPodElements - Lod.Indices.size())
+            {
+                OutError = "Mesh LOD exceeds the asset array limit";
+                return false;
+            }
+            FMeshSubmeshDesc Sub{};
+            Sub.MaterialSlot = Section.MaterialSlot;
+            Sub.IndexOffset = static_cast<std::uint32_t>(Lod.Indices.size());
+            Sub.IndexCount = static_cast<std::uint32_t>(Data->Indices.size());
+            const auto BaseVertex = static_cast<std::uint32_t>(Lod.Vertices.size());
+            if (Meta.bGenerateMeshlets)
+            {
+                Sub.MeshletOffset = static_cast<std::uint32_t>(Meshlets.Meshlets.size());
+                if (!AppendMeshlets(Data->Vertices, Data->Indices, BaseVertex, Meshlets)
+                    || Meshlets.MeshletVertices.size() > KAssetMaxPodElements
+                    || Meshlets.MeshletTriangles.size() > KAssetMaxPodElements)
+                {
+                    OutError = "Unable to encode section meshlets within the asset array limit";
+                    return false;
+                }
+                Sub.MeshletCount = static_cast<std::uint32_t>(Meshlets.Meshlets.size()) - Sub.MeshletOffset;
+            }
+            Lod.Vertices.insert(Lod.Vertices.end(), Data->Vertices.begin(), Data->Vertices.end());
+            for (const auto Index : Data->Indices) { Lod.Indices.push_back(BaseVertex + Index); }
+            Desc.Submeshes.push_back(Sub);
+        }
+        Desc.VertexCount = static_cast<std::uint32_t>(Lod.Vertices.size());
+        Desc.IndexCount = static_cast<std::uint32_t>(Lod.Indices.size());
+        Desc.MeshletCount = static_cast<std::uint32_t>(Meshlets.Meshlets.size());
+        if (!Level) { ComputeMeshBounds(Lod.Vertices, MeshMeta); }
+        else if (Desc.IndexCount >= MeshMeta.Lods.back().IndexCount) { break; }
+
+        const auto ChunkIndex = static_cast<std::uint16_t>(Level);
+        std::vector<std::byte> Bytes;
+        if constexpr (Skinned) { SerializeSkinnedMeshLod(Lod, Bytes); }
+        else { SerializeStaticMeshLod(Lod, Bytes); }
+        MeshChunks.push_back(MakeChunkInput(EAssetChunkKind::MeshLod, ChunkIndex, Bytes, Meta.Compression));
+        if (Desc.MeshletCount)
+        {
+            SerializeMeshlets(Meshlets, Bytes);
+            MeshChunks.push_back(MakeChunkInput(EAssetChunkKind::Meshlets, ChunkIndex, Bytes, Meta.Compression));
+        }
+        MeshMeta.Lods.push_back(std::move(Desc));
+    }
+    return true;
+}
+
 } // namespace
 
 bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
@@ -275,6 +568,13 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
 
     // DDC key for primary + companion assets
     std::uint64_t KeyB = HashCombine64(KAssetCompilerVersion, SourceHash);
+    KeyB = HashCombine64(KeyB, KMeshSchemaVersion);
+    KeyB = HashCombine64(KeyB, Meta.DefaultMaterials.size());
+    for (const auto& Id : Meta.DefaultMaterials)
+    {
+        KeyB = HashCombine64(KeyB, Id.High);
+        KeyB = HashCombine64(KeyB, Id.Low);
+    }
     KeyB = HashCombine64(KeyB, static_cast<std::uint64_t>(Meta.Compression));
     KeyB = HashCombine64(KeyB, Meta.bGenerateLods ? 1u : 0u);
     KeyB = HashCombine64(KeyB, Meta.LodCount);
@@ -287,23 +587,33 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
     KeyB = HashCombine64(KeyB, Meta.Guid.Low);
     KeyB = HashString64(KeyB, MeshVirtualPath);
 
-    // Check bundle DDC cache (stores count + (relPath, type, guid, fileBytes) records)
+    const auto SourceName = PathToUtf8(SourcePath);
+    // Resolved paths are local to this source tree. Version the bundle independently
+    // of the public mesh schema so previous bundles without an input list cannot match.
+    if (!Options.DdcDirectory.empty())
+    {
+        KeyB = HashString64(KeyB, "mesh source inputs v1");
+        KeyB = HashString64(KeyB, PathToUtf8(std::filesystem::absolute(SourcePath)));
+    }
+
+    // Validate all external inputs before restoring any member of the bundle.
     {
         std::vector<std::byte> CachedBundle;
         if (DdcLoad(Options.DdcDirectory, "MeshStepB", KeyB, CachedBundle))
         {
             FAssetBinaryReader R(CachedBundle);
             std::uint32_t Count = 0;
-            bool bValid = R.ReadU32(Count) && Count > 0u && Count <= 256u;
+            bool bValid = FMeshSourceIO::MatchInputs(R) && R.ReadU32(Count) && Count > 0u && Count <= 256u;
             std::vector<FCompiledAssetOutput> Restored;
             for (std::uint32_t I = 0; bValid && I < Count; ++I)
             {
                 std::string RelStr, VirtStr;
                 std::uint16_t TypeU16 = 0;
                 FAssetGuid Guid{};
-                std::vector<std::byte> FileBytes;
+                std::uint32_t Size = 0;
+                std::span<const std::byte> FileBytes;
                 if (!R.ReadString(RelStr) || !R.ReadString(VirtStr) || !R.ReadU16(TypeU16)
-                    || !R.ReadGuid(Guid) || !R.ReadPodArray<std::byte>(FileBytes))
+                    || !R.ReadGuid(Guid) || !R.ReadU32(Size) || !Size || !R.ReadBytes(Size, FileBytes))
                 {
                     bValid = false;
                     break;
@@ -330,6 +640,12 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
 
     // Parse DCC scene via Assimp (read from physical file so external .bin/.mtl buffers resolve!)
     Assimp::Importer Importer;
+    FMeshSourceIO* SourceIO = nullptr;
+    if (!Options.DdcDirectory.empty())
+    {
+        SourceIO = new FMeshSourceIO(SourceName);
+        Importer.SetIOHandler(SourceIO); // Importer owns the handler until destruction.
+    }
     unsigned int Flags = aiProcess_Triangulate
         | aiProcess_GenSmoothNormals
         | aiProcess_CalcTangentSpace
@@ -342,11 +658,18 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
         Flags |= aiProcess_FlipUVs;
     }
 
-    const aiScene* Scene = Importer.ReadFile(PathToUtf8(SourcePath), Flags);
+    const aiScene* Scene = Importer.ReadFile(SourceName, Flags);
     if (Scene == nullptr || Scene->mRootNode == nullptr || Scene->mNumMeshes == 0u)
     {
         OutError = std::string("Assimp failed to import ") + PathToUtf8(SourcePath) + ": "
             + Importer.GetErrorString();
+        return false;
+    }
+
+    if (!Scene->mNumMaterials || Scene->mNumMaterials > KMaxMeshMaterialSlots
+        || Meta.DefaultMaterials.size() > Scene->mNumMaterials)
+    {
+        OutError = "Invalid mesh material count or defaultMaterials refers to a missing slot";
         return false;
     }
 
@@ -430,283 +753,29 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
         aiString Name;
         if (Scene->mMaterials[I]->Get(AI_MATKEY_NAME, Name) == AI_SUCCESS && Name.length > 0u)
         {
-            MeshMeta.MaterialSlots[I] = Name.C_Str();
+            MeshMeta.MaterialSlots[I].Name = Name.C_Str();
         }
         else
         {
-            MeshMeta.MaterialSlots[I] = "Material_" + std::to_string(I);
+            MeshMeta.MaterialSlots[I].Name = "Material_" + std::to_string(I);
         }
+        if (I < Meta.DefaultMaterials.size()) { MeshMeta.MaterialSlots[I].DefaultMaterial = Meta.DefaultMaterials[I]; }
     }
 
     // 3. Build LOD0 + generated LOD1..N + Meshlets
     std::vector<FAssetChunkWriteInput> MeshChunks;
-    const float Scale = Meta.ScaleFactor;
-    const std::uint32_t TargetLodCount = Meta.bGenerateLods ? std::clamp(Meta.LodCount, 1u, 4u) : 1u;
-
-    if (!MeshMeta.bIsSkinned)
-    {
-        FStaticMeshLodPayload Lod0{};
-        std::vector<FMeshSubmeshDesc> Submeshes;
-
-        for (unsigned M = 0; M < Scene->mNumMeshes; ++M)
-        {
-            const aiMesh* Mesh = Scene->mMeshes[M];
-            const std::uint32_t BaseVertex = static_cast<std::uint32_t>(Lod0.Vertices.size());
-            const std::uint32_t BaseIndex  = static_cast<std::uint32_t>(Lod0.Indices.size());
-
-            Lod0.Vertices.reserve(Lod0.Vertices.size() + Mesh->mNumVertices);
-            for (unsigned V = 0; V < Mesh->mNumVertices; ++V)
-            {
-                FStaticMeshVertex Vert{};
-                Vert.Position[0] = Mesh->mVertices[V].x * Scale;
-                Vert.Position[1] = Mesh->mVertices[V].y * Scale;
-                Vert.Position[2] = Mesh->mVertices[V].z * Scale;
-                if (Mesh->HasNormals())
-                {
-                    Vert.Normal[0] = Mesh->mNormals[V].x;
-                    Vert.Normal[1] = Mesh->mNormals[V].y;
-                    Vert.Normal[2] = Mesh->mNormals[V].z;
-                }
-                if (Mesh->HasTangentsAndBitangents())
-                {
-                    Vert.Tangent[0] = Mesh->mTangents[V].x;
-                    Vert.Tangent[1] = Mesh->mTangents[V].y;
-                    Vert.Tangent[2] = Mesh->mTangents[V].z;
-                    // Compute handedness sign from cross(N, T) . B
-                    const aiVector3D Cross = Mesh->HasNormals()
-                        ? (Mesh->mNormals[V] ^ Mesh->mTangents[V])
-                        : aiVector3D(0, 0, 1);
-                    const float Dot = Cross * Mesh->mBitangents[V];
-                    Vert.Tangent[3] = (Dot < 0.0f) ? -1.0f : 1.0f;
-                }
-                if (Mesh->HasTextureCoords(0))
-                {
-                    Vert.UV0[0] = Mesh->mTextureCoords[0][V].x;
-                    Vert.UV0[1] = Mesh->mTextureCoords[0][V].y;
-                }
-                Lod0.Vertices.push_back(Vert);
-            }
-
-            for (unsigned F = 0; F < Mesh->mNumFaces; ++F)
-            {
-                const aiFace& Face = Mesh->mFaces[F];
-                if (Face.mNumIndices == 3u)
-                {
-                    Lod0.Indices.push_back(BaseVertex + Face.mIndices[0]);
-                    Lod0.Indices.push_back(BaseVertex + Face.mIndices[1]);
-                    Lod0.Indices.push_back(BaseVertex + Face.mIndices[2]);
-                }
-            }
-
-            FMeshSubmeshDesc Sub{};
-            Sub.IndexOffset  = BaseIndex;
-            Sub.IndexCount   = static_cast<std::uint32_t>(Lod0.Indices.size()) - BaseIndex;
-            Sub.MaterialSlot = Mesh->mMaterialIndex;
-            if (Mesh->mMaterialIndex < MeshMeta.MaterialSlots.size())
-            {
-                Sub.MaterialName = MeshMeta.MaterialSlots[Mesh->mMaterialIndex];
-            }
-            if (Sub.IndexCount > 0u) { Submeshes.push_back(std::move(Sub)); }
-        }
-
-        if (Submeshes.size() == 1u)
-        {
-            OptimizeVertexIndexBuffers(Lod0.Vertices, Lod0.Indices);
-            Submeshes[0].IndexOffset = 0u;
-            Submeshes[0].IndexCount  = static_cast<std::uint32_t>(Lod0.Indices.size());
-        }
-        ComputeMeshBounds(Lod0.Vertices, MeshMeta);
-
-        static constexpr float KLodRatios[4]      = { 1.0f, 0.5f, 0.25f, 0.125f };
-        static constexpr float KLodScreenHints[4] = { 1.0f, 0.45f, 0.20f, 0.08f };
-
-        for (std::uint32_t LodIdx = 0; LodIdx < TargetLodCount; ++LodIdx)
-        {
-            FStaticMeshLodPayload LodData{};
-            std::vector<FMeshSubmeshDesc> LodSubs;
-
-            if (LodIdx == 0u)
-            {
-                LodData = Lod0;
-                LodSubs = Submeshes;
-            }
-            else
-            {
-                const std::size_t TargetIndices = std::max<std::size_t>(
-                    3u, (static_cast<std::size_t>(Lod0.Indices.size() * KLodRatios[LodIdx]) / 3u) * 3u);
-                if (TargetIndices >= Lod0.Indices.size() || Lod0.Indices.size() < 12u)
-                {
-                    break;
-                }
-                std::vector<std::uint32_t> Simplified(Lod0.Indices.size());
-                float ResultError = 0.0f;
-                const std::size_t SimplifiedCount = meshopt_simplify(
-                    Simplified.data(), Lod0.Indices.data(), Lod0.Indices.size(),
-                    &Lod0.Vertices[0].Position[0], Lod0.Vertices.size(), sizeof(FStaticMeshVertex),
-                    TargetIndices, 0.05f, 0u, &ResultError);
-                if (SimplifiedCount < 3u || SimplifiedCount >= Lod0.Indices.size())
-                {
-                    break;
-                }
-                Simplified.resize(SimplifiedCount);
-                LodData.Vertices = Lod0.Vertices;
-                LodData.Indices  = std::move(Simplified);
-                OptimizeVertexIndexBuffers(LodData.Vertices, LodData.Indices);
-
-                FMeshSubmeshDesc Sub{};
-                Sub.IndexOffset  = 0u;
-                Sub.IndexCount   = static_cast<std::uint32_t>(LodData.Indices.size());
-                Sub.MaterialSlot = 0u;
-                Sub.MaterialName = MeshMeta.MaterialSlots.empty() ? "Default" : MeshMeta.MaterialSlots[0];
-                LodSubs.push_back(std::move(Sub));
-            }
-
-            std::vector<std::byte> LodBytes;
-            SerializeStaticMeshLod(LodData, LodBytes);
-            MeshChunks.push_back(MakeChunkInput(EAssetChunkKind::MeshLod,
-                static_cast<std::uint16_t>(LodIdx), LodBytes, Meta.Compression));
-
-            std::uint32_t MeshletCount = 0;
-            if (Meta.bGenerateMeshlets)
-            {
-                FMeshletPayload Meshlets = BuildMeshletsForLod(LodData.Vertices, LodData.Indices);
-                MeshletCount = static_cast<std::uint32_t>(Meshlets.Meshlets.size());
-                if (MeshletCount > 0u)
-                {
-                    std::vector<std::byte> MBytes;
-                    SerializeMeshlets(Meshlets, MBytes);
-                    MeshChunks.push_back(MakeChunkInput(EAssetChunkKind::Meshlets,
-                        static_cast<std::uint16_t>(LodIdx), MBytes, Meta.Compression));
-                }
-            }
-
-            FMeshLodDesc LDesc{};
-            LDesc.LodIndex       = LodIdx;
-            LDesc.VertexCount    = static_cast<std::uint32_t>(LodData.Vertices.size());
-            LDesc.IndexCount     = static_cast<std::uint32_t>(LodData.Indices.size());
-            LDesc.MeshletCount   = MeshletCount;
-            LDesc.ScreenSizeHint = KLodScreenHints[LodIdx];
-            LDesc.Submeshes      = std::move(LodSubs);
-            MeshMeta.Lods.push_back(std::move(LDesc));
-        }
-    }
-    else
-    {
-        FSkinnedMeshLodPayload Lod0{};
-        std::vector<FMeshSubmeshDesc> Submeshes;
-
-        for (unsigned M = 0; M < Scene->mNumMeshes; ++M)
-        {
-            const aiMesh* Mesh = Scene->mMeshes[M];
-            const std::uint32_t BaseVertex = static_cast<std::uint32_t>(Lod0.Vertices.size());
-            const std::uint32_t BaseIndex  = static_cast<std::uint32_t>(Lod0.Indices.size());
-
-            std::vector<FWeightAccum> Weights(Mesh->mNumVertices);
-            for (unsigned B = 0; B < Mesh->mNumBones; ++B)
-            {
-                const aiBone* Bone = Mesh->mBones[B];
-                const auto It = BoneNameToIdx.find(Bone->mName.C_Str());
-                if (It == BoneNameToIdx.end()) { continue; }
-                const std::uint16_t BoneIdx = static_cast<std::uint16_t>(It->second);
-                for (unsigned W = 0; W < Bone->mNumWeights; ++W)
-                {
-                    const aiVertexWeight& VW = Bone->mWeights[W];
-                    if (VW.mVertexId < Mesh->mNumVertices)
-                    {
-                        Weights[VW.mVertexId].Add(BoneIdx, VW.mWeight);
-                    }
-                }
-            }
-
-            Lod0.Vertices.reserve(Lod0.Vertices.size() + Mesh->mNumVertices);
-            for (unsigned V = 0; V < Mesh->mNumVertices; ++V)
-            {
-                FSkinnedMeshVertex Vert{};
-                Vert.Position[0] = Mesh->mVertices[V].x * Scale;
-                Vert.Position[1] = Mesh->mVertices[V].y * Scale;
-                Vert.Position[2] = Mesh->mVertices[V].z * Scale;
-                if (Mesh->HasNormals())
-                {
-                    Vert.Normal[0] = Mesh->mNormals[V].x;
-                    Vert.Normal[1] = Mesh->mNormals[V].y;
-                    Vert.Normal[2] = Mesh->mNormals[V].z;
-                }
-                if (Mesh->HasTangentsAndBitangents())
-                {
-                    Vert.Tangent[0] = Mesh->mTangents[V].x;
-                    Vert.Tangent[1] = Mesh->mTangents[V].y;
-                    Vert.Tangent[2] = Mesh->mTangents[V].z;
-                    Vert.Tangent[3] = 1.0f;
-                }
-                if (Mesh->HasTextureCoords(0))
-                {
-                    Vert.UV0[0] = Mesh->mTextureCoords[0][V].x;
-                    Vert.UV0[1] = Mesh->mTextureCoords[0][V].y;
-                }
-                Weights[V].Pack(Vert.BoneIndices, Vert.BoneWeights);
-                Lod0.Vertices.push_back(Vert);
-            }
-
-            for (unsigned F = 0; F < Mesh->mNumFaces; ++F)
-            {
-                const aiFace& Face = Mesh->mFaces[F];
-                if (Face.mNumIndices == 3u)
-                {
-                    Lod0.Indices.push_back(BaseVertex + Face.mIndices[0]);
-                    Lod0.Indices.push_back(BaseVertex + Face.mIndices[1]);
-                    Lod0.Indices.push_back(BaseVertex + Face.mIndices[2]);
-                }
-            }
-
-            FMeshSubmeshDesc Sub{};
-            Sub.IndexOffset  = BaseIndex;
-            Sub.IndexCount   = static_cast<std::uint32_t>(Lod0.Indices.size()) - BaseIndex;
-            Sub.MaterialSlot = Mesh->mMaterialIndex;
-            if (Mesh->mMaterialIndex < MeshMeta.MaterialSlots.size())
-            {
-                Sub.MaterialName = MeshMeta.MaterialSlots[Mesh->mMaterialIndex];
-            }
-            if (Sub.IndexCount > 0u) { Submeshes.push_back(std::move(Sub)); }
-        }
-
-        if (Submeshes.size() == 1u)
-        {
-            OptimizeVertexIndexBuffers(Lod0.Vertices, Lod0.Indices);
-            Submeshes[0].IndexOffset = 0u;
-            Submeshes[0].IndexCount  = static_cast<std::uint32_t>(Lod0.Indices.size());
-        }
-        ComputeMeshBounds(Lod0.Vertices, MeshMeta);
-
-        std::vector<std::byte> LodBytes;
-        SerializeSkinnedMeshLod(Lod0, LodBytes);
-        MeshChunks.push_back(MakeChunkInput(EAssetChunkKind::MeshLod, 0u, LodBytes, Meta.Compression));
-
-        std::uint32_t MeshletCount = 0;
-        if (Meta.bGenerateMeshlets)
-        {
-            FMeshletPayload Meshlets = BuildMeshletsForLod(Lod0.Vertices, Lod0.Indices);
-            MeshletCount = static_cast<std::uint32_t>(Meshlets.Meshlets.size());
-            if (MeshletCount > 0u)
-            {
-                std::vector<std::byte> MBytes;
-                SerializeMeshlets(Meshlets, MBytes);
-                MeshChunks.push_back(MakeChunkInput(EAssetChunkKind::Meshlets, 0u, MBytes, Meta.Compression));
-            }
-        }
-
-        FMeshLodDesc LDesc{};
-        LDesc.LodIndex       = 0u;
-        LDesc.VertexCount    = static_cast<std::uint32_t>(Lod0.Vertices.size());
-        LDesc.IndexCount     = static_cast<std::uint32_t>(Lod0.Indices.size());
-        LDesc.MeshletCount   = MeshletCount;
-        LDesc.ScreenSizeHint = 1.0f;
-        LDesc.Submeshes      = std::move(Submeshes);
-        MeshMeta.Lods.push_back(std::move(LDesc));
-    }
+    const bool Built = MeshMeta.bIsSkinned
+        ? BuildMeshLods<FSkinnedMeshLodPayload>(*Scene, Meta, BoneNameToIdx, MeshMeta, MeshChunks, OutError)
+        : BuildMeshLods<FStaticMeshLodPayload>(*Scene, Meta, BoneNameToIdx, MeshMeta, MeshChunks, OutError);
+    if (!Built) { return false; }
 
     // Write primary Mesh `.masset`
     std::vector<std::byte> MeshMetaBytes;
-    SerializeMeshMeta(MeshMeta, MeshMetaBytes);
+    if (!SerializeMeshMeta(MeshMeta, MeshMetaBytes))
+    {
+        OutError = "Invalid mesh LOD or material slot metadata";
+        return false;
+    }
     std::vector<FAssetChunkWriteInput> AllMeshChunks;
     AllMeshChunks.reserve(1u + MeshChunks.size());
     AllMeshChunks.push_back(MakeChunkInput(EAssetChunkKind::Metadata, 0u, MeshMetaBytes, Meta.Compression));
@@ -715,16 +784,20 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
     FAssetHeader MeshHdr{};
     MeshHdr.AssetType      = MeshMeta.bIsSkinned ? EAssetType::SkeletalMesh : EAssetType::StaticMesh;
     MeshHdr.TargetPlatform = EAssetTargetPlatform::Neutral;
-    MeshHdr.SchemaVersion  = 1u;
+    MeshHdr.SchemaVersion  = KMeshSchemaVersion;
     MeshHdr.Guid           = Meta.Guid;
     MeshHdr.SourceHash64   = SourceHash;
     MeshHdr.VirtualPath    = MeshVirtualPath;
     MeshHdr.TypeTag        = MeshMeta.bIsSkinned ? "SkeletalMesh" : "StaticMesh";
     MeshHdr.Dependencies   = Meta.ExtraDependencies;
-    if (SkeletonGuid.IsValid())
+    std::unordered_set<FAssetGuid, FAssetGuidHasher> Dependencies(
+        MeshHdr.Dependencies.begin(), MeshHdr.Dependencies.end());
+    const auto AddDependency = [&](FAssetGuid Id)
     {
-        MeshHdr.Dependencies.push_back(SkeletonGuid);
-    }
+        if (Id.IsValid() && Dependencies.insert(Id).second) { MeshHdr.Dependencies.push_back(Id); }
+    };
+    AddDependency(SkeletonGuid);
+    for (const auto& Slot : MeshMeta.MaterialSlots) { AddDependency(Slot.DefaultMaterial); }
 
     std::vector<std::byte> MeshFile;
     if (!BuildAssetFileImage(MeshHdr, AllMeshChunks, MeshFile))
@@ -746,6 +819,7 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
     }
 
     // 4. Optional AnimationClip companion assets
+    const float Scale = Meta.ScaleFactor;
     for (unsigned A = 0; A < Scene->mNumAnimations; ++A)
     {
         const aiAnimation* Anim = Scene->mAnimations[A];
@@ -848,13 +922,15 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
     }
 
     // Store bundle in Step B DDC
-    if (!Options.DdcDirectory.empty())
+    if (SourceIO && ProducedBundle.size() <= 256u)
     {
         std::vector<std::byte> BundleBytes;
         FAssetBinaryWriter W(BundleBytes);
+        if (!SourceIO->WriteInputs(W)) { return true; }
         W.WriteU32(static_cast<std::uint32_t>(ProducedBundle.size()));
         for (const FBundleItem& Item : ProducedBundle)
         {
+            if (Item.FileBytes.size() > std::numeric_limits<std::uint32_t>::max()) { return true; }
             W.WriteString(Item.RelPath);
             W.WriteString(Item.VirtualPath);
             W.WriteU16(static_cast<std::uint16_t>(Item.Type));

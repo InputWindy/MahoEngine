@@ -77,7 +77,7 @@ bool RunWorld()
 | 领域 | 主要组件 | 按世界挂载的行为 |
 |---|---|---|
 | [Scene](Features/SceneFeature/Public/Components/SceneComponent/SceneComponents.h) | 局部和世界变换、层级、包围盒、GUID | `TSceneFeature<Dim>` 处理父子关系、坐标和快照。可组合空间索引、流送和编辑租约 |
-| [Render](Features/RenderFeature/README.md) | 精灵、静态与骨骼网格、相机、灯光、贴花、排序 | `Gameplay::TRenderFeature<Dim>` 增量更新每个世界的 `IRenderScene`，交接只读快照 |
+| [Render](Features/RenderFeature/README.md) | 精灵、静态与骨骼网格、实例化静态网格、动态网格、样条网格、地形、植被批次、HLOD、相机、灯光、贴花、排序 | `Gameplay::TRenderFeature<Dim>` 增量更新每个世界的 `IRenderScene`，交接只读快照 |
 | [Physics](Features/PhysicsFeature/README.md) | `FRigidBodyComponent`、`FColliderComponent` | `FPhysicsFeature` 同步根实体、推进固定步并写回位姿 |
 | [Navigation](Features/NavigationFeature/README.md) | `FNavAgentComponent` | `FNavigationFeature` 查询路径并缓存结果，项目决定如何移动 |
 | [AI](../../Docs/AI.md) | `FAIAgentComponent` | `FAIFeature` 注册程序、输入事实、发布状态与动作 |

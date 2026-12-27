@@ -12,6 +12,7 @@ namespace Maho::PCForward
 {
 namespace
 {
+static_assert(GetShaderFields<FView>().size() == 4);
 static_assert(sizeof(FView) == 112 && offsetof(FView, EyeAmbient) == 64
     && offsetof(FView, Sun) == 80 && offsetof(FView, Lamp) == 96);
 static_assert(sizeof(FVertex) == 48 && sizeof(FObject) == 36);
@@ -123,11 +124,21 @@ FMaterialHash128 CodeHash(std::string_view Code, std::string_view Extra = {}) no
     return Hash.Finalize128();
 }
 
-struct FMeshFactory final : IMaterialVertexFactory
+MAHO_BEGIN_SHADER_PARAMETERS(FMeshGeometryParams)
+    MAHO_VERTEX_BUFFER(0, Vertices)
+    MAHO_VERTEX_BUFFER(1, Objects)
+    MAHO_INDEX_BUFFER(Indices)
+MAHO_END_SHADER_PARAMETERS()
+
+struct FMeshFactory final : TMaterialVertexFactory<FMeshGeometryParams>
 {
     std::string_view GetName() const noexcept override { return "PCForward.Mesh"; }
     std::string_view GetUsageTag() const noexcept override { return GetName(); }
-    FMaterialHash128 GetCodeHash() const noexcept override { return CodeHash(MeshGLSL, "Vertex48.Object36"); }
+    FMaterialHash128 GetCodeHash() const noexcept override
+    {
+        static const auto Hash = CodeHash(MeshGLSL, "Vertex48.Object36");
+        return Hash;
+    }
 
     void GetVertexInputLayout(FVertexInputLayout& Layout) const override
     {
@@ -180,9 +191,10 @@ struct FOpaquePass final : IMaterialPassTemplate
         return {EShaderStageType::Vertex, EShaderStageType::Fragment};
     }
 
-    FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&, bool Bindless) const noexcept override
+    FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&,
+        const IMaterialVertexFactory& VF, bool Bindless) const noexcept override
     {
-        return FMaterialPassBindingLayout::FromParameters<FView>(Bindless);
+        return FMaterialPassBindingLayout::FromParameters<FView>(VF, Bindless);
     }
 
     bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
@@ -351,12 +363,26 @@ bool FForwardFeature::CreateResources(const FRenderContext& Context)
     if (!bModel) return false;
     bPass = Material->RegisterPassTemplate(&OpaqueTemplate());
     if (!bPass) return false;
+    // All surface programs share the same geometry and pass parameter ABI.
+    bool NeedLayout = true;
     Masters.resize(Scene.SurfacePrograms.size());
     for (const auto& Surface : Scene.Surfaces)
     {
         auto& Master = Masters[Surface.Program];
         if (Master.IsValid()) continue;
-        Master = Material->RegisterMaterial(BuildMaster(Scene.SurfacePrograms[Surface.Program], Surface.Program));
+        const auto Asset = BuildMaster(Scene.SurfacePrograms[Surface.Program], Surface.Program);
+        if (NeedLayout)
+        {
+            const bool Bindless = Context.Caps->bBindlessActive;
+            Bindings = Pass.GetBindingLayout(Asset, Factory, Bindless);
+            const auto Fields = Bindings.GetParameterBindings();
+            if (!Bindings.IsValid(Bindless) || Fields.size() != GetShaderFields<FView>().size()
+                || Fields[1].Offset != Fields[0].Offset + offsetof(FView, EyeAmbient)
+                || Fields[2].Offset != Fields[0].Offset + offsetof(FView, Sun)
+                || Fields[3].Offset != Fields[0].Offset + offsetof(FView, Lamp)) return false;
+            NeedLayout = false;
+        }
+        Master = Material->RegisterMaterial(Asset);
         if (!Master.IsValid()) return false;
     }
 
@@ -506,8 +532,8 @@ void FForwardFeature::OnRecord(const FRenderFrameContext& Context)
     };
     const auto Setup = [&](IRDGPassBuilder& Builder, const FRHIRenderTargetLayout& Layout) -> FRDGExecuteFn
     {
-        if (!Builder.ReadBuffer(Mesh, B::VertexInput) || !Builder.ReadBuffer(Objects, B::VertexInput)
-            || !Builder.ReadBuffer(Elements, B::IndexInput) || !Builder.ReadBuffer(Globals, B::UniformRead)
+        auto Geometry = Bindings.PrepareGeometry(Graph, Builder, Factory, FMeshGeometryParams{Mesh, Objects, Elements});
+        if (!Geometry || !Builder.ReadBuffer(Globals, B::UniformRead)
             || !Builder.ReadBuffer(Table, B::ShaderRead)) return {};
         for (const auto Texture : Reads)
             if (!Builder.ReadTexture(Texture)) return {};
@@ -526,18 +552,19 @@ void FForwardFeature::OnRecord(const FRenderFrameContext& Context)
             Draws.push_back({PSO, Batch.First, Batch.Count});
         }
 
-        return [=, Draws = std::move(Draws)](const FRDGPassContext& Ctx)
+        const auto UniformSlot = Bindings.MaterialGlobalsUboSlot, TableSlot = Bindings.MaterialParamSsboSlot;
+        const auto ViewOffset = Bindings.GetParameterBindings().front().Offset;
+        return [Geometry = std::move(Geometry), Draws = std::move(Draws), Globals, Table,
+                UniformSlot, TableSlot, ViewOffset, View, IndexCount](const FRDGPassContext& Ctx)
         {
             auto& Cmd = Ctx.CommandList;
             for (const auto& Draw : Draws)
             {
                 Cmd.BindPipeline(Draw.PSO);
-                Cmd.BindVertexBuffer(0, Ctx.GetRHIBuffer(Mesh, B::VertexInput));
-                Cmd.BindVertexBuffer(1, Ctx.GetRHIBuffer(Objects, B::VertexInput));
-                Cmd.BindIndexBuffer(Ctx.GetRHIBuffer(Elements, B::IndexInput));
-                Cmd.BindUniformBuffer(0, Ctx.GetRHIBuffer(Globals, B::UniformRead));
-                Cmd.BindStorageBuffer(0, Ctx.GetRHIBuffer(Table, B::ShaderRead));
-                Cmd.PushConstants(0, std::as_bytes(std::span(&View, 1)));
+                Geometry->Bind(Ctx);
+                Cmd.BindUniformBuffer(UniformSlot, Ctx.GetRHIBuffer(Globals, B::UniformRead));
+                Cmd.BindStorageBuffer(TableSlot, Ctx.GetRHIBuffer(Table, B::ShaderRead));
+                Cmd.PushConstants(ViewOffset, std::as_bytes(std::span(&View, 1)));
                 Cmd.DrawIndexed(IndexCount, Draw.Count, 0, 0, Draw.First);
             }
         };

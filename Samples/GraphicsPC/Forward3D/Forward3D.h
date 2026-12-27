@@ -132,6 +132,7 @@ private:
         FMaterialInstanceHandle Representative;
         std::uint32_t First, Count;
     };
+    FMaterialPassBindingLayout Bindings;
     std::vector<FBatch> Batches;
     std::vector<FMaterialHandle> Masters;
     std::vector<FMaterialInstanceHandle> Instances;

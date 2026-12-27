@@ -24,12 +24,91 @@ struct TRenderComponent
     std::uint32_t VisibilityMask = ~0u;
 };
 
+// Only a logical key enters ECS. The world owns the sparse values. Keys are
+// scoped to one entity, mesh kind and mesh. Copy overrides explicitly when
+// cloning an entity. A newly constructed component starts with asset defaults.
+class FMeshOverrideKey
+{
+    friend class FMeshMaterialBindings;
+    std::uint64_t Value = 0;
+};
+
+template <>
+struct TRenderComponent<FStaticMeshProxy>
+{
+    FAssetGuid Mesh{};
+    FMeshOverrideKey MaterialKey{};
+    FRenderLod Lod{};
+    std::uint32_t VisibilityMask = ~0u;
+};
+
+template <>
+struct TRenderComponent<FSkeletalMeshProxy>
+{
+    FAssetGuid Mesh{};
+    FAssetGuid Pose{};
+    std::uint64_t PoseRevision = 0;
+    FMeshOverrideKey MaterialKey{};
+    FRenderLod Lod{};
+    std::uint32_t VisibilityMask = ~0u;
+};
+
+template <>
+struct TRenderComponent<FInstancedStaticMeshProxy>
+{
+    FAssetGuid Mesh{};
+    FMeshInstanceRange Instances{};
+    FMeshOverrideKey MaterialKey{};
+    FRenderLod Lod{};
+    std::uint32_t VisibilityMask = ~0u;
+};
+
+template <>
+struct TRenderComponent<FFoliageProxy> : TRenderComponent<FInstancedStaticMeshProxy> {};
+
+template <>
+struct TRenderComponent<FDynamicMeshProxy>
+{
+    FAssetGuid Mesh{};
+    std::uint64_t GeometryRevision = 0;
+    FMeshOverrideKey MaterialKey{};
+    FRenderLod Lod{};
+    std::uint32_t VisibilityMask = ~0u;
+};
+
+template <>
+struct TRenderComponent<FSplineMeshProxy>
+{
+    FAssetGuid Mesh{};
+    FSplineMeshSegment Segment{};
+    FMeshOverrideKey MaterialKey{};
+    FRenderLod Lod{};
+    std::uint32_t VisibilityMask = ~0u;
+};
+
+template <>
+struct TRenderComponent<FHLODProxy>
+{
+    FAssetGuid Mesh{};
+    FMeshOverrideKey MaterialKey{};
+    std::uint64_t Cluster = 0;
+    std::uint32_t Layer = 0;
+    FRenderLod Lod{};
+    std::uint32_t VisibilityMask = ~0u;
+};
+
 using FSpriteComponent = TRenderComponent<FSpriteProxy>;
 using FStaticMeshComponent = TRenderComponent<FStaticMeshProxy>;
 using FSkeletalMeshComponent = TRenderComponent<FSkeletalMeshProxy>;
 using FLightComponent = TRenderComponent<FLightProxy>;
 using FCameraComponent = TRenderComponent<FCameraProxy>;
 using FDecalComponent = TRenderComponent<FDecalProxy>;
+using FLandscapeComponent = TRenderComponent<FLandscapeProxy>;
+using FInstancedStaticMeshComponent = TRenderComponent<FInstancedStaticMeshProxy>;
+using FFoliageComponent = TRenderComponent<FFoliageProxy>;
+using FHLODComponent = TRenderComponent<FHLODProxy>;
+using FDynamicMeshComponent = TRenderComponent<FDynamicMeshProxy>;
+using FSplineMeshComponent = TRenderComponent<FSplineMeshProxy>;
 
 static_assert(std::is_trivially_copyable_v<FRenderSortComponent>
     && std::is_trivially_copyable_v<FSpriteComponent>
@@ -37,6 +116,12 @@ static_assert(std::is_trivially_copyable_v<FRenderSortComponent>
     && std::is_trivially_copyable_v<FSkeletalMeshComponent>
     && std::is_trivially_copyable_v<FLightComponent>
     && std::is_trivially_copyable_v<FCameraComponent>
-    && std::is_trivially_copyable_v<FDecalComponent>);
+    && std::is_trivially_copyable_v<FDecalComponent>
+    && std::is_trivially_copyable_v<FLandscapeComponent>
+    && std::is_trivially_copyable_v<FInstancedStaticMeshComponent>
+    && std::is_trivially_copyable_v<FFoliageComponent>
+    && std::is_trivially_copyable_v<FDynamicMeshComponent>
+    && std::is_trivially_copyable_v<FSplineMeshComponent>
+    && std::is_trivially_copyable_v<FHLODComponent>);
 } // namespace Gameplay
 } // namespace Maho

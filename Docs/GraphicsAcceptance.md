@@ -1,8 +1,32 @@
 # Graphics 冻结与验收
 
-本文记录上一轮冻结时的接口、测试和清单摘要。后续 PC GPU Driven 验证包含增量改动，文末摘要仅用于核对当时的版本。当前同步不代表该管线已完成验收。
+## 2026-12-27 重新冻结
 
-UI 拆分后，[UIRenderFeature](../Plugins/Graphics/Features/UIRenderFeature/Public/UIRenderFeature/UIRenderFeature.h) 挂载在渲染框架中，只消费每张图显式提供的只读快照。逻辑侧可独立运行或挂载在 Gameplay 世界中。[接入与增量验收](UI.md)记录了新的构建方式和测试。下方清单保留原冻结版本的摘要。
+本次冻结覆盖 `Plugins/Graphics` 的公共接口、实现、构建接入和依赖。此前的专项开放均已结束。项目仍可选用现有接口组合绘制功能。[Gameplay 同期验收](GameplayAcceptance.md)记录逻辑侧快照和资产交接。
+
+- [Material](../Plugins/Graphics/Material/Public/Material/VertexFactory.h) 是唯一的 VertexFactory 注册入口。工厂按需注册，提供物理顶点布局、类型化输入和取数代码。Pass 模板选择允许的组合，材质编译使用合并的绑定布局和缓存键。RDG 复用现有 Shader 参数访问及录制逻辑。原 RDG 工厂和按类型地址查询的接口已删除。迁移方式见 [Shader 参数](ShaderParameters.md#vertexfactory)。
+- [UIRenderFeature](../Plugins/Graphics/Features/UIRenderFeature/Public/UIRenderFeature/UIRenderFeature.h) 只消费只读绘制快照。控件、交互和 ImGui 后端归 Gameplay 的 UIFeature。两侧通过独立绘制类型交接，详见 [UI](UI.md)。
+- PC Canvas2D 和 Forward3D 保留各自的顶点格式，通过 `PrepareGeometry` 声明几何输入，绑定 PSO 后调用 `Bind`。资源与声明均属于当前 Pass，图 ID 只能识别跨图误用。应用仍须遵守所属 Pass 的使用约束。
+
+### 验收与界限
+
+Windows x64 启用样例和外部提供方测试，图形后端使用 Vulkan。最终全量 CTest 在 Development 动态链接和 Shipping 静态链接均通过 121/121，包含 RHI 故障注入与寿命压测、RDG 图和队列压测、材质、两套 PC 样例、RenderFramework、UI 及跨层交接。Shipping 另完成 13 项[重复测试](GameplayAcceptance.md#重复测试)，各三轮均通过。
+
+| `Integration.Material` 内的新增覆盖 | 实际检查 |
+|---|---|
+| [工厂与声明](../Tests/Integration/VertexFactoryTests.h) | 九种顶点入口和三种计算入口的 Shader 编译，字段重名、槽位溢出、错误工厂、缺索引、短缓冲和外图句柄 |
+| [光栅回读](../Tests/Integration/VertexFactoryRasterTests.h) | Local、Instanced、Skin、Spline、Sprite 和 Landscape 各覆盖 4×4 目标，逐像素核对材质行、本次及上次位置的 Z 分量和法线 Z 分量 |
+| [计算回读](../Tests/Integration/VertexFactoryComputeTests.h) | GPUScene、Meshlet 和 Deformed 在一张图中分三次派发，读取九个角点，核对位置、历史位置、法线、带手性切线、UV 和 Section 材质覆盖。Meshlet 的局部索引跨越两个 32 位字 |
+
+本轮测试验证工厂取数以及图形与逻辑侧的交接。工厂测试使用小规模确定性数据，未验收完整开放世界 GPU Driven 管线、真实大场景资产流送、其他操作系统或其他图形 API。历史性能数据仍按原版本、设备和工况解读。
+
+### 当前清单
+
+`Plugins/Graphics/` 共 72 个版本库文件，其中 Material 29、RDG 10、RenderFramework 5、RHI 18、ShaderCompiler 6、Features 3 和顶层构建文件 1。按[统一清单算法](GameplayAcceptance.md#冻结清单)计算的 SHA-256 为 `6ca5e3ee355ac87c5d9f80c40ed66fed5b8dc779106c3cd40fb32dc1c03b31e1`。
+
+## 2026-12-26 历史冻结记录
+
+以下保留首次冻结时的范围、测试结果与清单。
 
 ## 基线和适用范围
 
@@ -69,6 +93,6 @@ foreach ($cfg in 'windows-development','windows-shipping') {
 ctest --preset windows-shipping -V --repeat until-fail:3 -R '^Integration[.](Material|PCCanvas[.]Stress|PCForward[.]Stress|ShaderParameters|UIRenderFeature|RenderFramework|RDGGraphStress|RDGQueueStress|RHILifetimeStress)$'
 ```
 
-## 冻结清单摘要
+## 2026-12-26 冻结清单摘要
 
 `Plugins/Graphics/` 下 67 个文件，包括 Material 23、RDG 11、RenderFramework 5、RHI 18、ShaderCompiler 6、UIRenderFeature 3 和顶层 CMakeLists.txt。仅计算版本库纳入的文件及本轮新增源码，排除忽略的构建产物。将每个文本规范为 UTF-8 无 BOM 和 LF，按使用 `/` 的仓库相对路径逐字符升序排列。清单每行写文件的小写 SHA-256、两个空格、路径和 LF。清单的 SHA-256 为 `8dd9472e35773e7b4e00f8fcf3af289c1bd02f473b58953e93f91cc604cc5f4a`。

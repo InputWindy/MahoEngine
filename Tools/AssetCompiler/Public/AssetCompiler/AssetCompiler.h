@@ -43,6 +43,7 @@ struct FAssetMetaSettings
     std::uint32_t       LodCount           = 3; ///< Up to 4 LOD levels (LOD0..LOD3)
     bool                bGenerateMeshlets  = true;
     bool                bFlipUVs           = false;
+    std::vector<FAssetGuid> DefaultMaterials; ///< Imported slot order. Empty GUID or omitted tail = no default.
 
     // Audio options
     std::uint32_t       AudioPageFrames    = 4096; ///< PCM frames per streaming AudioPcm chunk

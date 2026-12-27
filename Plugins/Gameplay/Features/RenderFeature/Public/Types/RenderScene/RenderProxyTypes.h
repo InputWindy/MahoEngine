@@ -3,11 +3,30 @@
 
 #include <Asset/AssetTypes.h>
 #include <Math/SpaceTraits.h>
+#include <RenderScene/MeshInstances.h>
+#include <RenderScene/MeshMaterials.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace Maho::Gameplay
 {
+// Geometry constraints, never a cached view decision. Zero is the finest
+// level. A positive bias selects coarser geometry. Min == Max pins a level.
+struct FRenderLod
+{
+    std::uint8_t Min = 0;
+    std::uint8_t Max = 255;
+    std::int16_t Bias = 0;
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return Min <= Max; }
+    [[nodiscard]] constexpr bool Contains(std::uint32_t Level) const noexcept
+    {
+        return Level >= Min && Level <= Max;
+    }
+    bool operator==(const FRenderLod&) const noexcept = default;
+};
+
 // Logical inputs only. Material may be omitted by sprite and mesh producers.
 // Texture coordinates are in atlas space. The project defines the frame numbering.
 struct FSpriteProxy
@@ -23,21 +42,130 @@ struct FSpriteProxy
 struct FStaticMeshProxy
 {
     FAssetGuid Mesh{};
-    FAssetGuid Material{};
-    std::uint32_t Section = 0;
+    FMeshMaterialOverrides OverrideMaterials{};
+    FRenderLod Lod{};
+    [[nodiscard]] bool IsValid() const noexcept { return Mesh.IsValid() && Lod.IsValid(); }
     bool operator==(const FStaticMeshProxy&) const noexcept = default;
 };
 
 struct FSkeletalMeshProxy
 {
     FAssetGuid Mesh{};
-    FAssetGuid Material{};
+    FMeshMaterialOverrides OverrideMaterials{};
     // Empty for bind pose. Otherwise the producer freezes the referenced palette
     // alongside the scene. No pointers back into an animation world.
     FAssetGuid Pose{};
     std::uint64_t PoseRevision = 0;
-    std::uint32_t Section = 0;
+    FRenderLod Lod{};
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return Mesh.IsValid() && Lod.IsValid() && (Pose.IsValid() || PoseRevision == 0);
+    }
     bool operator==(const FSkeletalMeshProxy&) const noexcept = default;
+};
+
+// One heightfield tile. Its local grid spans [0, QuadsX] x [0, QuadsY].
+// The caller supplies world bounds for the full height range. An empty
+// weightmap denotes a single layer.
+struct FLandscapeProxy
+{
+    FAssetGuid Heightmap{};
+    FAssetGuid Material{};
+    FAssetGuid Weightmap{};
+    std::uint32_t QuadsX = 0;
+    std::uint32_t QuadsY = 0;
+    FRenderLod Lod{};
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return Heightmap.IsValid() && Material.IsValid() && QuadsX && QuadsY && Lod.IsValid();
+    }
+    bool operator==(const FLandscapeProxy&) const noexcept = default;
+};
+
+// One shared slot table and LOD range per batch. The renderer can select
+// different levels for individual instances in each view.
+struct FInstancedStaticMeshProxy
+{
+    FAssetGuid Mesh{};
+    FMeshMaterialOverrides OverrideMaterials{};
+    FMeshInstanceRange Instances{};
+    FRenderLod Lod{};
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return Mesh.IsValid() && Lod.IsValid() && Instances.IsValid();
+    }
+    bool operator==(const FInstancedStaticMeshProxy&) const noexcept = default;
+};
+
+// Distinct scene key and render policy, identical instance contract.
+struct FFoliageProxy : FInstancedStaticMeshProxy
+{
+    bool operator==(const FFoliageProxy&) const noexcept = default;
+};
+
+// Mesh identifies runtime geometry. The producer keeps metadata, vertices
+// and indices of this exact revision alive for all consuming graphs.
+struct FDynamicMeshProxy
+{
+    FAssetGuid Mesh{};
+    FMeshMaterialOverrides OverrideMaterials{};
+    std::uint64_t GeometryRevision = 0;
+    FRenderLod Lod{};
+
+    [[nodiscard]] bool IsValid() const noexcept { return Mesh.IsValid() && GeometryRevision && Lod.IsValid(); }
+    bool operator==(const FDynamicMeshProxy&) const noexcept = default;
+};
+
+enum class ESplineMeshAxis : std::uint8_t { X, Y, Z };
+
+// One local-space cubic Hermite segment. Tangents are derivatives with
+// respect to t in [0, 1]. ForwardAxis refers to the undeformed source mesh.
+struct FSplineMeshSegment
+{
+    FVec3 Start{};
+    FVec3 End{1, 0, 0};
+    FVec3 StartTangent{1, 0, 0};
+    FVec3 EndTangent{1, 0, 0};
+    float StartRollRad = 0;
+    float EndRollRad = 0;
+    ESplineMeshAxis ForwardAxis = ESplineMeshAxis::X;
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return ForwardAxis <= ESplineMeshAxis::Z && Start.IsFinite() && End.IsFinite()
+            && StartTangent.IsFinite() && EndTangent.IsFinite()
+            && std::isfinite(StartRollRad) && std::isfinite(EndRollRad)
+            && (Start != End || StartTangent != FVec3{} || EndTangent != FVec3{});
+    }
+    bool operator==(const FSplineMeshSegment&) const noexcept = default;
+};
+
+struct FSplineMeshProxy
+{
+    FAssetGuid Mesh{};
+    FMeshMaterialOverrides OverrideMaterials{};
+    FSplineMeshSegment Segment{};
+    FRenderLod Lod{};
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return Mesh.IsValid() && Segment.IsValid() && Lod.IsValid();
+    }
+    bool operator==(const FSplineMeshProxy&) const noexcept = default;
+};
+
+// WorldPartition controls activation. Cluster identifies the source group in
+// this world. Layer is the hierarchy layer, independent of the mesh's own Lod.
+struct FHLODProxy
+{
+    FAssetGuid Mesh{};
+    FMeshMaterialOverrides OverrideMaterials{};
+    std::uint64_t Cluster = 0;
+    std::uint32_t Layer = 0;
+    FRenderLod Lod{};
+    [[nodiscard]] bool IsValid() const noexcept { return Mesh.IsValid() && Cluster && Lod.IsValid(); }
+    bool operator==(const FHLODProxy&) const noexcept = default;
 };
 
 enum class ELightKind : std::uint8_t { Directional, Point, Spot };

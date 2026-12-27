@@ -24,10 +24,10 @@ maho_link_plugins(MahoRenderFeatureStress ECS RenderScene)
 
 if(MAHO_TEST_EXTERNAL_PROVIDERS)
     maho_render_scene_host(MahoRenderSceneGraphicsTests RenderSceneGraphicsTests.cpp Graphics.RenderScene
-        Maho::RenderSceneGraphics Maho::RenderFramework)
+        Maho::RenderSceneGraphics Maho::RenderFramework Maho::Asset)
     maho_link_plugins(MahoRenderSceneGraphicsTests Log Paths Config RHI RDG)
     maho_render_scene_host(MahoRenderSceneE2E RenderSceneGraphicsTests.cpp Graphics.RenderSceneE2E
-        Maho::SceneFeature Maho::RenderFeature Maho::RenderSceneGraphics Maho::RenderFramework)
+        Maho::SceneFeature Maho::RenderFeature Maho::RenderSceneGraphics Maho::RenderFramework Maho::Asset)
     target_compile_definitions(MahoRenderSceneE2E PRIVATE MAHO_TEST_RENDER_SCENE_GAMEPLAY)
     maho_link_plugins(MahoRenderSceneE2E ECS RenderScene Log Paths Config RHI RDG)
 endif()

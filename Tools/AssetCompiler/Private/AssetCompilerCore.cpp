@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 #include <system_error>
+#include <utility>
 
 namespace Maho::AssetCompiler::Detail
 {
@@ -227,6 +228,49 @@ namespace
     return true;
 }
 
+// A positional list keeps duplicate source material names unambiguous.
+// Null leaves a slot unbound. Invalid entries must never shift later slots.
+[[nodiscard]] bool ReadDefaultMaterials(std::string_view Text, FAssetMetaSettings& Meta)
+{
+    constexpr std::string_view Field = "\"defaultMaterials\"";
+    const auto Start = Text.find(Field);
+    if (Start == std::string_view::npos) { return true; }
+    Text.remove_prefix(Start + Field.size());
+    if (Text.find(Field) != std::string_view::npos) { return false; }
+    auto Take = [&](char Token)
+    {
+        while (!Text.empty() && std::isspace(static_cast<unsigned char>(Text.front()))) { Text.remove_prefix(1); }
+        if (Text.empty() || Text.front() != Token) { return false; }
+        Text.remove_prefix(1);
+        return true;
+    };
+    if (!Take(':') || !Take('[')) { return false; }
+    std::vector<FAssetGuid> Values;
+    if (!Take(']'))
+    {
+        for (;;)
+        {
+            if (Values.size() >= KMaxMeshMaterialSlots) { return false; }
+            FAssetGuid Id{};
+            if (Take('"'))
+            {
+                const auto End = Text.find('"');
+                if (End == std::string_view::npos || !FAssetGuid::Parse(Text.substr(0, End), Id)
+                    || !Id.IsValid() || Id == Meta.Guid) { return false; }
+                Text.remove_prefix(End + 1u);
+            }
+            else if (Text.starts_with("null")) { Text.remove_prefix(4); }
+            else { return false; }
+            Values.push_back(Id);
+            if (Take(']')) { break; }
+            if (!Take(',')) { return false; }
+        }
+    }
+    if (!Take(',') && !Take('}')) { return false; }
+    Meta.DefaultMaterials = std::move(Values);
+    return true;
+}
+
 [[nodiscard]] bool ExtractJsonBoolField(std::string_view Text, std::string_view Key, bool& Out)
 {
     const std::string Pattern = "\"" + std::string(Key) + "\"";
@@ -282,7 +326,7 @@ namespace
     return EAssetTextureFormat::Unknown;
 }
 
-[[nodiscard]] std::string SerializeMetaJson(const FAssetMetaSettings& Meta)
+[[nodiscard]] std::string SerializeMetaJson(const FAssetMetaSettings& Meta, bool MeshSource)
 {
     std::ostringstream Os;
     Os << "{\n"
@@ -296,8 +340,20 @@ namespace
        << "  \"generateLods\": " << (Meta.bGenerateLods ? "true" : "false") << ",\n"
        << "  \"lodCount\": " << Meta.LodCount << ",\n"
        << "  \"generateMeshlets\": " << (Meta.bGenerateMeshlets ? "true" : "false") << ",\n"
-       << "  \"flipUVs\": " << (Meta.bFlipUVs ? "true" : "false") << ",\n"
-       << "  \"audioPageFrames\": " << Meta.AudioPageFrames << ",\n"
+       << "  \"flipUVs\": " << (Meta.bFlipUVs ? "true" : "false") << ",\n";
+    if (MeshSource)
+    {
+        Os << "  \"defaultMaterials\": [";
+        for (std::size_t I = 0; I < Meta.DefaultMaterials.size(); ++I)
+        {
+            if (I) { Os << ", "; }
+            const auto Guid = Meta.DefaultMaterials[I];
+            if (Guid.IsValid()) { Os << '"' << Guid.ToString() << '"'; }
+            else { Os << "null"; }
+        }
+        Os << "],\n";
+    }
+    Os << "  \"audioPageFrames\": " << Meta.AudioPageFrames << ",\n"
        << "  \"forceMono\": " << (Meta.bForceMono ? "true" : "false") << ",\n"
        << "  \"compression\": \"" << (Meta.Compression == EAssetCompressionType::LZ4 ? "LZ4" : "None") << "\",\n"
        << "  \"reflectedTypeName\": \"" << Meta.ReflectedTypeName << "\"\n"
@@ -340,6 +396,7 @@ bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
     OutMeta = FAssetMetaSettings{};
     OutMeta.Guid = FAssetGuid::FromPath(CanonicalVirtualBase);
 
+    const bool MeshSource = DetectAssetTypeFromExtension(SourcePath) == EAssetType::StaticMesh;
     const std::filesystem::path MetaPath = SourcePath.string() + ".meta";
     std::error_code Ec;
     if (std::filesystem::is_regular_file(MetaPath, Ec) && !Ec)
@@ -359,6 +416,11 @@ bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
             {
                 OutMeta.Guid = Parsed;
             }
+        }
+        if (MeshSource && !ReadDefaultMaterials(Text, OutMeta))
+        {
+            OutError = "defaultMaterials must contain null or valid material GUIDs distinct from the mesh";
+            return false;
         }
         (void)ExtractJsonBoolField(Text, "srgb", OutMeta.bSRGB);
         (void)ExtractJsonBoolField(Text, "normalMap", OutMeta.bIsNormalMap);
@@ -399,7 +461,7 @@ bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
 
     if (bWriteIfMissing)
     {
-        const std::string Json = SerializeMetaJson(OutMeta);
+        const std::string Json = SerializeMetaJson(OutMeta, MeshSource);
         const std::span<const std::byte> Span(
             reinterpret_cast<const std::byte*>(Json.data()), Json.size());
         if (!Detail::WritePhysicalFile(MetaPath, Span, OutError))

@@ -10,6 +10,8 @@
 #include <Asset/AssetTypes.h>
 
 #include <algorithm>
+#include <cmath>
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -111,6 +113,8 @@ private:
     std::vector<std::byte>& Buffer;
 };
 
+inline constexpr std::size_t KAssetMaxPodElements = 16u * 1024u * 1024u;
+
 class FAssetBinaryReader
 {
 public:
@@ -209,7 +213,7 @@ public:
     }
 
     template <typename T>
-    [[nodiscard]] bool ReadPodArray(std::vector<T>& Out, std::size_t MaxCount = 16u * 1024u * 1024u)
+    [[nodiscard]] bool ReadPodArray(std::vector<T>& Out, std::size_t MaxCount = KAssetMaxPodElements)
     {
         static_assert(std::is_trivially_copyable_v<T>, "ReadPodArray requires trivially copyable T");
         std::uint32_t Count = 0;
@@ -559,12 +563,17 @@ struct FSkinnedMeshVertex
 };
 static_assert(sizeof(FSkinnedMeshVertex) == 64 && std::is_trivially_copyable_v<FSkinnedMeshVertex>);
 
+inline constexpr std::uint32_t KMeshSchemaVersion = 2u;
+inline constexpr std::uint32_t KMaxMeshSections = 4096u;
+inline constexpr std::uint32_t KMaxMeshLods = 16u;
+
 struct FMeshSubmeshDesc
 {
     std::uint32_t IndexOffset   = 0;
     std::uint32_t IndexCount    = 0;
     std::uint32_t MaterialSlot  = 0;
-    std::string   MaterialName;
+    std::uint32_t MeshletOffset = 0;
+    std::uint32_t MeshletCount  = 0;
 };
 
 struct FMeshLodDesc
@@ -584,7 +593,7 @@ struct FMeshAssetMeta
     float                     BoundsMax[3] = { 0.0f, 0.0f, 0.0f };
     float                     BoundingRadius = 0.0f;
     FAssetGuid                SkeletonGuid{}; ///< Valid when `bIsSkinned`
-    std::vector<std::string>  MaterialSlots;
+    std::vector<FMeshMaterialSlot> MaterialSlots;
     std::vector<FMeshLodDesc> Lods;
 };
 
@@ -618,19 +627,74 @@ struct FMeshletPayload
     std::vector<std::uint8_t>  MeshletTriangles;
 };
 
-inline void SerializeMeshMeta(const FMeshAssetMeta& Meta, std::vector<std::byte>& Out)
+/// Sections share mesh-wide slots. Each LOD covers its indices and optional
+/// meshlet stream exactly once, without gaps or overlapping draw ranges.
+[[nodiscard]] inline bool IsValidMeshLod(const FMeshLodDesc& Lod, std::size_t SlotCount) noexcept
+{
+    // Counts must fit the corresponding LOD payload's ReadPodArray limits.
+    // The per-section triangle checks below also bound the meshlet count.
+    if (!Lod.VertexCount || Lod.VertexCount > KAssetMaxPodElements
+        || Lod.IndexCount > KAssetMaxPodElements || Lod.Submeshes.empty()
+        || Lod.Submeshes.size() > KMaxMeshSections || !std::isfinite(Lod.ScreenSizeHint)) { return false; }
+    std::uint32_t Indices = 0;
+    std::uint32_t Meshlets = 0;
+    for (const auto& Sub : Lod.Submeshes)
+    {
+        if (Sub.MaterialSlot >= SlotCount || !Sub.IndexCount || Sub.IndexCount % 3u
+            || Sub.IndexOffset != Indices || Sub.IndexCount > Lod.IndexCount - Indices
+            || Sub.MeshletOffset != Meshlets || Sub.MeshletCount > Lod.MeshletCount - Meshlets
+            || (Lod.MeshletCount && !Sub.MeshletCount) || Sub.MeshletCount > Sub.IndexCount / 3u)
+        {
+            return false;
+        }
+        Indices += Sub.IndexCount;
+        Meshlets += Sub.MeshletCount;
+    }
+    if (Indices != Lod.IndexCount || Meshlets != Lod.MeshletCount) { return false; }
+    return true;
+}
+
+[[nodiscard]] inline bool IsValidMeshMeta(const FMeshAssetMeta& Meta) noexcept
+{
+    if (Meta.MaterialSlots.empty() || Meta.MaterialSlots.size() > KMaxMeshMaterialSlots
+        || Meta.Lods.empty() || Meta.Lods.size() > KMaxMeshLods
+        || (Meta.bIsSkinned && !Meta.SkeletonGuid.IsValid())
+        || !std::isfinite(Meta.BoundingRadius) || Meta.BoundingRadius < 0.0f) { return false; }
+    for (int Axis = 0; Axis < 3; ++Axis)
+    {
+        if (!std::isfinite(Meta.BoundsMin[Axis]) || !std::isfinite(Meta.BoundsMax[Axis])
+            || Meta.BoundsMin[Axis] > Meta.BoundsMax[Axis]) { return false; }
+    }
+    for (const auto& Slot : Meta.MaterialSlots)
+    {
+        if (Slot.Name.empty() || Slot.Name.size() > 512u) { return false; }
+    }
+    for (std::size_t I = 0; I < Meta.Lods.size(); ++I)
+    {
+        const auto& Lod = Meta.Lods[I];
+        if (Lod.LodIndex != I || !IsValidMeshLod(Lod, Meta.MaterialSlots.size())) { return false; }
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool SerializeMeshMeta(const FMeshAssetMeta& Meta, std::vector<std::byte>& Out)
 {
     Out.clear();
+    if (!IsValidMeshMeta(Meta)) { return false; }
     FAssetBinaryWriter W(Out);
+    W.WriteU8(KMeshSchemaVersion);
     W.WriteU8(Meta.bIsSkinned ? 1u : 0u);
-    W.WriteU8(0u);
     W.WriteU16(0u);
     for (int I = 0; I < 3; ++I) { W.WriteF32(Meta.BoundsMin[I]); }
     for (int I = 0; I < 3; ++I) { W.WriteF32(Meta.BoundsMax[I]); }
     W.WriteF32(Meta.BoundingRadius);
     W.WriteGuid(Meta.SkeletonGuid);
     W.WriteU32(static_cast<std::uint32_t>(Meta.MaterialSlots.size()));
-    for (const std::string& S : Meta.MaterialSlots) { W.WriteString(S); }
+    for (const auto& Slot : Meta.MaterialSlots)
+    {
+        W.WriteString(Slot.Name);
+        W.WriteGuid(Slot.DefaultMaterial);
+    }
     W.WriteU32(static_cast<std::uint32_t>(Meta.Lods.size()));
     for (const FMeshLodDesc& L : Meta.Lods)
     {
@@ -645,39 +709,44 @@ inline void SerializeMeshMeta(const FMeshAssetMeta& Meta, std::vector<std::byte>
             W.WriteU32(Sub.IndexOffset);
             W.WriteU32(Sub.IndexCount);
             W.WriteU32(Sub.MaterialSlot);
-            W.WriteString(Sub.MaterialName);
+            W.WriteU32(Sub.MeshletOffset);
+            W.WriteU32(Sub.MeshletCount);
         }
     }
+    return true;
 }
 
 [[nodiscard]] inline bool DeserializeMeshMeta(std::span<const std::byte> Bytes, FMeshAssetMeta& Out)
 {
-    Out = FMeshAssetMeta{};
+    FMeshAssetMeta Meta{};
     FAssetBinaryReader R(Bytes);
-    std::uint8_t SkinnedU8 = 0, Pad8 = 0;
+    std::uint8_t Version = 0, SkinnedU8 = 0;
     std::uint16_t Pad16 = 0;
-    if (!R.ReadU8(SkinnedU8) || !R.ReadU8(Pad8) || !R.ReadU16(Pad16)) { return false; }
-    Out.bIsSkinned = (SkinnedU8 != 0u);
-    for (int I = 0; I < 3; ++I) { if (!R.ReadF32(Out.BoundsMin[I])) { return false; } }
-    for (int I = 0; I < 3; ++I) { if (!R.ReadF32(Out.BoundsMax[I])) { return false; } }
-    if (!R.ReadF32(Out.BoundingRadius) || !R.ReadGuid(Out.SkeletonGuid)) { return false; }
+    // Legacy payloads began with a skinning flag (0 or 1).
+    if (!R.ReadU8(Version) || Version != KMeshSchemaVersion || !R.ReadU8(SkinnedU8)
+        || SkinnedU8 > 1u || !R.ReadU16(Pad16) || Pad16 != 0u) { return false; }
+    Meta.bIsSkinned = (SkinnedU8 != 0u);
+    for (int I = 0; I < 3; ++I) { if (!R.ReadF32(Meta.BoundsMin[I])) { return false; } }
+    for (int I = 0; I < 3; ++I) { if (!R.ReadF32(Meta.BoundsMax[I])) { return false; } }
+    if (!R.ReadF32(Meta.BoundingRadius) || !R.ReadGuid(Meta.SkeletonGuid)) { return false; }
     std::uint32_t MatCount = 0;
-    if (!R.ReadU32(MatCount) || MatCount > 4096u) { return false; }
-    Out.MaterialSlots.resize(MatCount);
+    if (!R.ReadU32(MatCount) || MatCount > KMaxMeshMaterialSlots) { return false; }
+    Meta.MaterialSlots.resize(MatCount);
     for (std::uint32_t I = 0; I < MatCount; ++I)
     {
-        if (!R.ReadString(Out.MaterialSlots[I], 512u)) { return false; }
+        auto& Slot = Meta.MaterialSlots[I];
+        if (!R.ReadString(Slot.Name, 512u) || !R.ReadGuid(Slot.DefaultMaterial)) { return false; }
     }
     std::uint32_t LodCount = 0;
-    if (!R.ReadU32(LodCount) || LodCount > 16u) { return false; }
-    Out.Lods.resize(LodCount);
+    if (!R.ReadU32(LodCount) || LodCount > KMaxMeshLods) { return false; }
+    Meta.Lods.resize(LodCount);
     for (std::uint32_t I = 0; I < LodCount; ++I)
     {
-        FMeshLodDesc& L = Out.Lods[I];
+        FMeshLodDesc& L = Meta.Lods[I];
         std::uint32_t SubCount = 0;
         if (!R.ReadU32(L.LodIndex) || !R.ReadU32(L.VertexCount) || !R.ReadU32(L.IndexCount)
             || !R.ReadU32(L.MeshletCount) || !R.ReadF32(L.ScreenSizeHint)
-            || !R.ReadU32(SubCount) || SubCount > 4096u)
+            || !R.ReadU32(SubCount) || SubCount > KMaxMeshSections)
         {
             return false;
         }
@@ -686,12 +755,14 @@ inline void SerializeMeshMeta(const FMeshAssetMeta& Meta, std::vector<std::byte>
         {
             if (!R.ReadU32(L.Submeshes[S].IndexOffset) || !R.ReadU32(L.Submeshes[S].IndexCount)
                 || !R.ReadU32(L.Submeshes[S].MaterialSlot)
-                || !R.ReadString(L.Submeshes[S].MaterialName, 512u))
+                || !R.ReadU32(L.Submeshes[S].MeshletOffset) || !R.ReadU32(L.Submeshes[S].MeshletCount))
             {
                 return false;
             }
         }
     }
+    if (R.Remaining() || !IsValidMeshMeta(Meta)) { return false; }
+    Out = std::move(Meta);
     return true;
 }
 

@@ -92,8 +92,6 @@ public:
 	virtual bool UnregisterVertexFactory(std::string_view Name) = 0;
 	[[nodiscard]] virtual const IMaterialVertexFactory* FindVertexFactory(
 		std::string_view Name) const noexcept = 0;
-	[[nodiscard]] virtual const IMaterialVertexFactory* FindVertexFactoryByRdgType(
-		const void* RdgTypeId) const noexcept = 0;
 
 	virtual bool RegisterShadingModel(const IMaterialShadingModel* Model) = 0;
 	virtual bool UnregisterShadingModel(std::string_view Name) = 0;

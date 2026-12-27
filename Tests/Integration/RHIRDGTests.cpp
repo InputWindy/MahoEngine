@@ -1161,18 +1161,14 @@ class FRHIRDGTestApp final : public FEngineBase
 			}
 			RHI->DestroyTexture(SpriteTex);
 
-			// ── 2c. Mobile-style 3D Forward (Color + Depth, VertexFactory, no Bindless/Indirect)
+			// ── 2c. Mobile-style 3D Forward (Color + Depth, two vertex streams, no Bindless/Indirect)
 			{
 				const auto BlockingUploads = RHI->GetCounters().BlockingUploads;
-				const Tests::FRdgMesh3DVF Factory;
-				FVertexInputLayout Layout{};
-				EXPECT(Factory.BuildInputLayout({}, EVertexFactoryPassType::Default, Layout));
-
 				FRHIGraphicsPipelineDesc FwdDesc{};
 				FwdDesc.VertexShader      = FRHIShaderBytecode::FromSpirV(Mesh3DVertSpv);
 				FwdDesc.FragmentShader    = FRHIShaderBytecode::FromSpirV(Mesh3DFragSpv);
-				FwdDesc.VertexBindings    = Layout.Bindings;
-				FwdDesc.VertexAttributes  = Layout.Attributes;
+				FwdDesc.VertexBindings    = Tests::FTriangleData::Bindings;
+				FwdDesc.VertexAttributes  = Tests::FTriangleData::Attributes;
 				FwdDesc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}, ERHIFormat::D32_SFloat};
 				FwdDesc.Layout.PushConstantBytes = 16;
 				FwdDesc.bDepthTest        = true;
@@ -1203,12 +1199,12 @@ class FRHIRDGTestApp final : public FEngineBase
 					Tests::FTriangleBuffers Inputs{};
 					EXPECT(Tests::AddTriangleUpload(Graph.View(), Inputs));
 					EXPECT(Graph.AddPass("Forward3D.Draw",
-						[Color, Depth, FwdPso, Inputs, Factory](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						[Color, Depth, FwdPso, Inputs](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.WriteTexture(Color));
 							EXPECT(Inputs.Read(Pass));
 							EXPECT(Pass.WriteTexture(Depth)); // derives DepthStencilAttachment
-							return [Color, Depth, FwdPso, Inputs, Factory](const FRDGPassContext& Ctx)
+							return [Color, Depth, FwdPso, Inputs](const FRDGPassContext& Ctx)
 							{
 								FRHIRenderingColorAttachment ColorAtt{};
 								ColorAtt.Texture    = Ctx.GetRHITexture(Color);
@@ -1228,11 +1224,10 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
 								Ctx.CommandList.SetScissor(0, 0, W, H);
 								Ctx.CommandList.BindPipeline(FwdPso);
-								const auto Geom = Inputs.Resolve(Ctx);
-								EXPECT(Factory.BindStreams(Ctx.CommandList, Geom));
+								EXPECT(Inputs.Bind(Ctx));
 								const float Blue[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
 								Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Blue, 1)));
-								Ctx.CommandList.DrawIndexed(Geom.IndexCount);
+								Ctx.CommandList.DrawIndexed(Tests::FTriangleData::IndexCount);
 								Ctx.CommandList.EndRendering();
 							};
 						}));
@@ -1299,16 +1294,14 @@ class FRHIRDGTestApp final : public FEngineBase
 					// Graphics reads IndirectRead and draws green via DrawIndexedIndirectCount (or Indirect)
 					const bool bIndirectCount = RHI->GetCapabilities().bDrawIndirectCount;
 					EXPECT(Graph.AddPass("GPUDriven.Draw",
-						[Color, Depth, ArgBuf, CntBuf, FwdPso, Inputs, bIndirectCount,
-							Factory](IRDGPassBuilder& Pass) -> FRDGExecuteFn
+						[Color, Depth, ArgBuf, CntBuf, FwdPso, Inputs, bIndirectCount](IRDGPassBuilder& Pass) -> FRDGExecuteFn
 						{
 							EXPECT(Pass.ReadBuffer(ArgBuf, ERHIBufferState::IndirectRead));
 							EXPECT(Pass.ReadBuffer(CntBuf, ERHIBufferState::IndirectRead));
 							EXPECT(Inputs.Read(Pass));
 							EXPECT(Pass.WriteTexture(Color));
 							EXPECT(Pass.WriteTexture(Depth));
-							return [Color, Depth, ArgBuf, CntBuf, FwdPso, Inputs, bIndirectCount,
-								Factory](const FRDGPassContext& Ctx)
+							return [Color, Depth, ArgBuf, CntBuf, FwdPso, Inputs, bIndirectCount](const FRDGPassContext& Ctx)
 							{
 								FRHIRenderingColorAttachment ColorAtt{};
 								ColorAtt.Texture    = Ctx.GetRHITexture(Color);
@@ -1328,8 +1321,7 @@ class FRHIRDGTestApp final : public FEngineBase
 								Ctx.CommandList.SetViewport(0, 0, float(W), float(H));
 								Ctx.CommandList.SetScissor(0, 0, W, H);
 								Ctx.CommandList.BindPipeline(FwdPso);
-								const auto Geom = Inputs.Resolve(Ctx);
-								EXPECT(Factory.BindStreams(Ctx.CommandList, Geom));
+								EXPECT(Inputs.Bind(Ctx));
 								const float Green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
 								Ctx.CommandList.PushConstants(0, std::as_bytes(std::span(&Green, 1)));
 								if (bIndirectCount)

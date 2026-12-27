@@ -34,15 +34,13 @@
 - **渲染场景后端和绘制分离。** [IRenderScene](Plugins/Gameplay/Features/RenderFeature/Public/Backend/RenderScene/IRenderScene.h) 维护单个世界的代理集合，按批提交变更，发布独立、不可变的 [RenderSceneTypes](Plugins/Gameplay/Features/RenderFeature/Public/DrawTypes/RenderScene/RenderSceneTypes.h) 快照。后端可由工具独立使用，可按逻辑模块 `RenderScene` 替换。逻辑资产和排序数据随快照交接。图形适配按项目选择接入 Graphics 公共接口，在本图解析资源。图内句柄不得跨图复用。具体绘制、可见性策略、LOD 和 RDG Pass 归图形侧 `Maho::IRenderFeature`。
 - **UI 的分工。** UIFeature 管理声明式视图树、绑定、交互和按世界的上下文。组件只保存实体关联、可见性等值数据。`UIFeature/Public/DrawTypes/` 通过 `Maho::UIDrawTypes` 单独公开绘制快照。`Public/Backend/` 公开后端协议，默认 ImGui 适配代码放在 `Private/ImGui/`，通过 Input 和 Window 处理交互。UIRenderFeature 只处理项目指定的绘制包、目标、纹理、GPU 资源和 RDG Pass，不驱动 UI、输入或业务事件。验证跨世界隔离、后端替换与卸载、快照复用和真实绘制。
 
-## Graphics 契约与验收
+## Graphics 与 Gameplay 冻结范围
 
-本次 UI 拆分的局部解冻仅覆盖 `Plugins/Graphics/Features/UIRenderFeature`、目录迁移和必要的构建接入，授权限于[本次重构与验收](Docs/UI.md)。RenderFramework、RHI、RDG、ShaderCompiler、Material 和其他冻结范围不变。
+**2026-12-27 已重新冻结 `Plugins/Graphics`，同时冻结 `Plugins/Gameplay`。** 覆盖两个目录的公共契约、默认实现、依赖、构建接入和随附后端。此前针对 PC GPU Driven、UI 拆分和 VertexFactory 的图形局部解冻均已结束。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展公共接口、改变既有行为或依赖边界，须先由开发者明确解冻对应范围。
 
-本分支同步公共图形接口。PC GPU Driven 管线的专项解冻限于开发者已批准的工作，不扩大到其他任务。本次同步不新增解冻范围，也不将专项验收标为完成。以下为上一轮冻结记录。
-
-**2026-12-26 已冻结 `Plugins/Graphics`。** 冻结范围包括 RHI、RDG、ShaderCompiler、Material、RenderFramework 和 UIRenderFeature 的公共契约、默认实现、依赖与构建接入。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展公共接口或改变既有行为契约须先由开发者明确解冻相应范围。[图形冻结与验收](Docs/GraphicsAcceptance.md)记录 67 个文件的清单摘要、实测工况和平台边界。
-
-RHI 提供图形 API 抽象与设备操作，RDG 根据图、Pass 与资源声明编排依赖、录制和提交。图内光栅附件通过 `RenderTargetBindingSlots` 声明，由 RDG 推导格式和采样数。项目通过 `TRenderFramework` 的策略和 Feature 组织具体绘制。[PC 2D 与 3D 前向样例](Samples/GraphicsPC/README.md)和集成测试可在冻结契约上继续迭代。本轮实测为 Windows PC，其他平台仍按各自验证记录处理。未扩大图形 API 或第三方依赖的授权范围。
+- **[Graphics](Docs/GraphicsAcceptance.md)。** RHI 提供图形设备操作。RDG 按图、Pass 和资源声明编排依赖、录制和提交，通过 `RenderTargetBindingSlots` 推导附件格式和采样数。Material 统一维护 [VertexFactory](Docs/ShaderParameters.md#vertexfactory)、几何布局、取数代码和材质变体，复用 Shader 参数协议。RDG 只按声明处理输入资源和绑定，不登记工厂。项目通过 `TRenderFramework` 的策略和 Feature 选择可见性、LOD、Section、实例和材质。
+- **[Gameplay](Docs/GameplayAcceptance.md)。** 覆盖独立 ECS、GameplayFramework 及 Features 中九个领域的组件、行为、公开值类型、快照、后端和图形适配。独立引用、后端替换和跨世界隔离继续适用。Gameplay 不持有图内资源，不决定具体绘制流程。
+- **项目侧开发。** 可在冻结目录之外用现有公共接口增加项目组件、Feature、后端、工厂、着色器和样例。冻结不扩大到独立的 Asset 插件、资产编译器或样例，也不改变其他模块的原有冻结范围。Windows 日常验收同时覆盖 Development 和 Shipping。各平台实测范围以验收记录为准。
 
 ## 窗口呈现表面 · 重新冻结
 

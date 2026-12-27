@@ -3,8 +3,8 @@
 #pragma once
 
 #include <RDG/IRDG.h>
-#include <RDG/VertexFactory.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -16,9 +16,17 @@ namespace Maho::Tests
 // RDG owns all four buffers and makes a copy of the stack data during setup.
 struct FTriangleData
 {
+	static constexpr std::array<FRHIVertexBinding, 2> Bindings{{ {0, 12, false}, {1, 20, false} }};
+	static constexpr std::array<FRHIVertexAttribute, 3> Attributes{{
+		{0, 0, ERHIVertexFormat::Float3, 0},
+		{1, 1, ERHIVertexFormat::Float3, 0},
+		{2, 1, ERHIVertexFormat::Float2, 12},
+	}};
+	static constexpr std::uint32_t IndexCount = 3;
+
 	float Positions[9] = { -1, -1, 0.8f, 3, -1, 0.8f, -1, 3, 0.8f };
 	float NormalUV[15] = { 0, 0, 1, 0, 0,  0, 0, 1, 2, 0,  0, 0, 1, 0, 2 };
-	std::uint32_t Indices[3] = { 0, 1, 2 };
+	std::uint32_t Indices[IndexCount] = { 0, 1, 2 };
 };
 
 struct FTriangleBuffers
@@ -32,19 +40,16 @@ struct FTriangleBuffers
 			&& Pass.ReadBuffer(Indices, ERHIBufferState::IndexInput);
 	}
 
-	[[nodiscard]] FMeshGeometry Resolve(const FRDGPassContext& Ctx) const
+	[[nodiscard]] bool Bind(const FRDGPassContext& Ctx) const
 	{
-		FMeshGeometry Mesh{};
-		Mesh.StreamCount = 2;
-		Mesh.Streams[0] = { Ctx.GetRHIBuffer(Positions), 0, 12, false };
-		Mesh.Streams[1] = { Ctx.GetRHIBuffer(NormalUV), 0, 20, false };
-		Mesh.ElementCount = 3;
-		Mesh.Elements[0] = { EVertexAttributeType::Position, 0, ERHIVertexFormat::Float3, 0 };
-		Mesh.Elements[1] = { EVertexAttributeType::Normal,   1, ERHIVertexFormat::Float3, 0 };
-		Mesh.Elements[2] = { EVertexAttributeType::UV0,      1, ERHIVertexFormat::Float2, 12 };
-		Mesh.VertexCount = Mesh.IndexCount = 3;
-		Mesh.IndexBuffer = Ctx.GetRHIBuffer(Indices);
-		return Mesh;
+		const auto PositionStream = Ctx.GetRHIBuffer(Positions, ERHIBufferState::VertexInput);
+		const auto NormalStream = Ctx.GetRHIBuffer(NormalUV, ERHIBufferState::VertexInput);
+		const auto IndexBuffer = Ctx.GetRHIBuffer(Indices, ERHIBufferState::IndexInput);
+		if (!PositionStream.IsValid() || !NormalStream.IsValid() || !IndexBuffer.IsValid()) return false;
+		Ctx.CommandList.BindVertexBuffer(0, PositionStream);
+		Ctx.CommandList.BindVertexBuffer(1, NormalStream);
+		Ctx.CommandList.BindIndexBuffer(IndexBuffer);
+		return true;
 	}
 };
 
@@ -80,48 +85,5 @@ struct FTriangleBuffers
 		};
 	});
 }
-
-class FRdgMesh3DVF final : public IVertexFactory
-{
-public:
-	static constexpr int KTypeTag = 0;
-
-	const void* GetTypeId() const noexcept override { return &KTypeTag; }
-	std::string_view GetName() const noexcept override { return "RdgMesh3D"; }
-
-	static void Layout(FVertexInputLayout& Out)
-	{
-		Out.Bindings = { { 0, 12, false }, { 1, 20, false } };
-		Out.Attributes = {
-			{ 0, 0, ERHIVertexFormat::Float3, 0 },
-			{ 1, 1, ERHIVertexFormat::Float3, 0 },
-			{ 2, 1, ERHIVertexFormat::Float2, 12 },
-		};
-	}
-
-	bool SupportsGeometry(const FMeshGeometry& Mesh, EVertexFactoryPassType) const noexcept override
-	{
-		return Mesh.IsValid() && Mesh.StreamCount == 2 && Mesh.Streams[0].IsValid() && Mesh.Streams[1].IsValid()
-			&& Mesh.FindStream(EVertexAttributeType::Position) == &Mesh.Streams[0]
-			&& Mesh.FindStream(EVertexAttributeType::Normal) == &Mesh.Streams[1]
-			&& Mesh.FindStream(EVertexAttributeType::UV0) == &Mesh.Streams[1];
-	}
-
-	bool BuildInputLayout(const FMeshGeometry&, EVertexFactoryPassType, FVertexInputLayout& Out) const override
-	{
-		Layout(Out);
-		return true;
-	}
-
-	bool BindStreams(IRHIPassCommands& Cmd, const FMeshGeometry& Mesh,
-		EVertexFactoryPassType Pass = EVertexFactoryPassType::Default) const override
-	{
-		if (!SupportsGeometry(Mesh, Pass)) return false;
-		for (std::uint32_t I = 0; I < Mesh.StreamCount; ++I)
-			Cmd.BindVertexBuffer(I, Mesh.Streams[I].Buffer, Mesh.Streams[I].Offset);
-		Cmd.BindIndexBuffer(Mesh.IndexBuffer, 0, Mesh.bIndex32);
-		return true;
-	}
-};
 
 } // namespace Maho::Tests

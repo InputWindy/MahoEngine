@@ -2,7 +2,7 @@
 // MIT license, see LICENSE.Maho2.txt.
 /// @file
 /// @brief Pipeline-extensible three-axis template interfaces:
-///          1. `IMaterialVertexFactory` — decoupled shader-side binding for an `IVertexFactory`
+///          1. `IMaterialVertexFactory` — geometry inputs, vertex layout and fetch code
 ///          2. `IMaterialShadingModel`  — shading/surface model GLSL declarations & evaluation
 ///          3. `IMaterialPassTemplate`  — pass admission (`ShouldCompile`), stage list, GLSL assembly, PSO state
 ///
@@ -15,11 +15,12 @@
 #include <Material/MaterialParamLayout.h>
 #include <Material/MaterialShaderABI.h>
 #include <Material/MaterialTypes.h>
-#include <RDG/PassParameters.h>
-#include <RDG/VertexFactory.h>
+#include <Material/VertexFactory.h>
+#include <RDG/IRDG.h>
 #include <ShaderCompiler/GlslParameters.h>
 #include <ShaderCompiler/IShaderCompiler.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -80,35 +81,6 @@ struct FMaterialEmitContext
 	std::vector<std::pair<std::string, std::string>> WrappedCodeBlocks;
 };
 
-// ── Axis 1: Vertex Factory (decoupled from IVertexFactory) ─────────────────────────────
-
-/// @brief Shader-side counterpart to `IVertexFactory` (matched optionally by `GetRdgTypeId()`).
-///        Keeps `Plugins/Graphics/RDG` completely free of GLSL or material concepts.
-class IMaterialVertexFactory
-{
-public:
-	virtual ~IMaterialVertexFactory() = default;
-
-	/// @brief Stable unique name (e.g. `"UIQuad"`, `"Sprite2D"`, `"LocalMesh3D"`, `"GpuDrivenCluster"`).
-	[[nodiscard]] virtual std::string_view GetName() const noexcept = 0;
-
-	/// @brief Optional link to an `IVertexFactory::GetTypeId()` (`nullptr` for compute / vertexless VF).
-	[[nodiscard]] virtual const void* GetRdgTypeId() const noexcept { return nullptr; }
-
-	/// @brief Optional usage tag checked against `FMaterialAsset::UsageTags` (empty = always allowed).
-	[[nodiscard]] virtual std::string_view GetUsageTag() const noexcept { return {}; }
-
-	/// @brief Returns the RHI vertex bindings & attributes for graphics PSO creation.
-	virtual void GetVertexInputLayout(FVertexInputLayout& OutLayout) const = 0;
-
-	/// @brief Emits GLSL vertex input declarations and fetch helper(s) for `Stage`.
-	virtual void EmitGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
-		std::string& OutGlsl) const = 0;
-
-	/// @brief Content hash of this VF's layout & GLSL code (invalidates DDC when VF code changes).
-	[[nodiscard]] virtual FMaterialHash128 GetCodeHash() const noexcept = 0;
-};
-
 // ── Axis 2: Shading Model ───────────────────────────────────────────────────────────────────
 
 /// @brief Extensible shading model registered by name (e.g. `"Unlit"`, `"DefaultLit"`, `"Sprite2D"`).
@@ -161,16 +133,36 @@ struct FMaterialPassBindingLayout
 	/// @brief Optional sampled texture slot (`0..7`, or `KMaterialInvalidSlot` if unused) for `sampler2DArray` helper.
 	std::uint32_t MaterialArray2DTextureSlot = KMaterialInvalidSlot;
 
-	/// Pass parameters occupy the first slots of each class, followed by
+	/// Pass fields come first, then the selected factory fields, then
 	/// material globals, parameter table and textures. This layout stays fixed
 	/// across shader variants, even when optimization removes a declaration.
 	/// The result owns all metadata needed after the template callback.
 	template<class P>
-	[[nodiscard]] static FMaterialPassBindingLayout FromParameters(bool bBindless,
+	[[nodiscard]] static FMaterialPassBindingLayout FromParameters(const IMaterialVertexFactory& VF, bool bBindless,
 		FMaterialTextureSlots Textures = {}) noexcept try
 	{
 		FMaterialPassBindingLayout Out;
-		const auto Fields = GetShaderFields<P>();
+		const auto Pass = GetShaderFields<P>();
+		const auto Geometry = VF.GetParameterFields();
+		Out.FactoryName = VF.GetName();
+		Out.FactoryHash = VF.GetCodeHash();
+		FVertexInputLayout Inputs;
+		VF.GetVertexInputLayout(Inputs);
+		Out.VertexStreams = std::move(Inputs.Bindings);
+		std::vector<FShaderField> Fields;
+		Fields.reserve(Pass.size() + Geometry.size());
+		Fields.insert(Fields.end(), Pass.begin(), Pass.end());
+		for (const auto& Field : Geometry)
+		{
+			using K = EShaderField;
+			if (Field.Kind == K::ReadTexture || Field.Kind == K::WriteTexture || Field.Kind == K::ReadWriteTexture
+				|| Field.Kind == K::WriteBuffer || Field.Kind == K::ReadWriteBuffer)
+			{
+				Out.Error = "vertex factory requires read-only inputs: " + std::string(Field.Name);
+				return Out;
+			}
+			Fields.push_back(Field);
+		}
 		for (const auto& Field : Fields)
 		{
 			if (Field.Name.starts_with("uMaho") || Field.Name.starts_with("Maho")
@@ -183,6 +175,7 @@ struct FMaterialPassBindingLayout
 		if (!GlslParameters::Emit(Fields, GlslParameters::ESlots::Fixed, Out.Parameters,
 			Out.FieldBindings, Out.Declarations, Out.Error)) return Out;
 
+		Out.PassFieldCount = Pass.size();
 		Out.Layout = Out.Parameters;
 		auto& Total = Out.Layout;
 		Total.bUseBindless = bBindless;
@@ -206,13 +199,35 @@ struct FMaterialPassBindingLayout
 	{
 		// Template callbacks cannot propagate allocation errors through the
 		// module boundary. Return an invalid layout without allocating a message.
-		FMaterialPassBindingLayout Failed;
-		Failed.MaterialParamSsboSlot = KMaterialInvalidSlot;
-		return Failed;
+		return {};
 	}
 
 	/// In GetShaderFields<P>() order. Views are borrowed from this layout.
-	[[nodiscard]] std::span<const FShaderBinding> GetParameterBindings() const noexcept { return FieldBindings; }
+	[[nodiscard]] std::span<const FShaderBinding> GetParameterBindings() const noexcept
+	{
+		if (PassFieldCount > FieldBindings.size()) return {};
+		return std::span(FieldBindings).first(PassFieldCount);
+	}
+	[[nodiscard]] std::span<const FShaderBinding> GetVertexParameterBindings() const noexcept
+	{
+		if (PassFieldCount > FieldBindings.size()) return {};
+		return std::span(FieldBindings).subspan(PassFieldCount);
+	}
+	[[nodiscard]] bool Matches(const IMaterialVertexFactory& VF) const noexcept
+	{
+		return FactoryName == VF.GetName() && FactoryHash == VF.GetCodeHash()
+			&& GetVertexParameterBindings().size() == VF.GetParameterFields().size();
+	}
+
+	/// Use inside this graph's pass setup. Capture the returned value in the
+	/// recorder and call Bind after selecting the matching pipeline.
+	template<class VF>
+	[[nodiscard]] std::optional<TRDGPassInputs<typename VF::FParameters>> PrepareGeometry(
+		FRDGGraphView& Graph, IRDGPassBuilder& Pass, const VF& Factory, typename VF::FParameters Values) const
+	{
+		if (!IsValid(Layout.bUseBindless) || !Matches(Factory)) return {};
+		return Graph.PrepareInputs(Pass, std::move(Values), GetVertexParameterBindings(), VertexStreams);
+	}
 	[[nodiscard]] std::string_view GetDeclarations() const noexcept { return Declarations; }
 	[[nodiscard]] std::string_view GetError() const noexcept { return Error; }
 
@@ -220,7 +235,8 @@ struct FMaterialPassBindingLayout
 	/// permutation uses bindless 2D textures its ordinary 2D range is ignored.
 	[[nodiscard]] constexpr bool IsValid(bool bBindless) const noexcept
 	{
-		if (!Error.empty() || Layout.bUseBindless != bBindless || (Layout.PushConstantBytes % 4u) != 0u
+		if (FactoryName.empty() || !FactoryHash.IsValid() || !Error.empty()
+			|| Layout.bUseBindless != bBindless || (Layout.PushConstantBytes % 4u) != 0u
 			|| Layout.PushConstantBytes < Parameters.PushConstantBytes
 			|| Layout.UniformBindingCount < Parameters.UniformBindingCount
 			|| Layout.StorageImageBindingCount < Parameters.StorageImageBindingCount
@@ -251,6 +267,10 @@ struct FMaterialPassBindingLayout
 
 private:
 	FShaderLayout Parameters{};
+	std::string FactoryName;
+	FMaterialHash128 FactoryHash{};
+	std::vector<FRHIVertexBinding> VertexStreams;
+	std::size_t PassFieldCount = 0;
 	std::vector<FShaderBinding> FieldBindings;
 	std::string Declarations;
 	std::string Error;
@@ -281,7 +301,7 @@ public:
 	/// @brief Returns the complete layout for this permutation. Layout.bUseBindless must
 	/// match bBindless. Custom auxiliary bindings occupy slots outside the material ranges.
 	[[nodiscard]] virtual FMaterialPassBindingLayout GetBindingLayout(
-		const FMaterialAsset& Master, bool bBindless) const noexcept = 0;
+		const FMaterialAsset& Master, const IMaterialVertexFactory& VF, bool bBindless) const noexcept = 0;
 
 	/// @brief Emits complete, legal GLSL 460 source for `Stage` using the pre-built blocks in `Ctx`.
 	[[nodiscard]] virtual bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,

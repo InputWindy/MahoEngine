@@ -535,24 +535,6 @@ public:
 		return nullptr;
 	}
 
-	const IMaterialVertexFactory* FindVertexFactoryByRdgType(const void* RdgTypeId) const noexcept override
-	{
-		if (RdgTypeId == nullptr)
-		{
-			return nullptr;
-		}
-		const std::lock_guard Lock(Mutex);
-		if (bStopping) return nullptr;
-		for (const auto& Pair : VertexFactories)
-		{
-			if (Pair.second->GetRdgTypeId() == RdgTypeId)
-			{
-				return Pair.second;
-			}
-		}
-		return nullptr;
-	}
-
 	bool RegisterShadingModel(const IMaterialShadingModel* Model) override
 	{
 		const std::lock_guard Lock(Mutex);
@@ -1306,8 +1288,8 @@ public:
 			return false;
 		}
 		const auto Anchors      = BuildCodeBlockAnchors(Master);
-		const auto PassBindings = Pass->GetBindingLayout(Master, bLocalBindless);
-		if (!PassBindings.IsValid(bLocalBindless))
+		const auto PassBindings = Pass->GetBindingLayout(Master, *VF, bLocalBindless);
+		if (!PassBindings.IsValid(bLocalBindless) || !PassBindings.Matches(*VF))
 		{
 			OutDiag.Section = "Template";
 			OutDiag.Message = PassBindings.GetError().empty() ? "invalid material parameter layout" : PassBindings.GetError();
@@ -2864,13 +2846,23 @@ private:
 			const auto Bound = OutTargetMap->find(PermKey);
 			if (Bound != OutTargetMap->end()) return Bound->second;
 		}
-		auto Bindings = Pass.GetBindingLayout(Master.Asset, bBindless);
+		auto Bindings = Pass.GetBindingLayout(Master.Asset, VF, bBindless);
+		// Reject a template returning another factory's ABI before a DDC lookup.
+		if (Bindings.GetError().empty() && !Bindings.Matches(VF)) Bindings = {};
 		FMaterialHasher PassHashMix;
+		PassHashMix.AppendText("Material.Geometry.1");
 		PassHashMix.AppendHash(Pass.GetCodeHash());
 		PassHashMix.AppendText(Pass.GetName());
 		PassHashMix.AppendText(Model.GetName());
 		PassHashMix.AppendText(VF.GetName());
 		PassHashMix.AppendText(Bindings.GetDeclarations());
+		PassHashMix.AppendU64(Bindings.GetParameterBindings().size());
+		for (const auto& Field : VF.GetParameterFields())
+		{
+			PassHashMix.AppendText(Field.Name);
+			PassHashMix.AppendU32(static_cast<std::uint32_t>(Field.Kind));
+			PassHashMix.AppendU32(static_cast<std::uint32_t>(Field.Sampler));
+		}
 		if (!Bindings.GetError().empty()) PassHashMix.AppendText(Bindings.GetError());
 		PassHashMix.AppendU32(Bindings.Layout.PushConstantBytes);
 		PassHashMix.AppendU32(Bindings.Layout.UniformBindingCount);
@@ -3381,8 +3373,6 @@ private:
 		const FMaterialShaderJob& Job)
 	{
 		FRHIGraphicsPipelineDesc Desc{};
-		Desc.VertexBindings             = VertexLayout.Bindings;
-		Desc.VertexAttributes           = VertexLayout.Attributes;
 		if (TargetDesc.bUsePerAttachmentBlend)
 		{
 			Desc.ColorBlendModes = TargetDesc.ColorBlendModes;
@@ -3413,6 +3403,9 @@ private:
 		Desc.DebugName                  = Job.DebugName;
 
 		Pass.CustomizeGraphicsPipelineDesc(Master.Asset, TargetDesc, Desc);
+		// Only the selected factory defines vertex input, including empty pulling layouts.
+		Desc.VertexBindings = VertexLayout.Bindings;
+		Desc.VertexAttributes = VertexLayout.Attributes;
 		Desc.Targets = TargetDesc.Targets;
 		Desc.NormalizeInactiveState();
 		Desc.Layout = Job.Bindings.Layout;

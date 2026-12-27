@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <limits>
 #include <variant>
+#include <vector>
 
 namespace
 {
@@ -150,9 +151,9 @@ bool ComponentsAndVisibility()
     CHECK(Render && Game.Initialize());
     auto& Reg = Game.GetRegistry();
     FStaticMeshComponent Static{};
-    Static.Proxy.Mesh = {10, 1};
+    Static.Mesh = {10, 1};
     FSkeletalMeshComponent Skin{};
-    Skin.Proxy.Mesh = {10, 2};
+    Skin.Mesh = {10, 2};
     FDecalComponent Decal{};
     Decal.Proxy.Material = {20, 1};
     const auto Entity = Reg.CreateEntityInPartition(4, Sprite(), Static, Skin, FLightComponent{}, FCameraComponent{}, Decal);
@@ -169,8 +170,8 @@ bool ComponentsAndVisibility()
         const auto* Item = Find(Full, Entity, Kind);
         CHECK(Item && Item->RelativeWorldAabb.Min == World.RelativePosition && Item->RelativeWorldAabb.Max == World.RelativePosition);
     }
-    CHECK(std::get<FStaticMeshProxy>(Find(Full, Entity, EKind::StaticMesh)->Payload).Mesh == Static.Proxy.Mesh);
-    CHECK(std::get<FSkeletalMeshProxy>(Find(Full, Entity, EKind::SkeletalMesh)->Payload).Mesh == Skin.Proxy.Mesh);
+    CHECK(std::get<FStaticMeshProxy>(Find(Full, Entity, EKind::StaticMesh)->Payload).Mesh == Static.Mesh);
+    CHECK(std::get<FSkeletalMeshProxy>(Find(Full, Entity, EKind::SkeletalMesh)->Payload).Mesh == Skin.Mesh);
     CHECK(std::get<FDecalProxy>(Find(Full, Entity, EKind::Decal)->Payload).Material == Decal.Proxy.Material);
 
     // Exercise each change filter in isolation. Other columns must not mask a missed edit.
@@ -185,15 +186,23 @@ bool ComponentsAndVisibility()
         CHECK(Item && std::get<T>(Item->Payload) == Value.Proxy);
         return true;
     };
-    Static.Proxy.Section = 6;
-    Skin.Proxy.Pose = {30, 1};
-    Skin.Proxy.PoseRevision = 25;
+    Static.Mesh = {10, 3};
+    Skin.Pose = {30, 1};
+    Skin.PoseRevision = 25;
     FLightComponent Light{};
     Light.Proxy.Intensity = 5;
     FCameraComponent Camera{};
     Camera.Proxy.Projection = ECameraProjection::Perspective;
     Decal.Proxy.Opacity = 0.25f;
-    CHECK(Change(EKind::StaticMesh, Static) && Change(EKind::SkeletalMesh, Skin));
+    *Reg.GetComponent<FStaticMeshComponent>(Entity) = Static;
+    CHECK(Tick() && Render->GetStats().LastVisitedEntities == 1);
+    const auto* ChangedMesh = Find(Render->Snapshot(), Entity, EKind::StaticMesh);
+    CHECK(ChangedMesh && std::get<FStaticMeshProxy>(ChangedMesh->Payload).Mesh == Static.Mesh);
+    *Reg.GetComponent<FSkeletalMeshComponent>(Entity) = Skin;
+    CHECK(Tick() && Render->GetStats().LastVisitedEntities == 1);
+    const auto* ChangedSkin = Find(Render->Snapshot(), Entity, EKind::SkeletalMesh);
+    CHECK(ChangedSkin && std::get<FSkeletalMeshProxy>(ChangedSkin->Payload).Pose == Skin.Pose
+        && std::get<FSkeletalMeshProxy>(ChangedSkin->Payload).PoseRevision == Skin.PoseRevision);
     CHECK(Change(EKind::Light, Light) && Change(EKind::Camera, Camera) && Change(EKind::Decal, Decal));
     CHECK(std::get<FSkeletalMeshProxy>(Find(Full, Entity, EKind::SkeletalMesh)->Payload).PoseRevision == 0);
     FSceneBoundsComponent Bounds{};
@@ -231,6 +240,318 @@ bool ComponentsAndVisibility()
     CHECK(Reg.AddComponent(New, Sprite(9)) && Tick() && Render->Snapshot()->Size() == 1);
     Reg.Clear();
     CHECK(Tick() && Render->Snapshot()->Size() == 0 && Full->Size() == 6);
+    return true;
+}
+
+bool GeometryLods()
+{
+    TGameplayFramework<D3> Game;
+    auto* Render = Game.AddFeature<TRenderFeature<D3>>();
+    CHECK(Render && Game.Initialize());
+    auto& Reg = Game.GetRegistry();
+    FGameplayFrameParams Step{};
+    const auto Tick = [&] { ++Step.FrameNumber; return Game.Tick(Step) == EResult::Success; };
+    FStaticMeshComponent Static{};
+    Static.Mesh = {10, 1};
+    FSkeletalMeshComponent Skin{};
+    Skin.Mesh = {10, 2};
+    FDecalComponent Decal{};
+    Decal.Proxy.Material = {11, 1};
+    FLandscapeComponent Land{};
+    Land.Proxy.Heightmap = {12, 1};
+    Land.Proxy.Material = {12, 2};
+    Land.Proxy.QuadsX = 64;
+    Land.Proxy.QuadsY = 32;
+    FFoliageComponent Trees{};
+    Trees.Mesh = Static.Mesh;
+    Trees.Instances = {{13, 1}, 7, 8192, 1};
+    FHLODComponent Group{};
+    Group.Mesh = Static.Mesh;
+    Group.Cluster = 1234;
+    Group.Layer = 2;
+    FInstancedStaticMeshComponent Props{};
+    Props.Mesh = Static.Mesh;
+    Props.Instances = {{13, 2}, 15, 32, 3};
+    FDynamicMeshComponent Dynamic{};
+    Dynamic.Mesh = Static.Mesh;
+    Dynamic.GeometryRevision = 5;
+    FSplineMeshComponent Rail{};
+    Rail.Mesh = Static.Mesh;
+    const auto E = Reg.CreateEntityInPartition(4, FWorldTransform3DComponent{}, Sprite(), Static, Skin,
+        FLightComponent{}, FCameraComponent{}, Decal, Land, Trees, Group, Props, Dynamic, Rail);
+    CHECK(E.IsValid());
+    constexpr FAssetGuid Paint{20, 1}, Cloth{20, 2}, Leaves{20, 3}, Baked{20, 4};
+    constexpr FAssetGuid Wood{20, 5}, Stone{20, 6}, Steel{20, 7};
+    CHECK(Render->SetMaterial<FStaticMeshComponent>(E, 0, Paint));
+    CHECK(Render->SetMaterial<FSkeletalMeshComponent>(E, 0, Cloth));
+    CHECK(Render->SetMaterial<FFoliageComponent>(E, 0, Leaves));
+    CHECK(Render->SetMaterial<FHLODComponent>(E, 0, Baked));
+    CHECK(Render->SetMaterial<FInstancedStaticMeshComponent>(E, 0, Wood));
+    CHECK(Render->SetMaterial<FDynamicMeshComponent>(E, 0, Stone));
+    CHECK(Render->SetMaterial<FSplineMeshComponent>(E, 0, Steel) && Tick());
+    constexpr auto Count = std::variant_size_v<FRenderProxyPayload>;
+    const auto Full = Render->Snapshot();
+    CHECK(Full && Full->Size() == Count);
+    for (const auto Kind : {EKind::Sprite, EKind::StaticMesh, EKind::SkeletalMesh, EKind::Light, EKind::Camera,
+                            EKind::Decal, EKind::Landscape, EKind::Foliage, EKind::HLOD,
+                            EKind::InstancedStaticMesh, EKind::DynamicMesh, EKind::SplineMesh})
+    {
+        CHECK(Find(Full, E, Kind));
+    }
+    const auto& Batch = std::get<FFoliageProxy>(Find(Full, E, EKind::Foliage)->Payload);
+    const auto& Cluster = std::get<FHLODProxy>(Find(Full, E, EKind::HLOD)->Payload);
+    const auto& PropBatch = std::get<FInstancedStaticMeshProxy>(Find(Full, E, EKind::InstancedStaticMesh)->Payload);
+    const auto& Geometry = std::get<FDynamicMeshProxy>(Find(Full, E, EKind::DynamicMesh)->Payload);
+    const auto& Spline = std::get<FSplineMeshProxy>(Find(Full, E, EKind::SplineMesh)->Payload);
+    CHECK(Batch.Instances == Trees.Instances && PropBatch.Instances == Props.Instances);
+    CHECK(Cluster.Cluster == Group.Cluster && Cluster.Layer == Group.Layer);
+
+    // Only one LOD column changes per tick. Shared mesh IDs must not alias material bindings.
+    const auto EditLod = [&]<class T>(const TRenderComponent<T>& Source, EKind Kind, FAssetGuid Material)
+    {
+        auto* Value = Reg.GetComponent<TRenderComponent<T>>(E);
+        CHECK(Value);
+        auto Lod = Source.Lod;
+        Lod.Min = Lod.Max = 2;
+        Value->Lod = Lod;
+        CHECK(Tick() && Render->GetStats().LastVisitedEntities == 1);
+        const auto* Item = Find(Render->Snapshot(), E, Kind);
+        CHECK(Item);
+        const auto& Proxy = std::get<T>(Item->Payload);
+        CHECK(Proxy.Mesh == Source.Mesh && Proxy.Lod == Lod && Proxy.OverrideMaterials.GetMaterial(0) == Material);
+        CHECK(std::get<T>(Find(Full, E, Kind)->Payload).Lod == Source.Lod);
+        return true;
+    };
+    CHECK(EditLod(Static, EKind::StaticMesh, Paint) && EditLod(Skin, EKind::SkeletalMesh, Cloth));
+    CHECK(EditLod(Trees, EKind::Foliage, Leaves) && EditLod(Group, EKind::HLOD, Baked));
+    CHECK(EditLod(Props, EKind::InstancedStaticMesh, Wood));
+    CHECK(EditLod(Dynamic, EKind::DynamicMesh, Stone) && EditLod(Rail, EKind::SplineMesh, Steel));
+    Reg.GetComponent<FLandscapeComponent>(E)->Proxy.Lod.Bias = 1;
+    CHECK(Tick() && Render->GetStats().LastVisitedEntities == 1);
+    const auto* Tile = Find(Render->Snapshot(), E, EKind::Landscape);
+    CHECK(Tile && std::get<FLandscapeProxy>(Tile->Payload).Lod.Bias == 1);
+    CHECK(std::get<FLandscapeProxy>(Find(Full, E, EKind::Landscape)->Payload) == Land.Proxy);
+
+    // Keep the asset IDs fixed. A new revision or segment must publish even
+    // when the instance range, LOD and materials are otherwise unchanged.
+    const auto EditStream = [&]<class T>(const TRenderComponent<T>& Source, EKind Kind, FAssetGuid Material)
+    {
+        auto Next = Source.Instances;
+        ++Next.Revision;
+        Reg.GetComponent<TRenderComponent<T>>(E)->Instances.Revision = Next.Revision;
+        CHECK(Tick() && Render->GetStats().LastVisitedEntities == 1);
+        const auto* Item = Find(Render->Snapshot(), E, Kind);
+        CHECK(Item);
+        const auto& Proxy = std::get<T>(Item->Payload);
+        CHECK(Proxy.Instances == Next && Proxy.OverrideMaterials.GetMaterial(0) == Material);
+        return true;
+    };
+    CHECK(EditStream(Trees, EKind::Foliage, Leaves) && EditStream(Props, EKind::InstancedStaticMesh, Wood));
+    ++Reg.GetComponent<FDynamicMeshComponent>(E)->GeometryRevision;
+    CHECK(Tick() && Render->GetStats().LastVisitedEntities == 1);
+    const auto* Updated = Find(Render->Snapshot(), E, EKind::DynamicMesh);
+    CHECK(Updated);
+    const auto& Changed = std::get<FDynamicMeshProxy>(Updated->Payload);
+    CHECK(Changed.Mesh == Dynamic.Mesh && Changed.GeometryRevision == Dynamic.GeometryRevision + 1);
+    CHECK(Changed.OverrideMaterials.GetMaterial(0) == Stone);
+    auto Segment = Rail.Segment;
+    Segment.Start = {1, 2, 3};
+    Segment.End = {5, 6, 7};
+    Segment.StartTangent = {3, 0, 1};
+    Segment.EndTangent = {1, 2, 0};
+    Segment.StartRollRad = -0.25f;
+    Segment.EndRollRad = 0.5f;
+    Segment.ForwardAxis = ESplineMeshAxis::Y;
+    Reg.GetComponent<FSplineMeshComponent>(E)->Segment = Segment;
+    CHECK(Tick() && Render->GetStats().LastVisitedEntities == 1);
+    const auto* Bent = Find(Render->Snapshot(), E, EKind::SplineMesh);
+    CHECK(Bent);
+    const auto& Curve = std::get<FSplineMeshProxy>(Bent->Payload);
+    CHECK(Curve.Segment == Segment && Curve.OverrideMaterials.GetMaterial(0) == Steel);
+
+    // Withdrawing the ninth bit must preserve the lower and higher bits.
+    Reg.GetComponent<FHLODComponent>(E)->VisibilityMask = 0;
+    CHECK(Tick() && Render->Snapshot()->Size() == Count - 1 && Render->GetStats().LastRemovals == 1);
+    CHECK(!Find(Render->Snapshot(), E, EKind::HLOD) && Find(Render->Snapshot(), E, EKind::Sprite));
+    CHECK(Find(Render->Snapshot(), E, EKind::SplineMesh));
+    Reg.GetComponent<FHLODComponent>(E)->VisibilityMask = 1;
+    CHECK(Tick() && Render->Snapshot()->Size() == Count);
+    Reg.SetPartitionGroupActive(4, false);
+    CHECK(Tick() && !Render->Snapshot()->Size() && Render->GetStats().LastRemovals == Count);
+    Reg.SetPartitionGroupActive(4, true);
+    CHECK(Tick() && Render->Snapshot()->Size() == Count);
+    const auto* Restored = Find(Render->Snapshot(), E, EKind::HLOD);
+    CHECK(Restored && Restored->VisibilityMask == 1);
+    const auto& Retained = std::get<FHLODProxy>(Restored->Payload);
+    CHECK(Retained.OverrideMaterials.GetMaterial(0) == Baked && Retained.Lod.Min == 2 && Retained.Lod.Max == 2);
+    CHECK(Reg.RemoveComponent<FHLODComponent>(E) && Tick() && Render->Snapshot()->Size() == Count - 1);
+    CHECK(!Find(Render->Snapshot(), E, EKind::HLOD));
+    CHECK(Reg.AddComponent(E, Group) && Tick() && Render->Snapshot()->Size() == Count);
+    const auto* Fresh = Find(Render->Snapshot(), E, EKind::HLOD);
+    CHECK(Fresh && !std::get<FHLODProxy>(Fresh->Payload).OverrideMaterials.Size());
+    CHECK(Render->GetMaterials<FFoliageComponent>(E).GetMaterial(0) == Leaves);
+    CHECK(Reg.DestroyEntity(E) && Tick() && Render->Snapshot()->Size() == 0);
+    CHECK(Cluster.OverrideMaterials.GetMaterial(0) == Baked && Batch.OverrideMaterials.GetMaterial(0) == Leaves);
+    CHECK(Batch.Instances == Trees.Instances && PropBatch.Instances == Props.Instances);
+    CHECK(Geometry.GeometryRevision == Dynamic.GeometryRevision && Spline.Segment == Rail.Segment);
+    return true;
+}
+
+bool MeshOverrides()
+{
+    using FStatic = FStaticMeshComponent;
+    using FSkin = FSkeletalMeshComponent;
+    constexpr FAssetGuid Brick{1, 1}, Glass{1, 2}, Cloth{1, 3}, Metal{1, 4};
+    constexpr std::uint32_t Last = KMaxMeshMaterialSlots - 1;
+    TRenderFeature<D3> Render;
+    TGameplayFramework<D3> Game;
+    CHECK(Game.AttachExternalFeature(&Render) && Game.Initialize());
+    auto& Reg = Game.GetRegistry();
+    FStatic Static{};
+    Static.Mesh = {2, 1};
+    FSkin Skin{};
+    Skin.Mesh = {2, 2};
+    Skin.Pose = {3, 1};
+    Skin.PoseRevision = 17;
+    const auto A = Reg.CreateEntityInPartition(1, FWorldTransform3DComponent{}, Static, Skin);
+    const auto B = Reg.CreateEntityInPartition(2, FWorldTransform3DComponent{}, Static);
+    CHECK(A.IsValid() && B.IsValid());
+    FGameplayFrameParams Step{};
+    const auto Tick = [&] { ++Step.FrameNumber; return Game.Tick(Step) == EResult::Success; };
+    const auto Mesh = [](const FRenderSceneSnapshot& S, FEntity E)
+    {
+        const auto* P = Find(S, E, EKind::StaticMesh);
+        return P ? std::get_if<FStaticMeshProxy>(&P->Payload) : nullptr;
+    };
+    const auto Skeletal = [&](const FRenderSceneSnapshot& S)
+    {
+        const auto* P = Find(S, A, EKind::SkeletalMesh);
+        return P ? std::get_if<FSkeletalMeshProxy>(&P->Payload) : nullptr;
+    };
+
+    // Both objects start with the same sparse set. Editing the source object
+    // must not affect either installed copy, even before the first extraction.
+    FMeshMaterialOverrides Shared;
+    CHECK(Shared.SetMaterial(Last, Metal) && Shared.SetMaterial(0, Brick) && Shared.SetMaterial(3, Glass));
+    CHECK(Shared.Size() == 3 && !Shared.GetMaterial(2).IsValid());
+    CHECK(Render.SetMaterials<FStatic>(A, Shared) && Render.SetMaterials<FStatic>(B, Shared));
+    CHECK(Render.SetMaterial<FSkin>(A, 3, Cloth) && Render.SetMaterial<FSkin>(A, Last, Brick));
+    // A transient mesh swap must not make inspection or an invalid edit
+    // destructive. Neither row has changed mesh at the extraction boundary.
+    auto* Inspected = Reg.GetComponent<FStatic>(A);
+    auto* Rejected = Reg.GetComponent<FStatic>(B);
+    CHECK(Inspected && Rejected);
+    Inspected->Mesh = Rejected->Mesh = FAssetGuid{2, 3};
+    CHECK(!Render.GetMaterials<FStatic>(A).Size());
+    CHECK(!Render.SetMaterial<FStatic>(B, KMaxMeshMaterialSlots, Metal));
+    Inspected->Mesh = Rejected->Mesh = Static.Mesh;
+    CHECK(Shared.ClearMaterial(3) && Shared.SetMaterial(0, Cloth) && Tick());
+    const auto Saved = Render.Snapshot();
+    CHECK(Saved && Saved->Size() == 3);
+    for (const auto Entity : {A, B})
+    {
+        const auto* Entry = Mesh(Saved, Entity);
+        CHECK(Entry && Entry->Mesh == Static.Mesh && Entry->OverrideMaterials.Size() == 3);
+        CHECK(Entry->OverrideMaterials.GetMaterial(0) == Brick && Entry->OverrideMaterials.GetMaterial(3) == Glass
+            && Entry->OverrideMaterials.GetMaterial(Last) == Metal && !Entry->OverrideMaterials.GetMaterial(2).IsValid());
+    }
+    const auto* InitialSkin = Skeletal(Saved);
+    CHECK(InitialSkin && InitialSkin->Mesh == Skin.Mesh && InitialSkin->Pose == Skin.Pose
+        && InitialSkin->PoseRevision == Skin.PoseRevision && InitialSkin->OverrideMaterials.Size() == 2
+        && InitialSkin->OverrideMaterials.GetMaterial(3) == Cloth && InitialSkin->OverrideMaterials.GetMaterial(Last) == Brick);
+
+    CHECK(!Render.SetMaterial<FStatic>(A, 0, {}) && !Render.SetMaterial<FSkin>(A, KMaxMeshMaterialSlots, Glass));
+    CHECK(!Render.SetMaterial<FStatic>(A, std::numeric_limits<std::uint32_t>::max(), Glass));
+    CHECK(!Render.SetMaterial<FSkin>(B, 0, Brick) && !Render.SetMaterials<FStatic>({}, Shared));
+    CHECK(Tick() && Render.Snapshot() == Saved);
+    CHECK(Render.SetMaterial<FStatic>(A, 0, Metal) && Render.ClearMaterial<FStatic>(A, 3));
+    CHECK(Render.ClearMaterial<FSkin>(A, Last) && Tick());
+    const auto Updated = Render.Snapshot();
+    const auto* Edited = Mesh(Updated, A);
+    CHECK(Edited && Edited->OverrideMaterials.Size() == 2 && Edited->OverrideMaterials.GetMaterial(0) == Metal
+        && !Edited->OverrideMaterials.GetMaterial(3).IsValid() && Edited->OverrideMaterials.GetMaterial(Last) == Metal);
+    CHECK(Skeletal(Updated) && Skeletal(Updated)->OverrideMaterials.Size() == 1
+        && Skeletal(Updated)->OverrideMaterials.GetMaterial(3) == Cloth);
+    CHECK(Mesh(Updated, B) && *Mesh(Updated, B) == *Mesh(Saved, B));
+    CHECK(Render.SetMaterial<FStatic>(A, 0, Metal));
+    CHECK(Tick() && Render.Snapshot() == Updated && Render.GetStats().LastVisitedEntities == 0);
+
+    // ECS relocation is a byte copy. Copying a live component into a new entity
+    // cannot transfer the old owner's binding. Explicit copying remains possible.
+    const auto Copied = *Reg.GetComponentConst<FStatic>(A);
+    const auto Clone = Reg.CreateEntity(FWorldTransform3DComponent{}, Copied);
+    CHECK(Clone.IsValid() && Tick() && Mesh(Render.Snapshot(), Clone)
+        && Mesh(Render.Snapshot(), Clone)->OverrideMaterials.Size() == 0);
+    CHECK(Render.SetMaterials<FStatic>(Clone, Render.GetMaterials<FStatic>(A)) && Tick());
+    CHECK(Mesh(Render.Snapshot(), Clone) && *Mesh(Render.Snapshot(), Clone) == *Edited);
+    CHECK(Reg.DestroyEntity(Clone));
+
+    // Suspending extraction does not delete the instance data. Reattach while
+    // the partition is asleep and confirm changes on the other partition.
+    Reg.SetPartitionGroupActive(1, false);
+    CHECK(Tick() && Render.Snapshot()->Size() == 1);
+    CHECK(Game.DetachExternalFeature(&Render) && !Render.Snapshot());
+    CHECK(!Render.SetMaterial<FStatic>(A, 0, Cloth));
+    CHECK(Game.AttachExternalFeature(&Render) && Tick() && Render.Snapshot()->Size() == 1);
+    CHECK(Render.SetMaterials<FStatic>(B, {}) && Tick());
+    CHECK(Mesh(Render.Snapshot(), B) && Mesh(Render.Snapshot(), B)->OverrideMaterials.Size() == 0);
+    Reg.SetPartitionGroupActive(1, true);
+    CHECK(Tick() && Render.Snapshot()->Size() == 3);
+    CHECK(Mesh(Render.Snapshot(), A) && *Mesh(Render.Snapshot(), A) == *Edited);
+    CHECK(Skeletal(Render.Snapshot()) && *Skeletal(Render.Snapshot()) == *Skeletal(Updated));
+    Reg.GetComponent<FSkin>(A)->VisibilityMask = 0;
+    CHECK(Tick() && !Skeletal(Render.Snapshot()));
+    Reg.GetComponent<FSkin>(A)->VisibilityMask = 1;
+    CHECK(Tick() && Skeletal(Render.Snapshot()) && *Skeletal(Render.Snapshot()) == *Skeletal(Updated));
+
+    // A replacement with the same asset must not inherit the former component's
+    // overrides. Neither may an entity reusing the index of a destroyed object.
+    CHECK(Reg.RemoveComponent<FStatic>(A) && Reg.AddComponent(A, Static) && Tick());
+    CHECK(Mesh(Render.Snapshot(), A) && Mesh(Render.Snapshot(), A)->OverrideMaterials.Size() == 0);
+    CHECK(Skeletal(Render.Snapshot()) && *Skeletal(Render.Snapshot()) == *Skeletal(Updated));
+    Reg.GetComponent<FSkin>(A)->Mesh = {2, 5};
+    CHECK(Tick() && Skeletal(Render.Snapshot()) && Skeletal(Render.Snapshot())->OverrideMaterials.Size() == 0);
+    Reg.GetComponent<FSkin>(A)->Mesh = Skin.Mesh;
+    CHECK(Tick() && Skeletal(Render.Snapshot()) && Skeletal(Render.Snapshot())->OverrideMaterials.Size() == 0);
+    // A mesh replacement while sleeping or missing a transform must retire
+    // the old binding even if the original asset is restored before drawing.
+    CHECK(Render.SetMaterial<FSkin>(A, 1, Cloth));
+    Reg.SetPartitionGroupActive(1, false);
+    Reg.GetComponent<FSkin>(A)->Mesh = {5, 2};
+    CHECK(Tick());
+    Reg.GetComponent<FSkin>(A)->Mesh = Skin.Mesh;
+    Reg.SetPartitionGroupActive(1, true);
+    CHECK(Tick() && Skeletal(Render.Snapshot()) && !Skeletal(Render.Snapshot())->OverrideMaterials.Size());
+    CHECK(Reg.RemoveComponent<FWorldTransform3DComponent>(A) && Render.SetMaterial<FSkin>(A, 1, Cloth));
+    Reg.GetComponent<FSkin>(A)->Mesh = {5, 2};
+    CHECK(Tick());
+    Reg.GetComponent<FSkin>(A)->Mesh = Skin.Mesh;
+    CHECK(Reg.AddComponent(A, FWorldTransform3DComponent{}) && Tick());
+    CHECK(Skeletal(Render.Snapshot()) && !Skeletal(Render.Snapshot())->OverrideMaterials.Size());
+    // A dense table at the asset limit cannot fit in a 16 KiB ECS chunk.
+    std::vector<FMeshMaterialOverride> Slots;
+    for (std::uint32_t I = KMaxMeshMaterialSlots; I > 0; --I)
+    {
+        Slots.push_back({I - 1, {51, I}});
+    }
+    FMeshMaterialOverrides Dense;
+    CHECK(Dense.Assign(Slots) && Dense.Size() == KMaxMeshMaterialSlots);
+    Slots.back() = Slots.front();
+    CHECK(!Dense.Assign(Slots) && Dense.GetMaterial(0) == FAssetGuid{51, 1});
+    CHECK(Render.SetMaterials<FStatic>(A, Dense) && Tick());
+    const auto Full = Render.Snapshot();
+    CHECK(Mesh(Full, A) && Mesh(Full, A)->OverrideMaterials.Size() == KMaxMeshMaterialSlots);
+    for (std::uint32_t Slot = 0; Slot < KMaxMeshMaterialSlots; ++Slot)
+    {
+        CHECK(Mesh(Full, A)->OverrideMaterials.GetMaterial(Slot) == FAssetGuid{51, Slot + 1});
+    }
+    CHECK(Reg.DestroyEntity(A) && !Render.SetMaterial<FStatic>(A, 0, Brick));
+    const auto New = Reg.CreateEntity(FWorldTransform3DComponent{}, Static, Skin);
+    CHECK(New.IsValid() && New != A && Tick() && Render.Snapshot()->Size() == 3);
+    CHECK(Mesh(Render.Snapshot(), New) && Mesh(Render.Snapshot(), New)->OverrideMaterials.Size() == 0);
+    Game.Shutdown();
+    CHECK(Mesh(Saved, A)->OverrideMaterials.GetMaterial(0) == Brick
+        && InitialSkin->OverrideMaterials.GetMaterial(Last) == Brick && Edited->OverrideMaterials.GetMaterial(0) == Metal);
     return true;
 }
 
@@ -421,7 +742,8 @@ class FRenderFeatureTestApp final : public FEngineBase
     int OnRun() override
     {
         return Hierarchy<D2>() && Hierarchy<D25>() && Hierarchy<D3>() && Rebase()
-            && ComponentsAndVisibility() && MixedDirtyChunks() && WorldsAndRollback() && RetryBatch() && ProducerTasks(TaskSystem()) ? 0 : 1;
+            && ComponentsAndVisibility() && GeometryLods() && MeshOverrides() && MixedDirtyChunks() && WorldsAndRollback()
+            && RetryBatch() && ProducerTasks(TaskSystem()) ? 0 : 1;
     }
 };
 } // namespace

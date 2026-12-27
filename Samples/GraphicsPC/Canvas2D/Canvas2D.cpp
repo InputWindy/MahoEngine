@@ -72,7 +72,11 @@ void main() {
 }
 )";
 
-class FQuadFactory final : public IMaterialVertexFactory
+MAHO_BEGIN_SHADER_PARAMETERS(FQuadGeometry)
+    MAHO_VERTEX_BUFFER(0, Quads)
+MAHO_END_SHADER_PARAMETERS()
+
+class FQuadFactory final : public TMaterialVertexFactory<FQuadGeometry>
 {
 public:
     std::string_view GetName() const noexcept override { return FactoryName; }
@@ -96,10 +100,14 @@ public:
 
     FMaterialHash128 GetCodeHash() const noexcept override
     {
-        FMaterialHasher H;
-        H.AppendText(QuadSource);
-        H.AppendU32(sizeof(FQuad));
-        return H.Finalize128();
+        static const auto Hash = []() noexcept
+        {
+            FMaterialHasher H;
+            H.AppendText(QuadSource);
+            H.AppendU32(sizeof(FQuad));
+            return H.Finalize128();
+        }();
+        return Hash;
     }
 };
 
@@ -121,10 +129,11 @@ public:
         return {EShaderStageType::Vertex, EShaderStageType::Fragment};
     }
 
-    FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&, bool Bindless) const noexcept override
+    FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&,
+        const IMaterialVertexFactory& VF, bool Bindless) const noexcept override
     {
         // The two atlases are explicit pass resources even on bindless devices.
-        return FMaterialPassBindingLayout::FromParameters<FSpriteParameters>(Bindless, {.Texture2D = 0});
+        return FMaterialPassBindingLayout::FromParameters<FSpriteParameters>(VF, Bindless, {.Texture2D = 0});
     }
 
     bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
@@ -226,7 +235,7 @@ bool FCanvasFeature::OnAttach(const FRenderContext& Ctx)
     {
         const auto Asset = MakeMaster();
         const bool Bindless = RHI->GetCapabilities().bBindless;
-        Bindings = SpritePass.GetBindingLayout(Asset, Bindless);
+        Bindings = SpritePass.GetBindingLayout(Asset, QuadFactory, Bindless);
         if (Bindings.IsValid(Bindless) && Bindings.GetParameterBindings().size() == SpriteFields.size())
         {
             bFactory = Material->RegisterVertexFactory(&QuadFactory);
@@ -400,8 +409,8 @@ bool FCanvasFeature::Record(const FRenderFrameContext& Ctx, const FFrame& Frame)
     const bool Added = Graph.AddPass(PassName, Slots,
         [&](IRDGPassBuilder& Pass, const FRHIRenderTargetLayout& Layout) -> FRDGExecuteFn
         {
-            if (!Pass.ReadBuffer(Vertices, ERHIBufferState::VertexInput)
-                || !Pass.ReadBuffer(Globals, ERHIBufferState::UniformRead)
+            auto Geometry = Bindings.PrepareGeometry(Graph, Pass, QuadFactory, FQuadGeometry{Vertices});
+            if (!Geometry || !Pass.ReadBuffer(Globals, ERHIBufferState::UniformRead)
                 || !Pass.ReadBuffer(Table, ERHIBufferState::ShaderRead)) return {};
             for (auto H : Imported) if (H.IsValid() && !Pass.ReadTexture(H)) return {};
 
@@ -417,11 +426,12 @@ bool FCanvasFeature::Record(const FRenderFrameContext& Ctx, const FFrame& Frame)
             const auto ScaleOffset = Fields[2].Offset;
             const auto UniformSlot = Bindings.MaterialGlobalsUboSlot, TableSlot = Bindings.MaterialParamSsboSlot;
             const FShaderFloat2 Scale{2.f / Ctx.TargetExtent.Width, 2.f / Ctx.TargetExtent.Height};
-            return [=, Draws = std::move(Batches)](const FRDGPassContext& Exec)
+            return [Geometry = std::move(Geometry), Draws = std::move(Batches), Pipeline, Globals, Table,
+                    BaseSlot, OverlaySlot, ScaleOffset, UniformSlot, TableSlot, Scale](const FRDGPassContext& Exec)
             {
                 auto& Cmd = Exec.CommandList;
                 Cmd.BindPipeline(Pipeline);
-                Cmd.BindVertexBuffer(0, Exec.GetRHIBuffer(Vertices, ERHIBufferState::VertexInput));
+                Geometry->Bind(Exec);
                 Cmd.BindUniformBuffer(UniformSlot, Exec.GetRHIBuffer(Globals, ERHIBufferState::UniformRead));
                 Cmd.BindStorageBuffer(TableSlot, Exec.GetRHIBuffer(Table, ERHIBufferState::ShaderRead));
                 Cmd.PushConstants(ScaleOffset, std::as_bytes(std::span(Scale)));

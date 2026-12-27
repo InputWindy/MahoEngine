@@ -9,7 +9,7 @@
 # Architectural guarantees:
 #   - Zero third-party dependencies (zero shaderc, zero Vulkan headers).
 #   - Pure-CPU half works cleanly without `RHI`, `RDG`, `ShaderCompiler`, `VFS`, `Reflect`, or `Archive`.
-#   - Independent material factories share the vertex layout type with drawing code.
+#   - Material owns the geometry contract. RDG only sees typed resources.
 
 add_library(MahoMaterialInterface INTERFACE)
 add_library(Maho::Material ALIAS MahoMaterialInterface)

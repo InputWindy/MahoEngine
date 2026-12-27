@@ -349,6 +349,7 @@ protected:
 } // namespace Detail
 
 template<class S> class TCompiledShader;
+template<class P> class TRDGPassInputs;
 class IRDGService;
 
 enum class ERDGSubmitStatus : std::uint8_t { Invalid, Pending, Accepted, Failed };
@@ -474,6 +475,13 @@ public:
 	/// No registration, cache insertion or device work. Invalid bindings return nullopt.
 	[[nodiscard]] std::optional<FRHIRenderTargetLayout> GetRenderTargetLayout(
 		const FRDGRenderTargetBindingSlots& Targets) const noexcept;
+
+	/// Declare and freeze a typed, read-only subset of a pass that selects
+	/// its own pipeline. Use the binding slice generated for these fields.
+	/// A failed preparation must abort setup. The result is local to this pass.
+	template<class P>
+	[[nodiscard]] std::optional<TRDGPassInputs<P>> PrepareInputs(IRDGPassBuilder& Pass,
+		P Parameters, std::span<const FShaderBinding> Bindings, std::span<const FRHIVertexBinding> Streams);
 
 	/// Dynamic material passes use the same validation, access declarations and
 	/// rendering scope as typed shaders. Setup declares only non-attachment resources.
@@ -649,6 +657,7 @@ public:
 	using FRDGGraphView::ImportExternalTexture;
 	using FRDGGraphView::ImportExternalBuffer;
 	using FRDGGraphView::GetRenderTargetLayout;
+	using FRDGGraphView::PrepareInputs;
 	using FRDGGraphView::GetTextureExtent;
 	using FRDGGraphView::GetTextureFormat;
 	using FRDGGraphView::GetBufferSize;

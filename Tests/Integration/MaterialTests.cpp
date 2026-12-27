@@ -10,7 +10,7 @@
 //      L3 CustomData updates, dynamic SSBO growth (`SsboResizeCount > 0`), and StaticSwitch recompilation.
 //   5. Two-level DDC (memory + VFS disk): clear memory cache -> disk hit without re-running `shaderc`.
 //   6. Multi-pipeline GPU rendering through ONE Material mechanism + ONE RDG:
-//        (a) 2D / UI Sprite pipeline (custom 2D VF decoupled from IVertexFactory + `Unlit` + `UI.Main`)
+//        (a) 2D / UI Sprite pipeline (custom 2D VF + `Unlit` + `UI.Main`)
 //        (b) 3D Forward pipeline (3D VF + custom `SimpleLit` ShadingModel + `Forward3D.Main`, Depth+Color)
 //        (c) 3D MRT Deferred G-Buffer pipeline (`Deferred3D.GBuffer` writing 2 MRT targets + readback)
 //        (d) Compute Shading pipeline (`Compute.Shade` writing SSBO/output using MaterialParamSSBO)
@@ -28,6 +28,9 @@
 #include <Log/ILog.h>
 #include <RDG/IRDG.h>
 #include "IndexedTriangle.h"
+#include "VertexFactoryTests.h"
+#include "VertexFactoryRasterTests.h"
+#include "VertexFactoryComputeTests.h"
 #include <Reflect/IReflect.h>
 #include <ShaderCompiler/IShaderCompiler.h>
 #include <VFS/IVFS.h>
@@ -127,34 +130,12 @@ class FMaterialTestEngine final : public FEngineBase
 };
 #else
 
-// ── Decoupled IVertexFactory (zero GLSL) ───────────────────────────────────────────────
-
-class FRdgFullscreen2DVF final : public IVertexFactory
-{
-public:
-	static constexpr int KTypeTag = 0;
-
-	const void*      GetTypeId() const noexcept override { return &KTypeTag; }
-	std::string_view GetName() const noexcept override { return "RdgFullscreen2D"; }
-	bool             SupportsGeometry(const FMeshGeometry&, EVertexFactoryPassType) const noexcept override { return true; }
-	bool             BuildInputLayout(const FMeshGeometry&, EVertexFactoryPassType, FVertexInputLayout& Out) const override
-	{
-		Out.Bindings.clear();
-		Out.Attributes.clear();
-		return true;
-	}
-	bool BindStreams(IRHIPassCommands&, const FMeshGeometry&, EVertexFactoryPassType) const override { return true; }
-};
-
-using Tests::FRdgMesh3DVF;
-
-// ── Material Axis 1: Shader-side Vertex Factories (decoupled from RDG) ──────────────────────
+// Material vertex factories for the fullscreen and two-stream triangle draws.
 
 class FMatSprite2DVF final : public IMaterialVertexFactory
 {
 public:
 	std::string_view GetName() const noexcept override { return "Sprite2D"; }
-	const void*      GetRdgTypeId() const noexcept override { return &FRdgFullscreen2DVF::KTypeTag; }
 	std::string_view GetUsageTag() const noexcept override { return "Sprite2D"; }
 
 	void GetVertexInputLayout(FVertexInputLayout& Out) const override
@@ -197,13 +178,15 @@ class FMatMesh3DVF final : public IMaterialVertexFactory
 public:
 	mutable unsigned FailLayoutCountdown = 0;
 	std::string_view GetName() const noexcept override { return "Mesh3D"; }
-	const void*      GetRdgTypeId() const noexcept override { return &FRdgMesh3DVF::KTypeTag; }
 	std::string_view GetUsageTag() const noexcept override { return "Mesh3D"; }
 
 	void GetVertexInputLayout(FVertexInputLayout& Out) const override
 	{
 		if (FailLayoutCountdown && !--FailLayoutCountdown) throw std::bad_alloc{};
-		FRdgMesh3DVF::Layout(Out);
+		const auto& Bindings = Tests::FTriangleData::Bindings;
+		const auto& Attributes = Tests::FTriangleData::Attributes;
+		Out.Bindings.assign(Bindings.begin(), Bindings.end());
+		Out.Attributes.assign(Attributes.begin(), Attributes.end());
 	}
 
 	void EmitGlsl(EShaderStageType Stage, const FMaterialEmitContext&, std::string& Out) const override
@@ -332,9 +315,10 @@ public:
 		return { EShaderStageType::Vertex, EShaderStageType::Fragment };
 	}
 
-	FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&, bool bBindless) const noexcept override
+	FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&,
+		const IMaterialVertexFactory& VF, bool bBindless) const noexcept override
 	{
-		return FMaterialPassBindingLayout::FromParameters<FTestMaterialPush>(bBindless);
+		return FMaterialPassBindingLayout::FromParameters<FTestMaterialPush>(VF, bBindless);
 	}
 
 	bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
@@ -457,9 +441,10 @@ public:
 		return { EShaderStageType::Vertex, EShaderStageType::Fragment };
 	}
 
-	FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&, bool bBindless) const noexcept override
+	FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&,
+		const IMaterialVertexFactory& VF, bool bBindless) const noexcept override
 	{
-		return FMaterialPassBindingLayout::FromParameters<FTestMaterialPush>(bBindless);
+		return FMaterialPassBindingLayout::FromParameters<FTestMaterialPush>(VF, bBindless);
 	}
 
 	bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
@@ -578,9 +563,10 @@ public:
 		return { EShaderStageType::Vertex, EShaderStageType::Fragment };
 	}
 
-	FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&, bool bBindless) const noexcept override
+	FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&,
+		const IMaterialVertexFactory& VF, bool bBindless) const noexcept override
 	{
-		return FMaterialPassBindingLayout::FromParameters<FTestMaterialPush>(bBindless);
+		return FMaterialPassBindingLayout::FromParameters<FTestMaterialPush>(VF, bBindless);
 	}
 
 	bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
@@ -654,9 +640,10 @@ public:
 		return { EShaderStageType::Compute };
 	}
 
-	FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&, bool bBindless) const noexcept override
+	FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&,
+		const IMaterialVertexFactory& VF, bool bBindless) const noexcept override
 	{
-		return FMaterialPassBindingLayout::FromParameters<FShadeParameters>(bBindless,
+		return FMaterialPassBindingLayout::FromParameters<FShadeParameters>(VF, bBindless,
 			{.Cube = true, .Array2D = true});
 	}
 
@@ -1073,6 +1060,10 @@ protected:
 		auto Rhi = GetRHI();
 		auto Rdg = GetRDGService();
 		EXPECT(Mat && Vfs && Rhi && Rdg);
+		{
+			auto Compiler = GetShaderCompiler();
+			EXPECT(Compiler && Maho::Tests::CheckVertexFactories(*Compiler));
+		}
 
 		// Mount an in-memory VFS at /Saved for disk-layer DDC testing.
 		const FVFSMountHandle MemMount = Vfs->MountMemory("/Saved", 10);
@@ -1107,8 +1098,9 @@ protected:
 			EXPECT(Mat->FindShadingModel("Unlit") != nullptr);
 			EXPECT(Mat->RegisterVertexFactory(&SpriteVF));
 			EXPECT(Mat->RegisterVertexFactory(&Mesh3DVF));
-			EXPECT(Mat->FindVertexFactoryByRdgType(&FRdgFullscreen2DVF::KTypeTag) == &SpriteVF);
-			EXPECT(Mat->FindVertexFactoryByRdgType(&FRdgMesh3DVF::KTypeTag) == &Mesh3DVF);
+			EXPECT(Mat->FindVertexFactory(SpriteVF.GetName()) == &SpriteVF);
+			EXPECT(Mat->FindVertexFactory(Mesh3DVF.GetName()) == &Mesh3DVF);
+			EXPECT(!Mat->FindVertexFactory("Unknown.Mesh"));
 			EXPECT(Mat->RegisterShadingModel(&SimpleLitModel));
 			EXPECT(Mat->RegisterPassTemplate(&SpritePass));
 			EXPECT(Mat->RegisterPassTemplate(&ForwardPass));
@@ -1437,7 +1429,7 @@ protected:
 
 				for (const bool Bindless : {false, true})
 				{
-					auto Typed = ComputePass.GetBindingLayout(MatA, Bindless);
+					auto Typed = ComputePass.GetBindingLayout(MatA, Mesh3DVF, Bindless);
 					EXPECT(Typed.IsValid(Bindless));
 					EXPECT(Typed.Layout.PushConstantBytes == sizeof(FTestMaterialPush));
 					EXPECT(Typed.Layout.StorageBufferBindingCount == 2 && Typed.MaterialParamSsboSlot == 1);
@@ -1446,15 +1438,16 @@ protected:
 					EXPECT(Typed.GetParameterBindings()[1].Active && Typed.GetParameterBindings()[1].Slot == 0);
 					Typed.MaterialParamSsboSlot = 0;
 					EXPECT(!Typed.IsValid(Bindless)); // overlaps the extra output buffer
-					auto Reserved = FMaterialPassBindingLayout::FromParameters<FReservedParameters>(Bindless);
+					auto Reserved = FMaterialPassBindingLayout::FromParameters<FReservedParameters>(Mesh3DVF, Bindless);
 					EXPECT(!Reserved.IsValid(Bindless) && Reserved.GetError().find("uMahoMaterial") != std::string::npos);
 				}
 				struct FConflictPass final : FForward3DPassTemplate
 				{
 					std::string_view GetName() const noexcept override { return "Test.Conflict"; }
-					FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&, bool bBindless) const noexcept override
+					FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&,
+						const IMaterialVertexFactory& VF, bool bBindless) const noexcept override
 					{
-						auto Result = FMaterialPassBindingLayout::FromParameters<FShadeParameters>(bBindless);
+						auto Result = FMaterialPassBindingLayout::FromParameters<FShadeParameters>(VF, bBindless);
 						Result.MaterialParamSsboSlot = 0;
 						return Result;
 					}
@@ -1466,7 +1459,8 @@ protected:
 					&& Conflict.Message == "invalid material parameter layout");
 				EXPECT(Mat->UnregisterPassTemplate(ConflictPass.GetName()));
 
-				FMaterialPassBindingLayout Invalid{};
+				EXPECT(!FMaterialPassBindingLayout{}.IsValid(false));
+				auto Invalid = FMaterialPassBindingLayout::FromParameters<FTestMaterialPush>(Mesh3DVF, false);
 				EXPECT(Invalid.IsValid(false));
 				Invalid.MaterialTextureBaseSlot = 0xffffffffu;
 				EXPECT(!Invalid.IsValid(false));
@@ -1686,6 +1680,13 @@ protected:
 			EXPECT(Rhi->Initialize(std::move(RhiInit)));
 			EXPECT(Rhi->IsInitialized());
 			EXPECT(Rdg->Initialize(WorkerPool()));
+			EXPECT(Maho::Tests::CheckVertexInputs(*Rdg));
+			{
+				auto Compiler = GetShaderCompiler();
+				EXPECT(Compiler);
+				EXPECT(Maho::Tests::CheckVertexRaster(*Rdg, *Rhi, *Compiler, Tasks));
+				EXPECT(Maho::Tests::CheckVertexCompute(*Rdg, *Rhi, *Compiler, Tasks));
+			}
 
 			FMaterialServiceConfig GpuCfg{};
 			GpuCfg.InitialMaxInstances   = 32;
@@ -1879,7 +1880,6 @@ protected:
 			EXPECT(Mat->RegisterPassTemplate(&GBufferPass));
 			EXPECT(Mat->RegisterPassTemplate(&ComputePass));
 
-			const FRdgMesh3DVF RdgMeshVF;
 
 			// ── (a) 2D / UI Material (`Domain="Sprite2D"`, `ShadingModel="Unlit"`) ─────────
 			FMaterialAsset SpriteMat{};
@@ -2003,7 +2003,7 @@ protected:
 				&& DepthTex.IsValid() && CompOutBuf.IsValid());
 
 			// No pass-specific physical bindings or extra buffer layout arithmetic.
-			const auto ComputeLayout = ComputePass.GetBindingLayout(SurfaceMat, Rhi->GetCapabilities().bBindless);
+			const auto ComputeLayout = ComputePass.GetBindingLayout(SurfaceMat, Mesh3DVF, Rhi->GetCapabilities().bBindless);
 			const auto OutputSlot = ComputeLayout.GetParameterBindings()[1].Slot;
 			const auto TableSlot = ComputeLayout.MaterialParamSsboSlot;
 			auto RenderAllFourPipelines = [&](FMaterialInstanceHandle ActiveSurfInst)
@@ -2085,9 +2085,8 @@ protected:
 								Cmd.BindPipeline(Pso);
 								Material.Bind(Ctx);
 								Cmd.PushConstants(0, std::as_bytes(std::span(&PushSurf, 1)));
-								const auto Mesh = Inputs.Resolve(Ctx);
-								EXPECT(RdgMeshVF.BindStreams(Cmd, Mesh));
-								Cmd.DrawIndexed(Mesh.IndexCount);
+								EXPECT(Inputs.Bind(Ctx));
+								Cmd.DrawIndexed(Tests::FTriangleData::IndexCount);
 							};
 						};
 					};
@@ -2419,7 +2418,9 @@ protected:
 				[](const auto& Recipe) { return Recipe.VertexFactoryName == "Mesh3D" && !Recipe.bCompute; });
 			// A failure building the batch itself must settle its progress even
 			// when the caller pumps once more before retrying the same collection.
-			Mesh3DVF.FailLayoutCountdown = 2;
+			// Each graphics recipe first freezes its binding layout and then
+			// requests the PSO layout. Fail the second recipe's PSO request.
+			Mesh3DVF.FailLayoutCountdown = 4;
 			bool FailedPrewarm = false;
 			try { (void)Mat->PrewarmPsoCollection(LoadedCollection); }
 			catch (const std::bad_alloc&) { FailedPrewarm = true; }

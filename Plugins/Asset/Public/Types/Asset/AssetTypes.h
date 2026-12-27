@@ -149,6 +149,16 @@ struct FAssetGuidHasher
     }
 };
 
+// Materials are indexed by the mesh, independently of LOD and section order.
+inline constexpr std::uint32_t KMaxMeshMaterialSlots = 4096u;
+
+struct FMeshMaterialSlot
+{
+    std::string Name;
+    FAssetGuid DefaultMaterial{}; ///< Empty when no default was authored.
+    bool operator==(const FMeshMaterialSlot&) const = default;
+};
+
 // ── Enums ────────────────────────────────────────────────────────────────────────────────────
 
 enum class EAssetType : std::uint16_t

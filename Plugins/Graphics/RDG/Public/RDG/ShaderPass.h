@@ -198,58 +198,70 @@ public:
     }
 };
 
-// Validate the typed map once at pipeline preparation, before it can index
-// per-pass storage. A compiler may drop unused resources but cannot add slots.
-inline bool ValidateBindings(std::span<const FShaderField> Declarations, const FShaderProgram& Program)
+// A compiled program starts at zero and may drop unused resources. A
+// read-only parameter group keeps every binding, starting after the pass
+// fields in each category. Both use the same packing and device limits.
+inline bool ValidateBindings(std::span<const FShaderField> FieldsToBind,
+    std::span<const FShaderBinding> Bindings, const FShaderProgram* Program = nullptr)
 {
-    if (Program.Bindings.size() != Declarations.size()) return false;
+    if (Bindings.size() != FieldsToBind.size()) return false;
     FShaderLayout Expected{};
-    for (std::size_t I = 0; I < Declarations.size(); ++I)
+    for (std::size_t I = 0; I < FieldsToBind.size(); ++I)
     {
-        const auto& B = Program.Bindings[I];
+        const auto& Field = FieldsToBind[I];
+        const auto& B = Bindings[I];
         if (!B.Active)
         {
-            if (GetShaderValueLayout(Declarations[I].Kind).Size) return false;
+            if (!Program || GetShaderValueLayout(Field.Kind).Size) return false;
             continue;
         }
+        const auto Accept = [&](std::uint32_t& Next, std::uint32_t Limit)
+        {
+            if (B.Slot >= Limit || ((Program || Next) && B.Slot != Next)) return false;
+            Next = B.Slot + 1;
+            return true;
+        };
         using K = EShaderField;
-        const auto Kind = Declarations[I].Kind;
-        switch (Kind)
+        switch (Field.Kind)
         {
         case K::SampledTexture:
         case K::SampledUIntTexture:
-            if (!Declarations[I].HasValidTextureDimension() || !Declarations[I].HasValidSampler()
-                || B.Slot != Expected.SampledTextureBindingCount++) return false;
+            if (!Field.HasValidTextureDimension() || !Field.HasValidSampler()
+                || !Accept(Expected.SampledTextureBindingCount, KMaxSampledTextureBindings)) return false;
             break;
         case K::ReadTexture:
         case K::WriteTexture:
         case K::ReadWriteTexture:
-            if (Program.Compute.empty() || !Declarations[I].HasValidTextureDimension()
-                || B.Slot != Expected.StorageImageBindingCount++) return false;
+            if (!Program || Program->Compute.empty() || !Field.HasValidTextureDimension()
+                || !Accept(Expected.StorageImageBindingCount, KMaxStorageImageBindings)) return false;
             break;
         case K::UniformBuffer:
-            if (!Declarations[I].UniformVectors || Declarations[I].UniformVectors > UINT32_MAX / 16
-                || B.Slot != Expected.UniformBindingCount++) return false;
+            if (!Field.UniformVectors || Field.UniformVectors > UINT32_MAX / 16
+                || !Accept(Expected.UniformBindingCount, KMaxUniformBindings)) return false;
             break;
         case K::ReadBuffer:
         case K::WriteBuffer:
-        case K::ReadWriteBuffer: if (B.Slot != Expected.StorageBufferBindingCount++) return false; break;
+        case K::ReadWriteBuffer:
+            if ((!Program && Field.Kind != K::ReadBuffer)
+                || !Accept(Expected.StorageBufferBindingCount, KMaxStorageBufferBindings)) return false;
+            break;
         default:
         {
-            const auto [Alignment, Size] = GetShaderValueLayout(Kind);
-            if (!Alignment || B.Offset < Expected.PushConstantBytes
-                || B.Offset - Expected.PushConstantBytes >= Alignment || B.Offset % Alignment
-                || B.Offset > UINT32_MAX - Size) return false;
+            const auto [Alignment, Size] = GetShaderValueLayout(Field.Kind);
+            const auto End = Expected.PushConstantBytes;
+            if (!Alignment || B.Offset < End || ((Program || End) && B.Offset - End >= Alignment)
+                || B.Offset % Alignment || B.Offset > UINT32_MAX - Size) return false;
             Expected.PushConstantBytes = B.Offset + Size;
             break;
         }
         }
     }
-    return Expected == Program.Layout
-        && Expected.SampledTextureBindingCount <= KMaxSampledTextureBindings
-        && Expected.UniformBindingCount <= KMaxUniformBindings
-        && Expected.StorageBufferBindingCount <= KMaxStorageBufferBindings
-        && Expected.StorageImageBindingCount <= KMaxStorageImageBindings;
+    return !Program || Expected == Program->Layout;
+}
+
+inline bool ValidateBindings(std::span<const FShaderField> Declarations, const FShaderProgram& Program)
+{
+    return ValidateBindings(Declarations, Program.Bindings, &Program);
 }
 } // namespace ShaderDetail
 
@@ -356,6 +368,8 @@ struct FSetup
     };
     std::array<FImageBinding, KMaxStorageImageBindings> Images{};
     std::size_t ImageCount = 0;
+    bool InputsOnly = false;
+    std::span<const FRHIVertexBinding> InputStreams{};
     bool Owns(const void* Ptr) const noexcept { return Graph.OwnsObject(Ptr); }
 
     template<class D>
@@ -429,10 +443,10 @@ struct FSetup
         }
         else if constexpr (M::Role == ERole::Indirect)
             return Pass.ReadBuffer(Item, ERHIBufferState::IndirectRead);
-        if (!Raster) return false;
+        if (!Raster && !InputsOnly) return false;
         if constexpr (M::Role == ERole::Targets)
         {
-            if (HasTargets || (Item.DepthStencil.ReadOnly && Raster->WritesDepth)) return false;
+            if (!Raster || HasTargets || (Item.DepthStencil.ReadOnly && Raster->WritesDepth)) return false;
             const auto Resolved = ResolveTargets(Graph, Item);
             if (!Resolved || !DeclareTargets(Pass, Item, *Resolved)) return false;
             HasTargets = true;
@@ -444,11 +458,17 @@ struct FSetup
             static_assert(M::Index < 64);
             constexpr auto Mask = std::uint64_t{1} << M::Index;
             if (VertexMask & Mask) return false;
+            if (InputsOnly)
+            {
+                const auto It = std::ranges::find(InputStreams, M::Index, &FRHIVertexBinding::Binding);
+                if (It == InputStreams.end() || !It->Stride || Graph.GetBufferSize(Item) < It->Stride) return false;
+            }
             VertexMask |= Mask;
             return Pass.ReadBuffer(Item, ERHIBufferState::VertexInput);
         }
         else if constexpr (M::Role == ERole::Index)
-            return !std::exchange(HasIndex, true) && Pass.ReadBuffer(Item, ERHIBufferState::IndexInput);
+            return !std::exchange(HasIndex, true) && (!InputsOnly || Graph.GetBufferSize(Item) >= (M::Index ? 2u : 4u))
+                && Pass.ReadBuffer(Item, ERHIBufferState::IndexInput);
         else return false;
     }
 
@@ -458,6 +478,7 @@ struct FSetup
         for (std::size_t I = 0; I < ImageCount; ++I)
             if (Images[I].Write && !Pass.WriteTexture(Images[I].View.Texture, ERHITextureState::StorageWrite))
                 return false;
+        if (InputsOnly) return static_cast<std::size_t>(std::popcount(VertexMask)) == InputStreams.size();
         return !Raster || (HasTargets && (VertexMask & Raster->VertexSlots) == Raster->VertexSlots);
     }
 };
@@ -531,9 +552,9 @@ struct FRecording
         if constexpr (M::Role == ERole::Targets)
             Targets = &Item;
         else if constexpr (M::Role == ERole::Vertex)
-            Context.CommandList.BindVertexBuffer(M::Index, Context.GetRHIBuffer(Item));
+            Context.CommandList.BindVertexBuffer(M::Index, Context.GetRHIBuffer(Item, ERHIBufferState::VertexInput));
         else if constexpr (M::Role == ERole::Index)
-            Context.CommandList.BindIndexBuffer(Context.GetRHIBuffer(Item), 0, M::Index == 0);
+            Context.CommandList.BindIndexBuffer(Context.GetRHIBuffer(Item, ERHIBufferState::IndexInput), 0, M::Index == 0);
         return true;
     }
 };
@@ -553,6 +574,46 @@ void Invoke(const F& Callback, C& Cmd, const P& Params)
     }
 }
 } // namespace ShaderDetail
+
+// Reuses the normal typed setup and recording visitors. No pipeline, service
+// pointer or user-supplied binding span survives preparation.
+template<class P>
+class TRDGPassInputs final
+{
+    friend class FRDGGraphView;
+    std::uint64_t GraphId;
+    P Frozen;
+    std::array<FShaderBinding, ShaderDetail::Fields<P>.size()> Map{};
+
+    TRDGPassInputs(std::uint64_t Id, P&& Values, std::span<const FShaderBinding> Bindings)
+        : GraphId(Id), Frozen(std::move(Values))
+    {
+        std::copy(Bindings.begin(), Bindings.end(), Map.begin());
+    }
+public:
+    void Bind(const FRDGPassContext& Context) const
+    {
+        if (Context.GraphId != GraphId) throw std::invalid_argument("Foreign graph inputs");
+        ShaderDetail::FRecording Visitor{Context, Map};
+        std::size_t Index = 0;
+        if (!ShaderDetail::Walk(Frozen, Index, Visitor)) throw std::invalid_argument("Invalid pass inputs");
+    }
+};
+
+template<class P>
+std::optional<TRDGPassInputs<P>> FRDGGraphView::PrepareInputs(
+    IRDGPassBuilder& Pass, P Parameters, std::span<const FShaderBinding> Bindings,
+    std::span<const FRHIVertexBinding> Streams)
+{
+    if (!IsValid() || HasBuildError() || Pass.HasError()
+        || !ShaderDetail::ValidateBindings(ShaderDetail::Fields<P>, Bindings)) return {};
+    ShaderDetail::FSetup Visitor{*Recording, Pass, Bindings};
+    Visitor.InputsOnly = true;
+    Visitor.InputStreams = Streams;
+    std::size_t Index = 0;
+    if (!ShaderDetail::Walk(Parameters, Index, Visitor) || !Visitor.Complete() || Pass.HasError()) return {};
+    return TRDGPassInputs<P>(GetGraphId(), std::move(Parameters), Bindings);
+}
 
 /// Typed callbacks receive only the operations relevant to their pass.
 /// Exactly one dispatch per compute pass. Thread extents round up. The shader guards the final partial workgroup.

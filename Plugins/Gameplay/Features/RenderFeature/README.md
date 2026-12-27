@@ -51,17 +51,76 @@ Maho::Gameplay::FRenderSceneSnapshot Extract(Maho::FAssetGuid Texture)
 | 组件 | 代理内容 |
 |---|---|
 | `FSpriteComponent` | 必填纹理，另有 UV、颜色、帧号和可选材质 |
-| `FStaticMeshComponent` | 必填网格，另有分段与可选材质 |
-| `FSkeletalMeshComponent` | 网格、分段、可选材质及姿态标识和版本。空姿态、版本 0 表示绑定姿态。动态骨骼矩阵由项目同时冻结并提供 |
+| `FStaticMeshComponent` | 网格和实例级材质槽覆盖 |
+| `FSkeletalMeshComponent` | 网格、实例级材质槽覆盖、姿态标识和版本。空姿态、版本 0 表示绑定姿态。动态骨骼矩阵由项目同时冻结并提供 |
 | `FLightComponent` | 方向光、点光或聚光，颜色、强度、范围和锥角 |
 | `FCameraComponent` | 正交或透视，裁剪面、正交高度、纵向视角和视图掩码 |
 | `FDecalComponent` | 必填材质，另有投射范围与不透明度 |
+| `FLandscapeComponent` | 一块地形，`Proxy` 保存高度图、材质、可选权重图、横纵网格数和 LOD 约束 |
+| `FInstancedStaticMeshComponent` | 同一静态网格的一个实例区间，包含流标识、起点、数量、版本、批次材质覆盖和 LOD 约束 |
+| `FFoliageComponent` | 植被批次，与实例化静态网格共用实例数据契约，拥有独立的代理键和材质覆盖 |
+| `FDynamicMeshComponent` | 运行时网格标识、非零几何版本、材质覆盖和 LOD 约束 |
+| `FSplineMeshComponent` | 一个沿局部曲线段变形的静态网格、材质覆盖和 LOD 约束 |
+| `FHLODComponent` | 已合并的静态网格、源簇标识、层级、材质覆盖和网格自身的 LOD 约束 |
 
 - 需要同维度的世界变换。未使用 SceneFeature 时由自己的系统在提取之前写入。没有包围盒时输出位于世界相对位置的点。重定位后配套读取快照的双精度 `Origin` 和代理的相对位置。
 - `FRenderSortComponent` 从 SceneComponent 移入 RenderComponent。场景查询项保留 `FloorLayer`，绘制排序读取代理的 `SortingLayer` 和 `OrderInLayer`。没有显式排序时，2.5D 取楼层，其余维度取零。
 - 将单个组件的 `VisibilityMask` 置零、移除它、移除世界变换、使分区失活或销毁实体，都会在下一次成功同步时撤下对应代理。重新激活、实体索引复用和删除事件环溢出都按本次更新末的实际状态处理。
 - `GetOrder() == 100`。同步之前等待冲突的 ECS 任务。每个写入阶段重新取得可写指针或列，禁止跨提取点沿用旧指针写入。ECS 在取得写权限时记录版本，按块筛选候选项。只读查询使用 const 访问。统计中的提交数包含脏块内值未变化的候选代理。
 - 首次成功同步前和解绑后取不到快照。批内有重复键、删除未知键、缺失必要资产或数值非法时整批失败，上次快照与同步游标保持不变。框架报告 `FeatureFailed` 后按框架契约关闭并重新初始化世界。
+
+### 网格和材质槽
+
+一个网格组件对应一个代理。网格资产的 `MaterialSlots` 记录槽名和默认材质，各 LOD 的 Section 通过 `MaterialSlot` 引用同一张表。多个 Section 可以共用一个槽。Gameplay 只指定网格和覆盖，不选 LOD，也不拆分 Section。
+
+在驱动线程上等待冲突的 ECS 任务结束后，通过已挂载的 RenderFeature 修改实例。以下两行分别给同一实体上的两种组件设置材质。
+
+```cpp
+if (!Render->SetMaterial<FStaticMeshComponent>(Entity, 0, Paint)) { return false; }
+if (!Render->SetMaterial<FSkeletalMeshComponent>(Entity, 1, Cloth)) { return false; }
+```
+
+- `ClearMaterial<T>(Entity, Slot)` 恢复单槽默认值，`SetMaterials<T>(Entity, {})` 清空全部覆盖。`GetMaterials<T>` 只返回显式覆盖。复制组件数据不会复制实例覆盖，需用 `SetMaterials<T>(Target, Render->GetMaterials<T>(Source))` 显式赋值。
+- ECS 组件保留可平凡复制的绑定键，覆盖按世界、实体代次和组件类型隔离。隐藏、分区休眠保留绑定。同步时网格已替换或组件已重置会清理旧绑定。快照持有不可变的稀疏表，后续编辑不影响已发布的代理。独立后端调用方可直接设置代理的 `OverrideMaterials`，创建共享表的代码须常驻至最后一份引用释放。
+- 槽号从 0 开始，写入时检查 4096 个槽的上限和材质 GUID。管线选定 LOD 后，将代理和对应资产的元数据交给 `FRenderSceneGraphics::ResolveSections`。它检查实际槽数并逐段优先选用实例覆盖，其次使用资产默认值。实际越界、段范围非法或所需材质缺失时返回失败并清空输出。
+- Mesh 格式升级至版本 2，旧网格需要重新烘焙。`.meta` 的 `defaultMaterials` 按导入槽序填写 GUID 或 `null`，末尾未指定的槽可省略。编译缓存校验外部依赖内容，包括 OBJ 引用的 MTL。当前骨骼网格编译器只生成 LOD 0。
+
+### 实例流、动态网格与样条
+
+实例化静态网格和植被通过 [FMeshInstanceRange](Public/Types/RenderScene/MeshInstances.h) 引用同一格式的冻结实例流。组件和代理只携带区间。单个实例的变换相对批次，项目须提供覆盖完整批次的世界包围盒。实例流内容变化时更新版本，并保留旧版本直到所有使用者结束。区间必须非空，最后一个绝对索引须能用 32 位无符号整数表示。
+
+```cpp
+FInstancedStaticMeshComponent Lamps{};
+Lamps.Mesh = LampMesh;
+Lamps.Instances = {StreetStream, 16, 32, Revision};
+if (!Registry.AddComponent(Entity, Lamps)) { return false; }
+if (!Render->SetMaterial<FInstancedStaticMeshComponent>(Entity, 0, Brass)) { return false; }
+if (!Items[17].OverrideMaterials.SetMaterial(0, Steel)) { return false; }
+```
+
+示例中 `Items` 是冻结前的完整实例数组，长度至少为 48。交接时一并冻结数组和版本。渲染侧调用 `ResolveSections` 可取批次材质，调用 `ResolveInstanceSections` 则传入 `FMeshInstanceStreamView{StreetStream, Revision, Items}` 和批内下标。批内下标 1 对应数组下标 17，槽 0 使用 Steel，其余实例默认使用 Brass。每个槽按单实例覆盖、批次覆盖、资产默认值的顺序解析。视图只在同步调用期间借用，GPU 管线可直接消费匹配的冻结流。
+
+动态网格由生产方以 `Mesh` 和 `GeometryRevision` 标识同一版元数据、顶点和索引。任意一项改变时发布新版本。同一逻辑网格更新版本会保留覆盖，若改变槽语义须显式重设覆盖或换用新的逻辑标识。通过 `ResolveSections(Proxy, FDynamicMeshView{Id, Revision, Meta}, Level, Sections)` 检查标识和版本，错误版本会清空输出并失败。
+
+样条组件的 `Segment` 以局部坐标保存三次 Hermite 曲线的端点、对归一化参数的切线、两端滚转弧度与源网格前向轴。默认沿 X 轴。组件值随快照复制。项目提供覆盖变形结果的场景包围盒，曲线求值和顶点变形由管线完成。
+
+### 按视图选取 LOD
+
+七种网格组件直接设置 `Lod`。地形使用 `Proxy.Lod`。0 代表最精细一级。`Min` 和 `Max` 指定闭区间，设为同一值即可锁定级别。`Bias` 为正时降低细节，为负时提高细节。快照中只保存这些约束，同一份快照可供主相机和反射探针分别选级。
+
+管线可以自行选级，或用图形适配器的屏幕覆盖率规则。该规则要求资产各级 `ScreenSizeHint` 为正且严格递减，从第 1 级起，覆盖率小于或等于阈值时进入该级。随后应用偏移，再限制到实例区间和资产可用级别的交集。无交集或输入非法时返回空。管线独立检查资源驻留，`ResolveSections` 拒绝区间外的级别。
+
+```cpp
+const auto Level = FRenderSceneGraphics::SelectMeshLod(Proxy.Lod, Mesh, ScreenSize);
+if (!Level || !FRenderSceneGraphics::ResolveSections(Proxy, Mesh, *Level, Sections))
+{
+    return false;
+}
+```
+
+- 地形网格数按四边形计，两个方向均须大于零。管线根据地形数据决定分块细节和边缘衔接。项目为地形和植被提供覆盖完整范围的场景包围盒。
+- 实例化静态网格与植被每批一个代理，同一批内可以按实例分别选级。
+- HLOD 的 `Cluster` 是项目分配的非零源簇标识。`Layer` 表示聚合层级。项目按 WorldPartition 的激活结果管理源分区和代理分区，RenderFeature 只提取活跃实体。渲染管线仍可为已激活的合并网格选级。
 
 ## 独立后端和图形交接
 
@@ -71,7 +130,7 @@ Maho::Gameplay::FRenderSceneSnapshot Extract(Maho::FAssetGuid Texture)
 
 图形宿主显式传入选定快照。在本图声明阶段用 `FRenderSceneGraphics::Publish` 发布一次，按项目需要用资产 GUID 和槽位绑定本图纹理、缓冲。后续绘制 Feature 用 `FindScene`、`FindTexture` 和 `FindBuffer` 读取。缺失、重复或跨图绑定由调用方检查处理。图内句柄只在所属图中使用，录制闭包按值捕获快照或提取值并声明 RDG 资源访问。完整例子见[独立图形消费和双框架交接测试](../../../../Tests/Integration/RenderSceneGraphicsTests.cpp)。
 
-## 验收与性能
+## 多材质槽改造前的验收与性能基线
 
 Windows x64 的 Development 动态链接和 Shipping 静态链接各通过 121/121。下列 7 项另在每种配置各重复 10 次，在独立的 MSVC 19.38 Development AddressSanitizer 构建各重复 4 次，均通过。未启用泄漏检测，本轮未运行其他平台。
 

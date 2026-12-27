@@ -75,7 +75,7 @@ bool Run()
     {
         FComponent Input{};
         if constexpr (Is2D) { Input.Proxy.Texture = {15, I + 1}; }
-        else { Input.Proxy.Mesh = {7, I + 1}; }
+        else { Input.Mesh = {7, I + 1}; }
         FWorld World{};
         World.RelativePosition.X = static_cast<float>(I);
         const auto Entity = Reg.CreateEntityInPartition(I < KHalf ? 1 : 2, World, Input,
@@ -187,9 +187,133 @@ bool Run()
     return true;
 }
 
+// Each object initially uses the same 64 slots. A single edit must detach
+// just that object's table and the page holding its proxy. Timings for writes
+// include the public setters, separately from the cost of the following Tick.
+bool MaterialChanges()
+{
+    constexpr auto Dim = ESpaceDimType::Space3D;
+    constexpr std::uint32_t Slots = 64;
+    constexpr std::uint32_t Last = KMaxMeshMaterialSlots - 1;
+    constexpr FAssetGuid Mesh{14, 1};
+    TGameplayFramework<Dim> Game;
+    auto* Render = Game.AddFeature<TRenderFeature<Dim>>();
+    CHECK(Render && Game.Initialize());
+    auto& Reg = Game.GetRegistry();
+    FStaticMeshComponent Component{};
+    Component.Mesh = Mesh;
+    FMeshMaterialOverrides Base;
+    for (std::uint32_t Slot = 0; Slot < Slots - 1; ++Slot)
+    {
+        CHECK(Base.SetMaterial(Slot, {11, Slot + 1}));
+    }
+    CHECK(Base.SetMaterial(Last, {11, Slots}));
+    std::vector<FEntity> Objects;
+    Objects.reserve(KEntityCount);
+    for (std::size_t I = 0; I < KEntityCount; ++I)
+    {
+        auto Entity = Reg.CreateEntityInPartition(I < KHalf ? 1 : 2, FWorldTransform3DComponent{}, Component);
+        CHECK(Entity.IsValid() && Render->SetMaterials<FStaticMeshComponent>(Entity, Base));
+        Objects.push_back(Entity);
+    }
+    FGameplayFrameParams Step{};
+    const auto Tick = [&](FTimings& Sync, FTimings* Total = nullptr, FClock::time_point Start = {})
+    {
+        ++Step.FrameNumber;
+        const auto Begin = FClock::now();
+        const auto Result = Game.Tick(Step);
+        const auto End = FClock::now();
+        Sync.Record(std::chrono::duration<double, std::micro>(End - Begin).count(), Render->GetStats());
+        if (Total) { Total->Record(std::chrono::duration<double, std::micro>(End - Start).count(), Render->GetStats()); }
+        return Result == EGameplayTickResult::Success;
+    };
+    FTimings Setup, Idle, Single, SingleTotal, Batch, BatchTotal;
+    CHECK(Tick(Setup));
+    const auto First = Render->Snapshot();
+    CHECK(First && First->Size() == KEntityCount);
+    const auto At = [](const FRenderSceneSnapshot& S, std::size_t Index) -> const FMeshMaterialOverrides&
+    {
+        return std::get<FStaticMeshProxy>((*S)[Index].Payload).OverrideMaterials;
+    };
+    for (unsigned I = 0; I < 128; ++I)
+    {
+        CHECK(Tick(Idle) && Render->Snapshot() == First && !Render->GetStats().LastVisitedEntities);
+    }
+    Idle.Print(3, "slots_idle");
+    for (std::size_t I = 0; I < 64; ++I)
+    {
+        const auto Before = Render->Snapshot();
+        const auto Index = (I * 997) % KEntityCount;
+        const auto Entity = FEntity::Unpack((*Before)[Index].Object);
+        const FAssetGuid Replacement{12, I + 1};
+        const auto Start = FClock::now();
+        CHECK(Render->SetMaterial<FStaticMeshComponent>(Entity, Last, Replacement));
+        CHECK(Tick(Single, &SingleTotal, Start));
+        const auto Next = Render->Snapshot();
+        CHECK(Next && Next->Size() == KEntityCount && Next->Pages.size() == Before->Pages.size());
+        for (std::size_t P = 0; P < Before->Pages.size(); ++P)
+        {
+            CHECK((Next->Pages[P] != Before->Pages[P]) == (P == Index / FRenderProxyPage::Capacity));
+        }
+        CHECK(At(Next, Index).Size() == Slots && At(Next, Index).GetMaterial(Last) == Replacement
+            && At(Before, Index).GetMaterial(Last) == FAssetGuid{11, Slots});
+    }
+    Single.Print(3, "slot_single_sync");
+    SingleTotal.Print(3, "slot_single_total");
+    const auto Partial = Render->Snapshot();
+    for (unsigned I = 0; I < 10; ++I)
+    {
+        auto Set = Base;
+        const FAssetGuid Replacement{13, I + 1};
+        CHECK(Set.SetMaterial(Last, Replacement));
+        const auto Start = FClock::now();
+        for (const auto Entity : Objects) { CHECK(Render->SetMaterials<FStaticMeshComponent>(Entity, Set)); }
+        CHECK(Tick(Batch, &BatchTotal, Start));
+        const auto Next = Render->Snapshot();
+        CHECK(Next && Next->Size() == KEntityCount && Render->GetStats().LastVisitedEntities == KEntityCount);
+        for (std::size_t J = 0; J < KEntityCount; ++J)
+        {
+            CHECK(At(Next, J).Size() == Slots && At(Next, J).GetMaterial(Last) == Replacement
+                && At(Next, J).GetMaterial(0) == FAssetGuid{11, 1});
+        }
+    }
+    Batch.Print(3, "slots_batch_sync");
+    BatchTotal.Print(3, "slots_batch_total");
+    // Force tombstone overflow with a full half-world replacement. The new
+    // instances have the same mesh and must start with no overrides.
+    CHECK(Reg.DestroyPartitionGroup(2) == KHalf);
+    for (std::size_t I = 0; I < KHalf; ++I)
+    {
+        CHECK(Reg.CreateEntityInPartition(2, FWorldTransform3DComponent{}, Component).IsValid());
+    }
+    CHECK(Tick(Setup));
+    const auto New = Render->Snapshot();
+    CHECK(New && New->Size() == KEntityCount);
+    std::size_t Retained = 0;
+    for (std::size_t J = 0; J < KEntityCount; ++J)
+    {
+        const auto Group = Reg.GetEntityPartitionGroup(FEntity::Unpack((*New)[J].Object));
+        CHECK(Group == 1 || Group == 2);
+        if (Group == 1)
+        {
+            CHECK(At(New, J).GetMaterial(Last) == FAssetGuid{13, 10});
+            ++Retained;
+        }
+        else { CHECK(At(New, J).Size() == 0); }
+    }
+    CHECK(Retained == KHalf);
+    Game.Shutdown();
+    for (std::size_t J = 0; J < KEntityCount; ++J)
+    {
+        CHECK(At(First, J).GetMaterial(Last) == FAssetGuid{11, Slots});
+    }
+    CHECK(At(Partial, 0).GetMaterial(Last) == FAssetGuid{12, 1});
+    return true;
+}
+
 class FRenderFeatureStressApp final : public FEngineBase
 {
-    int OnRun() override { return Run<true>() && Run<false>() ? 0 : 1; }
+    int OnRun() override { return Run<true>() && Run<false>() && MaterialChanges() ? 0 : 1; }
 };
 } // namespace
 
