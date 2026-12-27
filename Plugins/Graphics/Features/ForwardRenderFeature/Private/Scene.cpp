@@ -1,0 +1,141 @@
+// Copyright (c) 2026 Maho Engine contributors.
+#include "Scene.h"
+
+#include <numeric>
+
+namespace Maho::Forward::Detail
+{
+FMeshBuffers::FMeshBuffers(FMeshes Meshes) : Bank(std::move(Meshes)) {}
+
+bool FMeshBuffers::Initialize(const FRenderContext& Context)
+{
+    static_assert(sizeof(FVertex) == 36);
+    if (!Context.RHI || Handles[0].IsValid() || Bank.Vertices.empty() || Bank.Vertices.size() > UINT32_MAX
+        || Bank.Indices.empty() || Bank.Indices.size() > UINT32_MAX
+        || Bank.Sections.empty() || Bank.Sections.size() > UINT32_MAX) return false;
+    for (const auto& V : Bank.Vertices)
+        if (!Finite(V.Position) || !Unit(V.Normal) || !Nonnegative(V.Baked)) return false;
+    Centres.clear();
+    Centres.reserve(Bank.Sections.size());
+    Radii.clear();
+    Radii.reserve(Bank.Sections.size());
+    for (auto S : Bank.Sections)
+    {
+        if (!S.IndexCount || S.IndexCount % 3 || S.FirstIndex >= Bank.Indices.size()
+            || S.IndexCount > Bank.Indices.size() - S.FirstIndex) return false;
+        float Radius = 0;
+        FShaderFloat3 Lo{}, Hi{};
+        bool First = true;
+        for (auto I : std::span(Bank.Indices).subspan(S.FirstIndex, S.IndexCount))
+        {
+            if (I >= Bank.Vertices.size()) return false;
+            const auto& P = Bank.Vertices[I].Position;
+            for (unsigned K = 0; K < 3; ++K)
+            {
+                Lo[K] = First ? P[K] : std::min(Lo[K], P[K]);
+                Hi[K] = First ? P[K] : std::max(Hi[K], P[K]);
+            }
+            First = false;
+            Radius = std::max(Radius, std::hypot(P[0], P[1], P[2]));
+        }
+        if (!std::isfinite(Radius)) return false;
+        Centres.push_back({std::midpoint(Lo[0],Hi[0]), std::midpoint(Lo[1],Hi[1]), std::midpoint(Lo[2],Hi[2])});
+        Radii.push_back(Radius);
+    }
+    const std::array Bytes{std::as_bytes(std::span(Bank.Vertices)), std::as_bytes(std::span(Bank.Indices))};
+    Descriptors[0] = {Bytes[0].size(), ERHIBufferUsage::Vertex, ERHIMemoryUsage::CpuToGpu, "Forward.Mesh"};
+    Descriptors[1] = {Bytes[1].size(), ERHIBufferUsage::Index, ERHIMemoryUsage::CpuToGpu, "Forward.Indices"};
+    std::array<FRHIHostBufferWrite, 2> Writes{};
+    try
+    {
+        for (std::size_t I = 0; I < Handles.size(); ++I)
+        {
+            Handles[I] = Context.RHI->CreateBuffer(Descriptors[I]);
+            if (!Handles[I].IsValid()) { Release(Context); return false; }
+            Writes[I] = {Handles[I], Bytes[I]};
+        }
+        if (Context.RHI->WriteHostBuffers(Writes)) return true;
+    }
+    catch (...)
+    {
+        Release(Context);
+        throw;
+    }
+    Release(Context);
+    return false;
+}
+
+void FMeshBuffers::Release(const FRenderContext& Context) noexcept
+{
+    for (auto& Handle : Handles)
+        if (Handle.IsValid()) Context.RHI->DestroyBuffer(std::exchange(Handle, {}));
+}
+
+bool FMeshBuffers::ValidObject(const FObject& O) const
+{
+    if (O.Section >= Radii.size() || !Unit(O.Rotation) || !Finite(O.PositionScale)
+        || O.PositionScale[3] <= 0 || !std::isfinite(Radius(O)) || !Nonnegative(O.Emission)
+        || !(O.Roughness >= 0 && O.Roughness <= 1 && O.Metallic >= 0 && O.Metallic <= 1)
+        || !std::ranges::all_of(O.AlbedoOpacity, [](float V) { return V >= 0 && V <= 1; })) return false;
+    return true;
+}
+
+// Sort against the section centre, not a potentially shared pivot. The
+// common eye offset cancels. Double intermediates preserve order for large
+// positions, and all operands are checked before the comparator can run.
+double FMeshBuffers::SortKey(const FObject& O, const FShaderFloat3& Forward) const
+{
+    const auto& P = O.PositionScale;
+    const auto& Q = O.Rotation;
+    const auto& C = Centres[O.Section];
+    std::array<double,3> T{};
+    for (unsigned I = 0; I < 3; ++I)
+    {
+        const unsigned A = (I+1)%3, B = (I+2)%3;
+        T[I] = 2. * (double(Q[A])*C[B] - double(Q[B])*C[A]);
+    }
+    double Depth = 0;
+    for (unsigned I = 0; I < 3; ++I)
+    {
+        const unsigned A = (I+1)%3, B = (I+2)%3;
+        const auto Rotated = C[I] + Q[3]*T[I] + Q[A]*T[B] - Q[B]*T[A];
+        Depth += (P[I] + P[3]*Rotated)*Forward[I];
+    }
+    return Depth;
+}
+
+bool FMeshBuffers::Import(const FRenderFrameContext& Context, const FView& View, FGeometry& Out,
+                          std::span<const std::uint32_t> Commands, std::span<const std::uint32_t> Visible) const
+{
+    struct FRow
+    {
+        FShaderFloat4 PositionScale, Rotation, AlbedoOpacity;
+        FShaderFloat3 Emission;
+        float Roughness, Metallic, Radius;
+        std::uint32_t Command, Padding;
+    };
+    static_assert(sizeof(FRow) == 80);
+    const auto Count = Commands.empty() ? Visible.size() : View.Objects.size();
+    if (!Handles[0].IsValid() || !Context.Caps || !ValidView(View) || Count > UINT32_MAX / 20
+        || Count > Context.Caps->Raw.MaxStorageBufferRange / sizeof(FRow)
+        || (!Commands.empty() && Commands.size() != Count)) return false;
+    // A clear-only view binds one row, referenced by no draw.
+    std::vector<FRow> Packed;
+    Packed.reserve(Count);
+    for (std::size_t I = 0; I < Count; ++I)
+    {
+        const auto& O = View.Objects[Commands.empty() ? Visible[I] : I];
+        Packed.push_back({O.PositionScale, O.Rotation, O.AlbedoOpacity, O.Emission, O.Roughness, O.Metallic,
+                          Radius(O), Commands.empty() ? 0 : Commands[I], 0});
+    }
+    if (Packed.empty()) Packed.emplace_back();
+    auto& Graph = Context.Builder;
+    Out.Vertices = Graph.ImportExternalBuffer(Descriptors[0].DebugName, Handles[0], Descriptors[0],
+                                               ERHIBufferState::VertexInput);
+    Out.Indices = Graph.ImportExternalBuffer(Descriptors[1].DebugName, Handles[1], Descriptors[1],
+                                              ERHIBufferState::IndexInput);
+    Out.Objects = Upload(Graph, Packed, ERHIBufferUsage::Storage, "Forward.Objects");
+    Out.GraphId = Graph.GetGraphId();
+    return Out.Vertices.IsValid() && Out.Indices.IsValid() && Out.Objects.IsValid();
+}
+} // namespace Maho::Forward::Detail

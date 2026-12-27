@@ -26,21 +26,28 @@ using FCascades = Sh::TCSMTraits<2, 512>;
 using FVirtual = Sh::FVSMTraits;
 using FShadows = Sh::TShadowPipeline<
     FCascades::FSamplingPolicy, FVirtual::FSamplingPolicy>;
-using FLighting = Maho::GPUDriven::TDeferredLightingRenderFeature<FShadows>;
+namespace GD = Maho::GPUDriven;
+using FGI = GD::TIndirectTraits<true>;
+using FLists = GD::TLightCullingTraits<FShadows, FGI, true, true>;
+using FResolve = GD::TDeferredLightingTraits<FLists>;
+static_assert(FResolve::ResolveVariantCount == 27);
 
-static_assert(FLighting::ResolveVariantCount == 18);
-if (!Renderer.AddFeature<FShadows::TProducer<FCascades>>()
-    || !Renderer.AddFeature<FShadows::TProducer<FVirtual>>()
-    || !Renderer.AddFeature<FLighting>()) return false;
+FShadows::TProducer<FCascades> Cascaded;
+FShadows::TProducer<FVirtual> Virtual;
+GD::TGIRenderFeature<FGI> Indirect;
+GD::TLightCullingRenderFeature<FLists> Lights;
+GD::TLightingRenderFeature<FResolve> Lighting;
 ```
 
-只有 CSM 时使用 `Sh::TShadowPipeline<Sh::FCSMSampling>`，只有 VSM 时使用 `Sh::TShadowPipeline<Sh::FVSMSampling>`。`Sh::TShadowPipeline<>` 只允许无阴影。所有组合都包含无阴影的空参数变体。延迟光照每种布局各有两种局部光组合、三种间接光组合，因此分别编译 12、12、6 个光照解析变体。预建和实时 VSM 共用 `FVSMSampling`。
+把这些实例交给同一个 [AssemblePipeline](../README.md)，同时加入对应的几何生产者和下游消费者。仅 CSM 使用 `Sh::TShadowPipeline<Sh::FCSMSampling>`，仅 VSM 使用 `Sh::TShadowPipeline<Sh::FVSMSampling>`。`Sh::TShadowPipeline<>` 只允许无阴影。所有组合都包含无阴影的空参数变体。上述组合有三种阴影布局、三种局部光路径和三种间接光布局，共 27 个变体。只选 VSM、MegaLights 及 SurfaceCache 时为 2 × 2 × 3 个。预建和实时 VSM 共用 `FVSMSampling`。
+
+**按视图分派，按具体 Shader 绑定。** [TSampling](Public/ShadowRenderFeature/Sampling.h) 在 CPU 上用 `std::variant<FNoShadow, Policies...>` 保存当前视图的一个采样结果。[延迟着色](../LightingRenderFeature/Public/LightingRenderFeature/LightingRenderFeature.h) 用 `Visit` 选中具体采样策略，[TResolve](../LightingRenderFeature/Public/LightingRenderFeature/LightingResolve.h) 把该策略的 `FParameters` 嵌入本次 Pass。CSM 只有 `CascadeData` 和 `CascadeDepth`，VSM 只有 `VsmData`、`VsmPageTable` 和 `VsmPhysicalDepth`，无阴影时这一组为空。每个变体使用对应的 `Source()`，未选布局不绑定占位资源。[前向着色](../ForwardRenderFeature/Public/ForwardRenderFeature/ForwardRenderFeature.h) 也按采样策略嵌入参数。
 
 项目也可以编入多个完整的候选组合，取得 `Renderer.GetResolvedCaps()` 后选择符合项目质量要求的一组。先用 `CombineRenderRequirements` 在编译期合并该组合的生产者和光照 Traits 需求，硬需求取并集，限额取最大值，深度约定或格式冲突会让常量求值失败。再用 `CheckRenderRequirements` 对照实际设备和启用策略。框架在挂载时仍检查实例追加的需求。项目负责声明候选与优先级，所有候选都不满足时报告失败。
 
 ## 同一份场景输入
 
-Gameplay 只发布一份 [FRenderSceneSnapshot](../../../Gameplay/Features/RenderFeature/Public/DrawTypes/RenderScene/RenderSceneTypes.h)。它保存不可变的代理页、相对原点、维度和版本。资源由渲染端解析。`FSceneInput` 需要同时提供对应版本的网格、实例、姿态、地形元数据和材质行标识。下面的 `Backend` 是项目选择的 [IBackend](../GPUDrivenRenderFeature/Public/GPUDriven/Backend.h)，可用 `GPUDriven::CreateBackend()` 取得默认实现。只构建一次 `FScene`，主绘制和投影共享这个结果。
+Gameplay 只发布一份 [FRenderSceneSnapshot](../../../Gameplay/Features/RenderFeature/Public/DrawTypes/RenderScene/RenderSceneTypes.h)。它保存不可变的代理页、相对原点、维度和版本。资源由渲染端解析。`FSceneInput` 需要同时提供对应版本的网格、实例、姿态、地形元数据和材质行标识。下面的 `Backend` 是项目选择的 [IBackend](../GeometryRenderFeature/Public/GPUDriven/Backend.h)，可用 `GPUDriven::CreateBackend()` 取得默认实现。只构建一次 `FScene`，主绘制和投影共享这个结果。
 
 ```cpp
 namespace GD = Maho::GPUDriven;
@@ -56,8 +63,8 @@ auto Virtual = GD::CreateVirtualCasters(Device.ResourceAccess(), Source, Error);
 if (!Virtual) return false;
 ```
 
-- 级联适配器 [CreateCascadeCasters](../GPUDrivenRenderFeature/Public/GPUDriven/CascadeCasters.h) 链接 `Maho::GPUDrivenCascadeCasters`。它使用普通顶点和索引缓冲，无需开启 Bindless、多绘制间接、GPU Driven 主绘制或任何虚拟页功能。虚拟页适配器 [CreateVirtualCasters](../GPUDrivenRenderFeature/Public/GPUDriven/ShadowCasters.h) 链接 `Maho::GPUDrivenShadowCasters`。只创建管线选用的投影包。只用现成图集或独立的几何提供方时，可省略整个场景转换。
-- [FShadowScene](../GPUDrivenRenderFeature/Public/GPUDriven/ShadowScene.h) 借用构建结果和材质行，只在创建投影包时读取。`Surfaces` 的材质标识须与场景行表逐行相同。`ShadowMask` 选择能投影的层，独立于相机可见层。实例和材质覆盖沿用场景解析结果。地形通过 `FShadowHeights` 提供匹配版本的高度图第零级红通道，按行连续存储，带整张图集实际宽高。缺失、重复或范围错误均拒绝，不能从 GPU 临时读回。骨骼采用当前帧骨矩阵，样条使用当前曲线与滚转。刚体和样条使用与主绘制相同的位置量化域。
+- 级联适配器 [CreateCascadeCasters](../GeometryRenderFeature/Public/GPUDriven/CascadeCasters.h) 链接 `Maho::GPUDrivenCascadeCasters`。它使用普通顶点和索引缓冲，无需开启 Bindless、多绘制间接、GPU Driven 主绘制或任何虚拟页功能。虚拟页适配器 [CreateVirtualCasters](../GeometryRenderFeature/Public/GPUDriven/ShadowCasters.h) 链接 `Maho::GPUDrivenShadowCasters`。只创建管线选用的投影包。只用现成图集或独立的几何提供方时，可省略整个场景转换。
+- [FShadowScene](../GeometryRenderFeature/Public/GPUDriven/ShadowScene.h) 借用构建结果和材质行，只在创建投影包时读取。`Surfaces` 的材质标识须与场景行表逐行相同。`ShadowMask` 选择能投影的层，独立于相机可见层。实例和材质覆盖沿用场景解析结果。地形通过 `FShadowHeights` 提供匹配版本的高度图第零级红通道，按行连续存储，带整张图集实际宽高。缺失、重复或范围错误均拒绝，不能从 GPU 临时读回。骨骼采用当前帧骨矩阵，样条使用当前曲线与滚转。刚体和样条使用与主绘制相同的位置量化域。
 - 两条路径均跳过半透明。遮罩使用半精度 UV、`UVScaleOffset`、基色 alpha、颜色透明度与裁剪阈值。未绑定贴图时按颜色透明度判定整段去留。有贴图时，CSM 用 `LinearClamp`。要匹配其边界，VSM 注册同一贴图时显式传 `ERHISamplerType::LinearClamp`，由注册者保证槽对应的采样器和图像正确。CSM 不要求注册槽。
 - 资产、姿态、蒙版内容、可投影集合、变换或相对原点变化时重建受影响的包。适配器按实例展开并保留全部投影层级，两种布局各自占用设备内存。只移动相机或光线时复用几何。应由管线持有 `Scene` 及所选投影包，替换后旧包保活到最后一张使用它的图退休。首次导入通过 RDG 复制到设备本地，声明、准入或录制失败后可以重试。
 
@@ -96,7 +103,7 @@ Board.Emplace<Sh::TShadowRequests<FCascades>>().Captures = *Requests;
 - 实时绘制传 [FCascadeGeometry](Public/ShadowRenderFeature/CascadeDepth.h)。每个顶点为相对位置和 UV，索引为 32 位绝对索引。没有贴图的区间直接写深度，遮罩区间以纹理 alpha、透明度和阈值裁剪。`Levels` 的第 i 位控制该段能否绘入第 i 级，默认覆盖全部级。适配器按光源投影的世界纹素大小选择每一级的 LOD，仅合并选择结果、遮罩和绘制状态一致的连续区间。空几何明确清为全亮。`FCascadeDepthPasses` 也能独立生成 D32 图集。
 - 单级、双级、三至四级实时图集分别为 1×1、2×1、2×2 个方形块。`TileResolution` 是每块边长。直接绑定独立实时图集时传 `ECascadePacking::Compact`。`Geometry` 为空时使用已有的 2×2 方形图集，填写外部 `Texture` 和真实描述，或本图的 `GraphTexture`。两种资源来源互斥。支持单采样 D32 和 R32 浮点深度。
 
-**[VSM](Public/ShadowRenderFeature/VSM.h)** 每个视图只提供 `Prebuilt` 或 `Live` 之一。实时请求使用与场景深度匹配的相机和视投影。`Direction` 表示光线传播方向。可选 [默认虚拟页提供方](../../VirtualShadowMap/README.md) 和 [GPU Driven 几何适配器](../GPUDrivenRenderFeature/Public/GPUDriven/ShadowCasters.h)，分别链接 `Maho::VirtualShadowMap` 与 `Maho::GPUDrivenShadowCasters`。
+**[VSM](Public/ShadowRenderFeature/VSM.h)** 每个视图只提供 `Prebuilt` 或 `Live` 之一。实时请求使用与场景深度匹配的相机和视投影。`Direction` 表示光线传播方向。可选 [默认虚拟页提供方](../../VirtualShadowMap/README.md) 和 [GPU Driven 几何适配器](../GeometryRenderFeature/Public/GPUDriven/ShadowCasters.h)，分别链接 `Maho::VirtualShadowMap` 与 `Maho::GPUDrivenShadowCasters`。
 
 - 同一张图的各视图必须使用各自的 `ILiveShadowMap`，可以共用 `IVirtualCasters`。同一设备与 RDG 实例内按图复用导入结果。在驱动线程上，取得有效执行凭证后、下次声明前，对所有相关视图连续调用 `FLiveVSM::Observe`。即使提交仍在进行也要转交凭证。共享投影几何每图只收到一次通知。缓存是否可复用由页提供方确认。`FVSMFeedback` 只供图内诊断，正常路径不读回、不等待。
 - 投影内容改变时递增版本或提交新旧边界。设备丢失时通知独立提供方，重建设备或 RDG 实例时重新创建投影提供方。正常退出先排空，再释放提供方、资源和服务借用。

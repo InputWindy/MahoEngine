@@ -295,6 +295,108 @@ using FPrunedRenderer = TRenderFramework<ERenderProfile::HeadlessCompute>;
 static_assert(!FPrunedRenderer::SupportsFeature<FServiceProbe>());
 static_assert(TRenderFramework<ERenderProfile::Canvas2D>::SupportsFeature<FServiceProbe>());
 
+struct FScopedPacket
+{
+    static constexpr bool bDeclarationOnly = true;
+    std::shared_ptr<int> Value;
+};
+struct FReceipt { int Value = 0; };
+struct FWriteTraits
+{
+    static constexpr std::string_view Name = "Write";
+    static constexpr int Order = 1;
+    static constexpr bool Required = true;
+    static constexpr FRenderRequirements Requirements{};
+    using FProduces = std::tuple<FScopedPacket>;
+    using FCompletion = std::tuple<FReceipt>;
+};
+struct FReadTraits
+{
+    static constexpr std::string_view Name = "Read";
+    static constexpr int Order = 2;
+    static constexpr bool Required = true;
+    static constexpr FRenderRequirements Requirements{};
+    using FConsumes = std::tuple<FScopedPacket>;
+    using FProduces = std::tuple<FReceipt>;
+};
+struct FWrite final : TRenderFeatureBase<FWriteTraits>
+{
+    std::weak_ptr<int> Pin;
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        auto& Item = Ctx.Blackboard->Emplace<FScopedPacket>();
+        Item.Value = std::make_shared<int>(42);
+        Pin = Item.Value;
+        Ctx.Blackboard->RequireResult<FReceipt>();
+    }
+};
+struct FRead final : TRenderFeatureBase<FReadTraits>
+{
+    unsigned Mode = 0;
+    bool Pruned = false;
+    FRenderRequirements GetRequirements() const noexcept override { return {.Material = Pruned}; }
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        const auto* Data = Ctx.Blackboard->Find<FScopedPacket>();
+        if (!Data || !Data->Value) return Ctx.RequestAbort();
+        if (Mode == 1) return;
+        Ctx.Blackboard->Emplace<FReceipt>(FReceipt{*Data->Value});
+        if (Mode == 2) return Ctx.RequestAbort();
+        if (Mode == 3) throw FAttachFailure{};
+        if (!Ctx.Builder.AddPass("Read", [](IRDGPassBuilder&) -> FRDGExecuteFn
+            { return [](const FRDGPassContext&) {}; }, ERDGPassFlags::NeverCull)) Ctx.RequestAbort();
+    }
+};
+
+bool RunAssemblyTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
+{
+    static_assert(!FPrunedRenderer::SupportsPipeline<FRead>());
+    static_assert(!FPrunedRenderer::SupportsPipeline<FWrite>());
+    static_assert(!FPrunedRenderer::SupportsPipeline<FWrite, FRead, FRead>());
+    static_assert(!FPrunedRenderer::SupportsPipeline<FCompiledOut>());
+    static_assert(FPrunedRenderer::SupportsPipeline<FRead, FWrite>());
+    struct FMayThrow
+    {
+        explicit FMayThrow(int In) : Value(In) { if (!In) throw FAttachFailure{}; }
+        int Value;
+    };
+    FRenderBlackboard Board;
+    Board.RequireResult<FMayThrow>();
+    try { Board.Emplace<FMayThrow>(0); CHECK(false); } catch (const FAttachFailure&) {}
+    CHECK(!Board.HasRequiredResults() && !Board.Contains<FMayThrow>());
+    Board.Emplace<FMayThrow>(42);
+    try { Board.Emplace<FMayThrow>(0); CHECK(false); } catch (const FAttachFailure&) {}
+    CHECK(Board.HasRequiredResults() && Board.Find<FMayThrow>()->Value == 42);
+    FWrite Write;
+    FRead Read;
+    FPrunedRenderer Renderer;
+    Read.Pruned = true;
+    CHECK(!Renderer.AssemblePipeline(Write, Read) && !Renderer.GetFeatureCount());
+    Read.Pruned = false;
+    CHECK(Renderer.AssemblePipeline(Read, Write) && Renderer.GetFeatureCount() == 2u);
+    CHECK(!Renderer.AssemblePipeline(Write, Read) && !Renderer.DetachExternalFeature(&Read));
+    FRenderFrameworkDesc Desc{};
+    Desc.InitialExtent = {16,16};
+    CHECK(Renderer.Initialize(Pool, std::move(Desc)));
+    for (unsigned Mode : {0u, 1u, 0u, 2u, 0u, 3u, 0u})
+    {
+        Read.Mode = Mode;
+        bool Threw = false;
+        bool Submitted = false;
+        try { Submitted = bool(Renderer.RenderFrame(Tasks)); }
+        catch (const FAttachFailure&) { Threw = true; }
+        CHECK(Submitted == (Mode == 0) && Threw == (Mode == 3));
+        CHECK(Write.Pin.expired() && !Renderer.GetBlackboard().Contains<FScopedPacket>());
+        const auto* Receipt = Renderer.GetBlackboard().Find<FReceipt>();
+        if (Submitted) { CHECK(Receipt && Receipt->Value == 42); }
+        else { CHECK(!Receipt && Renderer.GetBlackboard().GetTypedEntryCount() == 0); }
+        if (Mode == 1) CHECK(Renderer.GetLastError().find("missing") != std::string_view::npos);
+    }
+    CHECK(Renderer.WaitForSubmissions());
+    Renderer.Shutdown();
+    return true;
+}
+
 // No graphics resources are owned by these probes. Their sole purpose is to
 // count work strictly attributable to capability preflight and callback dispatch.
 struct FMetrics
@@ -627,6 +729,7 @@ bool RunPrunedHeadlessTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     CHECK(EventLog[8] == "Detach:HeadlessBlitOutput");
     CHECK(EventLog[9] == "Detach:HeadlessClear");
 
+    CHECK(RunAssemblyTests(Tasks, Pool));
     CHECK(RunLifecycleTests(Tasks, Pool));
     std::printf("MahoRenderFrameworkPrunedTests: ALL PASSED\n");
     return true;

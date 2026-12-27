@@ -1,0 +1,7 @@
+# Copyright (c) 2026 Maho Engine contributors.
+add_library(MahoVisibilityRenderFeature STATIC EXCLUDE_FROM_ALL Private/VisibilityRenderFeature.cpp Private/VirtualGeometry.cpp)
+add_library(Maho::VisibilityRenderFeature ALIAS MahoVisibilityRenderFeature)
+maho_configure_target(MahoVisibilityRenderFeature)
+set_target_properties(MahoVisibilityRenderFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(MahoVisibilityRenderFeature PUBLIC Public)
+target_link_libraries(MahoVisibilityRenderFeature PUBLIC Maho::GPUDrivenTypes Maho::RenderFramework PRIVATE Maho::NanoMeshTypes)

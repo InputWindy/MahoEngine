@@ -5,7 +5,7 @@
 局部开放限定在 SceneFeature 的 SpatialAccel 导出契约和默认动态 BVH 实现。Windows Development 和 Shipping 各通过 124/124 项，包含 `Gameplay.WorldE2E` 和 `Gameplay.WorldBackends`，该范围已恢复冻结。见 [ISpatialAccel](../Plugins/Gameplay/Features/SceneFeature/Public/Backend/SpatialAccel/ISpatialAccel.h) 与 [DynamicBvh](../Plugins/Gameplay/Features/SceneFeature/Private/SpatialAccel/DynamicBvh.h)。
 
 - 调用方按空间索引原有串行访问契约调用 `ExportHierarchy`。结果为调用方独立持有的深度优先数组，`End` 指向子树后第一项。内部节点使用保守包围盒，叶节点保留精确包围盒、代理句柄、用户数据和层掩码。空树导出空数组，失败不覆盖旧结果。
-- [GameplayWorldTests](../Tests/Integration/GameplayWorldTests.cpp) 检查空树、单叶、600 个代理插入触发的树旋转、子树边界和旧快照。图形侧 [BuildHierarchy](../Plugins/Graphics/Features/GPUDrivenRenderFeature/Public/GPUDriven/Hierarchy.h) 负责按场景候选构建和重拟合，GPU 缓冲、可见性与渲染策略留在 Graphics。其余 Gameplay 契约未扩展。
+- [GameplayWorldTests](../Tests/Integration/GameplayWorldTests.cpp) 检查空树、单叶、600 个代理插入触发的树旋转、子树边界和旧快照。图形侧 [BuildHierarchy](../Plugins/Graphics/Features/GeometryRenderFeature/Public/GPUDriven/Hierarchy.h) 负责按场景候选构建和重拟合，GPU 缓冲、可见性与渲染策略留在 Graphics。其余 Gameplay 契约未扩展。
 
 空间导出验收后，按下方冻结清单算法复核，`Plugins/Gameplay/` 共 206 个文件，SHA-256 为 `10582e1d1668861efb69d3ce0da20a1ba854b88339993fc26f80550314e5de4d`。
 

@@ -1,0 +1,7 @@
+# Copyright (c) 2026 Maho Engine contributors.
+add_library(MahoMaterialResolveRenderFeature STATIC EXCLUDE_FROM_ALL Private/Visibility.cpp Private/MaterialResolveRenderFeature.cpp)
+add_library(Maho::MaterialResolveRenderFeature ALIAS MahoMaterialResolveRenderFeature)
+maho_configure_target(MahoMaterialResolveRenderFeature)
+set_target_properties(MahoMaterialResolveRenderFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(MahoMaterialResolveRenderFeature PUBLIC Public)
+target_link_libraries(MahoMaterialResolveRenderFeature PUBLIC Maho::VisibilityRenderFeature Maho::HZBTypes)

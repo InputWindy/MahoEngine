@@ -25,6 +25,7 @@
 #include <Config/IConfig.h>
 #include <optional>
 #include <RenderFramework/IRenderFeature.h>
+#include <RenderFramework/RenderPipeline.h>
 #include <RenderFramework/RenderBlackboard.h>
 #include <RenderFramework/RenderResources.h>
 #include <RenderFramework/RenderTraits.h>
@@ -105,6 +106,56 @@ public:
         return T::Requirements.template FitsBuild<FTraits>();
     }
 
+    // A pipeline is a closed set of statically wired Features. The framework
+    // knows no stage names. Each private input needs exactly one mandatory
+    // producer with a lower declaration order, independent of argument order.
+    template<class... T>
+    [[nodiscard]] static consteval bool SupportsPipeline() noexcept
+    {
+        return Detail::TRenderWiring<typename T::FFeatureTraits...>::Valid
+            && (Detail::AcceptsPeers<T, T...>() && ...)
+            && ((SupportsFeature<T>() || !T::FFeatureTraits::Required) && ...);
+    }
+
+    // Register atomically before initialization. Instances are borrowed until
+    // Shutdown. A component cannot be detached from a live typed pipeline.
+    // Additional project probes and external providers can be attached later.
+    template<class... T>
+        requires (SupportsPipeline<T...>())
+    [[nodiscard]] bool AssemblePipeline(T&... Stages)
+    {
+        if (bInitialized || !Features.empty())
+        {
+            LastError = "AssemblePipeline requires an empty uninitialized framework";
+            return false;
+        }
+        if (((Stages.GetOrder() != T::FFeatureTraits::Order
+              || Stages.IsRequired() != T::FFeatureTraits::Required) || ...))
+        {
+            LastError = "Pipeline stage overrides its static declaration order or requirement";
+            return false;
+        }
+        const auto Seq = NextFeatureSeq;
+        const auto Rollback = [&]() noexcept { Features.clear(); NextFeatureSeq = Seq; };
+        try
+        {
+            Features.reserve(sizeof...(T));
+            if (!(AttachExternalFeature(&Stages) && ...))
+            {
+                Rollback();
+                if (LastError.empty()) LastError = "Duplicate render feature in pipeline";
+                return false;
+            }
+            for (auto& Entry : Features) Entry.bPipeline = true;
+            return true;
+        }
+        catch (...)
+        {
+            Rollback();
+            throw;
+        }
+    }
+
     /// @brief Registers an owned `IRenderFeature` constructed in-place.
     ///        Can be called before `Initialize()` (attached during `Initialize()`) or after `Initialize()`
     ///        (checked for compatibility & attached immediately; returns `nullptr` if required & incompatible
@@ -154,6 +205,7 @@ public:
         {
             if (It->Feature == Feature && !It->Owned)
             {
+                if (It->bPipeline) return false;
                 if (It->bAttached)
                 {
                     if (!RhiLease || !RhiLease->IsInitialized() || HasDeviceFailure()) return false;
@@ -610,6 +662,16 @@ public:
         //    Compile-time policy inline hooks (`bHasInlineFrameHooks == true`) compile directly into
         //    the hot frame orchestration loop with zero virtual dispatch.
         Blackboard.Clear();
+        struct FRecordScope
+        {
+            FRenderBlackboard& Board;
+            bool Submitted = false;
+            ~FRecordScope()
+            {
+                if (Submitted) Board.EndDeclaration();
+                else Board.Clear();
+            }
+        } Scope{Blackboard};
         bool bAbortRequested = false;
 
         FRenderFrameContext FrameCtx{ Graph.View(), RdgLease->Pipelines() };
@@ -651,6 +713,8 @@ public:
                 LastError = bAbortRequested
                     ? "Frame aborted by IRenderFeature"
                     : "FRDGBuilder reported a build error during feature recording";
+                LastError += " in ";
+                LastError += Entry.Feature->GetName();
                 return {};
             }
         }
@@ -671,6 +735,13 @@ public:
             }
         }
 
+        if (!Blackboard.HasRequiredResults())
+        {
+            LastError = "Incomplete render pipeline, missing a required downstream result";
+            Graph.Abort();
+            return {};
+        }
+
         // 4. Include parameter edits made by features. Never write a persistent buffer
         // while an earlier graph is still recording commands against its slot.
         if constexpr (FTraits::bUseMaterial)
@@ -689,6 +760,8 @@ public:
                 }
             }
         }
+        // A worker may retire graph-owned snapshots as soon as Execute accepts the graph.
+        Blackboard.EndDeclaration();
         const auto Execution = Graph.Execute(Tasks);
         if (!Execution)
         {
@@ -696,6 +769,7 @@ public:
             return {};
         }
 
+        Scope.Submitted = true;
         LastCompileStats = RdgLease->GetLastCompileStats();
         if (ResolvedCaps.bUseGpuTimingsActive)
         {
@@ -787,6 +861,7 @@ private:
         bool                            bEnabled        = true;
         bool                            bAttached       = false;
         bool                            bRequestedEnabled = true;
+        bool                            bPipeline       = false;
     };
 
     [[nodiscard]] const IRenderFeature* FindUniqueFeature(std::string_view Name) const noexcept

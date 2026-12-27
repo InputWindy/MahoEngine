@@ -225,7 +225,7 @@ void TestLiveShadows(FRun& Run)
     auto& Renderer = Run.Assets.Renderer;
     auto& Device = Run.Assets.Device;
     EXPECT(!Run.Assets.Attached && !Run.Assets.Probe);
-    std::optional<FGPUDrivenRenderFeature> Feature;
+    std::optional<FGeometry> Feature;
     FAssets Owned{Device,Renderer};
     auto& Image = Owned.Albedo;
     Image.Desc = {4,1,1,ERHIFormat::R8G8B8A8_UNorm,

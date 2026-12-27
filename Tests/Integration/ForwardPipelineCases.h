@@ -1,0 +1,175 @@
+// Copyright (c) 2026 Maho Engine contributors.
+// Shared source and image oracles for the material-free and overlay paths.
+#pragma once
+#include <EntryPoint.h>
+#include <Runtime/EngineBase.h>
+#include <RenderFramework/RenderFramework.h>
+#include <ForwardRenderFeature/ForwardRenderFeature.h>
+#include <ShadowRenderFeature/CSM.h>
+#include <PostProcessRenderFeature/PostProcessRenderFeature.h>
+#include <UIRenderFeature/UIRenderFeature.h>
+#include <OutputRenderFeature/OutputRenderFeature.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace
+{
+using namespace Maho;
+using FClock = std::chrono::steady_clock;
+constexpr FRHIExtent2D Size{320,180};
+using FCascades = Shadow::TCSMTraits<2,128>;
+using FShadows = Shadow::TShadowPipeline<FCascades::FSamplingPolicy>;
+using FMobile = Forward::TForwardPipeline<Forward::TMobileTraits<>, FShadows>;
+using FPlus = Forward::TForwardPipeline<Forward::TForwardPlusTraits<>, FShadows>;
+
+#define CHECK(Expr) do { if (!(Expr)) throw std::runtime_error( \
+    std::string("ForwardPipeline line ") + std::to_string(__LINE__) + " failed " #Expr); } while (false)
+
+constexpr FShaderMatrix4 Identity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+struct FInput
+{
+    std::vector<Forward::FObject> Objects;
+    std::vector<Forward::FPointLight> Lights;
+    FShaderFloat3 Sun{};
+    FShaderFloat3 Direction{0,0,-1};
+    float Strength = 1;
+    FUIDrawSnapshot UI;
+    bool MissingShadow = false;
+};
+
+Forward::FMeshes Quad()
+{
+    Forward::FMeshes Bank;
+    for (const FShaderFloat3& P : std::array<FShaderFloat3,4>{{{-1,-1,0}, {1,-1,0}, {1,1,0}, {-1,1,0}}})
+        Bank.Vertices.push_back({P,{0,0,1},{0,.5f,0}});
+    Bank.Indices = {0,1,2, 0,2,3};
+    Bank.Sections = {{0,6}, {0,3}, {3,3}};
+    // Two sections share a pivot, but are separated along their local Z axis.
+    for (float Z : {.6f, .8f})
+    {
+        const auto Offset = static_cast<std::uint32_t>(Bank.Vertices.size());
+        for (std::uint32_t I = 0; I < 4; ++I)
+        {
+            auto V = Bank.Vertices[I];
+            V.Position[2] = Z;
+            Bank.Vertices.push_back(V);
+        }
+        Bank.Sections.push_back({static_cast<std::uint32_t>(Bank.Indices.size()),6});
+        for (auto I : {0u,1u,2u,0u,2u,3u}) Bank.Indices.push_back(Offset+I);
+    }
+    return Bank;
+}
+
+FUIDrawSnapshot Overlay()
+{
+    auto Atlas = std::make_shared<FUIDrawAtlas>();
+    Atlas->Revision = Atlas->Width = Atlas->Height = 1;
+    Atlas->RGBA = {std::byte{255}, std::byte{}, std::byte{}, std::byte{255}};
+    auto P = std::make_shared<FUIDrawPacket>();
+    P->Revision = 1;
+    P->Width = P->Height = 1;
+    P->Vertices = {{0,0,.5f,.5f,0xFFFFFFFFu}, {.1f,0,.5f,.5f,0xFFFFFFFFu}, {0,.1f,.5f,.5f,0xFFFFFFFFu}};
+    P->Indices = {0,1,2};
+    P->Commands.push_back({0,3,0,0,1,1});
+    P->Atlases.push_back(std::move(Atlas));
+    return P;
+}
+
+struct FHostInputs
+{
+    static constexpr bool bHasInlineFrameHooks = true;
+    static void OnBeforeRecordInline(FRenderFrameContext& Ctx)
+    {
+        if (!Ctx.UserFrameData) return Ctx.RequestAbort();
+        const auto& In = *static_cast<const FInput*>(Ctx.UserFrameData);
+        auto& View = Ctx.Blackboard->Emplace<Forward::FView>();
+        View.ViewProjection = Identity;
+        View.Forward = In.Direction;
+        View.Eye = {0,0,2};
+        View.SunRadiance = In.Sun;
+        View.Objects = In.Objects;
+        View.Lights = In.Lights;
+        Ctx.Blackboard->Emplace<FUIDrawSnapshot>(In.UI);
+        if (In.MissingShadow) return;
+        // World-space caster covers the left half, in front of the receiver.
+        static constexpr std::array<Shadow::FCascadeVertex,4> V{{
+            {{-1,-1,.9f}}, {{0,-1,.9f}}, {{0,1,.9f}}, {{-1,1,.9f}}}};
+        static constexpr std::array<std::uint32_t,6> Indices{0,1,2,0,2,3};
+        static constexpr std::array Draws{Shadow::FCascadeDraw{0,6}};
+        static constexpr std::array<FShaderMatrix4,2> Matrices{{
+            {2,0,0,0, 0,2,0,0, 0,0,-1,0, 0,0,1,1},
+            {1,0,0,0, 0,1,0,0, 0,0,-1,0, 0,0,1,1}}};
+        const auto Upload = [&](const auto& Data, ERHIBufferUsage Use, const char* Name)
+        {
+            const auto Bytes = std::as_bytes(std::span(Data));
+            return Ctx.Builder.CreateTransientBuffer({Bytes.size(), Use, ERHIMemoryUsage::CpuToGpu, Name}, Bytes);
+        };
+        Shadow::FCascadeGeometry Geometry{};
+        Geometry.Vertices = Upload(V, ERHIBufferUsage::Vertex, "ForwardTest.Casters");
+        Geometry.Indices = Upload(Indices, ERHIBufferUsage::Index, "ForwardTest.Elements");
+        Geometry.Draws = Draws;
+        Shadow::FCSMRequest Request{};
+        Request.Cascades.WorldToClip = Matrices;
+        Request.Cascades.NormalOffset = Request.Cascades.OffsetPerLevel = 0;
+        Request.Cascades.Strength = In.Strength;
+        Request.Geometry = Ctx.Builder.AllocObject<Shadow::FCascadeGeometry>(Geometry);
+        if (!Request.Geometry) return Ctx.RequestAbort();
+        const auto* Stored = Ctx.Builder.AllocObject<Shadow::FCSMRequest>(Request);
+        if (!Stored) return Ctx.RequestAbort();
+        Ctx.Blackboard->Emplace<Shadow::TShadowRequests<FCascades>>().Main = Stored;
+    }
+};
+
+template<bool Desktop, bool Async = false>
+struct TPolicy : TExtendRenderPolicy<std::conditional_t<Desktop, TRenderTraits<ERenderProfile::DesktopForward3D>,
+    TRenderTraits<ERenderProfile::MobileForward3D>>, RenderPolicyMixins::THeadlessSurface,
+    RenderPolicyMixins::TPruneMaterial, RenderPolicyMixins::TEnableShaderCompiler>, FHostInputs
+{
+    static constexpr bool bRequireMultiDrawIndirect = Desktop;
+    static constexpr bool bPreferAsyncCompute = Async;
+    static constexpr bool bUseGpuTimings = true;
+    static constexpr bool bHasInlineFrameHooks = true;
+};
+
+using FBasic = TRenderFrameworkWithPolicy<TPolicy<false>>;
+static_assert(FBasic::SupportsPipeline<FMobile::FVisibility, FMobile::FLightCulling,
+                                       FMobile::FLighting, FMobile::FTranslucency>());
+static_assert(!FBasic::SupportsPipeline<FMobile::FVisibility, FPlus::FLightCulling, FMobile::FLighting>());
+static_assert(!FBasic::SupportsPipeline<FMobile::FLightCulling, FPlus::FVisibility, FMobile::FLighting>());
+static_assert(!FBasic::SupportsPipeline<FMobile::FVisibility, FMobile::FVisibility>());
+static_assert(!FBasic::SupportsPipeline<FPlus::FTranslucency>());
+static_assert(!FMobile::FVisibility::FFeatureTraits::Requirements.MultiDrawIndirect);
+static_assert(FPlus::FVisibility::FFeatureTraits::Requirements.MultiDrawIndirect);
+
+using FImage = std::vector<std::byte>;
+using FPixel = std::array<int,4>;
+FPixel Pixel(const FImage& Image, std::uint32_t X, std::uint32_t Y)
+{
+    FPixel Value{};
+    for (unsigned C = 0; C < 4; ++C)
+        Value[C] = std::to_integer<int>(Image.at((Y*Size.Width+X)*4+C));
+    return Value;
+}
+
+void Expect(const FImage& Image, std::uint32_t X, std::uint32_t Y, FPixel Expected)
+{
+    const auto Actual = Pixel(Image, X, Y);
+    for (unsigned C = 0; C < 4; ++C)
+    {
+        if (std::abs(Actual[C]-Expected[C]) <= 2) continue;
+        std::fprintf(stderr, "pixel (%u,%u) channel %u expected %d got %d\n", X,Y,C,Expected[C],Actual[C]);
+        CHECK(false);
+    }
+}
+
+} // namespace

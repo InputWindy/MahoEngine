@@ -55,4 +55,4 @@
 5. 每实例同时只允许一张尚未执行的图。声明失败时放弃该图。执行后立即用该图的 `FRDGExecution` 调用 `Observe`，即使仍为 Pending 也无需阻塞下一张图。只有 Accepted 允许复用此次内容。Pending 可以在下次声明前再次查询，否则下一张图重新填充。中途取消或失败不能提交新缓存。
 6. 停止前排空所有使用该实例的图，再调用 `Shutdown`。无法安全排空的设备故障走 `OnDeviceFault`。提供方代码须保活到实例释放。
 
-[集成测试](../../../Tests/Integration/GPUDrivenVirtualShadowTests.h) 包含同图深度标记、物理页渲染、局部失效、页池压力、交错声明、弃图、录制失败和连续提交。级联阴影是 [GPU Driven](../Features/GPUDrivenRenderFeature/README.md) 的另一种输入，同一视图只能选择一种阴影来源。
+[集成测试](../../../Tests/Integration/GPUDrivenVirtualShadowTests.h) 包含同图深度标记、物理页渲染、局部失效、页池压力、交错声明、弃图、录制失败和连续提交。级联阴影是 [GPU Driven](../Features/GeometryRenderFeature/README.md) 的另一种输入，同一视图只能选择一种阴影来源。

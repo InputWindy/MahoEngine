@@ -46,18 +46,19 @@
 - **按图、按视图选择输出。** 同一张图的主视图和捕获视图允许使用已编入管线的不同实现。每个视图的同一项输出只能有一个生产者。采样参数在声明期绑定到当前图，保留真实资源依赖。错配、重复发布、跨图复用或必需输入缺失均须拒绝，禁止将错误解释成关闭效果。未请求的可选能力可以不绑定资源。
 - **统一消费语义，允许资源布局不同。** 后端用 Shader 参数和 RDG 声明各自的资源、采样实现与 Pass。相同契约的后端可独立使用和替换，须有共用消费端及契约测试。方向光阴影向光照提供给定着色点的可见度。CSM 的级联图集和 VSM 的页表、深度池由相应后端管理，光照不得自行选择算法、解析布局或要求统一生成全屏遮罩。依赖不同的前置资源时须显式声明，无法满足同一契约的功能由管线选择兼容组合。
 - **保持层级边界。** RenderFeature 及后端负责渲染算法和图内资源交接。RDG 负责 Pass 依赖、调度、同步和物理资源复用，RHI 适配图形 API，HAL 适配原生平台、窗口表面和生命周期。Gameplay 通过不可变快照交付输入。
-- **按可复用职责拆分。** 2D、3D 前向和 GPU Driven 共用图内资源、后处理与输出协议。项目选择和组装 Feature，允许独立使用、替换、裁剪或融合。单个效果可以声明多个 Pass。GPU Driven 管理几何上传、可见性、LOD、间接命令与材质解析。阴影、延迟光照、透明合成和显示输出按职责另外挂载。前向可复用光照计算，无需提供延迟 GBuffer。简单画布可直接生成显示线性颜色。
+- **按可复用职责拆分。** 2D、3D 前向和 GPU Driven 共用图内资源、后处理与输出协议。项目选择和组装 Feature，允许独立使用、替换、裁剪或融合。单个效果可以声明多个 Pass。GPU Driven 按驻留几何、可见性与层次选择、光栅与材质解析、深度金字塔与遮挡复测、阴影、间接光、光源筛选、延迟光照及透明分工，显示链由各管线复用。前向可复用光照计算，无需提供延迟 GBuffer。简单画布可直接生成显示线性颜色。
+- **由框架检查管线装配。** [项目组合](Plugins/Graphics/Features/README.md)通过 Traits 选择后端、输入和输出。`TRenderFramework::AssemblePipeline` 校验依赖、登记实例。必需的生产、消费和后续确认用类型约束，声明顺序由 Traits 指定，项目发布的实际视图与资源在录图时核对。共享语义允许不同布局。Shader 参数按 Pass 声明并组合共用的参数块，每个变体只绑定选中的布局。借用图内快照或外部数据的黑板值须标记 `bDeclarationOnly`，调度后不得保留这些访问入口。
 - **一张图按视图交接。** 用 [RenderResources.h](Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h) 和 `FRenderBlackboard` 交接主视图和独立采集结果。视图仅发布本图有效的资源。深度须声明方向，法线、速度及其他辅助资源按需交付。读取旧颜色产生新结果时用不同的图内纹理，只有符合附件混合约定的叠加才原地 Load。黑板发布不会保活 Pass，离屏结果须有真实消费者或外部写入。闭包只捕获声明期冻结的数据。
 - **颜色只转换一次。** SceneColor 使用场景线性 RGB，保留 HDR 高光。DisplayColor 使用完成曝光和色调映射的显示线性 RGB。输出端按目标格式执行唯一一次显示编码，明确直通与预乘 Alpha，颜色转换不作用于 Alpha。屏幕 UI 默认在显示线性阶段合成，场景内精灵可以参与曝光。捕获、无窗口和仅深度用途无需呈现。
 - **框架不固定绘制阶段。** Feature 的顺序只确定声明时生产者和消费者的先后。资源访问、剪枝、屏障、显存复用和提交由 RDG 统一处理。RHI 不选择场景或显示策略。缺失必要输入、输出冲突或能力不足须明确失败，禁止隐式截断、额外同步和静默回退。
 
 ## Graphics 与 Gameplay 冻结范围
 
-**2026-12-28 Graphics 已重新冻结。** [RenderFramework](Plugins/Graphics/RenderFramework/README.md) 能力校验和[阴影](Plugins/Graphics/Features/ShadowRenderFeature/README.md)的临时授权均已结束。冻结范围为整个 `Plugins/Graphics`，包括 RenderFeature Traits、装配与能力校验、CSM 和 VSM 的场景输入适配、按视图的阴影请求与采样契约、延迟光照组合及构建接线。项目仍可通过现有公共接口选择和组合实现。新增能力、扩展接口、改变既有行为或依赖边界须先由开发者明确解冻相应范围。Gameplay、Engine 和资产层原有冻结范围不变。详见[本轮验收记录](Docs/GraphicsAcceptance.md)。
+**2026-12-28 Graphics 已重新冻结。** 本轮开发者授权的拆分、装配、后端与验收调整已结束。冻结范围为整个 `Plugins/Graphics` 的公共契约、实现、服务依赖和构建接线，含[四组管线](Plugins/Graphics/Features/README.md)、[RenderFramework](Plugins/Graphics/RenderFramework/README.md) 的编译期组合与硬件能力校验、[阴影](Plugins/Graphics/Features/ShadowRenderFeature/README.md)输入和逐视图采样。原 `GPUDrivenRenderFeature` 集中入口已移除。项目仍可用现有公开接口选择实现。新增能力、扩展接口、改变既有行为或依赖边界须先由开发者明确解冻相应范围。Gameplay、Engine 和资产层的原有冻结范围不变。详见[本轮验收记录](Docs/GraphicsAcceptance.md)。
 
 **2026-12-27 几何管线已重新冻结。** `GPUDrivenRenderFeature`、`NanoMesh` 和 `VirtualShadowMap` 的专项解冻已结束。GPU Driven 管理几何的设备本地驻留、提交确认和主视图层次选择。NanoMesh 提供离线构建、替换组与误差契约。实时方向光 VSM 按各级纹素独立选择投影 LOD，管理阴影分辨率、页缓存和 SMRT 采样。上述公共契约、默认实现、依赖和构建接线均已纳入[冻结基线](Docs/GraphicsAcceptance.md)。RHI 的顶点裁剪距离能力和其他模块的冻结范围不变。
 
-**GPU Driven 既有基线。** [GPUDrivenRenderFeature](Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[VirtualShadowMap](Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](Plugins/Graphics/SurfaceCache/README.md)、Material 的量化顶点和纯位置工厂、RHI / RDG / ShaderCompiler 的 64 位存储缓冲和立方体采样，以及 SceneFeature 的 SpatialAccel 只读导出均已冻结。组件后端消费 Gameplay 只读快照，取数协议由 Material 管理，图与 Pass 由 RDG 编排。
+**GPU Driven 既有基线。** [GPU Driven 几何](Plugins/Graphics/Features/GeometryRenderFeature/README.md)、[VirtualShadowMap](Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](Plugins/Graphics/SurfaceCache/README.md)、Material 的量化顶点和纯位置工厂、RHI / RDG / ShaderCompiler 的 64 位存储缓冲和立方体采样，以及 SceneFeature 的 SpatialAccel 只读导出均已冻结。组件后端消费 Gameplay 只读快照，取数协议由 Material 管理，图与 Pass 由 RDG 编排。
 
 **冻结范围包括 `Plugins/Graphics` 和 `Plugins/Gameplay`。** 覆盖两个目录的公共契约、默认实现、依赖、构建接入和随附后端。此前针对 PC GPU Driven、UI 拆分和 VertexFactory 的图形局部解冻均已结束。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展公共接口、改变既有行为或依赖边界，须先由开发者明确解冻对应范围。
 

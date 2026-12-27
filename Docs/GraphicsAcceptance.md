@@ -1,10 +1,39 @@
 # Graphics 冻结与验收
 
-## 2026-12-28 Graphics 重新冻结
+## 2026-12-28 四条渲染管线与 Graphics 重新冻结
+
+[组合表、装配代码和各管线限制](../Plugins/Graphics/Features/README.md) 是本轮接口基线。整个 `Plugins/Graphics` 恢复冻结。原集中绘制入口已删除。各 Feature 选择后端、类型化输入输出及相应 Shader 参数块，[RenderFramework](../Plugins/Graphics/RenderFramework/README.md) 校验并装配。Gameplay 仍发布原有快照。Engine、Gameplay、资产实现本轮没有修改。后续各节中的旧类名、目标和测量仅记录当时版本。
+
+### 回归范围
+
+- Windows x64，RTX 5070，Vulkan。Development 动态与 Shipping 静态均以单进程顺序完成 133/133。Development 再连续重复 `Graphics.SpritePipeline`、`Graphics.ForwardPipeline`、`Graphics.ForwardOverlayPipeline`、`Graphics.Lighting.Mixed`、`Graphics.GPUDriven`、`Integration.RenderFrameworkPruned`、`Integration.UIRenderOnly` 各三次，21 次均通过。
+- 测试在离屏纹理上读取像素及计数。2D 检查旋转剔除、双图集混合、可选平面 CSM、场景和显示两种画布。两条前向检查实例、光源筛选、烘焙辐照、CSM、透明排序、可选 HZB 和精灵。GPU Driven 同图覆盖 BVH、NanoMesh、历史遮挡复测、实时 VSM、MegaLights、SurfaceCache、延迟光照、OIT、精灵、后处理、UI 和输出。移动精灵位置验证其先覆盖玻璃、再被屏幕 UI 覆盖。专门的光照测试覆盖无阴影、CSM、VSM、混合布局和自定义采样。
+- 静态检查拒绝缺失生产者、重复输出、错误的采样组合、缺少反馈步骤、透明模板错配，以及服务被裁剪的必需 Feature。运行期覆盖低设备限额、无效输入、编译异常、挂接和图中止后重试、缺失后续结果、黑板构造抛错以及调度前清除声明期借用。
+- Android ARM64 API 26，NDK 27.2，Development、Shipping 交叉构建相关后端静态库。用对应 Clang 编译参数对 `SpritePipelineTests.cpp`、`ForwardPipelineTests.cpp`、`ForwardOverlayPipelineTests.cpp` 和 `GPUDrivenTests.cpp` 执行语法检查。未链接或运行 Android 测试程序。移动档位性能来自 PC 显卡。Linux、Apple 和移动端实机本轮未验收。
+
+### 性能与采样边界
+
+下表是上述 Windows 两次完整回归的单次样本，单位为微秒。每列负载不同，不用于横向排名。CPU P50 / P95 包含驱动端可能发生的槽位背压。GPU 只统计各行注明的 Pass。
+
+| 测试负载 | Development CPU P50 / P95 | Shipping CPU P50 / P95 | Shipping GPU 观测 |
+|---|---:|---:|---|
+| Sprite，8192 个候选，1024 可见，48 张图 | 213.3 / 296.5 | 161.7 / 185.2 | 一次合批绘制，未采 GPU 时间 |
+| 移动档，320×180，2048 实例、32 灯，96 张图 | 715.5 / 4445.4 | 149.0 / 255.1 | 93 个样本的 Forward 各 Pass 耗时和 P50 为 43.30 |
+| PC Forward+，同样场景和张数 | 672.3 / 1111.5 | 209.8 / 334.5 | 90 个样本的 Forward 各 Pass 耗时和 P50 为 100.64 |
+| PC GPU Driven，128×128，60 Pass，预热 72 张、测 24 张 | 4055.7 / 4650.5 | 778.9 / 1013.9 | 19 张图有有效采样，已计时的图形 Pass 耗时和均值 140.06 |
+| 单独的加权 OIT，24576 候选，预热 72 张、测 48 张 | 970.9 / 2275.2 | 515.4 / 932.2 | 44 个有效样本，绘制均值 155.53，合成均值 2.13 |
+
+Sprite 和前向测 `RenderFrame` 调用，GPU Driven 整图的测试函数还包括 `WaitForSubmissions`、历史确认和断言。该等待检查提交结果，未要求设备空闲。异步计算、无时间戳的 Pass 和队列间重叠不能由图形 Pass 耗时和反推。OIT 独立测试测从推进到录图提交。所有数字都来自合成验证场景，未重新测浮空岛或真实游戏帧率。
+
+两条前向预热后的临时资源创建和销毁都为零。GPU Driven 整图稳定段在两种配置下均复用 1224 次缓冲、264 次纹理和 48 次堆，对应设备对象创建销毁均为零，常驻几何未重复上传。独立 4096 材质、8192 实例的 64 图压力场景，两种配置的提交均值分别为 1028.22 和 594.14 微秒。三轮 Development 复跑分别为 1036.26、1039.27 和 1054.32 微秒。
+
+旧版仅有 Development 的单次对照。相同的 4096 材质压力测试曾为 1089.22 微秒。4096 实例的 PC Forward 材质样例连续更新平均每图 599.27 → 571.88 微秒，2D 画布样例为 646.51 → 669.84 微秒。画布样例这次约高 3.6%。单次差异未隔离系统负载，不能据此判定加速或回退。移动档在 Development 的 CPU 长尾仍明显，需结合目标设备继续观察。
+
+## 2026-12-28 阴影和能力校验冻结记录
 
 [Graphics 冻结范围](../AGENTS.md#graphics-与-gameplay-冻结范围) 覆盖 `Plugins/Graphics` 的公共契约、实现、依赖和构建接入。RenderFramework 能力校验和阴影专项均已结束。基线包括按 Traits 声明硬件需求、编译期组合阴影生成与光照采样、同图多视图混用 CSM 与 VSM，以及从同一份 Gameplay 快照准备两种投影输入。项目可通过现有接口组合后端。Gameplay 继续只交付与渲染后端无关的只读数据。
 
-本轮最终回归以紧接下文的 130 项测试为准。后续各节保留对应开发阶段的实测配置、样本和限制。Android 仅交叉编译，未做移动端实机验收。
+该阶段回归为 130 项。后续各节保留对应开发阶段的实测配置、样本和限制。Android 仅交叉编译，未做移动端实机验收。
 
 ## 2026-12-28 同一 Gameplay 场景的 CSM 与 VSM 输入
 
@@ -113,7 +142,7 @@ Windows Shipping，RTX 5070，离屏 Vulkan。表中每格为三轮各自 P50 �
 
 ## 2026-12-27 GPU 本地几何、NanoMesh 层次选择与阴影 LOD 验收及重新冻结
 
-**[GPU Driven](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[NanoMesh](../Plugins/Asset/NanoMesh/README.md) 和 [VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md) 已重新冻结。** 冻结覆盖几何驻留与提交确认、层次构建和选级、实时方向光阴影 LOD 的公共契约、默认实现、依赖和构建接线。后续改动遵守[冻结约束](../AGENTS.md#graphics-与-gameplay-冻结范围)。RHI、RDG、Material、StreamingCore、Gameplay、Engine 保持原冻结状态。
+**[GPU Driven](../Plugins/Graphics/Features/GeometryRenderFeature/README.md)、[NanoMesh](../Plugins/Asset/NanoMesh/README.md) 和 [VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md) 已重新冻结。** 冻结覆盖几何驻留与提交确认、层次构建和选级、实时方向光阴影 LOD 的公共契约、默认实现、依赖和构建接线。后续改动遵守[冻结约束](../AGENTS.md#graphics-与-gameplay-冻结范围)。RHI、RDG、Material、StreamingCore、Gameplay、Engine 保持原冻结状态。
 
 ### 可靠性检查
 
@@ -149,7 +178,7 @@ Shipping 三轮交替运行 `d45ba7e`、仅启用设备驻留、设备驻留加�
 
 ## 2026-12-27 实时 VSM 分辨率、软阴影与缓存验收及重新冻结
 
-**[VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md) 和 [GPUDrivenRenderFeature](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md) 已重新冻结。** 本轮冻结覆盖分辨率管理、SMRT 采样、页缓存、按页裁剪及对应的公共接口、默认实现、依赖和构建接线。RHI 的 `MaxVertexClipDistances` 能力查询和设备启用已通过验收并恢复冻结。整个 `Plugins/Graphics` 继续遵守[冻结约束](../AGENTS.md#graphics-与-gameplay-冻结范围)。
+**[VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md) 和 [GPU Driven 几何](../Plugins/Graphics/Features/GeometryRenderFeature/README.md) 已重新冻结。** 本轮冻结覆盖分辨率管理、SMRT 采样、页缓存、按页裁剪及对应的公共接口、默认实现、依赖和构建接线。RHI 的 `MaxVertexClipDistances` 能力查询和设备启用已通过验收并恢复冻结。整个 `Plugins/Graphics` 继续遵守[冻结约束](../AGENTS.md#graphics-与-gameplay-冻结范围)。
 
 采样目标 `Maho::VirtualShadowSampling` 可单独链接，GPU Driven 提供视图、投影几何和光照信息，光照阶段使用 VSM 返回的可见比例。设备未启用四个裁剪距离时实时图集创建给出错误。未更改 RDG 的提交、等待或队列策略。
 
@@ -183,7 +212,7 @@ Windows x64 Vulkan 的 Development 和 Shipping 全量测试均通过 124/124。
 
 **整个 `Plugins/Graphics` 已恢复冻结。** 本次冻结包含实时方向光 VSM、GPU Driven 拆分、视图资源、共享后处理、UI 合成与输出，以及相应的公共接口、默认实现、依赖和构建接线。冻结期间仅允许验收、测试、缺陷修复和文档维护。新增能力、扩展接口、改变既有行为或依赖边界须先明确解冻。详见[项目准则](../AGENTS.md#多管线的图内资源和输出)。
 
-[RenderResources.h](../Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h) 定义本图主视图与捕获视图的资源语义。[2D 与前向样例](../Samples/GraphicsPC/README.md) 和 [GPU Driven](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md) 共同使用 [后处理](../Plugins/Graphics/Features/PostProcessRenderFeature/README.md)、可选的 [UI](UI.md) 与 [输出](../Plugins/Graphics/Features/OutputRenderFeature/README.md)。实时 VSM 由独立阴影步骤接入。Engine、Gameplay、RHI 和 RDG 的实现与协议均未修改。
+[RenderResources.h](../Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h) 定义本图主视图与捕获视图的资源语义。[2D 与前向样例](../Samples/GraphicsPC/README.md) 和 [GPU Driven](../Plugins/Graphics/Features/GeometryRenderFeature/README.md) 共同使用 [后处理](../Plugins/Graphics/Features/PostProcessRenderFeature/README.md)、可选的 [UI](UI.md) 与 [输出](../Plugins/Graphics/Features/OutputRenderFeature/README.md)。实时 VSM 由独立阴影步骤接入。Engine、Gameplay、RHI 和 RDG 的实现与协议均未修改。
 
 ### 仓库回归
 
@@ -213,7 +242,7 @@ Shipping 三进程，逐机位预热 12 帧，每段 64 帧，13 个机位静止
 
 ## 2026-12-27 实时方向光页验收
 
-此前为实时方向光页局部开放的 [VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md) 和 [GPUDrivenRenderFeature](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md) 已随本轮共享输出验收恢复冻结。Windows x64 Development 和 Shipping 全量各 124/124，通过后分别再连续运行三轮 `Graphics.GPUDriven`。日常回归用 [GPUDrivenLiveShadowTests](../Tests/Integration/GPUDrivenLiveShadowTests.h) 复现，无需外部场景。
+此前为实时方向光页局部开放的 [VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md) 和 [GPU Driven 几何](../Plugins/Graphics/Features/GeometryRenderFeature/README.md) 已随本轮共享输出验收恢复冻结。Windows x64 Development 和 Shipping 全量各 124/124，通过后分别再连续运行三轮 `Graphics.GPUDriven`。日常回归用 [GPUDrivenLiveShadowTests](../Tests/Integration/GPUDrivenLiveShadowTests.h) 复现，无需外部场景。
 
 - 以主深度决定页需求。验证四页首次分配、再次全命中、整页平移复用、单页编辑和移除、遮罩纹理与 UV 改变、空集清除旧深度、仅投影层可见的物体、页池与命令容量不足。注入放弃声明和拒绝提交，检查后继图恢复。连续提交测试预热 72 图后采集 32 图，检查资源及读回计数，最后检查输出。
 - 独立三维场景使用 RTX 5070、Vulkan 离屏 1800 × 1200、双槽、4 级方向光和 32 × 32 物理页。13 个机位的重复需求合计 1,497 页全部命中，池不足和不完整页均为零。8 个近景局部失效后与原图比较，平移 3 cm 后再与同位置全量重画比较，主深度与 RGB 均一致。独立 CPU 抽查 180 个稳定样点的明暗关系并另查 4 个遮罩孔洞，全部符合预期。资产和测量工具仅在本机。
@@ -229,7 +258,7 @@ Shipping 三进程，逐机位预热 12 帧，每段 64 帧，13 个机位静止
 
 ## 2026-12-27 GPU Driven 量化与冻结
 
-本次将 [Material 量化工厂](ShaderParameters.md#量化顶点与深度)、[GPU Driven](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](../Plugins/Graphics/SurfaceCache/README.md) 及其构建接线纳入冻结。资产层本轮新增的 [NanoMesh](../Plugins/Asset/NanoMesh/README.md) 和 [StreamingCore](../Plugins/Asset/StreamingCore/README.md) 同步冻结。SpatialAccel 只读导出、64 位存储参数和立方体采样已在前一轮验收。Engine、其余 Gameplay 和 Graphics 的冻结范围保持不变。
+本次将 [Material 量化工厂](ShaderParameters.md#量化顶点与深度)、[GPU Driven](../Plugins/Graphics/Features/GeometryRenderFeature/README.md)、[VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](../Plugins/Graphics/SurfaceCache/README.md) 及其构建接线纳入冻结。资产层本轮新增的 [NanoMesh](../Plugins/Asset/NanoMesh/README.md) 和 [StreamingCore](../Plugins/Asset/StreamingCore/README.md) 同步冻结。SpatialAccel 只读导出、64 位存储参数和立方体采样已在前一轮验收。Engine、其余 Gameplay 和 Graphics 的冻结范围保持不变。
 
 ### 量化与纯深度回归
 
@@ -278,13 +307,13 @@ Windows x64，Vulkan 离屏，GeForce RTX 5070，两个在途槽。Development �
 
 ## 2026-12-27 GPU Driven 首轮验收记录
 
-本轮新增 [GPUDrivenRenderFeature](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md)、[VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](../Plugins/Graphics/SurfaceCache/README.md) 和资产层的 [NanoMesh](../Plugins/Asset/NanoMesh/README.md)、[StreamingCore](../Plugins/Asset/StreamingCore/README.md)。参考 [Maho2 73e19235](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/GPUDriven)，用现有 Maho 的图、任务、服务借用和材质变体组织。首轮仅开放三个新增 Graphics 目录及构建接线，后续量化与冻结记录另列。
+本轮新增 [GPU Driven 几何](../Plugins/Graphics/Features/GeometryRenderFeature/README.md)、[VirtualShadowMap](../Plugins/Graphics/VirtualShadowMap/README.md)、[SurfaceCache](../Plugins/Graphics/SurfaceCache/README.md) 和资产层的 [NanoMesh](../Plugins/Asset/NanoMesh/README.md)、[StreamingCore](../Plugins/Asset/StreamingCore/README.md)。参考 [Maho2 73e19235](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/GPUDriven)，用现有 Maho 的图、任务、服务借用和材质变体组织。首轮仅开放三个新增 Graphics 目录及构建接线，后续量化与冻结记录另列。
 
 **已恢复冻结的内容**包括 [SpatialAccel 只读导出](GameplayAcceptance.md)、RHI 资源参数描述、RDG 对应字段与校验、ShaderCompiler 的参数生成与校验。本次新增 [64 位存储缓冲和立方体采样](ShaderParameters.md)。不改变 RHI 的设备调度、RDG 的生命周期或 Material 的公共顶点格式。
 
 ### 测试范围
 
-Windows x64，NVIDIA GeForce RTX 5070，Vulkan 离屏，两个在途槽。Development 动态链接和 Shipping 静态链接各通过 124/124 项。抽出虚拟阴影的独立接口目标后，两种配置分别连续运行 `Graphics.GPUDrivenBackend` 和 `Graphics.GPUDriven` 五次。命令见[模块验证](../Plugins/Graphics/Features/GPUDrivenRenderFeature/README.md#验证)。
+Windows x64，NVIDIA GeForce RTX 5070，Vulkan 离屏，两个在途槽。Development 动态链接和 Shipping 静态链接各通过 124/124 项。抽出虚拟阴影的独立接口目标后，两种配置分别连续运行 `Graphics.GPUDrivenBackend` 和 `Graphics.GPUDriven` 五次。命令见[模块验证](../Plugins/Graphics/Features/GeometryRenderFeature/README.md#验证)。
 
 - [着色参数](../Tests/Integration/ShaderParametersTests.cpp)检查 64 个线程对同一 64 位深度与 ID 记录的原子竞争、缓冲长度错误、立方体六面取样、误传 2D 纹理与首发 4096 行后仅散射两行。[页管理](../Tests/Integration/StreamingPageTests.h)执行 4096 轮对照及 65536 次访问。
 - [场景上传](../Tests/Integration/GPUDrivenAdmissionTests.cpp)验证共享槽拒写、独占槽移交、新旧缓冲混用、批次中途失败后清空并重试。[整图测试](../Tests/Integration/GPUDrivenTests.cpp)验证八类代理、变形、材质覆盖、LOD、可见计数、图取消、空场景和卸载释放。

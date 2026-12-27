@@ -49,7 +49,7 @@ struct FTextures
 {
     IRHI& Device;
     FRenderer& Renderer;
-    FForwardFeature* Attached = nullptr;
+    FMaterialPreview* Attached = nullptr;
     std::vector<FTexture> Items;
 
     ~FTextures() noexcept
@@ -57,7 +57,7 @@ struct FTextures
         if (!Release()) std::fprintf(stderr, "PCForward asset cleanup deferred to device teardown\n");
     }
 
-    bool Attach(FForwardFeature& Feature)
+    bool Attach(FMaterialPreview& Feature)
     {
         if (Attached || !Renderer.AttachExternalFeature(&Feature)) return false;
         Attached = &Feature;
@@ -68,7 +68,7 @@ struct FTextures
     {
         if (!Attached) return true;
         if (!Renderer.DetachExternalFeature(Attached)) return false;
-        return std::exchange(Attached, nullptr)->WasReleased();
+        return std::exchange(Attached, nullptr)->Materials().WasReleased();
     }
 
     bool Release() noexcept
@@ -135,7 +135,7 @@ void CheckForwardRequirements(const FResolvedRenderCaps& Caps, const FTextures& 
     Scene.Textures[0].BindlessIndex = 63;
     Scene.Textures[1].BindlessIndex = 2;
     Scene.Textures[1].Desc.Width = 513;
-    const FForwardFeature Feature(std::move(Scene));
+    const FMaterialPreview Feature(std::move(Scene));
     const auto R = Feature.GetRequirements();
     EXPECT(R.MinBindlessTextures == 64 && R.MinTextureDimension2D == 513);
     auto Limit = Caps;
@@ -232,15 +232,15 @@ FView View(float Near = 0.1f)
     return Data;
 }
 
-void WaitForShaders(FForwardFeature& Feature, IMaterialService& Material)
+void WaitForShaders(FMaterialPreview& Feature, IMaterialService& Material)
 {
     const auto Deadline = Clock::now() + std::chrono::seconds(20);
-    while (!Feature.IsReady())
+    while (!Feature.Materials().IsReady())
     {
         Material.PumpAsyncCompilations();
         if (!Material.GetStats().PendingCompiles || Clock::now() > Deadline)
         {
-            if (Feature.IsReady()) return;
+            if (Feature.Materials().IsReady()) return;
             FMaterialServiceInspectSnapshot Info;
             Material.GetInspectSnapshot(Info);
             for (const auto& Job : Info.Jobs)
@@ -255,7 +255,7 @@ void WaitForShaders(FForwardFeature& Feature, IMaterialService& Material)
 struct FRun
 {
     FRenderer& Renderer;
-    FForwardFeature& Feature;
+    FMaterialPreview& Feature;
     FTaskSystem& Tasks;
     unsigned Side;
     std::size_t Slot = 0;
@@ -334,7 +334,7 @@ struct FRun
         for (unsigned I = 0; I < Count; ++I)
         {
             const float Blue = I == Count - 2 ? 1.f : I == Count - 1 ? 0.1f : 0.2f + 0.01f * I;
-            EXPECT(Feature.SetTint(0, {0,0,Blue,1}));
+            EXPECT(Feature.Materials().SetTint(0, {0,0,Blue,1}));
             Results[I] = Render(Data);
         }
         const auto ScheduleUs = Micros(Start);
@@ -376,7 +376,7 @@ struct FRun
         EXPECT(First[3][0] > 100 && First[3][1] > 100);
         FRDGGraphInspectSnapshot Graph;
         EXPECT(Renderer.GetRDG()->GetLastCompiledGraphSnapshot(Graph));
-        EXPECT(PCColorChecks::CheckGraph(Renderer.GetBlackboard(), Graph, FForwardFeature::PassName, ColorName, true));
+        EXPECT(PCColorChecks::CheckGraph(Renderer.GetBlackboard(), Graph, FBindlessPreview::PassName, ColorName, true));
         const auto& Pass = Graph.Passes.front();
         EXPECT(Pass.bAlive && Pass.ReadResources.size() == TextureCount + 5 && Pass.WriteResources.size() == 2);
         EXPECT(std::ranges::count(Pass.ReadResources, "PCForward.Bindless") == TextureCount);
@@ -394,9 +394,9 @@ struct FRun
         Draw(View(3.f));
         const auto Far = Read(Slot);
         EXPECT(Far[0][0] > 100 && Far[0][1] < 32);
-        EXPECT(!Feature.SetAlbedo(0, TextureCount) && !Feature.SetTint(Side * Side, {}));
-        EXPECT(Feature.SetAlbedo(0, 3) && Feature.SetNormalScale(2, 0));
-        EXPECT(Feature.SetBaseRoughness(3, {1,0,0,0.7f}));
+        EXPECT(!Feature.Materials().SetAlbedo(0, TextureCount) && !Feature.Materials().SetTint(Side * Side, {}));
+        EXPECT(Feature.Materials().SetAlbedo(0, 3) && Feature.Materials().SetNormalScale(2, 0));
+        EXPECT(Feature.Materials().SetBaseRoughness(3, {1,0,0,0.7f}));
         Draw(ViewData);
         const auto Changed = Read(Slot);
         EXPECT(Changed[0][2] > 100 && Changed[0][1] < 32 && Changed[1] == First[1]);
@@ -404,7 +404,7 @@ struct FRun
         EXPECT(Changed[3][0] > 100 && Changed[3][1] < 32);
         EXPECT(std::equal(First.begin() + 4, First.end(), Changed.begin() + 4));
         const auto BrightSlot = Slot;
-        EXPECT(Feature.SetTint(0, {0,0,0.1f,1}));
+        EXPECT(Feature.Materials().SetTint(0, {0,0,0.1f,1}));
         Draw(ViewData);
         const auto Dark = Read(Slot);
         EXPECT(Slot != BrightSlot && Read(BrightSlot) == Changed);
@@ -415,8 +415,8 @@ struct FRun
         EXPECT(Read(0) == Dark && Read(1) == Dark);
         CheckBurst(Changed, Dark);
 
-        EXPECT(Feature.SetTint(0, {1,1,1,1}) && Feature.SetAlbedo(0, 2));
-        EXPECT(Feature.SetNormalScale(2, 1) && Feature.SetBaseRoughness(3, {1,1,1,0.7f}));
+        EXPECT(Feature.Materials().SetTint(0, {1,1,1,1}) && Feature.Materials().SetAlbedo(0, 2));
+        EXPECT(Feature.Materials().SetNormalScale(2, 1) && Feature.Materials().SetBaseRoughness(3, {1,1,1,0.7f}));
         EXPECT(Renderer.NotifyResize({Resolution / 2, Resolution / 2}));
         Draw(ViewData);
         EXPECT(Read(Slot)[0][1] > 100);
@@ -463,14 +463,14 @@ struct FEdit
     FVec4 Value{};
     unsigned Texture = 0;
 
-    bool Apply(FForwardFeature& Feature) const
+    bool Apply(FMaterialPreview& Feature) const
     {
         switch (Field)
         {
-        case EField::BaseRoughness: return Feature.SetBaseRoughness(Surface, Value);
-        case EField::NormalScale:   return Feature.SetNormalScale(Surface, Value.X);
-        case EField::Albedo:        return Feature.SetAlbedo(Surface, Texture);
-        case EField::Tint:          return Feature.SetTint(Surface, Value);
+        case EField::BaseRoughness: return Feature.Materials().SetBaseRoughness(Surface, Value);
+        case EField::NormalScale:   return Feature.Materials().SetNormalScale(Surface, Value.X);
+        case EField::Albedo:        return Feature.Materials().SetAlbedo(Surface, Texture);
+        case EField::Tint:          return Feature.Materials().SetTint(Surface, Value);
         }
         return false;
     }
@@ -512,7 +512,7 @@ void CheckMeasuredScene(FRun& Run, FTextures& Textures, const FMeasuredScene& Re
         Surface.EmissionMetallic.Z *= State.Tint.W;
     }
 
-    FForwardFeature Fresh(std::move(Scene));
+    FMaterialPreview Fresh(std::move(Scene));
     EXPECT(Textures.Attach(Fresh));
     struct FDetachOnError
     {
@@ -532,7 +532,7 @@ void CheckMeasuredScene(FRun& Run, FTextures& Textures, const FMeasuredScene& Re
     // NormalScale has no FSurface initializer. Populate it once, densely,
     // before the first upload and in a different order from the measured path.
     for (unsigned I = Count; I-- > 0;)
-        EXPECT(Fresh.SetNormalScale(Remap(I), Result.History[I].NormalScale));
+        EXPECT(Fresh.Materials().SetNormalScale(Remap(I), Result.History[I].NormalScale));
     FRun Reference{Run.Renderer, Fresh, Run.Tasks, Run.Side};
     Reference.Draw(View());
     const auto Expected = Reference.Read(Reference.Slot);
@@ -677,7 +677,7 @@ FMeasuredScene Measure(FRun& Run, std::vector<FSurfaceState>& History, EEdit Mod
         if (Timed && Previous != 0)
         {
             EXPECT(Renderer.GetRDG()->GetLastGraphGpuTimings(Times));
-            Total.Values.push_back(PCColorChecks::TotalGpuUs(Times, Previous, FForwardFeature::PassName));
+            Total.Values.push_back(PCColorChecks::TotalGpuUs(Times, Previous, FBindlessPreview::PassName));
             GPU.Values.push_back(Times.front().DurationMs * 1000);
         }
         Previous = Frame < Samples ? Graph.GraphId : 0;
@@ -719,7 +719,7 @@ FMeasuredScene Measure(FRun& Run, std::vector<FSurfaceState>& History, EEdit Mod
 // Each bit enables a separate surface operation in a project-authored master.
 std::string Finish(unsigned Mask, bool Revised)
 {
-    std::string Code(FForwardFeature::StandardSurface());
+    std::string Code(FBindlessPreview::StandardSurface());
     if (Mask & 1) Code += "s.Albedo *= mix(vec3(0.55), vec3(1.0), smoothstep(0.1, 0.8, mp.UV.x));\n";
     if (Mask & 2) Code += "s.Roughness = mix(s.Roughness, 0.25, pow(1.0 - abs(s.Normal.z), 2.0));\n";
     if (Mask & 4) Code += "s.Emission += vec3(0.25,0.04,0.0) * (0.5 + 0.5 * sin(mp.WorldPos.x * 25.0));\n";
@@ -728,7 +728,7 @@ std::string Finish(unsigned Mask, bool Revised)
     return Code;
 }
 
-void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FTextures& Textures, std::optional<FForwardFeature>& Feature, unsigned Programs)
+void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FTextures& Textures, std::optional<FMaterialPreview>& Feature, unsigned Programs)
 {
     EXPECT(Textures.Detach());
     auto& Material = *Renderer.GetMaterial();
@@ -741,7 +741,7 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
     auto& Multi = Feature.emplace(std::move(Scene));
     FRun Batch{Renderer, Multi, Tasks, Side};
     const auto Begin = Clock::now();
-    EXPECT(Textures.Attach(Multi) && Multi.GetDrawCount() == Programs);
+    EXPECT(Textures.Attach(Multi) && Multi.Materials().GetDrawCount() == Programs);
     WaitForShaders(Multi, Material);
     auto Data = View();
     Batch.Draw(Data);
@@ -765,7 +765,7 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
     {
         const auto Edit = Clock::now();
         const auto End = Round == 0 ? 1u : Programs;
-        for (unsigned I = Round; I < End; ++I) EXPECT(Multi.UpdateProgram(I, Finish(I, true)));
+        for (unsigned I = Round; I < End; ++I) EXPECT(Multi.Materials().UpdateProgram(I, Finish(I, true)));
         UpdateUs[Round] = Micros(Edit);
         Batch.Draw(Data);
         ++Drawn[Round];
@@ -778,7 +778,7 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
             EXPECT(Clock::now() < Deadline);
             Batch.Draw(Data);
             ++Drawn[Round];
-        } while (!Multi.IsReady() || Material.GetStats().PendingPsoCreates);
+        } while (!Multi.Materials().IsReady() || Material.GetStats().PendingPsoCreates);
         ReadyUs[Round] = Micros(Edit);
         const auto Changed = Batch.Read(Batch.Slot);
         PreviousPixels = Changed;
@@ -810,7 +810,7 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
     {
         const auto Tint = I % 2 ? FVec4{1,1,1,1} : FVec4{0,0,0,0};
         const auto Edit = Clock::now();
-        for (unsigned J = 0; J < Count; ++J) EXPECT(Multi.SetTint(J, Tint));
+        for (unsigned J = 0; J < Count; ++J) EXPECT(Multi.Materials().SetTint(J, Tint));
         Update.Values.push_back(Micros(Edit));
         const auto Record = Clock::now();
         const auto Result = Batch.Render(Data);
@@ -832,7 +832,7 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
     // lights and zero tint, the expected value follows directly from x/(1+x).
     auto Marker = View();
     Marker.Sun[3] = Marker.Lamp[3] = Marker.EyeAmbient[3] = 0;
-    for (unsigned J = 0; J < Count; ++J) EXPECT(Multi.SetTint(J, {}));
+    for (unsigned J = 0; J < Count; ++J) EXPECT(Multi.Materials().SetTint(J, {}));
     Batch.Draw(Marker);
     const auto Markers = Batch.Read(Batch.Slot);
     for (unsigned I = 0; I < Count; ++I)
@@ -840,9 +840,9 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
         const float K = float(Group(I) + 4u);
         EXPECT(std::abs(float(Markers[I][2]) - 255.f * K / (8.f + K)) <= 1.f);
     }
-    for (unsigned J = 0; J < Count; ++J) EXPECT(Multi.SetTint(J, {1,1,1,1}));
+    for (unsigned J = 0; J < Count; ++J) EXPECT(Multi.Materials().SetTint(J, {1,1,1,1}));
     std::printf("PCForward mode=continuous instances=%u programs=%u draws=%zu graphs=%u changes=%u "
-        "pso_hits=%u cpu_us_per_graph=%.3f", Count, Programs, Multi.GetDrawCount(),
+        "pso_hits=%u cpu_us_per_graph=%.3f", Count, Programs, Multi.Materials().GetDrawCount(),
         Graphs, Count * Graphs, Graphs * Programs, Elapsed / Graphs);
     Update.Print("update");
     Render.Print("render");
@@ -864,7 +864,7 @@ void CheckPrograms(FRenderer& Renderer, FTaskSystem& Tasks, unsigned Side, FText
             if (Id)
             {
                 EXPECT(Renderer.GetRDG()->GetLastGraphGpuTimings(Times));
-                Total.Values.push_back(PCColorChecks::TotalGpuUs(Times, Id, FForwardFeature::PassName));
+                Total.Values.push_back(PCColorChecks::TotalGpuUs(Times, Id, FBindlessPreview::PassName));
                 GPU.Values.push_back(Times.front().DurationMs * 1000);
             }
             Id = I < Samples ? Result.GraphId : 0;
@@ -890,7 +890,7 @@ class FForwardTests final : public FEngineBase
         return true;
     }
 
-    void ExerciseScene(IRHI& Device, FRenderer& Renderer, std::optional<FForwardFeature>& Feature,
+    void ExerciseScene(IRHI& Device, FRenderer& Renderer, std::optional<FMaterialPreview>& Feature,
         std::size_t OriginalDescriptors, unsigned Side)
     {
         auto& Mat = *Renderer.GetMaterial();
@@ -922,10 +922,10 @@ class FForwardTests final : public FEngineBase
 
         // Reserve the real pass. Attachment must unwind its already acquired
         // factory and model while preserving the output and existing template.
-        const auto* Reserved = &FForwardFeature::OpaqueTemplate();
+        const auto* Reserved = &FBindlessPreview::OpaqueTemplate();
         EXPECT(Mat.RegisterPassTemplate(Reserved));
         EXPECT(!Textures.Attach(*Feature));
-        EXPECT(Feature->WasReleased() && !Feature->IsReady() && Renderer.GetFeatureCount() == 2);
+        EXPECT(Feature->Materials().WasReleased() && !Feature->Materials().IsReady() && Renderer.GetFeatureCount() == 2);
         EXPECT(Renderer.GetRDG()->HasRenderTarget(ColorName));
         EXPECT(Mat.FindPassTemplate(Reserved->GetName()) == Reserved);
         const auto RolledBack = Mat.GetStats();
@@ -972,7 +972,7 @@ class FForwardTests final : public FEngineBase
         EXPECT(Textures.Detach());
         for (std::size_t I = 0; I < Cases.size(); ++I)
             CheckMeasuredScene(Run, Textures, Cases[I], I == 0 ? Baseline : Cases[I - 1].Centers[0]);
-        EXPECT(Feature->WasReleased() && !Feature->IsReady());
+        EXPECT(Feature->Materials().WasReleased() && !Feature->Materials().IsReady());
         EXPECT(Renderer.GetRDG()->HasRenderTarget(ColorName));
         const auto Restored = Mat.GetStats();
         EXPECT(Restored.InstanceCount == Initial.InstanceCount && Restored.MaterialCount == Initial.MaterialCount);
@@ -1000,9 +1000,9 @@ class FForwardTests final : public FEngineBase
         const auto Start = Clock::now();
         auto Device = GetRHI();
         EXPECT(Device);
-        std::optional<FForwardFeature> Feature;
-        FPostProcessRenderFeature Post(FPostProcessConfig{.ToneMapping = EToneMapping::Reinhard});
-        FOutputRenderFeature Output(FOutputConfig{.TargetName = ColorName, .Encoding = EOutputEncoding::Linear});
+        std::optional<FMaterialPreview> Feature;
+        TPostProcessRenderFeature<FDesktopPostProcessTraits> Post(FPostProcessConfig{.ToneMapping = EToneMapping::Reinhard});
+        TOutputRenderFeature<FOutputTraits> Output(FOutputConfig{.TargetName = ColorName, .Encoding = EOutputEncoding::Linear});
         FRenderer Renderer;
         EXPECT(Renderer.AttachExternalFeature(&Post) && Renderer.AttachExternalFeature(&Output));
         FRenderFrameworkDesc Desc;
@@ -1027,7 +1027,7 @@ class FForwardTests final : public FEngineBase
         try { ExerciseScene(*Device, Renderer, Feature, Before.BindlessOccupiedCount, Side); }
         catch (FEarlyExit) { Unwound = true; }
         EXPECT(Unwound == Stress && Device->IsInitialized());
-        EXPECT(Feature && Feature->WasReleased() && Renderer.GetFeatureCount() == 2);
+        EXPECT(Feature && Feature->Materials().WasReleased() && Renderer.GetFeatureCount() == 2);
         EXPECT(Renderer.GetRDG()->HasRenderTarget(ColorName));
         EXPECT(Renderer.DetachExternalFeature(&Output) && !Renderer.GetRDG()->HasRenderTarget(ColorName));
         EXPECT(Renderer.DetachExternalFeature(&Post) && Renderer.GetFeatureCount() == 0);
@@ -1040,7 +1040,7 @@ class FForwardTests final : public FEngineBase
 
         // Required feature failure after service initialization must unwind
         // device, RDG and Material. No real scene means there is nothing to draw.
-        EXPECT(Renderer.AddFeature<FForwardFeature>(FScene{}));
+        EXPECT(Renderer.AddFeature<FMaterialPreview>(FScene{}));
         EXPECT(!Renderer.Initialize(WorkerPool()));
         EXPECT(Renderer.GetLastError().find("OnAttach") != std::string_view::npos);
         EXPECT(!Renderer.IsInitialized() && !Device->IsInitialized());

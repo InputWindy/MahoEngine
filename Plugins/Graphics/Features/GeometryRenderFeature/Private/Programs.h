@@ -1,0 +1,72 @@
+// Copyright (c) 2026 Maho Engine contributors.
+#pragma once
+
+#include <GPUDriven/View.h>
+#include <Material/VertexFactories.h>
+#include <TranslucencyRenderFeature/TranslucencyRenderFeature.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace Maho::GPUDriven
+{
+// A single visibility indirection maps compacted draws to stable object and material rows.
+MAHO_BEGIN_SHADER_PARAMETERS(FPassParameters)
+    MAHO_SHADER_VALUE(FShaderMatrix4, ViewProjection)
+    MAHO_SHADER_VALUE(FShaderFloat4, Sun)
+MAHO_END_SHADER_PARAMETERS()
+
+MAHO_BEGIN_SHADER_PARAMETERS(FOpaqueParameters)
+    MAHO_INCLUDE_SHADER_PARAMETERS(FPassParameters, View)
+    MAHO_READ_BUFFER(VisibleRows)
+MAHO_END_SHADER_PARAMETERS()
+
+static_assert(sizeof(FPassParameters) == 80 && offsetof(FPassParameters, Sun) == 64);
+static_assert(GetShaderFields<FPassParameters>().size() == 2 && GetShaderFields<FOpaqueParameters>().size() == 3);
+
+template<bool Clip>
+inline constexpr auto DepthFetch = Clip ? EQuantizedFetch::PositionUV : EQuantizedFetch::Position;
+
+// Driver-only. The framework owns the material lease for the entire attachment.
+// One master per attachment. The permutation count is independent of the number of instances.
+class FPrograms final
+{
+public:
+    FPrograms() = default;
+    FPrograms(const FPrograms&) = delete;
+    FPrograms& operator=(const FPrograms&) = delete;
+
+    [[nodiscard]] bool Initialize(const FRenderContext& Context, std::span<const FSurface> Surfaces, std::string& Error,
+        const Translucency::FPass* TranslucentPass, bool Resolve);
+    [[nodiscard]] const Translucency::FPass* Transparency() const noexcept { return BlendPass; }
+    [[nodiscard]] bool IsReady() const;
+    [[nodiscard]] FRHIPipelineHandle Pipeline(EGeometry Geometry, const FRHIRenderTargetLayout& Targets,
+        ERHICompareOp Compare, bool Clip, bool Translucent) const;
+    [[nodiscard]] const FMaterialPassBindingLayout& Bindings(EGeometry Geometry, bool Depth, bool Clip) const
+    {
+        return Layouts.at(static_cast<std::size_t>(Geometry) + (Depth ? (Clip ? 8u : 4u) : 0u));
+    }
+    [[nodiscard]] std::span<const std::uint32_t> Slots() const noexcept { return Rows; }
+    [[nodiscard]] IMaterialService& Service() const { return *Material; }
+    [[nodiscard]] FMaterialInstanceHandle Instance() const { return Instances.front(); }
+    [[nodiscard]] bool Release(const FRenderContext& Context) noexcept;
+    void OnDeviceFault() noexcept;
+
+private:
+    bool Register(std::span<const FSurface> Surfaces, std::string& Error, bool Resolve);
+
+    IMaterialService* Material = nullptr;
+    const Translucency::FPass* BlendPass = nullptr;
+    FMaterialHandle Master{};
+    std::array<FMaterialPassBindingLayout, 12> Layouts{};
+    std::vector<FMaterialInstanceHandle> Instances;
+    std::vector<std::uint32_t> Rows;
+    std::size_t RegisteredFactories = 0;
+    bool RegisteredPass = false, RegisteredTranslucent = false;
+    bool RegisteredDepth = false, RegisteredDepthClip = false;
+    bool RegisteredResolve = false, RegisteredPulling = false;
+};
+} // namespace Maho::GPUDriven

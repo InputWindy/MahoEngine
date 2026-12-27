@@ -20,4 +20,4 @@
 
 ## 验证与接入
 
-[CPU 契约与压力测试](../../../Tests/Integration/StreamingCoreTests.cpp) 覆盖页池、边界、父链预算与实例代数。[GPU 契约测试](../../../Tests/Integration/ShaderParametersTests.cpp) 验证散射更新。[GPU Driven](../../Graphics/Features/GPUDrivenRenderFeature/README.md) 使用独立的场景数据布局，虚拟几何的文件区间读取和页安装由其后端负责。参见[读回与取消测试](../../../Tests/Integration/GPUDrivenStreamingTests.h)和[驻留变化与复绘测试](../../../Tests/Integration/GPUDrivenVirtualGeometryTests.h)。
+[CPU 契约与压力测试](../../../Tests/Integration/StreamingCoreTests.cpp) 覆盖页池、边界、父链预算与实例代数。[GPU 契约测试](../../../Tests/Integration/ShaderParametersTests.cpp) 验证散射更新。[GPU Driven](../../Graphics/Features/GeometryRenderFeature/README.md) 使用独立的场景数据布局，虚拟几何的文件区间读取和页安装由其后端负责。参见[读回与取消测试](../../../Tests/Integration/GPUDrivenStreamingTests.h)和[驻留变化与复绘测试](../../../Tests/Integration/GPUDrivenVirtualGeometryTests.h)。

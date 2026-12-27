@@ -26,6 +26,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <string_view>
 
 namespace Maho
@@ -135,6 +137,40 @@ public:
     [[nodiscard]] std::int32_t GetOrder() const noexcept override { return TTraits::Order; }
     [[nodiscard]] bool IsRequired() const noexcept override { return TTraits::Required; }
     [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override { return TTraits::Requirements; }
+};
+
+// A graph-local backend. The concrete Traits define the data exchange and
+// the implementation. Detach and device fault clear CPU program objects only.
+// Persistent RHI owners implement the full IRenderFeature lifetime directly.
+template<class TTraits>
+class TGraphRenderFeature final : public TRenderFeatureBase<TTraits>
+{
+    using FBackend = typename TTraits::FBackend;
+    using FInput = typename TTraits::FInput;
+    using FOutput = typename TTraits::FOutput;
+    std::unique_ptr<FBackend> Backend;
+public:
+    bool OnAttach(const FRenderContext& Ctx) override
+    {
+        if (Backend) return false;
+        auto Next = std::make_unique<FBackend>();
+        if (!Next->Initialize(Ctx)) return false;
+        Backend = std::move(Next);
+        return true;
+    }
+
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        auto* Board = Ctx.Blackboard;
+        auto* Input = Board ? Board->Find<FInput>() : nullptr;
+        if (!Backend || !Input || Board->Contains<FOutput>()) return Ctx.RequestAbort();
+        FOutput Result{};
+        if (!Backend->Record(Ctx, *Input, Result)) return Ctx.RequestAbort();
+        Board->Emplace<FOutput>(std::move(Result));
+    }
+
+    void OnDetach(const FRenderContext&) noexcept override { Backend.reset(); }
+    void OnDeviceFault() noexcept override { Backend.reset(); }
 };
 
 } // namespace Maho

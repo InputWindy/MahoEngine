@@ -51,12 +51,20 @@ static_assert([]
     return true;
 }());
 
-struct FEncode
+MAHO_BEGIN_SHADER_PARAMETERS(FSurfaceTransform)
+    MAHO_SHADER_VALUE(FShaderFloat4, DisplayLookup)
+MAHO_END_SHADER_PARAMETERS()
+MAHO_BEGIN_SHADER_PARAMETERS(FNoTransform)
+MAHO_END_SHADER_PARAMETERS()
+
+template<bool Present>
+struct TEncode
 {
+    using FLookup = std::conditional_t<Present, FSurfaceTransform, FNoTransform>;
     MAHO_BEGIN_PASS_PARAMETERS(FParameters)
         MAHO_RENDER_TARGET_BINDING_SLOTS()
         MAHO_SAMPLED_TEXTURE_2D(Display, NearestClamp)
-        MAHO_SHADER_VALUE(FShaderFloat4, DisplayLookup)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FLookup, Lookup)
         MAHO_SHADER_VALUE(std::uint32_t, Encode)
     MAHO_END_PASS_PARAMETERS()
 
@@ -67,13 +75,17 @@ void main() {
     gl_Position=vec4(p*2.0-1.0,0.0,1.0);
 }
 )";
-    static constexpr auto FragmentSource = R"(#version 450
-#include <Maho/Parameters.glsl>
+    static inline const auto FragmentSource = std::string("#version 450\n#include <Maho/Parameters.glsl>\n")
+        + (Present ? "#define MAHO_SURFACE_TRANSFORM\n" : "") + R"(
 layout(location=0) out vec4 Color;
 void main() {
+#ifdef MAHO_SURFACE_TRANSFORM
     vec4 m=Params.DisplayLookup;
     vec2 p=gl_FragCoord.xy;
     ivec2 pixel=ivec2(m.x*p+m.y*vec2(p.y,-p.x)+m.zw);
+#else
+    ivec2 pixel=ivec2(gl_FragCoord.xy);
+#endif
     vec4 c=texelFetch(Display,pixel,0);
     if (Params.Encode!=0u) {
         vec3 v=clamp(c.rgb,0.0,1.0);
@@ -103,44 +115,43 @@ bool SetTarget(IRDGTargets& Graphs, std::string_view Name, FRHIExtent2D Size)
 
 } // namespace
 
-struct FOutputRenderFeature::FState
+template<class TConfig>
+struct TSDROutputBackend<TConfig>::FState
 {
+    static constexpr bool Present = TSDROutputTraits<TConfig>::Present;
+    using FEncode = TEncode<Present>;
     TCompiledShader<FEncode> Shader;
     TGraphicsPipeline<FEncode> Pipeline;
 
-    bool Record(const FRenderFrameContext& Ctx, const FOutputConfig& Config)
+    bool Record(const FRenderFrameContext& Ctx, const TConfig& Config, FDisplayColor Display, FOutputColor& Out)
     {
         auto& Graph = Ctx.Builder;
-        auto* Views = Ctx.Blackboard->Find<FRenderViews>();
-        if (!Views || Graph.GetPresentSource().IsValid()) return false;
-        auto& Main = Views->Main;
-        if (Main.OutputColor.Texture.IsValid()) return false;
-        const auto Display = Main.DisplayColor;
-        if (Main.bDepthOnly)
-        {
-            const auto Depth = Graph.GetTextureDesc(Main.SceneDepth.Texture);
-            return Depth && IsDepthFormat(Depth->Format) && !Main.SceneColor.Texture.IsValid() && !Display.Texture.IsValid();
-        }
         const auto Desc = Graph.GetTextureDesc(Display.Texture);
-        if (!Desc || Display.Texture == Main.SceneColor.Texture
-            || !IsSampledViewColor(*Desc, Ctx.TargetExtent, Display.Alpha)
+        if (!Desc || !IsSampledViewColor(*Desc, Ctx.TargetExtent, Display.Alpha)
             || (!IsSDR(Desc->Format) && Desc->Format != ERHIFormat::R16G16B16A16_SFloat)) return false;
 
-        const auto Transform = Config.bPresent ? Graph.GetSwapchainTransform() : ERHISurfaceTransform::Identity;
-        const auto Physical = Config.bPresent ? Graph.GetSwapchainExtent() : Ctx.TargetExtent;
-        if (Config.bPresent)
+        auto Transform = ERHISurfaceTransform::Identity;
+        auto Physical = Ctx.TargetExtent;
+        FRDGTextureHandle Target{};
+        if constexpr (Present)
         {
+            Transform = Graph.GetSwapchainTransform();
+            Physical = Graph.GetSwapchainExtent();
             if (!IsSDR(Graph.GetSwapchainFormat()) || Transform > ERHISurfaceTransform::Rotate270
                 || LogicalViewExtent(Physical, Transform) != Ctx.TargetExtent) return false;
+            Target = Graph.ImportSwapchainTexture();
         }
-        else if (Ctx.Blackboard->HasTexture(Config.TargetName)) return false;
-        const auto Target = Config.bPresent ? Graph.ImportSwapchainTexture() : Graph.ImportRenderTarget(Config.TargetName);
+        else
+        {
+            if (Ctx.Blackboard->HasTexture(Config.TargetName)) return false;
+            Target = Graph.ImportRenderTarget(Config.TargetName);
+        }
         const auto Attachment = Graph.GetTextureDesc(Target);
-        if (!Attachment || Target == Display.Texture || Target == Main.SceneColor.Texture
+        if (!Attachment || Target == Display.Texture
             || Attachment->Width != Physical.Width || Attachment->Height != Physical.Height
             || Attachment->SampleCount != ERHISampleCount::Count1
             || !HasFlag(Attachment->Usage,ERHITextureUsage::ColorAttachment)
-            || (!Config.bPresent && Attachment->Format != ERHIFormat::R8G8B8A8_UNorm)) return false;
+            || (!Present && Attachment->Format != ERHIFormat::R8G8B8A8_UNorm)) return false;
 
         if (!Pipeline.IsValid())
         {
@@ -153,55 +164,62 @@ struct FOutputRenderFeature::FState
             Shader = {};
         }
 
-        FEncode::FParameters P{};
+        typename FEncode::FParameters P{};
         P.RenderTargets[0] = {Target, ERHILoadOp::DontCare, ERHIStoreOp::Store};
         P.Display = Display.Texture;
-        P.DisplayLookup = DisplayLookup(Ctx.TargetExtent, Transform);
+        if constexpr (Present) P.Lookup.DisplayLookup = DisplayLookup(Ctx.TargetExtent, Transform);
         P.Encode = Config.Encoding == EOutputEncoding::SRGB && !HardwareSRGB(Attachment->Format);
         if (!Graph.AddPass("Output.Encode", Pipeline, P, [](FGraphicsPassContext& Cmd) { Cmd.Draw(3); })) return false;
-        Main.OutputColor = {Target, Config.Encoding, Display.Alpha};
-        if (!Config.bPresent) Ctx.Blackboard->SetTexture(Config.TargetName, Target);
+        Out = {Target, Config.Encoding, Display.Alpha};
         return true;
     }
 };
 
-FOutputRenderFeature::FOutputRenderFeature(FOutputConfig Settings) : Config(std::move(Settings)) {}
-FOutputRenderFeature::~FOutputRenderFeature() = default;
+template<class TConfig>
+TSDROutputBackend<TConfig>::TSDROutputBackend(TConfig Settings) : Config(std::move(Settings)) {}
 
-bool FOutputRenderFeature::OnAttach(const FRenderContext& Ctx)
+template<class TConfig>
+TSDROutputBackend<TConfig>::~TSDROutputBackend() = default;
+
+template<class TConfig>
+bool TSDROutputBackend<TConfig>::Initialize(const FRenderContext& Ctx)
 {
-    if (State || !Ctx.Caps || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.RDG || !Ctx.ShaderCompiler
-        || (Config.Encoding != EOutputEncoding::Linear && Config.Encoding != EOutputEncoding::SRGB)) return false;
-    if (Config.bPresent)
+    if (State || !Ctx.Caps || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.RDG || !Ctx.ShaderCompiler) return false;
+    if constexpr (!FState::Present)
     {
-        if (Config.Encoding != EOutputEncoding::SRGB) return false;
+        if (Config.TargetName.empty() || Ctx.RDG->HasRenderTarget(Config.TargetName)
+            || (Config.Encoding != EOutputEncoding::Linear && Config.Encoding != EOutputEncoding::SRGB)) return false;
     }
-    else if (Config.TargetName.empty() || Ctx.RDG->HasRenderTarget(Config.TargetName)) return false;
-
     auto Next = std::make_unique<FState>();
     std::string Error;
-    Next->Shader = Ctx.ShaderCompiler->Compile<FEncode>(Error);
+    Next->Shader = Ctx.ShaderCompiler->Compile<typename FState::FEncode>(Error);
     if (!Next->Shader || Next->Shader.GetProgram().Format != Ctx.Caps->Raw.ShaderFormat) return false;
-    if (!Config.bPresent && !SetTarget(*Ctx.RDG, Config.TargetName, Ctx.CurrentExtent)) return false;
+    if constexpr (!FState::Present)
+        if (!SetTarget(*Ctx.RDG, Config.TargetName, Ctx.CurrentExtent)) return false;
     State = std::move(Next);
     return true;
 }
 
-void FOutputRenderFeature::OnResize(const FRenderContext& Ctx, FRHIExtent2D Extent)
+template<class TConfig>
+void TSDROutputBackend<TConfig>::Resize(const FRenderContext& Ctx, FRHIExtent2D Extent)
 {
-    if (!Config.bPresent && (!State || !Ctx.RDG || !SetTarget(*Ctx.RDG, Config.TargetName, Extent)))
-        throw std::runtime_error("Output target resize failed");
+    if constexpr (!FState::Present)
+        if (!State || !Ctx.RDG || !SetTarget(*Ctx.RDG, Config.TargetName, Extent))
+            throw std::runtime_error("Output target resize failed");
 }
 
-void FOutputRenderFeature::OnRecord(const FRenderFrameContext& Ctx)
+template<class TConfig>
+bool TSDROutputBackend<TConfig>::Record(const FRenderFrameContext& Ctx, FDisplayColor Input, FOutputColor& Out)
 {
-    if (!State || !Ctx.Blackboard || !Ctx.Builder || !State->Record(Ctx, Config)) Ctx.RequestAbort();
+    return State && Ctx.Blackboard && Ctx.Builder && State->Record(Ctx, Config, Input, Out);
 }
 
-void FOutputRenderFeature::OnDetach(const FRenderContext& Ctx) noexcept
+template<class TConfig>
+void TSDROutputBackend<TConfig>::Shutdown(const FRenderContext& Ctx) noexcept
 {
-    if (State && !Config.bPresent)
+    if constexpr (!FState::Present)
     {
+        if (!State) return;
         bool Destroyed = false;
         try { Destroyed = Ctx.RDG && Ctx.RDG->DestroyRenderTarget(Config.TargetName); }
         catch (...) {}
@@ -210,5 +228,9 @@ void FOutputRenderFeature::OnDetach(const FRenderContext& Ctx) noexcept
     State.reset();
 }
 
-void FOutputRenderFeature::OnDeviceFault() noexcept { State.reset(); }
+template<class TConfig>
+void TSDROutputBackend<TConfig>::DeviceFault() noexcept { State.reset(); }
+
+template class TSDROutputBackend<FOutputConfig>;
+template class TSDROutputBackend<FPresentOutputConfig>;
 } // namespace Maho

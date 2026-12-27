@@ -68,7 +68,7 @@ struct FCapture
     }
 };
 
-void Populate(FCanvasFeature& Canvas)
+void Populate(Sprite::FBatchBackend& Canvas)
 {
     constexpr std::array<std::uint8_t, 16> A{
         255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,255};
@@ -110,7 +110,7 @@ void WaitAccepted(FTaskSystem& Tasks, const FRDGExecution& Result)
     }
 }
 
-void CheckOverlappingPackets(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Tasks,
+void CheckOverlappingPackets(FRenderer& Renderer, Sprite::FBatchBackend& Canvas, FTaskSystem& Tasks,
     FMaterialInstanceHandle Instance)
 {
     auto& Mat = *Renderer.GetMaterial();
@@ -151,7 +151,7 @@ void CheckOverlappingPackets(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskS
     FCapture(Renderer, Retry.Slot).Check(40, 8, {255, 0, 0, 255});
 }
 
-void CheckRendering(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Tasks, const char* Phase)
+void CheckRendering(FRenderer& Renderer, Sprite::FBatchBackend& Canvas, FTaskSystem& Tasks, const char* Phase)
 {
     auto& Mat = *Renderer.GetMaterial();
     auto& RDG = *Renderer.GetRDG();
@@ -182,7 +182,7 @@ void CheckRendering(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Ta
     WaitPermutation(Mat, Plain);
     const auto Ready = FClock::now();
     const auto First = Render();
-    REQUIRE(Canvas.GetDrawCount() == 3);
+    REQUIRE(Canvas.GetStats().Draws == 3);
     // Recording executes on workers. The original packet can already be recycled.
     Sprites[0].Material = Stale;
     WaitAccepted(Tasks, First);
@@ -206,16 +206,18 @@ void CheckRendering(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Ta
     FRDGGraphInspectSnapshot Graph;
     REQUIRE(RDG.GetLastCompiledGraphSnapshot(Graph) && Graph.GraphId == First.GraphId);
     REQUIRE(PCColorChecks::CheckGraph(Renderer.GetBlackboard(), Graph, PassName, ColorName, false));
+    REQUIRE(!Renderer.GetBlackboard().Contains<FFrame>());
     const auto& Reads = Graph.Passes.front().ReadResources;
-    REQUIRE(std::count(Reads.begin(), Reads.end(), "PCCanvas.Table") == 1);
-    REQUIRE(std::count(Reads.begin(), Reads.end(), "PCCanvas.Globals") == 1);
-    REQUIRE(std::count(Reads.begin(), Reads.end(), "PCCanvas.Instances") == 1);
-    REQUIRE(std::count(Reads.begin(), Reads.end(), "PCCanvas.Atlas") == 2);
+    REQUIRE(std::count(Reads.begin(), Reads.end(), "Sprite.Table") == 1);
+    REQUIRE(std::count(Reads.begin(), Reads.end(), "Sprite.Globals") == 1);
+    REQUIRE(std::count(Reads.begin(), Reads.end(), "Sprite.Instances") == 1);
+    REQUIRE(std::count(Reads.begin(), Reads.end(), "Sprite.Atlas") == 2);
 
     REQUIRE(!Render()); // stale handle, even when its index is reused
     Sprites[0].Material = Plain;
     Sprites.back().OverlayAtlas = 2;
     REQUIRE(!Render() && !Renderer.GetBlackboard().Contains<FRenderViews>());
+    REQUIRE(!Renderer.GetBlackboard().Contains<FFrame>());
     Sprites.back().OverlayAtlas = 1;
     REQUIRE(!Renderer.RenderFrame(Tasks, {.UserFrameData = &Packet, .bPumpMaterial = false}));
     REQUIRE(Mat.SetInstanceScalar(Crossfade, "Overlay", 1.f));
@@ -227,7 +229,7 @@ void CheckRendering(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Ta
     const FFrame Empty{{}, {0.5f, 0, 0, 1}};
     const auto Clear = Renderer.RenderFrame(Tasks, {.UserFrameData = &Empty});
     WaitAccepted(Tasks, Clear);
-    REQUIRE(Canvas.GetDrawCount() == 0);
+    REQUIRE(Canvas.GetStats().Draws == 0);
     FCapture(Renderer, Clear.Slot).Check(127, 79, {128, 0, 0, 255});
     REQUIRE(Renderer.WaitForSubmissions());
     CheckOverlappingPackets(Renderer, Canvas, Tasks, Plain);
@@ -299,7 +301,7 @@ struct FGrid
     std::uint32_t Side;
     std::uint32_t Tick = 0;
 
-    FGrid(FCanvasFeature& Canvas, std::uint32_t InSide) : Side(InSide)
+    FGrid(Sprite::FBatchBackend& Canvas, std::uint32_t InSide) : Side(InSide)
     {
         const auto Count = Side * Side;
         const float Size = static_cast<float>(Extent / Side);
@@ -352,7 +354,7 @@ struct FGrid
     }
 };
 
-void Measure(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Tasks,
+void Measure(FRenderer& Renderer, Sprite::FBatchBackend& Canvas, FTaskSystem& Tasks,
     FGrid& Grid, std::uint32_t Stride, unsigned Samples)
 {
     auto& Mat = *Renderer.GetMaterial();
@@ -382,7 +384,7 @@ void Measure(FRenderer& Renderer, FCanvasFeature& Canvas, FTaskSystem& Tasks,
         WaitAccepted(Tasks, Result);
         const auto T3 = FClock::now();
         Slot = Result.Slot;
-        REQUIRE(Canvas.GetDrawCount() == Draws);
+        REQUIRE(Canvas.GetStats().Draws == Draws);
         const auto& Stats = Renderer.GetLastCompileStats();
         REQUIRE(Stats.ExecutedPassCount == 3 && Stats.TransientBufferCount == 2 && Stats.TransientTextureCount == 2);
         if (I < Warmup)
@@ -479,13 +481,14 @@ class FPCCanvasTests final : public FEngineBase
     int OnRun() override try
     {
         FCanvasFeature Canvas, Conflict;
-        FPostProcessRenderFeature Post(FPostProcessConfig{.ToneMapping = EToneMapping::Clamp});
-        FPostProcessRenderFeature Film(FPostProcessConfig{.ToneMapping = EToneMapping::Reinhard});
-        FOutputRenderFeature Output(FOutputConfig{.TargetName = ColorName, .Encoding = EOutputEncoding::Linear});
-        FOutputRenderFeature Encoded(FOutputConfig{.TargetName = ColorName, .Encoding = EOutputEncoding::SRGB});
-        FPostProcessRenderFeature Bloom(FPostProcessConfig{
+        auto& Batch = Canvas.GetBackend();
+        TPostProcessRenderFeature<FDesktopPostProcessTraits> Post(FPostProcessConfig{.ToneMapping = EToneMapping::Clamp});
+        TPostProcessRenderFeature<FDesktopPostProcessTraits> Film(FPostProcessConfig{.ToneMapping = EToneMapping::Reinhard});
+        TOutputRenderFeature<FOutputTraits> Output(FOutputConfig{.TargetName = ColorName, .Encoding = EOutputEncoding::Linear});
+        TOutputRenderFeature<FOutputTraits> Encoded(FOutputConfig{.TargetName = ColorName, .Encoding = EOutputEncoding::SRGB});
+        TPostProcessRenderFeature<FDesktopPostProcessTraits> Bloom(FPostProcessConfig{
             .ToneMapping = EToneMapping::Clamp, .ExposureEV = -2.f, .BloomStrength = 1.f});
-        FPostProcessRenderFeature Invalid(FPostProcessConfig{.ExposureEV = 25.f});
+        TPostProcessRenderFeature<FDesktopPostProcessTraits> Invalid(FPostProcessConfig{.ExposureEV = 25.f});
         FRenderer Renderer;
         const auto Start = FClock::now();
         FRenderFrameworkDesc Desc;
@@ -515,13 +518,13 @@ class FPCCanvasTests final : public FEngineBase
         REQUIRE(Renderer.GetActiveFeatureCount() == 3);
         auto& Tasks = TaskSystem();
         Tasks.Advance(1);
-        CheckRendering(Renderer, Canvas, Tasks, "first_attach");
+        CheckRendering(Renderer, Batch, Tasks, "first_attach");
 
         REQUIRE(Renderer.NotifyResize({Extent, Extent}));
         auto& Mat = *Renderer.GetMaterial();
         const auto OldRevision = Mat.GetParameterSnapshot(0).Revision;
         const auto Init = FClock::now();
-        FGrid Grid(Canvas, Stress ? 64 : 32);
+        FGrid Grid(Batch, Stress ? 64 : 32);
         const auto Live = Mat.GetStats();
         std::printf("PCCanvas grid_setup_us=%.2f ssbo_resizes=%u\n", Micros(Init, FClock::now()), Live.SsboResizeCount);
         REQUIRE(Live.InstanceCount == Grid.Sprites.size() && Live.InstanceCapacity >= Live.InstanceCount);
@@ -529,8 +532,8 @@ class FPCCanvasTests final : public FEngineBase
         REQUIRE(Mat.TryFlushDirtyParameters(0, OldRevision) == EMaterialFlushResult::StaleSnapshot);
         REQUIRE(Mat.HasDirtyParameters(0));
         if (Stress)
-            for (auto Stride : {0u, 16u, 4u, 1u}) Measure(Renderer, Canvas, Tasks, Grid, Stride, 96);
-        else Measure(Renderer, Canvas, Tasks, Grid, 1, 48);
+            for (auto Stride : {0u, 16u, 4u, 1u}) Measure(Renderer, Batch, Tasks, Grid, Stride, 96);
+        else Measure(Renderer, Batch, Tasks, Grid, 1, 48);
         MeasureThroughput(Renderer, Tasks, Grid);
 
         // Detach with outstanding work. The framework must join and drain
@@ -541,18 +544,18 @@ class FPCCanvasTests final : public FEngineBase
             REQUIRE(Last && Renderer.DetachExternalFeature(&Canvas));
             REQUIRE(Last.GetStatus() == ERDGSubmitStatus::Accepted);
         }
-        REQUIRE(Canvas.WasCleanupSuccessful() && Renderer.GetRDG()->HasRenderTarget(ColorName));
+        REQUIRE(Batch.WasCleanupSuccessful() && Renderer.GetRDG()->HasRenderTarget(ColorName));
         REQUIRE(!Mat.FindVertexFactory(FactoryName) && !Mat.FindPassTemplate(PassName));
         REQUIRE(Mat.GetStats().InstanceCount == 0 && Mat.GetStats().MaterialCount == 0);
         REQUIRE(Renderer.NotifyResize({96, 64}) && Renderer.AttachExternalFeature(&Canvas));
-        CheckRendering(Renderer, Canvas, Tasks, "reattach");
+        CheckRendering(Renderer, Batch, Tasks, "reattach");
         REQUIRE(Renderer.DetachExternalFeature(&Post) && Renderer.AttachExternalFeature(&Film));
         CheckColorSpaces(Renderer, Tasks);
         REQUIRE(Renderer.DetachExternalFeature(&Output) && !Renderer.GetRDG()->HasRenderTarget(ColorName));
         REQUIRE(Renderer.DetachExternalFeature(&Film));
         REQUIRE(Renderer.AttachExternalFeature(&Bloom) && Renderer.AttachExternalFeature(&Encoded));
         CheckEncodedOutput(Renderer, Tasks);
-        REQUIRE(Renderer.DetachExternalFeature(&Canvas) && Canvas.WasCleanupSuccessful());
+        REQUIRE(Renderer.DetachExternalFeature(&Canvas) && Batch.WasCleanupSuccessful());
         REQUIRE(Renderer.DetachExternalFeature(&Encoded) && !Renderer.GetRDG()->HasRenderTarget(ColorName));
         REQUIRE(Renderer.DetachExternalFeature(&Bloom) && Renderer.GetFeatureCount() == 0);
         REQUIRE(Renderer.GetRHI()->GetCounters().ValidationErrors == 0);

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #pragma once
 
-#include <RDG/PassParameters.h>
+#include "Raster.h"
 
 #include <cstdint>
 #include <string>
@@ -9,14 +9,6 @@
 
 namespace Maho::PostProcess
 {
-inline constexpr auto Vertex = R"glsl(#version 460
-#include <Maho/Parameters.glsl>
-void main() {
-    vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
-    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}
-)glsl";
-
 // Extract per sample before averaging. A single bright subpixel should survive
 // the threshold. Extend the last texel at an odd edge, including a 1x1 view.
 struct FExtract
@@ -35,6 +27,8 @@ layout(location=0) out vec4 Color;
 vec3 extractBright(ivec2 p, ivec2 high) {
     vec4 s = texelFetch(Scene, min(p, high), 0);
     float coverage = Params.Premultiplied != 0u ? s.a : 1.0;
+    // An HDR producer may overflow the FP16 attachment. Keep bright ratios finite.
+    s.rgb = min(s.rgb, vec3(65504));
     float peak = max(s.r, max(s.g, s.b));
     if (coverage <= 0.0 || peak <= 0.0) return vec3(0);
     float excess = max(0.0, peak - coverage * Params.Threshold);
@@ -114,7 +108,7 @@ vec3 mapToDisplay(vec3 x) {
 void main() {
     vec4 s = texelFetch(Scene, ivec2(gl_FragCoord.xy), 0);
     float coverage = Params.Premultiplied != 0u ? s.a : 1.0;
-    vec3 rgb = coverage > 0.0 ? max(s.rgb, vec3(0)) / coverage : vec3(0);
+    vec3 rgb = coverage > 0.0 ? clamp(s.rgb, 0.0, 65504.0) / coverage : vec3(0);
 #ifdef MAHO_WITH_BLOOM
     vec2 uv = gl_FragCoord.xy * 0.5 / vec2(textureSize(BloomImage, 0));
     rgb += Params.BloomStrength * textureLod(BloomImage, uv, 0).rgb;

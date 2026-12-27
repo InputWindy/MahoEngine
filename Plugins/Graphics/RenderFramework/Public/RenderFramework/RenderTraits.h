@@ -258,6 +258,7 @@ enum class ERenderProfile : std::uint16_t
     Canvas2D        = 1, ///< RHI + RDG + Material; 2D / UI oriented, no depth, prefers direct swapchain
     MobileForward3D = 2, ///< RHI + RDG + Material; Reverse-Z Forward 3D, prefers TBDR transient & direct swapchain
     GPUDriven       = 3, ///< RHI + RDG + Material; HDR FP16 + Reverse-Z, prefers Bindless & AsyncCompute
+    DesktopForward3D = 4, ///< GPU visibility, instancing and clustered lighting, no bindless requirement
     CustomPolicy    = 0xFFFF, ///< Sentinel profile used by `TRenderFrameworkWithPolicy<TPolicy>`
 };
 
@@ -303,6 +304,17 @@ struct TRenderTraits<ERenderProfile::MobileForward3D>
           RenderPolicyMixins::TEnableShaderCompiler,
           RenderPolicyMixins::TMobileTBDRArch>
 {
+};
+
+/// @brief PC Forward+ can run without a bindless table or an independent compute queue.
+template <>
+struct TRenderTraits<ERenderProfile::DesktopForward3D>
+    : TComposeRenderPolicy<RenderPolicyMixins::TWindowedSurface,
+          RenderPolicyMixins::TEnableMaterial, RenderPolicyMixins::TEnableShaderCompiler>
+{
+    static constexpr bool bRequireMultiDrawIndirect = true;
+    static constexpr bool bPreferAsyncCompute = true;
+    static constexpr ERHIFormat ColorFormat = ERHIFormat::R16G16B16A16_SFloat;
 };
 
 /// @brief GPU-driven 3D profile: HDR FP16 + Reverse-Z, prefers Bindless, AsyncCompute & MDI.

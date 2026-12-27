@@ -231,11 +231,14 @@ struct FAtlasBindings
 
 } // namespace
 
-struct FUIRenderFeature::FImpl
+struct FUIDrawBackend::FImpl
 {
-    explicit FImpl(FUIRenderFeatureConfig Settings) : Config(std::move(Settings)) {}
+    explicit FImpl(FUIRenderFeatureConfig Settings) : VertexEncoding(Settings.VertexEncoding) {}
+    explicit FImpl(FUICanvasConfig Settings)
+        : VertexEncoding(Settings.VertexEncoding), CanvasClear(Settings.CanvasClear) {}
 
-    const FUIRenderFeatureConfig Config;
+    const EOutputEncoding VertexEncoding;
+    const std::optional<FRHIClearColor> CanvasClear{};
     std::unordered_map<std::uint64_t, std::string> Images;
     FUIRenderStats LastStats{};
 
@@ -327,7 +330,7 @@ struct FUIRenderFeature::FImpl
         return Graph.CreateTransientBuffer({Capacity, Usage, ERHIMemoryUsage::CpuToGpu, Name}, Bytes);
     }
 
-    bool Record(const FRenderFrameContext& Ctx, const FUIDrawSnapshot& Source)
+    bool Record(const FRenderFrameContext& Ctx, const FUIDrawSnapshot& Source, FDisplayColor& Out)
     {
         auto& Graph = Ctx.Builder;
         auto* Views = Ctx.Blackboard->Find<FRenderViews>();
@@ -335,14 +338,14 @@ struct FUIRenderFeature::FImpl
         const auto Extent = Ctx.TargetExtent;
         FRDGTextureHandle Target{};
         FDrawPass Draw{};
-        if (Config.CanvasClear)
+        if (CanvasClear)
         {
             if (Views) return false;
             Target = Graph.CreateTransientTexture({Extent.Width, Extent.Height, 1, ERHIFormat::R16G16B16A16_SFloat,
                 ERHITextureUsage::Sampled | ERHITextureUsage::ColorAttachment, "UI.DisplayColor"});
             if (!Target.IsValid()) return false;
-            Ctx.Blackboard->Emplace<FRenderViews>().Main.DisplayColor = {Target, ERenderAlpha::Premultiplied};
-            const auto C = *Config.CanvasClear;
+            Out = {Target, ERenderAlpha::Premultiplied};
+            const auto C = *CanvasClear;
             Draw.RenderTargets[0] = {Target, ERHILoadOp::Clear, ERHIStoreOp::Store, {C.R*C.A, C.G*C.A, C.B*C.A, C.A}};
         }
         else
@@ -359,6 +362,7 @@ struct FUIRenderFeature::FImpl
             if (Display.Texture == Main.SceneColor.Texture
                 || (Display.Alpha != ERenderAlpha::Opaque && Display.Alpha != ERenderAlpha::Premultiplied)) return false;
             Target = Display.Texture;
+            Out = Display;
             const auto Published = Graph.GetTextureDesc(Target);
             if (!Published || !IsColor2D(*Published) || !HasFlag(Published->Usage, ERHITextureUsage::ColorAttachment)
                 || HasFlag(Published->Usage, ERHITextureUsage::Transient)
@@ -368,7 +372,7 @@ struct FUIRenderFeature::FImpl
 
         const auto Empty = [&]
         {
-            return !Config.CanvasClear || Graph.AddPass("UI.Clear", Draw.RenderTargets,
+            return !CanvasClear || Graph.AddPass("UI.Clear", Draw.RenderTargets,
                 [](IRDGPassBuilder&, const FRHIRenderTargetLayout&) -> FRDGExecuteFn
                 {
                     return [](const FRDGPassContext&) {};
@@ -382,7 +386,7 @@ struct FUIRenderFeature::FImpl
             || Graph.GetSlot() >= Slots.size()) return false;
 
         Draw.CanvasSize = {Packet.Width, Packet.Height};
-        Draw.DecodeVertex = Config.VertexEncoding == EOutputEncoding::SRGB;
+        Draw.DecodeVertex = VertexEncoding == EOutputEncoding::SRGB;
         FUIRenderStats Stats{};
         FAtlasBindings Textures;
         Draw.Batches.reserve(Packet.Commands.size());
@@ -442,36 +446,37 @@ struct FUIRenderFeature::FImpl
     }
 };
 
-FUIRenderFeature::FUIRenderFeature(FUIRenderFeatureConfig Config)
+FUIDrawBackend::FUIDrawBackend(FUIRenderFeatureConfig Config)
     : Impl(std::make_unique<FImpl>(std::move(Config))) {}
 
-FUIRenderFeature::~FUIRenderFeature() = default;
+FUIDrawBackend::FUIDrawBackend(FUICanvasConfig Config)
+    : Impl(std::make_unique<FImpl>(std::move(Config))) {}
 
-bool FUIRenderFeature::RegisterImageTexture(FUITextureHandle Image, std::string_view Key)
+FUIDrawBackend::~FUIDrawBackend() = default;
+
+bool FUIDrawBackend::RegisterImageTexture(FUITextureHandle Image, std::string_view Key)
 {
     if (!Image.IsValid() || Key.empty()) return false;
     Impl->Images.insert_or_assign(ImageKey(Image), std::string(Key));
     return true;
 }
 
-void FUIRenderFeature::UnregisterImageTexture(FUITextureHandle Image) noexcept
+void FUIDrawBackend::UnregisterImageTexture(FUITextureHandle Image) noexcept
 {
     Impl->Images.erase(ImageKey(Image));
 }
 
-FUIRenderStats FUIRenderFeature::GetLastFrameStats() const noexcept { return Impl->LastStats; }
+FUIRenderStats FUIDrawBackend::GetLastFrameStats() const noexcept { return Impl->LastStats; }
 
-std::int32_t FUIRenderFeature::GetOrder() const noexcept { return Impl->Config.RenderOrder; }
-
-bool FUIRenderFeature::OnAttach(const FRenderContext& Ctx)
+bool FUIDrawBackend::Initialize(const FRenderContext& Ctx)
 {
     if (Impl->Device || !Ctx.Caps || !Ctx.RHI || !Ctx.RHI->IsInitialized() || !Ctx.RDG || !Ctx.RDG->GetSlotCount()
-        || !Ctx.ShaderCompiler || (Impl->Config.VertexEncoding != EOutputEncoding::Linear
-            && Impl->Config.VertexEncoding != EOutputEncoding::SRGB))
+        || !Ctx.ShaderCompiler || (Impl->VertexEncoding != EOutputEncoding::Linear
+            && Impl->VertexEncoding != EOutputEncoding::SRGB))
         return false;
-    if (Impl->Config.CanvasClear)
+    if (Impl->CanvasClear)
     {
-        const auto C = *Impl->Config.CanvasClear;
+        const auto C = *Impl->CanvasClear;
         for (const auto V : {C.R, C.G, C.B, C.A})
             if (!(V >= 0 && V <= 1)) return false;
     }
@@ -488,27 +493,21 @@ bool FUIRenderFeature::OnAttach(const FRenderContext& Ctx)
     catch (...) { Impl->ResetAttachment(); return false; }
 }
 
-void FUIRenderFeature::OnRecord(const FRenderFrameContext& Ctx)
+bool FUIDrawBackend::Record(const FRenderFrameContext& Ctx, const FUIDrawSnapshot& Source, FDisplayColor& Out)
 {
     Impl->LastStats = {};
-    try
-    {
-        const auto* Source = Ctx.Blackboard ? Ctx.Blackboard->Find<FUIDrawSnapshot>() : nullptr;
-        if (!Impl->Config.CanvasClear && (!Source || !*Source || (*Source)->Commands.empty())) return;
-        const FUIDrawSnapshot Empty;
-        if (!Impl->Device || !Ctx.Builder || !Ctx.Blackboard || !Impl->Record(Ctx, Source ? *Source : Empty))
-            Ctx.RequestAbort();
-    }
-    catch (...) { Ctx.RequestAbort(); }
+    if (!Impl->Device || !Ctx.Builder || !Ctx.Blackboard) return false;
+    if (!Impl->CanvasClear && (!Source || Source->Commands.empty())) return true;
+    return Impl->Record(Ctx, Source, Out);
 }
 
-void FUIRenderFeature::OnDetach(const FRenderContext&) noexcept
+void FUIDrawBackend::Shutdown(const FRenderContext&) noexcept
 {
     // The framework has drained CPU and GPU users of all slots.
     Impl->ResetAttachment();
 }
 
-void FUIRenderFeature::OnDeviceFault() noexcept
+void FUIDrawBackend::DeviceFault() noexcept
 {
     // No safe device access. Leave retirement to device teardown.
     for (auto& Slot : Impl->Slots)

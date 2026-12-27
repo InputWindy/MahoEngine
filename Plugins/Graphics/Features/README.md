@@ -1,0 +1,66 @@
+# 用 Traits 组装渲染管线
+
+一列是一组经过集成测试的选择。一行描述一项职责。一个实现可以在同一个 Pass 完成多项职责，也可以跨多个 Pass 工作。表中“可选”表示项目可以在构建时省略或加入，已选择的实现仍须满足依赖和设备要求。
+
+| Feature | 2D | 移动端 3D | PC Forward | PC GPU Driven |
+| --- | --- | --- | --- | --- |
+| Visibility | CPU | CPU | GPU | GPU BVH |
+| Geometry | — | Traditional | Instanced | NanoMesh |
+| Sprite | Batch | 可选 | 可选 | 可选 |
+| HZB | — | 可选 | 可选 | Compute |
+| Shadow | 可选 | CSM | CSM | VSM |
+| LightCulling | — | 简单筛选 | Clustered | MegaLights |
+| Lighting | Unlit | Forward | Forward+ | Deferred |
+| GI | — | Baked | Baked | SurfaceCache |
+| Translucency | Alpha | Alpha | Alpha | OIT |
+| PostProcess | 轻量 | Mobile | Desktop | Desktop |
+| UI | 共用 | 共用 | 共用 | 共用 |
+| Output | 共用 | 共用 | 共用 | 共用 |
+
+## 每列对应的实际路径
+
+- **2D** 用 `ERenderProfile::Canvas2D`。[Sprite](SpriteRenderFeature/README.md) 在 CPU 剔除旋转矩形，合批绘制双图集，按输入顺序做预乘 Alpha 混合。场景线性画布接轻量后处理。显示线性画布可以直接交给 UI。选用 `FPlaneCSMTraits` 时用平面接收方向光阴影。见 [SpritePipelineTests](../../../Tests/Integration/SpritePipelineTests.cpp)。
+- **移动端 3D** 用 `ERenderProfile::MobileForward3D` 和 [Forward::TMobileTraits](ForwardRenderFeature/README.md)。CPU 剔除实例并筛选最多 32 盏可见点光，按实例直接绘制。**PC Forward** 用 `ERenderProfile::DesktopForward3D` 和 `Forward::TForwardPlusTraits`。GPU 压紧可见实例、按 Section 间接绘制，用 16 × 9 × 24 个簇筛选最多 128 盏点光。两条路径都用顶点烘焙辐照度、方向光 CSM 和按深度排序的透明 Section。每图一个前向主视图。见 [ForwardPipelineTests](../../../Tests/Integration/ForwardPipelineTests.cpp) 和 [ForwardOverlayPipelineTests](../../../Tests/Integration/ForwardOverlayPipelineTests.cpp)。可选的 [深度导出](ForwardRenderFeature/Public/ForwardRenderFeature/ForwardHZB.h) 复用同一份 [HZB 计算实现](HZBRenderFeature/Public/HZBRenderFeature/HZBRenderFeature.h)，项目或后续 Feature 负责消费金字塔。
+- **PC GPU Driven** 用 `ERenderProfile::GPUDriven`。从[驻留几何](GeometryRenderFeature/README.md)交接到可见性、材质解析、HZB 和复测。再分别装配[阴影](ShadowRenderFeature/README.md)、间接光、局部光、延迟着色和透明。加权 OIT 累积加权颜色和光学深度，再合成到场景颜色。它免去 CPU 透明排序，重叠颜色是近似值。需要按顺序混合时应同时选择 Alpha 材质和对应的消费者。见 [GPUDrivenMatrixTests](../../../Tests/Integration/GPUDrivenMatrixTests.h) 和 [GPUDrivenOITTests](../../../Tests/Integration/GPUDrivenOITTests.h)。
+- **共同输出** 由 [PostProcess](PostProcessRenderFeature/README.md) 生成 `DisplayColor`，再由[屏幕 UI](UIRenderFeature/Public/UIRenderFeature/UIRenderFeature.h) 叠加，最终由 [Output](OutputRenderFeature/README.md) 编码到离屏纹理或窗口。场景精灵使用 `Sprite::FSceneOverlayTraits`，在透明之后、后处理之前加载 `SceneColor`。纯界面可单独装配 `FUICanvasTraits` 和输出。
+
+## 由框架装配
+
+项目决定要编译哪些特化。[TRenderFramework](../RenderFramework/README.md) 按 Traits 检查类型、声明顺序和硬件需求。下面对应 PC GPU Driven 整图测试的绘制部分。假设宿主已经持有材料行表 `Surfaces`、选好设备策略、配置好服务并准备提供各视图输入。
+
+```cpp
+using namespace Maho;
+using namespace Maho::GPUDriven;
+using FShadows = Shadow::TShadowPipeline<Shadow::FVSMSampling>;
+using FTransparency = Translucency::FWeightedOITTraits;
+using FIndirect = TIndirectTraits<true>;
+using FLocal = TLightCullingTraits<FShadows, FIndirect, false, true>;
+using FDeferred = TDeferredLightingTraits<FLocal>;
+static_assert(FDeferred::ResolveVariantCount == 12);
+
+TGeometryRenderFeature<TGeometryTraits<FTransparency>> Geometry(Surfaces);
+TVisibilityRenderFeature<TVisibilityTraits<true, true, true>> Visibility;
+TMaterialResolveRenderFeature<TMaterialResolveTraits<true, true>> Raster;
+HZB::THZBRenderFeature<HZB::FComputeTraits> Pyramid;
+TGraphRenderFeature<FRetestTraits> Retest;
+FShadows::TProducer<Shadow::FVSMTraits> Shadows;
+TGIRenderFeature<FIndirect> GI;
+TLightCullingRenderFeature<FLocal> Lights;
+TLightingRenderFeature<FDeferred> Lighting;
+Translucency::TRenderFeature<FTransparency> Transparent;
+Sprite::TSpriteRenderFeature<Sprite::FSceneOverlayTraits> Sprites;
+TPostProcessRenderFeature<FDesktopPostProcessTraits> Post;
+TUIRenderFeature<FUIRenderTraits> UI;
+TOutputRenderFeature<FOutputTraits> Output;
+TRenderFramework<ERenderProfile::GPUDriven, FProjectPolicy> Renderer;
+if (!Renderer.AssemblePipeline(Geometry, Visibility, Raster, Pyramid, Retest,
+        Shadows, GI, Lights, Lighting, Transparent, Sprites, Post, UI, Output))
+    return false;
+if (!Renderer.Initialize(Pool, std::move(Desc))) return false;
+```
+
+这些对象由宿主持有，直到框架关闭。`FProjectPolicy` 负责项目的表面与设备策略，项目通过声明前钩子或单独的输入提供方发布本图请求。驱动线程推进材质编译，检查程序就绪，再调用 `RenderFrame`。提交后的几何驻留和 VSM 确认见[几何寿命](GeometryRenderFeature/README.md)。示例仅展示装配，完整的输入准备、提交、结果读取和逆序释放见整图测试。
+
+GPU Driven 的三个可见性参数依次启用 BVH、NanoMesh 和历史遮挡。两个材质解析参数选择可见性缓冲路径及 HZB 反馈。灯光筛选最后两个参数选择分簇和 MegaLights。双后端组合允许逐视图分流，裁掉的路径不能在录图时启用。CPU 侧实例和材质输入由项目或者现有快照适配器准备。两条前向路径使用 [Forward::FView](ForwardRenderFeature/Public/ForwardRenderFeature/ForwardScene.h)，无需为不同设备改 Gameplay 的组件和快照。
+
+验收场景的分辨率、样本、运行平台和限制见[验收记录](../../../Docs/GraphicsAcceptance.md)。

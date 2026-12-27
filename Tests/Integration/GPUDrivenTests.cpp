@@ -10,13 +10,17 @@
 #include <SurfaceCache/SurfaceCache.h>
 #include <GPUDriven/VirtualStreaming.h>
 #include <SpatialAccel/ISpatialAccel.h>
-#include <GPUDriven/GPUDrivenRenderFeature.h>
+#include <GPUDriven/GeometryRenderFeature.h>
 #include <GPUDriven/ShadowCasters.h>
 #include <GPUDriven/CascadeCasters.h>
-#include <GPUDriven/SceneFeatures.h>
+#include <MaterialResolveRenderFeature/MaterialResolveRenderFeature.h>
+#include <LightingRenderFeature/LightingRenderFeature.h>
+#include <TranslucencyRenderFeature/TranslucencyRenderFeature.h>
 #include <ShadowRenderFeature/CSM.h>
 #include <ShadowRenderFeature/VSM.h>
 #include <OutputRenderFeature/OutputRenderFeature.h>
+#include <SpriteRenderFeature/SpriteRenderFeature.h>
+#include <UIRenderFeature/UIRenderFeature.h>
 #include <PostProcessRenderFeature/PostProcessRenderFeature.h>
 #include <RenderFramework/RenderFramework.h>
 #include <RenderScene/IRenderScene.h>
@@ -54,20 +58,29 @@ using VirtualShadow::FShadowProjection;
 using VirtualShadow::FVirtualShadows;
 using FCSMPolicy = Sh::TCSMTraits<>;
 using FShadowPipeline = Sh::TShadowPipeline<FCSMPolicy::FSamplingPolicy, Sh::FVSMTraits::FSamplingPolicy>;
-using FLightingFeature = TDeferredLightingRenderFeature<FShadowPipeline>;
+using FGeometry = TGeometryRenderFeature<TGeometryTraits<Translucency::FAlphaTraits>>;
+using FAlphaFeature = Translucency::TRenderFeature<Translucency::FAlphaTraits>;
+using FSelectionFeature = TVisibilityRenderFeature<TVisibilityTraits<true, true, true>>;
+using FRasterFeature = TMaterialResolveRenderFeature<TMaterialResolveTraits<true, true>>;
+using FHZBFeature = HZB::THZBRenderFeature<HZB::FComputeTraits>;
+using FRetestFeature = TGraphRenderFeature<FRetestTraits>;
+using FGI = TIndirectTraits<true>;
+template<class S> using TLightPaths = TLightCullingTraits<S, FGI, true, true>;
+template<class S> using TLightResolve = TDeferredLightingTraits<TLightPaths<S>>;
+using FLightingFeature = TLightingRenderFeature<TLightResolve<FShadowPipeline>>;
 using FCascadesOnly = Sh::TShadowPipeline<FCSMPolicy::FSamplingPolicy>;
 
 // These are project choices, both expressed entirely at compile time.
 // The host compares the resolved device with the whole candidate once.
 using FVirtualOnly = Sh::TShadowPipeline<Sh::FVSMSampling>;
 constexpr auto VirtualPath = CombineRenderRequirements(Sh::FVSMTraits::Requirements,
-    TDeferredLightingTraits<FVirtualOnly>::Requirements);
+    TLightResolve<FVirtualOnly>::Requirements);
 constexpr auto CascadePath = CombineRenderRequirements(FCSMPolicy::Requirements,
-    TDeferredLightingTraits<FCascadesOnly>::Requirements);
+    TLightResolve<FCascadesOnly>::Requirements);
 static_assert(VirtualPath.MultiDrawIndirect && VirtualPath.Bindless && VirtualPath.MinVertexClipDistances == 4);
 static_assert(!CascadePath.MultiDrawIndirect && !CascadePath.Bindless && CascadePath.MinUniformBufferRange == 416);
 static_assert(CascadePath.MinTextureDimension2D == 2048 && VirtualPath.DepthFormat == ERHIFormat::D32_SFloat);
-static_assert(FLightingFeature::ResolveVariantCount == 18);
+static_assert(TLightResolve<FShadowPipeline>::ResolveVariantCount == 27);
 static_assert(FCascadesOnly::Supports<FCSMPolicy> && !FCascadesOnly::Supports<Sh::FVSMTraits>);
 
 template<class Pipeline, class Sampling>
@@ -94,6 +107,23 @@ struct FPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::GPUDriven>, R
     }
 };
 using FRenderer = TRenderFramework<ERenderProfile::GPUDriven, FPolicy>;
+using FDirect = TGeometryRenderFeature<TGeometryTraits<void, false>>;
+using FFlat = TVisibilityRenderFeature<TVisibilityTraits<false, false, false>>;
+using FPlainRaster = TMaterialResolveRenderFeature<TMaterialResolveTraits<false, false>>;
+static_assert(FRenderer::SupportsPipeline<FDirect, FFlat, FPlainRaster>());
+static_assert(!FRenderer::SupportsPipeline<FGeometry, FFlat, FPlainRaster>());
+static_assert(!FRenderer::SupportsPipeline<FDirect, FSelectionFeature, FPlainRaster>());
+static_assert(!FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FAlphaFeature>());
+static_assert(!FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FHZBFeature, FAlphaFeature>());
+static_assert(!FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FRetestFeature, FAlphaFeature>());
+static_assert(!FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FHZBFeature, FRetestFeature>());
+static_assert(FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FHZBFeature, FRetestFeature, FAlphaFeature>());
+using FBothLights = TLightCullingRenderFeature<TLightPaths<FShadowPipeline>>;
+static_assert(!FRenderer::SupportsPipeline<TGIRenderFeature<FGI>, FBothLights, FLightingFeature>());
+static_assert(!FRenderer::SupportsPipeline<FDirect, FFlat, FPlainRaster, TGIRenderFeature<FGI>, FBothLights, FLightingFeature,
+    FCascadesOnly::TProducer<FCSMPolicy>>());
+static_assert(FRenderer::SupportsPipeline<FDirect, FFlat, FPlainRaster, TGIRenderFeature<FGI>, FBothLights, FLightingFeature,
+    FShadowPipeline::TProducer<FCSMPolicy>, FShadowPipeline::TProducer<Sh::FVSMTraits>>());
 using FPixel = std::array<std::uint8_t, 4>;
 constexpr unsigned Side = 128;
 constexpr FAssetGuid Mesh{1, 1}, Skinned{1, 2}, Skeleton{1, 3}, Pose{1, 4}, Height{1, 5}, InstanceStreamId{1, 6};
@@ -443,7 +473,7 @@ struct FAssets
     FRenderer& Renderer;
     FHeightTexture HeightImage{Height};
     FSurfaceImage Albedo{};
-    FGPUDrivenRenderFeature* Attached = nullptr;
+    FGeometryBackend* Attached = nullptr;
     FCountProbe* Probe = nullptr;
 
     ~FAssets() noexcept
@@ -468,7 +498,7 @@ struct FAssets
         EXPECT(Albedo.BindlessIndex != KInvalidBindlessIndex);
     }
 
-    void Attach(FGPUDrivenRenderFeature& Feature, FCountProbe& Counts)
+    void Attach(FGeometryBackend& Feature, FCountProbe& Counts)
     {
         EXPECT(!Attached && !Probe);
         if (!Renderer.AttachExternalFeature(&Feature))
@@ -595,9 +625,30 @@ void CheckVirtualShadowRequirements(auto& Renderer)
 }
 
 void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceImage& Image,
-    const FGPUDrivenRenderFeature& Feature, const FLightingFeature& Lighting,
-    const FTranslucencyRenderFeature& Translucency)
+    const FGeometryBackend& Feature, const FLightingFeature& Lighting,
+    const FAlphaFeature& Translucency)
 {
+    constexpr auto Resolve = TMaterialResolveTraits<true, true>::Requirements;
+    constexpr auto Direct = TMaterialResolveTraits<false, false>::Requirements;
+    constexpr auto Grid = TLightCullingTraits<FShadowPipeline, FGI, true, false>::Requirements;
+    constexpr auto Reservoir = TLightCullingTraits<FShadowPipeline, FGI, false, true>::Requirements;
+    auto Reduced = Caps;
+    Reduced.Raw.MaxPushConstantBytes = 91;
+    EXPECT(!CheckRenderRequirements((TVisibilityTraits<true, true, false>::Requirements), Reduced));
+    EXPECT(CheckRenderRequirements((TVisibilityTraits<true, false, false>::Requirements), Reduced));
+    Reduced = Caps;
+    Reduced.Raw.MaxComputeWorkGroupCount[0] = 1835;
+    EXPECT(!CheckRenderRequirements(Grid, Reduced) && CheckRenderRequirements(Reservoir, Reduced));
+    Reduced.Raw.MaxComputeWorkGroupCount[0] = 32;
+    EXPECT(CheckRenderRequirements(Resolve, Reduced));
+    --Reduced.Raw.MaxComputeWorkGroupCount[0];
+    EXPECT(!CheckRenderRequirements(Resolve, Reduced) && CheckRenderRequirements(Direct, Reduced));
+    Reduced = Caps;
+    Reduced.Raw.MaxStorageBufferRange = 4131;
+    EXPECT(!CheckRenderRequirements(Resolve, Reduced) && CheckRenderRequirements(Direct, Reduced));
+    Reduced = Caps;
+    Reduced.Raw.MaxComputeWorkGroupSize[1] = 7;
+    EXPECT(!CheckRenderRequirements(Resolve, Reduced) && CheckRenderRequirements(Direct, Reduced));
     const auto Geometry = Feature.GetRequirements();
     const auto Light = Lighting.GetRequirements();
     const auto Blend = Translucency.GetRequirements();
@@ -634,8 +685,8 @@ void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceI
     EXPECT(!CheckRenderRequirements(Blend, Limit));
     // A consumer needs the selected sampling layouts, never the device
     // features used only by rasterization, page generation or skinning.
-    const auto Bare = TDeferredLightingRenderFeature<Sh::TShadowPipeline<>>{}.GetRequirements();
-    const auto Cascaded = TDeferredLightingRenderFeature<FCascadesOnly>{}.GetRequirements();
+    const auto Bare = TLightingRenderFeature<TLightResolve<Sh::TShadowPipeline<>>>{}.GetRequirements();
+    const auto Cascaded = TLightingRenderFeature<TLightResolve<FCascadesOnly>>{}.GetRequirements();
     Limit = Caps;
     Limit.bBindlessActive = Limit.bMultiDrawIndirectActive = false;
     Limit.Raw.bDrawIndirectCount = Limit.Raw.bDrawIndirectFirstInstance = false;
@@ -666,7 +717,7 @@ void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceI
         Texture = Image;
         Texture.BindlessIndex = FMaterialTextureRef::KSlotMask;
         Texture.Desc.Height = 257;
-        const FGPUDrivenRenderFeature Configured({Surface});
+        const FGeometry Configured({Surface});
         const auto R = Configured.GetRequirements();
         EXPECT(R.MinBindlessTextures == FMaterialTextureRef::KSlotMask + 1u && R.MinTextureDimension2D == 257);
         Limit = Caps;
@@ -681,7 +732,7 @@ void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceI
     }
 }
 
-void WaitForPrograms(FGPUDrivenRenderFeature& Feature, IMaterialService& Material)
+void WaitForPrograms(FGeometryBackend& Feature, IMaterialService& Material)
 {
     const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!Feature.IsReady())
@@ -759,11 +810,11 @@ struct FRun
     FTestShadowInput& ShadowInput;
     FView View{};
     std::vector<std::byte> Pixels;
-    FGPUDrivenRenderFeature* Other = nullptr;
+    FGeometryBackend* Other = nullptr;
     struct FScopedObserver
     {
         FRun& Run;
-        FScopedObserver(FRun& Host, FGPUDrivenRenderFeature& Feature) : Run(Host)
+        FScopedObserver(FRun& Host, FGeometryBackend& Feature) : Run(Host)
         {
             EXPECT(!Run.Other && !Run.Assets.Attached);
             Run.Other = &Feature;
@@ -1229,6 +1280,8 @@ struct FRun
 #include "GPUDrivenVirtualShadowTests.h"
 #include "GPUDrivenLiveShadowTests.h"
 #include "GPUDrivenShadowSceneTests.h"
+#include "GPUDrivenOITTests.h"
+#include "GPUDrivenMatrixTests.h"
 
 class FGPUDrivenTests final : public FEngineBase
 {
@@ -1236,7 +1289,7 @@ class FGPUDrivenTests final : public FEngineBase
     {
         auto Device = GetRHI();
         EXPECT(Device);
-        std::optional<FGPUDrivenRenderFeature> Feature;
+        std::optional<FGeometry> Feature;
         FCountProbe Probe;
         FTestShadowInput ShadowInput;
         FShadowPipeline::TProducer<Sh::FVSMTraits> VSM;
@@ -1266,12 +1319,18 @@ class FGPUDrivenTests final : public FEngineBase
         }
         FShadowPipeline::TProducer<FCSMPolicy> CSM;
         FCascadesOnly::TProducer<Sh::FPrebuiltCSMTraits> MismatchedCSM;
+        FSelectionFeature Visibility;
+        FRasterFeature Raster;
+        FHZBFeature HZBPass;
+        FRetestFeature Retest;
+        TGIRenderFeature<FGI> GI;
+        TLightCullingRenderFeature<TLightPaths<FShadowPipeline>> Lights;
         FLightingFeature Lighting;
-        FTranslucencyRenderFeature Translucency;
+        FAlphaFeature Translucency;
         FPostProcessConfig Transform;
         Transform.ToneMapping = EToneMapping::Clamp;
-        FPostProcessRenderFeature Post(Transform);
-        FOutputRenderFeature Output;
+        TPostProcessRenderFeature<FDesktopPostProcessTraits> Post(Transform);
+        TOutputRenderFeature<FOutputTraits> Output;
         FRenderer Renderer;
         FRenderFrameworkDesc Desc;
         Desc.DebugName = "GPUDriven";
@@ -1303,7 +1362,7 @@ class FGPUDrivenTests final : public FEngineBase
         {
             auto Conflict = Assets.Albedo;
             Conflict.Texture = Assets.HeightImage.Texture;
-            FGPUDrivenRenderFeature Bad({FSurface{Ground, {}, Assets.Albedo, Conflict}});
+            FGeometry Bad({FSurface{Ground, {}, Assets.Albedo, Conflict}});
             EXPECT(!Renderer.AttachExternalFeature(&Bad));
             EXPECT(Bad.WasReleased() && !Renderer.GetFeatureCount());
         }
@@ -1312,6 +1371,12 @@ class FGPUDrivenTests final : public FEngineBase
             {Coarse, {1, 1, 0, 1}}, {Ground, {1, 1, 1, 1}, Assets.Albedo}
         });
         CheckGPUDrivenRequirements(Caps, Assets.Albedo, *Feature, Lighting, Translucency);
+        EXPECT(Renderer.AttachExternalFeature(&Visibility));
+        EXPECT(Renderer.AttachExternalFeature(&Raster));
+        EXPECT(Renderer.AttachExternalFeature(&HZBPass));
+        EXPECT(Renderer.AttachExternalFeature(&Retest));
+        EXPECT(Renderer.AttachExternalFeature(&GI));
+        EXPECT(Renderer.AttachExternalFeature(&Lights));
         EXPECT(Renderer.AttachExternalFeature(&ShadowInput));
         EXPECT(Renderer.AttachExternalFeature(&VSM));
         EXPECT(Renderer.AttachExternalFeature(&CSM));
@@ -1356,9 +1421,16 @@ class FGPUDrivenTests final : public FEngineBase
         TestLiveShadows(Run);
         EXPECT(Renderer.DetachExternalFeature(&UntexturedVSM));
         EXPECT(Assets.Release());
+        EXPECT(Renderer.DetachExternalFeature(&Translucency));
+        TestWeightedOIT(Run);
         EXPECT(Renderer.DetachExternalFeature(&Output));
         EXPECT(Renderer.DetachExternalFeature(&Post));
-        EXPECT(Renderer.DetachExternalFeature(&Translucency));
+        EXPECT(Renderer.DetachExternalFeature(&Lights));
+        EXPECT(Renderer.DetachExternalFeature(&GI));
+        EXPECT(Renderer.DetachExternalFeature(&Retest));
+        EXPECT(Renderer.DetachExternalFeature(&HZBPass));
+        EXPECT(Renderer.DetachExternalFeature(&Raster));
+        EXPECT(Renderer.DetachExternalFeature(&Visibility));
         EXPECT(Renderer.DetachExternalFeature(&Lighting));
         EXPECT(Renderer.DetachExternalFeature(&CSM));
         EXPECT(Renderer.DetachExternalFeature(&VSM));
@@ -1374,6 +1446,7 @@ class FGPUDrivenTests final : public FEngineBase
         EXPECT(Device->GetCounters().ValidationErrors == 0 && Device->GetCounters().ValidationWarnings == 0);
         Renderer.Shutdown();
         EXPECT(!Device->IsInitialized());
+        TestGPUDrivenPipeline(WorkerPool(), TaskSystem(), *Device);
         std::printf("GPUDriven passed 8 proxy kinds, draw counts, RGBA, reverse depth and cleanup\n");
         return 0;
     }

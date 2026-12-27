@@ -2,6 +2,28 @@
 
 一份 C++ 声明供着色器编译、管线创建、RDG 依赖推导和录制使用。调用方决定输入、输出、绘制和派发的内容。图形后端只接收已确定的布局、资源和命令。
 
+## RenderFeature 和每个 Pass 的参数
+
+一个 Feature 可含多个 Shader。共用绑定按资源语义组成参数块，具体 Shader 用 `MAHO_INCLUDE_SHADER_PARAMETERS` 嵌入所选块。布局完全相同时可以复用整份声明。[前向着色](../Plugins/Graphics/Features/ForwardRenderFeature/Public/ForwardRenderFeature/ForwardRenderFeature.h) 与 [延迟解析](../Plugins/Graphics/Features/LightingRenderFeature/Public/LightingRenderFeature/LightingResolve.h) 的光照输入不同，都能通过 `typename TSampling::FParameters` 选取同一个阴影采样契约。
+
+| 当前视图选中的策略 | 阴影参数块 |
+|---|---|
+| [FNoShadow](../Plugins/Graphics/Features/ShadowRenderFeature/Public/ShadowRenderFeature/Sampling.h) | 空 |
+| [FCSMSampling](../Plugins/Graphics/Features/ShadowRenderFeature/Public/ShadowRenderFeature/CSMSampling.h) | `CascadeData`、`CascadeDepth` |
+| [FVSMSampling](../Plugins/Graphics/Features/ShadowRenderFeature/Public/ShadowRenderFeature/VSMSampling.h) | [FSamplingInputs](../Plugins/Graphics/VirtualShadowMap/Public/VirtualShadowMap/Sampling.h) 中的 `VsmData`、`VsmPageTable` 和 `VsmPhysicalDepth` |
+
+管线可同时编入多套策略。CPU 侧的 `std::variant` 每个视图只存一个活动值。声明光照 Pass 时访问这个值，选取对应的着色器变体并填入采样参数。未选策略不产生资源绑定，也不会给这次 Pass 增加 RDG 资源依赖。硬件能力按所装配的 Feature 合并，和单次 Pass 的参数布局分别计算。
+
+同样，[间接光](../Plugins/Graphics/Features/GIRenderFeature/Public/GIRenderFeature/IndirectParameters.h)提供卡片和天空块，[光源筛选](../Plugins/Graphics/Features/LightCullingRenderFeature/Public/LightCullingRenderFeature/LightParameters.h)提供表面和局部光块。未启用局部光时不绑定局部光表。开启桌面 Bloom 时，[提亮、模糊和显示变换](../Plugins/Graphics/Features/PostProcessRenderFeature/Private/PostProcessShaders.h)各自声明使用的参数。
+
+### 材质像素输入和 Pass 绑定
+
+默认 GPU Driven 的输入是 [FSurface](../Plugins/Graphics/Features/GeometryRenderFeature/Public/GPUDriven/Surface.h) 的参数和贴图。`FPrograms::Register` 调用 `MakeMaster` 创建管线定义的主材质，按行填入实例。该入口不会直接运行外部场景的任意 Shader。Material 服务允许项目通过 [FMaterialAsset](../Plugins/Graphics/Material/Public/Material/MaterialIR.h) 提交符合模板的代码块，也支持注册着色模型和 Pass 模板。实际保留哪些源场景计算取决于项目如何转换内容、所选的模板和每条绘制路径。
+
+- 当前内置着色模型由 [MaterialGlslEmitter](../Plugins/Graphics/Material/Private/MaterialGlslEmitter.cpp) 输出 GLSL 的 `FMaterialPixelParams` 与 `FMaterialSurfaceOut`。前者含世界位置、世界法线、UV0、顶点色和实例行号。各模板用实际的插值结果构造 `mp`。例如 [Sprite](../Plugins/Graphics/Features/SpriteRenderFeature/Private/Batch.h) 使用屏幕像素位置和固定法线，[网格直接着色](../Plugins/Graphics/Features/GeometryRenderFeature/Private/Programs.cpp) 使用世界空间位置和法线，`InstanceId` 填材质行号。两者目前都用白色顶点色。这些逐像素值不占用独立的描述符。
+- 材质作者在 `FMaterialAsset::Params` 声明参数。`PARAM_BaseColor` 按当前实例读数，`PARAM_FOR_BaseColor(row)` 显式指定材质行。[可见性缓冲的解析 Shader](../Plugins/Graphics/Features/MaterialResolveRenderFeature/Private/VisibilityResolve.h) 从像素标识还原三角形、UV 和法线，直接按行读材质，和网格直绘分别实现表面计算。改表面算法时要同时检验这两条路径。
+- [网格 Pass](../Plugins/Graphics/Features/GeometryRenderFeature/Private/Programs.h) 的 `FOpaqueParameters` 嵌入视投影和太阳参数，另有 `VisibleRows`。通过 [FMaterialPassBindingLayout::FromParameters](../Plugins/Graphics/Material/Public/Material/MaterialTemplates.h) 合并选中 VertexFactory 的只读输入。这套 C++ 绑定描述不生成逐像素的 `mp`，也不替代材质行表。
+
 ## 从 C++ 到计算 Pass
 
 下面的片段使用已初始化的 RHI 和 RDG。宿主借用 `IShaderCompiler`、`IRDGService`，在首次使用前完成编译和管线准备。图内输入是已有生产者写入的单采样二维纹理。输出是同尺寸的具名目标，提前用 `RDG.CreateOrResizeRenderTarget` 创建，格式为 RGBA8 UNorm，用途含 `Storage`。作为下一张图的采样输入时还需 `Sampled`，需要读回时增加 `TransferSrc`。
@@ -225,7 +247,7 @@ Inputs->Bind(Context);
 // 绑定视图、材质表及其他 Pass 资源后，按 Section 绘制。
 ```
 
-`PrepareGeometry` 失败时终止本次 Setup。成功的输入只在该图该 Pass 中使用，录制无需再访问工厂或可变代理。完整调用见 [Canvas2D](../Samples/GraphicsPC/Canvas2D/Canvas2D.cpp) 和 [Forward3D](../Samples/GraphicsPC/Forward3D/Forward3D.cpp)，两者保留项目专用顶点格式。新增的[工厂测试](../Tests/Integration/VertexFactoryTests.h)已接入 [Material 集成测试](../Tests/Integration/MaterialTests.cpp)。[验收记录](GraphicsAcceptance.md)包含原有九种工厂的 GPU 回读，以及量化与深度工厂的集成测试。下文数据仅对应此前版本。
+`PrepareGeometry` 失败时终止本次 Setup。成功的输入只在该图该 Pass 中使用，录制无需再访问工厂或可变代理。完整调用见 [Sprite](../Plugins/Graphics/Features/SpriteRenderFeature/Private/Batch.h) 和 [Forward3D](../Samples/GraphicsPC/Forward3D/Forward3D.cpp)，两者保留项目专用顶点格式。新增的[工厂测试](../Tests/Integration/VertexFactoryTests.h)已接入 [Material 集成测试](../Tests/Integration/MaterialTests.cpp)。[验收记录](GraphicsAcceptance.md)包含原有九种工厂的 GPU 回读，以及量化与深度工厂的集成测试。下文数据仅对应此前版本。
 
 ## 通用参数系统首次验收
 

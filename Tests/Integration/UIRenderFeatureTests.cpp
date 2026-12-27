@@ -268,12 +268,12 @@ private:
     {
         FUIContext UI;
         CHECK(UI.Initialize());
-        FUIRenderFeature External({.VertexEncoding = EOutputEncoding::SRGB});
-        FUIRenderFeature CanvasFeature({.CanvasClear = FRHIClearColor{}});
+        TUIRenderFeature<FUIRenderTraits> External({.VertexEncoding = EOutputEncoding::SRGB});
+        TUIRenderFeature<FUICanvasTraits> CanvasFeature({.CanvasClear = FRHIClearColor{}});
         FRenderer Renderer;
         auto* Background = Renderer.AddFeature<FProducer>();
         auto* Post = Renderer.AddFeature<FAfterUI>();
-        auto* OverlayDraw = Renderer.AddFeature<FUIRenderFeature>();
+        auto* OverlayDraw = Renderer.AddFeature<TUIRenderFeature<FUIRenderTraits>>();
         CHECK(Background && Post && OverlayDraw);
         FRenderFrameworkDesc Desc{};
         Desc.DebugName = "UIRenderTest";

@@ -2,6 +2,23 @@
 
 项目选择渲染档位、Feature 和具体后端。每个后端的 Traits 用 [FRenderRequirements](Public/RenderFramework/RenderRequirements.h) 描述执行这条路径所需的最低条件。[TRenderFramework](Public/RenderFramework/RenderFramework.h) 在装配时统一验证。它不按平台名称挑选算法，也不修改质量、资源预算或设备开关来满足某个 Feature。
 
+## 管线装配
+
+[四列组合及完整示例](../Features/README.md)给出 2D、移动前向、PC Forward+、PC GPU Driven 的选择。项目显式持有每个实例，先在空框架调用 `Renderer.AssemblePipeline(Stages...)`，再调用 `Initialize`。装配失败不会留下半套登记。框架借用所有实例，保持其地址稳定，直至 `Shutdown`。已组成管线的实例不能单独摘除。独立试验、外部数据提供方或诊断仍可使用单项挂接接口。
+
+[SupportsPipeline](Public/RenderFramework/RenderFramework.h) 在编译期通过 [TRenderWiring](Public/RenderFramework/RenderPipeline.h) 校验静态依赖。类型可用 `std::tuple` 显式声明下列关系。
+
+| Traits 成员 | 约束 |
+| --- | --- |
+| `FProduces` | 当前管线同一类型只有一个生产者。允许直接加载并混合已有附件的阶段声明消费 |
+| `FConsumes` | 对应类型须有更早声明且必需的生产者 |
+| `FCompletion` | 本步骤要求更晚的必需阶段完成指定工作，例如生成金字塔后复测历史遮挡 |
+| `CanComposeWith` | 允许对等阶段校验共享协议，例如按视图发布的两种阴影布局须与管线的采样集一致 |
+
+`FInput`、`FOutput` 是具体操作的数据类型。`FProduces` 等静态连接还可包含策略标记。它们不生成虚拟资源，不能代替本图实际数据、纹理描述或逐视图验证。公共的 `FSceneColor` 表示颜色交付职责，延迟视图的实际图像须由 Lighting 填入。只有 GBuffer 没有颜色时不得继续后处理。直接产出 `FDisplayColor` 的画布省去后处理。
+
+[图内后端](Public/RenderFramework/IRenderFeature.h) 可用 `TGraphRenderFeature<TTraits>` 统一处理新建、挂接、接收输入和发布结果。持有跨图设备资源的 Feature 须按完整接口处理退出和设备故障。借用指针和视图的黑板条目标记 `static constexpr bool bDeclarationOnly = true`，在交给 `Execute` 前失效。失败时清空本图黑板。调度回调只能访问仍有效的结果，禁止继续访问建图借用。`RequireResult<T>` 用于图内必须收到的完成确认。
+
 ## 项目如何选择
 
 ```cpp
@@ -29,18 +46,19 @@ if (!Renderer.Initialize(WorkerPool(), std::move(Desc))) return false;
 
 ## Feature 如何声明
 
-在 [TRenderFeatureBase](Public/RenderFramework/IRenderFeature.h) 的 Traits 中定义 `Name`、`Order`、`Required` 和 `static constexpr FRenderRequirements Requirements`。布尔字段为真表示必需，数值字段为下限，未设置的格式、采样数和深度方向不施加限制。构造参数可以增加需求，例如 [Output](../Features/OutputRenderFeature/Public/OutputRenderFeature/OutputRenderFeature.h) 的 `bPresent`。从静态需求复制后补充，在 `GetRequirements() const noexcept` 返回。禁止在这个函数内探测或修改设备，已挂载实例保持需求稳定。
+在 [TRenderFeatureBase](Public/RenderFramework/IRenderFeature.h) 的 Traits 中定义 `Name`、`Order`、`Required` 和 `static constexpr FRenderRequirements Requirements`。布尔字段为真表示必需，数值字段为下限，未设置的格式、采样数和深度方向不施加限制。构造参数可以增加需求，例如 [桌面后处理](../Features/PostProcessRenderFeature/README.md) 的 `FDesktopPostProcessTraits::ForConfig` 计算 Bloom 需求。从静态需求复制后补充，在 `GetRequirements() const noexcept` 返回。禁止在这个函数内探测或修改设备，已挂载实例保持需求稳定。
 
 | 实现 | 选择后主要检查 |
 | --- | --- |
 | Canvas2D 样例 | Material、单采样、显式图集。材质布局沿用设备 ABI，图集无需 Bindless 槽 |
 | Forward3D 样例 | Material、Bindless、反向深度、固定纹理使用的最高槽位和最大边长 |
 | GPUDriven 几何 | Material、ShaderCompiler、Bindless、间接绘制及计数、首实例、3 个颜色附件、96 字节推送常量、纹理槽位和尺寸 |
-| DeferredLighting | ShaderCompiler、单采样反向 D32、416 字节视图常量。局部光计算按图检查 |
+| Visibility 与 MaterialResolve | NanoMesh 至少 92 字节推送常量。可见性缓冲路径需要 64×1 和 8×8 工作组、X 方向 32 组以及 4132 字节存储范围 |
+| LightCulling 与 Lighting | 分簇清除需要 X 方向至少 1836 组。延迟光照使用 ShaderCompiler、单采样反向 D32、416 字节视图常量。动态光源数量和分辨率按图检查 |
 | Translucency | 复用几何程序，使用固定数量的间接绘制，不要求间接计数功能 |
 | Shadow | 按 Traits 区分实时 CSM、实时 VSM、无纹理 VSM 和两种预建数据 |
-| PostProcess | 普通映射需要 12 字节推送常量，开启 Bloom 需要 16 字节 |
-| UI | 可选。需要 ShaderCompiler、一个颜色附件与 12 字节推送常量 |
+| PostProcess | 轻量、移动和桌面分别需要 4、8、12 字节推送常量，桌面开启 Bloom 需要 16 字节 |
+| UI | 叠加可选，独立画布是必需的颜色来源。需要 ShaderCompiler、一个颜色附件与 12 字节推送常量 |
 | Output | 离屏无需窗口。直接呈现另需有效表面和启用的直接交换链路径 |
 
 表中列出主要差异。当前使用 GLSL 编译服务或对应材质程序的实现声明 SPIR-V，框架本身不限定着色器格式。纯采样数据交付不要求编译器。所有校验均使用现有 RHI 公共能力，不在框架里查询平台接口。

@@ -4,8 +4,8 @@
 #include <EntryPoint.h>
 #include <Runtime/EngineBase.h>
 #include <RenderFramework/RenderFramework.h>
-#include <GPUDriven/GPUDrivenRenderFeature.h>
-#include <GPUDriven/SceneFeatures.h>
+#include <GPUDriven/View.h>
+#include <LightingRenderFeature/LightingRenderFeature.h>
 #include <ShadowRenderFeature/ShadowRenderFeature.h>
 
 #ifndef MAHO_TEST_SHADOW_MODE
@@ -106,11 +106,14 @@ using FP = Sh::TShadowPipeline<Sh::FCSMSampling, Sh::FVSMSampling>;
 #error Unknown lighting policy
 #endif
 
-using FLighting = GD::TDeferredLightingRenderFeature<FP>;
+using FGI = GD::TIndirectTraits<false>;
+using FLightPath = GD::TLightCullingTraits<FP, FGI, false, false>;
+using FResolve = GD::TDeferredLightingTraits<FLightPath>;
+using FLighting = GD::TLightingRenderFeature<FResolve>;
 using FPolicy = TComposeRenderPolicy<RenderPolicyMixins::TMobileTBDRArch, RenderPolicyMixins::THeadlessSurface,
     RenderPolicyMixins::TPruneMaterial, RenderPolicyMixins::TEnableShaderCompiler>;
 using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
-static_assert(FLighting::ResolveVariantCount == (MAHO_TEST_SHADOW_MODE == 0 ? 6 : MAHO_TEST_SHADOW_MODE == 4 ? 18 : 12));
+static_assert(FResolve::ResolveVariantCount == (MAHO_TEST_SHADOW_MODE == 0 ? 1 : MAHO_TEST_SHADOW_MODE == 4 ? 3 : 2));
 static_assert(FRenderer::SupportsFeature<FLighting>());
 
 bool Clear(FRDGGraphView& Graph, const FRDGRenderTargetBindingSlots& Targets)
@@ -258,6 +261,8 @@ class FLightingPolicyTests final : public FEngineBase
     int OnRun() override try
     {
         FInputs Input;
+        GD::TGIRenderFeature<FGI> GI;
+        GD::TLightCullingRenderFeature<FLightPath> Culling;
         FLighting Lighting;
         FReadback Output;
         FRenderer Renderer;
@@ -290,11 +295,12 @@ class FLightingPolicyTests final : public FEngineBase
         REQUIRE(Caught && Renderer.GetActiveFeatureCount() == 2);
         FProjectSampling::Failure = FProjectSampling::EFailure::None;
 #endif
+        REQUIRE(Renderer.AttachExternalFeature(&GI) && Renderer.AttachExternalFeature(&Culling));
         const auto Start = std::chrono::steady_clock::now();
         if (!Renderer.AttachExternalFeature(&Lighting))
             throw std::runtime_error(std::string(Renderer.GetLastError()));
         const auto Attach = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - Start);
-        REQUIRE(Renderer.GetActiveFeatureCount() == 3);
+        REQUIRE(Renderer.GetActiveFeatureCount() == 5);
         auto Low = Renderer.GetResolvedCaps();
         Low.Raw.MaxUniformBufferRange = R.MinUniformBufferRange - 1;
         REQUIRE(!CheckRenderRequirements(R, Low));
@@ -382,7 +388,7 @@ class FLightingPolicyTests final : public FEngineBase
         REQUIRE(!Renderer.GetRHI()->GetCounters().ValidationErrors && !Renderer.GetRHI()->GetCounters().ValidationWarnings);
         Renderer.Shutdown();
         std::printf("LightingPolicy mode=%d resolves=%zu attach_us=%.2f unshadowed=%d\n",
-            MAHO_TEST_SHADOW_MODE, static_cast<std::size_t>(FLighting::ResolveVariantCount), Attach.count(), Lit);
+            MAHO_TEST_SHADOW_MODE, static_cast<std::size_t>(FResolve::ResolveVariantCount), Attach.count(), Lit);
         return 0;
     }
     catch (const std::exception& E)

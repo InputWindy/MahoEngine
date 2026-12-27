@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #pragma once
 
-void TestSurfaceModels(FRun& Run, std::optional<FGPUDrivenRenderFeature>& Feature)
+void TestSurfaceModels(FRun& Run, std::optional<FGeometry>& Feature)
 {
     auto& Assets = Run.Assets;
     auto& Renderer = Assets.Renderer;

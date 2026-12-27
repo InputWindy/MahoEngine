@@ -8,6 +8,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
 
 namespace Maho
 {
@@ -23,8 +25,49 @@ struct FPostProcessConfig
     float BloomThreshold = 1; // Peak channel threshold before exposure. Finite, nonnegative.
 };
 
-struct FPostProcessTraits
+// Compact variants have no configurable curve or bloom. They use independent
+// shader layouts and compile in separate translation units.
+struct FLightweightPostProcessConfig {};
+struct FMobilePostProcessConfig { float ExposureEV = 0; };
+
+namespace PostProcess
 {
+template<class TConfig>
+class TBackend
+{
+public:
+    explicit TBackend(TConfig Settings);
+    ~TBackend();
+    [[nodiscard]] const TConfig& GetConfig() const noexcept { return Config; }
+    [[nodiscard]] bool Initialize(const FRenderContext&, std::string& Error);
+    [[nodiscard]] bool Record(const FRenderFrameContext&, FSceneColor, FDisplayColor&);
+    void Reset() noexcept;
+private:
+    struct FPrograms;
+    const TConfig Config;
+    std::unique_ptr<FPrograms> Programs;
+};
+
+template<class TConfig, std::uint32_t PushBytes>
+struct TColorTransform
+{
+    using FConfig = TConfig;
+    using FInput = FSceneColor;
+    using FOutput = FDisplayColor;
+    using FConsumes = std::tuple<FInput>;
+    using FProduces = std::tuple<FOutput>;
+    using Backend = TBackend<FConfig>;
+
+    [[nodiscard]] static FInput Read(const FRenderViewResources& View) noexcept { return View.SceneColor; }
+    [[nodiscard]] static bool Publish(const FRenderFrameContext& Ctx, FRenderViewResources& View, FOutput Display)
+    {
+        const auto Desc = Ctx.Builder.GetTextureDesc(Display.Texture);
+        if (!Desc || Display.Texture == View.SceneColor.Texture || Display.Alpha != View.SceneColor.Alpha
+            || !IsSampledViewColor(*Desc, Ctx.TargetExtent, Display.Alpha)) return false;
+        View.DisplayColor = Display;
+        return true;
+    }
+
     static constexpr std::string_view Name = "PostProcess";
     static constexpr std::int32_t Order = 800;
     static constexpr bool Required = true;
@@ -34,10 +77,23 @@ struct FPostProcessTraits
         R.ShaderCompiler = true;
         R.ShaderFormat = ERHIShaderFormat::SpirV;
         R.MinColorAttachments = 1;
-        R.MinPushConstantBytes = sizeof(float) + 2 * sizeof(std::uint32_t);
+        R.MinPushConstantBytes = PushBytes;
         return R;
     }();
 
+    [[nodiscard]] static constexpr FRenderRequirements ForConfig(const FConfig&) noexcept { return Requirements; }
+};
+} // namespace PostProcess
+
+struct FLightweightPostProcessTraits : PostProcess::TColorTransform<FLightweightPostProcessConfig,
+    sizeof(std::uint32_t)> {};
+
+struct FMobilePostProcessTraits : PostProcess::TColorTransform<FMobilePostProcessConfig,
+    sizeof(float) + sizeof(std::uint32_t)> {};
+
+struct FDesktopPostProcessTraits : PostProcess::TColorTransform<FPostProcessConfig,
+    sizeof(float) + 2 * sizeof(std::uint32_t)>
+{
     [[nodiscard]] static constexpr FRenderRequirements ForConfig(const FPostProcessConfig& Config) noexcept
     {
         auto R = Requirements;
@@ -51,28 +107,54 @@ struct FPostProcessTraits
 // Explicit depth-only views and views already authored in display light
 // need no scene transform. Scene captures keep their original color space.
 // No output encoding, presentation, history, material or scene dependency.
-class FPostProcessRenderFeature final : public TRenderFeatureBase<FPostProcessTraits>
+template<class TTraits>
+class TPostProcessRenderFeature final : public TRenderFeatureBase<TTraits>
 {
-public:
-    explicit FPostProcessRenderFeature(FPostProcessConfig Config = {});
-    ~FPostProcessRenderFeature() override;
-    FPostProcessRenderFeature(const FPostProcessRenderFeature&) = delete;
-    FPostProcessRenderFeature& operator=(const FPostProcessRenderFeature&) = delete;
-
-    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override
-    {
-        return FPostProcessTraits::ForConfig(Config);
-    }
-    [[nodiscard]] std::string_view GetAttachError() const noexcept { return Error; }
-    bool OnAttach(const FRenderContext&) override;
-    void OnRecord(const FRenderFrameContext&) override;
-    void OnDetach(const FRenderContext&) noexcept override;
-    void OnDeviceFault() noexcept override;
-
-private:
-    struct FPrograms;
-    const FPostProcessConfig Config;
-    std::unique_ptr<FPrograms> Programs;
+    typename TTraits::Backend Backend;
     std::string Error;
+
+public:
+    using FInput = typename TTraits::FInput;
+    using FOutput = typename TTraits::FOutput;
+
+    explicit TPostProcessRenderFeature(typename TTraits::FConfig Settings = {}) : Backend(std::move(Settings)) {}
+    TPostProcessRenderFeature(const TPostProcessRenderFeature&) = delete;
+    TPostProcessRenderFeature& operator=(const TPostProcessRenderFeature&) = delete;
+
+    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override { return TTraits::ForConfig(Backend.GetConfig()); }
+    [[nodiscard]] std::string_view GetAttachError() const noexcept { return Error; }
+    bool OnAttach(const FRenderContext& Ctx) override
+    {
+        Error.clear();
+        return Backend.Initialize(Ctx, Error);
+    }
+    void OnDetach(const FRenderContext&) noexcept override { Backend.Reset(); }
+    void OnDeviceFault() noexcept override { Backend.Reset(); }
+
+    void OnRecord(const FRenderFrameContext& Ctx) override
+    {
+        auto* Views = Ctx.Blackboard ? Ctx.Blackboard->Find<FRenderViews>() : nullptr;
+        if (!Ctx.Builder || !Views) return Ctx.RequestAbort();
+        auto& View = Views->Main;
+        if (View.OutputColor.Texture.IsValid()) return Ctx.RequestAbort();
+        if (View.bDepthOnly)
+        {
+            const auto Depth = Ctx.Builder.GetTextureDesc(View.SceneDepth.Texture);
+            if (!Depth || !IsDepthFormat(Depth->Format) || View.SceneColor.Texture.IsValid()
+                || View.DisplayColor.Texture.IsValid()) Ctx.RequestAbort();
+            return;
+        }
+        if (View.DisplayColor.Texture.IsValid())
+        {
+            // Skip a canvas authored in display light, reject double transforms.
+            const auto Desc = Ctx.Builder.GetTextureDesc(View.DisplayColor.Texture);
+            if (View.SceneColor.Texture.IsValid() || !Desc
+                || !IsSampledViewColor(*Desc, Ctx.TargetExtent, View.DisplayColor.Alpha)) Ctx.RequestAbort();
+            return;
+        }
+        const FInput Input = TTraits::Read(View);
+        FOutput Out{};
+        if (!Backend.Record(Ctx, Input, Out) || !TTraits::Publish(Ctx, View, Out)) Ctx.RequestAbort();
+    }
 };
 } // namespace Maho

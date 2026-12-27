@@ -18,6 +18,7 @@
 #include <typeindex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace Maho
 {
@@ -31,6 +32,28 @@ public:
         Textures.clear();
         Buffers.clear();
         TypedEntries.clear();
+        Required.clear();
+        Borrowed.clear();
+    }
+
+    // A multi-stage operation may require a later acknowledgement. Missing
+    // acknowledgement rejects the graph before any slot or GPU admission.
+    template<class T>
+    void RequireResult() { Required.emplace_back(typeid(T)); }
+
+    [[nodiscard]] bool HasRequiredResults() const noexcept
+    {
+        for (const auto& Key : Required)
+            if (!TypedEntries.contains(Key)) return false;
+        return true;
+    }
+
+    // Never expose declaration-only pointers in the last submitted results.
+    void EndDeclaration() noexcept
+    {
+        for (const auto& Key : Borrowed) TypedEntries.erase(Key);
+        Borrowed.clear();
+        Required.clear();
     }
 
     // ── Named RDG texture handles ─────────────────────────────────────────────────────────────────
@@ -79,8 +102,13 @@ public:
     T& Emplace(TArgs&&... Args)
     {
         using FValue = std::decay_t<T>;
-        std::any& Slot = TypedEntries[std::type_index(typeid(FValue))];
-        return Slot.emplace<FValue>(std::forward<TArgs>(Args)...);
+        // Publish atomically even if an input aliases a previous entry or construction throws.
+        std::any Value(std::in_place_type<FValue>, std::forward<TArgs>(Args)...);
+        const std::type_index Key(typeid(FValue));
+        if constexpr (requires { FValue::bDeclarationOnly; })
+            if constexpr (FValue::bDeclarationOnly) Borrowed.emplace_back(Key);
+        const auto It = TypedEntries.insert_or_assign(Key, std::move(Value)).first;
+        return *std::any_cast<FValue>(&It->second);
     }
 
     template <typename T>
@@ -137,6 +165,7 @@ private:
 
     std::unordered_map<std::string, FRDGTextureHandle, FTransparentStringHash, FTransparentStringEq> Textures;
     std::unordered_map<std::string, FRDGBufferHandle, FTransparentStringHash, FTransparentStringEq>  Buffers;
+    std::vector<std::type_index> Borrowed, Required;
     std::unordered_map<std::type_index, std::any>                                                    TypedEntries;
 };
 

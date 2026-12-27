@@ -1,0 +1,7 @@
+# Copyright (c) 2026 Maho Engine contributors.
+add_library(MahoTranslucencyRenderFeature STATIC EXCLUDE_FROM_ALL Private/WeightedOIT.cpp)
+add_library(Maho::TranslucencyRenderFeature ALIAS MahoTranslucencyRenderFeature)
+maho_configure_target(MahoTranslucencyRenderFeature)
+set_target_properties(MahoTranslucencyRenderFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(MahoTranslucencyRenderFeature PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Public")
+target_link_libraries(MahoTranslucencyRenderFeature PUBLIC Maho::RenderFramework)

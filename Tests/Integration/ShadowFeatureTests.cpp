@@ -10,7 +10,7 @@
 #error A CSM-only pipeline must not import virtual shadow sampling headers
 #endif
 
-#if __has_include(<GPUDriven/GPUDrivenRenderFeature.h>) || __has_include(<GameplayFramework/GameplayFramework.h>)
+#if __has_include(<GPUDriven/View.h>) || __has_include(<GameplayFramework/GameplayFramework.h>)
 #error ShadowFeatureTests must be able to render without GPUDriven or GameplayFramework
 #endif
 

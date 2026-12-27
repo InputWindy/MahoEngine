@@ -1,6 +1,6 @@
 # 声明式 UI、输入与绘制
 
-每个世界的 [FUIFeature](../Plugins/Gameplay/Features/UIFeature/Public/UIFeature/UIFeature.h) 负责逻辑更新。工具可直接使用 [FUIContext](../Plugins/Gameplay/Features/UIFeature/Public/Context/UI/UI.h)。项目为每张图选择一个 [FUIDrawSnapshot](../Plugins/Gameplay/Features/UIFeature/Public/DrawTypes/UIDrawTypes/UIDrawTypes.h)，[FUIRenderFeature](../Plugins/Graphics/Features/UIRenderFeature/Public/UIRenderFeature/UIRenderFeature.h) 只读这份快照。一次逻辑更新可以不绘制，也可用于多张图。重放不会重复消费输入。
+每个世界的 [FUIFeature](../Plugins/Gameplay/Features/UIFeature/Public/UIFeature/UIFeature.h) 负责逻辑更新。工具可直接使用 [FUIContext](../Plugins/Gameplay/Features/UIFeature/Public/Context/UI/UI.h)。项目为每张图选择一个 [FUIDrawSnapshot](../Plugins/Gameplay/Features/UIFeature/Public/DrawTypes/UIDrawTypes/UIDrawTypes.h)，[`TUIRenderFeature<FUIRenderTraits>`](../Plugins/Graphics/Features/UIRenderFeature/Public/UIRenderFeature/UIRenderFeature.h) 只读这份快照。一次逻辑更新可以不绘制，也可用于多张图。重放不会重复消费输入。
 
 ## 独立选择
 
@@ -93,20 +93,18 @@ const auto Capture = Logic->Views().GetInputCapture();
 
 ### 场景叠加与纯 UI
 
-两个入口共用[视图资源协议](../Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h)。在渲染框架初始化前挂接特性。示例的 `Renderer` 已选用支持窗口和 Shader 编译的策略，`UIOnly` 表示整个主视图只画界面。
+两个入口共用[视图资源协议](../Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h)。在渲染框架初始化前挂接特性。下面使用纯 UI 画布，假定项目已经选择支持窗口和 Shader 编译的策略。项目在驱动线程持有特性和框架，直到关闭完成。
 
 ```cpp
-FUIRenderFeatureConfig Draw{};
-if (UIOnly) Draw.CanvasClear = FRHIClearColor{0.04f, 0.04f, 0.04f, 1.f};
-if (!Renderer.AddFeature<FUIRenderFeature>(Draw)
-    || !Renderer.AddFeature<FOutputRenderFeature>(FOutputConfig{
-        .Encoding = EOutputEncoding::SRGB, .bPresent = true}))
-    return false;
+TUIRenderFeature<FUICanvasTraits> Canvas({
+    .CanvasClear = FRHIClearColor{0.04f, 0.04f, 0.04f, 1.f}});
+TOutputRenderFeature<FPresentOutputTraits> Output;
+if (!Renderer.AssemblePipeline(Canvas, Output)) return false;
 ```
 
-- 场景叠加使用默认配置。3D 或需要场景效果的 2D 先发布 HDR `Main.SceneColor`，再由[后处理](../Plugins/Graphics/Features/PostProcessRenderFeature/README.md)生成独立的 `Main.DisplayColor`。已按显示亮度绘制的画布可以直接发布 `Main.DisplayColor`。UI 默认顺序为 900，在后处理 800 之后加载该附件并叠加，界面不参加曝光和辉光。有效的纯深度主视图跳过叠加。
+- 场景叠加使用 `TUIRenderFeature<FUIRenderTraits>`。3D 或需要场景效果的 2D 先发布 HDR `Main.SceneColor`，再由[后处理](../Plugins/Graphics/Features/PostProcessRenderFeature/README.md)生成独立的 `Main.DisplayColor`。已按显示亮度绘制的画布可以直接发布 `Main.DisplayColor`。UI 默认顺序为 900，在后处理 800 之后加载该附件并叠加，界面不参加曝光和辉光。有效的纯深度主视图跳过叠加。
 - 纯 UI 指定 `CanvasClear`。底色为 [0,1] 内的线性 RGBA，输入使用直通 alpha。UI 在没有其他视图生产者的图内创建一张 RGBA16F 的 `Main.DisplayColor`，在附件加载时清为预乘底色。没有可见绘制时只声明清屏。无需场景或后处理，也无需项目创建额外的底图。
-- [共享输出](../Plugins/Graphics/Features/OutputRenderFeature/README.md)默认顺序为 1000，读取单采样且可采样的 `Main.DisplayColor`，发布 `Main.OutputColor`。交换链旋转和最终 RGB 编码只在输出阶段处理。该特性独占本图的呈现声明，项目和其他特性不得另行调用 `ImportSwapchainTexture` 或 `SetPresentSource`。离屏时省略 `bPresent`，在提交完成后按目标名和槽读取结果。默认目标名为 `Output.Color`，默认编码为 `Linear`，检查显示字节时显式指定 `SRGB`。
+- [共享输出](../Plugins/Graphics/Features/OutputRenderFeature/README.md)默认顺序为 1000，读取单采样且可采样的 `Main.DisplayColor`，发布 `Main.OutputColor`。交换链旋转和最终 RGB 编码只在输出阶段处理。该特性独占本图的呈现声明，项目和其他特性不得另行调用 `ImportSwapchainTexture` 或 `SetPresentSource`。离屏时改用 `TOutputRenderFeature<FOutputTraits>`，在提交完成后按目标名和槽读取结果。默认目标名为 `Output.Color`，默认编码为 `Linear`，检查显示字节时显式指定 `SRGB`。
 
 ### 发布与重放快照
 

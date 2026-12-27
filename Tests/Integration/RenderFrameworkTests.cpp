@@ -743,8 +743,13 @@ bool TestBuiltinPresetsHeadlessBringup(FTaskSystem& Tasks, const FWorkerPool& Po
     return true;
 }
 
+struct FInlineScratch
+{
+    static constexpr bool bDeclarationOnly = true;
+};
 struct FInlineHookCounters
 {
+    bool ReleasedBeforeScheduleHook = false;
     std::uint32_t BeforeRecordCalls = 0;
     std::uint32_t AfterRecordCalls  = 0;
     std::uint32_t AfterScheduleCalls  = 0;
@@ -761,6 +766,7 @@ struct TInlineCountingHookMixin : TBase
         auto* C = Ctx.Blackboard->Find<FInlineHookCounters>();
         if (!C) C = &Ctx.Blackboard->Emplace<FInlineHookCounters>();
         ++C->BeforeRecordCalls;
+        Ctx.Blackboard->Emplace<FInlineScratch>();
         Ctx.Blackboard->Emplace<std::uint64_t>(Ctx.FrameNumber);
     }
 
@@ -777,6 +783,7 @@ struct TInlineCountingHookMixin : TBase
         if (auto* C = Ctx.Blackboard->Find<FInlineHookCounters>())
         {
             ++C->AfterScheduleCalls;
+            C->ReleasedBeforeScheduleHook = !Ctx.Blackboard->Contains<FInlineScratch>();
             C->ObservedPasses = Stats.ExecutedPassCount;
         }
     }
@@ -894,7 +901,7 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     {
         const auto* C = PolicyRenderer.GetBlackboard().Find<FInlineHookCounters>();
         return C && C->BeforeRecordCalls == 1 && C->AfterRecordCalls == 1 && C->AfterScheduleCalls == 1
-            && C->ObservedPasses == PolicyRenderer.GetLastCompileStats().ExecutedPassCount;
+            && C->ReleasedBeforeScheduleHook && C->ObservedPasses == PolicyRenderer.GetLastCompileStats().ExecutedPassCount;
     };
     {
         Tasks.Advance(20);

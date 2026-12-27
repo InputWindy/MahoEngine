@@ -133,8 +133,15 @@ struct FOutputFault final : IRenderFeature
 
 bool CheckFeatureContracts(FResolvedRenderCaps Caps)
 {
-    const auto Present = FOutputTraits::ForConfig({.Encoding = EOutputEncoding::SRGB, .bPresent = true});
-    const auto Bloom = FPostProcessTraits::ForConfig({.BloomStrength = 1.f});
+    using FWindow = TOutputRenderFeature<FPresentOutputTraits>;
+    using FCanvas = TUIRenderFeature<FUICanvasTraits>;
+    using FWindowRenderer = TRenderFramework<ERenderProfile::Canvas2D>;
+    static_assert(!TRenderFrameworkWithPolicy<FOffscreen>::SupportsPipeline<FCanvas, FWindow>());
+    static_assert(!FWindowRenderer::SupportsPipeline<FWindow>());
+    static_assert(FWindowRenderer::SupportsFeature<FWindow>());
+    static_assert(FWindowRenderer::SupportsPipeline<FCanvas, FWindow>());
+    const auto Present = FPresentOutputTraits::Requirements;
+    const auto Bloom = FDesktopPostProcessTraits::ForConfig({.BloomStrength = 1.f});
     if (!CheckRenderRequirements(FOutputTraits::Requirements, Caps) || CheckRenderRequirements(Present, Caps))
         return false;
     Caps.Raw.bSupportsDirectSwapchainRender = Caps.bDirectSwapchainActive = true;
@@ -143,15 +150,24 @@ bool CheckFeatureContracts(FResolvedRenderCaps Caps)
     if (!CheckRenderRequirements(Present, Caps)) return false;
     Caps.bDirectSwapchainActive = false;
     if (CheckRenderRequirements(Present, Caps)) return false;
+    Caps.Raw.MaxPushConstantBytes = 3;
+    if (CheckRenderRequirements(FOutputTraits::Requirements, Caps)) return false;
+    Caps.Raw.MaxPushConstantBytes = 4;
+    if (!CheckRenderRequirements(FOutputTraits::Requirements, Caps)
+        || CheckRenderRequirements(FMobilePostProcessTraits::Requirements, Caps)
+        || !CheckRenderRequirements(FLightweightPostProcessTraits::Requirements, Caps)) return false;
+    Caps.Raw.MaxPushConstantBytes = 8;
+    if (!CheckRenderRequirements(FMobilePostProcessTraits::Requirements, Caps)) return false;
+    Caps.bUseWindowSurface = Caps.bDirectSwapchainActive = true;
     Caps.Raw.MaxPushConstantBytes = 12;
-    if (!CheckRenderRequirements(FPostProcessTraits::Requirements, Caps)
+    if (!CheckRenderRequirements(FDesktopPostProcessTraits::Requirements, Caps)
         || !CheckRenderRequirements(FUIRenderTraits::Requirements, Caps)
-        || CheckRenderRequirements(Bloom, Caps) || CheckRenderRequirements(FOutputTraits::Requirements, Caps))
+        || CheckRenderRequirements(Bloom, Caps) || CheckRenderRequirements(Present, Caps))
         return false;
     Caps.Raw.MaxPushConstantBytes = 16;
     if (!CheckRenderRequirements(Bloom, Caps)) return false;
     Caps.Raw.MaxPushConstantBytes = 20;
-    if (!CheckRenderRequirements(FOutputTraits::Requirements, Caps)) return false;
+    if (!CheckRenderRequirements(Present, Caps) || !CheckRenderRequirements(FOutputTraits::Requirements, Caps)) return false;
     Caps.Raw.ShaderFormat = ERHIShaderFormat::Dxil;
     if (CheckRenderRequirements(FUIRenderTraits::Requirements, Caps)
         || CheckRenderRequirements(Bloom, Caps) || CheckRenderRequirements(FOutputTraits::Requirements, Caps))
@@ -166,11 +182,11 @@ class FDrawOnlyApp final : public FEngineBase
 {
     int OnRun() override
     {
-        FPostProcessRenderFeature Transform({.ToneMapping = EToneMapping::Reinhard, .ExposureEV = -1.f});
-        FUIRenderFeature Canvas({.CanvasClear = FRHIClearColor{}});
+        TPostProcessRenderFeature<FDesktopPostProcessTraits> Transform({.ToneMapping = EToneMapping::Reinhard, .ExposureEV = -1.f});
+        TUIRenderFeature<FUICanvasTraits> Canvas({.CanvasClear = FRHIClearColor{}});
         TRenderFrameworkWithPolicy<FOffscreen> Renderer;
         if (!Renderer.AttachExternalFeature(&Canvas)
-            || !Renderer.AddFeature<FOutputRenderFeature>(FOutputConfig{.Encoding = EOutputEncoding::SRGB})
+            || !Renderer.AddFeature<TOutputRenderFeature<FOutputTraits>>(FOutputConfig{.Encoding = EOutputEncoding::SRGB})
             || !Renderer.Initialize(WorkerPool(), {.InitialExtent = Extent})) return 1;
         if (!CheckFeatureContracts(Renderer.GetResolvedCaps())) return 31;
         auto& RDG = *Renderer.GetRDG();
@@ -245,11 +261,10 @@ class FDrawOnlyApp final : public FEngineBase
         if (!Renderer.DetachExternalFeature(&Canvas)) return 2;
         auto* Input = Renderer.AddFeature<FHDRProducer>();
         auto* Fault = Renderer.AddFeature<FOutputFault>();
-        auto* Draw = Renderer.AddFeature<FUIRenderFeature>();
+        auto* Draw = Renderer.AddFeature<TUIRenderFeature<FUIRenderTraits>>();
         if (!Input || !Fault || !Draw || !Renderer.AttachExternalFeature(&Transform)) return 9;
-        if (Renderer.AddFeature<FOutputRenderFeature>()
-            || Renderer.AddFeature<FOutputRenderFeature>(
-                FOutputConfig{.Encoding = EOutputEncoding::SRGB, .bPresent = true})
+        if (Renderer.AddFeature<TOutputRenderFeature<FOutputTraits>>()
+            || Renderer.AddFeature<TOutputRenderFeature<FPresentOutputTraits>>()
             || Renderer.GetLastError().find("WindowSurface") == std::string_view::npos) return 10;
 
         using FPixel = std::array<int, 4>;
@@ -315,11 +330,16 @@ class FDrawOnlyApp final : public FEngineBase
         Input->Light = {4,2,1,1};
         Input->Alpha = ERenderAlpha::Opaque;
         if (!Renderer.DetachExternalFeature(&Transform)
-            || !Renderer.AddFeature<FPostProcessRenderFeature>(FPostProcessConfig{
+            || !Renderer.AddFeature<TPostProcessRenderFeature<FDesktopPostProcessTraits>>(FPostProcessConfig{
                 .ToneMapping = EToneMapping::Reinhard, .ExposureEV = -1.f, .BloomStrength = 1.f})) return 16;
         // Uniform bloom adds (3,1.5,.75), including the odd/one-pixel edges.
         constexpr FPixel Glow{228,209,182,255};
         if (!Check({1,1}, Glow, Glow, 6) || !Check({17,11}, Glow, Glow, 6)) return 17;
+        // Finite upstream energy can overflow the FP16 scene. Avoid inf / inf
+        // in both the bright pass and the final Reinhard transform.
+        Input->Light = {131072.f, 0, 0, 1};
+        constexpr FPixel Red{255, 0, 0, 255};
+        if (!Check({17,11}, Red, Red, 6)) return 24;
         const auto Counters = Renderer.GetRHI()->GetCounters();
         if (Counters.ValidationErrors || Counters.ValidationWarnings) return 18;
         std::puts("HDR + UI + output: encoding, alpha, bloom, resize and cancellation passed");

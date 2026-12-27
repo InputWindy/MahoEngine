@@ -4,6 +4,8 @@
 #include <RenderFramework/RenderFramework.h>
 
 #include <array>
+#include <tuple>
+#include <utility>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -85,8 +87,18 @@ struct FScene
     bool bOpaqueBackground = false;
 };
 
-struct FForwardTraits
+class FBindlessPreview;
+struct FPreviewTraits
 {
+    using Backend = FBindlessPreview;
+    using FConfig = FScene;
+    using FInput = FView;
+    using FOutput = FRenderViewResources;
+    using FProduces = std::tuple<FSceneColor, FSceneDepth>;
+    [[nodiscard]] static const FInput* Read(const FRenderFrameContext& Context) noexcept
+    {
+        return static_cast<const FView*>(Context.UserFrameData);
+    }
     static constexpr std::string_view Name = "PCForward";
     static constexpr std::int32_t Order = 0;
     static constexpr bool Required = true;
@@ -110,7 +122,7 @@ struct FForwardTraits
 // All calls are serialized with the framework on the driver. The feature owns
 // the material instances, masters and geometry. Each graph publishes sampled
 // HDR scene color and reverse depth. The output feature owns the final target.
-class FForwardFeature final : public TRenderFeatureBase<FForwardTraits>
+class FBindlessPreview final
 {
 public:
     static constexpr std::string_view PassName = "PCForward.Opaque";
@@ -122,15 +134,15 @@ public:
     [[nodiscard]] bool UpdateProgram(std::size_t Program, std::string Source);
     [[nodiscard]] std::size_t GetDrawCount() const noexcept { return Batches.size(); }
 
-    explicit FForwardFeature(FScene Scene);
-    FForwardFeature(const FForwardFeature&) = delete;
-    FForwardFeature& operator=(const FForwardFeature&) = delete;
+    explicit FBindlessPreview(FScene Scene);
+    FBindlessPreview(const FBindlessPreview&) = delete;
+    FBindlessPreview& operator=(const FBindlessPreview&) = delete;
 
-    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override { return ConfigRequirements; }
-    bool OnAttach(const FRenderContext& Context) override;
-    void OnRecord(const FRenderFrameContext& Context) override;
-    void OnDetach(const FRenderContext& Context) noexcept override;
-    void OnDeviceFault() noexcept override;
+    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept { return ConfigRequirements; }
+    bool Initialize(const FRenderContext& Context);
+    bool Record(const FRenderFrameContext&, const FView&, FRenderViewResources&);
+    void Shutdown(const FRenderContext& Context) noexcept;
+    void DeviceFault() noexcept;
 
     // Pump IMaterialService on the driver until the shader is ready. A recording
     // using the default policy requires an exact permutation and target PSO.
@@ -147,7 +159,7 @@ private:
     void Reset() noexcept;
 
     FScene Scene;
-    FRenderRequirements ConfigRequirements = FForwardTraits::Requirements;
+    FRenderRequirements ConfigRequirements = FPreviewTraits::Requirements;
     IMaterialService* Material = nullptr; // protected by the framework's lease while attached
     struct FBatch
     {
@@ -164,4 +176,28 @@ private:
     bool bReleased = true;
 };
 
+// A material editing sample. Keep the typed graph interface separate from the
+// backend's live material controls and from the production Forward+ pipeline.
+template<class TTraits>
+class TMaterialPreview final : public TRenderFeatureBase<TTraits>
+{
+    typename TTraits::Backend Backend;
+public:
+    explicit TMaterialPreview(typename TTraits::FConfig Scene) : Backend(std::move(Scene)) {}
+    [[nodiscard]] auto& Materials() noexcept { return Backend; }
+    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override { return Backend.GetRequirements(); }
+    bool OnAttach(const FRenderContext& Context) override { return Backend.Initialize(Context); }
+    void OnDetach(const FRenderContext& Context) noexcept override { Backend.Shutdown(Context); }
+    void OnDeviceFault() noexcept override { Backend.DeviceFault(); }
+    void OnRecord(const FRenderFrameContext& Context) override
+    {
+        auto* Board = Context.Blackboard;
+        const auto* View = TTraits::Read(Context);
+        typename TTraits::FOutput Out{};
+        if (!View || !Board || Board->Contains<FRenderViews>() || !Backend.Record(Context, *View, Out))
+            return Context.RequestAbort();
+        Board->Emplace<FRenderViews>().Main = Out;
+    }
+};
+using FMaterialPreview = TMaterialPreview<FPreviewTraits>;
 } // namespace Maho::PCForward

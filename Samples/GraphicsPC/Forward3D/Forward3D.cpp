@@ -174,7 +174,7 @@ const FLitModel Model;
 
 struct FOpaquePass final : IMaterialPassTemplate
 {
-    std::string_view GetName() const noexcept override { return FForwardFeature::PassName; }
+    std::string_view GetName() const noexcept override { return FBindlessPreview::PassName; }
     FMaterialHash128 GetCodeHash() const noexcept override { return CodeHash(VertexGLSL, FragmentGLSL); }
 
     bool ShouldCompile(const FMaterialAsset& Asset, const FMaterialStaticAnalysisResult&,
@@ -260,17 +260,17 @@ FMaterialAsset BuildMaster(const std::string& Source, std::size_t Index)
 
 } // namespace
 
-const IMaterialPassTemplate& FForwardFeature::OpaqueTemplate() noexcept
+const IMaterialPassTemplate& FBindlessPreview::OpaqueTemplate() noexcept
 {
     return Pass;
 }
 
-std::string_view FForwardFeature::StandardSurface() noexcept
+std::string_view FBindlessPreview::StandardSurface() noexcept
 {
     return DefaultSurfaceGLSL;
 }
 
-bool FForwardFeature::UpdateProgram(std::size_t Program, std::string Source)
+bool FBindlessPreview::UpdateProgram(std::size_t Program, std::string Source)
 {
     if (Program >= Masters.size() || Source.empty()) return false;
     if (Source == Scene.SurfacePrograms[Program]) return true;
@@ -279,7 +279,7 @@ bool FForwardFeature::UpdateProgram(std::size_t Program, std::string Source)
     return true;
 }
 
-FForwardFeature::FForwardFeature(FScene InScene) : Scene(std::move(InScene))
+FBindlessPreview::FBindlessPreview(FScene InScene) : Scene(std::move(InScene))
 {
     if (Scene.SurfacePrograms.empty()) Scene.SurfacePrograms.emplace_back(StandardSurface());
     // SetAlbedo can select any registered texture after attachment.
@@ -293,7 +293,7 @@ FForwardFeature::FForwardFeature(FScene InScene) : Scene(std::move(InScene))
     }
 }
 
-bool FForwardFeature::ValidScene() const
+bool FBindlessPreview::ValidScene() const
 {
     if (Scene.Objects.empty() || Scene.Objects.size() > UINT32_MAX
         || Scene.Indices.empty() || Scene.Indices.size() > UINT32_MAX || Scene.Indices.size() % 3
@@ -322,7 +322,7 @@ bool FForwardFeature::ValidScene() const
     return true;
 }
 
-bool FForwardFeature::OnAttach(const FRenderContext& Context)
+bool FBindlessPreview::Initialize(const FRenderContext& Context)
 {
     if (Material || !Context.RHI || !Context.Material || !Context.Caps
         || !Context.Material->IsGpuReady() || !ValidScene()) return false;
@@ -334,14 +334,14 @@ bool FForwardFeature::OnAttach(const FRenderContext& Context)
     }
     catch (...)
     {
-        OnDetach(Context);
+        Shutdown(Context);
         throw;
     }
-    OnDetach(Context);
+    Shutdown(Context);
     return false;
 }
 
-bool FForwardFeature::CreateResources(const FRenderContext& Context)
+bool FBindlessPreview::CreateResources(const FRenderContext& Context)
 {
     bFactory = Material->RegisterVertexFactory(&Factory);
     if (!bFactory) return false;
@@ -438,7 +438,7 @@ bool FForwardFeature::CreateResources(const FRenderContext& Context)
     return Context.RHI->WriteHostBuffers(Writes);
 }
 
-bool FForwardFeature::IsReady() const
+bool FBindlessPreview::IsReady() const
 {
     if (!Material || Batches.empty()) return false;
     for (const auto& Batch : Batches)
@@ -446,40 +446,37 @@ bool FForwardFeature::IsReady() const
     return true;
 }
 
-bool FForwardFeature::SetBaseRoughness(std::size_t Surface, const FVec4& Value)
+bool FBindlessPreview::SetBaseRoughness(std::size_t Surface, const FVec4& Value)
 {
     return Surface < Instances.size() && Material->SetInstanceVector(Instances[Surface], "BaseRoughness", Value);
 }
 
-bool FForwardFeature::SetAlbedo(std::size_t Surface, std::size_t Texture)
+bool FBindlessPreview::SetAlbedo(std::size_t Surface, std::size_t Texture)
 {
     return Surface < Instances.size() && Texture < Scene.Textures.size()
         && Material->SetInstanceTexture(Instances[Surface], "AlbedoMap",
             FMaterialTextureRef::Make(Scene.Textures[Texture].BindlessIndex));
 }
 
-bool FForwardFeature::SetNormalScale(std::size_t Surface, float Value)
+bool FBindlessPreview::SetNormalScale(std::size_t Surface, float Value)
 {
     return Surface < Instances.size() && Material->SetInstanceScalar(Instances[Surface], "NormalScale", Value);
 }
 
-bool FForwardFeature::SetTint(std::size_t Surface, const FVec4& Tint)
+bool FBindlessPreview::SetTint(std::size_t Surface, const FVec4& Tint)
 {
     return Surface < Instances.size() && Material->SetInstanceCustomData(Instances[Surface], Tint, {}, {}, {});
 }
 
-void FForwardFeature::OnRecord(const FRenderFrameContext& Context)
+bool FBindlessPreview::Record(const FRenderFrameContext& Context, const FView& View, FRenderViewResources& Main)
 {
     const auto& Snapshot = Context.Parameters;
-    if (!Context.Blackboard || Context.Blackboard->Contains<FRenderViews>() || !Context.UserFrameData
-        || !Snapshot.Revision || !Snapshot.Buffer.IsValid() || Batches.empty()
+    if (!Snapshot.Revision || !Snapshot.Buffer.IsValid() || Batches.empty()
         || !Context.TargetExtent.Width || !Context.TargetExtent.Height)
     {
-        Context.RequestAbort();
-        return;
+        return false;
     }
     auto& Graph = Context.Builder;
-    const auto View = *static_cast<const FView*>(Context.UserFrameData);
     const auto Color = Graph.CreateTransientTexture({Context.TargetExtent.Width, Context.TargetExtent.Height, 1,
         ERHIFormat::R16G16B16A16_SFloat, ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled,
         "PCForward.SceneColor"});
@@ -492,7 +489,7 @@ void FForwardFeature::OnRecord(const FRenderFrameContext& Context)
     FRDGRenderTargetBindingSlots Targets{};
     Targets[0] = {Color, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 0, Scene.bOpaqueBackground ? 1.f : 0.f}};
     Targets.DepthStencil = {Graph.CreateTransientTexture(Depth), ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
-    if (!Color.IsValid() || !Targets.DepthStencil.Texture.IsValid()) return Context.RequestAbort();
+    if (!Color.IsValid() || !Targets.DepthStencil.Texture.IsValid()) return false;
 
     // The framework captured this pair under one lock. It conditionally flushes
     // the same revision at slot admission, before this recording can execute.
@@ -556,15 +553,14 @@ void FForwardFeature::OnRecord(const FRenderFrameContext& Context)
     };
     if (!Graph.AddPass(PassName, Targets, Setup))
     {
-        Context.RequestAbort();
-        return;
+        return false;
     }
-    auto& Main = Context.Blackboard->Emplace<FRenderViews>().Main;
     Main.SceneColor = {Color, Scene.bOpaqueBackground ? ERenderAlpha::Opaque : ERenderAlpha::Premultiplied};
     Main.SceneDepth = {Targets.DepthStencil.Texture, true};
+    return true;
 }
 
-void FForwardFeature::Reset() noexcept
+void FBindlessPreview::Reset() noexcept
 {
     Buffers = {};
     Instances.clear();
@@ -574,7 +570,7 @@ void FForwardFeature::Reset() noexcept
     bFactory = bModel = bPass = false;
 }
 
-void FForwardFeature::OnDeviceFault() noexcept
+void FBindlessPreview::DeviceFault() noexcept
 {
     // Service teardown owns the device now. The stateless templates have
     // program lifetime so they also survive this path through Material shutdown.
@@ -582,7 +578,7 @@ void FForwardFeature::OnDeviceFault() noexcept
     Reset();
 }
 
-void FForwardFeature::OnDetach(const FRenderContext& Context) noexcept
+void FBindlessPreview::Shutdown(const FRenderContext& Context) noexcept
 {
     // All template operations for this suite (including compilation checks)
     // are serialized on the driver. Always attempt the remaining cleanup steps.

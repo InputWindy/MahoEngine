@@ -1,0 +1,149 @@
+# GPU Driven 场景后端与绘制
+
+适用于 PC 的 `ERenderProfile::GPUDriven`，消费项目选定的 3D 场景快照。后端与绘制分开链接。使用者可以在工具里只做场景转换，也可以向绘制端交付自己生成的只读数据。参考 [Maho2 GPUDriven](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/GPUDriven)，归属见 [LICENSE.Maho2.txt](../../../../LICENSE.Maho2.txt)。
+
+| CMake 目标 | 用途 |
+| --- | --- |
+| `Maho::GPUDrivenTypes` | [输入、场景数据及 IBackend](Public/GPUDriven/Backend.h)。替代生产者只依赖此接口 |
+| `Maho::GPUDrivenBackend` | `CreateBackend()` 提供默认转换实现，无需启动设备、ECS 世界或模块管理器 |
+| `Maho::GeometryRenderFeature` | [TGeometryRenderFeature](Public/GPUDriven/GeometryRenderFeature.h) 消费 `shared_ptr<const FScene>`，不链接默认生产者 |
+| `Maho::GPUDrivenCascadeCasters` | 可选的 [CSM 场景适配器](Public/GPUDriven/CascadeCasters.h)，可独立用于前向管线 |
+| `Maho::GPUDrivenShadowCasters` | 可选适配器，将准备好的场景转换为 VSM 投影几何，独立于主绘制 Feature |
+
+## 如何接入
+
+1. 项目按图选取 `Gameplay::FRenderSceneSnapshot`，另行提供网格的全部 LOD 载荷、实例流、姿态、地形参数和材质 GUID 行表。它们只需活到同步的 `Build` 返回。使用同一后端实例时串行调用，失败检查空结果和诊断。替代后端也须保证数据不可变、所有顶点及活跃骨骼索引有效、变形满足对应工厂契约。
+2. 用同一顺序的 `FSurface` 数组创建绘制 Feature。宿主用 `AssemblePipeline` 组装所选特化，再初始化 RenderFramework。两次都须检查返回值。由宿主推进 Material 异步编译，确认 `IsReady()` 后提交第一张图。宿主在构建时声明 RHI、ShaderCompiler、RDG、Material 和所需依赖。只有需要实际发布 Gameplay 快照的宿主才需安装 RenderScene。
+3. 在项目的 `OnBeforeRecordInline` 或更早执行的 Feature 内把 `FView` 写入图的黑板。若使用项目的 `UserFrameData`，由项目解释其类型。采用相对于快照原点的列主序视投影矩阵和 [0,1] 裁剪深度。颜色视图使用反向 Z。提供与每个地形 GUID 对应的高度纹理。视图内的借用覆盖本图声明阶段。
+4. 用 [FRenderViews](../../RenderFramework/Public/RenderFramework/RenderResources.h) 传递本图主视图与各捕获视图的附件。主视图的专用中间数据在 `FOutput`，捕获数据在 `FCaptureOutputs`。捕获按 `FCaptures` 的下标对应，实际声明顺序可以不同。空场景 `BatchCount == 0`，没有间接缓冲区。声明期保持输入视图及其借用不变，给后续 Pass 复制需要的句柄和参数。黑板中的句柄不会自动保留 Pass，也不能作为下一张图的历史。
+5. 同一 Material 服务上，此 Feature 独占 Quantized、Skin、QuantizedSpline、Landscape 四个表面工厂、对应深度变体、QuantizedGPUScene 工厂及绘制模板的注册。资源所有者保证外部纹理、实际描述、ShaderRead 初始状态与 Bindless 登记一致。外部资源、Feature 以及生产者的对象和删除器必须存活到最后一次使用结束。宿主检查卸载结果，排空并解除挂载后再回收所借纹理与槽位。设备故障按 RenderFramework 的设备销毁协议处理。
+
+最小转换和视图交接片段如下。完整宿主、构建清单和下游计数读回见 [GPUDrivenTests.cpp](../../../../Tests/Integration/GPUDrivenTests.cpp) 和 [测试构建](../../../../Tests/Integration/CMakeLists.txt)。
+
+```cpp
+using namespace Maho::GPUDriven;
+auto Backend = CreateBackend();
+std::string Error;
+auto Scene = Backend->Build({Snapshot, Meshes, Instances, Poses, Heights, MaterialIds}, Error);
+if (!Scene) return false;
+FView View{Scene, ViewProjection};
+View.Heights = HeightImages;
+Context.Blackboard->Emplace<FView>(View);
+```
+
+## 量化池
+
+`FScene` 保存 CPU 原始顶点，`VertexDomains` 必须与 `Vertices` 等长，逐项索引 `QuantizationBounds`。同一普通网格各 LOD 共用一个模型空间域。独立后端须保证几何经过量化仍可绘制，提供覆盖解码和形变后几何的保守包围盒。网格以同一文件为单位共享 NanoMesh 解码域。新烘焙的 NMC3 在文件内统一量化精度。旧文件可以读取，如页间已产生坐标差异则须重新烘焙。跨文件或与普通几何拼接时仍需资产生产方保证接缝一致。
+
+[Material 顶点工厂](../../../../Docs/ShaderParameters.md#量化顶点与深度) 统一管理读取和格式。刚体与样条每顶点基础数据 16 字节，其中位置 8 字节。只要本次候选中的刚体或样条使用法线贴图，整个池追加每顶点 16 字节的切线流。可见性、软件光栅和材质解析复用同一存储缓冲。蒙皮顶点和地形高度图沿用各自格式。
+
+- 普通几何按 4096 顶点分块。域表与布局稳定时只重新编码发生变化的块，分别对各流按 4 KiB 比较并上传差异。更换快照仍会比较 CPU 输入，复用同一个不可变快照可以直接命中驻留包。
+- 文件页安装时只编码一次，CPU 页面保留可选切线供不同材质使用。按飞行槽匹配强引用和地址，驱逐无需清空旧范围。布局变化即使字节容量相同也会重写各平面。
+- `EncodedVertices` 统计普通几何的 CPU 重编码数。`QuantizedPoolBytes` 为本槽量化缓冲容量，包含表头、域及选用的切线，不含索引和蒙皮。`VertexDecodeUploadBytes` 单列解码元数据。`VertexUploadBytes` 包含顶点和可选切线，后者另见 `TangentUploadBytes`。以上上传量都计入 `ResidentUploadBytes`。
+
+## 几何驻留与提交确认
+
+主视图和捕获共享量化顶点、蒙皮顶点、索引、空间层次和 NanoMesh 记录。它们与独立的阴影顶点、索引、簇和材质表均放在 `GpuOnly` 缓冲中。频繁变化的对象、候选、批次窗口和材质行映射表仍在对应槽位就绪后由主机更新。发生几何变化时，生产方将变化区间打包到一份主机缓冲，RDG 声明复制 Pass，按目标地址合并相邻区间。共享同一次上传的各个槽位分别保活源缓冲，直到对应槽位再次就绪或所有者完成排空。
+
+```cpp
+auto Execution = Renderer.RenderFrame(Tasks, Params);
+if (!Execution) return false;
+GeometryFeature.Observe(Execution);
+```
+
+在同一驱动线程上，每次返回执行凭证后、下一次声明前立即调用 `GeometryFeature.Observe` 确认主几何上传。使用 Traits 的 `Prepare` 时，由宿主直接通知用过的投影几何和各视图页缓存。若宿主自行保留 `Shadow::FLiveVSM`，则可调用该对象的 `Observe` 同时通知这两者。同图共享投影几何只导入及通知一次。两条路径均不等待 GPU。保持提供方、RDG 和设备有效直到完成确认、排空及资源释放。
+
+提交仍在进行、执行失败或缺少确认时，下一次使用会重试未确认的复制。只有提交获接纳后才能复用设备数据。宿主照常检查异步提交和设备错误。`DeviceResidentBytes` 统计主场景设备本地缓冲的容量，排除暂存、主机表和独立阴影提供方。`DeviceCopyBytes`、`DeviceCopyRanges` 统计本图声明的设备复制字节和区间数，含重试，不与逻辑更新量 `ResidentUploadBytes` 相加。
+
+## 由项目组装绘制链路
+
+项目在[阴影管线](../ShadowRenderFeature/README.md)中列出支持的采样策略，将同一个管线类型 `FShadows` 交给阴影生产者和延迟光照。无阴影选择 `Shadow::TShadowPipeline<>`。只选 CSM 时不需要虚拟阴影头文件和库。只选 VSM 时无需级联采样或深度生成目标。消费者的硬件条件只合并所选采样器需求。实时生成由对应生产者另行声明。
+
+[四种管线组合](../README.md)列出了具体的类型和装配实例。下表的顺序约束图声明。RDG 根据实际读写确定 GPU 依赖和资源寿命。
+
+| 顺序 | Feature | 输入与交付 |
+| --- | --- | --- |
+| 0 | [Geometry](Public/GPUDriven/GeometryRenderFeature.h) | 管理材质、槽位和常驻几何，每图共享导入和上传结果，交付只读筛选输入和绘制接口 |
+| 1 | [Visibility](../VisibilityRenderFeature/Public/VisibilityRenderFeature/VisibilityRenderFeature.h) | GPU 筛选、BVH 粗剔除、NanoMesh 误差与驻留选择、生成间接命令 |
+| 2 | [MaterialResolve](../MaterialResolveRenderFeature/Public/MaterialResolveRenderFeature/MaterialResolveRenderFeature.h) | 光栅和材质解析。颜色视图交付反向 Z 深度和 GBuffer 或直绘 HDR。纯深度视图可用普通或反向 Z |
+| 3、4 | [HZB](../HZBRenderFeature/Public/HZBRenderFeature/HZBRenderFeature.h) 与 `FRetestTraits` | 生成本图深度金字塔、复测历史遮挡。启用反馈须装配两步 |
+| 100 | [Shadow](../ShadowRenderFeature/README.md) | 按视图发布阴影采样结果 |
+| 160 | [GI](../GIRenderFeature/Public/GIRenderFeature/GIRenderFeature.h) | 天空 SH 和所选的 SurfaceCache 卡片、天空立方体 |
+| 180 | [LightCulling](../LightCullingRenderFeature/Public/LightCullingRenderFeature/LightCullingRenderFeature.h) | 交付光源表和分簇列表或 MegaLights 采样结果。连续使用同一快照的视图共用光源索引 |
+| 200 | [Lighting](../LightingRenderFeature/Public/LightingRenderFeature/LightingRenderFeature.h) | 从延迟附件和所选参数生成 RGBA16F `SceneColor`。已直绘的视图保留其结果 |
+| 400 | [Translucency](../TranslucencyRenderFeature/Public/TranslucencyRenderFeature/TranslucencyRenderFeature.h) | 只读深度，按所选材质模板做排序 Alpha 或加权 OIT |
+| 500 | [Sprite](../SpriteRenderFeature/README.md) | 可选的场景精灵叠加 |
+| 800、900、1000 | [后处理](../PostProcessRenderFeature/README.md)、[屏幕 UI](../../../../Docs/UI.md)、[输出](../OutputRenderFeature/README.md) | 在主视图完成颜色变换、显示线性合成和最终编码 |
+
+纯深度视图跳过颜色步骤。捕获若需保留，项目应在本图声明读者或写入独立的外部资源。`TGeometryTraits<void>` 不注册透明排列，选择 Alpha 或 OIT 时须装配相符的消费者。图声明结束前将录制所需的数据冻结到 RDG，关闭后才释放所借外部对象。
+
+## 绘制与边界
+
+| 代理 | 顶点工厂与数据 |
+| --- | --- |
+| StaticMesh、InstancedStaticMesh、Foliage、DynamicMesh、HLOD | Quantized 共享量化顶点、索引和对象表。动态几何匹配版本。每个实例独立剔除，材质优先级从实例、组件到网格默认值 |
+| SkeletalMesh | Skin 使用当前和上一姿态的骨骼矩阵，包含逆绑定变换。未指定姿态时使用绑定姿态 |
+| SplineMesh | QuantizedSpline 使用轴向区间、Hermite 曲线、参考轴和滚转。转换时检查实际采样顶点的变形是否退化 |
+| Landscape | Landscape 以网格索引和高度图驱动顶点。相同规格的网格共用索引，LOD 步长依次为 1、2、4 等，保留末行末列 |
+
+- `GPUDriven.ResetCounts` 清计数，`GPUDriven.Cull` 按掩码、包围盒视锥和投影大小选择可见 Section 与 LOD。每个候选最多输出一项，分批原子追加到互不重叠的区间。上游应提供覆盖变形后的保守包围盒。HLOD 依照已发布代理绘制，源对象与合并对象的互斥由发布方决定。
+- `GPUDriven.Opaque` 在同一组颜色和深度附件上切换工厂。刚性对象共享一个 `DrawIndexedIndirectCount`，按 `FirstInstance` 查可见行，再取对象变换和材质。硬件完成索引。骨骼、样条和地形按对象绑定各自的数据，每对象一组间接指令。GPU 计数直接供绘制使用。每批候选数须满足设备间接绘制上限。
+- [框架装配检查](../../RenderFramework/README.md) 要求几何路径已启用 Bindless 和多绘制间接，支持间接计数和非零 FirstInstance，并使用单采样 D32 反向深度。构造时从固定材质的四类贴图提取最高有效槽位和最大边长。稀疏槽位按最高索引加一计算所需容量。按视图选择的 HZB 和局部光计算依实际尺寸核对工作组上限，软件光栅另外要求 64 位缓冲原子。缺少能力时拒绝相应路径。单层地形拒绝权重图，地形跨块接缝与上帧样条参数没有相应输入。
+
+## 从快照到绘制
+
+每次记录以一张图为单位。项目通过 `FView` 选择所需资源与阶段。后端不自行接管呈现、线程调度或项目帧循环。项目可以给同一张图增加 `FCaptures`，共享场景和设备资源，分别声明相机、可见层、遮挡历史、光照。下游从 `FCaptureOutputs` 取出同序结果。`LodScale` 为正数，默认 1，较大时选择较细的层级。没有消费者的临时结果允许 RDG 裁剪。
+
+| 阶段 | 生产者、输入和输出 |
+| --- | --- |
+| CPU 空间层次 | [BuildHierarchy](Public/GPUDriven/Hierarchy.h) 用借用中的 SpatialAccel 构建并导出扁平 BVH。传入旧快照可以按候选索引重拟合。新旧快照可以同时在途，候选数量变化重新建树。大量空间重排后可以主动传空重建，以恢复树的剔除效率 |
+| GPU 初筛 | 各工作项遍历自己的子树，按跳转位置略过整支。虚拟几何再做实例筛选、间接分层遍历、簇选择与按页统计。对同一发布的所有视图都须提供匹配的虚拟切面 |
+| 深度图集 | 在 `FView::DepthOnly` 指定单采样 D32 图内目标和可选的矩形区域。深度捕获按列表顺序先于主视图，颜色捕获在主视图之后。每张图集仅首个视口可执行整图清除，后续区域使用载入。同一图集统一使用常规或反向 Z。不透明物体仅执行顶点阶段，遮罩物体另取 UV 和 alpha 裁剪，透明物体不投射深度。纯深度视图不接入 HZB、可见性解析和光照。其遮罩来自材质 alpha，不执行可见性路径的风摆和独立 R8 蒙版 |
+| 遮挡与补画 | 每个相机按 `FOcclusion::Describe` 创建独立的两张金字塔。首图、尺寸改变和相机切换时不传历史图。前一图遮挡的物体会用本图首轮深度再测一次，解除遮挡时在同一图加载原附件并补画。提交被接纳后才交换历史和目标。对具有有效包围球的 NanoMesh 簇，在支持的投影下对屏幕矩形做保守收紧。近裁剪面相交、非对称透视、风摆或缺少包围球时保留包围盒 |
+| 可见性 | [FVisibility](Public/GPUDriven/Visibility.h) 选择按三角形 ID 解析、每 8×8 像素的材质分类，或精确的计数、预留、散射和校验。小三角形可启用计算光栅，以一次 64 位原子写入深度和 ID。硬件与软件批次共同生成间接参数，风摆和 R8 蒙版在两条路径使用相同的参数 |
+| 材质 | `FSurface` 的模型包括 DefaultLit、StylizedToon、SubsurfaceFoliage、Unlit、WaterOptical。支持 UV 缩放偏移、基色与法线、ORM、自发光和卡通阴影色。ORM 的 G、B 通道分别乘以材质的粗糙度和金属度。第三个附件存放共享指数自发光、模型、阴影色和环境遮蔽。Masked 在写深度前用材质透明度与基色贴图的 alpha 做裁剪。可编程风摆和单独的 R8 蒙版用于走可见性路径的不透明刚体 |
+| 光照 | [FLighting](Public/GPUDriven/Lighting.h) 接入快照和项目灯光。可选 16×9×24 分簇网格，或 MegaLights 候选采样与空间复用。延迟光照使用法线、金属度、粗糙度、模型、场景深度和间接光。延迟光照可选指数高度雾，以相对坐标的 Y 轴表示高度，密度 0 时关闭。轻量直绘与透明前向只使用方向光参数 |
+| 阴影 | 延迟光照按视图消费 `FShadows::FViews`。`FLighting::bRequireShadows` 要求本视图有有效的采样输入。无阴影视图不绑定深度图集或页表。`AmbientLift` 由光照控制。项目可交付本图纯深度视图生成的级联图集，见[图集测试](../../../../Tests/Integration/GPUDrivenDepthTests.h) |
+| 加权 OIT | RGBA16F 附件累积加权颜色与权重，R16F 附件累积光学深度，合成时恢复覆盖率。无需 CPU 排序。颜色近似，重叠半透明层不保证与精确排序逐像素一致。详见 [OIT 测试](../../../../Tests/Integration/GPUDrivenOITTests.h) |
+| 排序 Alpha | 光照完成后只读深度，使用独立的单颜色附件前向 Pass 做 alpha 混合。CPU 只对通过视图掩码的透明候选按包围盒中心投影深度从远到近排序，同深度按候选编号排序。GPU 继续判断 LOD、空间可见性、遮挡和实际绘制，剔除的间接指令写零。排序成本为 O(T log T)，T 为参与排序的透明候选数量。相交表面和同一段内的自遮挡仍可能出现混合误差。主计数与补画计数不含半透明。若排序列表非空，`TranslucentCount` 记录所有批次通过剔除的数量 |
+
+## 独立提供方
+
+- [NanoMesh](../../../Asset/NanoMesh/README.md) 提供 `Maho::NanoMeshTypes`、`Maho::NanoMesh` 和可替换构建器。离线按材质区段构建簇、层次、简化误差和压缩页。带必选校验的 NMC3 使用独立标识。旧 NSM3 数据需重新构建。
+- [StreamingCore](../../../Asset/StreamingCore/README.md) 的 CPU 目标包括页分配、反馈排序和实例表。可选的 `Maho::StreamingGPU` 提供 RDG 脏行散射和非阻塞读回环。GPUDriven 不会替调用方等待 GPU 或从回调线程访问 ECS。
+- 相同的 `FScene`、[FSurface](Public/GPUDriven/Surface.h) 材质表和投影掩码在 [FShadowScene](Public/GPUDriven/ShadowScene.h) 中交接。按 [投影包示例](../ShadowRenderFeature/README.md#同一份场景输入) 从同一份 Gameplay 快照准备 CSM 和 VSM。由渲染管线按视图传入相机和光照，几何只随投影内容重建。
+- 宿主选择 [ShadowRenderFeature](../ShadowRenderFeature/README.md) 的 Traits。实时 VSM 在 `Shadow::FLiveVSM` 里指定 `ILiveShadowMap`、`IVirtualCasters` 和相机、光线方向。使用一致的相对原点、视投影和光照。默认实现分别由 `Maho::VirtualShadowMap` 的 `CreateLive` 和 `Maho::GPUDrivenShadowCasters` 的 [CreateVirtualCasters](Public/GPUDriven/ShadowCasters.h) 提供。`Shadow::FVSMFeedback` 可供图内诊断。延迟光照使用公共采样接口。
+- 投影层掩码独立于相机层，屏幕外的遮挡物也能投影。对同一份原始 `FScene`，将 `std::span<const FNanoSection>` 分别交给 `BuildNanoMeshTree` 和 `CreateVirtualCasters(Device.ResourceAccess(), {*Scene, Surfaces, Mask}, Error, Sections)`。传入投影端的区段只包含选中的非半透明刚体。同一区段在完整 NanoMesh 层次和手工 LOD 中二选一。相机的 `NormalizedError`、`OneSided` 和当前页驻留切面不限制光源选择。
+- 默认投影实现按实例展开完整的静态几何，常驻全部投影层级。NanoMesh 误差按实例线性变换的保守尺度换到世界空间。手工 LOD 用同一物体的包围盒对角线和 1024 像素参考视图折算屏幕阈值，各层按从细到粗的连续区间提供。遮罩使用半精度 UV、UV 变换、基色贴图 alpha、颜色透明度与阈值。半透明表面不投影。骨骼、样条、地形使用当前姿态、曲线或 CPU 高度图。风摆与只提供流送冷页的场景仍需独立的投影提供方。
+- `Shadow::FLiveVSM::Resolution` 和 `Filter` 分别选择 [VSM](../../VirtualShadowMap/README.md) 的分辨率策略和光源采样。默认按实际视图的深度、投影与屏幕尺寸选择 Clipmap，方向光采用 4 × 4 SMRT。硬阴影设置 `Filter.Rays = 0`。页表、滤波和跨级查找均归 VSM。
+- 每个实时虚拟页视图有独立的缓存提供方。投影数据、遮罩图像及 bindless 槽保活到最后一次使用退休，正常退出先排空再释放。设备故障时分别调用投影数据和页提供方的 `OnDeviceFault`。更新版本及局部失效的规则见 [VirtualShadowMap](../../VirtualShadowMap/README.md)。参见[当前图接入测试](../../../../Tests/Integration/GPUDrivenLiveShadowTests.h)。
+- [VirtualShadowMap](../../VirtualShadowMap/README.md) 的纯数据目标为 `Maho::VirtualShadowMapTypes`，提供方接口为 `Maho::VirtualShadowMapInterface`，默认提供方为 `Maho::VirtualShadowMap`。上游 Feature 通过 `IVirtualShadowMap::Record` 提交接收点、光源、遮挡数据和世界空间投射三角形或图内缓冲。输出的 `Shadows` 填入同图的 `Shadow::FVSMRequest::Prebuilt`。方向光、点光六面和聚光使用独立页表区间，128×128 物理页按驻留和失效状态更新。同一实例一次只允许一张尚未执行的图。执行后用 `Observe` 关联图，只有接纳的结果可以复用。独立图集使用不同实例，局部失效覆盖变化前后包围盒。可选 `MarkDepth` 在后续 Pass 根据真实深度计算接收掩码与页需求。参见 [VSM 接入测试](../../../../Tests/Integration/GPUDrivenVirtualShadowTests.h)。
+- [SurfaceCache](../../SurfaceCache/Public/SurfaceCache/SurfaceCache.h) 在 CPU 构建网格卡片和天空 SH、立方体各级 mip。项目选用默认 `Maho::SurfaceCache` 或自行装配 `ISurfaceCache`。首次 `Upload` 后，使用同一组持久纹理进行按预算的 `Relight` 或 `ReadOnly`。通过 `FSurfaceCache::Provider` 交付同图卡片、深度、辐射图集和天空。也可单独选择 [屏幕探针和混合反射](../../SurfaceCache/Public/SurfaceCache/ScreenSpace.h)。历史和当前目标不能共用同一资源。只读视图可以共享图集。需要不同光照结果时分别持有驻留集，或先消费前一版结果再更新。覆盖球能排除较远对象，卡片查询仍会遍历对象表。VoxelSDF 单列，当前路径不依赖它。参见 [图集与屏幕空间测试](../../../../Tests/Integration/GPUDrivenSurfaceCacheTests.h)。
+
+## 主视图的层次选择
+
+同一实例的 NanoMesh 替换组共用投影包围盒，在每个视图中只计算一次投影尺寸。发布时向上汇总子树的最小可见尺寸。GPU 遍历可以提前跳过整棵过细的子树，簇级再按 `(MinSize, MaxSize]` 选择，保留缺页反馈和整组就绪检查。组的粗细两侧必须属于同一实例并共享切换阈值。投影数据从逐簇移到实例后，GPU 簇记录从 96 字节减至 80 字节。普通替换树仍按各节点自己的阈值细分。
+
+## 流送与资源寿命
+
+1. 资产已完整驻留时，可以用 `BuildVirtualTree` 或 `BuildNanoMeshTree` 配合 `PrepareVirtualGeometry` 发布。需要冷页流送时使用 [FVirtualStreaming](Public/GPUDriven/VirtualStreaming.h)。每批给出新的 VFS 借用，向任务系统提交按范围读取和解码。驱动线程轮询 `Poll`。短读、损坏、取消、过期反馈与错误预算保留上一版发布。
+2. 根页常驻。增量计划按需求、父页闭包、驻留页数、单批安装数和可用几何字节数选择页面，先卸后装。预算不足以容纳根页时只保留根页。`GeometryBytes` 统计驻留页，`ConvertedBytes` 统计当批新转换的页，`PoolBytes` 包括池内空闲窗口。三者与预算统一按每个顶点 16 字节（位置及域号 8、法线 4、UV 4）、每个索引 4 字节计费。法线贴图所需的可选切线每顶点另计 16 字节。公共解码表、普通场景、CPU 元数据、临时内存与其他在途版本均不计入页预算。
+3. 使用 `FVirtualGeometry::Scene` 作为视图场景。每份在途反馈使用独立目标，目标必须实际具有描述的容量与用法。回收环等待的是对应执行结果和同一设备的完成点。不要覆盖在途页或把一个视图的目的缓冲分配给另一视图。
+4. 流送时每个飞行槽独占几何缓冲，固定前缀保存普通场景。几何按页分配窗口，比较该槽实际保留的地址和不可变页身份。移入或移动时写入对应区间。卸出仅撤掉引用。空洞继续复用，超预算时压紧。容量变化可能导致单个缓冲重建。候选和簇元数据仍需更新，等尺寸时按 4 KiB 区块合并连续变更。
+   普通网格按网格版本共享所有 LOD 的模型空间位置量化域。NanoMesh 按文件共享所有簇和页的域，由元数据一次确定，换页不改域号。每个池最多容纳 65,536 个域，超限时拒绝发布。刚体的源包围盒应覆盖全部 LOD，后端按需补齐位置还原误差。样条等变形代理由调用方提供覆盖还原误差和完整变形范围的包围盒。
+5. `FVirtualStreamStats` 分别记录读取、转换、有效几何和含空洞的池容量。`FOutput::Uploads` 是主视图本次入槽的写入计划，统计顶点、索引、变化窗口、全部场景字节和新建常驻缓冲数。只在图被接纳后计入提交量，口径不含 RDG 临时数据和独立提供方。录制阶段尚未改写旧资源。写入部分失败时撤销本槽缓存，重试重新准备。项目保活外部资源、Bindless 登记、服务借用和提供方，直到最后一次使用结束。
+
+## 验证
+
+[CPU 契约](../../../../Tests/Integration/GPUDrivenBackendTests.cpp)、[整图宿主](../../../../Tests/Integration/GPUDrivenTests.cpp)、[着色参数](../../../../Tests/Integration/ShaderParametersTests.cpp) 和 [页管理](../../../../Tests/Integration/StreamingCoreTests.cpp) 分开验证。启用 PC 样例和外部提供方测试后，从仓库根目录执行两套 Windows 预设。
+
+```powershell
+foreach ($preset in 'windows-development', 'windows-shipping') {
+    cmake --preset $preset -DBUILD_TESTING=ON -DMAHO_BUILD_SAMPLES=ON -DMAHO_TEST_EXTERNAL_PROVIDERS=ON
+    cmake --build --preset $preset
+    ctest --preset $preset --output-on-failure
+    ctest --preset $preset -V -R '^Graphics[.]GPUDriven' --repeat until-fail:5
+}
+```
+
+重复测试中会主动拒绝提交并触发一次录制异常以检查阴影页缓存恢复。开发配置下可见预期的 RDG 失败诊断。验证层错误和警告均须为零。配置、计时口径和已验范围见 [Graphics 验收记录](../../../../Docs/GraphicsAcceptance.md)。

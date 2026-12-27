@@ -33,6 +33,7 @@ struct TPrebuiltShadowBackend
 template<class TTraits>
 struct TShadowRequests
 {
+    static constexpr bool bDeclarationOnly = true;
     using FRequest = typename TTraits::FRequest;
     const FRequest* Main = nullptr;
     std::span<const FRequest* const> Captures{};
@@ -179,7 +180,22 @@ class TShadowRenderFeature final : public TRenderFeatureBase<TTraits>
     using FRequests = TShadowRequests<TTraits>;
     std::optional<FBackend> Backend;
 public:
+    using FShadowPipeline = TPipeline;
     using FSamplingPolicy = typename TTraits::FSamplingPolicy;
+    template<class... Peers>
+    static consteval bool CanComposeWith()
+    {
+        constexpr auto Match = []<class Peer>()
+        {
+            if constexpr (requires { typename Peer::FShadowPipeline; })
+                return std::is_same_v<TPipeline, typename Peer::FShadowPipeline>;
+            else if constexpr (requires { typename Peer::FFeatureTraits::FShadowPipeline; })
+                return std::is_same_v<TPipeline, typename Peer::FFeatureTraits::FShadowPipeline>;
+            else return true;
+        };
+        return (Match.template operator()<Peers>() && ...);
+    }
+
     bool OnAttach(const FRenderContext& Context) override
     {
         if (Backend) return false;

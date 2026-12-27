@@ -285,6 +285,31 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     endfunction()
     maho_add_pc_graphics_test(Canvas Canvas2D)
     maho_add_pc_graphics_test(Forward Forward3D)
+    target_link_libraries(MahoPCCanvasTests PRIVATE Maho::SpriteRenderFeature)
+
+    function(maho_test_render_pipeline name)
+        set(target "Maho${name}PipelineTests")
+        add_executable(${target} "${name}PipelineTests.cpp" "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+        maho_configure_target(${target})
+        if(MAHO_PLATFORM STREQUAL "MacOS")
+            target_sources(${target} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+        endif()
+        target_link_libraries(${target} PRIVATE Maho::Runtime Maho::RenderFramework
+            Maho::PostProcessRenderFeature Maho::UIRenderFeature Maho::OutputRenderFeature)
+        add_test(NAME Graphics.${name}Pipeline COMMAND ${target} WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>")
+        set_tests_properties(Graphics.${name}Pipeline PROPERTIES TIMEOUT 120 RESOURCE_LOCK GraphicsPC
+            ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+    endfunction()
+    maho_test_render_pipeline(Sprite)
+    target_link_libraries(MahoSpritePipelineTests PRIVATE Maho::SpriteRenderFeature Maho::Math Maho::SpriteCSM Maho::CascadedShadowBackend)
+    maho_link_plugins(MahoSpritePipelineTests Log Paths Config VFS Reflect Archive RHI ShaderCompiler RDG Material)
+    maho_test_render_pipeline(Forward)
+    target_link_libraries(MahoForwardPipelineTests PRIVATE Maho::ForwardRenderFeature Maho::CascadedShadowBackend)
+    maho_link_plugins(MahoForwardPipelineTests Log Paths Config RHI ShaderCompiler RDG)
+    maho_test_render_pipeline(ForwardOverlay)
+    target_link_libraries(MahoForwardOverlayPipelineTests PRIVATE Maho::ForwardHZB Maho::CascadedShadowBackend
+        Maho::SpriteRenderFeature Maho::Math)
+    maho_link_plugins(MahoForwardOverlayPipelineTests Log Paths Config VFS Reflect Archive RHI ShaderCompiler RDG Material)
 
     add_executable(MahoShadowFeatureTests ShadowFeatureTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
     maho_configure_target(MahoShadowFeatureTests)
@@ -304,7 +329,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
         add_executable(${target} LightingPolicyTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
         maho_configure_target(${target})
         target_compile_definitions(${target} PRIVATE MAHO_TEST_SHADOW_MODE=${mode})
-        target_link_libraries(${target} PRIVATE Maho::Runtime Maho::GPUDrivenRenderFeature ${ARGN})
+        target_link_libraries(${target} PRIVATE Maho::Runtime Maho::LightingRenderFeature ${ARGN})
         if(MAHO_PLATFORM STREQUAL "MacOS")
             target_sources(${target} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
         endif()
@@ -325,9 +350,9 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     # White-box admission test for mixed old/new allocation ownership.
     target_sources(MahoGPUDrivenTests PRIVATE GPUDrivenAdmissionTests.cpp ShadowVertexTests.cpp)
     set_source_files_properties(GPUDrivenAdmissionTests.cpp ShadowVertexTests.cpp PROPERTIES
-        INCLUDE_DIRECTORIES "${MAHO_ROOT}/Plugins/Graphics/Features/GPUDrivenRenderFeature/Private")
-    target_link_libraries(MahoGPUDrivenTests PRIVATE Maho::Runtime Maho::PostProcessRenderFeature Maho::OutputRenderFeature Maho::GPUDrivenBackend
-        Maho::GPUDrivenRenderFeature Maho::RenderScene Maho::RenderSceneGraphics Maho::SpatialAccel Maho::NanoMesh Maho::StreamingGPU Maho::VFS
+        INCLUDE_DIRECTORIES "${MAHO_ROOT}/Plugins/Graphics/Features/GeometryRenderFeature/Private")
+    target_link_libraries(MahoGPUDrivenTests PRIVATE Maho::Runtime Maho::SpriteRenderFeature Maho::PostProcessRenderFeature Maho::OutputRenderFeature Maho::GPUDrivenBackend
+        Maho::GeometryRenderFeature Maho::HZBRenderFeature Maho::LightingRenderFeature Maho::UIRenderFeature Maho::RenderScene Maho::RenderSceneGraphics Maho::SpatialAccel Maho::NanoMesh Maho::StreamingGPU Maho::VFS
         Maho::SurfaceCache Maho::VirtualShadowMap Maho::GPUDrivenShadowCasters Maho::GPUDrivenCascadeCasters
         Maho::CascadedShadowBackend Maho::VirtualShadowBackend)
     if(MAHO_PLATFORM STREQUAL "MacOS")
