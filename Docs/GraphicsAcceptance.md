@@ -1,5 +1,29 @@
 # Graphics 冻结与验收
 
+## 2026-12-29 对象历史、图提交和管线依赖
+
+**P0、P1 专项结束，Graphics 整体重新冻结。** 从 `9252be2` 到 `1ecf8f0` 的变更随[引擎架构基线](ArchitectureBaseline.md)收录。截至 `b4c78aa`，Graphics 目录、实景样例和回放入口与 `1ecf8f0` 相同。按[冻结清单算法](GameplayAcceptance.md#冻结清单)复核 `Plugins/Graphics/` 的 269 个 Git 文件，SHA-256 为 `d5c8f8744d92a7e154f5d4162e320177252c6595c69db1e82e03ec22d529c033`。下文保留各历史版本的清单。
+
+| 专项 | 冻结行为 | 本轮复验用例举例 |
+|---|---|---|
+| P0 对象身份与连续性 | 重排保留身份，换代和视图历史不匹配拒绝旧值。 | `Graphics.GPUDrivenBackend`、`Graphics.GPUDriven`、`Graphics.TemporalPipeline` |
+| P0 跨图确认 | 依据实际提交结果发布历史，录制失败不推进前态。部分提交后若写入状态不明，停止依赖未知结果的工作。 | `Integration.RHIFailure.GraphPartial`、`Integration.RHIFailure.GraphUpload`、`Graphics.SceneReplay.Temporal` |
+| P1 管线组合与依赖 | 由生产者推导配套实现，校验非法组合，分簇灯光可独立运行。 | `Integration.RenderFrameworkPruned`、`Graphics.Lighting.Clustered`、`Graphics.ForwardOverlayPipeline` |
+| P1 增量与同步 | 逐槽核对实际内容，增量对照全量，跨队列等待从首次消费开始。 | `Graphics.GPUDriven`、`Integration.RDGQueueStress`、`Integration.RDGGraphStress` |
+
+### 收尾复验
+
+Windows x64 的 Development 动态链接与 Shipping 静态链接各通过 174/174 项，均无跳过。两套配置分别运行浮空岛窗口预览，各完成 72 次呈现，覆盖移动、旋转、复位、近景、全景及横竖尺寸切换。
+
+按[复现步骤](RenderHistory.md#复现)运行 Shipping 离屏回放。浮空岛 1800×1200、13 个机位、1,009 个分段、126 份材质。单队列、延后拒图、异步计算三组各接纳 197 张图，通过 33/33 项检查。每组的 17 张 PPM 与专项结束时同配置的留档逐字节一致，共 51 张。三组间同名图也一致。恢复图均命中 353 个 VSM 页、重画 1 页。每组 96 张稳态图的临时资源创建与销毁均为零，回放报告中阻塞上传、验证错误和警告均为零。
+
+| 单次回放稳态 P50 / P95，单位 ms | 单队列 | 延后拒图 | 异步计算 |
+|---|---:|---:|---:|
+| 驱动线程 RenderFrame | 0.495 / 0.621 | 0.555 / 0.740 | 0.523 / 0.719 |
+| 到 CPU 提交确认 | 9.230 / 10.376 | 9.236 / 10.548 | 9.520 / 10.303 |
+
+计时终点为提交确认，GPU 可能仍在执行。每种配置仅回放一次，未锁定频率，不能据此判断跨版本速度变化。历史的增量成本、显存代价、队列等待与实景对照见[专项报告](RenderHistory.md)。本轮没有重测其他平台。
+
 ## 2026-12-28 逐 Feature 失效判断与预算
 
 **Graphics 整体重新冻结。** 自 `af3f493` 开始的专项已结束。RenderFramework 按图分配份额，各后端根据实际输入判定失效并核算成本。冻结范围含多视图共享额度、时域与深度历史、阴影页、GI 卡片、灯光筛选、几何驻留和绘制预算。对应的 [Gameplay 增量快照](GameplayAcceptance.md)同步恢复冻结。
