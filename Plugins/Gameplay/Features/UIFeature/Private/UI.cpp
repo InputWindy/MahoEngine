@@ -16,7 +16,25 @@ namespace Maho
 {
 namespace
 {
-constexpr std::size_t KMaxQueuedEventsPerView = 4096u;
+// Accepted actions never leave before a drain. Their count is a bounded position
+// for each continuous sample, so discarding the oldest sample never scans actions.
+struct FViewEvents
+{
+    struct FSample
+    {
+        std::size_t PriorActions;
+        FUIEvent Event;
+    };
+    std::vector<FUIEvent> Actions;
+    std::deque<FSample> Samples;
+    FUIEventLoss Loss;
+};
+
+bool ValidEvent(const FUIEvent& Event) noexcept
+{
+    return Event.Type > EUIEventType::None && Event.Type <= EUIEventType::WindowClosed;
+}
+
 struct FBindingEntry
 {
     FUIPropertyBinding Binding;
@@ -113,6 +131,7 @@ struct FLayerEntry
 
 struct FUIViews::FViewEntry
 {
+    std::unique_ptr<FViewEvents>   Events;
     FUIViewDesc                    Desc;
     std::vector<FUINode>           Children;
     FUIInvalidationCache           LayoutCache;
@@ -139,7 +158,6 @@ struct FUIViews::FState
     mutable std::shared_mutex Mutex;
     std::unordered_map<std::string, FViewEntry> Views;
     std::vector<std::string> ViewOrder;
-    std::unordered_map<std::string, std::deque<FUIEvent>> Queues;
     std::vector<FUIFontFaceDesc> FontFaces;
     std::vector<FUIBackendView> Visible;
     std::vector<FUIEvent> Events;
@@ -184,7 +202,6 @@ bool FUIContext::Shutdown() noexcept
     State->ViewOrder.clear();
     State->Views.clear();
     State->Events.clear();
-    State->Queues.clear();
     State->FontFaces.clear();
     State->Capture = {};
     return true;
@@ -232,13 +249,18 @@ bool FUIContext::Update(float Delta, const FUIUpdateOptions& Options, std::span<
         ~FClear() { S.Visible.clear(); S.Events.clear(); S.Updating = false; }
     } Clear{S};
     S.Updating = true;
+    const auto Supplied = [&](const FViewEntry& Entry)
+    {
+        return Entry.PendingActive && Entry.Desc.bVisible
+            && IsScopeCompatible(Entry.Desc.RenderScope, Options.RenderScope);
+    };
     S.Visible.reserve(S.ViewOrder.size());
     for (const auto& Key : S.ViewOrder)
     {
         auto& Entry = S.Views.at(Key);
         const auto& Desc = Entry.Desc;
         Entry.PendingActive = !Desc.ActivationKey || std::binary_search(VisibleKeys.begin(), VisibleKeys.end(), Desc.ActivationKey);
-        if (!Entry.PendingActive || !Desc.bVisible || !IsScopeCompatible(Desc.RenderScope, Options.RenderScope)) continue;
+        if (!Supplied(Entry)) continue;
         const FUILayoutDocument* Layout = nullptr;
         if (Entry.NeedsLayout)
         {
@@ -265,12 +287,18 @@ bool FUIContext::Update(float Delta, const FUIUpdateOptions& Options, std::span<
     FUIBackendFrame Frame{Delta, Options, S.Visible, *Next, Capture, S.Events,
         [] { return std::make_shared<FUIDrawAtlas>(); }};
     if (!S.Instance->Update(Frame)) return false;
+    for (const auto& Event : S.Events)
+    {
+        const auto It = S.Views.find(Event.ViewId);
+        if (!ValidEvent(Event) || It == S.Views.end() || !Supplied(It->second)) return false;
+    }
     for (auto& [Id, Entry] : S.Views)
     {
         Entry.Active = Entry.PendingActive;
         Entry.TreeDirty |= Frame.NodesChanged;
     }
-    for (auto& Event : S.Events) PushEventLocked(std::move(Event));
+    // Capacity refusals are reported per view at DrainEvents, independent of drawing.
+    for (auto& Event : S.Events) (void)PushEventLocked(std::move(Event));
     Next->Revision = S.Output ? S.Output->Revision + 1 : 1;
     S.Output = std::move(Next);
     S.Capture = Capture;
@@ -340,7 +368,6 @@ bool FUIViews::UnregisterView(std::string_view ViewId)
         return false;
     }
     std::erase(State->ViewOrder, Key);
-    State->Queues.erase(Key);
     return State->Views.erase(Key) != 0u;
 }
 
@@ -409,47 +436,56 @@ bool FUIViews::UpdateViewTree(std::string_view ViewId, std::vector<FUINode> Chil
     return true;
 }
 
-void FUIViews::PushEvent(FUIEvent Event)
+bool FUIViews::PushEvent(FUIEvent Event)
 {
-    if (IsStopping() || Event.ViewId.empty())
-    {
-        return;
-    }
-
+    if (IsStopping() || !ValidEvent(Event)) return false;
     const std::unique_lock Lock(State->Mutex);
-    if (IsStopping())
-    {
-        return;
-    }
-    PushEventLocked(std::move(Event));
+    return !IsStopping() && PushEventLocked(std::move(Event));
 }
 
-void FUIViews::PushEventLocked(FUIEvent&& Event)
+bool FUIViews::PushEventLocked(FUIEvent&& Event)
 {
-    std::deque<FUIEvent>& Queue = State->Queues[Event.ViewId];
-    if (Queue.size() >= KMaxQueuedEventsPerView)
+    const auto It = State->Views.find(Event.ViewId);
+    if (It == State->Views.end()) return false;
+    auto& Slot = It->second.Events;
+    if (!Slot) Slot = std::make_unique<FViewEvents>();
+    auto& Q = *Slot;
+    using E = EUIEventType;
+    const bool Sample = Event.Type == E::FloatChanged || Event.Type == E::Vec3Changed
+        || Event.Type == E::ColorChanged || Event.Type == E::ViewportResized;
+    if (Q.Actions.size() == MaxEventsPerView)
     {
-        Queue.pop_front();
+        if (Sample) ++Q.Loss.DroppedSamples;
+        else ++Q.Loss.RejectedActions;
+        return false;
     }
-    Queue.push_back(std::move(Event));
+    if (Sample) Q.Samples.push_back({Q.Actions.size(), std::move(Event)});
+    else Q.Actions.push_back(std::move(Event));
+    if (Q.Actions.size() + Q.Samples.size() > MaxEventsPerView)
+    {
+        Q.Samples.pop_front();
+        ++Q.Loss.DroppedSamples;
+    }
+    return true;
 }
 
-void FUIViews::DrainEvents(std::string_view ViewId, std::vector<FUIEvent>& OutEvents)
+FUIEventLoss FUIViews::DrainEvents(std::string_view ViewId, std::vector<FUIEvent>& OutEvents)
 {
     const std::unique_lock Lock(State->Mutex);
-    const auto             It = State->Queues.find(std::string(ViewId));
-    if (It == State->Queues.end())
+    const auto It = State->Views.find(std::string(ViewId));
+    if (It == State->Views.end() || !It->second.Events) return {};
+    auto& Q = *It->second.Events;
+    OutEvents.reserve(OutEvents.size() + Q.Actions.size() + Q.Samples.size());
+    std::size_t Next = 0;
+    for (auto& Sample : Q.Samples)
     {
-        return;
+        while (Next < Sample.PriorActions) OutEvents.push_back(std::move(Q.Actions[Next++]));
+        OutEvents.push_back(std::move(Sample.Event));
     }
-
-    OutEvents.reserve(OutEvents.size() + It->second.size());
-    for (FUIEvent& Event : It->second)
-    {
-        OutEvents.push_back(std::move(Event));
-    }
-
-    State->Queues.erase(It);
+    while (Next < Q.Actions.size()) OutEvents.push_back(std::move(Q.Actions[Next++]));
+    const auto Loss = Q.Loss;
+    It->second.Events.reset();
+    return Loss;
 }
 
 void FUIViews::SnapshotViewsForScope(std::string_view RenderScope,
@@ -713,8 +749,7 @@ bool FUIViews::NavigateFocus(std::string_view ViewId, EUINavDirectionType Direct
         Event.Type   = EUIEventType::Clicked;
         Event.ViewId = It->first;
         Event.NodeId = Focused;
-        PushEventLocked(std::move(Event));
-        return true;
+        return PushEventLocked(std::move(Event));
     }
 
     std::string MovedTo;

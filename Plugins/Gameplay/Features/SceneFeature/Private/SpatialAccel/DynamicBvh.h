@@ -199,12 +199,7 @@ public:
 
         FreeNode(NodeIdx);
 
-        FProxySlot& Slot = Slots[Handle.Index];
-        Slot.bAlive      = false;
-        Slot.NodeIndex   = KNullNode;
-        ++Slot.Generation;
-        if (Slot.Generation == 0) { Slot.Generation = 1; }
-        FreeSlots.push_back(Handle.Index);
+        RetireSlot(Handle.Index);
 
         --LiveCount;
         ++RemovalVersion;
@@ -215,14 +210,7 @@ public:
     {
         for (std::uint32_t I = 0; I < Slots.size(); ++I)
         {
-            if (Slots[I].bAlive)
-            {
-                Slots[I].bAlive    = false;
-                Slots[I].NodeIndex = KNullNode;
-                ++Slots[I].Generation;
-                if (Slots[I].Generation == 0) { Slots[I].Generation = 1; }
-                FreeSlots.push_back(I);
-            }
+            if (Slots[I].bAlive) { RetireSlot(I); }
         }
         Nodes.clear();
         FreeNodes.clear();
@@ -634,6 +622,15 @@ private:
 
         [[nodiscard]] bool IsLeaf() const noexcept { return Left == KNullNode; }
     };
+
+    void RetireSlot(std::uint32_t Index)
+    {
+        auto& Slot = Slots[Index];
+        Slot.bAlive = false;
+        Slot.NodeIndex = KNullNode;
+        // Generation zero permanently retires an exhausted slot in this index.
+        if (++Slot.Generation != 0) { FreeSlots.push_back(Index); }
+    }
 
     [[nodiscard]] std::uint32_t ResolveNode(FSpatialProxyHandle Handle) const noexcept
     {

@@ -40,10 +40,12 @@ enum class EAudioBus : std::uint8_t
 };
 
 /// @brief Generation-checked handle to a resident PCM audio clip.
+/// Clip and voice generations belong to the loaded service and survive device restarts.
+/// Exhaustion refuses creation without replacing a live clip or stealing a voice.
 struct FAudioClipHandle
 {
     std::uint32_t Index      = 0u;
-    std::uint32_t Generation = 0u;
+    std::uint64_t Generation = 0u;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept { return Generation != 0u; }
     [[nodiscard]] constexpr bool operator==(const FAudioClipHandle&) const noexcept = default;
@@ -54,7 +56,7 @@ struct FAudioClipHandle
 struct FAudioVoiceHandle
 {
     std::uint32_t Index      = 0u;
-    std::uint32_t Generation = 0u;
+    std::uint64_t Generation = 0u;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept { return Generation != 0u; }
     [[nodiscard]] constexpr bool operator==(const FAudioVoiceHandle&) const noexcept = default;
@@ -155,6 +157,8 @@ public:
     /// @brief Creates a resident audio clip directly from a decoded `.masset` `AudioClip` asset.
     [[nodiscard]] virtual FAudioClipHandle CreateClipFromAsset(const IAssetObject& Asset) = 0;
 
+    /// Destroying a live clip also stops every voice referencing it, including one-shots.
+    /// A stale clip must never affect another registration.
     virtual bool DestroyClip(FAudioClipHandle Clip) noexcept = 0;
     [[nodiscard]] virtual bool IsClipValid(FAudioClipHandle Clip) const noexcept = 0;
 

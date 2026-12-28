@@ -17,10 +17,13 @@
 namespace Maho
 {
 
+/// Index is unique among all live instances of one world, including direct users.
+/// Slot reuse must change Generation. Handles from other worlds and all retired
+/// handles are rejected for the lifetime of this loaded provider, even on exhaustion.
 struct FAnimInstanceHandle
 {
     std::uint32_t Index      = 0;
-    std::uint32_t Generation = 0;
+    std::uint64_t Generation = 0;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept { return Generation != 0; }
     [[nodiscard]] constexpr bool operator==(const FAnimInstanceHandle&) const noexcept = default;
@@ -36,7 +39,8 @@ struct FAnimWorldDesc
     std::string_view Name;
 };
 
-/// Runtime handles belong to one world and are not persistent IDs.
+/// Runtime handles belong to one world and are not persistent IDs. A loaded provider
+/// may refuse creation on ID exhaustion but must never reuse a retired clip ID.
 struct FAnimClipHandle
 {
     std::uint64_t Value = 0;
@@ -127,7 +131,9 @@ public:
     virtual bool SetPlayRate(FAnimInstanceHandle Instance, float Rate) noexcept = 0;
 
     /// Synchronous. Advances by a positive, finite DeltaTime. Pausing freezes the fade too.
-    virtual void Evaluate(const FSimulationClock& Clock) noexcept = 0;
+    /// Each advanced instance appears once, including the last step of a fade or one-shot.
+    /// The span has no ordering guarantee. Borrow until the next world mutation or destruction.
+    virtual std::span<const FAnimInstanceHandle> Evaluate(const FSimulationClock& Clock) noexcept = 0;
     [[nodiscard]] virtual bool GetPlayback(FAnimInstanceHandle Instance,
         FAnimPlaybackState& Out) const noexcept = 0;
     /// Both outputs use skeleton order. Each nonempty span must fit every bone.

@@ -11,6 +11,8 @@
 #include <type_traits>
 #include <variant>
 
+namespace Maho { template <ESpaceDimType> class TSceneFeature; }
+
 namespace Maho::Gameplay
 {
 // Type tags only. The same list selects the binding table and dispatches ECS
@@ -50,6 +52,12 @@ public:
     std::string_view GetName() const noexcept override { return "Render"; }
     const void* GetExclusiveKey() const noexcept override { return TypeToken<TRenderFeature>(); }
     std::int32_t GetOrder() const noexcept override { return 100; }
+    bool SupportsReplay() const noexcept override { return true; }
+    std::span<const FGameplayPrerequisite> GetPrerequisites() const noexcept override
+    {
+        static const FGameplayPrerequisite Inputs[] = {{TypeToken<TSceneFeature<Dim>>(), false}};
+        return Inputs;
+    }
     bool OnAttach(const FGameplayContext& Context) override;
     void OnTick(const FGameplayTickContext& Context) override;
     void OnDetach(const FGameplayContext& Context) noexcept override;

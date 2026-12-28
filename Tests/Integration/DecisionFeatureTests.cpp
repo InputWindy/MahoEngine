@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <vector>
 
 namespace
 {
@@ -127,6 +128,57 @@ bool Exercise()
     return true;
 }
 
+bool TestFactConsumption()
+{
+    FAIWorldDesc Limits{};
+    Limits.MaxAgents = 2;
+    Limits.ThinkBudgetMs = 0;
+    Limits.MaxDecisionsPerTick = 1;
+    TGameplayFramework<D3> Game;
+    auto* AI = Game.AddFeature<FAIFeature>(Limits);
+    CHECK(AI && Game.Initialize());
+    const FAIStateDesc Constant[]{{70, {}}};
+    CHECK(AI->RegisterProgram(Behavior, Constant));
+    auto& World = *AI->GetWorld();
+    const auto Program = World.CreateProgram(Constant);
+    const auto Direct = World.CreateAgent(Program);
+    CHECK(Direct.IsValid());
+    auto& R = Game.GetRegistry();
+    const auto E = R.CreateEntityInPartition(7, FAIAgentComponent{Behavior, 2});
+    FAIDecision D{};
+    FGameplayFrameParams Frame{};
+    Frame.DeltaTime = 0.125;
+    const auto Step = [&] { return Game.Tick(Frame) == EResult::Success; };
+    CHECK(E.IsValid() && !AI->GetDecision(E, D));
+    CHECK(Step() && AI->GetDecision(E, D) && D.Action == 70 && !D.HasConsumedFacts());
+    const auto First = D.Agent;
+    CHECK(First.IsValid() && First.Index != Direct.Index && D.FactsRevision == 1 && !D.ConsumedFactsRevision);
+    CHECK(Step() && AI->GetDecision(E, D) && D.HasConsumedFacts() && D.EvaluatedAt == 0.25);
+
+    // A direct user occupies this tick's one admission. The component output remains unchanged.
+    CHECK(World.SetFacts(Direct, 1));
+    R.GetComponent<FAIAgentComponent>(E)->Facts = 3;
+    CHECK(!AI->GetDecision(E, D) && D.Agent == First && D.FactsRevision == 1);
+    CHECK(Step() && AI->GetDecision(E, D) && !D.HasConsumedFacts());
+    CHECK(D.FactsRevision == 2 && D.ConsumedFactsRevision == 1 && D.Revision == 1);
+    const auto Baseline = R.GetWriteVersion();
+    CHECK(Step() && AI->GetDecision(E, D) && D.HasConsumedFacts());
+    CHECK(D.Agent == First && D.ConsumedFactsRevision == 2 && D.Action == 70 && D.Revision == 1);
+    CHECK(D.EvaluatedAt == 0.5 && R.Query().WithChangedSinceVersion<FAIAgentComponent>(Baseline).Count() == 0);
+
+    ++R.GetComponent<FAIAgentComponent>(E)->Request;
+    CHECK(!AI->GetDecision(E, D) && Step() && AI->GetDecision(E, D));
+    CHECK(D.Agent != First && D.HasConsumedFacts() && D.FactsRevision == 1 && D.Revision == 1);
+    const auto Second = D.Agent;
+    R.SetPartitionGroupActive(7, false);
+    CHECK(!AI->GetDecision(E, D) && Step() && !AI->GetDecision(E, D));
+    R.SetPartitionGroupActive(7, true);
+    CHECK(!AI->GetDecision(E, D) && Step() && AI->GetDecision(E, D) && D.Agent != Second);
+    CHECK(R.DestroyPartitionGroup(7) == 1 && !AI->GetDecision(E, D));
+    CHECK(Step() && World.DestroyAgent(Direct) && World.DestroyProgram(Program));
+    return true;
+}
+
 bool TestRig()
 {
     TGameplayFramework<D3> Game;
@@ -148,10 +200,31 @@ bool TestRig()
     CHECK(E.IsValid() && !Animation->CopyPose(E, {&Bone, 1}));
     CHECK(Game.Tick(Frame) == EResult::Success && Animation->CopyPose(E, {&Bone, 1}));
     CHECK(std::abs(Bone.Position.X - 1.0f) < 1e-6f && R.GetComponentConst<FAnimationComponent>(E)->BoneCount == 1);
+    auto* Input = R.GetComponent<FAnimationComponent>(E);
+    Input->BlendSeconds = 1;
+    CHECK(Animation->CopyPose(E, {&Bone, 1})); // Future clip switch only.
+    Bone.Position.X = -1;
+    Input->bLoop = false;
+    CHECK(!Animation->CopyPose(E, {&Bone, 1}));
+    Input->bLoop = true;
+    Input->Rate = 2;
+    CHECK(!Animation->CopyPose(E, {&Bone, 1}));
+    Input->Rate = 1;
+    Input->bPaused = true;
+    CHECK(!Animation->CopyPose(E, {&Bone, 1}));
+    Input->bPaused = false;
+    ++Input->Request;
+    CHECK(!Animation->CopyPose(E, {&Bone, 1}));
+    --Input->Request;
+    Input->StartSeconds = 0.5;
+    CHECK(!Animation->CopyPose(E, {&Bone, 1}) && Bone.Position.X == -1);
+    Frame.DeltaTime = 0;
+    CHECK(Game.Tick(Frame) == EResult::Success && Animation->CopyPose(E, {&Bone, 1}));
+    CHECK(Bone.Position.X == 2.0f);
     R.SetPartitionGroupActive(9, false);
     CHECK(!Animation->CopyPose(E, {&Bone, 1}) && Game.Tick(Frame) == EResult::Success);
     CHECK(Animation->GetWorld()->GetInstanceCount() == 0 && Animation->UnregisterClip(Rig));
-    CHECK(Bone.Position.X == 1.0f);
+    CHECK(Bone.Position.X == 2.0f);
     return true;
 }
 
@@ -242,6 +315,8 @@ bool TestRollbackAndIsolation(FTaskSystem& Tasks)
     R.GetComponent<FAIAgentComponent>(E)->Program = {};
     CHECK(Game.Tick({}) != EResult::Success);
     R.GetComponent<FAIAgentComponent>(E)->Program = Behavior;
+    FAIDecision Last{};
+    CHECK(!AI.GetDecision(E, Last));
     CHECK(Game.Tick({}) != EResult::Success);
     Game.Shutdown();
     CHECK(!AI.GetWorld() && WorldCounts(1) && Other.Tick({}) == EResult::Success);
@@ -265,11 +340,14 @@ bool Stress()
     CHECK(AI && Animation && Game.Initialize() && Register(*AI, *Animation));
     auto& R = Game.GetRegistry();
     R.SetPartitionGroupActive(2, false);
+    std::array<FEntity, Count> Actors{};
     for (std::uint32_t I = 0; I < Count; ++I)
     {
         for (const auto Group : {1u, 2u})
         {
-            CHECK(R.CreateEntityInPartition(Group, FAIAgentComponent{Behavior}, FAnimationComponent{Idle}).IsValid());
+            const auto Entity = R.CreateEntityInPartition(Group, FAIAgentComponent{Behavior}, FAnimationComponent{Idle});
+            CHECK(Entity.IsValid());
+            if (Group == 1) { Actors[I] = Entity; }
         }
     }
 
@@ -329,6 +407,25 @@ bool Stress()
     std::printf("DecisionFeatures %u actors, %zu full gameplay ticks us, active p50=%.2f p95=%.2f, "
         "idle p50=%.2f p95=%.2f\n", Count, Rounds, Active[32], Active[60], IdleTimes[32], IdleTimes[60]);
 
+    // Reading progress is opt-in and must not invalidate an ECS chunk or submit more work.
+    const auto BeforeReads = R.GetWriteVersion();
+    std::array<double, 128> ReadTimes{};
+    for (auto& Sample : ReadTimes)
+    {
+        const auto Begin = FClock::now();
+        for (const auto Entity : Actors)
+        {
+            FAIDecision Decision;
+            CHECK(AI->GetDecision(Entity, Decision) && Decision.HasConsumedFacts());
+            CHECK(Decision.FactsRevision == 1 + Rounds && Decision.Action == 10);
+        }
+        Sample = std::chrono::duration<double, std::micro>(FClock::now() - Begin).count();
+    }
+    CHECK(R.GetWriteVersion() == BeforeReads);
+    std::sort(ReadTimes.begin(), ReadTimes.end());
+    std::printf("DecisionFeatures %u actors, %zu consumption read batches us, p50=%.2f p99=%.2f\n",
+        Count, ReadTimes.size(), ReadTimes[64], ReadTimes[126]);
+
     // A full-capacity reactivation followed by a clear large enough to wrap the lifecycle ring.
     CHECK(R.DestroyPartitionGroup(1) == Count);
     R.SetPartitionGroupActive(2, true);
@@ -339,13 +436,138 @@ bool Stress()
     return true;
 }
 
+bool SparseAndForcedFull()
+{
+    constexpr std::uint32_t Count = 16384;
+    constexpr std::size_t Rounds = 128;
+    struct FActors
+    {
+        TGameplayFramework<D2> Game;
+        FAIFeature* AI = nullptr;
+        FAnimationFeature* Anim = nullptr;
+        std::vector<FEntity> Entities;
+        FAIAgentHandle External;
+    };
+    FActors Sparse, Full;
+    auto Initialize = [](FActors& Actors)
+    {
+        FAIWorldDesc Limits{};
+        Limits.MaxAgents = Count + 1;
+        Limits.ThinkBudgetMs = 0;
+        FAnimWorldDesc AnimLimits{};
+        AnimLimits.MaxInstances = Count;
+        Actors.AI = Actors.Game.AddFeature<FAIFeature>(Limits);
+        Actors.Anim = Actors.Game.AddFeature<FAnimationFeature>(AnimLimits);
+        CHECK(Actors.AI && Actors.Anim && Actors.Game.Initialize());
+        const FAITransition Wake[]{{1, 1, 0, 0.375}};
+        const FAITransition Sleep[]{{0, 0, 1}};
+        const FAIStateDesc States[]{{10, Wake}, {20, Sleep}};
+        CHECK(Actors.AI->RegisterProgram(Behavior, States));
+        CHECK(Actors.Anim->RegisterClip(Idle, {1, {}, {}, IdleFrames}));
+        CHECK(Actors.Anim->RegisterClip(Run, {1, {}, {}, RunFrames}));
+        auto& World = *Actors.AI->GetWorld();
+        Actors.External = World.CreateAgent(World.CreateProgram(States));
+        CHECK(Actors.External.IsValid());
+        Actors.Entities.reserve(Count);
+        for (std::uint32_t I = 0; I < Count; ++I)
+        {
+            FAnimationComponent Clip{Idle};
+            Clip.bPaused = I % 2 == 0;
+            Clip.bLoop = Clip.bPaused;
+            Clip.StartSeconds = Clip.bPaused ? 0 : 0.875;
+            Actors.Entities.push_back(Actors.Game.GetRegistry().CreateEntity(FAIAgentComponent{Behavior}, Clip));
+            CHECK(Actors.Entities.back().IsValid());
+        }
+        return true;
+    };
+    CHECK(Initialize(Sparse) && Initialize(Full));
+    FGameplayFrameParams Frame{};
+    Frame.DeltaTime = 0.125;
+    for (auto* Actors : {&Sparse, &Full})
+    {
+        CHECK(Actors->Game.Tick(Frame) == EResult::Success);
+        CHECK(Actors->Anim->GetLastSyncStats().Evaluated == Count / 2);
+    }
+    const auto Compare = [&]
+    {
+        const auto& A = Sparse.Game.GetRegistry();
+        const auto& B = Full.Game.GetRegistry();
+        for (std::size_t Index = 0; Index < Count; ++Index)
+        {
+            const auto* X = A.GetComponentConst<FAIAgentComponent>(Sparse.Entities[Index]);
+            const auto* Y = B.GetComponentConst<FAIAgentComponent>(Full.Entities[Index]);
+            CHECK(X && Y && X->Action == Y->Action && X->State == Y->State && X->Revision == Y->Revision);
+            const auto* U = A.GetComponentConst<FAnimationComponent>(Sparse.Entities[Index]);
+            const auto* V = B.GetComponentConst<FAnimationComponent>(Full.Entities[Index]);
+            CHECK(U && V && U->TimeSeconds == V->TimeSeconds && U->SpriteFrame == V->SpriteFrame
+                && U->BlendAlpha == V->BlendAlpha && U->bFinished == V->bFinished
+                && U->BoneCount == V->BoneCount && U->bHasSprite == V->bHasSprite);
+        }
+        return true;
+    };
+    using FClock = std::chrono::steady_clock;
+    std::array<double, Rounds> ShortTimes{}, FullTimes{};
+    std::size_t PeakInput = 0, PeakRead = 0;
+    for (std::size_t I = 0; I < Rounds; ++I)
+    {
+        ++Frame.FrameNumber;
+        for (auto* Actors : {&Sparse, &Full})
+        {
+            auto& Registry = Actors->Game.GetRegistry();
+            const auto Focus = Actors->Entities[2];
+            if (I % 8 == 0)
+            {
+                auto* Agent = Registry.GetComponent<FAIAgentComponent>(Focus);
+                Agent->Facts ^= 1;
+                auto* Clip = Registry.GetComponent<FAnimationComponent>(Focus);
+                Clip->bPaused = false;
+                Clip->Clip = Clip->Clip == Run ? Idle : Run;
+                Clip->BlendSeconds = 0.25;
+                CHECK(Actors->AI->GetWorld()->SetFacts(Actors->External, Agent->Facts));
+            }
+            // A full pass touches every input chunk without changing the input values.
+            if (Actors == &Full) { Registry.Query().ForEach([](FAIAgentComponent&, FAnimationComponent&) {}); }
+            const auto Begin = FClock::now();
+            CHECK(Actors->Game.Tick(Frame) == EResult::Success);
+            auto& Times = Actors == &Full ? FullTimes : ShortTimes;
+            Times[I] = std::chrono::duration<double, std::micro>(FClock::now() - Begin).count();
+        }
+        const auto AI = Sparse.AI->GetLastSyncStats();
+        const auto Anim = Sparse.Anim->GetLastSyncStats();
+        CHECK(Full.AI->GetLastSyncStats().Readbacks == Count && Full.Anim->GetLastSyncStats().Readbacks == Count);
+        CHECK(AI.RetirementChecks == 0 && Anim.RetirementChecks == 0 && AI.Evaluated <= 2);
+        CHECK(Anim.Evaluated == 1 && Anim.WrittenRows == 1);
+        CHECK(AI.WrittenRows <= 1 && AI.InputRows < Count && Anim.InputRows < Count);
+        if (I == 1)
+        {
+            // Both timers fired without an ECS input edit. Only one decision belongs to ECS.
+            CHECK(Sparse.AI->GetWorld()->GetLastTickStats().Changed == 2);
+            CHECK(AI.InputRows == 0 && AI.Readbacks == 1 && AI.WrittenRows == 1);
+        }
+        if (I % 8)
+        {
+            CHECK(AI.InputRows == 0 && Anim.InputRows == 0 && AI.Readbacks <= 1 && Anim.Readbacks == 1);
+        }
+        PeakInput = std::max({PeakInput, AI.InputRows, Anim.InputRows});
+        PeakRead = std::max({PeakRead, AI.Readbacks, Anim.Readbacks});
+        CHECK(Compare());
+    }
+    CHECK(PeakInput <= Count / 8 && PeakRead <= Count / 8);
+    std::sort(ShortTimes.begin(), ShortTimes.end());
+    std::sort(FullTimes.begin(), FullTimes.end());
+    std::printf("DecisionFeatures sparse/full %u actors %zu rounds us p50=%.2f/%.2f p99=%.2f/%.2f "
+        "peak input=%zu read=%zu timer_read=1 timer_write=1 anim_evaluated=1\n", Count, Rounds,
+        ShortTimes[64], FullTimes[64], ShortTimes[126], FullTimes[126], PeakInput, PeakRead);
+    return true;
+}
+
 class FDecisionFeatureTests final : public FEngineBase
 {
     int OnRun() override
     {
-        if (!Exercise<D2>() || !Exercise<D25>() || !Exercise<D3>() || !TestRig()) { return 1; }
+        if (!Exercise<D2>() || !Exercise<D25>() || !Exercise<D3>() || !TestFactConsumption() || !TestRig()) { return 1; }
         if (!WorldCounts(0) || !TestDirectAndCapacity() || !TestRollbackAndIsolation(TaskSystem())) { return 1; }
-        if (!Stress() || !WorldCounts(0)) { return 1; }
+        if (!Stress() || !SparseAndForcedFull() || !WorldCounts(0)) { return 1; }
         return 0;
     }
 };

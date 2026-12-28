@@ -23,6 +23,8 @@ struct FUIBackendView
 /// Packet starts empty. Fill it in place and use CreateAtlas for every new page.
 /// Completed atlas pages may be shared but never modified. Only the host assigns
 /// Packet.Revision. No provider-owned objects, deleters or control blocks may escape.
+/// Append ordered events for supplied views with a non-None event type. The host
+/// discards the batch on backend failure and owns the per-view delivery limits.
 struct FUIBackendFrame
 {
     float DeltaSeconds;

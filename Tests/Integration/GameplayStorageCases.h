@@ -63,8 +63,13 @@ inline bool TestGameplayStorageCases(Maho::IECSRegistry& Registry)
         return Registry.Query().WithPartitionGroup(KGlobalChunkGroup).WithChangedSinceVersion<FMarker>(Since).Count();
     };
     MAHO_STORAGE_CASE(Registry.CreateEntity(FMarker{}).IsValid());
+    const auto Columns = Registry.GetComponentWriteVersion();
+    const auto Global = Registry.GetWriteVersion();
+    MAHO_STORAGE_CASE(Registry.SetSingleton(FValue{12}) && Registry.RemoveSingleton<FValue>());
+    MAHO_STORAGE_CASE(Registry.GetWriteVersion() > Global && Registry.GetComponentWriteVersion() == Columns);
     auto Since = Registry.GetWriteVersion();
     MAHO_STORAGE_CASE(Registry.CreateEntity(FMarker{}).IsValid() && TagCount(Since) == 2);
+    MAHO_STORAGE_CASE(Registry.GetComponentWriteVersion() > Since);
     const auto Empty = Registry.CreateEntity();
     Since = Registry.GetWriteVersion();
     MAHO_STORAGE_CASE(Registry.AddTag<FMarker>(Empty) && TagCount(Since) == 3);
@@ -123,6 +128,19 @@ inline bool TestGameplayStorageCases(Maho::IECSRegistry& Registry)
     MAHO_STORAGE_CASE(Last && reinterpret_cast<std::uintptr_t>(Last) % KChunkAlignment == 0);
     MAHO_STORAGE_CASE(Retained && Retained->Data[sizeof(Left.Data) - 1] == std::byte{17});
     MAHO_STORAGE_CASE(Registry.DestroyEntity(Other));
+
+    // Repeated slot reuse must not revive either the oldest or the most recent
+    // handle. A rejected stale destroy cannot affect its live successor.
+    auto Previous = Other;
+    for (int I = 0; I < 4096; ++I)
+    {
+        const auto Current = Registry.CreateEntity(FValue{I});
+        MAHO_STORAGE_CASE(Current.IsValid() && Current.Index == Other.Index);
+        MAHO_STORAGE_CASE(Current.Generation > Previous.Generation);
+        MAHO_STORAGE_CASE(!Registry.IsAlive(Other) && !Registry.DestroyEntity(Previous));
+        MAHO_STORAGE_CASE(Matches(Current, KGlobalChunkGroup, I) && Registry.DestroyEntity(Current));
+        Previous = Current;
+    }
     return Registry.GetEntityCount() == 0 && Registry.GetChunkCount() == 0;
 }
 

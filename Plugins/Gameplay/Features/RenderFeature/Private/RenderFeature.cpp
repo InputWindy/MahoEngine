@@ -166,6 +166,9 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
 
     bool CollectChanges(const IECSRegistry& Reg)
     {
+        // Material edits stamp the owning component. Skip the column walk,
+        // but still publish origin and history through Scene->Apply.
+        if (Version && Version == Reg.GetComponentWriteVersion()) { return true; }
         bool Overflow = false;
         if ((!Bindings.empty() || !Materials->Empty()) && Cursor != Reg.GetLifecycleEventSequence())
         {
@@ -373,7 +376,7 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
         if (Accepted)
         {
             Stats = {Pending.size(), Upserts.size(), Removals.size()};
-            Version = Registry->GetWriteVersion();
+            Version = Registry->GetComponentWriteVersion();
             Visibility = Registry->GetVisibilityVersion();
             Cursor = Registry->GetLifecycleEventSequence();
         }

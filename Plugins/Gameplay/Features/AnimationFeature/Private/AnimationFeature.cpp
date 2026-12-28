@@ -22,6 +22,14 @@ struct FAnimationFeature::FState
         std::uint32_t Request = 0;
         bool bLoop = true;
         bool bPaused = false;
+
+        bool Matches(const FAnimationComponent& C) const noexcept
+        {
+            // BlendSeconds is consulted only on a clip transition. Editing the
+            // next fade duration alone does not invalidate the sampled pose.
+            return C.Clip == Clip && C.Request == Request && C.bLoop == bLoop
+                && C.StartSeconds == StartSeconds && C.Rate == Rate && C.bPaused == bPaused;
+        }
     };
 
     TServiceLease<IAnimationService> Service;
@@ -29,7 +37,9 @@ struct FAnimationFeature::FState
     IECSRegistry* Registry = nullptr;
     std::unordered_map<FAssetGuid, FAnimClipHandle, FAssetGuidHasher> Clips;
     TComponentBindings<FAnimationComponent, FBinding> Bindings;
-    bool Advancing = false;
+    TBindingOutputs<FAnimInstanceHandle> Outputs;
+    FComponentSyncStats Stats{};
+    bool Published = false;
 
     explicit FState(IECSRegistry& InRegistry) : Registry(&InRegistry), Bindings(InRegistry) {}
 
@@ -39,7 +49,7 @@ struct FAnimationFeature::FState
         if (World && !Service->DestroyWorld(World)) { ReportError("Animation feature world destruction failed"); }
     }
 
-    bool Apply(const FAnimationComponent& C, FBinding& B)
+    bool Apply(FEntity Entity, const FAnimationComponent& C, FBinding& B)
     {
         if (!std::isfinite(C.BlendSeconds) || C.BlendSeconds < 0) { return false; }
         if (!B.Instance.IsValid() || B.Clip != C.Clip || B.bLoop != C.bLoop || B.Request != C.Request)
@@ -71,6 +81,27 @@ struct FAnimationFeature::FState
         B.Request = C.Request;
         B.bLoop = C.bLoop;
         B.bPaused = C.bPaused;
+        return Outputs.Include(Entity, B.Instance);
+    }
+
+    bool Publish(FEntity Entity, FAnimInstanceHandle Instance)
+    {
+        ++Stats.Readbacks;
+        const auto* C = Registry->GetComponentConst<FAnimationComponent>(Entity);
+        FAnimPlaybackState Playback;
+        if (!C || !World->GetPlayback(Instance, Playback)) { return false; }
+        if (C->TimeSeconds == Playback.TimeSeconds && C->SpriteFrame == Playback.SpriteFrame
+            && C->bHasSprite == Playback.bHasSprite && C->bFinished == Playback.bFinished
+            && C->BlendAlpha == Playback.BlendAlpha && C->BoneCount == Playback.BoneCount) { return true; }
+        auto* Out = Registry->GetComponent<FAnimationComponent>(Entity);
+        if (!Out) { return false; }
+        Out->TimeSeconds = Playback.TimeSeconds;
+        Out->SpriteFrame = Playback.SpriteFrame;
+        Out->bHasSprite = Playback.bHasSprite;
+        Out->bFinished = Playback.bFinished;
+        Out->BlendAlpha = Playback.BlendAlpha;
+        Out->BoneCount = Playback.BoneCount;
+        ++Stats.WrittenRows;
         return true;
     }
 
@@ -78,39 +109,13 @@ struct FAnimationFeature::FState
     {
         bool Changed = false;
         if (!Bindings.Synchronize(Changed,
-            [this](const FBinding& B) { return World->DestroyInstance(B.Instance); },
-            [this](const FAnimationComponent& C, FBinding& B) { return Apply(C, B); })) { return false; }
+            [this](const FBinding& B) { return Outputs.Retire(B.Instance) && World->DestroyInstance(B.Instance); },
+            [this](FEntity E, const FAnimationComponent& C, FBinding& B) { return Apply(E, C, B); },
+            &Stats)) { return false; }
         // Advance the complete world, including direct instances created through GetWorld().
-        World->Evaluate(Clock);
-        if (Changed || (Advancing && Clock.DeltaTime > 0))
-        {
-            Advancing = false;
-            bool Ok = true;
-            std::as_const(*Registry).Query().ForEach([&](FEntity Entity, const FAnimationComponent& C)
-            {
-                const auto* B = Bindings.Find(Entity);
-                if (!B) { Ok = false; return; }
-                if (C.bPaused && !Changed) { return; }
-                FAnimPlaybackState Playback;
-                if (!World->GetPlayback(B->Instance, Playback)) { Ok = false; return; }
-                if (!Playback.bPaused && (Playback.BlendAlpha < 1 || (Playback.Rate != 0 && !Playback.bFinished)))
-                {
-                    Advancing = true;
-                }
-                if (C.TimeSeconds == Playback.TimeSeconds && C.SpriteFrame == Playback.SpriteFrame
-                    && C.bHasSprite == Playback.bHasSprite && C.bFinished == Playback.bFinished
-                    && C.BlendAlpha == Playback.BlendAlpha && C.BoneCount == Playback.BoneCount) { return; }
-                auto* Out = Registry->GetComponent<FAnimationComponent>(Entity);
-                if (!Out) { Ok = false; return; }
-                Out->TimeSeconds = Playback.TimeSeconds;
-                Out->SpriteFrame = Playback.SpriteFrame;
-                Out->bHasSprite = Playback.bHasSprite;
-                Out->bFinished = Playback.bFinished;
-                Out->BlendAlpha = Playback.BlendAlpha;
-                Out->BoneCount = Playback.BoneCount;
-            });
-            if (!Ok) { return false; }
-        }
+        const auto Advanced = World->Evaluate(Clock);
+        Stats.Evaluated = Advanced.size();
+        if (!Outputs.Publish(Advanced, [this](FEntity E, FAnimInstanceHandle H) { return Publish(E, H); })) { return false; }
         Bindings.Commit();
         return true;
     }
@@ -152,6 +157,11 @@ IAnimationWorld* FAnimationFeature::GetWorld() const noexcept
     return State ? State->World : nullptr;
 }
 
+FComponentSyncStats FAnimationFeature::GetLastSyncStats() const noexcept
+{
+    return State && State->Published ? State->Stats : FComponentSyncStats{};
+}
+
 bool FAnimationFeature::RegisterClip(FAssetGuid Id, const FAnimClipDesc& Clip) noexcept
 {
     if (!State || !Id.IsValid()) { return false; }
@@ -179,13 +189,16 @@ bool FAnimationFeature::UnregisterClip(FAssetGuid Id) noexcept
 
 void FAnimationFeature::OnTick(const FGameplayTickContext& Context)
 {
+    if (State) { State->Published = false; }
     try
     {
         if (!State || !Context.Clock || Context.Registry != State->Registry
             || !Context.Synchronize<FAnimationComponent>() || !State->Tick(*Context.Clock))
         {
             Context.Fail();
+            return;
         }
+        State->Published = true;
     }
     catch (...) { Context.Fail(); }
 }
@@ -193,11 +206,11 @@ void FAnimationFeature::OnTick(const FGameplayTickContext& Context)
 bool FAnimationFeature::CopyPose(FEntity Entity, std::span<FAnimBonePose> Local,
     std::span<FMat4> Model) const noexcept
 {
-    if (!State) { return false; }
+    if (!State || !State->Published) { return false; }
     const auto* B = State->Bindings.Find(Entity);
     if (!B) { return false; }
     const auto* C = State->Registry->GetComponentConst<FAnimationComponent>(Entity);
-    return C && C->Clip == B->Clip && C->Request == B->Request
+    return C && B->Matches(*C)
         && State->Registry->IsPartitionGroupActive(State->Registry->GetEntityPartitionGroup(Entity))
         && State->World->CopyPose(B->Instance, Local, Model);
 }

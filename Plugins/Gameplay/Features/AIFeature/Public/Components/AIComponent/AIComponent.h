@@ -12,6 +12,7 @@ namespace Maho
 /// Program names a registered decision program. A new program or initial state restarts the agent.
 /// Increment Request to restart explicitly, including a remove/add between two ticks.
 /// Facts may change each tick. Only the feature writes State, Action and Revision.
+/// These are the last published output. Query FAIFeature::GetDecision for fact consumption.
 struct FAIAgentComponent
 {
     FAssetGuid Program{};

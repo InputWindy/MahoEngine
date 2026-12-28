@@ -182,15 +182,23 @@ bool TestHeadlessMixerAndFeatures()
     FAudioPlayParams LowP{};
     LowP.bLoop    = true;
     LowP.Priority = 50u;
-    for (int I = 0; I < 4; ++I)
+    std::array<FAudioVoiceHandle, 4> LowVoices{};
+    for (auto& Low : LowVoices)
     {
-        CHECK(Audio->Play(DcClip, LowP).IsValid());
+        Low = Audio->Play(DcClip, LowP);
+        CHECK(Low.IsValid());
     }
     FAudioPlayParams HighP{};
     HighP.bLoop    = true;
     HighP.Priority = 200u;
+    auto ClipAlias = DcClip;
+    ClipAlias.Generation ^= UINT64_C(1) << 32;
+    CHECK(!Audio->Play(ClipAlias, HighP).IsValid() && !Audio->DestroyClip(ClipAlias));
+    CHECK(Audio->GetStats().VoicesStolenTotal == 0u && Audio->IsVoicePlaying(LowVoices.front()));
     const FAudioVoiceHandle VHigh = Audio->Play(DcClip, HighP);
     CHECK(VHigh.IsValid());
+    CHECK(!Audio->StopVoice(LowVoices.front()) && Audio->IsVoicePlaying(LowVoices[1]));
+    CHECK(Audio->IsVoicePlaying(VHigh));
     CHECK(Audio->GetStats().VoicesStolenTotal == 1u);
 
     // 5. `.masset` AudioClip ingestion (PCM16).
@@ -229,6 +237,12 @@ bool TestConcurrentRestartAndMix()
     const auto Voice = Audio->Play(Clip);
     CHECK(Clip.IsValid() && Voice.IsValid());
     CHECK(!Audio->IsClipValid(OldClip) && !Audio->IsVoicePlaying(OldVoice));
+    CHECK(OldClip != Clip && OldVoice != Voice);
+    CHECK(!Audio->DestroyClip(OldClip) && !Audio->Play(OldClip).IsValid() && !Audio->StopVoice(OldVoice));
+    auto VoiceAlias = Voice;
+    VoiceAlias.Generation ^= UINT64_C(1) << 32;
+    CHECK(!Audio->IsVoicePlaying(VoiceAlias) && !Audio->SetVoiceVolume(VoiceAlias, 0));
+    CHECK(!Audio->StopVoice(VoiceAlias) && Audio->IsVoicePlaying(Voice) && Audio->IsClipValid(Clip));
 
     constexpr int Rounds = 256;
     std::barrier Sync(2);

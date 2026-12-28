@@ -172,6 +172,9 @@ class FEntityCommandBuffer;
 /// schedules queries or obtains writable columns. Jobs may access captured columns
 /// under their declared task dependencies. Join them before a structural change,
 /// partition transition, Clear or destruction. Entity IDs are scoped to the registry.
+/// Mutable access marks a column when acquired. Reacquire it for every new
+/// write phase. Never write through a pointer retained across a consumer's
+/// synchronization point or a tick, even when the address has not changed.
 class IECSRegistry
 {
 public:
@@ -242,6 +245,10 @@ public:
     /// Entity creation, deletion and component edits use write versions and lifecycle events.
     [[nodiscard]] virtual std::uint64_t GetVisibilityVersion() const noexcept = 0;
     [[nodiscard]] virtual std::uint64_t GetWriteVersion() const noexcept = 0;
+    /// A cursor in the same sequence as GetWriteVersion(), advanced by
+    /// structural, column and partition visibility writes, not singleton I/O.
+    /// Reactivation stamps all columns in the newly visible chunks.
+    [[nodiscard]] virtual std::uint64_t GetComponentWriteVersion() const noexcept = 0;
     virtual void BeginFrame(std::uint64_t FrameNumber) = 0;
 
     virtual void Playback(FEntityCommandBuffer& Buffer) = 0;

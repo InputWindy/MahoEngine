@@ -24,11 +24,14 @@
 #include <SceneFeature/SceneFeature.h>
 #include <WorldPartition/LevelInstancePacker.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -289,6 +292,37 @@ bool TestSceneFeature(Maho::FTaskSystem& Tasks)
     return true;
 }
 
+bool TestOriginJoin(Maho::FTaskSystem& Tasks)
+{
+    using namespace Maho;
+    struct FReader final : IGameplayFeature
+    {
+        std::string_view GetName() const noexcept override { return "PreviousOrigin"; }
+        void OnBeginFrame(const FGameplayTickContext& Ctx) override
+        {
+            auto* Token = Ctx.Registry->GetComponentLedgerToken<FWorldOriginState>();
+            const auto* Previous = std::as_const(*Ctx.Registry).GetSingleton<FWorldOriginState>();
+            if (!Previous || !Token || !Ctx.Tasks) { Ctx.Fail(); return; }
+            if (!Ctx.Tasks->AddTask("Origin.Read", [&](FTaskBuilder& Builder)
+            {
+                (void)Builder.Read(*Token);
+                return Ctx.CheckedTask([Previous] { return Previous->Origin == FVec3d{}; });
+            }).IsValid()) { Ctx.Fail(); }
+        }
+    };
+    TGameplayFramework<ESpaceDimType::Space3D> Game;
+    FSceneFeatureDesc Config{};
+    Config.OriginPolicy = ELwcPolicyType::TileRebase;
+    Config.LwcRebaseThreshold = 512;
+    CHECK(Game.AddFeature<FReader>() && Game.AddFeature<TSceneFeature<ESpaceDimType::Space3D>>(Config));
+    CHECK(Game.Initialize());
+    Tasks.Advance(Tasks.Frame() + 1);
+    CHECK(Game.Tick({.FocusWorldPos = {200000, 0, 0}, .Tasks = &Tasks}) == EGameplayTickResult::Success);
+    const auto* Current = std::as_const(Game.GetRegistry()).GetSingleton<FWorldOriginState>();
+    CHECK(Current && Current->Origin == Game.GetOrigin() && Current->Origin.X > 0);
+    return true;
+}
+
 bool TestSceneReattach()
 {
     using namespace Maho;
@@ -297,6 +331,14 @@ bool TestSceneReattach()
     TGameplayFramework<Dim> Game;
     CHECK(Game.Initialize());
     CHECK(Game.AttachExternalFeature(&Scene));
+    auto& Store = Game.GetRegistry();
+    CHECK(Game.Tick({}) == EGameplayTickResult::Success);
+    const auto Published = Store.GetWriteVersion();
+    CHECK(Game.Tick({}) == EGameplayTickResult::Success && Store.GetWriteVersion() == Published + 1);
+    Scene.GetOriginTracker().Configure(ELwcPolicyType::Disabled, ERebaseAxisMaskType::XYZ, 2048);
+    CHECK(Game.Tick({}) == EGameplayTickResult::Success);
+    const auto* Origin = std::as_const(Store).GetSingleton<FWorldOriginState>();
+    CHECK(Origin && Origin->TileSize == 2048);
     auto* Index = Scene.GetSpatialIndex();
     CHECK(Index);
     auto Foreign = Index->Insert({ { -2, -2, -2 }, { -1, -1, -1 } }, 41u);
@@ -454,6 +496,14 @@ bool TestSpatialAccelV2()
     CHECK(!Tree->Remove(OldH));
     CHECK(Tree->IsValid(NewH));
     CHECK(Tree->Remove(NewH));
+    for (int I = 0; I < 4096; ++I)
+    {
+        const auto H = Tree->Insert(FAabb3{{0,0,0}, {1,1,1}}, I, 1);
+        CHECK(H.IsValid() && Tree->IsValid(H) && !Tree->IsValid(OldH) && !Tree->IsValid(NewH));
+        if (I % 2) { Tree->Clear(); }
+        else { CHECK(Tree->Remove(H)); }
+        CHECK(!Tree->IsValid(H));
+    }
 
     std::vector<FSpatialBvhNode> Flat(1);
     CHECK(Tree->ExportHierarchy(Flat) && Flat.empty());
@@ -739,12 +789,17 @@ bool TestWorldPartitionV2()
         CHECK(Wp->GetCellState(CellFail.Key) == ECellStateType::Loading);
         const auto Current = Wp->GetCellLoadGeneration(CellFail.Key);
         CHECK(Current != 0);
+        CHECK(!Wp->NotifyCellLoaded(CellFail.Key, 0));
+        CHECK(!Wp->NotifyCellLoadFailed(CellFail.Key, 0));
+        CHECK(Wp->GetCellState(CellFail.Key) == ECellStateType::Loading);
         if (Previous != 0)
         {
             CHECK(!Wp->NotifyCellLoadFailed(CellFail.Key, Previous));
             CHECK(!Wp->NotifyCellLoaded(CellFail.Key, Previous));
             CHECK(Wp->GetCellState(CellFail.Key) == ECellStateType::Loading);
             CHECK(Wp->NotifyCellLoaded(CellFail.Key, Current));
+            CHECK(!Wp->NotifyCellLoaded(CellFail.Key, Current));
+            CHECK(!Wp->NotifyCellLoadFailed(CellFail.Key, Current));
         }
         Previous = Current;
     }
@@ -1062,6 +1117,216 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
     return true;
 }
 
+Maho::FCellDescriptor AlwaysLoadedCell(std::int64_t X)
+{
+    Maho::FCellDescriptor Cell;
+    Cell.Key.CoordX = X;
+    Cell.LoadType = Maho::ECellLoadType::AlwaysLoaded;
+    return Cell;
+}
+
+bool TestStreamingReattach()
+{
+    using namespace Maho;
+    auto Partitions = GetWorldPartitionFactory();
+    auto Registries = GetService<IECSRegistryFactory>();
+    CHECK(Partitions && Registries);
+    auto* Session = Partitions->CreateSession("Reattach");
+    auto* Registry = Registries->CreateRegistry("Reattach");
+    const auto Cell = AlwaysLoadedCell(0);
+    CHECK(Session && Registry && Session->RegisterGrid({"Standalone"}) && Session->RegisterCell(Cell));
+    auto Active = [&] { return Session->GetCellState(Cell.Key) == ECellStateType::Activated; };
+    auto Spawn = [](const FCellKey&, FChunkGroupId Group, IECSRegistry& R, const FCellLoadedPayload&)
+    {
+        (void)R.CreateEntityInPartition(Group, FPositionComp{});
+    };
+    (void)Session->UpdateStreaming(0, 0, 0);
+    (void)Session->UpdateStreaming(0, 0, 0);
+    CHECK(Active()); // No materialization until a bridge is installed.
+    FPartitionStreamingBridge A, B;
+    auto Attach = [&](FPartitionStreamingBridge& Bridge)
+    {
+        if (!Bridge.Initialize(*Registry, *Session, false)) { return false; }
+        Bridge.SetCellMaterializer(Spawn);
+        if (Active() || Session->GetCellLoadGeneration(Cell.Key)) { return false; }
+        Bridge.UpdateStreaming(0, 0, 0);
+        Bridge.UpdateStreaming(0, 0, 0);
+        return Active() && Registry->GetEntityCount() == 1;
+    };
+    CHECK(Attach(A));
+    const auto First = Session->GetCellLoadGeneration(Cell.Key);
+    Session->SetActivationSink(&A);
+    CHECK(Active() && Session->GetCellLoadGeneration(Cell.Key) == First);
+    A.Shutdown();
+    CHECK(!Active() && !Registry->GetEntityCount() && !Session->GetCellLoadGeneration(Cell.Key));
+    CHECK(Attach(A) && Session->GetCellLoadGeneration(Cell.Key) > First);
+
+    // Displace A while one live group and one undelivered payload belong to it.
+    const auto Extra = AlwaysLoadedCell(1);
+    CHECK(Session->RegisterCell(Extra));
+    (void)Session->UpdateStreaming(0, 0, 0);
+    const auto Pending = Session->GetCellLoadGeneration(Extra.Key);
+    CHECK(Pending && A.GetCompletionStats().Outstanding == 1);
+    CHECK(B.Initialize(*Registry, *Session, false));
+    CHECK(!Registry->GetEntityCount() && !A.CanRequestLoad() && !A.Initialize(*Registry, *Session, false));
+    B.SetCellMaterializer(Spawn);
+    (void)Session->UpdateStreaming(0, 0, 0);
+    CHECK(!Session->NotifyCellLoaded(Extra.Key, Pending) && !Session->NotifyCellLoadFailed(Extra.Key, Pending));
+    CHECK(!A.PumpAsyncCellLoads());
+    A.Shutdown();
+    CHECK(B.PumpAsyncCellLoads() == 2);
+    B.UpdateStreaming(0, 0, 0);
+    CHECK(Active() && Registry->GetEntityCount() == 2);
+
+    // A failing unload hook must not strand subsequent groups or the session.
+    B.SetCellBeforeUnloadCallback([](const FCellKey&, FChunkGroupId, IECSRegistry&)
+    {
+        throw std::runtime_error("Injected unload failure");
+    });
+    CHECK(A.Initialize(*Registry, *Session, false));
+    CHECK(!Registry->GetEntityCount() && !B.CanRequestLoad());
+    A.SetCellMaterializer(Spawn);
+    A.UpdateStreaming(0, 0, 0);
+    A.UpdateStreaming(0, 0, 0);
+    CHECK(Active() && Registry->GetEntityCount() == 2);
+    CHECK(Partitions->DestroySession(Session));
+    CHECK(!Registry->GetEntityCount() && !A.CanRequestLoad());
+    CHECK(Registries->DestroyRegistry(Registry));
+    A.Shutdown();
+    B.Shutdown();
+    return true;
+}
+
+bool TestStreamingBackpressure()
+{
+    using namespace Maho;
+    using Clock = std::chrono::steady_clock;
+    constexpr std::size_t Count = 384, Cap = 12, PerTick = 3;
+    std::vector<std::int64_t> Delivered;
+    std::vector<double> Micros;
+    Delivered.reserve(Count + 1);
+    TGameplayFramework<ESpaceDimType::Space3D> World;
+    FSceneFeatureDesc Desc{};
+    Desc.bWorldPartition = true;
+    Desc.MaxLoadsPerFrame = Desc.MaxActivationsPerFrame = 0;
+    Desc.CompletionBudget = {PerTick, 0, Cap};
+    auto* Scene = World.AddFeature<TSceneFeature<ESpaceDimType::Space3D>>(Desc);
+    CHECK(Scene && World.Initialize());
+    auto& Partition = *Scene->GetPartition();
+    auto& Bridge = *Scene->GetStreamingBridge();
+    CHECK(Partition.RegisterGrid({"Burst"}));
+    for (std::size_t I = 0; I < Count; ++I) { CHECK(Partition.RegisterCell(AlwaysLoadedCell(I))); }
+    Bridge.SetCellMaterializer([&](const FCellKey& Key, FChunkGroupId, IECSRegistry&, const FCellLoadedPayload&)
+    {
+        Delivered.push_back(Key.CoordX);
+    });
+    std::uint64_t Wait = 0;
+    std::size_t PeakOutstanding = 0;
+    for (std::size_t I = 0; I * PerTick < Count + 1; ++I)
+    {
+        // Later arrivals cannot jump the driver batch, even if their key sorts first.
+        if (I == 1) { CHECK(Partition.RegisterCell(AlwaysLoadedCell(-1))); }
+        const auto Start = Clock::now();
+        CHECK(World.Tick({}) == EGameplayTickResult::Success);
+        Micros.push_back(std::chrono::duration<double, std::micro>(Clock::now() - Start).count());
+        const auto S = Bridge.GetCompletionStats();
+        Wait = std::max(Wait, S.MaxWaitTicks);
+        PeakOutstanding = std::max(PeakOutstanding, S.PeakOutstanding);
+        CHECK(S.Materialized == std::min(PerTick, Count + 1 - I * PerTick));
+        CHECK(S.CostUsed == S.Retired && S.Retired == S.Materialized && !S.Oversized);
+        CHECK(S.Outstanding <= Cap && !S.Stale && !S.Failed);
+        const auto P = Partition.GetStats();
+        CHECK(!P.LastLoadFailureCount && P.LoadingCount == S.Outstanding);
+        if (!I) { CHECK(P.PendingCount == Count - Cap && S.Outstanding == Cap - PerTick); }
+    }
+    CHECK(Wait > 0 && Wait <= 2 * Cap / PerTick && PeakOutstanding == Cap);
+    CHECK(Delivered.size() == Count + 1 && Bridge.GetCompletionStats().Outstanding == 0);
+    for (std::size_t I = 0; I < Cap; ++I) { CHECK(Delivered[I] == static_cast<std::int64_t>(I)); }
+    std::sort(Delivered.begin(), Delivered.end());
+    for (std::size_t I = 0; I <= Count; ++I) { CHECK(Delivered[I] == static_cast<std::int64_t>(I) - 1); }
+    CHECK(World.Tick({}) == EGameplayTickResult::Success);
+    CHECK(Partition.GetStats().ActivatedCount == Count + 1 && !Bridge.GetCompletionStats().Retired);
+    std::sort(Micros.begin(), Micros.end());
+    std::printf("streaming_budget cells=%zu ticks=%zu max_outstanding=%zu cap=%zu max_wait=%llu p50_us=%.3f p99_us=%.3f peak_us=%.3f\n",
+        Count + 1, Micros.size(), PeakOutstanding, PerTick, static_cast<unsigned long long>(Wait),
+        Micros[Micros.size() / 2], Micros[99 * Micros.size() / 100], Micros.back());
+    return true;
+}
+
+bool TestStreamingCompletionCosts()
+{
+    using namespace Maho;
+    std::vector<std::int64_t> Delivered;
+    TGameplayFramework<ESpaceDimType::Space3D> World;
+    FSceneFeatureDesc Desc{};
+    Desc.bWorldPartition = true;
+    Desc.CompletionBudget = {3, 3, 10};
+    auto* Scene = World.AddFeature<TSceneFeature<ESpaceDimType::Space3D>>(Desc);
+    CHECK(Scene && World.Initialize());
+    auto& Partition = *Scene->GetPartition();
+    auto& Bridge = *Scene->GetStreamingBridge();
+    CHECK(Partition.RegisterGrid({"Costs"}));
+    for (int I = 0; I < 9; ++I) { CHECK(Partition.RegisterCell(AlwaysLoadedCell(I))); }
+    auto WaitForLoader = [&]()
+    {
+        using Clock = std::chrono::steady_clock;
+        const auto End = Clock::now() + std::chrono::seconds(5);
+        while (Bridge.GetPendingAsyncLoadCount() && Clock::now() < End) { std::this_thread::yield(); }
+        return !Bridge.GetPendingAsyncLoadCount();
+    };
+    Bridge.SetCellLoader([](const FCellKey& Key, const FCellDescriptor&, FCellLoadedPayload& Payload)
+    {
+        Payload.MaterializationCost = Key.CoordX < 2 ? 2 : Key.CoordX == 2 ? 5 : 0;
+        return Key.CoordX != 5;
+    });
+    Bridge.SetCellMaterializer([&](const FCellKey& Key, FChunkGroupId, IECSRegistry&, const FCellLoadedPayload&)
+    {
+        Delivered.push_back(Key.CoordX);
+    });
+    (void)Partition.UpdateStreaming(0, 0, 0);
+    CHECK(WaitForLoader() && Bridge.GetCompletionStats().Outstanding == 9);
+    CHECK(Bridge.PumpAsyncCellLoads() == 1 && Bridge.GetCompletionStats().CostUsed == 2);
+    const auto Reload = AlwaysLoadedCell(4);
+    const auto Generation = Partition.GetCellLoadGeneration(Reload.Key);
+    CHECK(Partition.UnregisterCell(Reload.Key) && Partition.RegisterCell(Reload));
+    (void)Partition.UpdateStreaming(0, 0, 0);
+    CHECK(WaitForLoader() && Partition.GetCellLoadGeneration(Reload.Key) != Generation);
+    CHECK(Bridge.PumpAsyncCellLoads() == 1 && Bridge.GetCompletionStats().CostUsed == 2);
+    CHECK(Bridge.PumpAsyncCellLoads() == 1 && Bridge.GetCompletionStats().Oversized);
+    CHECK(Bridge.GetCompletionStats().CostUsed == 5 && Delivered.back() == 2);
+    CHECK(Bridge.PumpAsyncCellLoads() == 1 && Delivered.back() == 3);
+    const auto Mixed = Bridge.GetCompletionStats();
+    CHECK(Mixed.Retired == 3 && Mixed.Stale == 1 && Mixed.Failed == 1 && Mixed.CostUsed == 1);
+    CHECK(Partition.GetCellState(Reload.Key) == ECellStateType::Loading);
+    CHECK(Partition.GetCellState(AlwaysLoadedCell(5).Key) == ECellStateType::Unloaded);
+    Bridge.FlushAsyncCellLoads();
+    CHECK(Bridge.GetCompletionStats().Materialized == 4 && !Bridge.GetCompletionStats().Outstanding);
+    CHECK((Delivered == std::vector<std::int64_t>{0, 1, 2, 3, 6, 7, 8, 4}));
+
+    // Retain payloads in both the driver batch and mailbox. Teardown must release
+    // their captures without ever applying a pending load to the ECS.
+    Partition.ClearCells();
+    for (int I = 0; I < 5; ++I) { CHECK(Partition.RegisterCell(AlwaysLoadedCell(I))); }
+    auto Token = std::make_shared<int>(42);
+    std::weak_ptr<int> Held = Token;
+    Bridge.SetCellLoader([Keep = std::move(Token)](const FCellKey&, const FCellDescriptor&, FCellLoadedPayload& Payload)
+    {
+        Payload.UserData = Keep;
+        return true;
+    });
+    (void)Partition.UpdateStreaming(0, 0, 0);
+    CHECK(WaitForLoader() && Bridge.PumpAsyncCellLoads() == 3);
+    CHECK(Partition.RegisterCell(AlwaysLoadedCell(10)));
+    (void)Partition.UpdateStreaming(0, 0, 0);
+    CHECK(WaitForLoader() && Bridge.GetCompletionStats().Outstanding == 3);
+    Bridge.SetCellLoader({});
+    Bridge.BeginStop();
+    CHECK(!Held.expired() && !Bridge.CanRequestLoad() && !Bridge.PumpAsyncCellLoads());
+    World.Shutdown();
+    CHECK(Held.expired() && Delivered.size() == 11);
+    return true;
+}
+
 class FGameplayWorldTestApp final : public Maho::FEngineBase
 {
 protected:
@@ -1069,10 +1334,14 @@ protected:
     {
         if (!TestEcsV2(TaskSystem(), WorkerPool()))   { return 1; }
         if (!TestSceneFeature(TaskSystem()))          { return 1; }
+        if (!TestOriginJoin(TaskSystem()))            { return 1; }
         if (!TestSceneReattach())                     { return 1; }
         if (!TestSceneWithoutSpatialIndex())          { return 1; }
         if (!TestSpatialAccelV2())                    { return 1; }
         if (!TestWorldPartitionV2())                  { return 1; }
+        if (!TestStreamingReattach())                 { return 1; }
+        if (!TestStreamingBackpressure())              { return 1; }
+        if (!TestStreamingCompletionCosts())           { return 1; }
         if (!TestSpatialLeaseV2())                    { return 1; }
         if (!TestOpenWorldFrameworkE2E(TaskSystem())) { return 1; }
 

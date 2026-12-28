@@ -65,7 +65,8 @@ struct FProbe final : IGameplayFeature
     {
         ++Fixed;
         const auto* Clock = Ctx.Registry->GetSingleton<FSimulationClock>();
-        Valid &= Clock && Clock->FixedStepCount == Ctx.SubStepIndex + 1 &&
+        Valid &= Clock && Clock->FixedStepCount == Ctx.SubStepIndex &&
+                 Clock->CompletedFixedSteps == Fixed - 1 &&
                  Clock->FrameNumber == Ctx.Clock->FrameNumber && Ctx.StepDeltaTime == 0.125;
     }
 
@@ -238,7 +239,12 @@ bool TestFailure(EResult Expected, std::string_view FailedFeature, float Gravity
     CHECK(Game.GetClock().FixedStepCount == CompletedSteps);
     const auto* Published = Game.GetRegistry().GetSingleton<FSimulationClock>();
     CHECK(Published && Published->FixedStepCount == CompletedSteps);
-    if (!CompletedSteps) { CHECK(Published->ElapsedTime == 0 && Game.GetClock().ElapsedTime == 0); }
+    CHECK(Published->CompletedFixedSteps == CompletedSteps);
+    const bool Admitted = Expected == EResult::FixedStepFailed;
+    CHECK(Published->ElapsedTime == (Admitted ? Frame.DeltaTime : 0));
+    CHECK(Published->PendingFixedTime + Published->FixedTime() == Published->ElapsedTime);
+    CHECK(Game.GetTickProgress().CompletedTick == 0 &&
+          Game.GetTickProgress().Phase == (Admitted ? EGameplayPhase::FixedStep : EGameplayPhase::Origin));
     FAIDecision Decision{};
     FAnimPlaybackState Play{};
     CHECK(Fault.Features.AI.GetWorld()->GetDecision(Agent, Decision) && Decision.Action == 30);

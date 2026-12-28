@@ -78,21 +78,25 @@ bool RunWorld()
 |---|---|---|
 | [Scene](Features/SceneFeature/Public/Components/SceneComponent/SceneComponents.h) | 局部和世界变换、层级、包围盒、GUID | `TSceneFeature<Dim>` 处理父子关系、坐标和快照。可组合空间索引、流送和编辑租约 |
 | [Render](Features/RenderFeature/README.md) | 精灵、静态与骨骼网格、实例化静态网格、动态网格、样条网格、地形、植被批次、HLOD、相机、灯光、贴花、排序 | `Gameplay::TRenderFeature<Dim>` 增量更新每个世界的 `IRenderScene`，交接只读快照 |
-| [Physics](Features/PhysicsFeature/README.md) | `FRigidBodyComponent`、`FColliderComponent` | `FPhysicsFeature` 同步根实体、推进固定步并写回位姿 |
+| [Physics](Features/PhysicsFeature/README.md) | `FRigidBodyComponent`、`FColliderComponent`、可选 `FRigidBodyInputComponent` | `FPhysicsFeature` 接收速度和传送指令，推进固定步并发布根实体位姿 |
 | [Navigation](Features/NavigationFeature/README.md) | `FNavAgentComponent` | `FNavigationFeature` 查询路径并缓存结果，项目决定如何移动 |
 | [AI](../../Docs/AI.md) | `FAIAgentComponent` | `FAIFeature` 注册程序、输入事实、发布状态与动作 |
 | [Animation](../../Docs/Animation.md) | `FAnimationComponent` | `FAnimationFeature` 管理片段、播放和混合，按需复制姿态 |
 | [Audio](Features/AudioFeature/README.md) | `FAudioSourceComponent`、`FAudioListenerComponent` | `FAudioFeature` 在宿主初始化的设备上管理当前世界的片段和声部。支持非空间播放及 2D 空间衰减 |
 | [Script](Features/ScriptFeature/README.md) | `FScriptComponent` | `FScriptFeature` 按世界管理 VM 和实体脚本实例，默认 Lua 5.4.7 |
-| [UI](../../Docs/UI.md) | `FUIViewComponent` | `FUIFeature` 每次逻辑更新汇总可见实体，驱动本世界的声明式视图和交互。项目选择快照交给渲染侧 |
+| [UI](../../Docs/UI.md) | `FUIViewComponent` | `FUIFeature` 在归属变化时汇总可见实体，每次更新驱动声明式视图和交互。项目选择快照交给渲染侧 |
 
 ## 执行和失败
 
-1. `Initialize` 按 `GetOrder()` 稳定挂载。初始化失败时逆序解绑已成功挂载的实例，失败者自行清理部分状态。运行期间可以显式挂载、解绑外部 Feature。外部实例须活到解绑完成。关闭时按实际挂载逆序清理。
-2. `Tick` 先收回上次延后等待的任务，再处理原点变更、帧开始、固定步和普通更新。固定步由项目 Traits 或 Feature 申请，默认步长为 1/60 秒，每轮最多 8 步。失败后用 `GetLastTickResult()` 和 `GetFailedFeatureName()` 诊断。失败会阻止继续推进，先关闭世界再重建。
-3. 由驱动线程声明任务和写入权限。同步访问前用 `Context.Synchronize<T...>()` 等待冲突组件任务。结构变更、分区销毁、延迟创建可能修改 ECS 的子模块前，先结束所有在途访问。若选择 `bWaitTasksAtFrameEnd = false`，调用方要保证任务系统和捕获对象活到下一次回收。
+1. `Initialize` 按 `GetOrder()` 稳定挂载，检查 `GetPrerequisites()` 的依赖和顺序。初始化失败时逆序解绑已成功挂载的实例，失败者自行清理部分状态。外部 Feature 必须活到解绑完成。运行中增减 Feature 要保持装配有效。关闭时按实际挂载逆序清理。
+2. `Tick` 先回收延后等待的任务，再处理原点变更、帧开始、固定步和普通更新。固定步由项目 Traits 或 Feature 申请，默认步长为 1/60 秒，每轮最多 8 步，余量保留。失败后用 `GetTickProgress()`、`GetLastTickResult()` 和 `GetFailedFeatureName()` 诊断。失败会阻止继续推进，先关闭世界再重建。
+3. 由驱动线程声明任务和写入权限。可失败的任务体用 `Context.CheckedTask` 包装。同步访问前检查 `Context.Synchronize<T...>()` 的返回值，结构变更前检查 `Context.SynchronizeAll()`。传入任务系统且选择 `bWaitTasksAtFrameEnd = false` 时，正常提交返回 `Pending`。调用 `FinishTick()` 获取最终结果，调用方要保证任务系统和捕获对象活到回收完成。
 4. 只在生命周期内使用 Feature 提供的后端视图，不手动销毁或重复推进。分区失活或实体移除会触发绑定回收。显式请求比同一轮中间的删加历史更可靠，重复播放或重新创建使用各组件的请求号。
 5. 冻结渲染输入时提取自有快照，渲染任务不保留 ECS 列、后端指针或借用外的视图。
+
+## 状态重建
+
+[状态演化与验证](../../Docs/GameplayEvolution.md)说明写权、时间、增量传播、交付和有界回放。项目可选用 `TGameplayReplay`。只用框架时无需引入 Reflect 和 Archive。
 
 ## 验证
 

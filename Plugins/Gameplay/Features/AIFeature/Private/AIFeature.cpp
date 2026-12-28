@@ -19,6 +19,11 @@ struct FAIFeature::FState
         std::uint64_t Facts = 0;
         std::uint32_t InitialState = 0;
         std::uint32_t Request = 0;
+
+        bool MatchesAgent(const FAIAgentComponent& C) const noexcept
+        {
+            return Agent.IsValid() && Program == C.Program && InitialState == C.InitialState && Request == C.Request;
+        }
     };
 
     TServiceLease<IAIService> Service;
@@ -26,6 +31,9 @@ struct FAIFeature::FState
     IECSRegistry* Registry = nullptr;
     std::unordered_map<FAssetGuid, FAIProgramHandle, FAssetGuidHasher> Programs;
     TComponentBindings<FAIAgentComponent, FBinding> Bindings;
+    TBindingOutputs<FAIAgentHandle> Outputs;
+    FComponentSyncStats Stats{};
+    bool Published = false;
 
     explicit FState(IECSRegistry& InRegistry) : Registry(&InRegistry), Bindings(InRegistry) {}
 
@@ -35,13 +43,18 @@ struct FAIFeature::FState
         if (World && !Service->DestroyWorld(World)) { ReportError("AI feature world destruction failed"); }
     }
 
-    bool Apply(const FAIAgentComponent& C, FBinding& B)
+    bool Release(const FBinding& B)
     {
-        if (!B.Agent.IsValid() || B.Program != C.Program || B.InitialState != C.InitialState || B.Request != C.Request)
+        return Outputs.Retire(B.Agent) && World->DestroyAgent(B.Agent);
+    }
+
+    bool Apply(FEntity Entity, const FAIAgentComponent& C, FBinding& B)
+    {
+        if (!B.MatchesAgent(C))
         {
             const auto Program = Programs.find(C.Program);
             if (Program == Programs.end()) { return false; }
-            if (B.Agent.IsValid() && !World->DestroyAgent(B.Agent)) { return false; }
+            if (B.Agent.IsValid() && !Release(B)) { return false; }
             B.Agent = World->CreateAgent(Program->second, C.Facts, C.InitialState);
             if (!B.Agent.IsValid()) { return false; }
             B.Program = C.Program;
@@ -50,6 +63,25 @@ struct FAIFeature::FState
         }
         else if (B.Facts != C.Facts && !World->SetFacts(B.Agent, C.Facts)) { return false; }
         B.Facts = C.Facts;
+        return Outputs.Include(Entity, B.Agent);
+    }
+
+    bool Publish(FEntity Entity, FAIAgentHandle Handle)
+    {
+        ++Stats.Readbacks;
+        const auto* C = Registry->GetComponentConst<FAIAgentComponent>(Entity);
+        FAIDecision Decision;
+        if (!C || !World->GetDecision(Handle, Decision)) { return false; }
+        if (C->Revision == Decision.Revision && C->State == Decision.State && C->Action == Decision.Action)
+        {
+            return true;
+        }
+        auto* Out = Registry->GetComponent<FAIAgentComponent>(Entity);
+        if (!Out) { return false; }
+        Out->State = Decision.State;
+        Out->Action = Decision.Action;
+        Out->Revision = Decision.Revision;
+        ++Stats.WrittenRows;
         return true;
     }
 
@@ -57,36 +89,15 @@ struct FAIFeature::FState
     {
         bool Changed = false;
         if (!Bindings.Synchronize(Changed,
-            [this](const FBinding& B) { return World->DestroyAgent(B.Agent); },
-            [this](const FAIAgentComponent& C, FBinding& B) { return Apply(C, B); })) { return false; }
+            [this](const FBinding& B) { return Release(B); },
+            [this](FEntity E, const FAIAgentComponent& C, FBinding& B) { return Apply(E, C, B); },
+            &Stats)) { return false; }
         // Direct users of GetWorld() must also advance when no ECS agents are active.
-        World->Tick(Clock);
-        const auto Stats = World->GetLastTickStats();
-        if (Stats.InvalidClock) { return false; }
-        if (Changed || Stats.Changed)
-        {
-            bool Ok = true;
-            std::as_const(*Registry).Query().ForEach([&](FEntity Entity, const FAIAgentComponent& C)
-            {
-                const auto* B = Bindings.Find(Entity);
-                FAIDecision Decision;
-                if (!B || !World->GetDecision(B->Agent, Decision))
-                {
-                    Ok = false;
-                    return;
-                }
-                if (C.Revision == Decision.Revision && C.State == Decision.State && C.Action == Decision.Action)
-                {
-                    return;
-                }
-                auto* Out = Registry->GetComponent<FAIAgentComponent>(Entity);
-                if (!Out) { Ok = false; return; }
-                Out->State = Decision.State;
-                Out->Action = Decision.Action;
-                Out->Revision = Decision.Revision;
-            });
-            if (!Ok) { return false; }
-        }
+        const auto Decisions = World->Tick(Clock);
+        const auto TickStats = World->GetLastTickStats();
+        Stats.Evaluated = TickStats.Evaluated;
+        if (TickStats.InvalidClock || Decisions.size() != TickStats.Changed) { return false; }
+        if (!Outputs.Publish(Decisions, [this](FEntity E, FAIAgentHandle H) { return Publish(E, H); })) { return false; }
         Bindings.Commit();
         return true;
     }
@@ -128,6 +139,18 @@ IAIWorld* FAIFeature::GetWorld() const noexcept
     return State ? State->World : nullptr;
 }
 
+bool FAIFeature::GetDecision(FEntity Entity, FAIDecision& Out) const noexcept
+{
+    if (!State || !State->Published) { return false; }
+    const auto* B = State->Bindings.Find(Entity);
+    if (!B) { return false; }
+    const auto& Registry = std::as_const(*State->Registry);
+    const auto* C = Registry.GetComponentConst<FAIAgentComponent>(Entity);
+    return C && B->MatchesAgent(*C) && B->Facts == C->Facts
+        && Registry.IsPartitionGroupActive(Registry.GetEntityPartitionGroup(Entity))
+        && State->World->GetDecision(B->Agent, Out);
+}
+
 bool FAIFeature::RegisterProgram(FAssetGuid Id, std::span<const FAIStateDesc> States) noexcept
 {
     if (!State || !Id.IsValid()) { return false; }
@@ -144,6 +167,11 @@ bool FAIFeature::RegisterProgram(FAssetGuid Id, std::span<const FAIStateDesc> St
     return false;
 }
 
+FComponentSyncStats FAIFeature::GetLastSyncStats() const noexcept
+{
+    return State && State->Published ? State->Stats : FComponentSyncStats{};
+}
+
 bool FAIFeature::UnregisterProgram(FAssetGuid Id) noexcept
 {
     if (!State) { return false; }
@@ -155,13 +183,16 @@ bool FAIFeature::UnregisterProgram(FAssetGuid Id) noexcept
 
 void FAIFeature::OnTick(const FGameplayTickContext& Context)
 {
+    if (State) { State->Published = false; }
     try
     {
         if (!State || !Context.Clock || Context.Registry != State->Registry
             || !Context.Synchronize<FAIAgentComponent>() || !State->Tick(*Context.Clock))
         {
             Context.Fail();
+            return;
         }
+        State->Published = true;
     }
     catch (...) { Context.Fail(); }
 }

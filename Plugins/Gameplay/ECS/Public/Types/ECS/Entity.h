@@ -9,8 +9,9 @@ namespace Maho
 {
 
 /// Runtime identity within the loaded ECS implementation. Registries draw distinct
-/// generations from a shared 32-bit sequence. Never persist handles across module reloads
-/// or generation wraparound. Use stable application GUIDs for saved world references.
+/// generations from a shared 32-bit sequence. The default implementation rejects
+/// allocation when a new generation cannot be issued. Never persist handles across
+/// module reloads. Use stable application GUIDs for saved world references.
 struct FEntity
 {
     std::uint32_t Index      = 0;

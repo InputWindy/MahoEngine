@@ -6,7 +6,8 @@
 namespace Maho
 {
 
-/// Requests are sampled at tick boundaries. Increment Request to replay, including when
+/// Requests are sampled at tick boundaries. Multiple edits collapse to one final request.
+/// Use FAudioFeature::PlayOneShot for separate actions. Increment Request to replay, including when
 /// removing and re-adding the same component between ticks. Loop and attenuation are
 /// creation settings. World position for spatial sources comes from FWorldTransform2DComponent.
 struct FAudioSourceComponent

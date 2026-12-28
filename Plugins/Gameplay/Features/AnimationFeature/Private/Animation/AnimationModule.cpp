@@ -5,6 +5,7 @@
 #include <Core/Module/Module.h>
 
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -14,13 +15,25 @@ namespace
 using namespace Maho;
 using namespace Maho::AnimationDetail;
 
-template<class T>
-T NextId() noexcept
+constexpr std::uint64_t NextValue(std::uint64_t Previous) noexcept
 {
-    static std::atomic<T> Last{0};
-    T Id;
-    do { Id = Last.fetch_add(1, std::memory_order_relaxed) + 1; } while (!Id);
-    return Id;
+    return Previous == std::numeric_limits<std::uint64_t>::max() ? 0 : Previous + 1;
+}
+
+static_assert(NextValue(UINT32_MAX) == (UINT64_C(1) << 32));
+static_assert(NextValue(UINT64_MAX - 1) == UINT64_MAX && NextValue(UINT64_MAX) == 0);
+
+template<class THandle>
+std::uint64_t NextId() noexcept
+{
+    // Worlds allocate concurrently. Never publish a wrapped counter, even transiently.
+    static std::atomic<std::uint64_t> Last{0};
+    auto Previous = Last.load(std::memory_order_relaxed);
+    while (const auto Next = NextValue(Previous))
+    {
+        if (Last.compare_exchange_weak(Previous, Next, std::memory_order_relaxed)) { return Next; }
+    }
+    return 0;
 }
 
 struct FPlayhead
@@ -98,9 +111,14 @@ struct FPlayer
         Sample();
     }
 
+    bool CanAdvance() const noexcept
+    {
+        // A fade has its own clock even if the target playhead is stationary.
+        return !Paused && (Source.Clip || (Target.Rate != 0 && !Target.Finished()));
+    }
+
     void Advance(double Delta) noexcept
     {
-        if (Paused || (!Source.Clip && (Target.Finished() || Target.Rate == 0))) { return; }
         Target.Advance(Delta);
         if (Source.Clip)
         {
@@ -115,7 +133,7 @@ struct FPlayer
 constexpr auto NoSlot = std::numeric_limits<std::uint32_t>::max();
 struct FSlot
 {
-    std::uint32_t Generation = 0;
+    std::uint64_t Generation = 0;
     std::uint32_t ActiveIndex = 0;
     std::uint32_t NextFree = NoSlot;
     FPlayer Player;
@@ -140,7 +158,8 @@ public:
         {
             auto Clip = std::make_shared<FClip>();
             if (!Clip->Init(Desc, Dimension)) { return {}; }
-            const FAnimClipHandle Handle{NextId<std::uint64_t>()};
+            const FAnimClipHandle Handle{NextId<FAnimClipHandle>()};
+            if (!Handle.IsValid()) { return {}; }
             Clip->Handle = Handle;
             if (!Clips.try_emplace(Handle.Value, std::move(Clip)).second) { return {}; }
             return Handle;
@@ -174,12 +193,15 @@ public:
             }
             const auto Index = FirstFree;
             auto& Slot = Slots[Index];
-            Active.push_back(Index); // Last throwing operation. A free slot stays reusable on failure.
+            const FAnimInstanceHandle Instance{Index, NextId<FAnimInstanceHandle>()};
+            if (!Instance.IsValid()) { return {}; }
+            Active.push_back(Instance); // Last throwing operation. A free slot stays reusable on failure.
             FirstFree = Slot.NextFree;
             Slot.ActiveIndex = static_cast<std::uint32_t>(Active.size() - 1);
-            Slot.Generation = NextId<std::uint32_t>();
+            Slot.Generation = Instance.Generation;
             Slot.Player = std::move(New);
-            return {Index, Slot.Generation};
+            UpdateMembership(Slot);
+            return Instance;
         }
         catch (...) { return {}; }
     }
@@ -188,8 +210,8 @@ public:
     {
         if (!Find(Handle)) { return false; }
         auto& Slot = Slots[Handle.Index];
-        Slots[Active.back()].ActiveIndex = Slot.ActiveIndex;
-        Active[Slot.ActiveIndex] = Active.back();
+        if (Slot.ActiveIndex < Moving) { SwapRows(Slot.ActiveIndex, --Moving); }
+        SwapRows(Slot.ActiveIndex, static_cast<std::uint32_t>(Active.size() - 1));
         Active.pop_back();
         Slot.Player = {};
         Slot.Generation = 0;
@@ -208,6 +230,7 @@ public:
             || (BlendSeconds > 0 && Player->Source.Clip)
             || !Player->Target.Clip->Compatible(*It->second)) { return false; }
         Player->Play(It->second, Params, BlendSeconds);
+        UpdateMembership(Slots[Handle.Index]);
         return true;
     }
 
@@ -218,6 +241,7 @@ public:
         Player->Source = {};
         Player->Target.Seek(Seconds);
         Player->Sample();
+        UpdateMembership(Slots[Handle.Index]);
         return true;
     }
 
@@ -226,6 +250,7 @@ public:
         auto* Player = Find(Handle);
         if (!Accepting.load() || !Player) { return false; }
         Player->Paused = Paused;
+        UpdateMembership(Slots[Handle.Index]);
         return true;
     }
 
@@ -234,13 +259,23 @@ public:
         auto* Player = Find(Handle);
         if (!Accepting.load() || !Player || !std::isfinite(Rate)) { return false; }
         Player->Target.Rate = Rate;
+        UpdateMembership(Slots[Handle.Index]);
         return true;
     }
 
-    void Evaluate(const FSimulationClock& Clock) noexcept override
+    std::span<const FAnimInstanceHandle> Evaluate(const FSimulationClock& Clock) noexcept override
     {
-        if (!Accepting.load() || !(Clock.DeltaTime > 0) || !std::isfinite(Clock.DeltaTime)) { return; }
-        for (const auto Index : Active) { Slots[Index].Player.Advance(Clock.DeltaTime); }
+        if (!Accepting.load() || !(Clock.DeltaTime > 0) || !std::isfinite(Clock.DeltaTime)) { return {}; }
+        const auto Count = Moving;
+        for (std::uint32_t Row = 0; Row < Moving; )
+        {
+            auto& Player = Slots[Active[Row].Index].Player;
+            Player.Advance(Clock.DeltaTime);
+            if (Player.CanAdvance()) { ++Row; }
+            else { SwapRows(Row, --Moving); }
+        }
+        // Retired rows stay in the original prefix. Publish their final samples once.
+        return {Active.data(), Count};
     }
 
     bool GetPlayback(FAnimInstanceHandle Handle, FAnimPlaybackState& Out) const noexcept override
@@ -279,6 +314,22 @@ public:
     }
 
 private:
+    void SwapRows(std::uint32_t A, std::uint32_t B) noexcept
+    {
+        if (A == B) { return; }
+        std::swap(Active[A], Active[B]);
+        Slots[Active[A].Index].ActiveIndex = A;
+        Slots[Active[B].Index].ActiveIndex = B;
+    }
+
+    void UpdateMembership(const FSlot& Slot) noexcept
+    {
+        const bool Advances = Slot.Player.CanAdvance();
+        if (Advances == (Slot.ActiveIndex < Moving)) { return; }
+        if (Advances) { SwapRows(Slot.ActiveIndex, Moving++); }
+        else { SwapRows(Slot.ActiveIndex, --Moving); }
+    }
+
     static bool Valid(const FAnimPlayParams& Params) noexcept
     {
         return std::isfinite(Params.StartSeconds) && std::isfinite(Params.Rate);
@@ -304,7 +355,9 @@ private:
     const std::atomic<bool>& Accepting;
     std::unordered_map<std::uint64_t, std::shared_ptr<const FClip>> Clips;
     std::vector<FSlot> Slots;
-    std::vector<std::uint32_t> Active;
+    // Active[0, Moving) advances, the rest stay alive without per-tick work.
+    std::vector<FAnimInstanceHandle> Active;
+    std::uint32_t Moving = 0;
     std::uint32_t FirstFree = NoSlot;
 };
 

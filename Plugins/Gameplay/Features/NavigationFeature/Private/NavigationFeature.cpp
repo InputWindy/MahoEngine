@@ -2,6 +2,7 @@
 #include <NavigationFeature/NavigationFeature.h>
 
 #include <Core/Diagnostics/Fatal.h>
+#include <GameplayFramework/ComponentChanges.h>
 #include <SceneComponent/SceneComponents.h>
 
 #include <string>
@@ -37,7 +38,6 @@ bool FNavigationFeature::OnAttach(const FGameplayContext& Context)
     if (!World) { return false; }
     Service = std::move(Lease);
     Registry = &Reg;
-    LocalTransformType = Local.TypeId;
     return true;
 }
 
@@ -54,10 +54,12 @@ void FNavigationFeature::OnDetach(const FGameplayContext&) noexcept
     }
     World = nullptr;
     Registry = nullptr;
-    LocalTransformType = nullptr;
+    Published = false;
     Service.Reset();
     LastVersion = 0;
     LastRevision = 0;
+    LastVisibility = Lifecycle = 0;
+    LastCandidates = 0;
     LastQueryCount = 0;
 }
 
@@ -69,12 +71,42 @@ bool FNavigationFeature::OnOriginShift(const FVec3d& Delta) noexcept
 
 const FNavPathResult* FNavigationFeature::GetPath(FEntity Entity) const
 {
+    const auto* Sample = ReadPath(Entity, true);
+    return Sample ? &Sample->Path : nullptr;
+}
+
+const FNavPathSample* FNavigationFeature::GetLastPath(FEntity Entity) const
+{
+    return ReadPath(Entity, false);
+}
+
+const FNavPathSample* FNavigationFeature::ReadPath(FEntity Entity, bool RequireCurrent) const
+{
+    if (!Published) { return nullptr; }
     const auto It = Requests.find(Entity);
-    if (It == Requests.end() || !Registry->HasComponentRaw(Entity, LocalTransformType)
-        || !Registry->HasComponent<FNavAgentComponent>(Entity)
-        || !Registry->IsPartitionGroupActive(Registry->GetEntityPartitionGroup(Entity))
-        || World->GetRevision() != It->second.Path.Revision) { return nullptr; }
-    return &It->second.Path;
+    if (It == Requests.end()) { return nullptr; }
+    const auto& Sample = It->second;
+    const auto* Agent = Registry->GetComponentConst<FNavAgentComponent>(Entity);
+    if (!Agent || !Registry->IsPartitionGroupActive(Registry->GetEntityPartitionGroup(Entity))
+        || World->GetRevision() != Sample.Path.Revision) { return nullptr; }
+    const auto* Hierarchy = Registry->GetComponentConst<FHierarchyComponent>(Entity);
+    if (Hierarchy && Hierarchy->Parent.IsValid()) { return nullptr; }
+    const auto Read = [&]<ESpaceDimType Dim>() -> const FNavPathSample*
+    {
+        const auto* Local = Registry->GetComponentConst<TLocalTransformComponent<Dim>>(Entity);
+        if (!Local || (RequireCurrent && !Sample.Matches(TSpaceTraits<Dim>::GetAbsolutePosition3d(Local->Value), *Agent)))
+        {
+            return nullptr;
+        }
+        return &Sample;
+    };
+    switch (World->GetDimension())
+    {
+    case ESpaceDimType::Space2D: return Read.operator()<ESpaceDimType::Space2D>();
+    case ESpaceDimType::Space2_5D: return Read.operator()<ESpaceDimType::Space2_5D>();
+    case ESpaceDimType::Space3D: return Read.operator()<ESpaceDimType::Space3D>();
+    }
+    return nullptr;
 }
 
 template <ESpaceDimType Dim>
@@ -83,59 +115,37 @@ bool FNavigationFeature::Sync(const FGameplayTickContext& Context)
     using FLocal = TLocalTransformComponent<Dim>;
     if (!Context.Synchronize<FLocal, FHierarchyComponent, FNavAgentComponent>()) { return false; }
     const auto& Source = std::as_const(*Registry);
+    const auto Revision = World->GetRevision();
+    bool Full = !LastVersion || LastVisibility != Source.GetVisibilityVersion();
+    if (!Detail::RetireBindings<FLocal, FNavAgentComponent>(Source, Lifecycle, Full, Requests,
+        [](FNavPathSample&) { return true; })) { return false; }
+    // A new surface, obstruction or origin can change the best route even when
+    // the edited region does not intersect any segment of the old route.
+    Full |= LastRevision != Revision;
+    if (!Full && LastVersion == Source.GetComponentWriteVersion()) { return true; }
     auto Query = Source.Query();
     Query.WithAll<FLocal, FNavAgentComponent>();
-    const auto Revision = World->GetRevision();
     std::vector<FEntityChunkView> Chunks;
-    Query.CollectChunks(Chunks);
-    std::size_t Active = 0;
-    for (const auto& Chunk : Chunks) { Active += Chunk.EntityCount; }
-    if (LastVersion && Revision == LastRevision && Active == Requests.size()
-        && !FEntityQueryBuilder(Query).WithChangedSinceVersion<FLocal>(LastVersion).ChunkCount()
-        && !FEntityQueryBuilder(Query).WithChangedSinceVersion<FNavAgentComponent>(LastVersion).ChunkCount()
-        && !FEntityQueryBuilder(Query).WithChangedSinceVersion<FHierarchyComponent>(LastVersion).ChunkCount())
-    {
-        return true;
-    }
-
-    // Free old waypoint storage before querying a newly active partition.
-    if (!Requests.empty())
-    {
-        for (const auto& Chunk : Chunks)
-        {
-            for (const auto Entity : Chunk.GetEntities())
-            {
-                auto It = Requests.find(Entity);
-                if (It != Requests.end()) { It->second.bSeen = true; }
-            }
-        }
-        for (auto It = Requests.begin(); It != Requests.end(); )
-        {
-            if (!It->second.bSeen) { It = Requests.erase(It); }
-            else { It->second.bSeen = false; ++It; }
-        }
-    }
+    Detail::CollectChangedChunks<FLocal, FNavAgentComponent, FHierarchyComponent>(
+        Query, LastRevision != Revision ? 0 : LastVersion, Requests.size(), Chunks);
 
     FVec3d Origin = Context.Origin;
     if constexpr (Dim == ESpaceDimType::Space2D) { Origin.Z = 0; }
-    bool Valid = true;
-    Query.ForEach([&](FEntity E, const FLocal& Local, const FNavAgentComponent& Agent)
+    const auto Apply = [&](FEntity E, const FLocal& Local, const FNavAgentComponent& Agent)
     {
-        if (!Valid) { return; }
         const auto* H = Source.GetComponentConst<FHierarchyComponent>(E);
-        if (H && H->Parent.IsValid()) { Valid = false; return; }
+        if (H && H->Parent.IsValid()) { return false; }
 
         const auto Start = TSpaceTraits<Dim>::GetAbsolutePosition3d(Local.Value);
         auto [It, Added] = Requests.try_emplace(E);
         auto& Request = It->second;
-        if (Added || Request.Path.Revision != Revision || Request.Start != Start || Request.Goal != Agent.Goal
-            || Request.AreaMask != Agent.AreaMask || Request.RequestId != Agent.RequestId)
+        if (Added || Request.Path.Revision != Revision || !Request.Matches(Start, Agent))
         {
             FNavQueryFilter Filter;
             Filter.AreaMask = Agent.AreaMask;
             ++LastQueryCount;
             const auto Status = World->FindPathFiltered(Start - Origin, Agent.Goal - Origin, Filter, Request.Path);
-            if (Status == ENavResult::ResourceFailure) { Valid = false; return; }
+            if (Status == ENavResult::ResourceFailure) { return false; }
             // Retain a route in the same absolute coordinate space as the owning ECS world.
             for (auto& Point : Request.Path.Waypoints) { Point += Origin; }
             Request.Start = Start;
@@ -148,21 +158,36 @@ bool FNavigationFeature::Sync(const FGameplayTickContext& Context)
         if (Agent.Status != Path.Status || Agent.Cost != Path.Cost || Agent.WaypointCount != Path.Waypoints.size())
         {
             auto* Output = Registry->GetComponent<FNavAgentComponent>(E);
-            if (!Output) { Valid = false; return; }
+            if (!Output) { return false; }
             Output->Status = Path.Status;
             Output->Cost = Path.Cost;
             Output->WaypointCount = static_cast<std::uint32_t>(Path.Waypoints.size());
         }
-    });
-    if (!Valid) { return false; }
-    LastVersion = Source.GetWriteVersion();
+        return true;
+    };
+    for (const auto& Chunk : Chunks)
+    {
+        const auto Entities = Chunk.GetEntities();
+        const auto Locals = Chunk.ReadColumn<FLocal>();
+        const auto Agents = Chunk.ReadColumn<FNavAgentComponent>();
+        LastCandidates += Entities.size();
+        for (std::size_t I = 0; I < Entities.size(); ++I)
+        {
+            if (!Apply(Entities[I], Locals[I], Agents[I])) { return false; }
+        }
+    }
+    LastVersion = Source.GetComponentWriteVersion();
     LastRevision = Revision;
+    LastVisibility = Source.GetVisibilityVersion();
+    Lifecycle = Source.GetLifecycleEventSequence();
     return true;
 }
 
 void FNavigationFeature::OnTick(const FGameplayTickContext& Context)
 {
+    Published = false;
     LastQueryCount = 0;
+    LastCandidates = 0;
     bool Success = false;
     try
     {
@@ -175,6 +200,7 @@ void FNavigationFeature::OnTick(const FGameplayTickContext& Context)
         }
     }
     catch (...) { Success = false; }
+    Published = Success;
     if (!Success) { Context.Fail(); }
 }
 

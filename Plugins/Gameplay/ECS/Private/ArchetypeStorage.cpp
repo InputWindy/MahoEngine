@@ -12,14 +12,25 @@ namespace Maho::EcsDetail
 namespace
 {
 
-// A registry shares its generation across a batch of distinct indices. Only the first
-// allocation and reuse of an index from that same batch touch the cross-registry counter.
+// Zero reports exhaustion. Wrapping to one could revive a handle from any registry.
+[[nodiscard]] constexpr std::uint32_t NextGeneration(std::uint32_t Last) noexcept
+{
+    return Last == UINT32_MAX ? 0u : Last + 1u;
+}
+static_assert(NextGeneration(0u) == 1u && NextGeneration(UINT32_MAX - 1u) == UINT32_MAX
+    && NextGeneration(UINT32_MAX) == 0u);
+
+// Distinct indices share a batch. Only first use and reuse within that batch
+// need to reserve a generation from the cross-registry counter.
 [[nodiscard]] std::uint32_t NewGeneration() noexcept
 {
     static std::atomic<std::uint32_t> Last{0};
-    std::uint32_t Result;
-    do { Result = Last.fetch_add(1u, std::memory_order_relaxed) + 1u; } while (Result == 0u);
-    return Result;
+    auto Previous = Last.load(std::memory_order_relaxed);
+    while (const auto Next = NextGeneration(Previous))
+    {
+        if (Last.compare_exchange_weak(Previous, Next, std::memory_order_relaxed)) { return Next; }
+    }
+    return 0u;
 }
 
 [[nodiscard]] std::size_t AlignUp(std::size_t Value, std::size_t Alignment) noexcept
@@ -254,12 +265,19 @@ bool CArchetypeStorage::AllocateRow(FArchetype& Arch, FChunkGroupId Group,
 
     const std::size_t NewIdx = Arch.Chunks.size();
     Arch.Chunks.push_back(std::move(NewChunk));
-    ++TotalChunkCount;
-
-    if (Arch.Chunks[NewIdx]->Count < Arch.Chunks[NewIdx]->Capacity)
+    try
     {
-        RegisterNonFullChunk(Arch, Group, NewIdx);
+        if (Arch.Chunks[NewIdx]->Count < Arch.Chunks[NewIdx]->Capacity)
+        {
+            RegisterNonFullChunk(Arch, Group, NewIdx);
+        }
     }
+    catch (...)
+    {
+        Arch.Chunks.pop_back();
+        throw;
+    }
+    ++TotalChunkCount;
 
     OutChunkIdx = NewIdx;
     OutRow      = 0;
@@ -360,30 +378,39 @@ FEntity CArchetypeStorage::CreateEntity(FChunkGroupId ChunkGroup,
     if (!Layout) { return KInvalidEntity; }
     FArchetype& Arch = *Layout;
 
-    std::size_t   ChunkIdx = 0;
-    std::uint32_t Row      = 0;
-    if (!AllocateRow(Arch, ChunkGroup, ChunkIdx, Row))
+    // Reject exhausted identities before consuming a free index or a chunk row.
+    // Clear() also requires the slot count itself to fit in uint32_t.
+    const bool Reuse = !FreeEntityIndices.empty();
+    if (!Reuse && (EntitySlots.size() >= UINT32_MAX || EntitySlots.size() == EntitySlots.max_size()))
     {
         return KInvalidEntity;
     }
-
-    std::uint32_t EntityIdx = 0;
-    if (!FreeEntityIndices.empty())
+    const auto EntityIdx = Reuse ? FreeEntityIndices.back() : static_cast<std::uint32_t>(EntitySlots.size());
+    if (!CurrentGeneration || (Reuse && EntitySlots[EntityIdx].Generation == CurrentGeneration))
     {
-        EntityIdx = FreeEntityIndices.back();
-        FreeEntityIndices.pop_back();
+        const auto Next = NewGeneration();
+        if (!Next) { return KInvalidEntity; }
+        CurrentGeneration = Next;
     }
-    else
+    if (!Reuse) { EntitySlots.emplace_back(); }
+    std::size_t   ChunkIdx = 0;
+    std::uint32_t Row      = 0;
+    try
     {
-        EntityIdx = static_cast<std::uint32_t>(EntitySlots.size());
-        EntitySlots.emplace_back();
+        if (!AllocateRow(Arch, ChunkGroup, ChunkIdx, Row))
+        {
+            if (!Reuse) { EntitySlots.pop_back(); }
+            return KInvalidEntity;
+        }
     }
+    catch (...)
+    {
+        if (!Reuse) { EntitySlots.pop_back(); }
+        throw;
+    }
+    if (Reuse) { FreeEntityIndices.pop_back(); }
 
     FEntitySlot& Slot = EntitySlots[EntityIdx];
-    if (Slot.Generation == CurrentGeneration)
-    {
-        CurrentGeneration = NewGeneration();
-    }
     Slot.Generation   = CurrentGeneration;
     Slot.ArchetypeId  = Arch.Id;
     Slot.ChunkIndex   = ChunkIdx;
@@ -397,7 +424,7 @@ FEntity CArchetypeStorage::CreateEntity(FChunkGroupId ChunkGroup,
     auto*             EntArr    = reinterpret_cast<FEntity*>(Ch.Memory + DataStart);
     EntArr[Row]                 = Entity;
 
-    const std::uint64_t NextVer = ++WriteVersion;
+    const std::uint64_t NextVer = MarkColumns();
     for (std::size_t Col = 0; Col < Arch.SortedTypes.size(); ++Col)
     {
         Ch.LastWriteFrames[Col]   = CurrentFrame;
@@ -437,7 +464,7 @@ bool CArchetypeStorage::DestroyEntity(FEntity Entity)
     FreeEntityIndices.push_back(Entity.Index);
 
     --LiveEntityCount;
-    ++WriteVersion;
+    MarkColumns();
     return true;
 }
 
@@ -481,7 +508,7 @@ void CArchetypeStorage::Clear()
     Singletons.clear();
     LiveEntityCount = 0;
     TotalChunkCount = 0;
-    ++WriteVersion;
+    MarkColumns();
 }
 
 bool CArchetypeStorage::AddComponent(FEntity Entity, const FComponentTypeDesc& Desc, const void* Data)
@@ -504,7 +531,7 @@ bool CArchetypeStorage::AddComponent(FEntity Entity, const FComponentTypeDesc& D
             std::memmove(Ch.ColumnPtr(ExistingCol) + static_cast<std::size_t>(Slot.Row) * OldArch.Sizes[ExistingCol],
                 Data, OldArch.Sizes[ExistingCol]);
         }
-        const std::uint64_t NextVer = ++WriteVersion;
+        const std::uint64_t NextVer = MarkColumns();
         Ch.LastWriteFrames[ExistingCol]   = CurrentFrame;
         Ch.LastWriteVersions[ExistingCol] = NextVer;
         return true;
@@ -537,7 +564,7 @@ bool CArchetypeStorage::AddComponent(FEntity Entity, const FComponentTypeDesc& D
     const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
     reinterpret_cast<FEntity*>(DstChunk.Memory + DataStart)[NewRow] = Entity;
 
-    const std::uint64_t NextVer = ++WriteVersion;
+    const std::uint64_t NextVer = MarkColumns();
     for (std::size_t DstCol = 0; DstCol < NewArch.SortedTypes.size(); ++DstCol)
     {
         DstChunk.LastWriteFrames[DstCol]   = CurrentFrame;
@@ -604,7 +631,7 @@ bool CArchetypeStorage::RemoveComponent(FEntity Entity, const void* TypeId)
     const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
     reinterpret_cast<FEntity*>(DstChunk.Memory + DataStart)[NewRow] = Entity;
 
-    const std::uint64_t NextVer = ++WriteVersion;
+    const std::uint64_t NextVer = MarkColumns();
     for (std::size_t DstCol = 0; DstCol < NewArch.SortedTypes.size(); ++DstCol)
     {
         DstChunk.LastWriteFrames[DstCol]   = CurrentFrame;
@@ -642,7 +669,7 @@ void* CArchetypeStorage::GetComponent(FEntity Entity, const void* TypeId) noexce
     }
     FChunk& Ch = *Arch.Chunks[Slot.ChunkIndex];
     {
-        const std::uint64_t NextVer = ++WriteVersion;
+        const std::uint64_t NextVer = MarkColumns();
         Ch.LastWriteFrames[Col]   = CurrentFrame;
         Ch.LastWriteVersions[Col] = NextVer;
     }
@@ -686,7 +713,7 @@ bool CArchetypeStorage::SetEntityChunkGroup(FEntity Entity, FChunkGroupId ChunkG
     const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
     reinterpret_cast<FEntity*>(DstChunk.Memory + DataStart)[DstRow] = Entity;
 
-    const std::uint64_t NextVer = ++WriteVersion;
+    const std::uint64_t NextVer = MarkColumns();
     for (std::size_t Col = 0; Col < Arch.SortedTypes.size(); ++Col)
     {
         DstChunk.LastWriteFrames[Col]   = CurrentFrame;
@@ -721,7 +748,7 @@ void CArchetypeStorage::SetChunkGroupActive(FChunkGroupId ChunkGroup, bool bActi
     if (!Changed) { return; }
     ++VisibilityVersion;
 
-    const std::uint64_t NextVer = ++WriteVersion;
+    const std::uint64_t NextVer = MarkColumns();
     for (auto& Arch : Archetypes)
     {
         for (auto& Ch : Arch->Chunks)
@@ -808,7 +835,7 @@ std::size_t CArchetypeStorage::DestroyChunkGroup(FChunkGroupId ChunkGroup)
     if (Destroyed > 0)
     {
         LiveEntityCount -= Destroyed;
-        ++WriteVersion;
+        MarkColumns();
     }
     return Destroyed;
 }
@@ -998,7 +1025,7 @@ void CArchetypeStorage::QueryChunks(const FEntityQueryDesc& Desc, std::vector<FE
     }
     if (!Desc.WriteTypes.empty() && !OutChunks.empty())
     {
-        WriteVersion = PendingWriteVer;
+        ComponentWriteVersion = WriteVersion = PendingWriteVer;
     }
 }
 

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <GameplayFramework/IGameplayFeature.h>
+#include <GameplayFramework/ComponentObservation.h>
 #include <UI/UI.h>
 #include <UIComponent/UIComponent.h>
 
@@ -23,11 +24,14 @@ public:
     [[nodiscard]] FUIViews& Views() noexcept { return UI; }
     [[nodiscard]] const FUIViews& Views() const noexcept { return UI; }
     void SetOptions(const FUIUpdateOptions& Options);
+    [[nodiscard]] std::size_t GetLastVisitedOwners() const noexcept { return VisitedOwners; }
 
 private:
     FUIContext UI;
     IECSRegistry* Registry = nullptr;
     std::vector<std::uint64_t> VisibleKeys;
+    FComponentObservation Owners;
+    std::size_t VisitedOwners = 0;
     std::string Scope = "Default";
     FUIUpdateOptions Settings{};
 };

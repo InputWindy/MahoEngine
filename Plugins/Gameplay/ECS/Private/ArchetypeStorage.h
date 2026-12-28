@@ -247,6 +247,7 @@ public:
     [[nodiscard]] std::uint64_t GetCurrentFrame() const noexcept { return CurrentFrame; }
     [[nodiscard]] std::uint64_t GetVisibilityVersion() const noexcept { return VisibilityVersion; }
     [[nodiscard]] std::uint64_t GetWriteVersion() const noexcept { return WriteVersion; }
+    [[nodiscard]] std::uint64_t GetComponentWriteVersion() const noexcept { return ComponentWriteVersion; }
     void BeginFrame(std::uint64_t FrameNumber) noexcept { CurrentFrame = FrameNumber; }
 
     static void* GetColumnDataStatic(const void* ChunkHandle, const void* TypeId, std::uint32_t Mask) noexcept;
@@ -281,7 +282,10 @@ private:
     std::size_t   LiveEntityCount = 0;
     std::size_t   TotalChunkCount = 0;
     std::uint64_t CurrentFrame    = 1;
-    std::uint64_t WriteVersion    = 0;
+    // Zero remains the unobserved cursor, even in an empty world.
+    std::uint64_t WriteVersion    = 1;
+    std::uint64_t ComponentWriteVersion = 1;
+    std::uint64_t MarkColumns() noexcept { return ComponentWriteVersion = ++WriteVersion; }
     std::uint64_t VisibilityVersion = 0;
 };
 

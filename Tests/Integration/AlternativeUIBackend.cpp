@@ -47,6 +47,13 @@ public:
             Pending.Type = EUIEventType::Clicked;
             return false;
         }
+        if (Frame.Options.RenderScope == "EventScope" || Frame.Options.RenderScope == "OtherScope")
+        {
+            // A stale provider keeps emitting the same pair even if its target
+            // has left the submitted views. The host must reject the whole batch.
+            Frame.Events.push_back({EUIEventType::Clicked, "EventSource", "First"});
+            Frame.Events.push_back({EUIEventType::Clicked, "EventTarget", "Second"});
+        }
         if (Frame.Views.empty()) return true;
 
         if (!Atlas)

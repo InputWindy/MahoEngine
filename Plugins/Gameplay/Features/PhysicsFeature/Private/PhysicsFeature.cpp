@@ -2,6 +2,7 @@
 #include <PhysicsFeature/PhysicsFeature.h>
 
 #include <Core/Diagnostics/Fatal.h>
+#include <GameplayFramework/ComponentChanges.h>
 #include <SceneComponent/SceneComponents.h>
 
 #include <cmath>
@@ -14,11 +15,9 @@ namespace Maho
 {
 namespace
 {
-FPhysicsBodyDesc Describe(FEntity Entity, const FRigidBodyComponent& Body, const FColliderComponent& Collider)
+FPhysicsBodyDesc Describe(FEntity Entity, const FRigidBodyConfig& Body, const FColliderComponent& Collider)
 {
     FPhysicsBodyDesc D{};
-    D.State.LinearVelocity = Body.LinearVelocity;
-    D.State.AngularVelocity = Body.AngularVelocity;
     D.Motion = Body.Motion;
     D.Mass = Body.Mass;
     D.GravityScale = Body.GravityScale;
@@ -38,28 +37,39 @@ FPhysicsBodyDesc Describe(FEntity Entity, const FRigidBodyComponent& Body, const
 }
 
 template <ESpaceDimType Dim>
-bool ReadPose(FPhysicsBodyState& State, const TLocalTransformComponent<Dim>& Local, const FVec3d& Origin)
+FRigidBodyPose ReadPose(const TLocalTransformComponent<Dim>& Local)
 {
     const auto& T = Local.Value;
-    auto Relative = TSpaceTraits<Dim>::GetAbsolutePosition3d(T) - Origin;
+    FRigidBodyPose Pose{};
+    Pose.Position = TSpaceTraits<Dim>::GetAbsolutePosition3d(T);
+    if constexpr (Dim == ESpaceDimType::Space3D) { Pose.Rotation = T.Rotation; }
+    else if constexpr (Dim == ESpaceDimType::Space2_5D) { Pose.Rotation = FQuat::FromAxisAngle({0, 0, 1}, T.YawRad); }
+    else { Pose.Rotation = FQuat::FromAxisAngle({0, 0, 1}, T.RotationRad); }
+    return Pose;
+}
+
+template <ESpaceDimType Dim>
+bool SetRelativePosition(FPhysicsBodyState& State, const FVec3d& Position, const FVec3d& Origin)
+{
+    auto Relative = Position - Origin;
     if constexpr (Dim == ESpaceDimType::Space2D) { Relative.Z = 0; }
     constexpr auto Limit = std::numeric_limits<float>::max();
     if (!Relative.IsFinite() || std::abs(Relative.X) > Limit || std::abs(Relative.Y) > Limit
         || std::abs(Relative.Z) > Limit) { return false; }
     State.Position = Relative.ToFloat();
-    if constexpr (Dim == ESpaceDimType::Space3D) { State.Rotation = T.Rotation; }
-    else if constexpr (Dim == ESpaceDimType::Space2_5D) { State.Rotation = FQuat::FromAxisAngle({0, 0, 1}, T.YawRad); }
-    else { State.Rotation = FQuat::FromAxisAngle({0, 0, 1}, T.RotationRad); }
     return true;
 }
 
+float ProjectYaw(const FQuat& Q) noexcept
+{
+    return std::atan2(2.f * (Q.W * Q.Z + Q.X * Q.Y), 1.f - 2.f * (Q.Y * Q.Y + Q.Z * Q.Z));
+}
+
 template <ESpaceDimType Dim>
-void WritePose(TLocalTransformComponent<Dim>& Local, const FPhysicsBodyState& State,
-               const FVec3d& Origin, bool Moved, bool Rotated)
+void WritePose(TLocalTransformComponent<Dim>& Local, const FVec3d& Position, const FQuat& Q,
+               bool Moved, bool Rotated)
 {
     auto& T = Local.Value;
-    const auto Position = Origin + FVec3d::FromFloat(State.Position);
-    const auto& Q = State.Rotation;
     if constexpr (Dim == ESpaceDimType::Space3D)
     {
         if (Moved) { T.Position = Position; }
@@ -67,25 +77,19 @@ void WritePose(TLocalTransformComponent<Dim>& Local, const FPhysicsBodyState& St
     }
     else
     {
-        const float Yaw = std::atan2(2.f * (Q.W * Q.Z + Q.X * Q.Y), 1.f - 2.f * (Q.Y * Q.Y + Q.Z * Q.Z));
         if constexpr (Dim == ESpaceDimType::Space2_5D)
         {
             if (Moved) { T.PlanarPosition = Position.XY(); T.Elevation = Position.Z; }
-            if (Rotated) { T.YawRad = Yaw; }
+            if (Rotated) { T.YawRad = ProjectYaw(Q); }
         }
         else
         {
             if (Moved) { T.Position = Position.XY(); }
-            if (Rotated) { T.RotationRad = Yaw; }
+            if (Rotated) { T.RotationRad = ProjectYaw(Q); }
         }
     }
 }
 
-template <typename T>
-bool Changed(FEntityQueryBuilder Query, std::uint64_t Version)
-{
-    return Query.WithChangedSinceVersion<T>(Version).ChunkCount() != 0;
-}
 } // namespace
 
 bool FPhysicsFeature::OnAttach(const FGameplayContext& Context)
@@ -94,7 +98,8 @@ bool FPhysicsFeature::OnAttach(const FGameplayContext& Context)
     auto Lease = GetPhysicsService(*Context.Services);
     if (!Lease) { return false; }
     auto& Reg = *Context.Registry;
-    if (!Reg.RegisterComponent<FRigidBodyComponent>() || !Reg.RegisterComponent<FColliderComponent>()
+    if (!Reg.RegisterComponent<FRigidBodyComponent>() || !Reg.RegisterComponent<FRigidBodyInputComponent>()
+        || !Reg.RegisterComponent<FColliderComponent>()
         || !Reg.RegisterComponent<FHierarchyComponent>()) { return false; }
     FComponentTypeDesc Local{};
     switch (Context.Dimension)
@@ -121,6 +126,7 @@ bool FPhysicsFeature::OnAttach(const FGameplayContext& Context)
 
 void FPhysicsFeature::OnDetach(const FGameplayContext&) noexcept
 {
+    Moving.clear();
     Bodies.clear();
     if (World && !Service->DestroyWorld(World)) { ReportError("Physics feature could not release its world"); }
     World = nullptr;
@@ -128,7 +134,17 @@ void FPhysicsFeature::OnDetach(const FGameplayContext&) noexcept
     LocalTransformType = nullptr;
     Service.Reset();
     LastVersion = 0;
-    bHasMovingBodies = false;
+    LastVisibility = Lifecycle = 0;
+    LastCandidates = LastReadbacks = 0;
+}
+
+void FPhysicsFeature::RemoveMoving(FBinding& Binding) noexcept
+{
+    if (Binding.MovingIndex == NotMoving) { return; }
+    Moving[Binding.MovingIndex] = Moving.back();
+    Moving.back()->second.MovingIndex = Binding.MovingIndex;
+    Moving.pop_back();
+    Binding.MovingIndex = NotMoving;
 }
 
 bool FPhysicsFeature::OnOriginShift(const FVec3d& Delta) noexcept
@@ -151,77 +167,91 @@ template <ESpaceDimType Dim>
 bool FPhysicsFeature::Sync(const FGameplayTickContext& Context, bool bStep)
 {
     using FLocal = TLocalTransformComponent<Dim>;
-    if (!Context.Synchronize<FLocal, FHierarchyComponent, FRigidBodyComponent, FColliderComponent>()) { return false; }
+    if (!Context.Synchronize<FLocal, FHierarchyComponent, FRigidBodyComponent, FColliderComponent,
+        FRigidBodyInputComponent>()) { return false; }
 
     const auto& Source = std::as_const(*Registry);
-    auto Query = Source.Query();
-    Query.WithAll<FLocal, FRigidBodyComponent, FColliderComponent>();
-    std::vector<FEntityChunkView> Chunks;
-    Query.CollectChunks(Chunks);
-    std::size_t Active = 0;
-    for (const auto& Chunk : Chunks) { Active += Chunk.EntityCount; }
-    // Reactivation marks the chunk columns, while deactivation can only reduce the active count.
-    if (Active != Bodies.size() || !LastVersion || Changed<FLocal>(Query, LastVersion)
-        || Changed<FRigidBodyComponent>(Query, LastVersion) || Changed<FColliderComponent>(Query, LastVersion)
-        || Changed<FHierarchyComponent>(Query, LastVersion))
+    bool Full = !LastVersion || LastVisibility != Source.GetVisibilityVersion();
+    if (!Detail::RetireBindings<FLocal, FRigidBodyComponent, FColliderComponent>(Source, Lifecycle, Full, Bodies,
+        [&](FBinding& Binding)
+        {
+            if (!World->DestroyBody(Binding.Handle)) { return false; }
+            RemoveMoving(Binding);
+            return true;
+        })) { return false; }
+    if (Full || LastVersion != Source.GetComponentWriteVersion())
     {
-        // Retire the old partition before allocating its replacement. The backend can reuse
-        // slots even when a streaming update exchanges two equally sized populations.
-        if (!Bodies.empty())
-        {
-            for (const auto& Chunk : Chunks)
-            {
-                for (const auto Entity : Chunk.GetEntities())
-                {
-                    auto It = Bodies.find(Entity);
-                    if (It != Bodies.end()) { It->second.bSeen = true; }
-                }
-            }
-            for (auto It = Bodies.begin(); It != Bodies.end(); )
-            {
-                if (!It->second.bSeen)
-                {
-                    if (!World->DestroyBody(It->second.Handle)) { return false; }
-                    It = Bodies.erase(It);
-                }
-                else { It->second.bSeen = false; ++It; }
-            }
-        }
+        auto Query = Source.Query();
+        Query.WithAll<FLocal, FRigidBodyComponent, FColliderComponent>();
+        std::vector<FEntityChunkView> Chunks;
+        Detail::CollectChangedChunks<FLocal, FRigidBodyInputComponent, FRigidBodyComponent,
+            FColliderComponent, FHierarchyComponent>(Query, LastVersion, Bodies.size(), Chunks);
         bool Valid = true;
-        bHasMovingBodies = false;
-        Query.ForEach([&](FEntity E, const FLocal& Local, const FRigidBodyComponent& Body,
-                         const FColliderComponent& Collider)
+        const auto Apply = [&](FEntity E, const FLocal& Local, const FRigidBodyComponent& Body,
+                               const FColliderComponent& Collider)
         {
-            if (!Valid) { return; }
             const auto* H = Source.GetComponentConst<FHierarchyComponent>(E);
             if (H && H->Parent.IsValid()) { Valid = false; return; }
-
-            auto& Binding = Bodies.try_emplace(E).first->second;
-            auto Desc = Describe(E, Body, Collider);
-            auto& State = Desc.State;
-            if (!ReadPose(State, Local, Context.Origin)) { Valid = false; return; }
-            auto Config = Body;
-            Config.LinearVelocity = Binding.Body.LinearVelocity;
-            Config.AngularVelocity = Binding.Body.AngularVelocity;
-            const bool Replace = !Binding.Handle.IsValid() || Config != Binding.Body || Collider != Binding.Collider;
-            const auto RequestedRotation = State.Rotation;
-            // A rebase invalidates the old local frame even when an ECS edit happened to
-            // move by precisely the origin delta. Read the new pose in the new frame.
-            const bool Edit = !LastVersion || State.Position != Binding.Position
-                || State.Rotation != Binding.Rotation || Body != Binding.Body;
-            if ((Edit || Replace) && Binding.Handle.IsValid() && Body.Motion == Binding.Body.Motion
-                && Body.Motion != EPhysicsMotion::Static)
+            // FromAxisAngle maps non-finite angles to identity. Reject them before
+            // comparing a managed root against its last published rotation.
+            if constexpr (Dim == ESpaceDimType::Space2D)
             {
-                // Impulses can arrive between fixed steps. Preserve backend state when an
-                // unrelated field changes, including origin rebases and collider replacement.
-                FPhysicsBodyState Current{};
-                if (!World->GetBodyState(Binding.Handle, Current)) { Valid = false; return; }
-                if (Body.LinearVelocity == Binding.Body.LinearVelocity) { State.LinearVelocity = Current.LinearVelocity; }
-                if (!Body.bLockRotation && Body.AngularVelocity == Binding.Body.AngularVelocity)
+                if (!std::isfinite(Local.Value.RotationRad)) { Valid = false; return; }
+            }
+            else if constexpr (Dim == ESpaceDimType::Space2_5D)
+            {
+                if (!std::isfinite(Local.Value.YawRad)) { Valid = false; return; }
+            }
+
+            auto& Entry = *Bodies.try_emplace(E).first;
+            auto& Binding = Entry.second;
+            const auto Pose = ReadPose(Local);
+            const bool Bound = Binding.Handle.IsValid();
+            // Compare in absolute coordinates, including while rebasing. Scale and floor
+            // metadata remain editable. Only an input can teleport a bound physics root.
+            if (Bound && Pose != Binding.PublishedPose) { Valid = false; return; }
+            const auto* Input = Source.GetComponentConst<FRigidBodyInputComponent>(E);
+            const bool Pending = Input && Input->IsPending();
+            const bool Replace = !Bound || Body.Config != Binding.Body.Config || Collider != Binding.Collider;
+            if (LastVersion && !Replace && !Pending
+                && Binding.Body.LinearVelocity == Body.LinearVelocity
+                && Binding.Body.AngularVelocity == Body.AngularVelocity) { return; }
+
+            auto Desc = Describe(E, Body.Config, Collider);
+            auto& State = Desc.State;
+            if (Bound)
+            {
+                // Use live velocity to preserve every impulse between syncs. A collider
+                // replacement or rebase must also retain a volumetric 2.5D rotation.
+                if (!World->GetBodyState(Binding.Handle, State)) { Valid = false; return; }
+            }
+            else
+            {
+                State.Rotation = Pose.Rotation;
+                State.LinearVelocity = Body.LinearVelocity;
+                State.AngularVelocity = Body.AngularVelocity;
+            }
+            if (Desc.Motion == EPhysicsMotion::Static) { State.LinearVelocity = {}; }
+            if (Desc.bLockRotation || Desc.Motion == EPhysicsMotion::Static) { State.AngularVelocity = {}; }
+            const auto* Target = Input && Input->Teleport ? &*Input->Teleport : nullptr;
+            if (Target)
+            {
+                if constexpr (Dim == ESpaceDimType::Space2D)
                 {
-                    State.AngularVelocity = Current.AngularVelocity;
+                    if (Target->Position.Z != 0) { Valid = false; return; }
                 }
-                if (State.Rotation == Binding.Rotation) { State.Rotation = Current.Rotation; }
+                if constexpr (Dim != ESpaceDimType::Space3D)
+                {
+                    if (Target->Rotation.X != 0 || Target->Rotation.Y != 0) { Valid = false; return; }
+                }
+                State.Rotation = Target->Rotation;
+            }
+            if (Input && Input->LinearVelocity) { State.LinearVelocity = *Input->LinearVelocity; }
+            if (Input && Input->AngularVelocity) { State.AngularVelocity = *Input->AngularVelocity; }
+            if (!SetRelativePosition<Dim>(State, Target ? Target->Position : Pose.Position, Context.Origin))
+            {
+                Valid = false;
+                return;
             }
             if (Replace)
             {
@@ -234,40 +264,92 @@ bool FPhysicsFeature::Sync(const FGameplayTickContext& Context, bool bStep)
                     return;
                 }
                 Binding.Handle = NewBody;
+                if (Desc.Motion == EPhysicsMotion::Static) { RemoveMoving(Binding); }
+                else if (Binding.MovingIndex == NotMoving)
+                {
+                    Moving.push_back(&Entry);
+                    Binding.MovingIndex = Moving.size() - 1;
+                }
             }
-            else if (Edit)
+            else if (!World->SetBodyState(Binding.Handle, State))
             {
-                if (!World->SetBodyState(Binding.Handle, State)) { Valid = false; return; }
+                Valid = false;
+                return;
+            }
+            // Consume only after acceptance. Publish the absolute target directly so
+            // syncing a stationary body does not round-trip a double through the solver.
+            Binding.PublishedPose = Pose;
+            if (Target)
+            {
+                auto* Out = Registry->GetComponent<FLocal>(E);
+                if (!Out) { Valid = false; return; }
+                WritePose(*Out, Target->Position, State.Rotation.Normalized(), true, true);
+                Binding.PublishedPose = ReadPose(*Out);
+            }
+            if (State.LinearVelocity != Body.LinearVelocity || State.AngularVelocity != Body.AngularVelocity)
+            {
+                auto* Out = Registry->GetComponent<FRigidBodyComponent>(E);
+                if (!Out) { Valid = false; return; }
+                Out->LinearVelocity = State.LinearVelocity;
+                Out->AngularVelocity = State.AngularVelocity;
+            }
+            if (Pending)
+            {
+                auto* Accepted = Registry->GetComponent<FRigidBodyInputComponent>(E);
+                if (!Accepted) { Valid = false; return; }
+                *Accepted = {};
             }
             Binding.Position = State.Position;
-            Binding.Rotation = RequestedRotation;
             Binding.Body = Body;
             Binding.Collider = Collider;
-            if (Body.Motion != EPhysicsMotion::Static) { bHasMovingBodies = true; }
-        });
-        if (!Valid) { return false; }
+        };
+        for (const auto& Chunk : Chunks)
+        {
+            const auto Locals = Chunk.ReadColumn<FLocal>();
+            const auto Rigids = Chunk.ReadColumn<FRigidBodyComponent>();
+            const auto Colliders = Chunk.ReadColumn<FColliderComponent>();
+            const auto Entities = Chunk.GetEntities();
+            LastCandidates += Entities.size();
+            for (std::size_t I = 0; I < Entities.size(); ++I)
+            {
+                Apply(Entities[I], Locals[I], Rigids[I], Colliders[I]);
+                if (!Valid) { return false; }
+            }
+        }
     }
 
     if (bStep && !World->Step(Context.StepDeltaTime)) { return false; }
-    if (bStep && bHasMovingBodies)
+    if (bStep)
     {
-        for (auto& [E, Binding] : Bodies)
+        LastReadbacks += Moving.size();
+        for (auto* Item : Moving)
         {
-            if (Binding.Body.Motion == EPhysicsMotion::Static) { continue; }
+            auto& [E, Binding] = *Item;
             FPhysicsBodyState State{};
             if (!World->GetBodyState(Binding.Handle, State)) { return false; }
             const bool Moved = State.Position != Binding.Position;
-            const bool Rotated = State.Rotation != Binding.Rotation;
+            bool Rotated = State.Rotation != Binding.PublishedPose.Rotation;
+            if constexpr (Dim != ESpaceDimType::Space3D)
+            {
+                // Quaternion sign and 2.5D tilt can differ indefinitely while the
+                // public heading is stationary. Taking a writable column marks it dirty.
+                if (Rotated && !Moved)
+                {
+                    const auto* Local = Source.GetComponentConst<FLocal>(E);
+                    if (!Local) { return false; }
+                    const float Yaw = ProjectYaw(State.Rotation);
+                    if constexpr (Dim == ESpaceDimType::Space2D) { Rotated = Yaw != Local->Value.RotationRad; }
+                    else { Rotated = Yaw != Local->Value.YawRad; }
+                }
+            }
             if (Moved || Rotated)
             {
                 auto* Local = Registry->GetComponent<FLocal>(E);
                 if (!Local) { return false; }
-                WritePose(*Local, State, Context.Origin, Moved, Rotated);
+                WritePose(*Local, Context.Origin + FVec3d::FromFloat(State.Position), State.Rotation, Moved, Rotated);
                 // Cache only the pose expressible in the ECS dimension (2.5D exposes yaw).
-                FPhysicsBodyState Published{};
-                if (!ReadPose(Published, *Local, Context.Origin)) { return false; }
-                Binding.Position = Published.Position;
-                Binding.Rotation = Published.Rotation;
+                Binding.Position = State.Position;
+                Binding.PublishedPose = ReadPose(*Local);
             }
             if (State.LinearVelocity != Binding.Body.LinearVelocity || State.AngularVelocity != Binding.Body.AngularVelocity)
             {
@@ -279,12 +361,15 @@ bool FPhysicsFeature::Sync(const FGameplayTickContext& Context, bool bStep)
             }
         }
     }
-    LastVersion = Source.GetWriteVersion();
+    LastVersion = Source.GetComponentWriteVersion();
+    LastVisibility = Source.GetVisibilityVersion();
+    Lifecycle = Source.GetLifecycleEventSequence();
     return true;
 }
 
 void FPhysicsFeature::Run(const FGameplayTickContext& Context, bool bStep)
 {
+    if (Context.SubStepIndex == 0) { LastCandidates = LastReadbacks = 0; }
     bool Success = false;
     try
     {

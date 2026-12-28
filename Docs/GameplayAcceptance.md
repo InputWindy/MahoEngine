@@ -1,5 +1,13 @@
 # Gameplay 冻结与验收
 
+## 2026-12-28 Gameplay 状态演化 P0 至 P2
+
+**Gameplay 整体重新冻结。** 以 `1ecf8f0` 为基线，纳入写权、时间、连续性、交付、增量传播、预算、装配顺序校验、回放与恢复。冻结范围包括 ECS、GameplayFramework、各领域组件、Feature、后端及构建接线。回放限于显式支持重建的 Feature 和项目声明的观测值。
+
+Windows x64 的 Development 和 Shipping 各通过 141/141 项全量测试。每个配置另选 41 项各重复 5 轮，均通过。Development 的 AddressSanitizer 专项 8 项各重复 3 轮，均通过。3D 场景 8,192 节点的单点移动耗时中位数从 13.243 µs 增至 14.183 µs，保留为性能观察项。其他平台本轮未验证。详见[状态演化与验证](GameplayEvolution.md)。
+
+按[冻结清单算法](#冻结清单)核对 `Plugins/Gameplay/` 下 212 个版本库文件，含 ECS 10 个、GameplayFramework 10 个、Features 190 个、顶层构建文件和 README 各 1 个。SHA-256 为 `9c359b1e675e8deadc4b9c425e7463d5f6df3e3b964f0dcb7d9e220031820524`。下文保留历次验收记录。
+
 ## 2026-12-28 渲染场景增量快照
 
 **Gameplay 整体重新冻结。** 自 `af3f493` 开始的 RenderFeature 专项已结束。RenderScene 在相邻快照间提供新增、修改、移除和压紧搬迁后的索引。原点独立比较。无法确认前驱时由消费者检查全量输入。具体历史有效性和工作预算由[图形后端](GraphicsAcceptance.md)处理。
@@ -79,6 +87,6 @@ ctest --preset windows-shipping --no-tests=error --repeat until-fail:3 -V -R '^(
 
 ## 冻结清单
 
-`Plugins/Gameplay/` 下 206 个版本库文件，含 ECS 10、GameplayFramework 6、Features 188、顶层构建文件与 README 各 1。已纳入版本库的第三方源码和许可随目录计入。SHA-256 为 `a4c53ad8d91a93181c15404d34dbd2d2d2bbef28eb19cc1f6322c95542f83fdc`。
+早期基线的 `Plugins/Gameplay/` 下共 206 个版本库文件，含 ECS 10、GameplayFramework 6、Features 188、顶层构建文件与 README 各 1。已纳入版本库的第三方源码和许可随目录计入。SHA-256 为 `a4c53ad8d91a93181c15404d34dbd2d2d2bbef28eb19cc1f6322c95542f83fdc`。当前清单见本页顶部。
 
-本轮两个目录分别计算。使用各自目录下的 Git 文件，去掉开头的 UTF-8 BOM，将 CRLF 规范为 LF，其余字节不变。按使用 `/` 的仓库相对路径逐字符升序排列，每行依次写文件 SHA-256 小写十六进制、两个空格、相对路径和 LF，对这份 UTF-8 清单再计算 SHA-256。
+每个冻结目录单独计算。使用目录下的 Git 文件，去掉开头的 UTF-8 BOM，将 CRLF 规范为 LF，其余字节不变。按使用 `/` 的仓库相对路径逐字符升序排列，每行依次写文件 SHA-256 小写十六进制、两个空格、相对路径和 LF，对这份 UTF-8 清单再计算 SHA-256。

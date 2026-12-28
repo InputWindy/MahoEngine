@@ -48,6 +48,18 @@ public:
     std::uint64_t BeginLoad(const FCellKey& Key);
     void SetState(const FCellKey& Key, ECellStateType State);
 
+    // Key order is stable even during non-allocating teardown. Unload only
+    // changes runtime values and the separate set of resident cells.
+    template <typename F>
+    void ForEachResident(F&& Visit) const noexcept
+    {
+        if (NonUnloadedCells.empty()) { return; }
+        for (const auto& [Key, Runtime] : Runtimes)
+        {
+            if (Runtime.StateType != ECellStateType::Unloaded) { Visit(Key); }
+        }
+    }
+
     bool NotifyLoaded(const FCellKey& Key, std::uint64_t LoadGen);
     bool NotifyLoadFailed(const FCellKey& Key, std::uint64_t LoadGen);
 

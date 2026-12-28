@@ -57,6 +57,14 @@ namespace
 
 constexpr std::size_t KBusCount = static_cast<std::size_t>(Maho::EAudioBus::Count);
 
+constexpr std::uint64_t NextGeneration(std::uint64_t Last) noexcept
+{
+    return Last == UINT64_MAX ? 0 : Last + 1;
+}
+
+static_assert(NextGeneration(UINT32_MAX) == (UINT64_C(1) << 32));
+static_assert(NextGeneration(UINT64_MAX - 1) == UINT64_MAX && NextGeneration(UINT64_MAX) == 0);
+
 [[nodiscard]] constexpr std::size_t ToBusIndex(Maho::EAudioBus Bus) noexcept
 {
     const std::size_t Idx = static_cast<std::size_t>(Bus);
@@ -90,7 +98,7 @@ void LogAudio(Maho::FServiceRegistry* Services, Maho::ELogLevel Level, std::stri
 
 struct FAudioClipRecord
 {
-    std::uint32_t      Generation = 0u;
+    std::uint64_t      Generation = 0u;
     bool               bAlive     = false;
     std::uint32_t      SampleRate = 48000u;
     std::uint16_t      Channels   = 1u;
@@ -101,7 +109,7 @@ struct FAudioClipRecord
 
 struct FAudioVoiceRecord
 {
-    std::uint32_t          Generation    = 0u;
+    std::uint64_t          Generation    = 0u;
     bool                   bActive       = false;
     bool                   bPaused       = false;
     Maho::FAudioClipHandle Clip{};
@@ -116,7 +124,6 @@ struct FAudioVoiceRecord
     float                  MinDistance   = 8.0f;
     float                  MaxDistance   = 64.0f;
     std::uint8_t           Priority      = 128u;
-    std::uint64_t          StartOrder    = 0u;
     double                 FrameCursor   = 0.0;
 };
 
@@ -174,7 +181,6 @@ public:
             TotalMixedFrames  = 0u;
             VoicesPlayedTotal = 0u;
             VoicesStolenTotal = 0u;
-            NextVoiceOrder    = 1u;
             Listener          = {};
             BusVolumes.fill(1.0f);
             BusMuted.fill(false);
@@ -469,6 +475,8 @@ public:
         }
 
         // Find a free voice slot, or steal the lowest-priority oldest voice.
+        const auto Generation = NextGeneration(VoiceGeneration);
+        if (!Generation) { return Maho::KInvalidAudioVoice; }
         std::size_t SlotIndex = Voices.size();
         for (std::size_t I = 0; I < Voices.size(); ++I)
         {
@@ -489,7 +497,7 @@ public:
                     if (BestSteal == Voices.size()
                         || Voices[I].Priority < Voices[BestSteal].Priority
                         || (Voices[I].Priority == Voices[BestSteal].Priority
-                            && Voices[I].StartOrder < Voices[BestSteal].StartOrder))
+                            && Voices[I].Generation < Voices[BestSteal].Generation))
                     {
                         BestSteal = I;
                     }
@@ -504,8 +512,8 @@ public:
         }
 
         FAudioVoiceRecord& V = Voices[SlotIndex];
-        if (++VoiceGeneration == 0u) { ++VoiceGeneration; }
-        V.Generation  = VoiceGeneration;
+        VoiceGeneration = Generation;
+        V.Generation  = Generation;
         V.bActive     = true;
         V.bPaused     = false;
         V.Clip        = Clip;
@@ -521,7 +529,6 @@ public:
         V.MaxDistance = (std::max)(V.MinDistance + 0.01f,
             ClampFinite(Params.MaxDistance, 0.02f, 100000.0f, 64.0f));
         V.Priority    = Params.Priority;
-        V.StartOrder  = NextVoiceOrder++;
         V.FrameCursor = 0.0;
         ++VoicesPlayedTotal;
 
@@ -718,6 +725,8 @@ private:
         std::string Name(DebugName);
         std::lock_guard<std::mutex> Lock(Mutex);
         if (!IsInitialized()) { return Maho::KInvalidAudioClip; }
+        const auto Generation = NextGeneration(ClipGeneration);
+        if (!Generation) { return Maho::KInvalidAudioClip; }
         std::size_t Slot = Clips.size();
         for (std::size_t I = 0; I < Clips.size(); ++I)
         {
@@ -729,12 +738,13 @@ private:
         }
         if (Slot == Clips.size())
         {
+            if (Slot > UINT32_MAX) { return Maho::KInvalidAudioClip; }
             Clips.emplace_back();
         }
 
         FAudioClipRecord& Rec = Clips[Slot];
-        if (++ClipGeneration == 0u) { ++ClipGeneration; }
-        Rec.Generation = ClipGeneration;
+        ClipGeneration = Generation;
+        Rec.Generation = Generation;
         Rec.bAlive     = true;
         Rec.SampleRate = InSampleRate;
         Rec.Channels   = InChannels;
@@ -878,8 +888,8 @@ private:
     std::atomic<bool>                   bOpening{ false };
     std::mutex                          DeviceMutex; // never acquired from the module stop callbacks
     // Generations outlive a device restart, even when the same slot is reused.
-    std::uint32_t                       ClipGeneration    = 0u;
-    std::uint32_t                       VoiceGeneration   = 0u;
+    std::uint64_t                       ClipGeneration    = 0u;
+    std::uint64_t                       VoiceGeneration   = 0u;
 
     mutable std::mutex                  Mutex;
     std::uint32_t                       SampleRate        = 48000u;
@@ -891,7 +901,6 @@ private:
     std::uint64_t                       TotalMixedFrames  = 0u;
     std::uint64_t                       VoicesPlayedTotal = 0u;
     std::uint64_t                       VoicesStolenTotal = 0u;
-    std::uint64_t                       NextVoiceOrder    = 1u;
 
     Maho::FAudioListener2D              Listener{};
     std::array<float, KBusCount>        BusVolumes{ 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };

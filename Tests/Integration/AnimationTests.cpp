@@ -7,12 +7,14 @@
 #include <MahoPlugins.h>
 #include <Runtime/Async/AsyncHost.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <vector>
@@ -55,6 +57,13 @@ bool TestSpritePlayback(IAnimationService& Service)
     const auto Left = A->CreateInstance(Clip);
     const auto Right = B->CreateInstance(Other);
     CHECK(Left.IsValid() && Right.IsValid() && !B->DestroyInstance(Left));
+    // These handles alias the low 32 bits of a live generation. A truncated
+    // comparison would let an earlier lifetime seek or destroy the new player.
+    auto Alias = Left;
+    Alias.Generation ^= UINT64_C(1) << 32;
+    CHECK(Alias != Left && !A->Seek(Alias, 0.5) && !A->DestroyInstance(Alias));
+    Alias.Generation = Left.Generation == UINT64_MAX ? UINT64_MAX - 1 : UINT64_MAX;
+    CHECK(!A->SetPaused(Alias, true));
     CHECK(!A->CreateInstance(Clip).IsValid() && !A->UnregisterClip(Clip));
     FAnimPlaybackState State{};
     CHECK(A->GetPlayback(Left, State) && State.bHasSprite && State.SpriteFrame == 11);
@@ -93,9 +102,66 @@ bool TestSpritePlayback(IAnimationService& Service)
     CHECK(!A->GetPlayback(Left, State) && !A->Seek(Left, 1));
     CHECK(A->DestroyInstance(Fresh) && A->UnregisterClip(Clip));
     CHECK(!A->CreateInstance(Clip).IsValid() && Service.DestroyWorld(A));
+    auto* Replacement = Service.CreateWorld({D2, 1, "Replacement"});
+    CHECK(Replacement);
+    const auto NewClip = Replacement->RegisterClip({1, {}, {}, Frames});
+    CHECK(NewClip.IsValid() && NewClip != Clip && !Replacement->CreateInstance(Clip).IsValid());
+    auto Old = Fresh;
+    for (int I = 0; I < 16384; ++I)
+    {
+        const auto Current = Replacement->CreateInstance(NewClip);
+        CHECK(Current.IsValid() && Current != Old);
+        CHECK(!Replacement->GetPlayback(Left, State) && !Replacement->DestroyInstance(Old));
+        CHECK(Replacement->DestroyInstance(Current));
+        Old = Current;
+    }
+    CHECK(Service.DestroyWorld(Replacement));
     CHECK(B->GetPlayback(Right, State) && State.TimeSeconds == 0);
     CHECK(Service.DestroyWorld(B) && !Service.GetWorldCount());
     return true;
+}
+
+bool TestMembership(IAnimationService& Service)
+{
+    auto* World = Service.CreateWorld({D2, 6, "Motion"});
+    CHECK(World);
+    const auto A = World->RegisterClip({1, {}, {}, Frames});
+    const auto B = World->RegisterClip({1, {}, {}, Frames});
+    const auto Sleeping = World->CreateInstance(A, {0, 0});
+    const auto Backward = World->CreateInstance(A, {0.25, -1, false});
+    const auto Loop = World->CreateInstance(A);
+    const auto Paused = World->CreateInstance(A);
+    const auto Fading = World->CreateInstance(A, {0, 0});
+    const auto OneShot = World->CreateInstance(A, {0.75, 1, false});
+    std::array<std::uint32_t, 6> Indices{Sleeping.Index, Backward.Index, Loop.Index,
+        Paused.Index, Fading.Index, OneShot.Index};
+    std::sort(Indices.begin(), Indices.end());
+    CHECK(std::adjacent_find(Indices.begin(), Indices.end()) == Indices.end());
+    CHECK(World->SetPaused(Paused, true) && World->Play(Fading, B, {0, 0}, 0.5));
+    FSimulationClock Clock{};
+    CHECK(World->Evaluate(Clock).empty());
+    Clock.DeltaTime = 0.25;
+    auto Matches = [&](std::initializer_list<FAnimInstanceHandle> Expected)
+    {
+        const auto Advanced = World->Evaluate(Clock);
+        return std::ranges::is_permutation(Advanced, Expected);
+    };
+    CHECK(Matches({Backward, Loop, Fading, OneShot}));
+    CHECK(Matches({Loop, Fading}));
+    CHECK(Matches({Loop}));
+    CHECK(World->Seek(Backward, 0.25) && World->SetPlayRate(OneShot, -1));
+    CHECK(World->SetPaused(Paused, false) && World->SetPlayRate(Sleeping, 1));
+    CHECK(Matches({Backward, Loop, Paused, Sleeping, OneShot}));
+    CHECK(World->DestroyInstance(Loop) && World->DestroyInstance(Fading));
+    const auto New = World->CreateInstance(A);
+    CHECK(New.Index == Fading.Index && New != Fading && !World->SetPaused(Fading, false));
+    CHECK(Matches({Paused, Sleeping, OneShot, New}));
+    CHECK(World->SetPlayRate(Sleeping, 0) && World->SetPaused(New, true));
+    CHECK(Matches({Paused, OneShot}));
+    CHECK(Matches({Paused, OneShot}));
+    CHECK(Matches({Paused}));
+    CHECK(World->DestroyInstance(Paused) && Matches({}) && World->GetInstanceCount() == 4);
+    return Service.DestroyWorld(World);
 }
 
 struct FRig
@@ -323,7 +389,7 @@ struct FReservedService final : IAnimationService
 bool Run(FModuleManager& Manager, FServiceRegistry& Registry)
 {
     auto Service = GetAnimationService(Registry);
-    CHECK(Service && TestSpritePlayback(*Service) && TestRigAndBlend(*Service));
+    CHECK(Service && TestSpritePlayback(*Service) && TestMembership(*Service) && TestRigAndBlend(*Service));
     CHECK(TestValidationAndPlanes(*Service) && TestParallelWorlds(Registry));
     CHECK(Benchmark(*Service));
 #if defined(MAHO_ANIMATION_GAMEPLAY)

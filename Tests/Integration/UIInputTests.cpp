@@ -84,7 +84,7 @@ void Exercise(FServiceRegistry& Registry, const char* FontPath)
 	auto Drain = [&]
 	{
 		std::vector<FUIEvent> Out;
-		UI.DrainEvents(View.Id, Out);
+		CHECK(UI.DrainEvents(View.Id, Out).Complete());
 		return Out;
 	};
 	Tick({});
@@ -103,7 +103,7 @@ void Exercise(FServiceRegistry& Registry, const char* FontPath)
 	auto Clicks = Drain();
 	CHECK(Clicks.size()==1 && Clicks.front().Type==EUIEventType::Clicked && Clicks.front().NodeId=="Save");
 	std::vector<FUIEvent> PeerEvents;
-	Peer.DrainEvents(View.Id, PeerEvents);
+	CHECK(Peer.DrainEvents(View.Id, PeerEvents).Complete());
 	CHECK(PeerEvents.size() == 1 && PeerEvents.front().Type == EUIEventType::Clicked
 		&& PeerEvents.front().NodeId == "Save");
 	for (int I = 0; I < 5; ++I) CHECK(UI.Update(.016f) && Peer.Update(.016f));
@@ -112,9 +112,19 @@ void Exercise(FServiceRegistry& Registry, const char* FontPath)
 	CHECK(UI.GetDrawPacket()->Revision > OldRevision && First->Atlases.front()==UI.GetDrawPacket()->Atlases.front());
 
 	// Same input batch, both edges. Dear ImGui may consume the second edge next tick.
+	// Saturate only the peer. Its backend's click must be reported as rejected there,
+	// while this context delivers the very same click normally.
+	for (std::size_t I = 0; I < FUIViews::MaxEventsPerView; ++I)
+	{
+		CHECK(Peer.PushEvent(FUIEvent{EUIEventType::Clicked, View.Id, "Older"}));
+	}
 	Tick({Pointer(E::MouseDown), Pointer(E::MouseUp)});
 	Tick({}); Tick({});
 	CHECK(Drain().size()==1);
+	PeerEvents.clear();
+	const auto PeerLoss = Peer.DrainEvents(View.Id, PeerEvents);
+	CHECK(PeerLoss.RejectedActions == 1 && !PeerLoss.DroppedSamples);
+	CHECK(PeerEvents.size() == FUIViews::MaxEventsPerView && PeerEvents.back().NodeId == "Older");
 	Tick({Pointer(E::MouseDown)});
 	Tick({Event{E::FocusLost}});
 	CHECK(!UI.GetInputCapture().Mouse && !UI.GetInputCapture().Keyboard);
@@ -145,7 +155,7 @@ void Exercise(FServiceRegistry& Registry, const char* FontPath)
 	const auto PeerCapture = Peer.GetInputCapture();
 	CHECK(PeerCapture.Text && PeerCapture.TextSession && PeerCapture.TextSession != Capture.TextSession);
 	PeerEvents.clear();
-	Peer.DrainEvents(View.Id, PeerEvents);
+	CHECK(Peer.DrainEvents(View.Id, PeerEvents).Complete());
 	Event Preedit{E::Composition};
 	Preedit.Edit.Session = Capture.TextSession;
 	Preedit.Edit.Text = u"zhong";
@@ -162,7 +172,7 @@ void Exercise(FServiceRegistry& Registry, const char* FontPath)
 	auto Text = Drain();
 	CHECK(Text.size()==1 && Text[0].StringValue=="中" && Text[0].Type==EUIEventType::TextChanged);
 	PeerEvents.clear();
-	Peer.DrainEvents(View.Id, PeerEvents);
+	CHECK(Peer.DrainEvents(View.Id, PeerEvents).Complete());
 	CHECK(PeerEvents.size() == 1 && PeerEvents[0].StringValue == "p"
 		&& PeerEvents[0].Type == EUIEventType::TextChanged);
 	Peer.Shutdown();

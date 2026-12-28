@@ -30,3 +30,5 @@ endfunction()
 maho_gameplay_isolation(MahoGameplayIsolation Gameplay.Isolation)
 maho_gameplay_isolation(MahoGameplayIsolationReplacement Gameplay.IsolationReplacement
     OVERRIDES ECS=TestGameplayStorage)
+target_compile_definitions(MahoGameplayIsolation PRIVATE MAHO_REPLAY_WORKERS=1)
+target_compile_definitions(MahoGameplayIsolationReplacement PRIVATE MAHO_REPLAY_WORKERS=4)

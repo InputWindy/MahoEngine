@@ -24,10 +24,34 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace Maho
 {
+
+/// Zero disables that limit. Count bounds all completions, including stale ones.
+/// Cost uses the loader's project-defined units. One indivisible oversized cell
+/// may run alone. Outstanding includes posted, running and undelivered loads.
+struct FCellCompletionBudget
+{
+    std::uint32_t MaxCompletions = 8;
+    std::uint64_t MaxMaterializationCost = 0;
+    std::uint32_t MaxOutstandingLoads = 32;
+};
+
+struct FCellCompletionStats
+{
+    std::size_t Retired = 0;
+    std::size_t Materialized = 0;
+    std::size_t Stale = 0;
+    std::size_t Failed = 0;
+    std::size_t Outstanding = 0;
+    std::size_t PeakOutstanding = 0;
+    std::uint64_t CostUsed = 0;
+    std::uint64_t MaxWaitTicks = 0; // Oldest retired request, in driver advances since admission.
+    bool Oversized = false;
+};
 
 /// @brief Opaque per-cell load payload carried from the async loader thread back to the main thread.
 ///        Projects store whatever decoded cell representation they want inside `UserData` (and may
@@ -37,6 +61,7 @@ struct FCellLoadedPayload
     FCellKey                            Key{};
     std::any                            UserData;
     std::vector<FPackedInstanceCluster> PackedClusters;
+    std::uint32_t MaterializationCost = 1; // Values below one are charged as one.
 };
 
 /// @brief Runs on the dedicated `GameplayCellLoader` background thread (or synchronously if no
@@ -82,32 +107,31 @@ public:
     FPartitionStreamingBridge(const FPartitionStreamingBridge&) = delete;
     FPartitionStreamingBridge& operator=(const FPartitionStreamingBridge&) = delete;
 
-    bool Initialize(IECSRegistry& InRegistry, IWorldPartitionSession& InPartition, bool bEnableAsyncServer)
+    bool Initialize(IECSRegistry& InRegistry, IWorldPartitionSession& InPartition, bool bEnableAsyncServer,
+        FCellCompletionBudget InBudget = {})
     {
-        if (Registry || Partition) { return false; }
+        if (Initialized) { return false; }
+        Initialized = true;
         Registry  = &InRegistry;
-        Partition = &InPartition;
+        Budget = InBudget;
+        Stats = {};
+        Tick = 0;
         bFailed.store(false, std::memory_order_release);
         bStopping.store(false, std::memory_order_release);
-
-        Partition->SetActivationSink(this);
 
         if (bEnableAsyncServer)
         {
             bHasAsyncServer = LoaderServer.Initialize();
             if (!bHasAsyncServer) { Shutdown(); return false; }
         }
+        Partition = &InPartition;
+        Partition->SetActivationSink(this);
         return true;
     }
 
     void BeginStop() noexcept
     {
         bStopping.store(true, std::memory_order_release);
-    }
-
-    [[nodiscard]] bool IsStopReady() const noexcept
-    {
-        return InFlightLoads.load(std::memory_order_acquire) == 0;
     }
 
     void Shutdown() noexcept
@@ -119,12 +143,14 @@ public:
             LoaderServer.Shutdown();
             bHasAsyncServer = false;
         }
-        if (Partition)
-        {
-            try { Partition->SetActivationSink(nullptr); }
-            catch (...) { ReportError("WorldPartition failed to disconnect its activation sink"); }
-        }
-        CompletedLoads.Clear();
+        // Detaching revokes every generation. A displaced bridge has already
+        // forgotten the session and must never disconnect its replacement.
+        if (Partition) { Partition->SetActivationSink(nullptr); }
+        Batch.clear();
+        CompletedLoads.Drain(Batch);
+        Batch.clear();
+        Cursor = 0;
+        Outstanding = 0;
         while (!CellBindings.empty())
         {
             const auto Key = CellBindings.begin()->first;
@@ -136,6 +162,7 @@ public:
         CellAfterUnload   = {};
         Partition = nullptr;
         Registry  = nullptr;
+        Initialized = false;
     }
 
     void SetCellLoader(FCellAsyncLoadFn Loader)
@@ -158,65 +185,43 @@ public:
         CellAfterUnload = std::move(Callback);
     }
 
-    /// @brief Drains completed async loads deterministically and notifies `IWorldPartitionSession`
-    ///        with the exact `LoadGen` token (calls `NotifyCellLoadFailed` on failures so cells never hang).
-    std::size_t PumpAsyncCellLoads()
+    /// One allowance across both sides of planning. Synchronous loaders cannot
+    /// spend a second allowance in the same tick. Driver-only, non-reentrant.
+    void UpdateStreaming(std::uint32_t Loads, std::uint32_t Activations, std::uint32_t Unloads)
     {
-        if (Registry == nullptr || Partition == nullptr) { return 0; }
-        if (bFailed.load(std::memory_order_acquire)) { throw std::runtime_error("Cell streaming failed"); }
-
-        std::vector<FCompletedLoad> Batch;
-        CompletedLoads.Drain(Batch);
-        if (Batch.empty()) { return 0; }
-
-        std::sort(Batch.begin(), Batch.end(),
-            [](const FCompletedLoad& A, const FCompletedLoad& B) noexcept
-            {
-                return (A.Key != B.Key) ? (A.Key < B.Key) : (A.LoadGen < B.LoadGen);
-            });
-
-        std::size_t Processed = 0;
-        for (const FCompletedLoad& Item : Batch)
-        {
-            if (Partition->GetCellLoadGeneration(Item.Key) != Item.LoadGen
-                || Partition->GetCellState(Item.Key) != ECellStateType::Loading)
-            {
-                continue; // Stale completion from a cancelled/superseded load.
-            }
-
-            if (!Item.bSucceeded)
-            {
-                (void)Partition->NotifyCellLoadFailed(Item.Key, Item.LoadGen);
-                continue;
-            }
-
-            try
-            {
-                MaterializeCellPayload(Item.Key, Item.Payload);
-            }
-            catch (...)
-            {
-                OnCellUnloadRequested(Item.Key);
-                (void)Partition->NotifyCellLoadFailed(Item.Key, Item.LoadGen);
-                throw;
-            }
-            if (!Partition->NotifyCellLoaded(Item.Key, Item.LoadGen))
-            {
-                OnCellUnloadRequested(Item.Key);
-                continue;
-            }
-            ++Processed;
-        }
-        return Processed;
+        if (!Partition || bStopping.load(std::memory_order_acquire)) { return; }
+        FAdvance Guard(*this);
+        Consume(Budget);
+        (void)Partition->UpdateStreaming(Loads, Activations, Unloads);
+        Consume(Budget);
     }
 
+    /// Standalone tools may advance completions without requesting additional cells.
+    std::size_t PumpAsyncCellLoads()
+    {
+        if (!Partition || bStopping.load(std::memory_order_acquire)) { return 0; }
+        FAdvance Guard(*this);
+        Consume(Budget);
+        return Stats.Materialized;
+    }
+
+    /// Explicit blocking tool operation. Bypasses per-tick limits.
     void FlushAsyncCellLoads()
     {
+        if (!Partition || bStopping.load(std::memory_order_acquire)) { return; }
+        FAdvance Guard(*this);
         if (bHasAsyncServer)
         {
             LoaderServer.Flush();
         }
-        (void)PumpAsyncCellLoads();
+        Consume({0, 0, 0});
+    }
+
+    [[nodiscard]] FCellCompletionStats GetCompletionStats() const noexcept
+    {
+        auto Result = Stats;
+        Result.Outstanding = Outstanding;
+        return Result;
     }
 
     /// @brief Promotes an entity out of its cell chunk group into `KGlobalChunkGroup` so it survives cell unloads.
@@ -246,16 +251,32 @@ public:
 
     // ── ICellActivationSink ───────────────────────────────────────────────────────────────────
 
+    void OnActivationSinkDetached() noexcept override
+    {
+        // A new sink may be installed or the session itself may be destroyed.
+        // Joining the server and releasing captures remain Shutdown's job.
+        BeginStop();
+        Partition = nullptr;
+        Registry = nullptr;
+    }
+
+    bool CanRequestLoad() const noexcept override
+    {
+        return Registry && !bStopping.load(std::memory_order_acquire)
+            && (!Budget.MaxOutstandingLoads || Outstanding < Budget.MaxOutstandingLoads);
+    }
+
     bool OnCellLoadRequested(const FCellKey& Key, const FCellDescriptor& CellDesc, std::uint64_t LoadGen) override
     {
-        if (!Registry || bStopping.load(std::memory_order_acquire)) { return false; }
+        if (!LoadGen || !CanRequestLoad()) { return false; }
         // Take a snapshot on the driver. Never block later requests on a running loader.
-        auto Load = [this, Key, CellDesc, LoadGen, Loader = CellLoader]() mutable
+        auto Load = [this, Key, CellDesc, LoadGen, Requested = Tick, Loader = CellLoader]() mutable
         {
             auto Callback = std::move(Loader);
             FCompletedLoad Done{};
             Done.Key         = Key;
             Done.LoadGen     = LoadGen;
+            Done.Requested   = Requested;
             Done.Payload.Key = Key;
             try
             {
@@ -267,6 +288,8 @@ public:
             catch (...) { bFailed.store(true, std::memory_order_release); }
         };
 
+        ++Outstanding;
+        Stats.PeakOutstanding = std::max(Stats.PeakOutstanding, Outstanding);
         if (!bHasAsyncServer || !CellLoader)
         {
             Load();
@@ -284,6 +307,7 @@ public:
         }
         catch (...) { ReportError("WorldPartition failed to post a cell load"); }
         InFlightLoads.fetch_sub(1, std::memory_order_acq_rel);
+        --Outstanding;
         return false;
     }
 
@@ -335,13 +359,90 @@ public:
     }
 
 private:
+    struct FAdvance
+    {
+        explicit FAdvance(FPartitionStreamingBridge& InBridge) : Bridge(InBridge)
+        {
+            if (Bridge.Advancing) { throw std::logic_error("Reentrant cell streaming update"); }
+            Bridge.Advancing = true;
+            ++Bridge.Tick;
+            Bridge.Stats = {};
+            Bridge.Stats.PeakOutstanding = Bridge.Outstanding;
+        }
+        ~FAdvance() { Bridge.Advancing = false; }
+        FPartitionStreamingBridge& Bridge;
+    };
+
     struct FCompletedLoad
     {
         FCellKey           Key{};
         std::uint64_t      LoadGen    = 0;
+        std::uint64_t      Requested  = 0;
         FCellLoadedPayload Payload;
         bool               bSucceeded = false;
     };
+
+    void Consume(const FCellCompletionBudget& Limits)
+    {
+        if (bFailed.load(std::memory_order_acquire)) { throw std::runtime_error("Cell streaming failed"); }
+        while (Outstanding && !bStopping.load(std::memory_order_acquire)
+            && (!Limits.MaxCompletions || Stats.Retired < Limits.MaxCompletions))
+        {
+            if (Cursor == Batch.size())
+            {
+                // Finish the retained cohort first. Later low keys never overtake it.
+                Batch.clear();
+                Cursor = 0;
+                CompletedLoads.Drain(Batch);
+                if (Batch.empty()) { return; }
+                std::sort(Batch.begin(), Batch.end(), [](const FCompletedLoad& A, const FCompletedLoad& B)
+                {
+                    return (A.Key != B.Key) ? (A.Key < B.Key) : (A.LoadGen < B.LoadGen);
+                });
+            }
+            const auto& Next = Batch[Cursor];
+            const bool Live = Partition->GetCellLoadGeneration(Next.Key) == Next.LoadGen
+                && Partition->GetCellState(Next.Key) == ECellStateType::Loading;
+            const auto Cost = std::max(1u, Next.Payload.MaterializationCost);
+            const auto Cap = Limits.MaxMaterializationCost;
+            if (Live && Next.bSucceeded && Cap && Stats.CostUsed
+                && (Stats.CostUsed >= Cap || Cost > Cap - Stats.CostUsed)) { return; }
+
+            // Move out each retired payload to release it immediately, including
+            // on exceptions. Unvisited completions remain owned by the bridge.
+            auto Item = std::move(Batch[Cursor++]);
+            --Outstanding;
+            ++Stats.Retired;
+            Stats.MaxWaitTicks = std::max(Stats.MaxWaitTicks, Tick - Item.Requested);
+            if (!Live) { ++Stats.Stale; continue; }
+            if (!Item.bSucceeded)
+            {
+                ++Stats.Failed;
+                (void)Partition->NotifyCellLoadFailed(Item.Key, Item.LoadGen);
+                continue;
+            }
+            Stats.CostUsed += Cost;
+            Stats.Oversized |= Cap && Cost > Cap;
+            try
+            {
+                MaterializeCellPayload(Item.Key, Item.Payload);
+                if (!Partition->NotifyCellLoaded(Item.Key, Item.LoadGen))
+                {
+                    OnCellUnloadRequested(Item.Key);
+                    ++Stats.Stale;
+                    continue;
+                }
+            }
+            catch (...)
+            {
+                ++Stats.Failed;
+                OnCellUnloadRequested(Item.Key);
+                (void)Partition->NotifyCellLoadFailed(Item.Key, Item.LoadGen);
+                throw;
+            }
+            ++Stats.Materialized;
+        }
+    }
 
     struct FCellBinding
     {
@@ -375,6 +476,7 @@ private:
 
     IECSRegistry*           Registry  = nullptr;
     IWorldPartitionSession* Partition = nullptr;
+    bool                    Initialized = false;
 
     std::atomic<bool>        bStopping{ false };
     std::atomic<bool>        bFailed{ false };
@@ -382,6 +484,13 @@ private:
     bool                     bHasAsyncServer = false;
     FThreadedServer          LoaderServer;
     TMailbox<FCompletedLoad> CompletedLoads;
+    FCellCompletionBudget    Budget{};
+    FCellCompletionStats     Stats{};
+    std::vector<FCompletedLoad> Batch;
+    std::size_t              Cursor = 0;
+    std::size_t              Outstanding = 0;
+    std::uint64_t            Tick = 0;
+    bool                     Advancing = false;
     std::shared_ptr<FCellAsyncLoadFn> CellLoader;
 
     FCellMaterializeFn       CellMaterializer;

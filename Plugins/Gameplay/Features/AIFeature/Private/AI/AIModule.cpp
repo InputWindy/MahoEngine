@@ -37,8 +37,12 @@ struct FAgent
 {
     FProgram* Program = nullptr;
     std::uint32_t Generation = 1;
+    std::uint32_t State = 0;
     std::uint64_t Facts = 0;
-    FAIDecision Decision{};
+    std::uint64_t Revision = 0;
+    std::uint64_t FactsRevision = 0;
+    std::uint64_t ConsumedFactsRevision = 0;
+    double EvaluatedAt = 0;
     double Entered = 0;
     // Intrusive indices allow cancellation and fact coalescing without allocating during Tick.
     std::uint32_t Next = None;
@@ -98,6 +102,13 @@ public:
         if (!Accepting || Handle.World != World || Count >= Capacity) { return {}; }
         const auto It = Programs.find(Handle.Id);
         if (It == Programs.end() || Initial >= It->second.States.size()) { return {}; }
+        // Allocate only when increasing the peak possible transition count. An agent
+        // advances at most once per tick. No allocation or failure after admission.
+        if (Count == Transitions.size() && (!Limit || Count < Limit))
+        {
+            try { Transitions.emplace_back(); }
+            catch (...) { return {}; }
+        }
         auto Index = Free;
         if (Free == None)
         {
@@ -113,7 +124,11 @@ public:
         ++Count;
         A.Facts = Facts;
         A.Entered = Time;
-        A.Decision = {Initial, A.Program->States[Initial].Action, 1};
+        A.State = Initial;
+        A.Revision = 1;
+        A.FactsRevision = 1;
+        A.ConsumedFactsRevision = 0;
+        A.EvaluatedAt = 0;
         Enqueue(Index);
         return {Index, A.Generation, World};
     }
@@ -126,8 +141,10 @@ public:
         --A.Program->Users;
         --Count;
         A.Program = nullptr;
-        if (++A.Generation != 0)
+        // Exhausted slots remain unbound forever. Creation may still use other slots.
+        if (A.Generation != std::numeric_limits<std::uint32_t>::max())
         {
+            ++A.Generation;
             A.Next = Free;
             Free = Handle.Index;
         }
@@ -140,6 +157,8 @@ public:
         auto& A = Agents[Handle.Index];
         if (A.Facts != Facts)
         {
+            if (A.FactsRevision == std::numeric_limits<std::uint64_t>::max()) { return false; }
+            ++A.FactsRevision;
             A.Facts = Facts;
             Enqueue(Handle.Index);
         }
@@ -149,22 +168,24 @@ public:
     bool GetDecision(FAIAgentHandle Handle, FAIDecision& Out) const noexcept override
     {
         if (!Valid(Handle)) { return false; }
-        Out = Agents[Handle.Index].Decision;
+        const auto& A = Agents[Handle.Index];
+        Out = {A.State, A.Program->States[A.State].Action, A.Revision, Handle,
+            A.FactsRevision, A.ConsumedFactsRevision, A.EvaluatedAt};
         return true;
     }
 
-    void Tick(const FSimulationClock& Clock) noexcept override
+    std::span<const FAIAgentHandle> Tick(const FSimulationClock& Clock) noexcept override
     {
-        if (!Accepting) { return; }
+        if (!Accepting) { return {}; }
         Stats = {};
         Stats.Pending = Pending;
         if (Clock.DeltaTime < 0 || !std::isfinite(Time + Clock.DeltaTime))
         {
             Stats.InvalidClock = true;
-            return;
+            return {};
         }
         Time += Clock.DeltaTime;
-        if (!Pending) { return; }
+        if (!Pending) { return {}; }
         using FClock = std::chrono::steady_clock;
         const auto Start = Budget > 0 ? FClock::now() : FClock::time_point{};
         // A transition or pending timer can enqueue again, but never runs twice in this tick.
@@ -181,9 +202,11 @@ public:
             const auto Index = Head;
             auto& A = Agents[Index];
             Unlink(A);
+            A.ConsumedFactsRevision = A.FactsRevision;
+            A.EvaluatedAt = Time;
             const auto& States = A.Program->States;
             bool Revisit = false;
-            for (const auto& Rule : States[A.Decision.State].Rules)
+            for (const auto& Rule : States[A.State].Rules)
             {
                 if ((A.Facts & Rule.RequiredFacts) != Rule.RequiredFacts || (A.Facts & Rule.ForbiddenFacts))
                 {
@@ -194,11 +217,12 @@ public:
                     Revisit = true;
                     continue;
                 }
-                if (Rule.NextState != A.Decision.State)
+                if (Rule.NextState != A.State)
                 {
-                    A.Decision = {Rule.NextState, States[Rule.NextState].Action, A.Decision.Revision + 1};
+                    A.State = Rule.NextState;
+                    ++A.Revision;
                     A.Entered = Time;
-                    ++Stats.Changed;
+                    Transitions[Stats.Changed++] = {Index, A.Generation, World};
                     Revisit = !States[Rule.NextState].Rules.empty();
                 }
                 break;
@@ -206,6 +230,7 @@ public:
             if (Revisit) { Enqueue(Index); }
         }
         Stats.Pending = Pending;
+        return {Transitions.data(), Stats.Changed};
     }
 
 private:
@@ -249,6 +274,7 @@ private:
     std::uint64_t NextProgram = 1;
     std::uint32_t Count = 0, Pending = 0, Head = None, Tail = None, Free = None;
     FAITickStats Stats{};
+    std::vector<FAIAgentHandle> Transitions;
 #if defined(MAHO_AI_SEGMENTED_STORAGE)
     std::map<std::uint64_t, FProgram> Programs;
     std::deque<FAgent> Agents;

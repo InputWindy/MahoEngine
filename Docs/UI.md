@@ -55,7 +55,8 @@ if (!UI.Initialize() || !RegisterTools(UI)) return false;
 if (!UI.Update(1.f / 60.f, {.Width = 1280, .Height = 720})) return false;
 auto Frozen = UI.GetDrawPacket();
 std::vector<FUIEvent> Events;
-UI.DrainEvents("Tools", Events);
+const auto Loss = UI.DrainEvents("Tools", Events);
+if (!Loss.Complete()) return false;
 if (!UI.Shutdown()) return false;
 ```
 
@@ -85,9 +86,17 @@ const auto Capture = Logic->Views().GetInputCapture();
 
 - 默认后端通过每个上下文独立的游标读 `IInputFrames`，不要求项目操作 `ImGuiIO`。未安装 Input 时仍可运行无输入更新，逻辑尺寸来自 `FUIUpdateOptions`。有有效窗口数据时使用窗口逻辑尺寸和实际像素比例。`DeltaSeconds` 要有限且大于零。
 - UI 处理鼠标、滚轮、键盘及修饰键、主触点、笔和首个手柄。其他手指仍在 Input 原始记录中。触摸结束会移走悬停点。失焦、窗口代次变化或历史溢出时取消旧交互，`InputOverflow` 报告历史缺失。
-- 项目按 `Mouse`、`Keyboard`、`Text` 决定游戏输入分派，结合 `Buttons` 和 `Keys` 屏蔽已捕获的按下及相应释放。隐藏面板仍保留已捕获的释放。UI 不改写其他读者的帧或自动禁用动作映射。事件队列每个视图最多保留 4,096 项，超出淘汰最早的事件。快速按下和松开可能分两次 UI 更新处理。
+- 项目按 `Mouse`、`Keyboard`、`Text` 决定游戏输入分派，结合 `Buttons` 和 `Keys` 屏蔽已捕获的按下及相应释放。隐藏面板仍保留已捕获的释放。UI 不改写其他读者的帧或自动禁用动作映射。快速按下和松开可能分两次 UI 更新处理。
 - `IWindow::SetTextInput` 负责系统会话。同一窗口一次只有一个原生文本编辑者。UI 在 UTF-16 文档和 UTF-8 字节位置间转换选区，按会话隔离字符。预编辑不写入业务值，取消时丢弃，已提交文档与关闭通知同批抵达时保留最终文本。原生会话失败会报告 `TextSessionFailed`。没有可用原生会话时只能使用已有的键盘字符和布局输入。
 - 默认内置字体覆盖有限。中文等字形需要项目在首次更新前调用一次 `SetFontData`，传入有授权、受信任且覆盖所需字符的字体字节。UI 复制数据。这里只做基本格式检查，不能用于不可信文件。独立的 [UIFontAtlas](../Plugins/Gameplay/Features/UIFeature/Public/Types/UI/UIFontAtlas.h) 和字体回退元数据仍可用于排版分析，不会自动安装字体到 ImGui。
+
+## 交互事件交付
+
+每个已注册视图独立保留最多 `FUIViews::MaxEventsPerView`（4,096）条交互事件。直接调用 `PushEvent` 要检查返回值，未注册视图、无效事件和停止期间的写入会遭拒。焦点确认、后端事件和直接写入使用相同的容量限制。
+
+- 容量不足时，优先淘汰最早的浮点数、向量、颜色或视口尺寸采样。若全部位置都已用于点击、提交等离散动作，则拒绝新事件。`PushEvent` 和焦点确认对当次拒绝返回 `false`。已接收的动作保持原顺序，不会被新事件覆盖。
+- `DrainEvents` 按到达顺序把保留的事件追加至输出，取走后不再重复交付。返回的 `FUIEventLoss` 包含自上次取走以来的采样损失数 `DroppedSamples` 与拒绝动作数 `RejectedActions`，读取时同时重置。采样丢失时可重新读取控件状态，动作被拒时应报告或请求再次确认，不能假定已执行。该报告独立于上游输入帧的 `InputOverflow`。
+- 注销视图或关闭上下文会终止该事件流并清空未取走的内容，重用视图名不会继承旧事件。后端返回失败时丢弃本批事件。更新成功后发生的世界失败不会撤销已经发布的事件和绘制快照。
 
 ## 交给渲染框架
 

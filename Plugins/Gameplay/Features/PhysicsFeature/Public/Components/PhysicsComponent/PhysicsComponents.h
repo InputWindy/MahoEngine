@@ -5,14 +5,14 @@
 #include <Physics/PhysicsTypes.h>
 
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 namespace Maho
 {
 
-/// The root's TLocalTransformComponent<Dim> supplies the pose. Units are metres, kg and seconds.
-/// Velocity is both an input (initial velocity or gameplay edits) and the last fixed step's output.
-struct FRigidBodyComponent
+/// Units are metres, kilograms, seconds and radians.
+struct FRigidBodyConfig
 {
     EPhysicsMotion Motion = EPhysicsMotion::Dynamic;
     float Mass = 1.0f;
@@ -20,10 +20,42 @@ struct FRigidBodyComponent
     float LinearDamping = 0.0f;
     float AngularDamping = 0.0f;
     bool bLockRotation = false;
+    bool operator==(const FRigidBodyConfig&) const noexcept = default;
+};
+
+/// Configuration belongs to the project. Physics alone publishes velocities and, once
+/// bound, the root pose. Inactive partitions retain the last publication for reactivation.
+struct FRigidBodyComponent
+{
+    FRigidBodyConfig Config{};
+    [[nodiscard]] FVec3 GetLinearVelocity() const noexcept { return LinearVelocity; }
+    [[nodiscard]] FVec3 GetAngularVelocity() const noexcept { return AngularVelocity; }
+
+private:
+    friend class FPhysicsFeature;
     FVec3 LinearVelocity{};
     FVec3 AngularVelocity{};
+};
 
-    bool operator==(const FRigidBodyComponent&) const noexcept = default;
+/// Absolute root pose. 2D requires Z = 0. In 2D and 2.5D the rotation must be about Z.
+struct FRigidBodyPose
+{
+    FVec3d Position{};
+    FQuat Rotation{};
+    bool operator==(const FRigidBodyPose&) const noexcept = default;
+};
+
+/// Optional column for explicit overrides, including initial velocities. Last assignment
+/// per field wins before the next active physics sync, even when equal to the last output.
+/// Physics clears accepted fields once, including in a tick without a fixed step.
+/// Use IPhysicsWorld::ApplyImpulse for additive inputs that must each be observed.
+struct FRigidBodyInputComponent
+{
+    std::optional<FVec3> LinearVelocity;
+    std::optional<FVec3> AngularVelocity;
+    std::optional<FRigidBodyPose> Teleport;
+
+    [[nodiscard]] bool IsPending() const noexcept { return LinearVelocity || AngularVelocity || Teleport; }
 };
 
 /// One collider centred on the body. Dimensions are in physical units, independent of visual scale.
@@ -41,6 +73,8 @@ struct FColliderComponent
     bool operator==(const FColliderComponent&) const noexcept = default;
 };
 
-static_assert(std::is_trivially_copyable_v<FRigidBodyComponent> && std::is_trivially_copyable_v<FColliderComponent>);
+static_assert(std::is_trivially_copyable_v<FRigidBodyComponent>
+    && std::is_trivially_copyable_v<FRigidBodyInputComponent>
+    && std::is_trivially_copyable_v<FColliderComponent>);
 
 } // namespace Maho

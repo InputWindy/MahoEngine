@@ -99,11 +99,13 @@ bool Run(FTaskSystem& Tasks)
     auto Write = Registry.Query().ScheduleParallel(Tasks, "UI.Show",
         [](FUIViewComponent& C) { C.bVisible = true; });
     CHECK(Write.IsValid() && A.Tick(Step) == Result::Success && !Views.GetDrawPacket()->Commands.empty());
+    CHECK(First->GetLastVisitedOwners() == Count);
     const auto Version = Registry.GetWriteVersion();
     using Clock = std::chrono::steady_clock;
     const auto Begin = Clock::now();
     for (int I = 0; I < 128; ++I) CHECK(A.Tick({}) == Result::Success);
     const auto Active = Clock::now();
+    CHECK(!First->GetLastVisitedOwners());
     CHECK(Registry.Query().WithChangedSinceVersion<FUIViewComponent>(Version).Count() == 0);
     Registry.SetPartitionGroupActive(2, false);
     for (int I = 0; I < 128; ++I) CHECK(A.Tick({}) == Result::Success);
@@ -115,12 +117,29 @@ bool Run(FTaskSystem& Tasks)
 
     Registry.SetPartitionGroupActive(2, true);
     CHECK(A.Tick({}) == Result::Success);
+    struct FUnrelated { int Count = 0; };
+    for (int I = 0; I != 32; ++I)
+    {
+        const auto Temp = Registry.CreateEntity(FUnrelated{I});
+        CHECK(Temp.IsValid() && Registry.DestroyEntity(Temp));
+        CHECK(A.Tick({}) == Result::Success && !First->GetLastVisitedOwners());
+    }
     const auto BeforeFailure = Views.GetDrawPacket();
     First->SetOptions({.Width = -1});
     CHECK(A.Tick({}) == Result::FeatureFailed && Views.GetDrawPacket() == BeforeFailure);
     A.Shutdown();
     CHECK(!Held->Commands.empty() && !Held->Atlases.front()->RGBA.empty());
     CHECK(B.Tick({}) == Result::Success && Second->Views().GetDrawPacket()->Revision == 2);
+    struct FRejectAfterUI final : IGameplayFeature
+    {
+        std::string_view GetName() const noexcept override { return "AfterUI"; }
+        void OnTick(const FGameplayTickContext& Context) override { Context.Fail(); }
+    };
+    CHECK(B.AddFeature<FRejectAfterUI>());
+    CHECK(B.Tick({}) == Result::FeatureFailed && B.GetFailedFeatureName() == "AfterUI");
+    const auto Published = Second->Views().GetDrawPacket();
+    CHECK(Published && Published->Revision == 3);
+    CHECK(B.Tick({}) == Result::FeatureFailed && Second->Views().GetDrawPacket() == Published);
     B.Shutdown();
 
     FUIFeature External;

@@ -6,13 +6,15 @@
 #include <PhysicsComponent/PhysicsComponents.h>
 
 #include <unordered_map>
+#include <vector>
 
 namespace Maho
 {
 
 /// Driver-thread feature. Physics owns the pose of active root entities carrying both components
-/// and TLocalTransformComponent<Dim>. Edits apply before the next fixed step. A frame with no
-/// fixed step still reconciles lifetime and configuration. Stepping also advances unbound bodies.
+/// and TLocalTransformComponent<Dim>. Use FRigidBodyInputComponent for bound pose and velocity
+/// overrides. Edits apply before the next fixed step, or at OnTick when no fixed step runs.
+/// Stepping also advances unbound bodies.
 class FPhysicsFeature final : public IGameplayFeature
 {
 public:
@@ -22,6 +24,7 @@ public:
 
     std::string_view GetName() const noexcept override { return "Physics"; }
     std::int32_t GetOrder() const noexcept override { return -50; }
+    bool SupportsReplay() const noexcept override { return true; }
     const void* GetExclusiveKey() const noexcept override { return TypeToken<FPhysicsFeature>(); }
     bool RequiresFixedStep() const noexcept override { return true; }
     bool OnAttach(const FGameplayContext& Context) override;
@@ -30,10 +33,15 @@ public:
     void OnTick(const FGameplayTickContext& Context) override;
     void OnDetach(const FGameplayContext& Context) noexcept override;
 
-    /// Borrow until detach. Step, shift, and managed-body destruction belong to this feature.
+    /// Borrow until detach. ApplyImpulse[AtPoint] is immediate. Step, shift, SetBodyState
+    /// on managed bodies and their destruction belong to this feature.
     [[nodiscard]] IPhysicsWorld* GetWorld() const noexcept { return World; }
     /// Re-query after any ECS or configuration change. A replacement body has a different handle.
     [[nodiscard]] FPhysicsBodyHandle GetBody(FEntity Entity) const noexcept;
+    /// Totals for this tick, including all catch-up steps. Candidate rows come
+    /// from dirty input chunks. Readbacks exclude static bodies and direct users.
+    [[nodiscard]] std::size_t GetLastCandidateCount() const noexcept { return LastCandidates; }
+    [[nodiscard]] std::size_t GetLastReadbackCount() const noexcept { return LastReadbacks; }
 
 private:
     struct FBinding
@@ -41,10 +49,13 @@ private:
         FPhysicsBodyHandle Handle{};
         FRigidBodyComponent Body{};
         FColliderComponent Collider{};
-        FVec3 Position{};
-        FQuat Rotation{};
-        bool bSeen = false;
+        FRigidBodyPose PublishedPose{};
+        FVec3 Position{}; // Backend-relative position before the next step.
+        std::size_t MovingIndex = NotMoving;
     };
+    static constexpr std::size_t NotMoving = static_cast<std::size_t>(-1);
+    using FBodyMap = std::unordered_map<FEntity, FBinding, FEntityHasher>;
+    void RemoveMoving(FBinding& Binding) noexcept;
     template <ESpaceDimType Dim> bool Sync(const FGameplayTickContext& Context, bool bStep);
     void Run(const FGameplayTickContext& Context, bool bStep);
 
@@ -52,9 +63,14 @@ private:
     IPhysicsWorld* World = nullptr;
     IECSRegistry* Registry = nullptr;
     const void* LocalTransformType = nullptr;
-    std::unordered_map<FEntity, FBinding, FEntityHasher> Bodies;
+    FBodyMap Bodies;
+    // Pointers to map elements survive rehash. Unlink before erasing an element.
+    std::vector<FBodyMap::value_type*> Moving;
     std::uint64_t LastVersion = 0;
-    bool bHasMovingBodies = false;
+    std::uint64_t LastVisibility = 0;
+    std::uint64_t Lifecycle = 0;
+    std::size_t LastCandidates = 0;
+    std::size_t LastReadbacks = 0;
 };
 
 } // namespace Maho

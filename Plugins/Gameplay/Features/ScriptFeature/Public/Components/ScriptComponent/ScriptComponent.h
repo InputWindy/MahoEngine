@@ -8,7 +8,8 @@ namespace Maho
 
 /// Each active component instantiates its registered script. Changing Script, InitialValue or
 /// Revision starts a new instance. A remove and re-add between ticks keeps the instance
-/// unless its settings change. Value is the last finite result published by the script.
+/// unless its settings change. Multiple edits collapse to the final configuration.
+/// Only the script feature publishes Value, the last finite result of a successful call.
 struct FScriptComponent
 {
     FAssetGuid Script{};

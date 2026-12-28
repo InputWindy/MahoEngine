@@ -38,7 +38,7 @@ public:
     [[nodiscard]] std::uint32_t GetDataLayerEpoch() const noexcept override { return DataLayers.GetEpoch(); }
 
     void SetStreamingSources(std::span<const FStreamingSourceDesc> Sources) override;
-    void SetActivationSink(ICellActivationSink* InSink) override { Sink = InSink; }
+    void SetActivationSink(ICellActivationSink* InSink) noexcept override;
     std::size_t UpdateStreaming(std::uint32_t MaxLoadsPerFrame,
         std::uint32_t MaxActivationsPerFrame, std::uint32_t MaxUnloadsPerFrame) override;
     bool NotifyCellLoaded(const FCellKey& Key, std::uint64_t LoadGen) override;
@@ -92,7 +92,9 @@ private:
         FCellKey           CellKey{};
     };
 
-    void NotifySinkUnloadAll();
+    void NotifySinkUnloadAll() noexcept;
+    void Deactivate(const FCellKey& Key) noexcept;
+    void Unload(const FCellKey& Key) noexcept;
     void EnsureHlodProxyForSource(const FCellDescriptor& SourceDesc, FCellKey& OutProxyKey);
 
     std::string                          Name;

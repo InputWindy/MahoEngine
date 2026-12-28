@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -97,15 +98,14 @@ void CheckViewsAndEvents(FUIContext& UI)
 	EXPECT(GameScope.size() == 1u && GameScope[0].Desc.Id == "Toast");
 	EXPECT(UI.SetViewVisible("HUD", true));
 
-	// Event queueing before view registration and bounded backlog
+	// Pending actions belong to a registered view, never a future reuse of the same ID.
 	FUIEvent PreEvent;
 	PreEvent.Type   = EUIEventType::Clicked;
 	PreEvent.ViewId = "FutureView";
 	PreEvent.NodeId = "Btn0";
-	UI.PushEvent(PreEvent);
+	EXPECT(!UI.PushEvent(PreEvent));
 	std::vector<FUIEvent> Drained;
-	UI.DrainEvents("FutureView", Drained);
-	EXPECT(Drained.size() == 1u && Drained[0].NodeId == "Btn0");
+	EXPECT(UI.DrainEvents("FutureView", Drained).Complete() && Drained.empty());
 
 	// Overflow cap drops oldest
 	for (int I = 0; I < 4100; ++I)
@@ -115,17 +115,71 @@ void CheckViewsAndEvents(FUIContext& UI)
 		Ev.ViewId     = "HUD";
 		Ev.NodeId     = "SldVol";
 		Ev.FloatValue = static_cast<float>(I);
-		UI.PushEvent(std::move(Ev));
+		EXPECT(UI.PushEvent(std::move(Ev)));
 	}
 	Drained.clear();
-	UI.DrainEvents("HUD", Drained);
+	const auto Samples = UI.DrainEvents("HUD", Drained);
+	EXPECT(Samples.DroppedSamples == 4 && Samples.RejectedActions == 0);
 	EXPECT(Drained.size() == 4096u);
 	EXPECT(Near(Drained.front().FloatValue, 4.0f));
 	EXPECT(Near(Drained.back().FloatValue, 4099.0f));
 
+	// Flood from a slider must never evict a click. Verify the order around a later submission.
+	constexpr std::size_t Burst = 131072;
+	constexpr std::size_t Capacity = FUIViews::MaxEventsPerView;
+	PreEvent.ViewId = Hud.Id;
+	EXPECT(UI.PushEvent(PreEvent));
+	Drained.clear();
+	const auto Begin = std::chrono::steady_clock::now();
+	for (std::size_t I = 0; I < Burst; ++I)
+	{
+		if (I == Burst - 1)
+		{
+			FUIEvent Submit{EUIEventType::TextSubmitted, Hud.Id, "TxtName"};
+			Submit.StringValue = "OK";
+			EXPECT(UI.PushEvent(std::move(Submit)));
+		}
+		FUIEvent Ev{EUIEventType::FloatChanged, Hud.Id, "SldVol"};
+		Ev.FloatValue = static_cast<float>(I);
+		EXPECT(UI.PushEvent(std::move(Ev)));
+	}
+	const auto Pushed = std::chrono::steady_clock::now();
+	const auto Mixed = UI.DrainEvents(Hud.Id, Drained);
+	const auto End = std::chrono::steady_clock::now();
+	EXPECT(!Mixed.Complete() && Mixed.DroppedSamples == Burst + 2 - Capacity && Mixed.RejectedActions == 0);
+	EXPECT(Drained.size() == Capacity && Drained.front().NodeId == "Btn0");
+	for (std::size_t I = 1; I < Capacity - 2; ++I)
+	{
+		EXPECT(Drained[I].Type == EUIEventType::FloatChanged);
+		EXPECT(Drained[I].FloatValue == static_cast<float>(Burst - Capacity + I + 1));
+	}
+	EXPECT(Drained[Capacity - 2].StringValue == "OK" && Drained.back().FloatValue == Burst - 1);
+	EXPECT(UI.DrainEvents(Hud.Id, Drained).Complete() && Drained.size() == Capacity);
+	using Us = std::chrono::duration<double, std::micro>;
+	std::printf("ui_delivery samples=%zu push_ns=%.2f drain_us=%.2f retained=%zu\n", Burst,
+		Us(Pushed - Begin).count() * 1000 / Burst, Us(End - Pushed).count(), Drained.size());
+
+	// All slots contain actions. Reject further arrivals and report loss to both endpoints.
+	for (std::size_t I = 0; I < Capacity; ++I)
+	{
+		PreEvent.FloatValue = static_cast<float>(I);
+		EXPECT(UI.PushEvent(PreEvent));
+	}
+	EXPECT(!UI.PushEvent(PreEvent));
+	EXPECT(!UI.PushEvent(FUIEvent{EUIEventType::FloatChanged, Hud.Id, "SldVol"}));
+	Drained.clear();
+	EXPECT(UI.DrainEvents("Toast", Drained).Complete() && Drained.empty());
+	const auto Full = UI.DrainEvents(Hud.Id, Drained);
+	EXPECT(Full.RejectedActions == 1 && Full.DroppedSamples == 1 && Drained.size() == Capacity);
+	for (std::size_t I = 0; I < Capacity; ++I) EXPECT(Drained[I].FloatValue == static_cast<float>(I));
+	EXPECT(UI.PushEvent(PreEvent));
 	EXPECT(UI.UnregisterView("Toast"));
 	EXPECT(!UI.UnregisterView("Toast"));
 	EXPECT(UI.UnregisterView("HUD"));
+	EXPECT(UI.RegisterView(Hud));
+	Drained.clear();
+	EXPECT(UI.DrainEvents(Hud.Id, Drained).Complete() && Drained.empty());
+	EXPECT(UI.UnregisterView(Hud.Id));
 	EXPECT(UI.GetViewCount() == 0u);
 }
 
@@ -277,7 +331,7 @@ void CheckFocusAndLayers(FUIContext& UI)
 	// Confirm pushes Clicked event for focused node
 	EXPECT(UI.NavigateFocus("Menu", EUINavDirectionType::Confirm));
 	std::vector<FUIEvent> Events;
-	UI.DrainEvents("Menu", Events);
+	EXPECT(UI.DrainEvents("Menu", Events).Complete());
 	EXPECT(Events.size() == 1u && Events[0].Type == EUIEventType::Clicked && Events[0].NodeId == "TL");
 
 	// Activatable layer push clears focus; Back/Pop restores previous focus
@@ -527,6 +581,42 @@ void CheckReentry(IUIBackend& Backend)
     EXPECT(Updated && Probe.Called && !Probe.Accepted && Again && !Packet.Atlases.empty());
 }
 
+void CheckBackendEventScope(FServiceRegistry& Registry)
+{
+	FUIContext UI;
+	EXPECT(UI.Initialize(Registry));
+	FUIViewDesc Source;
+	Source.Id = "EventSource";
+	Source.RenderScope.clear();
+	FUIViewDesc Target;
+	Target.Id = "EventTarget";
+	Target.RenderScope = "EventScope";
+	Target.ActivationKey = 17;
+	EXPECT(UI.RegisterView(Source) && UI.RegisterView(Target));
+	const std::array<std::uint64_t, 1> Keys{Target.ActivationKey};
+	FUIUpdateOptions Options;
+	Options.RenderScope = Target.RenderScope;
+	EXPECT(UI.Update(.016f, Options, Keys));
+	const auto Published = UI.GetDrawPacket();
+	EXPECT(Published);
+
+	// A successful backend call still cannot publish events to omitted views.
+	EXPECT(!UI.Update(.016f, Options)); // The previously active owner left.
+	EXPECT(UI.SetViewVisible(Target.Id, false));
+	EXPECT(!UI.Update(.016f, Options, Keys));
+	EXPECT(UI.SetViewVisible(Target.Id, true));
+	Options.RenderScope = "OtherScope";
+	EXPECT(!UI.Update(.016f, Options, Keys));
+	EXPECT(UI.GetDrawPacket() == Published);
+	std::vector<FUIEvent> Events;
+	EXPECT(UI.DrainEvents(Source.Id, Events).Complete());
+	EXPECT(UI.DrainEvents(Target.Id, Events).Complete());
+	EXPECT(Events.size() == 2 && Events[0].NodeId == "First" && Events[1].NodeId == "Second");
+	Options.RenderScope = Target.RenderScope;
+	EXPECT(UI.Update(.016f, Options, Keys) && UI.GetDrawPacket()->Revision == Published->Revision + 1);
+	EXPECT(UI.Shutdown());
+}
+
 void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry, bool ExpectTestPacket)
 {
 	FUIContext UI;
@@ -578,6 +668,7 @@ void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry, bool Expec
 	std::weak_ptr<const FUIDrawAtlas> WeakAtlas = Atlas;
 	if (ExpectTestPacket)
 	{
+		CheckBackendEventScope(Registry);
 		// This flag verifies the test build's configured provider. It never selects one.
 		EXPECT(Atlas->Width == 1 && Atlas->Height == 1 && Pixels.size() == 4);
 		EXPECT(Pixels[0] == std::byte{0x41} && Pixels[1] == std::byte{0x57} && Pixels[2] == std::byte{0x73});
@@ -589,7 +680,7 @@ void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry, bool Expec
 		std::vector<FUIViewInfo> Active;
 		EXPECT(UI.ReadViews("Game", Active) == 1 && Active.size() == 1 && Active.front().Id == Closing.Id);
 		std::vector<FUIEvent> Events;
-		UI.DrainEvents("Pinned", Events);
+		EXPECT(UI.DrainEvents("Pinned", Events).Complete());
 		EXPECT(Events.empty());
 	}
 	EXPECT(Other.Update(.016f, Options));
@@ -601,9 +692,9 @@ void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry, bool Expec
 	PendingEv.Type   = EUIEventType::Clicked;
 	PendingEv.ViewId = "Pinned";
 	PendingEv.NodeId = "Ok";
-	UI.PushEvent(PendingEv);
+	EXPECT(UI.PushEvent(PendingEv));
 	std::vector<FUIEvent> Drained;
-	Other.DrainEvents("Pinned", Drained);
+	EXPECT(Other.DrainEvents("Pinned", Drained).Complete());
 	EXPECT(Drained.empty());
 
     bool WrongThreadAccepted = false;
@@ -632,7 +723,8 @@ void CheckPlugin(FModuleManager& Manager, FServiceRegistry& Registry, bool Expec
 	UI.SnapshotViewsForScope("Game", Snap);
 	EXPECT(Snap.size() == 1u && Snap[0].Desc.Id == "Pinned" && Snap[0].Children.size() == 1u);
 	EXPECT(Snap[0].Children[0].Children.size() == 1u && Snap[0].Children[0].Children[0].Children.size() == 1u);
-	UI.DrainEvents("Pinned", Drained);
+	EXPECT(!UI.PushEvent(PendingEv));
+	EXPECT(UI.DrainEvents("Pinned", Drained).Complete());
 	EXPECT(Drained.size() == 1u && Drained[0].NodeId == "Ok");
 
 	UI.Shutdown();

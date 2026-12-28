@@ -172,7 +172,8 @@ bool TestSynchronizedEdits(FTaskSystem& Tasks, IAudioService& Device, IScriptRun
         [](FScriptComponent& S) { S.Script = KScript; S.InitialValue = 8; });
     const auto AudioWriter = Registry.Query().ScheduleParallel(Tasks, "Media.Audio",
         [](FAudioSourceComponent& S) { S.Clip = KClip; S.bLoop = true; });
-    CHECK(Game.Tick(Frame) == EGameplayTickResult::Success);
+    CHECK(Game.Tick(Frame) == EGameplayTickResult::Pending);
+    CHECK(Game.FinishTick() == EGameplayTickResult::Success);
     CHECK(ScriptWriter.IsValid() && AudioWriter.IsValid());
     CHECK(Audio->IsPlaying(E) && Registry.GetComponentConst<FScriptComponent>(E)->Value == 8.125);
     Game.Shutdown();
@@ -250,6 +251,102 @@ bool TestFailures(IAudioService& Device, IScriptRuntime& Runtime)
     CHECK(Script.GetLastError() == EScriptErrorCode::RuntimeError);
     CHECK(Game.DetachExternalFeature(&Script));
     CHECK(Runtime.GetActiveVMCount() == 0 && Device.GetStats().ClipCount == 0);
+    return true;
+}
+
+bool TestActionDelivery(IAudioService& Device, IScriptRuntime& Runtime)
+{
+    using EShot = EAudioOneShotResult;
+    using EResult = EGameplayTickResult;
+    FAudioFeature Audio;
+    const FAudioOneShot Shot{KClip};
+    CHECK(Audio.PlayOneShot(Shot) == EShot::Unavailable);
+    FGame Game;
+    auto* Script = Game.AddFeature<FScriptFeature>();
+    CHECK(Script && Game.AttachExternalFeature(&Audio) && Game.Initialize());
+    CHECK(Audio.PlayOneShot(Shot) == EShot::UnknownClip);
+    CHECK(Audio.RegisterPcm16(KClip, KPcm, 48000, 1));
+    CHECK(Audio.PlayOneShot({.Clip = KClip, .Volume = -1}) == EShot::InvalidParameters);
+    CHECK(Audio.PlayOneShot({.Clip = KClip, .bSpatial2D = true, .OffsetX = 0}) == EShot::Accepted);
+    CHECK(Device.GetStats().ActiveVoiceCount == 1 && Audio.UnregisterClip(KClip));
+    CHECK(Device.GetStats().ActiveVoiceCount == 0 && Audio.RegisterPcm16(KClip, KPcm, 48000, 1));
+
+    // Every attempt has a result. A low-priority command between accepted commands
+    // must not abort the remainder or be replayed when the mixer later has space.
+    const auto Voices = Device.GetStats().MaxVoices;
+    CHECK(Voices > 0);
+    const auto Played = Device.GetStats().VoicesPlayedTotal;
+    for (std::uint32_t I = 0; I < Voices; ++I) CHECK(Audio.PlayOneShot(Shot) == EShot::Accepted);
+    CHECK(Audio.PlayOneShot({.Clip = KClip, .Priority = 0}) == EShot::Denied);
+    CHECK(Audio.PlayOneShot({.Clip = KClip, .Priority = 255}) == EShot::Accepted);
+    CHECK(Audio.GetDeniedPlayCount() == 1 && Device.GetStats().VoicesPlayedTotal == Played + Voices + 1);
+    std::array<float, 32> Samples{};
+    CHECK(Device.MixFrames(Samples, 16) == 16 && Samples[0] > 0);
+    CHECK(Game.Tick({}) == EResult::Success && !Device.GetStats().ActiveVoiceCount);
+
+    using Clock = std::chrono::steady_clock;
+    constexpr std::size_t Rounds = 64;
+    double PlayUs = 0;
+    for (std::size_t Round = 0; Round < Rounds; ++Round)
+    {
+        const auto Start = Clock::now();
+        for (std::uint32_t I = 0; I < Voices; ++I) CHECK(Audio.PlayOneShot(Shot) == EShot::Accepted);
+        PlayUs += std::chrono::duration<double, std::micro>(Clock::now() - Start).count();
+        CHECK(Device.MixFrames(Samples, 16) == 16 && Samples[0] > 0);
+    }
+    CHECK(Device.GetStats().VoicesPlayedTotal == Played + Voices + 1 + Rounds * Voices);
+    std::printf("audio_delivery commands=%zu play_ns=%.2f\n", Rounds * Voices, PlayUs * 1000 / (Rounds * Voices));
+
+    // Script restart is a final revision, in contrast to independent play actions.
+    CHECK(Script->RegisterSource(KScript, R"(
+        local created, stopped = 0, 0
+        return function()
+            created = created + 1
+            local calls = 0
+            return function(dt, stopping)
+                if stopping then stopped = stopped + 1 return end
+                calls = calls + 1
+                return created * 10000 + stopped * 100 + calls
+            end
+        end
+    )"));
+    auto& Reg = Game.GetRegistry();
+    const auto E = Reg.CreateEntity(FScriptComponent{KScript});
+    const auto Value = [&]() { return Reg.GetComponentConst<FScriptComponent>(E)->Value; };
+    FGameplayFrameParams Step{};
+    Step.DeltaTime = 0;
+    CHECK(E.IsValid() && Game.Tick(Step) == EResult::Success && Value() == 10001);
+    ++Reg.GetComponent<FScriptComponent>(E)->Revision;
+    ++Reg.GetComponent<FScriptComponent>(E)->Revision;
+    CHECK(Game.Tick(Step) == EResult::Success && Value() == 20101);
+
+    struct FEmit final : IGameplayFeature
+    {
+        FAudioFeature& Audio;
+        explicit FEmit(FAudioFeature& In) : Audio(In) {}
+        std::string_view GetName() const noexcept override { return "Emit"; }
+        std::int32_t GetOrder() const noexcept override { return 31; }
+        void OnTick(const FGameplayTickContext& Context) override
+        {
+            for (int I = 0; I < 2; ++I)
+            {
+                if (Audio.PlayOneShot({KClip}) != EShot::Accepted) { Context.Fail(); return; }
+            }
+        }
+    };
+    struct FReject final : IGameplayFeature
+    {
+        std::string_view GetName() const noexcept override { return "AfterMedia"; }
+        std::int32_t GetOrder() const noexcept override { return 32; }
+        void OnTick(const FGameplayTickContext& Context) override { Context.Fail(); }
+    };
+    CHECK(Game.AddFeature<FEmit>(Audio) && Game.AddFeature<FReject>());
+    CHECK(Game.Tick(Step) == EResult::FeatureFailed && Game.GetFailedFeatureName() == "AfterMedia");
+    CHECK(Value() == 20102 && Device.GetStats().ActiveVoiceCount == 2);
+    CHECK(Game.Tick(Step) == EResult::FeatureFailed && Value() == 20102 && Device.GetStats().ActiveVoiceCount == 2);
+    Game.Shutdown();
+    CHECK(Audio.PlayOneShot(Shot) == EShot::Unavailable);
+    CHECK(!Device.GetStats().ActiveVoiceCount && !Device.GetStats().ClipCount && !Runtime.GetActiveVMCount());
     return true;
 }
 
@@ -345,6 +442,7 @@ class FMediaFeatureApp final : public FEngineBase
         if (!Device->Initialize(Desc)) { return 2; }
         const bool Ok = TestIsolation(*Device, *Runtime) && TestSynchronizedEdits(TaskSystem(), *Device, *Runtime)
             && TestFailures(*Device, *Runtime)
+            && TestActionDelivery(*Device, *Runtime)
             && TestLoad(*Device, *Runtime);
         Device->Shutdown();
         return Ok ? 0 : 3;

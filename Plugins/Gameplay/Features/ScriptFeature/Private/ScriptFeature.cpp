@@ -67,6 +67,7 @@ void FScriptFeature::OnDetach(const FGameplayContext& Context) noexcept
     while (!Instances.empty()) { (void)Retire(Instances.begin()->first); }
     for (const auto& Entry : Factories) { VM->ReleaseFunction(Entry.second); }
     Factories.clear();
+    Scripts = {};
     Args.clear();
     VM.reset();
     Runtime.Reset();
@@ -200,16 +201,19 @@ try
     bool Ok = true;
     // Reconciliation depends only on final entity generation and component state.
     // Bump Revision for a restart that must be observed within a single tick.
-    for (auto It = Instances.begin(); It != Instances.end(); )
+    if (!Instances.empty() && Scripts.Changed<FScriptComponent>(*Registry))
     {
-        const auto Current = It++;
-        const auto Entity = Current->first;
-        const auto& Last = Current->second;
-        const auto* S = Registry->GetComponentConst<FScriptComponent>(Entity);
-        if (!S || !S->bEnabled || Last.Script != S->Script || Last.InitialValue != S->InitialValue
-            || Last.Revision != S->Revision || !Registry->IsPartitionGroupActive(Registry->GetEntityPartitionGroup(Entity)))
+        for (auto It = Instances.begin(); It != Instances.end(); )
         {
-            if (!Retire(Entity)) { Ok = false; }
+            const auto Current = It++;
+            const auto Entity = Current->first;
+            const auto& Last = Current->second;
+            const auto* S = Registry->GetComponentConst<FScriptComponent>(Entity);
+            if (!S || !S->bEnabled || Last.Script != S->Script || Last.InitialValue != S->InitialValue
+                || Last.Revision != S->Revision || !Registry->IsPartitionGroupActive(Registry->GetEntityPartitionGroup(Entity)))
+            {
+                if (!Retire(Entity)) { Ok = false; }
+            }
         }
     }
 
@@ -218,7 +222,8 @@ try
     {
         if (Ok && S.bEnabled) { Ok = Evaluate(Entity, S, Context.StepDeltaTime); }
     });
-    if (!Ok) { Context.Fail(); }
+    if (!Ok) { Context.Fail(); return; }
+    Scripts.Commit(*Registry);
 }
 catch (...)
 {

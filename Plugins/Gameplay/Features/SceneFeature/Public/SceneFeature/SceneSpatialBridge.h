@@ -97,7 +97,7 @@ public:
     {
         if (Registry == nullptr || Index == nullptr) { return false; }
 
-        const std::uint64_t CurrentWriteVersion = Registry->GetWriteVersion();
+        const std::uint64_t CurrentWriteVersion = Registry->GetComponentWriteVersion();
         bool bUseSparse = !bForceFullScan && bHasCompletedSync;
         const auto VisibilityVersion = Registry->GetVisibilityVersion();
         const bool IndexChanged = Index->GetStats().RemovalVersion != LastRemovalVersion;

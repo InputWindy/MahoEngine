@@ -753,7 +753,7 @@ bool ProducerTasks(FTaskSystem& Tasks)
     Step.Tasks = &Tasks;
     Step.bWaitTasksAtFrameEnd = false;
     Tasks.Advance(++Step.FrameNumber);
-    CHECK(Game.Tick(Step) == EResult::Success);
+    CHECK(Game.Tick(Step) == EResult::Pending);
     const auto Updated = Render->Snapshot();
     CHECK(Updated && Updated->Size() == Count && Updated->Revision > Before->Revision);
     for (std::size_t I = 0; I < Count; ++I)
@@ -762,7 +762,7 @@ bool ProducerTasks(FTaskSystem& Tasks)
         CHECK(Item.RelativePosition.X == 3 && Item.OrderInLayer == 5 && std::get<FSpriteProxy>(Item.Payload).Frame == 12);
         CHECK((*Before)[I].RelativePosition.X == 0);
     }
-    Tasks.Wait();
+    CHECK(Game.FinishTick() == EResult::Success);
     return true;
 }
 

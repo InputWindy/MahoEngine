@@ -11,6 +11,8 @@ namespace Maho
 inline constexpr double KDefaultLwcTileSize          = 16384.0;
 inline constexpr double KDefaultLwcMaxRelativeOffset = 8192.0;
 
+/// Published only by Scene. Other features may take read-only views under
+/// the FWorldOriginState access token. Change the policy via its tracker.
 struct FWorldOriginState
 {
     FVec3d              Origin{};
@@ -20,6 +22,8 @@ struct FWorldOriginState
     double              RebaseThreshold = KDefaultLwcMaxRelativeOffset * 0.5;
     double              SnapCellSize    = 256.0;
     std::uint64_t       RebaseCount     = 0;
+
+    [[nodiscard]] constexpr bool operator==(const FWorldOriginState&) const noexcept = default;
 
     [[nodiscard]] constexpr FVec3 ToRelativeFloat(const FVec3d& Absolute) const noexcept
     {

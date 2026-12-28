@@ -1062,7 +1062,7 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
         Gp.Tasks = &Tasks;
         Gp.UserFrameData = &Packet;
         Gp.bWaitTasksAtFrameEnd = false;
-        CHECK(Gameplay.Tick(Gp) == EGameplayTickResult::Success);
+        CHECK(Gameplay.Tick(Gp) == EGameplayTickResult::Pending);
         CHECK(Extract->Producer.IsValid());
         Tasks.Wait(Extract->Producer);
         CHECK(Packet.Frame == Frame && Packet.ClearR == ExpectedRed);

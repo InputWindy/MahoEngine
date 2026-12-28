@@ -172,6 +172,7 @@ public:
     [[nodiscard]] std::uint64_t GetCurrentFrame() const noexcept override { return Storage.GetCurrentFrame(); }
     [[nodiscard]] std::uint64_t GetVisibilityVersion() const noexcept override { return Storage.GetVisibilityVersion(); }
     [[nodiscard]] std::uint64_t GetWriteVersion() const noexcept override { return Storage.GetWriteVersion(); }
+    [[nodiscard]] std::uint64_t GetComponentWriteVersion() const noexcept override { return Storage.GetComponentWriteVersion(); }
     void BeginFrame(std::uint64_t FrameNumber) override { Storage.BeginFrame(FrameNumber); }
 
     void Playback(Maho::FEntityCommandBuffer& Buffer) override

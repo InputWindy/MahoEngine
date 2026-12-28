@@ -66,7 +66,7 @@ bool TSceneFeature<Dim>::OpenBackends(const FGameplayContext& Context)
         if (!Partition) { return false; }
         Async = Services.Acquire<IAsyncRuntime>();
         Streaming = std::make_unique<FPartitionStreamingBridge>();
-        if (!Streaming->Initialize(*Context.Registry, *Partition, static_cast<bool>(Async))) { return false; }
+        if (!Streaming->Initialize(*Context.Registry, *Partition, static_cast<bool>(Async), Desc.CompletionBudget)) { return false; }
     }
     if (Desc.bEditingLeases)
     {
@@ -130,13 +130,18 @@ void TSceneFeature<Dim>::OnBeginFrame(const FGameplayTickContext& Context)
 {
     // Materializers and unload callbacks may relocate any archetype, including
     // components unrelated to the scene. Complete outstanding column accesses first.
-    if (Streaming && Context.Tasks) { Context.Tasks->Wait(); }
-    if (!Registry->SetSingleton(Tracker.GetState())) { Context.Fail(); return; }
+    if (Streaming && !Context.SynchronizeAll()) { Context.Fail(); return; }
+    // The sole writer can compare with other readers in flight. Fence only
+    // when replacing their value, including a policy edit without a rebase.
+    const auto* Previous = std::as_const(*Registry).GetSingleton<FWorldOriginState>();
+    if (!Previous || *Previous != Tracker.GetState())
+    {
+        if (!Streaming && !Context.Synchronize<FWorldOriginState>()) { Context.Fail(); return; }
+        if (!Registry->SetSingleton(Tracker.GetState())) { Context.Fail(); return; }
+    }
     if (Streaming)
     {
-        (void)Streaming->PumpAsyncCellLoads();
-        (void)Partition->UpdateStreaming(Desc.MaxLoadsPerFrame, Desc.MaxActivationsPerFrame, Desc.MaxUnloadsPerFrame);
-        (void)Streaming->PumpAsyncCellLoads();
+        Streaming->UpdateStreaming(Desc.MaxLoadsPerFrame, Desc.MaxActivationsPerFrame, Desc.MaxUnloadsPerFrame);
     }
 }
 
@@ -463,7 +468,7 @@ void TSceneFeature<Dim>::Propagate(const FWorldOriginState& Origin, FTaskSystem*
     {
         std::as_const(*Registry).Query().WithInactive().template WithChangedSinceVersion<FLocal>(
             LastPropagationVersion).CollectChunks(Dirty);
-        if (Dirty.empty()) { return; }
+        if (Dirty.empty()) { LastPropagationVersion = Registry->GetComponentWriteVersion(); return; }
         std::size_t Count = 0;
         for (const auto& Chunk : Dirty)
         {
@@ -548,7 +553,7 @@ void TSceneFeature<Dim>::Propagate(const FWorldOriginState& Origin, FTaskSystem*
             if (!Link || !Pose || !Absolute) { throw std::logic_error("Incomplete scene node"); }
             GatherActive(E, *Link, *Pose, *Absolute);
         }
-        if (Pending.empty()) { LastPropagationVersion = Registry->GetWriteVersion(); return; }
+        if (Pending.empty()) { LastPropagationVersion = Registry->GetComponentWriteVersion(); return; }
     }
 
     for (std::uint32_t Depth = 0; Depth <= Stats.MaxHierarchyDepth; ++Depth)
@@ -580,7 +585,7 @@ void TSceneFeature<Dim>::Propagate(const FWorldOriginState& Origin, FTaskSystem*
         Stats.LastUpdatedNodeCount += Layer.size();
     }
     ++Stats.PropagationCount;
-    LastPropagationVersion = Registry->GetWriteVersion();
+    LastPropagationVersion = Registry->GetComponentWriteVersion();
 }
 
 template <ESpaceDimType Dim>
@@ -595,11 +600,14 @@ void TSceneFeature<Dim>::OnTick(const FGameplayTickContext& Context)
     }
     ReconcileDeletedEntities();
     Stats.LastUpdatedNodeCount = 0;
-    // The framework writes its clock and origin singletons every tick. Only check relevant columns.
-    const bool Full = !LastPropagationVersion || Context.bOriginRebased
-        || Changed<FHierarchyComponent>(*Registry, LastPropagationVersion)
-        || Changed<FSceneBoundsComponent>(*Registry, LastPropagationVersion);
-    Propagate(Tracker.GetState(), Tasks, Full);
+    // Clock and origin writes do not invalidate component-derived transforms.
+    if (Context.bOriginRebased || LastPropagationVersion != Registry->GetComponentWriteVersion())
+    {
+        const bool Full = !LastPropagationVersion || Context.bOriginRebased
+            || Changed<FHierarchyComponent>(*Registry, LastPropagationVersion)
+            || Changed<FSceneBoundsComponent>(*Registry, LastPropagationVersion);
+        Propagate(Tracker.GetState(), Tasks, Full);
+    }
     // OnOriginShift already shifted the shared index, even when the origin ring wrapped.
     if (Index && !Spatial.SyncFromRegistry([this](FEntity E, const FSceneBoundsComponent& B)
     {

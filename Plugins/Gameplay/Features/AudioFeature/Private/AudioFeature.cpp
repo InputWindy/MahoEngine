@@ -7,14 +7,41 @@
 
 namespace Maho
 {
+template <ESpaceDimType> class TSceneFeature;
+
+std::span<const FGameplayPrerequisite> FAudioFeature::GetPrerequisites() const noexcept
+{
+    static const FGameplayPrerequisite Inputs[] = {{TypeToken<TSceneFeature<ESpaceDimType::Space2D>>(), false}};
+    return Inputs;
+}
+
 namespace
 {
-bool ValidSettings(const FAudioSourceComponent& S) noexcept
+template <typename T>
+bool ValidSettings(const T& S) noexcept
 {
     return S.Volume >= 0 && S.Volume <= 4 && S.Pitch >= 0.1f && S.Pitch <= 4
         && S.Pan >= -1 && S.Pan <= 1
         && (!S.bSpatial2D || (S.MinDistance >= 0.01f && S.MinDistance + 0.01f <= S.MaxDistance
             && S.MaxDistance <= 100000));
+}
+
+template <typename T>
+FAudioPlayParams PlayParams(const T& Source, EAudioBus Bus, bool Loop, float X, float Y) noexcept
+{
+    FAudioPlayParams Params{};
+    Params.Bus = Bus;
+    Params.Volume = Source.Volume;
+    Params.Pitch = Source.Pitch;
+    Params.Pan = Source.Pan;
+    Params.bLoop = Loop;
+    Params.bSpatial2D = Source.bSpatial2D;
+    Params.WorldX = X;
+    Params.WorldY = Y;
+    Params.MinDistance = Source.MinDistance;
+    Params.MaxDistance = Source.MaxDistance;
+    Params.Priority = Source.Priority;
+    return Params;
 }
 
 bool SameRequest(const FAudioSourceComponent& A, const FAudioSourceComponent& B) noexcept
@@ -54,6 +81,8 @@ void FAudioFeature::OnDetach(const FGameplayContext& Context) noexcept
     Playback.clear();
     for (const auto& Entry : Clips) { (void)Device->DestroyClip(Entry.second.Handle); }
     Clips.clear();
+    Sources = {};
+    HadListener = false;
     Device.Reset();
     Registry = nullptr;
 }
@@ -84,6 +113,7 @@ bool FAudioFeature::UnregisterClip(FAssetGuid Key) noexcept
 {
     const auto It = Clips.find(Key);
     if (It == Clips.end()) { return false; }
+    Sources = {};
     for (auto Voice = Playback.begin(); Voice != Playback.end(); )
     {
         if (Voice->second.Source.Clip == Key)
@@ -96,6 +126,30 @@ bool FAudioFeature::UnregisterClip(FAssetGuid Key) noexcept
     if (!Device->DestroyClip(It->second.Handle)) { return false; }
     Clips.erase(It);
     return true;
+}
+
+EAudioOneShotResult FAudioFeature::PlayOneShot(const FAudioOneShot& Action)
+{
+    using EResult = EAudioOneShotResult;
+    if (!Device || !Device->IsInitialized()) { return EResult::Unavailable; }
+    if (!ValidSettings(Action) || (Action.bSpatial2D && !bWorld2D)) { return EResult::InvalidParameters; }
+    const auto It = Clips.find(Action.Clip);
+    if (It == Clips.end()) { return EResult::UnknownClip; }
+    float X = 0;
+    float Y = 0;
+    if (Action.bSpatial2D)
+    {
+        const auto Listener = Device->GetListener2D();
+        X = Listener.WorldX + Action.OffsetX;
+        Y = Listener.WorldY + Action.OffsetY;
+        if (!std::isfinite(X) || !std::isfinite(Y)) { return EResult::InvalidParameters; }
+    }
+    if (Device->Play(It->second.Handle, PlayParams(Action, It->second.Bus, false, X, Y)).IsValid())
+    {
+        return EResult::Accepted;
+    }
+    ++Denied;
+    return EResult::Denied;
 }
 
 bool FAudioFeature::IsPlaying(FEntity Entity) const noexcept
@@ -135,18 +189,7 @@ bool FAudioFeature::Apply(FEntity Entity, const FAudioSourceComponent& Source,
         const auto Clip = Clips.find(Source.Clip);
         if (Clip == Clips.end() || !Device->IsClipValid(Clip->second.Handle)) { return false; }
         auto& Record = Playback[Entity];
-        FAudioPlayParams Params{};
-        Params.Bus = Clip->second.Bus;
-        Params.Volume = Source.Volume;
-        Params.Pitch = Source.Pitch;
-        Params.Pan = Source.Pan;
-        Params.bLoop = Source.bLoop;
-        Params.bSpatial2D = Source.bSpatial2D;
-        Params.WorldX = X;
-        Params.WorldY = Y;
-        Params.MinDistance = Source.MinDistance;
-        Params.MaxDistance = Source.MaxDistance;
-        Params.Priority = Source.Priority;
+        const auto Params = PlayParams(Source, Clip->second.Bus, Source.bLoop, X, Y);
         Record = {Source, Device->Play(Clip->second.Handle, Params), X, Y};
         if (!Record.Voice.IsValid()) { ++Denied; }
         return true;
@@ -184,6 +227,16 @@ void FAudioFeature::OnTick(const FGameplayTickContext& Context)
         return;
     }
 
+    // Only binding and spatial parameters are cached. The device advances
+    // independently, and IsPlaying always reads its live voice state.
+    const auto DeviceOrigin = bWorld2D ? Device->GetListener2D() : FAudioListener2D{};
+    if ((!HadListener || (LastDeviceOrigin.WorldX == DeviceOrigin.WorldX && LastDeviceOrigin.WorldY == DeviceOrigin.WorldY))
+        && !Sources.Changed<FAudioSourceComponent, FAudioListenerComponent>(*Registry)
+        && (!bWorld2D || !Sources.Changed<FWorldTransform2DComponent>(*Registry)))
+    {
+        Sources.Commit(*Registry);
+        return;
+    }
     // Compare tick-boundary state before allocating voices. Same-tick replay is explicit
     // via Request, so unrelated lifecycle event volume cannot change playback semantics.
     for (auto It = Playback.begin(); It != Playback.end(); )
@@ -209,12 +262,14 @@ void FAudioFeature::OnTick(const FGameplayTickContext& Context)
         HasListener = true;
     });
     if (!Ok) { Context.Fail(); return; }
-    const auto DeviceOrigin = HasListener ? Device->GetListener2D() : FAudioListener2D{};
     Reg.Query().ForEach([&](FEntity E, const FAudioSourceComponent& S)
     {
         if (Ok && S.bPlay) { Ok = Apply(E, S, HasListener ? &Listener : nullptr, DeviceOrigin); }
     });
-    if (!Ok) { Context.Fail(); }
+    if (!Ok) { Context.Fail(); return; }
+    HadListener = HasListener;
+    LastDeviceOrigin = DeviceOrigin;
+    Sources.Commit(*Registry);
 }
 
 } // namespace Maho

@@ -51,29 +51,43 @@ bool Exercise(IAIService& Service, ESpaceDimType Dim)
     const auto B = World->CreateAgent(Program, 3);
     const auto C = World->CreateAgent(Program);
     REQUIRE(A.IsValid() && B.IsValid() && C.IsValid() && !World->CreateAgent(Program).IsValid());
+    REQUIRE(A.Index != B.Index && A.Index != C.Index && B.Index != C.Index);
     REQUIRE(Other->CreateAgent(OtherProgram).IsValid() && !Other->DestroyAgent(A));
     REQUIRE(!World->DestroyProgram(Program) && !Other->DestroyProgram(Program));
     FAIDecision D{};
     REQUIRE(World->GetDecision(A, D) && D.Action == 10 && D.Revision == 1);
+    REQUIRE(D.Agent == A && D.FactsRevision == 1 && D.ConsumedFactsRevision == 0 && !D.HasConsumedFacts());
     FSimulationClock Clock{};
     Clock.DeltaTime = -0.1;
-    World->Tick(Clock);
+    REQUIRE(World->Tick(Clock).empty());
     REQUIRE(World->GetLastTickStats().InvalidClock && World->GetLastTickStats().Pending == 3);
+    REQUIRE(World->GetDecision(A, D) && !D.HasConsumedFacts());
     Clock.DeltaTime = 0.0625;
-    World->Tick(Clock);
+    const auto Changed = World->Tick(Clock);
+    REQUIRE(Changed.size() == 1 && Changed.front() == A);
     REQUIRE(World->GetLastTickStats().BudgetExhausted && World->GetLastTickStats().Evaluated == 1);
     REQUIRE(World->GetDecision(A, D) && D.Action == 20 && D.Revision == 2);
+    REQUIRE(D.HasConsumedFacts() && D.ConsumedFactsRevision == 1 && D.EvaluatedAt == Clock.DeltaTime);
     REQUIRE(World->SetFacts(A, 0) && World->SetFacts(A, 3));
+    REQUIRE(World->SetFacts(A, 3) && World->GetDecision(A, D) && D.FactsRevision == 3);
+    REQUIRE(!D.HasConsumedFacts() && D.ConsumedFactsRevision == 1);
     REQUIRE(World->DestroyAgent(C));
     const auto Reused = World->CreateAgent(Program);
-    REQUIRE(Reused.Index == C.Index && Reused != C && !World->SetFacts(C, 2));
+    REQUIRE(Reused.Index == C.Index && Reused.Generation != C.Generation && !World->SetFacts(C, 2));
     REQUIRE(!World->GetDecision(C, D) && !World->DestroyAgent(C));
-    World->Tick(Clock);
+    REQUIRE(D.Agent == A && World->GetDecision(Reused, D) && D.Agent == Reused && !D.HasConsumedFacts());
+    const auto Next = World->Tick(Clock);
+    REQUIRE(Next.size() == 1 && Next.front() == B);
     REQUIRE(World->GetDecision(B, D) && D.Action == 30);
-    World->Tick(Clock);
+    REQUIRE(World->GetDecision(A, D) && !D.HasConsumedFacts() && D.EvaluatedAt == Clock.DeltaTime);
+    REQUIRE(World->Tick(Clock).empty());
     REQUIRE(World->GetDecision(A, D) && D.Action == 20);
+    // Still waiting for MinimumStateSeconds. Facts are consumed even though the timer requeues A.
+    REQUIRE(D.HasConsumedFacts() && D.ConsumedFactsRevision == 3 && D.Revision == 2);
+    REQUIRE(D.EvaluatedAt == 3 * Clock.DeltaTime && World->GetLastTickStats().Changed == 0);
     for (int I = 0; I < 8; ++I) { World->Tick(Clock); }
     REQUIRE(World->GetDecision(A, D) && D.Action == 30 && D.Revision == 3);
+    REQUIRE(D.HasConsumedFacts() && D.FactsRevision == 3 && D.EvaluatedAt >= 0.3125);
     REQUIRE(World->GetLastTickStats().Evaluated == 0);
     REQUIRE(World->SetFacts(B, 0) && World->DestroyAgent(B) && World->DestroyAgent(Reused));
     REQUIRE(World->DestroyAgent(A) && World->GetActiveAgentCount() == 0);
@@ -103,9 +117,9 @@ bool Stress(IAIService& Service)
     {
         for (auto Agent : Agents) { REQUIRE(World->SetFacts(Agent, I % 2 ? 0 : 3)); }
         const auto Start = Timer::now();
-        World->Tick({});
+        const auto Changed = World->Tick({});
         Samples[I] = std::chrono::duration<double, std::micro>(Timer::now() - Start).count();
-        REQUIRE(World->GetLastTickStats().Changed == Agents.size());
+        REQUIRE(World->GetLastTickStats().Changed == Agents.size() && std::ranges::equal(Changed, Agents));
         World->Tick({});
         World->Tick({});
         REQUIRE(!World->GetLastTickStats().Evaluated && !World->GetLastTickStats().Pending);

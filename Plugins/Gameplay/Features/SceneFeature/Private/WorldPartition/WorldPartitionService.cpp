@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "WorldPartitionService.h"
 
+#include <Core/Diagnostics/Fatal.h>
 #include <WorldPartition/LevelInstancePacker.h>
 
 #include <algorithm>
@@ -17,38 +18,45 @@ CWorldPartitionSession::CWorldPartitionSession(std::string InName)
 
 CWorldPartitionSession::~CWorldPartitionSession()
 {
-    NotifySinkUnloadAll();
-    Sink = nullptr;
+    SetActivationSink(nullptr);
 }
 
-void CWorldPartitionSession::NotifySinkUnloadAll()
+void CWorldPartitionSession::SetActivationSink(ICellActivationSink* InSink) noexcept
 {
-    if (Sink == nullptr) { return; }
-    std::vector<FCellKey> AllKeys;
-    AllKeys.reserve(Hash.GetCellCount());
-    for (const auto& [K, _] : Hash.GetAllCells()) { AllKeys.push_back(K); }
-    std::sort(AllKeys.begin(), AllKeys.end());
+    if (Sink == InSink) { return; }
+    NotifySinkUnloadAll();
+    auto* Previous = Sink;
+    Sink = InSink;
+    if (Previous) { Previous->OnActivationSinkDetached(); }
+}
 
-    for (const FCellKey& Key : AllKeys)
-    {
-        const ECellStateType St = StateMachine.GetState(Key);
-        if (St == ECellStateType::Activated)
-        {
-            Sink->OnCellDeactivateRequested(Key);
-            StateMachine.SetState(Key, ECellStateType::Loaded);
-        }
-        if (St == ECellStateType::Activated || St == ECellStateType::Loaded || St == ECellStateType::Loading)
-        {
-            Sink->OnCellUnloadRequested(Key);
-            StateMachine.SetState(Key, ECellStateType::Unloaded);
-        }
-    }
+void CWorldPartitionSession::Deactivate(const FCellKey& Key) noexcept
+{
+    StateMachine.SetState(Key, ECellStateType::Loaded);
+    if (!Sink) { return; }
+    try { Sink->OnCellDeactivateRequested(Key); }
+    catch (...) { ReportError("WorldPartition cell deactivation callback failed"); }
+}
+
+void CWorldPartitionSession::Unload(const FCellKey& Key) noexcept
+{
+    const auto State = StateMachine.GetState(Key);
+    if (State == ECellStateType::Unloaded) { return; }
+    if (State == ECellStateType::Activated) { Deactivate(Key); }
+    StateMachine.SetState(Key, ECellStateType::Unloaded);
+    if (!Sink) { return; }
+    try { Sink->OnCellUnloadRequested(Key); }
+    catch (...) { ReportError("WorldPartition cell unload callback failed"); }
+}
+
+void CWorldPartitionSession::NotifySinkUnloadAll() noexcept
+{
+    StateMachine.ForEachResident([this](const FCellKey& Key) noexcept { Unload(Key); });
 }
 
 void CWorldPartitionSession::Reset()
 {
-    NotifySinkUnloadAll();
-    Sink = nullptr;
+    SetActivationSink(nullptr);
     Hash.Reset();
     DataLayers.Reset();
     StateMachine.Reset();
@@ -133,18 +141,7 @@ bool CWorldPartitionSession::UnregisterCell(const FCellKey& Key)
     {
         return false;
     }
-    const ECellStateType St = StateMachine.GetState(Key);
-    if (Sink != nullptr)
-    {
-        if (St == ECellStateType::Activated)
-        {
-            Sink->OnCellDeactivateRequested(Key);
-        }
-        if (St == ECellStateType::Activated || St == ECellStateType::Loaded || St == ECellStateType::Loading)
-        {
-            Sink->OnCellUnloadRequested(Key);
-        }
-    }
+    Unload(Key);
     StateMachine.UnregisterCell(Key);
     (void)Hash.RemoveCell(Key);
 
@@ -206,8 +203,7 @@ std::size_t CWorldPartitionSession::UpdateStreaming(std::uint32_t MaxLoadsPerFra
     for (const FCellKey& Key : Plan.ToDeactivate)
     {
         if (StateMachine.GetState(Key) != ECellStateType::Activated) { continue; }
-        if (Sink != nullptr) { Sink->OnCellDeactivateRequested(Key); }
-        StateMachine.SetState(Key, ECellStateType::Loaded);
+        Deactivate(Key);
         ++LastDeactivateCount;
         ++Ops;
     }
@@ -217,8 +213,7 @@ std::size_t CWorldPartitionSession::UpdateStreaming(std::uint32_t MaxLoadsPerFra
     {
         const ECellStateType St = StateMachine.GetState(Key);
         if (St == ECellStateType::Unloaded) { continue; }
-        if (Sink != nullptr) { Sink->OnCellUnloadRequested(Key); }
-        StateMachine.SetState(Key, ECellStateType::Unloaded);
+        Unload(Key);
         ++LastUnloadCount;
         ++Ops;
     }
@@ -227,8 +222,7 @@ std::size_t CWorldPartitionSession::UpdateStreaming(std::uint32_t MaxLoadsPerFra
     for (const FCellKey& Key : Plan.ToDeactivateHlod)
     {
         if (StateMachine.GetState(Key) != ECellStateType::Activated) { continue; }
-        if (Sink != nullptr) { Sink->OnCellDeactivateRequested(Key); }
-        StateMachine.SetState(Key, ECellStateType::Loaded);
+        Deactivate(Key);
         ++LastHlodDeactivateCount;
         ++Ops;
     }
@@ -244,8 +238,7 @@ std::size_t CWorldPartitionSession::UpdateStreaming(std::uint32_t MaxLoadsPerFra
         // Hide its HLOD proxy first if active.
         if (DescCopy.HlodLayerIndex >= 0 && StateMachine.GetState(DescCopy.ProxyCellKey) == ECellStateType::Activated)
         {
-            if (Sink != nullptr) { Sink->OnCellDeactivateRequested(DescCopy.ProxyCellKey); }
-            StateMachine.SetState(DescCopy.ProxyCellKey, ECellStateType::Loaded);
+            Deactivate(DescCopy.ProxyCellKey);
             ++LastHlodDeactivateCount;
         }
 
@@ -295,12 +288,19 @@ std::size_t CWorldPartitionSession::UpdateStreaming(std::uint32_t MaxLoadsPerFra
     }
 
     // Phase 6: Issue new Loads — set state to Loading BEFORE calling Sink so synchronous NotifyCellLoaded works!
-    for (const FCellKey& Key : Plan.ToLoad)
+    for (std::size_t I = 0; I < Plan.ToLoad.size(); ++I)
     {
+        if (Sink && !Sink->CanRequestLoad())
+        {
+            LastPendingCount += static_cast<std::uint32_t>(Plan.ToLoad.size() - I);
+            break;
+        }
+        const auto& Key = Plan.ToLoad[I];
         const FCellDescriptor* DescPtr = Hash.FindCell(Key);
         if (DescPtr == nullptr || StateMachine.GetState(Key) != ECellStateType::Unloaded) { continue; }
         const FCellDescriptor DescCopy = *DescPtr;
         const std::uint64_t   LoadGen  = StateMachine.BeginLoad(Key);
+        if (!LoadGen) { ++LastLoadFailureCount; continue; }
 
         if (Sink == nullptr)
         {

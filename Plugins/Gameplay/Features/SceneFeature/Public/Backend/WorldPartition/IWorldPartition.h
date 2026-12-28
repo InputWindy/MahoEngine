@@ -34,6 +34,10 @@ class ICellActivationSink
 public:
     virtual ~ICellActivationSink() = default;
 
+    /// Check before allocating a load generation. Backpressure leaves unissued
+    /// candidates pending, allowing activation and unload work to proceed.
+    [[nodiscard]] virtual bool CanRequestLoad() const noexcept { return true; }
+
     /// @brief Requests asynchronous (or synchronous) loading of `Key` with monotonic `LoadGen`.
     ///        Implementations pass `LoadGen` back to `NotifyCellLoaded` or `NotifyCellLoadFailed`.
     virtual bool OnCellLoadRequested(const FCellKey& Key, const FCellDescriptor& Desc, std::uint64_t LoadGen) = 0;
@@ -43,6 +47,10 @@ public:
 
     virtual void OnCellDeactivateRequested(const FCellKey& Key) = 0;
     virtual void OnCellUnloadRequested(const FCellKey& Key) = 0;
+
+    /// Final notification after all unloads, including on Reset and session destruction.
+    /// Release references to the session. No further calls until explicitly reattached.
+    virtual void OnActivationSinkDetached() noexcept {}
 };
 
 class IWorldPartitionSession
@@ -78,16 +86,22 @@ public:
     // ── Streaming ─────────────────────────────────────────────────────────────────────────────
 
     virtual void SetStreamingSources(std::span<const FStreamingSourceDesc> Sources) = 0;
-    virtual void SetActivationSink(ICellActivationSink* Sink) = 0;
+    /// Driver-only between updates. Keep the sink alive until detached. Replacing
+    /// the sink (including first attachment after sinkless updates) invalidates all
+    /// loads and returns cells to Unloaded without losing descriptors or sources.
+    /// Reinstalling the same pointer is a no-op. Callbacks must not mutate or
+    /// destroy the session except for completing the load being requested.
+    virtual void SetActivationSink(ICellActivationSink* Sink) noexcept = 0;
 
     virtual std::size_t UpdateStreaming(std::uint32_t MaxLoadsPerFrame,
         std::uint32_t MaxActivationsPerFrame, std::uint32_t MaxUnloadsPerFrame) = 0;
 
-    /// @brief Completes a pending load if `LoadGen == 0` (wildcard) or matches the cell's active LoadGen.
-    virtual bool NotifyCellLoaded(const FCellKey& Key, std::uint64_t LoadGen = 0) = 0;
+    /// Complete only the request issued by this session. Keep the nonzero
+    /// generation supplied to the loader, never substitute a later lookup.
+    virtual bool NotifyCellLoaded(const FCellKey& Key, std::uint64_t LoadGen) = 0;
 
     /// @brief Fails a pending load, returning the cell cleanly to `Unloaded` so it never hangs in `Loading`.
-    virtual bool NotifyCellLoadFailed(const FCellKey& Key, std::uint64_t LoadGen = 0) = 0;
+    virtual bool NotifyCellLoadFailed(const FCellKey& Key, std::uint64_t LoadGen) = 0;
 
     [[nodiscard]] virtual ECellStateType GetCellState(const FCellKey& Key) const = 0;
     [[nodiscard]] virtual std::uint64_t GetCellLoadGeneration(const FCellKey& Key) const noexcept = 0;

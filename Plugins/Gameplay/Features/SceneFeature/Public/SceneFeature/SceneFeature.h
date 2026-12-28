@@ -62,6 +62,7 @@ struct FSceneFeatureDesc
     std::uint32_t MaxLoadsPerFrame = 8;
     std::uint32_t MaxActivationsPerFrame = 8;
     std::uint32_t MaxUnloadsPerFrame = 8;
+    FCellCompletionBudget CompletionBudget{};
 };
 
 /// Optional, world-local scene management. All public operations are on the gameplay driver.
@@ -85,6 +86,7 @@ public:
     std::string_view GetName() const noexcept override { return "Scene"; }
     const void* GetExclusiveKey() const noexcept override { return TypeToken<TSceneFeature>(); }
     std::int32_t GetOrder() const noexcept override { return 10; }
+    bool SupportsReplay() const noexcept override { return !Desc.bWorldPartition && !Desc.bEditingLeases; }
     bool OnAttach(const FGameplayContext& Context) override;
     bool ResolveOrigin(const FVec3d& Focus, FGameplayOriginUpdate& Update) override;
     bool OnOriginShift(const FVec3d& Delta) override;

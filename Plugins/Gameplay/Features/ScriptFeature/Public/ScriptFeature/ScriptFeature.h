@@ -2,6 +2,7 @@
 #pragma once
 
 #include <GameplayFramework/IGameplayFeature.h>
+#include <GameplayFramework/ComponentObservation.h>
 #include <Script/IScript.h>
 #include <ScriptComponent/ScriptComponent.h>
 
@@ -15,6 +16,9 @@ namespace Maho
 /// The script chunk returns a factory(index, generation, initial) which creates one callable
 /// per entity. The callable receives (deltaSeconds, stopping) and returns a finite number or
 /// null. During stop the return value is ignored. No VM references escape into components.
+/// Each active tick (including zero delta) evaluates the final configuration once per
+/// active entity. Results publish per successful call. Failure cannot undo earlier calls
+/// or external effects. Detach retires outstanding instances without replaying the tick.
 class FScriptFeature final : public IGameplayFeature
 {
 public:
@@ -61,6 +65,7 @@ private:
     std::unordered_map<FAssetGuid, FScriptFunctionRef, FAssetGuidHasher> Factories;
     std::unordered_map<FEntity, FInstance, FEntityHasher> Instances;
     std::vector<FScriptValue> Args;
+    FComponentObservation Scripts;
 };
 
 } // namespace Maho

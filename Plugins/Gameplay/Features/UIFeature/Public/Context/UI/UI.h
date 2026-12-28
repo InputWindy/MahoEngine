@@ -6,6 +6,15 @@
 
 namespace Maho
 {
+/// Loss since the preceding drain of this view. Retained events stay in arrival order.
+struct FUIEventLoss
+{
+    std::uint64_t DroppedSamples = 0;
+    std::uint64_t RejectedActions = 0;
+
+    [[nodiscard]] bool Complete() const noexcept { return !DroppedSamples && !RejectedActions; }
+};
+
 /// The owning driver controls the update clock. Applications and gameplay
 /// systems edit views or read the last completed snapshot via this narrower API.
 /// Edits and queries are synchronized. Allocation failures may propagate.
@@ -27,8 +36,13 @@ public:
     bool SetViewVisible(std::string_view ViewId, bool bVisible);
     bool UpdateViewTree(std::string_view ViewId, std::vector<FUINode> Children);
 
-    void PushEvent(FUIEvent Event);
-    void DrainEvents(std::string_view ViewId, std::vector<FUIEvent>& OutEvents);
+    static constexpr std::size_t MaxEventsPerView = 4096;
+    /// Accept only registered views. Under pressure evict the oldest float, vector,
+    /// color or viewport sample. A full view of discrete actions rejects new events.
+    /// False also reports invalid input or shutdown. Unregister ends the stream.
+    [[nodiscard]] bool PushEvent(FUIEvent Event);
+    /// Append once and reset the loss counters atomically. A lost action cannot be replayed.
+    [[nodiscard]] FUIEventLoss DrainEvents(std::string_view ViewId, std::vector<FUIEvent>& OutEvents);
 
     void SnapshotViewsForScope(std::string_view RenderScope,
         std::vector<FUIViewSnapshot>& OutViews) const;
@@ -77,7 +91,7 @@ private:
 
     bool IsStopping() const noexcept;
     static bool IsScopeCompatible(std::string_view ViewScope, std::string_view Scope) noexcept;
-    void PushEventLocked(FUIEvent&& Event);
+    bool PushEventLocked(FUIEvent&& Event);
     bool EnsureLayoutLocked(FViewEntry& Entry);
     static void RebuildRouterLocked(FViewEntry& Entry);
 };

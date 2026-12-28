@@ -196,11 +196,10 @@ std::uint64_t CStreamingStateMachine::GetLoadGeneration(const FCellKey& Key) con
 std::uint64_t CStreamingStateMachine::BeginLoad(const FCellKey& Key)
 {
     auto It = Runtimes.find(Key);
-    if (It == Runtimes.end()) { return 0; }
-    It->second.StateType      = ECellStateType::Loading;
-    if (NextLoadGen == 0) { ++NextLoadGen; } // zero is the wildcard, never a ticket
-    It->second.LoadGeneration = NextLoadGen++;
+    if (It == Runtimes.end() || NextLoadGen == 0) { return 0; }
     NonUnloadedCells.insert(Key);
+    It->second.StateType      = ECellStateType::Loading;
+    It->second.LoadGeneration = NextLoadGen++;
     return It->second.LoadGeneration;
 }
 
@@ -208,15 +207,16 @@ void CStreamingStateMachine::SetState(const FCellKey& Key, ECellStateType State)
 {
     auto It = Runtimes.find(Key);
     if (It == Runtimes.end()) { return; }
-    It->second.StateType = State;
     if (State == ECellStateType::Unloaded)
     {
+        It->second.LoadGeneration = 0;
         NonUnloadedCells.erase(Key);
     }
-    else
+    else if (It->second.StateType == ECellStateType::Unloaded)
     {
         NonUnloadedCells.insert(Key);
     }
+    It->second.StateType = State;
 }
 
 bool CStreamingStateMachine::NotifyLoaded(const FCellKey& Key, std::uint64_t LoadGen)
@@ -226,12 +226,11 @@ bool CStreamingStateMachine::NotifyLoaded(const FCellKey& Key, std::uint64_t Loa
     {
         return false;
     }
-    if (LoadGen != 0 && It->second.LoadGeneration != LoadGen)
+    if (LoadGen == 0 || It->second.LoadGeneration != LoadGen)
     {
         return false;
     }
     It->second.StateType = ECellStateType::Loaded;
-    NonUnloadedCells.insert(Key);
     return true;
 }
 
@@ -242,11 +241,12 @@ bool CStreamingStateMachine::NotifyLoadFailed(const FCellKey& Key, std::uint64_t
     {
         return false;
     }
-    if (LoadGen != 0 && It->second.LoadGeneration != LoadGen)
+    if (LoadGen == 0 || It->second.LoadGeneration != LoadGen)
     {
         return false;
     }
     It->second.StateType = ECellStateType::Unloaded;
+    It->second.LoadGeneration = 0;
     NonUnloadedCells.erase(Key);
     return true;
 }

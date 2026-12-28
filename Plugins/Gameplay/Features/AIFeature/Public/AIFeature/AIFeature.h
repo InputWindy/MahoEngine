@@ -3,6 +3,7 @@
 
 #include <AI/IAI.h>
 #include <AIComponent/AIComponent.h>
+#include <GameplayFramework/ComponentBindings.h>
 #include <GameplayFramework/IGameplayFeature.h>
 
 #include <memory>
@@ -24,12 +25,18 @@ public:
     std::string_view GetName() const noexcept override { return "AI"; }
     const void* GetExclusiveKey() const noexcept override { return TypeToken<FAIFeature>(); }
     std::int32_t GetOrder() const noexcept override { return -40; }
+    bool SupportsReplay() const noexcept override { return Settings.ThinkBudgetMs == 0; }
     bool OnAttach(const FGameplayContext& Context) override;
     void OnDetach(const FGameplayContext& Context) noexcept override;
     void OnTick(const FGameplayTickContext& Context) override;
 
     /// Borrow only while attached. The feature alone owns the world and advances its clock.
     [[nodiscard]] IAIWorld* GetWorld() const noexcept;
+    /// Driver-only after synchronizing ECS access. Returns false without writing Out when
+    /// inactive, unbound or an edit is not yet synchronized. On success HasConsumedFacts()
+    /// distinguishes FIFO backlog from evaluated input. Managed agents are read-only.
+    [[nodiscard]] bool GetDecision(FEntity Entity, FAIDecision& Out) const noexcept;
+    [[nodiscard]] FComponentSyncStats GetLastSyncStats() const noexcept;
     [[nodiscard]] bool RegisterProgram(FAssetGuid Id, std::span<const FAIStateDesc> States) noexcept;
     [[nodiscard]] bool UnregisterProgram(FAssetGuid Id) noexcept;
 

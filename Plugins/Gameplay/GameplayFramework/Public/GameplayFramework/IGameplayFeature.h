@@ -8,8 +8,14 @@
 #include <Math/SpaceTraits.h>
 #include <Runtime/Async/TaskSystem.h>
 
+#include <atomic>
+#include <concepts>
 #include <cstdint>
+#include <stdexcept>
+#include <span>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace Maho
 {
@@ -52,6 +58,8 @@ struct FGameplayOriginUpdate
     bool bOverflowed = false;
 };
 
+class IGameplayFeature;
+
 struct FGameplayTickContext : FGameplayContext
 {
     const FSimulationClock* Clock = nullptr;
@@ -67,6 +75,31 @@ struct FGameplayTickContext : FGameplayContext
     void Fail() const noexcept { bFailed = true; }
     [[nodiscard]] bool HasFailed() const noexcept { return bFailed; }
 
+    // Wrap a fallible bool-returning task *body* on this world's Tasks. The
+    // driver consumes failures at its next join. Do not capture the context or
+    // retain the wrapper beyond that join. Raw task exceptions are diagnostics
+    // in Runtime and cannot convey a gameplay result through Wait().
+    template <typename Fn> requires std::same_as<std::invoke_result_t<Fn&>, bool>
+    [[nodiscard]] auto CheckedTask(Fn Work) const
+    {
+        if (!Tasks || !TaskError || !Feature) { throw std::logic_error("CheckedTask requires a world task context"); }
+        return [Work = std::move(Work), Sink = TaskError, Owner = Feature]() mutable noexcept
+        {
+            if (Sink->load(std::memory_order_acquire)) { return; }
+            try { if (Work()) { return; } }
+            catch (...) {}
+            const IGameplayFeature* Empty = nullptr;
+            Sink->compare_exchange_strong(Empty, Owner, std::memory_order_release, std::memory_order_relaxed);
+        };
+    }
+
+    // Use only for structural changes that may invalidate any ECS column.
+    [[nodiscard]] bool SynchronizeAll() const
+    {
+        if (Tasks) { Tasks->Wait(); }
+        return CheckProducer();
+    }
+
     // A synchronous ECS system must join preceding conflicting jobs before dereferencing
     // columns. Later jobs cannot be submitted by the driver until this callback returns.
     template <CComponent... Ts>
@@ -74,7 +107,7 @@ struct FGameplayTickContext : FGameplayContext
     {
         static_assert(sizeof...(Ts) > 0);
         if (!Registry) { return false; }
-        if (!Tasks || !Tasks->LedgerTrackedSlots()) { return true; }
+        if (!Tasks || !Tasks->LedgerTrackedSlots()) { return CheckProducer(); }
         std::uint8_t* Tokens[] = { Registry->GetComponentLedgerToken<Ts>()... };
         for (auto* Token : Tokens) { if (!Token) { return false; } }
         const auto Fence = Tasks->AddTask("Gameplay.ECS", [&](FTaskBuilder& Builder)
@@ -84,11 +117,27 @@ struct FGameplayTickContext : FGameplayContext
         });
         if (!Fence.IsValid()) { return false; }
         Tasks->Wait(Fence);
-        return true;
+        return CheckProducer();
     }
 
 private:
+    template <ESpaceDimType, typename> friend class TGameplayFramework;
+    bool CheckProducer() const noexcept
+    {
+        if (TaskError && TaskError->load(std::memory_order_acquire)) { Fail(); }
+        return !HasFailed();
+    }
+    std::atomic<const IGameplayFeature*>* TaskError = nullptr;
+    const IGameplayFeature* Feature = nullptr;
     mutable bool bFailed = false;
+};
+
+/// Same-phase execution, identified by the producer's exclusive key. Required
+/// providers must remain attached. Optional ones may be replaced by project data.
+struct FGameplayPrerequisite
+{
+    const void* Key;
+    bool Required = true;
 };
 
 /// Driver-only. OnAttach must release partial state on failure. OnDetach runs once for
@@ -101,6 +150,11 @@ public:
     [[nodiscard]] virtual std::string_view GetName() const noexcept = 0;
     [[nodiscard]] virtual const void* GetExclusiveKey() const noexcept { return nullptr; }
     [[nodiscard]] virtual std::int32_t GetOrder() const noexcept { return 0; }
+    // Order, keys and prerequisite arrays are immutable for the registration.
+    [[nodiscard]] virtual std::span<const FGameplayPrerequisite> GetPrerequisites() const noexcept { return {}; }
+    // Explicit opt-in. A fresh world must reproduce the feature from the
+    // project's initial values and ordered inputs without external effects.
+    [[nodiscard]] virtual bool SupportsReplay() const noexcept { return false; }
     [[nodiscard]] virtual bool RequiresFixedStep() const noexcept { return false; }
     virtual bool OnAttach(const FGameplayContext&) { return true; }
     virtual bool ResolveOrigin(const FVec3d&, FGameplayOriginUpdate&) { return false; }
