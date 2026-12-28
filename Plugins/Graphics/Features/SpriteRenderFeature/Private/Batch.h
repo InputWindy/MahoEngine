@@ -575,6 +575,8 @@ bool TBatchBackend<TPlane, Authored>::Record(const FRenderFrameContext& Ctx, std
     // Exact payload length varies with culling. Adjacent visible counts can
     // share the same physical allocation, only the live prefix is uploaded.
     const auto Capacity = std::bit_ceil(static_cast<std::uint64_t>(Data.size()));
+    if (!Ctx.Budget.ReserveBytes(Capacity + sizeof(Constants))) return false;
+    Ctx.Budget.Charge(Quads.size());
     const auto Vertices = Graph.CreateTransientBuffer({Capacity, ERHIBufferUsage::Vertex,
         ERHIMemoryUsage::CpuToGpu, "Sprite.Instances"}, Data);
     const auto Globals = Graph.CreateTransientBuffer({sizeof(Constants), ERHIBufferUsage::Uniform,

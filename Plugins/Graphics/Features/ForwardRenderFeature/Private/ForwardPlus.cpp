@@ -177,6 +177,8 @@ bool FGPUVisibility::Record(const FRenderFrameContext& Context, const FInput& Vi
     auto& Inputs = Result.Inputs;
     // An empty view clears color and depth without dispatching or drawing.
     if (Commands.empty()) Commands.emplace_back();
+    if (!Context.Budget.ReserveBytes(std::as_bytes(std::span(Commands)).size())
+        || !Context.Budget.ReserveBytes(std::max<std::uint64_t>(Count,1)*4)) return false;
     Inputs.Commands = Detail::Upload(Graph, Commands, U::Storage | U::Indirect | U::TransferSrc, "Forward.Commands");
     Inputs.VisibleRows = Count ? Graph.CreateTransientBuffer({Count*4, U::Storage, ERHIMemoryUsage::GpuOnly, "Forward.Rows"})
         : Detail::Upload(Graph, std::array{0u}, U::Storage, "Forward.EmptyRows");
@@ -227,6 +229,8 @@ bool FClusteredLights::Record(const FRenderFrameContext& Context, const FInput& 
     FOutput Result;
     Result.GraphId = Context.Builder.GetGraphId();
     auto& P = Result.Inputs;
+    if (!Context.Budget.ReserveBytes(sizeof(Data) + FOutput::Cells * FOutput::Masks * 4ull)) return false;
+    Context.Budget.Charge(Data.Count[0]);
     P.ForwardLights = Detail::Upload(Context.Builder, std::span(&Data, 1), ERHIBufferUsage::Storage, "Forward.Lights");
     P.ForwardCells = Context.Builder.CreateTransientBuffer({FOutput::Cells * FOutput::Masks * 4, ERHIBufferUsage::Storage | ERHIBufferUsage::TransferSrc,
                                                            ERHIMemoryUsage::GpuOnly, "Forward.ClusterMasks"});

@@ -67,6 +67,41 @@ private:
             }
             Page->Proxies.push_back(Entry.second);
         }
+        if (Current)
+        {
+            // The tools backend publishes key order. Merge the sorted rows to
+            // report all relocations, including untouched rows after an erase.
+            std::vector<FRenderProxyChange> Changes;
+            std::size_t I = 0, J = 0;
+            const auto KeyAt = [](const FRenderScenePacket& Scene, std::size_t At)
+            {
+                const auto Key = Scene[At].Key();
+                return FKey{Key.Object, Key.Kind};
+            };
+            while (I < Current->Size() || J < Packet->Size())
+            {
+                if (J == Packet->Size() || (I < Current->Size() && KeyAt(*Current, I) < KeyAt(*Packet, J)))
+                {
+                    Changes.push_back({(*Current)[I].Key(), I, FRenderProxyChange::Missing});
+                    ++I;
+                }
+                else if (I == Current->Size() || KeyAt(*Packet, J) < KeyAt(*Current, I))
+                {
+                    Changes.push_back({(*Packet)[J].Key(), FRenderProxyChange::Missing, J});
+                    ++J;
+                }
+                else
+                {
+                    if (I != J || (*Current)[I] != (*Packet)[J])
+                    {
+                        Changes.push_back({(*Packet)[J].Key(), I, J});
+                    }
+                    ++I;
+                    ++J;
+                }
+            }
+            FRenderScenePacket::SetChanges(Current, Packet, std::move(Changes));
+        }
         Proxies.swap(Next);
         Current = std::move(Packet);
         return true;

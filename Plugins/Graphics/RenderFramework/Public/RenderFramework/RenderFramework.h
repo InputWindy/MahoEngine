@@ -34,6 +34,7 @@
 #include <ShaderCompiler/IShaderCompiler.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -84,6 +85,8 @@ struct FRenderFrameParams
     const void*  UserFrameData          = nullptr;
     /// @brief Pump material compilation before recording and upload dirty parameters when the slot is ready.
     bool         bPumpMaterial          = true;
+    // Allocations and receipts are valid for this declaration only.
+    FRenderBudgetPlan Budget{};
 };
 
 /// @brief Composable, stage-free Graphics Render Framework template specialized by `<Profile, TTraits>`.
@@ -610,6 +613,7 @@ public:
     ///        5. Caches `FRDGCompileStats` and (if `bUseGpuTimings`) GPU pass timings.
     [[nodiscard]] FRDGExecution RenderFrame(FTaskSystem& Tasks, const FRenderFrameParams& Params = {})
     {
+        for (auto& A : Params.Budget.Allocations) A.Usage = {};
         if (!bInitialized || !RdgLease || !RhiLease)
         {
             LastError = "TRenderFramework::RenderFrame called while uninitialized";
@@ -619,6 +623,14 @@ public:
         if (Tasks.Frame() == 0)
         {
             LastError = "RenderFrame requires an advanced task frame";
+            return {};
+        }
+
+        // Validate before resize, material pumping or graph allocation.
+        auto Unassigned = Params.Budget.Bytes;
+        if (!CheckBudget(Params.Budget, Unassigned))
+        {
+            LastError = "Invalid render budget allocation or inactive feature";
             return {};
         }
 
@@ -701,11 +713,54 @@ public:
                 FrameCtx.Parameters = Material->GetParameterSnapshot(Graph.GetSlot());
         }
 
+        // The two inline declaration hooks and all features without an
+        // explicit byte reservation draw from the same remaining allowance.
+        const auto Declare = [&](FRenderAllocation* Allocation, auto&& Record)
+        {
+            const bool Shared = !Allocation || Allocation->Bytes == UINT64_MAX;
+            FRenderBudgetUsage Unbilled{};
+            auto& Usage = Allocation ? Allocation->Usage : Unbilled;
+            if (Allocation)
+            {
+                FrameCtx.Budget = FRenderFeatureBudget::Resolve(*Allocation, FrameCtx.FrameNumber);
+                if (Shared) FrameCtx.Budget.Bytes = Unassigned;
+                Usage.GraphId = Graph.GetGraphId();
+                // Keep the receipt even if OnRecord throws and the graph unwinds.
+                struct FMeasure
+                {
+                    using Clock = std::chrono::steady_clock;
+                    FRenderBudgetUsage& Stats;
+                    Clock::time_point Begin = Clock::now();
+                    ~FMeasure()
+                    {
+                        Stats.RecordNs = static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-Begin).count());
+                    }
+                } Measure{Usage};
+                Record();
+            }
+            else
+            {
+                if (Unassigned != UINT64_MAX) FrameCtx.Budget = FRenderFeatureBudget(Unassigned, Usage);
+                Record();
+            }
+            const bool Rejected = Usage.Rejected || Usage.Bytes > FrameCtx.Budget.Bytes;
+            FrameCtx.Budget = {};
+            if (Rejected) return false;
+            if (Shared && Unassigned != UINT64_MAX) Unassigned -= Usage.Bytes;
+            return true;
+        };
+
         if constexpr (Detail::THasPolicyInlineHooks<FTraits>::value)
         {
             if constexpr (requires { FTraits::OnBeforeRecordInline(FrameCtx); })
             {
-                FTraits::OnBeforeRecordInline(FrameCtx);
+                if (!Declare(nullptr, [&] { FTraits::OnBeforeRecordInline(FrameCtx); }))
+                {
+                    Graph.Abort();
+                    LastError = "Render byte budget exceeded in OnBeforeRecordInline";
+                    return {};
+                }
                 if (bAbortRequested || Graph.HasBuildError())
                 {
                     Graph.Abort();
@@ -720,7 +775,14 @@ public:
         for (const FFeatureEntry& Entry : Features)
         {
             if (!Entry.bAttached || !Entry.bEnabled || Entry.Feature == nullptr) { continue; }
-            Entry.Feature->OnRecord(FrameCtx);
+            auto* Allocation = FindAllocation(Params.Budget, Entry.Feature);
+            if (!Declare(Allocation, [&] { Entry.Feature->OnRecord(FrameCtx); }))
+            {
+                Graph.Abort();
+                LastError = "Render byte budget exceeded in ";
+                LastError += Entry.Feature->GetName();
+                return {};
+            }
             if (bAbortRequested || Graph.HasBuildError())
             {
                 Graph.Abort();
@@ -737,7 +799,12 @@ public:
         {
             if constexpr (requires { FTraits::OnAfterRecordInline(FrameCtx); })
             {
-                FTraits::OnAfterRecordInline(FrameCtx);
+                if (!Declare(nullptr, [&] { FTraits::OnAfterRecordInline(FrameCtx); }))
+                {
+                    Graph.Abort();
+                    LastError = "Render byte budget exceeded in OnAfterRecordInline";
+                    return {};
+                }
                 if (bAbortRequested || Graph.HasBuildError())
                 {
                     Graph.Abort();
@@ -877,6 +944,36 @@ private:
         bool                            bRequestedEnabled = true;
         bool                            bPipeline       = false;
     };
+
+    static FRenderAllocation* FindAllocation(const FRenderBudgetPlan& Plan, const IRenderFeature* Feature) noexcept
+    {
+        for (auto& A : Plan.Allocations) if (A.Feature == Feature) return &A;
+        return nullptr;
+    }
+
+    // Finite allocations reserve their own capacity before the first
+    // declaration. Unassigned features share only the remaining bytes.
+    bool CheckBudget(const FRenderBudgetPlan& Plan, std::uint64_t& FreeBytes) const noexcept
+    {
+        if (Plan.Allocations.size() > Features.size()) return false;
+        auto Gpu = Plan.GpuUs, Cpu = Plan.CpuUs;
+        const auto Take = [](std::uint64_t& Pool, std::uint64_t N)
+        {
+            if (Pool == UINT64_MAX) return true;
+            if (N > Pool) return false;
+            Pool -= N;
+            return true;
+        };
+        for (const auto& A : Plan.Allocations)
+        {
+            if (!A.Feature || FindAllocation(Plan,A.Feature) != &A
+                || !std::ranges::any_of(Features,[&](const FFeatureEntry& E)
+                    { return E.Feature == A.Feature && E.bAttached && E.bEnabled; })
+                || !Take(Gpu,A.GpuUs) || !Take(Cpu,A.CpuUs)
+                || (A.Bytes != UINT64_MAX && !Take(FreeBytes,A.Bytes))) return false;
+        }
+        return true;
+    }
 
     [[nodiscard]] const IRenderFeature* FindUniqueFeature(std::string_view Name) const noexcept
     {

@@ -1,5 +1,13 @@
 # Gameplay 冻结与验收
 
+## 2026-12-28 渲染场景增量快照
+
+**Gameplay 整体重新冻结。** 自 `af3f493` 开始的 RenderFeature 专项已结束。RenderScene 在相邻快照间提供新增、修改、移除和压紧搬迁后的索引。原点独立比较。无法确认前驱时由消费者检查全量输入。具体历史有效性和工作预算由[图形后端](GraphicsAcceptance.md)处理。
+
+Windows Development 与 Shipping 各通过 138/138 项 CTest，包含默认与替代后端、无变化、稀疏修改、批量替换和失败恢复。2D 和 3D 各 32,768 个代理，连续 64 次各改一个实例意图，各发布 64 条变更。详见[增量与压力测试](RenderInvalidationBudget.md#本轮验收)。Android arm64-v8a API 26 两种配置仅交叉编译相关目标。本轮未在 Android 真机、Linux、macOS 或 iOS 上运行。
+
+按[冻结清单算法](#冻结清单)核对 `Plugins/Gameplay/` 下的 207 个版本库文件，SHA-256 为 `a395472a85e325e6d020d7ab72e71e1299ab40cc91365e0454975cbeeae260c3`。下文保留历次验收与当时的清单。
+
 ## 2026-12-28 实例渲染意图与图形适配
 
 **Gameplay 整体重新冻结。** RenderFeature、RenderScene 的数据与图形适配专项已结束。同一批次的实例可以分别继承、允许或禁止主视图、捕获、投射、接收、间接光贡献和材质顶点位移。可见层独立收窄。Gameplay 负责发布快照，实际参与哪些绘制由各个图形 Feature 针对具体视图和光源决定。详见[用法与验收](RenderParticipation.md)和[图形端冻结记录](GraphicsAcceptance.md)。

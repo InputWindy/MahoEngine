@@ -31,7 +31,7 @@ struct FCardCaptureSource
 // remain live for the call. No device is required. Allocation errors may throw.
 // This replaces Out. Failure leaves it empty. Success with no contributors
 // also leaves it empty: omit the card provider and supply sky SH directly.
-// For a new nonempty capture use Upload before Relight or ReadOnly.
+// Reset the provider on an empty set. Freeze any new bake in its own shared snapshot.
 [[nodiscard]] bool BuildSurfaceCapture(const FView& View, std::span<const FCardCaptureSource> Sources,
     const SurfaceCache::ISurfaceCache& Cache, std::uint32_t AtlasEdge, SurfaceCache::FCapture& Out,
     std::string& Error);

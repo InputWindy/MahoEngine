@@ -190,19 +190,24 @@ struct FLiveRequest
     // graph. Valid overlapping page contents remain eligible for reuse.
     bool CameraCut = false;
     float MaterialTime = 0;
+    // Target active virtual pages, including reusable pages. Pressure can
+    // only use the caller's permitted coarsening levels. Never drop a
+    // requested page just to meet this target. Zero requests minimum work.
+    std::uint32_t PageTarget = UINT32_MAX;
 };
 
 struct FLiveResult
 {
     FVirtualShadows Shadows{};
-    // First 18 GPU uint32 words, also TransferSrc. 0 issued draws, 1 requested,
+    // First 20 GPU uint32 words, also TransferSrc. 0 issued draws, 1 requested,
     // 2 hits, 3 raster pages, 4 pool misses, 5 incomplete pages discarded,
     // 6 requested draws, 7 submitted triangles, 8 full-resolution requests,
     // 9 applied coarsening levels, 10 dirty levels (mask), 11 previous and
     // 12 target coarsening, 13 idle candidates, 14 evictions from those
     // candidates, 15 consecutive graphs with room to restore resolution,
     // 16 accepted spatial groups (zero for a plain stream), 17 clusters
-    // reaching fine page tests.
+    // reaching fine page tests, 18 effective page target, 19 demand above
+    // that target after resolution selection (including any pool misses).
     // Work totals are modulo 2^32. Missing pages are never published.
     FRDGBufferHandle Counters{};
 };

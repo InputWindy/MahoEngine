@@ -5,7 +5,11 @@
 #include <RenderScene/RenderIntent.h>
 
 #include <cstddef>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <span>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -56,6 +60,22 @@ struct FRenderProxyPage
     std::vector<FRenderProxy> Proxies;
 };
 
+// A single key can move and change in the same update. Indices refer to the
+// final contents of the two immutable packets, never to an intermediate swap.
+struct FRenderProxyChange
+{
+    static constexpr auto Missing = (std::numeric_limits<std::size_t>::max)();
+    FRenderProxyKey Key{};
+    std::size_t Before = Missing;
+    std::size_t After = Missing;
+
+    [[nodiscard]] constexpr bool IsAddition() const noexcept { return Before == Missing; }
+    [[nodiscard]] constexpr bool IsRemoval() const noexcept { return After == Missing; }
+};
+
+struct FRenderScenePacket;
+using FRenderSceneSnapshot = std::shared_ptr<const FRenderScenePacket>;
+
 // All pages except the last are full. Immutable after publication, including pages
 // shared with older revisions. Keep a snapshot for as long as any reader needs it.
 struct FRenderScenePacket
@@ -75,7 +95,32 @@ struct FRenderScenePacket
     {
         return Pages[Index / FRenderProxyPage::Capacity]->Proxies[Index % FRenderProxyPage::Capacity];
     }
-};
 
-using FRenderSceneSnapshot = std::shared_ptr<const FRenderScenePacket>;
+    // Borrowed from *this. One entry per added, removed, modified or relocated
+    // key. Compare only the fields the consumer reads. Origin is packet-wide:
+    // compare it separately even when the returned span is empty. No result
+    // means the base cannot be matched, so inspect the full input instead.
+    [[nodiscard]] std::optional<std::span<const FRenderProxyChange>>
+    ChangesSince(const FRenderSceneSnapshot& Base) const noexcept
+    {
+        if (Base.get() == this) { return std::span<const FRenderProxyChange>{}; }
+        if (!Base || Previous.lock() != Base || Publication.lock().get() != this) { return std::nullopt; }
+        return std::span<const FRenderProxyChange>{Changes};
+    }
+
+    // Producer only, before publication. Weak endpoints prevent a chain of
+    // retained snapshots and reject copies or unrelated scenes at the same
+    // revision. Standalone packets without a predecessor need no change set.
+    static void SetChanges(const FRenderSceneSnapshot& Base, const std::shared_ptr<FRenderScenePacket>& Next,
+                           std::vector<FRenderProxyChange>&& Entries) noexcept
+    {
+        Next->Previous = Base;
+        Next->Publication = Next;
+        Next->Changes = std::move(Entries);
+    }
+
+private:
+    std::weak_ptr<const FRenderScenePacket> Previous, Publication;
+    std::vector<FRenderProxyChange> Changes;
+};
 } // namespace Maho::Gameplay

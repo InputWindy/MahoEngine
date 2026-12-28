@@ -7,8 +7,19 @@
 namespace Maho::Shadow
 {
 template<bool WithTextures>
+auto TVirtualShadowBackend<WithTextures>::PlanViews(const FRenderFeatureBudget& Budget, const FVSMRequest* Main,
+    std::span<const FVSMRequest* const> Captures) noexcept -> FPageShares
+{
+    if (Budget.WorkItems == UINT64_MAX) return {};
+    const auto Live = [](const FVSMRequest* R) { return R && R->Live; };
+    const auto Count = static_cast<std::uint64_t>(std::ranges::count_if(Captures, Live)) + Live(Main);
+    if (!Count || Budget.WorkItems / Count >= UINT32_MAX) return {};
+    return {static_cast<std::uint32_t>(Budget.WorkItems / Count), Budget.WorkItems % Count};
+}
+
+template<bool WithTextures>
 bool TVirtualShadowBackend<WithTextures>::Record(const FRenderFrameContext& Context, const FVSMRequest& Input,
-    const FRenderViewResources* View, std::size_t Index, FVSMSampling& Out) const
+    const FRenderViewResources* View, std::size_t Index, FVSMSampling& Out, FPageShares& Plan) const
 {
     if (!Input.Matches(Context.Builder)) return false;
     const auto* Live = Input.Live;
@@ -39,6 +50,8 @@ bool TVirtualShadowBackend<WithTextures>::Record(const FRenderFrameContext& Cont
     Request.Filter = Live->Filter;
     Request.Depth = View->SceneDepth.Texture;
     std::ranges::copy(Inverse.M, Request.ClipToWorld.begin());
+    Request.PageTarget = Plan.PerView;
+    if (Plan.Extra) { --Plan.Extra; ++Request.PageTarget; }
     Request.Revision = Live->Revision;
     Request.Invalidate = Live->Invalidate;
     Request.CameraCut = Live->CameraCut;

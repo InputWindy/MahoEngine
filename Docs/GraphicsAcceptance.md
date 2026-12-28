@@ -1,5 +1,13 @@
 # Graphics 冻结与验收
 
+## 2026-12-28 逐 Feature 失效判断与预算
+
+**Graphics 整体重新冻结。** 自 `af3f493` 开始的专项已结束。RenderFramework 按图分配份额，各后端根据实际输入判定失效并核算成本。冻结范围含多视图共享额度、时域与深度历史、阴影页、GI 卡片、灯光筛选、几何驻留和绘制预算。对应的 [Gameplay 增量快照](GameplayAcceptance.md)同步恢复冻结。
+
+Windows Development 与 Shipping 各通过 138/138 项 CTest，浮空岛窗口各验证 72 次呈现。三组离屏对照共执行 1,773 张图，默认组 51 张输出与基线逐字节相同。128 页目标仅用于压力验证，保留默认画质策略。详见[预算契约、回放与性能结果](RenderInvalidationBudget.md)。Android arm64-v8a API 26 两种配置仅交叉编译相关目标。本轮未在 Android 真机、Linux、macOS 或 iOS 上运行。
+
+按[冻结清单算法](GameplayAcceptance.md#冻结清单)核对 `Plugins/Graphics/` 下的 259 个版本库文件，SHA-256 为 `d1a65f9472656f24ce1ac7bbdf0b45d5eff055e0cfc2e0805e25401cf4be9a48`。下文保留历次验收与当时的清单。
+
 ## 2026-12-28 材质程序、实例相关性与阴影采样
 
 **Graphics 整体重新冻结。** 从 `89dc1fa` 开始的专项已结束。各 RenderFeature 根据自身输入推导 Relevance。实例声明参与资格，管线以 Traits 选择后端。同一批次的投射、接收和位移差异无需逐实例创建着色器变体。

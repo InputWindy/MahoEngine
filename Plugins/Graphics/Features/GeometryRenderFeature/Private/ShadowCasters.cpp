@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -84,6 +85,8 @@ struct FGeometry
     std::vector<FSurfaceImage> Textures;
     U32 ClusterGroups = 0;
     FMaterialSilhouettes Silhouettes;
+    bool Programmed = false;
+    std::unordered_map<U32, FRHITextureHandle> Slots;
     Private::FShadowInputs Inputs;
     std::vector<VirtualShadow::FBounds> AnimatedBounds;
 };
@@ -164,7 +167,11 @@ public:
         {
             const auto& Surface = Surfaces[S.Candidate->Draw.MaterialIndex];
             return S.Programmed && !Private::ConstantHole(Surface);
-        })) Out.Inputs.Layout = Shadow::FSilhouetteLayout(Out.Silhouettes);
+        }))
+        {
+            Out.Programmed = true;
+            Out.Inputs.Layout = Shadow::FSilhouetteLayout(Out.Silhouettes);
+        }
         std::unordered_map<U32,const FNanoSection*> Hierarchies;
         // Bind against the source scene once. Selection may omit any number
         // of valid bindings due to layers, render intent or material coverage.
@@ -248,7 +255,8 @@ public:
         const auto ClusterCount = Out.Clusters.size();
         if (MinSpatialClusters && Out.Clusters.size() >= MinSpatialClusters && !GroupClusters(Out,Limit))
             return Fail("Shadow caster spatial groups exceed device limits");
-        if (!Out.Silhouettes.Programs.empty()) GatherAnimatedBounds(ClusterCount);
+        if (Out.Programmed) GatherAnimatedBounds(ClusterCount);
+        Out.Slots = std::move(Images.Slots);
         return true;
     }
 
@@ -257,11 +265,20 @@ private:
     // test count per page even for a forest of independently animated leaves.
     void GatherAnimatedBounds(std::size_t Count)
     {
+        // Trusted snippets cannot use a global clock. A substring match
+        // can only overestimate this dependency (e.g. inside a comment).
+        std::vector<std::array<bool,2>> ReadsTime(1);
+        for (const auto& P : Out.Silhouettes.Programs)
+        {
+            const bool Coverage = P.Coverage.find("time") != std::string::npos;
+            ReadsTime.push_back({Coverage || P.WorldPositionOffset.find("time") != std::string::npos, Coverage});
+        }
         const auto Clusters = std::span(Out.Clusters).first(Count);
         const auto Animated = [&](const FCluster& C)
         {
-            const auto Row = C.MaterialRow & ~VirtualShadow::FPageGeometry::DisableDisplacement;
-            return (Out.Materials[Row].Flags >> 1u) != 0;
+            constexpr U32 Disable = VirtualShadow::FPageGeometry::DisableDisplacement;
+            const auto Program = Out.Materials[C.MaterialRow & ~Disable].Flags >> 1u;
+            return ReadsTime[Program][(C.MaterialRow & Disable) != 0];
         };
         const auto GroupSize = (std::ranges::count_if(Clusters, Animated) + 63) / 64;
         std::ptrdiff_t Remaining = 0;
@@ -555,16 +572,21 @@ public:
         while (Revision && !Next.compare_exchange_weak(Revision, Revision + 1, std::memory_order_relaxed)) {}
     }
     U64 CacheRevision() const noexcept override { return Revision; }
+    bool Publish(FGeometry&& Geometry, FVirtualCasterHistory& History);
     void OnDeviceFault() noexcept override
     {
         Buffers.OnDeviceFault();
         Textures.clear();
     }
-    bool Upload(FGeometry& Source)
+    bool Upload(FGeometry& Source, bool RetainInputs)
     {
         if (Source.Clusters.empty()) return true;
         Textures = std::move(Source.Textures);
-        Silhouettes = std::move(Source.Silhouettes);
+        if (Source.Programmed)
+        {
+            if (RetainInputs) Silhouettes = Source.Silhouettes;
+            else Silhouettes = std::move(Source.Silhouettes);
+        }
         AnimatedBounds = std::move(Source.AnimatedBounds);
         ClusterGroups = Source.ClusterGroups;
         MaterialCount = static_cast<U32>(Source.Materials.size());
@@ -572,7 +594,7 @@ public:
         // Keep the old four streams, including a copy-free static path.
         // Extra material and vertex columns trail the fixed material rows.
         std::vector<U32> Packed;
-        if (!AnimatedBounds.empty() && Source.Inputs.Layout.Extended())
+        if (Source.Programmed && Source.Inputs.Layout.Extended())
         {
             const auto& Extra = Source.Inputs;
             if (const auto Stride = Extra.Layout.VertexWords())
@@ -600,6 +622,7 @@ public:
     {
         if (!Buffers.Record(Graph,"GPUDriven.UploadShadowGeometry")) return false;
         VirtualShadow::FPageGeometry Next{};
+        if (Base) Next.Transition = {Base, Revision, Changes};
         if (Buffers[0].Handle.IsValid())
         {
             Next.Vertices = Buffers[0].Import(Graph);
@@ -613,11 +636,12 @@ public:
             Next.ClusterGroupCount = ClusterGroups;
             Next.ClusterCount = static_cast<U32>(Buffers[2].Desc.SizeBytes / sizeof(FCluster)) - ClusterGroups;
             Next.MaterialCount = MaterialCount;
-            if (!AnimatedBounds.empty())
+            if (!Silhouettes.Programs.empty())
             {
                 Next.Silhouettes = &Silhouettes;
                 Next.ProgramVertexCount = ProgramVertexCount;
                 Next.AnimatedBounds = AnimatedBounds;
+                Next.TimeInvariant = AnimatedBounds.empty();
             }
         }
         if (!Textures.empty())
@@ -639,18 +663,205 @@ public:
     }
 
 private:
-    U64 Revision = 0;
+    U64 Revision = 0, Base = 0;
+    std::vector<VirtualShadow::FBounds> Changes;
     U32 ClusterGroups = 0, MaterialCount = 0, ProgramVertexCount = 0;
     FMaterialSilhouettes Silhouettes;
     std::vector<VirtualShadow::FBounds> AnimatedBounds;
     Private::TShadowBuffers<4> Buffers;
     std::vector<FSurfaceImage> Textures;
 };
+
+// Reflection for the active silhouette stages only. Sparse field numbers
+// must not make all preceding values, textures or vertex columns dependencies.
+struct FReads
+{
+    std::vector<U32> Samples, Values, Attributes;
+    bool BaseUV = false;
+
+    bool Include(std::string_view Code, const Shadow::FSilhouetteLayout& Layout)
+    {
+        BaseUV |= Code.find("uv0") != std::string_view::npos;
+        FMaterialInputUsage Used{};
+        const auto& V = Layout.Vertex;
+        bool Valid = true;
+        const auto Column = [&](const std::vector<U32>& Stream, U32 Id, U32 Offset, U32 Words)
+        {
+            const auto It = std::ranges::lower_bound(Stream, Id);
+            if (It == Stream.end() || *It != Id) { Valid = false; return; }
+            const auto Start = Offset + Words * static_cast<U32>(It - Stream.begin());
+            for (U32 I=0; I<Words; ++I) Attributes.push_back(Start + I);
+        };
+        return MaterialExpressionDetail::Check(Code, false, true, Used, [&](std::string_view Name, U32 Id)
+        {
+            if (Name == "SampleLevel") Samples.push_back(Id);
+            else if (Name == "GetValue") Values.push_back(Layout.Inputs.Textures + 4 * Id);
+            else if (Name == "GetUV")
+            {
+                if (Id) Column(V.UVs, Id, 0, 2);
+                else BaseUV = true;
+            }
+            else if (Name == "GetColor") Column(V.Colors, Id, static_cast<U32>(2*V.UVs.size()), 4);
+            else if (Name == "GetData") Column(V.Data, Id, static_cast<U32>(2*V.UVs.size()+4*V.Colors.size()), 4);
+            else Valid = false;
+        }) && Valid;
+    }
+};
+} // namespace
+
+// Immutable CPU-only comparison baseline. It does not point to a previous
+// baseline. Publishing again is independent of frame slots and GPU retirement.
+struct FVirtualCasterSnapshot
+{
+    U64 Revision = 0, ImageRevision = 0;
+    FGeometry Data;
+    std::vector<std::array<FReads,2>> Reads;
+
+    bool Prepare()
+    {
+        if (Data.Programmed)
+        {
+            for (const auto& P : Data.Silhouettes.Programs)
+            {
+                auto& R = Reads.emplace_back();
+                if (!R[1].Include(P.Coverage, Data.Inputs.Layout)) return false;
+                R[0] = R[1];
+                if (!R[0].Include(P.WorldPositionOffset, Data.Inputs.Layout)) return false;
+            }
+        }
+        // Remove group records after upload. Neither spatial ordering nor
+        // dense buffer offsets are persistent identities. Sorting by the
+        // actual box finds old and new coverage even after compaction.
+        Data.Clusters.resize(Data.Clusters.size() - Data.ClusterGroups);
+        std::ranges::sort(Data.Clusters, [](const FCluster& A, const FCluster& B)
+        {
+            return std::tie(A.Min,A.Max,A.FirstIndex) < std::tie(B.Min,B.Max,B.FirstIndex);
+        });
+        return true;
+    }
+
+    bool Same(const FCluster& A, const FVirtualCasterSnapshot& Old, const FCluster& B, bool SameTable) const
+    {
+        if (A.SelfError != B.SelfError || A.ParentError != B.ParentError || A.IndexCount != B.IndexCount)
+            return false;
+        constexpr U32 Disable = VirtualShadow::FPageGeometry::DisableDisplacement;
+        const auto Row = A.MaterialRow & ~Disable, Prior = B.MaterialRow & ~Disable;
+        const auto& X = Data.Materials[Row];
+        const auto& Y = Old.Data.Materials[Prior];
+        if (X.Flags != Y.Flags || ((A.MaterialRow ^ B.MaterialRow) & Disable)) return false;
+        const auto SameSlot = [&](U32 I, U32 J)
+        {
+            // Equal numeric slots or texture handles alone cannot detect
+            // in-place texel edits, recycled handles and sampler changes.
+            return ImageRevision && ImageRevision == Old.ImageRevision && I == J
+                && Data.Slots.at(I) == Old.Data.Slots.at(J);
+        };
+        bool UV = false;
+        if (X.Flags & 1u)
+        {
+            if (X.Slot != Y.Slot || std::memcmp(&X.Opacity,&Y.Opacity,2*sizeof(float))) return false;
+            if (X.Slot != KInvalidBindlessIndex)
+            {
+                if (!SameSlot(X.Slot,Y.Slot) || X.UVScaleOffset != Y.UVScaleOffset) return false;
+                UV = true;
+            }
+        }
+        const auto& Curr = Data.Inputs;
+        const auto& Prev = Old.Data.Inputs;
+        const FReads* Use = nullptr;
+        if (const auto Program = X.Flags >> 1u)
+        {
+            if (!SameTable) return false;
+            Use = &Reads[Program-1][(A.MaterialRow & Disable) != 0];
+            UV |= Use->BaseUV;
+            const auto M = Curr.Layout.MaterialWords();
+            for (const auto I : Use->Samples)
+                if (!SameSlot(Curr.Materials[Row*M+I], Prev.Materials[Prior*M+I])) return false;
+            for (const auto I : Use->Values)
+                if (std::memcmp(&Curr.Materials[Row*M+I], &Prev.Materials[Prior*M+I], 4*sizeof(U32))) return false;
+        }
+        const auto Stride = Curr.Layout.VertexWords();
+        for (U32 I=0; I<A.IndexCount; ++I)
+        {
+            const auto S = Data.Indices[A.FirstIndex + I], T = Old.Data.Indices[B.FirstIndex + I];
+            // Signed zero and UV payloads can be inspected by a program.
+            if (std::memcmp(&Data.Vertices[S], &Old.Data.Vertices[T], UV ? sizeof(FVertex) : sizeof(FShaderFloat3)))
+                return false;
+            if (Use)
+                for (const auto K : Use->Attributes)
+                    if (Curr.Vertices[S*Stride+K] != Prev.Vertices[T*Stride+K]) return false;
+        }
+        return true;
+    }
+
+    void Compare(const FVirtualCasterSnapshot& Old, std::vector<VirtualShadow::FBounds>& Edits) const
+    {
+        const bool SameTable = Data.Silhouettes == Old.Data.Silhouettes;
+        const auto Include = [&](const FCluster& C)
+        {
+            if (Edits.empty() || Edits.back().Min != C.Min || Edits.back().Max != C.Max)
+                Edits.push_back({C.Min,C.Max});
+        };
+        auto I = Data.Clusters.begin(), J = Old.Data.Clusters.begin();
+        const auto End = Data.Clusters.end(), Last = Old.Data.Clusters.end();
+        while (I != End && J != Last)
+        {
+            const auto A = std::tie(I->Min,I->Max), B = std::tie(J->Min,J->Max);
+            if (A < B) Include(*I++);
+            else if (B < A) Include(*J++);
+            else
+            {
+                if (!Same(*I,Old,*J,SameTable)) Include(*I);
+                ++I;
+                ++J;
+            }
+        }
+        while (I != End) Include(*I++);
+        while (J != Last) Include(*J++);
+
+        // Bound per-page GPU work for broad edits. Merging nearby boxes
+        // can conservatively redraw neighbours but never loses a removal.
+        constexpr std::size_t MaxEdits = 64;
+        if (Edits.size() <= MaxEdits) return;
+        const auto Width = (Edits.size()-1)/MaxEdits + 1;
+        for (std::size_t K=0; K<Edits.size(); ++K)
+        {
+            auto& Box = Edits[K/Width];
+            if (K%Width == 0) Box = Edits[K];
+            else for (unsigned D=0; D<3; ++D)
+            {
+                Box.Min[D] = std::min(Box.Min[D], Edits[K].Min[D]);
+                Box.Max[D] = std::max(Box.Max[D], Edits[K].Max[D]);
+            }
+        }
+        Edits.resize((Edits.size()-1)/Width + 1);
+        Edits.shrink_to_fit();
+    }
+};
+
+namespace
+{
+bool FShadowCasters::Publish(FGeometry&& Geometry, FVirtualCasterHistory& History)
+{
+    auto Snapshot = std::make_shared<FVirtualCasterSnapshot>();
+    Snapshot->Data = std::move(Geometry);
+    Snapshot->ImageRevision = History.ImageRevision;
+    if (!Snapshot->Prepare()) return false;
+    if (Revision && History.Last && History.Last->Revision)
+    {
+        Snapshot->Compare(*History.Last, Changes);
+        if (Changes.empty()) Revision = History.Last->Revision;
+        else Base = History.Last->Revision;
+    }
+    Snapshot->Revision = Revision;
+    History.Last = std::move(Snapshot);
+    return true;
+}
 } // namespace
 
 std::unique_ptr<Shadow::IVirtualCasters> CreateVirtualCasters(IRHIResources& Device, const FShadowScene& Input,
     std::string& Error,
-    std::span<const FNanoSection> Sections, std::uint32_t MinSpatialClusters)
+    std::span<const FNanoSection> Sections, std::uint32_t MinSpatialClusters, FVirtualCasterHistory* History)
 {
     Error.clear();
     if (!Device.IsInitialized())
@@ -661,9 +872,14 @@ std::unique_ptr<Shadow::IVirtualCasters> CreateVirtualCasters(IRHIResources& Dev
     FGeometry Geometry;
     if (!FBuilder(Input,Device.GetCapabilities(),Geometry).Build(Input,Sections,MinSpatialClusters,Error)) return {};
     auto Casters = std::make_unique<FShadowCasters>(Device);
-    if (!Casters->Upload(Geometry))
+    if (!Casters->Upload(Geometry, History != nullptr))
     {
         Error = "Shadow caster device buffer creation or staging failed";
+        return {};
+    }
+    if (History && !Casters->Publish(std::move(Geometry), *History))
+    {
+        Error = "Unsupported shadow material dependency";
         return {};
     }
     return Casters;

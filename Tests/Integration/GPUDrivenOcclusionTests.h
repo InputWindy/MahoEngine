@@ -116,7 +116,7 @@ void TestHierarchyRefit(FRun& Run, ISpatialAccelService& Spatial)
     Run.CheckGrid(0);
 }
 
-void TestOcclusion(FRun& Run)
+void TestOcclusion(FRun& Run, const FHZBFeature& HZBPass)
 {
     const auto Saved = Run.View;
     auto Spatial = GetSpatialAccelService();
@@ -140,6 +140,13 @@ void TestOcclusion(FRun& Run)
     EXPECT(Desc.Width == Side / 2 && Desc.MipLevels == 7);
     const auto Odd = FOcclusion::Describe({257,39});
     EXPECT(Odd.Width == 256 && Odd.Height == 32 && Odd.MipLevels == 9);
+    constexpr FRHIExtent2D Grid{Side, Side};
+    const auto PyramidBytes = FOcclusion::RequiredBytes(Grid);
+    EXPECT(PyramidBytes == 5461 * 4);
+    EXPECT(FOcclusion::RequiredBytes({1,1}) == 4);
+    EXPECT(FOcclusion::RequiredBytes({257,39}) == 10927 * 4);
+    EXPECT(!FOcclusion::RequiredBytes({0,1}));
+    EXPECT(!FOcclusion::RequiredBytes({UINT32_MAX,UINT32_MAX}));
     struct FImages
     {
         IRHI& RHI;
@@ -163,24 +170,56 @@ void TestOcclusion(FRun& Run)
     // Keep an object occluded, then remove the occluder. The previously
     // hidden object must reappear in the very same submission.
     FVisibility Raster{};
+    FRenderAllocation Limit{.Feature = &HZBPass, .WorkItems = 0, .Bytes = PyramidBytes};
+    const auto SavedBudget = Run.Budget;
+    Run.Budget = {.Allocations = {&Limit, 1}};
     for (unsigned Mode : {0u, 1u})
     {
         View.Visibility = Mode ? &Raster : nullptr;
-        H = {{}, Images.A};
+        FOcclusion Accepted{};
+        H = Accepted.Prepare(Images.A, Grid, 7);
         Run.Draw(Dynamic | Static, {4});
+        Accepted = H; // Draw verifies acceptance.
         EXPECT(!Probe.HasLate);
+        EXPECT(Limit.Usage.OverTarget && Limit.Usage.Bytes == PyramidBytes
+            && Limit.Usage.Charged == PyramidBytes / 4 && !Limit.Usage.Rejected);
         Run.Pixel(-.18f, Blue);
-        H = {Images.A, Images.B};
+        // The padded pyramid shape alone cannot identify its depth grid.
+        EXPECT(FOcclusion::Describe({Side-1,Side}).Width == Desc.Width);
+        EXPECT(!Accepted.Prepare(Images.B, {Side-1,Side}, 7).Previous.IsValid());
+        EXPECT(!Accepted.Prepare(Images.B, Grid, 7, true).Previous.IsValid());
+        EXPECT(!Accepted.Prepare(Images.A, Grid, 7).Current.IsValid());
+        H = Accepted.Prepare(Images.B, Grid, 7);
+        const auto Mismatched = Run.Tasks.Frame() + 1;
+        EXPECT(Run.Tasks.Advance(Mismatched).Frame == Mismatched);
+        EXPECT(!Run.Assets.Renderer.RenderFrame(Run.Tasks, {.RenderExtent = {Side-1, Side},
+            .UserFrameData = &View, .Budget = Run.Budget}));
+        EXPECT(!Limit.Usage.GraphId && Run.Assets.Renderer.GetLastError().find("Geometry.GPUResident") != std::string_view::npos);
+        H = Accepted.Prepare(Images.B, Grid, 8);
+        EXPECT(!H.Previous.IsValid() && H.Current == Images.B);
+        Limit.Bytes = PyramidBytes - 1;
+        const auto Frame = Run.Tasks.Frame() + 1;
+        EXPECT(Run.Tasks.Advance(Frame).Frame == Frame);
+        EXPECT(!Run.Assets.Renderer.RenderFrame(Run.Tasks, {.UserFrameData = &View, .Budget = Run.Budget}));
+        EXPECT(Limit.Usage.Rejected && !Limit.Usage.Charged);
+        // Retry the old source after rejection. The first pyramid remains
+        // usable and the budget must not count that input a second time.
+        Limit.Bytes = PyramidBytes;
+        H = Accepted.Prepare(Images.B, Grid, 7);
+        EXPECT(H.Previous == Images.A);
         Run.Draw(Dynamic | Static, {2});
+        Accepted = H;
+        EXPECT(!Limit.Usage.Rejected && Limit.Usage.Bytes == PyramidBytes);
         EXPECT(Probe.HasLate && Probe.Late == FCounts{});
         Run.Pixel(-.18f, Blue);
-        H = {Images.B, Images.A};
+        H = Accepted.Prepare(Images.A, Grid, 7);
         Run.Draw(Static, {});
         EXPECT(Probe.HasLate && Probe.Late[0] == 2);
         Run.Pixel(-.18f, Red);
         Run.Pixel(.18f, Green);
         Run.Pixel(.9f, Clear);
     }
+    Run.Budget = SavedBudget;
 
     // The projected static quad touches the two central 32-pixel tiles
     // on each axis. The tighter mip fits exactly inside the occluder.
@@ -197,9 +236,9 @@ void TestOcclusion(FRun& Run)
     View.Hierarchy = {};
     View.Scene = Middle;
     View.Visibility = nullptr;
-    H = {{}, Images.A};
+    H = FOcclusion{}.Prepare(Images.A, Grid, 1);
     Run.Draw(Dynamic | Static, {4});
-    H = {Images.A, Images.B};
+    H = H.Prepare(Images.B, Grid, 1);
     Run.Draw(Dynamic | Static, {2});
     EXPECT(Probe.HasLate && Probe.Late == FCounts{});
     Run.Pixel(-.18f, Blue);
@@ -226,10 +265,10 @@ void TestOcclusion(FRun& Run)
     }
     EXPECT(Front == 2);
     View.Scene = Gap;
-    H = {{}, Images.A};
+    H = FOcclusion{}.Prepare(Images.A, Grid, 2);
     Run.Draw(Dynamic | Static, {4});
     Run.Pixel(.25f, Green);
-    H = {Images.A, Images.B};
+    H = H.Prepare(Images.B, Grid, 2);
     Run.Draw(Dynamic | Static, {4});
     EXPECT(Probe.HasLate && Probe.Late == FCounts{});
     Run.Pixel(.25f, Green);

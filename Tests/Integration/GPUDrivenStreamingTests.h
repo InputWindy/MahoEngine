@@ -46,7 +46,7 @@ void TestStreaming(FRun& Run)
     const auto Draft = Ring.Acquire(Size);
     EXPECT(Draft && !Ring.Commit(Draft, {}) && !Broken.Cancel(Draft) && Ring.Cancel(Draft) && !Ring.Cancel(Draft));
     const auto Saved = Run.View;
-    FOcclusion History{{}, Resources.Images[0]};
+    auto History = FOcclusion{}.Prepare(Resources.Images[0], {Side, Side}, 0);
     FLighting Light{};
     Light.SkySH[0] = {1,1,1};
     FVisibility Raster{};
@@ -85,8 +85,7 @@ void TestStreaming(FRun& Run)
             Latest = Run.Enqueue(Static, 1, 0);
             EXPECT(Ring.Commit(Ticket, Latest) && !Ring.Commit(Ticket, Latest) && !Ring.Cancel(Ticket));
             EXPECT(Renderer.WaitForSubmissions() && Latest.GetStatus() == ERDGSubmitStatus::Accepted);
-            History.Previous = History.Current;
-            History.Current = Resources.Images[History.Previous == Resources.Images[0] ? 1 : 0];
+            History = History.Prepare(Resources.Images[History.Current == Resources.Images[0] ? 1 : 0], {Side, Side}, 0);
         }
         EXPECT(!Ring.Acquire(Size) && Ring.Poll(Draft, Bytes) == E::Invalid);
         EXPECT(Ring.Poll(Tickets.front(), Bytes.first(Size - 1)) == E::Invalid);
@@ -128,13 +127,12 @@ void TestStreaming(FRun& Run)
     View.Scene = Geometry.Scene;
     View.Heights = {};
     Light.SkySH[0] = {4,4,4};
-    History.Previous = {};
+    History = FOcclusion{}.Prepare(History.Current, {Side, Side}, 1);
     const auto Step = [&]
     {
         auto Graph = Run.Enqueue(Instances, 1, 0);
         EXPECT(Renderer.WaitForSubmissions() && Graph.GetStatus() == ERDGSubmitStatus::Accepted);
-        History.Previous = History.Current;
-        History.Current = Resources.Images[History.Previous == Resources.Images[0] ? 1 : 0];
+        History = History.Prepare(Resources.Images[History.Current == Resources.Images[0] ? 1 : 0], {Side, Side}, 1);
         return Graph;
     };
     constexpr unsigned Warm = 72, Count = 64;

@@ -59,7 +59,7 @@ std::shared_ptr<const FScene> MakeScene()
 
 struct FSnapshot
 {
-    std::array<std::uint32_t,18> Counts{};
+    std::array<std::uint32_t,20> Counts{};
     // Two rows straddling the origin in the first directional clipmap.
     std::array<std::uint32_t,4> Pages{};
     unsigned Published() const
@@ -67,12 +67,19 @@ struct FSnapshot
         return static_cast<unsigned>(std::ranges::count_if(Pages,[](auto X) { return (X & 0x80000000u)!=0; }));
     }
 };
-static_assert(sizeof(FSnapshot)==88);
+static_assert(sizeof(FSnapshot)==96);
+
+// A project can specialize the traits without changing the backend.
+// Its blackboard key differs from that of the default VSM producer.
+struct FProjectVSMTraits : Sh::FVSMTraits
+{
+    static constexpr std::string_view Name = "Test.ProjectVSM";
+};
 
 struct FProbe final : IRenderFeature
 {
     std::array<std::unique_ptr<VirtualShadow::ILiveShadowMap>,3> Maps;
-    FRHIBufferDesc Desc{sizeof(FSnapshot)+64,ERHIBufferUsage::TransferDst,ERHIMemoryUsage::GpuToCpu,"Test.LiveShadow"};
+    FRHIBufferDesc Desc{sizeof(FSnapshot)+sizeof(FSnapshot::Counts),ERHIBufferUsage::TransferDst,ERHIMemoryUsage::GpuToCpu,"Test.LiveShadow"};
     FRHIBufferHandle Readback{};
     bool Declared = false, Capture = true;
     enum class EReject { None, Abort, Admission } Reject = EReject::None;
@@ -132,7 +139,8 @@ struct FProbe final : IRenderFeature
     {
         const auto* Inputs = Ctx.Blackboard->Find<Sh::TShadowRequests<Sh::FVSMTraits>>();
         const auto* Plain = Ctx.Blackboard->Find<Sh::TShadowRequests<Sh::FUntexturedVSMTraits>>();
-        const auto* Main = Inputs ? Inputs->Main : Plain ? Plain->Main : nullptr;
+        const auto* Project = Ctx.Blackboard->Find<Sh::TShadowRequests<FProjectVSMTraits>>();
+        const auto* Main = Project ? Project->Main : Inputs ? Inputs->Main : Plain ? Plain->Main : nullptr;
         const auto* Out = Ctx.Blackboard->Find<Sh::FVSMFeedback>();
         if (!Main || !Main->Live)
         {
@@ -143,9 +151,10 @@ struct FProbe final : IRenderFeature
         const auto Counts = Out->Main.Counters, Table = Out->Main.PageTable;
         if (!Counts.IsValid() || !Table.IsValid()) return Ctx.RequestAbort();
         FRDGBufferHandle CaptureCounts{};
-        if (Inputs && !Inputs->Captures.empty())
+        const auto Captures = Project ? Project->Captures.size() : Inputs ? Inputs->Captures.size() : 0;
+        if (Captures)
         {
-            if (Inputs->Captures.size()!=1 || Out->Captures.size()!=1) return Ctx.RequestAbort();
+            if (Captures!=1 || Out->Captures.size()!=1) return Ctx.RequestAbort();
             CaptureCounts=Out->Captures[0].Counters;
             const auto CaptureTable=Out->Captures[0].PageTable;
             if (!CaptureCounts.IsValid() || CaptureCounts==Counts
@@ -171,7 +180,7 @@ struct FProbe final : IRenderFeature
                 const auto Target = C.GetRHIBuffer(Dst);
                 C.CommandList.CopyBuffer(C.GetRHIBuffer(Counts),Target,sizeof(FSnapshot::Counts));
                 if (CaptureCounts.IsValid())
-                    C.CommandList.CopyBuffer(C.GetRHIBuffer(CaptureCounts),Target,64,0,sizeof(FSnapshot));
+                    C.CommandList.CopyBuffer(C.GetRHIBuffer(CaptureCounts),Target,sizeof(FSnapshot::Counts),0,sizeof(FSnapshot));
                 constexpr auto N = VirtualShadow::RootPages;
                 for (unsigned I=0; I<2; ++I)
                 {
@@ -226,7 +235,7 @@ struct FSharedViews final : IRenderFeature
         if (!View) return Ctx.RequestAbort();
         Capture=*View;
         Board.Emplace<FCaptures>(FCaptures{{&Capture,1}});
-        auto& Requests=Board.Emplace<Sh::TShadowRequests<Sh::FVSMTraits>>();
+        auto& Requests=Board.Emplace<Sh::TShadowRequests<FProjectVSMTraits>>();
         Requests.Main=&MainRequest;
         Requests.Captures=CaptureRequests;
     }
@@ -500,6 +509,24 @@ void TestLiveShadows(FRun& Run)
     const auto Cold = Sample();
     const auto Lit = Samples();
     EXPECT(Cold.Counts[1]==4 && Cold.Counts[2]==0 && Cold.Counts[3]==4 && Cold.Published()==4);
+    {
+        // A single level cannot coarsen. Always keep the four required
+        // shadow pages, even when the requested target is zero.
+        std::array Grants{FRenderAllocation{.Feature=Run.ShadowStage,.WorkItems=0}};
+        Run.Budget.Allocations=Grants;
+        const auto Tight=Sample();
+        EXPECT(Grants[0].Usage.GraphId && Grants[0].Usage.Bytes && Tight.Counts[18]==0
+            && Tight.Counts[19]==4 && Tight.Counts[2]==4 && !Tight.Counts[3] && Samples()==Lit);
+        Grants[0].WorkItems=4;
+        // Default 85% occupancy limits the four-slot pool to three pages.
+        const auto Capped=Sample();
+        EXPECT(Capped.Counts[18]==3 && Capped.Counts[19]==1 && Capped.Counts[2]==4);
+        const auto SavedLoad=std::exchange(Shadows.Resolution.TargetLoad,1.f);
+        const auto WideBudget=Sample();
+        Shadows.Resolution.TargetLoad=SavedLoad;
+        EXPECT(WideBudget.Counts[18]==4 && WideBudget.Counts[19]==0 && WideBudget.Counts[2]==4);
+        Run.Budget={};
+    }
     EXPECT(!Cold.Counts[4] && !Cold.Counts[5]);
     for (unsigned I=0; I<4; ++I) EXPECT((Cold.Pages[I]&0xfffffu)==((I/2)*1024u+I%2));
     // Neither the distant opaque quad nor the full-screen glass may
@@ -702,8 +729,17 @@ void TestLiveShadows(FRun& Run)
     EXPECT(Sample().Counts[9]==2);
     Shadows.Resolution.NearRadius=16;
     Shadows.CameraCut=false;
-    const auto Continuous=Sample();
-    EXPECT(Continuous.Counts[9]==2 && !Continuous.Counts[12] && !Continuous.Counts[15]);
+    // Exact fit must eventually restore full resolution. All three
+    // levels here demand four pages, the entire effective allowance.
+    for (unsigned I=1; I<=20; ++I)
+    {
+        const auto Continuous=Sample();
+        EXPECT(Continuous.Counts[9]==2-I/10 && !Continuous.Counts[12] && Continuous.Counts[15]==I%10);
+        EXPECT(Continuous.Counts[8]==4 && Continuous.Counts[18]==4 && !Continuous.Counts[19]);
+    }
+    Shadows.Resolution.NearRadius=4;
+    EXPECT(Sample().Counts[9]==2);
+    Shadows.Resolution.NearRadius=16;
     Shadows.CameraCut=true;
     const auto Fresh=Sample();
     EXPECT(Fresh.Counts[1]==4 && !Fresh.Counts[9] && !Fresh.Counts[11] && !Fresh.Counts[15] && Samples()==Lit);
@@ -843,6 +879,8 @@ void TestLiveShadows(FRun& Run)
     {
         Test::FCountedCasters Shared(*Original);
         Test::FSharedViews Pair;
+        FShadowPipeline::TProducer<Test::FProjectVSMTraits> ProjectStage;
+        std::array Grants{FRenderAllocation{.Feature=&ProjectStage,.WorkItems=3}};
         Pair.Primary=Shadows;
         Pair.Primary.Casters=&Shared;
         Pair.Primary.Revision=0;
@@ -854,19 +892,29 @@ void TestLiveShadows(FRun& Run)
             Test::FSharedViews& Producer;
             FTestShadowInput& Inputs;
             Sh::FLiveVSM* Saved;
+            FRenderBudgetPlan& Budget;
+            IRenderFeature* Stage = nullptr;
             ~FPairGuard()
             {
                 Inputs.Live=Saved;
-                if (!Owner.DetachExternalFeature(&Producer)) Owner.Shutdown();
+                Budget={};
+                if ((Stage && !Owner.DetachExternalFeature(Stage))
+                    || !Owner.DetachExternalFeature(&Producer)) Owner.Shutdown();
             }
-        } PairGuard{Renderer,Pair,Run.ShadowInput,std::exchange(Run.ShadowInput.Live,nullptr)};
+        } PairGuard{Renderer,Pair,Run.ShadowInput,std::exchange(Run.ShadowInput.Live,nullptr),Run.Budget};
+        EXPECT(Renderer.AttachExternalFeature(&ProjectStage));
+        PairGuard.Stage=&ProjectStage;
         // Sharing the page writer is invalid. The aborted graph must not
         // poison either the next caster import or the main cache reservation.
         Reject(Test::FProbe::EReject::None,false);
         EXPECT(Shared.Submissions==0);
         Pair.Secondary.Provider=Probe.Maps[1].get();
+        Run.Budget.Allocations=Grants;
         for (unsigned I=0; I<2; ++I)
         {
+            // Odd grants give the main view the extra page, even if
+            // that leaves the capture with a zero soft target.
+            Grants[0].WorkItems=I ? 1u : 3u;
             const auto Before=Shared.Imports;
             Probe.Declared=false;
             const auto Graph=Run.Enqueue(Test::Receiver,1,0);
@@ -879,13 +927,16 @@ void TestLiveShadows(FRun& Run)
             EXPECT(Shared.Submissions==I+1);
             Run.Read(Graph.Slot);
             Test::FSnapshot Main;
-            std::array<std::uint32_t,16> Capture{};
+            std::array<std::uint32_t,20> Capture{};
             EXPECT(Device.ReadbackBuffer(Probe.Readback,std::as_writable_bytes(std::span(&Main,1))));
             EXPECT(Device.ReadbackBuffer(Probe.Readback,std::as_writable_bytes(std::span(Capture)),sizeof(Main)));
             // The same four requests fit the main 2x2 pool, while the
             // independent one-page capture must report three misses.
             EXPECT(Main.Counts[1]==4 && !Main.Counts[4] && Main.Published()==4 && Samples()==Lit);
             EXPECT(Capture[1]==4 && Capture[4]==3 && Capture[3]==1);
+            EXPECT(Main.Counts[18]==2-I && Main.Counts[19]==2+I);
+            EXPECT(Capture[18]==1-I && Capture[19]==3+I);
+            EXPECT(Grants[0].Usage.Bytes && Main.Counts[18]+Capture[18]==Grants[0].WorkItems);
         }
     }
 

@@ -9,6 +9,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <iterator>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -66,6 +67,28 @@ FShaderFloat4 Extend(const FShaderFloat3& V, float W)
     return {V[0], V[1], V[2], W};
 }
 FShaderFloat3 Pack(FVec3 V) { return {V.X,V.Y,V.Z}; }
+
+// A project can publish an externally built packet. Never dereference an
+// untrusted page offset or assume that a cached light still has that type.
+const Gameplay::FRenderProxy* SceneRow(const Gameplay::FRenderScenePacket& Scene, std::size_t Row)
+{
+    constexpr auto Capacity = Gameplay::FRenderProxyPage::Capacity;
+    const auto Index = Row / Capacity;
+    if (Index >= Scene.Pages.size()) return nullptr;
+    const auto& Page = Scene.Pages[Index];
+    if (!Page || Row % Capacity >= Page->Proxies.size()) return nullptr;
+    return &Page->Proxies[Row % Capacity];
+}
+
+bool Eligible(const Gameplay::FRenderProxy& Proxy, const FView& View, std::size_t Index)
+{
+    return (Proxy.VisibilityMask & View.VisibilityMask) && Proxy.Intent.Allows(View.Purpose(Index));
+}
+
+std::uint32_t CandidateFloor(const FMegaLights& Settings)
+{
+    return Settings.MinCandidates ? Settings.MinCandidates : Settings.Candidates;
+}
 
 bool BuildView(const FRenderFrameContext& Ctx, const FView& View, std::size_t ViewIndex, const FLightingPasses::FMatch& Matches,
                FLightingPasses::FSceneLights& SceneLights, FGpuView& Data, std::vector<FGpuLight>& Lights)
@@ -129,26 +152,15 @@ bool BuildView(const FRenderFrameContext& Ctx, const FView& View, std::size_t Vi
     if (L.IncludeSceneLights)
     {
         bool HasSun = View.Sun[3] > 0;
-        if (SceneLights.Snapshot != View.Scene->Snapshot.get())
+        if (!SceneLights.Update(View.Scene->Snapshot)) return false;
+        for (const auto Row : SceneLights.Rows)
         {
-            SceneLights.Snapshot = nullptr;
-            SceneLights.Items.clear();
-            for (const auto& Page : View.Scene->Snapshot->Pages)
-            {
-                if (!Page) return false;
-                for (const auto& Proxy : Page->Proxies)
-                    if (std::holds_alternative<Gameplay::FLightProxy>(Proxy.Payload))
-                        SceneLights.Items.push_back(&Proxy);
-            }
-            SceneLights.Snapshot = View.Scene->Snapshot.get();
-        }
-        for (const auto* Entry : SceneLights.Items)
-        {
-            const auto& Proxy = *Entry;
-            if (!Proxy.Intent.IsValid()) return false;
-            if (!(Proxy.VisibilityMask & View.VisibilityMask) || !Proxy.Intent.Allows(View.Purpose(ViewIndex))) continue;
-            const auto* Item = std::get_if<Gameplay::FLightProxy>(&Proxy.Payload);
-            const auto Ray = Proxy.Rotation.RotateVector(FVec3{0,0,-1});
+            const auto* Proxy = SceneRow(*View.Scene->Snapshot, Row);
+            if (!Proxy || !Proxy->Intent.IsValid()) return false;
+            const auto* Item = std::get_if<Gameplay::FLightProxy>(&Proxy->Payload);
+            if (!Item) return false;
+            if (!Eligible(*Proxy, View, ViewIndex)) continue;
+            const auto Ray = Proxy->Rotation.RotateVector(FVec3{0,0,-1});
             const auto Intensity = Item->Color * Item->Intensity;
             if (Item->Kind == Gameplay::ELightKind::Directional)
             {
@@ -159,7 +171,7 @@ bool BuildView(const FRenderFrameContext& Ctx, const FView& View, std::size_t Vi
             }
             else
             {
-                FLocalLight LocalLight{Pack(Proxy.RelativePosition), Item->Range, Pack(Intensity)};
+                FLocalLight LocalLight{Pack(Proxy->RelativePosition), Item->Range, Pack(Intensity)};
                 if (Item->Kind == Gameplay::ELightKind::Spot)
                 {
                     LocalLight.Type = ELocalLight::Spot;
@@ -244,6 +256,104 @@ struct TMegaPrograms
 template<std::size_t... N>
 auto MegaVariants(std::index_sequence<N...>) -> std::variant<TMegaPrograms<N>...>;
 
+bool FLightingPasses::FSceneLights::Update(const Gameplay::FRenderSceneSnapshot& Scene)
+{
+    Visited = 0;
+    if (!Scene) return false;
+    if (Scene == Snapshot) return true;
+    const auto Changes = Scene->ChangesSince(Snapshot);
+    if (Changes)
+    {
+        // Compaction may move a light into a row vacated by a different
+        // key. Apply removals and additions simultaneously, never in input order.
+        std::vector<std::size_t> Removed, Added;
+        for (const auto& Change : *Changes)
+        {
+            ++Visited;
+            if (Change.Key.Kind != Gameplay::ERenderProxyKind::Light) continue;
+            const auto Matches = [&](const auto& Packet, std::size_t Row)
+            {
+                const auto* Proxy = SceneRow(*Packet, Row);
+                return Proxy && Proxy->Key() == Change.Key;
+            };
+            if ((Change.IsAddition() && Change.IsRemoval())
+                || (!Change.IsAddition() && !Matches(Snapshot, Change.Before))
+                || (!Change.IsRemoval() && !Matches(Scene, Change.After))) return false;
+            if (Change.After == Change.Before) continue;
+            if (!Change.IsAddition()) Removed.push_back(Change.Before);
+            if (!Change.IsRemoval()) Added.push_back(Change.After);
+        }
+        if (!Removed.empty() || !Added.empty())
+        {
+            std::ranges::sort(Removed);
+            std::ranges::sort(Added);
+            std::vector<std::size_t> Next;
+            Next.reserve(Rows.size()+Added.size());
+            std::ranges::set_difference(Rows,Removed,std::back_inserter(Next));
+            if (Next.size() + Removed.size() != Rows.size()) return false;
+            const auto Split = Next.size();
+            Next.insert(Next.end(),Added.begin(),Added.end());
+            std::inplace_merge(Next.begin(),Next.begin()+Split,Next.end());
+            if (std::ranges::adjacent_find(Next) != Next.end()) return false;
+            Rows.swap(Next);
+        }
+    }
+    else
+    {
+        std::vector<std::size_t> Next;
+        constexpr auto Capacity = Gameplay::FRenderProxyPage::Capacity;
+        for (std::size_t I = 0; I < Scene->Pages.size(); ++I)
+        {
+            const auto& Page = Scene->Pages[I];
+            if (!Page || Page->Proxies.empty() || Page->Proxies.size() > Capacity
+                || (I + 1 != Scene->Pages.size() && Page->Proxies.size() != Capacity)) return false;
+            for (const auto& Proxy : Page->Proxies)
+            {
+                if (std::holds_alternative<Gameplay::FLightProxy>(Proxy.Payload)) Next.push_back(Visited);
+                ++Visited;
+            }
+        }
+        Rows.swap(Next);
+    }
+    Snapshot = Scene;
+    return true;
+}
+
+bool FLightingPasses::FSceneLights::CaptureCandidateFloor(std::span<const FView> Views, std::uint64_t& Floor)
+{
+    // All color views share the same grid. Reserve in candidates per pixel.
+    // Look ahead only with a finite allowance and secondary cameras.
+    Floor = 0;
+    for (std::size_t I = 0; I < Views.size(); ++I)
+    {
+        const auto& View = Views[I];
+        const auto* L = View.Lighting;
+        if (View.DepthOnly || !L || L->Path != ELightPath::MegaLights) continue;
+        if (!L->Mega.IsValid()) return false;
+        if (L->Lights.empty())
+        {
+            if (!L->IncludeSceneLights) continue;
+            if (!View.Scene || !Update(View.Scene->Snapshot)) return false;
+            bool Any = false;
+            for (auto Row : Rows)
+            {
+                const auto* Proxy = SceneRow(*Snapshot, Row);
+                if (!Proxy) return false;
+                const auto* Item = std::get_if<Gameplay::FLightProxy>(&Proxy->Payload);
+                if (!Item) return false;
+                if (Item->Kind != Gameplay::ELightKind::Directional && Eligible(*Proxy, View, I + 1))
+                {
+                    Any = true;
+                    break;
+                }
+            }
+            if (!Any) continue;
+        }
+        Floor += CandidateFloor(L->Mega);
+    }
+    return true;
+}
+
 struct FLightingPasses::FPrograms
 {
     TCompiledShader<FReset> Reset;
@@ -284,7 +394,8 @@ bool FLightingPasses::Initialize(const FRenderContext& Ctx, std::string& Error, 
 }
 
 bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View, std::size_t ViewIndex, const FRenderViewResources& From,
-                             const FIndirect& Indirect, FLightingOutput& Output, const FMatch& Matches, FSceneLights& SceneLights, FResources& Bind) const
+                             const FIndirect& Indirect, FLightingOutput& Output, const FMatch& Matches,
+                             FSceneLights& SceneLights, std::uint64_t& CaptureFloor, FResources& Bind) const
 {
     if (!Programs || !Ctx.Caps || !View.Lighting || !View.Scene || !View.Scene->Snapshot
         || !Ctx.TargetExtent.Width || !Ctx.TargetExtent.Height)
@@ -328,7 +439,23 @@ bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View,
         const auto Bytes = L.Mega.ReservoirBytesFor(Ctx.TargetExtent);
         const auto Single = Bytes / (L.Mega.SpatialSamples == 1 ? 1u : 2u);
         if (!Bytes || Single > Caps.MaxStorageBufferRange
-            || (L.Mega.MaxReservoirBytes && Bytes > L.Mega.MaxReservoirBytes)) return false;
+            || (L.Mega.MaxReservoirBytes && Bytes > L.Mega.MaxReservoirBytes)
+            || !Ctx.Budget.ReserveBytes(Bytes)) return false;
+        const auto Pixels = std::uint64_t(Ctx.TargetExtent.Width)*Ctx.TargetExtent.Height;
+        if (ViewIndex && Ctx.Budget.WorkItems != UINT64_MAX)
+        {
+            const auto Floor = CandidateFloor(L.Mega);
+            if (Floor > CaptureFloor) return false;
+            CaptureFloor -= Floor;
+        }
+        if (L.Mega.MinCandidates)
+        {
+            const auto PerPixel = Ctx.Budget.Remaining() / Pixels;
+            const auto Available = PerPixel - std::min(PerPixel, CaptureFloor);
+            U.Samples[1] = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(
+                Available, L.Mega.MinCandidates, L.Mega.Candidates));
+        }
+        Ctx.Budget.Charge(Pixels*U.Samples[1]);
     }
     U.Sky = Indirect.Sky;
     U.Scale = Indirect.Scale;
@@ -350,7 +477,7 @@ bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View,
             FReset::FParameters{Result.Counters, Count}, {1,1})) return false;
         if (L.Path == ELightPath::Clustered)
         {
-            if (GridWords*4 > Caps.MaxStorageBufferRange) return false;
+            if (GridWords*4 > Caps.MaxStorageBufferRange || !Ctx.Budget.ReserveBytes(GridWords*4)) return false;
             Result.LightGrid = Storage(Graph, GridWords, "GPUDriven.LightGrid");
             if (!Dispatch(Ctx, "GPUDriven.ClearLightGrid", Programs->Clear,
                     FClearGrid::FParameters{Result.LightGrid}, {GridWords,1})

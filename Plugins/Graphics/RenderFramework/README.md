@@ -69,3 +69,7 @@ if (!Renderer.Initialize(WorkerPool(), std::move(Desc))) return false;
 `FRenderFrameParams::TargetExtent` 控制离屏或窗口的逻辑显示尺寸。`RenderExtent` 指定当前图的内部场景尺寸，留空跟随显示。`FRenderFrameContext::TargetExtent` 提供内部尺寸，`GetDisplayExtent()` 提供逻辑显示尺寸。单独改变内部尺寸不会触发 `OnResize` 或排空设备。窗口实际变化继续走 `NotifyResize`，包括表面旋转和失败重试。后处理、UI 和输出均在显示尺寸执行。
 
 管线可装配[时域重建](../Features/TemporalRenderFeature/README.md)，在常规后处理前将场景光重建到显示网格。相机视图通过 `FTemporalViews` 共享投影，`FRenderViewResources::Velocity` 传递可选物体运动。相机所有者确认提交结果，RDG 统一同步外部历史。框架不选择分辨率策略，也不隐式缩放图像。
+
+## 按图分配预算
+
+项目通过 `FRenderFrameParams::Budget` 分配份额。`OnRecord` 访问本次的 `Ctx.Budget`，任何工作线程都不得保留这个对象。未指定份额时不限制该 Feature 的工作量，但它仍受声明的全图字节池限制。统计和计费范围见[渲染失效与预算](../../../Docs/RenderInvalidationBudget.md)。

@@ -5,8 +5,10 @@
 #include <GIRenderFeature/IndirectParameters.h>
 #include <ShaderCompiler/IShaderCompiler.h>
 #include <Material/SurfaceLighting.h>
+#include <RenderScene/RenderSceneTypes.h>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -54,16 +56,20 @@ struct FResources
 class FLightingPasses final
 {
 public:
-    // Declaration-local, kept by the caller only while visiting views.
+    // Only stable row numbers are retained. Every read resolves against
+    // the current packet, including edits that share a page with a light.
     struct FSceneLights
     {
-        const Gameplay::FRenderScenePacket* Snapshot = nullptr;
-        std::vector<const Gameplay::FRenderProxy*> Items;
+        Gameplay::FRenderSceneSnapshot Snapshot;
+        std::vector<std::size_t> Rows;
+        std::size_t Visited = 0;
+        [[nodiscard]] bool Update(const Gameplay::FRenderSceneSnapshot& Scene);
+        [[nodiscard]] bool CaptureCandidateFloor(std::span<const FView> Views, std::uint64_t& Floor);
     };
     using FMatch = std::function<bool(const FLocalLight&)>;
     [[nodiscard]] bool Initialize(const FRenderContext&, std::string& Error, bool Clustered, bool Mega, MaterialLighting::FModels);
     [[nodiscard]] bool Prepare(const FRenderFrameContext&, const FView&, std::size_t ViewIndex, const FRenderViewResources&,
-        const FIndirect&, FLightingOutput&, const FMatch&, FSceneLights&, FResources&) const;
+        const FIndirect&, FLightingOutput&, const FMatch&, FSceneLights&, std::uint64_t& CaptureFloor, FResources&) const;
 private:
     struct FPrograms;
     std::shared_ptr<const FPrograms> Programs;

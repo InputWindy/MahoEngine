@@ -43,10 +43,13 @@ struct FMegaLights
     // imposes no project cap. A lower cap rejects the request without changing
     // sample counts, shading resolution or rendering path.
     std::uint64_t MaxReservoirBytes = 0;
+    // Zero keeps the configured candidate count mandatory. A project
+    // may explicitly authorize a lower floor for a finite graph budget.
+    std::uint32_t MinCandidates = 0;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept
     {
-        return Candidates && Candidates <= 64 && SpatialSamples && SpatialSamples <= 16 && Radius && Radius <= 4096;
+        return Candidates && Candidates <= 64 && MinCandidates <= Candidates && SpatialSamples && SpatialSamples <= 16 && Radius && Radius <= 4096;
     }
 
     // The first reservoir is already final if no neighbours are requested.

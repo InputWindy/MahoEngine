@@ -906,6 +906,9 @@ struct FRun
     FView View{};
     std::vector<std::byte> Pixels;
     FGeometryBackend* Other = nullptr;
+    FRenderBudgetPlan Budget{};
+    const IRenderFeature* ShadowStage = nullptr;
+    const IRenderFeature* LightStage = nullptr;
     struct FScopedObserver
     {
         FRun& Run;
@@ -925,7 +928,7 @@ struct FRun
         View.ViewProjection[12] = Offset;
         const auto Number = Tasks.Frame() + 1;
         EXPECT(Tasks.Advance(Number).Frame == Number);
-        auto Result = Renderer.RenderFrame(Tasks, {.UserFrameData = &View});
+        auto Result = Renderer.RenderFrame(Tasks, {.UserFrameData = &View,.Budget=Budget});
         if (!Result)
         {
             const auto Error = Renderer.GetLastError();
@@ -1642,10 +1645,12 @@ class FGPUDrivenTests final : public FEngineBase
         WaitForPrograms(*Feature, Material);
         EXPECT(Material.GetStats().InstanceCount == Initial.InstanceCount + Materials.size());
         FRun Run{Assets, TaskSystem(), ShadowInput, {}, {}};
+        Run.ShadowStage = &VSM;
+        Run.LightStage = &Lights;
         Run.Fixed();
         Run.Rigid();
         std::printf("GPUDriven TestOcclusion\n");
-        TestOcclusion(Run);
+        TestOcclusion(Run, HZBPass);
         std::printf("GPUDriven TestVirtualGeometry\n");
         TestVirtualGeometry(Run);
         std::printf("GPUDriven TestStreaming\n");

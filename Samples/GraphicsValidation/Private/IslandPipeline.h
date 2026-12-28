@@ -56,7 +56,7 @@ class FSource final : public TRenderFeatureBase<FSourceTraits>
     std::unique_ptr<VirtualShadow::ILiveShadowMap> Provider;
     std::array<FRHITextureHandle,2> History{};
     unsigned Current = 0;
-    bool HasPrevious = false;
+    GD::FOcclusion LastAccepted{};
     GD::FOcclusion Occlusion{};
     Temporal::FHistory Reprojection;
     GD::FVisibility Visibility{};
@@ -97,7 +97,7 @@ public:
         Casters.reset();
         Provider.reset();
         for (auto& T : History) if (T.IsValid()) Context.RHI->DestroyTexture(std::exchange(T,{}));
-        HasPrevious = false;
+        LastAccepted = {};
     }
 
     void OnResize(const FRenderContext& Context, FRHIExtent2D Extent) override
@@ -112,7 +112,7 @@ public:
             Require(T.IsValid(),"resize occlusion history");
         }
         Current=0;
-        HasPrevious=false;
+        LastAccepted = {};
         if (Options.Temporal) Require(Reprojection.Initialize(*Context.RHI,Extent),"resize temporal history");
     }
 
@@ -124,7 +124,7 @@ public:
         Casters.reset();
         Provider.reset();
         History = {};
-        HasPrevious = false;
+        LastAccepted = {};
     }
 
     void OnRecord(const FRenderFrameContext& Ctx) override
@@ -174,7 +174,7 @@ public:
         Visibility.NearDistance = Camera.Near;
         View.Lighting = &Light;
         View.Visibility = &Visibility;
-        Occlusion = {!Shot.Cut && HasPrevious ? History[Current^1] : FRHITextureHandle{},History[Current]};
+        Occlusion = LastAccepted.Prepare(History[Current],Ctx.TargetExtent,0,Shot.Cut);
         View.Occlusion = &Occlusion;
         Shadow::FShadowView ShadowView{View.ViewProjection,Camera.Eye,{-View.Sun[0],-View.Sun[1],-View.Sun[2]}};
         ShadowView.MaterialTime = View.MaterialTime;
@@ -210,7 +210,7 @@ public:
         if (Options.Temporal)
             Require(Reprojection.Observe(Execution) && Reprojection.Poll()==ERDGSubmitStatus::Accepted
                 && Reprojection.GetCommittedGraphId()==Execution.GraphId,"history admission");
-        HasPrevious = true;
+        LastAccepted = Occlusion;
         Current ^= 1;
     }
 };

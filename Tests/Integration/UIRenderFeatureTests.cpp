@@ -526,6 +526,39 @@ private:
             CHECK(OverlayDraw->GetLastFrameStats().AtlasUploads == 1);
             CHECK(Capture.Pixel(24, 24, IsBlue ? 0 : 255, 0, IsBlue ? 255 : 0));
         }
+        {
+            // Two visible commands share the same page. The third command
+            // references another page but lies entirely outside the target.
+            auto Mixed = std::make_shared<FUIDrawPacket>(*Red);
+            Mixed->Atlases.push_back(Blue->Atlases.front());
+            Mixed->Commands.push_back({0, 3, 0, 0, 1, 1});
+            Mixed->Commands.push_back({0, 3, 2, 2, 3, 3, {}, 1});
+            Frozen = std::move(Mixed);
+            FRenderAllocation Grant{.Feature = OverlayDraw, .WorkItems = 0, .Bytes = 84};
+            FRenderBudgetPlan Plan;
+            Plan.Allocations = {&Grant, 1};
+            const auto Submit = [&] { return Renderer.RenderFrame(Tasks, {.UserFrameData = &Frozen, .Budget = Plan}); };
+            CHECK(Submit() && Capture.Read(Renderer, Background->Slot) && Capture.Pixel(24, 24, 255, 0, 0));
+            CHECK(Grant.Usage.Bytes == 84 && Grant.Usage.OverTarget && Grant.Usage.Charged == 72);
+            CHECK(OverlayDraw->GetLastFrameStats().DrawCalls == 2 && !OverlayDraw->GetLastFrameStats().AtlasUploads);
+            auto Clipped = std::make_shared<FUIDrawPacket>(*Blue);
+            Clipped->Commands[0].Left = 2;
+            Frozen = std::move(Clipped);
+            Grant.Bytes = 0;
+            CHECK(Submit() && Capture.Read(Renderer, Background->Slot) && Capture.Pixel(24, 24, 0, 0, 0));
+            CHECK(!Grant.Usage.Rejected && !Grant.Usage.Bytes && !Grant.Usage.Charged);
+            // A rejected update must leave a valid red atlas in both slots.
+            Frozen = Blue;
+            Grant.Bytes = 83;
+            CHECK(!Submit() && Grant.Usage.Rejected && !Grant.Usage.Charged);
+            Frozen = Red;
+            Grant.Bytes = 84;
+            for (int I = 0; I < 2; ++I)
+            {
+                CHECK(Submit() && Capture.Read(Renderer, Background->Slot) && Capture.Pixel(24, 24, 255, 0, 0));
+                CHECK(!OverlayDraw->GetLastFrameStats().AtlasUploads && Grant.Usage.Charged == 72);
+            }
+        }
         const auto BeforeBadInput = Device.GetCounters().BlockingUploads;
         const auto Reject = [&](auto Mutate)
         {
@@ -540,6 +573,12 @@ private:
         CHECK(Reject([](FUIDrawPacket& P) { P.Commands.front().Right = std::numeric_limits<float>::infinity(); }));
         CHECK(Reject([](FUIDrawPacket& P) { P.Commands.front().AtlasIndex = UINT32_MAX; }));
         CHECK(Reject([](FUIDrawPacket& P) { P.Atlases.front().reset(); }));
+        CHECK(Reject([&](FUIDrawPacket& P)
+        {
+            P.Atlases.front() = std::shared_ptr<const FUIDrawAtlas>(std::shared_ptr<void>{}, Red->Atlases.front().get());
+        }));
+        Frozen = FUIDrawSnapshot(std::shared_ptr<void>{}, Red.get());
+        CHECK(!Render() && !OverlayDraw->GetLastFrameStats().DrawCalls);
         CHECK(Reject([](FUIDrawPacket& P) { P.Width = 0; }));
         CHECK(Reject([](FUIDrawPacket& P)
         {

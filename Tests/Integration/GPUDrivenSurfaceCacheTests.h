@@ -9,9 +9,10 @@ struct FCardProducer final : IRenderFeature
     SC::FSky Sky;
     SC::FRequest Request;
     SC::FOutput Output;
-    SC::TLayers<FRHITextureHandle> Textures{};
-    SC::TLayers<FRHITextureDesc> Descs{};
+    SC::FAtlas Atlas;
+    bool AbortAfterRecord=false;
     const FHeightTexture* Shadow=nullptr;
+    FRDGTextureHandle PreviousDepth{};
     bool Transient=false;
     bool InvalidInputRejected=false;
     std::string_view GetName() const noexcept override { return "Test.SurfaceCache"; }
@@ -24,13 +25,13 @@ struct FCardProducer final : IRenderFeature
             std::fprintf(stderr,"SurfaceCache shader compilation failed: %s\n",Error.c_str());
             return false;
         }
-        Descs=SC::Describe(Capture.Edge,Sky.Edge);
+        Atlas.Descs=SC::Describe(Capture.Edge,Sky.Edge);
         try
         {
-            for (unsigned I=0;I<Descs.size();++I)
+            for (unsigned I=0;I<Atlas.Descs.size();++I)
             {
-                Textures[I]=Ctx.RHI->CreateTexture(Descs[I]);
-                if (!Textures[I].IsValid()) { OnDetach(Ctx); return false; }
+                Atlas.Textures[I]=Ctx.RHI->CreateTexture(Atlas.Descs[I]);
+                if (!Atlas.Textures[I].IsValid()) { OnDetach(Ctx); return false; }
             }
         }
         catch (...) { OnDetach(Ctx); throw; }
@@ -38,45 +39,52 @@ struct FCardProducer final : IRenderFeature
     }
     void OnDetach(const FRenderContext& Ctx) noexcept override
     {
-        for (const auto T : Textures) if (T.IsValid()) Ctx.RHI->DestroyTexture(T);
-        Textures={};
+        Cache->Reset();
+        for (const auto T : Atlas.Textures) if (T.IsValid()) Ctx.RHI->DestroyTexture(T);
+        Atlas.Textures={};
     }
-    void OnDeviceFault() noexcept override { Textures={}; }
+    void OnDeviceFault() noexcept override { Cache->Reset(); Atlas.Textures={}; }
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
-        if (!Request.Capture) { Output={}; return; }
-        SC::FImages Imported;
+        if (!Request.Capture) { Cache->Reset(); Output={}; return; }
         auto Current=Request;
         if (Shadow)
         {
-            Current.SunDepth=Ctx.Builder.ImportExternalTexture("Test.SunDepth",Shadow->Texture,Shadow->Desc);
+            if (!Current.SunDepth.IsValid())
+                Current.SunDepth=Ctx.Builder.ImportExternalTexture("Test.SunDepth",Shadow->Texture,Shadow->Desc);
+            PreviousDepth=Current.SunDepth;
             Current.WorldToShadowUv=FVertexObjectData::Identity;
             Current.WorldToShadowUv[0]=Current.WorldToShadowUv[5]=.5f;
             Current.WorldToShadowUv[12]=Current.WorldToShadowUv[13]=.5f;
         }
-        if (!Transient)
-        {
-            for (unsigned I=0;I<Imported.size();++I)
-                Imported[I]=Ctx.Builder.ImportExternalTexture(Descs[I].DebugName,Textures[I],Descs[I],
-                    ERHITextureState::Undefined);
-            Current.Resident=&Imported;
-        }
+        if (!Transient) Current.Resident=&Atlas;
         if (!InvalidInputRejected)
         {
             auto Bad=Current;
             Bad.Blend=-1;
             SC::FOutput Discard;
             InvalidInputRejected=!Cache->Record(Ctx,Bad,Discard) && !Ctx.Builder.HasBuildError();
+            Bad=Current;
+            Bad.Capture=std::shared_ptr<const SC::FCapture>(std::shared_ptr<void>{},Current.Capture.get());
+            InvalidInputRejected&=!Cache->Record(Ctx,Bad,Discard) && !Ctx.Builder.HasBuildError();
+            Bad=Current;
+            Bad.Sky=std::shared_ptr<const SC::FSky>(std::shared_ptr<void>{},Current.Sky.get());
+            InvalidInputRejected&=!Cache->Record(Ctx,Bad,Discard) && !Ctx.Builder.HasBuildError();
+            constexpr std::array Overflow{SC::FFeedback{0,UINT32_MAX},SC::FFeedback{0,1}};
+            Bad=Current;
+            Bad.Feedback=Overflow;
+            Bad.FeedbackSource=Current.Capture;
+            InvalidInputRejected&=!Cache->Record(Ctx,Bad,Discard) && !Ctx.Builder.HasBuildError();
         }
         if (!Cache->Record(Ctx,Current,Output)) return Ctx.RequestAbort();
-        if (Transient || Current.Update==SC::EUpdate::ReadOnly)
+        if (AbortAfterRecord) return Ctx.RequestAbort();
+        if (Transient)
         {
             // Independent transient views cannot write each other's pixels.
-            // Explicit read-only reuse of a resident set keeps the same IDs.
             SC::FOutput Other;
             if (!Cache->Record(Ctx,Current,Other)) return Ctx.RequestAbort();
             for (std::size_t I=0;I<Other.Images.size();++I)
-                if ((Other.Images[I]==Output.Images[I])==Transient) return Ctx.RequestAbort();
+                if (Other.Images[I]==Output.Images[I]) return Ctx.RequestAbort();
         }
     }
 };
@@ -246,8 +254,8 @@ void CheckSurfaceCache(FRun& Run)
     EXPECT(P.Sky.Cube.size()==(256+64+16+4+1)*24 && std::abs(P.Sky.SH[0][1]-.886227f)<.0001f);
     for (unsigned I=1;I<9;++I) EXPECT(std::abs(P.Sky.SH[I][1])<.0001f);
 
-    P.Request.Capture=&P.Capture;
-    P.Request.Sky=&P.Sky;
+    P.Request.Capture=std::make_shared<const SC::FCapture>(P.Capture);
+    P.Request.Sky=std::make_shared<const SC::FSky>(P.Sky);
     P.Request.SkyScale=0;
     auto& Renderer=Run.Assets.Renderer;
     EXPECT(Renderer.AttachExternalFeature(&P));
@@ -276,6 +284,7 @@ void CheckSurfaceCache(FRun& Run)
     {
         const auto G=Run.Enqueue(Static,1,0);
         EXPECT(Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
+        if (P.Request.Capture && !P.Transient) EXPECT(P.Cache->Observe(G));
         Run.Read(G.Slot);
         constexpr unsigned X=static_cast<unsigned>(.59f*Side);
         return std::to_integer<int>(Run.Pixels[(Side/2*Side+X)*4+1]);
@@ -284,12 +293,34 @@ void CheckSurfaceCache(FRun& Run)
     EXPECT(P.InvalidInputRejected && Cold>=63 && Cold<=65 && P.Output.RelitTiles==64
            && P.Output.TextureUploadBytes==P.Capture.Texels.size()+P.Sky.Cube.size()*2);
     const auto Bytes=P.Output.TextureUploadBytes;
-    P.Request.Update=SC::EUpdate::Relight;
     P.Request.SunRadiance={.5f,.5f,.5f};
     const int Sun=Measure();
     EXPECT(Sun>=126 && Sun<=130 && !P.Output.TextureUploadBytes && !P.Output.HistoryCopyBytes);
     P.Shadow=&Run.Assets.HeightImage; // the right half blocks sun at z=.5
     EXPECT(Measure()==Cold);
+    EXPECT(Measure()==Cold && P.Output.RelitCards==1); // Unversioned depth may have changed.
+    P.Request.SunDepthRevision=11;
+    EXPECT(Measure()==Cold && P.Output.RelitCards==1);
+    EXPECT(Measure()==Cold && !P.Output.RelitCards);
+    // A stale graph handle must fail both the no-change and all-deferred
+    // paths. Restoring the input must still relight the changed projection.
+    P.Request.SunDepth=P.PreviousDepth;
+    for (unsigned I=0; I<2; ++I)
+    {
+        if (I)
+        {
+            ++P.Request.SunDepthRevision;
+            P.Request.CardBudget=0;
+            P.Request.MaxDeferredUpdates=1;
+        }
+        const auto F=Run.Tasks.Frame()+1;
+        EXPECT(Run.Tasks.Advance(F).Frame==F);
+        EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}));
+    }
+    P.Request.SunDepth={};
+    P.Request.CardBudget=UINT32_MAX;
+    P.Request.MaxDeferredUpdates=0;
+    EXPECT(Measure()==Cold && P.Output.RelitCards==1);
     P.Shadow=nullptr;
     SC::FLight Local;
     Local.Position=Light.Camera;
@@ -299,7 +330,6 @@ void CheckSurfaceCache(FRun& Run)
     EXPECT(Measure()>Sun);
     P.Request.Lights={};
     EXPECT(Measure()==Sun);
-    P.Request.Update=SC::EUpdate::ReadOnly;
     EXPECT(Measure()==Sun && !P.Output.RelitTiles && !P.Output.TextureUploadBytes);
     Cards.Scale=0;
     Light.SkyScale=1;
@@ -309,7 +339,6 @@ void CheckSurfaceCache(FRun& Run)
     Cards.SpecularScale=8;
     const int Reflected=Measure();
     EXPECT(Reflected>=Sky+18 && Reflected<=Sky+23);
-    P.Request.Update=SC::EUpdate::Relight;
     P.Request.SunRadiance={};
     P.Request.SkyScale=1;
     Cards.Scale=1;
@@ -319,10 +348,13 @@ void CheckSurfaceCache(FRun& Run)
     P.Request.SkyScale=0;
     P.Request.Bounce=.5f;
     P.Request.BounceDistance=.00001f;
+    // Changing illumination discards the old history before any bounce.
+    EXPECT(Measure()==Cold && P.Output.HistoryReset && !P.Output.HistoryCopyBytes);
     EXPECT(Measure()>Cold && P.Output.HistoryCopyBytes==128*128*8);
     P.Request.BounceDistance=.1f;
     EXPECT(Measure()==Cold);
     P.Request.Bounce=0;
+    EXPECT(Measure()==Cold && P.Output.HistoryReset);
     // Warm, asynchronous graphs use the same persistent images. Do not wait
     // between submissions. Counts reflect declaration, not retirement.
     constexpr unsigned Samples=12;
@@ -331,35 +363,138 @@ void CheckSurfaceCache(FRun& Run)
     for (auto& G : Runs)
     {
         G=Run.Enqueue(Static,1,0);
-        EXPECT(!P.Output.TextureUploadBytes && !P.Output.HistoryCopyBytes && P.Output.RelitTiles==64);
+        EXPECT(P.Cache->Observe(G));
+        EXPECT(!P.Output.TextureUploadBytes && !P.Output.HistoryCopyBytes && !P.Output.RelitTiles
+            && P.Output.Update==SC::EUpdate::ReadOnly);
     }
     EXPECT(Renderer.WaitForSubmissions());
     for (const auto& G : Runs) EXPECT(G.GetStatus()==ERDGSubmitStatus::Accepted);
     const auto Elapsed=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-Start).count();
-    P.Request.Update=SC::EUpdate::ReadOnly;
     EXPECT(Measure()==Cold);
-    P.Request.Capture=&Test;
-    P.Request.Update=SC::EUpdate::Upload;
+    P.Request.Capture=std::make_shared<const SC::FCapture>(Test);
     EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.RelitCards==64);
     EXPECT(P.Output.Binding.IndexedObjects);
     // Same size and object IDs, different bound. The immutable capture must
     // reject the altered data before uploading a stale lookup packet.
+    const auto GoodCapture=P.Request.Capture;
     Test.Objects[2].WorldBoundsCenter[0] += 1.f;
+    P.Request.Capture=std::make_shared<const SC::FCapture>(Test);
     const auto Number = Run.Tasks.Frame()+1;
     EXPECT(Run.Tasks.Advance(Number).Frame==Number);
     EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}));
     Test.Objects[2].WorldBoundsCenter[0] -= 1.f;
-    P.Request.Update=SC::EUpdate::Relight;
+    P.Request.Capture=GoodCapture;
     P.Request.CardBudget=1;
     P.Request.SunRadiance={.5f,.5f,.5f};
     constexpr std::array Hot{SC::FFeedback{57,16},SC::FFeedback{57,4},SC::FFeedback{3,19}};
     P.Request.Feedback=Hot;
+    P.Request.FeedbackSource=P.Request.Capture;
+    P.Request.MaxDeferredUpdates=2;
     EXPECT(Measure()>=Cold && P.Output.RelitCards==1 && P.Output.RelitTiles==4
+        && P.Output.FirstUpdated==57 && P.Output.InvalidatedCards==64
+        && P.Output.Binding.DeferredCards==63 && P.Output.Binding.OldestDeferred==1
         && !P.Output.TextureUploadBytes && !P.Output.HistoryCopyBytes);
+    EXPECT(Measure()>=Cold && P.Output.FirstUpdated==3 && P.Output.RelitCards==1
+        && P.Output.Binding.DeferredCards==62 && P.Output.Binding.OldestDeferred==2);
+    // Even persistent hot feedback cannot delay those 62 cards further.
+    EXPECT(std::abs(Measure()-Sun)<=1 && P.Output.RelitCards==62 && P.Output.OverBudgetCards==61
+        && !P.Output.Binding.DeferredCards && !P.Output.Binding.OldestDeferred);
+    EXPECT(std::abs(Measure()-Sun)<=1 && P.Output.Update==SC::EUpdate::ReadOnly);
     P.Request.SunRadiance={};
     P.Request.CardBudget=0;
     P.Request.Feedback={};
-    P.Request.Update=SC::EUpdate::Upload;
+    P.Request.FeedbackSource.reset();
+    EXPECT(std::abs(Measure()-Sun)<=1 && P.Output.Update==SC::EUpdate::Deferred
+        && P.Output.Binding.DeferredCards==64 && !P.Output.RelitCards);
+    P.Request.MaxDeferredUpdates=0;
+    P.Request.Blend=0;
+    EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.HistoryReset && P.Output.OverBudgetCards==64);
+    P.Request.Blend=1;
+    P.Request.CardBudget=UINT32_MAX;
+    {
+        // A soft zero allowance still initializes every card. Hard byte
+        // rejection and abort must not turn a failed update into a hit.
+        FRenderAllocation Allocation;
+        Allocation.Feature=&P;
+        Allocation.WorkItems=0;
+        FRenderFrameParams Params;
+        Params.UserFrameData=&Run.View;
+        Params.Budget.Allocations={&Allocation,1};
+        const auto Submit=[&]
+        {
+            const auto Frame=Run.Tasks.Frame()+1;
+            EXPECT(Run.Tasks.Advance(Frame).Frame==Frame);
+            return Renderer.RenderFrame(Run.Tasks,Params);
+        };
+        P.Request.SunRadiance={.5f,.5f,.5f};
+        Allocation.Bytes=1;
+        EXPECT(!Submit() && Allocation.Usage.Rejected);
+        Allocation.Bytes=UINT64_MAX;
+        P.AbortAfterRecord=true;
+        EXPECT(!Submit() && !P.Cache->Observe({}));
+        P.AbortAfterRecord=false;
+        const auto G=Submit();
+        EXPECT(G && Renderer.WaitForSubmissions() && P.Cache->Observe(G));
+        auto* Geometry=Run.Other ? Run.Other : Run.Assets.Attached;
+        EXPECT(Geometry);
+        Geometry->Observe(G);
+        EXPECT(Allocation.Usage.OverTarget && Allocation.Usage.Charged==64
+            && Allocation.Usage.Bytes>P.Output.TextureUploadBytes
+            && P.Output.OverBudgetCards==64 && P.Output.Update==SC::EUpdate::Upload);
+        EXPECT(std::abs(Measure()-Sun)<=1 && P.Output.Update==SC::EUpdate::ReadOnly);
+        P.Request.SunRadiance={};
+    }
+    {
+        // Exercise the indexed path. Only previous and current receivers of
+        // a moving light need updating. Removing it must clear the old one.
+        std::array<std::array<FVec3,4>,9> Points;
+        std::array<SC::FMesh,9> Spread;
+        for (unsigned I=0;I<Spread.size();++I)
+        {
+            Points[I]=Quad;
+            for (auto& V : Points[I]) V.X+=float(I)*8.f;
+            Spread[I]=Full[I];
+            Spread[I].Positions=Points[I];
+        }
+        SC::FCapture Separated;
+        EXPECT(P.Cache->Build(Spread,128,Separated,Error) && Separated.Lookup.Nodes());
+        P.Request.Capture=std::make_shared<const SC::FCapture>(std::move(Separated));
+        EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.RelitCards==9);
+        P.Request.Lights={&Local,1};
+        EXPECT(Measure()>Cold+1 && P.Output.RelitCards==1);
+        Local.Position[0]+=8.f;
+        EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.RelitCards==2);
+        P.Request.Lights={};
+        EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.RelitCards==1);
+        // A delayed hot ID from the old bake cannot index the new atlas.
+        P.Request.Feedback=Hot;
+        P.Request.FeedbackSource=GoodCapture;
+        EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.Update==SC::EUpdate::ReadOnly);
+        P.Request.Feedback={};
+        P.Request.FeedbackSource.reset();
+        P.Request.Sky=std::make_shared<const SC::FSky>(P.Sky);
+        EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.Update==SC::EUpdate::Upload);
+        // Optional bounce must neither allocate a history copy on a zero
+        // allowance nor starve a card under persistent feedback pressure.
+        P.Request.Bounce=.25f;
+        P.Request.CardBudget=0;
+        EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.HistoryReset && P.Output.OverBudgetCards==9);
+        EXPECT(std::abs(Measure()-Cold)<=1 && !P.Output.RelitCards && !P.Output.HistoryCopyBytes);
+        constexpr std::array AlwaysHot{SC::FFeedback{3,1024}};
+        P.Request.Feedback=AlwaysHot;
+        P.Request.FeedbackSource=P.Request.Capture;
+        P.Request.CardBudget=1;
+        for (unsigned I=0;I<Spread.size();++I)
+        {
+            Measure();
+            EXPECT(P.Output.FirstUpdated==I && P.Output.RelitCards==1 && !P.Output.InvalidatedCards
+                && P.Output.HistoryCopyBytes==128*128*8);
+        }
+        P.Request.Bounce=0;
+        P.Request.CardBudget=UINT32_MAX;
+        P.Request.Feedback={};
+        P.Request.FeedbackSource.reset();
+    }
     {
         const auto Original=Run.View.Scene;
         auto Changed=std::make_shared<FScene>(*Original);
@@ -387,13 +522,13 @@ void CheckSurfaceCache(FRun& Run)
         SC::FCapture Current;
         const auto Bake=[&]{return BuildSurfaceCapture(GI,Sources,*P.Cache,128,Current,Error);};
         EXPECT(Bake() && Current.Objects.size()==1 && Current.Objects[0].Meta[0]==M.Id);
-        P.Request.Capture=&Current;
+        P.Request.Capture=std::make_shared<const SC::FCapture>(Current);
         // The main view draws only the unselected object. It still receives
         // indirect light, without a contribution from its own bright card.
         EXPECT(Measure()==Cold && P.Output.RelitCards==1 && P.Output.TextureUploadBytes==Bytes);
         GI.VisibilityMask=Static;
         EXPECT(Bake() && Current.Objects.empty() && Current.Cards.empty());
-        P.Request.Update=SC::EUpdate::ReadOnly;
+        P.Request.Capture=std::make_shared<const SC::FCapture>(Current);
         const auto Frame=Run.Tasks.Frame()+1;
         EXPECT(Run.Tasks.Advance(Frame).Frame==Frame);
         EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}));
@@ -405,13 +540,12 @@ void CheckSurfaceCache(FRun& Run)
         EXPECT(Measure()==Sky && !P.Output.Binding.CardCount && !P.Output.TextureUploadBytes);
         GI.VisibilityMask=Static|Dynamic;
         EXPECT(Bake() && Current.Cards.size()==1);
-        P.Request.Update=SC::EUpdate::Upload;
-        P.Request.Capture=&Current;
+        P.Request.Capture=std::make_shared<const SC::FCapture>(Current);
         Light.SurfaceCache=&Cards;
         Light.SkySH={};
         Light.SkyScale=0;
         EXPECT(Measure()==Cold && P.Output.TextureUploadBytes==Bytes);
-        P.Request.Capture=&P.Capture;
+        P.Request.Capture=std::make_shared<const SC::FCapture>(P.Capture);
         Run.View.Scene=Original;
     }
     P.Transient=true;

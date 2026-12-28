@@ -267,9 +267,9 @@ class FTemporalApp final : public FEngineBase
 
     void Discard() noexcept { Source.A.Discard(); Source.B.Discard(); }
 
-    bool Run(FRHIExtent2D RenderSize = {}, bool Read = true)
+    bool Run(FRHIExtent2D RenderSize = {}, bool Read = true, FRenderBudgetPlan Budget = {})
     {
-        const auto Graph = Renderer.RenderFrame(TaskSystem(), {.RenderExtent = RenderSize});
+        const auto Graph = Renderer.RenderFrame(TaskSystem(), {.RenderExtent = RenderSize, .Budget = Budget});
         if (!Graph)
         {
             Discard();
@@ -493,6 +493,7 @@ class FTemporalApp final : public FEngineBase
         if (!Run() || !Check(.5f)) return 20;
         std::swap(Source.Main, Source.Capture);
         if (!Run() || !Check(.25f)) return 21;
+        if (!HistoryBudget()) return 44;
         Source.Capture = nullptr;
 
         // Corrupt or incomplete proposals never become a history. This
@@ -521,6 +522,7 @@ class FTemporalApp final : public FEngineBase
         if (!Reject()) return 27;
         Failure.Cancel = false;
         const auto Before = Source.A.GetCommittedGraphId();
+        C.SourceId = 31;
         Failure.FailRecording = true;
         {
             const auto Failed = Renderer.RenderFrame(TaskSystem());
@@ -530,7 +532,8 @@ class FTemporalApp final : public FEngineBase
                 || Source.A.GetCommittedGraphId() != Before) return 29;
         }
         Failure.FailRecording = false;
-        if (!Run() || !Check(.5f)) return 30;
+        C.SourceId = 0;
+        if (!Run() || !Source.Last.HasHistory || !Check(.5f)) return 30;
         if (!Reject({8,0}) || !Reject({0,4}) || !Reject({UINT32_MAX,4})) return 31;
 
         // Jitter is expressed in scene pixels and unwarped before history
@@ -559,12 +562,47 @@ class FTemporalApp final : public FEngineBase
         return Benchmark();
     }
 
-    bool Reject(FRHIExtent2D Size = {})
+    bool Reject(FRHIExtent2D Size = {}, FRenderBudgetPlan Budget = {})
     {
         const auto Before = Source.Main->GetCommittedGraphId();
-        if (Renderer.RenderFrame(TaskSystem(), {.RenderExtent = Size})) return false;
+        if (Renderer.RenderFrame(TaskSystem(), {.RenderExtent = Size, .Budget = Budget})) return false;
         Discard();
         return Before == Source.Main->GetCommittedGraphId();
+    }
+
+    bool HistoryBudget()
+    {
+        constexpr auto PagePair = Temporal::FHistory::RequiredBytes(Extent);
+        constexpr auto Pixels = std::uint64_t{Extent.Width} * Extent.Height;
+        static_assert(PagePair == 24 * Pixels);
+        static_assert(!Temporal::FHistory::RequiredBytes({0, 1}));
+        static_assert(!Temporal::FHistory::RequiredBytes({UINT32_MAX, UINT32_MAX}));
+        FRenderAllocation Limit{.Feature = &Resolve, .WorkItems = 0, .Bytes = 2 * PagePair - 1};
+        const FRenderBudgetPlan Plan{.Allocations = {&Limit, 1}};
+        const auto BeforeCapture = Source.Capture->GetCommittedGraphId();
+        auto& Id = Source.Camera.SourceId;
+        // The capture exceeds the hard limit after the main view has been
+        // declared. Neither its image nor the attempted new source can commit.
+        Id = 17;
+        Source.Center = .75f;
+        if (!Reject({}, Plan) || !Limit.Usage.Rejected || Source.Last.HasHistory
+            || Source.Capture->GetCommittedGraphId() != BeforeCapture) return false;
+        Limit.Bytes = 2 * PagePair;
+        Id = 0;
+        if (!Run({}, true, Plan) || !Source.Last.HasHistory || !Check(.5f) || Limit.Usage.Rejected
+            || !Limit.Usage.OverTarget || Limit.Usage.Charged != 2 * Pixels
+            || Limit.Usage.Bytes != 2 * PagePair) return false;
+
+        // Same matrix, depth, and dimensions. Reassigning a camera slot must
+        // still seed the new source and only that source can reuse the seed.
+        Id = 17;
+        Limit.WorkItems = 2 * Pixels;
+        if (!Run({}, true, Plan) || Source.Last.HasHistory || !Check(.75f)
+            || Limit.Usage.OverTarget) return false;
+        Source.Center = .25f;
+        if (!Run() || !Source.Last.HasHistory || !Check(.5f)) return false;
+        Id = 0;
+        return Run() && !Source.Last.HasHistory && Check(.25f);
     }
 
     // A subpixel edge toggles one pixel's coverage as the sample moves.

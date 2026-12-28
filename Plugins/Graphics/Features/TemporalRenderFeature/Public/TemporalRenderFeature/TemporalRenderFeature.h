@@ -26,6 +26,10 @@ struct FCamera
     float DepthTolerance = 0.001f;   // Absolute device depth difference [0,1].
     float MotionFalloff = 0.05f;     // Nonnegative, per display pixel.
     FRHIExtent2D RenderExtent{};    // Captures may override the main scene grid.
+    // Stable logical scene/view identity, including the coordinate space.
+    // Keep zero for a permanently dedicated history. Change on reassignment,
+    // not on ordinary asset edits, camera motion or capture list reordering.
+    std::uint64_t SourceId{};
 };
 
 class FResolveBackend;
@@ -42,6 +46,14 @@ public:
     FHistory& operator=(const FHistory&) = delete;
     ~FHistory() { Shutdown(); }
 
+    // Both display-grid color/depth pairs. Zero means invalid or overflow.
+    // Check before attachment. Resize retains the old pairs until success.
+    [[nodiscard]] static constexpr std::uint64_t RequiredBytes(FRHIExtent2D Size) noexcept
+    {
+        constexpr std::uint64_t BytesPerPixel = 2 * (8 + 4); // RGBA16F + R32F
+        const auto Pixels = std::uint64_t{Size.Width} * Size.Height;
+        return Pixels > UINT64_MAX / BytesPerPixel ? 0 : Pixels * BytesPerPixel;
+    }
     [[nodiscard]] bool Initialize(IRHIResources& Device, FRHIExtent2D DisplayExtent);
     [[nodiscard]] bool Resize(FRHIExtent2D DisplayExtent);
     void Shutdown() noexcept;
@@ -68,6 +80,7 @@ private:
         FShaderMatrix4 ClipToPrevious{};
         FShaderFloat4 Blend{};
         FRHIExtent2D Grid{};
+        std::uint64_t SourceId{};
         ERenderAlpha Alpha{};
         bool ReverseZ{}, Recorded{};
     };
@@ -76,6 +89,7 @@ private:
     FRHIExtent2D Extent{};
     std::uint32_t Front = 0;
     std::uint64_t CommittedGraph = 0;
+    std::uint64_t PreviousSourceId{};
     FShaderMatrix4 Previous{};
     ERenderAlpha PreviousAlpha{};
     bool PreviousReverseZ{};

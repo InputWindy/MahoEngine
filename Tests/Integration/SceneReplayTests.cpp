@@ -44,7 +44,8 @@ class FSceneReplayTests final : public Maho::FEngineBase
             else
             {
                 auto* Field = Flag == "--width" ? &Options.Width : Flag == "--height" ? &Options.Height
-                    : Flag == "--frames" ? &Options.Frames : Flag == "--shadow-pool" ? &Options.ShadowPool : nullptr;
+                    : Flag == "--frames" ? &Options.Frames : Flag == "--shadow-pool" ? &Options.ShadowPool
+                    : Flag == "--shadow-page-target" ? &Options.ShadowPageTarget : nullptr;
                 if (!Field) return false;
                 const auto* End = Value.data()+Value.size();
                 const auto R = std::from_chars(Value.data(), End, *Field);

@@ -52,6 +52,7 @@ bool BuildCards(const FRenderFrameContext& Ctx, const FSurfaceCache& Cache, FInd
             || Cache.Depth.Texture.IsValid() || Cache.Radiance.GraphTexture.IsValid()
             || Cache.Depth.GraphTexture.IsValid() || !Nonnegative(Cache.Scale)
             || !Positive(Cache.DepthTolerance) || !Nonnegative(Cache.SpecularScale)
+            || P->DeferredCards>P->CardCount || bool(P->DeferredCards)!=bool(P->OldestDeferred)
             || !P->CardCount || !P->ObjectCount || P->CardCount>(1u<<24) || P->ObjectCount>P->CardCount
             || Graph.GetBufferSize(P->Cards)!=P->CardCount*sizeof(FSurfaceCard)
             || (P->IndexedObjects && !FCardLookup::NodeCount(P->ObjectCount))

@@ -403,6 +403,13 @@ class FSpritePipelineTests final : public FEngineBase
         Rejected();
         Sprites[1].Intent = {};
 
+        std::array Grants{FRenderAllocation{.Feature=&Canvas,.WorkItems=2,.Bytes=1}};
+        REQUIRE(!Renderer.RenderFrame(Tasks, {.UserFrameData=&P,.Budget={.Allocations=Grants}}));
+        REQUIRE(Grants[0].Usage.Rejected);
+        Grants[0].Bytes = UINT64_MAX;
+        REQUIRE(Renderer.RenderFrame(Tasks, {.UserFrameData=&P,.Budget={.Allocations=Grants}}));
+        REQUIRE(Grants[0].Usage.Charged==3 && Grants[0].Usage.OverTarget && Grants[0].Usage.Bytes>3*44);
+        REQUIRE(Renderer.WaitForSubmissions());
         const FImage Image(Renderer, Tasks, P);
         REQUIRE(UI.GetLastFrameStats().DrawCalls == 1);
         Image.Check(1, 1, {0, 0, 255, 255});

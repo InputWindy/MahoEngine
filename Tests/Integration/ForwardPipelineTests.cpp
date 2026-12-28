@@ -266,6 +266,13 @@ void Run(const FWorkerPool& Pool, FTaskSystem& Tasks)
     };
 
     Tasks.Advance(Tasks.Frame()+1);
+    std::array Limits{FRenderAllocation{.Feature=&Visibility,.WorkItems=0,.Bytes=111}};
+    CHECK(!Renderer.RenderFrame(Tasks, {.UserFrameData=&In,.Budget={.Allocations=Limits}}));
+    CHECK(Limits[0].Usage.Rejected);
+    Limits[0].Bytes = UINT64_MAX;
+    CHECK(Renderer.RenderFrame(Tasks, {.UserFrameData=&In,.Budget={.Allocations=Limits}}));
+    CHECK(Limits[0].Usage.Charged==1 && Limits[0].Usage.OverTarget && Limits[0].Usage.Bytes>=112);
+    CHECK(Renderer.WaitForSubmissions());
     In.Objects[0].Program = 1;
     In.Objects[0].Custom0 = {0,0,0,0};
     In.Objects[0].Custom1 = {1,0,0,0};

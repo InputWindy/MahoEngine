@@ -21,6 +21,7 @@
 #include <RDG/IRDG.h>
 #include <RHI/IRHI.h>
 #include <RenderFramework/RenderBlackboard.h>
+#include <RenderFramework/RenderBudget.h>
 #include <RenderFramework/RenderTraits.h>
 #include <ShaderCompiler/IShaderCompiler.h>
 
@@ -65,6 +66,7 @@ struct FRenderFrameContext
 
     /// Logical presentation grid. An unspecified display matches the scene.
     FRHIExtent2D               DisplayExtent{};
+    FRenderFeatureBudget       Budget{};
 
     [[nodiscard]] FRHIExtent2D GetDisplayExtent() const noexcept
     {

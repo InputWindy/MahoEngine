@@ -25,7 +25,7 @@ struct FSnapshotShadows final : IRenderFeature
         std::unique_ptr<Sh::IVirtualCasters> Virtual;
     };
 
-    std::array<FVersion, 11> Versions;
+    std::array<FVersion, 18> Versions;
     float MaterialTime = 0;
     FVersion* Active = nullptr;
     std::unique_ptr<VirtualShadow::ILiveShadowMap> Map;
@@ -166,7 +166,8 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         EXPECT(!CreateVirtualCasters(Device.ResourceAccess(), Empty, Error, Bindings) && !Error.empty());
     }
     const auto Build = [&](unsigned Index, const std::vector<FSurface>& Rows,
-                           std::uint32_t Mask = Leaf | Glass | Distant)
+                           std::uint32_t Mask = Leaf | Glass | Distant,
+                           FVirtualCasterHistory* History = nullptr)
     {
         auto& V = Source.Versions[Index];
         const FShadowScene Input{Scene, Rows, Mask};
@@ -174,7 +175,7 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         V.Cascaded = CreateCascadeCasters(Device.ResourceAccess(), Input, Error);
         if (!V.Cascaded) std::fprintf(stderr, "Snapshot CSM: %s\n", Error.c_str());
         EXPECT(V.Cascaded && Error.empty());
-        V.Virtual = CreateVirtualCasters(Device.ResourceAccess(), Input, Error);
+        V.Virtual = CreateVirtualCasters(Device.ResourceAccess(), Input, Error, {}, 1024, History);
         if (!V.Virtual) std::fprintf(stderr, "Snapshot VSM: %s\n", Error.c_str());
         EXPECT(V.Virtual && Error.empty());
     };
@@ -210,6 +211,44 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         Reject(Invalid);
         Build(5, Rows, Leaf | Distant);
         Build(7, Rows, Patch);
+        {
+            // Program inputs can be sparse. Slot 3 is read. Slot 0 and
+            // material color do not contribute to this silhouette.
+            FVirtualCasterHistory History;
+            History.ImageRevision = 1;
+            auto Tracked = Rows;
+            const auto Publish = [&]()
+            {
+                std::string Error;
+                auto Packet = CreateVirtualCasters(Device.ResourceAccess(),
+                    {Scene, Tracked, Leaf}, Error, {}, 1, &History);
+                EXPECT(Packet && Error.empty() && Packet->CacheRevision());
+                return Packet;
+            };
+            const auto Key = Publish()->CacheRevision();
+            Tracked[0].Values[0][0] = .4f;
+            Tracked[0].Color.X = .125f;
+            EXPECT(Publish()->CacheRevision() == Key);
+            Tracked[0].Values[3][0] = -.25f;
+            const auto Edited = Publish()->CacheRevision();
+            EXPECT(Edited != Key);
+            ++History.ImageRevision; // same bindless slot, edited texels
+            const auto NewImage = Publish()->CacheRevision();
+            EXPECT(NewImage != Edited && Publish()->CacheRevision() == NewImage);
+            History.ImageRevision = 0;
+            const auto Unknown = Publish()->CacheRevision();
+            EXPECT(Unknown != NewImage && Publish()->CacheRevision() != Unknown);
+
+            // A programmable mask that does not read the clock still
+            // needs its shader table. Motion alone cannot evict it.
+            Tracked[0].Program.Silhouette = {{}, "alpha *= GetValue(3).y;", 0.f};
+            const auto Still = Publish();
+            FRDGBuilder Draft(*Renderer.GetRDG());
+            VirtualShadow::FPageGeometry Pages{};
+            EXPECT(Still->Import(Draft.View(), Pages));
+            EXPECT(Pages.Silhouettes && Pages.TimeInvariant && Pages.AnimatedBounds.empty());
+            Draft.Abort();
+        }
         // Hide from both camera types, keep casting and disable only WPO.
         // The distant instance keeps the same material and displacement.
         using P = Gameplay::ERenderParticipation;
@@ -260,6 +299,41 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         Rows[0].Values.clear();
         Rows[0].Color.W = Rows[0].AlphaCutoff;
         Build(3, Rows);
+    }
+    {
+        // Publish the whole sequence before drawing. No single mutable
+        // history cursor can stand in for what a particular view accepted.
+        FVirtualCasterHistory History;
+        auto Rows = Surfaces;
+        Rows[2].Blend = ESurfaceBlend::Masked;
+        auto Quad = std::ranges::find(Scene.Candidates, Patch, &FCandidate::VisibilityMask);
+        EXPECT(Quad != Scene.Candidates.end());
+        const auto Saved = Quad->Intent;
+        using P = Gameplay::ERenderParticipation;
+        Build(11, Rows, Patch, &History);
+        Rows[2].Roughness = .75f;
+        Quad->Intent.Set(P::ReceiveShadow, false);
+        Quad->Intent.Set(P::MainView, false);
+        Build(12, Rows, Patch, &History);
+        EXPECT(Source.Versions[11].Virtual->CacheRevision() == Source.Versions[12].Virtual->CacheRevision());
+        const auto Prior = History.Last;
+        std::string Error;
+        Rows[2].AlphaCutoff = 2.f;
+        EXPECT(!CreateVirtualCasters(Device.ResourceAccess(), {Scene,Rows,Patch}, Error, {}, 1024, &History));
+        EXPECT(!Error.empty() && History.Last == Prior);
+        Rows[2].AlphaCutoff = .5f;
+        Quad->Intent.Set(P::CastShadow, false);
+        Build(13, Rows, Patch, &History);
+        Quad->Intent = Saved;
+        Build(14, Rows, Patch, &History);
+        Rows[2].Color.W = .25f;
+        Build(15, Rows, Patch, &History);
+        Rows[2].Color.W = 1.f;
+        Build(16, Rows, Patch, &History);
+        auto& Position = Scene.Objects[Quad->Draw.ObjectIndex].World[12];
+        Quad->Center[0] = Position = -Position;
+        Build(17, Rows, Patch, &History);
+        Quad->Center[0] = Position = -Position;
     }
     EXPECT(Device.GetCounters().Readbacks == BeforeBuild.Readbacks
         && Device.GetCounters().BlockingUploads == BeforeBuild.BlockingUploads);
@@ -450,6 +524,34 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         for (const auto Y : {Side / 2 + 12u, Side / 2 - 12u})
             if (std::to_integer<unsigned>(Run.Pixels[(Y * Side + Side / 2 - 12u) * 4 + 1]) == 0) ++Dark;
         EXPECT(Dark == unsigned(Visible));
+    }
+
+    // Each transition is consumed once, only from its accepted source.
+    // Count both page hits and actual occluded pixels on the receiver.
+    struct FEdit { unsigned Version, Dirty, Left, Right; };
+    for (auto Step : std::array{
+        FEdit{11,4,1,0}, FEdit{12,0,1,0}, FEdit{13,1,0,0}, FEdit{13,0,0,0},
+        FEdit{14,1,1,0}, FEdit{15,1,0,0}, FEdit{16,1,1,0}, FEdit{17,2,0,1},
+        FEdit{17,0,0,1}, FEdit{11,4,1,0}, FEdit{15,4,0,0}})
+    {
+        Source.Active = &Source.Versions[Step.Version];
+        const auto G = Submit();
+        EXPECT(Renderer.WaitForSubmissions() && Source.Map->Observe(G));
+        Run.Read(G.Slot);
+        FSnapshot Feedback;
+        EXPECT(Device.ReadbackBuffer(Probe.Readback, std::as_writable_bytes(std::span(&Feedback, 1))));
+        const auto Dark = [&](unsigned X)
+        {
+            unsigned N = 0;
+            for (const auto Y : {Side/2 + 12u, Side/2 - 12u})
+                N += std::to_integer<unsigned>(Run.Pixels[(Y*Side + X)*4 + 1]) == 0;
+            return N;
+        };
+        const auto LeftDark = Dark(Side/2 - 12u), RightDark = Dark(Side/2 + 12u);
+        std::printf("GPUDriven caster version=%u dirty=%u/%u hits=%u left=%u right=%u\n",
+            Step.Version, Feedback.Counts[3], Step.Dirty, Feedback.Counts[2], LeftDark, RightDark);
+        EXPECT(Feedback.Published() == 4 && Feedback.Counts[3] == Step.Dirty
+            && Feedback.Counts[2] == 4u - Step.Dirty && LeftDark == Step.Left && RightDark == Step.Right);
     }
 
     // Include both GPU probes to keep all three views live. There are no

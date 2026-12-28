@@ -201,6 +201,11 @@ public:
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
         ++RecordCount;
+        const auto Main = Ctx, Capture = Ctx;
+        if (!Main.Budget.ReserveBytes(48) || !Capture.Budget.ReserveBytes(16)) return Ctx.RequestAbort();
+        Main.Budget.Charge(3);
+        Capture.Budget.Charge(5);
+        if (bThrowDuringDeclaration) throw std::runtime_error("fixture declaration failure");
         LastFrame = Ctx.FrameNumber;
         LastSlot = Ctx.Builder.GetSlot();
         if (bForceAbort)
@@ -256,6 +261,7 @@ public:
 
     bool          bMaterialWasAlive      = false;
     bool          bMaterialAliveOnDetach = false;
+    bool          bThrowDuringDeclaration = false;
     bool          bForceAbort            = false;
     bool          bFailRecording         = false;
     bool          bReleasedBeforeDetach  = false;
@@ -652,7 +658,45 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
 
         FRenderFrameParams RfParams{};
         RfParams.UserFrameData = &FramePacket;
+        FRenderAllocation Share{&ClearFeat,64,64,1000,100,{9,64,2000,400,2}};
+        CHECK(FRenderFeatureBudget::Resolve(Share,8).WorkItems==64);
+        CHECK(FRenderFeatureBudget::Resolve(Share,9).WorkItems==64 && !Share.Usage.UsedEstimate);
+        CHECK(FRenderFeatureBudget::Resolve(Share,12).WorkItems==64 && !Share.Usage.UsedEstimate);
+        auto Predicted = FRenderFeatureBudget::Resolve(Share,10);
+        CHECK(Predicted.WorkItems==16 && Share.Usage.UsedEstimate);
+        Predicted.Charge(15);
+        CHECK(Predicted.Remaining()==1 && !Share.Usage.OverTarget);
+        Predicted.Charge(UINT64_MAX);
+        CHECK(Share.Usage.Charged==UINT64_MAX && Predicted.Remaining()==0 && Share.Usage.OverTarget);
+        const auto SecondView = Predicted;
+        CHECK(Predicted.ReserveBytes(64) && !SecondView.ReserveBytes(1) && !Predicted.ReserveBytes(0));
+        CHECK(Share.Usage.Bytes==64 && Share.Usage.Rejected);
+
+        FPacketClearFeature Unknown(RenderLog);
+        std::array Grants{Share,Share};
+        RfParams.Budget.Allocations = Grants;
+        CHECK(!Renderer.RenderFrame(Tasks,RfParams)); // duplicate
+        RfParams.Budget.Allocations = std::span(Grants).first(1);
+        Grants[0].Feature = OptSkip;
+        CHECK(!Renderer.RenderFrame(Tasks,RfParams));
+        Grants[0].Feature = &Unknown;
+        CHECK(!Renderer.RenderFrame(Tasks,RfParams));
+        Grants[0] = Share;
+        RfParams.Budget.CpuUs = 99;
+        CHECK(!Renderer.RenderFrame(Tasks,RfParams));
+        RfParams.Budget.CpuUs = 100;
+        RfParams.Budget.GpuUs = 999;
+        CHECK(!Renderer.RenderFrame(Tasks,RfParams));
+        RfParams.Budget.GpuUs = 1000;
+        RfParams.Budget.Bytes = 63;
+        CHECK(!Renderer.RenderFrame(Tasks,RfParams));
+        CHECK(ClearFeat.RecordCount==0 && !Grants[0].Usage.GraphId);
+        RfParams.Budget.Bytes = 64;
+        Grants[0].WorkItems = 7;
         CHECK(Renderer.RenderFrame(Tasks, RfParams));
+        const auto& Bill = Grants[0].Usage;
+        CHECK(Bill.GraphId && Bill.Target==7 && Bill.Charged==8 && Bill.Bytes==64
+            && Bill.OverTarget && !Bill.Rejected && !Bill.UsedEstimate);
         FramePacket = { 1.f, 0.f, 1.f, UINT64_MAX };
         CHECK(Renderer.WaitForSubmissions());
         CHECK(ClearFeat.StalePackets == 0 && ClearFeat.LastPacket.expired());
@@ -681,6 +725,18 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
         CHECK(!Renderer.RenderFrame(Tasks));
         CHECK(!Renderer.GetLastError().empty());
         ClearFeat.bForceAbort = false;
+        ClearFeat.bThrowDuringDeclaration = true;
+        std::array Grant{FRenderAllocation{.Feature=&ClearFeat,.Bytes=64}};
+        bool Threw = false;
+        try { (void)Renderer.RenderFrame(Tasks, {.Budget={.Allocations=Grant}}); }
+        catch (const std::runtime_error& Error)
+        {
+            Threw = std::string_view(Error.what()) == "fixture declaration failure";
+        }
+        ClearFeat.bThrowDuringDeclaration = false;
+        CHECK(Threw && Grant[0].Usage.GraphId && Grant[0].Usage.Bytes==64 && Grant[0].Usage.Charged==8);
+        CHECK(!Renderer.RenderFrame(Tasks, {.Budget={.Allocations=Grant,.Bytes=63}}));
+        CHECK(!Grant[0].Usage.GraphId && !Grant[0].Usage.Bytes && !Grant[0].Usage.Charged);
     }
 
     // 5. Frame 3: Explicit NotifyResize + recovery frame succeeds cleanly!
@@ -765,6 +821,7 @@ struct TInlineCountingHookMixin : TBase
     {
         auto* C = Ctx.Blackboard->Find<FInlineHookCounters>();
         if (!C) C = &Ctx.Blackboard->Emplace<FInlineHookCounters>();
+        if (!Ctx.Budget.ReserveBytes(8)) return Ctx.RequestAbort();
         ++C->BeforeRecordCalls;
         Ctx.Blackboard->Emplace<FInlineScratch>();
         Ctx.Blackboard->Emplace<std::uint64_t>(Ctx.FrameNumber);
@@ -774,6 +831,7 @@ struct TInlineCountingHookMixin : TBase
     {
         if (auto* C = Ctx.Blackboard->Find<FInlineHookCounters>())
         {
+            if (!Ctx.Budget.ReserveBytes(4)) return Ctx.RequestAbort();
             ++C->AfterRecordCalls;
         }
     }
@@ -905,7 +963,11 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     };
     {
         Tasks.Advance(20);
-        CHECK(PolicyRenderer.RenderFrame(Tasks));
+        CHECK(!PolicyRenderer.RenderFrame(Tasks,{.Budget={.Bytes=7}}));
+        CHECK(PolicyRenderer.GetLastError().find("OnBeforeRecordInline")!=std::string_view::npos);
+        CHECK(!PolicyRenderer.RenderFrame(Tasks,{.Budget={.Bytes=11}}));
+        CHECK(PolicyRenderer.GetLastError().find("OnAfterRecordInline")!=std::string_view::npos);
+        CHECK(PolicyRenderer.RenderFrame(Tasks,{.Budget={.Bytes=12}}));
         Tasks.Wait();
         CHECK(HooksRanOnce());
         CHECK(PostFx->RecordCount == 0u);

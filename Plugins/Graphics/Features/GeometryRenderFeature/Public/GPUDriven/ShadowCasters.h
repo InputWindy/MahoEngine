@@ -17,6 +17,21 @@ class IRHIResources;
 
 namespace Maho::GPUDriven
 {
+// Optional, owned by the producer of a sequence of immutable publications.
+// Retains one CPU copy of the most recently built depth inputs. Reset on
+// device replacement. Copying branches the sequence. Each view checks its
+// own accepted revision before applying a transition, even across branches.
+// No GPU resource or scene pointer is retained by this history.
+struct FVirtualCasterSnapshot;
+struct FVirtualCasterHistory
+{
+    std::shared_ptr<const FVirtualCasterSnapshot> Last;
+    // The caller must change this number if any sampled texture content,
+    // sampler or bindless registration changes, including in-place edits.
+    // Zero treats all sampled inputs as unknown across publications.
+    std::uint64_t ImageRevision = 0;
+};
+
 // The optional sections bind the same object-space NanoMesh hierarchy
 // as BuildNanoMeshTree, before expanding the source scene. Supply complete
 // resident positions, indices, cluster records and UV0 for masks. NormalizedError
@@ -32,8 +47,13 @@ namespace Maho::GPUDriven
 // MinSpatialClusters enables Morton grouping at that many published clusters.
 // Each group of at most 64 adds one 48-byte bounds row. Set to zero to keep
 // the linear stream, e.g. when all bounds overlap or the table is at capacity.
+// When History is supplied, compare the actual projected geometry and
+// material dependencies on publication. History advances only on success.
+// Reuse one caster packet across graphs until an input changes. Callers must
+// serialize access to the same history and keep the provider code resident.
 // Returns null with Error on failure. Allocation exceptions may propagate.
 [[nodiscard]] std::unique_ptr<Shadow::IVirtualCasters> CreateVirtualCasters(IRHIResources& Device,
     const FShadowScene& Input, std::string& Error,
-    std::span<const FNanoSection> Sections = {}, std::uint32_t MinSpatialClusters = 1024);
+    std::span<const FNanoSection> Sections = {}, std::uint32_t MinSpatialClusters = 1024,
+    FVirtualCasterHistory* History = nullptr);
 } // namespace Maho::GPUDriven

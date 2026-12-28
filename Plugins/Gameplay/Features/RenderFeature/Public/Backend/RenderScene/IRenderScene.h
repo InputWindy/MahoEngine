@@ -74,6 +74,9 @@ class IRenderScene
 public:
     // Atomic update. False leaves both the scene and published packet intact.
     // Unchanged input preserves pointer identity. Revisions start at one.
+    // Each subsequent publication must describe exactly the changed and
+    // moved keys since its predecessor via FRenderScenePacket::SetChanges.
+    // A rejected update must not consume the previous change set.
     [[nodiscard]] bool Apply(const FRenderSceneUpdate& Update) noexcept
     {
         return ApplyUpdate(Update, {

@@ -79,13 +79,17 @@ struct FResident : Private::FSceneBuffers
     std::uint32_t ExtraCommands{}, ExtraCounters{};
     std::uint64_t DeviceBytes = 0, TextureBytes = 0;
 
-    [[nodiscard]] bool AdmitResidency(const FResidencyLimits& Limits, FSceneUploadStats& Stats) const noexcept
+    void DescribeResidency(FSceneUploadStats& Stats) const noexcept
     {
         Stats.MaterialTextures = static_cast<std::uint32_t>(Images.size());
         Stats.MaterialTextureBytes = TextureBytes;
         Stats.DeviceResidentBytes = DeviceBytes;
         Stats.QuantizedPoolBytes = Vertices.Desc.SizeBytes;
-        return DeviceBytes <= Limits.DeviceGeometryBytes && TextureBytes <= Limits.MaterialTextureBytes;
+    }
+    [[nodiscard]] bool AdmitResidency(const FResidencyLimits& Limits, const FRenderFeatureBudget& Budget) const noexcept
+    {
+        return DeviceBytes <= Limits.DeviceGeometryBytes && TextureBytes <= Limits.MaterialTextureBytes
+            && Budget.ReserveBytes(DeviceBytes) && Budget.ReserveBytes(TextureBytes);
     }
     std::vector<std::uint32_t> Ranges;
     std::vector<std::uint32_t> TaggedRows, Transparent;
@@ -101,6 +105,7 @@ struct FResident : Private::FSceneBuffers
 
     bool Plan(IRHIResources& RHI, const FRHICapabilities& Caps, const FPrograms& Programs,
               std::span<const FSurface> Surfaces, FResident* Previous, bool Exclusive, const FResidencyLimits& Limits,
+              const FRenderFeatureBudget& Budget,
               std::vector<FRHIHostBufferWrite>& Writes, FSceneUploadStats& Stats)
     {
         const auto& S = *Scene;
@@ -279,7 +284,7 @@ struct FResident : Private::FSceneBuffers
         for (const auto& Image : Images)
         {
             const auto Payload = RHI::Texture2DPayloadBytes(Image.Desc);
-            if (!Payload || Payload > Limits.MaterialTextureBytes - TextureBytes) return false;
+            if (!Payload || Payload > Limits.MaterialTextureBytes - TextureBytes || !Budget.ReserveBytes(Payload)) return false;
             TextureBytes += Payload;
         }
         Device = &RHI;
@@ -308,7 +313,7 @@ struct FResident : Private::FSceneBuffers
                 && Field != &FResident::Windows && Field != &FResident::Rows && Field != &FResident::TransparentIDs;
             if (Local)
             {
-                if (Size > Limits.DeviceGeometryBytes - DeviceBytes) return false;
+                if (Size > Limits.DeviceGeometryBytes - DeviceBytes || !Budget.ReserveBytes(Size)) return false;
                 DeviceBytes += Size;
             }
             auto& To = this->*Field;
@@ -982,7 +987,8 @@ struct FGeometryBackend::FState
         };
         if (Matches(Slots[Index]))
         {
-            if (!Slots[Index]->AdmitResidency(View.Residency, Stats)) return {};
+            if (!Slots[Index]->AdmitResidency(View.Residency, Context.Budget)) return {};
+            Slots[Index]->DescribeResidency(Stats);
             return Slots[Index];
         }
 
@@ -1003,9 +1009,10 @@ struct FGeometryBackend::FState
             // Only the driver reads or writes Slots. A shared entry is immutable.
             if (Slots[Index].use_count() == 1) Previous = Slots[Index].get();
             if (!Resources->Plan(*Device, Context.Caps->Raw, Programs, Surfaces, Slots[Index].get(),
-                    Previous != nullptr, View.Residency, Writes, Stats)) return {};
+                    Previous != nullptr, View.Residency, Context.Budget, Writes, Stats)) return {};
         }
-        if (!Resources->AdmitResidency(View.Residency, Stats)) return {};
+        else if (!Resources->AdmitResidency(View.Residency, Context.Budget)) return {};
+        Resources->DescribeResidency(Stats);
         // Plan only borrows old handles. Abandoning the graph before admission
         // keeps the old packet intact. A partial write invalidates the cache.
         // Resources and the attachment own all source bytes until this returns.
@@ -1070,6 +1077,9 @@ struct FGeometryBackend::FState
             Pool = Prepare(Context, View, Stats);
             if (!Pool || !Pool->Transfer.Record(Graph,Pins,"GPUDriven.UploadGeometry",
                     Stats.DeviceCopyBytes,Stats.DeviceCopyRanges)) return false;
+            // Host writes include any staging payload. Do not double charge
+            // the subsequent device copy or a second view of this scene.
+            Context.Budget.Charge(Stats.ResidentUploadBytes);
         }
         else
         {
@@ -1193,8 +1203,10 @@ struct FGeometryBackend::FState
             if (View.Occlusion)
             {
                 const auto& H = *View.Occlusion;
-                if (!H.Current.IsValid() || H.Current == H.Previous) return false;
-                const auto Desc = FOcclusion::Describe(Context.TargetExtent);
+                // Distinct depth grids can produce identical padded pyramids.
+                // Validate the unpadded source before importing either image.
+                if (H.SourceExtent != Extent || !H.Current.IsValid() || H.Current == H.Previous) return false;
+                const auto Desc = FOcclusion::Describe(Extent);
                 Output.Pyramid = Graph.ImportExternalTexture("GPUDriven.Current", H.Current, Desc, ERHITextureState::Undefined);
                 if (H.Previous.IsValid()) Previous = Graph.ImportExternalTexture("GPUDriven.Previous", H.Previous, Desc);
                 if (!Output.Pyramid.IsValid() || (H.Previous.IsValid() && !Previous.IsValid())) return false;

@@ -108,6 +108,10 @@ bool FResolveBackend::Resolve(const FRenderFrameContext& Ctx, FRenderViewResourc
         || !ValidInputs(Graph, View, Candidate.Grid)) return false;
 
     const auto Size = History.Extent;
+    // A published history must cover every display pixel. An over-target
+    // resolve is mandatory, but a failed reservation aborts this graph.
+    if (!Ctx.Budget.ReserveBytes(FHistory::RequiredBytes(Size))) return false;
+    Ctx.Budget.Charge(std::uint64_t{Size.Width} * Size.Height);
     Result.HistoryUsed = Projection.HasHistory;
     Result.VelocityUsed = Result.HistoryUsed && View.Velocity.Texture.IsValid();
     Candidate.Alpha = View.SceneColor.Alpha;

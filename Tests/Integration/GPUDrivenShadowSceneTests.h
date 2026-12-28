@@ -52,7 +52,7 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
     EXPECT(CreateVirtualCasters(RHI, {*All, Rows, ~std::uint32_t(Landscape)}, Error) && Error.empty());
 
     const auto Check = [&](const FShadowScene& SourceData, unsigned Fine, unsigned CoarseCount,
-                           unsigned Total, unsigned Clusters, unsigned Repeat)
+                           unsigned Total, unsigned Clusters, unsigned Repeat, bool ReadsTime = false)
     {
         const auto Start = FClock::now();
         const auto C = CreateCascadeCasters(RHI, SourceData, Error);
@@ -65,7 +65,7 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
         Projection[0][0] = Projection[0][5] = 32;
         Projection[1][0] = Projection[1][5] = .001f;
         const auto Programs = CollectSilhouettes(SourceData.Surfaces);
-        const bool Animated = !Programs.Programs.empty();
+        const bool Programmed = !Programs.Programs.empty();
         const Sh::FSilhouetteLayout SilhouetteLayout{Programs};
         std::size_t RangeCount = 0;
         const auto BeginImports = FClock::now();
@@ -79,11 +79,12 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
             EXPECT(Pages.IndexCount == Total && Pages.ClusterCount == Clusters);
             EXPECT(Pages.Vertices.IsValid() == bool(Total) && Pages.Indices.IsValid() == bool(Total));
             EXPECT(Cascades.Vertices.IsValid() == bool(Total) && Cascades.Indices.IsValid() == bool(Total));
-            if (Animated)
+            if (Programmed)
             {
                 EXPECT(Pages.Silhouettes && *Pages.Silhouettes == Programs);
                 EXPECT(Cascades.Silhouettes && *Cascades.Silhouettes == Programs);
-                EXPECT(!Pages.AnimatedBounds.empty() && Pages.AnimatedBounds.size() <= 64);
+                EXPECT(Pages.TimeInvariant == !ReadsTime);
+                EXPECT(Pages.AnimatedBounds.empty() == !ReadsTime && Pages.AnimatedBounds.size() <= 64);
                 for (const auto& Box : Pages.AnimatedBounds)
                     for (unsigned K = 0; K < 3; ++K)
                         EXPECT(Box.Max[K] - Box.Min[K] >= 2.f * Programs.Programs[0].MaxDisplacement);
@@ -112,7 +113,7 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
             unsigned High = 0, Low = 0;
             for (const auto& Range : Cascades.Draws)
             {
-                EXPECT(Range.Program == unsigned(Animated));
+                EXPECT(Range.Program == unsigned(Programmed));
                 if (Range.Levels & 1u) High += Range.IndexCount;
                 if (Range.Levels & 2u) Low += Range.IndexCount;
             }
@@ -133,7 +134,7 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
             std::printf("ShadowPackets objects=%zu candidates=%zu csm_ranges=%zu vsm_clusters=%u animated=%u "
                 "csm_build_us=%.2f vsm_build_us=%.2f retry_import_avg_us=%.2f drafts=%u\n",
                 SourceData.Scene.Objects.size(), SourceData.Scene.Candidates.size(), RangeCount,
-                Clusters, unsigned(Animated), Micros(Start, Middle), Micros(Middle, End),
+                Clusters, unsigned(ReadsTime), Micros(Start, Middle), Micros(Middle, End),
                 Micros(BeginImports, FClock::now()) / Repeat, Repeat);
     };
     // Eight two-LOD objects, a one-level HLOD and one landscape.
@@ -162,8 +163,10 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
     // One bounded WPO across every supported caster factory and across
     // the entire grid. Equal programs should preserve static range merging.
     for (auto& Row : Rows) Row.Program.Silhouette = {"offset.y = sin(time + uv0.x);", {}, .25f};
-    Check(Source, 108, 60, 156, 26, 1);
-    Check({*Grid, Rows, Instances}, GridSize*12, GridSize*6, GridSize*18, GridSize*3, 64);
+    Check(Source, 108, 60, 156, 26, 1, true);
+    Check({*Grid, Rows, Instances}, GridSize*12, GridSize*6, GridSize*18, GridSize*3, 64, true);
+    // Static WPO keeps the program and its packed channels, but neither
+    // elapsed time nor an unrelated temporal view invalidates these pages.
     for (std::size_t I=0; I<Rows.size(); ++I)
     {
         Rows[I].Program.Silhouette = {"offset.y=GetValue(5).z+GetUV(37).x*GetData(6).y*GetColor(12).x;", {}, .25f};

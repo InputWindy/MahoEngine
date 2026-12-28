@@ -76,8 +76,17 @@ class TVirtualShadowBackend
 {
 public:
     bool Initialize(const FRenderContext&, std::string&) noexcept { return true; }
+    // One share per live writer. Assign the remainder in declaration
+    // order (main, then captures), skipping absent and prebuilt views.
+    struct FPageShares
+    {
+        std::uint32_t PerView = UINT32_MAX;
+        std::uint64_t Extra = 0;
+    };
+    [[nodiscard]] static FPageShares PlanViews(const FRenderFeatureBudget&, const FVSMRequest* Main,
+        std::span<const FVSMRequest* const> Captures) noexcept;
     [[nodiscard]] bool Record(const FRenderFrameContext&, const FVSMRequest&,
-        const FRenderViewResources*, std::size_t Index, FVSMSampling& Out) const;
+        const FRenderViewResources*, std::size_t Index, FVSMSampling& Out, FPageShares& Plan) const;
 };
 
 struct FPrebuiltVSMTraits

@@ -72,6 +72,22 @@ FRHITextureDesc FHistory::Describe(FRHIExtent2D Extent) noexcept
         ERHIFormat::R32_SFloat, ERHITextureUsage::Sampled | ERHITextureUsage::Storage, "GPUDriven.HZB"};
 }
 
+std::uint64_t FHistory::RequiredBytes(FRHIExtent2D Extent) noexcept
+{
+    if (!Extent.Width || !Extent.Height) return 0;
+    const auto Desc = Describe(Extent);
+    std::uint64_t Bytes = 0;
+    for (std::uint32_t Mip = 0; Mip < Desc.MipLevels; ++Mip)
+    {
+        const auto Width = (std::max)(1u, Desc.Width >> Mip);
+        const auto Height = (std::max)(1u, Desc.Height >> Mip);
+        const auto Texels = std::uint64_t{Width} * Height;
+        if (Texels > (UINT64_MAX - Bytes) / 4) return 0;
+        Bytes += Texels * 4;
+    }
+    return Bytes;
+}
+
 bool FCompute::Initialize(const FRenderContext& Context)
 {
     if (!Context.ShaderCompiler) return false;
@@ -102,6 +118,12 @@ bool FCompute::Record(const FRenderFrameContext& Context,
     static_assert(FDepthMin::GroupSize.X == FReduce::GroupSize.X && FDepthMin::GroupSize.Y == FReduce::GroupSize.Y
         && FDepthMin::GroupSize.Z == FReduce::GroupSize.Z);
     if (!Context.Caps || !FitsDispatch2D<FDepthMin>(*Context.Caps, {Target->Width, Target->Height})) return false;
+    // This feature writes the entire current pyramid, even on soft overruns.
+    // Never leave stale coarse levels for the late visibility pass. Neither
+    // the producer's depth nor a consumer's previous image is charged here.
+    const auto Bytes = FHistory::RequiredBytes({Source->Width, Source->Height});
+    if (!Bytes || !Context.Budget.ReserveBytes(Bytes)) return false;
+    Context.Budget.Charge(Bytes / 4);
     const auto Seed = Context.Pipelines.GetOrCreateComputePipeline(Base);
     if (!Graph.AddPass("GPUDriven.HZB.Seed", Seed, FDepthMin::FParameters{Depth, {Pyramid, 0}},
         Dispatch2D({Target->Width, Target->Height}), ERDGPassFlags::NeverCull)) return false;

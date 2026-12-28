@@ -473,8 +473,164 @@ unsigned MeasureMegaLights(FRun& Run, const FLightingProbe& Probe, const FMegaLi
     return Passes;
 }
 
+void CheckLightRowIndex()
+{
+    auto Service = GetService<IRenderSceneService>();
+    EXPECT(Service);
+    const auto Release = [&](IRenderScene* Ptr) { Service->DestroyScene(Ptr); };
+    std::unique_ptr<IRenderScene, decltype(Release)> Live(Service->CreateScene(ESpaceDimType::Space3D), Release);
+    EXPECT(Live);
+    constexpr std::size_t Count = FRenderProxyPage::Capacity * 32 + 1;
+    std::vector<FRenderProxy> Rows(Count);
+    for (std::size_t I = 0; I < Count; ++I)
+    {
+        Rows[I].Object = I + 1;
+        Rows[I].Payload = FCameraProxy{};
+    }
+    Rows[1].Payload = Rows.back().Payload = FLightProxy{};
+    EXPECT(Live->Apply({{}, Rows, {}}));
+    LightingShaders::FLightingPasses::FSceneLights Index;
+    EXPECT(Index.Update(Live->Snapshot()) && Index.Visited == Count && Index.Rows.size() == 2);
+    EXPECT(Index.Update(Live->Snapshot()) && !Index.Visited);
+    Rows.front().RelativePosition.X = 9;
+    EXPECT(Live->Apply({{}, {Rows.data(), 1}, {}}));
+    EXPECT(Index.Update(Live->Snapshot()) && Index.Visited == 1 && Index.Rows.back() == Count - 1);
+    auto& Lamp = Rows.back();
+    Lamp.VisibilityMask = Dynamic;
+    EXPECT(Live->Apply({{}, {&Lamp, 1}, {}}));
+    EXPECT(Index.Update(Live->Snapshot()) && Index.Visited == 1);
+    EXPECT((*Index.Snapshot)[Index.Rows.back()].VisibilityMask == Dynamic);
+
+    // A removal, a relocation into its vacated row and an intensity change
+    // arrive together. Index order must follow the new packet, not edit order.
+    const auto Removed = Rows[1].Key();
+    std::get<FLightProxy>(Lamp.Payload).Intensity = 3;
+    EXPECT(Live->Apply({{}, {&Lamp, 1}, {&Removed, 1}}));
+    EXPECT(Index.Update(Live->Snapshot()) && Index.Visited == 2 && Index.Rows.size() == 1);
+    EXPECT((*Index.Snapshot)[Index.Rows.front()] == Lamp);
+    EXPECT(Live->Apply({{}, {&Rows[1], 1}, {}}));
+    EXPECT(Index.Update(Live->Snapshot()) && Index.Visited == 1 && Index.Rows.size() == 2);
+    EXPECT(Index.Rows[0] < Index.Rows[1]);
+
+    // Invalid external pages and out-of-range or miskeyed deltas must not
+    // corrupt the last known-good base.
+    const auto Base = Index.Snapshot;
+    const auto Before = Index.Rows;
+    auto Malformed = std::make_shared<FRenderScenePacket>();
+    auto Short = std::make_shared<FRenderProxyPage>();
+    Short->Proxies.push_back(Lamp);
+    Malformed->Pages = {Short, Short};
+    EXPECT(!Index.Update(Malformed));
+    for (const auto Bad : {std::size_t{0}, Count + 1})
+    {
+        auto Next = std::make_shared<FRenderScenePacket>(*Base);
+        FRenderScenePacket::SetChanges(Base, Next, {{Lamp.Key(), Before.front(), Bad}});
+        EXPECT(!Index.Update(Next) && Index.Snapshot == Base && Index.Rows == Before);
+    }
+    Rows.front().RelativePosition.X = 10;
+    EXPECT(Live->Apply({{}, {Rows.data(), 1}, {}}));
+    EXPECT(Live->Apply({{}, {}, {&Removed, 1}}));
+    EXPECT(Index.Update(Live->Snapshot()) && Index.Visited == Count - 1 && Index.Rows.size() == 1);
+    EXPECT(Index.Update(Publish({Rows.data(), 1})) && Index.Visited == 1 && Index.Rows.empty());
+}
+
+void CheckLightViewBudget(FRun& Run, FRenderAllocation& Grant, const FLightingProbe::FStats& Counts,
+                          int Single, const auto& Measure)
+{
+    auto& Renderer = Run.Assets.Renderer;
+    const auto Original = Run.View.Scene;
+    auto Service = GetService<IRenderSceneService>();
+    EXPECT(Service);
+    const auto Release = [&](IRenderScene* Ptr) { Service->DestroyScene(Ptr); };
+    std::unique_ptr<IRenderScene, decltype(Release)> Live(Service->CreateScene(ESpaceDimType::Space3D), Release);
+    EXPECT(Live);
+    std::vector<FRenderProxy> Source;
+    for (const auto& Page : Original->Snapshot->Pages)
+        Source.insert(Source.end(), Page->Proxies.begin(), Page->Proxies.end());
+    auto& Lamp = Source.emplace_back();
+    Lamp.Object = Source.size();
+    Lamp.Payload = FLightProxy{.Intensity = .5f, .Range = 3};
+    Lamp.VisibilityMask = 1u << 30;
+    Lamp.RelativePosition = {.18f, 0, 1.5f};
+    EXPECT(Live->Apply({{}, Source, {}}));
+    const auto Refresh = [&]
+    {
+        auto Scene = std::make_shared<FScene>(*Original);
+        Scene->Snapshot = Live->Snapshot();
+        Run.View.Scene = Scene;
+    };
+    Refresh();
+
+    struct FCandidateCaptures final : IRenderFeature
+    {
+        FLighting Light{};
+        std::array<FView, 2> Views{};
+        std::size_t Lit = 0;
+        std::int32_t GetOrder() const noexcept override { return -1; }
+        std::string_view GetName() const noexcept override { return "Test.LightBudgetViews"; }
+        void OnRecord(const FRenderFrameContext& Ctx) override
+        {
+            auto& Board = *Ctx.Blackboard;
+            const auto* Main = Board.Find<FView>();
+            if (!Main) return Ctx.RequestAbort();
+            Views.fill(*Main);
+            for (auto& View : Views) View.Lighting = &Light;
+            Views[Lit].VisibilityMask |= 1u << 30;
+            Board.Emplace<FCaptures>(FCaptures{Views});
+        }
+    } Captures;
+    Captures.Light = *Run.View.Lighting;
+    Captures.Light.Lights = {};
+    Captures.Light.IncludeSceneLights = true;
+    FCountProbe Readback;
+    struct FGuard
+    {
+        FRenderer& Owner;
+        IRenderFeature& Pass;
+        ~FGuard() { if (!Owner.DetachExternalFeature(&Pass)) Owner.Shutdown(); }
+    };
+    EXPECT(Renderer.AttachExternalFeature(&Readback));
+    FGuard ReadGuard{Renderer, Readback};
+    EXPECT(Renderer.AttachExternalFeature(&Captures));
+    FGuard CaptureGuard{Renderer, Captures};
+
+    // Two captures share one scene. Exactly one can see the scene light.
+    // Reserve its floor first, then spend the remainder on the main view.
+    constexpr auto Area = std::uint64_t{Side} * Side;
+    const auto Bytes = Captures.Light.Mega.ReservoirBytesFor({Side, Side});
+    Grant.Bytes = 2 * Bytes;
+    for (std::size_t I = 0; I < 2; ++I)
+    {
+        Captures.Lit = I;
+        Grant.WorkItems = (4 + I) * Area;
+        EXPECT(std::abs(Measure() - Single) <= 2 && Counts[5] && Counts[6] == Counts[5] * (2 + I));
+        EXPECT(Grant.Usage.Charged == Grant.WorkItems && !Grant.Usage.OverTarget && Grant.Usage.Bytes == 2 * Bytes);
+        const auto Pixels = Readback.ReadCaptures(Run.Assets.Device);
+        EXPECT(Pixels[I][1] && !Pixels[1 - I][1]);
+    }
+    Captures.Light.Mega.MinCandidates = 0; // The capture's eight samples are mandatory.
+    Grant.WorkItems = 8 * Area;
+    EXPECT(std::abs(Measure() - Single) <= 2 && Counts[6] == Counts[5] * 2u);
+    EXPECT(Grant.Usage.OverTarget && Grant.Usage.Charged == 10 * Area);
+    Captures.Light.Path = ELightPath::Clustered;
+    Grant.Bytes = Bytes + LightingShaders::GridWords * 4;
+    EXPECT(std::abs(Measure() - Single) <= 2 && Counts[6] == Counts[5] * 8u);
+    EXPECT(!Grant.Usage.OverTarget && Grant.Usage.Charged == 8 * Area && Grant.Usage.Bytes == Grant.Bytes);
+    Captures.Light.Path = ELightPath::MegaLights;
+    Lamp.Intent.Set(ERenderParticipation::Capture, false);
+    EXPECT(Live->Apply({{}, {&Lamp, 1}, {}}));
+    Refresh();
+    Grant.Bytes = Bytes;
+    EXPECT(std::abs(Measure() - Single) <= 2 && Counts[6] == Counts[5] * 8u);
+    EXPECT(!Grant.Usage.OverTarget && Grant.Usage.Bytes == Bytes);
+    const auto Dark = Readback.ReadCaptures(Run.Assets.Device);
+    EXPECT(!Dark[0][1] && !Dark[1][1]);
+    Run.View.Scene = Original;
+}
+
 void CheckLighting(FRun& Run)
 {
+    CheckLightRowIndex();
     auto& Renderer = Run.Assets.Renderer;
     auto& Device = Run.Assets.Device;
     FLightingProbe Probe;
@@ -639,6 +795,27 @@ void CheckLighting(FRun& Run)
     static_assert(FMegaLights{65}.ReservoirBytesFor({1,1}) == 0);
     static_assert(FMegaLights{1,1,0}.ReservoirBytesFor({1,1}) == 0);
     const auto FullBytes = Light.Mega.ReservoirBytesFor({Side,Side});
+    {
+        constexpr std::uint64_t Area = Side*Side;
+        std::array Grants{FRenderAllocation{.Feature=Run.LightStage,.WorkItems=2*Area,.Bytes=FullBytes}};
+        Run.Budget.Allocations=Grants;
+        auto& Grant=Grants[0];
+        EXPECT(std::abs(Measure()-Single)<=2 && Counts[6]==Counts[5]*8u);
+        EXPECT(Grant.Usage.OverTarget && Grant.Usage.Bytes==FullBytes && Grant.Usage.Charged==8*Area);
+        Light.Mega.MinCandidates=2;
+        EXPECT(std::abs(Measure()-Single)<=2 && Counts[6]==Counts[5]*2u && !Grant.Usage.OverTarget);
+        Grant.WorkItems=0;
+        EXPECT(std::abs(Measure()-Single)<=2 && Counts[6]==Counts[5]*2u && Grant.Usage.OverTarget);
+        Grant.Bytes=FullBytes-1;
+        const auto Frame = Run.Tasks.Frame()+1;
+        EXPECT(Run.Tasks.Advance(Frame).Frame==Frame);
+        EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View,.Budget=Run.Budget}));
+        EXPECT(Grant.Usage.Rejected);
+        CheckLightViewBudget(Run, Grant, Counts, Single, Measure);
+        Run.Budget={};
+        Light.Mega.MinCandidates=0;
+        EXPECT(std::abs(Measure()-Single)<=2 && Counts[6]==Counts[5]*8u);
+    }
     EXPECT(FullBytes == 16u*Side*Side);
     Light.Mega.MaxReservoirBytes = FullBytes-1;
     RejectLighting();

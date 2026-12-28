@@ -143,7 +143,13 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         Row.PreviousMaterialTime=Input.PreviousTime;
         const auto T = FClock::now();
         FRDGExecution Work;
-        try { Work = Renderer.RenderFrame(Tasks,{.UserFrameData=&Input}); }
+        const bool DenyCold = Phase=="reject_cold", DenyResident = Phase=="reject_resident";
+        const auto Bytes = Report.Frames.empty() ? UINT64_MAX : Exact.DeviceGeometryBytes + Exact.MaterialTextureBytes;
+        std::array Grants{FRenderAllocation{.Feature=&Pipeline.Shadows,.WorkItems=Options.ShadowPageTarget},
+                          FRenderAllocation{.Feature=&Geometry,.WorkItems=0,.Bytes=DenyCold ? 0 : Bytes-unsigned(DenyResident)}};
+        FRHIResourceInspectStats BeforeCold{};
+        if (DenyCold) Device.GetResourceInspectStats(BeforeCold);
+        try { Work = Renderer.RenderFrame(Tasks,{.UserFrameData=&Input,.Budget={.Allocations=Grants}}); }
         catch (...)
         {
             Source.Discard(Report.Frames.empty() ? 0 : Report.Frames.back().Id);
@@ -151,6 +157,18 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         }
         Row.CpuMs = Elapsed(T);
         if (!Work) Source.Discard(Report.Frames.empty() ? 0 : Report.Frames.back().Id);
+        if (DenyCold || DenyResident)
+        {
+            Require(!Work && Grants[1].Usage.Rejected && !Renderer.GetBlackboard().Contains<FRenderViews>(),
+                "resident byte cap must reject before admission");
+            if (DenyCold)
+            {
+                Device.GetResourceInspectStats(Row.Memory);
+                Require(BeforeCold.BufferCreates==Row.Memory.BufferCreates,
+                    "zero geometry budget allocated cold buffers");
+            }
+            return FImage{};
+        }
         if (DenyGeometry || DenyTextures)
         {
             Require(!Work && !Renderer.GetBlackboard().Contains<FRenderViews>()
@@ -195,6 +213,10 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         Row.DeviceResidentBytes = Main->Uploads.DeviceResidentBytes;
         Row.MaterialTextureBytes = Main->Uploads.MaterialTextureBytes;
         Row.MaterialTextures = Main->Uploads.MaterialTextures;
+        const auto& Bill = Grants[1].Usage;
+        Require(Bill.GraphId==Work.GraphId && Bill.Bytes==Row.DeviceResidentBytes+Row.MaterialTextureBytes
+            && Bill.Charged==Row.Upload && Bill.OverTarget==bool(Row.Upload) && !Bill.Rejected,
+            "resident bytes and mandatory uploads disagree with geometry receipt");
         Device.GetResourceInspectStats(Row.Memory);
         FImage Image;
         if (Inspect)
@@ -213,6 +235,8 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
     };
 
     const auto& Front = Scene.Cameras.front();
+    if (Options.ShadowPageTarget!=UINT32_MAX)
+        static_cast<void>(Submit(Front,true,"reject_cold",false));
     const auto First = Submit(Front,true,"cold",true);
     const auto& Cold = Report.Frames.front();
     Require(Cold.DeviceResidentBytes && Cold.MaterialTextures==Scene.Images.size()
@@ -240,6 +264,7 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
     Report.Compare("return","replay",Back,First);
     // Reject a warmed packet on each budget independently. No accepted
     // history or sample index may advance until the exact limits are restored.
+    static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_resident",false));
     static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_geometry",false));
     static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_textures",false));
     if (MaterialMotion) MaterialTime=.75f;

@@ -62,6 +62,7 @@ struct FLight
     float CosOuter = -1; // point light
     FShaderFloat3 Direction{0,0,-1};
     float CosInner = 1;
+    bool operator==(const FLight&) const noexcept = default;
 };
 
 struct FFeedback
@@ -69,14 +70,14 @@ struct FFeedback
     std::uint32_t Card{}, Hits{};
 };
 
-// To retain the cache across graphs create each texture once using Describe,
-// and import the same resources into each graph. The caller owns them until
-// all GPU uses finish. A new capture or sky requires Upload before reuse.
+// To retain the cache across graphs create each texture once using Describe.
+// One provider owns the update history of one atlas. The caller owns all
+// textures through retirement. Only the provider may write to these textures.
 // Without supplied storage, Record allocates a single-graph transient set.
 // A binding refers to the images, not a copy of their pixels. Views may
-// share a read-only set. If views need different updates, use independent
-// sets or declare all readers of one version before the next write. Execute
-// graphs using the same set in dependency order in one RDG service.
+// share the same binding. If views need different updates in the same
+// graph, use independent sets and providers. Execute graphs using the same
+// set in dependency order in one RDG service.
 enum class ELayer : unsigned { Albedo, Normal, Emissive, Depth, Radiance, Frames, Moments, Sky, Count };
 template<class T> using TLayers = std::array<T, static_cast<unsigned>(ELayer::Count)>;
 using FImages = TLayers<FRDGTextureHandle>;
@@ -99,20 +100,31 @@ using FImages = TLayers<FRDGTextureHandle>;
     }};
 }
 
-enum class EUpdate { Upload, Relight, ReadOnly };
+struct FAtlas
+{
+    TLayers<FRHITextureHandle> Textures{};
+    TLayers<FRHITextureDesc> Descs{};
+};
+
+enum class EUpdate { Upload, Relight, ReadOnly, Deferred };
 struct FRequest
 {
-    const FCapture* Capture{};
-    const FSky* Sky{};
-    const FImages* Resident{};
-    EUpdate Update = EUpdate::Upload;
+    // A new bake uses a new immutable object. Resident history retains these
+    // snapshots until replacement, Reset or destruction. Never mutate aliases.
+    std::shared_ptr<const FCapture> Capture;
+    std::shared_ptr<const FSky> Sky;
+    const FAtlas* Resident{};
     FShaderFloat3 ToSun{0,0,1}, SunRadiance{}, Eye{};
     float SkyScale = 1;
     std::span<const FLight> Lights;
-    // Zero budget means all cards. A partial refresh gives priority to high
-    // feedback counts and proximity. Equal priorities rotate by frame. Upload initializes every card.
-    std::uint32_t CardBudget{};
+    // Limit in cards, combined with the current Feature's graph allowance.
+    // Initialization and overdue cards are mandatory and report any overrun.
+    // The default forbids stale radiance. Opt in explicitly to defer lighting
+    // edits by at most this many accepted updates of this atlas.
+    std::uint32_t CardBudget = UINT32_MAX;
+    std::uint32_t MaxDeferredUpdates{};
     std::span<const FFeedback> Feedback;
+    std::shared_ptr<const FCapture> FeedbackSource; // reject expired card IDs
     float Blend = 1;        // minimum temporal weight of new radiance
     float Bounce = 0;       // previous radiance, disabled on first upload
     float BounceDistance = .1f;
@@ -120,18 +132,25 @@ struct FRequest
     FRDGTextureHandle SunDepth{}; // optional sampled reverse-Z projected shadow map
     FShaderMatrix4 WorldToShadowUv{};
     float ShadowBias = .0005f;
+    // Stable content version in this cache. A live map with no version must
+    // be treated as changed on every update, regardless of its graph handle.
+    std::uint64_t SunDepthRevision{};
 };
 struct FOutput
 {
     FBinding Binding{};
     FImages Images{};
+    EUpdate Update{};
     std::uint32_t RelitCards{}, RelitTiles{};
+    std::uint32_t InvalidatedCards{}, OverBudgetCards{};
+    std::uint32_t FirstUpdated = UINT32_MAX;
+    bool HistoryReset{};
     std::uint64_t TextureUploadBytes{}, HistoryCopyBytes{};
 };
 
 // Build and BakeSky require no device and may run concurrently on independent
-// outputs. Initialize and Record run on the graphics driver. Inputs are borrowed
-// for the call only. CPU failures leave their outputs untouched. A rejected
+// outputs. Other calls run serially on the graphics driver. Input spans are
+// borrowed for Record only. CPU failures leave their outputs untouched. A rejected
 // Record invalidates this declaration: abort the graph. Allocation failures may
 // throw. The compiled code must outlive graph recording.
 class ISurfaceCache
@@ -143,6 +162,13 @@ public:
     [[nodiscard]] virtual bool BakeSky(const FSkyDome& Dome, std::uint32_t FaceEdge, FSky& Out) const = 0;
     [[nodiscard]] virtual bool Initialize(const FRenderContext& Ctx, std::string& Error) = 0;
     [[nodiscard]] virtual bool Record(const FRenderFrameContext& Ctx, const FRequest& Request, FOutput& Out) = 0;
+    // Observe each resident execution before the next declaration. Pass {}
+    // on abort. The provider never waits. Share one binding for readers of
+    // the same atlas in a graph. Pending submissions are not cache hits.
+    [[nodiscard]] virtual bool Observe(const FRDGExecution& Execution) noexcept = 0;
+    // Reset on empty contributors, external atlas replacement or device loss.
+    // Release any retained submission before releasing the RDG service.
+    virtual void Reset() noexcept = 0;
 };
 
 // Link the default factory, or supply an implementation of ISurfaceCache.

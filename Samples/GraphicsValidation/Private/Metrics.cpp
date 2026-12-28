@@ -250,10 +250,11 @@ bool FReport::Write(const FOptions& O, const FScene& Scene) const
         && !RetirementCreates && Stable && Resident && !Uploads
         && !End.ValidationErrors && !End.ValidationWarnings
         && std::ranges::all_of(Checks,[](const auto& C){return C.Passed;})
-        && std::ranges::all_of(Frames,[](const auto& F)
+        && std::ranges::all_of(Frames,[&O](const auto& F)
         {
             const auto& V=F.VSM;
-            return !F.Captured || (V[1] && !V[4] && !V[5] && V[0]==V[6] && V[1]==V[2]+V[3]);
+            return !F.Captured || (V[1] && !V[4] && !V[5] && V[0]==V[6] && V[1]==V[2]+V[3]
+                && V[18]<=O.ShadowPageTarget && V[19]==V[1]-std::min(V[1],V[18]));
         });
     auto Out = OpenOutput(O.Output/"report.json");
     Out.imbue(std::locale::classic());
@@ -266,7 +267,8 @@ bool FReport::Write(const FOptions& O, const FScene& Scene) const
         << R"(,"soft_sun":)" << O.SoftSun << R"(,"program_materials":)" << O.ProgramMaterials
         << R"(,"isle_materials":)" << O.IsleMaterials << R"(,"layered_materials":)" << O.LayeredMaterials << R"(,"animate_materials":)" << O.AnimateMaterials
         << R"(,"temporal":)" << O.Temporal << R"(,"linear_casters":)" << O.LinearCasters
-        << R"(,"shadow_pages_xy":)" << O.ShadowPool << R"(,"linear_reference":)" << !O.LinearReference.empty()
+        << R"(,"shadow_pages_xy":)" << O.ShadowPool << R"(,"shadow_page_target":)" << O.ShadowPageTarget
+        << R"(,"linear_reference":)" << !O.LinearReference.empty()
         << R"(,"external_reference":)" << !O.Reference.empty()
         << R"(,"development":)" << bool(MAHO_BUILD_DEVELOPMENT) << R"(,"backend_revision":)" << Caps.ApiVersion
         << R"(,"max_storage_range":)" << Caps.MaxStorageBufferRange << R"(,"gpu_timing_enabled":)" << Timings

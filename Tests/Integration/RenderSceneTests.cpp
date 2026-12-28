@@ -214,6 +214,82 @@ void CheckRejection(IRenderScene& Scene)
     if (P.Payload.valueless_by_exception()) { Reject(P); }
 }
 
+// Independent oracle. Scan both immutable packets by logical identity, not
+// by the provider's update order or its internal packing strategy.
+void CheckChanges(const FRenderSceneSnapshot& Before, const FRenderSceneSnapshot& After, std::size_t Capacity)
+{
+    CHECK(!After->ChangesSince({}));
+    const auto Same = After->ChangesSince(After);
+    CHECK(Same && Same->empty());
+    if (!Before) { return; }
+    const auto Delta = After->ChangesSince(Before);
+    CHECK(Delta);
+    const auto Index = [](FRenderProxyKey Key)
+    {
+        return (Key.Object / 2 - 1) * KindCount + static_cast<unsigned>(Key.Kind);
+    };
+    std::vector<FRenderProxyChange> Expected(Capacity);
+    for (std::size_t I = 0; I < Before->Size(); ++I)
+    {
+        const auto Key = (*Before)[I].Key();
+        CHECK(Index(Key) < Capacity);
+        Expected[Index(Key)].Before = I;
+    }
+    for (std::size_t I = 0; I < After->Size(); ++I)
+    {
+        const auto Key = (*After)[I].Key();
+        CHECK(Index(Key) < Capacity);
+        Expected[Index(Key)].After = I;
+    }
+    std::size_t Count = 0;
+    for (const auto& Item : Expected)
+    {
+        if (Item.Before != Item.After || (!Item.IsAddition() && (*Before)[Item.Before] != (*After)[Item.After]))
+        {
+            ++Count;
+        }
+    }
+    CHECK(Delta->size() == Count);
+    for (const auto& Row : *Delta)
+    {
+        CHECK(Index(Row.Key) < Capacity);
+        auto& Ref = Expected[Index(Row.Key)];
+        CHECK(Ref.Before == Row.Before && Ref.After == Row.After);
+        CHECK(!Row.IsAddition() || !Row.IsRemoval());
+        if (!Row.IsAddition()) { CHECK((*Before)[Row.Before].Key() == Row.Key); }
+        if (!Row.IsRemoval()) { CHECK((*After)[Row.After].Key() == Row.Key); }
+        CHECK(Row.Before != Row.After || (*Before)[Row.Before] != (*After)[Row.After]);
+        Ref = {}; // A duplicate entry can no longer match.
+    }
+}
+
+// A new row takes a tail hole and moves twice. A modified row also moves.
+// Both must be described once in terms of their final indices.
+void CheckCompaction(IRenderScene& Scene)
+{
+    std::array<FRenderProxy, 10> Values;
+    for (std::size_t I = 0; I < Values.size(); ++I) { Values[I] = Make(I * KindCount); }
+    CHECK(Scene.Apply({{}, Values, {}}));
+    const auto First = Scene.Snapshot();
+    auto Edited = Values[8];
+    Edited.VisibilityMask = 8;
+    Edited.RelativePosition.X = 7;
+    Edited.RelativeWorldAabb = {{6, -1, -1}, {8, 1, 1}};
+    const FRenderProxyKey Removes[]{Values[1].Key(), Values[2].Key(), Values[7].Key(), Values[9].Key()};
+    const FRenderProxy Writes[]{Edited, Make(10 * KindCount)};
+    CHECK(Scene.Apply({{}, Writes, Removes}));
+    const auto Second = Scene.Snapshot();
+    CheckChanges(First, Second, 11 * KindCount);
+    CHECK(Scene.Apply({{10, 20, 30}, {}, {}}));
+    const auto Last = Scene.Snapshot();
+    CHECK(Last->Origin != Second->Origin);
+    const auto MovedOrigin = Last->ChangesSince(Second);
+    CHECK(MovedOrigin && MovedOrigin->empty());
+    CHECK(!Last->ChangesSince(First) && !First->ChangesSince(Last));
+    CHECK(!FRenderScenePacket(*Second).ChangesSince(First));
+    CHECK(!Last->ChangesSince(std::make_shared<FRenderScenePacket>(*Second)));
+}
+
 // Keep a separate, flat reference model. Mix shape changes, removals at the
 // head and tail, arbitrary input ordering and repeated reads of held revisions.
 void CheckBatches(IRenderScene& Scene)
@@ -280,10 +356,12 @@ void CheckBatches(IRenderScene& Scene)
                 Writes.push_back(*Entry);
             }
         }
+        const auto Before = Scene.Snapshot();
         CHECK(Scene.Apply({{}, Writes, Deletes}));
         auto Packet = Scene.Snapshot();
         CHECK(Packet && Packet->Dimension == ESpaceDimType::Space3D && Packet->Revision == Step);
         Check(*Packet, Model);
+        CheckChanges(Before, Packet, N);
         CHECK(Scene.Apply({{}, Writes, {}}) && Scene.Snapshot() == Packet);
         if (Held) { Check(*Held, Prior); }
         if (Step % 100 == 1) { Held = Packet; Prior = Model; }
@@ -350,7 +428,9 @@ void CheckGeometryChanges(IRenderScene& Scene)
         CHECK(Scene.Apply({{}, {&Value, 1}, {}}));
         auto Updated = Scene.Snapshot();
         CHECK(Updated && Updated != Held && Updated->Size() == 1 && (*Updated)[0] == Value);
+        CheckChanges(Held, Updated, KindCount);
         CHECK(Scene.Apply({{}, {}, {&Key, 1}}));
+        CheckChanges(Updated, Scene.Snapshot(), KindCount);
         CHECK((*Held)[0] == First && (*Updated)[0] == Value);
     }
 }
@@ -388,6 +468,24 @@ int main()
     CheckBatches(*B);
     CheckGeometryChanges(*B);
     CHECK(A->Snapshot() == Saved && B->Snapshot()->Size() == 0);
+    auto* Other = Service->CreateScene(ESpaceDimType::Space2D);
+    CHECK(Other);
+    CheckCompaction(*Other);
+    Service->DestroyScene(Other);
+    Other = Service->CreateScene(ESpaceDimType::Space2D);
+    CHECK(Other && Other->Apply({{}, Values, {}}));
+    const auto Foreign = Other->Snapshot();
+    CHECK(Foreign->Revision == Saved->Revision);
+    Service->DestroyScene(Other);
+    auto Next = Values;
+    Next[2].Intent.Set(ERenderParticipation::CastShadow, false);
+    CHECK(A->Apply({{}, Next, {}}));
+    auto Published = A->Snapshot();
+    CHECK(!Published->ChangesSince(Foreign));
+    CheckChanges(Saved, Published, KindCount);
+    CheckRejection(*A);
+    CHECK(Published == A->Snapshot());
+    CheckChanges(Saved, Published, KindCount);
 
     Mesh.OverrideMaterials = {};
     Skin.OverrideMaterials = {};
@@ -395,7 +493,7 @@ int main()
     Group.OverrideMaterials = {};
     CHECK(Manager.BeginUninstall("RenderScene").IsPending());
     CHECK(!Registry.Acquire<IRenderSceneService>() && !Service->CreateScene(ESpaceDimType::Space2D));
-    CHECK(!A->Apply({}) && A->Snapshot() == Saved);
+    CHECK(!A->Apply({}) && A->Snapshot() == Published);
     Service->DestroyScene(B);
     Service->DestroyScene(A);
     CHECK(Manager.Poll().IsPending());
@@ -403,6 +501,7 @@ int main()
     CHECK(Manager.Wait() && !Manager.InstalledCount() && !Registry.Count());
 
     CHECK(Saved->Size() == KindCount && Weak.lock() == Saved && Page.lock() == Saved->Pages.front());
+    CheckChanges(Saved, Published, KindCount);
     // The old controls now exist only in pages whose provider has unloaded.
     CHECK(Mesh.OverrideMaterials.SetMaterial(2, {3, 4}));
     Skin.OverrideMaterials = Mesh.OverrideMaterials;

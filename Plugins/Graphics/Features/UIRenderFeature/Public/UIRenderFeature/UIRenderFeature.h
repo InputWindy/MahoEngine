@@ -106,6 +106,9 @@ private:
 };
 
 /// Attach to one TRenderFramework. All methods run serially on its driver.
+/// Budget work units are upload bytes (geometry and changed visible atlas pages).
+/// The hard byte limit covers rounded buffer capacities, visible pages counted
+/// once per index, and the optional UI-owned canvas. No visible work is dropped.
 /// Publish an immutable FUIDrawSnapshot in this graph's blackboard before OnRecord.
 /// For an overlay, first publish a written, loadable FRenderViews::Main.DisplayColor.
 /// Blend in display-linear light before the terminal encoding and screen transform.

@@ -249,14 +249,26 @@ public:
         // validates the published view indices again when they are available.
         auto* Output = TPipeline::Open(*Board, Count);
         if (!Output) return Context.RequestAbort();
+        // Partition once using this producer's actual typed request set.
+        // Keep the plan local to this declaration, including on abort.
+        [[maybe_unused]] auto Plan = [&]
+        {
+            if constexpr (requires { FBackend::PlanViews(Context.Budget, Inputs->Main, Inputs->Captures); })
+                return FBackend::PlanViews(Context.Budget, Inputs->Main, Inputs->Captures);
+            else return FNoConfig{};
+        }();
         const auto Record = [&](const typename FRequests::FRequest* Input, FSampling& Slot,
                                 const FRenderViewResources* View, std::size_t Index)
         {
             if (!Input) return true;
             if (Slot.IsEnabled() || (View && View->bDepthOnly)) return false;
             FSamplingPolicy Result{};
-            return Backend->Record(Context, *Input, View, Index, Result)
-                && Slot.Set(std::move(Result), Context.Builder);
+            if constexpr (std::same_as<decltype(Plan), FNoConfig>)
+            {
+                if (!Backend->Record(Context, *Input, View, Index, Result)) return false;
+            }
+            else if (!Backend->Record(Context, *Input, View, Index, Result, Plan)) return false;
+            return Slot.Set(std::move(Result), Context.Builder);
         };
         if (!Record(Inputs->Main, Output->Main, Views ? &Views->Main : nullptr, 0))
             return Context.RequestAbort();

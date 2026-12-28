@@ -493,6 +493,9 @@ bool FCascadeDepthPasses::Record(const FRenderFrameContext& Ctx, std::span<const
         || (!Opaque.empty() && !Prepare(Ctx.Pipelines, State->OpaqueShader, State->OpaquePipeline)))
         return false;
 
+    const std::uint64_t Texels = std::uint64_t{Grid.Columns} * Grid.Rows * TileResolution * TileResolution;
+    if (!Ctx.Budget.ReserveBytes(Texels * sizeof(float))) return false;
+    Ctx.Budget.Charge(Texels);
     const auto Atlas = Graph.CreateTransientTexture({Grid.Columns * TileResolution, Grid.Rows * TileResolution, 1,
         ERHIFormat::D32_SFloat, ERHITextureUsage::DepthStencilAttachment | ERHITextureUsage::Sampled, "CSM.Atlas"});
     if (!Atlas.IsValid()) return false;

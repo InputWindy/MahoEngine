@@ -50,12 +50,14 @@ public:
     {
         if (!Update.Origin.IsFinite() || Update.Removals.size() > Count) { return false; }
         Holes.reserve(Update.Removals.size());
+        Changes.reserve(Update.Removals.size());
         for (const auto Key : Update.Removals)
         {
             const auto It = Locations.find(Key);
             if (It == Locations.end() || It->second.Seen == Stamp) { return false; }
             It->second.Seen = Stamp;
             Holes.push_back(It->second.Index);
+            Changes.push_back({Key, It->second.Index, FRenderProxyChange::Missing});
         }
 
         if (Locations.empty() && !Update.Upserts.empty())
@@ -72,9 +74,16 @@ public:
             {
                 const auto& Old = Current->Pages[I]->Proxies;
                 const auto Rows = Writes.first(Old.size());
-                if (!std::equal(Rows.begin(), Rows.end(), Old.begin()))
+                const auto First = std::mismatch(Rows.begin(), Rows.end(), Old.begin()).first;
+                if (First != Rows.end())
                 {
                     if (!std::all_of(Rows.begin(), Rows.end(), IsValidRenderProxy)) { return false; }
+                    for (auto J = static_cast<std::size_t>(First - Rows.begin()); J < Rows.size(); ++J)
+                    {
+                        if (Rows[J] == Old[J]) { continue; }
+                        const auto Row = I * Capacity + J;
+                        Changes.push_back({Rows[J].Key(), Row, Row});
+                    }
                     Begin();
                     auto Page = Allocator.Page();
                     Page->Proxies.assign(Rows.begin(), Rows.end());
@@ -93,7 +102,7 @@ public:
                 auto& Location = It->second;
                 if (Location.Seen == Stamp) { return false; }
                 Location.Seen = Stamp;
-                if ((*Current)[Location.Index] != P) { Write(Location.Index, P); }
+                if ((*Current)[Location.Index] != P) { Write(Location.Index, P, Location.Index); }
                 continue;
             }
 
@@ -103,7 +112,7 @@ public:
             if (!Holes.empty()) { Holes.pop_back(); }
             Added.push_back(Key);
             Locations.emplace(Key, FLocation{Index, Stamp});
-            Write(Index, P);
+            Write(Index, P, FRenderProxyChange::Missing);
         }
 
         if (!Next && Current && Holes.empty() && Current->Origin == Update.Origin) { return true; }
@@ -119,7 +128,24 @@ public:
         for (const auto Index : Holes)
         {
             --Count;
-            if (Index != Count) { Write(Index, (*Next)[Count]); }
+            if (Index != Count)
+            {
+                const auto& Source = (*Next)[Count];
+                const auto Old = Locations.find(Source.Key())->second.Index;
+                // An insertion may have reused a tail hole before compaction.
+                const bool AddedHere = Old >= Current->Size() || (*Current)[Old].Key() != Source.Key();
+                Write(Index, Source, AddedHere ? FRenderProxyChange::Missing : Old);
+            }
+        }
+        if (!Holes.empty())
+        {
+            // A live row may have been updated and then moved several times.
+            // Each vacated destination is written once. Only its last position
+            // survives in the dense prefix, with its original Before index.
+            std::erase_if(Changes, [this](const FRenderProxyChange& Row)
+            {
+                return !Row.IsRemoval() && Row.After >= Count;
+            });
         }
         const auto PageCount = Count / Capacity + (Count % Capacity != 0);
         Next->Pages.resize(PageCount);
@@ -127,6 +153,8 @@ public:
         {
             EditPage(PageCount - 1).Proxies.resize(Count % Capacity);
         }
+
+        if (Current) { FRenderScenePacket::SetChanges(Current, Next, std::move(Changes)); }
 
         // No allocation or user code after this point.
         for (const auto Index : Holes)
@@ -182,9 +210,10 @@ private:
         return *Edits[Page];
     }
 
-    void Write(std::size_t Index, const FRenderProxy& P)
+    void Write(std::size_t Index, const FRenderProxy& P, std::size_t Before)
     {
         Begin();
+        if (Current) { Changes.push_back({P.Key(), Before, Index}); }
         auto& Values = EditPage(Index / Capacity).Proxies;
         if (Index % Capacity == Values.size()) { Values.push_back(P); }
         else { Values[Index % Capacity] = P; }
@@ -197,6 +226,7 @@ private:
     std::size_t Count;
     std::vector<FRenderProxyKey> Added;
     std::vector<std::size_t> Holes;
+    std::vector<FRenderProxyChange> Changes;
     std::shared_ptr<FRenderScenePacket> Next;
     std::vector<FRenderProxyPage*> Edits;
 };

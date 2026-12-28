@@ -9,6 +9,8 @@ namespace Maho::GPUDriven
 // Distinct shader layouts for a clustered grid, a reservoir and no lights.
 // A project selecting both paths chooses per view; a single-path build
 // never compiles the other compute programs or lighting variants.
+// Charge grid and reservoir storage in bytes. A soft item is one MegaLights
+// candidate at one pixel. Clustered binning never consumes this allowance.
 template<class TShadows, class TGI, bool Clustered, bool Mega, class TShading = FStandardShading>
 struct TLightCullingTraits
 {
@@ -47,6 +49,9 @@ struct TLightCullingTraits
     struct FBackend
     {
         LightingShaders::FLightingPasses Passes;
+        // A CPU index of immutable facts. No view filtering, projected
+        // light data or GPU results survive a declaration.
+        LightingShaders::FLightingPasses::FSceneLights SceneLights;
 
         bool Initialize(const FRenderContext& Ctx)
         {
@@ -54,7 +59,7 @@ struct TLightCullingTraits
             return Passes.Initialize(Ctx, Error, Clustered, Mega, TShading::Models);
         }
 
-        bool Record(const FRenderFrameContext& Ctx, const FInput& GI, FOutput& Out) const
+        bool Record(const FRenderFrameContext& Ctx, const FInput& GI, FOutput& Out)
         {
             const typename TShadows::FViews* Shadows = nullptr;
             const auto* Images = Ctx.Blackboard->Find<FRenderViews>();
@@ -62,7 +67,16 @@ struct TLightCullingTraits
                 || !TShadows::Read(*Ctx.Blackboard, Shadows) || (Shadows && !Shadows->MatchesViews(*Images))) return false;
             Out.GraphId = GI.GraphId;
             Out.Views.resize(GI.Views.size());
-            LightingShaders::FLightingPasses::FSceneLights SceneLights;
+            std::uint64_t CaptureFloor = 0;
+            if constexpr (Mega)
+            {
+                if (Ctx.Budget.WorkItems != UINT64_MAX && !Images->Captures.empty())
+                {
+                    const auto* Inputs = Ctx.Blackboard->Find<FCaptures>();
+                    if (!Inputs || Inputs->Views.size() != Images->Captures.size()
+                        || !SceneLights.CaptureCandidateFloor(Inputs->Views, CaptureFloor)) return false;
+                }
+            }
             const typename TShadows::FSampling Empty{};
             return Private::VisitColorViews(Ctx, [&](const FView& View, auto& Geometry,
                                                      const FRenderViewResources& From, std::size_t Index)
@@ -80,7 +94,8 @@ struct TLightCullingTraits
                         const auto Kind = Light.Type == ELocalLight::Point ? ELocal::Point : ELocal::Spot;
                         return Bound.MatchesLocalLight(Light.ShadowProjection, Kind, Light.Position, Light.Radius);
                     };
-                    return Passes.Prepare(Ctx, View, Index, From, GI.Views[Index], Geometry.Lighting, Match, SceneLights, Out.Views[Index]);
+                    return Passes.Prepare(Ctx, View, Index, From, GI.Views[Index], Geometry.Lighting,
+                        Match, SceneLights, CaptureFloor, Out.Views[Index]);
                 });
             });
         }

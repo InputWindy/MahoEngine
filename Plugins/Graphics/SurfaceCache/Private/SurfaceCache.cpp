@@ -1,13 +1,14 @@
 // Adapted from Maho2 SurfaceCache (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 #include "CaptureInternal.h"
+#include "CardUpdates.h"
+#include <optional>
 #include "SurfaceCacheShaders.h"
 #include <cstring>
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <numeric>
 #include <tuple>
 
 namespace Maho::SurfaceCache
@@ -43,15 +44,24 @@ bool Unit(FShaderFloat3 V)
 
 // Validate layout before any pass is registered. Overlapping tiles would race
 // in a compute dispatch, even if the two objects are never visible together.
-bool Validate(const FRequest& R)
+bool Validate(const FRDGGraphView& Graph,const FRequest& R,const FCardHistory* Previous)
 {
-    if (!R.Capture || !R.Sky || R.Update>EUpdate::ReadOnly
-        || (!R.Resident && R.Update!=EUpdate::Upload) || !Unit(R.ToSun) || !Rgb(R.SunRadiance)
+    if (!R.Capture || !R.Capture.use_count() || !R.Sky || !R.Sky.use_count() || R.MaxDeferredUpdates==UINT32_MAX
+        || !Unit(R.ToSun) || !Rgb(R.SunRadiance)
         || !Finite(R.Eye) || !(R.SkyScale>=0 && R.SkyScale<=65504)
         || !Finite(R.WorldToShadowUv) || !std::isfinite(R.ShadowBias)
         || !(R.Blend>=0 && R.Blend<=1) || !(R.Bounce>=0 && R.Bounce<=1)
         || !(R.BounceDistance>0 && R.BounceDistance<=1e5f)
         || !(R.DepthTolerance>0 && R.DepthTolerance<=1) || R.Lights.size()>1024) return false;
+    if (R.SunDepth.IsValid() && R.SunRadiance!=FShaderFloat3{})
+    {
+        // A matching content version cannot make a handle from another
+        // graph valid, even on a read-only or completely deferred update.
+        const auto D=Graph.GetTextureDesc(R.SunDepth);
+        if (!D || D->Dimension!=ERHITextureDimension::Texture2D || D->ArrayLayers!=1
+            || D->Depth!=1 || D->SampleCount!=ERHISampleCount::Count1 || D->Format==F::Unknown
+            || IsIntegerColorFormat(D->Format) || !HasFlag(D->Usage,U::Sampled)) return false;
+    }
     for (const auto& Light : R.Lights)
         if (!Finite(Light.Position) || !Rgb(Light.Radiance) || !(Light.Radius>0 && Light.Radius<=1e8f)
             || !Unit(Light.Direction) || !(Light.CosOuter>=-1 && Light.CosInner<=1
@@ -64,6 +74,7 @@ bool Validate(const FRequest& R)
     for (auto N=R.Sky->Edge; N; N/=2) CubeWords+=24*N*N;
     if (R.Sky->Cube.size()!=CubeWords) return false;
     for (const auto& C : R.Sky->SH) if (!Finite(C)) return false;
+    if (Previous && SameSnapshot(Previous->Capture,R.Capture)) return true;
     std::vector<bool> Used((A.Edge/16)*(A.Edge/16));
     std::size_t Bytes=0;
     for (const auto& C : A.Cards)
@@ -170,68 +181,59 @@ bool CopyHistory(FRDGGraphView& Graph, FRDGTextureHandle Source, FRDGTextureHand
     });
 }
 
-bool PrepareWork(const FRequest& R, std::uint64_t Frame, std::vector<FWords>& Work, FOutput& Out)
+void PrepareWork(const FRequest& R,std::span<const unsigned> Order,std::vector<FWords>& Work,const FOutput& Out)
 {
     const auto& A=*R.Capture;
-    std::vector<std::uint32_t> Hits(A.Cards.size());
-    // Card IDs in this immutable snapshot are dense, so feedback coalesces
-    // directly into an array without a hash table or a fixed feedback limit.
-    for (const auto& V : R.Feedback)
-    {
-        if (V.Card>=Hits.size() || V.Hits>UINT32_MAX-Hits[V.Card]) return false;
-        Hits[V.Card]+=V.Hits;
-    }
-    std::vector<unsigned> Order(A.Cards.size());
-    std::iota(Order.begin(),Order.end(),0u);
-    if (R.Update==EUpdate::Relight && R.CardBudget && R.CardBudget<Order.size())
-    {
-        const auto Priority=[&](unsigned I)
-        {
-            const auto& P=A.Cards[I].WorldOrigin;
-            const FVec3 Delta{P[0]-R.Eye[0],P[1]-R.Eye[1],P[2]-R.Eye[2]};
-            return std::tuple{UINT32_MAX-Hits[I], Delta.LengthSq(),
-                              (I+Order.size()-(Frame%Order.size()))%Order.size()};
-        };
-        std::partial_sort(Order.begin(),Order.begin()+R.CardBudget,Order.end(),
-            [&](unsigned I,unsigned J){ return Priority(I)<Priority(J); });
-        Order.resize(R.CardBudget);
-    }
-    Out.RelitCards=static_cast<std::uint32_t>(Order.size());
-    std::vector<std::uint32_t> Owners(A.Cards.size());
-    for (unsigned I=0;I<A.Objects.size();++I)
-    {
-        const auto& O=A.Objects[I].Meta;
-        std::fill_n(Owners.begin()+O[2],O[1],I);
-    }
+    // Owners are only needed for the optional bounce path. Locate selected
+    // cards in the ordered object ranges without an atlas-sized owner table.
+    Work.reserve(Out.RelitTiles+R.Lights.size()*3);
     Work.resize(R.Lights.size()*3);
     if (!R.Lights.empty()) std::memcpy(Work.data(),R.Lights.data(),R.Lights.size_bytes());
-    const auto First=Work.size();
     for (const auto Id : Order)
     {
         const auto& C=A.Cards[Id];
-        const auto& O=A.Objects[Owners[Id]].Meta;
+        unsigned Begin=0,Count=0;
+        if (R.Bounce>0 && !Out.HistoryReset)
+        {
+            const auto It=std::upper_bound(A.Objects.begin(),A.Objects.end(),Id,
+                [](unsigned Key,const FSurfaceCardSet& Object) {return Key<Object.Meta[2];});
+            const auto& O=(It-1)->Meta;
+            Begin=O[2];
+            Count=O[1];
+        }
         for (unsigned Y=0;Y<unsigned(C.AtlasRect[3]);Y+=8)
         for (unsigned X=0;X<unsigned(C.AtlasRect[2]);X+=8)
-            Work.push_back({Id,X|(Y<<16),O[2],O[1]});
+            Work.push_back({Id,X|(Y<<16),Begin,Count});
     }
-    Out.RelitTiles=static_cast<std::uint32_t>(Work.size()-First);
-    return Out.RelitTiles>0;
 }
 
 class FProvider final : public ISurfaceCache
 {
     using FVariants=std::tuple<TCompiledShader<TRelight<false,false>>,TCompiledShader<TRelight<false,true>>,
-                              TCompiledShader<TRelight<true,false>>,TCompiledShader<TRelight<true,true>>,
-                              TCompiledShader<TRelight<true,false,true>>,TCompiledShader<TRelight<true,true,true>>>;
+                              TCompiledShader<TRelight<true,false>>,TCompiledShader<TRelight<true,true>>>;
     FVariants Variants;
     bool Ready=false;
+    std::optional<FCardHistory> Last, Proposed;
+    std::uint64_t Awaiting=0;
+    FRDGExecution Submitted{};
 
-    template<bool Reuse,bool Shadow,bool Bounce=false>
+    // No wait for a pending graph. Until submission is confirmed the old
+    // textures may already have changed. A subsequent writer initializes all
+    // cards instead of claiming a hit on either unconfirmed version.
+    void Confirm() noexcept
+    {
+        if (Submitted.GetStatus()==ERDGSubmitStatus::Accepted) Last=std::move(Proposed);
+        else Last.reset();
+        Proposed.reset();
+        Submitted={};
+    }
+
+    template<bool Bounce,bool Shadow>
     bool Dispatch(const FRenderFrameContext& Ctx,const FRequest& R,const FOutput& Out,
                   FRDGBufferHandle Params,FRDGBufferHandle Jobs,FRDGTextureHandle Previous,
                   FRHIExtent2D Extent) const
     {
-        using S=TRelight<Reuse,Shadow,Bounce>;
+        using S=TRelight<Bounce,Shadow>;
         const auto Program=Ctx.Pipelines.GetOrCreateComputePipeline(std::get<TCompiledShader<S>>(Variants));
         const auto& I=Out.Images;
         typename S::FParameters P{};
@@ -272,9 +274,41 @@ public:
         return Ready;
     }
 
+    void Reset() noexcept override
+    {
+        Last.reset();
+        Proposed.reset();
+        Awaiting=0;
+        Submitted={};
+    }
+
+    bool Observe(const FRDGExecution& Execution) noexcept override
+    {
+        const auto Status=Execution.GetStatus();
+        if (!Awaiting || Awaiting!=Execution.GraphId || !Execution
+            || (Status!=ERDGSubmitStatus::Accepted && Status!=ERDGSubmitStatus::Pending))
+        {
+            // A read-only declaration could not have changed the atlas.
+            // Losing its submission must not discard the last accepted bake.
+            if (Proposed) Reset();
+            else Awaiting=0;
+            return false;
+        }
+        Awaiting=0;
+        if (Proposed)
+        {
+            Submitted=Execution;
+            if (Status==ERDGSubmitStatus::Accepted) Confirm();
+        }
+        return true;
+    }
+
     bool Record(const FRenderFrameContext& Ctx,const FRequest& R,FOutput& Out) override
     {
-        if (!Ready || !Ctx.Caps || !Validate(R)) return false;
+        if (!Ready || !Ctx.Caps || (R.Resident && Awaiting)) return false;
+        if (R.Resident && Proposed) Confirm();
+        const auto* Prior=R.Resident && Last ? &*Last : nullptr;
+        if (!Validate(Ctx.Builder,R,Prior)) return false;
         const auto& A=*R.Capture;
         const auto& Caps=Ctx.Caps->Raw;
         if (A.Edge>Caps.MaxTextureDimension2D || sizeof(FUniform)>Caps.MaxUniformBufferRange
@@ -284,11 +318,51 @@ public:
         auto& Graph=Ctx.Builder;
         const auto Descs=Describe(A.Edge,R.Sky->Edge);
         FOutput Result;
+        FCardHistory Next(R);
+        std::vector<unsigned> Order;
+        const auto Limit=std::uint32_t((std::min<std::uint64_t>)(R.CardBudget,Ctx.Budget.Remaining()));
+        if (!SelectCards(R,Prior,Next,Limit,Order,Result)) return false;
+        std::vector<FWords> Work;
+        const auto ObjectsBytes=FCardLookup::TableBytes(unsigned(A.Objects.size()),A.Lookup.Nodes()!=0);
+        std::uint64_t Required=ObjectsBytes+A.Cards.size()*sizeof(FSurfaceCard);
+        if (!Order.empty())
+        {
+            // Check the hard limit before expanding a card into up to 256
+            // work items. The validated rectangles cannot overlap.
+            for (const auto Id : Order)
+            {
+                const auto& Rect=A.Cards[Id].AtlasRect;
+                Result.RelitTiles+=(unsigned(Rect[2])/8)*(unsigned(Rect[3])/8);
+            }
+            const auto JobBytes=R.Lights.size_bytes()+Result.RelitTiles*sizeof(FWords);
+            if (!Result.RelitTiles || JobBytes>Caps.MaxStorageBufferRange) return false;
+            Required+=sizeof(FUniform)+JobBytes;
+        }
+        if (Result.Update==EUpdate::Upload)
+            Required+=A.Texels.size()+R.Sky->Cube.size()*sizeof(std::uint16_t);
+        // The resident atlas belongs to its owner. Account for transient
+        // logical storage, CPU upload buffers and any bounce history copy.
+        if (!R.Resident)
+            Required+=std::uint64_t(A.Edge)*A.Edge*(14+8+1+4)+R.Sky->Cube.size()*sizeof(std::uint16_t);
+        if (!Order.empty() && R.Bounce>0 && !Result.HistoryReset)
+            Required+=std::uint64_t(A.Edge)*A.Edge*8;
+        if (!Ctx.Budget.ReserveBytes(Required)) return false;
+        if (!Order.empty()) PrepareWork(R,Order,Work,Result);
         auto& I=Result.Images;
         for (std::size_t K=0;K<I.size();++K)
         {
             const auto& D=Descs[K];
-            I[K]=R.Resident ? (*R.Resident)[K] : Graph.CreateTransientTexture(D);
+            if (R.Resident)
+            {
+                const auto& Declared=R.Resident->Descs[K];
+                if (!R.Resident->Textures[K].IsValid() || Declared.Width!=D.Width
+                    || Declared.Height!=D.Height || Declared.Format!=D.Format
+                    || Declared.ArrayLayers!=D.ArrayLayers || Declared.Depth!=D.Depth
+                    || Declared.Dimension!=D.Dimension || Declared.MipLevels!=D.MipLevels
+                    || Declared.SampleCount!=D.SampleCount || !HasFlag(Declared.Usage,D.Usage)) return false;
+                I[K]=Graph.ImportExternalTexture(D.DebugName,R.Resident->Textures[K],Declared,T::Undefined);
+            }
+            else I[K]=Graph.CreateTransientTexture(D);
             const auto Assigned=Graph.GetTextureDesc(I[K]);
             if (!Assigned || Assigned->Width!=D.Width || Assigned->Height!=D.Height || Assigned->Format!=D.Format
                 || Assigned->Dimension!=D.Dimension || Assigned->MipLevels!=D.MipLevels
@@ -307,14 +381,20 @@ public:
         Bound.CardCount=static_cast<unsigned>(A.Cards.size());
         Bound.ObjectCount=static_cast<unsigned>(A.Objects.size());
         if (!Bound.Cards.IsValid() || !Bound.Objects.IsValid()) return false;
-        if (R.Update==EUpdate::ReadOnly)
+        const auto Publish=[&]
         {
+            if (R.Resident)
+            {
+                Awaiting=Graph.GetGraphId();
+                if (!Order.empty() || Result.Binding.DeferredCards || !Prior
+                    || Prior->Lights!=Next.Lights || Prior->Global!=Next.Global)
+                    Proposed=std::move(Next);
+            }
+            Ctx.Budget.Charge(Result.RelitCards);
             Out=Result;
             return true;
-        }
-        std::vector<FWords> Work;
-        if (!PrepareWork(R,Ctx.FrameNumber,Work,Result) || Work.size()*sizeof(FWords)>Caps.MaxStorageBufferRange)
-            return false;
+        };
+        if (Order.empty()) return Publish();
         const auto Width=(std::min)(Result.RelitTiles,Caps.MaxComputeWorkGroupCount[0]);
         if (!Width) return false;
         const auto Height=(Result.RelitTiles+Width-1)/Width;
@@ -329,19 +409,12 @@ public:
         Ubo.Shadow=R.WorldToShadowUv;
         const auto Params=Upload(Graph,std::span(&Ubo,1),BU::Uniform,"SurfaceCache.Lighting");
         const auto Jobs=Upload(Graph,Work,BU::Storage,"SurfaceCache.Work");
-        const bool Project=R.SunDepth.IsValid();
-        if (R.Update==EUpdate::Upload)
+        const bool Project=Next.Global.Projected;
+        if (Result.HistoryReset)
         {
-            if (!Transfer(Graph,R,Result)) return false;
+            if (Result.Update==EUpdate::Upload && !Transfer(Graph,R,Result)) return false;
             if (!(Project ? Dispatch<false,true>(Ctx,R,Result,Params,Jobs,{},Extent)
                           : Dispatch<false,false>(Ctx,R,Result,Params,Jobs,{},Extent))) return false;
-        }
-        else if (R.Bounce==0)
-        {
-            // Every invocation only touches its own texel. No other card
-            // samples the atlas in this variant, even on a partial refresh.
-            if (!(Project ? Dispatch<true,true>(Ctx,R,Result,Params,Jobs,{},Extent)
-                          : Dispatch<true,false>(Ctx,R,Result,Params,Jobs,{},Extent))) return false;
         }
         else
         {
@@ -349,11 +422,10 @@ public:
             const auto Prev=Graph.CreateTransientTexture({A.Edge,A.Edge,1,F::R16G16B16A16_SFloat,
                 U::TransferDst|U::Sampled,"SurfaceCache.Previous"});
             if (!CopyHistory(Graph,I[Radiance],Prev)) return false;
-            if (!(Project ? Dispatch<true,true,true>(Ctx,R,Result,Params,Jobs,Prev,Extent)
-                          : Dispatch<true,false,true>(Ctx,R,Result,Params,Jobs,Prev,Extent))) return false;
+            if (!(Project ? Dispatch<true,true>(Ctx,R,Result,Params,Jobs,Prev,Extent)
+                          : Dispatch<true,false>(Ctx,R,Result,Params,Jobs,Prev,Extent))) return false;
         }
-        Out=Result;
-        return true;
+        return Publish();
     }
 };
 } // namespace

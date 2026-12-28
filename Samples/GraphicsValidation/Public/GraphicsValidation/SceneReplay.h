@@ -18,6 +18,7 @@ struct FOptions
     std::filesystem::path Scene, Reference, LinearReference;
     std::filesystem::path Output = "Saved/SceneReplay";
     std::uint32_t Width = 384, Height = 256, Frames = 16, ShadowPool = 32;
+    std::uint32_t ShadowPageTarget = UINT32_MAX;
     bool RequireTimings = false;
     bool IsleMaterials = false, AnimateMaterials = false, LayeredMaterials = false;
     bool ProgramMaterials = false, SoftSun = false, CaptureHistory = false;

@@ -18,11 +18,6 @@ MAHO_BEGIN_SHADER_PARAMETERS(FNew)
     MAHO_WRITE_TEXTURE_2D(Frames, R8_UNorm)
     MAHO_WRITE_TEXTURE_2D(Moments, R16G16_SFloat)
 MAHO_END_SHADER_PARAMETERS()
-MAHO_BEGIN_SHADER_PARAMETERS(FInPlace)
-    MAHO_READ_WRITE_TEXTURE_2D(Radiance, R16G16B16A16_SFloat)
-    MAHO_READ_WRITE_TEXTURE_2D(Frames, R8_UNorm)
-    MAHO_READ_WRITE_TEXTURE_2D(Moments, R16G16_SFloat)
-MAHO_END_SHADER_PARAMETERS()
 MAHO_BEGIN_SHADER_PARAMETERS(FHistory)
     MAHO_WRITE_TEXTURE_2D(Radiance, R16G16B16A16_SFloat)
     MAHO_READ_WRITE_TEXTURE_2D(Frames, R8_UNorm)
@@ -30,10 +25,10 @@ MAHO_BEGIN_SHADER_PARAMETERS(FHistory)
     MAHO_SAMPLED_TEXTURE_2D(Previous, LinearClamp)
 MAHO_END_SHADER_PARAMETERS()
 
-template<bool Reuse, bool Shadow, bool Bounce=false>
+template<bool Bounce, bool Shadow>
 struct TRelight
 {
-    using FTemporal = std::conditional_t<Bounce,FHistory,std::conditional_t<Reuse,FInPlace,FNew>>;
+    using FTemporal = std::conditional_t<Bounce,FHistory,FNew>;
     using FProjected = std::conditional_t<Shadow,FShadow,FEmpty>;
     static constexpr FShaderGroupSize GroupSize{8,8,1};
     MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
@@ -51,7 +46,7 @@ struct TRelight
     // Each 8x8 group owns disjoint texels. All bounce taps read the immutable
     // pre-update atlas, never the concurrently rewritten radiance image.
     static inline const std::string Source = std::string("#version 460\n#include <Maho/Parameters.glsl>\n")
-        + (Reuse ? "#define REUSE\n" : "") + (Shadow ? "#define PROJECTED\n" : "")
+        + (Shadow ? "#define PROJECTED\n" : "")
         + (Bounce ? "#define BOUNCE\n" : "") + R"glsl(
 vec4 paramsAt(uint i) { return uintBitsToFloat(Lighting[i]); }
 vec4 cardAt(uint i) {
@@ -159,18 +154,14 @@ void main() {
     float lum=dot(target,vec3(.2126,.7152,.0722));
     float frames=1.0;
     vec2 moments=min(vec2(lum,lum*lum),vec2(65504));
-#ifdef REUSE
+#ifdef BOUNCE
     frames=min(255.0,round(imageLoad(Frames,texel).r*255.0)+1.0);
     vec2 old=imageLoad(Moments,texel).rg;
     float sigma=sqrt(max(0.0,old.y-old.x*old.x));
     float change=clamp((abs(lum-old.x)-sigma)/max(lum+old.x,1e-4),0,1);
     float alpha=max(paramsAt(2u).x,max(1.0/frames,change));
     moments=mix(old,moments,alpha);
-#ifdef BOUNCE
     target=mix(texelFetch(Previous,texel,0).rgb,target,alpha);
-#else
-    target=mix(imageLoad(Radiance,texel).rgb,target,alpha);
-#endif
 #endif
     imageStore(Frames,texel,vec4(frames/255.0));
     imageStore(Moments,texel,vec4(moments,0,0));

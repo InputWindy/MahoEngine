@@ -43,6 +43,8 @@ struct FBinding
     std::uint32_t CardCount{}, ObjectCount{};
     std::array<FShaderFloat3, 9> SkySH{};
     bool IndexedObjects = false;
+    // Nonzero only with explicit permission to present older lighting.
+    std::uint32_t DeferredCards{}, OldestDeferred{};
 };
 
 static_assert(sizeof(FSurfaceCard)==112 && sizeof(FSurfaceCardSet)==80);

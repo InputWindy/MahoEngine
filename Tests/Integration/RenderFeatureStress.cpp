@@ -128,6 +128,7 @@ bool Run()
     Idle.Print(Label, "idle");
 
     FTimings IntentEdits;
+    std::size_t IntentRows = 0;
     for (std::size_t I = 0; I < 64; ++I)
     {
         const auto Before = Render->Snapshot();
@@ -143,6 +144,11 @@ bool Run()
         const auto Next = Render->Snapshot();
         CHECK(Next && Next->Revision > Before->Revision && Next->Pages.size() == Before->Pages.size());
         CHECK(Next->Size() == KEntityCount && (*Next)[Index].Intent == Target.Intent && Previous.Intent != Target.Intent);
+        const auto Changes = Next->ChangesSince(Before);
+        CHECK(Changes && Changes->size() == 1);
+        const auto& Edit = Changes->front();
+        CHECK(Edit.Key == Previous.Key() && Edit.Before == Index && Edit.After == Index);
+        IntentRows += Changes->size();
         CHECK(Render->GetStats().LastVisitedEntities > 0 && Render->GetStats().LastVisitedEntities < KEntityCount);
         for (std::size_t J = 0; J < Next->Pages.size(); ++J)
         {
@@ -150,6 +156,8 @@ bool Run()
         }
     }
     IntentEdits.Print(Label, "one_intent");
+    std::printf("render dim=%d mode=intent_delta edits=%zu rows=%zu bytes=%zu\n", Label,
+        IntentEdits.Microseconds.size(), IntentRows, IntentRows * sizeof(FRenderProxyChange));
     CHECK(CheckModel(Render->Snapshot(), KEntityCount));
 
     std::size_t ChangedPages = 0;
@@ -163,6 +171,11 @@ bool Run()
         CHECK(Tick(Sparse));
         const auto Next = Render->Snapshot();
         CHECK(Next && Next->Revision > Before->Revision && Next->Pages.size() == Before->Pages.size());
+        const auto Changes = Next->ChangesSince(Before);
+        CHECK(Changes && Changes->size() == 1);
+        const auto& Edit = Changes->front();
+        CHECK(Edit.Before == Edit.After && Edit.After < Next->Size() && Edit.Key.Object == Target.Entity.Pack());
+        CHECK((*Before)[Edit.Before].RelativePosition.Y + 1 == (*Next)[Edit.After].RelativePosition.Y);
         CHECK(Render->GetStats().LastVisitedEntities > 0 && Render->GetStats().LastVisitedEntities < KEntityCount);
         for (std::size_t J = 0; J < Next->Pages.size(); ++J)
         {
@@ -181,9 +194,12 @@ bool Run()
 
     for (unsigned I = 0; I < 20; ++I)
     {
+        const auto Before = Render->Snapshot();
         Reg.Query().ForEach([](FWorld& World) { World.RelativePosition.Y += 1; });
         for (auto& Value : Model) { Value.Y += 1; }
         CHECK(Tick(Full) && Render->GetStats().LastVisitedEntities == KEntityCount);
+        const auto Changes = Render->Snapshot()->ChangesSince(Before);
+        CHECK(Changes && Changes->size() == KEntityCount);
     }
     Full.Print(Label, "all_write");
     CHECK(CheckModel(Render->Snapshot(), KEntityCount));
@@ -196,12 +212,25 @@ bool Run()
         // Replace half the world at constant population. The old lifecycle events
         // overflow the ring. Surviving slots and fresh generations must still agree.
         CHECK(Reg.DestroyPartitionGroup(2) == KHalf);
+        const auto Before = Render->Snapshot();
         for (auto J = KHalf; J < KEntityCount; ++J)
         {
             const auto Previous = Model[J].Entity;
             CHECK(Spawn(J) && Model[J].Entity != Previous);
         }
         CHECK(Tick(Churn) && CheckModel(Render->Snapshot(), KEntityCount));
+        const auto Next = Render->Snapshot();
+        const auto Changes = Next->ChangesSince(Before);
+        CHECK(Changes);
+        std::size_t Added = 0, Removed = 0;
+        for (const auto& Edit : *Changes)
+        {
+            Added += Edit.IsAddition();
+            Removed += Edit.IsRemoval();
+            CHECK(Edit.IsAddition() || (*Before)[Edit.Before].Key() == Edit.Key);
+            CHECK(Edit.IsRemoval() || (*Next)[Edit.After].Key() == Edit.Key);
+        }
+        CHECK(Added == KHalf && Removed == KHalf);
     }
     Churn.Print(Label, "replace_half");
     Reg.Clear();
@@ -279,6 +308,9 @@ bool MaterialChanges()
         CHECK(Tick(Single, &SingleTotal, Start));
         const auto Next = Render->Snapshot();
         CHECK(Next && Next->Size() == KEntityCount && Next->Pages.size() == Before->Pages.size());
+        const auto Changes = Next->ChangesSince(Before);
+        CHECK(Changes && Changes->size() == 1);
+        CHECK(Changes->front().Before == Index && Changes->front().After == Index);
         for (std::size_t P = 0; P < Before->Pages.size(); ++P)
         {
             CHECK((Next->Pages[P] != Before->Pages[P]) == (P == Index / FRenderProxyPage::Capacity));

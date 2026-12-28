@@ -62,8 +62,8 @@ void PrepareCards(FCardProducer& Cards)
     SC::FSkyDome Sky;
     Sky.SunDiskIntensity = 0;
     EXPECT(Cards.Cache->BakeSky(Sky,16,Cards.Sky));
-    Cards.Request.Capture = &Cards.Capture;
-    Cards.Request.Sky = &Cards.Sky;
+    Cards.Request.Capture = std::make_shared<const SC::FCapture>(Cards.Capture);
+    Cards.Request.Sky = std::make_shared<const SC::FSky>(Cards.Sky);
     Cards.Request.SkyScale = 0;
 }
 
@@ -108,7 +108,7 @@ struct FInputs final : IRenderFeature
                 OnDetach(Ctx);
                 return false;
             }
-            History.Current = Pyramids[0];
+            History = FOcclusion{}.Prepare(Pyramids[0], {Side,Side}, 0);
             Shadows.Provider = Map.get();
             Shadows.Casters = Casters.get();
             Shadows.Resolution.NearRadius = 16;
@@ -149,8 +149,7 @@ struct FInputs final : IRenderFeature
     void Publish(const FRDGExecution& Execution)
     {
         EXPECT(Execution.GetStatus() == ERDGSubmitStatus::Accepted && Shadows.Observe(Execution));
-        History.Previous = History.Current;
-        History.Current = History.Previous == Pyramids[0] ? Pyramids[1] : Pyramids[0];
+        History = History.Prepare(History.Current == Pyramids[0] ? Pyramids[1] : Pyramids[0], {Side,Side}, 0);
     }
 };
 } // namespace DesktopMatrix
@@ -279,7 +278,8 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
         EXPECT(Execution.Slot < AtlasResident.size());
         EXPECT(UI.GetLastFrameStats().AtlasUploads == (AtlasResident[Execution.Slot] ? 0u : 1u));
         AtlasResident[Execution.Slot] = true;
-        if (Cards.Request.Update == SC::EUpdate::ReadOnly) EXPECT(!Cards.Output.TextureUploadBytes);
+        EXPECT(Cards.Cache->Observe(Execution));
+        if (Cards.Output.Update == SC::EUpdate::ReadOnly) EXPECT(!Cards.Output.TextureUploadBytes);
         return Execution;
     };
     const auto PixelAt = [&](unsigned X, unsigned Y)
@@ -298,7 +298,6 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
     EXPECT(std::abs(int(Upper[1])-int(Lower[1])) >= 4);
     EXPECT(std::abs(int(Upper[0])-int(Lower[0])) <= 2);
     EXPECT(Cards.Output.TextureUploadBytes);
-    Cards.Request.Update = SC::EUpdate::ReadOnly;
     // Move the opaque marker over the glass. OIT must precede sprites, while
     // the UI remains on top at its original screen position.
     Marker.Rect = {68,56,16,16};
@@ -311,9 +310,11 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
     const auto Number = Tasks.Frame()+1;
     EXPECT(Tasks.Advance(Number).Frame == Number);
     EXPECT(!Renderer.RenderFrame(Tasks,{.UserFrameData=&Run.View}));
+    EXPECT(!Cards.Cache->Observe({})); // Cancel the already declared card binding too.
     EXPECT(!Renderer.GetBlackboard().Find<GPUDriven::FOutput>() && !Renderer.GetBlackboard().Find<FView>());
     Light.Path = ELightPath::MegaLights;
     Run.Read(Submit().Slot);
+    EXPECT(Cards.Output.Update == SC::EUpdate::ReadOnly && !Cards.Output.TextureUploadBytes);
     EXPECT(PixelAt(76,64) == InitialColor && PixelAt(13,13) == MarkerColor && PixelAt(2,2) == Blue);
     Cache.Scale = 0;
     Run.Read(Submit().Slot);

@@ -94,6 +94,8 @@ bool FSimpleLights::Record(const FRenderFrameContext& Context, const FInput& Vie
         Data.Rows[2*N+1] = {L.Radiance[0], L.Radiance[1], L.Radiance[2], 0};
         ++N;
     }
+    if (!Context.Budget.ReserveBytes(sizeof(Data))) return false;
+    Context.Budget.Charge(Data.Count[0]);
     const auto Buffer = Detail::Upload(Context.Builder, std::span(&Data, 1), ERHIBufferUsage::Uniform, "Forward.List");
     if (!Buffer.IsValid()) return false;
     Out = {Context.Builder.GetGraphId(), {Buffer}, Data.Count[0]};

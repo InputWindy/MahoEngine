@@ -165,12 +165,15 @@ bool FMeshBuffers::Import(const FRenderFrameContext& Context, const FView& View,
     // A clear-only view binds one row, referenced by no draw.
     std::vector<FRow> Packed;
     std::vector<float> Cutoffs;
+    if (!Context.Budget.ReserveBytes(std::max<std::uint64_t>(1,Count)*sizeof(FRow))) return false;
+    Context.Budget.Charge(Count);
     Packed.reserve(Count);
     const auto Width = MaxValues * 4u + (Policy.Masked ? 1u : 0u);
     if (Width)
     {
         if (Count > UINT32_MAX / Width || Count > Context.Caps->Raw.MaxStorageBufferRange / sizeof(float) / Width)
             return false;
+        if (!Context.Budget.ReserveBytes(std::max<std::uint64_t>(1,Count*Width)*sizeof(float))) return false;
         Cutoffs.resize(Count * Width);
     }
     for (std::size_t I = 0; I < Count; ++I)

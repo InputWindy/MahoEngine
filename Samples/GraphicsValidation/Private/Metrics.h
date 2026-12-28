@@ -38,7 +38,7 @@ struct FFrame
     double CpuMs{}, SubmitMs{}, GpuMs{}, ShadowMs{}, ReadbackMs{};
     double ShadowBinMs = -1, ShadowRasterMs = -1;
     FCount Samples{};
-    std::array<FCount,18> VSM{};
+    std::array<FCount,20> VSM{};
     bool Captured = false;
     FRDGCompileStats Stats{};
     FRHIResourceInspectStats Memory{};

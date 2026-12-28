@@ -118,7 +118,8 @@ void main(){
 };
 
 // Pick the finest set that fits, including on a cut. Recovery requires
-// headroom at the *finer* setting over ten successive accepted graphs.
+// the finer set to fit for ten successive accepted graphs. Equality must
+// qualify too, otherwise small grants can remain permanently coarsened.
 // No readback, frame index, or assumption about the number of graphs in flight.
 struct FPressure
 {
@@ -147,7 +148,7 @@ void main(){
     uint shift=target, stable=0u;
     if(target<previous && demand(previous)<=Params.Slots){
         shift=previous;
-        if(demand(previous-1u)*10u<=Params.Budget*9u){
+        if(demand(previous-1u)<=Params.Budget){
             stable=Cache[state+1u]+1u;
             if(stable>=10u){ --shift; stable=0u; }
         }
@@ -159,6 +160,9 @@ void main(){
     Counters[11]=previous;
     Counters[12]=target;
     Counters[15]=stable;
+    Counters[18]=Params.Budget;
+    uint selected=demand(shift);
+    Counters[19]=selected-min(selected,Params.Budget);
 }
 )glsl";
 };

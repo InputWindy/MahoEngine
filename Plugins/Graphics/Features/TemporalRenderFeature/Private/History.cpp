@@ -40,7 +40,7 @@ FShaderFloat2 Jitter(std::uint64_t SampleIndex) noexcept
 
 bool FHistory::Initialize(IRHIResources& Device, FRHIExtent2D Size)
 {
-    if (RHI || !Device.IsInitialized() || !Size.Width || !Size.Height) return false;
+    if (RHI || !Device.IsInitialized() || !RequiredBytes(Size)) return false;
     const auto Limit = Device.GetCapabilities().MaxTextureDimension2D;
     if (Limit && (Size.Width > Limit || Size.Height > Limit)) return false;
 
@@ -95,6 +95,7 @@ void FHistory::DeviceFault() noexcept
     Extent = {};
     Front = 0;
     CommittedGraph = 0;
+    PreviousSourceId = 0;
     Previous = {};
     PreviousAlpha = {};
     PreviousReverseZ = false;
@@ -121,11 +122,13 @@ bool FHistory::Prepare(const FRenderFrameContext& Ctx, const FCamera& Camera,
 
     FCandidate Next{};
     Next.Grid = Grid;
+    Next.SourceId = Camera.SourceId;
     Next.Blend = {Camera.HistoryWeight, Camera.DepthTolerance, Camera.MotionFalloff, 0.f};
     auto& P = Next.Projection;
     P.GraphId = GraphId;
     P.StableViewProjection = Camera.ViewProjection;
-    P.HasHistory = CommittedGraph && !Camera.CameraCut && Camera.HistoryWeight > 0;
+    P.HasHistory = CommittedGraph && Next.SourceId == PreviousSourceId
+        && !Camera.CameraCut && Camera.HistoryWeight > 0;
     P.PreviousViewProjection = P.HasHistory ? Previous : P.StableViewProjection;
     P.JitterUV = {Camera.JitterPixels[0] / static_cast<float>(Grid.Width),
                   Camera.JitterPixels[1] / static_cast<float>(Grid.Height)};
@@ -170,6 +173,7 @@ ERDGSubmitStatus FHistory::Poll() noexcept
     {
         Front ^= 1u;
         CommittedGraph = Candidate.Projection.GraphId;
+        PreviousSourceId = Candidate.SourceId;
         Previous = Candidate.Projection.StableViewProjection;
         PreviousAlpha = Candidate.Alpha;
         PreviousReverseZ = Candidate.ReverseZ;

@@ -85,7 +85,7 @@ std::uint64_t ImageKey(FUITextureHandle H) noexcept
 MAHO_BEGIN_SHADER_PARAMETERS(FBatch)
     MAHO_SAMPLED_TEXTURE_2D(Image, LinearClamp)
     FScissor Scissor;
-    std::uint32_t FirstIndex, IndexCount;
+    std::uint32_t FirstIndex, IndexCount, AtlasIndex;
 MAHO_END_SHADER_PARAMETERS()
 
 MAHO_BEGIN_PASS_PARAMETERS(FDrawPass)
@@ -161,8 +161,14 @@ bool IsSameObject(const std::weak_ptr<const T>& Cached, const std::shared_ptr<co
 
 struct FAtlasBindings
 {
-    std::vector<FRDGTextureHandle> Imported;
+    struct FPage
+    {
+        FRDGTextureHandle Imported{};
+        bool Required = false;
+    };
+    std::vector<FPage> Uses;
     std::vector<FUpload> Uploads;
+    std::uint64_t UploadBytes = 0;
 
     // Atlas indices follow first use in a packet. Reorder owning pointers before
     // importing any textures. GPU resources stay alive even if this graph aborts.
@@ -196,35 +202,43 @@ struct FAtlasBindings
         }
     }
 
-    FRDGTextureHandle Bind(const FRenderFrameContext& Ctx, IRHIResources& Device, FSlot& Slot,
-        const FUIDrawPacket& Packet, std::uint32_t Index)
+    // Budget only pages used by visible commands. Complete preflight before
+    // touching slot ownership or allocating replacement textures.
+    bool Require(const FRenderFrameContext& Ctx, const FUIDrawPacket& Packet, std::uint32_t Index)
     {
-        auto& Graph = Ctx.Builder;
-        if (!Ctx.Caps || Index >= Packet.Atlases.size() || !Packet.Atlases[Index]) return {};
-        if (Imported.empty())
-        {
-            Imported.resize(Packet.Atlases.size());
-            MatchPages(Slot, Packet);
-        }
-        if (Imported[Index].IsValid()) return Imported[Index];
-
+        if (!Ctx.Caps || Index >= Packet.Atlases.size() || !Packet.Atlases[Index]
+            || !Packet.Atlases[Index].use_count()) return false;
+        if (Uses.empty()) Uses.resize(Packet.Atlases.size());
+        if (Uses[Index].Required) return true;
         const auto& Atlas = *Packet.Atlases[Index];
         const auto Limit = Ctx.Caps->Raw.MaxTextureDimension2D;
         if (!Atlas.Width || !Atlas.Height || Atlas.Width > Limit || Atlas.Height > Limit
-            || Atlas.RGBA.size() % 4 || Atlas.RGBA.size() / 4 != std::uint64_t{Atlas.Width} * Atlas.Height) return {};
+            || Atlas.RGBA.size() % 4 || Atlas.RGBA.size() / 4 != std::uint64_t{Atlas.Width} * Atlas.Height
+            || !Ctx.Budget.ReserveBytes(Atlas.RGBA.size())) return false;
+        Uses[Index].Required = true;
+        return true;
+    }
 
+    FRDGTextureHandle Bind(FRDGGraphView& Graph, IRHIResources& Device, FSlot& Slot,
+        const FUIDrawPacket& Packet, std::uint32_t Index)
+    {
+        auto& Imported = Uses[Index].Imported;
+        if (Imported.IsValid()) return Imported;
+        const auto& Atlas = *Packet.Atlases[Index];
         auto* Texture = Slot[Index].get();
-        if (!Texture || Texture->Desc.Width != Atlas.Width || Texture->Desc.Height != Atlas.Height)
-        {
-            Uploads.push_back({Index, std::make_unique<FAtlasTexture>(Device, Atlas)});
-            Texture = Uploads.back().Replacement.get();
-            if (!Texture->Handle.IsValid()) return {};
-        }
-        else if (!IsSameObject(Texture->Page, Packet.Atlases[Index]))
+        const bool Replace = !Texture || Texture->Desc.Width != Atlas.Width || Texture->Desc.Height != Atlas.Height;
+        if (Replace || !IsSameObject(Texture->Page, Packet.Atlases[Index]))
         {
             Uploads.push_back({Index, {}});
+            UploadBytes += Atlas.RGBA.size();
+            if (Replace)
+            {
+                Uploads.back().Replacement = std::make_unique<FAtlasTexture>(Device, Atlas);
+                Texture = Uploads.back().Replacement.get();
+                if (!Texture->Handle.IsValid()) return {};
+            }
         }
-        return Imported[Index] = Graph.ImportExternalTexture(Texture->Desc.DebugName, Texture->Handle,
+        return Imported = Graph.ImportExternalTexture(Texture->Desc.DebugName, Texture->Handle,
             Texture->Desc, ERHITextureState::ShaderRead);
     }
 };
@@ -321,15 +335,6 @@ struct FUIDrawBackend::FImpl
         });
     }
 
-    static FRDGBufferHandle Geometry(FRDGGraphView& Graph, std::span<const std::byte> Bytes,
-        ERHIBufferUsage Usage, std::string_view Name)
-    {
-        // A small change in vertex count can still reuse the same RDG pool entry.
-        // The 32-bit element count bounds the next power of two well below UINT64_MAX.
-        const auto Capacity = std::bit_ceil(static_cast<std::uint64_t>(Bytes.size()));
-        return Graph.CreateTransientBuffer({Capacity, Usage, ERHIMemoryUsage::CpuToGpu, Name}, Bytes);
-    }
-
     bool Record(const FRenderFrameContext& Ctx, const FUIDrawSnapshot& Source, FDisplayColor& Out)
     {
         auto& Graph = Ctx.Builder;
@@ -340,7 +345,8 @@ struct FUIDrawBackend::FImpl
         FDrawPass Draw{};
         if (CanvasClear)
         {
-            if (Views) return false;
+            const auto Pixels = std::uint64_t{Extent.Width} * Extent.Height;
+            if (Views || Pixels > UINT64_MAX / 8 || !Ctx.Budget.ReserveBytes(Pixels * 8)) return false;
             Target = Graph.CreateTransientTexture({Extent.Width, Extent.Height, 1, ERHIFormat::R16G16B16A16_SFloat,
                 ERHITextureUsage::Sampled | ERHITextureUsage::ColorAttachment, "UI.DisplayColor"});
             if (!Target.IsValid()) return false;
@@ -400,20 +406,24 @@ struct FUIDrawBackend::FImpl
             if (!Clip.Width || !Clip.Height) continue;
 
             const bool Image = Cmd.Image.IsValid();
-            const auto Texture = Image ? ResolveImage(Ctx, Cmd.Image)
-                : Textures.Bind(Ctx, *Device, Slots[Graph.GetSlot()], Packet, Cmd.AtlasIndex);
-            if (!Texture.IsValid() || Texture == Target) return false;
+            FRDGTextureHandle Texture{};
+            if (Image)
+            {
+                Texture = ResolveImage(Ctx, Cmd.Image);
+                if (!Texture.IsValid() || Texture == Target) return false;
+            }
+            else if (!Textures.Require(Ctx, Packet, Cmd.AtlasIndex)) return false;
             if (!Draw.Batches.empty())
             {
                 auto& Last = Draw.Batches.back();
-                if (Last.Image == Texture && Last.Scissor == Clip
+                if (Last.Image == Texture && (Image || Last.AtlasIndex == Cmd.AtlasIndex) && Last.Scissor == Clip
                     && Last.FirstIndex + Last.IndexCount == Cmd.FirstIndex)
                 {
                     Last.IndexCount += Cmd.IndexCount;
                     continue;
                 }
             }
-            Draw.Batches.push_back({Texture, Clip, Cmd.FirstIndex, Cmd.IndexCount});
+            Draw.Batches.push_back({Texture, Clip, Cmd.FirstIndex, Cmd.IndexCount, Cmd.AtlasIndex});
             if (Image) ++Stats.ImageDrawCalls;
         }
         if (Draw.Batches.empty()) return Empty();
@@ -429,9 +439,28 @@ struct FUIDrawBackend::FImpl
             Validated = Source;
         }
 
-        if (!PreparePipeline(Ctx.Pipelines)) return false;
-        Draw.Vertices = Geometry(Graph, std::as_bytes(std::span(Packet.Vertices)), ERHIBufferUsage::Vertex, "UI.Vertices");
-        Draw.Indices = Geometry(Graph, std::as_bytes(std::span(Packet.Indices)), ERHIBufferUsage::Index, "UI.Indices");
+        // The pool rounds each stream separately. Upload work is its actual
+        // payload, independent of the larger logical capacity.
+        const auto Vertices = std::as_bytes(std::span(Packet.Vertices));
+        const auto Indices = std::as_bytes(std::span(Packet.Indices));
+        const auto VCapacity = std::bit_ceil(std::uint64_t{Vertices.size()});
+        const auto ICapacity = std::bit_ceil(std::uint64_t{Indices.size()});
+        if (!Ctx.Budget.ReserveBytes(VCapacity + ICapacity) || !PreparePipeline(Ctx.Pipelines)) return false;
+        if (!Textures.Uses.empty())
+        {
+            auto& Slot = Slots[Graph.GetSlot()];
+            Textures.MatchPages(Slot, Packet);
+            for (auto& Batch : Draw.Batches)
+            {
+                if (Batch.Image.IsValid()) continue;
+                Batch.Image = Textures.Bind(Graph, *Device, Slot, Packet, Batch.AtlasIndex);
+                if (!Batch.Image.IsValid() || Batch.Image == Target) return false;
+            }
+        }
+        Draw.Vertices = Graph.CreateTransientBuffer(
+            {VCapacity, ERHIBufferUsage::Vertex, ERHIMemoryUsage::CpuToGpu, "UI.Vertices"}, Vertices);
+        Draw.Indices = Graph.CreateTransientBuffer(
+            {ICapacity, ERHIBufferUsage::Index, ERHIMemoryUsage::CpuToGpu, "UI.Indices"}, Indices);
         if (!Draw.Vertices.IsValid() || !Draw.Indices.IsValid()) return false;
 
         Stats.PacketRevision = Packet.Revision;
@@ -441,6 +470,9 @@ struct FUIDrawBackend::FImpl
         if (!PrepareSlot(Graph, Source, std::move(Textures.Uploads))) return false;
         if (!Graph.AddPass("UI.Render", Pipeline, std::move(Draw), &DrawUI)) return false;
 
+        // Defer no visible upload. Usage tracks declaration even if a later
+        // feature cancels the graph. Only PrepareSlot commits page identity.
+        Ctx.Budget.Charge(Textures.UploadBytes + Vertices.size() + Indices.size());
         LastStats = Stats;
         return true;
     }
@@ -496,7 +528,7 @@ bool FUIDrawBackend::Initialize(const FRenderContext& Ctx)
 bool FUIDrawBackend::Record(const FRenderFrameContext& Ctx, const FUIDrawSnapshot& Source, FDisplayColor& Out)
 {
     Impl->LastStats = {};
-    if (!Impl->Device || !Ctx.Builder || !Ctx.Blackboard) return false;
+    if (!Impl->Device || !Ctx.Builder || !Ctx.Blackboard || (Source && !Source.use_count())) return false;
     if (!Impl->CanvasClear && (!Source || Source->Commands.empty())) return true;
     return Impl->Record(Ctx, Source, Out);
 }

@@ -54,6 +54,17 @@ struct FPageGeometry
     const FMaterialSilhouettes* Silhouettes = nullptr;
     std::span<const FBounds> AnimatedBounds{};
     std::uint32_t ProgramVertexCount = 0;
+    // A provider may certify that its selected silhouettes never read time.
+    // Otherwise an empty animated span with a program requires a full redraw.
+    bool TimeInvariant = false;
+    // One exact transition between two immutable, nonzero revisions.
+    // Include the previous AND current coverage of changes, including
+    // removals. A view on any other baseline must rebuild conservatively.
+    struct FTransition
+    {
+        std::uint64_t From = 0, To = 0;
+        std::span<const FBounds> Bounds{};
+    } Transition{};
 };
 
 using Shadow::FImage;

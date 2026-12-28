@@ -195,13 +195,26 @@ class FDrawOnlyApp final : public FEngineBase
         const auto First = Triangle(std::byte{255});
         const auto Second = Triangle(std::byte{128});
         if (!Slots) return 3;
+        // 60 + 12 bytes uploaded into 64 + 16 bytes of geometry capacity.
+        // A visible 1x1 atlas occupies four bytes on both a hit and a miss.
+        constexpr std::uint64_t CanvasBytes = 8 * Extent.Width * Extent.Height;
+        FRenderAllocation Grant{.Feature = &Canvas, .WorkItems = 72, .Bytes = CanvasBytes + 83};
+        FRenderBudgetPlan Plan;
+        Plan.Allocations = {&Grant, 1};
+        const auto Before = Renderer.GetRHI()->GetCounters();
+        if (Renderer.RenderFrame(TaskSystem(), {.UserFrameData = &First, .Budget = Plan})
+            || !Grant.Usage.Rejected || Grant.Usage.Charged || Canvas.GetLastFrameStats().DrawCalls
+            || Renderer.GetRHI()->GetCounters().BlockingUploads != Before.BlockingUploads) return 32;
+        ++Grant.Bytes;
         for (const auto* Source : {&First, &Second, &First})
         {
             // Each page has the same revision. Every slot must upload once
             // on a producer change, then reuse the new page on its second graph.
             for (std::size_t I = 0; I < 2 * Slots; ++I)
             {
-                if (!Renderer.RenderFrame(TaskSystem(), {.UserFrameData = Source})) return 4;
+                if (!Renderer.RenderFrame(TaskSystem(), {.UserFrameData = Source, .Budget = Plan})) return 4;
+                if (Grant.Usage.Bytes != Grant.Bytes || Grant.Usage.Charged != (I < Slots ? 76u : 72u)
+                    || Grant.Usage.OverTarget != (I < Slots) || Grant.Usage.Rejected) return 33;
                 const auto Stats = Canvas.GetLastFrameStats();
                 if (Stats.DrawCalls != 1 || Stats.TotalIndexCount != 3 || Stats.AtlasUploads != (I < Slots ? 1u : 0u)
                     || Renderer.GetLastCompileStats().ExecutedPassCount != 2) return 5;
@@ -216,13 +229,16 @@ class FDrawOnlyApp final : public FEngineBase
         std::swap(Reverse->Atlases[0], Reverse->Atlases[1]);
         const FUIDrawSnapshot AB = std::move(Pair);
         const FUIDrawSnapshot BA = std::move(Reverse);
+        Grant.Bytes = CanvasBytes + 88;
         bool Warmed = false;
         for (const auto* Source : {&AB, &BA, &AB, &Second, &Second})
         {
             for (std::size_t I = 0; I < Slots; ++I)
             {
-                if (!Renderer.RenderFrame(TaskSystem(), {.UserFrameData = Source})) return 7;
+                if (!Renderer.RenderFrame(TaskSystem(), {.UserFrameData = Source, .Budget = Plan})) return 7;
                 const auto Stats = Canvas.GetLastFrameStats();
+                if (Grant.Usage.Bytes != CanvasBytes + 80 + 4 * (*Source)->Atlases.size()
+                    || Grant.Usage.Charged != 72 + 4 * Stats.AtlasUploads) return 34;
                 if (Stats.AtlasUploads != (Source == &AB && !Warmed ? 1u : 0u)
                     || Stats.DrawCalls != (*Source)->Commands.size())
                 {
@@ -244,7 +260,9 @@ class FDrawOnlyApp final : public FEngineBase
         const FUIDrawSnapshot HalfWhite = std::move(Half);
         for (const auto* Snapshot : {&HalfWhite, static_cast<const FUIDrawSnapshot*>(nullptr)})
         {
-            auto Graph = Renderer.RenderFrame(TaskSystem(), {.UserFrameData = Snapshot});
+            Grant.Bytes = CanvasBytes + (Snapshot ? 84 : 0);
+            auto Graph = Renderer.RenderFrame(TaskSystem(), {.UserFrameData = Snapshot, .Budget = Plan});
+            if (Grant.Usage.Bytes != Grant.Bytes || (!Snapshot && Grant.Usage.Charged)) return 35;
             if (!Graph || !Renderer.WaitForSubmissions() || Renderer.GetLastCompileStats().ExecutedPassCount != 2) return 19;
             std::uint32_t W = 0, H = 0;
             std::vector<std::byte> Bytes;
@@ -267,10 +285,15 @@ class FDrawOnlyApp final : public FEngineBase
             || Renderer.AddFeature<TOutputRenderFeature<FPresentOutputTraits>>()
             || Renderer.GetLastError().find("WindowSurface") == std::string_view::npos) return 10;
 
+        Grant = {.Feature = Draw, .WorkItems = 0, .Bytes = 0};
         using FPixel = std::array<int, 4>;
         const auto Check = [&](FRHIExtent2D Size, FPixel Background, FPixel UI, unsigned Passes)
         {
-            const auto Graph = Renderer.RenderFrame(TaskSystem(), {.TargetExtent = Size});
+            // One main view plus one capture. UI belongs to the main view
+            // only and must not account for either upstream display target.
+            Grant.Bytes = Input->Overlay ? 84 : 0;
+            const auto Graph = Renderer.RenderFrame(TaskSystem(), {.TargetExtent = Size, .Budget = Plan});
+            if (Grant.Usage.Bytes != Grant.Bytes || Grant.Usage.OverTarget != bool(Input->Overlay)) return false;
             if (!Graph || !Renderer.WaitForSubmissions() || Renderer.GetLastCompileStats().ExecutedPassCount != Passes)
                 return false;
             const auto* V = Renderer.GetBlackboard().Find<FRenderViews>();
@@ -303,7 +326,8 @@ class FDrawOnlyApp final : public FEngineBase
         constexpr FPixel Scene{213,188,156,255}, Tint{188,0,0,255};
         Input->Overlay = Second;
         Input->DepthOnly = true;
-        if (!Renderer.RenderFrame(TaskSystem()) || !Renderer.WaitForSubmissions()
+        if (!Renderer.RenderFrame(TaskSystem(), {.Budget = Plan}) || !Renderer.WaitForSubmissions()
+            || Grant.Usage.Bytes || Grant.Usage.Charged || Grant.Usage.Rejected
             || Renderer.GetLastCompileStats().ExecutedPassCount != 1 || Draw->GetLastFrameStats().DrawCalls
             || Renderer.GetBlackboard().HasTexture("Output.Color")) return 23;
         Input->DepthOnly = false;

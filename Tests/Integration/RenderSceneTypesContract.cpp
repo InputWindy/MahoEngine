@@ -16,6 +16,11 @@ using namespace Maho::Gameplay;
 static_assert(std::is_const_v<FRenderSceneSnapshot::element_type>);
 static_assert(std::is_const_v<decltype(FRenderScenePacket::Pages)::value_type::element_type>);
 static_assert(std::is_same_v<decltype((*FRenderSceneSnapshot{})[0]), const FRenderProxy&>);
+static_assert(std::is_trivially_copyable_v<FRenderProxyChange>);
+static_assert(std::is_same_v<decltype(FRenderSceneSnapshot{}->ChangesSince({})),
+    std::optional<std::span<const FRenderProxyChange>>>);
+static_assert(FRenderProxyChange{{}, FRenderProxyChange::Missing, 0}.IsAddition());
+static_assert(FRenderProxyChange{{}, 3, FRenderProxyChange::Missing}.IsRemoval());
 static_assert(std::is_trivially_copyable_v<FRenderIntent> && std::is_trivially_copyable_v<FRenderIntentOverrides>);
 static_assert(std::is_same_v<decltype(FRenderProxy::Intent), FRenderIntent>);
 static_assert(std::is_same_v<decltype(FMeshInstance::Intent), FRenderIntentOverrides>);

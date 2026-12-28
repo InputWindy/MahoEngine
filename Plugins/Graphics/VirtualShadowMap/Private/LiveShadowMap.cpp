@@ -205,9 +205,12 @@ public:
         if (!Device || !Ctx.Caps || !G || !Declaration.expired() || G.GetGraphId()==Pending
             || !R.Resolution.Levels || R.Resolution.Levels>17) return false;
         const auto* Programs=R.Geometry.Silhouettes;
+        const auto& Transition=R.Geometry.Transition;
         if (!std::isfinite(R.MaterialTime)
             || (Programs && (Programs->Programs.empty() || *Programs != Config.Silhouettes))
-            || (!Programs && !R.Geometry.AnimatedBounds.empty())) return false;
+            || ((!Programs || R.Geometry.TimeInvariant) && !R.Geometry.AnimatedBounds.empty())
+            || ((Transition.From || Transition.To || !Transition.Bounds.empty()) &&
+                (!Transition.From || !Transition.To || Transition.From==Transition.To || Transition.Bounds.empty()))) return false;
         const auto& Settings=R.Resolution;
         const unsigned Levels=Settings.Levels, Entries=Levels*TableStride, N=R.Geometry.ClusterCount;
         const auto Groups=R.Geometry.ClusterGroupCount;
@@ -234,7 +237,7 @@ public:
         H->Revision=R.Revision;
         H->GeometryError=Settings.MaxGeometryErrorTexels;
         H->MaterialTime=R.MaterialTime;
-        H->Animated=Programs!=nullptr;
+        H->Animated=Programs && !R.Geometry.TimeInvariant;
         const double Budget0=4.*Settings.NearRadius*H->GeometryError/(PageSize*RootPages);
         if (std::ldexp(Budget0,int(Levels)-1)>std::numeric_limits<float>::max()) return false;
         // Observe can be called immediately after dispatch. Recheck a
@@ -244,17 +247,24 @@ public:
         // A material may distinguish -0 from +0 through floatBitsToUint.
         const bool TimeChanged=H->Animated &&
             std::bit_cast<std::uint32_t>(Last.MaterialTime)!=std::bit_cast<std::uint32_t>(H->MaterialTime);
-        const bool Reuse=KeepLayout && R.Revision && Last.Revision==R.Revision
-            && Last.GeometryError==H->GeometryError && Last.Animated==H->Animated
+        // Only this view's accepted predecessor can use a delta. Another
+        // view may still hold an older revision, or already use the new one.
+        const bool Advance=Transition.From && Last.Revision==Transition.From && R.Revision==Transition.To;
+        const bool Unchanged=Last.Revision==R.Revision && Last.Animated==H->Animated
+            && (!Transition.To || Transition.To==R.Revision);
+        const bool Reuse=KeepLayout && R.Revision && (Unchanged || Advance)
+            && Last.GeometryError==H->GeometryError
             && (!TimeChanged || !R.Geometry.AnimatedBounds.empty());
-        if (R.Geometry.AnimatedBounds.size()>Limit/(Levels*16ull)-R.Invalidate.size()) return false;
         const auto Animated=Reuse && TimeChanged ? R.Geometry.AnimatedBounds : std::span<const FBounds>{};
-        const auto EditCount=Animated.size()+R.Invalidate.size();
+        const auto Changes=Reuse && Advance ? Transition.Bounds : std::span<const FBounds>{};
+        const auto Room=Limit/(Levels*16ull)-R.Invalidate.size();
+        if (R.Geometry.AnimatedBounds.size()>Room || Changes.size()>Room-Animated.size()) return false;
+        const auto EditCount=Animated.size()+R.Invalidate.size()+Changes.size();
         if (EditCount>UINT32_MAX/(4u*Levels)) return false;
         std::vector<std::array<unsigned,3>> Scroll(Levels);
         std::vector<FRect> Invalid;
         Invalid.reserve(EditCount*Levels);
-        for (const auto Boxes:{R.Invalidate,R.Geometry.AnimatedBounds})
+        for (const auto Boxes:{R.Invalidate,R.Geometry.AnimatedBounds,Changes})
         for (const auto& Box:Boxes)
         {
             if (!Finite(Box.Min)||!Finite(Box.Max)) return false;
@@ -277,6 +287,7 @@ public:
             if (KeepLayout) Scroll[I]=ScrollDelta(Last.Projections[I].WorldToShadowUv,M);
             for (const auto& Box:R.Invalidate) Invalid.push_back(ProjectEdit(Box,M));
             for (const auto& Box:Animated) Invalid.push_back(ProjectEdit(Box,M));
+            for (const auto& Box:Changes) Invalid.push_back(ProjectEdit(Box,M));
         }
         if (Invalid.empty()) Invalid.push_back({});
         if (!G.AllocObject<std::shared_ptr<const FHistory>>(H)) return false;
@@ -293,11 +304,15 @@ public:
         };
         const unsigned Pages=Levels*16384u, PageBlocks=Pages/64u, SlotBlocks=(Slots+63u)/64u;
         const auto MaxShift=std::min(Settings.MaxPressureLevels,Levels-1u);
-        const auto Budget=std::max(1u,static_cast<unsigned>(Slots*Settings.TargetLoad));
+        const auto Budget=std::min(R.PageTarget,std::max(1u,static_cast<unsigned>(Slots*Settings.TargetLoad)));
         const auto MarkWords=Pages*(1u+MaxShift)+MaxShift;
+        // Logical atlas + persistent page state. Charge every view once,
+        // even on a hit. Transient graph storage belongs to RDG.
+        if (!Ctx.Budget.ReserveBytes(std::uint64_t(Slots)*PageSize*PageSize*4u + CacheDesc.SizeBytes))
+            return false;
         const auto Marks=Temp(MarkWords*4ull,"VSM.Feedback");
         const auto Table=Temp(Entries*4ull,"VSM.LiveTable",U::TransferSrc);
-        const auto Counts=Temp(72ull,"VSM.Stats",U::Indirect|U::TransferSrc);
+        const auto Counts=Temp(80ull,"VSM.Stats",U::Indirect|U::TransferSrc);
         const unsigned Blocks=std::max(PageBlocks,SlotBlocks);
         const auto Bits=Temp(Blocks*48ull,"VSM.Masks");
         const auto Starts=Temp((Blocks+1)*24ull,"VSM.Ranks");
@@ -313,7 +328,7 @@ public:
                 FReset::FParameters{Buffer,Words},Dispatch2D({std::min(Words,MaxThreads),1}));
         };
         const float Cone=R.Filter.Rays ? std::tan(R.Filter.SourceAngle*(std::numbers::pi_v<float>/360.f)) : 0.f;
-        if (!Zero(Rejected,DirtyWords) || !Zero(Marks,MarkWords) || !Zero(Table,Entries) || !Zero(Counts,18)
+        if (!Zero(Rejected,DirtyWords) || !Zero(Marks,MarkWords) || !Zero(Table,Entries) || !Zero(Counts,20)
             || (!Accepted && !Zero(State,3u*Slots+2u))
             || !G.AddPass("VSM.MarkDepth",Pipes.GetOrCreateComputePipeline(Mark),
                 FMarkLive::FParameters{R.Depth,Projections,Marks,Counts,R.ClipToWorld,
