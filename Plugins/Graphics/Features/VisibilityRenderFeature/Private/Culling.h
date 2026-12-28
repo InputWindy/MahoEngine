@@ -9,6 +9,8 @@ namespace Maho::GPUDriven
 {
 // Separate dispatches provide the global dependency between clearing all
 // counters and appending the first visible item of each batch.
+static_assert(static_cast<unsigned>(Gameplay::ERenderParticipation::ReceiveShadow) == 8u
+    && static_cast<unsigned>(Gameplay::ERenderParticipation::VertexDisplacement) == 32u);
 struct FClearCounts
 {
     static constexpr FShaderGroupSize GroupSize{64, 1, 1};
@@ -38,6 +40,8 @@ MAHO_BEGIN_SHADER_PARAMETERS(FCullData)
         MAHO_SHADER_VALUE(FShaderFloat2, Pixels)
         MAHO_SHADER_VALUE(std::uint32_t, BlendMask)
         MAHO_SHADER_VALUE(float, LodScale)
+        MAHO_SHADER_VALUE(std::uint32_t, ProgramMap)
+        MAHO_SHADER_VALUE(std::uint32_t, Participation)
 MAHO_END_SHADER_PARAMETERS()
 
 MAHO_BEGIN_SHADER_PARAMETERS(FNoFilter)
@@ -160,7 +164,7 @@ bool visibleLevel(vec4 center, vec4 halfSize, uint base) {
     if (!(size > center.w && size <= halfSize.w)) return false;
 #if PHASE > 0
 #if SPHERES
-    if (!crossesEye) narrowToSphere(Candidates[base+15u], lo, hi);
+    if (!crossesEye) narrowToSphere(ClusterBounds[base/16u]-1u, lo, hi);
 #endif
     bool deferred = !crossesEye && hidden(Previous, lo, hi, nearest);
 #if PHASE == 1
@@ -193,8 +197,10 @@ void main() {
 #endif
     uint base = 16u * i;
     if ((Candidates[base + 13u] & Params.ViewMask) == 0u) return;
-    // The blend tag belongs to culling only. All consumers index the
-    // unmodified material table, including programmable visibility bins.
+    uint intent = Candidates[base+15u];
+    if ((intent & Params.Participation) == 0u) return;
+    // Blend has been consumed by this pass. Reuse its two high bits for
+    // object-local exceptions; the original 30-bit material id is intact.
     uint material = MaterialRows[Candidates[base + 11u]];
     if ((Params.BlendMask & (1u << (material >> 30u))) == 0u) return;
     if (!visibleLevel(load4(base), load4(base + 4u), base)) return;
@@ -206,13 +212,26 @@ void main() {
     Visible[row] = Candidates[base + 8u];
     Visible[row + 1u] = Candidates[base + 9u];
     Visible[row + 2u] = Candidates[base + 10u];
-    Visible[row + 3u] = material & 0x3fffffffu;
+    Visible[row + 3u] = (material & 0x3fffffffu)
+        | ((intent & 8u) == 0u ? 0x80000000u : 0u)
+        | ((intent & 32u) == 0u ? 0x40000000u : 0u);
     uint arg = 5u * dst;
     Commands[arg] = Candidates[base + 12u];
     Commands[arg + 1u] = 1u;
     Commands[arg + 2u] = Candidates[base + 10u];
     Commands[arg + 3u] = Candidates[base + 9u];
     Commands[arg + 4u] = dst;
+    if (Params.ProgramMap != 0u) {
+        uint counter = Windows[Params.ProgramMap + i];
+        if (counter != 0xffffffffu) {
+            uint p = 5u * (Windows[counter] + atomicAdd(Counts[counter],1u));
+            Commands[p] = Candidates[base+12u];
+            Commands[p+1u] = 1u;
+            Commands[p+2u] = Candidates[base+10u];
+            Commands[p+3u] = Candidates[base+9u];
+            Commands[p+4u] = dst;
+        }
+    }
 }
 )glsl";
 

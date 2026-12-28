@@ -71,7 +71,8 @@ void TestMotion(FRun& Run)
     for (const auto Id : Materials) Surfaces.push_back(FSurface{Id});
     FVelocityGeometry Geometry(std::move(Surfaces));
     auto Limited = Renderer.GetResolvedCaps();
-    Limited.Raw.MaxUniformBufferRange = 127;
+    static_assert(FVelocityGeometry::FFeatureTraits::Requirements.MinUniformBufferRange == 144);
+    Limited.Raw.MaxUniformBufferRange = 143;
     EXPECT(!CheckRenderRequirements(Geometry.GetRequirements(),Limited));
     FCountProbe Counts;
     Counts.ExpectMotion = true;
@@ -118,6 +119,169 @@ void TestMotion(FRun& Run)
     EXPECT(Owned.Release());
 }
 
+void TestMaterialFrontend()
+{
+    using E = EMaterialInput;
+    FMaterialSource Source{.Name="Grass"};
+    Source.Inputs={{"UV",E::UV,37},{"Tint",E::Float3},{"Wind",E::Float},{"Mask",E::Texture2D},
+        {"Inactive",E::Texture2D},{"Detail",E::Texture2D},{"Custom",E::Data,5},{"Layer",E::Payload,1}};
+    Source.WorldPositionOffset="offset.x=GetValue(Wind)*SampleLevel(Mask,GetUV(UV),0.0).r;";
+    Source.Coverage="alpha*=SampleLevel(Mask,GetUV(UV),0.0).a;";
+    Source.Surface=R"glsl(
+        // SampleGrad(Undefined,uv,dx,dy)
+        surf.BaseColor*=GetValue(Tint)*SampleGrad(Detail,GetUV(UV),GetUVDx(UV),GetUVDy(UV)).rgb;
+        SetPayload(Layer,GetData(Custom)); /* GetColor(NotAField) */
+    )glsl";
+    Source.MaxDisplacement=.25f;
+    FMaterialSourceError Error;
+    const auto Good=CompileMaterialSurface(Source,Error);
+    EXPECT(Good && Good->IsValid() && Error.Reason.empty() && Good->TextureCount==2);
+    EXPECT(!Good->Find("Inactive") && Good->Find("Wind")->Position && !Good->Find("Wind")->IsEditable());
+    EXPECT(Good->Find("Tint")->IsEditable() && Good->Find("Tint")->Index==1);
+    EXPECT(Good->Find("Mask")->Coverage && Good->Find("Mask")->Position && !Good->Find("Mask")->Surface);
+    EXPECT(Good->Inputs().UVs==38 && Good->Inputs().Payloads==2 && Good->Inputs().Data==6);
+    EXPECT(Good->Body.find("GetValue(1).xyz")!=std::string::npos);
+    std::reverse(Source.Inputs.begin(),Source.Inputs.end());
+    const auto Other=CompileMaterialSurface(Source,Error);
+    EXPECT(Other && Other->Body==Good->Body && Other->Silhouette==Good->Silhouette);
+    auto Bad=Source;
+    Bad.Inputs.push_back({"Wind",E::Float4});
+    EXPECT(!CompileMaterialSurface(Bad,Error) && Error.Field=="Wind" && Error.Stage=="Declaration");
+    Bad=Source;
+    Bad.Inputs.push_back({"Alias",E::UV,37});
+    EXPECT(!CompileMaterialSurface(Bad,Error) && Error.Field=="Alias");
+    auto Invalid=*Good;
+    Invalid.Bindings.back().Index=65535;
+    EXPECT(!Invalid.IsValid());
+    Invalid=*Good;
+    Invalid.Bindings.front().Surface=!Invalid.Bindings.front().Surface;
+    EXPECT(!Invalid.IsValid());
+    Invalid=*Good;
+    Invalid.Bindings.push_back(Invalid.Bindings.front());
+    Invalid.Bindings.back().Name="Alias";
+    EXPECT(!Invalid.IsValid());
+    Bad=Source;
+    Bad.Coverage="\nalpha*=SampleGrad(Mask,uv,dx,dy).a;";
+    EXPECT(!CompileMaterialSurface(Bad,Error) && Error.Line==2 && Error.Stage=="Coverage" && Error.Field=="Mask");
+    Bad=Source;
+    Bad.Surface="surf.BaseColor=GetValue(UV);";
+    EXPECT(!CompileMaterialSurface(Bad,Error) && Error.Material=="Grass" && Error.Field=="UV");
+    Bad.Surface="surf.BaseColor=GetValue(Absent);";
+    EXPECT(!CompileMaterialSurface(Bad,Error) && Error.Field=="Absent" && Error.Column>1);
+    Bad.Surface="/*";
+    EXPECT(!CompileMaterialSurface(Bad,Error));
+    Bad.Surface="surf.Opacity=1;";
+    EXPECT(!CompileMaterialSurface(Bad,Error));
+    Bad.Surface="surf.BaseColor=GetValue(Tint + 1);";
+    EXPECT(!CompileMaterialSurface(Bad,Error));
+    Bad=Source;
+    Bad.MaxDisplacement=NAN;
+    EXPECT(!CompileMaterialSurface(Bad,Error));
+    for (unsigned N=0; N<1000; ++N)
+    {
+        const auto Repeat=CompileMaterialSurface(Source,Error);
+        EXPECT(Repeat && Repeat->Body==Good->Body && Repeat->Silhouette==Good->Silhouette);
+    }
+}
+
+// Same batch and two sections per instance. Only the left instance changes
+// eligibility for this view. Both opaque and masked pixels must agree on
+// rejection, even when opaque motion comes from visibility reconstruction.
+void TestInstanceHistory(FRun& Run, FCountProbe& Counts, unsigned Paths)
+{
+    using E = ERenderParticipation;
+    FMeshAssetMeta Meta{};
+    Meta.BoundsMin[0]=-.36f; Meta.BoundsMax[0]=.36f;
+    Meta.BoundsMin[1]=-.4f; Meta.BoundsMax[1]=.4f;
+    Meta.BoundingRadius=.54f;
+    Meta.MaterialSlots={{"Left",Left},{"Right",Right}};
+    Meta.Lods={{0,8,12,0,1.f,{{0,6,0},{6,6,1}}}};
+    std::array Levels{MakeMesh<FStaticMeshLodPayload>(true)};
+    for (auto& V:Levels.front().Vertices) V.UV0[0]=1;
+    const FMeshSource Source{Mesh,0,&Meta,Levels,{}};
+    std::array<FMeshInstance,2> Items{};
+    Items[0].LocalTransform.Position.X=-.5;
+    Items[1].LocalTransform.Position.X=.5;
+    FMeshInstanceStreamView Stream{InstanceStreamId,1,Items};
+    FInstancedStaticMeshProxy Group{};
+    Group.Mesh=Mesh;
+    FRenderProxy Proxy{};
+    Proxy.Object=1;
+    Proxy.RelativePosition.Z=.5f;
+    Proxy.RelativeWorldAabb={{-.86f,-.4f,.5f},{.86f,.4f,.5f}};
+    Proxy.VisibilityMask=Instances|Foliage;
+    const std::array Bounds{.125f,.125f,0.f,0.f,0.f};
+    const auto Backend=CreateBackend();
+    EXPECT(Backend);
+    auto& View=Run.View;
+    View={};
+    View.PreviousMaterialTime=View.MaterialTime=.5f;
+    FVisibility Vis;
+    for (unsigned Path=0; Path<Paths; ++Path)
+    {
+        Vis.bShadeBinning=Path==2;
+        Vis.SoftwareExtent=Path==3 ? 64u : 0u;
+        View.Visibility=Path ? &Vis : nullptr;
+        std::array<FPreviousTransform,2> Prior{};
+        // Each sequence keeps a stable view purpose. Toggle a different
+        // role on the control instance to catch cross-view invalidation.
+        View.IndirectCapture=Path==2;
+        const auto Role=View.IndirectCapture ? E::ContributeGI : E::MainView;
+        for (unsigned Step=0; Step<9; ++Step)
+        {
+            // At constant material time a toggle moves the silhouette by
+            // four pixels. The ordinary reprojection would report zero.
+            const bool Displace=Step!=1;
+            Items[0].Intent.Set(E::VertexDisplacement,Displace);
+            Items[0].Intent.Set(Role,Step!=4);
+            Items[0].VisibilityMask=Step==6 ? Foliage : Instances;
+            Items[1].Intent.Set(View.IndirectCapture ? E::MainView : E::Capture,Step%2==0);
+            Items[1].VisibilityMask=Step%2==0 ? unsigned(Instances) : Instances|Foliage;
+            Group.Instances={InstanceStreamId,0,2,++Stream.Revision};
+            Proxy.Payload=Group;
+            FSceneInput Input{Publish({&Proxy,1}),{&Source,1},{&Stream,1},{},{},Materials};
+            Input.MaterialDisplacements=Bounds;
+            std::string Error;
+            if (Step)
+            {
+                Input.PreviousTransforms=Prior;
+                if (Step==1)
+                {
+                    Prior[0].Intent->Flags|=0x80000000u;
+                    EXPECT(!Backend->Build(Input,Error));
+                    Prior[0].Intent->Flags&=FRenderIntent::AllFlags;
+                }
+            }
+            View.Scene=Backend->Build(Input,Error);
+            EXPECT(View.Scene && View.Scene->Objects.size()==2);
+            const auto G=Run.Enqueue(Instances,1,0);
+            EXPECT(Run.Assets.Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
+            Run.Read(G.Slot);
+            const auto Motion=Counts.ReadVelocity(Run.Assets.Device);
+            for (unsigned K=0;K<Side*Side;++K)
+            {
+                const float X=(2.f*(K%Side)+1.f)/Side-1.f, Y=(2.f*(K/Side)+1.f)/Side-1.f;
+                const bool Changed=X<0;
+                const float Local=X-(Changed ? -.5f : .5f)-(!Changed || Displace ? .0625f : 0.f);
+                const bool Drawn=std::abs(Local)<.36f && std::abs(Y)<.4f && (!Changed || (Step!=4 && Step!=6));
+                const bool Reject=Changed && (Step==1 || Step==2 || Step==5 || Step==7);
+                const auto Expected=!Drawn ? 0u : Reject ? 0xbc00u : 0x3c00u;
+                if (Motion[K][3]!=Expected)
+                {
+                    std::fprintf(stderr,"History path=%u step=%u at %u,%u got=%x expected=%x\n",
+                        Path,Step,K%Side,K/Side,Motion[K][3],Expected);
+                    EXPECT(false);
+                }
+            }
+            for (unsigned I=0; I<2; ++I)
+            {
+                Prior[I]={Proxy.Key(),I,View.Scene->Objects[I].World,
+                    Items[I].Intent.Resolve(Proxy.Intent),Items[I].VisibilityMask & Proxy.VisibilityMask};
+            }
+        }
+    }
+}
+
 // Material motion alone, with a stationary camera and no object history.
 // Compare every sample, including uncovered pixels, to an analytic silhouette.
 void TestAnimatedSurface(FRun& Run)
@@ -138,23 +302,43 @@ void TestAnimatedSurface(FRun& Run)
     auto& L=Surfaces[0];
     auto& R=Surfaces[1];
     L.Program.Body=R"glsl(
-        vec3 a = SampleMaterial0(uv,dx,dy).rgb;
-        vec3 b = SampleMaterial1(mp.UV1,mp.UV1Dx,mp.UV1Dy).rgb;
+        vec3 a = SampleGrad(0,uv,dx,dy).rgb;
+        vec3 b = SampleGrad(11,GetUV(1),GetUVDx(1),GetUVDy(1)).rgb * GetValue(6).x;
         surf.BaseColor = vec3(b.r,0.0,a.b);
     )glsl";
-    L.Program.TextureCount=2;
-    L.Samples={Host.Albedo,Detail};
+    // Repeated handles exercise descriptor aliasing without changing the
+    // expected pixels or the unique texture byte budget.
+    L.Program.TextureCount=12;
+    L.Program.Name="Motion";
+    L.Program.Bindings={{"Reach",EMaterialInput::Float4,0,true,false,false},
+        {"Intensity",EMaterialInput::Float4,6,false,false,true}};
+    L.Samples.assign(12,Detail);
+    L.Samples[0]=Host.Albedo;
+    R.Program.TextureCount=3;
+    R.Samples.assign(3,Detail);
+    L.Values.resize(7);
+    R.Values.resize(1);
+    L.Values[0]=R.Values[0]={.125f,0,0,0};
+    L.Values[6]={.5f,0,0,0};
     R.Color={0,1,0,1};
     R.Blend=ESurfaceBlend::Masked;
     L.Program.Silhouette.MaxDisplacement=R.Program.Silhouette.MaxDisplacement=.125f;
-    L.Program.Silhouette.WorldPositionOffset=R.Program.Silhouette.WorldPositionOffset="offset.x=0.125*time;";
+    L.Program.Silhouette.WorldPositionOffset=R.Program.Silhouette.WorldPositionOffset=
+        "offset.x=GetValue(0).x*time*SampleLevel(2,GetUV(0),0.0).r;";
     // Raw UV.x spans [-1,1]. At t=1 only its last quarter remains.
     // At t=.5 the other three quarters hit the exact coverage threshold.
     R.Program.Silhouette.Coverage=R"glsl(
         if (floatBitsToUint(time)==0x80000000u) alpha=0.0;
-        else alpha *= 1.0-time*(1.0-step(0.5,uv0.x));
+        else alpha *= SampleLevel(2,GetUV(0),0.0).r*(1.0-time*(1.0-step(0.5,uv0.x)));
     )glsl";
     auto Invalid=L.Program;
+    for (const auto* Bad : {"GetUV(65535)", "GetColor(-1)", "GetData(1+1)", "GetValue(time)",
+                            "SampleLevel(0x0,uv0,0.)", "SampleGrad(0,uv0,uv0,uv0)", "GetUVDx(1)"})
+    {
+        Invalid.Silhouette.WorldPositionOffset=Bad;
+        EXPECT(!Invalid.IsValid());
+    }
+    Invalid=L.Program;
     Invalid.TextureCount=1;
     EXPECT(!Invalid.IsValid());
     Invalid=L.Program;
@@ -178,6 +362,12 @@ void TestAnimatedSurface(FRun& Run)
     FRun::FScopedObserver Observer(Run,Geometry);
     Owned.Attach(Geometry,Counts);
     WaitForPrograms(Geometry,*Renderer.GetMaterial());
+    EXPECT(!Geometry.SetSurfaceValue(Materials[0],0,{}));
+    EXPECT(!Geometry.SetSurfaceValue(Materials[0],6,{NAN,1,1,1}));
+    EXPECT(!Geometry.SetSurfaceValue(Materials[0],7,{}));
+    EXPECT(!Geometry.SetSurfaceValue(Materials[0],"Reach",{}));
+    EXPECT(!Geometry.SetSurfaceValue(Materials[0],"Unknown",{}));
+    EXPECT(Geometry.SetSurfaceValue(Materials[0],"Intensity",{1,0,0,0}));
     struct FScopedFeature
     {
         FRenderer& Renderer;
@@ -211,9 +401,21 @@ void TestAnimatedSurface(FRun& Run)
     Reject();
     Depth.FlipTime=false;
     FVisibility Vis;
+    const auto Animated=View.Scene;
+    auto Stationary=std::make_shared<FScene>(*Animated);
+    for (auto& Item:Stationary->Candidates)
+        if (Item.VisibilityMask==Static)
+        {
+            // Preserve the material row, including its time-dependent mask.
+            // Exercise both packed exceptions at once on the masked section.
+            Item.Intent.Set(ERenderParticipation::VertexDisplacement,false);
+            if (Item.Draw.MaterialIndex==1) Item.Intent.Set(ERenderParticipation::ReceiveShadow,false);
+        }
     const unsigned Paths=Renderer.GetResolvedCaps().Raw.bShaderBufferInt64Atomics ? 4u : 3u;
     for (unsigned Path=0;Path<Paths;++Path)
+    for (bool Displace:{true,false})
     {
+        View.Scene=Displace ? Animated : Stationary;
         Vis.bShadeBinning=Path==2;
         Vis.SoftwareExtent=Path==3 ? 64u : 0u;
         View.Visibility=Path ? &Vis : nullptr;
@@ -230,7 +432,7 @@ void TestAnimatedSurface(FRun& Run)
             EXPECT(Device.ReadbackBuffer(Reader.Buffer,std::as_writable_bytes(std::span(Depths))));
             for (unsigned K=0;K<Side*Side;++K)
             {
-                const float X=(2.f*(K%Side)+1.f)/Side-1.f-.125f*Time;
+                const float X=(2.f*(K%Side)+1.f)/Side-1.f-(Displace ? .125f*Time : 0.f);
                 const float Y=(2.f*(K/Side)+1.f)/Side-1.f;
                 const bool Inside=std::abs(X)<.36f && std::abs(Y)<.4f && (X<0 || (!std::signbit(Time) && (X>.27f || Time<=.5f)));
                 const bool InvalidHistory=Inside && X>0 && ((X<.27f && Previous>.5f) || std::signbit(Previous));
@@ -238,7 +440,7 @@ void TestAnimatedSurface(FRun& Run)
                 FPixel Actual{};
                 std::memcpy(Actual.data(),Run.Pixels.data()+K*4,4);
                 const auto& M=Motion[K];
-                const float Delta=Previous-Time;
+                const float Delta=Displace ? Previous-Time : 0.f;
                 const int DX=Delta==0.f ? 0 : (Delta<0 ? 0x8000 : 0)+(std::abs(Delta)==1.f ? 0x2c00 : 0x2800);
                 const bool CorrectVelocity=InvalidHistory ? M[3]==0xbc00
                     : !Inside ? M==FCountProbe::FHalfPixel{}
@@ -246,15 +448,16 @@ void TestAnimatedSurface(FRun& Run)
                       && (DX ? std::abs(int(M[0])-DX)<=1 : (M[0]&0x7fff)<=1);
                 if (Actual!=Expected || std::abs(Depths[K]-(Inside ? .5f : 0.f))>1.e-5f || !CorrectVelocity)
                 {
-                    std::fprintf(stderr,"Material path=%u time=%g->%g at %u,%u inside=%d color=%u,%u,%u,%u depth=%g motion=%x,%x,%x,%x\n",
-                        Path,Previous,Time,K%Side,K/Side,int(Inside),Actual[0],Actual[1],Actual[2],Actual[3],Depths[K],M[0],M[1],M[2],M[3]);
+                    std::fprintf(stderr,"Material path=%u wpo=%d time=%g->%g at %u,%u inside=%d color=%u,%u,%u,%u depth=%g motion=%x,%x,%x,%x\n",
+                        Path,int(Displace),Previous,Time,K%Side,K/Side,int(Inside),Actual[0],Actual[1],Actual[2],Actual[3],Depths[K],M[0],M[1],M[2],M[3]);
                     EXPECT(false);
                 }
             }
             Previous=Time;
         }
     }
-    std::printf("GPUDriven animated surface verified paths=%u pixels=%u\n",Paths,Paths*7*Side*Side);
+    std::printf("GPUDriven animated surface verified paths=%u wpo=on,off pixels=%u\n",Paths,Paths*14*Side*Side);
+    TestInstanceHistory(Run,Counts,Paths);
     Run.View={};
     EXPECT(Owned.Release());
 }

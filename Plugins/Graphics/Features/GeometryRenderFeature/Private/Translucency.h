@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #pragma once
-#include <GPUDriven/View.h>
+#include "DrawLayers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,11 +16,12 @@ namespace Maho::GPUDriven::Private
 // LOD, virtual cuts and HZB for every slot, without a counter readback.
 struct FTransparentRun
 {
-    std::uint32_t Batch, First, Count;
+    std::uint32_t Batch, First, Count, Program;
+    FDrawLayers Layers{};
 };
 
-inline bool OrderTranslucency(const FView& View, std::span<const std::uint32_t> Candidates,
-    std::vector<std::uint32_t>& Order, std::vector<FTransparentRun>& Runs)
+inline bool OrderTranslucency(const FView& View, std::size_t ViewIndex, std::span<const std::uint32_t> Candidates,
+    std::span<const std::uint32_t> Programs, std::vector<std::uint32_t>& Order, std::vector<FTransparentRun>& Runs)
 {
     struct FKey { double Z; std::uint32_t Id; };
     std::vector<FKey> Keys;
@@ -30,7 +31,7 @@ inline bool OrderTranslucency(const FView& View, std::span<const std::uint32_t> 
     for (const auto Id : Candidates)
     {
         const auto& Item = Items[Id];
-        if (!(Item.VisibilityMask & View.VisibilityMask)) continue;
+        if (!(Item.VisibilityMask & View.VisibilityMask) || !Item.Intent.Allows(View.Purpose(ViewIndex))) continue;
         const auto& C = Item.Center;
         const auto Axis = [&](unsigned I)
         {
@@ -49,8 +50,10 @@ inline bool OrderTranslucency(const FView& View, std::span<const std::uint32_t> 
     for (const auto& Key : Keys)
     {
         const auto Batch = Items[Key.Id].Batch;
-        if (Runs.empty() || Runs.back().Batch != Batch)
-            Runs.push_back({Batch, static_cast<std::uint32_t>(Order.size()), 0});
+        const auto Program=Programs[Items[Key.Id].Draw.MaterialIndex];
+        if (Runs.empty() || Runs.back().Batch != Batch || Runs.back().Program != Program)
+            Runs.push_back({Batch, static_cast<std::uint32_t>(Order.size()), 0, Program});
+        Runs.back().Layers.Include(Items[Key.Id]);
         ++Runs.back().Count;
         Order.push_back(Key.Id);
     }

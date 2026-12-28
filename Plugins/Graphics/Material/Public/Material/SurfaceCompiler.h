@@ -1,0 +1,241 @@
+// Copyright (c) 2026 Maho Engine contributors.
+#pragma once
+
+#include <Material/SurfaceProgram.h>
+
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace Maho
+{
+// This is the source boundary used by both C++ authors and asset generators.
+// Computation is GLSL. Only the first argument of a material accessor is a
+// symbolic reference. Channel is required only for vertex and payload inputs.
+// Value and sampled-image slots are assigned in order of first live use.
+struct FMaterialInput
+{
+    std::string Name;
+    EMaterialInput Type{};
+    std::uint32_t Channel{};
+};
+struct FMaterialSource
+{
+    std::string Name;
+    std::vector<FMaterialInput> Inputs{};
+    std::string WorldPositionOffset{}, Coverage{}, Surface{};
+    float MaxDisplacement{};
+    std::vector<FMaterialVarying> Varyings{};
+};
+
+struct FMaterialSourceError
+{
+    std::string Material, Stage, Field, Reason;
+    std::size_t Line{}, Column{};
+    [[nodiscard]] std::string Message() const
+    {
+        auto Text = Material + " / " + Stage;
+        if (Line) Text += " (" + std::to_string(Line) + "," + std::to_string(Column) + ")";
+        if (!Field.empty()) Text += " [" + Field + "]";
+        return Text + " " + Reason;
+    }
+};
+
+// Pure CPU front end. The result owns all strings, names and stage usage.
+// Failure publishes no partial program. Normal C++ allocation errors may
+// propagate. A subsequent target compile still validates GLSL typing.
+[[nodiscard]] inline std::optional<FMaterialSurfaceProgram> CompileMaterialSurface(
+    const FMaterialSource& Source, FMaterialSourceError& Error)
+{
+    using E = EMaterialInput;
+    using Text = std::string_view;
+    Error = {};
+    FMaterialSurfaceProgram Out;
+    Out.Name = Source.Name;
+    Out.Silhouette.MaxDisplacement = Source.MaxDisplacement;
+    Text Stage = "Declaration", Code;
+    const auto Fail = [&](std::size_t At, Text Name, Text Reason)
+    {
+        Error = {Source.Name,std::string(Stage),std::string(Name),std::string(Reason)};
+        if (!Code.empty())
+        {
+            const auto Head = Code.substr(0,At);
+            Error.Line = 1 + std::ranges::count(Head,'\n');
+            const auto Last = Head.rfind('\n');
+            Error.Column = Last == Text::npos ? Head.size()+1 : Head.size()-Last;
+        }
+        return false;
+    };
+    const auto IsLetter = [](char C)
+    {
+        return (C>='a' && C<='z') || (C>='A' && C<='Z') || C=='_';
+    };
+    const auto IsWord = [&](char C) { return IsLetter(C) || (C>='0' && C<='9'); };
+    if (Source.Name.empty() || Source.Name.find('\0') != Text::npos)
+    {
+        Fail(0,{},"Expected a nonempty material name");
+        return {};
+    }
+    if (!std::isfinite(Source.MaxDisplacement)
+        || (Source.WorldPositionOffset.empty() ? Source.MaxDisplacement != 0 : Source.MaxDisplacement <= 0))
+    {
+        Fail(0,"MaxDisplacement","Provide a finite positive displacement bound only when WPO is present");
+        return {};
+    }
+    struct FEntry { const FMaterialInput* Field; std::size_t Binding = Text::npos; };
+    std::unordered_map<Text,FEntry> Names;
+    std::unordered_set<std::uint32_t> Channels;
+    for (const auto& Field : Source.Inputs)
+    {
+        if (Field.Name.empty() || !IsLetter(Field.Name.front()) || !std::ranges::all_of(Field.Name,IsWord)
+            || Field.Type>E::GraphBuffer || Field.Channel>=UINT16_MAX
+            || (Field.Type>=E::Texture2D && Field.Type!=E::Payload && Field.Channel))
+        {
+            Fail(0,Field.Name,"Invalid material field type, identifier or semantic index");
+            return {};
+        }
+        if ((Field.Type<E::Texture2D || Field.Type==E::Payload)
+            && !Channels.emplace((static_cast<std::uint32_t>(Field.Type)<<16) | Field.Channel).second)
+        {
+            Fail(0,Field.Name,"Duplicate vertex or model semantic");
+            return {};
+        }
+        if (!Names.emplace(Field.Name,FEntry{&Field}).second)
+        {
+            Fail(0,Field.Name,"Duplicate material field");
+            return {};
+        }
+    }
+    struct FVertexField
+    {
+        const FMaterialVarying* Field;
+        MaterialExpressionDetail::FPlacement Placement{};
+    };
+    std::unordered_map<Text,FVertexField> Varyings;
+    for (const auto& V : Source.Varyings)
+        if (!V.IsValid() || !IsLetter(V.Name.front()) || !std::ranges::all_of(V.Name,IsWord)
+            || Names.contains(V.Name) || !Varyings.emplace(V.Name,FVertexField{&V}).second)
+        {
+            Fail(0,V.Name,"Invalid or duplicate vertex interpolator");
+            return {};
+        }
+    MaterialExpressionDetail::FVaryingLayout Layout;
+    std::uint32_t Values = 0, GraphResources = 0;
+    auto Lower = [&](Text StageName, Text Input, std::string& Result, bool FMaterialBinding::* Usage)
+    {
+        Stage = StageName;
+        Code = Input;
+        const auto Pixel = Usage == &FMaterialBinding::Surface;
+        std::size_t Cursor=0, Copied=0;
+        auto Skip = [&] {
+            while (Cursor<Code.size() && (Code[Cursor]==' ' || Code[Cursor]=='\n'
+                || Code[Cursor]=='\r' || Code[Cursor]=='\t')) ++Cursor;
+        };
+        while (Cursor<Code.size())
+        {
+            const auto Begin = Cursor;
+            if (Code.substr(Cursor,2)=="//")
+            {
+                Cursor=std::min(Code.find('\n',Cursor+2),Code.size());
+                continue;
+            }
+            if (Code.substr(Cursor,2)=="/*")
+            {
+                Cursor=Code.find("*/",Cursor+2);
+                if (Cursor==Text::npos) return Fail(Begin,{},"Unterminated block comment");
+                Cursor+=2;
+                continue;
+            }
+            if (!IsWord(Code[Cursor])) { ++Cursor; continue; }
+            while (Cursor<Code.size() && IsWord(Code[Cursor])) ++Cursor;
+            const auto Fn=Code.substr(Begin,Cursor-Begin);
+            const auto Graph = MaterialExpressionDetail::GraphInput(Fn);
+            const bool Texture=Fn=="SampleLevel" || Fn=="SampleGrad";
+            const bool Payload=Fn=="GetPayload" || Fn=="SetPayload";
+            const bool Value=Fn=="GetValue";
+            const bool Varying=MaterialExpressionDetail::IsVarying(Fn);
+            const bool UV=Fn=="GetUV" || Fn=="GetUVDx" || Fn=="GetUVDy";
+            if (!Graph && !Varying && !Texture && !Value && !UV && !Payload && Fn!="GetColor" && Fn!="GetData") continue;
+            Skip();
+            if (Cursor==Code.size() || Code[Cursor++]!='(') return Fail(Begin,Fn,"Expected accessor call");
+            Skip();
+            const auto KeyStart=Cursor;
+            while (Cursor<Code.size() && IsWord(Code[Cursor])) ++Cursor;
+            const auto Key=Code.substr(KeyStart,Cursor-KeyStart);
+            if (Varying)
+            {
+                if (!Pixel) return Fail(KeyStart,Key,"Interpolators are available only in surface calculations");
+                const auto It=Varyings.find(Key);
+                if (It==Varyings.end()) return Fail(KeyStart,Key,"Unknown vertex interpolator");
+                Skip();
+                if (Cursor==Code.size() || Code[Cursor]!=')')
+                    return Fail(Cursor,Key,"Expected a single vertex interpolator name");
+                auto& V=It->second;
+                if (V.Placement.Pack==UINT32_MAX)
+                {
+                    V.Placement=Layout.Add(V.Field->Type);
+                    if (V.Placement.Pack>=UINT16_MAX) return Fail(KeyStart,Key,"Too many interpolators");
+                    Out.Varyings.push_back(*V.Field);
+                }
+                Result.append(Code.substr(Copied,KeyStart-Copied));
+                Result+=std::to_string(V.Placement.Pack)+").";
+                Result+=V.Placement.Mask;
+                Copied=++Cursor;
+                continue;
+            }
+            const auto Found=Names.find(Key);
+            if (Found==Names.end()) return Fail(KeyStart,Key,"Unknown material field");
+            Skip();
+            if (Cursor==Code.size() || Code[Cursor]!=(Graph || Texture || Fn=="SetPayload" ? ',' : ')'))
+                return Fail(Cursor,Key,"Expected a single field name");
+            auto& Entry=Found->second;
+            const auto Type=Entry.Field->Type;
+            if (Graph ? Type != *Graph : Value ? (Type<E::Float || Type>E::Float4) :
+                Type != (Texture ? E::Texture2D : Payload ? E::Payload : UV ? E::UV : Fn=="GetColor" ? E::Color : E::Data))
+                return Fail(KeyStart,Key,"Accessor does not accept the declared field type");
+            if (!Pixel && (Graph || Payload || Fn=="SampleGrad" || Fn=="GetUVDx" || Fn=="GetUVDy"))
+                return Fail(KeyStart,Key,"This operation requires the surface stage");
+            if (Entry.Binding==Text::npos)
+            {
+                const auto Index=Graph ? GraphResources++ : Texture ? Out.TextureCount++
+                    : Value ? Values++ : Entry.Field->Channel;
+                if (Index>=UINT16_MAX) return Fail(KeyStart,Key,"Material layout exceeds the index representation");
+                Entry.Binding=Out.Bindings.size();
+                Out.Bindings.push_back({Entry.Field->Name,Type,Index});
+            }
+            auto& Binding=Out.Bindings[Entry.Binding];
+            Binding.*Usage=true;
+            Result.append(Code.substr(Copied,KeyStart-Copied));
+            Result+=std::to_string(Binding.Index);
+            if (Value && Type!=E::Float4)
+            {
+                Result+=Type==E::Float ? ").x" : Type==E::Float2 ? ").xy" : ").xyz";
+                ++Cursor;
+            }
+            Copied=Cursor;
+        }
+        Result.append(Code.substr(Copied));
+        FMaterialInputUsage Used{};
+        if (!MaterialExpressionDetail::Check(Result,false,!Pixel,Used))
+            return Fail(0,{},"Invalid stage operation or direct access to a pipeline resource");
+        return true;
+    };
+    // Keep silhouette dependencies in a contiguous immutable prefix.
+    if (!Lower("Position",Source.WorldPositionOffset,Out.Silhouette.WorldPositionOffset,&FMaterialBinding::Position)
+        || !Lower("Coverage",Source.Coverage,Out.Silhouette.Coverage,&FMaterialBinding::Coverage)
+        || !Lower("Surface",Source.Surface,Out.Body,&FMaterialBinding::Surface)) return {};
+    // Only expressions consumed by the surface need input slots or code.
+    // A varying is a single vertex expression, never a pixel-side callback.
+    for (auto& V : Out.Varyings)
+    {
+        const std::string Expression=std::move(V.Expression);
+        V.Expression.clear();
+        if (!Lower("Vertex",Expression,V.Expression,&FMaterialBinding::Vertex))
+        {
+            if (Error.Field.empty()) Error.Field=V.Name;
+            return {};
+        }
+    }
+    return Out;
+}
+} // namespace Maho

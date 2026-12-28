@@ -112,7 +112,7 @@ constexpr FRenderRequirements MeshRequirements()
     R.ShaderFormat = ERHIShaderFormat::SpirV;
     R.MinIndirectDrawCount = 1;
     R.MinColorAttachments = 1;
-    R.MinPushConstantBytes = sizeof(FShaderMatrix4) + 6 * sizeof(std::uint32_t);
+    R.MinPushConstantBytes = sizeof(FShaderMatrix4) + 3 * sizeof(FShaderFloat4);
     R.MinBindlessTextures = 1;
     R.MinComputeWorkGroupInvocations = 64;
     R.MinComputeWorkGroupSize = {64, 1, 1};

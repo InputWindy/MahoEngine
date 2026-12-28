@@ -24,6 +24,8 @@ struct TPlaneRequest
     std::span<const TItem> Sprites;
     FRHIClearColor Clear{0,0,0,0};
     FReceiverPlane Plane{};
+    std::uint32_t VisibilityMask = ~0u;
+    bool bCapture = false;
 };
 
 using FPlaneRequest = TPlaneRequest<FSprite>;
@@ -46,11 +48,11 @@ struct TPlaneCSMTraits : TCanvasTraits<FSceneColor, TSurfaces>
 
     static bool Bind(const FRenderFrameContext& Ctx, const FInput& In, FRDGRenderTargetBinding& Target, FOutput& Out)
     {
-        return TCanvasTraits<FSceneColor, TSurfaces>::Bind(Ctx, {In.Sprites, In.Clear}, Target, Out);
+        return TCanvasTraits<FSceneColor, TSurfaces>::Bind(Ctx, {In.Sprites, In.Clear, In.VisibilityMask, In.bCapture}, Target, Out);
     }
     static bool Draw(const FRenderFrameContext& Ctx, auto& Batch, const FInput& In, FRDGRenderTargetBinding Target)
     {
-        return Batch.Record(Ctx, In.Sprites, Target, In.Plane);
+        return Batch.Record(Ctx, In.Sprites, Target, In.Plane, In.VisibilityMask, In.bCapture);
     }
 };
 

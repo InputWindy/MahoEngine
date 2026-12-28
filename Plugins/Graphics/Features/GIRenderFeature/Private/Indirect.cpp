@@ -1,7 +1,7 @@
 // Adapted from Maho2 GPUDriven (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 #include <GIRenderFeature/GIRenderFeature.h>
-#include <SurfaceCache/CardLookup.h>
+#include <SurfaceCache/SurfaceCache.h>
 #include <algorithm>
 #include <cmath>
 
@@ -123,6 +123,43 @@ bool BuildCards(const FRenderFrameContext& Ctx, const FSurfaceCache& Cache, FInd
 }
 
 } // namespace
+
+bool BuildSurfaceCapture(const FView& View, std::span<const FCardCaptureSource> Sources,
+    const SurfaceCache::ISurfaceCache& Cache, std::uint32_t AtlasEdge, SurfaceCache::FCapture& Out,
+    std::string& Error)
+{
+    Out = {};
+    Error.clear();
+    const auto Purpose = View.Purpose(0);
+    if (!View.Scene || Purpose != Gameplay::ERenderParticipation::ContributeGI)
+    {
+        Error = "GI capture requires an indirect view of a frozen scene.";
+        return false;
+    }
+    std::vector<SurfaceCache::FMesh> Selected;
+    for (const auto& Source : Sources)
+    {
+        if (Source.Scene != View.Scene.get() || Source.CandidateIndex >= View.Scene->Candidates.size())
+        {
+            Error = "GI capture source does not belong to the requested scene.";
+            return false;
+        }
+        const auto& Candidate = View.Scene->Candidates[Source.CandidateIndex];
+        if (!Candidate.Intent.IsValid() || Candidate.Draw.ObjectIndex >= View.Scene->Objects.size())
+        {
+            Error = "GI capture source has an invalid instance or render intent.";
+            return false;
+        }
+        if (!(Candidate.VisibilityMask & View.VisibilityMask) || !Candidate.Intent.Allows(Purpose)) continue;
+        if (!Source.Mesh)
+        {
+            Error = "GI contributor has no capture mesh.";
+            return false;
+        }
+        Selected.push_back(*Source.Mesh);
+    }
+    return Selected.empty() || Cache.Build(Selected, AtlasEdge, Out, Error);
+}
 
 bool PrepareIndirect(const FRenderFrameContext& Ctx, const FLighting& L, LightingShaders::FIndirect& Data)
 {

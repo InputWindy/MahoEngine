@@ -36,6 +36,9 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
     Bad.bRequiresVirtualCut = true;
     Reject({Bad, Rows});
     Bad.bRequiresVirtualCut = false;
+    Bad.Candidates.front().Intent.Flags |= 0x80000000u;
+    Reject({Bad, Rows, Static});
+    Bad = *All;
     Bad.Candidates.front().IndexCount = UINT32_MAX;
     Reject({Bad, Rows, Static});
     Bad = *All;
@@ -63,6 +66,7 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
         Projection[1][0] = Projection[1][5] = .001f;
         const auto Programs = CollectSilhouettes(SourceData.Surfaces);
         const bool Animated = !Programs.Programs.empty();
+        const Sh::FSilhouetteLayout SilhouetteLayout{Programs};
         std::size_t RangeCount = 0;
         const auto BeginImports = FClock::now();
         for (unsigned N = 0; N < Repeat; ++N)
@@ -85,6 +89,26 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
                         EXPECT(Box.Max[K] - Box.Min[K] >= 2.f * Programs.Programs[0].MaxDisplacement);
             }
             else EXPECT(!Pages.Silhouettes && Pages.AnimatedBounds.empty() && !Cascades.Silhouettes);
+            EXPECT(Cascades.ProgramInputs.IsValid() == SilhouetteLayout.Extended());
+            if (SilhouetteLayout.Extended())
+            {
+                EXPECT(Pages.ProgramVertexCount == Pages.VertexCount);
+                const auto Words = Pages.MaterialCount * (8u + SilhouetteLayout.MaterialWords())
+                    + Pages.ProgramVertexCount * SilhouetteLayout.VertexWords();
+                EXPECT(Draft.View().GetBufferSize(Pages.Materials) == 4 * Words);
+                const auto Vertices = Draft.View().GetBufferSize(Cascades.Vertices) / sizeof(Sh::FCascadeVertex);
+                EXPECT(Vertices == Cascades.ProgramVertexCount);
+                const auto CsmWords = Draft.View().GetBufferSize(Cascades.ProgramInputs) / 4;
+                std::uint32_t Distinct = 0;
+                for (const auto& Draw : Cascades.Draws)
+                {
+                    EXPECT(SilhouetteLayout.Fits(Vertices, std::uint64_t{Draw.InputRow}+1, CsmWords));
+                    if (Draw.InputRow < 32) Distinct |= 1u << Draw.InputRow;
+                }
+                // Equal source programs with different bound constants must
+                // survive both range merge passes as independent material rows.
+                if (SilhouetteLayout.MaterialWords()) EXPECT((Distinct & (Distinct - 1u)) != 0);
+            }
             unsigned High = 0, Low = 0;
             for (const auto& Range : Cascades.Draws)
             {
@@ -115,6 +139,20 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
     // Eight two-LOD objects, a one-level HLOD and one landscape.
     Check(Source, 108, 60, 156, 26, 1);
     Check({*All, Rows, 0}, 0, 0, 0, 0, 1);
+    // Caster filtering precedes height lookup and LOD traversal. A hidden
+    // primitive may cast, and a visible one may have no shadow geometry.
+    auto IntentScene = *All;
+    for (auto& Candidate : IntentScene.Candidates)
+    {
+        using P = Gameplay::ERenderParticipation;
+        const bool Cast = (Candidate.VisibilityMask & Landscape) == 0;
+        Candidate.Intent.Set(P::CastShadow, Cast);
+        Candidate.Intent.Set(P::MainView, !Cast);
+        Candidate.Intent.Set(P::Capture, !Cast);
+        Candidate.Intent.Set(P::ReceiveShadow, !Cast);
+    }
+    Check({IntentScene, Rows, Landscape}, 0, 0, 0, 0, 1);
+    Check({IntentScene, Rows, Instances}, 24, 12, 36, 6, 1);
     // Instance 1 inherits Override, instance 2 replaces it with Left.
     Rows[2].Blend = ESurfaceBlend::Translucent;
     Check({*All, Rows, Instances}, 18, 12, 30, 5, 1);
@@ -126,6 +164,13 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
     for (auto& Row : Rows) Row.Program.Silhouette = {"offset.y = sin(time + uv0.x);", {}, .25f};
     Check(Source, 108, 60, 156, 26, 1);
     Check({*Grid, Rows, Instances}, GridSize*12, GridSize*6, GridSize*18, GridSize*3, 64);
+    for (std::size_t I=0; I<Rows.size(); ++I)
+    {
+        Rows[I].Program.Silhouette = {"offset.y=GetValue(5).z+GetUV(37).x*GetData(6).y*GetColor(12).x;", {}, .25f};
+        Rows[I].Values.resize(6);
+        Rows[I].Values[5][2] = .03f * static_cast<float>(I);
+    }
+    Check(Source, 108, 60, 156, 26, 1);
     EXPECT(Device.GetCounters().BlockingUploads == Before.BlockingUploads
            && Device.GetCounters().Readbacks == Before.Readbacks);
 }

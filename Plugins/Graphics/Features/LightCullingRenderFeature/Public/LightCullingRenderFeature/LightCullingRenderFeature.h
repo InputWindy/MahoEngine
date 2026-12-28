@@ -9,17 +9,19 @@ namespace Maho::GPUDriven
 // Distinct shader layouts for a clustered grid, a reservoir and no lights.
 // A project selecting both paths chooses per view; a single-path build
 // never compiles the other compute programs or lighting variants.
-template<class TShadows, class TGI, bool Clustered, bool Mega>
+template<class TShadows, class TGI, bool Clustered, bool Mega, class TShading = FStandardShading>
 struct TLightCullingTraits
 {
     using FShadowPipeline = TShadows;
+    using FShading = TShading;
+    static_assert(MaterialLighting::PayloadCount(TShading::Models) <= FGBuffer::MaxAttributes);
     using FInput = typename TGI::FOutput;
     struct FOutput
     {
         std::uint64_t GraphId{};
         std::vector<LightingShaders::FResources> Views;
     };
-    using FConsumes = std::tuple<FInput>;
+    using FConsumes = std::tuple<FInput, TShadingMode<TShading>>;
     using FProduces = std::tuple<FOutput>;
     static constexpr bool bClustered = Clustered, bMega = Mega, bCards = TGI::Cards;
     static constexpr std::string_view Name = "LightCulling";
@@ -49,7 +51,7 @@ struct TLightCullingTraits
         bool Initialize(const FRenderContext& Ctx)
         {
             std::string Error;
-            return Passes.Initialize(Ctx, Error, Clustered, Mega);
+            return Passes.Initialize(Ctx, Error, Clustered, Mega, TShading::Models);
         }
 
         bool Record(const FRenderFrameContext& Ctx, const FInput& GI, FOutput& Out) const
@@ -78,7 +80,7 @@ struct TLightCullingTraits
                         const auto Kind = Light.Type == ELocalLight::Point ? ELocal::Point : ELocal::Spot;
                         return Bound.MatchesLocalLight(Light.ShadowProjection, Kind, Light.Position, Light.Radius);
                     };
-                    return Passes.Prepare(Ctx, View, From, GI.Views[Index], Geometry.Lighting, Match, SceneLights, Out.Views[Index]);
+                    return Passes.Prepare(Ctx, View, Index, From, GI.Views[Index], Geometry.Lighting, Match, SceneLights, Out.Views[Index]);
                 });
             });
         }

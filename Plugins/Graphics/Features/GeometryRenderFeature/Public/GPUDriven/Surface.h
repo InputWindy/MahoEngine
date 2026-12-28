@@ -3,7 +3,10 @@
 
 #include <GPUDriven/Backend.h>
 #include <Material/SurfaceProgram.h>
+#include <Material/SurfaceLighting.h>
 #include <RHI/IRHI.h>
+#include <variant>
+#include <vector>
 
 namespace Maho::GPUDriven
 {
@@ -30,7 +33,9 @@ struct FSurface
     FSurfaceImage Albedo{};
     FSurfaceImage NormalMap{}; // RGB tangent-space normal, sampled in linear space.
     float Roughness = .5f, Metallic = 0;
-    ESurfaceModel Model = ESurfaceModel::DefaultLit;
+    // A policy model name or one of the compact built-ins. Program.Body
+    // can additionally select a declared model at each covered pixel.
+    std::variant<ESurfaceModel, std::string> Model = ESurfaceModel::DefaultLit;
     ESurfaceBlend Blend = ESurfaceBlend::Opaque;
     float AlphaCutoff = .5f; // Masked uses Color.a times the base texture alpha
     FVec4 UVScaleOffset{1,1,0,0};
@@ -39,8 +44,31 @@ struct FSurface
     FSurfaceImage ORM{}, EmissionMap{}; // linear multipliers on AO/roughness/metal and emission
     FMaterialSurfaceProgram Program{};
     FVec4 Custom0{}, Custom1{};
-    std::array<FSurfaceImage, 2> Samples{};
+    // Ordered by the shader's SampleGrad/SampleLevel and GetValue indices.
+    std::vector<FSurfaceImage> Samples{};
+    std::vector<FShaderFloat4> Values{};
 
+    // Named assignment for a compiled source. The definition is frozen
+    // before attachment. Missing fields are rejected by program validation.
+    [[nodiscard]] bool Bind(std::string_view Name, FSurfaceImage Image)
+    {
+        const auto* Field = Program.Find(Name);
+        if (!Field || Field->Type != EMaterialInput::Texture2D || Field->Index >= Program.TextureCount
+            || !Image.Texture.IsValid()) return false;
+        Samples.resize(Program.TextureCount);
+        Samples[Field->Index] = Image;
+        return true;
+    }
+    [[nodiscard]] bool Bind(std::string_view Name, FShaderFloat4 Value)
+    {
+        const auto* Field = Program.Find(Name);
+        if (!Field || !Field->IsValue()) return false;
+        const auto Count = Program.Inputs().Values;
+        if (Field->Index >= Count) return false;
+        Values.resize(Count, FShaderFloat4{NAN,NAN,NAN,NAN});
+        Values[Field->Index] = Value;
+        return true;
+    }
 };
 
 inline FMaterialSilhouettes CollectSilhouettes(std::span<const FSurface> Surfaces)

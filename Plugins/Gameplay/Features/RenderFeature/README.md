@@ -69,6 +69,38 @@ Maho::Gameplay::FRenderSceneSnapshot Extract(Maho::FAssetGuid Texture)
 - `GetOrder() == 100`。同步之前等待冲突的 ECS 任务。每个写入阶段重新取得可写指针或列，禁止跨提取点沿用旧指针写入。ECS 在取得写权限时记录版本，按块筛选候选项。只读查询使用 const 访问。统计中的提交数包含脏块内值未变化的候选代理。
 - 首次成功同步前和解绑后取不到快照。批内有重复键、删除未知键、缺失必要资产或数值非法时整批失败，上次快照与同步游标保持不变。框架报告 `FeatureFailed` 后按框架契约关闭并重新初始化世界。
 
+### 代理与实例的渲染意图
+
+每个渲染组件的 [`FRenderIntent`](Public/Types/RenderScene/RenderIntent.h) 随代理按值发布。同一实体上的多个代理可以分别设置。默认允许全部六项。每项只表示允许参与，具体工作由消费它的图形 Feature 根据视图、光源、材质和管线决定。
+
+| 参与项 | 允许的行为 |
+|---|---|
+| `MainView` | 在主视图绘制 |
+| `Capture` | 在采集视图绘制 |
+| `CastShadow` | 参与投影，主视图不可见的物体仍可能投影到画面内 |
+| `ReceiveShadow` | 在着色时接收阴影 |
+| `ContributeGI` | 为间接光提供场景内容 |
+| `VertexDisplacement` | 执行材质声明的顶点位移 |
+
+`VisibilityMask` 仍表示可见层。组件掩码为零会撤下代理。清空 `Intent.Flags` 会保留代理和对象标识，使同批次中的实例仍能单独开启参与项。未知位会使在用代理的整批提交失败，历史快照保持不变。
+
+实例化静态网格和植被使用 `FMeshInstance::Intent` 逐项覆盖批次意图。未指定的位继承批次值，显式允许和显式禁止均优先于批次。一个实例的有效层为 `Proxy.VisibilityMask & Item.VisibilityMask`，交集为空时保留流内索引。实例掩码不能添加批次没有的层。
+
+```cpp
+using namespace Maho::Gameplay;
+using E = ERenderParticipation;
+FFoliageComponent Trees{};
+Trees.Intent.Set(E::CastShadow, false);
+Trees.VisibilityMask = 0b011;
+
+FMeshInstance Items[3]{};
+Items[1].Intent.Set(E::CastShadow, true);
+Items[2].Intent.Set(E::MainView, false);
+Items[2].VisibilityMask = 0b110;
+```
+
+这三株树可共用网格和材质。第二株恢复投影，第三株只在层 `0b010` 参与采集。消费实例流时先检查 `Item.IsValid()`，再用 `Item.Intent.Resolve(Proxy.Intent)` 取得最终意图。覆盖值的 `Mask` 只允许已定义的位，`Flags` 只能包含 `Mask` 选中的位。只改批次意图时沿用原实例流，修改任一实例的意图或可见层时更新流版本。
+
 ### 网格和材质槽
 
 一个网格组件对应一个代理。网格资产的 `MaterialSlots` 记录槽名和默认材质，各 LOD 的 Section 通过 `MaterialSlot` 引用同一张表。多个 Section 可以共用一个槽。Gameplay 只指定网格和覆盖，不选 LOD，也不拆分 Section。
@@ -134,12 +166,12 @@ if (!Level || !FRenderSceneGraphics::ResolveSections(Proxy, Mesh, *Level, Sectio
 
 Windows x64 的 Development 动态链接和 Shipping 静态链接各通过 121/121。下列 7 项另在每种配置各重复 10 次，在独立的 MSVC 19.38 Development AddressSanitizer 构建各重复 4 次，均通过。未启用泄漏检测，本轮未运行其他平台。
 
-- `Gameplay.RenderScene`、`Gameplay.RenderSceneReplacement` 使用同一套独立工具测试。默认后端与按键排序的替代实现各进行 1,000 批确定性随机变更，逐项比对参考模型和历史快照。另测非法批次回滚、停止拒绝写入、带借用卸载、卸载后读和释放强弱引用、再次装载。
+- `Gameplay.RenderScene`、`Gameplay.RenderSceneReplacement` 使用同一套独立工具测试。默认后端与按键排序的替代实现各进行 1,000 批确定性随机变更，逐项比对参考模型和历史快照。检查 64 种批次意图与 729 种实例覆盖组合、未知位和非法批次回滚、停止拒绝写入、带借用卸载、卸载后读和释放强弱引用、再次装载。
 - `Gameplay.RenderFeature`、`Gameplay.RenderFeatureReplacement` 复用相同调用方，覆盖三种维度、六种代理、层级、排序覆盖和回退、混合脏块、重定位、分区、实体换代、任务生产者、世界隔离、挂载失败、重新绑定和更新失败。
 - `Graphics.RenderScene` 只接入图形消费者。`Graphics.RenderSceneE2E` 由两个不同维度的 Gameplay 世界生成快照，世界销毁后继续绘制交接验证。每次测试交替使用两份快照，按逻辑资产和精灵帧号选择上传源，通过 RDG 向离屏纹理传输并逐字节验证 8 次 GPU 回读，另测缺失资源时中止及下一张图恢复。该用例验证资源交接和传输，未做网格、光照或材质的画面验收。
-- `Gameplay.RenderFeatureStress` 每个维度 32,768 个代理。空闲保持快照身份，单点更新仅复制 256 页中的 1 页。批量替换让删除事件环溢出，逐项核对完整集合和旧快照。使用 `ctest --preset windows-shipping -V -R Gameplay.RenderFeatureStress` 可复测。
+- `Gameplay.RenderFeatureStress` 每个维度 32,768 个代理。空闲保持快照身份，单点修改变换或参与意图仅复制 256 页中的 1 页。单项意图修改单独以 `one_intent` 计时。批量替换让删除事件环溢出，逐项核对完整集合和旧快照。使用 `ctest --preset windows-shipping -V -R Gameplay.RenderFeatureStress` 可复测。
 
-下表为本机 Shipping 预热 1 轮、串行运行 11 轮后各轮中位数的中位数。每次计时覆盖预先写好世界变换后的 `Game.Tick`，只挂载 RenderFeature，无异步任务。计时包含 ECS 查询、代理同步和快照发布，排除生产者写入、实体创建与销毁、模型验证和 GPU 绘制。
+下表记录引入渲染意图前的历史基线。本机 Shipping 预热 1 轮、串行运行 11 轮后取各轮中位数的中位数。每次计时覆盖预先写好世界变换后的 `Game.Tick`，只挂载 RenderFeature，无异步任务。计时包含 ECS 查询、代理同步和快照发布，排除生产者写入、实体创建与销毁、模型验证和 GPU 绘制。
 
 | 每轮工况 | 次数 | 2D 精灵 | 3D 静态网格 |
 |---|---:|---:|---:|
@@ -148,4 +180,4 @@ Windows x64 的 Development 动态链接和 Shipping 静态链接各通过 121/1
 | 全部移动 | 20 | 4.39 ms | 4.39 ms |
 | 替换一半实体 | 4 | 12.62 ms | 12.29 ms |
 
-本次布局单点写入会筛出同块的 120 个候选代理，后端复用其余页。一次替换 16,384 个实体时，完整对账会处理 32,768 个当前对象及 16,384 个待删除对象。大批流送仍应单独评估驱动线程的时间预算。
+上述历史布局单点写入会筛出同块的 120 个候选代理，后端复用其余页。一次替换 16,384 个实体时，完整对账会处理 32,768 个当前对象及 16,384 个待删除对象。大批流送仍应单独评估驱动线程的时间预算。

@@ -127,6 +127,9 @@ void CheckRejection(IRenderScene& Scene)
     P.VisibilityMask = 0;
     Reject(P);
     P = Fresh(EKind::StaticMesh);
+    P.Intent.Flags |= 0x80000000u;
+    Reject(P);
+    P = Fresh(EKind::StaticMesh);
     P.RelativePosition.Z = std::numeric_limits<float>::quiet_NaN();
     Reject(P);
     P = Fresh(EKind::StaticMesh);
@@ -261,6 +264,7 @@ void CheckBatches(IRenderScene& Scene)
             {
                 Entry = Make(Index);
                 Entry->OrderInLayer = static_cast<std::int32_t>(Step);
+                Entry->Intent.Flags = static_cast<std::uint32_t>(Step + Index) & FRenderIntent::AllFlags;
                 std::visit([Step](auto& V)
                 {
                     if constexpr (requires { V.Lod; })
@@ -287,6 +291,42 @@ void CheckBatches(IRenderScene& Scene)
     CHECK(Scene.Snapshot()->Size() == 0);
     CHECK(Scene.Apply({{1, 2, 3}, {}, {}}));
     CHECK(Scene.Snapshot()->Revision == 1001 && Scene.Snapshot()->Origin == FVec3d{1, 2, 3});
+}
+
+void CheckIntent()
+{
+    using E = ERenderParticipation;
+    constexpr E Bits[]{E::MainView, E::Capture, E::CastShadow, E::ReceiveShadow, E::ContributeGI,
+                       E::VertexDisplacement};
+    CHECK(FRenderIntent{}.Flags == 63u);
+    // Every possible choice of inherit, exclude or include against all batch values.
+    for (std::uint32_t Code = 0; Code < 729; ++Code)
+    {
+        FRenderIntentOverrides Intent;
+        std::uint32_t Digits = Code;
+        for (const auto Bit : Bits)
+        {
+            if (Digits % 3 != 0)
+            {
+                Intent.Set(Bit, Digits % 3 == 1);
+                Intent.Set(Bit, Digits % 3 == 2); // Replacing an earlier decision must work both ways.
+            }
+            Digits /= 3;
+        }
+        CHECK(Intent.IsValid());
+        for (std::uint32_t Flags = 0; Flags < 64; ++Flags)
+        {
+            const FRenderIntent Parent{Flags};
+            const auto Result = Intent.Resolve(Parent);
+            CHECK(Result.IsValid());
+            Digits = Code;
+            for (const auto Bit : Bits)
+            {
+                CHECK(Result.Allows(Bit) == (Digits % 3 ? Digits % 3 == 2 : Parent.Allows(Bit)));
+                Digits /= 3;
+            }
+        }
+    }
 }
 
 // Change only the geometry data, leaving the mesh, ordering and LOD untouched.
@@ -318,6 +358,7 @@ void CheckGeometryChanges(IRenderScene& Scene)
 
 int main()
 {
+    CheckIntent();
     FServiceRegistry Registry;
     FModuleManager Manager(Registry);
     const auto Directory = std::filesystem::current_path();

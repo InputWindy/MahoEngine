@@ -1,5 +1,13 @@
 # Gameplay 冻结与验收
 
+## 2026-12-28 实例渲染意图与图形适配
+
+**Gameplay 整体重新冻结。** RenderFeature、RenderScene 的数据与图形适配专项已结束。同一批次的实例可以分别继承、允许或禁止主视图、捕获、投射、接收、间接光贡献和材质顶点位移。可见层独立收窄。Gameplay 负责发布快照，实际参与哪些绘制由各个图形 Feature 针对具体视图和光源决定。详见[用法与验收](RenderParticipation.md)和[图形端冻结记录](GraphicsAcceptance.md)。
+
+Windows Development 与 Shipping 各通过 138/138 项 CTest，覆盖 46,656 组继承与覆盖组合、失效输入回滚、稀疏更新、后端替换及 GPU 像素结果。Android arm64-v8a API 26 两种配置交叉编译相关目标，未做真机验收。本轮未在 Linux、macOS 或 iOS 运行。
+
+按[冻结清单算法](#冻结清单)核对 `Plugins/Gameplay/` 下的 207 个版本库文件，SHA-256 为 `9d2c5e0ff00f536cf0cd2fd2fba0af32ac569230da736d798d341967ce2bd62b`。下文保留历次验收与当时的清单。
+
 ## GPU Driven 所需的只读空间导出
 
 局部开放限定在 SceneFeature 的 SpatialAccel 导出契约和默认动态 BVH 实现。Windows Development 和 Shipping 各通过 124/124 项，包含 `Gameplay.WorldE2E` 和 `Gameplay.WorldBackends`，该范围已恢复冻结。见 [ISpatialAccel](../Plugins/Gameplay/Features/SceneFeature/Public/Backend/SpatialAccel/ISpatialAccel.h) 与 [DynamicBvh](../Plugins/Gameplay/Features/SceneFeature/Private/SpatialAccel/DynamicBvh.h)。

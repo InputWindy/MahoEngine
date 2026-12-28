@@ -3,6 +3,7 @@
 
 #include <RenderFramework/IRenderFeature.h>
 #include <RenderFramework/RenderResources.h>
+#include <RenderScene/RenderIntent.h>
 
 #include <array>
 #include <concepts>
@@ -29,6 +30,8 @@ struct FSprite
     float Radians = 0; // Clockwise about center.
     std::uint32_t BaseAtlas = 0;
     std::uint32_t OverlayAtlas = 0;
+    Gameplay::FRenderIntent Intent{};
+    std::uint32_t VisibilityMask = ~0u;
 };
 
 // Only the authored specialization extends the CPU and GPU instance.
@@ -53,6 +56,8 @@ struct TCanvasRequest
     static constexpr bool bDeclarationOnly = true;
     std::span<const TItem> Sprites;
     FRHIClearColor Clear{0, 0, 0, 0}; // Linear premultiplied RGBA.
+    std::uint32_t VisibilityMask = ~0u;
+    bool bCapture = false; // Purpose of this canvas, independent of its color space.
 };
 
 template<class TItem>
@@ -60,6 +65,8 @@ struct TSceneOverlayRequest
 {
     static constexpr bool bDeclarationOnly = true;
     std::span<const TItem> Sprites;
+    std::uint32_t VisibilityMask = ~0u;
+    bool bCapture = false; // Filter sprites for the selected graph's SceneColor.
 };
 
 using FSceneOverlayRequest = TSceneOverlayRequest<FSprite>;
@@ -91,7 +98,8 @@ public:
 
     [[nodiscard]] bool Initialize(const FRenderContext& Ctx, std::span<const std::string_view> Programs = {});
     [[nodiscard]] bool Record(const FRenderFrameContext& Ctx, std::span<const FItem> Sprites,
-                              FRDGRenderTargetBinding Target, const TPlane& Plane);
+                              FRDGRenderTargetBinding Target, const TPlane& Plane,
+                              std::uint32_t VisibilityMask = ~0u, bool bCapture = false);
     void Shutdown(const FRenderContext& Ctx) noexcept;
     void DeviceFault() noexcept;
 
@@ -131,7 +139,7 @@ struct FBatchTraits
     [[nodiscard]] static bool Draw(const FRenderFrameContext& Ctx, auto& Batch, const auto& Request,
                                    FRDGRenderTargetBinding Target)
     {
-        return Batch.Record(Ctx, Request.Sprites, Target, FNoPlane{});
+        return Batch.Record(Ctx, Request.Sprites, Target, FNoPlane{}, Request.VisibilityMask, Request.bCapture);
     }
 
     using Backend = FBatchBackend;

@@ -228,8 +228,8 @@ void main() { Result = Color; })", true, Frag, "Bindings.Fragment"));
 	REQUIRE(Compiler.CompileGlslStageToSpirv(R"(#version 450
 layout(local_size_x=1) in;
 layout(push_constant) uniform Push { float Green; };
-layout(set=0, binding=20, rgba8) uniform writeonly image2D Unused;
-layout(set=0, binding=21, rgba8) uniform writeonly image2D Target;
+layout(set=0, binding=28, rgba8) uniform writeonly image2D Unused;
+layout(set=0, binding=29, rgba8) uniform writeonly image2D Target;
 void main() { imageStore(Target, ivec2(0), vec4(0.0, Green, 0.0, 1.0)); })",
 		EShaderStageType::Compute, "Bindings.Compute", Comp));
 
@@ -457,7 +457,7 @@ bool CheckIndirect(IRHI& R, const IShaderCompiler& Compiler)
 	REQUIRE(Compiler.CompileGlslStageToSpirv(R"(#version 450
 layout(local_size_x=1) in;
 layout(std140, set=0, binding=0) uniform Options { uvec4 Control; };
-layout(std430, set=0, binding=12) writeonly buffer Table { uint Words[]; };
+layout(std430, set=0, binding=20) writeonly buffer Table { uint Words[]; };
 void main() {
 	uint i = gl_GlobalInvocationID.x;
 	uint base = i * 6u;
@@ -632,22 +632,22 @@ void main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); })", false, Vertex, "Stage
 	};
 	REQUIRE(FragmentStage(R"(#version 450
 layout(location=0) out vec4 Color;
-layout(std430, set=0,binding=12) readonly buffer Data { vec4 A; vec4 B[]; };
-layout(set=0,binding=20,rgba8) readonly uniform image2D InputImage;
+layout(std430, set=0,binding=20) readonly buffer Data { vec4 A; vec4 B[]; };
+layout(set=0,binding=28,rgba8) readonly uniform image2D InputImage;
 void main() { Color = A + B[0] + imageLoad(InputImage, ivec2(0)); })", true));
 	REQUIRE(FragmentStage(R"(#version 450
 layout(location=0) out vec4 Color;
-layout(std430,set=0,binding=12) buffer Data { vec4 A; vec4 B[]; };
+layout(std430,set=0,binding=20) buffer Data { vec4 A; vec4 B[]; };
 void main() { B[0] = A; Color = A; })", false));
 	REQUIRE(FragmentStage(R"(#version 450
 layout(location=0) out vec4 Color;
-layout(set=0,binding=20,rgba8) writeonly uniform image2D OutputImage;
+layout(set=0,binding=28,rgba8) writeonly uniform image2D OutputImage;
 void main() { Color = vec4(1.); imageStore(OutputImage, ivec2(0), Color); })", false));
 
 	// One extended format that remains legal even without the whole-family feature.
 	REQUIRE(Compiler.CompileGlslStageToSpirv(R"(#version 450
 layout(local_size_x=1) in;
-layout(set=0,binding=20,rg32ui) writeonly uniform uimage2D OutputImage;
+layout(set=0,binding=28,rg32ui) writeonly uniform uimage2D OutputImage;
 void main() { imageStore(OutputImage, ivec2(0), uvec4(1)); })", EShaderStageType::Compute,
 		"Stages.StorageFormat", Compute));
 	FRHIComputePipelineDesc CS{};
@@ -717,7 +717,7 @@ layout(buffer_reference, std430, buffer_reference_align=4) buffer Data { uint Va
 layout(push_constant) uniform Push { Data Target; };
 void main() { Target.Value = 1234u; })" : R"(#version 450
 layout(local_size_x=1) in;
-layout(std430,set=0,binding=12) writeonly buffer Data { uint Value; };
+layout(std430,set=0,binding=20) writeonly buffer Data { uint Value; };
 void main() { Value = 1234u; })";
 		REQUIRE(Compiler.CompileGlslStageToSpirv(Source, EShaderStageType::Compute, "Stages.Readback", Compute));
 		CS.ComputeShader = FRHIShaderBytecode::FromSpirV(Compute);
@@ -771,7 +771,7 @@ void main(){color = vec4(texture(src, vec2(0.5)).rrr, 1.0);})", true, Frag, "Val
 	REQUIRE(Compiler.CompileGlslStageToSpirv(R"(#version 450
 layout(local_size_x=1) in;
 layout(set=0,binding=4) uniform sampler2D src;
-layout(std430,set=0,binding=12) buffer Result { uint data; };
+layout(std430,set=0,binding=20) buffer Result { uint data; };
 void main(){data = uint(round(texelFetch(src,ivec2(8),0).r*255.0));})", EShaderStageType::Compute, "Validation.Compute", Compute));
 	FRHIGraphicsPipelineDesc Desc{};
 	Desc.Targets = {1, {ERHIFormat::R8G8B8A8_UNorm}};
@@ -845,7 +845,7 @@ void main(){data = uint(round(texelFetch(src,ivec2(8),0).r*255.0));})", EShaderS
 layout(local_size_x=1) in;
 layout(set=1,binding=0) uniform sampler2D src[];
 layout(push_constant) uniform Push { uint idx; };
-layout(std430,set=0,binding=12) buffer Result { uint data; };
+layout(std430,set=0,binding=20) buffer Result { uint data; };
 void main(){data = uint(round(texelFetch(src[nonuniformEXT(idx)],ivec2(8),0).r*255.0));})",
 			EShaderStageType::Compute, "Validation.BindlessDepth", Code));
 		ComputeDesc.ComputeShader = FRHIShaderBytecode::FromSpirV(Code);

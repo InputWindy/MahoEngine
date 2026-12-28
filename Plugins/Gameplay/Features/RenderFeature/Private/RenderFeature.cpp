@@ -319,6 +319,7 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
             }
             if (!Valid) { return false; }
             Proxy.VisibilityMask = Component->VisibilityMask;
+            Proxy.Intent = Component->Intent;
             Row.NextKinds.set(Proxy.Payload.index());
             Upserts.push_back(Proxy);
             return true;

@@ -8,7 +8,7 @@ namespace Maho { class FRDGGraphView; }
 namespace Maho::VirtualShadow
 {
 inline constexpr std::uint32_t MaxSamplingProjections = 41;
-inline constexpr std::uint32_t SamplingRows = 4 + MaxSamplingProjections*6;
+inline constexpr std::uint32_t SamplingRows = 5 + MaxSamplingProjections*6;
 
 MAHO_BEGIN_SHADER_PARAMETERS(FSamplingInputs)
     MAHO_UNIFORM_BUFFER(VsmData, SamplingRows)
@@ -20,7 +20,7 @@ MAHO_END_SHADER_PARAMETERS()
 // VsmSunVisibility(vec3 world, vec3 unitNormal, vec2 pixel) and
 // VsmLocalVisibility(uint firstProjection, vec3 world, vec2 pixel) return [0,1].
 // Local indices are one-based, zero disables the shadow. Pixel coordinates
-// rotate the sampling pattern, so no frame index or temporal resolve is needed.
+// rotate the pattern. Optional per-view jitter decorrelates the sun samples.
 [[nodiscard]] const char* SamplingSource();
 
 // Check a non-zero local index against its emitter during declaration.

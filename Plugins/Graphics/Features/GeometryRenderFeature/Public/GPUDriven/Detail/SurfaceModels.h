@@ -8,6 +8,14 @@
 
 namespace Maho::GPUDriven
 {
+// MotionView[8] follows the two stable projections. A shared instance
+// may regain main-view eligibility while remaining visible to a capture.
+inline constexpr std::string_view MotionEligibility = R"glsl(
+bool hasSurfaceHistory(uvec2 excluded) {
+    return (MotionView[8].x & excluded.y) == 0u && (MotionView[8].y & ~excluded.x) != 0u;
+}
+)glsl";
+
 // Both paths interpolate world positions first. Perspective division
 // happens at the covered pixel. A missing/behind-camera history is rejected.
 inline constexpr std::string_view MotionSource = R"glsl(
@@ -35,10 +43,6 @@ vec4 SurfaceBase(uint row, vec2 uv, vec2 dx, vec2 dy) {
     return vec4(1.0);
 }
 )glsl";
-inline constexpr std::string_view CustomSamplers = R"glsl(
-#define SampleMaterial0(coord,gx,gy) SurfaceTexture(PARAM_FOR_Sample0(mp.InstanceId),(coord),(gx),(gy))
-#define SampleMaterial1(coord,gx,gy) SurfaceTexture(PARAM_FOR_Sample1(mp.InstanceId),(coord),(gx),(gy))
-)glsl";
 inline constexpr std::string_view SurfaceSignature = R"glsl(
 void Surface(in FMaterialPixelParams mp, vec4 WorldTangent, vec2 dx, vec2 dy,
              inout FMaterialSurfaceOut surf, out float ao) {
@@ -63,11 +67,11 @@ inline void AppendSurfaceProgram(const FMaterialEmitContext& Ctx, std::string& O
 {
     AppendSurfaceBase(Out);
     Out += MaterialSurfaceMaps;
-    Out += CustomSamplers;
-    for (const auto& [Name, Code] : Ctx.WrappedCodeBlocks)
-        if (Name.starts_with("Variant"))
-            AppendMaterialVariant(Out, Name, Code);
+    if (const auto Body=Ctx.FindWrappedCodeBlock("SurfaceBody"); !Body.empty())
+        AppendMaterialVariant(Out,"evaluateProgram",Body);
     Out += SurfaceSignature;
+    if (!Ctx.FindWrappedCodeBlock("SurfaceShading").empty())
+        Out += "    beginSurface(uint(PARAM_FOR_EmissionModel(mp.InstanceId).w));\n";
     Out += Ctx.FindWrappedCodeBlock("Surface");
     Out += Ctx.FindWrappedCodeBlock("Dispatch");
     Out += "}\n";
@@ -75,6 +79,8 @@ inline void AppendSurfaceProgram(const FMaterialEmitContext& Ctx, std::string& O
 
 inline void HashSurfaceProgram(FMaterialHasher& H) noexcept
 {
+    H.AppendText("GPUDriven.Surface.3");
+    H.AppendText(MotionEligibility);
     H.AppendText(MotionSource);
     H.AppendText(MaterialSurfaceABI);
     H.AppendText(MaterialSurfaceMaps);
@@ -82,7 +88,6 @@ inline void HashSurfaceProgram(FMaterialHasher& H) noexcept
     H.AppendText(MaterialFinishSurface);
     H.AppendText(MaterialCoverage);
     H.AppendText(SurfaceSampler);
-    H.AppendText(CustomSamplers);
     H.AppendText(SurfaceSignature);
     H.AppendU32(FMaterialTextureRef::KSlotMask);
 }
@@ -93,19 +98,65 @@ inline void HashSurfaceProgram(FMaterialHasher& H) noexcept
 inline constexpr std::string_view SurfaceEncoding = R"glsl(
 #ifndef MAHO_GPU_TRANSLUCENT
 layout(location=2) out uvec2 EncodedSurface;
+#ifdef MAHO_PAYLOAD_COUNT
+#ifdef MAHO_VELOCITY
+layout(location=4) out vec4 ModelAttributes[MAHO_PAYLOAD_COUNT];
+#else
+layout(location=3) out vec4 ModelAttributes[MAHO_PAYLOAD_COUNT];
 #endif
+#endif
+#endif
+// Deferred lighting already clamps roughness to [0.04,1]. Reserve the
+// sign of this floating-point channel for receivers excluded from shadows.
+// Never encode negative zero, including for a mirror with roughness zero.
+float encodeRoughness(float value, uint drawRow) {
+    return (drawRow & 0x80000000u) == 0u ? max(value,0.0) : -max(value,0.04);
+}
 uvec2 packSurface(vec4 emissionModel, vec3 tint, float ao) {
     vec3 e = clamp(emissionModel.xyz, vec3(0.0), vec3(65504.0));
     float peak = max(max(e.x, e.y), max(e.z, 0.000030517578125));
     float power = ceil(log2(peak));
     uint rgb = packUnorm4x8(vec4(e * exp2(-power), 0.0));
-    return uvec2(rgb | (uint(power+15.0) << 24u) | (uint(emissionModel.w) << 29u),
-                 packUnorm4x8(vec4(tint,ao)));
+    uint model = uint(emissionModel.w);
+    uint other = packUnorm4x8(vec4(tint,ao));
+#ifdef MAHO_PROJECT_MODELS
+    // Only the built-in toon model needs its shadow tint. For project
+    // models these 24 bits store the full model index, preserving AO.
+    if (model >= 8u) { other = (other & 0xff000000u) | model; model = 7u; }
+#if defined(MAHO_PAYLOAD_COUNT) && !defined(MAHO_GPU_TRANSLUCENT)
+    for (int i=0; i<MAHO_PAYLOAD_COUNT; ++i)
+        ModelAttributes[i] = clamp(MahoPayload[i],vec4(-65504.),vec4(65504.));
+#endif
+#endif
+    return uvec2(rgb | (uint(power+15.0) << 24u) | (model << 29u), other);
+}
+
+vec4 surfaceEmission(FMaterialSurfaceOut surf, uint row) {
+#ifdef MAHO_PROJECT_MODELS
+    return vec4(surf.Emissive, float(MahoSurfaceModel));
+#else
+    return vec4(surf.Emissive, PARAM_FOR_EmissionModel(row).w);
+#endif
 }
 
 // Lightweight directional-only mode, including forward-translucent draws.
 // Deferred shading uses reconstructed world position, camera and light lists.
-vec3 forwardSurface(vec3 base, vec3 n, vec4 e, vec3 tint, vec3 sun, float strength, float ao) {
+vec3 forwardSurface(FMaterialSurfaceOut surf, vec3 world, vec4 e, vec3 tint, vec3 sun, float strength, float ao) {
+    vec3 base = surf.BaseColor, n = surf.Normal;
+#ifdef MAHO_PROJECT_MODELS
+    if (e.w >= 8.) {
+        // Direction towards increasing clip depth for perspective and
+        // orthographic reverse-Z views. This path has no lighting UBO.
+        vec4 dz = inverse(Params.ViewProjection)[2];
+        vec3 v = dz.xyz-world*dz.w;
+        v = dot(v,v)>1e-12 ? normalize(v) : n;
+        float clipW = (Params.ViewProjection*vec4(world,1.)).w;
+        SurfacePoint s = SurfacePoint(world,n,v,base,surf.Roughness,surf.Metallic,clipW,uint(e.w),e.rgb,vec3(0.),ao);
+        vec3 indirect = ProjectIndirect(s,vec3(ao),vec3(0.));
+        vec3 direct = strength>0. ? ProjectDirect(s,sun,vec3(1.)) : vec3(0.);
+        return mix(indirect,direct,strength) + e.rgb;
+    }
+#endif
     if (e.w == 3.0) return base + e.rgb;
     float cosine = dot(n, sun);
     vec3 direct = base * max(cosine, 0.0);

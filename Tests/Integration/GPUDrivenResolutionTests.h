@@ -9,7 +9,7 @@ void TestLargeMaterial(FRun& Run)
     {
         FRHIBufferDesc Desc{1024, ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuToCpu, "Test.BinArgs"};
         FRHIBufferHandle Buffer{};
-        unsigned Words{};
+        unsigned Words{}, Programs{}, Capacity{};
         std::int32_t GetOrder() const noexcept override { return 601; }
         std::string_view GetName() const noexcept override { return "Test.LargeMaterial"; }
         bool OnAttach(const FRenderContext& Ctx) override
@@ -26,6 +26,8 @@ void TestLargeMaterial(FRun& Run)
             const auto Bytes = Ctx.Builder.GetBufferSize(Input);
             if (Bytes > Desc.SizeBytes || Bytes % 4) return Ctx.RequestAbort();
             Words = static_cast<unsigned>(Bytes / 4);
+            Programs = Main->Visibility.ResolveProgramCount;
+            Capacity = Main->Visibility.ShadeCapacity;
             const auto Output = Ctx.Builder.ImportExternalBuffer("BinArgs", Buffer, Desc, ERHIBufferState::TransferDst);
             if (!Ctx.Builder.AddPass("Test.CopyArgs", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
             {
@@ -67,8 +69,17 @@ void TestLargeMaterial(FRun& Run)
             const auto& Caps = Device.GetCapabilities();
             std::vector<std::uint32_t> Args(Probe.Words);
             EXPECT(Device.ReadbackBuffer(Probe.Buffer, std::as_writable_bytes(std::span(Args))));
-            unsigned Occupied = 0;
-            for (unsigned I = 5; I + 3 < Args.size(); I+=4)
+            EXPECT(Probe.Programs && Args.size() == 5ull*Probe.Programs + 4ull*Probe.Capacity);
+            unsigned Occupied = 0, Pixels = 0;
+            for (unsigned I = 0; I < 5*Probe.Programs; I+=5)
+            {
+                EXPECT(Args[I+1] == 1 && Args[I+2] == Pixels && !Args[I+3] && !Args[I+4]);
+                if (Args[I]) ++Occupied;
+                Pixels += Args[I];
+            }
+            EXPECT(Occupied == 1 && Pixels == W*H);
+            Occupied = 0;
+            for (unsigned I = 5*Probe.Programs; I + 3 < Args.size(); I+=4)
             {
                 if (!Args[I]) continue;
                 ++Occupied;

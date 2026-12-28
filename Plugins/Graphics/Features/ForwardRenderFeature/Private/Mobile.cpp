@@ -41,29 +41,31 @@ bool FCPUVisibility::Record(const FRenderFrameContext& Context, const FInput& Vi
     if (!Context.Caps || !Detail::ValidView(View) || View.Objects.size() > UINT32_MAX) return false;
     FOutput Result;
     const FFrustum Frustum(View.ViewProjection);
-    std::vector<std::uint32_t> Visible;
+    const auto Limit = Detail::MaxObjectRows(Context);
+    std::vector<Detail::FSelectedObject> Visible;
     std::vector<Detail::FAlphaKey> Transparent;
     const auto Draw = [&](std::uint32_t I)
     {
         const auto& Section = Mesh.GetSection(View.Objects[I].Section);
         const auto Row = static_cast<std::uint32_t>(Visible.size());
-        Visible.push_back(I);
+        Visible.push_back({I,0});
         return FRHIDrawIndexedIndirectCommand{Section.IndexCount, 1, Section.FirstIndex, 0, Row};
     };
     for (std::uint32_t I = 0; I < View.Objects.size(); ++I)
     {
         const auto& Object = View.Objects[I];
         if (!Mesh.ValidObject(Object)) return false;
-        if (!Frustum.Intersects(Object.PositionScale, Mesh.Radius(Object))) continue;
-        if (!Object.UsesAlpha()) Result.Opaque.push_back(Draw(I));
+        if (!View.Includes(Object) || !Frustum.Intersects(Object.PositionScale, Mesh.Radius(Object))) continue;
         // An authored coverage program can turn zero base alpha into coverage.
-        else if (Object.Program || Object.AlbedoOpacity[3] > 0)
-            Transparent.push_back({Mesh.SortKey(Object,View.Forward),I});
+        if (Object.UsesAlpha() && !Object.Program && Object.AlbedoOpacity[3] == 0) continue;
+        if (Visible.size() + Transparent.size() >= Limit) return false;
+        if (Object.UsesAlpha()) Transparent.push_back({Mesh.SortKey(Object,View.Forward),I});
+        else Result.Opaque.push_back(Draw(I));
     }
     Detail::SortAlpha(Transparent);
     Result.Alpha.reserve(Transparent.size());
     for (auto Key : Transparent) Result.Alpha.push_back(Draw(Key.Row));
-    if (!Mesh.Import(Context, View, Result, {}, Visible)) return false;
+    if (!Mesh.Import(Context, View, Result, Visible)) return false;
     Out = std::move(Result);
     return true;
 }

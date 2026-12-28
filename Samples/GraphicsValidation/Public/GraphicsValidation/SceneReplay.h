@@ -19,7 +19,8 @@ struct FOptions
     std::filesystem::path Output = "Saved/SceneReplay";
     std::uint32_t Width = 384, Height = 256, Frames = 16, ShadowPool = 32;
     bool RequireTimings = false;
-    bool IsleMaterials = false, AnimateMaterials = false;
+    bool IsleMaterials = false, AnimateMaterials = false, LayeredMaterials = false;
+    bool ProgramMaterials = false, SoftSun = false, CaptureHistory = false;
     bool IsleSky = false; // v1 manifest hemisphere colors on uncovered pixels
     bool SortedAlpha = false, SingleQueue = false, Temporal = false, LinearCasters = false;
 };

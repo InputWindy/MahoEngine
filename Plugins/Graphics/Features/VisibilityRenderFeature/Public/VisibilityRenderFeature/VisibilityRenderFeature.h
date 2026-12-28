@@ -23,6 +23,9 @@ struct FSelectionInputs
     FRDGBufferHandle Candidates, Windows, Rows;
     FRDGBufferHandle Nodes, Roots, Instances, NanoNodes, Clusters, Ownership;
     std::uint32_t Blends = 0;
+    // Windows contains batch starts, then optional program starts followed
+    // by one counter index per candidate (UINT32_MAX for unsplit batches).
+    std::uint32_t ExtraCommands{}, ExtraCounters{}, DeformedBlends{};
     bool EnableResolve = false;
     std::vector<FSelectionInput> Views;
 };
@@ -42,7 +45,7 @@ public:
     virtual ~IVisibilityQueries() = default;
     virtual bool Retest(const FRenderFrameContext&, const FSelectionInputs&, std::size_t,
                         FRDGTextureHandle, const FOutput&, FSelection&) const = 0;
-    virtual bool Compact(const FRenderFrameContext&, const FView&, FRDGBufferHandle, FRDGBufferHandle,
+    virtual bool Compact(const FRenderFrameContext&, const FView&, std::size_t ViewIndex, FRDGBufferHandle, FRDGBufferHandle,
                          FRDGBufferHandle, std::uint32_t, FOutput&, FOutput&) const = 0;
 };
 struct FSelectedViews
@@ -59,7 +62,7 @@ public:
     bool Record(const FRenderFrameContext&, const FSelectionInputs&, FSelectedViews&) const;
     bool Retest(const FRenderFrameContext&, const FSelectionInputs&, std::size_t,
                 FRDGTextureHandle, const FOutput&, FSelection&) const override;
-    bool Compact(const FRenderFrameContext&, const FView&, FRDGBufferHandle, FRDGBufferHandle,
+    bool Compact(const FRenderFrameContext&, const FView&, std::size_t ViewIndex, FRDGBufferHandle, FRDGBufferHandle,
                  FRDGBufferHandle, std::uint32_t, FOutput&, FOutput&) const override;
     struct FState;
 private:
@@ -91,7 +94,7 @@ struct TVisibilityTraits
         R.MinComputeWorkGroupInvocations = 64;
         R.MinComputeWorkGroupSize = {64, 1, 1};
         R.MinComputeWorkGroupCount = {1, 1, 1};
-        R.MinPushConstantBytes = NanoMesh ? 92 : 88;
+        R.MinPushConstantBytes = 92;
         R.MinStorageBufferRange = sizeof(FCandidate);
         return R;
     }();

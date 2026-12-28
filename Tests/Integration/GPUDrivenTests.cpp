@@ -6,6 +6,8 @@
 #include <EntryPoint.h>
 #include <RHI/TextureLayout.h>
 #include <Material/VertexFactories/SurfaceBake.h>
+#include <Material/VertexFactories/Varyings.h>
+#include <Material/SurfaceCompiler.h>
 #include <NanoMesh/NanoMeshCodec.h>
 #include <NanoMesh/NanoMeshHierarchy.h>
 #include <StreamingCore/Readback.h>
@@ -189,7 +191,7 @@ unsigned Pattern(unsigned Column, unsigned Row)
 
 enum class EScene { Fixed, All, Grid, Pair };
 
-std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::span<const float> Displacements = {})
+std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::span<const float> Displacements = {}, bool SplitUses = false)
 {
     FMeshAssetMeta Meta;
     Meta.BoundsMin[0] = -.36f;
@@ -230,6 +232,12 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::s
         for (unsigned I = 0; I < GridSize; ++I)
         {
             auto& Item = Cells[I];
+            if (SplitUses)
+            {
+                const unsigned Flags = I % 64;
+                Item.Intent.Mask=FRenderIntent::AllFlags;
+                Item.Intent.Flags=Flags;
+            }
             const auto X = I % Columns, Y = I / Columns;
             Item.LocalTransform.Position = {(2. * X + 1.) / Columns - 1., (2. * Y + 1.) / Side - 1., .5};
             Item.LocalTransform.Scale = {.035f, .015f, 1};
@@ -333,14 +341,24 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::s
         // inherits the batch override. Item two replaces that same slot.
         Items[1].LocalTransform.Position.X = -.48;
         Items[2].LocalTransform.Position.X = .48;
-        EXPECT(Items[2].OverrideMaterials.SetMaterial(1, Left));
+        if (SplitUses)
+        {
+            using E = ERenderParticipation;
+            Items[1].Intent.Set(E::ContributeGI,false);
+            Items[2].Intent.Set(E::MainView,true);
+            Items[2].Intent.Set(E::Capture,false);
+            Items[2].VisibilityMask=Instances;
+        }
+        else EXPECT(Items[2].OverrideMaterials.SetMaterial(1, Left));
         const auto Group = [&](auto Proxy, ELayer Layer)
         {
             Proxy.Mesh = Mesh;
             Proxy.Instances = {InstanceStreamId, 1, 2, StreamView.Revision};
             EXPECT(Proxy.OverrideMaterials.SetMaterial(1, Override));
             if (Layer == Foliage) EXPECT(Proxy.OverrideMaterials.SetMaterial(0, Right));
-            Add(Proxy, Layer).RelativeWorldAabb = {{-.84f, -.4f, .5f}, {.84f, .4f, .5f}};
+            auto& Entry=Add(Proxy, Layer);
+            Entry.RelativeWorldAabb = {{-.84f, -.4f, .5f}, {.84f, .4f, .5f}};
+            if (SplitUses) Entry.Intent.Set(ERenderParticipation::MainView,false);
         };
         Group(FInstancedStaticMeshProxy{}, Instances);
         Group(FFoliageProxy{}, Foliage);
@@ -366,6 +384,13 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::s
         Prior[1].Instance = 1;
         EXPECT(!Backend->Build(Input, Error)); // stale instance
         Input.PreviousTransforms = std::span(Prior).first(1);
+    }
+    if (SplitUses)
+    {
+        const auto Saved=Items[1].Intent;
+        Items[1].Intent.Mask |= 0x80000000u;
+        EXPECT(!Backend->Build(Input, Error));
+        Items[1].Intent=Saved;
     }
     auto Scene = Backend->Build(Input, Error);
     if (!Scene) std::fprintf(stderr, "GPUDriven scene build failed: %s\n", Error.c_str());
@@ -702,7 +727,10 @@ void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceI
     auto Reduced = Caps;
     Reduced.Raw.MaxPushConstantBytes = 91;
     EXPECT(!CheckRenderRequirements((TVisibilityTraits<true, true, false>::Requirements), Reduced));
+    EXPECT(!CheckRenderRequirements((TVisibilityTraits<true, false, false>::Requirements), Reduced));
+    Reduced.Raw.MaxPushConstantBytes = 92;
     EXPECT(CheckRenderRequirements((TVisibilityTraits<true, false, false>::Requirements), Reduced));
+    EXPECT(CheckRenderRequirements((TVisibilityTraits<true, true, false>::Requirements), Reduced));
     Reduced = Caps;
     Reduced.Raw.MaxComputeWorkGroupCount[0] = 1835;
     EXPECT(!CheckRenderRequirements(Grid, Reduced) && CheckRenderRequirements(Reservoir, Reduced));
@@ -742,13 +770,13 @@ void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceI
     EXPECT(CheckRenderRequirements(Blend, Limit));
 
     Limit = Caps;
-    Limit.Raw.MaxPushConstantBytes = 104;
+    Limit.Raw.MaxPushConstantBytes = 128;
     EXPECT(CheckRenderRequirements(Geometry, Limit));
-    Limit.Raw.MaxPushConstantBytes = 103;
+    Limit.Raw.MaxPushConstantBytes = 127;
     EXPECT(!CheckRenderRequirements(Geometry, Limit));
-    Limit.Raw.MaxPushConstantBytes = 88;
+    Limit.Raw.MaxPushConstantBytes = 112;
     EXPECT(CheckRenderRequirements(Blend, Limit));
-    Limit.Raw.MaxPushConstantBytes = 87;
+    Limit.Raw.MaxPushConstantBytes = 111;
     EXPECT(!CheckRenderRequirements(Blend, Limit));
     // A consumer needs the selected sampling layouts, never the device
     // features used only by rasterization, page generation or skinning.
@@ -1127,6 +1155,7 @@ struct FRun
         Reject(EReject::None);
         View.Scene = Original.front();
         View.Heights = {};
+        View.VisibilityMask = Landscape;
         Reject(EReject::None);
         View.Heights = {&Assets.HeightImage, 1};
         Draw(Static, {2});
@@ -1157,6 +1186,71 @@ struct FRun
                 }
             }
         }
+    }
+
+    void MixedGrid()
+    {
+        using Clock=std::chrono::steady_clock;
+        const auto Start=Clock::now();
+        const auto Mixed=BuildScene(EScene::Grid,false,{},true);
+        const auto Us=std::chrono::duration<double,std::micro>(Clock::now()-Start).count();
+        EXPECT(Mixed->Batches.size()==1);
+        for (const auto& C : Mixed->Candidates)
+            EXPECT(C.Intent.Flags==C.Draw.ObjectIndex % 64);
+        const auto Saved=View;
+        View={};
+        View.Scene=Mixed;
+        // Every combination shares the grid's original materials and batch.
+        for (bool Indirect : {false,true})
+        {
+            View.IndirectCapture=Indirect;
+            Draw(Instances,{GridSize});
+            const auto Bit=Indirect ? ERenderParticipation::ContributeGI : ERenderParticipation::MainView;
+            for (unsigned I=0; I<GridSize; ++I)
+            {
+                const auto Bits=Pattern(I%Columns,I/Columns);
+                for (unsigned K : {0u,1u})
+                {
+                    const auto Row=K ? (Bits&2u ? 3u : 1u) : (Bits&1u ? 2u : 0u);
+                    const auto Expected=(I & static_cast<unsigned>(Bit)) ? GridColors[Row] : Clear;
+                    const auto PixelIndex=(I*2+K)*4;
+                    for (unsigned J=0;J<4;++J)
+                        EXPECT(std::to_integer<unsigned>(Pixels[PixelIndex+J])==Expected[J]);
+                }
+            }
+        }
+        // Replacing one intent cannot change any other pixel or re-upload
+        // vertices. Alternate all slots before measuring the edit.
+        View.IndirectCapture=false;
+        for (unsigned I=0;I<4;++I) Draw(Instances,{GridSize});
+        const auto Before=Pixels;
+        auto Changed=std::make_shared<FScene>(*Mixed);
+        for (auto& Item : Changed->Candidates)
+            if (Item.Draw.ObjectIndex==0) Item.Intent.Set(ERenderParticipation::MainView,true);
+        View.Scene=Changed;
+        Draw(Instances,{GridSize+2});
+        EXPECT(!std::equal(Pixels.begin(),Pixels.begin()+8,Before.begin()));
+        EXPECT(std::equal(Pixels.begin()+8,Pixels.end(),Before.begin()+8));
+        EXPECT(!Assets.Probe->VertexUploadBytes && !Assets.Probe->IndexUploadBytes);
+        const auto Fork=Assets.Probe->ResidentUploadBytes;
+        // The hot read-only table may still be bound by another flight.
+        // Its first write then needs private storage, but not new geometry.
+        EXPECT(Fork && Fork<=sizeof(FCandidate)*Mixed->Candidates.size());
+        std::uint64_t Bytes=0;
+        for (unsigned I=0; I<8; ++I)
+        {
+            auto Next=std::make_shared<FScene>(*Changed);
+            for (auto& Item : Next->Candidates)
+                if (Item.Draw.ObjectIndex==I+2) Item.Intent.Set(ERenderParticipation::CastShadow,!((I+2)&4u));
+            View.Scene=Next;
+            Draw(Instances,{GridSize+2});
+            EXPECT(!Assets.Probe->VertexUploadBytes && !Assets.Probe->IndexUploadBytes);
+            Bytes=Assets.Probe->ResidentUploadBytes;
+            if (I>=4) EXPECT(Bytes && Bytes<=4096);
+        }
+        std::printf("GPUDriven participation instances=%u combinations=64 batches=1 build_us=%.2f fork_bytes=%llu edit_bytes=%llu\n",
+            GridSize,Us,static_cast<unsigned long long>(Fork),static_cast<unsigned long long>(Bytes));
+        View=Saved;
     }
 
     void Grid()
@@ -1362,6 +1456,9 @@ MAHO_BEGIN_SHADER_PARAMETERS(FWrongPassParameters)
 MAHO_END_SHADER_PARAMETERS()
 #include "GPUDrivenMotionTests.h"
 #include "GPUDrivenChannelTests.h"
+#include "GPUDrivenVaryingTests.h"
+#include "GPUDrivenResourceTests.h"
+#include "GPUDrivenShadingTests.h"
 #include "NanoMeshCutTests.h"
 #include "GPUDrivenVirtualGeometryTests.h"
 #include "GPUDrivenLightingTests.h"
@@ -1520,7 +1617,7 @@ class FGPUDrivenTests final : public FEngineBase
             EXPECT(Renderer.DetachExternalFeature(&Bad));
             std::printf("GPUDriven bad expression section=%s line=%u %s\n", Diagnostic.Section.c_str(),
                 Diagnostic.Line,Diagnostic.Message.c_str());
-            EXPECT(State == EMaterialPermutationState::Failed && Diagnostic.Section=="Variant1" && Diagnostic.Line==2);
+            EXPECT(State == EMaterialPermutationState::Failed && Diagnostic.Section=="SurfaceBody" && Diagnostic.Line==2);
             EXPECT(Bad.GetProgramState()==EMaterialPermutationState::Unavailable && Bad.WasReleased());
         }
         Feature.emplace(std::vector<FSurface>{
@@ -1562,6 +1659,7 @@ class FGPUDrivenTests final : public FEngineBase
         std::printf("GPUDriven TestVisibility\n");
         TestVisibility(Run);
         Run.Recovery();
+        Run.MixedGrid();
         Run.Grid();
         Run.SameFactory();
         std::printf("GPUDriven CheckLighting\n");
@@ -1575,8 +1673,12 @@ class FGPUDrivenTests final : public FEngineBase
         TestLargeMaterial(Run);
         TestSurfaceModels(Run, Feature);
         TestMotion(Run);
+        TestMaterialFrontend();
         TestAnimatedSurface(Run);
         TestMaterialChannels(Run);
+        TestMaterialVaryings(Run);
+        TestMaterialResources(Run);
+        TestProjectShading(Run, Lights, Lighting);
         EXPECT(Renderer.AttachExternalFeature(&UntexturedVSM));
         TestLiveShadows(Run);
         EXPECT(Renderer.DetachExternalFeature(&UntexturedVSM));

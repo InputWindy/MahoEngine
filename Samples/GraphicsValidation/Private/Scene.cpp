@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "Scene.h"
+#include <Material/SurfaceCompiler.h>
 
 #include <RenderScene/IRenderScene.h>
 #include <SpatialAccel/ISpatialAccel.h>
@@ -55,7 +56,7 @@ struct FRows
         Sources[I] = {Id,0,&M,{&D,1},{}};
         const auto Blend = Scene.Materials[Slot].Blend;
         P.Object = I+1;
-        P.VisibilityMask = (Blend == ESurfaceBlend::Translucent ? 2u : 1u) | (Cast ? 4u : 0u);
+        P.Intent.Set(ERenderParticipation::CastShadow,Cast);
         P.Payload = FStaticMeshProxy{Id};
         P.RelativeWorldAabb = {{Min[0],Min[1],Min[2]},{Max[0],Max[1],Max[2]}};
         auto& Stats = Scene.Delivery;
@@ -237,7 +238,8 @@ void FScene::Load(const FOptions& Options)
     else Island(*this,Rows,Options.Scene);
     for (const auto& Material : Materials)
     {
-        Delivery.Unlit += Material.Model == ESurfaceModel::Unlit;
+        const auto* BuiltinModel = std::get_if<ESurfaceModel>(&Material.Model);
+        Delivery.Unlit += BuiltinModel && *BuiltinModel == ESurfaceModel::Unlit;
         Delivery.Masked += Material.Blend == ESurfaceBlend::Masked;
         Delivery.Translucent += Material.Blend == ESurfaceBlend::Translucent;
     }
@@ -256,12 +258,14 @@ void FScene::Load(const FOptions& Options)
     // colour channels. Generate them explicitly, without modifying its assets.
     std::vector<float> Displacements;
     std::vector<GPUDriven::FMeshChannels> Channels;
+    std::vector<std::vector<FVertexChannel>> Streams;
     std::vector<std::vector<FShaderFloat2>> Coordinates;
     std::vector<std::vector<FShaderFloat4>> Colors;
     if (Options.IsleMaterials)
     {
         Displacements.resize(Materials.size());
         Channels.resize(Rows.Meshes.size());
+        Streams.resize(Channels.size());
         Coordinates.resize(Channels.size());
         Colors.resize(Channels.size());
         for (std::size_t I=0; I<Materials.size(); ++I)
@@ -269,29 +273,73 @@ void FScene::Load(const FOptions& Options)
             auto& S = Materials[I];
             const bool Masked = S.Blend==ESurfaceBlend::Masked;
             if (!Masked && I!=7) continue; // also exercise opaque visibility reconstruction
-            auto& P = S.Program;
-            P.Silhouette.MaxDisplacement = Displacements[I] = .018f;
-            P.Silhouette.WorldPositionOffset = R"glsl(
+            using E = EMaterialInput;
+            FMaterialSource Source{.Name="Island."+std::to_string(I)};
+            Source.Inputs={{"DetailUV",E::UV,1}, {"Tint",E::Color,0}, {"Detail",E::Texture2D},
+                {"Occlusion",E::Texture2D}, {"Mix",E::Float2}, {"Wind",E::Float2}};
+            Source.MaxDisplacement = Displacements[I] = .018f;
+            Source.WorldPositionOffset = R"glsl(
                 float weight=clamp(uv0.y,0.0,1.0);
                 float phase=world.x*1.7+world.z*0.97;
-                offset.x=weight*0.016*sin(time*2.8+phase);
-                offset.z=weight*0.008*cos(time*3.1+phase);
+                offset.x=weight*GetValue(Wind).x*sin(time*2.8+phase);
+                offset.z=weight*GetValue(Wind).y*cos(time*3.1+phase);
             )glsl";
             if (Masked)
             {
-                P.Silhouette.Coverage = "alpha *= 0.9 + 0.1*cos(time*3.0 + uv0.x*6.283185);";
+                Source.Coverage = "alpha *= 0.9 + 0.1*cos(time*3.0 + uv0.x*6.283185);";
                 S.Model = ESurfaceModel::SubsurfaceFoliage;
             }
-            // Both bindless references alias existing immutable images. The
-            // material texture budget must still count each payload only once.
-            P.TextureCount=2;
-            S.Samples={S.Albedo,Images.at(5)};
-            P.Body=R"glsl(
-                vec3 detail = SampleMaterial0(mp.UV1,mp.UV1Dx,mp.UV1Dy).rgb;
-                float occlusion = SampleMaterial1(uv,dx,dy).r;
-                surf.BaseColor *= mp.VertexColor.rgb * mix(vec3(1.0),detail,0.12);
-                ao *= mix(1.0,occlusion,0.15);
+            Source.Surface=R"glsl(
+                vec3 detail = SampleGrad(Detail,GetUV(DetailUV),GetUVDx(DetailUV),GetUVDy(DetailUV)).rgb;
+                float occlusion = SampleGrad(Occlusion,uv,dx,dy).r;
+                surf.BaseColor *= GetColor(Tint).rgb * mix(vec3(1.0),detail,GetValue(Mix).x);
+                ao *= mix(1.0,occlusion,GetValue(Mix).y);
             )glsl";
+            if (Options.LayeredMaterials)
+            {
+                // An additional authored layer. Its resources alias base images.
+                Source.Inputs.insert(Source.Inputs.end(),{{"Veins",E::UV,5},{"Gust",E::Data,7},
+                    {"Cuticle",E::Color,3},{"Mask",E::Texture2D},{"Layer",E::Texture2D},{"Strength",E::Float}});
+                Source.WorldPositionOffset+=R"glsl(
+                    float a=SampleLevel(Mask,GetUV(Veins),0.0).a;
+                    offset *= mix(.65,1.,a*GetData(Gust).x);
+                )glsl";
+                if (Masked) Source.Coverage+="\nalpha *= .94+.06*SampleLevel(Mask,GetUV(Veins),0.0).a;";
+                // Keep the reference formulation for A/B checks. The compiled
+                // variant transports the transformed UV and its derivatives,
+                // with the roughness target supplied by this graph's view.
+                if (Options.ProgramMaterials)
+                {
+                    Source.Inputs.push_back({"LayerSettings",E::GraphBuffer});
+                    Source.Varyings.push_back({"LayerUV",E::Float2,"GetUV(Veins)*vec2(2.,3.)"});
+                    Source.Surface+=R"glsl(
+                        vec3 veins=SampleGrad(Layer,GetVarying(LayerUV),
+                            GetVaryingDx(LayerUV),GetVaryingDy(LayerUV)).rgb;
+                        float target=uintBitsToFloat(ReadBuffer(LayerSettings,0u));
+                    )glsl";
+                }
+                else Source.Surface+=R"glsl(
+                    vec2 scale=vec2(2.0,3.0);
+                    vec3 veins=SampleGrad(Layer,GetUV(Veins)*scale,
+                        GetUVDx(Veins)*scale,GetUVDy(Veins)*scale).rgb;
+                    float target=.35;
+                )glsl";
+                Source.Surface+=R"glsl(
+                    float amount=GetValue(Strength)*GetData(Gust).x;
+                    surf.BaseColor*=mix(vec3(1),veins*GetColor(Cuticle).rgb,amount);
+                    surf.Roughness=mix(surf.Roughness,target,amount);
+                )glsl";
+            }
+            FMaterialSourceError CompileError;
+            auto Compiled=CompileMaterialSurface(Source,CompileError);
+            if (!Compiled) throw std::runtime_error(CompileError.Message());
+            S.Program=std::move(*Compiled);
+            Require(S.Bind("Detail",S.Albedo) && S.Bind("Occlusion",Images.at(5))
+                && S.Bind("Wind",FShaderFloat4{.016f,.008f}) && S.Bind("Mix",FShaderFloat4{.12f,.15f}),
+                "Island material bindings");
+            if (Options.LayeredMaterials)
+                Require(S.Bind("Layer",S.Albedo) && S.Bind("Mask",S.Albedo)
+                    && S.Bind("Strength",FShaderFloat4{.12f+.01f*float(I%6)}), "Island layer bindings");
         }
         for (std::size_t I=0; I<Rows.Meshes.size(); ++I)
         {
@@ -310,7 +358,14 @@ void FScene::Load(const FOptions& Options)
                 const float Tip=std::clamp(V.UV0[1],0.f,1.f);
                 Color.push_back({.78f+.22f*Tip,.88f+.12f*Tip,.80f+.15f*Tip,1});
             }
-            Channels[I]={UV,Color};
+            Streams[I]={FVertexChannel::UV(1,UV),FVertexChannel::Color(0,Color)};
+            if (Options.LayeredMaterials)
+            {
+                Streams[I].push_back(FVertexChannel::UV(5,UV,EVertexChannelFormat::Float2));
+                Streams[I].push_back(FVertexChannel::Data(7,Color,EVertexChannelFormat::Half4));
+                Streams[I].push_back(FVertexChannel::Color(3,Color,EVertexChannelFormat::Float4));
+            }
+            Channels[I]={Streams[I]};
             Rows.Sources[I].Channels={&Channels[I],1};
         }
     }

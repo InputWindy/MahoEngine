@@ -55,6 +55,8 @@ struct FInput
     bool MissingShadow = false;
     float Time = 0;
     const FMaterialSilhouettes* AnimatedCaster = nullptr;
+    std::uint32_t VisibilityMask = ~0u;
+    bool bCapture = false;
 };
 
 Forward::FMeshes Quad()
@@ -110,6 +112,8 @@ struct FHostInputs
         View.Objects = In.Objects;
         View.Lights = In.Lights;
         View.Time = In.Time;
+        View.VisibilityMask = In.VisibilityMask;
+        View.bCapture = In.bCapture;
         Ctx.Blackboard->Emplace<FUIDrawSnapshot>(In.UI);
         if (In.MissingShadow) return;
         // World-space caster covers the left half, in front of the receiver.

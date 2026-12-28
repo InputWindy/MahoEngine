@@ -19,6 +19,8 @@ struct FFrame
     std::span<const FSprite> Sprites;
     FRHIClearColor Clear{0, 0, 0, 0};
     ECanvasSpace Space = ECanvasSpace::SceneLinear;
+    std::uint32_t VisibilityMask = ~0u;
+    bool bCapture = false;
 };
 
 struct FTraits : TExtendRenderPolicy<TRenderTraits<ERenderProfile::Canvas2D>,

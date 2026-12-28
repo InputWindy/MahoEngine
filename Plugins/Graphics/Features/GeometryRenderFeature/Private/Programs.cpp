@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "Programs.h"
+#include <Material/VertexFactories/Usage.h>
+#include <Material/VertexFactories/Varyings.h>
 #include <RHI/TextureLayout.h>
 #include <GPUDriven/Detail/SurfaceModels.h>
 #include <MaterialResolveRenderFeature/VisibilityBuffer.h>
@@ -19,6 +21,30 @@ namespace
 {
 // These registrations contain no device state, leases or graph references.
 // They remain alive through service shutdown even on a failed device drain.
+class FSurfacePolicyModel final : public IMaterialShadingModel
+{
+public:
+    std::string_view GetName() const noexcept override { return "GPUDriven.Surface"; }
+    void EmitLibraryGlsl(const FMaterialEmitContext& Ctx, std::string& Out) const override
+    {
+        Out = MaterialSurfaceABI;
+        // Asset code blocks participate in the permutation and disk keys.
+        Out += Ctx.FindWrappedCodeBlock("SurfaceShading");
+    }
+    void EmitEvaluateGlsl(const FMaterialEmitContext&, std::string& Out) const override { Out = SurfaceEncoding; }
+    FMaterialHash128 GetCodeHash() const noexcept override
+    {
+        static const auto Key = []() noexcept
+        {
+            FMaterialHasher H;
+            H.AppendText(MaterialSurfaceABI);
+            H.AppendText(SurfaceEncoding);
+            return H.Finalize128();
+        }();
+        return Key;
+    }
+};
+const FSurfacePolicyModel PolicyModel;
 const TQuantizedVertexFactory<> Rigid;
 const FSkinSurfaceVertexFactory Skin;
 const TQuantizedSplineFactory<> Spline;
@@ -36,32 +62,65 @@ const IMaterialVertexFactory* FactoryAt(std::size_t I)
 static_assert(static_cast<unsigned>(EGeometry::Rigid) == 0 && static_cast<unsigned>(EGeometry::Skin) == 1
     && static_cast<unsigned>(EGeometry::Spline) == 2 && static_cast<unsigned>(EGeometry::Landscape) == 3);
 
+// The actual interface is derived from the active semantic set in MakeMaster.
+// Plain depth has no vertex channels and displacement needs no varyings.
+constexpr std::string_view VertexInputs = R"glsl(
+void prepareVertex(uint id, uint row, vec2 uv) {
+    loadMaterialInputs(row);
+#ifdef MAHO_DEPTH_DISPLACED
+    mahoPositionInputs(id,uv);
+#else
+    mahoVertexInputs(id,uv);
+#endif
+}
+)glsl";
+
+// Read the final two words of the same object record from each factory's
+// binding. The first padding word is reserved for the skin channel flag.
+constexpr std::string_view RigidHistory = R"glsl(
+uvec2 historyExclusions(uint object) {
+    uint i = object * 36u + 34u;
+    return uvec2(VFObjects[i], VFObjects[i+1u]);
+}
+)glsl";
+constexpr std::string_view FixedHistory = R"glsl(
+uvec2 historyExclusions(uint object) { return VFObject[8].zw; }
+)glsl";
+constexpr std::string_view TileHistory = R"glsl(
+uvec2 historyExclusions(uint object) { return VFTile[8].zw; }
+)glsl";
+
 constexpr std::string_view VertexMain = R"glsl(
 layout(location=0) out vec3 World;
 layout(location=1) out vec3 Normal;
 layout(location=2) out vec2 UV;
-layout(location=3) flat out uint MaterialRow;
+layout(location=3) flat out uint DrawRow;
 layout(location=4) out vec4 WorldTangent;
-layout(location=6) out vec2 UV1;
-layout(location=7) out vec4 VertexColor;
 #ifdef MAHO_VELOCITY
-layout(location=5) out vec3 PreviousWorld;
+layout(location=5) out vec4 PreviousWorld;
 #endif
 
 void main() {
     uint item = uint(gl_InstanceIndex);
     uint object = VisibleRows[item * 4u];
     FVertexFactoryOutput vertex = GetVertexFactoryOutput(uint(gl_VertexIndex), object);
-    MaterialRow = VisibleRows[item * 4u + 3u];
-    UV1 = vertex.UV1;
-    VertexColor = vertex.Color;
-    World = surfacePosition(MaterialRow, vertex.WorldPosition, vertex.UV0, Params.MaterialTimes.x);
+    DrawRow = VisibleRows[item * 4u + 3u];
+    uint MaterialRow = DrawRow & 0x3fffffffu;
+    bool displace = (DrawRow & 0x40000000u) == 0u;
+    prepareVertex(uint(gl_VertexIndex),MaterialRow,vertex.UV0);
+    World = displace ? surfacePosition(MaterialRow, vertex.WorldPosition, vertex.UV0, Params.MaterialTimes.x) : vertex.WorldPosition;
 #ifdef MAHO_VELOCITY
-    PreviousWorld = surfacePosition(MaterialRow, vertex.PreviousWorldPosition, vertex.UV0, Params.MaterialTimes.y);
+    bool history = hasSurfaceHistory(historyExclusions(object));
+    vec3 previous = vertex.PreviousWorldPosition;
+    if (history && displace) previous = surfacePosition(MaterialRow, previous, vertex.UV0, Params.MaterialTimes.y);
+    PreviousWorld = vec4(previous, history ? 1.0 : 0.0);
 #endif
     Normal = vertex.WorldNormal;
     WorldTangent = vertex.WorldTangent;
     UV = vertex.UV0;
+#ifdef MAHO_VARYING_PACKS
+    mahoEvaluateVertex(0u,World,Normal,UV,Params.MaterialTimes.x,mahoPassVarying);
+#endif
     gl_Position = Params.ViewProjection * vec4(World, 1.0);
 }
 )glsl";
@@ -70,19 +129,20 @@ constexpr std::string_view FragmentMain = R"glsl(
 layout(location=0) in vec3 World;
 layout(location=1) in vec3 Normal;
 layout(location=2) in vec2 UV;
-layout(location=3) flat in uint MaterialRow;
-layout(location=6) in vec2 UV1;
-layout(location=7) in vec4 VertexColor;
+layout(location=3) flat in uint DrawRow;
 #ifndef MAHO_GPU_TRANSLUCENT
 layout(location=1) out vec4 NormalRoughness;
 #ifdef MAHO_VELOCITY
-layout(location=5) in vec3 PreviousWorld;
+layout(location=5) in vec4 PreviousWorld;
 #endif
 #endif
 
 void main() {
-    FMaterialPixelParams mp = FMaterialPixelParams(World, Normal, UV, VertexColor, MaterialRow,
-        UV1, dFdx(UV1), dFdy(UV1), Params.MaterialTimes.x);
+    uint MaterialRow = DrawRow & 0x3fffffffu;
+    loadMaterialInputs(MaterialRow);
+    mahoPixelInputs(UV);
+    FMaterialPixelParams mp = FMaterialPixelParams(World, Normal, UV, MaterialRow, Params.MaterialTimes.x,
+        WorldTangent,Params.MaterialEye.xyz,gl_FragCoord.xy/Params.MaterialTimes.zw);
     FMaterialSurfaceOut surf = MahoDefaultSurface();
     float ao;
     Surface(mp, WorldTangent, dFdx(UV), dFdy(UV), surf, ao);
@@ -90,27 +150,26 @@ void main() {
     float baseAlpha = surf.Opacity;
     surf.Opacity = surfaceOpacity(MaterialRow, baseAlpha, UV, Params.MaterialTimes.x);
     if (!materialCovered(surf.Opacity, tintClip.w)) discard;
-    vec4 e = vec4(surf.Emissive, PARAM_FOR_EmissionModel(MaterialRow).w);
+    vec4 e = surfaceEmission(surf,MaterialRow);
 #ifdef MAHO_GPU_TRANSLUCENT
-    writeTranslucent(forwardSurface(surf.BaseColor,surf.Normal,e,tintClip.xyz,Params.Sun.xyz,Params.Sun.w,ao),
+    writeTranslucent(forwardSurface(surf,World,e,tintClip.xyz,Params.Sun.xyz,Params.Sun.w,ao),
                      surf.Opacity);
 #else
 #ifdef MAHO_VELOCITY
-    SceneMotion = surfaceMotion(World, PreviousWorld);
+    SceneMotion = PreviousWorld.w > 0.5 ? surfaceMotion(World, PreviousWorld.xyz) : vec4(0,0,0,-1);
     // A newly uncovered texel has no matching previous material sample,
     // even if the old background happened to pass the depth test.
-    if (tintClip.w >= 0.0 && floatBitsToUint(Params.MaterialTimes.x) != floatBitsToUint(Params.MaterialTimes.y) &&
+    if (SceneMotion.w > 0.0 && tintClip.w >= 0.0 && floatBitsToUint(Params.MaterialTimes.x) != floatBitsToUint(Params.MaterialTimes.y) &&
         !materialCovered(surfaceOpacity(MaterialRow,baseAlpha,UV,Params.MaterialTimes.y),tintClip.w))
         SceneMotion.w = -1.0;
 #endif
     EncodedSurface = packSurface(e, tintClip.xyz, ao);
     if (Params.Sun.w < 0.0) Color = vec4(surf.BaseColor, surf.Metallic);
     else {
-        vec3 rgb = e.w == 3.0 ? MahoEvaluateShading(surf, mp).rgb
-            : forwardSurface(surf.BaseColor,surf.Normal,e,tintClip.xyz,Params.Sun.xyz,Params.Sun.w,ao);
+        vec3 rgb = forwardSurface(surf,World,e,tintClip.xyz,Params.Sun.xyz,Params.Sun.w,ao);
         Color = vec4(rgb, 1.0);
     }
-    NormalRoughness = vec4(surf.Normal, surf.Roughness);
+    NormalRoughness = vec4(surf.Normal, encodeRoughness(surf.Roughness, DrawRow));
 #endif
 }
 )glsl";
@@ -135,8 +194,10 @@ void main() {
     uint i = uint(gl_InstanceIndex) * 4u;
     FVertexFactoryOutput vertex = GetVertexFactoryOutput(uint(gl_VertexIndex), VisibleRows[i]);
     UV = vertex.UV0;
-    Row = VisibleRows[i + 3u];
-    vec3 world = surfacePosition(Row, vertex.WorldPosition, UV, Params.MaterialTimes.x);
+    uint draw = VisibleRows[i + 3u];
+    Row = draw & 0x3fffffffu;
+    prepareVertex(uint(gl_VertexIndex),Row,UV);
+    vec3 world = (draw & 0x40000000u) == 0u ? surfacePosition(Row, vertex.WorldPosition, UV, Params.MaterialTimes.x) : vertex.WorldPosition;
     gl_Position = Params.ViewProjection * vec4(world, 1.0);
 }
 )glsl";
@@ -144,6 +205,8 @@ constexpr std::string_view ClipFragmentMain = R"glsl(
 layout(location=0) in vec2 UV;
 layout(location=1) flat in uint Row;
 void main() {
+    loadMaterialInputs(Row);
+    mahoPixelInputs(UV);
     vec4 transform = PARAM_FOR_UVScaleOffset(Row);
     vec4 base = SurfaceBase(Row, materialUV(UV,transform), dFdx(UV)*transform.xy, dFdy(UV)*transform.xy);
     float opacity = surfaceOpacity(Row, base.a * PARAM_FOR_BaseColor(Row).a, UV, Params.MaterialTimes.x);
@@ -173,8 +236,9 @@ public:
         const IMaterialVertexFactory& VF) const noexcept override
     {
         const auto& Allowed = PositionOnly ? DepthFactories<false> : (MaskDepth || Displaced) ? DepthFactories<true> : Factories;
-        return Asset.Domain == "GPUDriven" && Asset.ShadingModel == "Unlit"
+        return Asset.Domain == "GPUDriven" && Asset.ShadingModel == PolicyModel.GetName()
             && Asset.BlendMode == EMaterialBlendModeType::Opaque && Asset.HasUsageTag(VF.GetUsageTag())
+            && Asset.HasUsageTag(GetName())
             && std::ranges::any_of(Allowed, [&](const auto* F) { return F->GetName() == VF.GetName(); });
     }
 
@@ -191,8 +255,9 @@ public:
     {
         if constexpr (Kind == EMeshPass::Opaque)
             if (!Asset.FindCodeBlock("Velocity").empty())
-                return FMaterialPassBindingLayout::FromParameters<FVelocityOpaqueParameters>(VF, Bindless);
-        return FMaterialPassBindingLayout::FromParameters<FOpaqueParameters>(VF, Bindless);
+                return FMaterialPassBindingLayout::FromParameters<FVelocityOpaqueParameters>(VF, Bindless, {}, &Asset);
+        constexpr bool HasSurface = Kind == EMeshPass::Opaque || Blended;
+        return FMaterialPassBindingLayout::FromParameters<FOpaqueParameters>(VF, Bindless, {}, HasSurface ? &Asset : nullptr);
     }
 
     bool EmitStageGlsl(EShaderStageType Stage, const FMaterialEmitContext& Ctx,
@@ -210,16 +275,50 @@ public:
                 Out += "\n#define MAHO_VELOCITY\n";
                 if (Stage == EShaderStageType::Fragment) Out += MotionSource;
             }
-        if constexpr (!PositionOnly) AppendSilhouette(Ctx, Out);
+        if constexpr (!PositionOnly)
+        {
+            Out += MaskDepth ? "\n#define MAHO_DEPTH_MASKED\n#define MAHO_FIRST_CHANNEL 2\n"
+                             : "\n#define MAHO_FIRST_CHANNEL 6\n";
+            AppendSilhouette(Ctx, Out);
+            if constexpr (!MaskDepth && !Displaced)
+            {
+                if (Stage==EShaderStageType::Vertex) Out += "\n#define MAHO_EVALUATE_VERTEX\n";
+                Out += Ctx.FindWrappedCodeBlock("Varyings");
+            }
+        }
         if (Stage == EShaderStageType::Vertex)
         {
             Out += Ctx.VertexFactoryGlsl;
+            if constexpr (Kind == EMeshPass::Opaque)
+                if (!Ctx.FindWrappedCodeBlock("Velocity").empty())
+                {
+                    Out += MotionEligibility;
+                    const auto Name = Ctx.VertexFactory->GetName();
+                    if (Name == Rigid.GetName()) Out += RigidHistory;
+                    else if (Name == Landscape.GetName()) Out += TileHistory;
+                    else if (Name == Skin.GetName() || Name == Spline.GetName()) Out += FixedHistory;
+                    else return false;
+                }
             if constexpr (Displaced) Out += "\n#define MAHO_DEPTH_DISPLACED\n";
+            if constexpr (!PositionOnly)
+            {
+                if constexpr (!Displaced)
+                {
+                    Out += "\n#define MAHO_DIRECTION out\n";
+                    Out += VertexChannels::Interpolants;
+                    Out += VertexChannels::Vertex;
+                }
+                else Out += VertexChannels::Position;
+                Out += VertexInputs;
+            }
             Out += PositionOnly ? DepthMain : (MaskDepth || Displaced) ? ClipVertexMain : VertexMain;
             return true;
         }
         if constexpr (PositionOnly || Displaced) return false;
         if (Stage != EShaderStageType::Fragment) return false;
+        Out += "\n#define MAHO_DIRECTION in\n";
+        Out += VertexChannels::Interpolants;
+        Out += VertexChannels::Pixel;
         if constexpr (MaskDepth)
         {
             AppendSurfaceBase(Out);
@@ -228,7 +327,6 @@ public:
         }
         Out += Ctx.ShadingModelLibraryGlsl;
         if constexpr (Blended) Out += "\n#define MAHO_GPU_TRANSLUCENT\n";
-        Out += SurfaceEncoding;
         Out += "\nlayout(location=0) out vec4 Color;\n";
         if constexpr (Blended) Out += TBlend::Writer;
         Out += "\nlayout(location=4) in vec4 WorldTangent;\n";
@@ -253,6 +351,14 @@ public:
             H.AppendText(ClipVertexMain);
             H.AppendText(ClipFragmentMain);
             H.AppendText(SurfaceEncoding);
+            H.AppendText(VertexChannels::Interpolants);
+            H.AppendText(VertexChannels::Vertex);
+            H.AppendText(VertexChannels::Position);
+            H.AppendText(VertexChannels::Pixel);
+            H.AppendText(VertexInputs);
+            H.AppendText(RigidHistory);
+            H.AppendText(FixedHistory);
+            H.AppendText(TileHistory);
             H.AppendText(VertexMain);
             H.AppendText(FragmentMain);
             if constexpr (Blended) H.AppendText(TBlend::Writer);
@@ -267,15 +373,41 @@ const TMeshPass<EMeshPass::Depth> DepthPass;
 const TMeshPass<EMeshPass::DepthMasked> DepthClip;
 const TMeshPass<EMeshPass::DepthDisplaced> DisplacedDepth;
 
-using FSurfaceVariants = std::map<std::string_view, std::int32_t>;
-
-FMaterialAsset MakeMaster(bool Resolve, const FSurfaceVariants& Variants,
-                          const FMaterialSilhouettes& Silhouettes, std::uint32_t Samples)
+// Exact key over lowered operations, not names, GUIDs or bound values.
+// Resource names are significant because a view supplies them by name.
+std::string ProgramKey(const FMaterialSurfaceProgram& Program)
 {
+    std::string Key;
+    const auto Add=[&](std::string_view Text)
+    {
+        Key += std::to_string(Text.size()) + ":";
+        Key += Text;
+    };
+    Add(Program.Body);
+    Add(Program.Silhouette.WorldPositionOffset);
+    Add(Program.Silhouette.Coverage);
+    Add(std::to_string(std::bit_cast<std::uint32_t>(Program.Silhouette.MaxDisplacement)));
+    Add(std::to_string(Program.TextureCount));
+    Add(MaterialVaryingKey(Program));
+    for (const auto& Field : Program.Bindings)
+        if (Field.IsGraphResource())
+        {
+            Add(Field.Name);
+            Add(std::to_string(static_cast<unsigned>(Field.Type)));
+            Add(std::to_string(Field.Index));
+        }
+    return Key;
+}
+
+FMaterialAsset MakeMaster(bool Resolve, const FMaterialSurfaceProgram& Program)
+{
+    const auto Inputs=Program.Inputs();
+    FMaterialSilhouettes Silhouettes;
+    Silhouettes.Add(Program.Silhouette);
     FMaterialAsset Asset;
     Asset.Name = Pass.GetName();
     Asset.Domain = "GPUDriven";
-    Asset.ShadingModel = "Unlit";
+    Asset.ShadingModel = PolicyModel.GetName();
     Asset.BlendMode = EMaterialBlendModeType::Opaque;
     Asset.bTwoSided = true;
     for (std::size_t I = 0; I < 3 * Factories.size(); ++I)
@@ -297,32 +429,44 @@ FMaterialAsset MakeMaster(bool Resolve, const FSurfaceVariants& Variants,
         {.Name="HasEmission", .Type=EMaterialParamType::Bool, .UiGroup={}},
         {.Name="EmissionMap", .Type=EMaterialParamType::Texture2D, .UiGroup={}}
     };
-    for (std::uint32_t I=0; I<Samples; ++I)
+    FMaterialVertexUsage VertexUsage;
+    VertexUsage.Include(Program);
+    std::string Library = Silhouettes.Glsl(Inputs,VertexUsage.Glsl());
+    Library += "\nvoid loadMaterialInputs(uint row) {\n";
+    for (std::uint32_t I=0; I<Inputs.Values; ++I)
+    {
+        const auto Id = std::to_string(I);
+        Asset.Params.push_back({.Name="Value"+Id, .Type=EMaterialParamType::Float4, .UiGroup={}});
+        Library += "    mahoValue["+Id+"] = PARAM_FOR_Value"+Id+"(row);\n";
+    }
+    for (std::uint32_t I=0; I<Inputs.Textures; ++I)
+    {
+        const auto Id = std::to_string(I);
+        Library += "    mahoTexture["+Id+"] = PARAM_FOR_Sample"+Id+"(row) & "
+            + std::to_string(FMaterialTextureRef::KSlotMask)+"u;\n";
         Asset.Params.push_back({.Name="Sample"+std::to_string(I), .Type=EMaterialParamType::Texture2D, .UiGroup={}});
+    }
+    Library += "}\n";
     if (!Silhouettes.Programs.empty())
     {
         Asset.Params.push_back({.Name="SilhouetteId", .Type=EMaterialParamType::Int, .UiGroup={}});
-        Asset.SetCodeBlock("Silhouette", Silhouettes.Glsl() + R"glsl(
+        Library += R"glsl(
 vec3 surfacePosition(uint row, vec3 world, vec2 uv0, float time) {
     return materialPosition(uint(PARAM_FOR_SilhouetteId(row)),world,uv0,time);
 }
 float surfaceOpacity(uint row, float alpha, vec2 uv0, float time) {
     return materialOpacity(uint(PARAM_FOR_SilhouetteId(row)),alpha,uv0,time);
 }
-)glsl");
+)glsl";
     }
-    if (!Variants.empty())
+    else Library += "\n#define surfacePosition(r,p,uv,t) (p)\n#define surfaceOpacity(r,a,uv,t) (a)\n";
+    Asset.SetCodeBlock("Silhouette", std::move(Library));
+    if (!Program.Body.empty())
     {
-        Asset.Params.push_back({.Name="SurfaceKind", .Type=EMaterialParamType::Int, .UiGroup={}});
-        std::string Dispatch = "    vec4 custom0 = MahoCustomData(mp.InstanceId,0u), custom1 = MahoCustomData(mp.InstanceId,1u);\n"
-                               "    switch (PARAM_SurfaceKind) {\n";
-        for (const auto& [Body, Index] : Variants)
-        {
-            const std::string Name = "Variant" + std::to_string(Index);
-            Asset.SetCodeBlock(Name, std::string(Body));
-            AppendMaterialCase(Dispatch,std::to_string(Index),Name);
-        }
-        Dispatch += "    }\n";
+        Asset.SetCodeBlock("SurfaceBody", Program.Body);
+        std::string Dispatch = "    float originalCoverage = surf.Opacity;\n"
+            "    evaluateProgram(mp, uv, dx, dy, MahoCustomData(mp.InstanceId,0u), "
+            "MahoCustomData(mp.InstanceId,1u), surf, ao);\n    surf.Opacity = originalCoverage;\n";
         Dispatch += MaterialFinishSurface;
         Asset.SetCodeBlock("Dispatch", Dispatch);
     }
@@ -344,6 +488,7 @@ float surfaceOpacity(uint row, float alpha, vec2 uv0, float time) {
     surf.Normal = mp.WorldNormal;
     materialMaps(surf, ao, WorldTangent, base, orm, normal, emission, PARAM_HasORM, PARAM_HasNormal);
 )glsl");
+    AppendMaterialVaryings(Asset,Program);
     return Asset;
 }
 
@@ -383,13 +528,17 @@ bool ValidSurfaces(std::span<const FSurface> Surfaces)
             || !(Surface.Color.W >= 0 && Surface.Color.W <= 1)
             || !Surface.Custom0.IsFinite() || !Surface.Custom1.IsFinite()
             || !(Surface.Roughness >= 0 && Surface.Roughness <= 1 && Surface.Metallic >= 0 && Surface.Metallic <= 1)
-            || Surface.Model > ESurfaceModel::WaterOptical || Surface.Blend > ESurfaceBlend::Translucent
+            || Surface.Blend > ESurfaceBlend::Translucent
             || !Surface.UVScaleOffset.IsFinite() || !(Surface.AlphaCutoff >= 0 && Surface.AlphaCutoff <= 1)
             || !std::ranges::all_of(Surface.Emission, [](float V) { return V >= 0 && V <= 65504; })
             || !std::ranges::all_of(Surface.ShadowTint, [](float V) { return V >= 0 && V <= 1; })
             || !ValidImage(Surface.ORM) || !ValidImage(Surface.EmissionMap)
             || !ValidImage(Surface.Albedo) || !ValidImage(Surface.NormalMap)
             || (Surface.Blend == ESurfaceBlend::Opaque && !Surface.Program.Silhouette.Coverage.empty())) return false;
+        if (Surface.Samples.size() != Surface.Program.TextureCount
+            || Surface.Values.size() != Surface.Program.Inputs().Values) return false;
+        for (const auto& Value : Surface.Values)
+            if (!std::ranges::all_of(Value, [](float V){ return std::isfinite(V); })) return false;
         for (std::size_t I=0; I<Surface.Samples.size(); ++I)
             if (!ValidImage(Surface.Samples[I])
                 || Surface.Samples[I].Texture.IsValid() != (I < Surface.Program.TextureCount)) return false;
@@ -399,28 +548,53 @@ bool ValidSurfaces(std::span<const FSurface> Surfaces)
 } // namespace
 
 bool FPrograms::Initialize(const FRenderContext& Context, std::span<const FSurface> Surfaces, std::string& Error,
-                          const Translucency::FPass* TranslucentPass, bool Resolve, bool Velocity)
+                          const Translucency::FPass* TranslucentPass, bool Resolve, bool Velocity,
+                           MaterialLighting::FModels Models)
 {
     if (Material || !Context.Material || !Context.Material->IsGpuReady() || !Context.Caps
-        || !Context.Material->FindShadingModel("Unlit") || !ValidSurfaces(Surfaces)) return false;
+        || !ValidSurfaces(Surfaces)) return false;
+    Attributes = MaterialLighting::PayloadCount(Models);
+    if (Attributes > FGBuffer::MaxAttributes - static_cast<unsigned>(Velocity))
+    {
+        Error = "Invalid model name, expression, or GBuffer attribute count";
+        return false;
+    }
+    Signature = MaterialLighting::Signature(Models);
     if (TranslucentPass && (!TranslucentPass->Shader || !TranslucentPass->ColorTargets
         || TranslucentPass->ColorTargets > KMaxRHIColorAttachments)) return false;
+    std::uint64_t MinBytes=0;
+    for (const auto& Surface : Surfaces)
+    {
+        const auto Usage=Surface.Program.Inputs();
+        MinBytes+=16ull*Usage.Values+4ull*Usage.Textures;
+        if (MinBytes>Context.Caps->Raw.MaxStorageBufferRange)
+        {
+            Error="Material parameters exceed the storage buffer budget for this device";
+            return false;
+        }
+    }
     bVelocity = Velocity;
     BlendPass = TranslucentPass;
     Material = Context.Material;
     // The feature owns the one rollback path, including partial registration.
-    if (!Register(Surfaces, Error, Resolve)) return false;
+    if (!Register(Surfaces, Error, Resolve, Models)) return false;
     if (Resolve)
     {
         FMaterialSilhouettes Table;
         std::vector<FVisibilityMaterialRow> Selection;
         Selection.reserve(Rows.size());
+        std::vector<std::vector<std::uint32_t>> Slots(Rows.size());
         for (std::size_t I = 0; I < Rows.size(); ++I)
         {
             const auto& S = Surfaces[I];
             const auto Id = S.Blend == ESurfaceBlend::Opaque && !S.Program.Silhouette.Empty()
                 ? Table.Add(S.Program.Silhouette) : 0u;
-            Selection.push_back({Rows[I], Id});
+            const auto Inputs = S.Program.Silhouette.Inputs();
+            if (Id)
+                for (std::uint32_t J=0; J<Inputs.Textures; ++J) Slots[I].push_back(S.Samples[J].BindlessIndex);
+            Selection.push_back({Rows[I], Id, Slots[I],
+                std::span(S.Values).first(Id ? Inputs.Values : 0),
+                S.Blend == ESurfaceBlend::Opaque ? Compiled[RowPrograms[I]].ResolveIndex : UINT32_MAX});
         }
         Raster = CompileVisibilityMaterials(Context, Table, Selection, Error);
         if (!Raster) return false;
@@ -433,67 +607,71 @@ std::span<const std::uint32_t> FPrograms::SilhouetteRemap() const noexcept
     return Raster ? VisibilityRowLayout(*Raster).ProgramRemap : std::span<const std::uint32_t>{};
 }
 
-bool FPrograms::Register(std::span<const FSurface> Surfaces, std::string& Error, bool Resolve)
+bool FPrograms::Register(std::span<const FSurface> Surfaces, std::string& Error, bool Resolve, MaterialLighting::FModels Models)
 {
     // Deterministic source irrespective of scene ordering. Material slots
     // and parameter values do not contribute to permutation cardinality.
-    FSurfaceVariants Variants;
-    std::uint32_t Samples = 0;
+    MaterialLighting::FIndex Index;
+    if (!MaterialLighting::Validate(Models,&Index))
+    {
+        Error = "Invalid or duplicate surface model declaration";
+        return false;
+    }
+    const auto ModelIndex = [&](const FSurface& Surface) -> std::uint32_t
+    {
+        if (const auto* Builtin = std::get_if<ESurfaceModel>(&Surface.Model))
+            return *Builtin <= ESurfaceModel::WaterOptical ? static_cast<std::uint32_t>(*Builtin) : UINT32_MAX;
+        if (const auto* Name = std::get_if<std::string>(&Surface.Model))
+            if (const auto It = Index.find(*Name); It != Index.end()) return It->second;
+        return UINT32_MAX;
+    };
+    std::unordered_map<std::string,std::uint32_t> Ids;
+    std::vector<const FMaterialSurfaceProgram*> Sources;
+    RowPrograms.reserve(Surfaces.size());
     for (const auto& S : Surfaces)
     {
-        Samples = std::max(Samples, S.Program.TextureCount);
+        if (S.Program.Inputs().Payloads > Attributes || ModelIndex(S) == UINT32_MAX)
+        {
+            Error = "Undeclared model or payload at surface " + std::to_string(&S - Surfaces.data());
+            return false;
+        }
         if (!S.Program.IsValid())
         {
             Error = "Surface expression violates coverage, derivative or pass independence at material "
                 + std::to_string(&S - Surfaces.data());
             return false;
         }
-        if (!S.Program.Body.empty()) Variants.try_emplace(S.Program.Body);
+        const auto [It, New] = Ids.try_emplace(ProgramKey(S.Program),static_cast<std::uint32_t>(Sources.size()));
+        if (New)
+        {
+            Sources.push_back(&S.Program);
+            Compiled.emplace_back();
+        }
+        const auto Id=It->second;
+        RowPrograms.push_back(Id);
+        auto& P=Compiled[Id];
+        P.Opaque |= S.Blend==ESurfaceBlend::Opaque;
+        P.Masked |= S.Blend==ESurfaceBlend::Masked;
+        P.Blended |= S.Blend==ESurfaceBlend::Translucent;
+        P.Displaced |= S.Blend==ESurfaceBlend::Opaque && !S.Program.Silhouette.WorldPositionOffset.empty();
+        bOpaqueWPO |= P.Displaced;
+        // The position-only shader reads no surface parameters. Compile
+        // just one per vertex factory, even for thousands of pixel programs.
+        if (PositionProgram==UINT32_MAX && P.Opaque && !P.Displaced)
+        {
+            PositionProgram=Id;
+            P.Position=true;
+        }
     }
-    if (Variants.size() > INT32_MAX) return false;
-    std::int32_t Next = 0;
-    for (auto& Item : Variants) Item.second = ++Next;
-    const auto Silhouettes = CollectSilhouettes(Surfaces);
-    if (!Silhouettes.IsValid()) return false;
-    auto Asset = MakeMaster(Resolve, Variants, Silhouettes, Samples);
-    if (bVelocity) Asset.SetCodeBlock("Velocity", "// Stable object motion");
-    bOpaqueWPO = std::ranges::any_of(Surfaces, [](const auto& S) {
-        return S.Blend == ESurfaceBlend::Opaque && !S.Program.Silhouette.WorldPositionOffset.empty();
-    });
-    const auto Masked = std::ranges::any_of(Surfaces, [](const auto& S) { return S.Blend == ESurfaceBlend::Masked; });
+    const bool Masked=std::ranges::any_of(Compiled,&FCompiled::Masked);
     const auto Count = Factories.size() * ((Masked || bOpaqueWPO) ? 3u : 2u);
     for (std::size_t I = 0; I < Count; ++I)
     {
-        auto& Layout = Layouts[I];
-        const auto* Factory = FactoryAt(I);
-        Layout = I < 4 ? Pass.GetBindingLayout(Asset, *Factory, true)
-                       : DepthPass.GetBindingLayout(Asset, *Factory, true);
-        if (I < 4 && BlendPass)
-        {
-            // Blended draws use the same indirection as opaque draws, without motion.
-            // A valid material layout alone does not guarantee this recorder's ABI.
-            auto& Expected = BlendedLayouts[I];
-            Expected = FMaterialPassBindingLayout::FromParameters<FOpaqueParameters>(*Factory, true);
-            const auto Actual = BlendPass->Shader->GetBindingLayout(Asset, *Factory, true);
-            if (!Expected.IsValid(true) || !Actual.IsValid(true) || !Actual.Matches(*Factory)
-                || Actual.GetParameterBindings().size() != Expected.GetParameterBindings().size()
-                || Actual.GetDeclarations() != Expected.GetDeclarations() || Actual.Layout != Expected.Layout
-                || Actual.MaterialGlobalsUboSlot != Expected.MaterialGlobalsUboSlot
-                || Actual.MaterialParamSsboSlot != Expected.MaterialParamSsboSlot
-                || Actual.MaterialCubeTextureSlot != Expected.MaterialCubeTextureSlot
-                || Actual.MaterialArray2DTextureSlot != Expected.MaterialArray2DTextureSlot)
-            {
-                Error = "Translucency pass layout does not match mesh draw inputs";
-                return false;
-            }
-        }
-        const auto Fields = Layout.GetParameterBindings();
-        if (!Layout.IsValid(true) || Layout.Layout.PushConstantBytes != sizeof(FPassParameters)
-            || Fields.size() != ((bVelocity && I < 4) ? 5u : 4u) || Fields[0].Offset != 0
-            || Fields[1].Offset != offsetof(FPassParameters, Sun)) return false;
         if (!Material->RegisterVertexFactory(FactoryAt(I))) return false;
         ++RegisteredFactories;
     }
+    RegisteredShading = Material->RegisterShadingModel(&PolicyModel);
+    if (!RegisteredShading) return false;
     RegisteredPass = Material->RegisterPassTemplate(&Pass);
     if (!RegisteredPass) return false;
     RegisteredDepth = Material->RegisterPassTemplate(&DepthPass);
@@ -521,11 +699,66 @@ bool FPrograms::Register(std::span<const FSurface> Surfaces, std::string& Error,
         if (!RegisteredResolve) return false;
     }
     FMaterialCompileDiagnostic Diagnostic{};
-    Master = Material->RegisterMaterial(Asset, &Diagnostic);
-    if (!Master.IsValid())
+    for (std::size_t Id=0; Id<Compiled.size(); ++Id)
     {
-        Error = Diagnostic.Message;
-        return false;
+        auto& P=Compiled[Id];
+        const auto& Program=*Sources[Id];
+        auto Asset=MakeMaster(Resolve && P.Opaque,Program);
+        if (!AppendMaterialResources(Asset,Program))
+        {
+            Error="Invalid material graph resource declaration for "+Program.Name;
+            return false;
+        }
+        if (!Models.empty()) Asset.SetCodeBlock("SurfaceShading", MaterialLighting::Library(Models, MaterialLighting::EStage::Material));
+        if (bVelocity) Asset.SetCodeBlock("Velocity","// Stable object motion");
+        if (P.Opaque || P.Masked) Asset.UsageTags.emplace_back(Pass.GetName());
+        if (P.Position) Asset.UsageTags.emplace_back(DepthPass.GetName());
+        if (P.Displaced) Asset.UsageTags.emplace_back(DisplacedDepth.GetName());
+        if (P.Masked) Asset.UsageTags.emplace_back(DepthClip.GetName());
+        if (P.Blended && BlendPass) Asset.UsageTags.emplace_back(BlendPass->Shader->GetName());
+        for (std::size_t I=0; I<Count; ++I)
+        {
+            auto& Layout = P.Layouts[I];
+            const auto* Factory = FactoryAt(I);
+            Layout = I < 4 ? Pass.GetBindingLayout(Asset, *Factory, true)
+                           : DepthPass.GetBindingLayout(Asset, *Factory, true);
+            if (I < 4 && BlendPass)
+            {
+                // Blended draws use the same indirection as opaque draws, without motion.
+                // A valid material layout alone does not guarantee this recorder's ABI.
+                auto& Expected = P.BlendedLayouts[I];
+                Expected = FMaterialPassBindingLayout::FromParameters<FOpaqueParameters>(*Factory, true, {}, &Asset);
+                const auto Actual = BlendPass->Shader->GetBindingLayout(Asset, *Factory, true);
+                if (!Expected.IsValid(true) || !Actual.IsValid(true) || !Actual.Matches(*Factory)
+                    || Actual.GetParameterBindings().size() != Expected.GetParameterBindings().size()
+                    || Actual.GetDeclarations() != Expected.GetDeclarations() || Actual.Layout != Expected.Layout
+                    || Actual.MaterialGlobalsUboSlot != Expected.MaterialGlobalsUboSlot
+                    || Actual.MaterialParamSsboSlot != Expected.MaterialParamSsboSlot
+                    || Actual.MaterialCubeTextureSlot != Expected.MaterialCubeTextureSlot
+                    || Actual.MaterialArray2DTextureSlot != Expected.MaterialArray2DTextureSlot)
+                {
+                    Error = "Translucency pass layout does not match mesh draw inputs";
+                    return false;
+                }
+            }
+            const auto Fields = Layout.GetParameterBindings();
+            if (!Layout.IsValid(true) || Layout.Layout.PushConstantBytes != sizeof(FPassParameters)
+                || Fields.size() != ((bVelocity && I < 4) ? 6u : 5u) || Fields[0].Offset != 0
+                || Fields[1].Offset != offsetof(FPassParameters, Sun)) return false;
+        }
+        if (Resolve && P.Opaque)
+        {
+            P.ResolveIndex=static_cast<std::uint32_t>(ResolveTable.size());
+            auto Layout=VisibilityTemplate().GetBindingLayout(Asset,VisibilityFactory(),true);
+            if (!Layout.IsValid(true)) { Error="Invalid resolve layout for "+Program.Name; return false; }
+            ResolveTable.push_back({{},std::move(Layout)});
+        }
+        P.Master=Material->RegisterMaterial(Asset,&Diagnostic);
+        if (!P.Master.IsValid())
+        {
+            Error=Program.Name+" "+Diagnostic.Message;
+            return false;
+        }
     }
     Instances.reserve(Surfaces.size());
     Rows.reserve(Surfaces.size());
@@ -533,20 +766,26 @@ bool FPrograms::Register(std::span<const FSurface> Surfaces, std::string& Error,
     {
         FMaterialInstanceAsset Instance;
         Instance.Name = "GPUDriven.Surface." + std::to_string(Instances.size());
-        Instance.ParentMaterial = Master;
+        auto& P=Compiled[RowPrograms[Instances.size()]];
+        Instance.ParentMaterial=P.Master;
         if (!S.Program.Silhouette.Empty())
-            Instance.Ints.push_back({"SilhouetteId", static_cast<std::int32_t>(Silhouettes.Find(S.Program.Silhouette))});
+            Instance.Ints.push_back({"SilhouetteId", 1});
+        for (std::size_t I=0; I<S.Values.size(); ++I)
+        {
+            const auto& V = S.Values[I];
+            Instance.Vectors.push_back({"Value"+std::to_string(I), {V[0],V[1],V[2],V[3]}});
+        }
         for (std::uint32_t I=0; I<S.Program.TextureCount; ++I)
             Instance.Textures.push_back({"Sample"+std::to_string(I), {}, FMaterialTextureRef::Make(S.Samples[I].BindlessIndex).Packed});
-        if (!Variants.empty())
+        if (!S.Program.Body.empty())
         {
-            if (!S.Program.Body.empty()) Instance.Ints.push_back({"SurfaceKind", Variants.at(S.Program.Body)});
             Instance.CustomData0 = S.Custom0;
             Instance.CustomData1 = S.Custom1;
         }
         Instance.Vectors.push_back({"BaseColor", S.Color});
         Instance.Vectors.push_back({"UVScaleOffset", S.UVScaleOffset});
-        Instance.Vectors.push_back({"EmissionModel", {S.Emission[0], S.Emission[1], S.Emission[2], float(S.Model)}});
+        const auto Model = ModelIndex(S);
+        Instance.Vectors.push_back({"EmissionModel", {S.Emission[0], S.Emission[1], S.Emission[2], float(Model)}});
         Instance.Vectors.push_back({"TintClip", {S.ShadowTint[0], S.ShadowTint[1], S.ShadowTint[2],
             S.Blend == ESurfaceBlend::Masked ? S.AlphaCutoff : -1.f}});
         if (S.ORM.Texture.IsValid())
@@ -574,8 +813,12 @@ bool FPrograms::Register(std::span<const FSurface> Surfaces, std::string& Error,
         const auto Handle = Material->CreateInstance(Instance);
         if (!Handle.IsValid()) return false;
         Instances.push_back(Handle);
-        if (!S.Program.Body.empty()) Authored.emplace(S.Material, Handle);
-        const auto Row = Material->GetInstanceIndex(Handle, Master);
+        if (!S.Program.Body.empty()) Authored.emplace(S.Material, FAuthored{
+            Handle, S.Program.Silhouette.Inputs().Values, static_cast<std::uint32_t>(S.Values.size()), &S.Program});
+        if (!P.Instance.IsValid()) P.Instance=Handle;
+        if (P.ResolveIndex!=UINT32_MAX && S.Blend==ESurfaceBlend::Opaque)
+            ResolveTable[P.ResolveIndex].Instance=Handle;
+        const auto Row = Material->GetInstanceIndex(Handle,P.Master);
         if (Row == KMaterialInvalidSlot) return false;
         Rows.push_back(Row);
     }
@@ -586,7 +829,23 @@ bool FPrograms::SetSurfaceData(FAssetGuid Id, FVec4 Custom0, FVec4 Custom1)
 {
     if (!Material || !Custom0.IsFinite() || !Custom1.IsFinite()) return false;
     const auto It = Authored.find(Id);
-    return It != Authored.end() && Material->SetInstanceCustomData(It->second, Custom0, Custom1, {}, {});
+    return It != Authored.end() && Material->SetInstanceCustomData(It->second.Instance, Custom0, Custom1, {}, {});
+}
+
+bool FPrograms::SetSurfaceValue(FAssetGuid Id, std::string_view Name, FVec4 Value)
+{
+    const auto It = Authored.find(Id);
+    if (It == Authored.end()) return false;
+    const auto* Field = It->second.Definition->Find(Name);
+    return Field && Field->IsEditable() && SetSurfaceValue(Id, Field->Index, Value);
+}
+
+bool FPrograms::SetSurfaceValue(FAssetGuid Id, std::uint32_t Index, FVec4 Value)
+{
+    if (!Material || !Value.IsFinite()) return false;
+    const auto It = Authored.find(Id);
+    if (It == Authored.end() || Index < It->second.FirstEditable || Index >= It->second.Count) return false;
+    return Material->SetInstanceVector(It->second.Instance, "Value"+std::to_string(Index), Value);
 }
 
 EMaterialPermutationState FPrograms::GetState(FMaterialCompileDiagnostic* Diagnostic) const
@@ -595,34 +854,37 @@ EMaterialPermutationState FPrograms::GetState(FMaterialCompileDiagnostic* Diagno
     if (Diagnostic) *Diagnostic = {};
     if (!Material || Instances.empty()) return E::Unavailable;
     E Result = E::Ready;
-    // All instances use the same master with no static switches. A failed
-    // job takes priority even while other factories are still compiling.
-    const auto Check = [&](const IMaterialVertexFactory& VF, const IMaterialPassTemplate& Shader)
+    // Examine one representative per executable, including all relevant
+    // vertex factories. A failed job takes precedence over pending siblings.
+    for (const auto& P : Compiled)
     {
-        if (Result == E::Failed || Result == E::Unavailable) return;
-        const auto Current = Material->GetPermutationState(Instances.front(),VF.GetName(),Shader.GetName(),Diagnostic);
-        if (Current != E::Ready) Result = Current;
-    };
-    for (std::size_t I = 0; I < Factories.size(); ++I)
-    {
-        Check(*Factories[I], Pass);
-        Check(*DepthFactories<false>[I], DepthPass);
-        if (RegisteredDisplaced) Check(*DepthFactories<true>[I], DisplacedDepth);
-        if (RegisteredDepthClip) Check(*DepthFactories<true>[I], DepthClip);
-        if (RegisteredTranslucent) Check(*Factories[I], *BlendPass->Shader);
+        const auto Check=[&](const IMaterialVertexFactory& VF, const IMaterialPassTemplate& Shader)
+        {
+            if (Result==E::Failed || Result==E::Unavailable) return;
+            const auto Current=Material->GetPermutationState(P.Instance,VF.GetName(),Shader.GetName(),Diagnostic);
+            if (Current!=E::Ready) Result=Current;
+        };
+        for (std::size_t I=0; I<Factories.size(); ++I)
+        {
+            if (P.Opaque || P.Masked) Check(*Factories[I],Pass);
+            if (P.Position) Check(*DepthFactories<false>[I],DepthPass);
+            if (P.Displaced) Check(*DepthFactories<true>[I],DisplacedDepth);
+            if (P.Masked) Check(*DepthFactories<true>[I],DepthClip);
+            if (P.Blended && RegisteredTranslucent) Check(*Factories[I],*BlendPass->Shader);
+        }
+        if (P.ResolveIndex!=UINT32_MAX) Check(VisibilityFactory(),VisibilityTemplate());
     }
-    if (RegisteredResolve) Check(VisibilityFactory(), VisibilityTemplate());
     return Result;
 }
 
-FRHIPipelineHandle FPrograms::Pipeline(EGeometry Geometry, const FRHIRenderTargetLayout& Targets,
+FRHIPipelineHandle FPrograms::Pipeline(std::uint32_t Program, EGeometry Geometry, const FRHIRenderTargetLayout& Targets,
                                        ERHICompareOp Compare, EDepthPath Path, bool Translucent) const
 {
     const auto Index = static_cast<std::size_t>(Geometry);
     const bool Depth = !Targets.ColorAttachmentCount;
     if (!Material || Instances.empty() || Index >= Factories.size() || !Targets.IsValid()
         || (Translucent && (!RegisteredTranslucent || Targets.ColorAttachmentCount != BlendPass->ColorTargets))
-        || (!Depth && !Translucent && Targets.ColorAttachmentCount != (bVelocity ? 4u : 3u)) || Targets.DepthFormat == ERHIFormat::Unknown) return {};
+        || (!Depth && !Translucent && Targets.ColorAttachmentCount != (bVelocity ? 4u : 3u) + Attributes) || Targets.DepthFormat == ERHIFormat::Unknown) return {};
     FMaterialPipelineTargetDesc Target{.Targets = Targets};
     Target.DepthCompareOp = Compare;
     if (Translucent)
@@ -636,7 +898,9 @@ FRHIPipelineHandle FPrograms::Pipeline(EGeometry Geometry, const FRHIRenderTarge
     const auto& Inputs = Depth ? (Path == EDepthPath::Position ? DepthFactories<false> : DepthFactories<true>) : Factories;
     const auto DepthName = Path == EDepthPath::Position ? DepthPass.GetName()
         : Path == EDepthPath::Masked ? DepthClip.GetName() : DisplacedDepth.GetName();
-    return Material->GetGraphicsPipeline(Instances.front(), Inputs[Index]->GetName(),
+    if (Depth && Path==EDepthPath::Position) Program=PositionProgram;
+    if (Program>=Compiled.size()) return {};
+    return Material->GetGraphicsPipeline(Compiled[Program].Instance, Inputs[Index]->GetName(),
         Depth ? DepthName : Translucent ? BlendPass->Shader->GetName() : Pass.GetName(),
         Target, EMaterialPipelinePolicy::Exact);
 }
@@ -645,29 +909,46 @@ bool FPrograms::Release(const FRenderContext& Context) noexcept
 {
     if (!Material) return true;
     if (Context.Material != Material) return false;
-    bool Clean = true;
-    const auto Remove = [&](auto Operation)
+    Authored.clear();
+    // Commit each release before moving to the next ownership layer. A
+    // rejected operation leaves its handle and dependencies intact for a
+    // second detach. No callbacks into a removed template are permitted.
+    try
     {
-        try { if (!Operation()) Clean = false; }
-        catch (...) { Clean = false; }
-    };
-    for (auto I = Instances.rbegin(); I != Instances.rend(); ++I)
-        Remove([&] { return Material->DestroyInstance(*I); });
-    if (Master.IsValid()) Remove([&] { return Material->UnregisterMaterial(Master); });
-    if (RegisteredResolve) Remove([&] { return Material->UnregisterPassTemplate(VisibilityTemplate().GetName()); });
-    if (RegisteredPulling) Remove([&] { return Material->UnregisterVertexFactory(VisibilityFactory().GetName()); });
-    if (RegisteredTranslucent) Remove([&] { return Material->UnregisterPassTemplate(BlendPass->Shader->GetName()); });
-    if (RegisteredDisplaced) Remove([&] { return Material->UnregisterPassTemplate(DisplacedDepth.GetName()); });
-    if (RegisteredDepthClip) Remove([&] { return Material->UnregisterPassTemplate(DepthClip.GetName()); });
-    if (RegisteredDepth) Remove([&] { return Material->UnregisterPassTemplate(DepthPass.GetName()); });
-    if (RegisteredPass) Remove([&] { return Material->UnregisterPassTemplate(Pass.GetName()); });
-    while (RegisteredFactories)
-    {
-        const auto* VF = FactoryAt(--RegisteredFactories);
-        Remove([&] { return Material->UnregisterVertexFactory(VF->GetName()); });
+        while (!Instances.empty())
+        {
+            if (!Material->DestroyInstance(Instances.back())) return false;
+            Instances.pop_back();
+        }
+        while (!Compiled.empty())
+        {
+            auto& P=Compiled.back();
+            if (P.Master.IsValid() && !Material->UnregisterMaterial(P.Master)) return false;
+            Compiled.pop_back();
+        }
+        const auto RemovePass=[&](bool& Registered, const IMaterialPassTemplate& Shader)
+        {
+            if (Registered && !Material->UnregisterPassTemplate(Shader.GetName())) return false;
+            Registered=false;
+            return true;
+        };
+        if (!RemovePass(RegisteredResolve,VisibilityTemplate())) return false;
+        if (RegisteredPulling && !Material->UnregisterVertexFactory(VisibilityFactory().GetName())) return false;
+        RegisteredPulling=false;
+        if (RegisteredTranslucent && !RemovePass(RegisteredTranslucent,*BlendPass->Shader)) return false;
+        if (!RemovePass(RegisteredDisplaced,DisplacedDepth) || !RemovePass(RegisteredDepthClip,DepthClip)
+            || !RemovePass(RegisteredDepth,DepthPass) || !RemovePass(RegisteredPass,Pass)) return false;
+        if (RegisteredShading && !Material->UnregisterShadingModel(PolicyModel.GetName())) return false;
+        RegisteredShading=false;
+        while (RegisteredFactories)
+        {
+            if (!Material->UnregisterVertexFactory(FactoryAt(RegisteredFactories-1)->GetName())) return false;
+            --RegisteredFactories;
+        }
     }
+    catch (...) { return false; }
     OnDeviceFault();
-    return Clean;
+    return true;
 }
 
 void FPrograms::OnDeviceFault() noexcept
@@ -678,13 +959,14 @@ void FPrograms::OnDeviceFault() noexcept
     Authored.clear();
     Rows.clear();
     RegisteredFactories = 0;
-    RegisteredResolve = RegisteredPulling = false;
+    RegisteredShading = RegisteredResolve = RegisteredPulling = false;
     RegisteredPass = RegisteredTranslucent = RegisteredDepth = RegisteredDepthClip = RegisteredDisplaced = false;
-    Master = {};
+    Compiled.clear();
+    RowPrograms.clear();
+    ResolveTable.clear();
+    PositionProgram=UINT32_MAX;
     BlendPass = nullptr;
     Material = nullptr;
-    Layouts = {};
-    BlendedLayouts = {};
     bVelocity = false;
 }
 } // namespace Maho::GPUDriven

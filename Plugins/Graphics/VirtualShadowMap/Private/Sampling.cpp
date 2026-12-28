@@ -21,7 +21,7 @@ struct FSampleProjection
 
 struct FSamplingData
 {
-    FShaderFloat4 Settings{}, Trace{}, Tuning{}, Lod{};
+    FShaderFloat4 Settings{}, Trace{}, Tuning{}, Lod{}, Jitter{};
     std::array<FSampleProjection, MaxSamplingProjections> Lights{};
 };
 static_assert(sizeof(FSamplingData) == SamplingRows * 16);
@@ -66,6 +66,8 @@ bool Pack(const FVirtualShadows& S, FSamplingData& Data)
     Data.Trace={F.RayNear,float(F.Rays),float(F.Steps),F.DepthBias};
     Data.Tuning={F.SlopeClamp,S.PixelScale,F.RayLengthScale,F.LocalSourceRadius};
     Data.Lod=S.Projections[0].Params;
+    if (!(std::abs(S.JitterPixels[0]) <= .5f && std::abs(S.JitterPixels[1]) <= .5f)) return false;
+    Data.Jitter={S.JitterPixels[0], S.JitterPixels[1], 0, 0};
     const bool Live=(S.Projections[0].Meta[3]&16u)!=0;
     unsigned CubeFace=0;
     for (std::size_t I=0; I<S.Projections.size(); ++I)

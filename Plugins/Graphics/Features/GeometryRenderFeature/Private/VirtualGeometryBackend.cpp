@@ -2,6 +2,7 @@
 // MIT license, see LICENSE.Maho2.txt.
 #include <GPUDriven/Detail/VirtualGeometryData.h>
 #include "NanoMeshDomain.h"
+#include <GPUDriven/NanoChannels.h>
 #include <GPUDriven/VirtualStreaming.h>
 #include <Runtime/Async/TaskSystem.h>
 #include <atomic>
@@ -44,7 +45,7 @@ FShaderFloat3 XYZ(const FShaderFloat4& V) { return {V[0], V[1], V[2]}; }
 bool ValidDomains(const FScene& Scene)
 {
     return Scene.QuantizationBounds.size() <= std::size_t{UINT16_MAX} + 1u
-        && Scene.Channels.size() <= Scene.Vertices.size() && Scene.SkinChannels.size() <= Scene.SkinVertices.size()
+        && Scene.Channels.EndVertex() <= Scene.Vertices.size() && Scene.SkinChannels.EndVertex() <= Scene.SkinVertices.size()
         && (Scene.MaterialDisplacements.empty() || Scene.MaterialDisplacements.size() == Scene.Materials.size())
         && Scene.VertexDomains.size() == Scene.Vertices.size()
         && std::ranges::all_of(Scene.VertexDomains, [&](auto Id) { return Id < Scene.QuantizationBounds.size(); });
@@ -333,6 +334,8 @@ struct FPublication
                 CandidateClusters[C.Candidate] = Index;
                 auto& Item = Data.Clusters[Index];
                 Item = {C.Center, KVirtualRoot, C.HalfSize, Draw.VisibilityMask, V};
+                if (!Draw.Intent.IsValid()) return false;
+                Item.Participation = Draw.Intent.Flags;
                 const auto ObjectCenter = XYZ(Draw.Center);
                 const auto ObjectHalf = XYZ(Draw.HalfSize);
                 Include[Index] = Live;
@@ -365,7 +368,8 @@ struct FPublication
                 if (Draw.Draw.MaterialIndex >= Source.Materials.size()) return false;
                 if (!Source.MaterialDisplacements.empty())
                 {
-                    const float D = Source.MaterialDisplacements[Draw.Draw.MaterialIndex];
+                    const float D = Draw.Intent.Allows(Gameplay::ERenderParticipation::VertexDisplacement)
+                        ? Source.MaterialDisplacements[Draw.Draw.MaterialIndex] : 0.f;
                     if (!(D >= 0 && std::isfinite(D))) return false;
                     Item.Displacement = D;
                     Data.HasDisplacement |= D > 0;
@@ -373,6 +377,7 @@ struct FPublication
                         if (!std::isfinite(C.HalfSize[K]+D)) return false;
                 }
                 Data.Instances[Owner].VisibilityMask |= Item.VisibilityMask;
+                if (Item.VisibilityMask) Data.Instances[Owner].Participation |= Item.Participation;
             }
         }
         if (!std::ranges::all_of(Boundaries, [](const FBoundary& B) { return B.Sides == (Fine | Coarse); }))
@@ -478,7 +483,6 @@ struct FPublication
                 if (!C.IndexCount || C.IndexCount % 3 || D.ObjectIndex >= Out.Objects.size()
                     || D.MaterialIndex >= Out.Materials.size()) return false;
                 auto& Copy = Out.Candidates.emplace_back(C);
-                Copy.Reserved = 0;
                 if (Data.BaseScene)
                 {
                     if (Cluster != KVirtualRoot)
@@ -514,11 +518,8 @@ struct FPublication
                                 To = static_cast<std::uint32_t>(Out.Vertices.size());
                                 Out.Vertices.push_back(Source.Vertices[static_cast<std::size_t>(Vertex)]);
                                 Out.VertexDomains.push_back(Source.VertexDomains[static_cast<std::size_t>(Vertex)]);
-                                if (Vertex < Source.Channels.size())
-                                {
-                                    Out.Channels.resize(Out.Vertices.size());
-                                    Out.Channels[To] = Source.Channels[static_cast<std::size_t>(Vertex)];
-                                }
+                                if (!Source.Channels.empty() && !Out.Channels.AppendVertex(To, Source.Channels,
+                                        static_cast<std::uint32_t>(Vertex))) return false;
                             }
                             Out.Indices.push_back(To);
                         }
@@ -550,8 +551,7 @@ struct FPublication
                     }
                     if (Tight.SphereRadius > 0 && !Tight.Displacement)
                     {
-                        Copy.Reserved = ++Data.SphereCount;
-                        Data.Clusters[Cluster].SphereSlot = Copy.Reserved;
+                        Data.Clusters[Cluster].SphereSlot = ++Data.SphereCount;
                     }
                 }
                 Data.InitialMask.push_back(Cluster == KVirtualRoot ? 1u : 0u);
@@ -638,13 +638,11 @@ namespace
 {
 // The file-backed and full-asset paths must agree on every vertex attribute.
 bool AppendVertices(const auto& Asset, std::vector<FStaticMeshVertex>& Vertices,
-                    std::vector<FPackedVertexChannels>& Channels,
+                    FVertexChannelStore& Channels, const FVertexChannelStore* Extra, std::uint32_t First,
                     const FQuantizedBounds* ValidateDomain = nullptr)
 {
     if (Asset.Positions.size() != Asset.Normals.size() || Asset.Positions.size() != Asset.UV0.size()) return false;
     const FNanoAttributeStream* Tangents = nullptr;
-    const FNanoAttributeStream* Secondary = nullptr;
-    const FNanoAttributeStream* Colors = nullptr;
     for (const auto& Field : Asset.Attributes)
     {
         const auto Select = [&](const FNanoAttributeStream*& Slot, unsigned Count)
@@ -655,12 +653,11 @@ bool AppendVertices(const auto& Asset, std::vector<FStaticMeshVertex>& Vertices,
             return true;
         };
         if (Field.AttributeType == ENanoAttributeType::Tangent && !Select(Tangents, 4)) return false;
-        if (Field.AttributeType == ENanoAttributeType::UV1 && !Select(Secondary, 2)) return false;
-        if (Field.AttributeType == ENanoAttributeType::Color && !Select(Colors, 4)) return false;
     }
     const auto Base = Vertices.size();
+    if (Base > UINT32_MAX || !PackNanoChannels(Asset, Channels, static_cast<std::uint32_t>(Base), Extra, First))
+        return false;
     Vertices.reserve(Base + Asset.Positions.size());
-    if (Secondary || Colors) Channels.resize(Base + Asset.Positions.size());
     for (std::size_t I = 0; I < Asset.Positions.size(); ++I)
     {
         const auto& Pos = Asset.Positions[I];
@@ -676,14 +673,6 @@ bool AppendVertices(const auto& Asset, std::vector<FStaticMeshVertex>& Vertices,
         Vertex.Normal[2] = N.Z;
         Vertex.UV0[0] = UV.X;
         Vertex.UV0[1] = UV.Y;
-        if (Secondary || Colors)
-        {
-            FShaderFloat2 UV1{};
-            FShaderFloat4 Color{1,1,1,1};
-            if (Secondary) std::copy_n(Secondary->Data.data() + I * 2, 2, UV1.begin());
-            if (Colors) std::copy_n(Colors->Data.data() + I * 4, 4, Color.begin());
-            if (!PackVertexChannels(UV1, Color, Channels[Base+I])) return false;
-        }
         if (Tangents)
         {
             std::copy_n(Tangents->Data.data() + I * 4, 4, Vertex.Tangent);
@@ -718,7 +707,8 @@ struct FCookedPool
     std::uint16_t Domain = 0;
     std::vector<FNanoHierarchyNode> Nodes;
 
-    bool Append(const FNanoMeshAsset& Asset, FScene& Out, FVirtualTree& Tree, std::uint32_t SourceCandidate, bool Sparse)
+    bool Append(const FNanoMeshAsset& Asset, FScene& Out, FVirtualTree& Tree, std::uint32_t SourceCandidate,
+                bool Sparse, const FVertexChannelStore* Extra)
     {
         if ((!Sparse && !FNanoMeshCodec::Validate(Asset)) || !Asset.RootPageCount || Asset.RootPageCount > Asset.Pages.size()
             || Asset.Positions.size() != Asset.Normals.size() || Asset.Positions.size() != Asset.UV0.size()
@@ -745,7 +735,7 @@ struct FCookedPool
         Domain = static_cast<std::uint16_t>(Out.QuantizationBounds.size());
         if (!Private::NanoBounds(Asset, Out.QuantizationBounds.emplace_back())) return false;
         Out.Indices.insert(Out.Indices.end(), Asset.Indices.begin(), Asset.Indices.end());
-        if (!Sparse && !AppendVertices(Asset, Out.Vertices, Out.Channels, &Out.QuantizationBounds.back())) return false;
+        if (!Sparse && !AppendVertices(Asset, Out.Vertices, Out.Channels, Extra, 0, &Out.QuantizationBounds.back())) return false;
         if (!Sparse) Out.VertexDomains.resize(Out.Vertices.size(), Domain);
         std::vector<std::uint32_t> Generators(Asset.Groups.size(), KVirtualRoot);
         for (const auto& Cluster : Asset.Clusters)
@@ -862,7 +852,7 @@ static bool ExpandNanoMesh(const FScene& Source, std::span<const FNanoSection> S
     if (Sections.empty() || !Source.Snapshot || Source.bRequiresVirtualCut) return Fail("Expected NanoMesh sections and a scene");
     if (!ValidDomains(Source)) return Fail("Invalid base mesh quantization domains");
     std::map<std::uint32_t, const FNanoSection*> Targets;
-    std::map<const FNanoMeshAsset*, FCookedPool> Pools;
+    std::map<std::pair<const FNanoMeshAsset*,const FVertexChannelStore*>, FCookedPool> Pools;
     for (const auto& Section : Sections)
     {
         if (!Section.Asset || Section.Candidate >= Source.Candidates.size()
@@ -905,9 +895,9 @@ static bool ExpandNanoMesh(const FScene& Source, std::span<const FNanoSection> S
             }
             if (Batch.Geometry != EGeometry::Rigid) return Fail("NanoMesh requires a rigid section");
             const auto& Input = *It->second;
-            auto [Found, Fresh] = Pools.try_emplace(Input.Asset);
+            auto [Found, Fresh] = Pools.try_emplace(std::make_pair(Input.Asset,Input.ExtraChannels.get()));
             if (Fresh && Out.QuantizationBounds.size() > UINT16_MAX) return Fail("NanoMesh 16-bit domain overflow");
-            if (Fresh && !Found->second.Append(*Input.Asset, Out, Next, Index, Sparse))
+            if (Fresh && !Found->second.Append(*Input.Asset, Out, Next, Index, Sparse, Input.ExtraChannels.get()))
                 return Fail("Invalid NanoMesh payload, hierarchy, domain, page or attribute");
             if (!ExpandSection(Input, Found->second, Anchor, Out, Next, Sparse))
                 return Fail("Invalid NanoMesh section or source LOD range");

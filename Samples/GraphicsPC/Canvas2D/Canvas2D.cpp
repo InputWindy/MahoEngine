@@ -13,9 +13,11 @@ bool FCanvasTraits::Bind(const FRenderFrameContext& Ctx, const FFrame& Request,
                          FRDGRenderTargetBinding& Target, FOutput& Out)
 {
     if (Request.Space == ECanvasSpace::SceneLinear)
-        return Sprite::TCanvasTraits<FSceneColor>::Bind(Ctx, {Request.Sprites, Request.Clear}, Target, Out.SceneColor);
+        return Sprite::TCanvasTraits<FSceneColor>::Bind(Ctx,
+            {Request.Sprites, Request.Clear, Request.VisibilityMask, Request.bCapture}, Target, Out.SceneColor);
     if (Request.Space == ECanvasSpace::DisplayLinear)
-        return Sprite::TCanvasTraits<FDisplayColor>::Bind(Ctx, {Request.Sprites, Request.Clear}, Target, Out.DisplayColor);
+        return Sprite::TCanvasTraits<FDisplayColor>::Bind(Ctx,
+            {Request.Sprites, Request.Clear, Request.VisibilityMask, Request.bCapture}, Target, Out.DisplayColor);
     return false;
 }
 

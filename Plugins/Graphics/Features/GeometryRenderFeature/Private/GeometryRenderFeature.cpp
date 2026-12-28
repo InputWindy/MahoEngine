@@ -60,10 +60,23 @@ struct FResident : Private::FSceneBuffers
     std::shared_ptr<const FHierarchy> Tree;
     std::shared_ptr<const FVirtualRecords> Nano;
     FQuantizedVertexLayout Layout;
+    std::vector<std::uint32_t> ChannelHeader, SkinHeader;
     std::vector<std::shared_ptr<const FQuantizedStreams>> Prefix;
     std::vector<FSurfaceImage> Images;
-    std::vector<std::size_t> MaskImages;
-    std::vector<std::uint32_t> DisplacedLayers;
+    std::vector<std::size_t> MaskImages, DisplacementImages;
+    // Single-program batches share the ordinary compact draw stream. Only
+    // mixed batches need additional indirect windows. FirstInstance still
+    // addresses the original visible row used by depth and visibility.
+    struct FRun
+    {
+        std::uint32_t Batch, Program, First, Count, Counter;
+        Private::FDrawLayers OpaqueLayers{}, MaskedLayers{};
+    };
+    std::vector<FRun> Direct;
+    std::vector<std::uint32_t> ActiveResolvePrograms;
+    std::vector<Private::FDrawLayers> ResolveLayers;
+    bool UniformResolveUses = true;
+    std::uint32_t ExtraCommands{}, ExtraCounters{};
     std::uint64_t DeviceBytes = 0, TextureBytes = 0;
 
     [[nodiscard]] bool AdmitResidency(const FResidencyLimits& Limits, FSceneUploadStats& Stats) const noexcept
@@ -75,9 +88,9 @@ struct FResident : Private::FSceneBuffers
         return DeviceBytes <= Limits.DeviceGeometryBytes && TextureBytes <= Limits.MaterialTextureBytes;
     }
     std::vector<std::uint32_t> Ranges;
-    std::vector<std::uint32_t> BatchBlends, TaggedRows, Transparent;
+    std::vector<std::uint32_t> TaggedRows, Transparent;
     std::vector<Private::FTransparentRun> UnsortedRuns;
-    std::uint32_t TransparentMask = 0;
+    Private::FDrawLayers TransparentLayers{};
     std::uint32_t Blends = 0, DeformedBlends = 0;
     std::uint32_t MaxRigidCorners = 0;
 
@@ -87,7 +100,7 @@ struct FResident : Private::FSceneBuffers
     }
 
     bool Plan(IRHIResources& RHI, const FRHICapabilities& Caps, const FPrograms& Programs,
-              std::span<const FSurface> Surfaces, FResident* Previous, const FResidencyLimits& Limits,
+              std::span<const FSurface> Surfaces, FResident* Previous, bool Exclusive, const FResidencyLimits& Limits,
               std::vector<FRHIHostBufferWrite>& Writes, FSceneUploadStats& Stats)
     {
         const auto& S = *Scene;
@@ -103,15 +116,18 @@ struct FResident : Private::FSceneBuffers
         const auto VertexCount = Streaming ? Nano->VertexCapacity : Mesh.Vertices.size();
         const auto IndexCount = Streaming ? Nano->IndexCapacity : Mesh.Indices.size();
         if (Mesh.Vertices.size() > VertexCount || Mesh.Indices.size() > IndexCount
-            || Mesh.Channels.size() > Mesh.Vertices.size() || Mesh.SkinChannels.size() > Mesh.SkinVertices.size())
+            || Mesh.Channels.EndVertex() > Mesh.Vertices.size() || Mesh.SkinChannels.EndVertex() > Mesh.SkinVertices.size())
             return false;
         // Validate disjoint windows and GPU address ranges also for replacement
         // producers. Mesh index contents are validated by the producer at Build.
         Ranges.reserve(S.Batches.size());
-        BatchBlends.reserve(S.Batches.size());
-        DisplacedLayers.reserve(S.Batches.size());
+        Direct.reserve(S.Batches.size());
+        std::vector<std::uint32_t> LastRun(Programs.ProgramCount(),UINT32_MAX);
+        std::vector<std::uint32_t> Split;
+        const auto ProgramIds=Programs.ProgramIds();
         bool Instances = false, WithTangents = false;
-        std::vector<bool> Used(Surfaces.size());
+        std::vector<bool> Used(Surfaces.size()), Displaced(Surfaces.size());
+        ResolveLayers.resize(Programs.ResolvePrograms().size());
         std::size_t Next = 0;
         for (const auto& Batch : S.Batches)
         {
@@ -123,11 +139,12 @@ struct FResident : Private::FSceneBuffers
                 || Batch.Bones.size() > Caps.MaxStorageBufferRange / sizeof(FShaderMatrix4))) return false;
             if (Batch.Geometry == EGeometry::Landscape && (!Batch.Heightmap.IsValid()
                 || !Batch.Tile.Fits(Batch.Width, Batch.Height))) return false;
-            std::uint32_t BatchMask = 0, WpoLayers = 0;
+            const auto Start=Direct.size();
+            std::uint32_t BatchMask = 0;
             for (const auto& Item : std::span(S.Candidates).subspan(Next, Batch.Count))
             {
                 const auto& D = Item.Draw;
-                if (Item.Batch != Ranges.size() || D.ObjectIndex >= S.Objects.size()
+                if (!Item.Intent.IsValid() || Item.Batch != Ranges.size() || D.ObjectIndex >= S.Objects.size()
                     || D.MaterialIndex >= S.Materials.size() || D.IndexOffset >= IndexCount
                     || !Item.IndexCount || Item.IndexCount % 3 || Item.IndexCount > IndexCount - D.IndexOffset
                     || D.VertexOffset > INT32_MAX || (Batch.Geometry != EGeometry::Rigid && D.ObjectIndex != Batch.ObjectIndex))
@@ -136,45 +153,100 @@ struct FResident : Private::FSceneBuffers
                     WithTangents |= Surfaces[D.MaterialIndex].NormalMap.Texture.IsValid();
                 const auto Mode = Surfaces[D.MaterialIndex].Blend;
                 if (Mode > ESurfaceBlend::Translucent) return false;
+                const auto Program=ProgramIds[D.MaterialIndex];
+                if (Mode!=ESurfaceBlend::Translucent)
+                {
+                    auto& Index=LastRun[Program];
+                    if (Index==UINT32_MAX || Index<Start)
+                    {
+                        Index=static_cast<std::uint32_t>(Direct.size());
+                        Direct.push_back({Item.Batch,Program,0,0,0});
+                    }
+                    ++Direct[Index].Count;
+                    auto& Layers=Mode==ESurfaceBlend::Opaque ? Direct[Index].OpaqueLayers : Direct[Index].MaskedLayers;
+                    Layers.Include(Item);
+                }
                 if (Mode == ESurfaceBlend::Translucent && Programs.Transparency())
                 {
                     if (!Programs.Transparency()->Sorted)
                     {
-                        if (UnsortedRuns.empty() || UnsortedRuns.back().Batch != Item.Batch)
-                            UnsortedRuns.push_back({Item.Batch, static_cast<std::uint32_t>(Transparent.size()), 0});
+                        if (UnsortedRuns.empty() || UnsortedRuns.back().Batch != Item.Batch || UnsortedRuns.back().Program != Program)
+                            UnsortedRuns.push_back({Item.Batch, static_cast<std::uint32_t>(Transparent.size()), 0, Program, {}});
                         ++UnsortedRuns.back().Count;
+                        UnsortedRuns.back().Layers.Include(Item);
                     }
-                    TransparentMask |= Item.VisibilityMask;
+                    TransparentLayers.Include(Item);
                     Transparent.push_back(static_cast<std::uint32_t>(&Item - S.Candidates.data()));
                 }
-                if (Mode == ESurfaceBlend::Opaque && Surfaces[D.MaterialIndex].Program.Silhouette.MaxDisplacement > 0)
-                    WpoLayers |= Item.VisibilityMask;
                 BatchMask |= BlendBit(Mode);
                 if (Batch.Geometry == EGeometry::Rigid && Mode == ESurfaceBlend::Opaque)
+                {
                     MaxRigidCorners = std::max(MaxRigidCorners, Item.IndexCount);
+                    if (!ResolveLayers.empty()) ResolveLayers.at(Programs.ResolveIndex(Program)).Include(Item);
+                }
                 Used[D.MaterialIndex] = true;
+                if (Item.Intent.Allows(Gameplay::ERenderParticipation::VertexDisplacement))
+                    Displaced[D.MaterialIndex] = true;
                 if (Batch.Geometry == EGeometry::Landscape ? D.VertexOffset != 0
                     : D.VertexOffset >= (Batch.Geometry == EGeometry::Skin ? Mesh.SkinVertices.size() : VertexCount))
                     return false;
             }
             Ranges.push_back(Batch.First);
-            BatchBlends.push_back(BatchMask);
-            DisplacedLayers.push_back(WpoLayers);
+            if (Direct.size()==Start+1)
+            {
+                auto& Run=Direct.back();
+                Run.First=Batch.First;
+                Run.Counter=Run.Batch;
+            }
+            else if (Direct.size()>Start)
+            {
+                if (Split.empty()) Split.resize(S.Candidates.size(),UINT32_MAX);
+                for (auto& Run : std::span(Direct).subspan(Start))
+                {
+                    Run.Counter=static_cast<std::uint32_t>(S.Batches.size())+ExtraCounters++;
+                    Run.First=static_cast<std::uint32_t>(S.Candidates.size())+ExtraCommands;
+                    ExtraCommands+=Run.Count;
+                }
+                for (auto I=Next;I<Next+Batch.Count;++I)
+                {
+                    const auto Row=S.Candidates[I].Draw.MaterialIndex;
+                    if (Surfaces[Row].Blend!=ESurfaceBlend::Translucent)
+                        Split[I]=Direct[LastRun[ProgramIds[Row]]].Counter;
+                }
+            }
             Blends |= BatchMask;
             if (Batch.Geometry != EGeometry::Rigid) DeformedBlends |= BatchMask;
             Next += Batch.Count;
         }
         if (Next != S.Candidates.size()) return false;
+        for (std::uint32_t I=0; I<ResolveLayers.size(); ++I)
+        {
+            const auto& L=ResolveLayers[I];
+            if (L.Main || L.Capture || L.GI)
+            {
+                ActiveResolvePrograms.push_back(I);
+                UniformResolveUses &= L.Main && L.Capture && L.GI;
+            }
+        }
+        if (ExtraCounters)
+        {
+            if ((S.Candidates.size()+ExtraCommands)>Caps.MaxStorageBufferRange/CommandStride
+                || (S.Batches.size()+ExtraCounters+63)/64>Caps.MaxComputeWorkGroupCount[0]) return false;
+            for (const auto& Run : Direct)
+                if (Run.Counter>=S.Batches.size()) Ranges.push_back(Run.First);
+            Ranges.insert(Ranges.end(),Split.begin(),Split.end());
+        }
         for (std::size_t I = 0; I < Used.size(); ++I)
         {
             if (!Used[I]) continue;
             const auto Offset = Surfaces[I].Program.Silhouette.MaxDisplacement;
-            if (Offset > 0 && (S.MaterialDisplacements.empty() || !(S.MaterialDisplacements[I] >= Offset)
+            if (Displaced[I] && Offset > 0 && (S.MaterialDisplacements.empty() || !(S.MaterialDisplacements[I] >= Offset)
                 || !std::isfinite(S.MaterialDisplacements[I]))) return false;
             for (const auto* Image : {&Surfaces[I].Albedo, &Surfaces[I].NormalMap,
-                                      &Surfaces[I].ORM, &Surfaces[I].EmissionMap,
-                                      &Surfaces[I].Samples[0], &Surfaces[I].Samples[1]})
+                                      &Surfaces[I].ORM, &Surfaces[I].EmissionMap})
                 if (Image->Texture.IsValid()) Images.push_back(*Image);
+            for (const auto& Image : Surfaces[I].Samples)
+                if (Image.Texture.IsValid()) Images.push_back(Image);
         }
         std::ranges::sort(Images, {}, [](const auto& Image) { return Image.Texture.Index; });
         const auto Duplicate = std::ranges::unique(Images, {}, &FSurfaceImage::Texture);
@@ -182,14 +254,28 @@ struct FResident : Private::FSceneBuffers
         for (std::size_t I = 0; I < Used.size(); ++I)
         {
             const auto& Srf = Surfaces[I];
-            if (!Used[I] || Srf.Blend != ESurfaceBlend::Masked || !Srf.Albedo.Texture.IsValid()) continue;
-            auto It = std::ranges::lower_bound(Images, Srf.Albedo.Texture.Index, {},
-                [](const auto& Image){ return Image.Texture.Index; });
-            if (It == Images.end() || It->Texture != Srf.Albedo.Texture) return false;
-            MaskImages.push_back(static_cast<std::size_t>(It - Images.begin()));
+            if (!Used[I] || Srf.Blend == ESurfaceBlend::Translucent) continue;
+            const auto Mask = Srf.Blend == ESurfaceBlend::Masked;
+            auto& ImageIndices = Mask ? MaskImages : DisplacementImages;
+            const auto AddImage = [&](const FSurfaceImage& Source)
+            {
+                const auto It = std::ranges::lower_bound(Images, Source.Texture.Index, {},
+                    [](const auto& Image){ return Image.Texture.Index; });
+                if (It == Images.end() || It->Texture != Source.Texture) return false;
+                ImageIndices.push_back(static_cast<std::size_t>(It - Images.begin()));
+                return true;
+            };
+            if (Mask && Srf.Albedo.Texture.IsValid() && !AddImage(Srf.Albedo)) return false;
+            const auto Count = Srf.Program.Silhouette.Inputs().Textures;
+            if (Count > Srf.Samples.size()) return false;
+            for (std::size_t J=0; J<Count; ++J)
+                if (!AddImage(Srf.Samples[J])) return false;
         }
-        std::ranges::sort(MaskImages);
-        MaskImages.erase(std::ranges::unique(MaskImages).begin(), MaskImages.end());
+        for (auto* List : {&MaskImages, &DisplacementImages})
+        {
+            std::ranges::sort(*List);
+            List->erase(std::ranges::unique(*List).begin(), List->end());
+        }
         for (const auto& Image : Images)
         {
             const auto Payload = RHI::Texture2DPayloadBytes(Image.Desc);
@@ -201,9 +287,17 @@ struct FResident : Private::FSceneBuffers
         // The CPU copy can be newer than the last successful GPU transfer
         // after rejection. A replacement then initializes all live windows.
         const bool Published = !Previous || Previous->Transfer.Ready();
+        const auto Bytes = [](const auto& Data) { return std::as_bytes(std::span(Data)); };
+        const auto Same = [&](const auto& A, const auto& B)
+        {
+            const auto L = Bytes(A), R = Bytes(B);
+            return L.size() == R.size() && (L.empty() || L.data() == R.data()
+                || !std::memcmp(L.data(), R.data(), L.size()));
+        };
         // Borrow each allocation independently. In particular, changing the
         // candidate count must not invalidate stable geometry windows.
-        const auto Allocate = [&](Private::FBuffer FResident::* Field, std::string_view Name, U Usage, std::uint64_t Size)
+        const auto Allocate = [&](Private::FBuffer FResident::* Field, std::string_view Name, U Usage,
+                                  std::uint64_t Size, auto&& Unchanged)
         {
             if (!Size) return true;
             if (HasFlag(Usage, U::Storage) && Size > Caps.MaxStorageBufferRange) return false;
@@ -220,9 +314,23 @@ struct FResident : Private::FSceneBuffers
             auto& To = this->*Field;
             if (Previous && (Previous->*Field).Desc.SizeBytes == Size)
             {
-                To = Previous->*Field;
-                To.Owned = false;
-                return true;
+                auto& From = Previous->*Field;
+                if (Exclusive && !From.Shared())
+                {
+                    // No other packet retains this buffer. Transfer ownership
+                    // only at admission, after the slot is safe to mutate.
+                    if (From.Readers) { From.Owned = true; From.Readers.reset(); }
+                    To = From;
+                    To.Owned = false;
+                    return true;
+                }
+                if (Published && !Streaming && !(Previous->Nano && Previous->Nano->BaseScene) && Unchanged())
+                {
+                    if (!From.Readers) From.Readers = std::make_shared<Private::FBuffer::FReaders>();
+                    To = From;
+                    To.Owned = false;
+                    return true;
+                }
             }
             To.Desc = {Size, Local ? Usage | U::TransferDst : Usage,
                 Local ? ERHIMemoryUsage::GpuOnly : ERHIMemoryUsage::CpuToGpu, Name};
@@ -231,11 +339,10 @@ struct FResident : Private::FSceneBuffers
             Stats.ResidentBuffersCreated += To.Owned;
             return To.Owned;
         };
-        const auto Bytes = [](const auto& Data) { return std::as_bytes(std::span(Data)); };
         const auto Diff = [&](const Private::FBuffer& To, std::span<const std::byte> Current,
                               std::span<const std::byte> Old, std::uint64_t Offset = 0)
         {
-            if (Current.empty()) return;
+            if (Current.empty() || To.Readers) return;
             if (To.Owned || Current.size() != Old.size()
                 || (!Published && To.Desc.Memory == ERHIMemoryUsage::GpuOnly))
             {
@@ -263,21 +370,53 @@ struct FResident : Private::FSceneBuffers
         const auto Add = [&](Private::FBuffer FResident::* Field, std::string_view Name, U Usage,
                              const auto& Current, const auto& Old)
         {
-            if (!Allocate(Field, Name, Usage, Bytes(Current).size())) return false;
+            if (!Allocate(Field, Name, Usage, Bytes(Current).size(), [&]{ return Same(Current,Old); })) return false;
             Diff(this->*Field, Bytes(Current), Bytes(Old));
             return true;
         };
         const auto& Old = Previous ? *Previous->Scene : S;
         const auto& PriorMesh = Previous ? Previous->Geometry() : Mesh;
-        const bool StreamChannels = Streaming && !Nano->Windows.empty() && Nano->Windows.front().Geometry
-            && !Nano->Windows.front().Geometry->Packed.Channels.empty();
-        const auto ChannelCount = StreamChannels ? VertexCount : Mesh.Channels.size();
+        FVertexChannelDirectory Directory, SkinDirectory;
+        if (!Directory.Add(Mesh.Channels) || !SkinDirectory.Add(Mesh.SkinChannels)
+            || !SkinDirectory.Build(SkinHeader, static_cast<std::uint32_t>(Mesh.SkinChannels.Words().size())))
+            return false;
+        const auto PrefixWords = static_cast<std::uint32_t>(Mesh.Channels.Words().size());
+        std::uint32_t PageWords = 0;
+        if (Streaming)
+        {
+            if (Nano->ChannelCapacity > UINT32_MAX-PrefixWords) return false;
+            for (const auto& Window : Nano->Windows)
+            {
+                if (!Window.Geometry) return false;
+                const auto& Packed = Window.Geometry->Packed;
+                if (Packed.Channels.empty()) continue;
+                if (Window.ChannelBase > Nano->ChannelCapacity
+                    || Packed.Channels.Words().size() > Nano->ChannelCapacity - Window.ChannelBase
+                    || Packed.Channels.EndVertex() > Packed.Positions.size()
+                    || !Directory.Add(Packed.Channels,Window.VertexBase,PrefixWords+Window.ChannelBase))
+                    return false;
+                PageWords = Nano->ChannelCapacity;
+            }
+        }
+        // Keep the payload addresses stable across evictions. Directory
+        // changes alone never require copying a retained window's payload.
+        const auto Reserve = PageWords && Previous && Previous->Nano && Previous->Nano->BaseScene == Nano->BaseScene
+            ? static_cast<std::uint32_t>(Previous->ChannelHeader.size()) : 0u;
+        if (!Directory.Build(ChannelHeader, PrefixWords + PageWords, Reserve)) return false;
+        const auto ChannelWords = ChannelHeader.size() + PrefixWords + PageWords;
         std::uint64_t Size = 0;
         if (VertexCount && !FQuantizedVertexLayout::Make(VertexCount, S.QuantizationBounds.size(),
-                WithTangents, Layout, Size, ChannelCount)) return false;
-        if (!Allocate(&FResident::Vertices, "GPUDriven.Quantized", U::Storage, Size)
+                WithTangents, Layout, Size, ChannelWords)) return false;
+        const auto SameVertices = [&]
+        {
+            return Layout == Previous->Layout && Same(S.QuantizationBounds, Old.QuantizationBounds)
+                && Same(Mesh.VertexDomains, PriorMesh.VertexDomains) && Same(Mesh.Vertices, PriorMesh.Vertices)
+                && Same(ChannelHeader,Previous->ChannelHeader) && Same(Mesh.Channels.Words(), PriorMesh.Channels.Words());
+        };
+        if (!Allocate(&FResident::Vertices, "GPUDriven.Quantized", U::Storage, Size, SameVertices)
             || !Allocate(&FResident::Indices, "GPUDriven.Indices", U::Index | U::Storage,
-                         std::uint64_t{IndexCount} * sizeof(std::uint32_t))) return false;
+                         std::uint64_t{IndexCount} * sizeof(std::uint32_t),
+                         [&]{ return Same(Mesh.Indices,PriorMesh.Indices); })) return false;
 
         // An allocation can have the same size with different plane offsets.
         // Writes always refer to this packet's persistent storage, never stack data.
@@ -293,14 +432,7 @@ struct FResident : Private::FSceneBuffers
             Plane(Packed.Positions, &FQuantizedStreams::Positions, Layout.Positions);
             Plane(Packed.Normals, &FQuantizedStreams::Normals, Layout.Normals);
             Plane(Packed.UVs, &FQuantizedStreams::UVs, Layout.UVs);
-            if (!Packed.Channels.empty()) Plane(Packed.Channels, &FQuantizedStreams::Channels, Layout.Channels());
             if (WithTangents) Plane(Packed.Tangents, &FQuantizedStreams::Tangents, Layout.Tangents);
-        };
-        const auto Same = [&](const auto& A, const auto& B)
-        {
-            const auto L = Bytes(A), R = Bytes(B);
-            return L.size() == R.size() && (L.empty() || L.data() == R.data()
-                || !std::memcmp(L.data(), R.data(), L.size()));
         };
         if (VertexCount)
         {
@@ -310,22 +442,12 @@ struct FResident : Private::FSceneBuffers
             if (!Reuse) Writes.push_back({Vertices.Handle, Bytes(std::span(&Layout, 1))});
             // A paint-only edit updates just the affected channel blocks.
             // Reuse of position, basis and texture-coordinate blocks is independent.
-            Diff(Vertices, Bytes(Mesh.Channels),
-                Reuse ? Bytes(PriorMesh.Channels) : std::span<const std::byte>{}, Layout.Channels() * Word);
-            // A channel-bearing page pool follows the base mesh. Initialize
-            // the uncovered suffix of its base prefix, including any rows
-            // previously painted on a slot reused after changing scenes.
-            if (StreamChannels && (!Reuse || PriorMesh.Channels.size() > Mesh.Channels.size()
-                || PriorMesh.Vertices.size() != Mesh.Vertices.size()))
-            {
-                static constexpr std::array<FPackedVertexChannels, 4096> Empty{};
-                for (auto I = Mesh.Channels.size(); I < Mesh.Vertices.size(); I += Empty.size())
-                {
-                    const auto Count = std::min(Empty.size(), Mesh.Vertices.size() - I);
-                    const auto Offset = Word * std::uint64_t{Layout.Channels()} + I * sizeof(FPackedVertexChannels);
-                    Writes.push_back({Vertices.Handle, Bytes(std::span(Empty).first(Count)), Offset});
-                }
-            }
+            Diff(Vertices, Bytes(ChannelHeader),
+                Reuse ? Bytes(Previous->ChannelHeader) : std::span<const std::byte>{}, Layout.Channels() * Word);
+            Diff(Vertices, Bytes(Mesh.Channels.Words()),
+                Reuse && Previous->ChannelHeader.size() == ChannelHeader.size()
+                    ? Bytes(PriorMesh.Channels.Words()) : std::span<const std::byte>{},
+                (std::uint64_t{Layout.Channels()} + ChannelHeader.size()) * Word);
             Diff(Vertices, Bytes(S.QuantizationBounds),
                 Reuse ? Bytes(Old.QuantizationBounds) : std::span<const std::byte>{}, Layout.Bounds * Word);
             if (Mesh.VertexDomains.size() != Mesh.Vertices.size()) return false;
@@ -371,7 +493,6 @@ struct FResident : Private::FSceneBuffers
                     || Window.IndexBase < Mesh.Indices.size() || Window.IndexBase >= IndexCount) return false;
                 const auto& Chunk = *Window.Geometry;
                 if (Chunk.Domain >= S.QuantizationBounds.size() || Chunk.Packed.Positions.empty()
-                    || Chunk.Packed.Channels.size() != (StreamChannels ? Chunk.Packed.Positions.size() : 0)
                     || Chunk.Packed.Positions.size() > VertexCount - Window.VertexBase
                     || Chunk.Indices.size() > IndexCount - Window.IndexBase) return false;
                 NextVertex = Window.VertexBase + Chunk.Packed.Positions.size();
@@ -380,22 +501,39 @@ struct FResident : Private::FSceneBuffers
                     && Prior[Cursor].Geometry == Window.Geometry;
                 const bool WriteVertices = !Reuse || !Matched;
                 const bool WriteIndices = !Published || Indices.Owned || !Matched || Prior[Cursor].IndexBase != Window.IndexBase;
+                const bool WriteChannels = !Chunk.Packed.Channels.empty()
+                    && (WriteVertices || Window.ChannelBase != Prior[Cursor].ChannelBase
+                        || Previous->ChannelHeader.size() + PriorMesh.Channels.Words().size()
+                            != ChannelHeader.size() + PrefixWords);
                 if (WriteVertices) Upload(Chunk.Packed, Window.VertexBase, nullptr);
+                if (WriteChannels)
+                {
+                    const auto Offset = std::uint64_t{Layout.Channels()} + ChannelHeader.size()
+                        + PrefixWords + Window.ChannelBase;
+                    Writes.push_back({Vertices.Handle, Bytes(Chunk.Packed.Channels.Words()), Offset * Word});
+                }
                 if (WriteIndices)
                     Writes.push_back({Indices.Handle, Bytes(Chunk.Indices), Window.IndexBase * sizeof(std::uint32_t)});
-                if (WriteVertices || WriteIndices) ++Stats.GeometryUploadWindows;
+                if (WriteVertices || WriteIndices || WriteChannels) ++Stats.GeometryUploadWindows;
             }
         }
         if ((Instances && !Add(&FResident::Objects, "GPUDriven.Objects", U::Storage, S.Objects, Old.Objects))
             || !Add(&FResident::SkinVertices, "GPUDriven.SkinVertices", U::Vertex,
                     Mesh.SkinVertices, PriorMesh.SkinVertices)
-            || !Add(&FResident::SkinChannels, "GPUDriven.SkinChannels", U::Storage,
-                    Mesh.SkinChannels, PriorMesh.SkinChannels)
+            || !Allocate(&FResident::SkinChannels, "GPUDriven.SkinChannels", U::Storage,
+                         (SkinHeader.size() + Mesh.SkinChannels.Words().size()) * Word, [&]{
+                             return Same(SkinHeader,Previous->SkinHeader)
+                                 && Same(Mesh.SkinChannels.Words(),PriorMesh.SkinChannels.Words()); })
             || !Add(&FResident::Candidates, "GPUDriven.Candidates", U::Storage, S.Candidates, Old.Candidates)
             || (!UnsortedRuns.empty() && !Add(&FResident::TransparentIDs, "Translucency.CandidateIDs", U::Storage,
                     Transparent, Previous ? Previous->Transparent : Transparent))
             || !Add(&FResident::Windows, "GPUDriven.Windows", U::Storage, Ranges, Previous ? Previous->Ranges : Ranges))
             return false;
+        Diff(SkinChannels, Bytes(SkinHeader), Previous ? Bytes(Previous->SkinHeader) : std::span<const std::byte>{});
+        Diff(SkinChannels, Bytes(Mesh.SkinChannels.Words()),
+            Previous && Previous->SkinHeader.size() == SkinHeader.size()
+                ? Bytes(PriorMesh.SkinChannels.Words()) : std::span<const std::byte>{},
+            SkinHeader.size() * Word);
         if (Tree)
         {
             const auto& Prior = Previous && Previous->Tree ? *Previous->Tree : *Tree;
@@ -415,7 +553,7 @@ struct FResident : Private::FSceneBuffers
         auto MaterialRows = Programs.Slots();
         const auto Remap = Programs.SilhouetteRemap();
         if (!Allocate(&FResident::Rows, "GPUDriven.MaterialRows", U::Storage,
-                Bytes(MaterialRows).size()+Remap.size_bytes())) return false;
+                Bytes(MaterialRows).size()+Remap.size_bytes(), []{return true;})) return false;
         if (Rows.Owned)
         {
             if (std::ranges::any_of(MaterialRows, [](auto Row) { return Row >= (1u << 30); })) return false;
@@ -478,7 +616,7 @@ bool ValidView(const FView& View)
     const auto Finite = [](float V) { return std::isfinite(V); };
     if (!std::isfinite(View.LodScale) || View.LodScale <= 0) return false;
     if (!View.Scene || !View.Scene->Snapshot || !std::ranges::all_of(View.ViewProjection, Finite)
-        || !Finite(View.MaterialTime) || !Finite(View.PreviousMaterialTime)
+        || !std::ranges::all_of(View.MaterialEye(), Finite) || !Finite(View.MaterialTime) || !Finite(View.PreviousMaterialTime)
         || !std::ranges::all_of(View.Sun, Finite) || View.Sun[3] < 0 || View.Sun[3] > 1) return false;
     if (View.Scene->bRequiresVirtualCut != (View.VirtualGeometry != nullptr)) return false;
     const auto& L = View.Sun;
@@ -517,12 +655,13 @@ struct FDraw
     FRHIPipelineHandle Pipeline;
     std::uint32_t UniformSlot, TableSlot, VisibleSlot, MotionSlot;
     std::uint32_t First, Count, BatchIndex;
+    FPreparedMaterialResources Extra;
     std::variant<TRDGPassInputs<FQuantizedVertexParameters>, TRDGPassInputs<FSkinSurfaceVertexParameters>,
-                 TRDGPassInputs<FSkinDepthParameters>,
+                 TRDGPassInputs<FSkinDepthParameters>, TRDGPassInputs<FSkinClipParameters>,
                  TRDGPassInputs<FQuantizedSplineParameters>, TRDGPassInputs<FLandscapeVertexParameters>> Geometry;
 };
 
-bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPrograms& Programs,
+bool DrawDirect(const FRenderFrameContext& Context, const FView& View, std::size_t ViewIndex, const FPrograms& Programs,
                 const FInputs& Resources, const FOutput& Output, const FRDGRenderTargetBindingSlots& Targets,
                 const FResident& Pool, std::uint32_t BlendMask,
                 std::span<const Private::FTransparentRun> Runs = {}, FRDGBufferHandle Motion = {})
@@ -530,6 +669,7 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
     auto& Graph = Context.Builder;
     const auto& Scene = *View.Scene;
     const bool Translucent = BlendMask == TranslucentMask;
+    const auto Use = View.Purpose(ViewIndex);
     const auto Depth = View.DepthOnly ? *View.DepthOnly : FDepthTarget{};
     const auto Name = View.DepthOnly ? (BlendMask == MaskedMask ? "GPUDriven.DepthMasked" : "GPUDriven.Depth")
         : Translucent ? Programs.Transparency()->Shader->GetName()
@@ -548,9 +688,9 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
             for (const auto Image : Resources.Textures)
                 if (!Pass.ReadTexture(Image)) return {};
         }
-        else if (BlendMask == MaskedMask)
+        else
         {
-            for (const auto Index : Pool.MaskImages)
+            for (const auto Index : BlendMask == MaskedMask ? Pool.MaskImages : Pool.DisplacementImages)
                 if (!Pass.ReadTexture(Resources.Textures[Index])) return {};
         }
 
@@ -558,35 +698,55 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
         for (const auto& Source : View.Heights)
             if (!Source.Heightmap.IsValid() || !Heights.emplace(Source.Heightmap, FHeightBinding{&Source}).second)
                 return {};
-        std::array<FRHIPipelineHandle, 8> Pipelines{};
+        // Program runs may split a single batch or revisit it in alpha order.
+        // Upload each deforming batch only once per pass.
+        struct FDeformation { FRDGBufferHandle Object, Current, Previous; };
+        std::unordered_map<std::uint32_t, FDeformation> Deformations;
         std::vector<FDraw> Draws;
-        const auto RunCount = Translucent ? Runs.size() : Scene.Batches.size();
+        const auto RunCount = Translucent ? Runs.size() : Pool.Direct.size();
         Draws.reserve(RunCount);
-        for (std::uint32_t I = 0; I < RunCount; ++I)
+        // Sparse cache: many deformed objects can use the same executable.
+        std::unordered_map<std::uint64_t,FRHIPipelineHandle> Pipelines;
+        for (std::uint32_t I=0; I<RunCount; ++I)
         {
-            const auto BatchIndex = Translucent ? Runs[I].Batch : I;
-            const auto& Batch = Scene.Batches[BatchIndex];
-            if (!(Pool.BatchBlends[BatchIndex] & BlendMask)) continue;
+            if (Translucent)
+            {
+                if (!(Runs[I].Layers.For(Use) & View.VisibilityMask)) continue;
+            }
+            else
+            {
+                const auto& Run=Pool.Direct[I];
+                const auto Layers=((BlendMask & OpaqueMask) ? Run.OpaqueLayers.For(Use) : 0u)
+                    | ((BlendMask & MaskedMask) ? Run.MaskedLayers.For(Use) : 0u);
+                if (!(Layers & View.VisibilityMask)) continue;
+            }
+            const auto BatchIndex=Translucent ? Runs[I].Batch : Pool.Direct[I].Batch;
+            const auto Program=Translucent ? Runs[I].Program : Pool.Direct[I].Program;
+            const auto& Batch=Scene.Batches[BatchIndex];
             if (BlendMask == OpaqueMask && View.Visibility && Batch.Geometry == EGeometry::Rigid) continue;
             const auto Path = !View.DepthOnly ? EDepthPath::Position
                 : BlendMask == MaskedMask ? EDepthPath::Masked
-                : (Pool.DisplacedLayers[BatchIndex] & View.VisibilityMask) ? EDepthPath::Displaced : EDepthPath::Position;
+                : Programs.Displaced(Program) ? EDepthPath::Displaced : EDepthPath::Position;
             const bool Clip = Path != EDepthPath::Position;
-            auto& PSO = Pipelines[static_cast<std::size_t>(Batch.Geometry) + (Clip ? 4u : 0u)];
-            if (!PSO.IsValid()) PSO = Programs.Pipeline(Batch.Geometry, Target,
+            const auto Key=std::uint64_t{Program}*8+static_cast<unsigned>(Batch.Geometry)+(Clip ? 4u : 0u);
+            auto& PSO=Pipelines[Key];
+            if (!PSO.IsValid()) PSO=Programs.Pipeline(Program,Batch.Geometry,Target,
                 Depth.ReverseZ ? ERHICompareOp::Greater : ERHICompareOp::Less, Path, Translucent);
             if (!PSO.IsValid()) return {};
-            const auto& Binding = Programs.Bindings(Batch.Geometry, View.DepthOnly != nullptr, Clip, Translucent);
+            const auto& Binding=Programs.Bindings(Program,Batch.Geometry,View.DepthOnly!=nullptr,Clip,Translucent);
+            auto Extra=PrepareMaterialResources(Graph,Pass,Binding,View.Resources,Targets);
+            if (!Extra) return {};
             const auto Fields = Binding.GetParameterBindings();
-            if (Fields.size() != (Motion.IsValid() ? 5u : 4u)) return {};
+            if (Fields.size() != (Motion.IsValid() ? 6u : 5u)) return {};
             const auto Emit = [&](const auto& Factory, auto Values)
             {
                 auto Inputs = Binding.PrepareGeometry(Graph, Pass, Factory, Values);
                 if (!Inputs) return false;
                 Draws.push_back({PSO, Binding.MaterialGlobalsUboSlot, Binding.MaterialParamSsboSlot,
-                    Fields[3].Slot, Motion.IsValid() ? Fields[4].Slot : 0u,
-                    Translucent ? Runs[I].First : Batch.First,
-                    Translucent ? Runs[I].Count : Batch.Count, BatchIndex, std::move(*Inputs)});
+                    Fields[4].Slot, Motion.IsValid() ? Fields[5].Slot : 0u,
+                    Translucent ? Runs[I].First : Pool.Direct[I].First,
+                    Translucent ? Runs[I].Count : Pool.Direct[I].Count,
+                    Translucent ? BatchIndex : Pool.Direct[I].Counter, std::move(*Extra),std::move(*Inputs)});
                 return true;
             };
             const auto EmitGeometry = [&](auto Full, auto Position, auto Cutout, const auto& Values)
@@ -611,38 +771,53 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
                     return Graph.CreateTransientBuffer({Bytes.size(), U::Storage, ERHIMemoryUsage::CpuToGpu,
                         "GPUDriven.Palette"}, Bytes);
                 };
-                auto Data = Scene.Objects[Batch.ObjectIndex];
-                Data.Padding[0] = static_cast<std::uint32_t>(Pool.Geometry().SkinChannels.size());
-                const auto Object = Uniform(Graph, Data);
-                const auto Bones = Palette(Batch.Bones);
+                auto [Entry, New] = Deformations.try_emplace(BatchIndex);
+                auto& [Object, Bones, Previous] = Entry->second;
+                const bool HasChannels = !Pool.Geometry().SkinChannels.empty();
+                if (New)
+                {
+                    auto Data = Scene.Objects[Batch.ObjectIndex];
+                    Data.Padding[0] = HasChannels ? 1u : 0u;
+                    Object = Uniform(Graph, Data);
+                    Bones = Palette(Batch.Bones);
+                    if (!View.DepthOnly) Previous = Palette(Batch.PreviousBones);
+                }
+                // An empty directory makes the binding unreachable. Bind an
+                // existing read-only buffer without inventing dummy geometry.
+                const auto Channels = HasChannels ? Resources.SkinChannels : Bones;
                 if (View.DepthOnly)
                 {
                     FSkinDepthParameters P{Resources.SkinVertices, Resources.Indices, Object, Bones};
-                    if (!(Clip ? Emit(TSkinDepthFactory<true>{}, P) : Emit(TSkinDepthFactory<false>{}, P))) return {};
+                    if (!(Clip ? Emit(TSkinDepthFactory<true>{}, FSkinClipParameters{P,Channels})
+                               : Emit(TSkinDepthFactory<false>{}, P))) return {};
                 }
                 else
                 {
-                    // With a zero-length prefix the shader never indexes the
-                    // mandatory storage binding. Reuse a read-only binding
-                    // instead of allocating or uploading a dummy attribute.
-                    const auto Channels = Data.Padding[0] ? Resources.SkinChannels : Bones;
                     if (!Emit(FSkinSurfaceVertexFactory{}, FSkinSurfaceVertexParameters{
-                        {Resources.SkinVertices, Resources.Indices, Object, Bones, Palette(Batch.PreviousBones)},
+                        {Resources.SkinVertices, Resources.Indices, Object, Bones, Previous},
                         Channels})) return {};
                 }
                 break;
             }
             case EGeometry::Spline:
             {
-                FQuantizedSplineParameters P{Resources.Vertices, Resources.Indices,
-                    Uniform(Graph, Scene.Objects[Batch.ObjectIndex]), Uniform(Graph, Batch.Spline)};
+                auto [Entry, New] = Deformations.try_emplace(BatchIndex);
+                auto& D = Entry->second;
+                if (New)
+                {
+                    D.Object = Uniform(Graph, Scene.Objects[Batch.ObjectIndex]);
+                    D.Current = Uniform(Graph, Batch.Spline);
+                }
+                FQuantizedSplineParameters P{Resources.Vertices, Resources.Indices, D.Object, D.Current};
                 if (!EmitGeometry(TQuantizedSplineFactory<>{}, TQuantizedSplineFactory<DepthFetch<false>>{},
                                   TQuantizedSplineFactory<DepthFetch<true>>{}, P)) return {};
                 break;
             }
             case EGeometry::Landscape:
             {
-                FLandscapeVertexParameters P{Resources.Indices, FindHeight(Graph, Heights, Batch), Uniform(Graph, Batch.Tile)};
+                auto [Entry, New] = Deformations.try_emplace(BatchIndex);
+                if (New) Entry->second.Current = Uniform(Graph, Batch.Tile);
+                FLandscapeVertexParameters P{Resources.Indices, FindHeight(Graph, Heights, Batch), Entry->second.Current};
                 if (!EmitGeometry(FLandscapeVertexFactory{}, TLandscapeDepthFactory<false>{},
                                   TLandscapeDepthFactory<true>{}, P)) return {};
                 break;
@@ -651,7 +826,9 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
         }
         return [Draws = std::move(Draws), Depth, Globals = Resources.Globals, Table = Resources.Table,
                 Indirect = Output.Commands, CountBuffer = Output.Counts, Visible = Output.Visible, Translucent, Motion,
-                Push = FPassParameters{View.ViewProjection, Sun, {View.MaterialTime,View.PreviousMaterialTime}}](const FRDGPassContext& Ctx)
+                Push = FPassParameters{View.ViewProjection, Sun,
+                    {View.MaterialTime,View.PreviousMaterialTime,float(Context.TargetExtent.Width),float(Context.TargetExtent.Height)},
+                    View.MaterialEye()}](const FRDGPassContext& Ctx)
         {
             auto& Cmd = Ctx.CommandList;
             const auto Commands = Ctx.GetRHIBuffer(Indirect, B::IndirectRead);
@@ -674,6 +851,7 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
                     if (Motion.IsValid()) Cmd.BindUniformBuffer(Draw.MotionSlot, Ctx.GetRHIBuffer(Motion, B::UniformRead));
                     Cmd.PushConstants(0, std::as_bytes(std::span(&Push, 1)));
                 }
+                Draw.Extra.Bind(Ctx);
                 std::visit([&](const auto& Inputs) { Inputs.Bind(Ctx); }, Draw.Geometry);
                 const auto Offset = std::uint64_t{Draw.First} * CommandStride;
                 if (Translucent) Cmd.DrawIndexedIndirect(Commands, Offset, Draw.Count);
@@ -693,7 +871,7 @@ bool RecordTranslucency(const FRenderFrameContext& Context, Translucency::ICompo
     Shared->Recorded = true;
     if (!Shared->Pool) return true;
     const auto Record = [&](const FView& View, FOutput& Geometry, const FRenderViewResources& Images,
-                            std::size_t)
+                            std::size_t ViewIndex)
     {
         if (!Shared->Resources || !Images.SceneColor.Texture.IsValid()
             || Images.DisplayColor.Texture.IsValid() || Images.OutputColor.Texture.IsValid()
@@ -703,9 +881,10 @@ bool RecordTranslucency(const FRenderFrameContext& Context, Translucency::ICompo
         if (!Desc || !IsSampledViewColor(*Desc, Context.TargetExtent, Images.SceneColor.Alpha)
             || Desc->Format != ERHIFormat::R16G16B16A16_SFloat || !HasFlag(Desc->Usage, T::ColorAttachment)
             || Images.SceneColor.Alpha != ERenderAlpha::Opaque || Color == Images.GBuffer.BaseColorMetallic
-            || Color == Images.GBuffer.NormalRoughness || Color == Images.GBuffer.SurfaceData) return false;
+            || Color == Images.GBuffer.NormalRoughness || Color == Images.GBuffer.SurfaceData
+            || std::ranges::find(Images.GBuffer.Attributes,Color) != Images.GBuffer.Attributes.end()) return false;
         const auto& Pool = *Shared->Pool;
-        if ((Pool.TransparentMask & View.VisibilityMask) == 0u) return true;
+        if ((Pool.TransparentLayers.For(View.Purpose(ViewIndex)) & View.VisibilityMask) == 0u) return true;
         const auto& Source = Shared->Inputs;
         auto& Graph = Context.Builder;
         std::vector<Private::FTransparentRun> SortedRuns;
@@ -715,7 +894,8 @@ bool RecordTranslucency(const FRenderFrameContext& Context, Translucency::ICompo
         if (Shared->Programs->Transparency()->Sorted)
         {
             std::vector<std::uint32_t> Order;
-            if (!Private::OrderTranslucency(View, Pool.Transparent, Order, SortedRuns) || Order.empty()) return false;
+            if (!Private::OrderTranslucency(View, ViewIndex, Pool.Transparent, Shared->Programs->ProgramIds(), Order, SortedRuns)) return false;
+            if (Order.empty()) return true;
             Runs = SortedRuns;
             Count = static_cast<std::uint32_t>(Order.size());
             Stats.Sorted += Count;
@@ -726,13 +906,13 @@ bool RecordTranslucency(const FRenderFrameContext& Context, Translucency::ICompo
         else Indices = Pool.TransparentIDs.Import(Graph);
         if (!Indices.IsValid() || Runs.empty()) return false;
         FOutput Work{};
-        if (!Selection->Backend->Compact(Context, View, Source.Candidates, Source.Rows,
+        if (!Selection->Backend->Compact(Context, View, ViewIndex, Source.Candidates, Source.Rows,
                 Indices, Count, Geometry, Work)) return false;
         FRDGRenderTargetBindingSlots Targets{};
         if (!Composite.Begin(Context, Images.SceneColor, Targets)) return false;
         Targets.DepthStencil = {Images.SceneDepth.Texture, ERHILoadOp::Load, ERHIStoreOp::Store};
         Targets.DepthStencil.ReadOnly = true;
-        if (!DrawDirect(Context, View, *Shared->Programs, *Shared->Resources, Work, Targets, Pool, TranslucentMask, Runs)
+        if (!DrawDirect(Context, View, ViewIndex, *Shared->Programs, *Shared->Resources, Work, Targets, Pool, TranslucentMask, Runs)
             || !Composite.Finish(Context, Images.SceneColor, Targets)) return false;
         Stats.Candidates += Count;
         Stats.DrawRuns += Runs.size();
@@ -777,6 +957,7 @@ struct FGeometryBackend::FState
     FRenderRequirements ConfigRequirements{};
     const Translucency::FPass* TranslucentPass{};
     bool bResolve{}, bVelocity{};
+    MaterialLighting::FModels Models{};
     std::string AttachError;
     FPrograms Programs;
     IRHIResources* Device = nullptr;
@@ -821,7 +1002,8 @@ struct FGeometryBackend::FState
             Resources->Nano = Nano;
             // Only the driver reads or writes Slots. A shared entry is immutable.
             if (Slots[Index].use_count() == 1) Previous = Slots[Index].get();
-            if (!Resources->Plan(*Device, Context.Caps->Raw, Programs, Surfaces, Previous, View.Residency, Writes, Stats)) return {};
+            if (!Resources->Plan(*Device, Context.Caps->Raw, Programs, Surfaces, Slots[Index].get(),
+                    Previous != nullptr, View.Residency, Writes, Stats)) return {};
         }
         if (!Resources->AdmitResidency(View.Residency, Stats)) return {};
         // Plan only borrows old handles. Abandoning the graph before admission
@@ -922,6 +1104,9 @@ struct FGeometryBackend::FState
             Requests.Blends = Pool->Blends;
             Requests.Candidates = Pool->Candidates.Import(Graph);
             Requests.Windows = Pool->Windows.Import(Graph);
+            Requests.ExtraCommands=Pool->ExtraCommands;
+            Requests.ExtraCounters=Pool->ExtraCounters;
+            Requests.DeformedBlends=Pool->DeformedBlends;
             Requests.Rows = Pool->Rows.Import(Graph);
             Raster.SelectionRows = Requests.Rows;
             Requests.Nodes = Pool->Nodes.Import(Graph);
@@ -1028,8 +1213,14 @@ struct FGeometryBackend::FState
                     || Projection->RasterViewProjection != View.ViewProjection
                     || !std::ranges::all_of(Projection->StableViewProjection, Finite)
                     || !std::ranges::all_of(Projection->PreviousViewProjection, Finite)) return false;
-                Raster.Motion[Index] = Uniform(Graph, std::array{Projection->StableViewProjection,
-                                                                Projection->PreviousViewProjection});
+                struct FMotionView
+                {
+                    FShaderMatrix4 Stable, Previous;
+                    std::array<std::uint32_t,4> Selection;
+                };
+                static_assert(sizeof(FMotionView)==9*16);
+                Raster.Motion[Index] = Uniform(Graph, FMotionView{Projection->StableViewProjection,
+                    Projection->PreviousViewProjection, {static_cast<std::uint32_t>(View.Purpose(Index)),View.VisibilityMask,0,0}});
                 if (!Raster.Motion[Index].IsValid()) return false;
                 Images.Velocity.Texture = Graph.CreateTransientTexture({Extent.Width,Extent.Height,1,
                     ERHIFormat::R16G16B16A16_SFloat, T::ColorAttachment | T::Sampled | T::TransferSrc,
@@ -1037,6 +1228,16 @@ struct FGeometryBackend::FState
                 Targets[3] = {Images.Velocity.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
             }
             Targets[2] = {Images.GBuffer.SurfaceData, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
+            const auto Signature = Raster.Programs->ShadingSignature();
+            Images.GBuffer.ShadingSignature = {Signature.High, Signature.Low};
+            const auto First = Raster.Motion.empty() ? 3u : 4u;
+            for (std::uint32_t I = 0; I < Raster.Programs->PayloadCount(); ++I)
+            {
+                const auto Attribute = MakeTarget("GPUDriven.ModelAttributes");
+                if (!Attribute.IsValid()) return false;
+                Images.GBuffer.Attributes[I] = Attribute;
+                Targets[First + I] = {Attribute, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
+            }
             Targets.DepthStencil = {Images.SceneDepth.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
         }
         Input = {&View, Extent, Previous, View.Visibility && Raster.Pool && Raster.Pool->MaxRigidCorners};
@@ -1045,24 +1246,29 @@ struct FGeometryBackend::FState
 };
 
 FGeometryBackend::FGeometryBackend(std::vector<FSurface> Surfaces, FRenderRequirements Requirements,
-    const Translucency::FPass* Transparency, bool Resolve, bool Velocity)
+    const Translucency::FPass* Transparency, bool Resolve, bool Velocity, MaterialLighting::FModels Models)
     : State(std::make_unique<FState>())
 {
     State->ConfigRequirements = Requirements;
     State->TranslucentPass = Transparency;
     State->bResolve = Resolve;
     State->bVelocity = Velocity;
+    State->Models = Models;
     State->Surfaces = std::move(Surfaces);
     auto& R = State->ConfigRequirements;
     // Slots can be sparse. The packed material slot mask excludes the invalid
     // sentinel and bounds the addition. Malformed images fail surface validation.
+    const auto RequireImage = [&R](const FSurfaceImage& Image)
+    {
+        if (!Image.Texture.IsValid() || Image.BindlessIndex > FMaterialTextureRef::KSlotMask) return;
+        R.MinBindlessTextures = std::max(R.MinBindlessTextures, Image.BindlessIndex + 1u);
+        R.MinTextureDimension2D = std::max({R.MinTextureDimension2D, Image.Desc.Width, Image.Desc.Height});
+    };
     for (const auto& S : State->Surfaces)
-        for (const auto* Image : {&S.Albedo, &S.NormalMap, &S.ORM, &S.EmissionMap, &S.Samples[0], &S.Samples[1]})
-        {
-            if (!Image->Texture.IsValid() || Image->BindlessIndex > FMaterialTextureRef::KSlotMask) continue;
-            R.MinBindlessTextures = std::max(R.MinBindlessTextures, Image->BindlessIndex + 1u);
-            R.MinTextureDimension2D = std::max({R.MinTextureDimension2D, Image->Desc.Width, Image->Desc.Height});
-        }
+    {
+        for (const auto* Image : {&S.Albedo, &S.NormalMap, &S.ORM, &S.EmissionMap}) RequireImage(*Image);
+        for (const auto& Image : S.Samples) RequireImage(Image);
+    }
 }
 
 FGeometryBackend::~FGeometryBackend() = default;
@@ -1075,6 +1281,16 @@ FRenderRequirements FGeometryBackend::GetRequirements() const noexcept
 EMaterialPermutationState FGeometryBackend::GetProgramState(FMaterialCompileDiagnostic* Diagnostic) const
 {
     return State->Programs.GetState(Diagnostic);
+}
+
+bool FGeometryBackend::SetSurfaceValue(FAssetGuid Id, std::string_view Name, FVec4 Value)
+{
+    return State->Programs.SetSurfaceValue(Id, Name, Value);
+}
+
+bool FGeometryBackend::SetSurfaceValue(FAssetGuid Id, std::uint32_t Index, FVec4 Value)
+{
+    return State->Programs.SetSurfaceValue(Id, Index, Value);
 }
 
 bool FGeometryBackend::SetSurfaceData(FAssetGuid Id, FVec4 Custom0, FVec4 Custom1)
@@ -1091,6 +1307,7 @@ bool FGeometryBackend::OnAttach(const FRenderContext& Context)
     auto& S = *State;
     S.AttachError = "Missing or incompatible service, device, or target";
     if (S.Device || !Context.RHI || !Context.RDG || !Context.ShaderCompiler || !Context.Caps) return false;
+    if (!CheckRenderRequirements(S.ConfigRequirements, *Context.Caps, &S.AttachError)) return false;
     S.Device = Context.RHI;
     S.Released = false;
     try
@@ -1098,7 +1315,7 @@ bool FGeometryBackend::OnAttach(const FRenderContext& Context)
         auto& Diagnostic = S.AttachError;
         Diagnostic.clear();
         S.Slots.resize(Context.RDG->GetSlotCount());
-        if (!S.Slots.empty() && S.Programs.Initialize(Context, S.Surfaces, Diagnostic, S.TranslucentPass, S.bResolve, S.bVelocity))
+        if (!S.Slots.empty() && S.Programs.Initialize(Context, S.Surfaces, Diagnostic, S.TranslucentPass, S.bResolve, S.bVelocity, S.Models))
         {
             Diagnostic.clear();
             return true;
@@ -1137,7 +1354,7 @@ void FGeometryBackend::OnDetach(const FRenderContext& Context) noexcept
     S.Slots.clear();
     S.Pins = {};
     S.Released = S.Programs.Release(Context);
-    S.Device = nullptr;
+    if (S.Released) S.Device = nullptr;
 }
 
 void FGeometryBackend::OnDeviceFault() noexcept
@@ -1159,8 +1376,9 @@ namespace
 {
 void LoadAttachments(FRDGRenderTargetBindingSlots& Targets)
 {
-    if (Targets[3].Texture.IsValid()) Targets[3].Load = ERHILoadOp::Load;
-    Targets[0].Load = Targets[1].Load = Targets[2].Load = Targets.DepthStencil.Load = ERHILoadOp::Load;
+    for (auto& Target : Targets.Colors)
+        if (Target.Texture.IsValid()) Target.Load = ERHILoadOp::Load;
+    Targets.DepthStencil.Load = ERHILoadOp::Load;
 }
 
 bool Rasterize(const FRenderFrameContext& Context, const FVisibilityPasses* Resolve,
@@ -1191,23 +1409,33 @@ bool Rasterize(const FRenderFrameContext& Context, const FVisibilityPasses* Reso
     FOutput Pass = Work;
     if (Input.Resolve)
     {
-        if (!Resolve || !Resolve->Record(Context, View, Pass, {Programs.Service(), Programs.Instance(),
+        // Only declarations potentially reachable from this view may add
+        // resource edges. Hardware occlusion still happens entirely on GPU.
+        std::span<const std::uint32_t> Active=Pool.ActiveResolvePrograms;
+        std::vector<std::uint32_t> Filtered;
+        if (View.VisibilityMask!=~0u || !Pool.UniformResolveUses)
+        {
+            for (const auto Id : Active)
+                if (Pool.ResolveLayers[Id].For(View.Purpose(Index)) & View.VisibilityMask) Filtered.push_back(Id);
+            Active=Filtered;
+        }
+        if (!Resolve || !Resolve->Record(Context, View, Pass, {Programs.Service(), Programs.ResolvePrograms(),
             Resources.Globals, Resources.Table, Resources.Objects, Resources.Vertices, Resources.Indices,
             Resources.Textures, Late, Pool.MaxRigidCorners, Targets, Motion,
-            Programs.Visibility(), Raster.SelectionRows})) return false;
+            Programs.Visibility(), Raster.SelectionRows, Pool.DisplacementImages, Active})) return false;
         LoadAttachments(Targets);
         if ((Pool.DeformedBlends & OpaqueMask)
-            && !DrawDirect(Context, View, Programs, Resources, Pass, Targets, Pool, OpaqueMask, {}, Motion)) return false;
+            && !DrawDirect(Context, View, Index, Programs, Resources, Pass, Targets, Pool, OpaqueMask, {}, Motion)) return false;
     }
     else
     {
         const auto Mask = View.DepthOnly ? OpaqueMask : OpaqueMask | MaskedMask;
-        if (!DrawDirect(Context, View, Programs, Resources, Pass, Targets, Pool, Mask, {}, Motion)) return false;
+        if (!DrawDirect(Context, View, Index, Programs, Resources, Pass, Targets, Pool, Mask, {}, Motion)) return false;
     }
     if (Selected.Masked.Counts.IsValid())
     {
         Targets.DepthStencil.Load = ERHILoadOp::Load;
-        if (!DrawDirect(Context, View, Programs, Resources, Selected.Masked, Targets, Pool, MaskedMask, {}, Motion)) return false;
+        if (!DrawDirect(Context, View, Index, Programs, Resources, Selected.Masked, Targets, Pool, MaskedMask, {}, Motion)) return false;
     }
     if (Late)
     {

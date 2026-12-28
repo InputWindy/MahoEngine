@@ -171,6 +171,7 @@ void TestCaptures(FRun& Run)
     {
         FVisibility Visibility{};
         std::array<FView, 2> Views{};
+        bool SplitUses=false, Swap=false;
         std::int32_t GetOrder() const noexcept override { return -1; }
         std::string_view GetName() const noexcept override { return "Test.Capture"; }
         bool OnAttach(const FRenderContext&) override { return true; }
@@ -183,7 +184,19 @@ void TestCaptures(FRun& Run)
                 V.VisibilityMask = Static;
                 V.Visibility = &Visibility;
             }
-            Views[1].ViewProjection[12] = 3;
+            if (SplitUses)
+            {
+                // The sampled pixel sees the left instance in both captures.
+                // The GI capture must reject it even though the ordinary
+                // capture can see it. Changing order must not change intent.
+                for (auto& V : Views)
+                {
+                    V.VisibilityMask=Instances;
+                    V.ViewProjection[12]=.84f;
+                }
+                Views[Swap ? 0 : 1].IndirectCapture=true;
+            }
+            else Views[1].ViewProjection[12] = 3;
             Ctx.Blackboard->Emplace<FCaptures>(FCaptures{Views});
         }
     } Producer;
@@ -199,6 +212,35 @@ void TestCaptures(FRun& Run)
         Run.Pixel(-.18f, Blue);
         Run.Pixel(.18f, Green);
         Run.Assets.Probe->CheckCaptures(Run.Assets.Device);
+        Producer.SplitUses=true;
+        Run.View.Scene=BuildScene(EScene::All,false,{},true);
+        const auto& S=*Run.View.Scene;
+        EXPECT(S.Batches.size()==4);
+        unsigned Main=0,Capture=0,GI=0;
+        for (const auto& C : S.Candidates)
+        {
+            if (C.VisibilityMask!=Instances) continue;
+            EXPECT(C.Batch==0);
+            Main+=C.Intent.Allows(ERenderParticipation::MainView);
+            Capture+=C.Intent.Allows(ERenderParticipation::Capture);
+            GI+=C.Intent.Allows(ERenderParticipation::ContributeGI);
+        }
+        EXPECT(Main==3 && Capture==3 && GI==3); // two near sections + far LOD
+        for (bool Swap : {false,true})
+        {
+            Producer.Swap=Swap;
+            Run.Draw(Instances,{2});
+            Run.Pixel(-.66f,Clear);
+            Run.Pixel(.30f,Red);
+            Run.Pixel(.66f,Blue);
+            auto Result=Run.Assets.Probe->ReadCaptures(Run.Assets.Device);
+            if (Swap) std::swap(Result[0],Result[1]);
+            EXPECT((Result[0]==FCountProbe::FHalfPixel{0x3c00,0,0,0x3c00}
+                && Result[1]==FCountProbe::FHalfPixel{}));
+        }
+        // The right-hand instance cannot add a layer excluded by its proxy.
+        Run.Draw(Foliage,{});
+        Run.Pixel(.30f,Clear);
     }
     catch (...)
     {

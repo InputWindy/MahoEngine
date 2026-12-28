@@ -379,6 +379,9 @@ bool CheckInstanceOverrides()
     const auto Meta = MeshMeta(false);
     std::array<FMeshInstance, 4> Items{};
     // Only records 1 and 2 belong to this batch. Record 3 is present but outside it.
+    Items[1].Intent.Set(ERenderParticipation::CastShadow, false);
+    Items[2].VisibilityMask = 0; // A hidden instance still has a stable material binding.
+    Items[3].Intent.Mask = 0x80000000u;
     if (!Items[1].OverrideMaterials.SetMaterial(1, Cloth)
         || !Items[2].OverrideMaterials.SetMaterial(0, Metal)) return false;
     const auto Check = [&](auto Proxy)
@@ -395,9 +398,13 @@ bool CheckInstanceOverrides()
             return FBridge::ResolveInstanceSections(Proxy, Meta, 1, View, Local, Draws);
         };
         auto InvalidItems = Items;
+        const FMeshInstanceStreamView Invalid{Range.Stream, Range.Revision, InvalidItems};
+        InvalidItems[1].Intent = {0x40u, 0};
+        InvalidItems[2].Intent = {0, 1};
+        if (Resolve(Invalid, 0) || !Draws.empty() || Resolve(Invalid, 1) || !Draws.empty()) return false;
+        InvalidItems = Items;
         InvalidItems[1].LocalTransform.Rotation = {0, 0, 0, 0};
         if (!InvalidItems[2].OverrideMaterials.SetMaterial(2, Glass)) return false;
-        const FMeshInstanceStreamView Invalid{Range.Stream, Range.Revision, InvalidItems};
         return Resolve(Stream, 0) && Draws.size() == 2 && Draws[0].Material == Brick && Draws[1].Material == Cloth
             && Resolve(Stream, 1) && Draws.size() == 2 && Draws[0].Material == Metal && Draws[1].Material == Glass
             && !Resolve(Invalid, 0) && Draws.empty()

@@ -2,20 +2,129 @@
 #pragma once
 
 #include "ShadowVertex.h"
+#include <Material/MaterialTypes.h>
+#include <ShadowRenderFeature/SilhouetteInputs.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 namespace Maho::GPUDriven::Private
 {
+// Keep the RDG texture set unique even when a sample aliases a mask or
+// when multiple samplers point at the same image. Bindless slots are unique
+// by registration, not by texture. A slot never names two images.
+struct FShadowImages
+{
+    using U32 = std::uint32_t;
+    const FRHICapabilities& Caps;
+    std::vector<FSurfaceImage>& Images;
+    std::unordered_map<U32, FRHITextureHandle> Slots;
+    std::unordered_map<U32, U32> Indices;
+
+    bool Add(const FSurfaceImage& Image, U32& Id, bool Bindless)
+    {
+        const auto Slot = Image.BindlessIndex;
+        const auto& D = Image.Desc;
+        if (!Image.Texture.IsValid() || !Shadow::Detail::IsSilhouetteImage(D)) return false;
+        if (Bindless)
+        {
+            if (!Caps.bBindless || Slot >= Caps.MaxBindlessTextures || Slot > FMaterialTextureRef::KSlotMask)
+                return false;
+            const auto [It, Added] = Slots.emplace(Slot, Image.Texture);
+            if (!Added && It->second != Image.Texture) return false;
+        }
+        const auto [It, Added] = Indices.emplace(Image.Texture.Index, static_cast<U32>(Images.size()));
+        Id = It->second;
+        if (!Added)
+        {
+            const auto& Prior = Images[Id];
+            return Prior.Texture == Image.Texture && Prior.Desc.Format == D.Format && Prior.Desc.Width == D.Width
+                && Prior.Desc.Height == D.Height && Prior.Desc.MipLevels == D.MipLevels && Prior.Desc.Usage == D.Usage;
+        }
+        Images.push_back(Image);
+        Images.back().Desc.DebugName = "Shadow.MaterialImage";
+        return true;
+    }
+};
+
+struct FShadowInputs
+{
+    using U32 = std::uint32_t;
+    Shadow::FSilhouetteLayout Layout{};
+    std::vector<U32> Materials;
+    std::vector<U32> Vertices;
+
+    bool AddMaterial(const FSurface& S, FShadowImages& Images, std::vector<U32>* Sampled = nullptr,
+                     bool Programmed = true)
+    {
+        const auto Words = Layout.MaterialWords();
+        if (!Words) return true;
+        const auto Used = Programmed ? S.Program.Silhouette.Inputs() : FMaterialInputUsage{};
+        const auto Base = Materials.size();
+        if (Used.Textures > S.Program.TextureCount || Used.Textures > S.Samples.size() || Used.Values > S.Values.size()
+            || Words > UINT32_MAX - Base || Base + Words > Images.Caps.MaxStorageBufferRange / 4) return false;
+        Materials.resize(Base + Words);
+        for (U32 I = 0; I < Used.Textures; ++I)
+        {
+            U32 Image;
+            if (!Images.Add(S.Samples[I], Image, true)) return false;
+            Materials[Base + I] = S.Samples[I].BindlessIndex;
+            if (Sampled) Sampled->push_back(Image);
+        }
+        auto Offset = Base + Layout.Inputs.Textures;
+        for (U32 I = 0; I < Used.Values; ++I)
+            for (float F : S.Values[I])
+            {
+                if (!std::isfinite(F)) return false;
+                Materials[Offset++] = std::bit_cast<U32>(F);
+            }
+        return true;
+    }
+
+    bool AddVertex(const FVertexChannelStore& Channels, U32 Id)
+    {
+        const auto& Used = Layout.Vertex;
+        const auto Write = [&](const auto& Values)
+        {
+            for (const float V : Values)
+            {
+                if (!std::isfinite(V)) return false;
+                Vertices.push_back(std::bit_cast<U32>(V));
+            }
+            return true;
+        };
+        for (const U32 I : Used.UVs)
+            if (!Write(Channels.ReadUV(Id, I))) return false;
+        for (const U32 I : Used.Colors)
+            if (!Write(Channels.ReadColor(Id, I))) return false;
+        for (const U32 I : Used.Data)
+            if (!Write(Channels.ReadData(Id, I))) return false;
+        return true;
+    }
+
+    bool AddVertex(const FScene& Scene, const FCandidate& C, U32 Local)
+    {
+        static const FVertexChannelStore TileDefaults{};
+        const auto Type = Scene.Batches[C.Batch].Geometry;
+        const auto& Store = Type == EGeometry::Landscape ? TileDefaults :
+            (Type == EGeometry::Skin ? Scene.SkinChannels : Scene.Channels);
+        if (Local > UINT32_MAX - C.Draw.VertexOffset) return false;
+        return AddVertex(Store, C.Draw.VertexOffset + Local);
+    }
+};
+
 // Every section of an object uses the same diameter. Authored thresholds
 // refer to a 1024-pixel view. A zero upper endpoint means unbounded.
 struct FShadowSection
 {
     const FCandidate* Candidate;
     float MinTexel = 0, MaxTexel = 0;
+    bool Programmed = false;
+    bool DisableDisplacement = false;
 };
 
 inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowSection>& Selected,
@@ -38,7 +147,10 @@ inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowS
     for (std::size_t I = 0; I < Scene.Candidates.size(); ++I)
     {
         const auto& C = Scene.Candidates[I];
-        if (!(C.VisibilityMask & Input.Mask)) continue;
+        if (!C.Intent.IsValid()) return Fail("Invalid shadow render intent");
+        // View visibility and receiving shadows are independent of casting.
+        if (!(C.VisibilityMask & Input.Mask) || !C.Intent.Allows(Gameplay::ERenderParticipation::CastShadow))
+            continue;
         const auto& D = C.Draw;
         if (C.Batch >= Scene.Batches.size() || D.ObjectIndex >= Last.size() || D.MaterialIndex >= Rows.size())
             return Fail("Invalid shadow batch, object or material index");
@@ -74,6 +186,13 @@ inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowS
                 return Fail("Incomplete shadow mask binding");
         }
         auto& Section = Selected.emplace_back(FShadowSection{&C});
+        const auto& Silhouette = S.Program.Silhouette;
+        Section.DisableDisplacement = !Silhouette.WorldPositionOffset.empty()
+            && !C.Intent.Allows(Gameplay::ERenderParticipation::VertexDisplacement);
+        // Coverage is independent. A disabled displacement-only material
+        // takes the static path, with no animated vertex rows or page churn.
+        Section.Programmed = !Silhouette.Coverage.empty()
+            || (!Silhouette.WorldPositionOffset.empty() && !Section.DisableDisplacement);
         if (Low == -1 && High == Largest) continue;
         // Squaring a binary32 extent in binary64 cannot overflow or underflow.
         const double Width = std::sqrt(double(H[0])*H[0] + double(H[1])*H[1] + double(H[2])*H[2]) * (2. / 1024.);
@@ -144,7 +263,7 @@ public:
             if (Mapped != UINT32_MAX && Mapped >= First) continue;
             FShaderFloat3 P;
             FQuantizedUV UV;
-            if (Next >= UINT32_MAX || !Reader.Read(I, P, UV, Group != UINT32_MAX) || !Append(P, UV)) return false;
+            if (Next >= UINT32_MAX || !Reader.Read(I, P, UV, Group != UINT32_MAX) || !Append(P, UV, I)) return false;
             Mapped = static_cast<std::uint32_t>(Next++);
         }
         return true;

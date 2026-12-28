@@ -6,6 +6,7 @@
 #include <ShadowRenderFeature/ShadowRenderFeature.h>
 
 #include <Material/SurfaceProgram.h>
+#include <Material/SurfaceLighting.h>
 #include <algorithm>
 #include <concepts>
 #include <utility>
@@ -211,7 +212,7 @@ using TForwardPlusTraits = TMobileTraits<TVisibility, TLights, TIndirect, TSurfa
 struct FMaterialTextures
 {
     static constexpr bool bDeclarationOnly = true;
-    std::array<FRDGTextureHandle,2> Images{};
+    std::vector<FRDGTextureHandle> Images{};
 };
 
 namespace Detail
@@ -219,18 +220,11 @@ namespace Detail
 MAHO_BEGIN_PASS_PARAMETERS(FUnused)
 MAHO_END_PASS_PARAMETERS()
 MAHO_BEGIN_PASS_PARAMETERS(FChannels)
-    MAHO_VERTEX_BUFFER(2, ForwardChannels)
+    MAHO_READ_BUFFER(ForwardChannels)
 MAHO_END_PASS_PARAMETERS()
 MAHO_BEGIN_PASS_PARAMETERS(FMasks)
     MAHO_READ_BUFFER(ForwardCutoffs)
 MAHO_END_PASS_PARAMETERS()
-MAHO_BEGIN_PASS_PARAMETERS(FExtra0)
-    MAHO_SAMPLED_TEXTURE_2D(ForwardExtra0, LinearClamp)
-MAHO_END_PASS_PARAMETERS()
-MAHO_BEGIN_PASS_PARAMETERS(FExtra1)
-    MAHO_SAMPLED_TEXTURE_2D(ForwardExtra1, LinearClamp)
-MAHO_END_PASS_PARAMETERS()
-
 struct FSurfaceLayout
 {
     bool Atlas{}, VertexChannels{}, Masked{};
@@ -239,7 +233,8 @@ struct FSurfaceLayout
 [[nodiscard]] bool ValidTextures(const FRenderFrameContext&, const FMaterialTextures&, FSurfaceLayout);
 [[nodiscard]] std::string VertexProgram(const char* Instance, std::span<const FMaterialSurfaceProgram>, FSurfaceLayout);
 [[nodiscard]] std::string FragmentProgram(const char* Lights, const char* GI, const char* Shadow,
-                                          std::span<const FMaterialSurfaceProgram>, FSurfaceLayout);
+                                          std::span<const FMaterialSurfaceProgram>, FSurfaceLayout,
+                                          MaterialLighting::FModels);
 [[nodiscard]] FRHIGraphicsPipelineState RasterState(bool Transparent, FSurfaceLayout) noexcept;
 [[nodiscard]] bool CreateTargets(const FRenderFrameContext&, FRDGRenderTargetBindingSlots&);
 
@@ -253,11 +248,10 @@ struct TLightingShader
     using FMaps = typename TMaps::FParameters;
     static constexpr bool bAtlas = TMaps::bAtlas;
     static constexpr FSurfaceLayout Layout{bAtlas,TSurfaces::bVertexChannels,TSurfaces::bMasked,TSurfaces::TextureCount};
-    static_assert(Layout.TextureCount <= 2);
+    static_assert(Layout.TextureCount <= KMaxSampledTextureBindings);
     using FChannelInput = std::conditional_t<Layout.VertexChannels, FChannels, FUnused>;
-    using FMaskInput = std::conditional_t<Layout.Masked, FMasks, FUnused>;
-    using FTexture0 = std::conditional_t<(Layout.TextureCount >= 1), FExtra0, FUnused>;
-    using FTexture1 = std::conditional_t<(Layout.TextureCount >= 2), FExtra1, FUnused>;
+    using FMaskInput = std::conditional_t<Layout.Masked || !Programs.empty(), FMasks, FUnused>;
+    using FTextures = TSampledTextures<"ForwardExtra",Layout.TextureCount>;
     using FGeometry = typename TDraws::FParameters;
     using FLighting = typename TLights::FParameters;
     using FShadow = typename TSampling::FParameters;
@@ -272,8 +266,7 @@ struct TLightingShader
         MAHO_INCLUDE_SHADER_PARAMETERS(FMaps, Maps)
         MAHO_INCLUDE_SHADER_PARAMETERS(FChannelInput, Channels)
         MAHO_INCLUDE_SHADER_PARAMETERS(FMaskInput, Masks)
-        MAHO_INCLUDE_SHADER_PARAMETERS(FTexture0, Extra0)
-        MAHO_INCLUDE_SHADER_PARAMETERS(FTexture1, Extra1)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FTextures, Extras)
         MAHO_SHADER_VALUE(FShaderMatrix4, ViewProjection)
         MAHO_SHADER_VALUE(FShaderFloat4, EyeWidth)
         MAHO_SHADER_VALUE(FShaderFloat4, SunHeight)
@@ -299,7 +292,13 @@ struct TLightingShader
             const char* GI = TGI::Source();
             const char* Shadow = TSampling::Source();
             if (!Lights || !*Lights || !GI || !*GI || !Shadow || !*Shadow) return {};
-            static const auto Source = FragmentProgram(Lights, GI, Shadow, Programs,Layout);
+            // Forward keeps authored attributes in fragment registers.
+            // A profile can share the exact model table used by deferred.
+            constexpr auto Models = []() -> MaterialLighting::FModels {
+                if constexpr (requires { TSurfaces::Models; }) return TSurfaces::Models;
+                return {};
+            }();
+            static const auto Source = FragmentProgram(Lights, GI, Shadow, Programs, Layout, Models);
             return Source;
         }
     };
@@ -423,13 +422,12 @@ public:
         }
         else if (Board->Contains<FMaterialAtlas>()) return Context.RequestAbort();
         if constexpr (FShader::Layout.VertexChannels) P.Channels.ForwardChannels = Draws->Channels;
-        if constexpr (FShader::Layout.Masked) P.Masks.ForwardCutoffs = Draws->Cutoffs;
+        if constexpr (FShader::Layout.Masked || !FShader::Programs.empty()) P.Masks.ForwardCutoffs = Draws->Cutoffs;
         if constexpr (FShader::Layout.TextureCount)
         {
             const auto* Textures = Board->Find<FMaterialTextures>();
             if (!Textures || !Detail::ValidTextures(Context,*Textures,FShader::Layout)) return Context.RequestAbort();
-            P.Extra0.ForwardExtra0 = Textures->Images[0];
-            if constexpr (FShader::Layout.TextureCount == 2) P.Extra1.ForwardExtra1 = Textures->Images[1];
+            for (std::size_t I=0; I<FShader::Layout.TextureCount; ++I) P.Extras[I] = Textures->Images[I];
         }
         else if (Board->Contains<FMaterialTextures>()) return Context.RequestAbort();
         if constexpr (!std::same_as<FSampling, Shadow::FNoShadow>)

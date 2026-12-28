@@ -14,7 +14,8 @@ struct FVisibility
     FShaderFloat3 Camera{}; // relative to the scene origin
     float NearDistance = .1f; // distance represented by the first log2 bin
     // Emit exact per-material pixel ranges and resolve their compact list
-    // instead of the 8x8 active tiles. Useful for material-specific consumers.
+    // instead of the 8x8 active tiles. Multiple opaque programs always use
+    // these bins so each invocation executes exactly one surface program.
     bool bShadeBinning = false;
 };
 
@@ -32,14 +33,17 @@ struct FVisibilityOutput
     FRDGBufferHandle MaterialBins{}, TileBins{}, SoftwareDepth{}, RasterCommands{};
     // {SW dispatch xyz, HW count, HW gather dispatch xyz, SW count, HW draw windows...}
     FRDGBufferHandle ClusterArguments{};
-    // Optional 4-pass material bins. ShadeBins starts with 12 counters
+    // Optional compact material bins. ShadeBins starts with 12 counters
     // followed by one 8-word record per physical material row. ShadePixels
-    // holds the compact linear pixel addresses. ShadeArguments starts with
-    // the resolve draw and carries uint4 dispatch commands from word 5.
+    // holds the compact linear pixel addresses, grouped by surface program.
+    // ShadeArguments starts with ResolveProgramCount indexed point draws
+    // (five words each), then one uint4 dispatch per physical material slot.
+    // Each point index is a linear pixel address. Empty programs draw zero.
     // DispatchIndirect uses 64 lanes, flattened group = x + y * NumWorkGroups.x.
     // Check each lane against the row pixel count in ShadeBins[12+8*row].
     // The range begins at ShadeBins[14+8*row]. Rows can span multiple Y groups.
     FRDGBufferHandle ShadeBins{}, ShadePixels{}, ShadeArguments{};
     std::uint32_t ShadeCapacity = 0;
+    std::uint32_t ResolveProgramCount = 0;
 };
 } // namespace Maho::GPUDriven

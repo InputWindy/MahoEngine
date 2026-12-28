@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include <RenderScene/RenderSceneTypes.h>
+#include <RenderScene/RenderIntent.h>
 
 #include <type_traits>
 
@@ -15,3 +16,9 @@ using namespace Maho::Gameplay;
 static_assert(std::is_const_v<FRenderSceneSnapshot::element_type>);
 static_assert(std::is_const_v<decltype(FRenderScenePacket::Pages)::value_type::element_type>);
 static_assert(std::is_same_v<decltype((*FRenderSceneSnapshot{})[0]), const FRenderProxy&>);
+static_assert(std::is_trivially_copyable_v<FRenderIntent> && std::is_trivially_copyable_v<FRenderIntentOverrides>);
+static_assert(std::is_same_v<decltype(FRenderProxy::Intent), FRenderIntent>);
+static_assert(std::is_same_v<decltype(FMeshInstance::Intent), FRenderIntentOverrides>);
+static_assert(FRenderIntentOverrides{}.Resolve(FRenderIntent{}) == FRenderIntent{});
+static_assert(!FRenderIntent{0x40u}.IsValid() && !FRenderIntentOverrides{0x40u, 0}.IsValid());
+static_assert(!FRenderIntentOverrides{0, 1}.IsValid());

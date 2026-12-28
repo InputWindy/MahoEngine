@@ -90,7 +90,7 @@ public:
 
 	std::string_view GetCacheIdentity() const noexcept override
 	{
-		return "shaderc:" MAHO_SHADERC_BUILD_ID ":glsl/vulkan1.1/spv1.3/perf/v2";
+		return "shaderc:" MAHO_SHADERC_BUILD_ID ":glsl/vulkan1.1/spv1.3/perf/v3";
 	}
 
 	bool CompileGlslStageToSpirv(std::string_view Source, EShaderStageType Stage,

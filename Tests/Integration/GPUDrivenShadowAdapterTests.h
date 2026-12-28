@@ -7,8 +7,12 @@
 FMaterialSilhouettes TestSilhouettes()
 {
     FMaterialSilhouettes Table;
-    EXPECT(Table.Add({"offset.x = time == 1.0 ? -0.36 : 0.0;",
-        "if (time == 2.0) alpha = 0.0; if (time == 3.0) alpha = step(0.5,uv0.x);", .36f}) == 1);
+    EXPECT(Table.Add({
+        "if (time == 1.0) offset.x = GetValue(3).x * GetData(3).x * GetColor(4).a"
+        " * SampleLevel(2, GetUV(12), 0.0).a;",
+        "if (time == 2.0) alpha = 0.0;"
+        "if (time == 3.0) alpha = (1.0 - SampleLevel(2, GetUV(37), 0.0).a)"
+        " * GetColor(4).a * GetData(3).x * GetValue(3).y;", .36f}) == 1);
     EXPECT(Table.Add({{}, "if (time == 0.0) alpha = 0.0;", 0.f}) == 2);
     return Table;
 }
@@ -21,7 +25,7 @@ struct FSnapshotShadows final : IRenderFeature
         std::unique_ptr<Sh::IVirtualCasters> Virtual;
     };
 
-    std::array<FVersion, 8> Versions;
+    std::array<FVersion, 11> Versions;
     float MaterialTime = 0;
     FVersion* Active = nullptr;
     std::unique_ptr<VirtualShadow::ILiveShadowMap> Map;
@@ -92,12 +96,80 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
     auto& Renderer = Run.Assets.Renderer;
     auto& Device = Run.Assets.Device;
     FSnapshotShadows Source;
+    auto Scene = *Run.View.Scene;
+    // Sparse indices and non-normalized data exercise the full input paths.
+    // Only the WPO uses UV12. UV37 must be interpolated for per-pixel coverage.
+    const auto Count = static_cast<std::uint32_t>(Scene.Vertices.size());
+    std::vector<FShaderFloat2> UV12(Count, {.125f,.5f}), UV37;
+    for (const auto& V : Scene.Vertices) UV37.push_back({V.UV0[0], V.UV0[1]});
+    std::vector<FShaderFloat4> Colors(Count, {0,1,0,.5f}), Data(Count, {2,0,0,0});
+    const std::array Streams{FVertexChannel::UV(37, UV37), FVertexChannel::Data(3, Data),
+        FVertexChannel::UV(12, UV12), FVertexChannel::Color(4, Colors, EVertexChannelFormat::Float4)};
+    Scene.Channels = {};
+    EXPECT(Scene.Channels.Append(0, Count, Streams));
+    // Both rows instance the same source quad. Reverse their declaration
+    // order so the packed programmable prefix must move ahead of static
+    // geometry without changing which object, UVs or material each uses.
+    auto StaticQuad = std::ranges::find(Scene.Candidates, Distant, &FCandidate::VisibilityMask);
+    auto MovingQuad = std::ranges::find(Scene.Candidates, Leaf, &FCandidate::VisibilityMask);
+    EXPECT(StaticQuad != Scene.Candidates.end() && MovingQuad != Scene.Candidates.end());
+    StaticQuad->Draw.MaterialIndex = 1;
+    EXPECT(StaticQuad->Draw.VertexOffset == MovingQuad->Draw.VertexOffset && StaticQuad->Batch == MovingQuad->Batch);
+    if (StaticQuad > MovingQuad)
+    {
+        std::iter_swap(StaticQuad, MovingQuad);
+        std::swap(StaticQuad, MovingQuad);
+    }
     const auto BeforeBuild = Device.GetCounters();
+    {
+        // Keep one complete NanoMesh table while filtering its instances.
+        // Three indices per anchor distinguish the replacement from the
+        // source quad, including when only one instance remains selected.
+        FNanoMeshAsset Triangle;
+        Triangle.Positions = {{-.36f,-.4f,0},{.36f,-.4f,0},{.36f,.4f,0}};
+        Triangle.UV0 = {{0,.5f},{1,.5f},{1,.5f}};
+        Triangle.Indices = {0,1,2};
+        Triangle.Clusters.emplace_back().IndexCount = 3;
+        std::vector<FNanoSection> Bindings;
+        for (std::uint32_t I = 0; I < Scene.Candidates.size(); ++I) Bindings.push_back({I,&Triangle});
+        const auto Saved = StaticQuad->Intent;
+        StaticQuad->Intent.Set(Gameplay::ERenderParticipation::CastShadow, false);
+        std::string Error;
+        const auto CheckBindings = [&](std::uint32_t Mask, unsigned ExpectedCasters)
+        {
+            const auto Casters = CreateVirtualCasters(Device.ResourceAccess(), {Scene, Surfaces, Mask}, Error, Bindings);
+            EXPECT(Casters && Error.empty());
+            FRDGBuilder Draft(*Renderer.GetRDG());
+            VirtualShadow::FPageGeometry Pages{};
+            EXPECT(Casters->Import(Draft.View(), Pages));
+            EXPECT(Pages.ClusterCount == ExpectedCasters && Pages.IndexCount == 3u * ExpectedCasters);
+            EXPECT(Pages.Vertices.IsValid() == bool(ExpectedCasters));
+            Draft.Abort();
+        };
+        CheckBindings(Leaf | Glass | Distant, 1);
+        CheckBindings(Glass | Distant, 0);
+        CheckBindings(0, 0);
+        StaticQuad->Intent = Saved;
+        CheckBindings(Leaf | Glass | Distant, 2);
+        const auto SavedMask = StaticQuad->VisibilityMask;
+        StaticQuad->VisibilityMask = 0; // disjoint proxy and instance layers
+        CheckBindings(Leaf | Glass | Distant, 1);
+        StaticQuad->VisibilityMask = SavedMask;
+        // Filtering even the entire scene must not hide bad bindings.
+        const FShadowScene Empty{Scene, Surfaces, 0};
+        Bindings.push_back(Bindings.front());
+        EXPECT(!CreateVirtualCasters(Device.ResourceAccess(), Empty, Error, Bindings) && !Error.empty());
+        Bindings.back().Candidate = UINT32_MAX;
+        EXPECT(!CreateVirtualCasters(Device.ResourceAccess(), Empty, Error, Bindings) && !Error.empty());
+        Bindings.pop_back();
+        Bindings.front().Asset = nullptr;
+        EXPECT(!CreateVirtualCasters(Device.ResourceAccess(), Empty, Error, Bindings) && !Error.empty());
+    }
     const auto Build = [&](unsigned Index, const std::vector<FSurface>& Rows,
                            std::uint32_t Mask = Leaf | Glass | Distant)
     {
         auto& V = Source.Versions[Index];
-        const FShadowScene Input{*Run.View.Scene, Rows, Mask};
+        const FShadowScene Input{Scene, Rows, Mask};
         std::string Error;
         V.Cascaded = CreateCascadeCasters(Device.ResourceAccess(), Input, Error);
         if (!V.Cascaded) std::fprintf(stderr, "Snapshot CSM: %s\n", Error.c_str());
@@ -112,12 +184,58 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         auto Rows = Surfaces;
         Build(0, Rows);
         Rows[0].Program.Silhouette = TestSilhouettes().Programs.front();
+        Rows[0].Program.TextureCount = 3;
+        Rows[0].Samples.assign(3, Rows[0].Albedo);
+        Rows[0].Values.resize(4);
+        Rows[0].Values[3] = {-.36f,1,0,0};
         Rows[2].Program.Silhouette = TestSilhouettes().Programs.back();
         Rows[2].Blend = ESurfaceBlend::Masked;
-        Build(5, Rows, Leaf);
+        const auto Reject = [&](const auto& Invalid)
+        {
+            std::string Error;
+            const FShadowScene Input{Scene, Invalid, Leaf};
+            EXPECT(!CreateCascadeCasters(Device.ResourceAccess(), Input, Error) && !Error.empty());
+            EXPECT(!CreateVirtualCasters(Device.ResourceAccess(), Input, Error) && !Error.empty());
+        };
+        auto Invalid = Rows;
+        Invalid[0].Samples.pop_back();
+        Reject(Invalid);
+        Invalid = Rows;
+        Invalid[0].Samples[2].BindlessIndex = KInvalidBindlessIndex;
+        Reject(Invalid);
+        Invalid = Rows;
+        Invalid[0].Values[3][1] = std::numeric_limits<float>::infinity();
+        Reject(Invalid);
+        Invalid[0].Values.pop_back();
+        Reject(Invalid);
+        Build(5, Rows, Leaf | Distant);
         Build(7, Rows, Patch);
+        // Hide from both camera types, keep casting and disable only WPO.
+        // The distant instance keeps the same material and displacement.
+        using P = Gameplay::ERenderParticipation;
+        const auto Saved = MovingQuad->Intent;
+        MovingQuad->Intent.Set(P::MainView, false);
+        MovingQuad->Intent.Set(P::Capture, false);
+        MovingQuad->Intent.Set(P::ReceiveShadow, false);
+        MovingQuad->Intent.Set(P::VertexDisplacement, false);
+        StaticQuad->Draw.MaterialIndex = MovingQuad->Draw.MaterialIndex;
+        Build(8, Rows, Leaf | Distant);
+        StaticQuad->Draw.MaterialIndex = 1;
+        MovingQuad->Intent.Set(P::CastShadow, false);
+        Build(9, Rows, Leaf);
+        MovingQuad->Intent.Set(P::CastShadow, true);
+        // A disabled displacement-only program needs no auxiliary streams,
+        // registered sample slots, animated bounds or updates as time changes.
+        Rows[0].Program.Silhouette.Coverage.clear();
+        Rows[0].Samples.clear();
+        Rows[0].Values.clear();
+        Build(10, Rows, Leaf);
+        MovingQuad->Intent = Saved;
         Rows[2] = Surfaces[2];
         Rows[0].Program.Silhouette = {};
+        Rows[0].Program.TextureCount = 0;
+        Rows[0].Samples.clear();
+        Rows[0].Values.clear();
         Rows[0].UVScaleOffset = {1, 1, 0, 0};
         Build(1, Rows);
         // At U=1.125 clamp selects the last texel (hole), repeat would
@@ -128,11 +246,18 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         Rows[0].Color.W = .49f;
         Build(2, Rows);
         Rows[0].Program.Silhouette = TestSilhouettes().Programs.front();
+        Rows[0].Program.TextureCount = 3;
+        Rows[0].Samples.assign(3, Surfaces[0].Albedo);
+        Rows[0].Values.resize(4);
+        Rows[0].Values[3] = {-.36f,1,0,0};
         Rows[2].Program.Silhouette = TestSilhouettes().Programs.back();
         Rows[2].Blend = ESurfaceBlend::Masked;
         Build(6, Rows, Leaf);
         Rows[2] = Surfaces[2];
         Rows[0].Program.Silhouette = {};
+        Rows[0].Program.TextureCount = 0;
+        Rows[0].Samples.clear();
+        Rows[0].Values.clear();
         Rows[0].Color.W = Rows[0].AlphaCutoff;
         Build(3, Rows);
     }
@@ -176,6 +301,19 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         const auto* C = FCSMPolicy::Prepare(First.View(), Camera, *Source.Active->Cascaded, {Far});
         EXPECT(C && C->Matches(First.View(),1024) && !C->Matches(First.View(),128)
             && !C->Matches(Second.View(),1024));
+        Sh::FCascadeGeometry Cascades{};
+        VirtualShadow::FPageGeometry Pages{};
+        const auto& Mixed = Source.Versions[5];
+        const std::array<FShaderMatrix4,1> Projection{FVertexObjectData::Identity};
+        EXPECT(Mixed.Cascaded->Import(First.View(), Projection, 1024, Cascades));
+        EXPECT(Mixed.Virtual->Import(First.View(), Pages));
+        EXPECT(Cascades.ProgramVertexCount == 4 && Pages.ProgramVertexCount == 4 && Pages.VertexCount == 8);
+        EXPECT(First.View().GetBufferSize(Cascades.Vertices) == 8 * sizeof(Sh::FCascadeVertex));
+        const Sh::FSilhouetteLayout Fields(TestSilhouettes());
+        EXPECT(First.View().GetBufferSize(Cascades.ProgramInputs)
+            == 4 * (Fields.VertexWords() * 4 + Fields.MaterialWords()));
+        EXPECT(First.View().GetBufferSize(Pages.Materials)
+            == 4 * (Fields.VertexWords() * 4 + (Fields.MaterialWords() + 8) * 2));
     }
     const auto Submit = [&]
     {
@@ -267,6 +405,26 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
             EXPECT(Feedback.Published() == 4 && Feedback.Counts[2] == (Repeat ? 4u : 0u)
                 && Feedback.Counts[3] == (Repeat ? 0u : 4u));
         }
+    }
+    // Swap live packets without moving the camera. A hidden caster still
+    // masks the right half, and a disabled displacement never disables
+    // time-dependent coverage. No draws must clear previously cached depth.
+    struct FIntentStep { unsigned Version, Time, Hits; bool LeftLit, RightLit; };
+    for (const auto Step : std::array{
+        FIntentStep{5,1,0,false,true}, FIntentStep{8,1,0,true,false}, FIntentStep{8,1,4,true,false},
+        FIntentStep{8,2,0,true,true}, FIntentStep{8,1,0,true,false}, FIntentStep{9,1,0,true,true},
+        FIntentStep{9,1,4,true,true}, FIntentStep{10,1,0,true,false}, FIntentStep{10,2,4,true,false},
+        FIntentStep{5,1,0,false,true}})
+    {
+        Source.Active = &Source.Versions[Step.Version];
+        Source.MaterialTime = static_cast<float>(Step.Time);
+        const auto G = Submit();
+        EXPECT(Renderer.WaitForSubmissions() && Source.Map->Observe(G));
+        Pixels(G.Slot, Step.LeftLit, Step.RightLit);
+        FSnapshot Feedback;
+        EXPECT(Device.ReadbackBuffer(Probe.Readback, std::as_writable_bytes(std::span(&Feedback, 1))));
+        EXPECT(Feedback.Published() == 4 && Feedback.Counts[2] == Step.Hits && Feedback.Counts[3] == 4u - Step.Hits);
+        if (Step.Version == 9) EXPECT(Feedback.Counts[0] == 0);
     }
     // A small animated caster intersects exactly one of four requested
     // pages. Stopping time must let that page return to the cache too.

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <GPUDriven/View.h>
+#include <Material/VertexFactories/Usage.h>
 #include <MaterialResolveRenderFeature/MaterialResolveRenderFeature.h>
 
 #include <string>
@@ -20,11 +21,32 @@ vec3 rasterWorld(uint v, mat4 model, uint program) {
     return (model * vec4(VFQuantizedPosition(v), 1.0)).xyz;
 }
 )glsl";
-    return Table.Glsl() + R"glsl(
-uint rasterProgram(uint row) { return RasterData[Params.ProgramOffset + row]; }
+    FMaterialVertexUsage Usage;
+    Usage.Include(Table);
+    return Table.Glsl({},Usage.Glsl()) + VertexChannels::Position + R"glsl(
+uint rasterProgram(uint row) {
+    if ((row & 0x40000000u) != 0u) return 0u;
+    row &= 0x3fffffffu;
+    uint base = Params.ProgramOffset + row*(1u + MAHO_MATERIAL_TEXTURES + 4u*MAHO_MATERIAL_VALUES);
+    uint id = RasterData[base];
+    if (id==0u) return 0u;
+#if MAHO_MATERIAL_TEXTURES
+    for (uint i=0u; i<MAHO_MATERIAL_TEXTURES; ++i) mahoTexture[i] = RasterData[base+1u+i];
+#endif
+#if MAHO_MATERIAL_VALUES
+    for (uint i=0u; i<MAHO_MATERIAL_VALUES; ++i) {
+        uint o=base+1u+MAHO_MATERIAL_TEXTURES+4u*i;
+        mahoValue[i] = uintBitsToFloat(uvec4(RasterData[o],RasterData[o+1u],RasterData[o+2u],RasterData[o+3u]));
+    }
+#endif
+    return id;
+}
 vec3 rasterWorld(uint v, mat4 model, uint program) {
     vec3 world = (model * vec4(VFQuantizedPosition(v), 1.0)).xyz;
-    return program == 0u ? world : materialPosition(program, world, VFQuantizedUV(v), Params.MaterialTime);
+    if (program == 0u) return world;
+    vec2 uv=VFQuantizedUV(v);
+    mahoPositionInputs(v,uv);
+    return materialPosition(program, world, uv, Params.MaterialTime);
 }
 )glsl";
 }
@@ -90,11 +112,13 @@ struct FRoute
         MAHO_SHADER_VALUE(std::uint32_t, Capacity)
         MAHO_SHADER_VALUE(float, MaterialTime)
         MAHO_SHADER_VALUE(std::uint32_t, ProgramOffset)
+        MAHO_TEXTURE_READS(Displacement)
     MAHO_END_SHADER_PARAMETERS()
 
     // Jobs too large for the fixed-point window, near/far clipping or the
     // packed ID remain on the hardware rasterizer. Never truncate a job.
     using FSourceInputs = FMaterialSilhouettes;
+    static bool UsesBindless(const FSourceInputs& Table) noexcept { return Table.Inputs().Textures != 0; }
     static std::string BuildSource(const FSourceInputs& Table)
     {
         return std::string(R"glsl(#version 460
@@ -211,8 +235,10 @@ struct FHardware
         MAHO_RENDER_TARGET_BINDING_SLOTS()
         MAHO_SHADER_VALUE(float, MaterialTime)
         MAHO_SHADER_VALUE(std::uint32_t, ProgramOffset)
+        MAHO_TEXTURE_READS(Displacement)
     MAHO_END_SHADER_PARAMETERS()
     using FSourceInputs = FMaterialSilhouettes;
+    static bool UsesBindless(const FSourceInputs& Table) noexcept { return Table.Inputs().Textures != 0; }
     static std::string BuildVertex(const FSourceInputs& Table)
     {
         return std::string(R"glsl(#version 460
@@ -277,8 +303,10 @@ struct FSoftware
         MAHO_INDIRECT_BUFFER(Arguments)
         MAHO_SHADER_VALUE(float, MaterialTime)
         MAHO_SHADER_VALUE(std::uint32_t, ProgramOffset)
+        MAHO_TEXTURE_READS(Displacement)
     MAHO_END_SHADER_PARAMETERS()
     using FSourceInputs = FMaterialSilhouettes;
+    static bool UsesBindless(const FSourceInputs& Table) noexcept { return Table.Inputs().Textures != 0; }
     static std::string BuildSource(const FSourceInputs& Table)
     {
         return std::string(R"glsl(#version 460
@@ -401,7 +429,7 @@ void main() {
         uint id = texelFetch(Identifiers, p, 0).x;
         if (id != 0u) {
             uint i = id - 1u;
-            uint row = VisibleRows[i*4u+3u];
+            uint row = VisibleRows[i*4u+3u] & 0x3fffffffu;
             uint first = VisibleRows[i*4u] * 36u + 12u;
             vec3 pos = uintBitsToFloat(uvec3(Objects[first], Objects[first+1u], Objects[first+2u]));
             float d = length(pos - Params.CameraNear.xyz);

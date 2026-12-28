@@ -3,6 +3,7 @@
 
 #include <Math/SpaceTraits.h>
 #include <RenderScene/MeshMaterials.h>
+#include <RenderScene/RenderIntent.h>
 
 #include <cmath>
 #include <cstdint>
@@ -32,10 +33,12 @@ struct FMeshInstance
 {
     FTransform3D LocalTransform{};
     FMeshMaterialOverrides OverrideMaterials{};
+    FRenderIntentOverrides Intent{};
+    std::uint32_t VisibilityMask = ~0u; // Intersect with the proxy layers.
 
     [[nodiscard]] bool IsValid() const noexcept
     {
-        return LocalTransform.Position.IsFinite() && LocalTransform.Scale.IsFinite()
+        return Intent.IsValid() && LocalTransform.Position.IsFinite() && LocalTransform.Scale.IsFinite()
             && LocalTransform.Rotation.IsFinite()
             && std::abs(LocalTransform.Rotation.LengthSq() - 1.0f) <= 0.001f;
     }

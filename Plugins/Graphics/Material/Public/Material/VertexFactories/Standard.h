@@ -79,7 +79,7 @@ consteval bool ValidInputs()
 // Depth variants only publish the position and, for cutouts, UV0.
 inline constexpr std::string_view Depth = R"glsl(
 FVertexFactoryOutput VFDepthOutput(vec3 p, vec2 uv) {
-    return FVertexFactoryOutput(p, p, vec3(0), vec4(0), uv, vec2(0), vec4(1), 0u);
+    return FVertexFactoryOutput(p, p, vec3(0), vec4(0), uv, 0u);
 }
 )glsl";
 
@@ -92,8 +92,6 @@ struct FVertexFactoryOutput {
     vec3 WorldNormal;
     vec4 WorldTangent;
     vec2 UV0;
-    vec2 UV1;
-    vec4 Color;
     uint MaterialIndex;
 };
 FVertexFactoryOutput VFTransformVertex(vec3 position, vec3 previousPosition,
@@ -106,7 +104,7 @@ FVertexFactoryOutput VFTransformVertex(vec3 position, vec3 previousPosition,
     t = normalize(t - n * dot(t,n));
     return FVertexFactoryOutput((world * vec4(position,1.0)).xyz,
         (previousWorld * vec4(previousPosition,1.0)).xyz, n, vec4(t, tangent.w * orientation),
-        uv, vec2(0.0), vec4(1.0), materialIndex);
+        uv, materialIndex);
 }
 )glsl";
 

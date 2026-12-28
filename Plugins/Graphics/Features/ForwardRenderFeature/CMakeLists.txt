@@ -6,7 +6,8 @@ maho_configure_target(MahoForwardRenderFeature)
 set_target_properties(MahoForwardRenderFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(MahoForwardRenderFeature PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Public")
 # Link the chosen shadow bindings/producer separately. No dependency on deferred rendering.
-target_link_libraries(MahoForwardRenderFeature PUBLIC Maho::RenderFramework Maho::ShadowRenderFeature Maho::Material)
+target_link_libraries(MahoForwardRenderFeature PUBLIC Maho::RenderFramework Maho::ShadowRenderFeature
+    Maho::Material Maho::RenderProxyTypes)
 
 # Optional adapter. Projects that do not build a pyramid need no HZB headers,
 # shaders, libraries or dispatch requirements in the forward renderer.

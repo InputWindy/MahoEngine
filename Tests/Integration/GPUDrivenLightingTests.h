@@ -16,13 +16,23 @@ struct FLightingProbe final : IRenderFeature
     std::int32_t GetOrder() const noexcept override { return 602; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
-        // Fine blocker, coarse blocker, unused page, clear sky. The fine
+        // Fine blocker, coarse blocker, slotted blocker, clear sky. The fine
         // blocker and sky are deliberately not physical neighbours in X.
-        std::vector<std::uint32_t> Depth(256*256);
+        std::vector<float> Depth(256*512);
         for (unsigned Y=0; Y<128; ++Y)
         {
-            std::fill_n(Depth.data()+Y*256,128,0x3f400000u);     // 0.75
-            std::fill_n(Depth.data()+Y*256+128,128,0x3ec00000u); // 0.375
+            std::fill_n(Depth.data()+Y*256,128,.75f);
+            std::fill_n(Depth.data()+Y*256+128,128,.375f);
+            // Second row, left: the same lower layer with an eight-texel slit.
+            std::fill_n(Depth.data()+(Y+128)*256+8,120,.375f);
+            // Two continuous tilted planes, each spanning a pair of pages.
+            // Upload the float bit patterns directly to the R32_UInt pool.
+            for (unsigned X=0; X<256; ++X)
+            {
+                const float Offset=(float(X)+.5f-128)/512;
+                Depth[(Y+256)*256+X]=.5f+Offset;
+                Depth[(Y+384)*256+X]=.5f-Offset;
+            }
         }
         std::array<float,16*16> Atlas{};
         // Top left is blocked, top right lit, bottom left straddles a
@@ -31,7 +41,7 @@ struct FLightingProbe final : IRenderFeature
         for (unsigned X=0; X<16; ++X)
             Atlas[Y*16+X]=(Y<8 ? X>=8 : X>=4 && X<8) ? .75f : .25f;
         Cascade.Desc={16,16,1,ERHIFormat::R32_SFloat,ERHITextureUsage::TransferDst|ERHITextureUsage::Sampled,"Test.Cascade"};
-        Pool.Desc = {256,256,1,ERHIFormat::R32_UInt, ERHITextureUsage::TransferDst | ERHITextureUsage::Sampled, "Test.PhysicalShadow"};
+        Pool.Desc = {256,512,1,ERHIFormat::R32_UInt, ERHITextureUsage::TransferDst | ERHITextureUsage::Sampled, "Test.PhysicalShadow"};
         try
         {
             Readback = Ctx.RHI->CreateBuffer(Desc);
@@ -152,8 +162,24 @@ void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& P
         if (Rays && Angle==10 && Gap==1.5f) EXPECT(DarkSide>.5f && LitSide>.5f);
         return DarkSide+LitSide;
     };
+    const auto EdgePixels=[&]
+    {
+        std::array<std::byte,Rows*20> Values{};
+        unsigned I=0;
+        for (unsigned Y=Side/2-Rows/2; Y<Side/2+Rows/2; ++Y)
+        for (unsigned X=Edge-10; X<Edge+10; ++X)
+            Values[I++]=Run.Pixels[(Y*Side+X)*4+1];
+        return Values;
+    };
     EXPECT(Transition(1.5f,10,0)==0);
-    EXPECT(Transition(1.5f,0,16)==0);
+    const auto Hard=EdgePixels();
+    // The sampler must accept both ends of the subpixel interval. Neither
+    // zero source angle nor zero ray count may move the hard shadow.
+    Shadow.JitterPixels={-.5f,.5f};
+    EXPECT(Transition(1.5f,10,0)==0 && EdgePixels()==Hard);
+    Shadow.JitterPixels={.5f,-.5f};
+    EXPECT(Transition(1.5f,0,16)==0 && EdgePixels()==Hard);
+    Shadow.JitterPixels={};
     // For a disk source the integral of fractional coverage is roughly
     // 4/(3*pi) times the penumbra radius in pixels, here 1.19 and 3.56.
     const float Contact=Transition(.03125f,10,16);
@@ -166,6 +192,25 @@ void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& P
     EXPECT(Far>2.f && Far<5.f && Far>Close*1.7f);
     EXPECT(Narrow>.45f && std::abs(Narrow-Close)<.7f);
 
+    // The receiver, projection and pages remain fixed. Only the supplied
+    // sample changes. Restoring it on a later graph must restore the image.
+    constexpr FShaderFloat2 JitterA{-.25f,1.f/6.f}, JitterB{.25f,-7.f/18.f};
+    Shadow.JitterPixels=JitterA;
+    const float FirstWidth=Transition(1.5f,10,4);
+    const auto FirstEdge=EdgePixels();
+    Shadow.JitterPixels=JitterB;
+    const float SecondWidth=Transition(1.5f,10,4);
+    const auto SecondEdge=EdgePixels();
+    unsigned Changed=0;
+    for (std::size_t I=0; I<FirstEdge.size(); ++I)
+        if (FirstEdge[I]!=SecondEdge[I]) ++Changed;
+    std::printf("GPUDriven SMRT temporal changed=%u fractional px=%.3f/%.3f\n",Changed,FirstWidth,SecondWidth);
+    EXPECT(Changed>0 && FirstWidth>2.f && FirstWidth<5.f && SecondWidth>2.f && SecondWidth<5.f);
+    Shadow.JitterPixels=JitterA;
+    Transition(1.5f,10,4);
+    EXPECT(EdgePixels()==FirstEdge);
+    Shadow.JitterPixels={};
+
     // Remove only the blocked fine pages. Rays traverse two clipmaps and
     // must test the same physical plane with a different UV and reverse Z.
     for (unsigned Y=62; Y<66; ++Y)
@@ -173,6 +218,88 @@ void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& P
     EXPECT(Transition(1.5f,10,0)==0);
     const float Mixed=Transition(1.5f,10,16);
     EXPECT(std::abs(Mixed-Far)<.75f);
+
+    // Reverse-Z max of a continuous lower blocker 0.25 m above the receiver
+    // and a second layer 1.75 m above it covering the left half. The lower
+    // blocker disappears from the depth map under the upper layer but must
+    // still prevent light escaping along the internal depth step.
+    P[0].WorldToShadowUv[10]=P[0].ShadowViewToClip[10]=.25f;
+    P[0].WorldToShadowUv[14]=.1875f; // receiver = .3125, blockers = .375 and .75
+    std::ranges::fill(Table,0u);
+    const auto Layered=[&](unsigned RightPage,unsigned Taps)
+    {
+        for (unsigned Y=62; Y<66; ++Y)
+        for (unsigned X=62; X<66; ++X)
+            Table[Y*128+X]=X<64 ? Valid : RightPage;
+        Shadow.Filter.Rays=Taps;
+        Shadow.Filter.Steps=Taps;
+        Shadow.Filter.SourceAngle=10;
+        Measure();
+        unsigned Bright=0,ThroughSlit=0,AtSlit=0;
+        for (unsigned Y=Side/2-Rows/2; Y<Side/2+Rows/2; ++Y)
+        for (unsigned X=Edge-8; X<Edge+8; ++X)
+        {
+            const unsigned Index=(Y*Side+X)*4+1;
+            const int Full=std::to_integer<int>(Unshadowed[Index]);
+            const int Value=std::to_integer<int>(Run.Pixels[Index]);
+            EXPECT(Full>10 && Value<=Full);
+            if (Value) ++Bright;
+            if (X==Edge-1 && Value>0 && Value<Full) ++ThroughSlit;
+            if (X==Edge && Value>0) ++AtSlit;
+            if (!RightPage && X>=Edge) EXPECT(Value==Full);
+        }
+        std::printf("GPUDriven SMRT step rays=%u page=%u bright=%u through_slit=%u at_slit=%u\n",
+                    Taps,RightPage,Bright,ThroughSlit,AtSlit);
+        if (RightPage==(Valid|1u)) EXPECT(Bright==0);
+        if (RightPage==(Valid|1024u)) EXPECT(ThroughSlit>0 && AtSlit>0);
+    };
+    for (unsigned Taps : {4u,16u})
+    {
+        Layered(Valid|1u,Taps);
+        // One screen pixel of empty depth between layers. Even the adjacent
+        // pixel with a blocked centre must see part of the disk through it.
+        Layered(Valid|1024u,Taps);
+    }
+    Layered(0u,4u); // missing page and no coarser mapping
+    Shadow.JitterPixels=JitterB;
+    Layered(Valid|1u,4u);
+    Layered(Valid|1024u,4u);
+    Layered(0u,4u);
+
+    // Cross the edge of the high half-plane with the edge of a finite
+    // lower one. Far samples see real sky, but the lower layer spans the
+    // entire projected sun at its own height (1.4 px). Cutting a one-pixel
+    // slit between the layers must reopen the penumbra at the same pixels.
+    const auto Crossed = [&](unsigned Lower)
+    {
+        for (unsigned Y=62; Y<66; ++Y)
+        for (unsigned X=62; X<66; ++X)
+            Table[Y*128+X]=X<64 ? Valid : Y<64 ? Lower : (Valid|1025u);
+        Shadow.Filter.Rays=16;
+        Shadow.Filter.Steps=16;
+        Shadow.Filter.RayNear=2.5f;
+        float LightFraction=0;
+        unsigned Samples=0;
+        for (const auto Jitter : {FShaderFloat2{}, JitterA, JitterB})
+        {
+            Shadow.JitterPixels=Jitter;
+            Measure();
+            for (unsigned Y=Side/2-8; Y<Side/2-3; ++Y)
+            for (unsigned X=Edge-3; X<Edge; ++X)
+            {
+                const unsigned Index=(Y*Side+X)*4+1;
+                const int Full=std::to_integer<int>(Unshadowed[Index]);
+                const int Value=std::to_integer<int>(Run.Pixels[Index]);
+                EXPECT(Full>10 && Value<=Full);
+                LightFraction+=float(Value)/float(Full);
+                ++Samples;
+            }
+        }
+        return LightFraction/float(Samples);
+    };
+    const float Overlap=Crossed(Valid|1u), Opening=Crossed(Valid|1024u);
+    std::printf("GPUDriven SMRT crossed leak=%.4f opening=%.4f\n",Overlap,Opening);
+    EXPECT(Overlap<.025f && Opening>.15f);
     Run.ShadowInput.Prebuilt=nullptr;
 
     // A different receiver requesting L0 can put a valid page into L1
@@ -223,6 +350,81 @@ void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& P
     }
     Run.ShadowInput.Prebuilt=nullptr;
     Light.Camera=SavedCamera;
+}
+
+// Rotate the orthographic shadow basis around Y. The receiver stays at
+// world Z=.5, so in light space its depth slope is sin(theta)/cos(theta).
+// Every sampled texel belongs to this plane, even across the U page seam.
+void CheckSunReceiverSlope(FRun& Run, const FLightingImage& Pool, const auto& Measure)
+{
+    constexpr unsigned Edge=Side/2+12;
+    constexpr float Center=2.f*Edge/Side-1.f, Width=64.f, Texel=Width/16384;
+    const auto SavedSun=Run.View.Sun;
+    FShadowProjection P{};
+    P.Meta={0,0,16384,2};
+    P.LightParams={Center,0,.5f,Width/4};
+    std::vector<std::uint32_t> Table(VirtualShadow::TableStride);
+    FVirtualShadows Shadow{{&P,1},Table,{},Pool,1,Width/4};
+    auto& Filter=Shadow.Filter;
+    Filter.DepthBias=0;
+    Filter.Rays=16;
+    Filter.Steps=2;
+    Filter.RayNear=1;
+    Filter.RayLengthScale=0;
+    for (float Slope : {1.5f,-1.5f,6.f,-6.f,0.f})
+    {
+        const float C=1.f/std::sqrt(1+Slope*Slope), S=Slope*C;
+        Run.View.Sun={S,0,C,1};
+        Run.ShadowInput.Prebuilt=nullptr;
+        Measure();
+        const auto Lit=Run.Pixels;
+        // Both cones remain wholly above the physical plane. Use long
+        // steps to expose false intersections when sampling off-centre.
+        Filter.SourceAngle=std::abs(Slope)<2 ? 40.f : 12.f;
+        Filter.SlopeClamp=std::abs(Slope)<2 ? 2.f : 8.f;
+        // Depth is independent of V. Both virtual page rows use the same
+        // physical ramp, increasing or decreasing with the sign of Slope.
+        // The flat case uses the same constant .75 tile on both sides.
+        // Its long depth range maps an eight-texel gap to four float ULPs.
+        const bool Flat=Slope==0;
+        const unsigned Row=Slope>0 ? 2u : 3u;
+        for (unsigned Y : {63u,64u})
+        for (unsigned X : {63u,64u})
+            Table[Y*128+X]=0xc8000000u | (Flat ? 0u : (Row<<10u) | (X-63u));
+        // One texel of the ramp changes reverse depth by +/- 1/512.
+        const float ZScale=Flat ? 1.f/131072 : 1.f/(512*Texel*std::abs(Slope));
+        auto& M=P.WorldToShadowUv;
+        M[0]=C/Width; M[8]=-S/Width; M[5]=1/Width;
+        M[2]=S*ZScale; M[10]=C*ZScale;
+        M[12]=.5f-Center*M[0]-.5f*M[8];
+        M[13]=.5f;
+        M[15]=1;
+        auto& V=P.ShadowViewToClip;
+        V[0]=V[5]=2/Width;
+        V[10]=-ZScale;
+        V[14]=.5f;
+        V[15]=1;
+        Run.ShadowInput.Prebuilt=&Shadow;
+        // Shift the same plane towards the light. A bias that compensates
+        // the slope twice will erase the two-texel contact occluder.
+        for (float Gap : {0.f,Flat ? 8*Texel : 2*Texel,12*Texel})
+        {
+            M[14]=(Flat ? .75f : .5f)-Center*M[2]-.5f*M[10]-Gap*ZScale;
+            Measure();
+            unsigned Errors=0;
+            for (unsigned Y=Side/2-6; Y<Side/2+6; ++Y)
+            for (unsigned X=Edge-8; X<Edge+8; ++X)
+            {
+                const unsigned Index=(Y*Side+X)*4+1;
+                EXPECT(Lit[Index]!=std::byte{});
+                if (Run.Pixels[Index]!=(Gap>0 ? std::byte{} : Lit[Index])) ++Errors;
+            }
+            std::printf("GPUDriven SMRT slope=%.1f gap=%.6f errors=%u/192\n",Slope,Gap,Errors);
+            EXPECT(Errors==0);
+        }
+    }
+    Run.ShadowInput.Prebuilt=nullptr;
+    Run.View.Sun=SavedSun;
 }
 
 // Check the actual graph buffer size and isolate the sampling and reuse
@@ -632,6 +834,22 @@ void CheckLighting(FRun& Run)
     // Only the sampling-only backend receives a request, with no live map.
     Run.ShadowInput.Mode = FTestShadowInput::EMode::PrebuiltOnly;
     EXPECT(Measure()==0);
+    const auto CheckReceive = [&]
+    {
+        const auto Saved=Run.View.Scene;
+        auto Changed=std::make_shared<FScene>(*Saved);
+        for (auto& C : Changed->Candidates)
+            if (C.VisibilityMask==Static) C.Intent.Set(ERenderParticipation::ReceiveShadow,false);
+        Run.View.Scene=Changed;
+        EXPECT(Measure()==Sun);
+        FVisibility Pulled{};
+        Run.View.Visibility=&Pulled;
+        EXPECT(Measure()==Sun);
+        Run.View.Scene=Saved;
+        EXPECT(Measure()==0);
+        Run.View.Visibility=nullptr;
+    };
+    CheckReceive();
     std::ranges::fill(Table,0u);
     EXPECT(Measure()==Sun);
     std::ranges::fill(Table,0xc8000000u);
@@ -655,6 +873,7 @@ void CheckLighting(FRun& Run)
     RejectLighting();
     Csm.WorldToClip=Matrices;
     EXPECT(Measure()==0);
+    CheckReceive();
     Csm.Strength=.5f;
     EXPECT(std::abs(2*Measure()-Sun)<=2);
     Csm.Strength=1;
@@ -673,8 +892,20 @@ void CheckLighting(FRun& Run)
     Run.ShadowInput.Cascades=nullptr;
     Light.bRequireShadows=false;
     CheckSunPenumbra(Run,Light,Probe.Pool,Measure);
+    CheckSunReceiverSlope(Run,Probe.Pool,Measure);
     Run.ShadowInput.Prebuilt=&Shadow;
     Light.bRequireShadows=true;
+    Shadow.Filter.Rays=4;
+    for (const auto Bad : {FShaderFloat2{-.5001f,0}, FShaderFloat2{0,.5001f},
+                           FShaderFloat2{std::numeric_limits<float>::quiet_NaN(),0},
+                           FShaderFloat2{0,std::numeric_limits<float>::infinity()}})
+    {
+        Shadow.JitterPixels=Bad;
+        RejectLighting();
+    }
+    Shadow.JitterPixels={};
+    EXPECT(Measure()==0);
+    Shadow.Filter={};
     Shadow.Filter.SourceAngle=std::numeric_limits<float>::quiet_NaN();
     RejectLighting();
     Shadow.Filter.SourceAngle=-.5f;

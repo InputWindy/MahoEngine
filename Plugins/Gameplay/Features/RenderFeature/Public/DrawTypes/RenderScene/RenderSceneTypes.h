@@ -2,6 +2,7 @@
 #pragma once
 
 #include <RenderScene/RenderProxyTypes.h>
+#include <RenderScene/RenderIntent.h>
 
 #include <cstddef>
 #include <memory>
@@ -39,6 +40,7 @@ struct FRenderProxy
     std::int32_t SortingLayer = 0;
     std::int32_t OrderInLayer = 0;
     std::uint32_t VisibilityMask = ~0u;
+    FRenderIntent Intent{};
     FRenderProxyPayload Payload{};
 
     [[nodiscard]] FRenderProxyKey Key() const noexcept

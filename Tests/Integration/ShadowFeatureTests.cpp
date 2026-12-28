@@ -64,12 +64,12 @@ static_assert(FSingle::Requirements.MinTextureDimension2D == 64);
 static_assert(Shadow::TCSMTraits<2, 512>::Requirements.MinTextureDimension2D == 1024);
 static_assert(std::is_same_v<Shadow::TShadowRequests<Shadow::FPrebuiltCSMTraits>::FRequest, Shadow::FCascades>);
 static_assert(FTraits::Requirements.MinPushConstantBytes == 8);
-static_assert(Shadow::FCascadeDepthPasses::SilhouettePushBytes == 32);
+static_assert(Shadow::FCascadeDepthPasses::SilhouettePushBytes == 36);
 
 FMaterialSilhouettes TestPrograms()
 {
     FMaterialSilhouettes Programs;
-    REQUIRE(Programs.Add({"offset.x = time;", {}, 1.f}) == 1u);
+    REQUIRE(Programs.Add({"offset.x = time * GetUV(65534).x * GetValue(2).x + (GetUV(0).x - uv0.x);", {}, 1.f}) == 1u);
     return Programs;
 }
 
@@ -79,12 +79,25 @@ void CheckShadowRequirements(const FRenderer& Renderer)
     REQUIRE(CheckRenderRequirements(FTraits::Requirements, Caps));
     const FShadowPipeline::TProducer<FTraits> Animated{TestPrograms()};
     const auto Dynamic = Animated.GetRequirements();
-    REQUIRE(Dynamic.MinPushConstantBytes == 32);
-    Caps.Raw.MaxPushConstantBytes = 31;
+    REQUIRE(Dynamic.MinPushConstantBytes == 36);
+    Caps.Raw.MaxPushConstantBytes = 35;
     REQUIRE(!CheckRenderRequirements(Dynamic, Caps));
     REQUIRE(CheckRenderRequirements(FTraits::Requirements, Caps));
-    Caps.Raw.MaxPushConstantBytes = 32;
+    Caps.Raw.MaxPushConstantBytes = 36;
     REQUIRE(CheckRenderRequirements(Dynamic, Caps));
+    FMaterialSilhouettes Indexed;
+    REQUIRE(Indexed.Add({"offset.x=GetData(3).x*GetUV(37).x;",
+        "alpha*=SampleLevel(2,GetUV(37),0.0).a*GetColor(4).x*GetValue(1).x;", 1.f}) == 1);
+    const Shadow::FSilhouetteLayout Columns(Indexed);
+    REQUIRE(Columns.VertexWords() == 10 && Columns.MaterialWords() == 11);
+    const auto Pixel = Columns.Usage.Channels(FMaterialVertexUsage::EStage::Coverage);
+    REQUIRE(Pixel.Data.empty() && Pixel.UVs.size() == 1);
+    REQUIRE(Columns.Fits(3, 2, 52) && !Columns.Fits(3, 2, 51));
+    REQUIRE(!Columns.Fits(UINT32_MAX, UINT32_MAX, UINT64_MAX));
+    const FShadowPipeline::TProducer<FTraits> Sampled{Indexed};
+    const auto Required = Sampled.GetRequirements();
+    REQUIRE(Required.Bindless && Required.MinBindlessTextures && Required.MinStorageBufferRange);
+    REQUIRE(!CheckRenderRequirements(Required, Caps));
     Caps.Raw.MaxTextureDimension2D = 511;
     REQUIRE(!CheckRenderRequirements(FTraits::Requirements, Caps));
     REQUIRE(CheckRenderRequirements(FSingle::Requirements, Caps));
@@ -113,6 +126,8 @@ struct FCase
     std::uint32_t Program = 0;
     float MaterialTime = 0;
     const FMaterialSilhouettes* Programs = nullptr;
+    bool Extended = false;
+    std::uint32_t InputRow = 0;
 
     bool IsGrid() const { return Source == ESource::Grouped || Source == ESource::Interleaved || Source == ESource::Distinct; }
 };
@@ -192,7 +207,7 @@ public:
         auto Caps = *Ctx.Caps;
         auto Limited = Ctx;
         Limited.Caps = &Caps;
-        Caps.Raw.MaxPushConstantBytes = 31;
+        Caps.Raw.MaxPushConstantBytes = 35;
         std::string Error;
         Shadow::FCascadeDepthPasses Passes;
         REQUIRE(!Passes.Initialize(Limited, Error, TestPrograms()) && !Error.empty());
@@ -298,8 +313,21 @@ public:
                 P.Draws[0] = {0, 24};
                 P.Draws[1] = {24, Test.BadRange ? 27u : 24u, Alpha, .5f, Test.Opacity};
                 P.Draws[1].Program = Test.Program;
+                P.Draws[1].InputRow = Test.InputRow;
                 SetGeometry(Mesh, P.Draws);
                 P.Geometry.Silhouettes = Test.Programs;
+                if (Test.Extended)
+                {
+                    // A sparse vertex field plus a three-value row. No
+                    // bindless support is enabled on this test profile.
+                    constexpr auto N = Mesh.Vertices.size();
+                    std::array<float, 2*N + 3*4> Inputs{};
+                    for (std::size_t I=0; I<N; ++I) Inputs[2*I] = .5f;
+                    Inputs[2*N + 2*4] = 2.f;
+                    P.Geometry.ProgramInputs = Buffer(Inputs, ERHIBufferUsage::Storage, "ShadowTest.Inputs");
+                    P.Geometry.ProgramVertexCount = static_cast<std::uint32_t>(N);
+                    REQUIRE(P.Geometry.ProgramInputs.IsValid());
+                }
             }
             REQUIRE(P.Geometry.Vertices.IsValid() && P.Geometry.Indices.IsValid());
             P.Request.Geometry = &P.Geometry;
@@ -743,6 +771,14 @@ class FShadowFeatureTests final : public FEngineBase
             Case.Program = 2;
             REQUIRE(!Render());
             Case.Program = 1;
+            if (Shift)
+            {
+                REQUIRE(!Render()); // missing channel storage
+                Case.Extended = true;
+                Case.InputRow = UINT32_MAX;
+                REQUIRE(!Render()); // never wrap a column offset
+                Case.InputRow = 0;
+            }
             for (const float Time : {0.f, 1.f, 0.f})
             {
                 Case.MaterialTime = Time;

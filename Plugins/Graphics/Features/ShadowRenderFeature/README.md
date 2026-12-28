@@ -67,9 +67,9 @@ auto Virtual = GD::CreateVirtualCasters(Device.ResourceAccess(), Source, Error);
 if (!Virtual) return false;
 ```
 
-- 级联适配器 [CreateCascadeCasters](../GeometryRenderFeature/Public/GPUDriven/CascadeCasters.h) 链接 `Maho::GPUDrivenCascadeCasters`。它使用普通顶点和索引缓冲，无需开启 Bindless、多绘制间接、GPU Driven 主绘制或任何虚拟页功能。虚拟页适配器 [CreateVirtualCasters](../GeometryRenderFeature/Public/GPUDriven/ShadowCasters.h) 链接 `Maho::GPUDrivenShadowCasters`。只创建管线选用的投影包。只用现成图集或独立的几何提供方时，可省略整个场景转换。
+- 级联适配器 [CreateCascadeCasters](../GeometryRenderFeature/Public/GPUDriven/CascadeCasters.h) 链接 `Maho::GPUDrivenCascadeCasters`。它使用普通顶点和索引缓冲，无需开启多绘制间接、GPU Driven 主绘制或任何虚拟页功能。仅轮廓程序的显式纹理采样需要 Bindless。虚拟页适配器 [CreateVirtualCasters](../GeometryRenderFeature/Public/GPUDriven/ShadowCasters.h) 链接 `Maho::GPUDrivenShadowCasters`。只创建管线选用的投影包。只用现成图集或独立的几何提供方时，可省略整个场景转换。
 - [FShadowScene](../GeometryRenderFeature/Public/GPUDriven/ShadowScene.h) 借用构建结果和材质行，只在创建投影包时读取。`Surfaces` 的材质标识须与场景行表逐行相同。`ShadowMask` 选择能投影的层，独立于相机可见层。实例和材质覆盖沿用场景解析结果。地形通过 `FShadowHeights` 提供匹配版本的高度图第零级红通道，按行连续存储，带整张图集实际宽高。缺失、重复或范围错误均拒绝，不能从 GPU 临时读回。骨骼采用当前帧骨矩阵，样条使用当前曲线与滚转。刚体和样条使用与主绘制相同的位置量化域。
-- 两条路径均跳过半透明。遮罩使用半精度 UV、`UVScaleOffset`、基色 alpha、颜色透明度与裁剪阈值。未绑定贴图且未配置覆盖率程序时，按颜色透明度判定整段去留。有贴图时，CSM 用 `LinearClamp`。要匹配其边界，VSM 注册同一贴图时显式传 `ERHISamplerType::LinearClamp`，由注册者保证槽对应的采样器和图像正确。CSM 不要求注册槽。
+- 两条路径均跳过半透明。遮罩使用半精度 UV、`UVScaleOffset`、基色 alpha、颜色透明度与裁剪阈值。未绑定贴图且未配置覆盖率程序时，按颜色透明度判定整段去留。有贴图时，CSM 用 `LinearClamp`。要匹配其边界，VSM 注册同一贴图时显式传 `ERHISamplerType::LinearClamp`，由注册者保证槽对应的采样器和图像正确。CSM 的基础遮罩不要求注册槽。
 - 资产、姿态、蒙版内容、可投影集合、变换或相对原点变化时重建受影响的包。适配器按实例展开并保留全部投影层级，两种布局各自占用设备内存。只移动相机或光线时复用几何。应由管线持有 `Scene` 及所选投影包，替换后旧包保活到最后一张使用它的图退休。首次导入通过 RDG 复制到设备本地，声明、准入或录制失败后可以重试。
 
 ### 与主绘制共享材质轮廓
@@ -88,11 +88,15 @@ auto PageMap = Maho::VirtualShadow::CreateLive(Context, PageConfig, Error);
 if (!PageMap) return false;
 ```
 
-挂载时编译，动态绘制使用从 1 开始的程序编号，0 保留原有静态行为。两种适配器用相同的材质顺序生成投影包。带程序的几何要求表内容及顺序与对应生产者一致，误配时中止声明。空表跳过动态程序的编译。静态 CSM 最少需要 8 字节推送常量，启用动态轮廓的实例需要 32 字节。项目独立使用 CSM 时可直接传入程序表，无需 Material 服务。
+挂载时编译，动态绘制使用从 1 开始的程序编号，0 保留原有静态行为。两种适配器用相同的材质顺序生成投影包。带程序的几何要求表内容及顺序与对应生产者一致，误配时中止声明。空表跳过动态程序的编译。静态 CSM 最少需要 8 字节推送常量，启用动态轮廓的实例需要 36 字节。项目独立使用 CSM 时可直接传入程序表，无需 Material 服务。
 
-将主绘制所用的同一个有限时间值写入 `FShadowView::MaterialTime`。世界位置偏移在骨骼、样条、地形及世界变换之后计算，输入相对世界位置和原始 UV0。覆盖率程序接收原始 UV0 和颜色透明度乘基础贴图 alpha 的结果，允许从常量零恢复覆盖。仅采样贴图时应用 `UVScaleOffset`。只变化时间时复用投影包并保留它的缓存版本，VSM 自动更新动画涉及的页。更换程序需重建对应投影包与生产者。
+将主绘制所用的同一个有限时间值写入 `FShadowView::MaterialTime`。世界位置偏移在骨骼、样条、地形及世界变换之后计算，输入相对世界位置和原始 UV0。位移和覆盖率还能读附加顶点语义、冻结的材质数值和显式 LOD 纹理。两条路径共享字段布局。仅在需要附加纹理时为 CSM 的轮廓程序申请 Bindless，项目须在对应绘制前登记纹理并提供图内读依赖。覆盖率程序接收原始 UV0 和颜色透明度乘基础贴图 alpha 的结果，允许从常量零恢复覆盖。只有基础遮罩自动应用 `UVScaleOffset`。只变化时间时复用投影包并保留它的缓存版本，VSM 自动更新动画涉及的页。更换程序需重建对应投影包与生产者。
 
-**使用边界。** 轮廓代码只接收上述输入，不能读取表面着色程序的 UV1、顶点色、自定义纹理、材质实例参数或视图相关值。位移逐轴限制在 `±MaxDisplacement`，有位移代码时必须提供有限正上限。遮罩通过 `alpha >= AlphaCutoff` 时才写深度。不透明行不能指定覆盖率程序。预建图集直接消费提供的数据，应用自行保证其时间和内容有效。
+位移和覆盖率共享 `GetUV(i)`、`GetColor(i)`、`GetData(i)`、`GetValue(i)` 和 `SampleLevel(i, uv, lod)`。编号在材质代码中给出。附加 UV 和用户数据缺省为零，顶点色缺省为白。常量取自 `FSurface::Values`，纹理使用 `FSurface::Samples` 的已注册槽。所需的纹理、槽和常量缺失时拒绝构建，设备不能进行 Bindless 采样时拒绝挂载。改变这些输入时应发布新包，旧的数据、纹理和注册保持到相关提交退休。
+
+[FSilhouetteLayout](Public/ShadowRenderFeature/SilhouetteInputs.h) 从同一份程序表提取所需顶点通道。UV0 随基础顶点传输。其余通道按 UV、颜色、自定义数据的顺序排列，每类内部按编号升序去重。仅访问 UV37 时，每顶点只增加两个浮点数。只有覆盖率程序用到的通道进入插值，每两个 UV 共用一个四元组。材质行依次保存纹理槽和四元浮点常量，各自按程序表中最大的访问编号加一确定长度。扩展通道仅为程序化顶点分配位置。适配器把这些顶点排在前面，静态投影仍使用普通顶点和索引。CSM 的 `ProgramInputs` 先放 `ProgramVertexCount` 个顶点行，再放材质行，由 `FCascadeDraw::InputRow` 选择。VSM 的存储顺序见[虚拟阴影页](../../VirtualShadowMap/README.md)。
+
+**使用边界。** 轮廓程序必须与视图无关，纹理采样显式给定 LOD。程序需要满足目标设备的插值和存储缓冲预算。位移逐轴限制在 `±MaxDisplacement`，有位移代码时必须提供有限正上限。遮罩通过 `alpha >= AlphaCutoff` 时才写深度。不透明行不能指定覆盖率程序。预建图集直接消费提供的数据，应用自行保证其时间和内容有效。
 
 ## 按视图交接
 
@@ -136,7 +140,7 @@ Board.Emplace<Sh::TShadowRequests<FCascades>>().Captures = *Requests;
 
 ## 验证场景
 
-- [同快照混合测试](../../../../Tests/Integration/GPUDrivenShadowAdapterTests.h) 同时绘制主视图 VSM、实时 CSM 捕获和无阴影参考捕获。固定投影包，按时间平移遮罩、完全消隐，再用原始 UV0 从无贴图的低透明度行恢复覆盖。像素与页反馈分开断言。静态和动画各预热 144 图，再连续提交 96 图，检查批内零阻塞上传、零回读和零资源创建销毁。计时包含三个视图及队列尾部的提交等待。
+- [同快照混合测试](../../../../Tests/Integration/GPUDrivenShadowAdapterTests.h) 同时绘制主视图 VSM、实时 CSM 捕获和无阴影参考捕获。使用 UV12、UV37、第 5 套顶点色、用户数据、常量和第 3 个采样槽控制位移和覆盖率。固定投影包，按时间平移遮罩、完全消隐，再从无基础贴图的低透明度行恢复覆盖。像素与页反馈分开断言。另用一对共享基础网格、声明顺序与上传顺序相反的实例验证动态顶点前缀。静态和动画各预热 144 图，再连续提交 96 图，检查批内零阻塞上传、零回读和零资源创建销毁。计时包含三个视图及队列尾部的提交等待。
 - [投影包测试](../../../../Tests/Integration/GPUDrivenShadowSceneTests.h) 验证全套网格代理与 LOD，对 8192 个实例和 24576 个簇分别生成静态及位移投影包。相同程序仍应合并为两个 CSM 绘制区间，动态簇合并后的失效范围须覆盖声明的最大位移。
-- [独立 CSM 测试](../../../../Tests/Integration/ShadowFeatureTests.cpp) 使用无窗口移动档位，检查预建和实时图集、遮罩、失败恢复、批次压力与推送常量边界。保持同一程序编号，轮流挂载只改变位置和只改变覆盖率的程序并核对相反的像素结果，拒绝错误程序表及越界编号。
+- [独立 CSM 测试](../../../../Tests/Integration/ShadowFeatureTests.cpp) 使用无窗口移动档位，在没有 Bindless 时同时读取 UV0、UV65534 和材质常量，拒绝缺失的存储缓冲及越界材质行。检查预建和实时图集、遮罩、失败恢复、批次压力与推送常量边界。保持同一程序编号，轮流挂载只改变位置和只改变覆盖率的程序并核对相反的像素结果，拒绝错误程序表及越界编号。
 - [混合视图测试](../../../../Tests/Integration/GPUDrivenLightingTests.h) 验证同图交换两个后端后的 HDR 读回。[实时 VSM 测试](../../../../Tests/Integration/GPUDrivenLiveShadowTests.h) 覆盖共享几何、独立缓存和压力下的页面有效性。运行结果见 [Graphics 验收](../../../../Docs/GraphicsAcceptance.md)。

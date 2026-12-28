@@ -33,14 +33,6 @@ struct FQuantizedUV
 {
     std::uint16_t X = 0, Y = 0;
 };
-// Optional second UV and linear vertex tint. This is also the GPU upload
-// layout: unpackHalf2x16 followed by unpackUnorm4x8. Empty input is neutral.
-struct FPackedVertexChannels
-{
-    FQuantizedUV UV1{};
-    std::uint32_t Color = 0xffffffffu;
-};
-static_assert(sizeof(FPackedVertexChannels) == 8 && offsetof(FPackedVertexChannels, Color) == 4);
 static_assert(sizeof(FQuantizedPosition) == 8 && offsetof(FQuantizedPosition, Pad) == 6);
 static_assert(sizeof(FQuantizedNormal) == 4 && sizeof(FQuantizedUV) == 4);
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
@@ -184,22 +176,6 @@ template<class Vertex> requires std::is_same_v<Vertex, FStaticMeshVertex>
     }
     const float Scale = 1.f / std::sqrt(X*X + Y*Y + Z*Z);
     return {X*Scale, Y*Scale, Z*Scale};
-}
-
-[[nodiscard]] inline bool PackVertexChannels(const std::array<float, 2>& UV1,
-    const std::array<float, 4>& Color, FPackedVertexChannels& Out) noexcept
-{
-    FPackedVertexChannels Temp{};
-    if (!QuantizedVertexDetail::EncodeHalf(UV1[0], Temp.UV1.X)
-        || !QuantizedVertexDetail::EncodeHalf(UV1[1], Temp.UV1.Y)) return false;
-    Temp.Color = 0;
-    for (unsigned C = 0; C < 4; ++C)
-    {
-        if (!(Color[C] >= 0.f && Color[C] <= 1.f)) return false;
-        Temp.Color |= static_cast<std::uint32_t>(Color[C] * 255.f + .5f) << (8 * C);
-    }
-    Out = Temp;
-    return true;
 }
 
 [[nodiscard]] inline std::array<float, 2> DecodeQuantizedUV(FQuantizedUV UV) noexcept

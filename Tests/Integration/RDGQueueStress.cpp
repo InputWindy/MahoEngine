@@ -183,7 +183,7 @@ struct FRun
 	{
 		constexpr auto Source = R"(#version 450
 layout(local_size_x=64) in;
-layout(set=0, binding=12, std430) buffer Words { uint data[]; };
+layout(set=0, binding=20, std430) buffer Words { uint data[]; };
 layout(push_constant) uniform Params { uint increment; };
 void main() { data[gl_GlobalInvocationID.x] += increment; }
 )";

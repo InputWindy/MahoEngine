@@ -66,7 +66,7 @@ struct TMaterialResolveTraits
         R.DepthFormat = ERHIFormat::D32_SFloat;
         R.SampleCount = ERHISampleCount::Count1;
         R.ShaderFormat = ERHIShaderFormat::SpirV;
-        R.MinPushConstantBytes = Visibility ? 104 : 88;
+        R.MinPushConstantBytes = Visibility ? 128 : 112;
         if constexpr (Visibility)
         {
             R.MinComputeWorkGroupSize = {64, 8, 1};

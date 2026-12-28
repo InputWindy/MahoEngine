@@ -2,7 +2,9 @@
 #pragma once
 
 #include <RHI/ShaderParameters.h>
+#include <RHI/ShaderLayout.h>
 
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 
@@ -159,6 +161,67 @@ inline constexpr auto Fields = []
     return Out;
 }();
 } // namespace ShaderDetail
+
+template<std::size_t Size>
+struct TShaderPrefix
+{
+    char Text[Size];
+    consteval TShaderPrefix(const char (&Name)[Size])
+    {
+        for (std::size_t I=0; I<Size; ++I) Text[I]=Name[I];
+    }
+};
+
+// Expands to Count ordinary, independently reflected image bindings named
+// Prefix0 ... PrefixN. An empty list contributes no fields. Inactive bindings
+// are removed by the same compiler path as hand-written shader parameters.
+template<TShaderPrefix Prefix, std::size_t Count, ERHISamplerType Sampler = ERHISamplerType::LinearClamp,
+         std::size_t Index = 0>
+struct TSampledTextures
+{
+    static_assert(Count + Index <= KMaxSampledTextureBindings);
+    static constexpr std::size_t MahoLines = 2;
+    static constexpr auto Label = []
+    {
+        std::array<char,sizeof(Prefix.Text)+20> Name{};
+        std::size_t N = 0;
+        for (char C : Prefix.Text) if (C) Name[N++]=C;
+        std::size_t Divisor = 1;
+        while (Index/Divisor >= 10) Divisor *= 10;
+        for (; Divisor; Divisor /= 10) Name[N++] = char('0'+Index/Divisor%10);
+        return Name;
+    }();
+    FRDGTextureHandle Image{};
+    TSampledTextures<Prefix,Count-1,Sampler,Index+1> Rest{};
+
+    static constexpr auto MahoField(std::integral_constant<std::size_t,1>)
+    {
+        return ShaderDetail::TMember<&TSampledTextures::Image, ShaderDetail::ERole::Shader>{
+            {std::string_view(Label.data()), EShaderField::SampledTexture, ERHIFormat::Unknown, Sampler}};
+    }
+    static constexpr auto MahoField(std::integral_constant<std::size_t,2>)
+    {
+        return ShaderDetail::TMember<&TSampledTextures::Rest, ShaderDetail::ERole::Include>{{}};
+    }
+    [[nodiscard]] constexpr FRDGTextureHandle& operator[](std::size_t I)
+    {
+        if (!I) return Image;
+        if constexpr (Count > 1) return Rest[I-1];
+        else throw std::out_of_range("Sampled texture binding out of range");
+    }
+    [[nodiscard]] constexpr const FRDGTextureHandle& operator[](std::size_t I) const
+    {
+        if (!I) return Image;
+        if constexpr (Count > 1) return Rest[I-1];
+        else throw std::out_of_range("Sampled texture binding out of range");
+    }
+};
+
+template<TShaderPrefix Prefix, ERHISamplerType Sampler, std::size_t Index>
+struct TSampledTextures<Prefix,0,Sampler,Index>
+{
+    static constexpr std::size_t MahoLines = 0;
+};
 } // namespace Maho
 
 // Keep one field macro per line. Metadata is derived from typed member pointers.

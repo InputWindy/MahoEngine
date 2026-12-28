@@ -15,6 +15,12 @@ struct FBuffer
     FRHIBufferHandle Handle{};
     FRHIBufferDesc Desc{};
     bool Owned = false;
+    // Only admitted, immutable buffers may be shared by different packets.
+    // Keep a count per allocation rather than pinning entire old packets.
+    // FSceneBuffers releases the last reference in its usual destroy batch.
+    struct FReaders {};
+    std::shared_ptr<FReaders> Readers{};
+    [[nodiscard]] bool Shared() const noexcept { return Readers.use_count() > 1; }
     [[nodiscard]] FRDGBufferHandle Import(FRDGGraphView& Graph, ERHIBufferState Initial = ERHIBufferState::ShaderRead) const
     {
         if (!Handle.IsValid()) return {};
@@ -47,7 +53,7 @@ struct FSceneBuffers
         std::array<FRHIBufferHandle, std::tuple_size_v<decltype(List)>> Owned;
         std::size_t Count = 0;
         for (const auto* Entry : List)
-            if (Entry->Owned) Owned[Count++] = Entry->Handle;
+            if (Entry->Readers ? !Entry->Shared() : Entry->Owned) Owned[Count++] = Entry->Handle;
         if (Count) Device->DestroyResources({}, std::span(Owned).first(Count));
     }
 
@@ -57,7 +63,7 @@ struct FSceneBuffers
     {
         const auto New = Buffers(), Old = Retired.Buffers();
         for (std::size_t I = 0; I < New.size(); ++I)
-            if (New[I]->Handle.IsValid() && !New[I]->Owned)
+            if (New[I]->Handle.IsValid() && !New[I]->Owned && !New[I]->Readers)
                 New[I]->Owned = std::exchange(Old[I]->Owned, false);
     }
 

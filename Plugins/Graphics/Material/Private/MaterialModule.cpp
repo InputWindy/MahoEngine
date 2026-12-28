@@ -2870,6 +2870,7 @@ private:
 			PassHashMix.AppendU32(static_cast<std::uint32_t>(Field.Sampler));
 		}
 		if (!Bindings.GetError().empty()) PassHashMix.AppendText(Bindings.GetError());
+		PassHashMix.AppendU32(KMaxSampledTextureBindings);
 		PassHashMix.AppendU32(Bindings.Layout.PushConstantBytes);
 		PassHashMix.AppendU32(Bindings.Layout.UniformBindingCount);
 		PassHashMix.AppendU32(Bindings.Layout.SampledTextureBindingCount);

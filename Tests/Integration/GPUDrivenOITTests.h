@@ -32,6 +32,12 @@ void TestWeightedOIT(FRun& Run)
         Surface.Model = ESurfaceModel::Unlit;
         if (Surface.Material != Override) Surface.Blend = ESurfaceBlend::Translucent;
     }
+    // At time zero this remains the existing unit-opacity white material.
+    // At one, the same material cuts a hole and translates its silhouette.
+    auto& Motion = Surfaces[4].Program.Silhouette;
+    Motion.MaxDisplacement = .125f;
+    Motion.WorldPositionOffset = "offset.x=.125*time;";
+    Motion.Coverage = "alpha*=mix(1.0,step(0.0,uv0.x),time);";
     FOITGeometry Geometry(std::move(Surfaces));
     FOIT Blend;
     struct FCorrupt final : IRenderFeature
@@ -105,7 +111,8 @@ void TestWeightedOIT(FRun& Run)
     WaitForPrograms(Geometry, *Renderer.GetMaterial());
     Run.ShadowInput.Reset();
 
-    const auto Base = BuildScene(EScene::All);
+    const std::array Bounds{0.f,0.f,0.f,0.f,.125f};
+    const auto Base = BuildScene(EScene::All,false,Bounds);
     auto& View = Run.View;
     View = {};
     const auto Layers = [&](float Z, bool Reversed, unsigned Background, unsigned Foreground)
@@ -127,6 +134,8 @@ void TestWeightedOIT(FRun& Run)
                 Scene->Objects[C.Draw.ObjectIndex].World[14] = Z;
                 C.Center[2] = Z;
             }
+            // This fixture overrides slots after the backend built its bounds.
+            if (C.Draw.MaterialIndex==4) C.HalfSize[0]+=.125f;
         }
         if (Reversed) std::ranges::reverse(Scene->Candidates);
         return Scene;
@@ -178,6 +187,45 @@ void TestWeightedOIT(FRun& Run)
     EXPECT(Read(Static|Dynamic) == Blue); // zero opacity
     View.Scene = Layers(.8f, true, 2, 4);
     EXPECT((Read(Static|Dynamic) == FPixel{255,255,255,255})); // unit opacity
+
+    // Both instances use one transparent program, one draw run and the same
+    // animated coverage. Flip which instance moves, then hide just that one.
+    View.MaterialTime = 1;
+    for (const bool MoveLeft : {false,true})
+    for (const bool HideMoving : {false,true})
+    {
+        auto Pair = Layers(.5f, MoveLeft, 4, 4);
+        for (auto& C : Pair->Candidates)
+        {
+            const bool IsLeft = C.VisibilityMask==Static;
+            const bool Moving = IsLeft==MoveLeft;
+            C.Center[0] = Pair->Objects[C.Draw.ObjectIndex].World[12] = IsLeft ? -.5f : .5f;
+            C.Intent.Set(ERenderParticipation::VertexDisplacement,Moving);
+            C.Intent.Set(ERenderParticipation::ReceiveShadow,!IsLeft);
+            C.Intent.Set(ERenderParticipation::MainView,!HideMoving || !Moving);
+        }
+        View.Scene = std::move(Pair);
+        Read(Static|Dynamic);
+        EXPECT(Inspect.Stats.DrawRuns==1 && Inspect.Stats.Composites==1);
+        for (unsigned K=0; K<Side*Side; ++K)
+        {
+            const float X=(2.f*(K%Side)+1.f)/Side-1.f;
+            const float Y=(2.f*(K/Side)+1.f)/Side-1.f;
+            const bool Moving=(X<0)==MoveLeft;
+            const auto Local=std::abs(X-(X<0 ? -.5f : .5f)-(Moving ? .125f : 0.f));
+            const bool Visible=(!Moving || !HideMoving) && std::abs(Y)<.4f && Local>.18f && Local<.36f;
+            const auto Expected=Visible ? FPixel{255,255,255,255} : Clear;
+            FPixel Actual{};
+            std::memcpy(Actual.data(),Run.Pixels.data()+K*4,4);
+            if (Actual!=Expected)
+            {
+                std::fprintf(stderr,"OIT leftWPO=%d hideMoving=%d at %u,%u expected=%u got=%u,%u,%u,%u\n",
+                    int(MoveLeft),int(HideMoving),K%Side,K/Side,Expected[3],Actual[0],Actual[1],Actual[2],Actual[3]);
+                EXPECT(false);
+            }
+        }
+    }
+    View.MaterialTime = 0;
 
     // Many small draws, two slots in flight. No per-view CPU order upload,
     // buffer churn, blocking transfer or GPU progress probe in the hot path.

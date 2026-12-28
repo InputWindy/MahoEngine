@@ -2,6 +2,7 @@
 #pragma once
 
 #include <RenderScene/RenderProxyTypes.h>
+#include <RenderScene/RenderIntent.h>
 
 #include <type_traits>
 
@@ -22,6 +23,7 @@ struct TRenderComponent
 {
     T Proxy{};
     std::uint32_t VisibilityMask = ~0u;
+    FRenderIntent Intent{};
 };
 
 // Only a logical key enters ECS. The world owns the sparse values. Keys are
@@ -40,6 +42,7 @@ struct TRenderComponent<FStaticMeshProxy>
     FMeshOverrideKey MaterialKey{};
     FRenderLod Lod{};
     std::uint32_t VisibilityMask = ~0u;
+    FRenderIntent Intent{};
 };
 
 template <>
@@ -51,6 +54,7 @@ struct TRenderComponent<FSkeletalMeshProxy>
     FMeshOverrideKey MaterialKey{};
     FRenderLod Lod{};
     std::uint32_t VisibilityMask = ~0u;
+    FRenderIntent Intent{};
 };
 
 template <>
@@ -61,6 +65,7 @@ struct TRenderComponent<FInstancedStaticMeshProxy>
     FMeshOverrideKey MaterialKey{};
     FRenderLod Lod{};
     std::uint32_t VisibilityMask = ~0u;
+    FRenderIntent Intent{};
 };
 
 template <>
@@ -74,6 +79,7 @@ struct TRenderComponent<FDynamicMeshProxy>
     FMeshOverrideKey MaterialKey{};
     FRenderLod Lod{};
     std::uint32_t VisibilityMask = ~0u;
+    FRenderIntent Intent{};
 };
 
 template <>
@@ -84,6 +90,7 @@ struct TRenderComponent<FSplineMeshProxy>
     FMeshOverrideKey MaterialKey{};
     FRenderLod Lod{};
     std::uint32_t VisibilityMask = ~0u;
+    FRenderIntent Intent{};
 };
 
 template <>
@@ -95,6 +102,7 @@ struct TRenderComponent<FHLODProxy>
     std::uint32_t Layer = 0;
     FRenderLod Lod{};
     std::uint32_t VisibilityMask = ~0u;
+    FRenderIntent Intent{};
 };
 
 using FSpriteComponent = TRenderComponent<FSpriteProxy>;

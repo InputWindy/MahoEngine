@@ -3,6 +3,7 @@
 
 #include <VirtualShadowMap/Types.h>
 #include <RenderFramework/IRenderFeature.h>
+#include <ShadowRenderFeature/SilhouetteInputs.h>
 
 #include <cstdint>
 #include <string>
@@ -18,6 +19,7 @@ namespace Detail
 class FPageRaster
 {
     FShaderProgram Clear, Solid, Textured, AnimatedSolid, AnimatedTextured;
+    Shadow::FSilhouetteLayout Columns;
 
 public:
     [[nodiscard]] bool Initialize(const FRenderContext& Ctx, const FMaterialSilhouettes&, std::string& Error);

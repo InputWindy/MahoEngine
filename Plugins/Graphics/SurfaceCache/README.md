@@ -20,6 +20,27 @@
 
 多视图可共享同一份只读图集。每份 `FBinding` 指向图中的实际纹理，后续写入会改变这些纹理的内容。如果两个视图需要各自更新光照，应使用两套独立的 `FImages`，或在第二次更新前声明完第一次更新的全部读取操作。共用纹理的图须在同一 RDG 服务内按数据依赖顺序执行。
 
+## GPU Driven 的实例贡献
+
+场景关联的卡片通过 [`GPUDriven::BuildSurfaceCapture`](../Features/GIRenderFeature/Public/GIRenderFeature/GIRenderFeature.h) 在 CPU 烘焙前选择贡献者。生产方为每份捕获材质选择一种几何表示，给出冻结场景、该场景内的候选下标和对应的世界相对空间网格。引用只在调用期间借用。候选下标只在所属场景版本内有效，不能随场景替换而沿用。`FMesh::Id` 是图集里的独立标识。独立工具的 `ISurfaceCache::Build` 和外部卡片表仍由提供方决定归属。
+
+```cpp
+using namespace Maho::GPUDriven;
+FView GI{};
+GI.Scene = FrozenScene;
+GI.IndirectCapture = true;
+GI.VisibilityMask = CaptureLayers;
+const std::array Sources{
+    FCardCaptureSource{FrozenScene.get(), LeftCandidate, &LeftMesh},
+    FCardCaptureSource{FrozenScene.get(), RightCandidate, &RightMesh}
+};
+if (!BuildSurfaceCapture(GI, Sources, Cache, AtlasEdge, Capture, Error)) return false;
+```
+
+筛选仅依据视图与候选的层交集及 `ContributeGI`。主视图、普通采集和投影开关互不替代，未参与贡献的对象仍能接收间接光。被排除的候选不消耗图集容量，可省略捕获网格。选择后的网格 ID 必须唯一。
+
+变更参与项、层、几何或捕获材质后，生产方重新选择输入并烘焙。该适配入口会清空上一次输出。失败时终止当前更新。成功且没有贡献者时，跳过图集的 `Record`，将 `FLighting::SurfaceCache` 置空，独立传入 `SkySH`。这条路径保留天空漫反射，不采样旧卡片或旧天空立方体。再次得到卡片时以 `Upload` 初始化这次捕获，清空旧反馈和光照历史。已发布到其他图的输入和在途存储仍遵守原有生命周期约定。
+
 ## 可选屏幕空间计算
 
 在已有场景颜色、反向深度和世界法线/粗糙度后，调用 `RecordGather` 得到逐探针 8 × 8 八面体方向图。调用 `RecordReflections` 生成反射、命中信息和每个 8 × 8 屏幕块的分类，可选择使用探针输出。两者可分别启用。历史输入为空时执行首图路径。跨图累积需要两组独立读写资源和前一视图的投影矩阵，视图切换或分辨率变化时重新开始累积。输出可交由下游合成或显式导出。

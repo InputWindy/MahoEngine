@@ -206,6 +206,7 @@ inline bool ValidateBindings(std::span<const FShaderField> FieldsToBind,
 {
     if (Bindings.size() != FieldsToBind.size()) return false;
     FShaderLayout Expected{};
+    Expected.bUseBindless = Program && Program->Layout.bUseBindless;
     for (std::size_t I = 0; I < FieldsToBind.size(); ++I)
     {
         const auto& Field = FieldsToBind[I];
@@ -278,6 +279,7 @@ class TShaderPipeline
     std::conditional_t<Compute, FRHIComputePipelineHandle, std::shared_ptr<ShaderDetail::FPreparedRaster>> Prepared{};
     const void* Owner = nullptr;
     std::uint64_t Generation = 0;
+    bool UsesBindless = false;
     std::array<FShaderBinding, GetShaderFields<typename S::FParameters>().size()> Bindings{};
 public:
     [[nodiscard]] bool IsValid() const noexcept
@@ -300,6 +302,7 @@ TComputePipeline<S> IRDGPipelineCache::GetOrCreateComputePipeline(const TCompile
     Pipeline.Prepared = GetOrCreateComputePipeline(Desc);
     Pipeline.Owner = this;
     Pipeline.Generation = PipelineGeneration;
+    Pipeline.UsesBindless = Program.Layout.bUseBindless;
     std::copy(Program.Bindings.begin(), Program.Bindings.end(), Pipeline.Bindings.begin());
     return Pipeline;
 }
@@ -322,6 +325,7 @@ TGraphicsPipeline<S> IRDGPipelineCache::PrepareGraphicsPipeline(const TCompiledS
     Pipeline.Prepared = std::make_shared<ShaderDetail::FPreparedRaster>(Program, Raster, Slots);
     Pipeline.Owner = this;
     Pipeline.Generation = PipelineGeneration;
+    Pipeline.UsesBindless = Program.Layout.bUseBindless;
     std::copy(Program.Bindings.begin(), Program.Bindings.end(), Pipeline.Bindings.begin());
     return Pipeline;
 }
@@ -372,6 +376,7 @@ struct FSetup
     std::array<FImageBinding, KMaxStorageImageBindings> Images{};
     std::size_t ImageCount = 0;
     bool InputsOnly = false;
+    bool HasTextureReads = false;
     std::span<const FRHIVertexBinding> InputStreams{};
     bool Owns(const void* Ptr) const noexcept { return Graph.OwnsObject(Ptr); }
 
@@ -450,6 +455,7 @@ struct FSetup
         if (InsideDraw) return false;
         if constexpr (M::Role == ERole::TextureReads)
         {
+            HasTextureReads = true;
             for (const auto& Texture : Item) if (!Pass.ReadTexture(Texture)) return false;
             return true;
         }
@@ -766,7 +772,8 @@ bool FRDGGraphView::AddPass(std::string_view Name, const TShaderPipeline<S, Comp
             Visitor.Raster = Pipeline.Prepared.get();
         }
         std::size_t Cursor = 0;
-        if (!ShaderDetail::Walk(Parameters, Cursor, Visitor) || !Visitor.Complete()) return {};
+        if (!ShaderDetail::Walk(Parameters, Cursor, Visitor) || (Pipeline.UsesBindless && !Visitor.HasTextureReads)
+            || !Visitor.Complete()) return {};
         if constexpr (Compute)
         {
             return [Handle = Pipeline.Prepared, Map = Pipeline.Bindings,

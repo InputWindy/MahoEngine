@@ -87,13 +87,15 @@ struct FInstances
         MAHO_SHADER_VALUE(std::uint32_t, NumInstances)
         MAHO_SHADER_VALUE(std::uint32_t, ViewMask)
         MAHO_SHADER_VALUE(float, LodScale)
+        MAHO_SHADER_VALUE(std::uint32_t, Participation)
     MAHO_END_SHADER_PARAMETERS()
 
     inline static const std::string Source = std::string(KClip) + KNodeBox + R"glsl(
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    uint row = i * 8u;
-    if (i >= Params.NumInstances || (Instances[row+1u] & Params.ViewMask) == 0u) return;
+    uint row = i * 9u;
+    if (i >= Params.NumInstances || (Instances[row+1u] & Params.ViewMask) == 0u
+        || (Instances[row+8u] & Params.Participation) == 0u) return;
     uint root = Instances[row];
     uint at = root * 16u;
     if (projectBox(nodePoint(at), nodePoint(at+4u) + uintBitsToFloat(Nodes[at+13u])) < 0.0) return;
@@ -194,6 +196,7 @@ struct FClusters
         MAHO_SHADER_VALUE(FShaderFloat4, Eye)
         MAHO_SHADER_VALUE(std::uint32_t, ViewMask)
         MAHO_SHADER_VALUE(std::uint32_t, NumNodes)
+        MAHO_SHADER_VALUE(std::uint32_t, Participation)
         MAHO_INDIRECT_BUFFER(Args)
     MAHO_END_SHADER_PARAMETERS()
 
@@ -205,7 +208,7 @@ void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= Work[2]) return;
     uint at = Work[4u + 2u * Params.NumNodes + i] * 20u;
-    if ((Clusters[at+7u] & Params.ViewMask) == 0u) return;
+    if ((Clusters[at+7u] & Params.ViewMask) == 0u || (Clusters[at+19u] & Params.Participation) == 0u) return;
     vec3 center = clusterPoint(at), extent = clusterPoint(at+4u);
     float margin = uintBitsToFloat(Clusters[at+16u]);
     if (projectBox(center, extent + margin) < 0.0) return;
@@ -246,7 +249,9 @@ void main() {
         Mask[dst+2u] = Clusters[at+2u];
         Mask[dst+3u] = Clusters[at+17u];
     }
-    Mask[Clusters[at+3u]] = 1u;
+    // Nonzero means selected. The optional sphere index travels in
+    // this same selection word, not in the immutable scene record.
+    Mask[Clusters[at+3u]] = Params.Eye.w > 0.0 ? 1u + Clusters[at+18u] : 1u;
 }
 )glsl";
 };

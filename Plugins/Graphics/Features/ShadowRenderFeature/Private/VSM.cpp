@@ -53,8 +53,25 @@ bool TVirtualShadowBackend<WithTextures>::Record(const FRenderFrameContext& Cont
         if (!Request.Geometry.Textures.empty()) return false;
     }
     if (!Live->Provider->Record(Context, Request, Result) || !Result.Counters.IsValid()
-        || !Result.Shadows.GraphPageTable.IsValid() || !BindSampling(Context, Result.Shadows, Out))
-        return false;
+        || !Result.Shadows.GraphPageTable.IsValid()) return false;
+    // Only the consumer varies its rays. The producer and its page cache
+    // must not depend on the camera's temporal sampling phase.
+    Result.Shadows.JitterPixels = {};
+    if (const auto* Views = Context.Blackboard->Find<FTemporalViews>(); Views && !Live->CameraCut)
+    {
+        const auto* Projection = Index == 0 ? &Views->Main :
+            Index <= Views->Captures.size() ? &Views->Captures[Index-1] : nullptr;
+        if (Projection && Projection->HasHistory)
+        {
+            if (Projection->GraphId != Context.Builder.GetGraphId()
+                || Projection->RasterViewProjection != Live->ViewProjection) return false;
+            const auto Depth = Context.Builder.GetTextureDesc(Request.Depth);
+            if (!Depth) return false;
+            Result.Shadows.JitterPixels = {Projection->JitterUV[0] * float(Depth->Width),
+                                           Projection->JitterUV[1] * float(Depth->Height)};
+        }
+    }
+    if (!BindSampling(Context, Result.Shadows, Out)) return false;
     Slot.Counters = Result.Counters;
     Slot.PageTable = Result.Shadows.GraphPageTable;
     Slot.Writer = Live->Provider;

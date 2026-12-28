@@ -45,7 +45,7 @@ void main() {
     vec4 bounds = uintBitsToFloat(uvec4(ForwardObjects[base], ForwardObjects[base+1u],
                                        ForwardObjects[base+2u], ForwardObjects[base+17u]));
     if (!intersects(transpose(Params.ViewProjection), vec3(-1,-1,0), vec3(1), bounds)) return;
-    uint command = ForwardObjects[base+18u]*5u;
+    uint command = (ForwardObjects[base+18u]>>2u)*5u;
     uint slot = Commands[command+4u] + atomicAdd(Commands[command+1u], 1u);
     VisibleRows[slot] = i;
 }
@@ -122,21 +122,26 @@ void FGPUVisibility::Abandon() noexcept { Mesh.Abandon(); Programs.reset(); }
 
 bool FGPUVisibility::Record(const FRenderFrameContext& Context, const FInput& View, FOutput& Out) const
 {
-    const auto Count = View.Objects.size();
-    if (!Programs || !Context.Caps || !Detail::ValidView(View) || Count > UINT32_MAX/28
-        || Count > Context.Caps->Raw.MaxStorageBufferRange / 112) return false;
+    if (!Programs || !Context.Caps || !Detail::ValidView(View) || View.Objects.size() > UINT32_MAX) return false;
 
     // Each populated opaque section owns a disjoint interval of compacted
-    // instance IDs. Alpha gets one ordered command per candidate. Visibility
-    // itself is computed entirely by the GPU, including for translucent rows.
-    std::vector<std::uint32_t> Map(Mesh.Count(), UINT32_MAX), Batches(Count);
+    // instance IDs. Filter by intent before sorting or allocating commands.
+    // Frustum culling stays on the GPU, including for translucent rows.
+    std::vector<std::uint32_t> Map(Mesh.Count(), UINT32_MAX);
+    const auto Limit = Detail::MaxObjectRows(Context);
+    std::vector<Detail::FSelectedObject> Selected;
+    Selected.reserve(std::min<std::size_t>({View.Objects.size(),Limit,4096}));
     std::vector<Detail::FAlphaKey> Transparent;
     std::vector<FRHIDrawIndexedIndirectCommand> Commands;
-    for (std::uint32_t I = 0; I < Count; ++I)
+    for (std::uint32_t I = 0; I < View.Objects.size(); ++I)
     {
         const auto& Object = View.Objects[I];
         if (!Mesh.ValidObject(Object)) return false;
-        if (Object.UsesAlpha()) { Transparent.push_back({Mesh.SortKey(Object,View.Forward), I}); continue; }
+        if (!View.Includes(Object)) continue;
+        if (Selected.size() >= Limit) return false;
+        const auto Row = static_cast<std::uint32_t>(Selected.size());
+        Selected.push_back({I,0});
+        if (Object.UsesAlpha()) { Transparent.push_back({Mesh.SortKey(Object,View.Forward), Row}); continue; }
         auto& Batch = Map[Object.Section];
         if (Batch == UINT32_MAX)
         {
@@ -144,7 +149,7 @@ bool FGPUVisibility::Record(const FRenderFrameContext& Context, const FInput& Vi
             Batch = static_cast<std::uint32_t>(Commands.size());
             Commands.push_back({S.IndexCount, 0, S.FirstIndex, 0, 0});
         }
-        Batches[I] = Batch;
+        Selected.back().Command = Batch;
         ++Commands[Batch].InstanceCount;
     }
     FOutput Result;
@@ -160,12 +165,13 @@ bool FGPUVisibility::Record(const FRenderFrameContext& Context, const FInput& Vi
     Detail::SortAlpha(Transparent);
     for (auto Key : Transparent)
     {
-        const auto I = Key.Row;
-        const auto& S = Mesh.GetSection(View.Objects[I].Section);
-        Batches[I] = static_cast<std::uint32_t>(Commands.size());
+        auto& Entry = Selected[Key.Row];
+        const auto& S = Mesh.GetSection(View.Objects[Entry.Source].Section);
+        Entry.Command = static_cast<std::uint32_t>(Commands.size());
         Commands.push_back({S.IndexCount, 0, S.FirstIndex, 0, Offset++});
     }
-    if (!Mesh.Import(Context, View, Result, Batches)) return false;
+    if (!Mesh.Import(Context, View, Result, Selected)) return false;
+    const auto Count = Selected.size();
     using U = ERHIBufferUsage;
     auto& Graph = Context.Builder;
     auto& Inputs = Result.Inputs;

@@ -51,6 +51,7 @@ public:
             const auto* Draws = FPlus::FLightingTraits::FVisibility::Read(Ctx);
             const auto* Lights = Forward::TGraphOutput<FGrid>::Read(Ctx);
             CHECK(Draws && Draws->OpaqueCount == 2 && Draws->AlphaCount == 2 && Lights);
+            CHECK(Ctx.Builder.GetBufferSize(Draws->Objects) == 6*112);
             const auto Src = Draws->Inputs.Commands, Cells = Lights->Inputs.ForwardCells;
             const auto Dst = Ctx.Builder.ImportExternalBuffer("Test.Forward", Buffer, Desc, ERHIBufferState::TransferDst);
             CHECK(Ctx.Builder.AddPass("Test.InspectForward", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
@@ -96,7 +97,7 @@ public:
 };
 
 template<bool Desktop, bool Atlas = false, bool Dynamic = false>
-void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
+void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In, bool Filter = false)
 {
     In.Objects.clear();
     for (unsigned I = 0; I < 2048; ++I)
@@ -105,6 +106,13 @@ void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
         O.PositionScale = {float(I%32)/16.f - .96875f + (I < 1024 ? 0 : 4),
                            float((I/32)%32)/16.f - .96875f, .4f, .025f};
         O.Section = I % 3;
+        // Hold the visible image fixed. Exclude the off-frustum half before
+        // GPU culling, half by purpose and half by visibility layer.
+        if (Filter && I >= 1024)
+        {
+            if (I & 1u) O.Intent.Set(Gameplay::ERenderParticipation::MainView,false);
+            else O.VisibilityMask = 0;
+        }
         if constexpr (Atlas)
         {
             O.AtlasRegion = I % 2;
@@ -175,9 +183,10 @@ void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
         std::ranges::sort(Samples);
         return Samples[(Samples.size()-1)*P/100];
     };
-    std::printf("Forward path=%s atlas=%d dynamic=%d %ux%u instances=2048 lights=32 graphs=%zu render_us_p50=%.2f render_us_p95=%.2f"
+    std::printf("Forward path=%s atlas=%d dynamic=%d %ux%u instances=2048 eligible=%u lights=32 graphs=%zu render_us_p50=%.2f render_us_p95=%.2f"
                 " gpu_samples=%zu gpu_forward_sum_us_p50=%.2f gpu_forward_sum_us_p95=%.2f creates=%llu destroys=%llu\n",
-                Desktop ? "ForwardPlus" : "Mobile", int(Atlas), int(Dynamic), Size.Width, Size.Height, Cpu.size(),
+                Desktop ? "ForwardPlus" : "Mobile", int(Atlas), int(Dynamic), Size.Width, Size.Height,
+                Filter ? 1024u : 2048u, Cpu.size(),
                 Percentile(Cpu,50), Percentile(Cpu,95), Gpu.size(), Percentile(Gpu,50), Percentile(Gpu,95),
                 static_cast<unsigned long long>(Creates), static_cast<unsigned long long>(Destroys));
     CHECK(!Creates && !Destroys);
@@ -272,8 +281,14 @@ void Run(const FWorkerPool& Pool, FTaskSystem& Tasks)
     const auto Lit = Read();
     Expect(Lit, 80, 90, {0,85,0,255});
     CHECK(Pixel(Lit, 240, 90)[0] > 65);
+    using E = Gameplay::ERenderParticipation;
+    In.Objects[0].Intent.Set(E::ReceiveShadow,false);
+    const auto Unshadowed = Read();
+    CHECK(Pixel(Unshadowed,80,90)[0] > 65);
+    CHECK(Pixel(Unshadowed,240,90) == Pixel(Lit,240,90));
+    In.Objects[0].Intent.Set(E::ReceiveShadow,true);
     In.Strength = 0;
-    CHECK(Pixel(Read(), 80, 90)[0] > 65);
+    CHECK(Read() == Unshadowed);
     In.Strength = 1;
     In.Sun = {};
     In.Lights.push_back({{.5f,0,.65f,.4f}, {0,0,3}});
@@ -297,6 +312,27 @@ void Run(const FWorkerPool& Pool, FTaskSystem& Tasks)
     std::ranges::reverse(In.Objects);
     CHECK(Read() == Mixed);
 
+    // A blocked source row between two retained rows must not shift the
+    // material, alpha order or firstInstance of a compacted draw. UI stays
+    // on (Read checks it) even if this view excludes all scene objects.
+    In.Objects = {Far,Base,Near};
+    In.Objects[0].Intent.Set(E::MainView,false);
+    In.Objects[1].VisibilityMask = 2;
+    In.Objects[2].Intent.Set(E::Capture,false);
+    Expect(Read(),80,90,{0,51,85,255});
+    In.bCapture = true;
+    Expect(Read(),80,90,{85,51,0,255});
+    In.VisibilityMask = 1;
+    Expect(Read(),80,90,{85,0,0,255});
+    In.VisibilityMask = 0;
+    Expect(Read(),80,90,{0,0,0,255});
+    In.Objects[2].Intent.Flags = 0x80000000u;
+    CHECK(!Renderer.RenderFrame(Tasks, {.UserFrameData = &In}));
+    In.bCapture = false;
+    In.VisibilityMask = ~0u;
+    In.Objects = {Near,Behind,Base,Far};
+    CHECK(Read() == Mixed);
+
     In.Direction[0] = std::numeric_limits<float>::infinity();
     CHECK(!Renderer.RenderFrame(Tasks, {.UserFrameData = &In}));
     In.Direction[0] = 0;
@@ -314,7 +350,12 @@ void Run(const FWorkerPool& Pool, FTaskSystem& Tasks)
     Quarter.Section = 1;
     auto Missing = Behind;
     Missing.PositionScale[0] = 10;
-    In.Objects = {Base, Quarter, Near, Culled, Missing, Base};
+    auto CaptureOnly = Base;
+    CaptureOnly.Section = 2; // would create a third opaque indirect command
+    CaptureOnly.Intent.Set(E::MainView,false);
+    auto HiddenAlpha = Near;
+    HiddenAlpha.VisibilityMask = 0;
+    In.Objects = {CaptureOnly, Base, Quarter, HiddenAlpha, Near, Culled, Missing, Base};
     In.Lights = {{{.25f,.25f,.5f,.1f}, {1,0,0}}, {{6,6,6,.5f}, {1,0,0}}};
     Probe.Inspect = true;
     static_cast<void>(Read());
@@ -342,7 +383,11 @@ void Run(const FWorkerPool& Pool, FTaskSystem& Tasks)
     CHECK(Read() == Point);
     In.Lights.clear();
     CHECK(Read() == Baked);
-    if constexpr (!Async) Measure<Desktop>(Renderer, Tasks, In);
+    if constexpr (!Async)
+    {
+        Measure<Desktop>(Renderer, Tasks, In);
+        Measure<Desktop>(Renderer, Tasks, In, true);
+    }
     CHECK(!Renderer.GetRHI()->GetCounters().ValidationErrors);
     CHECK(!Renderer.GetRHI()->GetCounters().ValidationWarnings);
     Renderer.Shutdown();

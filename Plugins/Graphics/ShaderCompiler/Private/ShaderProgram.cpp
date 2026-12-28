@@ -89,8 +89,10 @@ bool ResolveSlots(std::span<const FShaderField> Fields, FShaderProgram& Program,
 {
 	const auto ForEachStage = [&](auto Visit)
 	{
-		const auto Resource = [&Visit](std::uint32_t Set, std::uint32_t& Index)
+		const auto Resource = [&Visit, &Program](std::uint32_t Set, std::uint32_t& Index)
 		{
+			if (Set == SpirVBindings::BindlessSet)
+				return Program.Layout.bUseBindless && Index == SpirVBindings::BindlessTexture;
 			return Set == SpirVBindings::ResourceSet && Visit(Index);
 		};
 		return SpirVBindings::VisitBindings(Program.Compute, Resource)
@@ -151,6 +153,17 @@ FShaderProgram CompileParameters(const IShaderCompiler& Owner, const shaderc::Co
 			+ std::to_string(Y) + ",local_size_z=" + std::to_string(Z) + ") in;\n";
 	}
 	if (!Emit(Fields, ESlots::Deferred, Program.Layout, Program.Bindings, Header, Error)) return {};
+
+	if (Sources.UseBindless)
+	{
+		// Global sampled images occupy their own set. Never remap them into
+		// the compact per-pass table. Their graph reads are supplied separately.
+		Program.Layout.bUseBindless = true;
+		Header = "#extension GL_EXT_nonuniform_qualifier : require\nlayout(set="
+			+ std::to_string(SpirVBindings::BindlessSet) + ",binding="
+			+ std::to_string(SpirVBindings::BindlessTexture)
+			+ ") uniform sampler2D uMahoBindlessTextures[];\n" + Header;
+	}
 
 	const auto CompileStage = [&](FShaderStageSource Source, EShaderStageType Stage, shaderc_shader_kind Kind,
 		Words& Target)

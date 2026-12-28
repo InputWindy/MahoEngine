@@ -9,6 +9,13 @@
 
 namespace Maho::Forward::Detail
 {
+// One 112-byte storage row, addressed as 28 words in both shader paths.
+inline std::size_t MaxObjectRows(const FRenderFrameContext& Context)
+{
+    return static_cast<std::size_t>(std::min<std::uint64_t>(UINT32_MAX/28u,
+        Context.Caps->Raw.MaxStorageBufferRange/112u));
+}
+
 inline bool Finite(const auto& Values)
 {
     return std::ranges::all_of(Values, [](float V) { return std::isfinite(V); });

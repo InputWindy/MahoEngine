@@ -9,19 +9,23 @@
 
 namespace Maho::GPUDriven::LightingShaders
 {
-[[nodiscard]] std::string BuildFragmentSource(unsigned Local, bool Cards, bool Sky, const char* ShadowSource);
+[[nodiscard]] std::string BuildFragmentSource(unsigned Local, bool Cards, bool Sky, const char* ShadowSource,
+                                               MaterialLighting::FModels Models);
 
 // Optional data disappears from the shader metadata as well as the source.
 // An unlit background or a sun-only graph needs no substitute textures.
-template<unsigned HasLocal, bool HasCards, bool HasSky, class TSampling>
+template<unsigned HasLocal, bool HasCards, bool HasSky, class TSampling, class TShading>
 struct TResolve
 {
     using FLights = std::conditional_t<(HasLocal != 0), FLocalInputs, FUnused>;
     using FGi = std::conditional_t<HasCards, FCardInputs, FUnused>;
     using FSky = std::conditional_t<HasSky, FSkyInputs, FUnused>;
     using FShadows = typename TSampling::FParameters;
+    static constexpr auto AttributeCount = MaterialLighting::PayloadCount(TShading::Models);
+    using FModelInputs = TModelInputs<AttributeCount>;
     MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
         MAHO_INCLUDE_SHADER_PARAMETERS(FSurfaceParameters, SurfaceInputs)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FModelInputs, Attributes)
         MAHO_INCLUDE_SHADER_PARAMETERS(FLights, Lights)
         MAHO_INCLUDE_SHADER_PARAMETERS(FGi, Gi)
         MAHO_INCLUDE_SHADER_PARAMETERS(FShadows, Shadows)
@@ -44,7 +48,7 @@ void main() {
         {
             const char* Source = TSampling::Source();
             if (!Source || !*Source) return {};
-            static const auto Text = BuildFragmentSource(HasLocal, HasCards, HasSky, Source);
+            static const auto Text = BuildFragmentSource(HasLocal, HasCards, HasSky, Source, TShading::Models);
             return Text;
         }
     };
@@ -54,47 +58,47 @@ void main() {
 // Keep only shader layouts selected by this pipeline. Bits of the low
 // category distinguish no local lights, a clustered grid and reservoirs.
 // The two resource layouts never share a dynamic per-pixel branch.
-template<class TPolicy, std::size_t I>
-using TFinal = TResolve<I % 3, (I>=3), (I>=6), TPolicy>;
-
-template<class TPolicy, class Indices>
+template<class TPolicy, class Indices, class TShading>
 class TResolveSet;
 
-template<class TPolicy, std::size_t... I>
-class TResolveSet<TPolicy, std::index_sequence<I...>>
+template<class TPolicy, class TShading, std::size_t... I>
+class TResolveSet<TPolicy, std::index_sequence<I...>, TShading>
 {
-    std::tuple<TCompiledShader<TFinal<TPolicy, I>>...> Shaders;
-    std::tuple<TGraphicsPipeline<TFinal<TPolicy, I>>...> Pipelines;
+    template<std::size_t Index>
+    using TFinal = TResolve<Index % 3, (Index>=3), (Index>=6), TPolicy, TShading>;
+    std::tuple<TCompiledShader<TFinal<I>>...> Shaders;
+    std::tuple<TGraphicsPipeline<TFinal<I>>...> Pipelines;
 
     template<std::size_t Index>
     bool Shade(const FRenderFrameContext& Ctx, const FResources& Bind, const TPolicy& Sampling, FRDGTextureHandle Target)
     {
-        typename TFinal<TPolicy, Index>::FParameters P{};
+        typename TFinal<Index>::FParameters P{};
         P.SurfaceInputs = Bind.Surface;
+        P.Attributes = Bind.ModelInputs<TFinal<Index>::AttributeCount>();
         if constexpr (Index % 3) P.Lights = Bind.LocalInputs;
         if constexpr (Index >= 3) P.Gi = Bind.CardInputs;
         if constexpr (Index >= 6) P.SkyInputs = Bind.SkyInputs;
         P.Shadows = Sampling.GetParameters();
         P.RenderTargets[0] = {Target, ERHILoadOp::DontCare, ERHIStoreOp::Store};
-        auto& Pso = std::get<TGraphicsPipeline<TFinal<TPolicy, Index>>>(Pipelines);
+        auto& Pso = std::get<TGraphicsPipeline<TFinal<Index>>>(Pipelines);
         if (!Pso.IsValid())
         {
             FRHIGraphicsPipelineState Raster{};
             Raster.bDepthTest = Raster.bDepthWrite = false;
             Raster.CullMode = ERHICullMode::None;
             Raster.DebugName = "GPUDriven.Lighting";
-            Pso = Ctx.Pipelines.PrepareGraphicsPipeline(std::get<TCompiledShader<TFinal<TPolicy, Index>>>(Shaders), Raster);
+            Pso = Ctx.Pipelines.PrepareGraphicsPipeline(std::get<TCompiledShader<TFinal<Index>>>(Shaders), Raster);
             if (!Pso.IsValid()) return false;
             // PrepareGraphicsPipeline owns a copy of the compiled stages.
-            std::get<TCompiledShader<TFinal<TPolicy, Index>>>(Shaders) = {};
+            std::get<TCompiledShader<TFinal<Index>>>(Shaders) = {};
         }
         return Ctx.Builder.AddPass("GPUDriven.Lighting", Pso, P, [](FGraphicsPassContext& Cmd) { Cmd.Draw(3); });
     }
 public:
     bool Initialize(const FRenderContext& Ctx, std::string& Error)
     {
-        return ((std::get<TCompiledShader<TFinal<TPolicy, I>>>(Shaders) = Ctx.ShaderCompiler->Compile<TFinal<TPolicy, I>>(Error),
-                 static_cast<bool>(std::get<TCompiledShader<TFinal<TPolicy, I>>>(Shaders))) && ...);
+        return ((std::get<TCompiledShader<TFinal<I>>>(Shaders) = Ctx.ShaderCompiler->Compile<TFinal<I>>(Error),
+                 static_cast<bool>(std::get<TCompiledShader<TFinal<I>>>(Shaders))) && ...);
     }
 
     bool Record(const FRenderFrameContext& Ctx, const FResources& Bind, const TPolicy& Sampling, FRDGTextureHandle Target)
@@ -103,6 +107,6 @@ public:
     }
 };
 
-template<class Indices, class... P>
-auto ResolveSets(std::tuple<P...>*) -> std::tuple<TResolveSet<P, Indices>...>;
+template<class Indices, class TShading, class... P>
+auto ResolveSets(std::tuple<P...>*) -> std::tuple<TResolveSet<P, Indices, TShading>...>;
 } // namespace Maho::GPUDriven::LightingShaders

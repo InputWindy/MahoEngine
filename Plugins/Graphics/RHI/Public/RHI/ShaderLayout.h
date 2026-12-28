@@ -10,7 +10,7 @@ namespace Maho
 /// Logical slots are zero-based in each resource class. A count describes the
 /// range [0, count), including any holes left by a shader variant.
 inline constexpr std::uint32_t KMaxUniformBindings        = 4;
-inline constexpr std::uint32_t KMaxSampledTextureBindings = 8;
+inline constexpr std::uint32_t KMaxSampledTextureBindings = 16;
 inline constexpr std::uint32_t KMaxStorageBufferBindings  = 8;
 inline constexpr std::uint32_t KMaxStorageImageBindings   = 4;
 

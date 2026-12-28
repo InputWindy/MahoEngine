@@ -15,6 +15,7 @@
 #include <Material/MaterialParamLayout.h>
 #include <Material/MaterialShaderABI.h>
 #include <Material/MaterialTypes.h>
+#include <Material/SurfaceResources.h>
 #include <Material/VertexFactory.h>
 #include <RDG/IRDG.h>
 #include <ShaderCompiler/GlslParameters.h>
@@ -133,13 +134,13 @@ struct FMaterialPassBindingLayout
 	/// @brief Optional sampled texture slot (`0..7`, or `KMaterialInvalidSlot` if unused) for `sampler2DArray` helper.
 	std::uint32_t MaterialArray2DTextureSlot = KMaterialInvalidSlot;
 
-	/// Pass fields come first, then the selected factory fields, then
-	/// material globals, parameter table and textures. This layout stays fixed
+	/// Pass fields come first, then the selected factory fields, optional
+	/// named graph resources, material globals, parameter table and textures. This layout stays fixed
 	/// across shader variants, even when optimization removes a declaration.
 	/// The result owns all metadata needed after the template callback.
 	template<class P>
 	[[nodiscard]] static FMaterialPassBindingLayout FromParameters(const IMaterialVertexFactory& VF, bool bBindless,
-		FMaterialTextureSlots Textures = {}) noexcept try
+		FMaterialTextureSlots Textures = {}, const FMaterialAsset* Resources = nullptr) noexcept try
 	{
 		FMaterialPassBindingLayout Out;
 		const auto Pass = GetShaderFields<P>();
@@ -163,6 +164,15 @@ struct FMaterialPassBindingLayout
 			}
 			Fields.push_back(Field);
 		}
+		if (Resources)
+		{
+			if (!MaterialResourceDetail::Load(*Resources,Out.ResourceFields))
+			{
+				Out.Error = "invalid material graph resource metadata";
+				return Out;
+			}
+			for (const auto& Field : Out.ResourceFields) Fields.push_back(Field.Parameter());
+		}
 		for (const auto& Field : Fields)
 		{
 			if (Field.Name.starts_with("uMaho") || Field.Name.starts_with("Maho")
@@ -175,6 +185,7 @@ struct FMaterialPassBindingLayout
 		if (!GlslParameters::Emit(Fields, GlslParameters::ESlots::Fixed, Out.Parameters,
 			Out.FieldBindings, Out.Declarations, Out.Error)) return Out;
 
+		MaterialResourceDetail::AppendAccessors(Out.ResourceFields,Out.Declarations);
 		Out.PassFieldCount = Pass.size();
 		Out.Layout = Out.Parameters;
 		auto& Total = Out.Layout;
@@ -210,8 +221,18 @@ struct FMaterialPassBindingLayout
 	}
 	[[nodiscard]] std::span<const FShaderBinding> GetVertexParameterBindings() const noexcept
 	{
-		if (PassFieldCount > FieldBindings.size()) return {};
-		return std::span(FieldBindings).subspan(PassFieldCount);
+		if (PassFieldCount+ResourceFields.size() > FieldBindings.size()) return {};
+		return std::span(FieldBindings).subspan(PassFieldCount,
+			FieldBindings.size()-PassFieldCount-ResourceFields.size());
+	}
+	[[nodiscard]] std::span<const MaterialResourceDetail::FField> GetResourceFields() const noexcept
+	{
+		return ResourceFields;
+	}
+	[[nodiscard]] std::span<const FShaderBinding> GetResourceBindings() const noexcept
+	{
+		if (ResourceFields.size()>FieldBindings.size()) return {};
+		return std::span(FieldBindings).last(ResourceFields.size());
 	}
 	[[nodiscard]] bool Matches(const IMaterialVertexFactory& VF) const noexcept
 	{
@@ -272,9 +293,22 @@ private:
 	std::vector<FRHIVertexBinding> VertexStreams;
 	std::size_t PassFieldCount = 0;
 	std::vector<FShaderBinding> FieldBindings;
+	std::vector<MaterialResourceDetail::FField> ResourceFields;
 	std::string Declarations;
 	std::string Error;
 };
+
+// Declare exact graph reads during pass setup. Empty layouts require no table,
+// bindings or graph reads. A missing or incompatible live resource rejects the pass.
+[[nodiscard]] inline std::optional<FPreparedMaterialResources> PrepareMaterialResources(
+	FRDGGraphView& Graph, IRDGPassBuilder& Pass, const FMaterialPassBindingLayout& Layout,
+	const FMaterialResources& Resources, const FRDGRenderTargetBindingSlots& Targets)
+{
+	FPreparedMaterialResources Out;
+	if (!Layout.IsValid(Layout.Layout.bUseBindless)
+		|| !Out.Prepare(Graph,Pass,Layout.GetResourceFields(),Layout.GetResourceBindings(),Resources,Targets)) return {};
+	return Out;
+}
 
 /// @brief Extensible rendering pass template registered by upper rendering pipelines.
 ///        Owns permutation pruning (`ShouldCompile`), stage selection, final GLSL assembly, and PSO setup.

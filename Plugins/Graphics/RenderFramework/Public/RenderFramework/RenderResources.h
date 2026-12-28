@@ -4,6 +4,7 @@
 #include <RDG/IRDG.h>
 #include <RDG/PassParameters.h>
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -78,6 +79,11 @@ struct FTemporalViews
 struct FGBuffer
 {
     FRDGTextureHandle BaseColorMetallic{}, NormalRoughness{}, SurfaceData{};
+    // Additional packed model attributes in RGBA16F. Unused entries are
+    // invalid. The signature identifies the producer's complete model policy.
+    static constexpr std::uint32_t MaxAttributes = KMaxRHIColorAttachments - 3;
+    std::array<FRDGTextureHandle, MaxAttributes> Attributes{};
+    std::array<std::uint64_t, 2> ShadingSignature{};
 };
 
 struct FRenderViewResources

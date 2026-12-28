@@ -9,7 +9,15 @@
 | 间接光与材质 | 插值顶点烘焙漫反射辐照度，按实例读取基础色、发光、金属度和粗糙度 | 相同 |
 | 透明 | 按变换后的 Section 包围盒中心由远至近排序，直接绘制 | CPU 同样排序，每个透明实例一条间接命令，GPU 剔除后保留顺序 |
 
-超过灯光容量或设备上限时拒绝该图。Alpha 使用直通颜色和只读深度，深度相等时按输入顺序，切穿彼此的面可能出现排序误差。两条路径都输出单采样线性 HDR `SceneColor` 和反向深度 `SceneDepth`，颜色为 RGBA16F，深度为 D32。每张图只支持一个前向主视图。
+超过灯光容量或设备上限时拒绝该图。Alpha 使用直通颜色和只读深度，深度相等时按输入顺序，切穿彼此的面可能出现排序误差。两条路径都输出单采样线性 HDR `SceneColor` 和反向深度 `SceneDepth`，颜色为 RGBA16F，深度为 D32。每张图绘制一个前向视图。
+
+## 实例参与条件
+
+`FView::bCapture` 默认为假，按 `FObject::Intent` 的 `MainView` 位筛选。单独绘制捕获图时设为真，改用 `Capture` 位。两种用途都要求实例与视图的 `VisibilityMask` 有交集，默认全层可见。非法意图位或无效实例会使图失败，即使该实例不参与当前视图。两条路径都先筛选再组批、排序和上传。Forward+ 将筛选后的候选交给 GPU 做视锥测试。
+
+- 关闭 `ReceiveShadow` 会跳过该实例的方向光阴影采样，保留点光源、烘焙间接光和自发光。已装配的 CSM 仍须提交有效请求。
+- 关闭 `VertexDisplacement` 后跳过该实例的顶点位移，剔除半径也去掉位移扩张，保留独立的覆盖率程序。两个开关复用实例行中的命令字，行宽仍为 112 字节，混合实例无需额外管线或拆批。
+- 项目准备实时 CSM 投影几何时，按 `CastShadow` 独立筛选，把同一份 `VertexDisplacement` 传给 `FCascadeDraw::bVertexDisplacement`。主视图看不见的物体仍可投影。`ContributeGI` 由间接光生产方消费，前向材质只读取烘焙结果。
 
 ## 组装示例
 
@@ -53,7 +61,7 @@ struct FPaint : Forward::FDefaultSurfaces
     static constexpr bool bMasked = true;
     static constexpr unsigned TextureCount = 1;
     static inline const std::array<FMaterialSurfaceProgram,1> Programs{{
-        {"surf.BaseColor *= SampleMaterial0(mp.UV1,mp.UV1Dx,mp.UV1Dy).rgb * mp.VertexColor.rgb;",
+        {"surf.BaseColor *= SampleGrad(0,GetUV(1),GetUVDx(1),GetUVDy(1)).rgb * GetColor(0).rgb;",
          {"offset.x = 0.03*uv0.y*sin(time+world.x);", "alpha *= step(0.2,uv0.y);", .03f}, 1}
     }};
 };
@@ -70,7 +78,7 @@ static constexpr std::array<Forward::FAtlasRegion,2> Regions{{
 }};
 Context.Blackboard->Emplace<Forward::FMaterialAtlas>(
     Forward::FMaterialAtlas{Albedo, ORM, Normal, Emission, Regions});
-Context.Blackboard->Emplace<Forward::FMaterialTextures>().Images[0] = DetailTexture;
+Context.Blackboard->Emplace<Forward::FMaterialTextures>().Images.push_back(DetailTexture);
 View.Time = FrozenTime;
 ```
 
@@ -78,8 +86,8 @@ View.Time = FrozenTime;
 - `FMeshes::Tangents` 与顶点一一对应，xyz 是与法线正交的局部单位切线，w 取正负 1 表示手性。带图集时额外绑定每顶点 16 字节的切线流。实例旋转作用于切线和法线。
 - `FObject::AtlasRegion` 为从 0 开始的区域号，最多 32768 个区域。矩形以基准层像素表示，整张图的宽高和每个矩形的坐标、尺寸须对齐到最粗 mip 的网格。每个 mip 都要按区域独立生成，最小区域在最粗层至少占一个像素。着色器先应用区域的 `UVScaleOffset`，由变换后的局部 UV 梯度和区域尺寸计算 LOD，再按较粗采样层缩进半个纹素并钳制坐标，避免相邻区域渗色。
 - 基础色和发光分别与实例颜色相乘。ORM 各通道依次控制环境光遮蔽、粗糙度和金属度。表面程序随后通过通用 `FMaterialSurfaceProgram` 约定修改材质，可读原始 `mp.UV0`、变换后的 `uv`、`dx`、`dy` 以及两组实例常量。`Program=0` 使用现有结果，1 至 65535 选择表中的对应程序。透明度独立保留。
-- `TextureCount` 取程序表中声明的最大附加纹理数，可选 0、1 或 2。启用后在当图发布 `FMaterialTextures`，只绑定声明的通道。用 `SampleMaterial0(uv,dx,dy)`、`SampleMaterial1(uv,dx,dy)` 显式传入采样坐标和梯度。使用图集时，附加纹理必须与基础图集共享尺寸、mip 和区域布局。坐标为区域内局部值。无图集时按整张纹理采样，各图尺寸独立。支持 RGBA8 sRGB、RGBA8 UNorm、RGBA16F，采用线性过滤与边缘钳制。
-- 开启 `bVertexChannels` 时，使用 `PackVertexChannels` 逐顶点填入 `FMeshes::Channels`，每个顶点 8 字节，附加 UV 使用半精度，线性顶点色使用 RGBA8 UNorm。在程序中读取 `mp.UV1`、`mp.UV1Dx`、`mp.UV1Dy` 和 `mp.VertexColor`。关闭时不绑定此流，第二套坐标及梯度默认零，颜色默认白色。
+- `TextureCount` 取程序表中声明的最大附加纹理数。总量受目标设备和本 Pass 的采样槽预算限制。启用后在当图发布 `FMaterialTextures`，只绑定声明的通道。用 `SampleGrad(index,uv,dx,dy)`、`SampleLevel(index,uv,lod)` 显式传入采样坐标和梯度或 mip。使用图集时，附加纹理必须与基础图集共享尺寸、mip 和区域布局。坐标为区域内局部值。无图集时按整张纹理采样，各图尺寸独立。支持 RGBA8 sRGB、RGBA8 UNorm、RGBA16F，采用线性过滤与边缘钳制。
+- 开启 `bVertexChannels` 时，按顶点范围把 `FVertexChannel` 列表写入 `FMeshes::Channels`。用 `GetUV`、`GetUVDx`、`GetUVDy`、`GetColor`、`GetData` 取得使用的通道。每个对象在 `FObject::Values` 中提供对应的 `GetValue` 输入。位移、遮罩和表面共用同一对象行。可用[公共材质编译前端](../../../../Docs/ArtMaterials.md)生成程序并检查字段槽位。多个程序共用一份图集时，应按各自槽位约定排布纹理。
 
 ## 轮廓、深度与阴影
 
@@ -88,6 +96,8 @@ View.Time = FrozenTime;
 - 配置实时 CSM 时，将 `Forward::MakeSilhouettes<FPaint>()` 返回的表传入阴影生产者，并按 [CSM 输入协议](../ShadowRenderFeature/Public/ShadowRenderFeature/CascadeDepth.h) 提供对应的 `FCascadeGeometry::Silhouettes`。动态投影绘制使用 `Table.Find(FPaint::Programs[Object.Program-1].Silhouette)` 选择轮廓，顶点提供原始 UV0。`FCSMRequest::MaterialTime` 须与主视图相同。投影的变换、基础遮罩、透明度和阈值由同一份输入准备。使用分块图集时，投影方仍须明确提供匹配的遮罩与 UV 变换。每个实例的投影几何由项目组装。Forward 当前没有单独的速度附件。
 
 ## 验收
+
+默认材质的两组计时保持画面和输入数量不变。`eligible=2048` 让全部实例参加视锥测试，`eligible=1024` 在测试前用视图用途和可见层各排除 512 个视锥外实例。另对插入隐藏实例的场景读回间接命令，核对移动端和桌面端分别只上传 4 行和 6 行。
 
 - [Graphics.ForwardPipeline](../../../../Tests/Integration/ForwardPipelineTests.cpp) 比较阴影、点光源、烘焙间接光、前后遮挡、透明混色、UI 和最终输出的像素，检查间接命令和灯光掩码，覆盖无效输入、项目着色器失败后重试及可选异步计算。
 - [ForwardAtlasCases](../../../../Tests/Integration/ForwardAtlasCases.h) 验证两种可见性后端共用同一图集协议。覆盖相邻色块、梯度选择 mip、切线旋转与镜像、ORM、发光、额外纹理、UV1、顶点色、视锥外物体经 WPO 移入视野、初始透明度为零的动态覆盖率、直通透明度及错误恢复。另以单张独立纹理验证无图集输入。逐像素检查后方透明图元仅填补动态裁剪留下的空洞，排除级联边界和 PCF 过滤范围后，再将实际 CSM 阴影与主视图轮廓对照。

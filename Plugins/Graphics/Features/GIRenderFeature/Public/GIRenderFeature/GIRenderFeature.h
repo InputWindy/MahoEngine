@@ -3,8 +3,39 @@
 #include <GIRenderFeature/IndirectParameters.h>
 #include <GPUDriven/Detail/ViewResources.h>
 
+#include <cstdint>
+#include <span>
+#include <string>
+
+namespace Maho::SurfaceCache
+{
+struct FCapture;
+struct FMesh;
+class ISurfaceCache;
+}
+
 namespace Maho::GPUDriven
 {
+// Borrowed for one CPU bake. Each material capture has an explicit source
+// in the frozen scene, including its resolved instance intent. Mesh.Id is
+// an independent capture key, never an object or candidate array offset.
+struct FCardCaptureSource
+{
+    const FScene* Scene{};
+    std::uint32_t CandidateIndex{};
+    const SurfaceCache::FMesh* Mesh{};
+};
+
+// Use an IndirectCapture view. The caller selects the geometry representation
+// and prepares world-relative meshes. All scene and mesh references must
+// remain live for the call. No device is required. Allocation errors may throw.
+// This replaces Out. Failure leaves it empty. Success with no contributors
+// also leaves it empty: omit the card provider and supply sky SH directly.
+// For a new nonempty capture use Upload before Relight or ReadOnly.
+[[nodiscard]] bool BuildSurfaceCapture(const FView& View, std::span<const FCardCaptureSource> Sources,
+    const SurfaceCache::ISurfaceCache& Cache, std::uint32_t AtlasEdge, SurfaceCache::FCapture& Out,
+    std::string& Error);
+
 // Bound card tables and SH belong to one graph only. The lighting consumer
 // cannot substitute a different sky, atlas or camera list after preparation.
 struct FResolvedViews;

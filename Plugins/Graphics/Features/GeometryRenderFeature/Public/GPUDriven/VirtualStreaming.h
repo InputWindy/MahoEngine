@@ -21,6 +21,9 @@ struct FVirtualFile
     std::uint64_t Offset = 0, Bytes = 0;
     float NormalizedError = 0.001f;
     bool OneSided = false;
+    // Optional immutable streams indexed in *decoded* global vertex order.
+    // One dense range. No overlap with NMC3 UV1, Color or Custom0.
+    std::shared_ptr<const FVertexChannelStore> ExtraChannels{};
 };
 
 struct FVirtualStreamBudget
@@ -30,9 +33,9 @@ struct FVirtualStreamBudget
     std::uint32_t ResidentPages = 256, InstallPages = 32;
     std::uint64_t MaxReadBytes = 64ull << 20;
     // Per-publication core geometry pool capacity, including free windows.
-    // Count 16 bytes per vertex (24 if any streamed asset specifies UV1
-    // or Color) and 4 per index, excluding the shared decode table, headers
-    // and optional 16-byte tangent stream.
+    // Count 16 bytes per vertex plus this file's real channel stride,
+    // and 4 per index, excluding the shared decode table, directories,
+    // headers and optional 16-byte tangent stream.
     // Roots stay pinned when over budget. Does not count the base scene,
     // metadata, staging, duplicate flight slots or other cuts.
     std::uint64_t GeometryBytes = 64ull << 20;

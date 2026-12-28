@@ -64,7 +64,17 @@ public:
     static FRenderRequirements Requirements(FRenderRequirements R, const FConfig& Config) noexcept
     {
         if (!Config.Programs.empty())
+        {
             R.MinPushConstantBytes = std::max<std::uint32_t>(R.MinPushConstantBytes, FCascadeDepthPasses::SilhouettePushBytes);
+            const auto Used = Config.Inputs();
+            if (Used.Textures)
+            {
+                R.Bindless = true;
+                R.MinBindlessTextures = std::max(R.MinBindlessTextures, 1u);
+            }
+            if (Used.Textures || Used.Values || Used.UVs > 1 || Used.Colors || Used.Data)
+                R.MinStorageBufferRange = std::max<std::uint64_t>(R.MinStorageBufferRange, sizeof(std::uint32_t));
+        }
         return R;
     }
     bool Initialize(const FRenderContext& Context, std::string& Error, const FConfig& Config = {})

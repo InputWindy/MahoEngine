@@ -164,20 +164,24 @@ MAHO_BEGIN_SHADER_PARAMETERS(FSource)
     MAHO_READ_BUFFER(Previous)
 MAHO_END_SHADER_PARAMETERS()
 
-template<bool Reuse>
+template<bool Reuse, std::size_t Count>
 struct TMega
 {
     using FPrevious = std::conditional_t<Reuse, FSource, FUnused>;
     static constexpr FShaderGroupSize GroupSize{8, 8, 1};
     MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
         MAHO_INCLUDE_SHADER_PARAMETERS(FSurfaceParameters, SurfaceInputs)
+        MAHO_INCLUDE_SHADER_PARAMETERS(TModelInputs<Count>, Attributes)
         MAHO_READ_BUFFER(LightTable)
         MAHO_READ_WRITE_BUFFER(LightCounters)
         MAHO_INCLUDE_SHADER_PARAMETERS(FPrevious, SourceBuffer)
         MAHO_WRITE_BUFFER(Reservoir)
     MAHO_END_SHADER_PARAMETERS()
-    static inline const auto Source = std::string(Header) + (Reuse ? "#define SPATIAL\n" : "")
-        + Common + UnifiedBrdf + Local + Surface + Sampling + R"glsl(
+    using FSourceInputs = MaterialLighting::FModels;
+    static std::string BuildSource(FSourceInputs Models)
+    {
+        return std::string(Header) + (Reuse ? "#define SPATIAL\n" : "")
+        + Common + SurfaceLibrary(Models, MaterialLighting::EStage::Reservoir) + Local + Sampling + R"glsl(
 void main() {
     uvec2 p=gl_GlobalInvocationID.xy;
     uvec2 extent=uvec2(textureSize(ReverseDepth,0));
@@ -217,7 +221,7 @@ void main() {
             float inverseProposal=float(config.x);
             ++count;
 #endif
-            vec3 c=KDMegaLightContribution(loadLight(i),s.world,s.n,s.v,s.base,s.rough,s.metal);
+            vec3 c=KDMegaLightContribution(loadLight(i),s);
             float luminance=dot(c,vec3(0.2126,0.7152,0.0722));
             if (!(luminance>1e-9)) continue;
 #ifdef SPATIAL
@@ -243,6 +247,7 @@ void main() {
     Reservoir[b+1u]=floatBitsToUint(result);
 }
 )glsl";
+    }
 };
 
 } // namespace Maho::GPUDriven::LightingShaders

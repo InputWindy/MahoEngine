@@ -52,10 +52,20 @@ vec4 VFSpriteVector(uint i) {
 vec3 VFSpritePosition(vec4 originU, vec3 vDepth, vec2 corner) {
     return vec3(originU.xy + corner.x * originU.zw + corner.y * vDepth.xy, vDepth.z);
 }
-FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
+vec2 VFSpriteCorner(uint vertexId) {
     const vec2 corners[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1),
                                    vec2(0,0), vec2(1,1), vec2(0,1));
-    vec2 corner = corners[vertexId];
+    return corners[vertexId];
+}
+vec2 VFReadUV(uint vertex, uint channel, vec2 uv0) {
+    return channel == 0u ? uv0 : channel == 1u ? VFSpriteCorner(vertex) : vec2(0);
+}
+vec4 VFReadColor(uint vertex, uint channel) {
+    return channel == 0u ? VFSpriteVector(uint(gl_InstanceIndex) * 24u + 20u) : vec4(1);
+}
+vec4 VFReadData(uint vertex, uint channel) { return vec4(0); }
+FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
+    vec2 corner = VFSpriteCorner(vertexId);
     uint i = instanceId * 24u;
     vec4 originU = VFSpriteVector(i);
     vec3 vDepth = VFSpriteVector(i + 4u).xyz;
@@ -67,8 +77,7 @@ FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
     return FVertexFactoryOutput(
         VFSpritePosition(originU, vDepth, corner),
         VFSpritePosition(VFSpriteVector(i + 8u), VFSpriteVector(i + 12u).xyz, corner),
-        vec3(0,0,1), tangent, mix(rect.xy, rect.zw, corner), corner,
-        VFSpriteVector(i + 20u), VFSprites[i + 7u]);
+        vec3(0,0,1), tangent, mix(rect.xy, rect.zw, corner), VFSprites[i + 7u]);
 }
 )glsl";
 };
@@ -123,6 +132,15 @@ mat4 VFTileMatrix(uint i) {
 float VFHeight(ivec2 texel) {
     return texelFetch(VFHeightmap, texel, 0).r;
 }
+vec2 VFReadUV(uint vertex, uint channel, vec2 uv0) {
+    if (channel == 0u) return uv0;
+    if (channel != 1u) return vec2(0);
+    uint width = VFTile[9].x + 1u;
+    uvec2 texel = VFTile[9].zw + uvec2(vertex % width, vertex / width);
+    return (vec2(texel) + 0.5) / vec2(textureSize(VFHeightmap, 0));
+}
+vec4 VFReadColor(uint vertex, uint channel) { return vec4(1); }
+vec4 VFReadData(uint vertex, uint channel) { return vec4(0); }
 vec2 VFTileUV(ivec2 grid, uvec2 quads) {
     // A pack/unpack pair can be optimized away on this arithmetic path.
     // Round to ten fraction bits, with 2^-24 as the subnormal step.
@@ -153,7 +171,6 @@ FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
     vec4 tangent = vec4(normalize(vec3(1.0, 0.0, gradient.x)), 1.0);
     FVertexFactoryOutput result = VFTransformVertex(position, position, normal, tangent,
         VFTileUV(grid, quads), VFTileMatrix(0u), VFTileMatrix(4u), VFTile[8].x);
-    result.UV1 = (vec2(texel) + 0.5) / vec2(textureSize(VFHeightmap, 0));
     return result;
 }
 )glsl"};

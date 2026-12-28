@@ -16,7 +16,7 @@ FRDGBufferHandle Storage(FRDGGraphView& Graph, std::string_view Name, std::uint6
 
 
 bool Select(const FSelectionBackend::FState& State, const FRenderFrameContext& Context, const FSelectionInputs& In,
-            const FSelectionInput& Input, const FOutput& Output, FSelection& Passes, FRDGTextureHandle Retest)
+            std::size_t ViewIndex, const FSelectionInput& Input, const FOutput& Output, FSelection& Passes, FRDGTextureHandle Retest)
 {
     auto& Graph = Context.Builder;
     const auto& View = *Input.View;
@@ -24,20 +24,30 @@ bool Select(const FSelectionBackend::FState& State, const FRenderFrameContext& C
     const auto Flags = Context.Caps->bAsyncComputeActive ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None;
     const auto BatchCount = static_cast<std::uint32_t>(S.Batches.size());
     const auto N = static_cast<std::uint32_t>(S.Candidates.size());
+    if (In.ExtraCommands>N || In.ExtraCounters>In.ExtraCommands || bool(In.ExtraCommands)!=bool(In.ExtraCounters)
+        || BatchCount>UINT32_MAX-In.ExtraCounters || N>UINT32_MAX-In.ExtraCommands) return false;
+    const std::uint64_t Starts = BatchCount + In.ExtraCounters;
+    const auto Words = Starts + (In.ExtraCounters ? N : 0u);
+    if (Words > UINT32_MAX || Graph.GetBufferSize(In.Windows) < Words * sizeof(std::uint32_t)) return false;
     const auto Extent = Input.Extent;
     const auto CullBucket = [&](FOutput& Pass, std::uint32_t BlendMask,
                                 FRDGTextureHandle Prior, FRDGTextureHandle Retest)
     {
-        Pass.Counts = Storage(Graph, "GPUDriven.Counts", sizeof(std::uint32_t) * S.Batches.size(),
+        // Resolve consumes the original rigid stream. There are no direct
+        // commands to prepare for a fully rigid opaque bucket.
+        const bool Direct=In.ExtraCounters && (!Input.Resolve || BlendMask!=OpaqueMask || (In.DeformedBlends & OpaqueMask));
+        const auto Counters=BatchCount+(Direct ? In.ExtraCounters : 0u);
+        Pass.Counts = Storage(Graph, "GPUDriven.Counts", sizeof(std::uint32_t) * Counters,
             U::Indirect | U::TransferSrc);
-        Pass.Commands = Storage(Graph, "GPUDriven.Commands", S.Candidates.size() * sizeof(FRHIDrawIndexedIndirectCommand),
+        Pass.Commands = Storage(Graph, "GPUDriven.Commands", (S.Candidates.size()+(Direct ? In.ExtraCommands : 0u)) * sizeof(FRHIDrawIndexedIndirectCommand),
             U::Indirect | U::TransferSrc);
         Pass.Visible = Storage(Graph, "GPUDriven.Visible", S.Candidates.size() * sizeof(FPulledDraw), U::TransferSrc);
         if (!Graph.AddPass("GPUDriven.ResetCounts", Context.Pipelines.GetOrCreateComputePipeline(State.Clear),
-                FClearCounts::FParameters{Pass.Counts, BatchCount}, Dispatch2D({BatchCount,1}), Flags))
+                FClearCounts::FParameters{Pass.Counts, Counters}, Dispatch2D({Counters,1}), Flags))
             return false;
         const FCullData Data{In.Candidates, In.Windows, In.Rows, Pass.Counts, Pass.Visible, Pass.Commands,
-            View.ViewProjection, View.VisibilityMask, N, {float(Extent.Width),float(Extent.Height)}, BlendMask, View.LodScale};
+            View.ViewProjection, View.VisibilityMask, N, {float(Extent.Width),float(Extent.Height)}, BlendMask, View.LodScale, Direct ? Counters : 0u,
+            static_cast<std::uint32_t>(View.Purpose(ViewIndex))};
         return State.Cull.Record(Context, Data, Output, Prior, Retest, Flags);
     };
     Passes.Solid.BatchCount = BatchCount;
@@ -89,8 +99,8 @@ bool FSelectionBackend::Record(const FRenderFrameContext& Context, const FSelect
         auto& Out = Result.Views[I];
         if (!RecordHierarchy(Context, View, Out.Solid, In.Nodes, In.Roots, State->Hierarchy, State->Clear, Flags)
             || (View.VirtualGeometry && !State->VirtualGeometry.Record(Context, View,
-                {In.Instances, In.NanoNodes, In.Clusters, In.Ownership}, Out.Solid.VirtualGeometry))
-            || !Select(*State, Context, In, Request, Out.Solid, Out, {})) return false;
+                {In.Instances, In.NanoNodes, In.Clusters, In.Ownership, static_cast<std::uint32_t>(View.Purpose(I))}, Out.Solid.VirtualGeometry))
+            || !Select(*State, Context, In, I, Request, Out.Solid, Out, {})) return false;
     }
     return true;
 }
@@ -108,10 +118,10 @@ bool FSelectionBackend::Retest(const FRenderFrameContext& Ctx, const FSelectionI
         || !In.Rows.IsValid()) return false;
     Late.Solid.HierarchyMask = Early.HierarchyMask;
     Late.Solid.VirtualGeometry = Early.VirtualGeometry;
-    return Select(*State, Ctx, In, Request, Early, Late, Pyramid);
+    return Select(*State, Ctx, In, Index, Request, Early, Late, Pyramid);
 }
 
-bool FSelectionBackend::Compact(const FRenderFrameContext& Context, const FView& View,
+bool FSelectionBackend::Compact(const FRenderFrameContext& Context, const FView& View, std::size_t ViewIndex,
     FRDGBufferHandle Candidates, FRDGBufferHandle Rows, FRDGBufferHandle Indices, std::uint32_t Count,
     FOutput& Geometry, FOutput& Work) const
 {
@@ -129,7 +139,7 @@ bool FSelectionBackend::Compact(const FRenderFrameContext& Context, const FView&
     const auto Flags = Context.Caps->bAsyncComputeActive ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None;
     const FCullData Data{Candidates, Indices, Rows, VisibleCount, Work.Visible, Work.Commands,
         View.ViewProjection, View.VisibilityMask, Count, {float(Extent.Width),float(Extent.Height)},
-        TranslucentMask, View.LodScale};
+        TranslucentMask, View.LodScale, 0u, static_cast<std::uint32_t>(View.Purpose(ViewIndex))};
     if (!State->Cull.Record(Context, Data, Geometry, Geometry.Pyramid, {}, Flags)) return false;
     return true;
 }

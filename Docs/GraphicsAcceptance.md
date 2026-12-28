@@ -1,5 +1,17 @@
 # Graphics 冻结与验收
 
+## 2026-12-28 材质程序、实例相关性与阴影采样
+
+**Graphics 整体重新冻结。** 从 `89dc1fa` 开始的专项已结束。各 RenderFeature 根据自身输入推导 Relevance。实例声明参与资格，管线以 Traits 选择后端。同一批次的投射、接收和位移差异无需逐实例创建着色器变体。
+
+- [材质公共前端](MaterialFrontendAcceptance.md)和[独立程序验收](MaterialProgramsAcceptance.md)覆盖具名资源、跨阶段传值、编译与调度、VertexFactory 和 Material Resolve。[光照与 GBuffer](SurfaceLighting.md)记录模型装配契约和边界。
+- [实例渲染验收](RenderParticipation.md)覆盖 8,192 个实例在同一批次混用 64 种设置、稀疏更新、共享缓冲与失败恢复。对应的[Gameplay 快照](GameplayAcceptance.md)同步恢复冻结。
+- [阴影验收](ShadowSamplingAcceptance.md)记录接收面偏差、逐视图抖动、交叉遮挡和真实透光缝的对照。单层深度对重叠草叶仍有小幅漏光残差。
+
+Windows Development 与 Shipping 各通过 138/138 项 CTest。浮空岛回放覆盖 13 个机位，两种配置的交互预览各通过 72 次窗口呈现。Android arm64-v8a API 26 两种配置只交叉编译相关目标，本轮未在 Android 设备、Linux、macOS 或 iOS 验证。
+
+按[冻结清单算法](GameplayAcceptance.md#冻结清单)核对 `Plugins/Graphics/` 下的 256 个版本库文件，SHA-256 为 `7628c110919c89598fa97314cf39a4e8d6df681fb6b65f2519577f4109d6085b`。下文保留历次验收与当时的清单。
+
 ## 2026-12-28 材质表达第一阶段
 
 **Graphics 整体恢复冻结。** 本轮从 `784a7ec` 开始的材质表达专项授权已结束。共用的表面、世界位置偏移与覆盖率程序替代独立的可见性风摆和遮罩入口。用法与限制见[材质约定](ArtMaterials.md)，测试方法、实景结果和性能代价见[材质专项验收](ArtMaterialAcceptance.md)。本轮未变更 Engine、资产、Gameplay 或原始场景文件。

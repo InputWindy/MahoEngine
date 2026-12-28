@@ -10,20 +10,19 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace Maho::GPUDriven
 {
-// Match the order of the source LOD's vertices, including duplicated seams.
-// Each empty channel supplies UV (0,0) or linear white respectively. UV1 is
-// stored as binary16, Color as linear UNorm8. Non-finite or out-of-range
-// values fail Build. Nonempty channels must cover every vertex in that LOD.
+// Sparse, numbered streams matching the LOD vertex order, including
+// duplicated seams. Each stream must cover the entire LOD. Missing UVs
+// and user data read zero; missing vertex colors read linear white.
 struct FMeshChannels
 {
-    std::span<const FShaderFloat2> UV1{};
-    std::span<const FShaderFloat4> Color{};
+    std::span<const FVertexChannel> Streams{};
 };
 
 // All views are borrowed only during Build. Supply the complete LOD payloads
@@ -67,17 +66,23 @@ struct FHeightSource
     std::span<const float> LodHints;
 };
 
-// Sparse rigid/instance movement keyed by snapshot identity, never by GPU
+// Sparse instance history keyed by snapshot identity, never by GPU
 // row. Index follows the current proxy's instance stream (zero otherwise).
 // The publisher maps a stable simulation instance to its current index,
 // supplying the last submitted relative transform in the prior view origin.
-// Omitted identities retain their current pose. Invalidate the view history
-// for topology changes or origin rebases without corresponding transforms.
+// Omitted identities retain their current pose and eligibility. For changes
+// submit the previous resolved intent and effective layer mask, even when
+// the transform is stationary. An omitted field means unchanged. Republish
+// after the transition so the same rejection does not persist. Invalidate
+// view history for topology changes, view-layer changes or origin rebases
+// without corresponding transforms.
 struct FPreviousTransform
 {
     Gameplay::FRenderProxyKey Proxy{};
     std::uint32_t Instance = 0;
     FShaderMatrix4 World = FVertexObjectData::Identity;
+    std::optional<Gameplay::FRenderIntent> Intent{};
+    std::optional<std::uint32_t> VisibilityMask{};
 };
 
 struct FSceneInput
@@ -107,8 +112,11 @@ struct FCandidate
     std::uint32_t IndexCount = 0;
     std::uint32_t VisibilityMask = 0;
     std::uint32_t Batch = 0;
-    std::uint32_t Reserved = 0;
+    // Eligibility survives LOD and NanoMesh expansion. The GPU selects the
+    // requested use independently from the 32 layer bits.
+    Gameplay::FRenderIntent Intent{};
 };
+static_assert(sizeof(Gameplay::FRenderIntent) == 4 && offsetof(FCandidate, Intent) == 60);
 static_assert(sizeof(FCandidate) == 64 && offsetof(FCandidate, Draw) == 32 && offsetof(FCandidate, IndexCount) == 48);
 
 // Each batch owns one disjoint range of candidates. The GPU compacts visible
@@ -130,6 +138,9 @@ struct FScene
 {
     Gameplay::FRenderSceneSnapshot Snapshot;
     std::vector<FAssetGuid> Materials;
+    // GPUDriven reserves Padding[1] for excluded prior layers and Padding[2]
+    // for rejected view-purpose bits. Zero in both words retains history.
+    // Fixed factories use the same two words in the object or tile uniform.
     std::vector<FVertexObjectData> Objects;
     std::vector<FStaticMeshVertex> Vertices;
     std::vector<FSkinnedMeshVertex> SkinVertices;
@@ -144,10 +155,9 @@ struct FScene
     // domains. Its immutable packet owns the actual geometry streams.
     std::vector<FQuantizedBounds> QuantizationBounds;
     std::vector<std::uint16_t> VertexDomains; // Exactly one per Vertices entry.
-    // Optional prefixes indexed like Vertices and SkinVertices. Entries
-    // beyond each prefix implicitly supply neutral data, including pages
-    // with no secondary attributes. Shared geometry stores these only once.
-    std::vector<FPackedVertexChannels> Channels, SkinChannels;
+    // Absolute vertex IDs in the respective pools. Shared LODs are stored
+    // once, without padding for plain meshes or holes in semantic indices.
+    FVertexChannelStore Channels, SkinChannels;
     std::vector<float> MaterialDisplacements;
 };
 

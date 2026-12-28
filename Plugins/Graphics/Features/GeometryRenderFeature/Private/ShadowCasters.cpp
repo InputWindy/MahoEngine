@@ -1,7 +1,7 @@
 // Spatial ordering adapted from Maho2 NanoMesh (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 #include <GPUDriven/ShadowCasters.h>
-#include <Material/MaterialTypes.h>
+#include <GPUDriven/NanoChannels.h>
 #include <NanoMesh/NanoMeshHierarchy.h>
 #include "NanoMeshDomain.h"
 #include "ShadowSections.h"
@@ -12,6 +12,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <unordered_map>
 #include <utility>
@@ -83,6 +84,7 @@ struct FGeometry
     std::vector<FSurfaceImage> Textures;
     U32 ClusterGroups = 0;
     FMaterialSilhouettes Silhouettes;
+    Private::FShadowInputs Inputs;
     std::vector<VirtualShadow::FBounds> AnimatedBounds;
 };
 
@@ -145,7 +147,8 @@ class FBuilder
 {
 public:
     FBuilder(const FShadowScene& Input, const FRHICapabilities& Limits, FGeometry& Result)
-        : Scene(Input.Scene), Surfaces(Input.Surfaces), Caps(Limits), Out(Result), Remap(Input) {}
+        : Scene(Input.Scene), Surfaces(Input.Surfaces), Caps(Limits), Out(Result),
+          Images{Limits, Result.Textures, {}, {}}, Remap(Input) {}
 
     bool Build(const FShadowScene& Input, std::span<const FNanoSection> Sections, U32 MinSpatialClusters,
                std::string& Error)
@@ -155,15 +158,33 @@ public:
         if (!Private::SelectShadowSections(Input,Selected,Error)) return false;
         Out.Silhouettes = CollectSilhouettes(Surfaces);
         if (!Out.Silhouettes.IsValid()) return Fail("Invalid shadow silhouette expression");
-        std::unordered_map<U32,const FNanoMeshAsset*> Hierarchies;
+        // An animated receiver elsewhere in the scene does not turn this
+        // packet into a programmable one. Avoid allocating its columns.
+        if (!Out.Silhouettes.Programs.empty() && std::ranges::any_of(Selected, [&](const auto& S)
+        {
+            const auto& Surface = Surfaces[S.Candidate->Draw.MaterialIndex];
+            return S.Programmed && !Private::ConstantHole(Surface);
+        })) Out.Inputs.Layout = Shadow::FSilhouetteLayout(Out.Silhouettes);
+        std::unordered_map<U32,const FNanoSection*> Hierarchies;
+        // Bind against the source scene once. Selection may omit any number
+        // of valid bindings due to layers, render intent or material coverage.
         for (const auto& Section : Sections)
         {
             if (Section.Candidate >= Scene.Candidates.size() || !Section.Asset || !Section.Asset->IsValid()
-                || !Hierarchies.emplace(Section.Candidate,Section.Asset).second)
+                || !Hierarchies.emplace(Section.Candidate,&Section).second)
                 return Fail("Invalid or duplicate NanoMesh shadow section");
+            const auto& C = Scene.Candidates[Section.Candidate];
+            if (!C.Intent.IsValid() || C.Batch >= Scene.Batches.size() || C.Draw.MaterialIndex >= Surfaces.size()
+                || C.Draw.ObjectIndex >= Scene.Objects.size() || C.Draw.VertexOffset >= Scene.Vertices.size()
+                || C.Center[3] != -1 || C.HalfSize[3] != MaxFloat)
+                return Fail("Invalid NanoMesh shadow anchor or authored LOD");
+            const auto& Batch = Scene.Batches[C.Batch];
+            if (Batch.Geometry != EGeometry::Rigid || Section.Candidate < Batch.First
+                || Section.Candidate - Batch.First >= Batch.Count)
+                return Fail("NanoMesh shadows require a rigid section belonging to its batch");
         }
-        std::size_t Count = 0, Matched = 0, Casting = 0;
-        RowsBySurface.assign(Surfaces.size(), UINT32_MAX);
+        std::size_t Count = 0, Casting = 0, ProgramIndices = 0;
+        RowsBySurface.assign(Surfaces.size(), {UINT32_MAX, UINT32_MAX});
         for (const auto& S : Selected)
         {
             const auto& C = *S.Candidate;
@@ -171,43 +192,55 @@ public:
             if (!Hierarchies.empty())
             {
                 const auto It = Hierarchies.find(static_cast<U32>(&C - Scene.Candidates.data()));
-                if (It != Hierarchies.end())
-                {
-                    if (Scene.Batches[C.Batch].Geometry != EGeometry::Rigid || C.Draw.VertexOffset >= Scene.Vertices.size()
-                        || C.Center[3] != -1 || C.HalfSize[3] != MaxFloat || C.Draw.ObjectIndex >= Scene.Objects.size())
-                        return Fail("NanoMesh shadows require a selected rigid section without other LODs");
-                    ++Matched;
-                    Size = It->second->Indices.size();
-                }
+                if (It != Hierarchies.end()) Size = It->second->Asset->Indices.size();
             }
             if (Private::ConstantHole(Surfaces[C.Draw.MaterialIndex])) continue;
-            if (!Material(C.Draw.MaterialIndex)) return Fail("Invalid shadow caster material or mask texture binding");
+            if (!Material(C.Draw.MaterialIndex, S.Programmed)) return Fail("Invalid shadow caster material or mask texture binding");
             if (Size > UINT32_MAX - Count) return Fail("Shadow index range overflow");
             Count += Size;
+            if (S.Programmed) ProgramIndices += Size;
             ++Casting;
         }
-        if (Matched != Sections.size()) return Fail("No selected shadow candidate for NanoMesh");
         if (!Count) return true;
         const auto Limit = Caps.MaxStorageBufferRange;
         const auto VertexLimit = std::min<U64>(Limit / sizeof(FVertex), UINT32_MAX / 4u);
         if (!VertexLimit || Out.Materials.size() > Limit / sizeof(FMaterial)
             || Out.Materials.size() > UINT32_MAX / 8u || Casting > Limit / sizeof(FCluster))
             return Fail("Shadow caster tables exceed device limits");
-
+        const auto& Layout = Out.Inputs.Layout;
+        const auto Budget = std::min<U64>(Limit / 4, UINT32_MAX) - Out.Materials.size()*8ull;
+        if (!Layout.Fits(1, Out.Materials.size(), Budget))
+            return Fail("Shadow silhouette data exceed device limits");
+        auto PrefixLimit = VertexLimit;
+        if (Layout.VertexWords())
+        {
+            PrefixLimit = std::min<U64>(VertexLimit, (Budget-Out.Inputs.Materials.size()) / Layout.VertexWords());
+            const auto Reserve = std::min<U64>(PrefixLimit, Private::ShadowVertexReserve(Scene, ProgramIndices));
+            Out.Inputs.Vertices.reserve(Reserve * Layout.VertexWords());
+            // The cluster order may change again during spatial grouping.
+            // Stable partition only the emission order, never existing IDs.
+            if (ProgramIndices != Count)
+                std::stable_partition(Selected.begin(), Selected.end(), [&](const auto& S)
+                {
+                    return S.Programmed;
+                });
+        }
         Out.Vertices.reserve(std::min(Private::ShadowVertexReserve(Scene, Count), static_cast<std::size_t>(VertexLimit)));
         Out.Indices.reserve(Count);
         Out.Clusters.reserve(Casting + Count / (3 * MaxTriangles));
         for (const auto& S : Selected)
         {
-            if (Private::ConstantHole(Surfaces[S.Candidate->Draw.MaterialIndex])) continue;
+            const auto& Surface = Surfaces[S.Candidate->Draw.MaterialIndex];
+            if (Private::ConstantHole(Surface)) continue;
+            const auto MaxVertices = S.Programmed ? PrefixLimit : VertexLimit;
             const auto It = Hierarchies.empty() ? Hierarchies.end()
                 : Hierarchies.find(static_cast<U32>(S.Candidate - Scene.Candidates.data()));
             if (It != Hierarchies.end())
             {
-                if (!NanoSection(*S.Candidate,*It->second,VertexLimit))
+                if (!NanoSection(S,*It->second,MaxVertices))
                     return Fail("Invalid NanoMesh shadow hierarchy, vertex or device limit");
             }
-            else if (!Section(S, VertexLimit))
+            else if (!Section(S, MaxVertices))
                 return Fail("Invalid shadow caster vertex, transform, index or storage range");
             if (Out.Clusters.size() > Limit / sizeof(FCluster) || Out.Clusters.size() > UINT32_MAX / 12u)
                 return Fail("Shadow caster cluster table exceeds device limits");
@@ -225,7 +258,11 @@ private:
     void GatherAnimatedBounds(std::size_t Count)
     {
         const auto Clusters = std::span(Out.Clusters).first(Count);
-        const auto Animated = [&](const FCluster& C) { return (Out.Materials[C.MaterialRow].Flags >> 1u) != 0; };
+        const auto Animated = [&](const FCluster& C)
+        {
+            const auto Row = C.MaterialRow & ~VirtualShadow::FPageGeometry::DisableDisplacement;
+            return (Out.Materials[Row].Flags >> 1u) != 0;
+        };
         const auto GroupSize = (std::ranges::count_if(Clusters, Animated) + 63) / 64;
         std::ptrdiff_t Remaining = 0;
         for (const auto& C : Clusters)
@@ -246,44 +283,27 @@ private:
         }
     }
 
-    bool Material(U32 Id)
+    U32 MaterialBinding(const Private::FShadowSection& S) const
     {
-        auto& Row = RowsBySurface[Id];
+        const auto Row = RowsBySurface[S.Candidate->Draw.MaterialIndex][S.Programmed];
+        return S.Programmed && S.DisableDisplacement ? Row | VirtualShadow::FPageGeometry::DisableDisplacement : Row;
+    }
+
+    bool Material(U32 Id, bool Programmed)
+    {
+        auto& Row = RowsBySurface[Id][Programmed];
         if (Row != UINT32_MAX) return true;
         const auto& S = Surfaces[Id];
         const bool Masked = S.Blend == ESurfaceBlend::Masked;
-        if (Masked && !RegisterImage(S.Albedo)) return false;
-        const auto Program = Out.Silhouettes.Find(S.Program.Silhouette);
+        U32 Image;
+        if (Masked && S.Albedo.Texture.IsValid() && !Images.Add(S.Albedo, Image, true)) return false;
+        if (!Out.Inputs.AddMaterial(S, Images, nullptr, Programmed)) return false;
+        const auto Program = Programmed ? Out.Silhouettes.Find(S.Program.Silhouette) : 0u;
         if (Program == UINT32_MAX) return false;
         const auto& V = S.UVScaleOffset;
         Row = static_cast<U32>(Out.Materials.size());
         Out.Materials.push_back({{V.X,V.Y,V.Z,V.W}, S.Color.W, S.AlphaCutoff,
             Masked ? S.Albedo.BindlessIndex : KInvalidBindlessIndex, (Program << 1u) | U32(Masked)});
-        return true;
-    }
-
-    bool RegisterImage(const FSurfaceImage& Image)
-    {
-        const auto Slot = Image.BindlessIndex;
-        if (!Image.Texture.IsValid())
-            return Image.Texture == FRHITextureHandle{} && Slot == KInvalidBindlessIndex;
-        const auto& D = Image.Desc;
-        if (!Caps.bBindless || Slot >= Caps.MaxBindlessTextures || Slot > FMaterialTextureRef::KSlotMask
-            || !D.Width || !D.Height || !D.MipLevels || D.Depth != 1 || D.ArrayLayers != 1 || !D.HasValidUsage()
-            || D.Dimension != ERHITextureDimension::Texture2D || D.SampleCount != ERHISampleCount::Count1
-            || !HasFlag(D.Usage, ERHITextureUsage::Sampled) || D.Format == ERHIFormat::Unknown
-            || IsDepthFormat(D.Format) || IsIntegerColorFormat(D.Format)) return false;
-        const auto [Binding, NewSlot] = Slots.emplace(Slot, Image.Texture);
-        if (!NewSlot && Binding->second != Image.Texture) return false;
-        const auto [It, NewImage] = Images.emplace(Image.Texture.Index, Out.Textures.size());
-        if (!NewImage)
-        {
-            const auto& Other = Out.Textures[It->second];
-            return Other.Texture == Image.Texture && Other.Desc.Format == D.Format && Other.Desc.Width == D.Width
-                && Other.Desc.Height == D.Height && Other.Desc.MipLevels == D.MipLevels && Other.Desc.Usage == D.Usage;
-        }
-        Out.Textures.push_back(Image);
-        Out.Textures.back().Desc.DebugName = "GPUDriven.ShadowAlpha";
         return true;
     }
 
@@ -339,8 +359,10 @@ private:
         return Offset == A.Indices.size() && std::ranges::all_of(Links,[](const FLink& L){return L.Sides==3;});
     }
 
-    bool NanoSection(const FCandidate& C, const FNanoMeshAsset& A, U64 VertexLimit)
+    bool NanoSection(const Private::FShadowSection& S, const FNanoSection& Section, U64 VertexLimit)
     {
+        const auto& C = *S.Candidate;
+        const auto& A = *Section.Asset;
         const auto& Draw = C.Draw;
         const auto& M = Scene.Objects[Draw.ObjectIndex].World;
         const auto& Surface = Surfaces[Draw.MaterialIndex];
@@ -348,7 +370,7 @@ private:
         if (M[3]!=0 || M[7]!=0 || M[11]!=0 || M[15]!=1 || Domain>=Scene.QuantizationBounds.size()
             || A.Positions.empty() || A.Positions.size()>UINT32_MAX
             || (!A.UV0.empty() && A.UV0.size()!=A.Positions.size())
-            || (A.UV0.empty() && (!Surface.Program.Silhouette.Empty()
+            || (A.UV0.empty() && (S.Programmed
                 || (Surface.Blend == ESurfaceBlend::Masked && Surface.Albedo.Texture.IsValid())))
             || !Complete(A)) return false;
         FQuantizedBounds Box = Scene.QuantizationBounds[Domain];
@@ -361,11 +383,14 @@ private:
         std::ranges::copy(M,Model.M);
         const double Scale = NanoMeshInstanceScale(Model);
         if (!(Scale>0 && std::isfinite(Scale))) return false;
+        FVertexChannelStore Channels;
+        const bool Attributes = Out.Inputs.Layout.VertexWords() && S.Programmed;
+        if (Attributes && !PackNanoChannels(A, Channels, 0, Section.ExtraChannels.get())) return false;
         std::vector<U32> Local(A.Positions.size(),UINT32_MAX);
         for (const auto& Src : A.Clusters)
         {
             auto& Cluster = Out.Clusters.emplace_back();
-            Cluster.MaterialRow = RowsBySurface[Draw.MaterialIndex];
+            Cluster.MaterialRow = MaterialBinding(S);
             Cluster.FirstIndex = static_cast<U32>(Out.Indices.size());
             Cluster.IndexCount = Src.IndexCount;
             Cluster.SelfError = static_cast<float>(Src.SelfError*Scale);
@@ -396,12 +421,13 @@ private:
                     FShaderFloat2 Checked;
                     if (Surface.Blend == ESurfaceBlend::Masked && Surface.Albedo.Texture.IsValid()
                         && !Private::ShadowUV(Surface.UVScaleOffset, UV, Checked)) return false;
-                    if (!AppendVertex(Position,UV,M)) return false;
+                    if (!AppendVertex(Position,UV,M) || (Attributes && !Out.Inputs.AddVertex(Channels, I))) return false;
                 }
                 Out.Indices.push_back(Local[I]);
                 Cluster.Include(Out.Vertices[Local[I]].Position);
             }
-            if (!Expand(Cluster, Surface.Program.Silhouette.MaxDisplacement)) return false;
+            if (!Expand(Cluster, S.DisableDisplacement ? 0.f : Surface.Program.Silhouette.MaxDisplacement))
+                return false;
         }
         return true;
     }
@@ -412,17 +438,18 @@ private:
         const auto& Draw = C.Draw;
         const auto Source = std::span(Scene.Indices).subspan(Draw.IndexOffset,C.IndexCount);
         const auto& Surface = Surfaces[Draw.MaterialIndex];
-        const U32 Group = !Surface.Program.Silhouette.Empty()
+        const U32 Group = S.Programmed
             || (Surface.Blend == ESurfaceBlend::Masked && Surface.Albedo.Texture.IsValid())
             ? Draw.MaterialIndex : UINT32_MAX;
-        if (!Remap.Map(C,Source,Group,Out.Vertices.size(),[&](const FShaderFloat3& P, FQuantizedUV UV)
+        const bool Attributes = Out.Inputs.Layout.VertexWords() && S.Programmed;
+        if (!Remap.Map(C,Source,Group,Out.Vertices.size(),[&](const FShaderFloat3& P, FQuantizedUV UV, U32 Id)
         {
             if (Out.Vertices.size() >= VertexLimit) return false;
             FShaderFloat2 Checked;
             if (Surface.Blend == ESurfaceBlend::Masked && Surface.Albedo.Texture.IsValid()
                 && !Private::ShadowUV(Surface.UVScaleOffset, UV, Checked)) return false;
             Out.Vertices.push_back({P, U32{UV.X} | (U32{UV.Y} << 16)});
-            return true;
+            return !Attributes || Out.Inputs.AddVertex(Scene, C, Id);
         })) return false;
         const U32 Triangles = C.IndexCount / 3u;
         const auto Index = [&](U32 Corner) { return Remap[Source[Corner]]; };
@@ -468,7 +495,7 @@ private:
                 }
             }
             auto& Cluster = Out.Clusters.emplace_back();
-            Cluster.MaterialRow = RowsBySurface[Draw.MaterialIndex];
+            Cluster.MaterialRow = MaterialBinding(S);
             Cluster.FirstIndex = static_cast<U32>(Out.Indices.size());
             Cluster.SelfError = S.MinTexel;
             Cluster.ParentError = S.MaxTexel;
@@ -483,7 +510,8 @@ private:
                     Cluster.Include(Out.Vertices[Id].Position);
                 }
             }
-            if (!Expand(Cluster, Surface.Program.Silhouette.MaxDisplacement)) return false;
+            if (!Expand(Cluster, S.DisableDisplacement ? 0.f : Surface.Program.Silhouette.MaxDisplacement))
+                return false;
             First = End;
         }
         return true;
@@ -507,9 +535,10 @@ private:
     std::span<const FSurface> Surfaces;
     const FRHICapabilities& Caps;
     FGeometry& Out;
-    std::unordered_map<U32, FRHITextureHandle> Slots;
-    std::unordered_map<U32, std::size_t> Images;
-    std::vector<U32> RowsBySurface;
+    Private::FShadowImages Images;
+    // Pure WPO materials can have both a static and an animated binding.
+    // Programmed coverage shares one row even if only some instances move.
+    std::vector<std::array<U32, 2>> RowsBySurface;
     std::vector<U64> Order;
     Private::FShadowRemap Remap;
 };
@@ -538,11 +567,28 @@ public:
         Silhouettes = std::move(Source.Silhouettes);
         AnimatedBounds = std::move(Source.AnimatedBounds);
         ClusterGroups = Source.ClusterGroups;
+        MaterialCount = static_cast<U32>(Source.Materials.size());
+        auto Materials = std::as_bytes(std::span(Source.Materials));
+        // Keep the old four streams, including a copy-free static path.
+        // Extra material and vertex columns trail the fixed material rows.
+        std::vector<U32> Packed;
+        if (!AnimatedBounds.empty() && Source.Inputs.Layout.Extended())
+        {
+            const auto& Extra = Source.Inputs;
+            if (const auto Stride = Extra.Layout.VertexWords())
+                ProgramVertexCount = static_cast<U32>(Extra.Vertices.size() / Stride);
+            Packed.reserve(MaterialCount*8ull + Extra.Materials.size() + Extra.Vertices.size());
+            Packed.resize(MaterialCount*8ull);
+            std::memcpy(Packed.data(), Materials.data(), Materials.size());
+            Packed.insert(Packed.end(), Extra.Materials.begin(), Extra.Materials.end());
+            Packed.insert(Packed.end(), Extra.Vertices.begin(), Extra.Vertices.end());
+            Materials = std::as_bytes(std::span(Packed));
+        }
         return Buffers.Upload({{
             {"GPUDriven.ShadowVertices", U::Storage, std::as_bytes(std::span(Source.Vertices))},
             {"GPUDriven.ShadowIndices", U::Index, std::as_bytes(std::span(Source.Indices))},
             {"GPUDriven.ShadowClusters", U::Storage, std::as_bytes(std::span(Source.Clusters))},
-            {"GPUDriven.ShadowMaterials", U::Storage, std::as_bytes(std::span(Source.Materials))}
+            {"GPUDriven.ShadowMaterials", U::Storage, Materials}
         }});
     }
     void OnSubmission(const FRDGExecution& Execution) const noexcept override
@@ -566,10 +612,11 @@ public:
             Next.IndexCount = static_cast<U32>(Buffers[1].Desc.SizeBytes / sizeof(U32));
             Next.ClusterGroupCount = ClusterGroups;
             Next.ClusterCount = static_cast<U32>(Buffers[2].Desc.SizeBytes / sizeof(FCluster)) - ClusterGroups;
-            Next.MaterialCount = static_cast<U32>(Buffers[3].Desc.SizeBytes / sizeof(FMaterial));
+            Next.MaterialCount = MaterialCount;
             if (!AnimatedBounds.empty())
             {
                 Next.Silhouettes = &Silhouettes;
+                Next.ProgramVertexCount = ProgramVertexCount;
                 Next.AnimatedBounds = AnimatedBounds;
             }
         }
@@ -593,7 +640,7 @@ public:
 
 private:
     U64 Revision = 0;
-    U32 ClusterGroups = 0;
+    U32 ClusterGroups = 0, MaterialCount = 0, ProgramVertexCount = 0;
     FMaterialSilhouettes Silhouettes;
     std::vector<VirtualShadow::FBounds> AnimatedBounds;
     Private::TShadowBuffers<4> Buffers;

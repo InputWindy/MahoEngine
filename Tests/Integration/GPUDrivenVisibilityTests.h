@@ -30,6 +30,18 @@ void TestVisibilityRows(const FRenderContext& Context)
     Rows[0].Program = 2;
     Reject();
     Rows = Source;
+    Rows[0].ResolveProgram = 2;
+    Reject();
+    Rows[0].ResolveProgram = UINT32_MAX;
+    Reject();
+    Rows = Source;
+    Rows[0].ResolveProgram = Rows[1].ResolveProgram = 1;
+    Reject();
+    Rows[0].Program = 0;
+    Rows[1].Slot = Rows[0].Slot;
+    Rows[1].ResolveProgram = 0;
+    Reject();
+    Rows = Source;
     Table.Programs.front().Coverage = "alpha *= 0.5;";
     Reject();
     Table.Programs.front().Coverage.clear();
@@ -46,6 +58,20 @@ void TestVisibilityRows(const FRenderContext& Context)
     EXPECT(std::ranges::equal(Layout.ProgramRemap, Expected));
     EXPECT(Layout.Fits(2,28,5) && !Layout.Fits(2,8,5) && !Layout.Fits(2,27,5)
         && !Layout.Fits(2,28,4) && !Layout.Fits(3,28,5));
+    // Program 1 spans two separated physical slots. Slot 6 is direct-only.
+    std::array Mixed{FVisibilityMaterialRow{7,0,{},{},1}, FVisibilityMaterialRow{3,0,{},{},0},
+        FVisibilityMaterialRow{6,0,{},{},UINT32_MAX}, FVisibilityMaterialRow{1,0,{},{},1}};
+    Caps.Raw.MaxStorageBufferRange = 39;
+    EXPECT(!CompileVisibilityMaterials(Ctx, Table, Mixed, Error));
+    Programs = CompileVisibilityMaterials(Context, Table, Mixed, Error);
+    EXPECT(Programs);
+    const auto Split = VisibilityRowLayout(*Programs);
+    const std::array Groups{3u,1u,7u,0u,1u,3u};
+    EXPECT(std::ranges::equal(Split.ProgramRemap, Groups) && Split.Fits(4,40,8)
+        && !Split.Fits(4,39,8) && !Split.Fits(4,40,7));
+    for (auto& Row : Mixed) Row.ResolveProgram = UINT32_MAX;
+    Programs = CompileVisibilityMaterials(Context, Table, Mixed, Error);
+    EXPECT(Programs && VisibilityRowLayout(*Programs).ProgramRemap.empty());
 }
 
 class FVisibilityProbe final : public IRenderFeature

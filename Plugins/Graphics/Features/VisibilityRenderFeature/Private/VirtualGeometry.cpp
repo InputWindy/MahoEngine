@@ -91,7 +91,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
         if (!Bytes || Bytes > Caps.MaxStorageBufferRange) return {};
         return Graph.CreateTransientBuffer({Bytes, Usage | U::Storage, ERHIMemoryUsage::GpuOnly, Name});
     };
-    const auto [Instances, Nodes, Clusters, Ownership] = Buffers;
+    const auto [Instances, Nodes, Clusters, Ownership, Participation] = Buffers;
     const auto Work = Allocate("Nano.Queue", QueueWords);
     const auto Args = Allocate("Nano.Dispatch", 3, U::Indirect);
     const auto Hits = Allocate("Nano.PageHits", std::max(NumPages, 1u));
@@ -114,7 +114,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
         FReset::FParameters{Work, Hits, Ownership, Mask, NumPages, NumCandidates},
         Dispatch2D({std::max({4u, NumPages, NumCandidates}), 1}), Flags)) return false;
     if (!Graph.AddPass("GPUDriven.NanoInstanceCull", Pipelines.GetOrCreateComputePipeline(Programs->Instances),
-        FInstances::FParameters{Instances, Nodes, Work, View.ViewProjection, NumInstances, View.VisibilityMask, View.LodScale},
+        FInstances::FParameters{Instances, Nodes, Work, View.ViewProjection, NumInstances, View.VisibilityMask, View.LodScale, Participation},
         Dispatch2D({NumInstances, 1}), Flags)) return false;
 
     const auto Arguments = Pipelines.GetOrCreateComputePipeline(Programs->Arguments);
@@ -139,7 +139,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
     const FShaderFloat4 Eye{Input.Eye[0], Input.Eye[1], Input.Eye[2], Mode};
     if (!DispatchQueue(2u)
         || !Graph.AddPass("GPUDriven.NanoClusterCull", Pipelines.GetOrCreateComputePipeline(Programs->Clusters),
-            FClusters::FParameters{Clusters, Work, Mask, Hits, View.ViewProjection, Eye, View.VisibilityMask, NodeCount,
+            FClusters::FParameters{Clusters, Work, Mask, Hits, View.ViewProjection, Eye, View.VisibilityMask, NodeCount, Participation,
                 Args},
             Indirect, Flags)) return false;
     if (!Graph.AddPass("GPUDriven.StreamingFeedback", Pipelines.GetOrCreateComputePipeline(Programs->Feedback),

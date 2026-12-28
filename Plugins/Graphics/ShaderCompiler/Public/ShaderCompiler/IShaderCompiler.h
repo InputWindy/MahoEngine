@@ -48,6 +48,7 @@ struct FShaderProgramSource
 {
 	FShaderStageSource Compute{}, Vertex{}, Fragment{};
 	FShaderGroupSize GroupSize{};
+	bool UseBindless = false;
 };
 
 /// Only the compiler can pair a program with a shader type. No variant can
@@ -125,6 +126,7 @@ public:
 	{
 		const auto Compute = S::BuildSource(Inputs);
 		FShaderProgramSource Sources{};
+		if constexpr (requires { S::UsesBindless(Inputs); }) Sources.UseBindless = S::UsesBindless(Inputs);
 		Sources.Compute = {Compute};
 		Sources.GroupSize = S::GroupSize;
 		return TCompiledShader<S>(CompileProgram(Sources, GetShaderFields<typename S::FParameters>(), Error));
@@ -139,6 +141,7 @@ public:
 		const auto Vertex = S::BuildVertex(Inputs);
 		const auto Fragment = S::BuildFragment(Inputs);
 		FShaderProgramSource Sources{};
+		if constexpr (requires { S::UsesBindless(Inputs); }) Sources.UseBindless = S::UsesBindless(Inputs);
 		Sources.Vertex = {Vertex};
 		Sources.Fragment = {Fragment};
 		return TCompiledShader<S>(CompileProgram(Sources, GetShaderFields<typename S::FParameters>(), Error));

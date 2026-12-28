@@ -38,18 +38,19 @@ public:
     {
         std::vector<FRHIHostBufferWrite> Writes;
         Writes.reserve(N);
-        std::array<FBuffer*,N> Targets;
+        std::array<FBuffer*,N> Targets{};
         for (std::size_t I = 0; I < N; ++I)
         {
             const auto& S = Streams[I];
+            if (S.Bytes.empty()) continue; // no optional silhouette columns
             auto& B = Buffers[I];
             B.Desc = {S.Bytes.size(), S.Usage | ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuOnly, S.Name};
             B.Handle = Device->CreateBuffer(B.Desc);
             if (!B.Handle.IsValid()) return false;
             Writes.push_back({B.Handle, S.Bytes});
-            Targets[I] = &B;
+            Targets[Writes.size()-1] = &B;
         }
-        return Transfer.Prepare(*Device, Targets, Writes) && Writes.empty();
+        return Transfer.Prepare(*Device, std::span(Targets).first(Writes.size()), Writes) && Writes.empty();
     }
     void OnDeviceFault() noexcept
     {

@@ -5,17 +5,63 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace Maho
 {
+enum class EMaterialInput : std::uint8_t
+{
+    UV, Color, Data, Texture2D, Float, Float2, Float3, Float4, Payload,
+    GraphTexture2D, GraphTextureCube, GraphDepth, GraphBuffer
+};
+
+// Each field is the exclusive upper bound of the statically referenced indices.
+// Absent semantics allocate no storage. The concrete backend validates its own
+// vertex, descriptor and interpolator limits before it creates a pipeline.
+struct FMaterialInputUsage
+{
+    std::uint32_t UVs{}, Colors{}, Textures{}, Values{}, Data{}, Payloads{};
+    std::uint32_t VaryingPacks{}, GraphResources{};
+    constexpr void Include(const FMaterialInputUsage& Other) noexcept
+    {
+        UVs = std::max(UVs,Other.UVs);
+        Colors = std::max(Colors,Other.Colors);
+        Data = std::max(Data,Other.Data);
+        Textures = std::max(Textures,Other.Textures);
+        Values = std::max(Values,Other.Values);
+        Payloads = std::max(Payloads,Other.Payloads);
+        VaryingPacks = std::max(VaryingPacks,Other.VaryingPacks);
+        GraphResources = std::max(GraphResources,Other.GraphResources);
+    }
+    constexpr bool operator==(const FMaterialInputUsage&) const noexcept = default;
+};
+
 namespace MaterialExpressionDetail
 {
+    [[nodiscard]] constexpr std::optional<EMaterialInput> GraphInput(std::string_view Token) noexcept
+    {
+        using E = EMaterialInput;
+        if (Token=="SampleGraph") return E::GraphTexture2D;
+        if (Token=="SampleCube") return E::GraphTextureCube;
+        if (Token=="SampleDepth") return E::GraphDepth;
+        if (Token=="ReadBuffer") return E::GraphBuffer;
+        return {};
+    }
+    [[nodiscard]] constexpr bool IsVarying(std::string_view Name) noexcept
+    {
+        return Name=="GetVarying" || Name=="GetVaryingDx" || Name=="GetVaryingDy";
+    }
+
     // Reject common non-portable expressions before building permutations.
     // This checks the author contract, not a sandbox for untrusted programs.
-    [[nodiscard]] static constexpr bool Check(std::string_view Code, bool Unlit, unsigned Textures, bool Geometry) noexcept
+    template<class TVisit = std::nullptr_t>
+    [[nodiscard]] static constexpr bool Check(std::string_view Code, bool Unlit, bool Geometry,
+                                               FMaterialInputUsage& Inputs, TVisit&& Visit = nullptr)
+        noexcept(std::is_same_v<TVisit,std::nullptr_t> || std::is_nothrow_invocable_v<TVisit&,std::string_view,std::uint32_t>)
     {
         unsigned Depth = 0;
         while (!Code.empty())
@@ -50,17 +96,53 @@ namespace MaterialExpressionDetail
             while (N < Code.size() && Word(Code[N])) ++N;
             const auto Token = Code.substr(0,N);
             Code.remove_prefix(N);
-            if (Token.starts_with("SampleMaterial"))
+            auto* InputExtent = Token == "GetUV" || Token == "GetUVDx" || Token == "GetUVDy" ? &Inputs.UVs
+                : Token == "GetColor" ? &Inputs.Colors : Token == "GetData" ? &Inputs.Data
+                : Token == "GetValue" ? &Inputs.Values
+                : IsVarying(Token) ? &Inputs.VaryingPacks
+                : GraphInput(Token) ? &Inputs.GraphResources
+                : Token == "GetPayload" || Token == "SetPayload" ? &Inputs.Payloads
+                : Token == "SampleGrad" || Token == "SampleLevel" ? &Inputs.Textures : nullptr;
+            if (InputExtent)
             {
-                if (Token == "SampleMaterial0" && Textures >= 1) continue;
-                if (Token == "SampleMaterial1" && Textures >= 2) continue;
-                return false;
+                if (Geometry && (InputExtent == &Inputs.Payloads || Token == "GetUVDx" || Token == "GetUVDy" || Token == "SampleGrad")) return false;
+                if (Geometry && (InputExtent==&Inputs.VaryingPacks || InputExtent==&Inputs.GraphResources)) return false;
+                auto Tail = Code;
+                auto Skip = [&Tail]() {
+                    while (!Tail.empty() && (Tail.front() == ' ' || Tail.front() == '\t'
+                        || Tail.front() == '\n' || Tail.front() == '\r')) Tail.remove_prefix(1);
+                };
+                Skip();
+                if (!Tail.starts_with('(')) return false;
+                Tail.remove_prefix(1);
+                Skip();
+                std::uint32_t Id = 0;
+                const auto Start = Tail.size();
+                while (!Tail.empty() && Tail.front() >= '0' && Tail.front() <= '9')
+                {
+                    if (!Id && Tail.size() != Start) return false;
+                    Id = Id * 10 + (Tail.front() - '0');
+                    // Encoding guard, independent of the much smaller device budgets.
+                    if (Id >= UINT16_MAX) return false;
+                    Tail.remove_prefix(1);
+                }
+                if (Start == Tail.size()) return false;
+                Skip();
+                const bool Arguments = InputExtent == &Inputs.Textures || InputExtent == &Inputs.GraphResources || Token == "SetPayload";
+                if (!Tail.starts_with(Arguments ? ',' : ')')) return false;
+                if constexpr (!std::is_same_v<TVisit,std::nullptr_t>) Visit(Token, Id);
+                *InputExtent = std::max(*InputExtent, Id + 1);
+                continue;
             }
+            if (Token.starts_with("SampleMaterial") || Token.starts_with("maho") || Token.starts_with("MahoPayload")
+                || Token == "MahoSurfaceModel" || Token == "FSurfaceModel" || Token == "beginSurface"
+                || ((Unlit || Geometry) && Token == "SetShadingModel")) return false;
             if (Token == "Params" || Token == "VisibleRows" || Token == "RasterData" || Token == "main"
                 || Token.starts_with("materialPosition") || Token.starts_with("materialOpacity")
                 || (Geometry && (Token == "return" || Token == "mp" || Token == "surf" || Token == "custom0"
                     || Token == "custom1" || Token == "program" || Token.starts_with("Page")))) return false;
-            if (Unlit && (Token == "Normal" || Token == "Metallic" || Token == "Roughness"
+            if (Unlit && (Token == "CameraPosition" || Token == "ScreenUV" || Token == "WorldTangent"
+                || Token == "Normal" || Token == "Metallic" || Token == "Roughness"
                 || Token == "FMaterialSurfaceOut" || Token == "MahoDefaultSurface")) return false;
             if (Token == "Opacity" || Token == "layout" || Token == "discard" || Token == "demote"
                 || Token == "terminateInvocation" || Token == "InstanceId" || Token.starts_with("gl_")
@@ -84,12 +166,20 @@ struct FMaterialSilhouette
     std::string Coverage{};
     float MaxDisplacement = 0; // Conservative per-axis bound used for culling.
     [[nodiscard]] bool Empty() const noexcept { return WorldPositionOffset.empty() && Coverage.empty(); }
+    [[nodiscard]] FMaterialInputUsage Inputs() const noexcept
+    {
+        FMaterialInputUsage Result{};
+        if (!MaterialExpressionDetail::Check(WorldPositionOffset, false, true, Result)
+            || !MaterialExpressionDetail::Check(Coverage, false, true, Result)) return {};
+        return Result;
+    }
     [[nodiscard]] bool IsValid() const noexcept
     {
+        FMaterialInputUsage Used{};
         return std::isfinite(MaxDisplacement)
             && (WorldPositionOffset.empty() ? MaxDisplacement == 0 : MaxDisplacement > 0)
-            && MaterialExpressionDetail::Check(WorldPositionOffset, false, 0, true)
-            && MaterialExpressionDetail::Check(Coverage, false, 0, true);
+            && MaterialExpressionDetail::Check(WorldPositionOffset, false, true, Used)
+            && MaterialExpressionDetail::Check(Coverage, false, true, Used);
     }
     bool operator==(const FMaterialSilhouette&) const = default;
 };
@@ -128,9 +218,50 @@ struct FMaterialSilhouettes
 
     // Names and signatures are identical for camera, velocity and shadow
     // shaders. Keep UV0 raw. The sampled alpha already includes its transform.
-    [[nodiscard]] std::string Glsl() const
+    [[nodiscard]] FMaterialInputUsage Inputs() const noexcept
+    {
+        FMaterialInputUsage Result{};
+        for (const auto& Program : Programs) Result.Include(Program.Inputs());
+        return Result;
+    }
+
+    [[nodiscard]] std::string Glsl(FMaterialInputUsage Use = {}, std::string_view VertexDeclarations = {}) const
     {
         if (!IsValid()) return {};
+        Use.Include(Inputs());
+        std::string Library;
+        const auto Declare = [&](std::string Name, std::uint32_t Count, std::string Vars)
+        {
+            Library += "\n#define MAHO_MATERIAL_" + Name + " " + std::to_string(Count) + "\n";
+            if (Count) Library += Vars + "\n";
+        };
+        if (VertexDeclarations.empty())
+        {
+            Declare("UVS", Use.UVs, "vec2 mahoUV[MAHO_MATERIAL_UVS], mahoDx[MAHO_MATERIAL_UVS], mahoDy[MAHO_MATERIAL_UVS];");
+            Declare("COLORS", Use.Colors, "vec4 mahoColor[MAHO_MATERIAL_COLORS];");
+            Declare("DATA", Use.Data, "vec4 mahoData[MAHO_MATERIAL_DATA];");
+            Library += R"glsl(
+#define GetUV(i) vec2(mahoUV[i])
+#define GetUVDx(i) vec2(mahoDx[i])
+#define GetUVDy(i) vec2(mahoDy[i])
+#define GetColor(i) vec4(mahoColor[i])
+#define GetData(i) vec4(mahoData[i])
+)glsl";
+        }
+        else Library += VertexDeclarations;
+        Declare("VALUES", Use.Values, "vec4 mahoValue[MAHO_MATERIAL_VALUES];");
+        Declare("TEXTURES", Use.Textures, "uint mahoTexture[MAHO_MATERIAL_TEXTURES];");
+        Library += R"glsl(
+#define GetValue(i) vec4(mahoValue[i])
+#ifndef MAHO_SAMPLE_LEVEL
+#define MAHO_SAMPLE_LEVEL(slot,coord,lod) textureLod(uMahoBindlessTextures[nonuniformEXT(slot)],(coord),(lod))
+#endif
+#ifndef MAHO_SAMPLE_GRAD
+#define MAHO_SAMPLE_GRAD(slot,coord,gx,gy) textureGrad(uMahoBindlessTextures[nonuniformEXT(slot)],(coord),(gx),(gy))
+#endif
+#define SampleLevel(i,coord,lod) MAHO_SAMPLE_LEVEL(mahoTexture[i],coord,lod)
+#define SampleGrad(i,coord,gx,gy) MAHO_SAMPLE_GRAD(mahoTexture[i],coord,gx,gy)
+)glsl";
         std::string Vertex = "\nvec3 materialPosition(uint program, const vec3 world, const vec2 uv0, const float time) {\n"
             "    switch(program) {\n";
         std::string Mask = "\nfloat materialOpacity(uint program, float alpha, const vec2 uv0, const float time) {\n"
@@ -149,26 +280,176 @@ struct FMaterialSilhouettes
             if (!P.Coverage.empty())
                 Mask += Label + P.Coverage + "\n        return clamp(alpha,0.0,1.0);\n    }\n";
         }
-        return Vertex + "    default: return world;\n    }\n}\n" + Mask
+        return Library + Vertex + "    default: return world;\n    }\n}\n" + Mask
             + "    default: return alpha;\n    }\n}\n";
     }
 };
 
-// Surface expressions use SampleMaterial0/1 with explicit (uv, dx, dy).
+// The reflection record is portable across render profiles. Stage flags
+// describe the actual use, so mutable shading data can be kept separate
+// from immutable displacement and coverage dependencies.
+// Source and compiled forms use the same value type. Compiled expressions
+// contain physical input slots. Only live fields cross the rasterizer.
+struct FMaterialVarying
+{
+    std::string Name;
+    EMaterialInput Type{};
+    std::string Expression;
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return Type>=EMaterialInput::Float && Type<=EMaterialInput::Float4 && !Name.empty()
+            && Expression.find_first_not_of(" \t\r\n")!=std::string::npos
+            && Expression.find_first_of(";{}") == std::string::npos;
+    }
+};
+
+namespace MaterialExpressionDetail
+{
+    struct FPlacement
+    {
+        std::uint32_t Pack = UINT32_MAX;
+        std::string_view Mask;
+    };
+
+    // Never split one logical value across locations. Layout depends on
+    // first live use, not on mesh channel IDs or spelling of field names.
+    struct FVaryingLayout
+    {
+        std::uint32_t Packs = 0;
+        unsigned Lane = 4;
+        [[nodiscard]] FPlacement Add(EMaterialInput Type) noexcept
+        {
+            const unsigned Width = unsigned(Type)-unsigned(EMaterialInput::Float)+1u;
+            if (Lane + Width > 4u) { ++Packs; Lane = 0; }
+            const auto Mask = std::string_view("xyzw").substr(Lane,Width);
+            Lane += Width;
+            return {Packs-1,Mask};
+        }
+    };
+}
+
+struct FMaterialBinding
+{
+    std::string Name{};
+    EMaterialInput Type{};
+    std::uint32_t Index{};
+    bool Position{}, Coverage{}, Surface{}, Vertex{};
+    [[nodiscard]] bool IsGraphResource() const noexcept
+    {
+        return Type >= EMaterialInput::GraphTexture2D && Type <= EMaterialInput::GraphBuffer;
+    }
+    [[nodiscard]] bool IsValue() const noexcept
+    {
+        return Type >= EMaterialInput::Float && Type <= EMaterialInput::Float4;
+    }
+    [[nodiscard]] bool IsEditable() const noexcept { return IsValue() && (Surface || Vertex) && !Position && !Coverage; }
+};
+
+// Samples use explicit derivatives in shading or explicit LOD in any stage.
 // The declared channels are owned by the row, not the shader permutation.
 struct FMaterialSurfaceProgram
 {
     std::string Body{};
     FMaterialSilhouette Silhouette{};
     std::uint32_t TextureCount = 0;
+    std::string Name{};
+    std::vector<FMaterialBinding> Bindings{};
+    std::vector<FMaterialVarying> Varyings{};
+    [[nodiscard]] const FMaterialBinding* Find(std::string_view Key) const noexcept
+    {
+        for (const auto& Item : Bindings) if (Item.Name == Key) return &Item;
+        return nullptr;
+    }
+    // Reflection must still match the source at the attachment boundary,
+    // including when a serialized or copied definition was edited by hand.
+    [[nodiscard]] bool ValidBindings() const noexcept
+    {
+        if (Bindings.empty()) return true;
+        if (Name.empty()) return false;
+        const auto Matches = [](std::string_view Token, EMaterialInput Type)
+        {
+            using E = EMaterialInput;
+            if (MaterialExpressionDetail::IsVarying(Token)) return false;
+            if (auto Graph = MaterialExpressionDetail::GraphInput(Token)) return *Graph==Type;
+            if (Token=="GetValue") return Type>=E::Float && Type<=E::Float4;
+            if (Token=="GetColor") return Type==E::Color;
+            if (Token=="GetData") return Type==E::Data;
+            if (Token=="GetPayload" || Token=="SetPayload") return Type==E::Payload;
+            if (Token=="SampleLevel" || Token=="SampleGrad") return Type==E::Texture2D;
+            return Type==E::UV;
+        };
+        FMaterialInputUsage Requirements{};
+        std::uint32_t NextResource = 0;
+        for (const auto& Field : Bindings)
+        {
+            if (Field.IsGraphResource() && Field.Index!=NextResource++) return false;
+            if (Field.Name.empty() || Find(Field.Name)!=&Field || Field.Type>EMaterialInput::GraphBuffer
+                || !(Field.Surface || Field.Position || Field.Coverage || Field.Vertex)) return false;
+            for (const auto& Other : Bindings)
+            {
+                if (&Other==&Field) break;
+                if (Other.Index==Field.Index && (Other.Type==Field.Type
+                    || (Other.IsValue() && Field.IsValue()))) return false;
+            }
+            bool Vertex = false;
+            for (const auto& V : Varyings)
+            {
+                const auto Observe = [&](std::string_view Token, std::uint32_t Id) noexcept
+                {
+                    if (Field.Index==Id && Matches(Token,Field.Type)) Vertex = true;
+                };
+                if (!MaterialExpressionDetail::Check(V.Expression,false,true,Requirements,Observe)) return false;
+            }
+            if (Vertex!=Field.Vertex) return false;
+            const auto CheckStage = [&](std::string_view Code, bool Geometry, bool Expected)
+            {
+                bool Present=false, WrongType=false;
+                const auto Observe = [&](std::string_view Token, std::uint32_t Id) noexcept
+                {
+                    if (Field.Index!=Id) return;
+                    if (Matches(Token,Field.Type)) Present=true;
+                    else if (Field.IsGraphResource() && MaterialExpressionDetail::GraphInput(Token)) WrongType=true;
+                };
+                return MaterialExpressionDetail::Check(Code,false,Geometry,Requirements,Observe)
+                    && !WrongType && Present==Expected;
+            };
+            if (!CheckStage(Silhouette.WorldPositionOffset,true,Field.Position)
+                || !CheckStage(Silhouette.Coverage,true,Field.Coverage)
+                || !CheckStage(Body,false,Field.Surface)) return false;
+        }
+        return Requirements.GraphResources==NextResource;
+    }
     [[nodiscard]] static constexpr bool IsPortable(std::string_view Code, bool Unlit = false) noexcept
     {
-        return MaterialExpressionDetail::Check(Code, Unlit, 0, false);
+        FMaterialInputUsage Used{};
+        return MaterialExpressionDetail::Check(Code, Unlit, false, Used) && Used == FMaterialInputUsage{};
+    }
+    [[nodiscard]] FMaterialInputUsage Inputs() const noexcept
+    {
+        auto Result = Silhouette.Inputs();
+        for (const auto& V : Varyings)
+            if (!MaterialExpressionDetail::Check(V.Expression,false,true,Result)) return {};
+        if (!MaterialExpressionDetail::Check(Body, false, false, Result)) return {};
+        return Result;
     }
     [[nodiscard]] bool IsValid(bool Unlit = false) const noexcept
     {
-        return TextureCount <= 2 && (!TextureCount || !Body.empty()) && Silhouette.IsValid()
-            && MaterialExpressionDetail::Check(Body, Unlit, TextureCount, false);
+        auto Used = Silhouette.Inputs();
+        MaterialExpressionDetail::FVaryingLayout Layout;
+        for (const auto& V : Varyings)
+        {
+            if (!V.IsValid() || Find(V.Name) || !MaterialExpressionDetail::Check(V.Expression,false,true,Used))
+                return false;
+            for (const auto& Other : Varyings)
+            {
+                if (&Other==&V) break;
+                if (Other.Name==V.Name) return false;
+            }
+            if (Layout.Add(V.Type).Pack>=UINT16_MAX) return false;
+        }
+        return Silhouette.IsValid() && MaterialExpressionDetail::Check(Body, Unlit, false, Used)
+            && Used.VaryingPacks==Layout.Packs && (!Used.GraphResources || !Bindings.empty())
+            && TextureCount == Used.Textures && ValidBindings();
     }
 
 };
@@ -189,12 +470,11 @@ struct FMaterialPixelParams {
     vec3 WorldPos;
     vec3 WorldNormal;
     vec2 UV0;
-    vec4 VertexColor;
     uint InstanceId;
-    vec2 UV1;
-    vec2 UV1Dx;
-    vec2 UV1Dy;
     float Time;
+    vec4 WorldTangent;
+    vec3 CameraPosition;
+    vec2 ScreenUV;
 };
 struct FMaterialSurfaceOut {
     vec3  BaseColor;

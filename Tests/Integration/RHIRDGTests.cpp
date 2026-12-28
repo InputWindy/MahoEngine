@@ -147,7 +147,7 @@ void main() {
 )";
 
 constexpr std::string_view KComputeFillFragGlsl = R"(#version 450
-layout(set = 0, binding = 12) readonly buffer InBuf { uint Values[]; };
+layout(set = 0, binding = 20) readonly buffer InBuf { uint Values[]; };
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 outColor;
 void main() {
@@ -189,7 +189,7 @@ void main() {
 
 constexpr std::string_view KComputeWriteCompGlsl = R"(#version 450
 layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
-layout(std430, set = 0, binding = 12) buffer DataBuf { uint Values[]; };
+layout(std430, set = 0, binding = 20) buffer DataBuf { uint Values[]; };
 layout(push_constant) uniform PC { uint Bias; } pc;
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -209,8 +209,8 @@ struct DrawCmd {
     int  VertexOffset;
     uint FirstInstance;
 };
-layout(std430, set = 0, binding = 12) buffer CmdBuf   { DrawCmd Commands[]; };
-layout(std430, set = 0, binding = 13) buffer CountBuf { uint DrawCount; };
+layout(std430, set = 0, binding = 20) buffer CmdBuf   { DrawCmd Commands[]; };
+layout(std430, set = 0, binding = 21) buffer CountBuf { uint DrawCount; };
 void main() {
     Commands[0].IndexCount    = 3u;
     Commands[0].InstanceCount = 1u;
@@ -223,7 +223,7 @@ void main() {
 
 constexpr std::string_view KComputeStorageImageGlsl = R"(#version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout(rgba8, set = 0, binding = 20) uniform image2D uOutImg;
+layout(rgba8, set = 0, binding = 28) uniform image2D uOutImg;
 layout(push_constant) uniform PC { vec4 Value; } pc;
 void main() {
     ivec2 coord = ivec2(gl_GlobalInvocationID.xy);

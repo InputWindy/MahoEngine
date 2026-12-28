@@ -263,7 +263,8 @@ bool FReport::Write(const FOptions& O, const FScene& Scene) const
         << R"(,"mode":"offscreen","shadow":"live_vsm","camera_visibility":"bvh_hzb","translucency":")"
         << (O.SortedAlpha?"sorted_alpha":"weighted_oit") << '"' << R"(,"async_compute":)" << Async
         << R"(,"isle_sky":)" << O.IsleSky
-        << R"(,"isle_materials":)" << O.IsleMaterials << R"(,"animate_materials":)" << O.AnimateMaterials
+        << R"(,"soft_sun":)" << O.SoftSun << R"(,"program_materials":)" << O.ProgramMaterials
+        << R"(,"isle_materials":)" << O.IsleMaterials << R"(,"layered_materials":)" << O.LayeredMaterials << R"(,"animate_materials":)" << O.AnimateMaterials
         << R"(,"temporal":)" << O.Temporal << R"(,"linear_casters":)" << O.LinearCasters
         << R"(,"shadow_pages_xy":)" << O.ShadowPool << R"(,"linear_reference":)" << !O.LinearReference.empty()
         << R"(,"external_reference":)" << !O.Reference.empty()

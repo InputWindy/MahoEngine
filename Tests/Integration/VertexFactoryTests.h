@@ -71,7 +71,7 @@ inline bool Compile(const IShaderCompiler& Compiler, const IMaterialVertexFactor
     Source += R"glsl(
 vec4 ProbeVertex(FVertexFactoryOutput v) {
     return vec4(v.WorldPosition + v.PreviousWorldPosition + v.WorldNormal, float(v.MaterialIndex))
-         + v.WorldTangent + vec4(v.UV0, v.UV1) + v.Color;
+         + v.WorldTangent + vec4(v.UV0, v.UV0);
 }
 )glsl";
     Source += Compute ? R"glsl(
@@ -149,7 +149,8 @@ inline bool CheckVertexFactories(const IShaderCompiler& Compiler)
     return !Duplicate.IsValid(false) && !Duplicate.GetError().empty()
         && !Overflow.IsValid(false) && !Overflow.GetError().empty()
         && Check(Compiler, FLocalVertexFactory{}) && Check(Compiler, FInstancedVertexFactory{})
-        && Check(Compiler, FSkinVertexFactory{}) && Check(Compiler, FSplineVertexFactory{})
+        && Check(Compiler, FSkinVertexFactory{}) && Check(Compiler, FSkinSurfaceVertexFactory{})
+        && Check(Compiler, FSplineVertexFactory{})
         && Check(Compiler, FSpriteVertexFactory{}) && Check(Compiler, FLandscapeVertexFactory{})
         && Check(Compiler, FGPUSceneVertexFactory{}, true) && Check(Compiler, FMeshletVertexFactory{}, true)
         && Check(Compiler, FDeformedVertexFactory{}, true)

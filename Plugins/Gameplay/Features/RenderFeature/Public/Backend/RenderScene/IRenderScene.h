@@ -22,7 +22,8 @@ struct FRenderSceneUpdate
 // Numeric and logical requirements are shared by all backend implementations.
 [[nodiscard]] inline bool IsValidRenderProxy(const FRenderProxy& P) noexcept
 {
-    if (!P.Object || !P.VisibilityMask || P.Payload.valueless_by_exception() || !P.RelativePosition.IsFinite()
+    if (!P.Object || !P.VisibilityMask || !P.Intent.IsValid()
+        || P.Payload.valueless_by_exception() || !P.RelativePosition.IsFinite()
         || !P.Scale.IsFinite() || !P.RelativeWorldAabb.IsValid()
         || !P.Rotation.IsFinite() || std::abs(P.Rotation.LengthSq() - 1) > 0.001f) { return false; }
 

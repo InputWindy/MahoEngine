@@ -111,6 +111,9 @@ struct FNanoSection
     const FNanoMeshAsset* Asset = nullptr;
     float NormalizedError = 0.001f;
     bool OneSided = false;
+    // Optional immutable streams indexed in *decoded* global vertex order.
+    // One dense range. No overlap with NMC3 UV1, Color or Custom0.
+    std::shared_ptr<const FVertexChannelStore> ExtraChannels{};
 };
 [[nodiscard]] bool BuildNanoMeshTree(const FScene& Source, std::span<const FNanoSection> Sections,
     FScene& Expanded, FVirtualTree& Tree, std::string& Error);

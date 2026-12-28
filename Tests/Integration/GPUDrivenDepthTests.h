@@ -28,6 +28,7 @@ struct FDepthViews final : IRenderFeature
     ECase Mode=ECase::Atlas;
     unsigned Receiver=0;
     bool LightMain=true, FlipTime=false;
+    bool Shadow=true, Indirect=false;
     std::array<FDepthTarget,4> Targets{};
     std::array<FView,4> Views{};
     FLighting Lighting;
@@ -54,6 +55,8 @@ struct FDepthViews final : IRenderFeature
             auto& V=Views[I];
             V=*Main;
             V.DepthOnly=&Targets[I];
+            Targets[I].Shadow=Shadow;
+            V.IndirectCapture=Indirect;
             V.Visibility=nullptr;
             if (FlipTime) V.MaterialTime=-V.MaterialTime;
             V.Lighting=nullptr;
@@ -220,6 +223,23 @@ void TestDepthCaptures(FRun& Run, std::span<const FSurface> Surfaces = {})
             EXPECT(Reader.Visited && Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
             Run.Read(G.Slot);
             Reader.Check(Device, true, Row==7);
+            if (Row==6)
+            {
+                // The visible sorted-alpha layer contributes colour only.
+                // Removing main eligibility must drop its ordered run even
+                // though every candidate still participates in shadow views.
+                const auto GreenByte=std::to_integer<unsigned>(Run.Pixels[(Side/2*Side+Side/2+4)*4+1]);
+                EXPECT(GreenByte>=127 && GreenByte<=128);
+                auto Hidden=std::make_shared<FScene>(*Scene);
+                for (auto& C:Hidden->Candidates)
+                    if (C.VisibilityMask==Static) C.Intent.Set(ERenderParticipation::MainView,false);
+                Run.View.Scene=Hidden;
+                const auto H=Run.Enqueue(Static,1,0);
+                EXPECT(Renderer.WaitForSubmissions() && H.GetStatus()==ERDGSubmitStatus::Accepted);
+                Run.Read(H.Slot);
+                EXPECT(std::ranges::all_of(Run.Pixels,[](auto B){return B==std::byte{};}));
+                Reader.Check(Device,true,false);
+            }
         }
         return;
     }
@@ -238,6 +258,29 @@ void TestDepthCaptures(FRun& Run, std::span<const FSurface> Surfaces = {})
     };
     const auto Lit=Measure(ECase::Whole,0);
     EXPECT(Lit>4);
+    // The depth-only capture has the same matrix and layer in every case.
+    // Only the selected participation bit may affect its complete depth map.
+    const auto Original=Run.View.Scene;
+    Producer.LightMain=false;
+    using E=ERenderParticipation;
+    for (const auto Purpose:{E::MainView,E::Capture,E::CastShadow,E::ContributeGI})
+    {
+        auto Only=std::make_shared<FScene>(*Original);
+        for (auto& C:Only->Candidates)
+            if (C.VisibilityMask==Static) C.Intent.Flags=static_cast<std::uint32_t>(Purpose);
+        Run.View.Scene=Only;
+        for (const auto DepthPurpose:{E::CastShadow,E::Capture,E::ContributeGI})
+        {
+            Producer.Shadow=DepthPurpose==E::CastShadow;
+            Producer.Indirect=DepthPurpose!=E::Capture; // Shadow has precedence over GI.
+            Measure(ECase::Whole,0,DepthPurpose==Purpose);
+            Run.Pixel(.18f,Purpose==E::MainView ? Green : Clear);
+        }
+    }
+    Run.View.Scene=Original;
+    Producer.LightMain=true;
+    Producer.Shadow=true;
+    Producer.Indirect=false;
     for (const auto Bad : {ECase::Outside,ECase::Overflow,ECase::MissingHeight,ECase::WithLighting,
                            ECase::Reclear,ECase::MixedZ,ECase::MainReclear})
     {

@@ -10,6 +10,7 @@
 #include <bit>
 #include <cmath>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace Maho::GPUDriven
@@ -66,7 +67,7 @@ FShaderFloat4 Extend(const FShaderFloat3& V, float W)
 }
 FShaderFloat3 Pack(FVec3 V) { return {V.X,V.Y,V.Z}; }
 
-bool BuildView(const FRenderFrameContext& Ctx, const FView& View, const FLightingPasses::FMatch& Matches,
+bool BuildView(const FRenderFrameContext& Ctx, const FView& View, std::size_t ViewIndex, const FLightingPasses::FMatch& Matches,
                FLightingPasses::FSceneLights& SceneLights, FGpuView& Data, std::vector<FGpuLight>& Lights)
 {
     const auto& L = *View.Lighting;
@@ -144,7 +145,8 @@ bool BuildView(const FRenderFrameContext& Ctx, const FView& View, const FLightin
         for (const auto* Entry : SceneLights.Items)
         {
             const auto& Proxy = *Entry;
-            if (!(Proxy.VisibilityMask & View.VisibilityMask)) continue;
+            if (!Proxy.Intent.IsValid()) return false;
+            if (!(Proxy.VisibilityMask & View.VisibilityMask) || !Proxy.Intent.Allows(View.Purpose(ViewIndex))) continue;
             const auto* Item = std::get_if<Gameplay::FLightProxy>(&Proxy.Payload);
             const auto Ray = Proxy.Rotation.RotateVector(FVec3{0,0,-1});
             const auto Intensity = Item->Color * Item->Intensity;
@@ -201,18 +203,63 @@ bool Dispatch(const FRenderFrameContext& Ctx, std::string_view Name, const TComp
 
 namespace LightingShaders
 {
+// Only the layout selected at attach time owns compiled programs. A pair
+// keeps the two reservoir passes on exactly the same typed attribute list.
+template<std::size_t N>
+struct TMegaPrograms
+{
+    TCompiledShader<TMega<false,N>> Sample;
+    TCompiledShader<TMega<true,N>> Reuse;
+
+    bool Compile(const IShaderCompiler& Compiler, MaterialLighting::FModels Models, std::string& Error)
+    {
+        Sample = Compiler.CompileCompute<TMega<false,N>>(Models, Error);
+        if (!Sample) return false;
+        Reuse = Compiler.CompileCompute<TMega<true,N>>(Models, Error);
+        return static_cast<bool>(Reuse);
+    }
+
+    bool Record(const FRenderFrameContext& Ctx, bool Spatial, FBuffer Table,
+                const FResources& Bind, FLightingOutput& Result) const
+    {
+        if (!Sample || !Reuse) return false;
+        const auto Words = std::uint64_t{Ctx.TargetExtent.Width} * Ctx.TargetExtent.Height * 2;
+        const auto First = Storage(Ctx.Builder, Words, Spatial ? "GPUDriven.CandidatesRIS" : "GPUDriven.Reservoirs");
+        const auto Attributes = Bind.ModelInputs<N>();
+        if (!First.IsValid() || !Dispatch(Ctx, "GPUDriven.MegaLightsSampling", Sample,
+                typename TMega<false,N>::FParameters{Bind.Surface, Attributes, Table, Result.Counters, {}, First},
+                Ctx.TargetExtent)) return false;
+        Result.Reservoirs = First;
+        if (Spatial)
+        {
+            Result.Reservoirs = Storage(Ctx.Builder, Words, "GPUDriven.Reservoirs");
+            if (!Result.Reservoirs.IsValid() || !Dispatch(Ctx, "GPUDriven.MegaLightsReuse", Reuse,
+                    typename TMega<true,N>::FParameters{Bind.Surface, Attributes, Table, Result.Counters, {First}, Result.Reservoirs},
+                    Ctx.TargetExtent)) return false;
+        }
+        return true;
+    }
+};
+
+template<std::size_t... N>
+auto MegaVariants(std::index_sequence<N...>) -> std::variant<TMegaPrograms<N>...>;
+
 struct FLightingPasses::FPrograms
 {
     TCompiledShader<FReset> Reset;
     TCompiledShader<FClearGrid> Clear;
     TCompiledShader<FCluster> Cluster;
-    TCompiledShader<TMega<false>> Sample;
-    TCompiledShader<TMega<true>> Reuse;
+    using FCounts = std::make_index_sequence<FGBuffer::MaxAttributes+1>;
+    decltype(MegaVariants(FCounts{})) Reservoirs;
+    FMaterialHash128 Signature{};
+    std::uint32_t AttributeCount{};
 };
 
-bool FLightingPasses::Initialize(const FRenderContext& Ctx, std::string& Error, bool Clustered, bool Mega)
+bool FLightingPasses::Initialize(const FRenderContext& Ctx, std::string& Error, bool Clustered, bool Mega,
+                                 MaterialLighting::FModels Models)
 {
-    if (Programs || !Ctx.ShaderCompiler) return false;
+    if (Programs || !Ctx.ShaderCompiler || !MaterialLighting::Validate(Models)
+        || MaterialLighting::PayloadCount(Models)>FGBuffer::MaxAttributes) return false;
     auto All = std::make_shared<FPrograms>();
     const auto Compile = [&]<class S>(TCompiledShader<S>& Program)
     {
@@ -220,13 +267,23 @@ bool FLightingPasses::Initialize(const FRenderContext& Ctx, std::string& Error, 
         return static_cast<bool>(Program);
     };
     if (((Clustered || Mega) && !Compile(All->Reset))
-        || (Clustered && (!Compile(All->Clear) || !Compile(All->Cluster)))
-        || (Mega && (!Compile(All->Sample) || !Compile(All->Reuse)))) return false;
+        || (Clustered && (!Compile(All->Clear) || !Compile(All->Cluster)))) return false;
+    All->AttributeCount = MaterialLighting::PayloadCount(Models);
+    All->Signature = MaterialLighting::Signature(Models);
+    if (Mega)
+    {
+        const auto Build = [&]<std::size_t... N>(std::index_sequence<N...>)
+        {
+            return ((All->AttributeCount == N
+                && All->Reservoirs.emplace<N>().Compile(*Ctx.ShaderCompiler,Models,Error)) || ...);
+        };
+        if (!Build(FPrograms::FCounts{})) return false;
+    }
     Programs = std::move(All);
     return true;
 }
 
-bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View, const FRenderViewResources& From,
+bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View, std::size_t ViewIndex, const FRenderViewResources& From,
                              const FIndirect& Indirect, FLightingOutput& Output, const FMatch& Matches, FSceneLights& SceneLights, FResources& Bind) const
 {
     if (!Programs || !Ctx.Caps || !View.Lighting || !View.Scene || !View.Scene->Snapshot
@@ -246,10 +303,25 @@ bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View,
     };
     if (G.BaseColorMetallic == G.NormalRoughness || !IsInput(G.BaseColorMetallic, ERHIFormat::R16G16B16A16_SFloat)
         || !IsInput(G.NormalRoughness, ERHIFormat::R16G16B16A16_SFloat)
-        || !IsInput(G.SurfaceData, ERHIFormat::R32G32_UInt)) return false;
+        || !IsInput(G.SurfaceData, ERHIFormat::R32G32_UInt)
+        || G.ShadingSignature != std::array{Programs->Signature.High, Programs->Signature.Low}) return false;
+    for (std::size_t I = 0; I < G.Attributes.size(); ++I)
+    {
+        const auto A = G.Attributes[I];
+        if (I >= Programs->AttributeCount)
+        {
+            if (A != FRDGTextureHandle{}) return false;
+            continue;
+        }
+        if (A == G.BaseColorMetallic || A == G.NormalRoughness || A == From.Velocity.Texture
+            || !IsInput(A,ERHIFormat::R16G16B16A16_SFloat)
+            || std::ranges::count(G.Attributes,A) != 1) return false;
+    }
+    Bind.Attributes = G.Attributes;
+    Bind.ShadingSignature = G.ShadingSignature;
     FGpuView U{};
     std::vector<FGpuLight> Lights;
-    if (!BuildView(Ctx, View, Matches, SceneLights, U, Lights)
+    if (!BuildView(Ctx, View, ViewIndex, Matches, SceneLights, U, Lights)
         || Lights.size()*sizeof(FGpuLight) > Caps.MaxStorageBufferRange) return false;
     if (!Lights.empty() && L.Path == ELightPath::MegaLights)
     {
@@ -270,7 +342,7 @@ bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View,
     if (!Lights.empty())
     {
         if (Caps.MaxPushConstantBytes < sizeof(std::uint32_t)
-            || (L.Path == ELightPath::Clustered ? !Programs->Cluster : !Programs->Sample)) return false;
+            || (L.Path == ELightPath::Clustered && !Programs->Cluster)) return false;
         const auto Table = Upload(Graph, Lights, EBuffer::Storage, "GPUDriven.LocalLights");
         const auto Count = static_cast<std::uint32_t>(Lights.size());
         Result.Counters = Storage(Graph, 9, "GPUDriven.LightCounters");
@@ -288,20 +360,9 @@ bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View,
         }
         else
         {
-            const auto Words = std::uint64_t{Ctx.TargetExtent.Width} * Ctx.TargetExtent.Height * 2;
-            const bool Reuse = L.Mega.SpatialSamples > 1;
-            const auto First = Storage(Graph, Words, Reuse ? "GPUDriven.CandidatesRIS" : "GPUDriven.Reservoirs");
-            if (!First.IsValid() || !Dispatch(Ctx, "GPUDriven.MegaLightsSampling", Programs->Sample,
-                    TMega<false>::FParameters{Bind.Surface, Table, Result.Counters, {}, First}, Ctx.TargetExtent))
-                return false;
-            Result.Reservoirs = First;
-            if (Reuse)
-            {
-                Result.Reservoirs = Storage(Graph, Words, "GPUDriven.Reservoirs");
-                if (!Result.Reservoirs.IsValid() || !Dispatch(Ctx, "GPUDriven.MegaLightsReuse", Programs->Reuse,
-                        TMega<true>::FParameters{Bind.Surface, Table, Result.Counters, {First}, Result.Reservoirs},
-                        Ctx.TargetExtent)) return false;
-            }
+            if (!std::visit([&](const auto& Pair) {
+                return Pair.Record(Ctx, L.Mega.SpatialSamples > 1, Table, Bind, Result);
+            }, Programs->Reservoirs)) return false;
             Bind.LocalInputs = {Table, Result.Reservoirs};
         }
     }

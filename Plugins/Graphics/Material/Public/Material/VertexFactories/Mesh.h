@@ -2,6 +2,7 @@
 #pragma once
 
 #include <Material/VertexFactories/Standard.h>
+#include <Material/VertexFactories/Channels.h>
 
 #include <array>
 #include <cstddef>
@@ -128,7 +129,7 @@ FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
         skin += weights[k] * mat4(VFBoneColumn(i), VFBoneColumn(i + 4u),
                                   VFBoneColumn(i + 8u), VFBoneColumn(i + 12u));
 )glsl";
-    static constexpr std::array<std::string_view, 8> Source{MeshVertexDetail::ObjectSource, R"glsl(
+    static constexpr std::array<std::string_view, 6> Source{MeshVertexDetail::ObjectSource, R"glsl(
 vec4 VFPreviousBoneColumn(uint i) {
     return uintBitsToFloat(uvec4(VFPreviousBones[i], VFPreviousBones[i + 1u],
                                  VFPreviousBones[i + 2u], VFPreviousBones[i + 3u]));
@@ -139,15 +140,24 @@ vec4 VFPreviousBoneColumn(uint i) {
     }
     FVertexFactoryOutput result = VFTransformVertex(VFPosition, VFPosition, VFNormal, VFTangent,
         VFUV0, VFObjectMatrix(0u) * skin, VFObjectMatrix(4u) * previousSkin, VFObject[8].x);
-)glsl", "", R"glsl(
     return result;
 }
 )glsl"};
 };
 
-// Keep the 64-byte base stream and palettes independent of optional UV1 /
-// colour data. Padding[0] of this draw's FVertexObjectData is the length of
-// the FPackedVertexChannels prefix, addressed by absolute vertex index.
+// Keep the base stream and palettes independent of optional channels.
+// Padding[0] is zero if the draw does not supply a directory.
+namespace MeshVertexDetail
+{
+inline constexpr char SkinChannels[] = R"glsl(
+#define VF_CHANNEL_BUFFER VFChannels
+uint VFChannelStart() { return 0u; }
+bool VFChannelPresent() { return VFObject[8].y != 0u; }
+)glsl"
+#include <Material/VertexFactories/ChannelRead.inl>
+;
+} // namespace MeshVertexDetail
+
 MAHO_BEGIN_SHADER_PARAMETERS(FSkinSurfaceVertexParameters)
     MAHO_INCLUDE_SHADER_PARAMETERS(FSkinVertexParameters, Base)
     MAHO_READ_BUFFER(VFChannels)
@@ -161,13 +171,9 @@ struct FSkinSurfaceVertexFactory final
     static constexpr auto Inputs = FSkinVertexFactory::Inputs;
     static constexpr auto Source = []
     {
-        auto Parts = FSkinVertexFactory::Source;
-        Parts[Parts.size()-2] = R"glsl(
-    if (vertexId < VFObject[8].y) {
-        result.UV1 = unpackHalf2x16(VFChannels[vertexId*2u]);
-        result.Color = unpackUnorm4x8(VFChannels[vertexId*2u+1u]);
-    }
-)glsl";
+        std::array<std::string_view, FSkinVertexFactory::Source.size()+1> Parts{};
+        Parts[0] = MeshVertexDetail::SkinChannels;
+        std::copy(FSkinVertexFactory::Source.begin(), FSkinVertexFactory::Source.end(), Parts.begin()+1);
         return Parts;
     }();
 };
@@ -181,8 +187,14 @@ MAHO_BEGIN_SHADER_PARAMETERS(FSkinDepthParameters)
     MAHO_READ_BUFFER(VFBones)
 MAHO_END_SHADER_PARAMETERS()
 
+MAHO_BEGIN_SHADER_PARAMETERS(FSkinClipParameters)
+    MAHO_INCLUDE_SHADER_PARAMETERS(FSkinDepthParameters, Base)
+    MAHO_READ_BUFFER(VFChannels)
+MAHO_END_SHADER_PARAMETERS()
+
 template<bool Clip>
-struct TSkinDepthFactory final : TStandardVertexFactory<TSkinDepthFactory<Clip>, FSkinDepthParameters>
+struct TSkinDepthFactory final : TStandardVertexFactory<TSkinDepthFactory<Clip>,
+    std::conditional_t<Clip, FSkinClipParameters, FSkinDepthParameters>>
 {
     static constexpr std::string_view Name = Clip ? "Skin.PositionUV" : "Skin.Position";
     static constexpr auto Streams = FSkinVertexFactory::Streams;
@@ -191,8 +203,8 @@ struct TSkinDepthFactory final : TStandardVertexFactory<TSkinDepthFactory<Clip>,
         if constexpr (Clip) return std::array{A[0], A[3], A[4], A[5], A[6]};
         else return std::array{A[0], A[4], A[5], A[6]};
     }();
-    static constexpr std::array<std::string_view, 6> Source{
-        MeshVertexDetail::ObjectSource, VertexFactoryDetail::Depth,
+    static constexpr std::array<std::string_view, 7> Source{
+        MeshVertexDetail::ObjectSource, VertexFactoryDetail::Depth, Clip ? MeshVertexDetail::SkinChannels : "",
         FSkinVertexFactory::SkinBegin, FSkinVertexFactory::Influences,
         R"glsl(
     }

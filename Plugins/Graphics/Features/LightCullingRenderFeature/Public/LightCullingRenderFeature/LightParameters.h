@@ -4,6 +4,7 @@
 
 #include <GIRenderFeature/IndirectParameters.h>
 #include <ShaderCompiler/IShaderCompiler.h>
+#include <Material/SurfaceLighting.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -27,8 +28,21 @@ MAHO_BEGIN_SHADER_PARAMETERS(FLocalInputs)
     MAHO_READ_BUFFER(LightLists)
 MAHO_END_SHADER_PARAMETERS()
 
+template<std::size_t N>
+using TModelInputs = TSampledTextures<"ModelAttribute", N, ERHISamplerType::NearestClamp>;
+
 struct FResources
 {
+    decltype(FGBuffer::Attributes) Attributes{};
+    decltype(FGBuffer::ShadingSignature) ShadingSignature{};
+    template<std::size_t N>
+    [[nodiscard]] TModelInputs<N> ModelInputs() const
+    {
+        TModelInputs<N> Out{};
+        if constexpr (N > 0)
+            for (std::size_t I=0; I<N; ++I) Out[I] = Attributes[I];
+        return Out;
+    }
     FSurfaceParameters Surface{};
     FLocalInputs LocalInputs{};
     FCardInputs CardInputs{};
@@ -47,8 +61,8 @@ public:
         std::vector<const Gameplay::FRenderProxy*> Items;
     };
     using FMatch = std::function<bool(const FLocalLight&)>;
-    [[nodiscard]] bool Initialize(const FRenderContext&, std::string& Error, bool Clustered, bool Mega);
-    [[nodiscard]] bool Prepare(const FRenderFrameContext&, const FView&, const FRenderViewResources&,
+    [[nodiscard]] bool Initialize(const FRenderContext&, std::string& Error, bool Clustered, bool Mega, MaterialLighting::FModels);
+    [[nodiscard]] bool Prepare(const FRenderFrameContext&, const FView&, std::size_t ViewIndex, const FRenderViewResources&,
         const FIndirect&, FLightingOutput&, const FMatch&, FSceneLights&, FResources&) const;
 private:
     struct FPrograms;

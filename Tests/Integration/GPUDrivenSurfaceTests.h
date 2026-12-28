@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #pragma once
 
+#include "GPUDrivenResolveProgramTests.h"
+
 void TestSurfaceModels(FRun& Run, std::optional<FGeometry>& Feature)
 {
     auto& Assets = Run.Assets;
@@ -83,6 +85,17 @@ void TestSurfaceModels(FRun& Run, std::optional<FGeometry>& Feature)
         }
         if (I == 3) { S.Blend = ESurfaceBlend::Masked; S.Color.W = .1f; }
     }
+    // A dormant program between active IDs needs a graph resource that
+    // this scene intentionally does not provide. Its command stays empty.
+    FMaterialSource Dormant{.Name="Test.DormantResolve"};
+    Dormant.Inputs = {{"UnusedColor",EMaterialInput::GraphTexture2D}};
+    Dormant.Surface = "surf.BaseColor=SampleGraph(UnusedColor,mp.ScreenUV,0.).rgb;";
+    FMaterialSourceError SourceError;
+    const auto Unused = CompileMaterialSurface(Dormant,SourceError);
+    EXPECT(Unused);
+    auto& NoCandidates = Surfaces.emplace_back();
+    NoCandidates.Material = {67,1};
+    NoCandidates.Program = *Unused;
     constexpr unsigned Rows = 4096, Programs = 32;
     const auto Offset = static_cast<unsigned>(Surfaces.size());
     for (unsigned I = 0; I < Rows; ++I)
@@ -251,6 +264,7 @@ void TestSurfaceModels(FRun& Run, std::optional<FGeometry>& Feature)
     View = {};
     View.Scene = Grid;
     View.Visibility = &Raster;
+    CheckResolvePrograms(Run, Raster, Rows, Programs);
     constexpr unsigned Warmup = 72, Frames = 64;
     for (unsigned I = 0; I < Warmup; ++I) Run.Enqueue(Instances, 1, 0);
     EXPECT(Renderer.WaitForSubmissions());
@@ -304,5 +318,6 @@ void TestSurfaceModels(FRun& Run, std::optional<FGeometry>& Feature)
         "change_us=%.2f restore_us=%.2f recompiles=0\n", Rows, Programs, GridSize, Warmup, Frames, Us, EditUs, RestoreUs);
     View = {};
     EXPECT(SurfaceAssets.Release());
+    TestMaskedOnlyResolve(Run);
     EXPECT(!Assets.Device.GetCounters().ValidationErrors);
 }

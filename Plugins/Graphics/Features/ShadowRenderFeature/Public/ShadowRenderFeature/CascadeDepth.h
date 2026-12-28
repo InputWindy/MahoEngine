@@ -2,7 +2,7 @@
 #pragma once
 
 #include <RDG/PassParameters.h>
-#include <Material/SurfaceProgram.h>
+#include <ShadowRenderFeature/SilhouetteInputs.h>
 #include <ShadowRenderFeature/ShadowView.h>
 
 #include <cstdint>
@@ -69,6 +69,8 @@ struct FCascadeDraw
     std::uint32_t Levels = 0xf; // bit i selects cascade i
     std::uint32_t Program = 0; // one-based in Geometry.Silhouettes
     FShaderFloat4 UVScaleOffset{1,1,0,0};
+    std::uint32_t InputRow = 0; // material row in Geometry.ProgramInputs
+    bool bVertexDisplacement = true; // disabling WPO keeps programmed coverage
 };
 
 // This graph's Vertex and Index buffers. The producer guarantees finite
@@ -79,6 +81,14 @@ struct FCascadeGeometry
     FRDGBufferHandle Vertices{}, Indices{};
     std::span<const FCascadeDraw> Draws;
     const FMaterialSilhouettes* Silhouettes = nullptr; // borrowed during declaration
+    // Store selected attribute rows only for the leading programmable
+    // vertices. Follow with all material rows (slots, then float4 values).
+    // With attributes every index used by a program must be in this prefix.
+    // With no extra vertex channels ProgramVertexCount is zero.
+    // Keep the declared textures and bindless slots live through retirement.
+    FRDGBufferHandle ProgramInputs{};
+    std::span<const FRDGTextureHandle> Textures{};
+    std::uint32_t ProgramVertexCount = 0;
 };
 
 class ICascadeCasters : public IShadowCasters
@@ -99,9 +109,9 @@ public:
 class FCascadeDepthPasses final
 {
 public:
-    // Program id, time, cutoff, opacity and the texture transform.
+    // Program id, time, cutoff, opacity, texture transform and input offset.
     static constexpr std::uint32_t SilhouettePushBytes =
-        sizeof(std::uint32_t) + sizeof(float) + sizeof(FShaderFloat2) + sizeof(FShaderFloat4);
+        2 * sizeof(std::uint32_t) + sizeof(float) + sizeof(FShaderFloat2) + sizeof(FShaderFloat4);
     FCascadeDepthPasses();
     ~FCascadeDepthPasses();
     FCascadeDepthPasses(const FCascadeDepthPasses&) = delete;

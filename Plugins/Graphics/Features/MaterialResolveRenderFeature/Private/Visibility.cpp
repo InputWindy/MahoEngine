@@ -9,8 +9,6 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <limits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -32,21 +30,27 @@ FRDGBufferHandle Storage(FRDGGraphView& Graph, std::string_view Name, std::uint6
 
 bool ResolveTiles(const FRenderFrameContext& Context, const FView& View, const FVisibilityInputs& Inputs,
                   const FOutput& Output, const FGPUSceneVertexParameters& Pool,
-                  const FMaterialPassBindingLayout& Layout, FShaderFloat2 Extent)
+                  FShaderFloat2 Extent)
 {
     auto& Graph = Context.Builder;
     const auto& Results = Output.Visibility;
-    const bool Compact = View.Visibility->bShadeBinning;
+    const bool Compact = Results.ShadeArguments.IsValid();
     const auto Args = Compact ? Results.ShadeArguments : Results.MaterialBins;
-    const auto Bins = Compact ? Results.ShadePixels : Results.TileBins;
     const auto Load = Inputs.Load ? ERHILoadOp::Load : ERHILoadOp::Clear;
     auto Targets = Inputs.Targets;
     Targets.DepthStencil = {};
     for (auto& Color : Targets.Colors) if (Color.Texture.IsValid()) Color.Load = Load;
     Targets[1].Clear = {0, 0, 0, 0};
 
+    if (Inputs.ActiveResolvePrograms.empty())
+        return Graph.AddPass("GPUDriven.ClearResolve", Targets,
+            [](IRDGPassBuilder&, const FRHIRenderTargetLayout&) -> FRDGExecuteFn
+            {
+                return [](const FRDGPassContext&) {};
+            });
     constexpr std::array<std::uint32_t, 6> IndexData{0, 1, 2, 2, 1, 3};
-    const auto Quad = Graph.CreateTransientBuffer({sizeof(IndexData), U::Index, ERHIMemoryUsage::CpuToGpu,
+    const auto Index = Compact ? Results.ShadePixels :
+        Graph.CreateTransientBuffer({sizeof(IndexData), U::Index, ERHIMemoryUsage::CpuToGpu,
         "GPUDriven.ResolveQuad"}, std::as_bytes(std::span(IndexData)));
     return Graph.AddPass(Resolve.GetName(), Targets,
         [&](IRDGPassBuilder& Pass, const FRHIRenderTargetLayout& Target) -> FRDGExecuteFn
@@ -55,32 +59,60 @@ bool ResolveTiles(const FRenderFrameContext& Context, const FView& View, const F
         Desc.bOverrideDepth = true;
         Desc.bOverrideCull = true;
         Desc.CullMode = ERHICullMode::None;
-        const auto Pipeline = Inputs.Material.GetGraphicsPipeline(Inputs.Instance, Factory.GetName(),
-            Resolve.GetName(), Desc, EMaterialPipelinePolicy::Exact);
-        if (!Pipeline.IsValid()) return {};
-        const FResolveParameters Base{Results.Ids, Bins, View.ViewProjection,
-            View.Sun, Extent, View.Lighting ? 1u : 0u, Compact ? 1u : 0u, {View.MaterialTime,View.PreviousMaterialTime}};
-        const auto Prepare = [&](const auto& P) -> FRDGExecuteFn
+        if (Compact) Desc.Topology = ERHIPrimitiveTopology::PointList;
+        const FResolveParameters Base{Results.Ids, Results.TileBins, View.ViewProjection,
+            View.Sun, Extent, View.Lighting ? 1u : 0u, Compact ? 1u : 0u, {View.MaterialTime,View.PreviousMaterialTime},View.MaterialEye()};
+        if (!Pass.ReadBuffer(Inputs.Globals, B::UniformRead) || !Pass.ReadBuffer(Inputs.Table)
+            || !Pass.ReadBuffer(Index, B::IndexInput) || !Pass.ReadBuffer(Args, B::IndirectRead)) return {};
+        for (auto Texture : Inputs.Textures) if (!Pass.ReadTexture(Texture)) return {};
+        const auto Prepare = [&]<class P>(const P& Values) -> FRDGExecuteFn
         {
-            const auto Params = Graph.PrepareInputs(Pass, P, Layout.GetParameterBindings(), {});
-            const auto Geometry = Layout.PrepareGeometry(Graph, Pass, Factory, Pool);
-            if (!Params || !Geometry || !Pass.ReadBuffer(Inputs.Globals, B::UniformRead)
-                || !Pass.ReadBuffer(Inputs.Table) || !Pass.ReadBuffer(Quad, B::IndexInput)
-                || !Pass.ReadBuffer(Args, B::IndirectRead)) return {};
-            for (auto Texture : Inputs.Textures) if (!Pass.ReadTexture(Texture)) return {};
-            return [Pipeline, Quad, Params, Geometry, Globals = Inputs.Globals, Table = Inputs.Table,
-                    Ubo = Layout.MaterialGlobalsUboSlot, Rows = Layout.MaterialParamSsboSlot,
-                    Args, Compact](const FRDGPassContext& Ctx)
+            struct FDraw
+            {
+                FRHIPipelineHandle Pipeline;
+                std::uint32_t Ubo, Rows;
+                std::uint64_t CommandOffset;
+                TRDGPassInputs<P> Params;
+                TRDGPassInputs<FGPUSceneVertexParameters> Geometry;
+                FPreparedMaterialResources Extra;
+            };
+            std::vector<FDraw> Draws;
+            Draws.reserve(Inputs.ActiveResolvePrograms.size());
+            for (const auto Id : Inputs.ActiveResolvePrograms)
+            {
+                const auto& [Instance,Layout] = Inputs.ResolvePrograms[Id];
+                if (!Layout.IsValid(true)) return {};
+                const auto Pipeline = Inputs.Material.GetGraphicsPipeline(Instance, Factory.GetName(),
+                    Resolve.GetName(), Desc, EMaterialPipelinePolicy::Exact);
+                if (!Pipeline.IsValid()) return {};
+                auto Params = Graph.PrepareInputs(Pass, Values, Layout.GetParameterBindings(), {});
+                auto Geometry = Layout.PrepareGeometry(Graph, Pass, Factory, Pool);
+                auto Extra = PrepareMaterialResources(Graph, Pass, Layout, View.Resources, Inputs.Targets);
+                if (!Params || !Geometry || !Extra) return {};
+                const auto Offset = Compact ? std::uint64_t{Id} * sizeof(FRHIDrawIndexedIndirectCommand)
+                                            : BinWords * sizeof(std::uint32_t);
+                Draws.push_back({Pipeline, Layout.MaterialGlobalsUboSlot, Layout.MaterialParamSsboSlot, Offset,
+                    std::move(*Params), std::move(*Geometry), std::move(*Extra)});
+            }
+            return [Draws=std::move(Draws), Index, Globals=Inputs.Globals, Table=Inputs.Table, Args]
+                    (const FRDGPassContext& Ctx)
             {
                 auto& Cmd = Ctx.CommandList;
-                Cmd.BindPipeline(Pipeline);
-                Cmd.BindUniformBuffer(Ubo, Ctx.GetRHIBuffer(Globals, B::UniformRead));
-                Cmd.BindStorageBuffer(Rows, Ctx.GetRHIBuffer(Table, B::ShaderRead));
-                Cmd.BindIndexBuffer(Ctx.GetRHIBuffer(Quad, B::IndexInput));
-                Params->Bind(Ctx);
-                Geometry->Bind(Ctx);
-                Cmd.DrawIndexedIndirect(Ctx.GetRHIBuffer(Args, B::IndirectRead),
-                    Compact ? 0u : BinWords * sizeof(std::uint32_t), 1);
+                const auto Commands = Ctx.GetRHIBuffer(Args, B::IndirectRead);
+                const auto Uniform = Ctx.GetRHIBuffer(Globals, B::UniformRead);
+                const auto Rows = Ctx.GetRHIBuffer(Table, B::ShaderRead);
+                const auto Indices = Ctx.GetRHIBuffer(Index, B::IndexInput);
+                for (const auto& D : Draws)
+                {
+                    Cmd.BindPipeline(D.Pipeline);
+                    Cmd.BindUniformBuffer(D.Ubo, Uniform);
+                    Cmd.BindStorageBuffer(D.Rows, Rows);
+                    Cmd.BindIndexBuffer(Indices);
+                    D.Params.Bind(Ctx);
+                    D.Geometry.Bind(Ctx);
+                    D.Extra.Bind(Ctx);
+                    Cmd.DrawIndexedIndirect(Commands, D.CommandOffset, 1);
+                }
             };
         };
         if (Inputs.Motion.IsValid()) return Prepare(FVelocityResolveParameters{Base, Inputs.Motion});
@@ -94,8 +126,10 @@ const IMaterialPassTemplate& VisibilityTemplate() noexcept { return Resolve; }
 
 struct FVisibilityMaterials
 {
-    std::uint32_t MaterialCount{}, SlotCount{};
+    std::uint32_t MaterialCount{}, SlotCount{}, ProgramCount{}, OrderedCount{}, OrderOffset{};
     std::vector<std::uint32_t> Remap;
+    bool HasDisplacementImages{};
+    std::vector<bool> NeedsImages;
     TCompiledShader<FRoute> Route;
     TCompiledShader<FHardware> Hardware;
     TCompiledShader<FSoftware> Software;
@@ -124,27 +158,81 @@ std::shared_ptr<const FVisibilityMaterials> CompileVisibilityMaterials(
     if (Rows.size() > MaxWords) return Invalid("Visibility selection table too large");
     auto S = std::make_shared<FVisibilityMaterials>();
     S->MaterialCount = static_cast<std::uint32_t>(Rows.size());
-    for (const auto [Slot, Program] : Rows)
+    for (const auto& [Slot, Program, Textures, Values, ResolveProgram] : Rows)
     {
         if (Slot >= (1u << 30) || Slot >= Capacity || Program > Table.Programs.size()
-            || (Program && !Table.Programs[Program-1].Coverage.empty()))
+            || (ResolveProgram != UINT32_MAX && ResolveProgram >= Rows.size())
+            || (Program && (ResolveProgram == UINT32_MAX || !Table.Programs[Program-1].Coverage.empty())))
             return Invalid("Invalid visibility slot or opaque silhouette");
+        if (ResolveProgram != UINT32_MAX)
+            S->ProgramCount = std::max(S->ProgramCount, ResolveProgram + 1);
+        const auto Used = Program ? Table.Programs[Program-1].Inputs() : FMaterialInputUsage{};
+        S->HasDisplacementImages |= Used.Textures != 0;
+        S->NeedsImages.push_back(Used.Textures != 0);
+        if (Textures.size() != Used.Textures || Values.size() != Used.Values
+            || std::ranges::any_of(Textures, [&](auto Id){
+                return !Context.Caps->bBindlessActive || Id >= Context.Caps->Raw.MaxBindlessTextures
+                    || Id > FMaterialTextureRef::KSlotMask;
+            })
+            || std::ranges::any_of(Values, [](const auto& Value){
+                return !std::ranges::all_of(Value, [](float X){ return std::isfinite(X); });
+            })) return Invalid("Invalid displacement resources");
         S->SlotCount = std::max(S->SlotCount, Slot + 1);
     }
     if (!Table.Programs.empty())
     {
-        if (S->SlotCount > MaxWords - S->MaterialCount)
+        const auto Use = Table.Inputs();
+        const auto Stride = 1ull + Use.Textures + 4ull * Use.Values;
+        if (S->SlotCount * Stride > MaxWords - S->MaterialCount)
             return Invalid("Visibility silhouette mapping too large");
-        S->Remap.resize(S->SlotCount, UINT32_MAX);
-        for (const auto [Slot, Program] : Rows)
+        S->Remap.resize(S->SlotCount * Stride, 0u);
+        std::vector<bool> Set(S->SlotCount);
+        for (const auto& Row : Rows)
         {
-            auto& Entry = S->Remap[Slot];
-            if (Entry != UINT32_MAX && Entry != Program)
+            const auto& [Slot, Program, Textures, Values, ResolveProgram] = Row;
+            auto* Out = S->Remap.data() + Slot * Stride;
+            if (Set[Slot] && (Out[0] != Program || Stride != 1))
                 return Invalid("Conflicting silhouettes for one visibility slot");
-            Entry = Program;
+            Set[Slot] = true;
+            *Out++ = Program;
+            std::ranges::copy(Textures,Out);
+            Out += Use.Textures;
+            for (const auto& Value : Values)
+                for (float X : Value) *Out++ = std::bit_cast<std::uint32_t>(X);
         }
-        std::ranges::replace(S->Remap, UINT32_MAX, 0u);
     }
+    // Once per attachment, put all slots for one PSO next to each other.
+    // Never reorder the material table: coverage, motion and instance values
+    // use the original physical slot. Holes do not enter the prefix scan.
+    std::vector<std::pair<std::uint32_t,std::uint32_t>> Ordered;
+    Ordered.reserve(Rows.size());
+    for (const auto& Row : Rows) Ordered.emplace_back(Row.Slot, Row.ResolveProgram);
+    std::ranges::sort(Ordered);
+    Ordered.erase(std::unique(Ordered.begin(), Ordered.end()), Ordered.end());
+    for (std::size_t I=1; I<Ordered.size(); ++I)
+        if (Ordered[I-1].first == Ordered[I].first) return Invalid("Conflicting programs for one visibility slot");
+    std::erase_if(Ordered, [](auto Pair) { return Pair.second == UINT32_MAX; });
+    S->OrderedCount = static_cast<std::uint32_t>(Ordered.size());
+    if (S->ProgramCount > 1)
+    {
+        if (Ordered.size() + S->ProgramCount + 1ull > MaxWords - S->MaterialCount - S->Remap.size())
+            return Invalid("Visibility resolve mapping too large");
+        std::ranges::sort(Ordered, [](auto A, auto B) {
+            return A.second == B.second ? A.first < B.first : A.second < B.second;
+        });
+        S->OrderOffset = S->MaterialCount + static_cast<std::uint32_t>(S->Remap.size());
+        for (const auto& Pair : Ordered) S->Remap.push_back(Pair.first);
+        std::uint32_t Rank = 0;
+        for (std::uint32_t Id=0; Id<S->ProgramCount; ++Id)
+        {
+            if (Rank == Ordered.size() || Ordered[Rank].second != Id)
+                return Invalid("Missing visibility resolve program");
+            S->Remap.push_back(Rank);
+            do { ++Rank; } while (Rank < Ordered.size() && Ordered[Rank].second == Id);
+        }
+        S->Remap.push_back(Rank);
+    }
+    else S->OrderedCount = S->SlotCount;
     const auto& Compiler = *Context.ShaderCompiler;
     S->Route = Compiler.CompileCompute<FRoute>(Table,Error);
     if (!S->Route) return {};
@@ -171,7 +259,6 @@ struct FVisibilityPasses::FShaders
     TCompiledShader<FShadeValidate> ShadeValidate;
     TCompiledShader<FResetSoftware> ResetSoftware;
     TCompiledShader<FEmitDepth> EmitDepth;
-    FMaterialPassBindingLayout ResolveLayout, VelocityLayout;
     // Like the feature itself, pipeline preparation runs on the serial
     // declaration driver. Recorders retain frozen pipeline state only.
     mutable TGraphicsPipeline<FEmitDepth> Depth;
@@ -192,18 +279,6 @@ bool FVisibilityPasses::Initialize(const FRenderContext& Context, std::string& E
     if (Context.Caps->Raw.bShaderBufferInt64Atomics
         && (!Compile(S->ClusterArguments) || !Compile(S->ClusterGather)
             || !Compile(S->ResetSoftware) || !Compile(S->EmitDepth))) return false;
-    S->ResolveLayout = FMaterialPassBindingLayout::FromParameters<FResolveParameters>(Factory, true);
-    S->VelocityLayout = FMaterialPassBindingLayout::FromParameters<FVelocityResolveParameters>(Factory, true);
-    if (!S->VelocityLayout.IsValid(true))
-    {
-        Error = S->VelocityLayout.GetError();
-        return false;
-    }
-    if (!S->ResolveLayout.IsValid(true))
-    {
-        Error = S->ResolveLayout.GetError();
-        return false;
-    }
     Shaders = std::move(S);
     return true;
 }
@@ -218,10 +293,25 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     if (!Inputs.Programs || !Inputs.SelectionRows.IsValid()) return false;
     const auto& S = *Shaders;
     const auto& M = *Inputs.Programs;
+    if (Inputs.ResolvePrograms.size() != M.ProgramCount) return false;
+    const auto Active = Inputs.ActiveResolvePrograms;
+    for (std::size_t I=0; I<Active.size(); ++I)
+        if (Active[I]>=M.ProgramCount || (I && Active[I]<=Active[I-1])) return false;
     const auto Layout = VisibilityRowLayout(M);
     if (!Layout.Fits(Scene.Materials.size(), Context.Builder.GetBufferSize(Inputs.SelectionRows),
                      Context.Parameters.Constants.MaxInstances)) return false;
     const auto Offset = Layout.MaterialCount;
+    std::vector<FRDGTextureHandle> Displacement;
+    for (auto Index : Inputs.DisplacementImageIndices)
+    {
+        if (Index >= Inputs.Textures.size() || !Inputs.Textures[Index].IsValid()) return false;
+        Displacement.push_back(Inputs.Textures[Index]);
+    }
+    // Empty dependencies are legitimate if no textured WPO row is drawn.
+    if (Displacement.empty() && M.HasDisplacementImages)
+        for (const auto& Candidate : Scene.Candidates)
+            if (Candidate.Draw.MaterialIndex >= M.NeedsImages.size()
+                || M.NeedsImages[Candidate.Draw.MaterialIndex]) return false;
     const bool Software = Options.SoftwareExtent > 0;
     const auto W = Context.TargetExtent.Width, H = Context.TargetExtent.Height;
     const auto Pixels = std::uint64_t{W} * H;
@@ -278,7 +368,7 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
         if (Batch.Geometry != EGeometry::Rigid) continue;
         if (!Graph.AddPass("GPUDriven.RasterBin", RoutePipeline, FRoute::FParameters{Pool, Data,
             Output.Commands, Output.Counts, V.RasterCommands, View.ViewProjection, Extent, Options.SoftwareExtent,
-            Batch.First, Batch.Count, I, Capacity, View.MaterialTime, Offset}, Dispatch2D({Batch.Count, 1}), Async)) return false;
+            Batch.First, Batch.Count, I, Capacity, View.MaterialTime, Offset, Displacement}, Dispatch2D({Batch.Count, 1}), Async)) return false;
         Ranges.push_back({Batch.First, Batch.Count, I});
     }
     if (Ranges.empty()) return false;
@@ -322,7 +412,7 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     Targets[0] = {V.Ids, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 0, 0}};
     Targets.DepthStencil = {Inputs.Targets.DepthStencil.Texture, Inputs.Load ? ERHILoadOp::Load : ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
     if (!Graph.AddPass("GPUDriven.VisBuffer", M.Raster, FHardware::FParameters{Pool, Data, View.ViewProjection,
-        Identity, Commands, Counts, Targets, View.MaterialTime, Offset},
+        Identity, Commands, Counts, Targets, View.MaterialTime, Offset, Displacement},
         [Ranges](FGraphicsPassContext& Cmd, const FHardware::FParameters& P)
         {
             for (const auto& Range : Ranges)
@@ -337,7 +427,7 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
             FResetSoftware::FParameters{V.SoftwareDepth, W, H}, Dispatch2D({W, H}), Async)) return false;
         const auto Sw = Cache.GetOrCreateComputePipeline(M.Software);
         if (!Graph.AddPass("GPUDriven.SwRaster", Sw, FSoftware::FParameters{Pool, Data, V.RasterCommands,
-            V.SoftwareDepth, View.ViewProjection, Extent, Capacity, V.ClusterArguments, View.MaterialTime, Offset},
+            V.SoftwareDepth, View.ViewProjection, Extent, Capacity, V.ClusterArguments, View.MaterialTime, Offset, Displacement},
             [](FComputePassContext& Cmd, const FSoftware::FParameters& P)
             {
                 Cmd.DispatchIndirect(P.Arguments);
@@ -358,35 +448,40 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     if (!Graph.AddPass("GPUDriven.MaterialClassify", Cache.GetOrCreateComputePipeline(S.Classify),
         FClassify::FParameters{V.Ids, Output.Visible, Inputs.Objects, V.RasterCommands, V.MaterialBins, V.TileBins,
             {Eye[0], Eye[1], Eye[2], Options.NearDistance}}, Dispatch2D({W, H}), Async)) return false;
-    if (Options.bShadeBinning)
+    V.ResolveProgramCount = Active.empty() ? 0u : M.ProgramCount;
+    if (V.ResolveProgramCount > 1 || (V.ResolveProgramCount == 1 && Options.bShadeBinning))
     {
         const std::uint64_t Rows = Layout.SlotCount;
         const auto BinSize = 12 + 8 * Rows;
+        const auto ArgSize = 5ull * M.ProgramCount + 4 * Rows;
         const auto MaxX = Device.MaxComputeWorkGroupCount[0];
         const auto MaxGroups = std::uint64_t{MaxX} * Device.MaxComputeWorkGroupCount[1];
         if ((Pixels+63)/64 > MaxGroups || std::min<std::uint64_t>(Rows,Pixels) > MaxGroups) return false;
         if (BinSize > UINT32_MAX || BinSize * 4 > Device.MaxStorageBufferRange
+            || ArgSize > UINT32_MAX || ArgSize * 4 > Device.MaxStorageBufferRange
             || (Rows + 63) / 64 > Device.MaxComputeWorkGroupCount[0]) return false;
         const auto Count = V.ShadeCapacity = static_cast<std::uint32_t>(Rows);
         V.ShadeBins = Storage(Graph, "GPUDriven.ShadeBins", BinSize * 4, U::Indirect | U::TransferSrc);
-        V.ShadePixels = Storage(Graph, "GPUDriven.ShadePixels", Pixels * 4, U::TransferSrc);
-        V.ShadeArguments = Storage(Graph, "GPUDriven.ShadeArguments", (5 + Rows * 4) * 4,
+        V.ShadePixels = Storage(Graph, "GPUDriven.ShadePixels", Pixels * 4, U::TransferSrc | U::Index);
+        V.ShadeArguments = Storage(Graph, "GPUDriven.ShadeArguments", ArgSize * 4,
             U::Indirect | U::TransferSrc);
         if (!Graph.AddPass("GPUDriven.ShadeReset", Cache.GetOrCreateComputePipeline(S.ShadeReset),
-            FShadeReset::FParameters{V.ShadeBins, Count}, Dispatch2D({std::max(Count, 12u), 1}), Async)
+            FShadeReset::FParameters{V.ShadeBins, V.ShadeArguments, Count, M.ProgramCount},
+            Dispatch2D({std::max(Count, 12u), 1}), Async)
             || !Graph.AddPass("GPUDriven.ShadeCount", Cache.GetOrCreateComputePipeline(S.ShadeCount),
                 FShadeCount::FParameters{V.Ids, Output.Visible, V.ShadeBins, Count},
                 Dispatch2D({(W + 1) / 2, (H + 1) / 2}), Async)
             || !Graph.AddPass("GPUDriven.ShadeReserve", Cache.GetOrCreateComputePipeline(S.ShadeReserve),
-                FShadeReserve::FParameters{V.ShadeBins, V.ShadeArguments, Count, MaxX}, Dispatch2D({64, 1}), Async)
+                FShadeReserve::FParameters{V.ShadeBins, V.ShadeArguments, Inputs.SelectionRows,
+                    M.OrderedCount, MaxX, M.OrderOffset, M.ProgramCount}, Dispatch2D({64, 1}), Async)
             || !Graph.AddPass("GPUDriven.ShadeScatter", Cache.GetOrCreateComputePipeline(S.ShadeScatter),
                 FShadeScatter::FParameters{V.Ids, Output.Visible, V.ShadeBins, V.ShadePixels, Count},
-                Dispatch2D({W, H}), Async)
+                Dispatch2D({(W + 1) / 2, (H + 1) / 2}), Async)
             || !Graph.AddPass("GPUDriven.ShadeValidate", Cache.GetOrCreateComputePipeline(S.ShadeValidate),
-                FShadeValidate::FParameters{V.ShadeBins, V.ShadeArguments, V.MaterialBins, Count, MaxX},
+                FShadeValidate::FParameters{V.ShadeBins, V.ShadeArguments, V.MaterialBins, Inputs.SelectionRows,
+                    M.OrderedCount, MaxX, M.OrderOffset, M.ProgramCount},
                 Dispatch2D({64, 1}), Async)) return false;
     }
-    return ResolveTiles(Context, View, Inputs, Output, Pool,
-        Inputs.Motion.IsValid() ? S.VelocityLayout : S.ResolveLayout, Extent);
+    return ResolveTiles(Context, View, Inputs, Output, Pool, Extent);
 }
 } // namespace Maho::GPUDriven

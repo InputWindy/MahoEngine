@@ -11,6 +11,7 @@ template<class TLights>
 struct TDeferredLightingTraits
 {
     using TShadowPipeline = typename TLights::FShadowPipeline;
+    using FShading = typename TLights::FShading;
     using FShadowPipeline = TShadowPipeline;
     using FInput = typename TLights::FOutput;
     using FOutput = FLitViews;
@@ -57,11 +58,11 @@ template<class TLights>
 struct TDeferredLightingTraits<TLights>::FBackend
 {
     using FPolicies = typename TShadowPipeline::FPolicies;
-    decltype(LightingShaders::ResolveSets<FVariants>(static_cast<FPolicies*>(nullptr))) Resolve;
+    decltype(LightingShaders::ResolveSets<FVariants,FShading>(static_cast<FPolicies*>(nullptr))) Resolve;
 
     bool Initialize(const FRenderContext& Ctx)
     {
-        if (!Ctx.ShaderCompiler || !Ctx.Caps) return false;
+        if (!Ctx.ShaderCompiler || !Ctx.Caps || !MaterialLighting::Validate(FShading::Models)) return false;
         std::string Error;
         return std::apply([&](auto&... Set) { return (Set.Initialize(Ctx, Error) && ...); }, Resolve);
     }
@@ -82,7 +83,8 @@ struct TDeferredLightingTraits<TLights>::FBackend
             const auto& Resources = Bind.Surface;
             if (Images.SceneColor.Texture.IsValid() || Images.DisplayColor.Texture.IsValid()
                 || Images.OutputColor.Texture.IsValid() || Resources.BaseMetal != Images.GBuffer.BaseColorMetallic
-                || Resources.NormalRoughness != Images.GBuffer.NormalRoughness
+                || Resources.NormalRoughness != Images.GBuffer.NormalRoughness || Bind.Attributes != Images.GBuffer.Attributes
+                || Bind.ShadingSignature != Images.GBuffer.ShadingSignature
                 || Resources.ReverseDepth != Images.SceneDepth.Texture || Resources.SurfaceData != Images.GBuffer.SurfaceData
                 || (View.Lighting->bRequireShadows && !Sampling.IsEnabled())
                 || !Sampling.IsValidFor(Ctx.Builder)) return false;
@@ -93,7 +95,7 @@ struct TDeferredLightingTraits<TLights>::FBackend
             return Sampling.Visit([&](const auto& Bound)
             {
                 using TPolicy = std::remove_cvref_t<decltype(Bound)>;
-                auto& Set = std::get<LightingShaders::TResolveSet<TPolicy, FVariants>>(Resolve);
+                auto& Set = std::get<LightingShaders::TResolveSet<TPolicy, FVariants, FShading>>(Resolve);
                 if (!Set.Record(Ctx, Bind, Bound, Target)) return false;
                 Images.SceneColor = {Target, ERenderAlpha::Opaque};
                 ++Out.Count;

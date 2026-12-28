@@ -118,7 +118,7 @@ void CheckOverlappingPackets(FRenderer& Renderer, Sprite::FBatchBackend& Canvas,
     constexpr std::array<std::uint8_t, 4> TransparentCyan{0, 255, 255, 0};
     REQUIRE(Canvas.AddAtlas({1, 1}, std::as_bytes(std::span(TransparentCyan))) == 2u);
     FSprite Sprite{Instance, {0, 0, 32, 32}, {0, 0, 0.5f, 0.5f}, 0, 0, 2};
-    const FFrame Packet{std::span(&Sprite, 1)};
+    FFrame Packet{std::span(&Sprite, 1)};
     const auto Render = [&] { return Renderer.RenderFrame(Tasks, {.UserFrameData = &Packet}); };
     const auto TaskFrame = Tasks.Frame();
 
@@ -149,6 +149,25 @@ void CheckOverlappingPackets(FRenderer& Renderer, Sprite::FBatchBackend& Canvas,
     WaitAccepted(Tasks, Retry);
     REQUIRE(Tasks.Frame() == TaskFrame);
     FCapture(Renderer, Retry.Slot).Check(40, 8, {255, 0, 0, 255});
+
+    // Filtering is independent of the colour route selected by the sample.
+    Sprite.Intent.Set(Gameplay::ERenderParticipation::MainView, false);
+    Sprite.VisibilityMask = 2;
+    const auto CheckUse = [&](bool Capture, std::uint32_t Mask, FPixel Expected)
+    {
+        Packet.bCapture = Capture;
+        Packet.VisibilityMask = Mask;
+        const auto Result = Render();
+        WaitAccepted(Tasks, Result);
+        FCapture(Renderer, Result.Slot).Check(40, 8, Expected);
+    };
+    for (auto Space : {ECanvasSpace::SceneLinear, ECanvasSpace::DisplayLinear})
+    {
+        Packet.Space = Space;
+        CheckUse(false, 2, {0, 0, 0, 0});
+        CheckUse(true, 1, {0, 0, 0, 0});
+        CheckUse(true, 2, {255, 0, 0, 255});
+    }
 }
 
 void CheckRendering(FRenderer& Renderer, Sprite::FBatchBackend& Canvas, FTaskSystem& Tasks, const char* Phase)

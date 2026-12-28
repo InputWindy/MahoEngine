@@ -22,9 +22,11 @@
 
 ### 动态投影轮廓
 
-实时方向光在初始化时编译 `FLiveConfig::Silhouettes`。反馈标记至少需要 84 字节推送常量，页光栅化在原有的图集边长参数后附加一个浮点时间。`FLiveRequest::MaterialTime` 取自主绘制的同一份快照。静态材质表不生成动态轮廓代码。
+实时方向光在初始化时编译 `FLiveConfig::Silhouettes`。反馈标记至少需要 84 字节推送常量，页光栅化使用图集边长、浮点时间和材质行数。`FLiveRequest::MaterialTime` 取自主绘制的同一份快照。静态材质表不生成动态轮廓代码。
 
-几何提供方将原始 UV0 打包为半精度二元组。材质行末尾的 32 位字使用第 0 位表示遮罩，第 1～31 位表示轮廓程序的编号，0 为静态。动态包提供内容和顺序一致的 `FPageGeometry::Silhouettes`，借用到本次声明结束。纹理经过 UV 变换后采样，位置偏移与覆盖率程序使用原始 UV0。每个簇及其空间组都必须覆盖程序声明的最大位移。
+几何提供方将原始 UV0 打包为半精度二元组。材质行末尾的 32 位字使用第 0 位表示遮罩，第 1～31 位表示轮廓程序的编号，0 为静态。动态包提供内容和顺序一致的 `FPageGeometry::Silhouettes`，借用到本次声明结束。基础遮罩经过 UV 变换后采样，位置偏移与覆盖率程序读取原始 UV0 和[共用轮廓输入](../Features/ShadowRenderFeature/README.md#与主绘制共享材质轮廓)。每个簇及其空间组都必须覆盖程序声明的最大位移。
+
+扩展输入沿用现有 `Materials` 存储缓冲。前 `MaterialCount × 8` 个 32 位字为基础行，随后依次存放 `MaterialCount` 行附加纹理槽和常量、`ProgramVertexCount` 行附加顶点通道。具有附加通道的程序化投影只能引用这段顶点前缀，静态投影可排在它之后。各行字数由 `FSilhouetteLayout::MaterialWords()` 和 `VertexWords()` 给出。只有被引用的顶点通道占用空间。NanoMesh 先用主绘制的 `PackNanoChannels` 读取烘焙属性和按全局顶点编号排列的 `ExtraChannels`。所有采样纹理都须在 `Textures` 中向 RDG 声明，包含顶点阶段用于位移采样的纹理。
 
 时间变化时，提供方将 `AnimatedBounds` 的保守范围与本图显式编辑一起投影，覆盖旧位置和新位置，并清理范围内的闲置页。GPU Driven 适配器在投影包创建时合并动画簇，至多提供 64 个范围。若独立动态投影包没有提交动画范围，时间一变即禁止沿用旧页。时间不变或几何不含动态投影时，仍按版本、投影和接收深度复用。
 
@@ -50,9 +52,15 @@
 
 ### 采样和软阴影
 
+方向光的每个采样方向只要遇到一层遮挡就应被挡住。反向深度页只存离光源最近的一层。远离接收点的叶片可能盖住较近的投影记录，沿斜射线跨过近层后又看到天空。SMRT 利用已读取的近层区间和首次开口估计重叠，仅在估计的遮挡范围严格落在开口内时恢复遮挡。缺页不能用作连续遮挡证据。没有增加采样次数或第二层深度，极薄缝隙和多层交叉仍是近似。参见[交叉叶片回归](../../../Docs/ShadowSamplingAcceptance.md#交叉草叶与真实透光缝)。
+
 `Maho::VirtualShadowSampling` 无需链接默认图集实现。声明 `FSamplingInputs`、在图内用 `BindSampling` 绑定，并将 `SamplingSource()` 拼接到参数声明之后。使用 `VsmSunVisibility` 或 `VsmLocalVisibility` 得到可见比例。独立提供方须遵循 [页表与深度协议](Public/VirtualShadowMap/Types.h)，方向光各级须共用正交光照基底。压力档保存在实时表首级未使用的最后一个 mip 字中。跨页重查映射，目标页未驻留时查找可用的粗级并在相应投影下重新计算深度。所有级都缺失时该接收点按无遮挡处理。
 
-`FShadowFilter` 控制采样。实时方向光默认太阳全角 0.5357°，4 条射线、每条 4 步。`Rays=0` 或零光源角度选择硬阴影。`RayNear` 和 `RayLengthScale` 决定射线长度下限与视距比例。显式点光及聚光可指定 `LocalSourceRadius`。采样沿光源圆盘方向分散，按平方间隔靠近接触面，使用世界空间斜率偏置和可复现的像素采样序列。单层深度无法还原隐藏的多层遮挡，宽光源受最大追踪范围约束，低采样仍可能看见噪点。
+`FShadowFilter` 控制采样。实时方向光默认太阳全角 0.5357°，4 条射线、每条 4 步。`Rays=0` 或零光源角度选择硬阴影。`RayNear` 和 `RayLengthScale` 决定射线长度下限与视距比例。显式点光及聚光可指定 `LocalSourceRadius`。采样沿光源圆盘方向分散，按平方间隔靠近接触面。方向光的偶数射线按相反方向配对，距离采样相位独立于圆盘方向。单层深度无法还原隐藏的多层遮挡，宽光源受最大追踪范围约束，低采样仍可能看见噪点。
+
+方向光在光空间按采中纹素的中心与接收面的相对高度判断遮挡，步进区间使用同一个接收面。直接命中请求页且接近表面时，采样器用页内四个有效深度检查共面和接触。跨越边缘时可以检查共用中心纹素的另一组，禁止从相邻物理页借深度。未通过检查时使用法线给出的斜率。两者均受 `SlopeClamp` 约束，只对未补偿的斜率追加偏置。方向光的深度偏置仍由 `DepthBias` 指定。测试和已知局限见[接收面与时域采样验收](../../../Docs/ShadowSamplingAcceptance.md)。
+
+`FVirtualShadows::JitterPixels` 是当前视图的投影抖动，两个分量分别在 [-0.5, 0.5] 像素内，默认值为零。实时 VSM 接线从同一图、同一投影的主视图或捕获视图取得有效历史，切镜和无历史时清零。预构建输入由提供者传入并负责重置。它只影响消费端的软阴影序列，不参与页分配与缓存失效。采样包现有五行全局数据，独立使用时请配套使用本版本的参数声明和着色器。
 
 [实时路径验收](../../../Tests/Integration/GPUDrivenLiveShadowTests.h) 和 [采样验收](../../../Tests/Integration/GPUDrivenLightingTests.h) 覆盖接触硬化、跨页与跨级、变焦、遮罩、压力恢复、滚动、局部失效、闲置复用、拒绝提交、弃图和多图在途。技术背景见 [Epic 虚拟阴影贴图说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine?application_version=5.6)。
 

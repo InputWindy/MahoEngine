@@ -44,6 +44,7 @@ struct FCardProducer final : IRenderFeature
     void OnDeviceFault() noexcept override { Textures={}; }
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
+        if (!Request.Capture) { Output={}; return; }
         SC::FImages Imported;
         auto Current=Request;
         if (Shadow)
@@ -151,6 +152,55 @@ struct FScreenCheck final : IRenderFeature
     }
 };
 
+void CheckCaptureSources(const SC::ISurfaceCache& Cache, const SC::FMesh& SourceMesh)
+{
+    // Two instances in one batch share mesh and material. The left instance
+    // opts out of GI. The right opts out of regular captures only.
+    FView GI;
+    GI.Scene=BuildScene(EScene::All,false,{},true);
+    GI.VisibilityMask=Instances;
+    SC::FCapture Capture;
+    std::string Error;
+    FCardCaptureSource LeftSource,RightSource;
+    for (std::uint32_t I=0;I<GI.Scene->Candidates.size();++I)
+    {
+        const auto& C=GI.Scene->Candidates[I];
+        if (C.VisibilityMask!=Instances) continue;
+        const auto X=GI.Scene->Objects[C.Draw.ObjectIndex].World[12];
+        auto& Source=X<0 ? LeftSource : RightSource;
+        Source={GI.Scene.get(),I,&SourceMesh};
+    }
+    EXPECT(LeftSource.Scene && RightSource.Scene);
+    // Refer only to one chosen representation per instance. Excluded inputs
+    // never consume card space and do not require geometry preparation.
+    LeftSource.Mesh=nullptr;
+    std::array<FCardCaptureSource,65> Sources;
+    Sources.fill(LeftSource);
+    Sources.back()=RightSource;
+    const auto Bake=[&]{return BuildSurfaceCapture(GI,Sources,Cache,128,Capture,Error);};
+    EXPECT(!Bake() && !Error.empty() && Capture.Objects.empty());
+    GI.IndirectCapture=true;
+    EXPECT(Bake() && Error.empty() && Capture.Objects.size()==1 && Capture.Objects[0].Meta[0]==SourceMesh.Id);
+    EXPECT(Capture.Cards.size()==1 && Capture.Texels.size()==64*64*14 && Capture.PhysicalPages==1);
+    const auto Original=GI.Scene;
+    GI.Scene=BuildScene(EScene::All,false,{},true);
+    EXPECT(!Bake() && !Error.empty() && Capture.Objects.empty() && Capture.Texels.empty());
+    GI.Scene=Original;
+    Sources.back().CandidateIndex=UINT32_MAX;
+    EXPECT(!Bake() && !Error.empty());
+    Sources.back()=RightSource;
+    Sources.back().Mesh=nullptr;
+    EXPECT(!Bake() && !Error.empty());
+    Sources.back()=RightSource;
+    EXPECT(Bake() && !Capture.Cards.empty());
+    Sources.front()=RightSource; // Duplicate capture IDs among selected sources remain invalid.
+    EXPECT(!Bake() && !Error.empty() && Capture.Cards.empty());
+    Sources.front()=LeftSource;
+    EXPECT(Bake() && Error.empty() && !Capture.Cards.empty());
+    GI.VisibilityMask=Foliage;
+    EXPECT(Bake() && Error.empty() && Capture.Cards.empty() && !Capture.Lookup.Nodes());
+}
+
 void CheckSurfaceCache(FRun& Run)
 {
     FCardProducer P;
@@ -160,6 +210,7 @@ void CheckSurfaceCache(FRun& Run)
     const std::array Triangles{0u,1u,2u,0u,2u,3u};
     SC::FMesh M{42,Quad,{},Triangles,{.5f,.5f,.5f},{.25f,.25f,.25f},1,64};
     std::string Error;
+    CheckCaptureSources(*P.Cache,M);
     EXPECT(P.Cache->Build({&M,1},128,P.Capture,Error));
     EXPECT(P.Capture.Cards.size()==1 && P.Capture.PhysicalPages==1 && P.Capture.Texels.size()==64*64*14);
     const auto& Card=P.Capture.Cards.front();
@@ -306,11 +357,64 @@ void CheckSurfaceCache(FRun& Run)
     EXPECT(Measure()>=Cold && P.Output.RelitCards==1 && P.Output.RelitTiles==4
         && !P.Output.TextureUploadBytes && !P.Output.HistoryCopyBytes);
     P.Request.SunRadiance={};
-    P.Request.Capture=&P.Capture;
     P.Request.CardBudget=0;
     P.Request.Feedback={};
-    P.Transient=true;
     P.Request.Update=SC::EUpdate::Upload;
+    {
+        const auto Original=Run.View.Scene;
+        auto Changed=std::make_shared<FScene>(*Original);
+        auto Extra=M;
+        Extra.Id=91;
+        Extra.Emissive={1,1,1};
+        FCardCaptureSource Receiver,Contributor;
+        for (std::uint32_t I=0;I<Changed->Candidates.size();++I)
+        {
+            auto& C=Changed->Candidates[I];
+            if (C.VisibilityMask==Static)
+            {
+                C.Intent.Set(ERenderParticipation::ContributeGI,false);
+                Receiver={Changed.get(),I,&Extra};
+            }
+            if (C.VisibilityMask==Dynamic) Contributor={Changed.get(),I,&M};
+        }
+        EXPECT(Receiver.Scene && Contributor.Scene);
+        Run.View.Scene=Changed;
+        FView GI;
+        GI.Scene=Changed;
+        GI.IndirectCapture=true;
+        GI.VisibilityMask=Static|Dynamic;
+        const std::array Sources{Receiver,Contributor};
+        SC::FCapture Current;
+        const auto Bake=[&]{return BuildSurfaceCapture(GI,Sources,*P.Cache,128,Current,Error);};
+        EXPECT(Bake() && Current.Objects.size()==1 && Current.Objects[0].Meta[0]==M.Id);
+        P.Request.Capture=&Current;
+        // The main view draws only the unselected object. It still receives
+        // indirect light, without a contribution from its own bright card.
+        EXPECT(Measure()==Cold && P.Output.RelitCards==1 && P.Output.TextureUploadBytes==Bytes);
+        GI.VisibilityMask=Static;
+        EXPECT(Bake() && Current.Objects.empty() && Current.Cards.empty());
+        P.Request.Update=SC::EUpdate::ReadOnly;
+        const auto Frame=Run.Tasks.Frame()+1;
+        EXPECT(Run.Tasks.Advance(Frame).Frame==Frame);
+        EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}));
+        // No card atlas for an empty set. Keep the independent sky SH.
+        P.Request.Capture=nullptr;
+        Light.SurfaceCache=nullptr;
+        Light.SkySH=P.Sky.SH;
+        Light.SkyScale=1;
+        EXPECT(Measure()==Sky && !P.Output.Binding.CardCount && !P.Output.TextureUploadBytes);
+        GI.VisibilityMask=Static|Dynamic;
+        EXPECT(Bake() && Current.Cards.size()==1);
+        P.Request.Update=SC::EUpdate::Upload;
+        P.Request.Capture=&Current;
+        Light.SurfaceCache=&Cards;
+        Light.SkySH={};
+        Light.SkyScale=0;
+        EXPECT(Measure()==Cold && P.Output.TextureUploadBytes==Bytes);
+        P.Request.Capture=&P.Capture;
+        Run.View.Scene=Original;
+    }
+    P.Transient=true;
     EXPECT(Measure()==Cold && P.Output.TextureUploadBytes==Bytes);
     {
         FScreenCheck Post;

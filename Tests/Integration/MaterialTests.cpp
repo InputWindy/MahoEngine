@@ -357,7 +357,8 @@ public:
 						 "    mp.WorldPos    = vec3(0.0);\n"
 						 "    mp.WorldNormal = vec3(0.0, 0.0, 1.0);\n"
 						 "    mp.UV0         = clamp(vUV0, 0.0, 1.0);\n"
-						 "    mp.VertexColor = vec4(1.0);\n"
+						 "    mp.Time = 0.0; mp.WorldTangent = vec4(1.0, 0.0, 0.0, 1.0);\n"
+						 "    mp.CameraPosition = vec3(0.0); mp.ScreenUV = mp.UV0;\n"
 						 "    mp.InstanceId  = Params.InstanceId;\n"
 						 "    FMaterialSurfaceOut surf = MahoDefaultSurface();\n"
 						 "    MahoSurface(mp, surf);\n"
@@ -370,7 +371,7 @@ public:
 	FMaterialHash128 GetCodeHash() const noexcept override
 	{
 		FMaterialHasher H;
-		H.AppendText("TestPass.Sprite2D.Main.v1");
+		H.AppendText("TestPass.Sprite2D.Main.v2");
 		return H.Finalize128();
 	}
 };
@@ -730,13 +731,23 @@ void WaitUntilPermutationReady(IMaterialService& Mat, FMaterialInstanceHandle In
 	std::string_view Vf, std::string_view Pass)
 {
 	const auto Deadline = std::chrono::steady_clock::now() + 10s;
-	while (!Mat.IsPermutationReady(Inst, Vf, Pass))
+	for (;;)
 	{
-		Mat.PumpAsyncCompilations();
-		if (std::chrono::steady_clock::now() > Deadline)
+		const auto State = Mat.GetPermutationState(Inst, Vf, Pass);
+		if (State == EMaterialPermutationState::Ready) return;
+		if (State != EMaterialPermutationState::Pending || std::chrono::steady_clock::now() > Deadline)
 		{
-			throw std::runtime_error("Timed out waiting for material permutation compilation");
+			FMaterialServiceInspectSnapshot Snapshot;
+			Mat.GetInspectSnapshot(Snapshot);
+			std::string Reason = State == EMaterialPermutationState::Pending ? "Timed out"
+				: State == EMaterialPermutationState::Failed ? "Failed" : "Unavailable";
+			Reason += " material permutation " + std::string(Vf) + "/" + std::string(Pass);
+			for (const auto& Job : Snapshot.Jobs)
+				if (Job.VertexFactoryName == Vf && Job.PassName == Pass && !Job.Diagnostic.Message.empty())
+					Reason += " (" + Job.DebugName + ") " + Job.Diagnostic.Message;
+			throw std::runtime_error(Reason);
 		}
+		Mat.PumpAsyncCompilations();
 		std::this_thread::sleep_for(2ms);
 	}
 }

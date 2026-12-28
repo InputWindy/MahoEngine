@@ -97,11 +97,19 @@ layout(location=4) flat in vec4 Data1;
 #endif
 layout(location=0) out vec4 Color;
 void main() {
-    FMaterialPixelParams mp = FMaterialPixelParams(SpriteWorld(), SpriteNormal(), UV, vec4(1.0), Instance,
-        vec2(0), vec2(0), vec2(0), 0.0);
+#ifdef MAHO_SPRITE_RECEIVER
+    uint row = Instance & 0x7fffffffu;
+#else
+    uint row = Instance;
+#endif
+    FMaterialPixelParams mp = FMaterialPixelParams(SpriteWorld(), SpriteNormal(), UV, row, 0.0, vec4(0),vec3(0),vec2(0));
     FMaterialSurfaceOut surf = MahoDefaultSurface();
     Surface(mp, surf);
+#ifdef MAHO_SPRITE_RECEIVER
+    float visibility = (Instance & 0x80000000u)==0u ? SpriteVisibility(mp) : 1.0;
+#else
     float visibility = SpriteVisibility(mp);
+#endif
 #ifdef MAHO_SPRITE_PROGRAMS
     vec2 dx = dFdx(UV), dy = dFdy(UV);
     if (SurfaceId != 0u && surf.Opacity > 0.0) {
@@ -207,6 +215,7 @@ struct TSpritePass final : public IMaterialPassTemplate
     {
         Out = Ctx.VersionHeaderGlsl + Ctx.StaticSwitchDefinesGlsl + Ctx.ParameterAbiGlsl;
         if constexpr (Authored) Out += "\n#define MAHO_SPRITE_PROGRAMS\n";
+        if constexpr (!std::same_as<TPlane, FNoPlane>) Out += "\n#define MAHO_SPRITE_RECEIVER\n";
         if (Stage == EShaderStageType::Vertex)
         {
             Out += Ctx.VertexFactoryGlsl;
@@ -463,7 +472,8 @@ void TBatchBackend<TPlane, Authored>::Shutdown(const FRenderContext&) noexcept
 
 template<class TPlane, bool Authored>
 bool TBatchBackend<TPlane, Authored>::Record(const FRenderFrameContext& Ctx, std::span<const FItem> Sprites,
-                                    FRDGRenderTargetBinding Target, const TPlane& Plane)
+                                    FRDGRenderTargetBinding Target, const TPlane& Plane,
+                                    std::uint32_t VisibilityMask, bool bCapture)
 {
     Stats = {};
     auto& Graph = Ctx.Builder;
@@ -506,6 +516,8 @@ bool TBatchBackend<TPlane, Authored>::Record(const FRenderFrameContext& Ctx, std
         return Result;
     };
 
+    using E = Gameplay::ERenderParticipation;
+    const auto Purpose = bCapture ? E::Capture : E::MainView;
     // Adjacent runs only. Never sort transparent sprites by texture or material.
     for (const auto& Sprite : Sprites)
     {
@@ -526,6 +538,8 @@ bool TBatchBackend<TPlane, Authored>::Record(const FRenderFrameContext& Ctx, std
         if (!(R.Z > 0 && R.W > 0) || !std::isfinite(Sprite.Radians)) return false;
         for (float V : {R.X, R.Y, R.Z, R.W, Sprite.UV.X, Sprite.UV.Y, Sprite.UV.Z, Sprite.UV.W})
             if (!(std::abs(V) <= Limit)) return false;
+        if (!Sprite.Intent.IsValid()) return false;
+        if (!(Sprite.VisibilityMask & VisibilityMask) || !Sprite.Intent.Allows(Purpose)) continue;
         FShaderFloat2 Axis{1.f, 0.f};
         if (Sprite.Radians != 0.f) Axis = {std::cos(Sprite.Radians), std::sin(Sprite.Radians)};
         const float X = R.X + .5f * R.Z, Y = R.Y + .5f * R.W;
@@ -540,7 +554,15 @@ bool TBatchBackend<TPlane, Authored>::Record(const FRenderFrameContext& Ctx, std
         if (Batches.empty() || Base != Batches.back().Base || Overlay != Batches.back().Overlay)
             Batches.push_back({Base, Overlay, static_cast<std::uint32_t>(Quads.size()), 0});
         ++Batches.back().Count;
-        const FQuad Quad{Sprite.Rect, Sprite.UV, Axis, Index};
+        // A plane draw can mix shadow receivers and unshadowed sprites.
+        // Keep the 44/80 byte stride and pass only the row to the material.
+        auto Row = Index;
+        if constexpr (!std::same_as<TPlane, FNoPlane>)
+        {
+            if (Index >= 0x80000000u) return false;
+            if (!Sprite.Intent.Allows(E::ReceiveShadow)) Row |= 0x80000000u;
+        }
+        const FQuad Quad{Sprite.Rect, Sprite.UV, Axis, Row};
         if constexpr (Authored) Quads.push_back({Quad, Sprite.Program, Sprite.Custom0, Sprite.Custom1});
         else Quads.push_back(Quad);
     }

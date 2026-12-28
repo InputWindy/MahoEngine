@@ -6,6 +6,7 @@
 #include <GPUDriven/Visibility.h>
 #include <GPUDriven/VirtualGeometry.h>
 #include <GPUDriven/Hierarchy.h>
+#include <Material/SurfaceResources.h>
 #include <RenderFramework/IRenderFeature.h>
 #include <RenderFramework/RenderResources.h>
 
@@ -30,6 +31,9 @@ struct FDepthTarget
     FRDGTextureHandle Texture{};
     std::uint32_t X = 0, Y = 0, Width = 0, Height = 0;
     bool ReverseZ = true, Clear = true;
+    // A shadow atlas selects casters independently of camera visibility.
+    // Set false for a plain main/capture depth prepass.
+    bool Shadow = true;
 };
 
 // Publish on the graph blackboard before drawing. The host policy alone
@@ -37,6 +41,7 @@ struct FDepthTarget
 // declaration only. Use relative coordinates and [0,1] clip depth. Color
 // views require reverse Z. Depth-only views choose their depth convention.
 template<bool Resolve> struct TResolveMode {};
+template<class TPolicy> struct TShadingMode {};
 template<bool History> struct THistoryMode {};
 
 // Admission limits per immutable scene packet (shared by captures). Includes
@@ -67,6 +72,26 @@ struct FView
     float LodScale = 1.f; // positive, larger values request finer detail
     float MaterialTime = 0; // Same frozen instant for every view and shadow.
     float PreviousMaterialTime = 0; // Last accepted pose, never an attempted draw.
+    // Forward-only direct views have no separate lighting or visibility camera.
+    FShaderFloat3 DirectCamera{};
+    // Explicit upstream graph snapshots for this view. A material cannot
+    // sample the targets of the pass that is currently drawing it.
+    FMaterialResources Resources{};
+    // For an indirect-light capture use contributor eligibility instead
+    // of the regular camera channel. A shadow depth target takes priority.
+    bool IndirectCapture = false;
+    [[nodiscard]] Gameplay::ERenderParticipation Purpose(std::size_t ViewIndex) const noexcept
+    {
+        using E = Gameplay::ERenderParticipation;
+        if (DepthOnly && DepthOnly->Shadow) return E::CastShadow;
+        if (IndirectCapture) return E::ContributeGI;
+        return ViewIndex ? E::Capture : E::MainView;
+    }
+    [[nodiscard]] FShaderFloat4 MaterialEye() const noexcept
+    {
+        const auto& Eye = Lighting ? Lighting->Camera : Visibility ? Visibility->Camera : DirectCamera;
+        return {Eye[0], Eye[1], Eye[2], 0};
+    }
 };
 
 // Optional second blackboard entry. Each capture shares the primary scene

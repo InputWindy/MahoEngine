@@ -28,9 +28,18 @@ struct FBounds { FShaderFloat3 Min{}, Max{}; };
 // for white), masked bit 0 plus silhouette index in bits 1..31. Zero index
 // selects the unmodified position and coverage. All indices must be in range.
 // Producers validate the contents and keep images and their registrations alive
-// through completion. Textures declares every sampled bindless albedo to RDG.
+// through completion. Textures declares every sampled bindless image to RDG.
+// With extended silhouette programs, append FSilhouetteLayout columns to
+// Materials: first all material rows (texture slots then float4 values), then
+// a prefix of vertex rows (float2 UVs after UV0, float4 colors and float4
+// user data). If extra vertex channels are used, all programmed clusters
+// must reference indices below ProgramVertexCount. Static geometry needs
+// no attribute rows. With no extra channels ProgramVertexCount is zero.
 struct FPageGeometry
 {
+    // Optional bit in a cluster's material row. Preserve coverage, including
+    // its vertex channels, but use the original world position for this draw.
+    static constexpr std::uint32_t DisableDisplacement = 0x80000000u;
     FRDGBufferHandle Vertices{}, Indices{}, Clusters{}, Materials{};
     std::uint32_t VertexCount = 0, IndexCount = 0, ClusterCount = 0, MaterialCount = 0;
     std::span<const FRDGTextureHandle> Textures;
@@ -44,6 +53,7 @@ struct FPageGeometry
     // with a program table mean no pages can be reused across time changes.
     const FMaterialSilhouettes* Silhouettes = nullptr;
     std::span<const FBounds> AnimatedBounds{};
+    std::uint32_t ProgramVertexCount = 0;
 };
 
 using Shadow::FImage;
@@ -100,6 +110,9 @@ struct FVirtualShadows
     float NearRadius = 1;
     float PixelScale = .001f; // local-light mip selection, same as the producer
     FShadowFilter Filter{};
+    // Per-view sampling only. Zero for a cut or no temporal history. Each
+    // component in [-0.5,0.5] pixels. Never part of the persistent page key.
+    FShaderFloat2 JitterPixels{};
 };
 
 static_assert(sizeof(FShadowProjection) == 176);

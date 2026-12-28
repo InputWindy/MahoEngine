@@ -2,8 +2,9 @@
 #pragma once
 
 #include <RenderFramework/IRenderFeature.h>
+#include <RenderScene/RenderIntent.h>
 #include <Material/SurfaceProgram.h>
-#include <Material/VertexFactories/QuantizedCodec.h>
+#include <Material/VertexFactories/Channels.h>
 
 #include <array>
 #include <cstdint>
@@ -39,8 +40,9 @@ struct FMeshes
     // Required by FAtlasMaps only. Object-space unit tangent, handedness +/-1.
     // One per vertex. A mesh cannot change tangent frame without a vertex seam.
     std::vector<FShaderFloat4> Tangents;
-    // Optional authored channel stream. Packed by Maho::PackVertexChannels.
-    std::vector<FPackedVertexChannels> Channels;
+    // Sparse numbered semantics, indexed like Vertices. The same packed
+    // rows and decoding functions are used by the GPU Driven factories.
+    FVertexChannelStore Channels;
 };
 
 struct FObject
@@ -58,7 +60,10 @@ struct FObject
     // Upper limits are 65535 for Program and 32767 for this zero-based index.
     std::uint32_t AtlasRegion = 0;
     bool AlphaBlend = false; // also blend texture coverage when tint alpha is one
+    std::span<const FShaderFloat4> Values{}; // GetValue inputs, valid through declaration.
     float AlphaCutoff = -1.f; // -1 disables clipping. [0,1] selects masked depth writing.
+    Gameplay::FRenderIntent Intent{};
+    std::uint32_t VisibilityMask = ~0u;
     [[nodiscard]] bool UsesAlpha() const noexcept { return AlphaCutoff < 0 && (AlphaBlend || AlbedoOpacity[3] < 1); }
 };
 
@@ -83,6 +88,14 @@ struct FView
     std::span<const FObject> Objects;
     std::span<const FPointLight> Lights;
     float Time = 0; // Frozen material time. Supply the same value to shadow casters.
+    std::uint32_t VisibilityMask = ~0u;
+    bool bCapture = false; // Purpose of this graph's single color view.
+
+    [[nodiscard]] bool Includes(const FObject& Object) const noexcept
+    {
+        using E = Gameplay::ERenderParticipation;
+        return (VisibilityMask & Object.VisibilityMask) && Object.Intent.Allows(bCapture ? E::Capture : E::MainView);
+    }
 };
 
 // Immutable visibility policy shared with the corresponding lighting specialization.
@@ -101,6 +114,13 @@ struct FGeometry
     FRDGBufferHandle Vertices{}, Indices{}, Objects{}, Tangents{}, Channels{}, Cutoffs{};
 };
 
+// Selection happens before allocating GPU rows. Keep the original source
+// and the compacted command index distinct even for interleaved alpha draws.
+struct FSelectedObject
+{
+    std::uint32_t Source, Command;
+};
+
 class FMeshBuffers
 {
 public:
@@ -117,17 +137,19 @@ public:
     [[nodiscard]] float Radius(const FObject& Object) const noexcept
     {
         // WPO is bounded per world axis, after the object transform.
-        const float Extra = Object.Program ? Policy.Programs[Object.Program-1].Silhouette.MaxDisplacement : 0;
+        const float Extra = Object.Program && Object.Intent.Allows(Gameplay::ERenderParticipation::VertexDisplacement)
+            ? Policy.Programs[Object.Program-1].Silhouette.MaxDisplacement : 0;
         return Radii[Object.Section]*Object.PositionScale[3] + 1.732051f*Extra;
     }
     [[nodiscard]] bool ValidObject(const FObject& O) const;
     [[nodiscard]] double SortKey(const FObject&, const FShaderFloat3& Forward) const;
     [[nodiscard]] bool Import(const FRenderFrameContext&, const FView&, FGeometry&,
-                              std::span<const std::uint32_t> Commands,
-                              std::span<const std::uint32_t> Visible = {}) const;
+                              std::span<const FSelectedObject> Selected) const;
 private:
     FMeshes Bank;
     FSurfacePolicy Policy{};
+    std::vector<std::uint32_t> ValueWidths;
+    std::uint32_t MaxValues{};
     std::vector<float> Radii;
     std::vector<FShaderFloat3> Centres;
     std::array<FRHIBufferHandle, 4> Handles{};

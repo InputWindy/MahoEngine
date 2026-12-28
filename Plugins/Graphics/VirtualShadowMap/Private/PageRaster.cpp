@@ -28,6 +28,7 @@ MAHO_BEGIN_SHADER_PARAMETERS(FDrawInputs)
     MAHO_READ_BUFFER(PageMaterials)
     MAHO_SHADER_VALUE(std::uint32_t, PagesXY)
     MAHO_SHADER_VALUE(float, MaterialTime)
+    MAHO_SHADER_VALUE(std::uint32_t, MaterialCount)
     MAHO_INDEX_BUFFER(Indices)
     MAHO_INDIRECT_BUFFER(Commands)
     MAHO_INDIRECT_BUFFER(Counters)
@@ -57,7 +58,8 @@ void main() {
     uint slot = instance;
 #else
     uint slot = PageDraws[2u*instance];
-    Material = PageDraws[2u*instance+1u]*8u;
+    uint bindingRow = PageDraws[2u*instance+1u];
+    Material = (bindingRow & 0x7fffffffu)*8u;
 #endif
     Tile = uvec2(slot % dim, slot / dim);
     uint job = 17u*slot;
@@ -74,7 +76,13 @@ void main() {
     vec3 world = uintBitsToFloat(uvec3(PageVertices[i],PageVertices[i+1u],PageVertices[i+2u]));
     UV = unpackHalf2x16(PageVertices[i+3u]);
 #ifdef ANIMATED_SILHOUETTE
-    world = materialPosition(PageMaterials[Material+7u] >> 1u, world, UV, Params.MaterialTime);
+    uint program = PageMaterials[Material+7u] >> 1u;
+    if (program != 0u) {
+        shadowInputs(UV, (8u + SHADOW_ROW_WORDS) * Params.MaterialCount + vertex * SHADOW_VERTEX_WORDS,
+                     8u * Params.MaterialCount + (Material / 8u) * SHADOW_ROW_WORDS);
+        if ((bindingRow & 0x80000000u) == 0u)
+            world = materialPosition(program, world, UV, Params.MaterialTime);
+    }
 #endif
     mat4 matrix = mat4(columnAt(job+1u),columnAt(job+5u),columnAt(job+9u),columnAt(job+13u));
     vec4 p = matrix * vec4(world,1);
@@ -113,13 +121,16 @@ void main() {
             vec4 transform = uintBitsToFloat(uvec4(PageMaterials[i],PageMaterials[i+1u],
                                                    PageMaterials[i+2u],PageMaterials[i+3u]));
             vec2 uv = materialUV(UV,transform);
-            alpha *= texture(Albedo[nonuniformEXT(slot)], uv).a;
+            alpha *= texture(uMahoBindlessTextures[nonuniformEXT(slot)], uv).a;
 #else
             discard;
 #endif
         }
 #ifdef ANIMATED_SILHOUETTE
-        alpha = materialOpacity(flags >> 1u, alpha, UV, Params.MaterialTime);
+        if ((flags >> 1u) != 0u) {
+            shadowInputs(UV, 0u, 8u * Params.MaterialCount + (Material / 8u) * SHADOW_ROW_WORDS);
+            alpha = materialOpacity(flags >> 1u, alpha, UV, Params.MaterialTime);
+        }
 #endif
         if (!materialCovered(alpha, uintBitsToFloat(PageMaterials[i+5u]))) discard;
     }
@@ -132,7 +143,7 @@ void main() {
 // the device-wide bindless table has its own shared shader ABI.
 template<class P>
 bool Compile(IShaderCompiler& Compiler, bool Clear, bool Bindless, FShaderProgram& Out, std::string& Error,
-             const std::string& Silhouettes = {})
+             const FMaterialSilhouettes* Programs = nullptr)
 {
     std::string Header = "#version 460\n";
     if (Clear) Header += "#define CLEAR_PAGES\n";
@@ -142,14 +153,23 @@ bool Compile(IShaderCompiler& Compiler, bool Clear, bool Bindless, FShaderProgra
     Out.Layout.bUseBindless = Bindless;
     if (!GlslParameters::Emit(GetShaderFields<P>(), GlslParameters::ESlots::Fixed, Out.Layout,
                               Out.Bindings, Header, Error)) return false;
-    if (!Silhouettes.empty()) Header += "\n#define ANIMATED_SILHOUETTE\n" + Silhouettes + "\n";
-    if (!Compiler.CompileGlslStageToSpirvWithDiagnostics(Header + Vertex, EShaderStageType::Vertex,
-            "VSM.PageVertex", Out.Vertex, Error)) return false;
     if (Bindless)
         Header += "layout(set=" + std::to_string(SpirVBindings::BindlessSet)
-            + ",binding=" + std::to_string(SpirVBindings::BindlessTexture) + ") uniform sampler2D Albedo[];\n";
+            + ",binding=" + std::to_string(SpirVBindings::BindlessTexture) + ") uniform sampler2D uMahoBindlessTextures[];\n";
+    std::string VS, FS;
+    if (Programs)
+    {
+        const Shadow::FSilhouetteLayout Layout{*Programs};
+        Header += "\n#define ANIMATED_SILHOUETTE\n#define SHADOW_ROW_WORDS " + std::to_string(Layout.MaterialWords())
+            + "u\n#define SHADOW_VERTEX_WORDS " + std::to_string(Layout.VertexWords()) + "u\n"
+            + Programs->Glsl({}, Layout.Usage.Glsl());
+        VS = Shadow::Detail::SilhouetteStage(Layout, true, "PageMaterials", 3);
+        FS = Shadow::Detail::SilhouetteStage(Layout, false, "PageMaterials", 3);
+    }
+    if (!Compiler.CompileGlslStageToSpirvWithDiagnostics(Header + VS + Vertex, EShaderStageType::Vertex,
+            "VSM.PageVertex", Out.Vertex, Error)) return false;
     if (!Clear) Header += MaterialCoverage;
-    return Compiler.CompileGlslStageToSpirvWithDiagnostics(Header + Fragment, EShaderStageType::Fragment,
+    return Compiler.CompileGlslStageToSpirvWithDiagnostics(Header + FS + Fragment, EShaderStageType::Fragment,
         "VSM.PageFragment", Out.Fragment, Error);
 }
 
@@ -177,7 +197,7 @@ bool FPageRaster::Initialize(const FRenderContext& Ctx, const FMaterialSilhouett
         return false;
     }
     if (!Ctx.ShaderCompiler || Ctx.Caps->Raw.ShaderFormat != ERHIShaderFormat::SpirV
-        || Ctx.Caps->Raw.MaxPushConstantBytes < sizeof(std::uint32_t) + sizeof(float))
+        || Ctx.Caps->Raw.MaxPushConstantBytes < 2*sizeof(std::uint32_t) + sizeof(float))
     {
         Error = "VSM page raster requires a shader compiler, SPIR-V and a page dimension constant";
         return false;
@@ -187,17 +207,23 @@ bool FPageRaster::Initialize(const FRenderContext& Ctx, const FMaterialSilhouett
         Error = "Invalid VSM silhouette program table";
         return false;
     }
-    auto& Compiler = *Ctx.ShaderCompiler;
-    const auto CompileDraws = [&](FShaderProgram& Plain, FShaderProgram& Masked, const std::string& Library)
+    Columns = Shadow::FSilhouetteLayout(Programs);
+    if (Columns.Inputs.Textures && !Ctx.Caps->bBindlessActive)
     {
-        return Compile<FDrawInputs>(Compiler, false, false, Plain, Error, Library)
-            && (!Ctx.Caps->bBindlessActive || Compile<FDrawInputs>(Compiler, false, true, Masked, Error, Library));
+        Error = "VSM silhouette samples require active bindless textures";
+        return false;
+    }
+    auto& Compiler = *Ctx.ShaderCompiler;
+    const auto CompileDraws = [&](FShaderProgram& Plain, FShaderProgram& Masked, const FMaterialSilhouettes* Table)
+    {
+        return ((Table && Columns.Inputs.Textures) || Compile<FDrawInputs>(Compiler, false, false, Plain, Error, Table))
+            && (!Ctx.Caps->bBindlessActive || Compile<FDrawInputs>(Compiler, false, true, Masked, Error, Table));
     };
     // A provider may alternate between static and animated packets. Keep the
     // static vertex shader free of an extra material read in either case.
     return Compile<FClearInputs>(Compiler, true, false, Clear, Error)
-        && CompileDraws(Solid, Textured, {})
-        && (Programs.Programs.empty() || CompileDraws(AnimatedSolid, AnimatedTextured, Programs.Glsl()));
+        && CompileDraws(Solid, Textured, nullptr)
+        && (Programs.Programs.empty() || CompileDraws(AnimatedSolid, AnimatedTextured, &Programs));
 }
 
 bool FPageRaster::Record(const FRenderFrameContext& Ctx, const FPageGeometry& Geometry,
@@ -215,18 +241,28 @@ bool FPageRaster::Record(const FRenderFrameContext& Ctx, const FPageGeometry& Ge
         || Desc->SampleCount != ERHISampleCount::Count1 || G.GetBufferSize(Jobs) < Slots*17ull*4)
         return false;
     const bool HasDraws = Geometry.ClusterCount != 0;
-    const bool Bindless = !Geometry.Textures.empty();
+    const bool Bindless = !Geometry.Textures.empty() || (Geometry.Silhouettes && Columns.Inputs.Textures);
     const auto& Shader = Geometry.Silhouettes ? (Bindless ? AnimatedTextured : AnimatedSolid)
                                               : (Bindless ? Textured : Solid);
     if (HasDraws && (!Caps.bDrawIndirectCount || !Caps.bDrawIndirectFirstInstance
         || (MaxCommands > 1 && !Caps.bMultiDrawIndirect) || !MaxCommands || MaxCommands > Caps.MaxIndirectDrawCount
-        || !Geometry.VertexCount || !Geometry.IndexCount || !Geometry.MaterialCount
+        || !Geometry.VertexCount || Geometry.VertexCount > UINT32_MAX/4u || !Geometry.IndexCount || !Geometry.MaterialCount
         || G.GetBufferSize(Geometry.Vertices) < Geometry.VertexCount*16ull
         || G.GetBufferSize(Geometry.Indices) < Geometry.IndexCount*4ull
-        || G.GetBufferSize(Geometry.Materials) < Geometry.MaterialCount*32ull
+        || Geometry.MaterialCount > UINT32_MAX/8u || G.GetBufferSize(Geometry.Materials) < Geometry.MaterialCount*32ull
+        || Geometry.ProgramVertexCount > Geometry.VertexCount
+        || bool(Geometry.ProgramVertexCount) != bool(Geometry.Silhouettes && Columns.VertexWords())
+        || (Geometry.Silhouettes && !Columns.Fits(Geometry.ProgramVertexCount, Geometry.MaterialCount,
+            std::min<std::uint64_t>(G.GetBufferSize(Geometry.Materials)/4, UINT32_MAX) - Geometry.MaterialCount*8ull))
         || G.GetBufferSize(Draws) < MaxCommands*8ull || G.GetBufferSize(Commands) < MaxCommands*20ull
         || G.GetBufferSize(Counters) < 4 || Shader.Fragment.empty() || (Bindless && !Ctx.Caps->bBindlessActive)))
         return false;
+
+    for (const auto Image : Geometry.Textures)
+    {
+        const auto Texture = G.GetTextureDesc(Image);
+        if (!Texture || !Shadow::Detail::IsSilhouetteImage(*Texture)) return false;
+    }
 
     const auto Depth = G.CreateTransientTexture({Dim,Dim,1,Ctx.Caps->DepthFormat,
         ERHITextureUsage::DepthStencilAttachment,"VSM.PageDepth"});
@@ -245,7 +281,7 @@ bool FPageRaster::Record(const FRenderFrameContext& Ctx, const FPageGeometry& Ge
         if (HasDraws)
         {
             DrawPSO = Resolve(Ctx.Pipelines, Shader, Layout, "VSM.PageCasters");
-            FDrawInputs Inputs{Jobs, Draws, Geometry.Vertices, Geometry.Materials, PoolPagesXY, MaterialTime,
+            FDrawInputs Inputs{Jobs, Draws, Geometry.Vertices, Geometry.Materials, PoolPagesXY, MaterialTime, Geometry.MaterialCount,
                 Geometry.Indices, Commands, Counters, {}};
             Inputs.Textures.assign(Geometry.Textures.begin(), Geometry.Textures.end());
             Batch = G.PrepareInputs(Pass, std::move(Inputs), Shader.Bindings, {});

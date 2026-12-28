@@ -306,6 +306,23 @@ bool GeometryLods()
     CHECK(Batch.Instances == Trees.Instances && PropBatch.Instances == Props.Instances);
     CHECK(Cluster.Cluster == Group.Cluster && Cluster.Layer == Group.Layer);
 
+    // The two components share the mesh and entity. Only the foliage policy changes.
+    auto* Foliage = Reg.GetComponent<FFoliageComponent>(E);
+    CHECK(Foliage);
+    Foliage->Intent.Set(ERenderParticipation::CastShadow, false);
+    const auto NoCast = Foliage->Intent;
+    CHECK(Tick() && Render->GetStats().LastVisitedEntities == 1);
+    const auto Edited = Render->Snapshot();
+    CHECK(Edited && Edited != Full && Edited->Size() == Count);
+    const auto* NewFoliage = Find(Edited, E, EKind::Foliage);
+    const auto* UnchangedProps = Find(Edited, E, EKind::InstancedStaticMesh);
+    CHECK(NewFoliage && NewFoliage->Intent == NoCast && NewFoliage->VisibilityMask == Trees.VisibilityMask
+        && std::get<FFoliageProxy>(NewFoliage->Payload) == Batch);
+    CHECK(Find(Full, E, EKind::Foliage)->Intent.Allows(ERenderParticipation::CastShadow));
+    CHECK(UnchangedProps && UnchangedProps->Intent == FRenderIntent{});
+    Reg.GetComponent<FFoliageComponent>(E)->Intent = NoCast;
+    CHECK(Tick() && Render->Snapshot() == Edited);
+
     // Only one LOD column changes per tick. Shared mesh IDs must not alias material bindings.
     const auto EditLod = [&]<class T>(const TRenderComponent<T>& Source, EKind Kind, FAssetGuid Material)
     {
@@ -382,6 +399,8 @@ bool GeometryLods()
     CHECK(Tick() && Render->Snapshot()->Size() == Count);
     const auto* Restored = Find(Render->Snapshot(), E, EKind::HLOD);
     CHECK(Restored && Restored->VisibilityMask == 1);
+    const auto* RestoredFoliage = Find(Render->Snapshot(), E, EKind::Foliage);
+    CHECK(RestoredFoliage && RestoredFoliage->Intent == NoCast);
     const auto& Retained = std::get<FHLODProxy>(Restored->Payload);
     CHECK(Retained.OverrideMaterials.GetMaterial(0) == Baked && Retained.Lod.Min == 2 && Retained.Lod.Max == 2);
     CHECK(Reg.RemoveComponent<FHLODComponent>(E) && Tick() && Render->Snapshot()->Size() == Count - 1);
@@ -683,6 +702,16 @@ bool RetryBatch()
     CHECK(Tick() && Render.Snapshot()->Size() == 2);
     const auto* Turned = Find(Render.Snapshot(), Edited, EKind::Sprite);
     CHECK(Turned && std::abs(Turned->Rotation.Z - 1) < 0.001f);
+
+    const auto Valid = Render.Snapshot();
+    Reg.GetComponent<FSpriteComponent>(Edited)->Intent.Flags = 0x40u;
+    Reg.GetComponent<FSpriteComponent>(Bad)->Intent.Flags = 0;
+    CHECK(!Tick() && Render.Snapshot() == Valid);
+    Reg.GetComponent<FSpriteComponent>(Edited)->Intent = {};
+    CHECK(Tick() && Render.Snapshot()->Size() == 2);
+    const auto* Changed = Find(Render.Snapshot(), Bad, EKind::Sprite);
+    const auto* Previous = Find(Valid, Bad, EKind::Sprite);
+    CHECK(Changed && Changed->Intent.Flags == 0 && Previous && Previous->Intent == FRenderIntent{});
     return true;
 }
 

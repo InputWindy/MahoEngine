@@ -48,6 +48,8 @@ struct FPacket
     FRHIClearColor Clear{0, .25f, 0, 1};
     FUIDrawSnapshot UI;
     bool EmitBackdrop = false;
+    std::uint32_t VisibilityMask = ~0u;
+    bool bCapture = false;
 };
 
 struct FBackdropTraits
@@ -93,9 +95,9 @@ struct TPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::Canvas2D>, Re
         const auto& Packet = *static_cast<const FPacket*>(Ctx.UserFrameData);
         using FInput = typename TSprite::FInput;
         if constexpr (std::same_as<TSprite, FOverlay>)
-            Ctx.Blackboard->Emplace<FInput>(FInput{Packet.Sprites});
+            Ctx.Blackboard->Emplace<FInput>(FInput{Packet.Sprites, Packet.VisibilityMask, Packet.bCapture});
         else
-            Ctx.Blackboard->Emplace<FInput>(FInput{Packet.Sprites, Packet.Clear});
+            Ctx.Blackboard->Emplace<FInput>(FInput{Packet.Sprites, Packet.Clear, Packet.VisibilityMask, Packet.bCapture});
         if (Packet.UI) Ctx.Blackboard->Emplace<FUIDrawSnapshot>(Packet.UI);
         if constexpr (!std::same_as<TSprite, FOverlay>) FBackdrop::Write(Ctx, Packet);
     }
@@ -227,16 +229,19 @@ void Measure(TRenderer<FCanvas>& Renderer, FCanvas& Canvas, FTaskSystem& Tasks, 
     for (std::size_t Drop = 1; Drop < 128; Drop += 7)
     {
         Tasks.Advance(Tasks.Frame() + 1);
-        for (std::size_t I = 0; I < Drop; ++I) Sprites[I].Rect.X = -2;
+        for (std::size_t I = 0; I < Drop; ++I)
+            Sprites[I].Intent.Set(Gameplay::ERenderParticipation::MainView,false);
         const auto G = Renderer.RenderFrame(Tasks, {.UserFrameData = &P});
         REQUIRE(G);
         Tasks.Wait(G.Task);
         REQUIRE(G.GetStatus() == ERDGSubmitStatus::Accepted);
         const auto& Stats = Renderer.GetLastCompileStats();
         REQUIRE(Canvas.GetBackend().GetStats().Visible == Visible - Drop);
+        REQUIRE(Canvas.GetBackend().GetStats().Draws == 1);
         REQUIRE(!Stats.Transient.BufferCreates && !Stats.Transient.TextureCreates);
     }
-    for (std::size_t I = 0; I < 128; ++I) Sprites[I].Rect.X = static_cast<float>(I % Size.Width);
+    // Capture uses the same source without dropping main-view exclusions.
+    P.bCapture = true;
     const FImage Image(Renderer, Tasks, P);
     Image.Check(0, 0, {191, 16, 0, 255});
     Image.Check(Size.Width-1, Size.Height-1, {191, 16, 0, 255});
@@ -394,6 +399,9 @@ class FSpritePipelineTests final : public FEngineBase
         Sprites[1].BaseAtlas = 9;
         Rejected();
         Sprites[1].BaseAtlas = 0;
+        Sprites[1].Intent.Flags = 0x80000000u;
+        Rejected();
+        Sprites[1].Intent = {};
 
         const FImage Image(Renderer, Tasks, P);
         REQUIRE(UI.GetLastFrameStats().DrawCalls == 1);
@@ -427,6 +435,31 @@ class FSpritePipelineTests final : public FEngineBase
             Image.Check(1, 8, {128, 32, 0, 255});
             Image.Check(13, 8, {191, 16, 0, 255});
         }
+        using E = Gameplay::ERenderParticipation;
+        Sprites[0].Intent.Set(E::Capture,false);
+        Sprites[2].Intent.Set(E::MainView,false);
+        Sprites[3].VisibilityMask = 2;
+        P.VisibilityMask = 1;
+        const int Red = std::same_as<TPost,FMobile> ? 85 : 128;
+        const int Background = std::same_as<TPost,FMobile> ? 51 : 64;
+        const int Green = std::same_as<TPost,FMobile> ? 28 : 32;
+        const FImage Main(Renderer, Tasks, P);
+        Main.Check(9, 8, {Red, Green, 0, 255});
+        Main.Check(22, 8, {0, Background, 0, 255});
+        Main.Check(1, 8, {0, Background, 0, 255});
+        REQUIRE(Batch.GetStats().Visible == 1 && Batch.GetStats().Draws == 1);
+        P.bCapture = true;
+        const FImage Capture(Renderer, Tasks, P);
+        Capture.Check(9, 8, {0, Background, 0, 255});
+        Capture.Check(22, 8, {Red, Green, 0, 255});
+        REQUIRE(Batch.GetStats().Visible == 1 && Batch.GetStats().Draws == 1);
+        P.VisibilityMask = 0;
+        const FImage Hidden(Renderer, Tasks, P);
+        Hidden.Check(1, 1, {0, 0, 255, 255});
+        Hidden.Check(22, 8, {0, Background, 0, 255});
+        REQUIRE(Batch.GetStats().Draws == 0 && Batch.GetStats().Culled == 4);
+        P.bCapture = false;
+        P.VisibilityMask = ~0u;
         P.UI.reset();
         P.Sprites = {&Sprites[1], 1};
         const FImage Culled(Renderer, Tasks, P);
@@ -508,6 +541,18 @@ class FSpritePipelineTests final : public FEngineBase
         Image.Check(6, 3, {0, 32, 0, 191});
         Image.Check(24, 3, {64, 32, 64, 191});
         Image.Check(6, 12, {0, 64, 0, 128});
+        // Both sprites overlap the shadowed half and share one atlas pair.
+        // The second row ignores the shadow without changing its opacity.
+        std::array Pair{Sprite,Sprite};
+        Pair[0].Rect = {0,0,8,16};
+        Pair[1].Rect = {8,0,24,16};
+        Pair[1].Intent.Set(Gameplay::ERenderParticipation::ReceiveShadow,false);
+        P.Layer.Sprites = Pair;
+        const FImage Mixed(Renderer, Tasks, P);
+        Mixed.Check(4, 3, {0, 32, 0, 191});
+        Mixed.Check(10, 3, {64, 32, 64, 191});
+        REQUIRE(Batch.GetStats().Visible == 2 && Batch.GetStats().Draws == 1);
+        P.Layer.Sprites = {&Sprite,1};
         P.Strength = .5f;
         FImage(Renderer, Tasks, P).Check(6, 3, {32, 32, 32, 191});
         P.Strength = 0;
@@ -599,6 +644,10 @@ class FSpritePipelineTests final : public FEngineBase
             Image.Check(28, 11, {0,0,0,0});
         };
         Check();
+        Items[0].Intent.Set(Gameplay::ERenderParticipation::ReceiveShadow,false);
+        FImage(Renderer,Tasks,Request).Check(4,2,{51,38,64,128});
+        REQUIRE(Batch.GetStats().Visible == 3 && Batch.GetStats().Draws == 1);
+        Items[0].Intent.Set(Gameplay::ERenderParticipation::ReceiveShadow,true);
         const auto Reject = [&]
         {
             REQUIRE(!Renderer.RenderFrame(Tasks, {.UserFrameData=&Request}));

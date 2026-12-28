@@ -10,6 +10,7 @@ struct FVirtualPrograms;
 struct FVirtualBuffers
 {
     FRDGBufferHandle Instances, Nodes, Clusters, Ownership;
+    std::uint32_t Participation;
 };
 
 class FVirtualGeometryPasses

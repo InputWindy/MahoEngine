@@ -217,9 +217,10 @@ vec3 GDSurfaceCacheCardRadiance(vec3 WorldPos, vec3 N, out float OutWeight)
 }
 )glsl";
 
-std::string BuildFragmentSource(unsigned HasLocal, bool HasCards, bool HasSky, const char* ShadowSource)
+std::string BuildFragmentSource(unsigned HasLocal, bool HasCards, bool HasSky, const char* ShadowSource,
+                                MaterialLighting::FModels Models)
 {
-    return std::string(Header) + Common + Surface + UnifiedBrdf + Sky + HeightFog
+    return std::string(Header) + Common + SurfaceLibrary(Models, MaterialLighting::EStage::Deferred) + Sky + HeightFog
         + (HasLocal ? std::string("#define DIRECT_LOCAL\n") + Local : "")
         + (HasLocal == 2 ? "#define DIRECT_RESERVOIRS\n" : "")
         + (HasCards ? std::string("#define INDIRECT_CARDS\n") + Cards : "")
@@ -228,20 +229,20 @@ std::string BuildFragmentSource(unsigned HasLocal, bool HasCards, bool HasSky, c
         + R"glsl(
 layout(location=0) out vec4 Color;
 #ifdef DIRECT_LOCAL
-vec3 directLocal(SurfacePoint s,uint i) {
+vec3 directLocal(SurfacePoint s,uint i,bool receiveShadow) {
     MegaLight light=loadLight(i);
-    vec3 c=KDMegaLightContribution(light,s.world,s.n,s.v,s.base,s.rough,s.metal);
-    if (light.Meta.w!=0u && dot(c,c)>0.0)
+    vec3 c=KDMegaLightContribution(light,s);
+    if (receiveShadow && light.Meta.w!=0u && dot(c,c)>0.0)
         c*=SampleLocalShadow(light.Meta.w,s.world,gl_FragCoord.xy);
     return c;
 }
-vec3 localIrradiance(SurfacePoint s,ivec2 p) {
+vec3 localIrradiance(SurfacePoint s,ivec2 p,bool receiveShadow) {
     uint lightCount=LightingData[11].x;
 #ifdef DIRECT_RESERVOIRS
         uint r=2u*(uint(p.y)*uint(textureSize(ReverseDepth,0).x)+uint(p.x));
         uint i=LightLists[r]&0xffffu;
         if (i>=lightCount) return vec3(0);
-        return directLocal(s,i)*uintBitsToFloat(LightLists[r+1u]);
+        return directLocal(s,i,receiveShadow)*uintBitsToFloat(LightLists[r+1u]);
 #else
     vec2 uv=gl_FragCoord.xy/vec2(textureSize(ReverseDepth,0));
     uvec2 xy=min(uvec2(uv*vec2(16,9)),uvec2(15,8));
@@ -253,7 +254,7 @@ vec3 localIrradiance(SurfacePoint s,ivec2 p) {
         uint mask=LightLists[b+word];
         while (mask!=0u) {
             uint id=word*32u+uint(findLSB(mask));
-            sum+=directLocal(s,id);
+            sum+=directLocal(s,id,receiveShadow);
             mask &= mask-1u;
             --remaining;
         }
@@ -265,7 +266,8 @@ vec3 localIrradiance(SurfacePoint s,ivec2 p) {
 void main() {
     ivec2 pixel=ivec2(gl_FragCoord.xy);
     SurfacePoint s;
-    if (!surfaceAt(pixel,s)) {
+    bool receiveShadow;
+    if (!surfaceAt(pixel,s,receiveShadow)) {
         Color=vec4(0);
         if (row(26u).w > 0.0 && texelFetch(ReverseDepth,pixel,0).r == 0.0) {
             // Ray between near and far in homogeneous coordinates. This
@@ -288,7 +290,7 @@ void main() {
 #endif
     float ambientLift=row(25u).w;
     incident = max(incident,vec3(0))*s.ao*(1.0+ambientLift);
-    vec3 c=incident*s.base*(1.0-s.metal);
+    vec3 c=incident*s.base*(1.0-s.metal), reflected=vec3(0.);
     float nv=clamp(dot(s.n,s.v),0.0,1.0);
     float fresnel=.02+.98*pow(1.0-nv,5.0);
     if (s.model == 1u) c *= .15;
@@ -299,15 +301,23 @@ void main() {
     float grazing=pow(1.0-clamp(dot(s.n,s.v),0.0,1.0),5.0);
     vec3 F=f0+(max(vec3(1.0-s.rough),f0)-f0)*grazing;
     float lod=s.rough*float(textureQueryLevels(SkyCube)-1);
-    c+=textureLod(SkyCube,reflect(-s.v,s.n),lod).rgb*F*row(23u).y*row(23u).w;
+    reflected=textureLod(SkyCube,reflect(-s.v,s.n),lod).rgb*row(23u).y*row(23u).w;
+    c+=reflected*F;
+#endif
+#ifdef MAHO_PROJECT_MODELS
+    if (s.model>=8u) c=ProjectIndirect(s,incident,reflected);
 #endif
     vec3 sun=row(10u).xyz;
     if (any(greaterThan(sun,vec3(0)))) {
-        float visibility = SampleDirectionalShadow(s.world,s.n,gl_FragCoord.xy)*(1.0-.5*ambientLift);
+        float visibility = (receiveShadow ? SampleDirectionalShadow(s.world,s.n,gl_FragCoord.xy) : 1.0)*(1.0-.5*ambientLift);
         vec3 L = row(9u).xyz;
         float nl=clamp(dot(s.n,L),-1.0,1.0);
         vec3 h = L+s.v;
         float nh=dot(h,h)>1e-12 ? max(dot(s.n,normalize(h)),0.) : 0.;
+#ifdef MAHO_PROJECT_MODELS
+        if (s.model >= 8u) c += ProjectDirect(s,L,sun)*visibility;
+        else
+#endif
         if (s.model == 1u) {
             float band = smoothstep(.35,.45,nl) * visibility;
             float spec=pow(nh,mix(96.,8.,s.rough))*(1.-.7*s.rough);
@@ -323,7 +333,7 @@ void main() {
         } else c+=KDEvaluateUnifiedBrdf(s.base,s.rough,s.metal,s.n,s.v,L,sun*visibility);
     }
 #ifdef DIRECT_LOCAL
-    c+=localIrradiance(s,pixel);
+    c+=localIrradiance(s,pixel,receiveShadow);
 #endif
     Color=vec4(max(GDApplyHeightFog(c+s.emission,s.world),vec3(0)),1);
 }

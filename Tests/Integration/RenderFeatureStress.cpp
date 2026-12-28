@@ -27,6 +27,7 @@ struct FExpected
 {
     FEntity Entity;
     float Y = 0;
+    FRenderIntent Intent{};
 };
 
 // Exclude producer edits, model verification and held-snapshot inspection from tick time.
@@ -74,13 +75,14 @@ bool Run()
     const auto Spawn = [&](std::size_t I)
     {
         FComponent Input{};
+        Input.Intent.Flags = static_cast<std::uint32_t>(I) & FRenderIntent::AllFlags;
         if constexpr (Is2D) { Input.Proxy.Texture = {15, I + 1}; }
         else { Input.Mesh = {7, I + 1}; }
         FWorld World{};
         World.RelativePosition.X = static_cast<float>(I);
         const auto Entity = Reg.CreateEntityInPartition(I < KHalf ? 1 : 2, World, Input,
             FRenderSortComponent{0, static_cast<std::int32_t>(I)});
-        Model[I] = {Entity, 0};
+        Model[I] = {Entity, 0, Input.Intent};
         return Entity.IsValid();
     };
     const auto CheckModel = [&](const FRenderSceneSnapshot& Packet, std::size_t Expected)
@@ -94,6 +96,7 @@ bool Run()
             CHECK(Index < Expected && !Seen[Index]);
             Seen[Index] = true;
             CHECK(Proxy.Key().Kind == Kind && Proxy.Object == Model[Index].Entity.Pack());
+            CHECK(Proxy.Intent == Model[Index].Intent);
             CHECK(Proxy.RelativePosition.X == static_cast<float>(Index) && Proxy.RelativePosition.Y == Model[Index].Y);
             if constexpr (Is2D) { CHECK(std::get<FSpriteProxy>(Proxy.Payload).Texture.Low == Index + 1); }
             else { CHECK(std::get<FStaticMeshProxy>(Proxy.Payload).Mesh.Low == Index + 1); }
@@ -123,6 +126,31 @@ bool Run()
             && Render->GetStats().LastRemovals == 0);
     }
     Idle.Print(Label, "idle");
+
+    FTimings IntentEdits;
+    for (std::size_t I = 0; I < 64; ++I)
+    {
+        const auto Before = Render->Snapshot();
+        const auto Index = (I * 997) % KEntityCount;
+        const auto& Previous = (*Before)[Index];
+        auto& Target = Model[static_cast<std::size_t>(Previous.OrderInLayer)];
+        auto* Component = Reg.template GetComponent<FComponent>(Target.Entity);
+        CHECK(Component && Component->Intent == Previous.Intent);
+        const auto Bit = ERenderParticipation::Capture;
+        Target.Intent.Set(Bit, !Previous.Intent.Allows(Bit));
+        Component->Intent = Target.Intent;
+        CHECK(Tick(IntentEdits));
+        const auto Next = Render->Snapshot();
+        CHECK(Next && Next->Revision > Before->Revision && Next->Pages.size() == Before->Pages.size());
+        CHECK(Next->Size() == KEntityCount && (*Next)[Index].Intent == Target.Intent && Previous.Intent != Target.Intent);
+        CHECK(Render->GetStats().LastVisitedEntities > 0 && Render->GetStats().LastVisitedEntities < KEntityCount);
+        for (std::size_t J = 0; J < Next->Pages.size(); ++J)
+        {
+            CHECK((Next->Pages[J] != Before->Pages[J]) == (J == Index / FRenderProxyPage::Capacity));
+        }
+    }
+    IntentEdits.Print(Label, "one_intent");
+    CHECK(CheckModel(Render->Snapshot(), KEntityCount));
 
     std::size_t ChangedPages = 0;
     for (std::size_t I = 0; I < 64; ++I)

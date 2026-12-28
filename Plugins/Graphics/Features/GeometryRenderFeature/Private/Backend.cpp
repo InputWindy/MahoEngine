@@ -206,16 +206,6 @@ struct FMeshEntry
             const auto& L = Data[I];
             if (L.Vertices.size() != Desc.VertexCount || L.Indices.size() != Desc.IndexCount
                 || std::ranges::any_of(L.Indices, [&](auto Index) { return Index >= Desc.VertexCount; })) return false;
-            if (!Source.Channels.empty())
-            {
-                const auto& C = Source.Channels[I];
-                if ((!C.UV1.empty() && C.UV1.size() != L.Vertices.size())
-                    || (!C.Color.empty() && C.Color.size() != L.Vertices.size())) return false;
-                for (const auto& UV : C.UV1)
-                    if (!(std::abs(UV[0]) < 65520.f && std::abs(UV[1]) < 65520.f)) return false;
-                for (const auto& Tint : C.Color)
-                    for (const auto Value : Tint) if (!(Value >= 0 && Value <= 1)) return false;
-            }
             for (const auto& V : L.Vertices)
             {
                 const auto Finite = [](float Value) { return std::isfinite(Value); };
@@ -278,18 +268,10 @@ struct FMeshEntry
         return true;
     }
 
-    bool StoreChannels(std::vector<FPackedVertexChannels>& Dest, std::uint32_t Level) const
+    bool StoreChannels(FVertexChannelStore& Dest, std::uint32_t Level) const
     {
-        if (Source.Channels.empty()) return true;
-        const auto& C = Source.Channels[Level];
-        if (C.UV1.empty() && C.Color.empty()) return true;
-        const auto Base = Levels[Level].Vertex;
-        const auto Count = Source.Meta->Lods[Level].VertexCount;
-        Dest.resize(std::size_t{Base} + Count);
-        for (std::size_t I = 0; I < Count; ++I)
-            if (!PackVertexChannels(C.UV1.empty() ? FShaderFloat2{} : C.UV1[I],
-                    C.Color.empty() ? FShaderFloat4{1,1,1,1} : C.Color[I], Dest[Base+I])) return false;
-        return true;
+        return Source.Channels.empty() || Dest.Append(Levels[Level].Vertex,
+            Source.Meta->Lods[Level].VertexCount, Source.Channels[Level].Streams);
     }
 
     bool Upload(FScene& Output, std::uint32_t Level)
@@ -414,9 +396,9 @@ public:
             || !Out.Snapshot->Origin.IsFinite()) return Fail("Expected a published 3D render scene");
         if (!IndexSources(Input)) return false;
         for (const auto& Previous : Input.PreviousTransforms)
-            if (!ValidMatrix(Previous.World) || !Transforms.emplace(
-                std::tuple{Previous.Proxy.Object, Previous.Proxy.Kind, Previous.Instance}, &Previous.World).second)
-                return Fail("Invalid or duplicate previous transform");
+            if (!ValidMatrix(Previous.World) || (Previous.Intent && !Previous.Intent->IsValid())
+                || !Transforms.emplace(std::tuple{Previous.Proxy.Object, Previous.Proxy.Kind, Previous.Instance}, &Previous).second)
+                return Fail("Invalid or duplicate previous instance state");
 
         std::unordered_set<FRenderProxyKey, FProxyHash> Seen;
         std::vector<const FRenderProxy*> Fixed;
@@ -457,6 +439,13 @@ public:
             Batch.ObjectIndex = static_cast<std::uint32_t>(Out.Objects.size());
             if (!Emit(*Proxy)) return false;
         }
+        // Selected LODs were validated during packing. Validate every
+        // remaining source without allocating any additional vertex payload.
+        for (const auto& [Key, Mesh] : Meshes)
+            for (std::size_t I = 0; I < Mesh.Source.Channels.size(); ++I)
+                if (!Mesh.Levels[I].Stored && !FVertexChannelStore::Validate(
+                        Mesh.Source.Meta->Lods[I].VertexCount, Mesh.Source.Channels[I].Streams))
+                    return Fail("Invalid vertex channels on unselected LOD");
         if (!Transforms.empty()) return Fail("Previous transform has no matching proxy instance");
         if (!Out.MaterialDisplacements.empty() && !ExpandDisplacements()) return false;
         return true;
@@ -482,7 +471,8 @@ private:
             for (const auto& Draw : Remaining)
             {
                 if (Draw.Draw.ObjectIndex != ObjectId) break;
-                Limit = std::max(Limit, Out.MaterialDisplacements[Draw.Draw.MaterialIndex]);
+                if (Draw.Intent.Allows(ERenderParticipation::VertexDisplacement))
+                    Limit = std::max(Limit, Out.MaterialDisplacements[Draw.Draw.MaterialIndex]);
                 ++Count;
             }
             if (Limit > 0)
@@ -560,6 +550,8 @@ private:
 
     bool Emit(const FRenderProxy& P)
     {
+        Candidate.Intent = P.Intent;
+        Candidate.VisibilityMask = P.VisibilityMask;
         const auto World = FMat4::MakeTRS(P.RelativePosition, P.Rotation, P.Scale);
         return std::visit([&](const auto& Proxy)
         {
@@ -581,7 +573,21 @@ private:
             const auto It = Transforms.find({Key.Object,Key.Kind,Instance});
             if (It != Transforms.end())
             {
-                Data.PreviousWorld = *It->second;
+                const auto& Previous = *It->second;
+                Data.PreviousWorld = Previous.World;
+                // Store rejection, so unchanged instances cost no extra
+                // storage and retain the zero-initialized object record.
+                if (Previous.VisibilityMask && (Candidate.VisibilityMask & ~*Previous.VisibilityMask))
+                    Data.Padding[1] = ~*Previous.VisibilityMask;
+                if (Previous.Intent)
+                {
+                    using E = ERenderParticipation;
+                    constexpr auto WPO = E::VertexDisplacement;
+                    constexpr auto Views = static_cast<std::uint32_t>(E::MainView)
+                        | static_cast<std::uint32_t>(E::Capture) | static_cast<std::uint32_t>(E::ContributeGI);
+                    Data.Padding[2] = Previous.Intent->Allows(WPO) != Candidate.Intent.Allows(WPO)
+                        ? Views : Candidate.Intent.Flags & ~Previous.Intent->Flags & Views;
+                }
                 Transforms.erase(It);
             }
         }
@@ -687,13 +693,14 @@ private:
             return Fail("Instance range exceeds shader address space");
         for (const auto& Window : Windows)
             if (!Mesh.Upload(Out, Window.Level)) return Fail("Mesh buffer or 16-bit domain address overflow");
-        Candidate.VisibilityMask = P.VisibilityMask;
         for (std::uint32_t I = 0; I < Count; ++I)
         {
             if constexpr (Instanced)
             {
                 const auto* Item = Stream->Find(Proxy.Instances, I);
-                if (!Item || !Item->IsValid()) return Fail("Invalid instance transform");
+                if (!Item || !Item->IsValid()) return Fail("Invalid instance transform or intent");
+                Candidate.Intent = Item->Intent.Resolve(P.Intent);
+                Candidate.VisibilityMask = P.VisibilityMask & Item->VisibilityMask;
                 const auto World = Parent * Item->LocalTransform.ToRelativeMatrix();
                 if (!Object(World, InstanceBounds(Meta, World), P.Key(), I)) return false;
             }
@@ -780,7 +787,7 @@ private:
     FScene& Out;
     std::string& Error;
     std::unordered_map<FAssetGuid, std::uint32_t, FAssetGuidHasher> Rows;
-    std::map<std::tuple<std::uint64_t, ERenderProxyKind, std::uint32_t>, const FShaderMatrix4*> Transforms;
+    std::map<std::tuple<std::uint64_t, ERenderProxyKind, std::uint32_t>, const FPreviousTransform*> Transforms;
     std::map<FRevisionKey, FMeshEntry> Meshes;
     std::map<FRevisionKey, const FMeshInstanceStreamView*> Streams;
     std::map<FRevisionKey, const FPoseSource*> Poses;

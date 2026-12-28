@@ -36,15 +36,16 @@ struct FVirtualClusterData
     float Displacement = 0;
     float SphereRadius = 0;
     std::uint32_t SphereSlot = 0;
-    std::uint32_t Reserved = 0;
+    std::uint32_t Participation = 0;
 };
 struct FVirtualRootData
 {
     std::uint32_t Root;
     std::uint32_t VisibilityMask;
     FShaderFloat3 AnchorCenter{}, AnchorHalf{};
+    std::uint32_t Participation = 0;
 };
-static_assert(sizeof(FVirtualRootData) == 32 && sizeof(FVirtualNodeData) == 64 && sizeof(FVirtualClusterData) == 80);
+static_assert(sizeof(FVirtualRootData) == 36 && offsetof(FVirtualRootData, Participation) == 32 && sizeof(FVirtualNodeData) == 64 && sizeof(FVirtualClusterData) == 80);
 static_assert(offsetof(FVirtualNodeData, ProjectionWord) == 56 && offsetof(FVirtualClusterData, ProjectionWord) == 48
     && offsetof(FVirtualClusterData, SphereSlot) == 72 && offsetof(FVirtualRootData, AnchorHalf) == 20);
 
@@ -62,6 +63,7 @@ struct FVirtualWindow
 {
     std::uint32_t VertexBase = 0, IndexBase = 0;
     std::shared_ptr<const FVirtualGeometryChunk> Geometry;
+    std::uint32_t ChannelBase = 0; // in words, relative to the streamed payload
 };
 struct FVirtualRecords
 {
@@ -72,6 +74,7 @@ struct FVirtualRecords
     std::shared_ptr<const FScene> BaseScene;
     std::vector<FVirtualWindow> Windows;
     std::uint32_t VertexCapacity = 0, IndexCapacity = 0;
+    std::uint32_t ChannelCapacity = 0; // in words, excluding the base scene
     std::vector<FVirtualRootData> Instances;
     std::vector<FVirtualNodeData> Nodes;
     std::vector<FVirtualClusterData> Clusters;
