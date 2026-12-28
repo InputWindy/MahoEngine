@@ -80,7 +80,7 @@ struct FProbe final : IRenderFeature
     std::int32_t GetOrder() const noexcept override { return 602; }
     bool OnAttach(const FRenderContext& Context) override
     {
-        constexpr std::array<VirtualShadow::FLiveConfig,3> Configs{{{2,16},{1,16},{2,1}}};
+        const std::array<VirtualShadow::FLiveConfig,3> Configs{{{2,16},{1,16},{2,1}}};
         std::string Error;
         try
         {
@@ -90,6 +90,15 @@ struct FProbe final : IRenderFeature
             Unsupported.Caps = &Reduced;
             EXPECT(!VirtualShadow::CreateLive(Unsupported,Configs[0],Error)
                 && Error.find("clip distances")!=std::string::npos);
+            Error.clear();
+            static_assert(VirtualShadow::LivePushConstantBytes == 84);
+            Reduced = *Context.Caps;
+            Reduced.Raw.MaxPushConstantBytes = VirtualShadow::LivePushConstantBytes - 1;
+            EXPECT(!VirtualShadow::CreateLive(Unsupported,Configs[0],Error) && !Error.empty());
+            auto Bad = Configs[0];
+            Bad.Silhouettes.Programs.push_back({"offset.x = time;", {}, 0});
+            Error.clear();
+            EXPECT(!VirtualShadow::CreateLive(Context,Bad,Error) && Error.find("silhouette")!=std::string::npos);
             Error.clear();
             for (unsigned I=0; I<Maps.size(); ++I)
             {
@@ -406,6 +415,13 @@ void TestLiveShadows(FRun& Run)
         VirtualShadow::FLiveResult Result;
         EXPECT(Bad.Depth.IsValid() && !Probe.Maps[0]->Record(Ctx,Bad,Result) && !Result.Counters.IsValid());
         Bad.ClipToWorld=FVertexObjectData::Identity;
+        const auto Programs = Test::TestSilhouettes();
+        Bad.Geometry.Silhouettes = &Programs; // static provider cannot consume this packet
+        EXPECT(!Probe.Maps[0]->Record(Ctx,Bad,Result) && !Result.Counters.IsValid());
+        Bad.Geometry.Silhouettes = nullptr;
+        Bad.MaterialTime = std::numeric_limits<float>::quiet_NaN();
+        EXPECT(!Probe.Maps[0]->Record(Ctx,Bad,Result) && !Result.Counters.IsValid());
+        Bad.MaterialTime = 0;
         for (float Invalid : {-1.f,std::numeric_limits<float>::quiet_NaN(),std::numeric_limits<float>::infinity()})
         {
             Bad.Resolution.MaxGeometryErrorTexels=Invalid;

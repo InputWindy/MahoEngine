@@ -29,6 +29,7 @@ struct FCSMRequest
     // Hand-built requests have no preselected graph or resolution.
     std::uint64_t PreparedGraph = 0;
     std::uint32_t PreparedTile = 0;
+    float MaterialTime = 0;
 
     [[nodiscard]] bool Matches(const FRDGGraphView& Graph, std::uint32_t Tile) const noexcept
     {
@@ -59,9 +60,16 @@ class TCascadedShadowBackend
     FCascadeDepthPasses Depth;
 public:
     static constexpr std::uint32_t MaxAtlasDimension = TileResolution * (MaxCascades == 1 ? 1u : 2u);
-    bool Initialize(const FRenderContext& Context, std::string& Error)
+    using FConfig = FMaterialSilhouettes;
+    static FRenderRequirements Requirements(FRenderRequirements R, const FConfig& Config) noexcept
     {
-        return Depth.Initialize(Context, Error);
+        if (!Config.Programs.empty())
+            R.MinPushConstantBytes = std::max<std::uint32_t>(R.MinPushConstantBytes, FCascadeDepthPasses::SilhouettePushBytes);
+        return R;
+    }
+    bool Initialize(const FRenderContext& Context, std::string& Error, const FConfig& Config = {})
+    {
+        return Depth.Initialize(Context, Error, Config);
     }
     [[nodiscard]] bool Record(const FRenderFrameContext& Context, const FCSMRequest& Request,
         const FRenderViewResources*, std::size_t, FCSMSampling& Out) const
@@ -74,7 +82,7 @@ public:
             auto& Atlas = Cascades.Atlas;
             if (Atlas.Texture.IsValid() || Atlas.GraphTexture.IsValid()
                 || !Depth.Record(Context, Cascades.WorldToClip, TileResolution,
-                                 *Request.Geometry, Atlas.GraphTexture)) return false;
+                                 *Request.Geometry, Atlas.GraphTexture, Request.MaterialTime)) return false;
         }
         return BindSampling(Context, Cascades, Out,
             Request.Geometry ? ECascadePacking::Compact : ECascadePacking::Quadrants);

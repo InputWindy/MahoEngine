@@ -17,14 +17,14 @@ namespace Detail
 // page. The GPU writes the draw metadata and commands in matching order.
 class FPageRaster
 {
-    FShaderProgram Clear, Solid, Textured;
+    FShaderProgram Clear, Solid, Textured, AnimatedSolid, AnimatedTextured;
 
 public:
-    [[nodiscard]] bool Initialize(const FRenderContext& Ctx, std::string& Error);
+    [[nodiscard]] bool Initialize(const FRenderContext& Ctx, const FMaterialSilhouettes&, std::string& Error);
     [[nodiscard]] bool Record(const FRenderFrameContext& Ctx, const FPageGeometry& Geometry,
         FRDGTextureHandle Atlas, bool Load, std::uint32_t PoolPagesXY, FRDGBufferHandle Jobs,
         FRDGBufferHandle Draws, FRDGBufferHandle Commands, FRDGBufferHandle Counters,
-        std::uint32_t MaxCommands) const;
+        std::uint32_t MaxCommands, float MaterialTime) const;
 };
 } // namespace Detail
 } // namespace Maho::VirtualShadow

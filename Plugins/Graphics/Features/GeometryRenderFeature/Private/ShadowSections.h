@@ -65,6 +65,7 @@ inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowS
         const auto& S = Rows[D.MaterialIndex];
         if (S.Blend == ESurfaceBlend::Translucent) continue;
         if (!S.Material.IsValid() || S.Blend > ESurfaceBlend::Masked || !S.UVScaleOffset.IsFinite()
+            || (S.Blend == ESurfaceBlend::Opaque && !S.Program.Silhouette.Coverage.empty())
             || !(S.Color.W >= 0 && S.Color.W <= 1 && S.AlphaCutoff >= 0 && S.AlphaCutoff <= 1))
             return Fail("Invalid shadow caster material");
         if (S.Blend == ESurfaceBlend::Masked && !S.Albedo.Texture.IsValid())
@@ -98,7 +99,8 @@ inline std::size_t ShadowVertexReserve(const FScene& Scene, std::size_t Count) n
 // Retain even a constant hole until explicit NanoMesh bindings have been checked.
 inline bool ConstantHole(const FSurface& S) noexcept
 {
-    return S.Blend == ESurfaceBlend::Masked && !S.Albedo.Texture.IsValid() && S.Color.W < S.AlphaCutoff;
+    return S.Blend == ESurfaceBlend::Masked && !S.Albedo.Texture.IsValid()
+        && S.Program.Silhouette.Coverage.empty() && S.Color.W < S.AlphaCutoff;
 }
 
 inline bool ShadowUV(const FVec4& Transform, FQuantizedUV UV, FShaderFloat2& Out) noexcept

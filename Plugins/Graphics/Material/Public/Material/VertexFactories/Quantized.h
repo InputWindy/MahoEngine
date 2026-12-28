@@ -9,21 +9,24 @@
 namespace Maho
 {
 // One storage binding. All offsets are uint32 words from the start of VFVertices.
-// The header is followed by planar positions, normals, UVs, optional float4
-// tangents, then one local decode box per domain. Pad in each 8-byte position
+// The header is followed by planar positions, normals, UVs, an optional
+// prefix of FPackedVertexChannels, optional float4 tangents and a decode
+// box per domain. Pad in each 8-byte position
 // carries the domain, independent of draw packing, LOD and page relocation.
 struct FQuantizedVertexLayout
 {
     std::uint32_t Normals = 0, UVs = 0, Tangents = 0, Bounds = 0;
     static constexpr std::uint32_t Positions = 4;
+    [[nodiscard]] constexpr std::uint32_t Channels() const noexcept { return UVs + (UVs - Normals); }
 
     [[nodiscard]] static constexpr bool Make(std::uint64_t Capacity, std::uint64_t Domains,
-        bool WithTangents, FQuantizedVertexLayout& Out, std::uint64_t& Bytes) noexcept
+        bool WithTangents, FQuantizedVertexLayout& Out, std::uint64_t& Bytes, std::uint64_t ChannelCount = 0) noexcept
     {
-        if (!Capacity || Capacity > UINT32_MAX || !Domains || Domains > 65536) return false;
+        if (!Capacity || Capacity > UINT32_MAX || !Domains || Domains > 65536 || ChannelCount > Capacity)
+            return false;
         const auto N = Positions + Capacity * 2;
         const auto U = N + Capacity;
-        const auto T = U + Capacity;
+        const auto T = U + Capacity + ChannelCount * 2;
         const auto B = T + (WithTangents ? Capacity * 4 : 0);
         const auto Words = B + Domains * 6;
         if (Words > UINT32_MAX) return false;
@@ -59,6 +62,16 @@ vec2 VFQuantizedUV(uint vertex) {
 }
 )glsl";
 inline constexpr char Basis[] = R"glsl(
+FVertexFactoryOutput VFQuantizedChannels(uint vertex, FVertexFactoryOutput result) {
+    uint start = VFVertices[1] + (VFVertices[1] - VFVertices[0]);
+    uint end = VFVertices[2] == 0u ? VFVertices[3] : VFVertices[2];
+    if (vertex < ((end - start) >> 1u)) {
+        uint i = start + 2u * vertex;
+        result.UV1 = unpackHalf2x16(VFVertices[i]);
+        result.Color = unpackUnorm4x8(VFVertices[i+1u]);
+    }
+    return result;
+}
 vec3 VFQuantizedNormal(uint vertex) {
     vec2 q = unpackSnorm2x16(VFVertices[VFVertices[0] + vertex]);
     vec3 n = vec3(q, 1.0 - abs(q.x) - abs(q.y));
@@ -88,8 +101,8 @@ mat4 VFQuantizedMatrix(uint i) {
 inline constexpr char Rigid[] = R"glsl(
 FVertexFactoryOutput VFQuantizedSample(uint vertex, vec3 p, vec3 previous, uint object, uint material) {
     vec3 n = VFQuantizedNormal(vertex);
-    return VFTransformVertex(p, previous, n, VFQuantizedTangent(vertex,n), VFQuantizedUV(vertex),
-                             VFQuantizedMatrix(object), VFQuantizedMatrix(object+16u), material);
+    return VFQuantizedChannels(vertex, VFTransformVertex(p, previous, n, VFQuantizedTangent(vertex,n),
+        VFQuantizedUV(vertex), VFQuantizedMatrix(object), VFQuantizedMatrix(object+16u), material));
 }
 FVertexFactoryOutput VFQuantizedRigid(uint vertex, uint object, uint material) {
     vec3 p = VFQuantizedPosition(vertex);
@@ -165,8 +178,8 @@ FVertexFactoryOutput GetVertexFactoryOutput(uint vertex, uint instance) {
     mat4 frame = mat4(jacobian);
     frame[3] = vec4(current, 1.0);
     vec3 n = VFQuantizedNormal(vertex);
-    return VFTransformVertex(vec3(0.0), previous, n, VFQuantizedTangent(vertex,n), VFQuantizedUV(vertex),
-                             VFObjectMatrix(0u) * frame, VFObjectMatrix(4u), VFObject[8].x);
+    return VFQuantizedChannels(vertex, VFTransformVertex(vec3(0.0), previous, n, VFQuantizedTangent(vertex,n),
+        VFQuantizedUV(vertex), VFObjectMatrix(0u) * frame, VFObjectMatrix(4u), VFObject[8].x));
 }
 )glsl" : Clip ? R"glsl(
     return VFDepthOutput((VFObjectMatrix(0u)*vec4(current,1)).xyz, VFQuantizedUV(vertex));

@@ -27,6 +27,7 @@ struct FDepthViews final : IRenderFeature
     enum class ECase { Atlas, Whole, Outside, Overflow, MissingHeight, WithLighting, Reclear, MixedZ, MainReclear };
     ECase Mode=ECase::Atlas;
     unsigned Receiver=0;
+    bool LightMain=true, FlipTime=false;
     std::array<FDepthTarget,4> Targets{};
     std::array<FView,4> Views{};
     FLighting Lighting;
@@ -53,6 +54,8 @@ struct FDepthViews final : IRenderFeature
             auto& V=Views[I];
             V=*Main;
             V.DepthOnly=&Targets[I];
+            V.Visibility=nullptr;
+            if (FlipTime) V.MaterialTime=-V.MaterialTime;
             V.Lighting=nullptr;
             // Four distinct exact forward depths, in row-major order.
             if (!Whole) V.ViewProjection[14]=float(I)*.25f-.375f;
@@ -77,7 +80,7 @@ struct FDepthViews final : IRenderFeature
         if (Mode==ECase::Reclear) Targets[2].Clear=true;
         if (Mode==ECase::MixedZ) Targets[1].ReverseZ=true;
         if (Mode==ECase::MainReclear) Main->DepthOnly=&Targets[0];
-        else Main->Lighting=&Lighting;
+        else if (LightMain) Main->Lighting=&Lighting;
         Ctx.Blackboard->Emplace<FCaptures>(FCaptures{std::span(Views).first(Count)});
     }
 };

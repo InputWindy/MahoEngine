@@ -3,6 +3,7 @@
 #pragma once
 
 #include <VirtualShadowMap/Types.h>
+#include <Material/SurfaceProgram.h>
 #include <RenderFramework/IRenderFeature.h>
 
 #include <memory>
@@ -49,8 +50,6 @@ struct FDepthLevel
     std::span<const float> Farthest;
     std::uint32_t Width = 0, Height = 0;
 };
-
-struct FBounds { FShaderFloat3 Min{}, Max{}; };
 
 struct FRequest
 {
@@ -141,6 +140,10 @@ public:
 [[nodiscard]] std::unique_ptr<IVirtualShadowMap> Create(const FRenderContext&, const FConfig&, std::string& Error);
 // Current-view directional shadows. CPU receiver lists are unnecessary. The
 // graph reconstructs visible receivers, assigns pages and emits indexed draws.
+// The feedback shader pushes ClipToWorld, the level count and four scalars.
+inline constexpr std::uint32_t LivePushConstantBytes =
+    sizeof(FShaderMatrix4) + sizeof(std::uint32_t) + 4 * sizeof(float);
+
 // The provider owns its atlas. An instance may have one unobserved recording.
 // Same driver, RDG resource domain and stop rules as IVirtualShadowMap.
 struct FLiveConfig
@@ -149,6 +152,7 @@ struct FLiveConfig
     std::uint32_t MaxCommands = 1u << 20;
     // Idle pages are evictable immediately. Zero drops them on the next graph.
     std::uint32_t RetainGraphs = 8;
+    FMaterialSilhouettes Silhouettes{};
 };
 
 // World units (defaults in metres). Resolution follows the current depth
@@ -185,6 +189,7 @@ struct FLiveRequest
     // For a view discontinuity ignore previous resolution pressure on this
     // graph. Valid overlapping page contents remain eligible for reuse.
     bool CameraCut = false;
+    float MaterialTime = 0;
 };
 
 struct FLiveResult

@@ -23,7 +23,8 @@ struct FHeightTexture
 // Zero X/Y/Width/Height selects
 // the whole texture. Forward depth clears to one, reverse depth to zero.
 // Opaque geometry needs no fragment stage. Masked casters use alpha clip.
-// No translucent casters, HZB, visibility programs (including wind), or lighting.
+// Opaque and masked casters use the same timed WPO and coverage as color.
+// No translucent casters, HZB, visibility reconstruction or lighting.
 struct FDepthTarget
 {
     FRDGTextureHandle Texture{};
@@ -64,6 +65,8 @@ struct FView
     const FDepthTarget* DepthOnly = nullptr;
     FResidencyLimits Residency{}; // Main view controls admission for the entire graph.
     float LodScale = 1.f; // positive, larger values request finer detail
+    float MaterialTime = 0; // Same frozen instant for every view and shadow.
+    float PreviousMaterialTime = 0; // Last accepted pose, never an attempted draw.
 };
 
 // Optional second blackboard entry. Each capture shares the primary scene

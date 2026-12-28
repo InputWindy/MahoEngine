@@ -54,3 +54,18 @@ $exe = '.\Binaries\Windows\x64\Development\MahoSceneReplayTests.exe'
 - `--require-timings` 额外要求 GPU 时间戳有效，每个固定机位有完整的图形队列区间，稳态至少一张图有数据且未返回的图数不超过飞行槽数。记录 `timing_coverage`。驱动在原有提交确认之后读取已回收的时间戳，提交前快照可能仍指向旧图。刻意拒绝构图之前，先让所有固定机位经过一次槽轮转。
 - `gpu_graphics_sum_ms` 与 `shadow_graphics_sum_ms` 只累加已返回、GraphId 一致且区间数等于执行 Pass 数减去异步计算 Pass 数的图形队列时间戳。查询容量不足时整张图的计时缺测。另列 `vsm_bin_ms` 投影分桶和 `vsm_raster_ms` 物理页光栅化。异步计算和未回收区间不在其中，缺测时省略，百分位按最近秩统计。样本数以 `count` 为准，不能据此推算整机帧率。
 - `device_resident_bytes` 为 GPUDriven 常驻设备几何缓冲，`material_texture_bytes` 为按实际引用纹理去重的紧密 mip 总量，`material_textures` 为对应数量。设备上报的别名堆和其资源估算值可能重叠，不能相加作为总显存占用。
+
+## 浮空岛动态材质验收
+
+先按上文指定 `$exe` 和 `$scene`。原始 v1 文件没有提供第二套 UV、顶点色和风动程序。以下两项使用原始网格、基础贴图和机位，额外的材质是测试层。不开启选项即可回放原始输入。
+
+```powershell
+$opts = @('--scene', $scene, '--width', '1800', '--height', '1200', '--frames', '96',
+          '--require-timings', '--single-queue', '--isle-sky', '--temporal')
+& $exe @opts --output Saved/Original
+& $exe @opts --isle-materials --output Saved/Fixed
+& $exe @opts --isle-materials --animate-materials --output Saved/Animated
+```
+
+- `--isle-materials` 需要浮空岛数据、时域重建和 OIT。对遮罩行与一份不透明行增加位移，遮罩行还执行动态覆盖。UV1 旋转自 UV0，顶点色由叶尖权重推导，附加槽复用原图。时间由宿主明确传入，颜色、Velocity、阴影与剔除共享输入。保持相同机位和抖动，对照 0 与 0.75 秒，再回到 0 秒做逐像素比较，沿用回放容差，同时报告实际变化像素数。另验证取消、预算不足、切镜、回放及镜头运动。
+- `--animate-materials` 还要求启用上一项。相机运动及预热、回收、稳态期间每步前进 1/60 秒，随后切镜回到原始时间核对。报告逐图写入当前与前次接纳的材质时间、Velocity 使用情况、上传与驻留量、阴影及图形队列累计耗时。比较新旧版本必须保持选项与帧数相同。

@@ -30,7 +30,8 @@ struct FFrame
     FCount CameraId{};
     FShaderFloat3 Eye{};
     FShaderMatrix4 VP{};
-    bool Cut{}, HistoryUsed{};
+    bool Cut{}, HistoryUsed{}, VelocityUsed{};
+    float MaterialTime{}, PreviousMaterialTime{};
     FShaderFloat2 Jitter{};
     std::uint64_t Id{}, Upload{}, Copies{}, DeviceResidentBytes{}, MaterialTextureBytes{};
     FCount MaterialTextures{};

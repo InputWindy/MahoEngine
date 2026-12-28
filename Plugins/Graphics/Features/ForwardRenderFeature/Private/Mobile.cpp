@@ -56,7 +56,9 @@ bool FCPUVisibility::Record(const FRenderFrameContext& Context, const FInput& Vi
         if (!Mesh.ValidObject(Object)) return false;
         if (!Frustum.Intersects(Object.PositionScale, Mesh.Radius(Object))) continue;
         if (!Object.UsesAlpha()) Result.Opaque.push_back(Draw(I));
-        else if (Object.AlbedoOpacity[3] > 0) Transparent.push_back({Mesh.SortKey(Object,View.Forward),I});
+        // An authored coverage program can turn zero base alpha into coverage.
+        else if (Object.Program || Object.AlbedoOpacity[3] > 0)
+            Transparent.push_back({Mesh.SortKey(Object,View.Forward),I});
     }
     Detail::SortAlpha(Transparent);
     Result.Alpha.reserve(Transparent.size());

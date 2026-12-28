@@ -30,70 +30,8 @@ FRDGBufferHandle Storage(FRDGGraphView& Graph, std::string_view Name, std::uint6
     return Graph.CreateTransientBuffer({Bytes, U::Storage | Other, ERHIMemoryUsage::GpuOnly, Name});
 }
 
-FRDGBufferHandle PreparePrograms(const FRenderFrameContext& Context, const FView& View,
-                                 const FVisibilityInputs& Inputs)
-{
-    const auto& Settings = *View.Visibility;
-    const auto& Materials = View.Scene->Materials;
-    const auto& Programs = Settings.Programs;
-    const auto MaxWords = std::min<std::uint64_t>(UINT32_MAX, Context.Caps->Raw.MaxStorageBufferRange / 4);
-    if (!MaxWords || Programs.size() > (MaxWords - 1) / 12 || Programs.size() > Materials.size()
-        || (!Programs.empty() && Inputs.MaterialRows.size() != Materials.size())) return {};
-    std::vector<std::uint32_t> Words(1 + Programs.size() * 12);
-    Words.front() = static_cast<std::uint32_t>(Programs.size());
-    if (!Programs.empty())
-    {
-        std::unordered_map<FAssetGuid, std::uint32_t, FAssetGuidHasher> Rows;
-        Rows.reserve(Materials.size());
-        for (std::size_t I = 0; I < Materials.size(); ++I) Rows.emplace(Materials[I], Inputs.MaterialRows[I]);
-        std::vector<std::pair<std::uint32_t, const FProgrammableMaterial*>> Sorted;
-        Sorted.reserve(Programs.size());
-        for (const auto& Program : Programs)
-        {
-            const auto It = Rows.find(Program.Material);
-            if (It == Rows.end()) return {};
-            Sorted.emplace_back(It->second, &Program);
-        }
-        std::ranges::sort(Sorted, {}, [](const auto& P) { return P.first; });
-        const auto Bits = [](float F) { return std::bit_cast<std::uint32_t>(F); };
-        const auto Finite = [](float F) { return std::isfinite(F); };
-        for (std::size_t I = 0; I < Sorted.size(); ++I)
-        {
-            const auto& P = *Sorted[I].second;
-            const auto& W = P.Wind;
-            const auto& D = P.Direction;
-            const float Length = std::hypot(D[0], D[1], D[2]);
-            const float Phase = W[3] + Settings.TimeSeconds * W[2];
-            if ((I && Sorted[I - 1].first == Sorted[I].first)
-                || !std::ranges::all_of(W, Finite) || !Finite(Phase) || !Finite(Length) || Length < 1.e-8f
-                || !(P.AlphaClip >= 0 && P.AlphaClip <= 1)
-                || P.Mask.size() != std::uint64_t{P.Width} * P.Height
-                || (P.Mask.empty() && (P.Width || P.Height || P.AlphaClip > 0))
-                || P.Mask.size() > UINT32_MAX || (P.Mask.size() + 3ull) / 4 > MaxWords - Words.size()) return {};
-            const auto J = 1u + I * 12;
-            Words[J] = Sorted[I].first;
-            Words[J+1] = P.Width;
-            Words[J+2] = P.Height;
-            Words[J+3] = static_cast<std::uint32_t>(Words.size());
-            Words[J+4] = Bits(W[0]);
-            Words[J+5] = Bits(W[1]);
-            Words[J+6] = Bits(W[2]);
-            Words[J+7] = Bits(Phase);
-            for (std::size_t Axis = 0; Axis < 3; ++Axis) Words[J+8+Axis] = Bits(D[Axis] / Length);
-            Words[J+11] = Bits(P.AlphaClip);
-            const auto Start = Words.size();
-            Words.resize(Start + (P.Mask.size() + 3) / 4);
-            for (std::size_t K = 0; K < P.Mask.size(); ++K)
-                Words[Start + K / 4] |= std::uint32_t{P.Mask[K]} << ((K & 3u) * 8u);
-        }
-    }
-    const auto Bytes = std::as_bytes(std::span(Words));
-    return Context.Builder.CreateTransientBuffer({Bytes.size(), U::Storage, ERHIMemoryUsage::CpuToGpu,
-        "GPUDriven.ProgrammableRaster"}, Bytes);
-}
-
 bool ResolveTiles(const FRenderFrameContext& Context, const FView& View, const FVisibilityInputs& Inputs,
-                  const FOutput& Output, const FGPUSceneVertexParameters& Pool, FRDGBufferHandle RasterData,
+                  const FOutput& Output, const FGPUSceneVertexParameters& Pool,
                   const FMaterialPassBindingLayout& Layout, FShaderFloat2 Extent)
 {
     auto& Graph = Context.Builder;
@@ -120,8 +58,8 @@ bool ResolveTiles(const FRenderFrameContext& Context, const FView& View, const F
         const auto Pipeline = Inputs.Material.GetGraphicsPipeline(Inputs.Instance, Factory.GetName(),
             Resolve.GetName(), Desc, EMaterialPipelinePolicy::Exact);
         if (!Pipeline.IsValid()) return {};
-        const FResolveParameters Base{Results.Ids, Bins, RasterData, View.ViewProjection,
-            View.Sun, Extent, View.Lighting ? 1u : 0u, Compact ? 1u : 0u};
+        const FResolveParameters Base{Results.Ids, Bins, View.ViewProjection,
+            View.Sun, Extent, View.Lighting ? 1u : 0u, Compact ? 1u : 0u, {View.MaterialTime,View.PreviousMaterialTime}};
         const auto Prepare = [&](const auto& P) -> FRDGExecuteFn
         {
             const auto Params = Graph.PrepareInputs(Pass, P, Layout.GetParameterBindings(), {});
@@ -154,13 +92,77 @@ bool ResolveTiles(const FRenderFrameContext& Context, const FView& View, const F
 const IMaterialVertexFactory& VisibilityFactory() noexcept { return Factory; }
 const IMaterialPassTemplate& VisibilityTemplate() noexcept { return Resolve; }
 
+struct FVisibilityMaterials
+{
+    std::uint32_t MaterialCount{}, SlotCount{};
+    std::vector<std::uint32_t> Remap;
+    TCompiledShader<FRoute> Route;
+    TCompiledShader<FHardware> Hardware;
+    TCompiledShader<FSoftware> Software;
+    mutable TGraphicsPipeline<FHardware> Raster;
+};
+
+FVisibilityRowLayout VisibilityRowLayout(const FVisibilityMaterials& Materials) noexcept
+{
+    return {Materials.MaterialCount, Materials.SlotCount, Materials.Remap};
+}
+
+std::shared_ptr<const FVisibilityMaterials> CompileVisibilityMaterials(
+    const FRenderContext& Context, const FMaterialSilhouettes& Table,
+    std::span<const FVisibilityMaterialRow> Rows, std::string& Error)
+{
+    const auto Invalid = [&](const char* Reason) -> std::shared_ptr<const FVisibilityMaterials>
+    {
+        Error = Reason;
+        return {};
+    };
+    if (!Context.ShaderCompiler || !Context.Material || !Context.Caps || !Table.IsValid() || Rows.empty())
+        return Invalid("Invalid visibility material inputs");
+    const auto Capacity = Context.Material->GetStats().InstanceCapacity;
+    const auto MaxWords = std::min<std::uint64_t>(UINT32_MAX,
+        Context.Caps->Raw.MaxStorageBufferRange / sizeof(std::uint32_t));
+    if (Rows.size() > MaxWords) return Invalid("Visibility selection table too large");
+    auto S = std::make_shared<FVisibilityMaterials>();
+    S->MaterialCount = static_cast<std::uint32_t>(Rows.size());
+    for (const auto [Slot, Program] : Rows)
+    {
+        if (Slot >= (1u << 30) || Slot >= Capacity || Program > Table.Programs.size()
+            || (Program && !Table.Programs[Program-1].Coverage.empty()))
+            return Invalid("Invalid visibility slot or opaque silhouette");
+        S->SlotCount = std::max(S->SlotCount, Slot + 1);
+    }
+    if (!Table.Programs.empty())
+    {
+        if (S->SlotCount > MaxWords - S->MaterialCount)
+            return Invalid("Visibility silhouette mapping too large");
+        S->Remap.resize(S->SlotCount, UINT32_MAX);
+        for (const auto [Slot, Program] : Rows)
+        {
+            auto& Entry = S->Remap[Slot];
+            if (Entry != UINT32_MAX && Entry != Program)
+                return Invalid("Conflicting silhouettes for one visibility slot");
+            Entry = Program;
+        }
+        std::ranges::replace(S->Remap, UINT32_MAX, 0u);
+    }
+    const auto& Compiler = *Context.ShaderCompiler;
+    S->Route = Compiler.CompileCompute<FRoute>(Table,Error);
+    if (!S->Route) return {};
+    S->Hardware = Compiler.CompileGraphics<FHardware>(Table,Error);
+    if (!S->Hardware) return {};
+    if (Context.Caps->Raw.bShaderBufferInt64Atomics)
+    {
+        S->Software = Compiler.CompileCompute<FSoftware>(Table,Error);
+        if (!S->Software) return {};
+    }
+    return S;
+}
+
 struct FVisibilityPasses::FShaders
 {
     TCompiledShader<FPrepare> Prepare;
-    TCompiledShader<FRoute> Route;
     TCompiledShader<FClusterArguments> ClusterArguments;
     TCompiledShader<FClusterGather> ClusterGather;
-    TCompiledShader<FHardware> Hardware;
     TCompiledShader<FClassify> Classify;
     TCompiledShader<FShadeReset> ShadeReset;
     TCompiledShader<FShadeCount> ShadeCount;
@@ -168,12 +170,10 @@ struct FVisibilityPasses::FShaders
     TCompiledShader<FShadeScatter> ShadeScatter;
     TCompiledShader<FShadeValidate> ShadeValidate;
     TCompiledShader<FResetSoftware> ResetSoftware;
-    TCompiledShader<FSoftware> Software;
     TCompiledShader<FEmitDepth> EmitDepth;
     FMaterialPassBindingLayout ResolveLayout, VelocityLayout;
     // Like the feature itself, pipeline preparation runs on the serial
     // declaration driver. Recorders retain frozen pipeline state only.
-    mutable TGraphicsPipeline<FHardware> Raster;
     mutable TGraphicsPipeline<FEmitDepth> Depth;
 };
 
@@ -186,12 +186,12 @@ bool FVisibilityPasses::Initialize(const FRenderContext& Context, std::string& E
         Out = Context.ShaderCompiler->Compile<Shader>(Error);
         return static_cast<bool>(Out);
     };
-    if (!Compile(S->Prepare) || !Compile(S->Route) || !Compile(S->Hardware) || !Compile(S->Classify)) return false;
+    if (!Compile(S->Prepare) || !Compile(S->Classify)) return false;
     if (!Compile(S->ShadeReset) || !Compile(S->ShadeCount) || !Compile(S->ShadeReserve)
         || !Compile(S->ShadeScatter) || !Compile(S->ShadeValidate)) return false;
     if (Context.Caps->Raw.bShaderBufferInt64Atomics
         && (!Compile(S->ClusterArguments) || !Compile(S->ClusterGather)
-            || !Compile(S->ResetSoftware) || !Compile(S->Software) || !Compile(S->EmitDepth))) return false;
+            || !Compile(S->ResetSoftware) || !Compile(S->EmitDepth))) return false;
     S->ResolveLayout = FMaterialPassBindingLayout::FromParameters<FResolveParameters>(Factory, true);
     S->VelocityLayout = FMaterialPassBindingLayout::FromParameters<FVelocityResolveParameters>(Factory, true);
     if (!S->VelocityLayout.IsValid(true))
@@ -215,7 +215,13 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     const auto& Options = *View.Visibility;
     const auto& Scene = *View.Scene;
     const auto& Device = Context.Caps->Raw;
+    if (!Inputs.Programs || !Inputs.SelectionRows.IsValid()) return false;
     const auto& S = *Shaders;
+    const auto& M = *Inputs.Programs;
+    const auto Layout = VisibilityRowLayout(M);
+    if (!Layout.Fits(Scene.Materials.size(), Context.Builder.GetBufferSize(Inputs.SelectionRows),
+                     Context.Parameters.Constants.MaxInstances)) return false;
+    const auto Offset = Layout.MaterialCount;
     const bool Software = Options.SoftwareExtent > 0;
     const auto W = Context.TargetExtent.Width, H = Context.TargetExtent.Height;
     const auto Pixels = std::uint64_t{W} * H;
@@ -228,8 +234,8 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
         || Device.MaxComputeWorkGroupSize[1] < 8 || Device.MaxComputeWorkGroupCount[0] < PrepareThreads / 64
         || TileColumns > Device.MaxComputeWorkGroupCount[0] || TileRows > Device.MaxComputeWorkGroupCount[1]
         || Pixels > UINT32_MAX || TileWords > UINT32_MAX || TileWords * 4 > Device.MaxStorageBufferRange
-        || (Software && (!S.Software || Options.SoftwareExtent > 64 || W > INT32_MAX / 256 || H > INT32_MAX / 256))
-        || !(Options.NearDistance > 0) || !std::isfinite(Options.NearDistance) || !std::isfinite(Options.TimeSeconds)
+        || (Software && (!M.Software || Options.SoftwareExtent > 64 || W > INT32_MAX / 256 || H > INT32_MAX / 256))
+        || !(Options.NearDistance > 0) || !std::isfinite(Options.NearDistance)
         || !std::ranges::all_of(Options.Camera, [](float C) { return std::isfinite(C); })) return false;
 
     std::uint32_t Corners = Inputs.MaxRigidCorners;
@@ -254,8 +260,7 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     V.RasterCommands = Storage(Graph, "GPUDriven.RasterCommands",
         RasterBytes, U::Indirect | U::TransferSrc);
     const auto Identity = Storage(Graph, "GPUDriven.Identity", std::uint64_t{Corners} * 4, U::Index);
-    const auto Data = PreparePrograms(Context, View, Inputs);
-    if (!Data.IsValid()) return false;
+    const auto Data = Inputs.SelectionRows;
 
     const auto Async = Context.Caps->bAsyncComputeActive ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None;
     const auto Capacity = static_cast<std::uint32_t>(Scene.Candidates.size());
@@ -266,14 +271,14 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     const FGPUSceneVertexParameters Pool{Inputs.Objects, Output.Visible, Inputs.Vertices, Inputs.Indices};
     struct FRange { std::uint32_t First, Count, Batch; };
     std::vector<FRange> Ranges;
-    const auto RoutePipeline = Cache.GetOrCreateComputePipeline(S.Route);
+    const auto RoutePipeline = Cache.GetOrCreateComputePipeline(M.Route);
     for (std::uint32_t I = 0; I < Scene.Batches.size(); ++I)
     {
         const auto& Batch = Scene.Batches[I];
         if (Batch.Geometry != EGeometry::Rigid) continue;
         if (!Graph.AddPass("GPUDriven.RasterBin", RoutePipeline, FRoute::FParameters{Pool, Data,
             Output.Commands, Output.Counts, V.RasterCommands, View.ViewProjection, Extent, Options.SoftwareExtent,
-            Batch.First, Batch.Count, I, Capacity}, Dispatch2D({Batch.Count, 1}), Async)) return false;
+            Batch.First, Batch.Count, I, Capacity, View.MaterialTime, Offset}, Dispatch2D({Batch.Count, 1}), Async)) return false;
         Ranges.push_back({Batch.First, Batch.Count, I});
     }
     if (Ranges.empty()) return false;
@@ -307,17 +312,17 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     State.CullMode = ERHICullMode::None;
     State.bDepthTest = State.bDepthWrite = true;
     State.DepthCompareOp = ERHICompareOp::Greater;
-    if (!S.Raster.IsValid())
+    if (!M.Raster.IsValid())
     {
         State.DebugName = "GPUDriven.VisBuffer";
-        S.Raster = Cache.PrepareGraphicsPipeline(S.Hardware, State);
+        M.Raster = Cache.PrepareGraphicsPipeline(M.Hardware, State);
     }
 
     FRDGRenderTargetBindingSlots Targets{};
     Targets[0] = {V.Ids, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 0, 0}};
     Targets.DepthStencil = {Inputs.Targets.DepthStencil.Texture, Inputs.Load ? ERHILoadOp::Load : ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
-    if (!Graph.AddPass("GPUDriven.VisBuffer", S.Raster, FHardware::FParameters{Pool, Data, View.ViewProjection,
-        Identity, Commands, Counts, Targets},
+    if (!Graph.AddPass("GPUDriven.VisBuffer", M.Raster, FHardware::FParameters{Pool, Data, View.ViewProjection,
+        Identity, Commands, Counts, Targets, View.MaterialTime, Offset},
         [Ranges](FGraphicsPassContext& Cmd, const FHardware::FParameters& P)
         {
             for (const auto& Range : Ranges)
@@ -330,9 +335,9 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
         V.SoftwareDepth = Storage(Graph, "GPUDriven.SoftwareDepth", Pixels * 8, U::TransferSrc);
         if (!Graph.AddPass("GPUDriven.ClearSoftware", Cache.GetOrCreateComputePipeline(S.ResetSoftware),
             FResetSoftware::FParameters{V.SoftwareDepth, W, H}, Dispatch2D({W, H}), Async)) return false;
-        const auto Sw = Cache.GetOrCreateComputePipeline(S.Software);
+        const auto Sw = Cache.GetOrCreateComputePipeline(M.Software);
         if (!Graph.AddPass("GPUDriven.SwRaster", Sw, FSoftware::FParameters{Pool, Data, V.RasterCommands,
-            V.SoftwareDepth, View.ViewProjection, Extent, Capacity, V.ClusterArguments},
+            V.SoftwareDepth, View.ViewProjection, Extent, Capacity, V.ClusterArguments, View.MaterialTime, Offset},
             [](FComputePassContext& Cmd, const FSoftware::FParameters& P)
             {
                 Cmd.DispatchIndirect(P.Arguments);
@@ -355,8 +360,7 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
             {Eye[0], Eye[1], Eye[2], Options.NearDistance}}, Dispatch2D({W, H}), Async)) return false;
     if (Options.bShadeBinning)
     {
-        if (Inputs.MaterialRows.empty() || Inputs.MaterialRows.size() != Scene.Materials.size()) return false;
-        const auto Rows = 1ull + *std::ranges::max_element(Inputs.MaterialRows);
+        const std::uint64_t Rows = Layout.SlotCount;
         const auto BinSize = 12 + 8 * Rows;
         const auto MaxX = Device.MaxComputeWorkGroupCount[0];
         const auto MaxGroups = std::uint64_t{MaxX} * Device.MaxComputeWorkGroupCount[1];
@@ -382,7 +386,7 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
                 FShadeValidate::FParameters{V.ShadeBins, V.ShadeArguments, V.MaterialBins, Count, MaxX},
                 Dispatch2D({64, 1}), Async)) return false;
     }
-    return ResolveTiles(Context, View, Inputs, Output, Pool, Data,
+    return ResolveTiles(Context, View, Inputs, Output, Pool,
         Inputs.Motion.IsValid() ? S.VelocityLayout : S.ResolveLayout, Extent);
 }
 } // namespace Maho::GPUDriven

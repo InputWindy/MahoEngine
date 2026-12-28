@@ -7,12 +7,19 @@ namespace Maho::Forward::Detail
 {
 FMeshBuffers::FMeshBuffers(FMeshes Meshes) : Bank(std::move(Meshes)) {}
 
-bool FMeshBuffers::Initialize(const FRenderContext& Context)
+bool FMeshBuffers::Initialize(const FRenderContext& Context, FSurfacePolicy Surfaces)
 {
     static_assert(sizeof(FVertex) == 44);
     if (!Context.RHI || Handles[0].IsValid() || Bank.Vertices.empty() || Bank.Vertices.size() > UINT32_MAX
         || Bank.Indices.empty() || Bank.Indices.size() > UINT32_MAX
         || Bank.Sections.empty() || Bank.Sections.size() > UINT32_MAX) return false;
+    if (Surfaces.Programs.size() > 65535u || Surfaces.VertexChannels != !Bank.Channels.empty()
+        || (!Bank.Channels.empty() && Bank.Channels.size() != Bank.Vertices.size())) return false;
+    for (const auto& P : Surfaces.Programs)
+        if (!P.IsValid() || (P.Body.empty() && P.Silhouette.Empty())) return false;
+    for (const auto& C : Bank.Channels)
+        if (!Finite(DecodeQuantizedUV(C.UV1))) return false;
+    Policy = Surfaces;
     for (const auto& V : Bank.Vertices)
         if (!Finite(V.Position) || !Unit(V.Normal) || !Nonnegative(V.Baked) || !Finite(V.UV)) return false;
     if (!Bank.Tangents.empty())
@@ -54,19 +61,21 @@ bool FMeshBuffers::Initialize(const FRenderContext& Context)
         Radii.push_back(Radius);
     }
     const std::array Bytes{std::as_bytes(std::span(Bank.Vertices)), std::as_bytes(std::span(Bank.Indices)),
-                           std::as_bytes(std::span(Bank.Tangents))};
-    const auto Streams = Bank.Tangents.empty() ? 2u : 3u;
+                           std::as_bytes(std::span(Bank.Tangents)), std::as_bytes(std::span(Bank.Channels))};
     Descriptors[0] = {Bytes[0].size(), ERHIBufferUsage::Vertex, ERHIMemoryUsage::CpuToGpu, "Forward.Mesh"};
     Descriptors[1] = {Bytes[1].size(), ERHIBufferUsage::Index, ERHIMemoryUsage::CpuToGpu, "Forward.Indices"};
     Descriptors[2] = {Bytes[2].size(), ERHIBufferUsage::Vertex, ERHIMemoryUsage::CpuToGpu, "Forward.Tangents"};
-    std::array<FRHIHostBufferWrite, 3> Writes{};
+    Descriptors[3] = {Bytes[3].size(), ERHIBufferUsage::Vertex, ERHIMemoryUsage::CpuToGpu, "Forward.Channels"};
+    std::array<FRHIHostBufferWrite, 4> Writes{};
+    std::size_t Streams = 0;
     try
     {
-        for (std::size_t I = 0; I < Streams; ++I)
+        for (std::size_t I = 0; I < Bytes.size(); ++I)
         {
+            if (Bytes[I].empty()) continue;
             Handles[I] = Context.RHI->CreateBuffer(Descriptors[I]);
             if (!Handles[I].IsValid()) { Release(Context); return false; }
-            Writes[I] = {Handles[I], Bytes[I]};
+            Writes[Streams++] = {Handles[I], Bytes[I]};
         }
         if (Context.RHI->WriteHostBuffers(std::span(Writes).first(Streams))) return true;
     }
@@ -87,9 +96,12 @@ void FMeshBuffers::Release(const FRenderContext& Context) noexcept
 
 bool FMeshBuffers::ValidObject(const FObject& O) const
 {
-    if (O.Section >= Radii.size() || !Unit(O.Rotation) || !Finite(O.PositionScale)
+    if (O.Program > Policy.Programs.size() || O.Section >= Radii.size() || !Unit(O.Rotation) || !Finite(O.PositionScale)
         || O.PositionScale[3] <= 0 || !std::isfinite(Radius(O)) || !Nonnegative(O.Emission)
-        || !Finite(O.Custom0) || !Finite(O.Custom1) || O.Program>65535u || O.AtlasRegion>32767u
+        || !Finite(O.Custom0) || !Finite(O.Custom1) || O.AtlasRegion>32767u
+        || !(O.AlphaCutoff == -1.f || (Policy.Masked && !O.AlphaBlend && O.AlphaCutoff >= 0 && O.AlphaCutoff <= 1))
+        || (O.Program && !Policy.Programs[O.Program-1].Silhouette.Coverage.empty()
+            && !O.UsesAlpha() && O.AlphaCutoff < 0)
         || !(O.Roughness >= 0 && O.Roughness <= 1 && O.Metallic >= 0 && O.Metallic <= 1)
         || !std::ranges::all_of(O.AlbedoOpacity, [](float V) { return V >= 0 && V <= 1; })) return false;
     return true;
@@ -137,11 +149,14 @@ bool FMeshBuffers::Import(const FRenderFrameContext& Context, const FView& View,
         || (!Commands.empty() && Commands.size() != Count)) return false;
     // A clear-only view binds one row, referenced by no draw.
     std::vector<FRow> Packed;
+    std::vector<float> Cutoffs;
     Packed.reserve(Count);
+    if (Policy.Masked) Cutoffs.reserve(Count);
     for (std::size_t I = 0; I < Count; ++I)
     {
         const auto& O = View.Objects[Commands.empty() ? Visible[I] : I];
         // One material selector keeps both visibility shaders on the same 112-byte stride.
+        if (Policy.Masked) Cutoffs.push_back(O.AlphaCutoff);
         const auto Surface = O.Program | (O.AtlasRegion<<16) | (O.UsesAlpha() ? 0x80000000u : 0u);
         Packed.push_back({O.PositionScale, O.Rotation, O.AlbedoOpacity, O.Emission, O.Roughness, O.Metallic,
                           Radius(O), Commands.empty() ? 0 : Commands[I], Surface, O.Custom0, O.Custom1});
@@ -157,6 +172,18 @@ bool FMeshBuffers::Import(const FRenderFrameContext& Context, const FView& View,
         Out.Tangents = Graph.ImportExternalBuffer(Descriptors[2].DebugName, Handles[2], Descriptors[2],
                                                    ERHIBufferState::VertexInput);
         if (!Out.Tangents.IsValid()) return false;
+    }
+    if (Handles[3].IsValid())
+    {
+        Out.Channels = Graph.ImportExternalBuffer(Descriptors[3].DebugName, Handles[3], Descriptors[3],
+                                                  ERHIBufferState::VertexInput);
+        if (!Out.Channels.IsValid()) return false;
+    }
+    if (Policy.Masked)
+    {
+        if (Cutoffs.empty()) Cutoffs.push_back(-1);
+        Out.Cutoffs = Upload(Graph, Cutoffs, ERHIBufferUsage::Storage, "Forward.Cutoffs");
+        if (!Out.Cutoffs.IsValid()) return false;
     }
     Out.Objects = Upload(Graph, Packed, ERHIBufferUsage::Storage, "Forward.Objects");
     Out.GraphId = Graph.GetGraphId();

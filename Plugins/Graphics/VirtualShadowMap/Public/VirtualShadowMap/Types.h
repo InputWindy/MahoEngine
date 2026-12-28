@@ -9,9 +9,13 @@
 #include <cstdint>
 #include <span>
 
+namespace Maho { struct FMaterialSilhouettes; }
+
 namespace Maho::VirtualShadow
 {
 inline constexpr std::uint32_t PageSize = 128, RootPages = 128, Mips = 8, TableStride = 21845;
+
+struct FBounds { FShaderFloat3 Min{}, Max{}; };
 
 // Immutable world-space caster packet for one graph. Storage words are uint32.
 // Vertex = xyz float bits + half2 UV. Indices are absolute uint32 (IndexInput).
@@ -21,7 +25,8 @@ inline constexpr std::uint32_t PageSize = 128, RootPages = 128, Mips = 8, TableS
 // means unbounded. Flat geometry uses two zeros. The producer must
 // publish complete cuts, including their coarsest and finest coverage.
 // Material = UV scale.xy/offset.xy, opacity, cutoff, bindless albedo (UINT_MAX
-// for white), masked flag. All index/range values must fit the supplied arrays.
+// for white), masked bit 0 plus silhouette index in bits 1..31. Zero index
+// selects the unmodified position and coverage. All indices must be in range.
 // Producers validate the contents and keep images and their registrations alive
 // through completion. Textures declares every sampled bindless albedo to RDG.
 struct FPageGeometry
@@ -34,6 +39,11 @@ struct FPageGeometry
     // interval must cover every member. ClusterCount excludes these rows.
     // Zero selects the plain cluster stream, with no extra buffers or passes.
     std::uint32_t ClusterGroupCount = 0;
+    // Borrow through declaration. The table must match the attached program.
+    // Bounds enclose all animated casters for every time sample. Empty bounds
+    // with a program table mean no pages can be reused across time changes.
+    const FMaterialSilhouettes* Silhouettes = nullptr;
+    std::span<const FBounds> AnimatedBounds{};
 };
 
 using Shadow::FImage;

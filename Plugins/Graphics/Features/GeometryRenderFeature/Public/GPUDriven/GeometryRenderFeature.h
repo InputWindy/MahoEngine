@@ -52,7 +52,7 @@ struct TGeometryTraits
         R.ShaderFormat = ERHIShaderFormat::SpirV;
         R.MinIndirectDrawCount = 1;
         R.MinColorAttachments = Velocity ? 4 : 3;
-        R.MinPushConstantBytes = Resolve ? 96 : 80;
+        R.MinPushConstantBytes = Resolve ? 104 : 88;
         R.MinBindlessTextures = 1;
         R.MinComputeWorkGroupInvocations = 64;
         R.MinComputeWorkGroupSize = {64, 1, 1};

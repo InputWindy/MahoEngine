@@ -699,27 +699,24 @@ void TestVirtualGeometry(FRun& Run)
     DrawPair(NarrowMask, Fine.size());
     EXPECT(Files->Unmount(Mount));
 
-    // BVH and candidate bounds include wind, while cooked nodes/clusters
-    // are tight. Displacing the right edge must survive every culling stage.
+    // A wider authored envelope keeps tight cooked nodes and clusters
+    // conservative. Actual programmable motion is checked by TestAnimatedSurface.
     for (auto& Candidate : Expanded.Candidates)
         for (unsigned Axis = 0; Axis < 3; ++Axis) Candidate.HalfSize[Axis] += 1.f;
+    Expanded.MaterialDisplacements.resize(Expanded.Materials.size());
+    Expanded.MaterialDisplacements[Source->Candidates.at(Anchor).Draw.MaterialIndex] = .125f;
     EXPECT(PrepareVirtualGeometry(Expanded, Tree, Pages, ++Revision, Geometry, Error));
     const auto Spatial = GetService<ISpatialAccelService>();
     EXPECT(Spatial);
     const auto Bvh = BuildHierarchy(Geometry.Scene, *Spatial);
     EXPECT(Bvh);
     FVisibility Raster;
-    FProgrammableMaterial Wind;
-    Wind.Material = Source->Materials.at(Source->Candidates.at(Anchor).Draw.MaterialIndex);
-    Wind.Wind = {.125f, 0, 1.f, 0};
-    Raster.TimeSeconds = 1.57079632679f;
-    Raster.Programs = {&Wind, 1};
     View.Scene = Geometry.Scene;
     View.VirtualGeometry = &Geometry;
     View.Hierarchy = Bvh;
     View.Visibility = &Raster;
     DrawChecked("wind BVH plus visibility", Cluster, {static_cast<std::uint32_t>(Fine.size())});
-    Run.Pixel(.42f, Yellow);
+    Run.Pixel(.18f, Yellow);
 
     // A small patch in a loose, valid anchor bound is behind an occluder
     // covering only the middle of the screen. The anchor sees clear pixels.
@@ -765,8 +762,9 @@ void TestVirtualGeometry(FRun& Run)
         EXPECT(BuildNanoMeshTree(Patch, {&Binding, 1}, PatchScene, PatchTree, Error));
         FVirtualGeometry Tight, Box;
         EXPECT(PrepareVirtualGeometry(PatchScene, PatchTree, Pages, ++Revision, Tight, Error));
-        for (auto& C : PatchTree.Clusters) C.SphereRadius = 0;
-        EXPECT(PrepareVirtualGeometry(PatchScene, PatchTree, Pages, ++Revision, Box, Error));
+        auto LooseTree = PatchTree;
+        for (auto& C : LooseTree.Clusters) C.SphereRadius = 0;
+        EXPECT(PrepareVirtualGeometry(PatchScene, LooseTree, Pages, ++Revision, Box, Error));
         View.Visibility = nullptr;
         View.Hierarchy = {};
         View.ViewProjection = FVertexObjectData::Identity;
@@ -800,7 +798,15 @@ void TestVirtualGeometry(FRun& Run)
         DrawChecked("seed sphere fallback", Dynamic | Cluster, {FineDraws + 2});
         History = {Images.A, Images.B};
         if (Perspective) View.ViewProjection[8] = .1f; // Off-axis projection.
-        else View.Visibility = &Raster; // Material deformation invalidates a static sphere.
+        else
+        {
+            PatchScene.MaterialDisplacements.assign(PatchScene.Materials.size(),0.f);
+            PatchScene.MaterialDisplacements[Source->Candidates.at(Anchor).Draw.MaterialIndex]=.001f;
+            EXPECT(PrepareVirtualGeometry(PatchScene, PatchTree, Pages, ++Revision, Tight, Error));
+            View.Scene=Tight.Scene;
+            View.VirtualGeometry=&Tight;
+            View.Visibility=&Raster;
+        }
         DrawChecked("sphere fallback", Dynamic | Cluster, {FineDraws + 2});
         Run.Pixel(-.18f, Blue);
         View.Occlusion = nullptr;

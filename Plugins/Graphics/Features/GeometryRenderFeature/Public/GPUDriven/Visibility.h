@@ -6,19 +6,6 @@
 
 namespace Maho::GPUDriven
 {
-// Programs apply to opaque rigid sections by material GUID, on either raster
-// path. Wind is object-local. Publish conservative bounds covering displacement
-// (at most 1.5 * abs(amplitude) before the instance transform).
-struct FProgrammableMaterial
-{
-    FAssetGuid Material{};
-    FShaderFloat4 Wind{}; // amplitude, spatial frequency, radians/sec, phase
-    FShaderFloat3 Direction{1, 0, 0};
-    float AlphaClip = 0;
-    std::uint32_t Width = 0, Height = 0;
-    std::span<const std::uint8_t> Mask; // optional R8, point sampled with clamped UV0
-};
-
 struct FVisibility
 {
     // Zero selects hardware only. 1..64 enables fixed-point software raster
@@ -26,8 +13,6 @@ struct FVisibility
     std::uint32_t SoftwareExtent = 0;
     FShaderFloat3 Camera{}; // relative to the scene origin
     float NearDistance = .1f; // distance represented by the first log2 bin
-    float TimeSeconds = 0;
-    std::span<const FProgrammableMaterial> Programs;
     // Emit exact per-material pixel ranges and resolve their compact list
     // instead of the 8x8 active tiles. Useful for material-specific consumers.
     bool bShadeBinning = false;

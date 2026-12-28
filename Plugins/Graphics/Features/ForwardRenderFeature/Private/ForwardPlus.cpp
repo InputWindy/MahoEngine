@@ -39,7 +39,9 @@ void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= Params.Count) return;
     uint base = i*28u;
-    if (uintBitsToFloat(ForwardObjects[base+11u]) <= 0.0) return;
+    // Preserve the zero-coverage fast path only for ordinary blended rows.
+    if ((ForwardObjects[base+19u]&0x8000ffffu)==0x80000000u
+        && uintBitsToFloat(ForwardObjects[base+11u]) <= 0.0) return;
     vec4 bounds = uintBitsToFloat(uvec4(ForwardObjects[base], ForwardObjects[base+1u],
                                        ForwardObjects[base+2u], ForwardObjects[base+17u]));
     if (!intersects(transpose(Params.ViewProjection), vec3(-1,-1,0), vec3(1), bounds)) return;
@@ -105,12 +107,12 @@ struct FGPUVisibility::FPrograms { TCompiledShader<FCull> Cull; };
 FGPUVisibility::FGPUVisibility(FMeshes Meshes) : Mesh(std::move(Meshes)) {}
 FGPUVisibility::~FGPUVisibility() = default;
 
-bool FGPUVisibility::Initialize(const FRenderContext& Context, std::string& Error)
+bool FGPUVisibility::Initialize(const FRenderContext& Context, std::string& Error, FSurfacePolicy Policy)
 {
     if (!Context.ShaderCompiler || Programs) return false;
     auto Next = std::make_unique<FPrograms>();
     Next->Cull = Context.ShaderCompiler->Compile<FCull>(Error);
-    if (!Next->Cull || !Mesh.Initialize(Context)) return false;
+    if (!Next->Cull || !Mesh.Initialize(Context, Policy)) return false;
     Programs = std::move(Next);
     return true;
 }

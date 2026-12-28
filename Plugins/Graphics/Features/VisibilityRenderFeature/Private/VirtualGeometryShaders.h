@@ -86,7 +86,6 @@ struct FInstances
         MAHO_SHADER_VALUE(FShaderMatrix4, ViewProjection)
         MAHO_SHADER_VALUE(std::uint32_t, NumInstances)
         MAHO_SHADER_VALUE(std::uint32_t, ViewMask)
-        MAHO_SHADER_VALUE(float, Displacement)
         MAHO_SHADER_VALUE(float, LodScale)
     MAHO_END_SHADER_PARAMETERS()
 
@@ -97,7 +96,7 @@ void main() {
     if (i >= Params.NumInstances || (Instances[row+1u] & Params.ViewMask) == 0u) return;
     uint root = Instances[row];
     uint at = root * 16u;
-    if (projectBox(nodePoint(at), nodePoint(at+4u) + Params.Displacement * uintBitsToFloat(Nodes[at+13u])) < 0.0) return;
+    if (projectBox(nodePoint(at), nodePoint(at+4u) + uintBitsToFloat(Nodes[at+13u])) < 0.0) return;
     uint metric = Nodes[at+14u];
     if (metric!=0u) {
         vec3 center = uintBitsToFloat(uvec3(Instances[row+2u], Instances[row+3u], Instances[row+4u]));
@@ -144,7 +143,6 @@ struct FNodes
         MAHO_SHADER_VALUE(FShaderMatrix4, ViewProjection)
         MAHO_SHADER_VALUE(std::uint32_t, NumNodes)
         MAHO_SHADER_VALUE(std::uint32_t, Selector)
-        MAHO_SHADER_VALUE(float, Displacement)
         MAHO_SHADER_VALUE(float, LodScale)
         MAHO_INDIRECT_BUFFER(Args)
     MAHO_END_SHADER_PARAMETERS()
@@ -157,10 +155,16 @@ void main() {
     uint at = Work[4u + src * Params.NumNodes + i] * 16u;
     uint metric = Nodes[at+14u];
     if (metric!=0u && uintBitsToFloat(Work[metric])<=uintBitsToFloat(Nodes[at+15u])) return;
-    float size = projectBox(nodePoint(at), nodePoint(at+4u) + Params.Displacement * uintBitsToFloat(Nodes[at+13u]));
+    vec3 center = nodePoint(at), extent = nodePoint(at+4u);
+    float margin = uintBitsToFloat(Nodes[at+13u]);
+    float size = projectBox(center, extent + margin);
     if (size < 0.0) return;
-    size = lodSize(size, Params.LodScale);
     uint children = Nodes[at + 9u], clusters = Nodes[at + 11u];
+    // On replacement boundaries only, compare the authored LOD box to
+    // the threshold. Conservative visibility padding must not shift it.
+    if (margin > 0.0 && children != 0u && clusters != 0u)
+        size = projectBox(center, extent, false);
+    size = lodSize(size, Params.LodScale);
     if (children != 0u && (clusters == 0u || size > uintBitsToFloat(Nodes[at + 3u]))) {
         uint page = Nodes[at + 7u];
         if (page != 0xffffffffu) atomicAdd(Hits[page], 1u);
@@ -190,7 +194,6 @@ struct FClusters
         MAHO_SHADER_VALUE(FShaderFloat4, Eye)
         MAHO_SHADER_VALUE(std::uint32_t, ViewMask)
         MAHO_SHADER_VALUE(std::uint32_t, NumNodes)
-        MAHO_SHADER_VALUE(float, Displacement)
         MAHO_INDIRECT_BUFFER(Args)
     MAHO_END_SHADER_PARAMETERS()
 
@@ -204,7 +207,7 @@ void main() {
     uint at = Work[4u + 2u * Params.NumNodes + i] * 20u;
     if ((Clusters[at+7u] & Params.ViewMask) == 0u) return;
     vec3 center = clusterPoint(at), extent = clusterPoint(at+4u);
-    float margin = Params.Displacement * uintBitsToFloat(Clusters[at+16u]);
+    float margin = uintBitsToFloat(Clusters[at+16u]);
     if (projectBox(center, extent + margin) < 0.0) return;
     // Every member of a replacement group uses the same object projection.
     // Its coarse and fine ranges meet at one exclusive/inclusive boundary.

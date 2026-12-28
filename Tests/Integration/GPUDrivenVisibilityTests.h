@@ -3,6 +3,51 @@
 // downstream tests only. Production visibility never reads back a counter.
 #pragma once
 
+void TestVisibilityRows(const FRenderContext& Context)
+{
+    // Two selection tags, but a sparse five-word remap. No graph may index
+    // this attachment with only the tags, a shorter slot table or a new scene.
+    FMaterialSilhouettes Table;
+    EXPECT(Table.Add({"offset.x = time;", {}, .125f}) == 1);
+    const std::array Source{FVisibilityMaterialRow{4,1}, FVisibilityMaterialRow{1,0}};
+    auto Rows = Source;
+    auto Caps = *Context.Caps;
+    auto Ctx = Context;
+    Ctx.Caps = &Caps;
+    std::string Error;
+    const auto Reject = [&]
+    {
+        Error.clear();
+        EXPECT(!CompileVisibilityMaterials(Ctx, Table, Rows, Error) && !Error.empty());
+    };
+    Rows[0].Slot |= 1u << 30;
+    Reject();
+    Rows[0].Slot = Context.Material->GetStats().InstanceCapacity;
+    Reject();
+    Rows[0].Slot = Rows[1].Slot;
+    Reject();
+    Rows = Source;
+    Rows[0].Program = 2;
+    Reject();
+    Rows = Source;
+    Table.Programs.front().Coverage = "alpha *= 0.5;";
+    Reject();
+    Table.Programs.front().Coverage.clear();
+    Caps.Raw.MaxStorageBufferRange = 27;
+    Reject();
+
+    Error.clear();
+    auto Programs = CompileVisibilityMaterials(Context, Table, Rows, Error);
+    EXPECT(Programs);
+    Rows = {};
+    Table.Programs.clear();
+    const auto Layout = VisibilityRowLayout(*Programs);
+    const std::array Expected{0u,0u,0u,0u,1u};
+    EXPECT(std::ranges::equal(Layout.ProgramRemap, Expected));
+    EXPECT(Layout.Fits(2,28,5) && !Layout.Fits(2,8,5) && !Layout.Fits(2,27,5)
+        && !Layout.Fits(2,28,4) && !Layout.Fits(3,28,5));
+}
+
 class FVisibilityProbe final : public IRenderFeature
 {
     static constexpr unsigned BinWords = 4 * 257 + 5;
@@ -18,6 +63,7 @@ public:
     std::int32_t GetOrder() const noexcept override { return 602; }
     bool OnAttach(const FRenderContext& Context) override
     {
+        TestVisibilityRows(Context);
         Buffer = Context.RHI->CreateBuffer(Desc);
         return Buffer.IsValid();
     }
@@ -237,40 +283,12 @@ void TestVisibility(FRun& Run)
         Run.Pixel(-.30f, Blue);
         Run.Pixel(.66f, Cyan);
 
-        // A material clip and a positive X wind are independent. The source
-        // bounds include the analytic displacement envelope.
-        auto WindScene = std::make_shared<FScene>(*Run.View.Scene);
-        for (auto& C : WindScene->Candidates) C.HalfSize[0] += .19f;
-        Run.View.Scene = WindScene;
-        const std::array<std::uint8_t, 1> Transparent{0};
-        std::array<FProgrammableMaterial, 2> Programs{};
-        Programs[0].Material = Left;
-        Programs[0].AlphaClip = .5f;
-        Programs[0].Mask = Transparent;
-        Programs[0].Width = Programs[0].Height = 1;
-        Programs[1].Material = Right;
-        Programs[1].Wind = {.125f, 0, 1.f, 0};
-        Options.TimeSeconds = 1.57079632679f;
-        Options.Programs = Programs;
-        Programs[0].Height = 2;
-        Reject();
-        Programs[0].Height = 1;
-        Programs[0].Material = Right;
-        Reject();
-        Programs[0].Material = Left;
-        Run.Draw(Static, {2});
-        Run.Pixel(-.18f, Clear);
-        Run.Pixel(.06f, Clear);
-        Run.Pixel(.42f, Green);
-        const auto WindPixels = Run.Pixels;
+        // All deformation and clipping now belong to the material. The
+        // dynamic surface fixture checks the same selected rows on both routes.
         const bool HasSoftware = Renderer.GetResolvedCaps().Raw.bShaderBufferInt64Atomics;
         Options.SoftwareExtent = 64;
         if (HasSoftware)
         {
-            Run.Draw(Static, {2});
-            Probe.Check(Device, ERoute::Software);
-            EXPECT(WindPixels == Run.Pixels);
-            Options.Programs = {};
             Run.Draw(Static, {2});
             Probe.Check(Device, ERoute::Software);
             EXPECT(Hardware == Run.Pixels);
@@ -282,7 +300,6 @@ void TestVisibility(FRun& Run)
         }
         else Reject();
 
-        Options.Programs = {};
         Options.SoftwareExtent = 0;
         Run.View.Scene = BuildScene(EScene::Grid);
         Run.Draw(Instances, {2 * GridSize});

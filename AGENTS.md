@@ -64,7 +64,7 @@ Maho 为由 AI 开发的 2D、2.5D 和 3D 项目提供通用实时运行时，�
 
 ## Graphics 与 Gameplay 冻结范围
 
-**2026-12-28 美术场景建设结束，Graphics 已重新冻结。** 临时授权结束，冻结范围为整个 `Plugins/Graphics`，包括本轮 Material、VertexFactory、Material Resolve、时域、各绘制与输出路径、光照、阴影、RHI 和构建接线。后续可用现有契约编写项目材质、选择参数及管线组合，新增引擎能力、改动公共协议、行为或依赖边界仍须明确解冻。验收、测试、缺陷修复和文档维护沿用既有规则。其他模块冻结状态不变。详见[材质编写与导入](Docs/ArtMaterials.md)和[美术场景验收](Docs/ArtSceneAcceptance.md)。
+**2026-12-28 材质表达第一阶段验收完成，Graphics 已重新冻结。** 本轮局部解冻授权结束。冻结范围为整个 `Plugins/Graphics` 的公共契约、实现、服务依赖和构建接线，包括材质程序、VertexFactory、ShaderCompiler、主绘制、可见性解析、深度、阴影和 Velocity。项目可继续用已公开的契约编写材质和装配管线。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展接口、改变既有行为或依赖边界须先由开发者明确解冻对应范围。其他模块冻结状态不变。详见[材质编写与导入](Docs/ArtMaterials.md)、[材质专项验收](Docs/ArtMaterialAcceptance.md)和[美术场景验收](Docs/ArtSceneAcceptance.md)。
 
 **2026-12-28 Graphics 已重新冻结。** 本轮开发者授权的拆分、装配、后端与验收调整已结束。冻结范围为整个 `Plugins/Graphics` 的公共契约、实现、服务依赖和构建接线，含[四组管线](Plugins/Graphics/Features/README.md)、[RenderFramework](Plugins/Graphics/RenderFramework/README.md) 的编译期组合与硬件能力校验、[阴影](Plugins/Graphics/Features/ShadowRenderFeature/README.md)输入和逐视图采样。原 `GPUDrivenRenderFeature` 集中入口已移除。项目仍可用现有公开接口选择实现。新增能力、扩展接口、改变既有行为或依赖边界须先由开发者明确解冻相应范围。Gameplay、Engine 和资产层的原有冻结范围不变。详见[本轮验收记录](Docs/GraphicsAcceptance.md)。
 

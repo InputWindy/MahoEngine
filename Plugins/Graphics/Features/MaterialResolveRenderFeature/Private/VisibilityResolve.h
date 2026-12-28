@@ -10,12 +10,12 @@ namespace Maho::GPUDriven::VisibilityDetail
 MAHO_BEGIN_SHADER_PARAMETERS(FResolveParameters)
     MAHO_SAMPLED_UINT_TEXTURE_2D(Identifiers, NearestClamp)
     MAHO_READ_BUFFER(TileBins)
-    MAHO_READ_BUFFER(RasterData)
     MAHO_SHADER_VALUE(FShaderMatrix4, ViewProjection)
     MAHO_SHADER_VALUE(FShaderFloat4, Sun)
     MAHO_SHADER_VALUE(FShaderFloat2, Extent)
     MAHO_SHADER_VALUE(std::uint32_t, Deferred)
     MAHO_SHADER_VALUE(std::uint32_t, Compact)
+    MAHO_SHADER_VALUE(FShaderFloat2, MaterialTimes)
 MAHO_END_SHADER_PARAMETERS()
 
 MAHO_BEGIN_SHADER_PARAMETERS(FVelocityResolveParameters)
@@ -43,19 +43,30 @@ void main() {
     uvec2 key = texelFetch(Identifiers, ivec2(gl_FragCoord.xy), 0).xy;
     if (key.x == 0u) discard;
     uvec4 row = drawAt(key.x - 1u);
-    uint j = rasterProgram(row.w);
     uint object = row.x * 36u;
     uint i0 = vertexAt(row, key.y * 3u);
     uint i1 = vertexAt(row, key.y * 3u + 1u);
     uint i2 = vertexAt(row, key.y * 3u + 2u);
-    vec3 q0 = displace(VFQuantizedPosition(i0), j);
+    vec3 q0 = VFQuantizedPosition(i0);
     FVertexFactoryOutput v0 = VFQuantizedSample(i0,q0,q0,object,row.w);
+    v0.WorldPosition = surfacePosition(row.w,v0.WorldPosition,v0.UV0,Params.MaterialTimes.x);
+#ifdef MAHO_VELOCITY
+    v0.PreviousWorldPosition = surfacePosition(row.w,v0.PreviousWorldPosition,v0.UV0,Params.MaterialTimes.y);
+#endif
     vec4 p0 = Params.ViewProjection * vec4(v0.WorldPosition, 1.0);
-    vec3 q1 = displace(VFQuantizedPosition(i1), j);
+    vec3 q1 = VFQuantizedPosition(i1);
     FVertexFactoryOutput v1 = VFQuantizedSample(i1,q1,q1,object,row.w);
+    v1.WorldPosition = surfacePosition(row.w,v1.WorldPosition,v1.UV0,Params.MaterialTimes.x);
+#ifdef MAHO_VELOCITY
+    v1.PreviousWorldPosition = surfacePosition(row.w,v1.PreviousWorldPosition,v1.UV0,Params.MaterialTimes.y);
+#endif
     vec4 p1 = Params.ViewProjection * vec4(v1.WorldPosition, 1.0);
-    vec3 q2 = displace(VFQuantizedPosition(i2), j);
+    vec3 q2 = VFQuantizedPosition(i2);
     FVertexFactoryOutput v2 = VFQuantizedSample(i2,q2,q2,object,row.w);
+    v2.WorldPosition = surfacePosition(row.w,v2.WorldPosition,v2.UV0,Params.MaterialTimes.x);
+#ifdef MAHO_VELOCITY
+    v2.PreviousWorldPosition = surfacePosition(row.w,v2.PreviousWorldPosition,v2.UV0,Params.MaterialTimes.y);
+#endif
     vec4 p2 = Params.ViewProjection * vec4(v2.WorldPosition, 1.0);
 
     // Perspective-correct barycentrics without dividing by a vertex's clip W:
@@ -76,18 +87,20 @@ void main() {
     vec3 gy = cross(w, x) * (2.0 / Params.Extent.y);
     vec2 dx = (tex * gx - uv * dot(gx, vec3(1))) / sum;
     vec2 dy = (tex * gy - uv * dot(gy, vec3(1))) / sum;
+    mat3x2 tex1 = mat3x2(v0.UV1,v1.UV1,v2.UV1);
+    vec2 uv1 = tex1 * t;
+    vec2 dx1 = (tex1 * gx - uv1 * dot(gx, vec3(1))) / sum;
+    vec2 dy1 = (tex1 * gy - uv1 * dot(gy, vec3(1))) / sum;
+    vec4 color = mat3x4(v0.Color,v1.Color,v2.Color) * t;
 
     vec3 n = mat3(v0.WorldNormal,v1.WorldNormal,v2.WorldNormal) * t;
     vec4 tangent = mat3x4(v0.WorldTangent,v1.WorldTangent,v2.WorldTangent) * t;
     vec3 world = mat3(v0.WorldPosition,v1.WorldPosition,v2.WorldPosition) * t;
 #ifdef MAHO_VELOCITY
     vec3 previous = mat3(v0.PreviousWorldPosition,v1.PreviousWorldPosition,v2.PreviousWorldPosition) * t;
-    // Time-dependent displacement without an earlier pose must reject
-    // history rather than publishing an incorrect zero-motion vector.
-    SceneMotion = j != 0u && uintBitsToFloat(RasterData[j+4u]) != 0.0
-        ? vec4(0,0,0,-1) : surfaceMotion(world,previous);
+    SceneMotion = surfaceMotion(world,previous);
 #endif
-    FMaterialPixelParams mp = FMaterialPixelParams(world, n, uv, vec4(1.0), row.w);
+    FMaterialPixelParams mp = FMaterialPixelParams(world, n, uv, color, row.w, uv1, dx1, dy1, Params.MaterialTimes.x);
     FMaterialSurfaceOut surf = MahoDefaultSurface();
     float ao;
     Surface(mp, tangent, dx, dy, surf, ao);
@@ -149,7 +162,7 @@ public:
         }
         Out += Ctx.ShadingModelLibraryGlsl;
         AppendSurfaceProgram(Ctx, Out);
-        Out += ProgramSource;
+        AppendSilhouette(Ctx, Out);
         Out += GeometrySource;
         if (Ctx.VertexFactoryGlsl.empty())
         {
@@ -171,7 +184,6 @@ public:
             H.AppendText("GPUDriven.VisResolve.2");
             HashSurfaceProgram(H);
             H.AppendText(ResolveVertex);
-            H.AppendText(ProgramSource);
             H.AppendText(GeometrySource);
             // The material permutation includes the selected vertex factory hash.
             H.AppendText(SurfaceEncoding);

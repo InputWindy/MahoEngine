@@ -37,6 +37,7 @@ struct FShot
     bool Cut{}, Reject{}, Inspect{};
     FShaderFloat2 Jitter{};
     GD::FResidencyLimits Limits{};
+    float Time{}, PreviousTime{};
     mutable bool RejectReached{};
 };
 
@@ -91,7 +92,8 @@ public:
         {
             Casters = GD::CreateVirtualCasters(*Context.RHI,{*Scene.Geometry,Scene.Materials,4u},Error,{},
                 Options.LinearCasters ? 0u : 1024u);
-            if (Casters) Provider = VirtualShadow::CreateLive(Context,{.PoolPagesXY=Options.ShadowPool},Error);
+            if (Casters) Provider = VirtualShadow::CreateLive(Context,{.PoolPagesXY=Options.ShadowPool,
+                .Silhouettes=GD::CollectSilhouettes(Scene.Materials)},Error);
             if (Provider)
             {
                 for (auto& T : History) T = Context.RHI->CreateTexture(GD::FOcclusion::Describe(Context.CurrentExtent));
@@ -137,6 +139,8 @@ public:
         const auto& Camera = Shot.Camera;
         auto& View = Ctx.Blackboard->Emplace<GD::FView>();
         View.Scene = Scene.Geometry;
+        View.MaterialTime = Shot.Time;
+        View.PreviousMaterialTime = Shot.PreviousTime;
         View.Residency = Shot.Limits;
         View.Hierarchy = Scene.Hierarchy;
         View.VisibilityMask = 3;
@@ -170,7 +174,8 @@ public:
         View.Visibility = &Visibility;
         Occlusion = {!Shot.Cut && HasPrevious ? History[Current^1] : FRHITextureHandle{},History[Current]};
         View.Occlusion = &Occlusion;
-        const Shadow::FShadowView ShadowView{View.ViewProjection,Camera.Eye,{-View.Sun[0],-View.Sun[1],-View.Sun[2]}};
+        Shadow::FShadowView ShadowView{View.ViewProjection,Camera.Eye,{-View.Sun[0],-View.Sun[1],-View.Sun[2]}};
+        ShadowView.MaterialTime = View.MaterialTime;
         const auto* Request = Shadow::FVSMTraits::Prepare(Ctx.Builder,ShadowView,*Casters,*Provider,
             Shadow::FVSMSettings{.CameraCut=Shot.Cut});
         if (!Request) return Ctx.RequestAbort();
@@ -282,14 +287,14 @@ void CollectTimings(FReport& Report, const FRenderer& Renderer)
     }
 }
 
-template<class TBlend>
+template<class TBlend, bool MaterialMotion=false>
 bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskSystem& Tasks, FReport& Report)
 {
     const bool Calibration = Options.Scene.empty();
     const auto Start = FClock::now();
     FSource Source(Scene,Options);
     FProbe Probe;
-    GD::TGeometryRenderFeature<GD::TGeometryTraits<TBlend>> Geometry(Scene.Materials);
+    GD::TGeometryRenderFeature<GD::TGeometryTraits<TBlend,true,MaterialMotion>> Geometry(Scene.Materials);
     FVisibility Select;
     FRaster Raster;
     HZB::THZBRenderFeature<HZB::FComputeTraits> Depth;
@@ -341,6 +346,7 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
 
     GD::FResidencyLimits Exact{};
     unsigned NextSample = 0;
+    float AcceptedTime=0, MaterialTime=0;
     const auto Submit = [&](const FCamera& Camera, bool Cut, std::string_view Phase, bool Inspect)
     {
         const auto Number = Tasks.Frame()+1;
@@ -351,7 +357,7 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         if (DenyGeometry) --Limits.DeviceGeometryBytes;
         if (DenyTextures) --Limits.MaterialTextureBytes;
         const FShot Input{Camera,Cut,Phase=="reject",Inspect,
-            Options.Temporal ? Temporal::Jitter(Sample) : FShaderFloat2{},Limits};
+            Options.Temporal ? Temporal::Jitter(Sample) : FShaderFloat2{},Limits,MaterialTime,Cut ? MaterialTime : AcceptedTime};
         FFrame Row{};
         Row.Phase = Phase;
         Row.Camera = Camera.Name;
@@ -360,6 +366,8 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         Row.VP = Camera.VP;
         Row.Cut = Cut;
         Row.Jitter = Input.Jitter;
+        Row.MaterialTime=Input.Time;
+        Row.PreviousMaterialTime=Input.PreviousTime;
         const auto T = FClock::now();
         FRDGExecution Work;
         try { Work = Renderer.RenderFrame(Tasks,{.UserFrameData=&Input}); }
@@ -390,6 +398,7 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         Require(Renderer.WaitForSubmissions() && Work.GetStatus()==ERDGSubmitStatus::Accepted,"graph submission");
         Row.SubmitMs = Elapsed(T);
         Source.Accept(Work);
+        AcceptedTime=Input.Time;
         NextSample = Sample+1;
         Row.Id = Work.GraphId;
         Row.Stats = Renderer.GetLastCompileStats();
@@ -399,6 +408,8 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
             const auto* Result = Board.Find<Temporal::FResult>();
             Require(Result && Result->Main.HistoryUsed==!Cut && Result->Main.Color.IsValid(),"history selection");
             Row.HistoryUsed = Result->Main.HistoryUsed;
+            Row.VelocityUsed = Result->Main.VelocityUsed;
+            Require(Row.VelocityUsed == (MaterialMotion && !Cut),"unexpected object motion input");
         }
         const auto* Views = Board.Find<FRenderViews>();
         const auto* Main = Board.Find<GD::FOutput>();
@@ -457,13 +468,27 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
     // history or sample index may advance until the exact limits are restored.
     static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_geometry",false));
     static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_textures",false));
+    if (MaterialMotion) MaterialTime=.75f;
     static_cast<void>(Submit(Scene.Cameras.back(),true,"reject",false));
+    MaterialTime=0;
     const auto Recovery = Submit(Front,false,"recovery",true);
     Report.Compare("recovery","replay",Recovery,Repeat);
 
+    if (MaterialMotion)
+    {
+        // Hard cuts use identical jitter. Only material time may change.
+        MaterialTime=.75f;
+        auto Offset = Submit(Front,true,"deformed",true);
+        Report.Capture(Options,"deformed",Offset);
+        Report.Compare("silhouette_change","deformed",Offset,First);
+        MaterialTime=0;
+        auto Restored = Submit(Front,true,"restored",true);
+        Report.Compare("silhouette_restore","replay",Restored,First);
+    }
     auto Previous = Recovery;
     for (unsigned I=1; I<=8; ++I)
     {
+        if (Options.AnimateMaterials) MaterialTime=float(I)/60.f;
         const auto Camera = Front.Translated(float(I)*(Calibration ? 2.f/Options.Width : .0025f));
         auto Now = Submit(Camera,false,"motion",true);
         const auto Key = "motion_"+std::to_string(I);
@@ -473,14 +498,24 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         Previous = std::move(Now);
     }
     Report.Compare("motion_end","moved",Previous,First);
-    for (unsigned I=0; I<6; ++I) static_cast<void>(Submit(Front,I==0,"warmup",false));
+    const auto Advance = [&]
+    {
+        if (Options.AnimateMaterials) MaterialTime += 1.f/60.f;
+    };
+    for (unsigned I=0; I<6; ++I) { Advance(); static_cast<void>(Submit(Front,I==0,"warmup",false)); }
     // Allow an entire documented 64-graph pool retirement cycle. Report
     // the cut-only allocations aging out, and reject new allocations here.
-    for (unsigned I=0; I<66; ++I) static_cast<void>(Submit(Front,false,"retire",false));
+    for (unsigned I=0; I<66; ++I) { Advance(); static_cast<void>(Submit(Front,false,"retire",false)); }
     const auto Counts = Device.GetCounters();
-    for (unsigned I=0; I<Options.Frames; ++I) static_cast<void>(Submit(Front,false,"steady",false));
+    for (unsigned I=0; I<Options.Frames; ++I) { Advance(); static_cast<void>(Submit(Front,false,"steady",false)); }
     Require(Device.GetCounters().Readbacks==Counts.Readbacks,"unexpected steady-state readback");
-    Report.Compare("steady",Options.Temporal ? "temporal" : "replay",Submit(Front,false,"result",true),First);
+    if (Options.AnimateMaterials)
+    {
+        Report.Capture(Options,"animated",Submit(Front,false,"result",true));
+        MaterialTime=0;
+        Report.Compare("after_animation","replay",Submit(Front,true,"reset",true),First);
+    }
+    else Report.Compare("steady",Options.Temporal ? "temporal" : "replay",Submit(Front,false,"result",true),First);
     Renderer.Shutdown();
     Report.End = Device.GetCounters();
     return Report.Write(Options,Scene);
@@ -494,6 +529,9 @@ bool Replay(const FOptions& Options, const FWorkerPool& Pool, FTaskSystem& Tasks
     Require(Options.ShadowPool>=8 && Options.ShadowPool<=64,"invalid shadow page pool");
     Require(!Options.IsleSky || (!Options.Scene.empty() && Options.LinearReference.empty()),
         "island background requires the island scene without a legacy linear reference");
+    Require(!Options.AnimateMaterials || Options.IsleMaterials, "animation requires --isle-materials");
+    Require(!Options.IsleMaterials || (!Options.Scene.empty() && Options.Temporal
+        && !Options.SortedAlpha && Options.LinearReference.empty()), "island material test requires --scene --temporal and OIT");
     Require(!Options.Output.empty(),"empty report directory");
     std::filesystem::create_directories(Options.Output);
     const auto Sources = {Options.Scene,Options.Reference,Options.LinearReference};
@@ -510,6 +548,7 @@ bool Replay(const FOptions& Options, const FWorkerPool& Pool, FTaskSystem& Tasks
     Scene.Load(Options);
     Report.ImportMs = Elapsed(Start);
     std::printf("SceneReplay sections=%u cameras=%zu import=%.2fms\n",Scene.Delivery.Rows,Scene.Cameras.size(),Report.ImportMs);
+    if (Options.IsleMaterials) return Run<Translucency::FWeightedOITTraits,true>(Options,Scene,Pool,Tasks,Report);
     if (Options.SortedAlpha) return Run<Translucency::FAlphaTraits>(Options,Scene,Pool,Tasks,Report);
     return Run<Translucency::FWeightedOITTraits>(Options,Scene,Pool,Tasks,Report);
 }

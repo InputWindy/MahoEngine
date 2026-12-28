@@ -12,6 +12,7 @@ struct FShadowView
     FShaderMatrix4 ViewProjection{};
     FShaderFloat3 Camera{};
     FShaderFloat3 Direction{0,0,-1};
+    float MaterialTime = 0; // Same frozen sample as the camera's current geometry.
 };
 
 // Immutable device geometry. Use a single RDG service and device on their

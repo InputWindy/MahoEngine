@@ -2,6 +2,8 @@
 #pragma once
 
 #include <RenderFramework/IRenderFeature.h>
+#include <Material/SurfaceProgram.h>
+#include <Material/VertexFactories/QuantizedCodec.h>
 
 #include <array>
 #include <cstdint>
@@ -37,6 +39,8 @@ struct FMeshes
     // Required by FAtlasMaps only. Object-space unit tangent, handedness +/-1.
     // One per vertex. A mesh cannot change tangent frame without a vertex seam.
     std::vector<FShaderFloat4> Tangents;
+    // Optional authored channel stream. Packed by Maho::PackVertexChannels.
+    std::vector<FPackedVertexChannels> Channels;
 };
 
 struct FObject
@@ -54,7 +58,8 @@ struct FObject
     // Upper limits are 65535 for Program and 32767 for this zero-based index.
     std::uint32_t AtlasRegion = 0;
     bool AlphaBlend = false; // also blend texture coverage when tint alpha is one
-    [[nodiscard]] bool UsesAlpha() const noexcept { return AlphaBlend || AlbedoOpacity[3] < 1; }
+    float AlphaCutoff = -1.f; // -1 disables clipping. [0,1] selects masked depth writing.
+    [[nodiscard]] bool UsesAlpha() const noexcept { return AlphaCutoff < 0 && (AlphaBlend || AlbedoOpacity[3] < 1); }
 };
 
 struct FPointLight
@@ -77,6 +82,15 @@ struct FView
     FShaderFloat3 SunRadiance{};
     std::span<const FObject> Objects;
     std::span<const FPointLight> Lights;
+    float Time = 0; // Frozen material time. Supply the same value to shadow casters.
+};
+
+// Immutable visibility policy shared with the corresponding lighting specialization.
+// The surface table must outlive the attachment.
+struct FSurfacePolicy
+{
+    std::span<const FMaterialSurfaceProgram> Programs{};
+    bool VertexChannels{}, Masked{};
 };
 
 namespace Detail
@@ -84,7 +98,7 @@ namespace Detail
 struct FGeometry
 {
     std::uint64_t GraphId = 0;
-    FRDGBufferHandle Vertices{}, Indices{}, Objects{}, Tangents{};
+    FRDGBufferHandle Vertices{}, Indices{}, Objects{}, Tangents{}, Channels{}, Cutoffs{};
 };
 
 class FMeshBuffers
@@ -94,13 +108,18 @@ public:
     FMeshBuffers(const FMeshBuffers&) = delete;
     FMeshBuffers& operator=(const FMeshBuffers&) = delete;
 
-    bool Initialize(const FRenderContext&);
+    bool Initialize(const FRenderContext&, FSurfacePolicy);
     void Release(const FRenderContext&) noexcept;
     void Abandon() noexcept { Handles = {}; }
 
     [[nodiscard]] const FSection& GetSection(std::uint32_t Index) const { return Bank.Sections[Index]; }
     [[nodiscard]] std::size_t Count() const noexcept { return Bank.Sections.size(); }
-    [[nodiscard]] float Radius(const FObject& Object) const noexcept { return Radii[Object.Section]*Object.PositionScale[3]; }
+    [[nodiscard]] float Radius(const FObject& Object) const noexcept
+    {
+        // WPO is bounded per world axis, after the object transform.
+        const float Extra = Object.Program ? Policy.Programs[Object.Program-1].Silhouette.MaxDisplacement : 0;
+        return Radii[Object.Section]*Object.PositionScale[3] + 1.732051f*Extra;
+    }
     [[nodiscard]] bool ValidObject(const FObject& O) const;
     [[nodiscard]] double SortKey(const FObject&, const FShaderFloat3& Forward) const;
     [[nodiscard]] bool Import(const FRenderFrameContext&, const FView&, FGeometry&,
@@ -108,10 +127,11 @@ public:
                               std::span<const std::uint32_t> Visible = {}) const;
 private:
     FMeshes Bank;
+    FSurfacePolicy Policy{};
     std::vector<float> Radii;
     std::vector<FShaderFloat3> Centres;
-    std::array<FRHIBufferHandle, 3> Handles{};
-    std::array<FRHIBufferDesc, 3> Descriptors{};
+    std::array<FRHIBufferHandle, 4> Handles{};
+    std::array<FRHIBufferDesc, 4> Descriptors{};
 };
 } // namespace Detail
 
@@ -165,7 +185,7 @@ public:
     using FInput = FView;
     using FOutput = FDirectDraws;
     explicit FCPUVisibility(FMeshes Meshes) : Mesh(std::move(Meshes)) {}
-    bool Initialize(const FRenderContext& Context, std::string&) { return Mesh.Initialize(Context); }
+    bool Initialize(const FRenderContext& C, std::string&, FSurfacePolicy P) { return Mesh.Initialize(C,P); }
     void Release(const FRenderContext& Context) noexcept { Mesh.Release(Context); }
     void Abandon() noexcept { Mesh.Abandon(); }
     bool Record(const FRenderFrameContext&, const FInput&, FOutput&) const;
@@ -182,7 +202,7 @@ public:
     using FOutput = FInstancedDraws;
     explicit FGPUVisibility(FMeshes Meshes);
     ~FGPUVisibility();
-    bool Initialize(const FRenderContext&, std::string&);
+    bool Initialize(const FRenderContext&, std::string&, FSurfacePolicy);
     void Release(const FRenderContext&) noexcept;
     void Abandon() noexcept;
     bool Record(const FRenderFrameContext&, const FInput&, FOutput&) const;

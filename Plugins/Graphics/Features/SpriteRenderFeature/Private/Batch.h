@@ -97,7 +97,8 @@ layout(location=4) flat in vec4 Data1;
 #endif
 layout(location=0) out vec4 Color;
 void main() {
-    FMaterialPixelParams mp = FMaterialPixelParams(SpriteWorld(), SpriteNormal(), UV, vec4(1.0), Instance);
+    FMaterialPixelParams mp = FMaterialPixelParams(SpriteWorld(), SpriteNormal(), UV, vec4(1.0), Instance,
+        vec2(0), vec2(0), vec2(0), 0.0);
     FMaterialSurfaceOut surf = MahoDefaultSurface();
     Surface(mp, surf);
     float visibility = SpriteVisibility(mp);
@@ -235,7 +236,7 @@ struct TSpritePass final : public IMaterialPassTemplate
     FMaterialHash128 GetCodeHash() const noexcept override
     {
         FMaterialHasher H;
-        H.AppendText("Sprite.Batch.v3");
+        H.AppendText("Sprite.Batch.v4");
         H.AppendU32(Authored);
         if constexpr (Authored) H.AppendText(MaterialSurfaceABI);
         FLighting::Hash(H);

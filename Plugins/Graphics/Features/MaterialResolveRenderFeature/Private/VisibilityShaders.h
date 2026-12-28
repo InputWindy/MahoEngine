@@ -9,39 +9,25 @@
 
 namespace Maho::GPUDriven::VisibilityDetail
 {
-// Each visible row refers to a complete section. Hardware and compute use
-// the same indices, displacement, visibility key and alpha-clip predicate.
-inline constexpr auto ProgramSource = R"glsl(
-uint rasterProgram(uint row) {
-    uint i = 0u, end = RasterData[0];
-    while (i < end) {
-        uint m = (i + end) >> 1u;
-        uint j = 1u + m * 12u;
-        uint key = RasterData[j];
-        if (key == row) return j;
-        if (key < row) i = m + 1u;
-        else end = m;
-    }
-    return 0u;
-}
-vec3 displace(vec3 p, uint j) {
-    if (j == 0u) return p;
-    vec4 wind = uintBitsToFloat(uvec4(RasterData[j+4u], RasterData[j+5u],
-                                    RasterData[j+6u], RasterData[j+7u]));
-    vec3 dir = uintBitsToFloat(uvec3(RasterData[j+8u], RasterData[j+9u], RasterData[j+10u]));
-    float phase = dot(p, dir) * wind.y + wind.w;
-    return p + wind.x * (sin(phase) * dir + vec3(0.0, 0.5 * sin(phase * 2.0), 0.0));
-}
-bool passesMask(vec2 uv, uint j) {
-    if (j == 0u || RasterData[j+1u] == 0u) return true;
-    uvec2 size = uvec2(RasterData[j+1u], RasterData[j+2u]);
-    uvec2 pixel = min(uvec2(clamp(uv, vec2(0.0), vec2(1.0)) * vec2(size)), size - uvec2(1));
-    uint i = pixel.y * size.x + pixel.x;
-    uint word = RasterData[RasterData[j+3u] + (i >> 2u)];
-    float alpha = float((word >> ((i & 3u) * 8u)) & 255u) / 255.0;
-    return alpha >= uintBitsToFloat(RasterData[j+11u]);
+// Vertex positions are evaluated in the same space as direct drawing.
+// The immutable row buffer starts with selection tags and optionally ends
+// with a dense material-slot -> silhouette table. No program upload per view.
+inline std::string RasterLibrary(const FMaterialSilhouettes& Table)
+{
+    if (Table.Programs.empty()) return R"glsl(
+uint rasterProgram(uint row) { return 0u; }
+vec3 rasterWorld(uint v, mat4 model, uint program) {
+    return (model * vec4(VFQuantizedPosition(v), 1.0)).xyz;
 }
 )glsl";
+    return Table.Glsl() + R"glsl(
+uint rasterProgram(uint row) { return RasterData[Params.ProgramOffset + row]; }
+vec3 rasterWorld(uint v, mat4 model, uint program) {
+    vec3 world = (model * vec4(VFQuantizedPosition(v), 1.0)).xyz;
+    return program == 0u ? world : materialPosition(program, world, VFQuantizedUV(v), Params.MaterialTime);
+}
+)glsl";
+}
 
 inline constexpr auto GeometrySource = R"glsl(
 uvec4 drawAt(uint i) {
@@ -102,13 +88,18 @@ struct FRoute
         MAHO_SHADER_VALUE(std::uint32_t, Count)
         MAHO_SHADER_VALUE(std::uint32_t, Batch)
         MAHO_SHADER_VALUE(std::uint32_t, Capacity)
+        MAHO_SHADER_VALUE(float, MaterialTime)
+        MAHO_SHADER_VALUE(std::uint32_t, ProgramOffset)
     MAHO_END_SHADER_PARAMETERS()
 
     // Jobs too large for the fixed-point window, near/far clipping or the
     // packed ID remain on the hardware rasterizer. Never truncate a job.
-    static inline const std::string Source = std::string(R"glsl(#version 460
+    using FSourceInputs = FMaterialSilhouettes;
+    static std::string BuildSource(const FSourceInputs& Table)
+    {
+        return std::string(R"glsl(#version 460
 #include <Maho/Parameters.glsl>
-)glsl") + ProgramSource + GeometrySource + QuantizedVertex::Position + R"glsl(
+)glsl") + GeometrySource + QuantizedVertex::Position + QuantizedVertex::UV + RasterLibrary(Table) + R"glsl(
 bool software(uint i, uint corners) {
     if (Params.SoftwareExtent == 0u || i >= 0xFFFFFFu || corners > 3u * 256u) return false;
     uvec4 row = drawAt(i);
@@ -116,8 +107,8 @@ bool software(uint i, uint corners) {
     mat4 model = modelAt(row.x);
     vec2 lo = Params.Extent, hi = vec2(0);
     for (uint c = 0u; c < corners; ++c) {
-        vec3 v = displace(VFQuantizedPosition(vertexAt(row, c)), j);
-        vec4 p = Params.ViewProjection * (model * vec4(v, 1.0));
+        vec3 v = rasterWorld(vertexAt(row,c), model, j);
+        vec4 p = Params.ViewProjection * vec4(v, 1.0);
         if (!(p.w > 1.e-6 && p.z > 0.0 && p.z <= p.w && all(lessThanEqual(abs(p.xy), vec2(p.w))))) return false;
         vec2 q = (p.xy / p.w + 1.0) * 0.5 * Params.Extent;
         lo = min(lo, q);
@@ -150,6 +141,7 @@ void main() {
     RasterCommands[base+4u] = i;
 }
 )glsl";
+    }
 };
 
 struct FClusterArguments
@@ -217,35 +209,35 @@ struct FHardware
         MAHO_INDIRECT_BUFFER(Commands)
         MAHO_INDIRECT_BUFFER(Counts)
         MAHO_RENDER_TARGET_BINDING_SLOTS()
+        MAHO_SHADER_VALUE(float, MaterialTime)
+        MAHO_SHADER_VALUE(std::uint32_t, ProgramOffset)
     MAHO_END_SHADER_PARAMETERS()
-    static inline const std::string VertexSource = std::string(R"glsl(#version 460
+    using FSourceInputs = FMaterialSilhouettes;
+    static std::string BuildVertex(const FSourceInputs& Table)
+    {
+        return std::string(R"glsl(#version 460
 #include <Maho/Parameters.glsl>
-layout(location=0) flat out uvec3 Key;
-layout(location=1) out vec2 UV;
-)glsl") + ProgramSource + GeometrySource + QuantizedVertex::Position + QuantizedVertex::UV + R"glsl(
+layout(location=0) flat out uvec2 Key;
+)glsl") + GeometrySource + QuantizedVertex::Position + QuantizedVertex::UV + RasterLibrary(Table) + R"glsl(
 void main() {
     uint i = uint(gl_InstanceIndex);
     uint corner = uint(gl_VertexIndex);
     uvec4 row = drawAt(i);
-    uint j = rasterProgram(row.w);
-    uint v = vertexAt(row, corner);
-    Key = uvec3(i + 1u, corner / 3u, j);
-    UV = j != 0u && RasterData[j+1u] != 0u ? VFQuantizedUV(v) : vec2(0);
-    vec3 p = displace(VFQuantizedPosition(v), j);
-    gl_Position = Params.ViewProjection * (modelAt(row.x) * vec4(p, 1.0));
+    Key = uvec2(i + 1u, corner / 3u);
+    vec3 world = rasterWorld(vertexAt(row,corner),modelAt(row.x),rasterProgram(row.w));
+    gl_Position = Params.ViewProjection * vec4(world,1.0);
 }
 )glsl";
-    static inline const std::string FragmentSource = std::string(R"glsl(#version 460
+    }
+    static std::string_view BuildFragment(const FSourceInputs&)
+    {
+        return R"glsl(#version 460
 #include <Maho/Parameters.glsl>
-layout(location=0) flat in uvec3 Key;
-layout(location=1) in vec2 UV;
+layout(location=0) flat in uvec2 Key;
 layout(location=0) out uvec2 Id;
-)glsl") + ProgramSource + R"glsl(
-void main() {
-    if (!passesMask(UV, Key.z)) discard;
-    Id = Key.xy;
-}
+void main() { Id = Key; }
 )glsl";
+    }
 };
 
 // Maho2's fixed-point software visibility word. Reverse Z keeps the nearest
@@ -283,20 +275,25 @@ struct FSoftware
         MAHO_SHADER_VALUE(FShaderFloat2, Extent)
         MAHO_SHADER_VALUE(std::uint32_t, Capacity)
         MAHO_INDIRECT_BUFFER(Arguments)
+        MAHO_SHADER_VALUE(float, MaterialTime)
+        MAHO_SHADER_VALUE(std::uint32_t, ProgramOffset)
     MAHO_END_SHADER_PARAMETERS()
-    static inline const std::string Source = std::string(R"glsl(#version 460
+    using FSourceInputs = FMaterialSilhouettes;
+    static std::string BuildSource(const FSourceInputs& Table)
+    {
+        return std::string(R"glsl(#version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_atomic_int64 : require
 #include <Maho/Parameters.glsl>
-)glsl") + ProgramSource + GeometrySource + QuantizedVertex::Position + QuantizedVertex::UV + R"glsl(
+)glsl") + GeometrySource + QuantizedVertex::Position + QuantizedVertex::UV + RasterLibrary(Table) + R"glsl(
 // Screen coordinates are Y-down in Maho's positive-height viewport.
 // For an admitted 64x64 rectangle every local edge product fits int32.
 int orient(ivec2 a, ivec2 b) { return a.x * b.y - a.y * b.x; }
 int bias(ivec2 edge) { return edge.y < 0 || (edge.y == 0 && edge.x > 0) ? 0 : 1; }
 void raster(ivec3 v, uint key, mat4 model, uint j) {
-    vec4 c0 = Params.ViewProjection * (model * vec4(displace(VFQuantizedPosition(uint(v.x)), j), 1.0));
-    vec4 c1 = Params.ViewProjection * (model * vec4(displace(VFQuantizedPosition(uint(v.y)), j), 1.0));
-    vec4 c2 = Params.ViewProjection * (model * vec4(displace(VFQuantizedPosition(uint(v.z)), j), 1.0));
+    vec4 c0 = Params.ViewProjection * vec4(rasterWorld(uint(v.x), model, j), 1.0);
+    vec4 c1 = Params.ViewProjection * vec4(rasterWorld(uint(v.y), model, j), 1.0);
+    vec4 c2 = Params.ViewProjection * vec4(rasterWorld(uint(v.z), model, j), 1.0);
     vec3 w = 1.0 / vec3(c0.w, c1.w, c2.w);
     vec3 depth = vec3(c0.z, c1.z, c2.z) * w;
     vec2 scale = Params.Extent * 128.0;
@@ -319,11 +316,6 @@ void raster(ivec3 v, uint key, mat4 model, uint j) {
         for (int x=lo.x; x<=hi.x; ++x) {
             if (all(greaterThanEqual(e, cut))) {
                 vec3 lambda = vec3(e) / float(abs(area));
-                if (j != 0u && RasterData[j+1u] != 0u) {
-                    vec3 weights = lambda * w / dot(lambda, w);
-                    vec2 uv = VFQuantizedUV(uint(v.x))*weights.x + VFQuantizedUV(uint(v.y))*weights.y + VFQuantizedUV(uint(v.z))*weights.z;
-                    if (!passesMask(uv, j)) { e += stepX; continue; }
-                }
                 float z = clamp(dot(depth, lambda), 0.0, 1.0);
                 uint64_t record = (uint64_t(floatBitsToUint(z)) << 32) | uint64_t(key);
                 atomicMax(PackedDepth[uint(y)*uint(Params.Extent.x) + uint(x)], record);
@@ -349,6 +341,7 @@ void main() {
     }
 }
 )glsl";
+    }
 };
 
 struct FEmitDepth

@@ -20,6 +20,8 @@ class FSceneReplayTests final : public Maho::FEngineBase
         {
             const std::string_view Flag = Args[I];
             if (Flag=="--require-timings") { Options.RequireTimings = true; continue; }
+            if (Flag=="--isle-materials") { Options.IsleMaterials = true; continue; }
+            if (Flag=="--animate-materials") { Options.AnimateMaterials = true; continue; }
             if (Flag=="--isle-sky") { Options.IsleSky = true; continue; }
             if (Flag=="--linear-casters") { Options.LinearCasters = true; continue; }
             if (Flag=="--temporal") { Options.Temporal = true; continue; }

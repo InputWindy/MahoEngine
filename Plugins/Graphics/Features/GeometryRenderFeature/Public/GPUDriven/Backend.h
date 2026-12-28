@@ -16,9 +16,21 @@
 
 namespace Maho::GPUDriven
 {
+// Match the order of the source LOD's vertices, including duplicated seams.
+// Each empty channel supplies UV (0,0) or linear white respectively. UV1 is
+// stored as binary16, Color as linear UNorm8. Non-finite or out-of-range
+// values fail Build. Nonempty channels must cover every vertex in that LOD.
+struct FMeshChannels
+{
+    std::span<const FShaderFloat2> UV1{};
+    std::span<const FShaderFloat4> Color{};
+};
+
 // All views are borrowed only during Build. Supply the complete LOD payloads
 // for a mesh. Static resources have revision zero. Dynamic resources must
 // match the proxy's nonzero revision, including when an asset ID is reused.
+// All mesh UV0 coordinates must round to finite binary16. Camera and
+// shadow passes use the same rounded value, including skinned draws.
 // Proxy world bounds (mesh metadata for instances) enclose all source LODs.
 // For rigid meshes the backend adds any missing quantization margin. Deformed
 // proxies must include the full displaced envelope, including the spline's
@@ -30,6 +42,7 @@ struct FMeshSource
     const FMeshAssetMeta* Meta = nullptr;
     std::span<const FStaticMeshLodPayload> Rigid;
     std::span<const FSkinnedMeshLodPayload> Skinned;
+    std::span<const FMeshChannels> Channels{}; // empty or one entry per LOD
 };
 
 struct FPoseSource
@@ -76,6 +89,9 @@ struct FSceneInput
     std::span<const FHeightSource> Heights;
     std::span<const FAssetGuid> Materials; // Stable row order shared with the rendering host.
     std::span<const FPreviousTransform> PreviousTransforms{};
+    // Optional per-material world-space displacement bounds, one per row.
+    // Applied to every section and LOD of an object before spatial indexing.
+    std::span<const float> MaterialDisplacements{};
 };
 
 enum class EGeometry : std::uint32_t { Rigid, Skin, Spline, Landscape };
@@ -128,6 +144,11 @@ struct FScene
     // domains. Its immutable packet owns the actual geometry streams.
     std::vector<FQuantizedBounds> QuantizationBounds;
     std::vector<std::uint16_t> VertexDomains; // Exactly one per Vertices entry.
+    // Optional prefixes indexed like Vertices and SkinVertices. Entries
+    // beyond each prefix implicitly supply neutral data, including pages
+    // with no secondary attributes. Shared geometry stores these only once.
+    std::vector<FPackedVertexChannels> Channels, SkinChannels;
+    std::vector<float> MaterialDisplacements;
 };
 
 // Replace at composition time. Build is synchronous, not reentrant. No ECS,

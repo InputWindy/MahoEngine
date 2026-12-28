@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 // Production component backend, material programs, RDG culling, indirect draws
 // and device readback. Only the downstream count probe is test-specific.
+#include <MaterialResolveRenderFeature/VisibilityBuffer.h>
 #include <Core/Module/ServiceRegistry.h>
 #include <EntryPoint.h>
 #include <RHI/TextureLayout.h>
@@ -188,7 +189,7 @@ unsigned Pattern(unsigned Column, unsigned Row)
 
 enum class EScene { Fixed, All, Grid, Pair };
 
-std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false)
+std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::span<const float> Displacements = {})
 {
     FMeshAssetMeta Meta;
     Meta.BoundsMin[0] = -.36f;
@@ -205,6 +206,9 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false)
     EXPECT(Backend);
     std::string Error;
     std::array RigidData{MakeMesh<FStaticMeshLodPayload>(true), MakeMesh<FStaticMeshLodPayload>(false)};
+    if (!Displacements.empty())
+        for (auto& V : RigidData[0].Vertices)
+            V.UV0[0] = V.Position[0] == 0 ? -1.f : 1.f;
     if (Motion)
     {
         // Displace both sides of the silhouette before quantization. Direct,
@@ -347,6 +351,7 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false)
         Add(Merged, Cluster);
     }
     FSceneInput Input{Publish(Proxies), Sources, {&StreamView, 1}, {&Palette, 1}, {&Tile, 1}, Materials};
+    Input.MaterialDisplacements=Displacements;
     std::array<FPreviousTransform,2> Prior{};
     if (Motion)
     {
@@ -374,13 +379,13 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false)
 using FCounts = std::array<std::uint32_t, 4>; // Rigid, Skin, Spline, Landscape.
 class FCountProbe final : public IRenderFeature, public FSceneUploadStats
 {
-    FRHIBufferDesc Desc{2 * sizeof(FCounts) + 16, ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuToCpu, "Test.Counts"};
+    FRHIBufferDesc Desc{2 * sizeof(FCounts) + Side*Side*8, ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuToCpu, "Test.Counts"};
     FRHIBufferHandle Buffer{};
 public:
     enum class EReject { None, BeforeExecute, AfterUpload, Recording };
     EReject Reject = EReject::None;
     bool DidReject = false;
-    bool ExpectMotion = false;
+    bool ExpectMotion = false, FullMotion = false;
     bool HasLate = false;
     FCounts Late{};
     std::string_view GetName() const noexcept override { return "GPUDriven.TestCounts"; }
@@ -423,7 +428,8 @@ public:
         if (Images->Main.Velocity.Texture.IsValid() != ExpectMotion) return Ctx.RequestAbort();
         if (const auto Motion = Images->Main.Velocity.Texture; Motion.IsValid())
         {
-            if (!Images->Captures.empty()) return Ctx.RequestAbort();
+            const bool Full = FullMotion;
+            if (!std::ranges::all_of(Images->Captures, [](const auto& V){return V.bDepthOnly;})) return Ctx.RequestAbort();
             if (!Ctx.Builder.AddPass("Test.Motion", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
             {
                 if (!P.ReadTexture(Motion, ERHITextureState::TransferSrc)
@@ -431,8 +437,8 @@ public:
                 return [=](const FRDGPassContext& C)
                 {
                     FRHITextureCopyRegion Region{};
-                    Region.TextureOffset = {int(.41f * Side), Side / 2, 0};
-                    Region.Extent = {1,1,1};
+                    if (!Full) Region.TextureOffset = {int(.41f * Side), Side / 2, 0};
+                    Region.Extent = {Full ? Side : 1u,Full ? Side : 1u,1};
                     C.CommandList.CopyTextureToBuffer(C.GetRHITexture(Motion), C.GetRHIBuffer(Dst),
                         Region, 2 * sizeof(FCounts));
                 };
@@ -482,6 +488,12 @@ public:
     }
 
     using FHalfPixel = std::array<std::uint16_t,4>;
+    std::vector<FHalfPixel> ReadVelocity(IRHI& Device) const
+    {
+        std::vector<FHalfPixel> Values(Side*Side);
+        EXPECT(FullMotion && Device.ReadbackBuffer(Buffer,std::as_writable_bytes(std::span(Values)),2*sizeof(FCounts)));
+        return Values;
+    }
     std::array<FHalfPixel,2> ReadCaptures(IRHI& Device) const
     {
         std::array<FHalfPixel,2> Results{};
@@ -730,9 +742,9 @@ void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceI
     EXPECT(CheckRenderRequirements(Blend, Limit));
 
     Limit = Caps;
-    Limit.Raw.MaxPushConstantBytes = 96;
+    Limit.Raw.MaxPushConstantBytes = 104;
     EXPECT(CheckRenderRequirements(Geometry, Limit));
-    Limit.Raw.MaxPushConstantBytes = 95;
+    Limit.Raw.MaxPushConstantBytes = 103;
     EXPECT(!CheckRenderRequirements(Geometry, Limit));
     Limit.Raw.MaxPushConstantBytes = 88;
     EXPECT(CheckRenderRequirements(Blend, Limit));
@@ -1349,6 +1361,7 @@ MAHO_BEGIN_SHADER_PARAMETERS(FWrongPassParameters)
     MAHO_SHADER_VALUE(FShaderFloat4, Sun)
 MAHO_END_SHADER_PARAMETERS()
 #include "GPUDrivenMotionTests.h"
+#include "GPUDrivenChannelTests.h"
 #include "NanoMeshCutTests.h"
 #include "GPUDrivenVirtualGeometryTests.h"
 #include "GPUDrivenLightingTests.h"
@@ -1394,7 +1407,7 @@ class FGPUDrivenTests final : public FEngineBase
             Mobile.Shutdown();
             EXPECT(!Device->IsInitialized());
         }
-        FShadowPipeline::TProducer<FCSMPolicy> CSM;
+        FShadowPipeline::TProducer<FCSMPolicy> CSM{LiveShadowTest::TestSilhouettes()};
         FCascadesOnly::TProducer<Sh::FPrebuiltCSMTraits> MismatchedCSM;
         FSelectionFeature Visibility;
         FRasterFeature Raster;
@@ -1562,6 +1575,8 @@ class FGPUDrivenTests final : public FEngineBase
         TestLargeMaterial(Run);
         TestSurfaceModels(Run, Feature);
         TestMotion(Run);
+        TestAnimatedSurface(Run);
+        TestMaterialChannels(Run);
         EXPECT(Renderer.AttachExternalFeature(&UntexturedVSM));
         TestLiveShadows(Run);
         EXPECT(Renderer.DetachExternalFeature(&UntexturedVSM));

@@ -103,7 +103,7 @@ struct FVirtualGeometryOutput
 // section keeps its own material and instance transform. The same immutable
 // asset can serve many instances. Its data is borrowed only during expansion.
 // The anchor's conservative bounds must cover its replacement and all WPO.
-// The feature validates wind against resident clusters, pads their tight BVH
+// The feature validates WPO against resident clusters, pads their tight BVH
 // during culling and leaves the anchor's screen-size metric unchanged.
 struct FNanoSection
 {

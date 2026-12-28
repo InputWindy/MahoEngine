@@ -252,7 +252,69 @@ void FScene::Load(const FOptions& Options)
     const auto Backend = GPUDriven::CreateBackend();
     Require(bool(Backend),"geometry backend");
     std::string Error;
-    Geometry = Backend->Build({Snapshot,Rows.Sources,{},{},{},Rows.Materials},Error);
+    // Opt-in authored test layer. The v1 export has no wind, UV1 or vertex
+    // colour channels. Generate them explicitly, without modifying its assets.
+    std::vector<float> Displacements;
+    std::vector<GPUDriven::FMeshChannels> Channels;
+    std::vector<std::vector<FShaderFloat2>> Coordinates;
+    std::vector<std::vector<FShaderFloat4>> Colors;
+    if (Options.IsleMaterials)
+    {
+        Displacements.resize(Materials.size());
+        Channels.resize(Rows.Meshes.size());
+        Coordinates.resize(Channels.size());
+        Colors.resize(Channels.size());
+        for (std::size_t I=0; I<Materials.size(); ++I)
+        {
+            auto& S = Materials[I];
+            const bool Masked = S.Blend==ESurfaceBlend::Masked;
+            if (!Masked && I!=7) continue; // also exercise opaque visibility reconstruction
+            auto& P = S.Program;
+            P.Silhouette.MaxDisplacement = Displacements[I] = .018f;
+            P.Silhouette.WorldPositionOffset = R"glsl(
+                float weight=clamp(uv0.y,0.0,1.0);
+                float phase=world.x*1.7+world.z*0.97;
+                offset.x=weight*0.016*sin(time*2.8+phase);
+                offset.z=weight*0.008*cos(time*3.1+phase);
+            )glsl";
+            if (Masked)
+            {
+                P.Silhouette.Coverage = "alpha *= 0.9 + 0.1*cos(time*3.0 + uv0.x*6.283185);";
+                S.Model = ESurfaceModel::SubsurfaceFoliage;
+            }
+            // Both bindless references alias existing immutable images. The
+            // material texture budget must still count each payload only once.
+            P.TextureCount=2;
+            S.Samples={S.Albedo,Images.at(5)};
+            P.Body=R"glsl(
+                vec3 detail = SampleMaterial0(mp.UV1,mp.UV1Dx,mp.UV1Dy).rgb;
+                float occlusion = SampleMaterial1(uv,dx,dy).r;
+                surf.BaseColor *= mp.VertexColor.rgb * mix(vec3(1.0),detail,0.12);
+                ao *= mix(1.0,occlusion,0.15);
+            )glsl";
+        }
+        for (std::size_t I=0; I<Rows.Meshes.size(); ++I)
+        {
+            const auto& Slot=Rows.Metadata[I].MaterialSlots[0];
+            const auto Material=std::ranges::find(Rows.Materials,Slot.DefaultMaterial);
+            Require(Material!=Rows.Materials.end(),"missing authored surface row");
+            if (Displacements[Material-Rows.Materials.begin()]==0) continue;
+            const auto& Vertices=Rows.Meshes[I].Vertices;
+            auto& UV=Coordinates[I];
+            auto& Color=Colors[I];
+            UV.reserve(Vertices.size());
+            Color.reserve(Vertices.size());
+            for (const auto& V : Vertices)
+            {
+                UV.push_back({V.UV0[1],1-V.UV0[0]});
+                const float Tip=std::clamp(V.UV0[1],0.f,1.f);
+                Color.push_back({.78f+.22f*Tip,.88f+.12f*Tip,.80f+.15f*Tip,1});
+            }
+            Channels[I]={UV,Color};
+            Rows.Sources[I].Channels={&Channels[I],1};
+        }
+    }
+    Geometry = Backend->Build({Snapshot,Rows.Sources,{},{},{},Rows.Materials,{},Displacements},Error);
     if (!Geometry) throw std::runtime_error("geometry build " + Error);
     auto Spatial = GetSpatialAccelService();
     Require(bool(Spatial),"SpatialAccel unavailable");

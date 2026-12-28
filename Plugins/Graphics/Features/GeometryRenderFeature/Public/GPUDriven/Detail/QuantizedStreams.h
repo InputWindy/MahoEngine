@@ -18,6 +18,9 @@ struct FQuantizedStreams
     std::vector<FQuantizedNormal> Normals;
     std::vector<FQuantizedUV> UVs;
     std::vector<FShaderFloat4> Tangents;
+    // File-backed pages may carry vertex paint and secondary coordinates.
+    // The ordinary prefix is already packed in FScene and diffed directly.
+    std::vector<FPackedVertexChannels> Channels;
 
     [[nodiscard]] bool Encode(std::span<const FStaticMeshVertex> Vertices,
         const FQuantizedBounds& Box, std::uint16_t Domain, bool WithTangents)

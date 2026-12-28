@@ -110,8 +110,8 @@ MAHO_END_SHADER_PARAMETERS()
 
 // DrawIndexed with vertex offset zero. The pipeline owns the 32-bit grid
 // index list, including LOD and edge stitching. vertexId = y*(QuadsX+1)+x.
-// The same heightfield is used for both transforms. UV0 is tile-local and
-// UV1 addresses the centers of atlas texels.
+// The same heightfield is used for both transforms. UV0 is tile-local
+// binary16 like the CSM/VSM caster input. UV1 addresses atlas texel centers.
 struct FLandscapeVertexFactory final : TStandardVertexFactory<FLandscapeVertexFactory, FLandscapeVertexParameters>
 {
     static constexpr std::string_view Name = "Landscape";
@@ -122,6 +122,14 @@ mat4 VFTileMatrix(uint i) {
 }
 float VFHeight(ivec2 texel) {
     return texelFetch(VFHeightmap, texel, 0).r;
+}
+vec2 VFTileUV(ivec2 grid, uvec2 quads) {
+    // A pack/unpack pair can be optimized away on this arithmetic path.
+    // Round to ten fraction bits, with 2^-24 as the subnormal step.
+    vec2 uv = vec2(grid) / vec2(quads);
+    vec2 exponent = uintBitsToFloat(floatBitsToUint(uv) & 0x7f800000u);
+    vec2 quantum = max(exponent, vec2(1.0 / 16384.0)) / 1024.0;
+    return roundEven(uv / quantum) * quantum;
 }
 FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
     uvec2 quads = VFTile[9].xy;
@@ -144,7 +152,7 @@ FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
     vec3 normal = normalize(vec3(-gradient, 1.0));
     vec4 tangent = vec4(normalize(vec3(1.0, 0.0, gradient.x)), 1.0);
     FVertexFactoryOutput result = VFTransformVertex(position, position, normal, tangent,
-        vec2(grid) / vec2(quads), VFTileMatrix(0u), VFTileMatrix(4u), VFTile[8].x);
+        VFTileUV(grid, quads), VFTileMatrix(0u), VFTileMatrix(4u), VFTile[8].x);
     result.UV1 = (vec2(texel) + 0.5) / vec2(textureSize(VFHeightmap, 0));
     return result;
 }
@@ -159,6 +167,6 @@ struct TLandscapeDepthFactory final : TStandardVertexFactory<TLandscapeDepthFact
     static constexpr std::array<std::string_view, 4> Source{
         VertexFactoryDetail::Depth, FLandscapeVertexFactory::HeightSource,
         "vec3 p = (VFTileMatrix(0u) * vec4(position,1)).xyz;\n",
-        Clip ? "return VFDepthOutput(p, vec2(grid)/vec2(quads)); }\n" : "return VFDepthOutput(p, vec2(0)); }\n"};
+        Clip ? "return VFDepthOutput(p, VFTileUV(grid, quads)); }\n" : "return VFDepthOutput(p, vec2(0)); }\n"};
 };
 } // namespace Maho

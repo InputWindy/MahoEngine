@@ -35,6 +35,10 @@ vec4 SurfaceBase(uint row, vec2 uv, vec2 dx, vec2 dy) {
     return vec4(1.0);
 }
 )glsl";
+inline constexpr std::string_view CustomSamplers = R"glsl(
+#define SampleMaterial0(coord,gx,gy) SurfaceTexture(PARAM_FOR_Sample0(mp.InstanceId),(coord),(gx),(gy))
+#define SampleMaterial1(coord,gx,gy) SurfaceTexture(PARAM_FOR_Sample1(mp.InstanceId),(coord),(gx),(gy))
+)glsl";
 inline constexpr std::string_view SurfaceSignature = R"glsl(
 void Surface(in FMaterialPixelParams mp, vec4 WorldTangent, vec2 dx, vec2 dy,
              inout FMaterialSurfaceOut surf, out float ao) {
@@ -47,10 +51,19 @@ inline void AppendSurfaceBase(std::string& Out)
     Out += SurfaceSampler;
 }
 
+inline void AppendSilhouette(const FMaterialEmitContext& Ctx, std::string& Out)
+{
+    const auto Snippet = Ctx.FindWrappedCodeBlock("Silhouette");
+    if (Snippet.empty())
+        Out += "\n#define surfacePosition(r,p,uv,t) (p)\n#define surfaceOpacity(r,a,uv,t) (a)\n";
+    else Out += Snippet;
+}
+
 inline void AppendSurfaceProgram(const FMaterialEmitContext& Ctx, std::string& Out)
 {
     AppendSurfaceBase(Out);
     Out += MaterialSurfaceMaps;
+    Out += CustomSamplers;
     for (const auto& [Name, Code] : Ctx.WrappedCodeBlocks)
         if (Name.starts_with("Variant"))
             AppendMaterialVariant(Out, Name, Code);
@@ -69,6 +82,7 @@ inline void HashSurfaceProgram(FMaterialHasher& H) noexcept
     H.AppendText(MaterialFinishSurface);
     H.AppendText(MaterialCoverage);
     H.AppendText(SurfaceSampler);
+    H.AppendText(CustomSamplers);
     H.AppendText(SurfaceSignature);
     H.AppendU32(FMaterialTextureRef::KSlotMask);
 }

@@ -128,7 +128,7 @@ FVertexFactoryOutput GetVertexFactoryOutput(uint vertexId, uint instanceId) {
         skin += weights[k] * mat4(VFBoneColumn(i), VFBoneColumn(i + 4u),
                                   VFBoneColumn(i + 8u), VFBoneColumn(i + 12u));
 )glsl";
-    static constexpr std::array<std::string_view, 6> Source{MeshVertexDetail::ObjectSource, R"glsl(
+    static constexpr std::array<std::string_view, 8> Source{MeshVertexDetail::ObjectSource, R"glsl(
 vec4 VFPreviousBoneColumn(uint i) {
     return uintBitsToFloat(uvec4(VFPreviousBones[i], VFPreviousBones[i + 1u],
                                  VFPreviousBones[i + 2u], VFPreviousBones[i + 3u]));
@@ -137,10 +137,39 @@ vec4 VFPreviousBoneColumn(uint i) {
         previousSkin += weights[k] * mat4(VFPreviousBoneColumn(i), VFPreviousBoneColumn(i + 4u),
                                           VFPreviousBoneColumn(i + 8u), VFPreviousBoneColumn(i + 12u));
     }
-    return VFTransformVertex(VFPosition, VFPosition, VFNormal, VFTangent, VFUV0,
-                             VFObjectMatrix(0u) * skin, VFObjectMatrix(4u) * previousSkin, VFObject[8].x);
+    FVertexFactoryOutput result = VFTransformVertex(VFPosition, VFPosition, VFNormal, VFTangent,
+        VFUV0, VFObjectMatrix(0u) * skin, VFObjectMatrix(4u) * previousSkin, VFObject[8].x);
+)glsl", "", R"glsl(
+    return result;
 }
 )glsl"};
+};
+
+// Keep the 64-byte base stream and palettes independent of optional UV1 /
+// colour data. Padding[0] of this draw's FVertexObjectData is the length of
+// the FPackedVertexChannels prefix, addressed by absolute vertex index.
+MAHO_BEGIN_SHADER_PARAMETERS(FSkinSurfaceVertexParameters)
+    MAHO_INCLUDE_SHADER_PARAMETERS(FSkinVertexParameters, Base)
+    MAHO_READ_BUFFER(VFChannels)
+MAHO_END_SHADER_PARAMETERS()
+
+struct FSkinSurfaceVertexFactory final
+    : TStandardVertexFactory<FSkinSurfaceVertexFactory, FSkinSurfaceVertexParameters>
+{
+    static constexpr std::string_view Name = "Skin.Surface";
+    static constexpr auto Streams = FSkinVertexFactory::Streams;
+    static constexpr auto Inputs = FSkinVertexFactory::Inputs;
+    static constexpr auto Source = []
+    {
+        auto Parts = FSkinVertexFactory::Source;
+        Parts[Parts.size()-2] = R"glsl(
+    if (vertexId < VFObject[8].y) {
+        result.UV1 = unpackHalf2x16(VFChannels[vertexId*2u]);
+        result.Color = unpackUnorm4x8(VFChannels[vertexId*2u+1u]);
+    }
+)glsl";
+        return Parts;
+    }();
 };
 
 // Depth needs only the current bone palette. The source stride and bone

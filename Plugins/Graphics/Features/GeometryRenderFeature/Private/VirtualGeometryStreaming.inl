@@ -81,6 +81,13 @@ struct FStreamLayout
     std::vector<FPageKey> Optional;
     std::vector<std::uint64_t> Costs;
     std::uint64_t PinnedBytes = 0, TotalVertices = 0, TotalIndices = 0;
+    std::uint64_t VertexBytes = KCoreVertexBytes;
+
+    std::uint64_t PageCost(const FNanoMeshPageDesc& D) const noexcept
+    {
+        return std::uint64_t{D.VertexCount} * VertexBytes
+            + std::uint64_t{D.IndexCount} * sizeof(std::uint32_t);
+    }
 
     const FNanoMeshPageDesc& Desc(FPageKey Key) const
     {
@@ -99,9 +106,9 @@ struct FStreamResidency
     FMegaPoolAllocator Vertices, Indices;
     std::map<FPageKey, FInstalledPage> Blocks;
 
-    std::uint64_t Bytes() const noexcept
+    std::uint64_t Bytes(std::uint64_t VertexBytes) const noexcept
     {
-        return std::uint64_t{Vertices.Capacity} * KCoreVertexBytes
+        return std::uint64_t{Vertices.Capacity} * VertexBytes
             + std::uint64_t{Indices.Capacity} * sizeof(std::uint32_t);
     }
 };
@@ -139,12 +146,6 @@ struct FStreamBatch
         return Bytes.size() == Size && !Cancelled.load(std::memory_order_relaxed);
     }
 
-    static std::uint64_t PageCost(const FNanoMeshPageDesc& D) noexcept
-    {
-        return std::uint64_t{D.VertexCount} * KCoreVertexBytes
-            + std::uint64_t{D.IndexCount} * sizeof(std::uint32_t);
-    }
-
     bool Install(IVirtualFileSystem& VFS, FPageKey Key, FStreamResidency& Active)
     {
         const auto& File = Next.Layout->Files[Key.first];
@@ -178,8 +179,12 @@ struct FStreamBatch
         const auto& Bounds = Next.Layout->Expanded.QuantizationBounds.at(Domain);
         Geometry->Domain = static_cast<std::uint16_t>(Domain);
         std::vector<FStaticMeshVertex> Vertices;
-        if (!AppendVertices(Page, Vertices) || !Geometry->Packed.Encode(Vertices, Bounds, Geometry->Domain, true))
-            return false;
+        auto& Packed = Geometry->Packed;
+        if (!AppendVertices(Page, Vertices, Packed.Channels)
+            || !Packed.Encode(Vertices, Bounds, Geometry->Domain, true)) return false;
+        // All pages in a pool have the same stride. A file without these
+        // channels must overwrite stale attributes in a reused window.
+        if (Next.Layout->VertexBytes > KCoreVertexBytes) Packed.Channels.resize(Vertices.size());
         Geometry->Indices = std::move(Page.Indices);
         auto Shapes = std::make_shared<std::vector<FVirtualCluster>>();
         Shapes->reserve(File.Instances.size() * D.ClusterCount);
@@ -204,7 +209,7 @@ struct FStreamBatch
         Entry.Shapes = std::move(Shapes);
         if (!Active.Vertices.Allocate(D.VertexCount, Entry.Window.VertexBase)
             || !Active.Indices.Allocate(D.IndexCount, Entry.Window.IndexBase)) return false;
-        Stats.ConvertedBytes += PageCost(D);
+        Stats.ConvertedBytes += Next.Layout->PageCost(D);
         ++Stats.Installs;
         return true;
     }
@@ -240,16 +245,9 @@ struct FStreamBatch
                     || !Read(VFS, File, Header.size(), Bytes - Header.size(), Tables)) return false;
                 Header.insert(Header.end(), Tables.begin(), Tables.end());
                 if (!FNanoMeshCodec::DecodeMetadata(Header, S.Bytes, File.Metadata)) return false;
-                for (const auto& D : File.Metadata.Pages)
-                {
-                    if (D.PageIndex < File.Metadata.RootPageCount)
-                    {
-                        if (PageCost(D) > UINT64_MAX - Layout->PinnedBytes) return false;
-                        Layout->PinnedBytes += PageCost(D);
-                    }
-                    Layout->TotalVertices += D.VertexCount;
-                    Layout->TotalIndices += D.IndexCount;
-                }
+                for (const auto& Field : File.Metadata.Attributes)
+                    if (Field.AttributeType == ENanoAttributeType::UV1 || Field.AttributeType == ENanoAttributeType::Color)
+                        Layout->VertexBytes = KCoreVertexBytes + sizeof(FPackedVertexChannels);
             }
             auto& File = Layout->Files[It->second];
             if (File.Metadata.Clusters.size() > UINT32_MAX - ClusterBase) return false;
@@ -260,10 +258,21 @@ struct FStreamBatch
         if (!ExpandNanoMesh(*Next.Source, Bindings, true, Layout->Expanded, Layout->Tree, Error)
             || Layout->Tree.Clusters.size() != ClusterBase) return false;
 
+        for (const auto& File : Layout->Files)
+            for (const auto& D : File.Metadata.Pages)
+            {
+                if (D.PageIndex < File.Metadata.RootPageCount)
+                {
+                    if (Layout->PageCost(D) > UINT64_MAX - Layout->PinnedBytes) return false;
+                    Layout->PinnedBytes += Layout->PageCost(D);
+                }
+                Layout->TotalVertices += D.VertexCount;
+                Layout->TotalIndices += D.IndexCount;
+            }
         for (const auto& P : Layout->Tree.SourcePages)
         {
             const auto& Key = Layout->Optional.emplace_back(ByCandidate.at(P.Candidate), P.AssetPage);
-            Layout->Costs.push_back(PageCost(Layout->Desc(Key)));
+            Layout->Costs.push_back(Layout->PageCost(Layout->Desc(Key)));
         }
         Next.Layout = std::move(Layout);
         Stats.GeometryBytes = Stats.PinnedBytes = Next.Layout->PinnedBytes;
@@ -285,10 +294,10 @@ struct FStreamBatch
         for (const auto Id : Pages) Stats.GeometryBytes += Layout.Costs[Id];
         const auto& Old = Next.Published.Packet->Records->Pages;
         const auto Limit = std::max(Budget.GeometryBytes, Stats.PinnedBytes);
-        if (Old.size() == Pages.size() && Next.Residency->Bytes() <= Limit
+        if (Old.size() == Pages.size() && Next.Residency->Bytes(Layout.VertexBytes) <= Limit
             && std::ranges::all_of(Pages, [&](auto P) { return Next.Residency->Blocks.contains(Layout.Optional[P]); }))
         {
-            Stats.PoolBytes = Next.Residency->Bytes();
+            Stats.PoolBytes = Next.Residency->Bytes(Layout.VertexBytes);
             Next.Published.Packet = std::make_shared<FVirtualPacket>(
                 FVirtualPacket{Previous->Published.Packet->Records, Revision});
             return true;
@@ -322,10 +331,11 @@ struct FStreamBatch
 
     bool FinalizeWindows(FStreamResidency& Active)
     {
+        const auto Stride = Next.Layout->VertexBytes;
         const auto Limit = std::max(Budget.GeometryBytes, Stats.PinnedBytes);
         const auto MaxVertices = static_cast<std::uint32_t>(INT32_MAX - Next.Source->Vertices.size());
         const auto MaxIndices = static_cast<std::uint32_t>(UINT32_MAX - Next.Source->Indices.size());
-        if (Active.Bytes() > Limit || Active.Vertices.Capacity > MaxVertices || Active.Indices.Capacity > MaxIndices)
+        if (Active.Bytes(Stride) > Limit || Active.Vertices.Capacity > MaxVertices || Active.Indices.Capacity > MaxIndices)
         {
             // Budget contraction or fragmentation. Rebase without decoding
             // or moving a single payload. Preserve address order where possible.
@@ -344,7 +354,7 @@ struct FStreamBatch
             if (!Compact(&FVirtualWindow::VertexBase, &FNanoMeshPageDesc::VertexCount, Active.Vertices)
                 || !Compact(&FVirtualWindow::IndexBase, &FNanoMeshPageDesc::IndexCount, Active.Indices)
                 || Active.Vertices.Capacity > MaxVertices || Active.Indices.Capacity > MaxIndices
-                || Active.Bytes() > Limit) return false;
+                || Active.Bytes(Stride) > Limit) return false;
             if (Previous)
                 for (const auto& [Key, Entry] : Active.Blocks)
                 {
@@ -367,13 +377,13 @@ struct FStreamBatch
                                 Next.Layout->TotalVertices, MaxVertices);
             const auto I = Grow(Active.Indices.Capacity, Previous ? Previous->Residency->Indices.Capacity : 0,
                                 Next.Layout->TotalIndices, MaxIndices);
-            if (std::uint64_t{V} * KCoreVertexBytes + std::uint64_t{I} * sizeof(std::uint32_t) <= Limit)
+            if (std::uint64_t{V} * Stride + std::uint64_t{I} * sizeof(std::uint32_t) <= Limit)
             {
                 Active.Vertices.Reserve(V);
                 Active.Indices.Reserve(I);
             }
         }
-        Stats.PoolBytes = Active.Bytes();
+        Stats.PoolBytes = Active.Bytes(Stride);
         return true;
     }
 

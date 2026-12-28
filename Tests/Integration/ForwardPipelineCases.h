@@ -29,11 +29,11 @@ using FClock = std::chrono::steady_clock;
 constexpr FRHIExtent2D Size{320,180};
 using FCascades = Shadow::TCSMTraits<2,128>;
 using FShadows = Shadow::TShadowPipeline<FCascades::FSamplingPolicy>;
-struct FSurfaces
+struct FSurfaces : Forward::FDefaultSurfaces
 {
-    static constexpr std::array<std::string_view,2> Programs{
-        "surf.BaseColor = custom0.rgb * step(-0.9, mp.WorldPos.x); surf.Emissive = custom1.rgb;",
-        "surf.BaseColor = vec3(0,1,0) * step(-0.1, uv.x);"};
+    static inline const std::array<FMaterialSurfaceProgram,2> Programs{{
+        {"surf.BaseColor = custom0.rgb * step(-0.9, mp.WorldPos.x); surf.Emissive = custom1.rgb;"},
+        {"surf.BaseColor = vec3(0,1,0) * step(-0.1, uv.x);"}}};
 };
 using FMobile = Forward::TForwardPipeline<Forward::TMobileTraits<
     Forward::FCPUVisibility, Forward::FSimpleLights, Forward::FBakedGI, FSurfaces>, FShadows>;
@@ -53,6 +53,8 @@ struct FInput
     float Strength = 1;
     FUIDrawSnapshot UI;
     bool MissingShadow = false;
+    float Time = 0;
+    const FMaterialSilhouettes* AnimatedCaster = nullptr;
 };
 
 Forward::FMeshes Quad()
@@ -107,13 +109,19 @@ struct FHostInputs
         View.SunRadiance = In.Sun;
         View.Objects = In.Objects;
         View.Lights = In.Lights;
+        View.Time = In.Time;
         Ctx.Blackboard->Emplace<FUIDrawSnapshot>(In.UI);
         if (In.MissingShadow) return;
         // World-space caster covers the left half, in front of the receiver.
         static constexpr std::array<Shadow::FCascadeVertex,4> V{{
             {{-1,-1,.9f}}, {{0,-1,.9f}}, {{0,1,.9f}}, {{-1,1,.9f}}}};
+        // Authored mask and WPO case. A full-screen caster has the same
+        // position and UV0 as the visible quad in the first half of the test.
+        static constexpr std::array<Shadow::FCascadeVertex,4> Full{{
+            {{-1,-1,.9f},{0,0}}, {{1,-1,.9f},{1,0}}, {{1,1,.9f},{1,1}}, {{-1,1,.9f},{0,1}}}};
         static constexpr std::array<std::uint32_t,6> Indices{0,1,2,0,2,3};
         static constexpr std::array Draws{Shadow::FCascadeDraw{0,6}};
+        static constexpr std::array Animated{Shadow::FCascadeDraw{.FirstIndex=0,.IndexCount=6,.Program=1}};
         static constexpr std::array<FShaderMatrix4,2> Matrices{{
             {2,0,0,0, 0,2,0,0, 0,0,-1,0, 0,0,1,1},
             {1,0,0,0, 0,1,0,0, 0,0,-1,0, 0,0,1,1}}};
@@ -123,10 +131,12 @@ struct FHostInputs
             return Ctx.Builder.CreateTransientBuffer({Bytes.size(), Use, ERHIMemoryUsage::CpuToGpu, Name}, Bytes);
         };
         Shadow::FCascadeGeometry Geometry{};
-        Geometry.Vertices = Upload(V, ERHIBufferUsage::Vertex, "ForwardTest.Casters");
+        Geometry.Vertices = Upload(In.AnimatedCaster ? Full : V, ERHIBufferUsage::Vertex, "ForwardTest.Casters");
         Geometry.Indices = Upload(Indices, ERHIBufferUsage::Index, "ForwardTest.Elements");
-        Geometry.Draws = Draws;
+        Geometry.Draws = In.AnimatedCaster ? Animated : Draws;
+        Geometry.Silhouettes = In.AnimatedCaster;
         Shadow::FCSMRequest Request{};
+        Request.MaterialTime = In.Time;
         Request.Cascades.WorldToClip = Matrices;
         Request.Cascades.NormalOffset = Request.Cascades.OffsetPerLevel = 0;
         Request.Cascades.Strength = In.Strength;

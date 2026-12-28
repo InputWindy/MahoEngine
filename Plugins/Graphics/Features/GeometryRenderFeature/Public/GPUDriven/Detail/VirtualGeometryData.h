@@ -16,7 +16,7 @@ struct FVirtualNodeData
     std::uint32_t Page;
     std::uint32_t FirstChild, ChildCount, FirstCluster, ClusterCount;
     std::uint32_t ChildrenResident;
-    float WorldScale = 0;
+    float Displacement = 0;
     // The instance writes its LOD metric once, after the queue storage.
     // Non-cooked replacement trees keep using their per-node metric.
     std::uint32_t ProjectionWord = 0;
@@ -33,7 +33,7 @@ struct FVirtualClusterData
     float MinSize = -1;
     float MaxSize = std::numeric_limits<float>::max();
     std::uint32_t Page = KVirtualRoot;
-    float WorldScale = 0;
+    float Displacement = 0;
     float SphereRadius = 0;
     std::uint32_t SphereSlot = 0;
     std::uint32_t Reserved = 0;
@@ -79,8 +79,8 @@ struct FVirtualRecords
     std::vector<std::uint32_t> Parents;
     std::vector<std::uint32_t> Pages;
     std::vector<std::vector<std::uint32_t>> PageGroups;
-    // Local-space displacement covered by every resident proxy of a material.
-    std::unordered_map<FAssetGuid, float, FAssetGuidHasher> WindLimit;
+    // A tight static occlusion sphere cannot represent an animated cluster.
+    bool HasDisplacement = false;
     std::uint32_t Levels = 0;
     std::uint32_t SphereCount = 0;
 

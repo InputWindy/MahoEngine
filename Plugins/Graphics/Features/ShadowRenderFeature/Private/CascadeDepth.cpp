@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <string_view>
 #include <type_traits>
@@ -40,10 +41,69 @@ MAHO_BEGIN_SHADER_PARAMETERS(FMaskedDraw)
     FRange Range{};
 MAHO_END_SHADER_PARAMETERS()
 
-MAHO_BEGIN_PASS_PARAMETERS(FMaskedInputs)
+MAHO_BEGIN_SHADER_PARAMETERS(FAnimatedValues)
+    MAHO_SHADER_VALUE(std::uint32_t, Program)
+    MAHO_SHADER_VALUE(float, MaterialTime)
+    MAHO_SHADER_VALUE(FShaderFloat2, MaskParams)
+MAHO_END_SHADER_PARAMETERS()
+
+MAHO_BEGIN_SHADER_PARAMETERS(FAnimatedSolid)
+    MAHO_INCLUDE_SHADER_PARAMETERS(FAnimatedValues, Values)
+    FRange Range{};
+MAHO_END_SHADER_PARAMETERS()
+
+MAHO_BEGIN_SHADER_PARAMETERS(FAnimatedMask)
+    MAHO_INCLUDE_SHADER_PARAMETERS(FAnimatedValues, Values)
+    MAHO_SHADER_VALUE(FShaderFloat4, UVScaleOffset)
+    MAHO_SAMPLED_TEXTURE_2D(DepthMask, LinearClamp)
+    FRange Range{};
+MAHO_END_SHADER_PARAMETERS()
+
+template<class TDraw>
+MAHO_BEGIN_PASS_PARAMETERS(TBatchedInputs)
     MAHO_INCLUDE_SHADER_PARAMETERS(FDepthInputs, Common)
-    MAHO_DRAW_LIST(FMaskedDraw, Batches)
+    MAHO_DRAW_LIST(TDraw, Batches)
 MAHO_END_PASS_PARAMETERS()
+
+template<class TDraw>
+struct TAnimatedShader
+{
+    using FParameters = TBatchedInputs<TDraw>;
+    using FSourceInputs = std::string;
+    static std::string BuildVertex(const std::string& Library)
+    {
+        return "#version 450\n#include <Maho/Parameters.glsl>\n" + Library + R"glsl(
+layout(location = 0) in vec3 Position;
+layout(location = 1) in vec2 InUV;
+layout(location = 0) out vec2 UV;
+void main() {
+    int i = gl_InstanceIndex * 4;
+    mat4 m = mat4(uintBitsToFloat(ShadowMatrices[i]), uintBitsToFloat(ShadowMatrices[i+1]),
+                  uintBitsToFloat(ShadowMatrices[i+2]), uintBitsToFloat(ShadowMatrices[i+3]));
+    vec3 world = materialPosition(Params.Program, Position, InUV, Params.MaterialTime);
+    gl_Position = m * vec4(world, 1.0);
+    UV = InUV;
+}
+)glsl";
+    }
+    static std::string BuildFragment(const std::string& Library)
+    {
+        std::string Header = "#version 450\n#include <Maho/Parameters.glsl>\n";
+        if constexpr (std::same_as<TDraw, FAnimatedMask>) Header += "#define ANIMATED_MASK\n";
+        Header += MaterialCoverage;
+        return Header + Library + R"glsl(
+layout(location = 0) in vec2 UV;
+void main() {
+    float alpha = Params.MaskParams.y;
+#ifdef ANIMATED_MASK
+    alpha *= texture(DepthMask, materialUV(UV, Params.UVScaleOffset)).a;
+#endif
+    alpha = materialOpacity(Params.Program, alpha, UV, Params.MaterialTime);
+    if (!materialCovered(alpha, Params.MaskParams.x)) discard;
+}
+)glsl";
+    }
+};
 
 // FirstInstance selects a matrix for a direct draw. Each tile gets its own
 // viewport and scissor so ordinary frustum clipping handles tile boundaries.
@@ -69,7 +129,7 @@ void main() {}
 
 struct FMaskedShader
 {
-    using FParameters = FMaskedInputs;
+    using FParameters = TBatchedInputs<FMaskedDraw>;
     static constexpr std::string_view VertexSource = R"(#version 450
 #include <Maho/Parameters.glsl>
 layout(location = 0) in vec3 Position;
@@ -106,18 +166,18 @@ template<class S>
 bool Prepare(IRDGPipelineCache& Cache, TCompiledShader<S>& Shader, TGraphicsPipeline<S>& Pipeline)
 {
     if (Pipeline.IsValid()) return true;
-    constexpr bool Masked = std::is_same_v<S, FMaskedShader>;
+    constexpr bool Opaque = std::is_same_v<S, FOpaqueShader>;
     constexpr std::array Bindings{FRHIVertexBinding{0, sizeof(FCascadeVertex), false}};
     constexpr std::array Attributes{
         FRHIVertexAttribute{0, 0, ERHIVertexFormat::Float3, offsetof(FCascadeVertex, Position)},
         FRHIVertexAttribute{1, 0, ERHIVertexFormat::Float2, offsetof(FCascadeVertex, UV)}};
     FRHIGraphicsPipelineState Raster{};
     Raster.VertexBindings = Bindings;
-    Raster.VertexAttributes = std::span(Attributes).first(Masked ? 2u : 1u);
+    Raster.VertexAttributes = std::span(Attributes).first(Opaque ? 1u : 2u);
     Raster.CullMode = ERHICullMode::None;
     Raster.bDepthTest = Raster.bDepthWrite = true;
     Raster.DepthCompareOp = ERHICompareOp::Less;
-    Raster.DebugName = Masked ? "CSM.Masked" : "CSM.Opaque";
+    Raster.DebugName = Opaque ? "CSM.Opaque" : std::is_same_v<S, FMaskedShader> ? "CSM.Masked" : "CSM.Silhouette";
     Pipeline = Cache.PrepareGraphicsPipeline(Shader, Raster);
     if (!Pipeline.IsValid()) return false;
     Shader = {};
@@ -130,9 +190,17 @@ bool IsMask(const FRDGGraphView& Graph, FRDGTextureHandle Texture)
     return Desc && Detail::IsCascadeMask(*Desc);
 }
 
-bool SameBinding(const FMaskedDraw& A, const FMaskedDraw& B)
+template<class TDraw>
+bool SameBinding(const TDraw& A, const TDraw& B)
 {
-    return A.DepthMask == B.DepthMask && A.MaskParams == B.MaskParams;
+    if constexpr (std::same_as<TDraw, FMaskedDraw>)
+        return A.DepthMask == B.DepthMask && A.MaskParams == B.MaskParams;
+    else
+    {
+        if constexpr (std::same_as<TDraw, FAnimatedMask>)
+            if (A.DepthMask != B.DepthMask || A.UVScaleOffset != B.UVScaleOffset) return false;
+        return A.Values.Program == B.Values.Program && A.Values.MaskParams == B.Values.MaskParams;
+    }
 }
 
 // Only depth is written, with a strict less test. Restoring index order is
@@ -161,17 +229,25 @@ void MergeRanges(std::vector<T>& Draws, TRange RangeOf, TMatches Matches)
 }
 
 bool Collect(const FRDGGraphView& Graph, const FCascadeGeometry& Geometry,
-    std::size_t Count, std::vector<FRange>& Opaque, std::vector<FMaskedDraw>& Masked)
+    std::size_t Count, std::vector<FRange>& Opaque, std::vector<FMaskedDraw>& Masked,
+    std::vector<FAnimatedSolid>& Animated, std::vector<FAnimatedMask>& Textured, float Time)
 {
     if (Geometry.Draws.empty())
         return Geometry.Vertices == FRDGBufferHandle{} && Geometry.Indices == FRDGBufferHandle{};
     if (Geometry.Vertices == Geometry.Indices || Graph.GetBufferSize(Geometry.Vertices) < sizeof(FCascadeVertex))
         return false;
     const auto Capacity = Graph.GetBufferSize(Geometry.Indices) / sizeof(std::uint32_t);
-    const auto MaskCount = static_cast<std::size_t>(std::ranges::count_if(Geometry.Draws,
-        [](const FCascadeDraw& Draw) { return Draw.Alpha != FRDGTextureHandle{}; }));
-    Opaque.reserve(Geometry.Draws.size() - MaskCount);
+    std::size_t SolidCount = 0, MaskCount = 0, AnimatedCount = 0, TexturedCount = 0;
+    for (const auto& Draw : Geometry.Draws)
+    {
+        const bool Texture = Draw.Alpha != FRDGTextureHandle{};
+        if (Draw.Program) ++(Texture ? TexturedCount : AnimatedCount);
+        else ++(Texture ? MaskCount : SolidCount);
+    }
+    Opaque.reserve(SolidCount);
     Masked.reserve(MaskCount);
+    Animated.reserve(AnimatedCount);
+    Textured.reserve(TexturedCount);
     for (const auto& Draw : Geometry.Draws)
     {
         const auto End = std::uint64_t(Draw.FirstIndex) + Draw.IndexCount;
@@ -180,6 +256,19 @@ bool Collect(const FRDGGraphView& Graph, const FCascadeGeometry& Geometry,
             return false;
         if (!(Draw.Levels & ((1u << Count) - 1)) || Draw.Levels > 0xf) return false;
         const FRange Range{Draw.FirstIndex, Draw.IndexCount, Draw.Levels};
+        if (Draw.Program)
+        {
+            if (!Geometry.Silhouettes || Draw.Program > Geometry.Silhouettes->Programs.size()) return false;
+            const FAnimatedValues Values{Draw.Program, Time, {Draw.Cutoff,Draw.Opacity}};
+            if (Draw.Alpha == FRDGTextureHandle{}) Animated.push_back({Values,Range});
+            else
+            {
+                if (((Textured.empty() || Textured.back().DepthMask != Draw.Alpha) && !IsMask(Graph, Draw.Alpha))
+                    || !std::ranges::all_of(Draw.UVScaleOffset, [](float F){ return std::isfinite(F); })) return false;
+                Textured.push_back({Values,Draw.UVScaleOffset,Draw.Alpha,Range});
+            }
+            continue;
+        }
         if (Draw.Alpha == FRDGTextureHandle{})
         {
             Opaque.push_back(Range);
@@ -190,7 +279,10 @@ bool Collect(const FRDGGraphView& Graph, const FCascadeGeometry& Geometry,
         Masked.push_back({Draw.Alpha, {Draw.Cutoff, Draw.Opacity}, Range});
     }
     MergeRanges(Opaque, [](auto& D) -> auto& { return D; }, [](const auto&, const auto&) { return true; });
-    MergeRanges(Masked, [](auto& D) -> auto& { return D.Range; }, SameBinding);
+    const auto RangeOf = [](auto& D) -> auto& { return D.Range; };
+    MergeRanges(Masked, RangeOf, SameBinding<FMaskedDraw>);
+    MergeRanges(Animated, RangeOf, SameBinding<FAnimatedSolid>);
+    MergeRanges(Textured, RangeOf, SameBinding<FAnimatedMask>);
     return true;
 }
 
@@ -205,6 +297,36 @@ struct FTiles
         Cmd.SetScissor(static_cast<std::int32_t>(X), static_cast<std::int32_t>(Y), Size, Size);
     }
 };
+
+template<class S, class D>
+bool RecordBatches(const FRenderFrameContext& Ctx, FTiles Tiles, FDepthInputs& Inputs,
+                   TCompiledShader<S>& Shader, TGraphicsPipeline<S>& Pipeline, std::vector<D>& Draws)
+{
+    if (Draws.empty()) return true;
+    constexpr auto Name = std::same_as<D, FMaskedDraw> ? "CSM.Masked" : "CSM.Silhouette";
+    if (!Prepare(Ctx.Pipelines, Shader, Pipeline)
+        || !Ctx.Builder.AddPass(Name, Pipeline, TBatchedInputs<D>{Inputs, std::move(Draws)},
+            [Tiles](FGraphicsPassContext& Cmd, const TBatchedInputs<D>& Pass)
+            {
+                const D* Bound = nullptr;
+                for (std::uint32_t Level = 0; Level < Tiles.Count; ++Level)
+                {
+                    Tiles.Select(Cmd, Level);
+                    for (const auto& Draw : Pass.Batches)
+                    {
+                        if (!(Draw.Range.Levels & (1u << Level))) continue;
+                        if (!Bound || !SameBinding(*Bound, Draw))
+                        {
+                            Cmd.BindDrawParameters(Draw);
+                            Bound = &Draw;
+                        }
+                        Cmd.DrawIndexed(Draw.Range.Count, 1, Draw.Range.First, 0, Level);
+                    }
+                }
+            })) return false;
+    Inputs.RenderTargets.DepthStencil.Load = ERHILoadOp::Load;
+    return true;
+}
 } // namespace
 
 const FCSMRequest* Detail::PrepareCascades(FRDGGraphView& Graph, const FShadowView& View,
@@ -217,21 +339,21 @@ const FCSMRequest* Detail::PrepareCascades(FRDGGraphView& Graph, const FShadowVi
         FCSMRequest Request;
 
         FPacket(const FProjections& M, const FCascadeGeometry& G, const FCascadeSettings& S,
-                std::uint64_t Id, std::uint32_t Resolution)
+                std::uint64_t Id, std::uint32_t Resolution, float Time)
             : Matrices(M), Geometry(G),
               Request{{{}, std::span(Matrices).first(S.Distances.size()), S.Strength, S.DepthBias,
-                       S.NormalOffset, S.OffsetPerLevel, S.MinimumVisibility}, &Geometry, Id, Resolution} {}
+                       S.NormalOffset, S.OffsetPerLevel, S.MinimumVisibility}, &Geometry, Id, Resolution, Time} {}
         FPacket(const FPacket&) = delete;
     };
     FProjections Matrices{};
-    if (!Graph.IsValid() || Graph.HasBuildError() || Settings.Distances.empty()
+    if (!Graph.IsValid() || Graph.HasBuildError() || !std::isfinite(View.MaterialTime) || Settings.Distances.empty()
         || Settings.Distances.size() > Matrices.size()) return nullptr;
     const auto Active = std::span(Matrices).first(Settings.Distances.size());
     FCascadeGeometry Geometry{};
     if (!BuildCascadeProjections({View.ViewProjection, View.Camera, View.Direction, Settings.Distances,
                                   Settings.CasterExtension, Tile, true}, Active)
         || !Casters.Import(Graph, Active, Tile, Geometry)) return nullptr;
-    const auto* Packet = Graph.AllocObject<FPacket>(Matrices, Geometry, Settings, Graph.GetGraphId(), Tile);
+    const auto* Packet = Graph.AllocObject<FPacket>(Matrices, Geometry, Settings, Graph.GetGraphId(), Tile, View.MaterialTime);
     return Packet ? &Packet->Request : nullptr;
 }
 
@@ -241,12 +363,18 @@ struct FCascadeDepthPasses::FState
     TCompiledShader<FMaskedShader> MaskedShader;
     TGraphicsPipeline<FOpaqueShader> OpaquePipeline;
     TGraphicsPipeline<FMaskedShader> MaskedPipeline;
+    FMaterialSilhouettes Silhouettes;
+    TCompiledShader<TAnimatedShader<FAnimatedSolid>> Solid;
+    TCompiledShader<TAnimatedShader<FAnimatedMask>> Textured;
+    TGraphicsPipeline<TAnimatedShader<FAnimatedSolid>> SolidPipeline;
+    TGraphicsPipeline<TAnimatedShader<FAnimatedMask>> TexturedPipeline;
 };
 
 FCascadeDepthPasses::FCascadeDepthPasses() = default;
 FCascadeDepthPasses::~FCascadeDepthPasses() = default;
 
-bool FCascadeDepthPasses::Initialize(const FRenderContext& Ctx, std::string& Error)
+bool FCascadeDepthPasses::Initialize(const FRenderContext& Ctx, std::string& Error,
+                                    const FMaterialSilhouettes& Programs)
 {
     if (State || !Ctx.Caps || !Ctx.ShaderCompiler)
     {
@@ -254,12 +382,26 @@ bool FCascadeDepthPasses::Initialize(const FRenderContext& Ctx, std::string& Err
         return false;
     }
     if (Ctx.Caps->Raw.MaxUniformBufferRange < sizeof(FProjections)
-        || Ctx.Caps->Raw.MaxPushConstantBytes < sizeof(FShaderFloat2))
+        || Ctx.Caps->Raw.MaxPushConstantBytes < (Programs.Programs.empty() ? sizeof(FShaderFloat2) : SilhouettePushBytes))
     {
         Error = "Insufficient uniform or push constant range for CSM";
         return false;
     }
     auto Prepared = std::make_unique<FState>();
+    if (!Programs.IsValid())
+    {
+        Error = "Invalid CSM silhouette program table";
+        return false;
+    }
+    if (!Programs.Programs.empty())
+    {
+        const auto Library = Programs.Glsl();
+        Prepared->Solid = Ctx.ShaderCompiler->CompileGraphics<TAnimatedShader<FAnimatedSolid>>(Library, Error);
+        if (!Prepared->Solid) return false;
+        Prepared->Textured = Ctx.ShaderCompiler->CompileGraphics<TAnimatedShader<FAnimatedMask>>(Library, Error);
+        if (!Prepared->Textured) return false;
+        Prepared->Silhouettes = Programs;
+    }
     Prepared->OpaqueShader = Ctx.ShaderCompiler->Compile<FOpaqueShader>(Error);
     if (!Prepared->OpaqueShader) return false;
     Prepared->MaskedShader = Ctx.ShaderCompiler->Compile<FMaskedShader>(Error);
@@ -269,20 +411,22 @@ bool FCascadeDepthPasses::Initialize(const FRenderContext& Ctx, std::string& Err
 }
 
 bool FCascadeDepthPasses::Record(const FRenderFrameContext& Ctx, std::span<const FShaderMatrix4> WorldToClip,
-    std::uint32_t TileResolution, const FCascadeGeometry& Geometry, FRDGTextureHandle& Out) const
+    std::uint32_t TileResolution, const FCascadeGeometry& Geometry, FRDGTextureHandle& Out, float MaterialTime) const
 {
     auto& Graph = Ctx.Builder;
     const auto Grid = FCascadeGrid::Compact(WorldToClip.size());
-    if (!State || !Ctx.Caps || !Graph.IsValid() || Graph.HasBuildError()
+    if (!State || !Ctx.Caps || !Graph.IsValid() || Graph.HasBuildError() || !std::isfinite(MaterialTime)
+        || (Geometry.Silhouettes && *Geometry.Silhouettes != State->Silhouettes)
         || !TileResolution || TileResolution > Ctx.Caps->Raw.MaxTextureDimension2D / Grid.Columns
         || TileResolution > INT32_MAX / Grid.Columns || WorldToClip.empty() || WorldToClip.size() > 4
         || !std::ranges::all_of(WorldToClip, IsValidCascadeProjection))
         return false;
     std::vector<FRange> Opaque;
     std::vector<FMaskedDraw> Masked;
-    if (!Collect(Graph, Geometry, WorldToClip.size(), Opaque, Masked)
-        || (!Opaque.empty() && !Prepare(Ctx.Pipelines, State->OpaqueShader, State->OpaquePipeline))
-        || (!Masked.empty() && !Prepare(Ctx.Pipelines, State->MaskedShader, State->MaskedPipeline)))
+    std::vector<FAnimatedSolid> Animated;
+    std::vector<FAnimatedMask> Textured;
+    if (!Collect(Graph, Geometry, WorldToClip.size(), Opaque, Masked, Animated, Textured, MaterialTime)
+        || (!Opaque.empty() && !Prepare(Ctx.Pipelines, State->OpaqueShader, State->OpaquePipeline)))
         return false;
 
     const auto Atlas = Graph.CreateTransientTexture({Grid.Columns * TileResolution, Grid.Rows * TileResolution, 1,
@@ -322,28 +466,9 @@ bool FCascadeDepthPasses::Record(const FRenderFrameContext& Ctx, std::span<const
             })) return false;
         Inputs.RenderTargets.DepthStencil.Load = ERHILoadOp::Load;
     }
-    if (!Masked.empty())
-    {
-        if (!Graph.AddPass("CSM.Masked", State->MaskedPipeline, FMaskedInputs{Inputs, std::move(Masked)},
-            [Tiles](FGraphicsPassContext& Cmd, const FMaskedInputs& Pass)
-            {
-                const FMaskedDraw* Bound = nullptr;
-                for (std::uint32_t Level = 0; Level < Tiles.Count; ++Level)
-                {
-                    Tiles.Select(Cmd, Level);
-                    for (const auto& Draw : Pass.Batches)
-                    {
-                        if (!(Draw.Range.Levels & (1u << Level))) continue;
-                        if (!Bound || !SameBinding(*Bound, Draw))
-                        {
-                            Cmd.BindDrawParameters(Draw);
-                            Bound = &Draw;
-                        }
-                        Cmd.DrawIndexed(Draw.Range.Count, 1, Draw.Range.First, 0, Level);
-                    }
-                }
-            })) return false;
-    }
+    if (!RecordBatches(Ctx, Tiles, Inputs, State->MaskedShader, State->MaskedPipeline, Masked)
+        || !RecordBatches(Ctx, Tiles, Inputs, State->Solid, State->SolidPipeline, Animated)
+        || !RecordBatches(Ctx, Tiles, Inputs, State->Textured, State->TexturedPipeline, Textured)) return false;
     Out = Atlas;
     return true;
 }

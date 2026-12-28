@@ -48,7 +48,7 @@ public:
         if (!Inspect) return;
         if constexpr (Desktop)
         {
-            const auto* Draws = Forward::TGraphOutput<Forward::FInstancedDraws>::Read(Ctx);
+            const auto* Draws = FPlus::FLightingTraits::FVisibility::Read(Ctx);
             const auto* Lights = Forward::TGraphOutput<FGrid>::Read(Ctx);
             CHECK(Draws && Draws->OpaqueCount == 2 && Draws->AlphaCount == 2 && Lights);
             const auto Src = Draws->Inputs.Commands, Cells = Lights->Inputs.ForwardCells;
@@ -67,7 +67,7 @@ public:
         }
         else
         {
-            const auto* Draws = Forward::TGraphOutput<Forward::FDirectDraws>::Read(Ctx);
+            const auto* Draws = FMobile::FLightingTraits::FVisibility::Read(Ctx);
             const auto* Lights = Forward::TGraphOutput<Forward::FSimpleList>::Read(Ctx);
             CHECK(Draws && Draws->Opaque.size() == 3 && Draws->Alpha.size() == 1);
             CHECK(Lights && Lights->Count == 1);
@@ -95,7 +95,7 @@ public:
     }
 };
 
-template<bool Desktop, bool Atlas = false>
+template<bool Desktop, bool Atlas = false, bool Dynamic = false>
 void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
 {
     In.Objects.clear();
@@ -108,7 +108,9 @@ void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
         if constexpr (Atlas)
         {
             O.AtlasRegion = I % 2;
-            O.Program = I % 4;
+            O.Program = I % (Dynamic ? 8u : 4u);
+            if constexpr (Dynamic)
+                if (O.Program == 6) O.AlphaCutoff = .5f;
             O.Custom0 = {.5f,.2f,.7f,1};
         }
         O.AlbedoOpacity[3] = I % 16 == 0 ? .5f : 1.f;
@@ -117,7 +119,12 @@ void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
     In.Lights.clear();
     for (unsigned I = 0; I < 32; ++I)
         In.Lights.push_back({{float(I%8)/4.f-.875f, float(I/8)/2.f-.75f, .55f, .36f}, {.25f,.25f,.25f}});
-    const auto Submit = [&] { return Renderer.RenderFrame(Tasks, {.UserFrameData = &In}); };
+    [[maybe_unused]] unsigned Tick = 0;
+    const auto Submit = [&]
+    {
+        if constexpr (Dynamic) In.Time = float(Tick++%64)/64.f;
+        return Renderer.RenderFrame(Tasks, {.UserFrameData = &In});
+    };
     Tasks.Advance(Tasks.Frame()+1);
     for (unsigned I = 0; I < 144; ++I) CHECK(Submit());
     CHECK(Renderer.WaitForSubmissions());
@@ -168,9 +175,9 @@ void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
         std::ranges::sort(Samples);
         return Samples[(Samples.size()-1)*P/100];
     };
-    std::printf("Forward path=%s atlas=%d %ux%u instances=2048 lights=32 graphs=%zu render_us_p50=%.2f render_us_p95=%.2f"
+    std::printf("Forward path=%s atlas=%d dynamic=%d %ux%u instances=2048 lights=32 graphs=%zu render_us_p50=%.2f render_us_p95=%.2f"
                 " gpu_samples=%zu gpu_forward_sum_us_p50=%.2f gpu_forward_sum_us_p95=%.2f creates=%llu destroys=%llu\n",
-                Desktop ? "ForwardPlus" : "Mobile", int(Atlas), Size.Width, Size.Height, Cpu.size(),
+                Desktop ? "ForwardPlus" : "Mobile", int(Atlas), int(Dynamic), Size.Width, Size.Height, Cpu.size(),
                 Percentile(Cpu,50), Percentile(Cpu,95), Gpu.size(), Percentile(Gpu,50), Percentile(Gpu,95),
                 static_cast<unsigned long long>(Creates), static_cast<unsigned long long>(Destroys));
     CHECK(!Creates && !Destroys);
@@ -383,6 +390,7 @@ class FForwardPipelineTests final : public FEngineBase
         Run<true,true>(WorkerPool(), TaskSystem());
         RunAtlas<false>(WorkerPool(), TaskSystem());
         RunAtlas<true>(WorkerPool(), TaskSystem());
+        RunSingleTexture(WorkerPool(), TaskSystem());
         return 0;
     }
     catch (const std::exception& E)

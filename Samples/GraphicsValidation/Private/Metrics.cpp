@@ -132,6 +132,7 @@ void FReport::Compare(const std::string& Key, std::string_view Kind, const FImag
     const bool Match = Kind=="motion" ? D.Mean()<24 && D.Fraction()<.75
         : Kind=="temporal" ? D.Mean()<5 && D.Fraction()<.25
         : Kind=="cut" ? D.Fraction()>.015
+        : Kind=="deformed" ? D.Fraction()>.001
         : Kind=="moved" ? D.Changed>0
         : Kind=="reference" ? D.Mean()<=1 && D.Fraction()<=.01
         : D.Mean()<=.75 && D.Fraction()<=.0075;
@@ -262,6 +263,7 @@ bool FReport::Write(const FOptions& O, const FScene& Scene) const
         << R"(,"mode":"offscreen","shadow":"live_vsm","camera_visibility":"bvh_hzb","translucency":")"
         << (O.SortedAlpha?"sorted_alpha":"weighted_oit") << '"' << R"(,"async_compute":)" << Async
         << R"(,"isle_sky":)" << O.IsleSky
+        << R"(,"isle_materials":)" << O.IsleMaterials << R"(,"animate_materials":)" << O.AnimateMaterials
         << R"(,"temporal":)" << O.Temporal << R"(,"linear_casters":)" << O.LinearCasters
         << R"(,"shadow_pages_xy":)" << O.ShadowPool << R"(,"linear_reference":)" << !O.LinearReference.empty()
         << R"(,"external_reference":)" << !O.Reference.empty()
@@ -323,6 +325,8 @@ bool FReport::Write(const FOptions& O, const FScene& Scene) const
         Vector(Out,F.Eye);
         Out << R"(,"stable_vp":)";
         Vector(Out,F.VP);
+        Out << R"(,"material_time":)" << F.MaterialTime << R"(,"previous_material_time":)" << F.PreviousMaterialTime
+            << R"(,"velocity_used":)" << F.VelocityUsed;
         Out << R"(,"history_used":)" << F.HistoryUsed << R"(,"jitter_pixels":)";
         Vector(Out,F.Jitter);
         Out << R"(,"render_ms":)" << F.CpuMs << R"(,"to_admission_ms":)" << F.SubmitMs

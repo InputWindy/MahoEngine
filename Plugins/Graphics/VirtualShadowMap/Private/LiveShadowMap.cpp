@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <limits>
 #include <numbers>
 
@@ -79,6 +80,8 @@ struct FHistory
     std::vector<FShadowProjection> Projections;
     std::uint64_t Revision = 0;
     float GeometryError = 0;
+    float MaterialTime = 0;
+    bool Animated = false;
 };
 
 // An exact integral scroll preserves a page in light space. Never reuse
@@ -165,6 +168,7 @@ public:
         const auto Side=Options.PoolPagesXY;
         const auto Limit=Options.MaxCommands;
         if (!Side || Side>1024 || Side*PageSize>Caps.MaxTextureDimension2D
+            || Caps.MaxPushConstantBytes<LivePushConstantBytes
             || !Limit || Limit>Caps.MaxIndirectDrawCount || Limit*20ull>Caps.MaxStorageBufferRange
             || !Caps.bDrawIndirectFirstInstance || !Caps.bDrawIndirectCount || (Limit>1 && !Caps.bMultiDrawIndirect)
             || Caps.MaxComputeWorkGroupSize[0]<64 || Caps.MaxComputeWorkGroupSize[1]<8
@@ -175,7 +179,7 @@ public:
             return false;
         }
         auto& Compiler=*Ctx.ShaderCompiler;
-        if (!Raster.Initialize(Ctx,Error)) return false;
+        if (!Raster.Initialize(Ctx,Options.Silhouettes,Error)) return false;
         if (!(Reset=Compiler.Compile<FReset>(Error)) || !(Mark=Compiler.Compile<FMarkLive>(Error))
             || !(Pressure=Compiler.Compile<FPressure>(Error)) || !(Coarsen=Compiler.Compile<FCoarsen>(Error))
             || !(Keep=Compiler.Compile<FKeepPages>(Error)) || !(Masks=Compiler.Compile<FPageMasks>(Error))
@@ -200,6 +204,10 @@ public:
         auto& G=Ctx.Builder;
         if (!Device || !Ctx.Caps || !G || !Declaration.expired() || G.GetGraphId()==Pending
             || !R.Resolution.Levels || R.Resolution.Levels>17) return false;
+        const auto* Programs=R.Geometry.Silhouettes;
+        if (!std::isfinite(R.MaterialTime)
+            || (Programs && (Programs->Programs.empty() || *Programs != Config.Silhouettes))
+            || (!Programs && !R.Geometry.AnimatedBounds.empty())) return false;
         const auto& Settings=R.Resolution;
         const unsigned Levels=Settings.Levels, Entries=Levels*TableStride, N=R.Geometry.ClusterCount;
         const auto Groups=R.Geometry.ClusterGroupCount;
@@ -225,17 +233,29 @@ public:
         auto H=std::make_shared<FHistory>();
         H->Revision=R.Revision;
         H->GeometryError=Settings.MaxGeometryErrorTexels;
+        H->MaterialTime=R.MaterialTime;
+        H->Animated=Programs!=nullptr;
         const double Budget0=4.*Settings.NearRadius*H->GeometryError/(PageSize*RootPages);
         if (std::ldexp(Budget0,int(Levels)-1)>std::numeric_limits<float>::max()) return false;
         // Observe can be called immediately after dispatch. Recheck a
         // pending submission once without imposing a host or device wait.
         if (InFlight && InFlight.GetStatus()==ERDGSubmitStatus::Accepted) Accepted=true;
         const bool KeepLayout=Accepted && Last.Projections.size()==Levels;
+        // A material may distinguish -0 from +0 through floatBitsToUint.
+        const bool TimeChanged=H->Animated &&
+            std::bit_cast<std::uint32_t>(Last.MaterialTime)!=std::bit_cast<std::uint32_t>(H->MaterialTime);
         const bool Reuse=KeepLayout && R.Revision && Last.Revision==R.Revision
-            && Last.GeometryError==H->GeometryError;
+            && Last.GeometryError==H->GeometryError && Last.Animated==H->Animated
+            && (!TimeChanged || !R.Geometry.AnimatedBounds.empty());
+        if (R.Geometry.AnimatedBounds.size()>Limit/(Levels*16ull)-R.Invalidate.size()) return false;
+        const auto Animated=Reuse && TimeChanged ? R.Geometry.AnimatedBounds : std::span<const FBounds>{};
+        const auto EditCount=Animated.size()+R.Invalidate.size();
+        if (EditCount>UINT32_MAX/(4u*Levels)) return false;
         std::vector<std::array<unsigned,3>> Scroll(Levels);
         std::vector<FRect> Invalid;
-        for (const auto& Box:R.Invalidate)
+        Invalid.reserve(EditCount*Levels);
+        for (const auto Boxes:{R.Invalidate,R.Geometry.AnimatedBounds})
+        for (const auto& Box:Boxes)
         {
             if (!Finite(Box.Min)||!Finite(Box.Max)) return false;
             for (unsigned J=0;J<3;++J) if (Box.Max[J]<Box.Min[J]) return false;
@@ -256,6 +276,7 @@ public:
             M[14]=static_cast<float>(std::round(double(M[14])*8.)*.125);
             if (KeepLayout) Scroll[I]=ScrollDelta(Last.Projections[I].WorldToShadowUv,M);
             for (const auto& Box:R.Invalidate) Invalid.push_back(ProjectEdit(Box,M));
+            for (const auto& Box:Animated) Invalid.push_back(ProjectEdit(Box,M));
         }
         if (Invalid.empty()) Invalid.push_back({});
         if (!G.AllocObject<std::shared_ptr<const FHistory>>(H)) return false;
@@ -304,7 +325,7 @@ public:
                 FPressure::FParameters{State,Counts,Marks,Table,Slots,Pages,Budget,MaxShift,unsigned(R.CameraCut)},Dispatch2D({1,1}))
             || !G.AddPass("VSM.Retain",Pipes.GetOrCreateComputePipeline(Keep),
                 FKeepPages::FParameters{Marks,Delta,Edits,State,Table,Counts,Jobs,
-                    Side,unsigned(KeepLayout),unsigned(Reuse),static_cast<unsigned>(R.Invalidate.size()),Config.RetainGraphs,Pages},Dispatch2D({Slots,1}))
+                    Side,unsigned(KeepLayout),unsigned(Reuse),static_cast<unsigned>(EditCount),Config.RetainGraphs,Pages},Dispatch2D({Slots,1}))
             || !G.AddPass("VSM.Masks",Pipes.GetOrCreateComputePipeline(Masks),
                 FPageMasks::FParameters{Marks,Table,State,Counts,Bits,Pages,Slots},Dispatch2D({Blocks*64u,1}))
             || !G.AddPass("VSM.Ranks",Pipes.GetOrCreateComputePipeline(Ranks),
@@ -331,7 +352,7 @@ public:
             if (!G.AddPass("VSM.Revoke",Pipes.GetOrCreateComputePipeline(Revoke),
                     FRevokePages::FParameters{Rejected,Marks,State,Table,Counts,Jobs,Slots,Pages},Dispatch2D({Slots,1}))) return false;
         }
-        if (!Raster.Record(Ctx,R.Geometry,Pool,Accepted,Side,Jobs,Draws,Commands,Counts,Capacity)) return false;
+        if (!Raster.Record(Ctx,R.Geometry,Pool,Accepted,Side,Jobs,Draws,Commands,Counts,Capacity,R.MaterialTime)) return false;
 
         Out.Shadows.Projections=H->Projections;
         Out.Shadows.GraphPageTable=Table;

@@ -44,20 +44,25 @@ PC 组合使用 `TForwardPlusTraits<>` 和 `FDesktopPostProcessTraits`，在策�
 
 ## 可选材质图集
 
-移动端与 PC 都可通过第四个 Traits 参数提供编译期材质程序表，通过第五个参数选择图集。默认 `FNoMaps` 保持 44 字节顶点和 112 字节实例，不需要材质图集、切线流或额外采样器。下例在移动档启用图集和一个表面着色程序。图集版同样无需 Bindless 或 Material 服务。
+移动端与 PC 都可通过第四个 Traits 参数提供静态只读材质程序表，通过第五个参数选择图集。默认组合保持 44 字节顶点和 112 字节实例，不需要额外通道、裁剪阈值缓冲、图集或采样器。下例在移动档启用图集、附加纹理、顶点通道和实时轮廓。图集版同样无需 Bindless 或 Material 服务。
 
 ```cpp
-struct FPaint
+struct FPaint : Forward::FDefaultSurfaces
 {
-    static constexpr std::array<std::string_view,1> Programs{
-        "surf.BaseColor *= mix(vec3(1.0), custom0.rgb, step(0.5, fract(uv.x * 4.0)));"};
+    static constexpr bool bVertexChannels = true;
+    static constexpr bool bMasked = true;
+    static constexpr unsigned TextureCount = 1;
+    static inline const std::array<FMaterialSurfaceProgram,1> Programs{{
+        {"surf.BaseColor *= SampleMaterial0(mp.UV1,mp.UV1Dx,mp.UV1Dy).rgb * mp.VertexColor.rgb;",
+         {"offset.x = 0.03*uv0.y*sin(time+world.x);", "alpha *= step(0.2,uv0.y);", .03f}, 1}
+    }};
 };
 using FProfile = Forward::TMobileTraits<Forward::FCPUVisibility, Forward::FSimpleLights,
     Forward::FBakedGI, FPaint, Forward::FAtlasMaps>;
 using FAtlasPath = Forward::TForwardPipeline<FProfile, FShadows>;
 
 Object.Program = 1;
-Object.Custom0 = {1,.5f,.25f,0};
+Object.AlphaCutoff = .5f;
 Object.AtlasRegion = 1;
 // 在主视图声明时传入同一张图的纹理。Regions 须保持到声明结束。
 static constexpr std::array<Forward::FAtlasRegion,2> Regions{{
@@ -65,17 +70,26 @@ static constexpr std::array<Forward::FAtlasRegion,2> Regions{{
 }};
 Context.Blackboard->Emplace<Forward::FMaterialAtlas>(
     Forward::FMaterialAtlas{Albedo, ORM, Normal, Emission, Regions});
+Context.Blackboard->Emplace<Forward::FMaterialTextures>().Images[0] = DetailTexture;
+View.Time = FrozenTime;
 ```
 
 - 四张 RDG 纹理共享宽高、mip 数量与矩形布局。输入为单采样二维 RGBA8 UNorm 或 RGBA16F 线性图，基础色和发光图还支持 RGBA8 sRGB。所有槽位都要绑定。空白区域由项目提供中性值，例如白色乘数或朝向正 Z 的切线空间法线。
 - `FMeshes::Tangents` 与顶点一一对应，xyz 是与法线正交的局部单位切线，w 取正负 1 表示手性。带图集时额外绑定每顶点 16 字节的切线流。实例旋转作用于切线和法线。
 - `FObject::AtlasRegion` 为从 0 开始的区域号，最多 32768 个区域。矩形以基准层像素表示，整张图的宽高和每个矩形的坐标、尺寸须对齐到最粗 mip 的网格。每个 mip 都要按区域独立生成，最小区域在最粗层至少占一个像素。着色器先应用区域的 `UVScaleOffset`，由变换后的局部 UV 梯度和区域尺寸计算 LOD，再按较粗采样层缩进半个纹素并钳制坐标，避免相邻区域渗色。
 - 基础色和发光分别与实例颜色相乘。ORM 各通道依次控制环境光遮蔽、粗糙度和金属度。表面程序随后通过通用 `FMaterialSurfaceProgram` 约定修改材质，可读原始 `mp.UV0`、变换后的 `uv`、`dx`、`dy` 以及两组实例常量。`Program=0` 使用现有结果，1 至 65535 选择表中的对应程序。透明度独立保留。
-- 实例透明度小于 1 时自动归入透明排序。完全不透明的实例色需要使用纹理 alpha 时，显式启用 `FObject::AlphaBlend`。透明合成使用实例与纹理 alpha 的乘积。不透明路径始终输出 1。此选项不创建裁剪式阴影投射器。
+- `TextureCount` 取程序表中声明的最大附加纹理数，可选 0、1 或 2。启用后在当图发布 `FMaterialTextures`，只绑定声明的通道。用 `SampleMaterial0(uv,dx,dy)`、`SampleMaterial1(uv,dx,dy)` 显式传入采样坐标和梯度。使用图集时，附加纹理必须与基础图集共享尺寸、mip 和区域布局。坐标为区域内局部值。无图集时按整张纹理采样，各图尺寸独立。支持 RGBA8 sRGB、RGBA8 UNorm、RGBA16F，采用线性过滤与边缘钳制。
+- 开启 `bVertexChannels` 时，使用 `PackVertexChannels` 逐顶点填入 `FMeshes::Channels`，每个顶点 8 字节，附加 UV 使用半精度，线性顶点色使用 RGBA8 UNorm。在程序中读取 `mp.UV1`、`mp.UV1Dx`、`mp.UV1Dy` 和 `mp.VertexColor`。关闭时不绑定此流，第二套坐标及梯度默认零，颜色默认白色。
+
+## 轮廓、深度与阴影
+
+- 当前图的 `FView::Time` 由项目冻结。可见性与光照组合使用同一份程序表，禁止交叉装配。CPU 和 GPU 可见性均按 `MaxDisplacement` 的每轴世界空间上限扩大球形包围体。按实例变换得到世界位置后，在顶点阶段执行 `WorldPositionOffset`。透明排序仍依据变换后的原始 Section 中心，无法准确排序任意交错的变形表面。
+- `Coverage` 接收实例和基础纹理的 alpha 乘积、原始 `uv0` 与时间 `time`。选择裁剪或透明混合时可修改 `alpha`。表面着色程序不能覆盖轮廓。声明 `bMasked` 后每个上传的实例额外提供一个 4 字节阈值。`AlphaCutoff` 在 [0,1] 时启用裁剪，等于阈值的片元保留并写入深度。`AlphaBlend` 与裁剪互斥。`AlphaCutoff = -1` 关闭裁剪，此时实例透明度小于 1 或 `AlphaBlend` 为真时使用直通透明合成和只读深度。带动态覆盖率的材质必须选择裁剪或透明混合。
+- 配置实时 CSM 时，将 `Forward::MakeSilhouettes<FPaint>()` 返回的表传入阴影生产者，并按 [CSM 输入协议](../ShadowRenderFeature/Public/ShadowRenderFeature/CascadeDepth.h) 提供对应的 `FCascadeGeometry::Silhouettes`。动态投影绘制使用 `Table.Find(FPaint::Programs[Object.Program-1].Silhouette)` 选择轮廓，顶点提供原始 UV0。`FCSMRequest::MaterialTime` 须与主视图相同。投影的变换、基础遮罩、透明度和阈值由同一份输入准备。使用分块图集时，投影方仍须明确提供匹配的遮罩与 UV 变换。每个实例的投影几何由项目组装。Forward 当前没有单独的速度附件。
 
 ## 验收
 
 - [Graphics.ForwardPipeline](../../../../Tests/Integration/ForwardPipelineTests.cpp) 比较阴影、点光源、烘焙间接光、前后遮挡、透明混色、UI 和最终输出的像素，检查间接命令和灯光掩码，覆盖无效输入、项目着色器失败后重试及可选异步计算。
-- [ForwardAtlasCases](../../../../Tests/Integration/ForwardAtlasCases.h) 验证两种可见性后端共用同一图集协议。覆盖相邻色块、梯度选择 mip、切线旋转与镜像、ORM、发光、直通透明度、程序赋值以及错误输入后的恢复。
-- 默认及图集压测使用 320 × 180、2048 个实例、3 个 Section、32 盏点光源，一半实例置于视锥外。预热 144 张图，连续测量 96 张，检查临时资源创建、销毁、阻塞上传和回读计数。CPU 项统计整个 `RenderFrame` 调用，含槽位复用开销。GPU 项只统计已回收且完整的同图 `Forward.` 计时之和，排除阴影、后处理、UI 和输出。并行 Pass 的区间可能重叠。
+- [ForwardAtlasCases](../../../../Tests/Integration/ForwardAtlasCases.h) 验证两种可见性后端共用同一图集协议。覆盖相邻色块、梯度选择 mip、切线旋转与镜像、ORM、发光、额外纹理、UV1、顶点色、视锥外物体经 WPO 移入视野、初始透明度为零的动态覆盖率、直通透明度及错误恢复。另以单张独立纹理验证无图集输入。逐像素检查后方透明图元仅填补动态裁剪留下的空洞，排除级联边界和 PCF 过滤范围后，再将实际 CSM 阴影与主视图轮廓对照。
+- 默认及图集压测使用 320 × 180、2048 个实例、3 个 Section、32 盏点光源，一半实例的原始位置位于视锥外。图集另以 `dynamic=1` 连续改变材质时间，每八个实例覆盖默认材质和七段程序，包含两张附加采样图、顶点色、UV1、WPO 与裁剪。预热 144 张图，连续测量 96 张，检查临时资源创建、销毁、阻塞上传和回读计数。CPU 项统计整个 `RenderFrame` 调用，含槽位复用开销。GPU 项只统计已回收且完整的同图 `Forward.` 计时之和，排除阴影、后处理、UI 和输出。并行 Pass 的区间可能重叠。
 - [Graphics.ForwardOverlayPipeline](../../../../Tests/Integration/ForwardOverlayPipelineTests.cpp) 在两档上分别装配 HZB 和场景精灵，读取实际深度层级和叠加后的颜色。以上测试在桌面 GPU 上验证移动档组合时，计时仅代表所用桌面设备。

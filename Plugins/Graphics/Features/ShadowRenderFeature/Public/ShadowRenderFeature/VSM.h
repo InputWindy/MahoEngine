@@ -23,6 +23,7 @@ struct FLiveVSM
     FShaderFloat3 Camera{};
     FShaderFloat3 Direction{0,0,-1}; // light travel
     bool CameraCut = false; // evaluate this view's own pressure immediately
+    float MaterialTime = 0;
 
     // On the declaration driver, report each submission before reuse. This
     // neither waits for retirement nor transfers ownership of the providers.
@@ -116,7 +117,7 @@ struct TVSMTraits
         };
         const auto* Packet = Graph.AllocObject<FPacket>(FLiveVSM{&Provider, &Casters,
             Settings.Resolution, Settings.Filter, Casters.CacheRevision(), {},
-            View.ViewProjection, View.Camera, View.Direction, Settings.CameraCut}, Graph.GetGraphId());
+            View.ViewProjection, View.Camera, View.Direction, Settings.CameraCut, View.MaterialTime}, Graph.GetGraphId());
         return Packet ? &Packet->Request : nullptr;
     }
 
@@ -138,7 +139,7 @@ struct TVSMTraits
         R.ShaderFormat = ERHIShaderFormat::SpirV;
         R.MinVertexClipDistances = 4;
         R.MinColorAttachments = 1;
-        R.MinPushConstantBytes = sizeof(FShaderMatrix4) + sizeof(std::uint32_t) + 4 * sizeof(float);
+        R.MinPushConstantBytes = VirtualShadow::LivePushConstantBytes;
         R.MinComputeWorkGroupInvocations = 64;
         R.MinComputeWorkGroupSize = {64, 8, 1}; // 64x1 page kernels and 8x8 depth marking
         R.MinComputeWorkGroupCount = {VirtualShadow::RootPages * VirtualShadow::RootPages / 64u, 1, 1};

@@ -22,6 +22,11 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
     };
     const FShadowScene Source{*All, Rows, ~0u, {&Heights,1}};
     EXPECT(All->Snapshot && All->Objects.size() == 10 && All->Candidates.size() == 26);
+    Rows.front().Program.Silhouette = {"offset.y = sin(time);", {}, 0.f};
+    Reject(Source);
+    Rows.front().Program.Silhouette = {{}, "alpha *= 0.5;", 0.f};
+    Reject(Source); // coverage on an opaque caster would disagree with the main path
+    Rows.front().Program.Silhouette = {};
     Reject({*All, Rows, Landscape}); // no implicit flat terrain
     Reject({*All, std::span(Rows).first(4)});
     Atlas.back() = std::numeric_limits<float>::infinity();
@@ -56,6 +61,8 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
         std::array Projection{FVertexObjectData::Identity, FVertexObjectData::Identity};
         Projection[0][0] = Projection[0][5] = 32;
         Projection[1][0] = Projection[1][5] = .001f;
+        const auto Programs = CollectSilhouettes(SourceData.Surfaces);
+        const bool Animated = !Programs.Programs.empty();
         std::size_t RangeCount = 0;
         const auto BeginImports = FClock::now();
         for (unsigned N = 0; N < Repeat; ++N)
@@ -68,9 +75,20 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
             EXPECT(Pages.IndexCount == Total && Pages.ClusterCount == Clusters);
             EXPECT(Pages.Vertices.IsValid() == bool(Total) && Pages.Indices.IsValid() == bool(Total));
             EXPECT(Cascades.Vertices.IsValid() == bool(Total) && Cascades.Indices.IsValid() == bool(Total));
+            if (Animated)
+            {
+                EXPECT(Pages.Silhouettes && *Pages.Silhouettes == Programs);
+                EXPECT(Cascades.Silhouettes && *Cascades.Silhouettes == Programs);
+                EXPECT(!Pages.AnimatedBounds.empty() && Pages.AnimatedBounds.size() <= 64);
+                for (const auto& Box : Pages.AnimatedBounds)
+                    for (unsigned K = 0; K < 3; ++K)
+                        EXPECT(Box.Max[K] - Box.Min[K] >= 2.f * Programs.Programs[0].MaxDisplacement);
+            }
+            else EXPECT(!Pages.Silhouettes && Pages.AnimatedBounds.empty() && !Cascades.Silhouettes);
             unsigned High = 0, Low = 0;
             for (const auto& Range : Cascades.Draws)
             {
+                EXPECT(Range.Program == unsigned(Animated));
                 if (Range.Levels & 1u) High += Range.IndexCount;
                 if (Range.Levels & 2u) Low += Range.IndexCount;
             }
@@ -88,10 +106,11 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
             Draft.Abort();
         }
         if (Repeat > 1)
-            std::printf("ShadowPackets objects=%zu candidates=%zu csm_ranges=%zu vsm_clusters=%u "
+            std::printf("ShadowPackets objects=%zu candidates=%zu csm_ranges=%zu vsm_clusters=%u animated=%u "
                 "csm_build_us=%.2f vsm_build_us=%.2f retry_import_avg_us=%.2f drafts=%u\n",
                 SourceData.Scene.Objects.size(), SourceData.Scene.Candidates.size(), RangeCount,
-                Clusters, Micros(Start, Middle), Micros(Middle, End), Micros(BeginImports, FClock::now()) / Repeat, Repeat);
+                Clusters, unsigned(Animated), Micros(Start, Middle), Micros(Middle, End),
+                Micros(BeginImports, FClock::now()) / Repeat, Repeat);
     };
     // Eight two-LOD objects, a one-level HLOD and one landscape.
     Check(Source, 108, 60, 156, 26, 1);
@@ -101,6 +120,11 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
     Check({*All, Rows, Instances}, 18, 12, 30, 5, 1);
     Rows[2].Blend = ESurfaceBlend::Opaque;
     const auto Grid = BuildScene(EScene::Grid);
+    Check({*Grid, Rows, Instances}, GridSize*12, GridSize*6, GridSize*18, GridSize*3, 64);
+    // One bounded WPO across every supported caster factory and across
+    // the entire grid. Equal programs should preserve static range merging.
+    for (auto& Row : Rows) Row.Program.Silhouette = {"offset.y = sin(time + uv0.x);", {}, .25f};
+    Check(Source, 108, 60, 156, 26, 1);
     Check({*Grid, Rows, Instances}, GridSize*12, GridSize*6, GridSize*18, GridSize*3, 64);
     EXPECT(Device.GetCounters().BlockingUploads == Before.BlockingUploads
            && Device.GetCounters().Readbacks == Before.Readbacks);

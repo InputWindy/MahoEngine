@@ -44,6 +44,8 @@ FShaderFloat3 XYZ(const FShaderFloat4& V) { return {V[0], V[1], V[2]}; }
 bool ValidDomains(const FScene& Scene)
 {
     return Scene.QuantizationBounds.size() <= std::size_t{UINT16_MAX} + 1u
+        && Scene.Channels.size() <= Scene.Vertices.size() && Scene.SkinChannels.size() <= Scene.SkinVertices.size()
+        && (Scene.MaterialDisplacements.empty() || Scene.MaterialDisplacements.size() == Scene.Materials.size())
         && Scene.VertexDomains.size() == Scene.Vertices.size()
         && std::ranges::all_of(Scene.VertexDomains, [&](auto Id) { return Id < Scene.QuantizationBounds.size(); });
 }
@@ -270,8 +272,6 @@ struct FPublication
         const auto ProjectionBase = static_cast<std::uint32_t>(4 + Count*2 + Tree.Clusters.size());
         std::vector<bool> Anchored(Tree.Instances.size());
         std::vector<bool> Assigned(Tree.Clusters.size());
-        std::vector<FShaderFloat3> Scales;
-        Scales.reserve(Tree.Instances.size());
         for (const auto& Object : Tree.Instances)
         {
             if (Object.Root >= Count || Object.ObjectIndex >= Source.Objects.size() || Seen[Object.Root]) return false;
@@ -279,10 +279,7 @@ struct FPublication
             Queue.push_back({static_cast<std::uint32_t>(Data.Instances.size()), Object.Root, KVirtualRoot, 1});
             Data.Instances.push_back({Object.Root, 0});
             const auto& M = Source.Objects[Object.ObjectIndex].World;
-            auto& Scale = Scales.emplace_back();
-            for (unsigned I = 0; I < 3; ++I)
-                Scale[I] = std::hypot(M[I], M[I+4], M[I+8]);
-            if (!Finite(Scale)) return false;
+            if (!std::ranges::all_of(M, [](float X) { return std::isfinite(X); })) return false;
         }
 
         // Check single ownership before allowing any shader to append to the
@@ -311,11 +308,6 @@ struct FPublication
             const bool ChildrenLive = Live && (P == KVirtualRoot || Resident[P]);
             Data.Nodes[Id] = {N.Center, N.RefineAbove, N.HalfSize, P, N.FirstChild, N.ChildCount,
                 N.FirstCluster, N.ClusterCount, ChildrenLive ? 1u : 0u};
-            const auto& Scale = Scales[Owner];
-            const auto MaxScale = *std::ranges::max_element(Scale);
-            // Ordinary replacement trees use the producer's conservative
-            // proxy boxes already. Only cooked BVH nodes need extra padding.
-            if (!Tree.Cuts.empty()) Data.Nodes[Id].WorldScale = MaxScale;
             for (std::uint32_t I = 0; I < N.ChildCount; ++I)
             {
                 const auto Child = N.FirstChild + I;
@@ -370,25 +362,51 @@ struct FPublication
                         if (!Reached[Cut.Group]) Item.VisibilityMask = 0;
                     }
                 }
-                Item.WorldScale = MaxScale;
-                if (Include[Index])
+                if (Draw.Draw.MaterialIndex >= Source.Materials.size()) return false;
+                if (!Source.MaterialDisplacements.empty())
                 {
-                    if (Draw.Draw.MaterialIndex >= Source.Materials.size()) return false;
-                    auto& Limit = Data.WindLimit.try_emplace(Source.Materials[Draw.Draw.MaterialIndex], KMaximum)
-                        .first->second;
-                    for (unsigned Axis = 0; Axis < 3; ++Axis)
-                    {
-                        if (Scale[Axis] == 0) continue;
-                        const float Pad = ObjectHalf[Axis] - C.HalfSize[Axis]
-                            - std::abs(ObjectCenter[Axis] - C.Center[Axis]);
-                        Limit = std::min(Limit, std::max(0.f, Pad) / Scale[Axis]);
-                    }
+                    const float D = Source.MaterialDisplacements[Draw.Draw.MaterialIndex];
+                    if (!(D >= 0 && std::isfinite(D))) return false;
+                    Item.Displacement = D;
+                    Data.HasDisplacement |= D > 0;
+                    for (unsigned K=0; K<3; ++K)
+                        if (!std::isfinite(C.HalfSize[K]+D)) return false;
                 }
                 Data.Instances[Owner].VisibilityMask |= Item.VisibilityMask;
             }
         }
         if (!std::ranges::all_of(Boundaries, [](const FBoundary& B) { return B.Sides == (Fine | Coarse); }))
             return false;
+        // Cooked nodes get their static boxes fitted below. A replacement
+        // tree already uses displaced object bounds for its LOD metric.
+        // Give it just the extra culling margin needed to contain the
+        // decoded children, without counting their displacement twice.
+        if (Data.HasDisplacement && Tree.Cuts.empty())
+            for (auto It = Queue.rbegin(); It != Queue.rend(); ++It)
+            {
+                auto& N = Data.Nodes[It->Node];
+                const auto IncludeMargin = [&](const auto& Child)
+                {
+                    for (unsigned I=0; I<3; ++I)
+                    {
+                        const double Reach = std::abs(double(Child.Center[I])-N.Center[I])
+                            + Child.HalfSize[I] + Child.Displacement;
+                        if (Reach <= N.HalfSize[I]+N.Displacement) continue;
+                        if (Reach > KMaximum) return false;
+                        float Outside = static_cast<float>(Reach);
+                        if (Outside < Reach) Outside = std::nextafter(Outside,KMaximum);
+                        auto Delta = Outside-N.HalfSize[I];
+                        if (N.HalfSize[I]+Delta < Outside) Delta = std::nextafter(Delta,KMaximum);
+                        N.Displacement = std::max(N.Displacement, Delta);
+                    }
+                    return true;
+                };
+                for (unsigned I=0; I<N.ClusterCount; ++I)
+                    if (!IncludeMargin(Data.Clusters[N.FirstCluster+I])) return false;
+                for (unsigned I=0; I<N.ChildCount; ++I)
+                    if (!IncludeMargin(Data.Nodes[N.FirstChild+I])) return false;
+                if (!std::isfinite(*std::ranges::max_element(N.HalfSize)+N.Displacement)) return false;
+            }
         // Cooked node spheres predate both quantizers. Cover the actual
         // resident children from the leaves up, keeping the original center
         // and the screen-size metric of replacement-tree nodes unchanged.
@@ -410,11 +428,12 @@ struct FPublication
                 auto IncludeChild = [&](const auto& Child)
                 {
                     Cover(Child);
+                    N.Displacement = std::max(N.Displacement, Child.Displacement);
                     N.MinSize = std::min(N.MinSize,Child.MinSize);
                 };
                 for (unsigned I = 0; I < N.ClusterCount; ++I) IncludeChild(Data.Clusters[N.FirstCluster + I]);
                 for (unsigned I = 0; I < N.ChildCount; ++I) IncludeChild(Data.Nodes[N.FirstChild + I]);
-                if (!ValidBox(N)) return false;
+                if (!ValidBox(N) || !std::isfinite(*std::ranges::max_element(N.HalfSize)+N.Displacement)) return false;
             }
         return Queue.size() == Count && std::ranges::find(Assigned, false) == Assigned.end()
             && std::ranges::find(Mapped, false) == Mapped.end();
@@ -426,6 +445,8 @@ struct FPublication
         Out.Materials = Source.Materials;
         Out.Objects = Source.Objects;
         Out.SkinVertices = Source.SkinVertices;
+        Out.SkinChannels = Source.SkinChannels;
+        Out.MaterialDisplacements = Source.MaterialDisplacements;
         Out.QuantizationBounds = Source.QuantizationBounds;
         // Each unique resident window is copied once regardless of instance
         // count. Nonresident pages consume no vertex or index storage.
@@ -493,6 +514,11 @@ struct FPublication
                                 To = static_cast<std::uint32_t>(Out.Vertices.size());
                                 Out.Vertices.push_back(Source.Vertices[static_cast<std::size_t>(Vertex)]);
                                 Out.VertexDomains.push_back(Source.VertexDomains[static_cast<std::size_t>(Vertex)]);
+                                if (Vertex < Source.Channels.size())
+                                {
+                                    Out.Channels.resize(Out.Vertices.size());
+                                    Out.Channels[To] = Source.Channels[static_cast<std::size_t>(Vertex)];
+                                }
                             }
                             Out.Indices.push_back(To);
                         }
@@ -509,11 +535,20 @@ struct FPublication
                     const auto& Tight = Data.Clusters[Cluster];
                     for (unsigned Axis = 0; Axis < 3; ++Axis)
                     {
-                        Copy.HalfSize[Axis] = std::max(Copy.HalfSize[Axis],
-                            std::abs(Copy.Center[Axis] - Tight.Center[Axis]) + Tight.HalfSize[Axis]);
-                        if (!std::isfinite(Copy.HalfSize[Axis])) return false;
+                        // Quantized positions can exceed the anchor by a
+                        // fraction of a texel. Publish a conservative BVH
+                        // leaf without changing the source's LOD metric.
+                        const double Reach = std::abs(double(Copy.Center[Axis]) - Tight.Center[Axis])
+                            + Tight.HalfSize[Axis] + Tight.Displacement;
+                        if (Reach > KMaximum) return false;
+                        auto& Half = Copy.HalfSize[Axis];
+                        if (Half < Reach)
+                        {
+                            Half = static_cast<float>(Reach);
+                            if (Half < Reach) Half = std::nextafter(Half,KMaximum);
+                        }
                     }
-                    if (Data.Clusters[Cluster].SphereRadius > 0)
+                    if (Tight.SphereRadius > 0 && !Tight.Displacement)
                     {
                         Copy.Reserved = ++Data.SphereCount;
                         Data.Clusters[Cluster].SphereSlot = Copy.Reserved;
@@ -603,14 +638,29 @@ namespace
 {
 // The file-backed and full-asset paths must agree on every vertex attribute.
 bool AppendVertices(const auto& Asset, std::vector<FStaticMeshVertex>& Vertices,
+                    std::vector<FPackedVertexChannels>& Channels,
                     const FQuantizedBounds* ValidateDomain = nullptr)
 {
     if (Asset.Positions.size() != Asset.Normals.size() || Asset.Positions.size() != Asset.UV0.size()) return false;
-    const auto Found = std::ranges::find(Asset.Attributes, ENanoAttributeType::Tangent, &FNanoAttributeStream::AttributeType);
-    const auto* Tangents = Found == Asset.Attributes.end() ? nullptr : &*Found;
-    Vertices.reserve(Vertices.size() + Asset.Positions.size());
-    if (Tangents && (Tangents->ComponentCount != 4 || Tangents->VertexCount() != Asset.Positions.size()))
-        return false;
+    const FNanoAttributeStream* Tangents = nullptr;
+    const FNanoAttributeStream* Secondary = nullptr;
+    const FNanoAttributeStream* Colors = nullptr;
+    for (const auto& Field : Asset.Attributes)
+    {
+        const auto Select = [&](const FNanoAttributeStream*& Slot, unsigned Count)
+        {
+            if (Slot || Field.ComponentCount != Count || Field.Data.size() != Asset.Positions.size() * std::uint64_t{Count})
+                return false;
+            Slot = &Field;
+            return true;
+        };
+        if (Field.AttributeType == ENanoAttributeType::Tangent && !Select(Tangents, 4)) return false;
+        if (Field.AttributeType == ENanoAttributeType::UV1 && !Select(Secondary, 2)) return false;
+        if (Field.AttributeType == ENanoAttributeType::Color && !Select(Colors, 4)) return false;
+    }
+    const auto Base = Vertices.size();
+    Vertices.reserve(Base + Asset.Positions.size());
+    if (Secondary || Colors) Channels.resize(Base + Asset.Positions.size());
     for (std::size_t I = 0; I < Asset.Positions.size(); ++I)
     {
         const auto& Pos = Asset.Positions[I];
@@ -626,6 +676,14 @@ bool AppendVertices(const auto& Asset, std::vector<FStaticMeshVertex>& Vertices,
         Vertex.Normal[2] = N.Z;
         Vertex.UV0[0] = UV.X;
         Vertex.UV0[1] = UV.Y;
+        if (Secondary || Colors)
+        {
+            FShaderFloat2 UV1{};
+            FShaderFloat4 Color{1,1,1,1};
+            if (Secondary) std::copy_n(Secondary->Data.data() + I * 2, 2, UV1.begin());
+            if (Colors) std::copy_n(Colors->Data.data() + I * 4, 4, Color.begin());
+            if (!PackVertexChannels(UV1, Color, Channels[Base+I])) return false;
+        }
         if (Tangents)
         {
             std::copy_n(Tangents->Data.data() + I * 4, 4, Vertex.Tangent);
@@ -687,7 +745,7 @@ struct FCookedPool
         Domain = static_cast<std::uint16_t>(Out.QuantizationBounds.size());
         if (!Private::NanoBounds(Asset, Out.QuantizationBounds.emplace_back())) return false;
         Out.Indices.insert(Out.Indices.end(), Asset.Indices.begin(), Asset.Indices.end());
-        if (!Sparse && !AppendVertices(Asset, Out.Vertices, &Out.QuantizationBounds.back())) return false;
+        if (!Sparse && !AppendVertices(Asset, Out.Vertices, Out.Channels, &Out.QuantizationBounds.back())) return false;
         if (!Sparse) Out.VertexDomains.resize(Out.Vertices.size(), Domain);
         std::vector<std::uint32_t> Generators(Asset.Groups.size(), KVirtualRoot);
         for (const auto& Cluster : Asset.Clusters)
@@ -814,6 +872,7 @@ static bool ExpandNanoMesh(const FScene& Source, std::span<const FNanoSection> S
     FScene Out;
     Out.Snapshot = Source.Snapshot;
     Out.Materials = Source.Materials;
+    Out.MaterialDisplacements = Source.MaterialDisplacements;
     Out.Objects = Source.Objects;
     Out.Batches = Source.Batches;
     Out.QuantizationBounds = Source.QuantizationBounds;
@@ -821,6 +880,8 @@ static bool ExpandNanoMesh(const FScene& Source, std::span<const FNanoSection> S
     {
         Out.Vertices = Source.Vertices;
         Out.VertexDomains = Source.VertexDomains;
+        Out.Channels = Source.Channels;
+        Out.SkinChannels = Source.SkinChannels;
         Out.SkinVertices = Source.SkinVertices;
         Out.Indices = Source.Indices;
     }

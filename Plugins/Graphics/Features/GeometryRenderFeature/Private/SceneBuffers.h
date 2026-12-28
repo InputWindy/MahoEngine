@@ -31,12 +31,12 @@ struct FSceneBuffers
     FSceneBuffers& operator=(const FSceneBuffers&) = delete;
 
     IRHIResources* Device = nullptr;
-    FBuffer Objects, Vertices, SkinVertices, Indices, Candidates, Windows, Rows, TransparentIDs;
+    FBuffer Objects, Vertices, SkinVertices, SkinChannels, Indices, Candidates, Windows, Rows, TransparentIDs;
     FBuffer Nodes, Roots, NanoInstances, NanoNodes, NanoClusters, NanoMask;
 
     auto Buffers() noexcept
     {
-        return std::array{&Objects, &Vertices, &SkinVertices, &Indices, &Candidates, &Windows, &Rows,
+        return std::array{&Objects, &Vertices, &SkinVertices, &SkinChannels, &Indices, &Candidates, &Windows, &Rows,
             &Nodes, &Roots, &NanoInstances, &NanoNodes, &NanoClusters, &NanoMask, &TransparentIDs};
     }
 

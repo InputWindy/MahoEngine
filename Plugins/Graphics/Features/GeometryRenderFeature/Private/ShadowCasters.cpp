@@ -56,7 +56,7 @@ struct FMaterial
 {
     FShaderFloat4 UVScaleOffset;
     float Opacity, Cutoff;
-    U32 Slot, Masked;
+    U32 Slot, Flags;
 };
 static_assert(sizeof(FVertex) == 16 && offsetof(FVertex, UV) == 12);
 static_assert(sizeof(FCluster) == 48 && offsetof(FCluster, FirstIndex) == 12
@@ -82,6 +82,8 @@ struct FGeometry
     std::vector<FMaterial> Materials;
     std::vector<FSurfaceImage> Textures;
     U32 ClusterGroups = 0;
+    FMaterialSilhouettes Silhouettes;
+    std::vector<VirtualShadow::FBounds> AnimatedBounds;
 };
 
 // Projecting a single dirty page should not visit every caster. Spatially
@@ -151,6 +153,8 @@ public:
         const auto Fail = [&](const char* Reason) { Error = Reason; return false; };
         std::vector<Private::FShadowSection> Selected;
         if (!Private::SelectShadowSections(Input,Selected,Error)) return false;
+        Out.Silhouettes = CollectSilhouettes(Surfaces);
+        if (!Out.Silhouettes.IsValid()) return Fail("Invalid shadow silhouette expression");
         std::unordered_map<U32,const FNanoMeshAsset*> Hierarchies;
         for (const auto& Section : Sections)
         {
@@ -208,12 +212,40 @@ public:
             if (Out.Clusters.size() > Limit / sizeof(FCluster) || Out.Clusters.size() > UINT32_MAX / 12u)
                 return Fail("Shadow caster cluster table exceeds device limits");
         }
+        const auto ClusterCount = Out.Clusters.size();
         if (MinSpatialClusters && Out.Clusters.size() >= MinSpatialClusters && !GroupClusters(Out,Limit))
             return Fail("Shadow caster spatial groups exceed device limits");
+        if (!Out.Silhouettes.Programs.empty()) GatherAnimatedBounds(ClusterCount);
         return true;
     }
 
 private:
+    // Use the spatial order once, at publication. Bound the retain shader's
+    // test count per page even for a forest of independently animated leaves.
+    void GatherAnimatedBounds(std::size_t Count)
+    {
+        const auto Clusters = std::span(Out.Clusters).first(Count);
+        const auto Animated = [&](const FCluster& C) { return (Out.Materials[C.MaterialRow].Flags >> 1u) != 0; };
+        const auto GroupSize = (std::ranges::count_if(Clusters, Animated) + 63) / 64;
+        std::ptrdiff_t Remaining = 0;
+        for (const auto& C : Clusters)
+        {
+            if (!Animated(C)) continue;
+            if (!Remaining)
+            {
+                Out.AnimatedBounds.push_back({C.Min, C.Max});
+                Remaining = GroupSize;
+            }
+            auto& Box = Out.AnimatedBounds.back();
+            for (std::size_t K = 0; K < 3; ++K)
+            {
+                Box.Min[K] = std::min(Box.Min[K], C.Min[K]);
+                Box.Max[K] = std::max(Box.Max[K], C.Max[K]);
+            }
+            --Remaining;
+        }
+    }
+
     bool Material(U32 Id)
     {
         auto& Row = RowsBySurface[Id];
@@ -221,10 +253,12 @@ private:
         const auto& S = Surfaces[Id];
         const bool Masked = S.Blend == ESurfaceBlend::Masked;
         if (Masked && !RegisterImage(S.Albedo)) return false;
+        const auto Program = Out.Silhouettes.Find(S.Program.Silhouette);
+        if (Program == UINT32_MAX) return false;
         const auto& V = S.UVScaleOffset;
         Row = static_cast<U32>(Out.Materials.size());
         Out.Materials.push_back({{V.X,V.Y,V.Z,V.W}, S.Color.W, S.AlphaCutoff,
-            Masked ? S.Albedo.BindlessIndex : KInvalidBindlessIndex, Masked ? 1u : 0u});
+            Masked ? S.Albedo.BindlessIndex : KInvalidBindlessIndex, (Program << 1u) | U32(Masked)});
         return true;
     }
 
@@ -309,11 +343,13 @@ private:
     {
         const auto& Draw = C.Draw;
         const auto& M = Scene.Objects[Draw.ObjectIndex].World;
+        const auto& Surface = Surfaces[Draw.MaterialIndex];
         const auto Domain = Scene.VertexDomains[Draw.VertexOffset];
         if (M[3]!=0 || M[7]!=0 || M[11]!=0 || M[15]!=1 || Domain>=Scene.QuantizationBounds.size()
             || A.Positions.empty() || A.Positions.size()>UINT32_MAX
             || (!A.UV0.empty() && A.UV0.size()!=A.Positions.size())
-            || (A.UV0.empty() && Surfaces[Draw.MaterialIndex].Blend==ESurfaceBlend::Masked)
+            || (A.UV0.empty() && (!Surface.Program.Silhouette.Empty()
+                || (Surface.Blend == ESurfaceBlend::Masked && Surface.Albedo.Texture.IsValid())))
             || !Complete(A)) return false;
         FQuantizedBounds Box = Scene.QuantizationBounds[Domain];
         if (!A.Pages.empty() && !Private::NanoBounds(A,Box)) return false;
@@ -357,7 +393,6 @@ private:
                     if (!A.UV0.empty() && (!QuantizedVertexDetail::EncodeHalf(A.UV0[I].X,UV.X)
                                         || !QuantizedVertexDetail::EncodeHalf(A.UV0[I].Y,UV.Y))) return false;
                     Local[I]=static_cast<U32>(Out.Vertices.size());
-                    const auto& Surface = Surfaces[Draw.MaterialIndex];
                     FShaderFloat2 Checked;
                     if (Surface.Blend == ESurfaceBlend::Masked && Surface.Albedo.Texture.IsValid()
                         && !Private::ShadowUV(Surface.UVScaleOffset, UV, Checked)) return false;
@@ -366,7 +401,7 @@ private:
                 Out.Indices.push_back(Local[I]);
                 Cluster.Include(Out.Vertices[Local[I]].Position);
             }
-            Expand(Cluster);
+            if (!Expand(Cluster, Surface.Program.Silhouette.MaxDisplacement)) return false;
         }
         return true;
     }
@@ -377,13 +412,15 @@ private:
         const auto& Draw = C.Draw;
         const auto Source = std::span(Scene.Indices).subspan(Draw.IndexOffset,C.IndexCount);
         const auto& Surface = Surfaces[Draw.MaterialIndex];
-        const U32 Group = Surface.Blend == ESurfaceBlend::Masked && Surface.Albedo.Texture.IsValid()
+        const U32 Group = !Surface.Program.Silhouette.Empty()
+            || (Surface.Blend == ESurfaceBlend::Masked && Surface.Albedo.Texture.IsValid())
             ? Draw.MaterialIndex : UINT32_MAX;
         if (!Remap.Map(C,Source,Group,Out.Vertices.size(),[&](const FShaderFloat3& P, FQuantizedUV UV)
         {
             if (Out.Vertices.size() >= VertexLimit) return false;
             FShaderFloat2 Checked;
-            if (Group != UINT32_MAX && !Private::ShadowUV(Surface.UVScaleOffset, UV, Checked)) return false;
+            if (Surface.Blend == ESurfaceBlend::Masked && Surface.Albedo.Texture.IsValid()
+                && !Private::ShadowUV(Surface.UVScaleOffset, UV, Checked)) return false;
             Out.Vertices.push_back({P, U32{UV.X} | (U32{UV.Y} << 16)});
             return true;
         })) return false;
@@ -446,7 +483,7 @@ private:
                     Cluster.Include(Out.Vertices[Id].Position);
                 }
             }
-            Expand(Cluster);
+            if (!Expand(Cluster, Surface.Program.Silhouette.MaxDisplacement)) return false;
             First = End;
         }
         return true;
@@ -454,13 +491,16 @@ private:
 
     // Bounds enclose the exact uploaded world float positions, including
     // planar and mirrored meshes. Expand by one representable step.
-    static void Expand(FCluster& Cluster)
+    static bool Expand(FCluster& Cluster, float Displacement)
     {
         for (unsigned K = 0; K < 3; ++K)
         {
-            Cluster.Min[K] = std::nextafter(Cluster.Min[K], -MaxFloat);
-            Cluster.Max[K] = std::nextafter(Cluster.Max[K], MaxFloat);
+            const float Min = Cluster.Min[K] - Displacement, Max = Cluster.Max[K] + Displacement;
+            if (!std::isfinite(Min) || !std::isfinite(Max)) return false;
+            Cluster.Min[K] = std::nextafter(Min, -MaxFloat);
+            Cluster.Max[K] = std::nextafter(Max, MaxFloat);
         }
+        return true;
     }
 
     const FScene& Scene;
@@ -495,6 +535,8 @@ public:
     {
         if (Source.Clusters.empty()) return true;
         Textures = std::move(Source.Textures);
+        Silhouettes = std::move(Source.Silhouettes);
+        AnimatedBounds = std::move(Source.AnimatedBounds);
         ClusterGroups = Source.ClusterGroups;
         return Buffers.Upload({{
             {"GPUDriven.ShadowVertices", U::Storage, std::as_bytes(std::span(Source.Vertices))},
@@ -525,6 +567,11 @@ public:
             Next.ClusterGroupCount = ClusterGroups;
             Next.ClusterCount = static_cast<U32>(Buffers[2].Desc.SizeBytes / sizeof(FCluster)) - ClusterGroups;
             Next.MaterialCount = static_cast<U32>(Buffers[3].Desc.SizeBytes / sizeof(FMaterial));
+            if (!AnimatedBounds.empty())
+            {
+                Next.Silhouettes = &Silhouettes;
+                Next.AnimatedBounds = AnimatedBounds;
+            }
         }
         if (!Textures.empty())
         {
@@ -547,6 +594,8 @@ public:
 private:
     U64 Revision = 0;
     U32 ClusterGroups = 0;
+    FMaterialSilhouettes Silhouettes;
+    std::vector<VirtualShadow::FBounds> AnimatedBounds;
     Private::TShadowBuffers<4> Buffers;
     std::vector<FSurfaceImage> Textures;
 };

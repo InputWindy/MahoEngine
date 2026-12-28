@@ -12,7 +12,7 @@
 
 namespace Maho::Forward
 {
-template<class T>
+template<class T, class TSurfaces = void>
 struct TGraphOutput
 {
     static constexpr bool bDeclarationOnly = true;
@@ -28,12 +28,17 @@ struct TGraphOutput
     }
 };
 
-template<class TBackend>
+template<class TBackend, class TSurfaces>
 struct TVisibilityTraits
 {
     using Backend = TBackend;
     using FInput = typename Backend::FInput;
-    using FOutput = TGraphOutput<typename Backend::FOutput>;
+    // Different silhouette policies imply different conservative bounds.
+    using FOutput = TGraphOutput<typename Backend::FOutput, TSurfaces>;
+    static bool Initialize(Backend& B, const FRenderContext& Context, std::string& Error)
+    {
+        return B.Initialize(Context, Error, {TSurfaces::Programs, TSurfaces::bVertexChannels, TSurfaces::bMasked});
+    }
     using FProduces = std::tuple<FOutput>;
     static constexpr std::string_view Name = "Forward.Visibility";
     static constexpr std::int32_t Order = 0;
@@ -48,6 +53,10 @@ struct TLightCullingTraits
     using FInput = typename Backend::FInput;
     using FOutput = TGraphOutput<typename Backend::FOutput>;
     using FProduces = std::tuple<FOutput>;
+    static bool Initialize(Backend& B, const FRenderContext& Context, std::string& Error)
+    {
+        return B.Initialize(Context, Error);
+    }
     static constexpr std::string_view Name = "Forward.LightCulling";
     static constexpr std::int32_t Order = 10;
     static constexpr bool Required = true;
@@ -75,7 +84,7 @@ public:
         Error.clear();
         try
         {
-            if (Backend.Initialize(Context, Error))
+            if (TTraits::Initialize(Backend, Context, Error))
             {
                 Attached = true;
                 return true;
@@ -121,7 +130,10 @@ struct FBakedGI
 
 struct FDefaultSurfaces
 {
-    static constexpr std::array<std::string_view,0> Programs{};
+    static constexpr bool bVertexChannels = false;
+    static constexpr bool bMasked = false;
+    static constexpr unsigned TextureCount = 0;
+    static constexpr std::array<FMaterialSurfaceProgram,0> Programs{};
 };
 
 // One subrectangle in base-level texels, aligned to every supplied mip.
@@ -141,6 +153,21 @@ struct FMaterialAtlas
     FRDGTextureHandle Albedo{}, ORM{}, Normal{}, Emission{};
     std::span<const FAtlasRegion> Regions;
 };
+
+// Build the exact ordered silhouette table used by this profile. Reuse it
+// when configuring live shadow passes. Resolve each caster by Find().
+template<class TSurfaces>
+[[nodiscard]] FMaterialSilhouettes MakeSilhouettes()
+{
+    FMaterialSilhouettes Table;
+    for (const auto& P : TSurfaces::Programs)
+        if (Table.Add(P.Silhouette) == UINT32_MAX)
+        {
+            Table.Programs.push_back(P.Silhouette); // preserve the invalid table for attach diagnostics
+            break;
+        }
+    return Table;
+}
 
 struct FNoMaps
 {
@@ -168,7 +195,7 @@ template<class TVisibility = FCPUVisibility, class TLights = FSimpleLights, clas
          class TSurfaces = FDefaultSurfaces, class TMaps = FNoMaps>
 struct TMobileTraits
 {
-    using Visibility = TVisibilityTraits<TVisibility>;
+    using Visibility = TVisibilityTraits<TVisibility,TSurfaces>;
     using LightCulling = TLightCullingTraits<TLights>;
     using Indirect = TIndirect;
     using Surfaces = TSurfaces;
@@ -179,12 +206,41 @@ template<class TVisibility = FGPUVisibility, class TLights = FClusteredLights, c
          class TSurfaces = FDefaultSurfaces, class TMaps = FNoMaps>
 using TForwardPlusTraits = TMobileTraits<TVisibility, TLights, TIndirect, TSurfaces, TMaps>;
 
+// Additional surface samples use the same tile and mip layout when an
+// atlas is selected, or the full image for a material without an atlas.
+struct FMaterialTextures
+{
+    static constexpr bool bDeclarationOnly = true;
+    std::array<FRDGTextureHandle,2> Images{};
+};
+
 namespace Detail
 {
-[[nodiscard]] std::string VertexProgram(const char* Instance, bool Atlas);
+MAHO_BEGIN_PASS_PARAMETERS(FUnused)
+MAHO_END_PASS_PARAMETERS()
+MAHO_BEGIN_PASS_PARAMETERS(FChannels)
+    MAHO_VERTEX_BUFFER(2, ForwardChannels)
+MAHO_END_PASS_PARAMETERS()
+MAHO_BEGIN_PASS_PARAMETERS(FMasks)
+    MAHO_READ_BUFFER(ForwardCutoffs)
+MAHO_END_PASS_PARAMETERS()
+MAHO_BEGIN_PASS_PARAMETERS(FExtra0)
+    MAHO_SAMPLED_TEXTURE_2D(ForwardExtra0, LinearClamp)
+MAHO_END_PASS_PARAMETERS()
+MAHO_BEGIN_PASS_PARAMETERS(FExtra1)
+    MAHO_SAMPLED_TEXTURE_2D(ForwardExtra1, LinearClamp)
+MAHO_END_PASS_PARAMETERS()
+
+struct FSurfaceLayout
+{
+    bool Atlas{}, VertexChannels{}, Masked{};
+    unsigned TextureCount{};
+};
+[[nodiscard]] bool ValidTextures(const FRenderFrameContext&, const FMaterialTextures&, FSurfaceLayout);
+[[nodiscard]] std::string VertexProgram(const char* Instance, std::span<const FMaterialSurfaceProgram>, FSurfaceLayout);
 [[nodiscard]] std::string FragmentProgram(const char* Lights, const char* GI, const char* Shadow,
-                                          std::span<const std::string_view> Programs, bool Atlas);
-[[nodiscard]] FRHIGraphicsPipelineState RasterState(bool Transparent, bool Atlas) noexcept;
+                                          std::span<const FMaterialSurfaceProgram>, FSurfaceLayout);
+[[nodiscard]] FRHIGraphicsPipelineState RasterState(bool Transparent, FSurfaceLayout) noexcept;
 [[nodiscard]] bool CreateTargets(const FRenderFrameContext&, FRDGRenderTargetBindingSlots&);
 
 template<class TDraws, class TLights, class TGI, class TSampling, class TSurfaces, class TMaps>
@@ -196,6 +252,12 @@ struct TLightingShader
     using FMapBackend = TMaps;
     using FMaps = typename TMaps::FParameters;
     static constexpr bool bAtlas = TMaps::bAtlas;
+    static constexpr FSurfaceLayout Layout{bAtlas,TSurfaces::bVertexChannels,TSurfaces::bMasked,TSurfaces::TextureCount};
+    static_assert(Layout.TextureCount <= 2);
+    using FChannelInput = std::conditional_t<Layout.VertexChannels, FChannels, FUnused>;
+    using FMaskInput = std::conditional_t<Layout.Masked, FMasks, FUnused>;
+    using FTexture0 = std::conditional_t<(Layout.TextureCount >= 1), FExtra0, FUnused>;
+    using FTexture1 = std::conditional_t<(Layout.TextureCount >= 2), FExtra1, FUnused>;
     using FGeometry = typename TDraws::FParameters;
     using FLighting = typename TLights::FParameters;
     using FShadow = typename TSampling::FParameters;
@@ -208,10 +270,14 @@ struct TLightingShader
         MAHO_INCLUDE_SHADER_PARAMETERS(FLighting, Lights)
         MAHO_INCLUDE_SHADER_PARAMETERS(FShadow, Shadow)
         MAHO_INCLUDE_SHADER_PARAMETERS(FMaps, Maps)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FChannelInput, Channels)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FMaskInput, Masks)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FTexture0, Extra0)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FTexture1, Extra1)
         MAHO_SHADER_VALUE(FShaderMatrix4, ViewProjection)
         MAHO_SHADER_VALUE(FShaderFloat4, EyeWidth)
         MAHO_SHADER_VALUE(FShaderFloat4, SunHeight)
-        MAHO_SHADER_VALUE(FShaderFloat4, SunRadiance)
+        MAHO_SHADER_VALUE(FShaderFloat4, SunRadianceTime)
     MAHO_END_PASS_PARAMETERS()
     // Project hooks run during shader compilation, under OnAttach's failure
     // boundary. The source for each type is immutable after its first success.
@@ -221,7 +287,7 @@ struct TLightingShader
         {
             const char* Text = TDraws::VertexSource();
             if (!Text || !*Text) return {};
-            static const auto Source = VertexProgram(Text,bAtlas);
+            static const auto Source = VertexProgram(Text,Programs,Layout);
             return Source;
         }
     };
@@ -233,7 +299,7 @@ struct TLightingShader
             const char* GI = TGI::Source();
             const char* Shadow = TSampling::Source();
             if (!Lights || !*Lights || !GI || !*GI || !Shadow || !*Shadow) return {};
-            static const auto Source = FragmentProgram(Lights, GI, Shadow, Programs,bAtlas);
+            static const auto Source = FragmentProgram(Lights, GI, Shadow, Programs,Layout);
             return Source;
         }
     };
@@ -286,11 +352,10 @@ private:
         R.SampleCount = ERHISampleCount::Count1;
         R.ShaderFormat = ERHIShaderFormat::SpirV;
         R.MinColorAttachments = 1;
-        if constexpr (Backend::bAtlas)
-        {
-            R.MinTextureDimension2D = 1;
-            R.MinStorageBufferRange = sizeof(FAtlasRegion);
-        }
+        if constexpr (Backend::bAtlas || Backend::Layout.TextureCount) R.MinTextureDimension2D = 1;
+        if constexpr (Backend::bAtlas) R.MinStorageBufferRange = sizeof(FAtlasRegion);
+        if constexpr (Backend::Layout.Masked)
+            R.MinStorageBufferRange = std::max<std::uint64_t>(R.MinStorageBufferRange, sizeof(float));
         R.MinPushConstantBytes = sizeof(FShaderMatrix4) + 3*sizeof(FShaderFloat4);
         R = CombineRenderRequirements(R, FShadowPipeline::Requirements);
         return CombineRenderRequirements(R, FGI::Requirements);
@@ -315,12 +380,21 @@ public:
     {
         if (!Context.ShaderCompiler || Compiled || Opaque.IsValid()) return false;
         Error.clear();
-        for (const auto Body : FShader::Programs)
-            if (Body.empty() || !FMaterialSurfaceProgram::IsPortable(Body))
+        std::uint32_t Count = 0;
+        for (const auto& Program : FShader::Programs)
+        {
+            if (!Program.IsValid() || (Program.Body.empty() && Program.Silhouette.Empty()))
             {
                 Error = "Invalid forward surface program";
                 return false;
             }
+            Count = std::max(Count,Program.TextureCount);
+        }
+        if (Count != FShader::Layout.TextureCount)
+        {
+            Error = "Forward texture count must match the selected material programs";
+            return false;
+        }
         Compiled = Context.ShaderCompiler->Compile<FShader>(Error);
         return static_cast<bool>(Compiled);
     }
@@ -348,6 +422,16 @@ public:
                 return Context.RequestAbort();
         }
         else if (Board->Contains<FMaterialAtlas>()) return Context.RequestAbort();
+        if constexpr (FShader::Layout.VertexChannels) P.Channels.ForwardChannels = Draws->Channels;
+        if constexpr (FShader::Layout.Masked) P.Masks.ForwardCutoffs = Draws->Cutoffs;
+        if constexpr (FShader::Layout.TextureCount)
+        {
+            const auto* Textures = Board->Find<FMaterialTextures>();
+            if (!Textures || !Detail::ValidTextures(Context,*Textures,FShader::Layout)) return Context.RequestAbort();
+            P.Extra0.ForwardExtra0 = Textures->Images[0];
+            if constexpr (FShader::Layout.TextureCount == 2) P.Extra1.ForwardExtra1 = Textures->Images[1];
+        }
+        else if (Board->Contains<FMaterialTextures>()) return Context.RequestAbort();
         if constexpr (!std::same_as<FSampling, Shadow::FNoShadow>)
         {
             const auto* Packet = Shadows ? Shadows->Main.template Get<FSampling>() : nullptr;
@@ -357,8 +441,8 @@ public:
         if (!Opaque.IsValid() || !Alpha.IsValid())
         {
             if (!Compiled) return Context.RequestAbort();
-            auto A = Context.Pipelines.PrepareGraphicsPipeline(Compiled, Detail::RasterState(false,FShader::bAtlas));
-            auto B = Context.Pipelines.PrepareGraphicsPipeline(Compiled, Detail::RasterState(true,FShader::bAtlas));
+            auto A = Context.Pipelines.PrepareGraphicsPipeline(Compiled, Detail::RasterState(false,FShader::Layout));
+            auto B = Context.Pipelines.PrepareGraphicsPipeline(Compiled, Detail::RasterState(true,FShader::Layout));
             if (!A.IsValid() || !B.IsValid()) return Context.RequestAbort();
             Opaque = std::move(A);
             Alpha = std::move(B);
@@ -377,7 +461,7 @@ public:
         const auto& Color = View->SunRadiance;
         P.EyeWidth = {Eye[0], Eye[1], Eye[2], float(Context.TargetExtent.Width)};
         P.SunHeight = {Sun[0], Sun[1], Sun[2], float(Context.TargetExtent.Height)};
-        P.SunRadiance = {Color[0], Color[1], Color[2], 0};
+        P.SunRadianceTime = {Color[0], Color[1], Color[2], View->Time};
         if (!Context.Builder.AddPass("Forward.Opaque", Opaque, P, Draws->Draw(false))) return Context.RequestAbort();
         auto& Main = Board->Emplace<FRenderViews>().Main;
         Main.SceneColor = {P.RenderTargets[0].Texture, ERenderAlpha::Opaque};

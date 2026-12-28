@@ -196,7 +196,8 @@ struct FMeshEntry
     template<class Payload>
     bool Validate(std::span<const Payload> Data)
     {
-        if (Data.size() != Source.Meta->Lods.size()) return false;
+        if (Data.size() != Source.Meta->Lods.size()
+            || (!Source.Channels.empty() && Data.size() != Source.Channels.size())) return false;
         Bounds.Min.fill(KMaxScreen);
         FShaderFloat3 Max{-KMaxScreen, -KMaxScreen, -KMaxScreen};
         for (std::size_t I = 0; I < Data.size(); ++I)
@@ -205,11 +206,22 @@ struct FMeshEntry
             const auto& L = Data[I];
             if (L.Vertices.size() != Desc.VertexCount || L.Indices.size() != Desc.IndexCount
                 || std::ranges::any_of(L.Indices, [&](auto Index) { return Index >= Desc.VertexCount; })) return false;
+            if (!Source.Channels.empty())
+            {
+                const auto& C = Source.Channels[I];
+                if ((!C.UV1.empty() && C.UV1.size() != L.Vertices.size())
+                    || (!C.Color.empty() && C.Color.size() != L.Vertices.size())) return false;
+                for (const auto& UV : C.UV1)
+                    if (!(std::abs(UV[0]) < 65520.f && std::abs(UV[1]) < 65520.f)) return false;
+                for (const auto& Tint : C.Color)
+                    for (const auto Value : Tint) if (!(Value >= 0 && Value <= 1)) return false;
+            }
             for (const auto& V : L.Vertices)
             {
                 const auto Finite = [](float Value) { return std::isfinite(Value); };
                 if (!std::ranges::all_of(V.Position, Finite) || !std::ranges::all_of(V.Normal, Finite)
-                    || !std::ranges::all_of(V.Tangent, Finite) || !std::ranges::all_of(V.UV0, Finite)) return false;
+                    || !std::ranges::all_of(V.Tangent, Finite)
+                    || !(std::abs(V.UV0[0]) < 65520.f && std::abs(V.UV0[1]) < 65520.f)) return false;
                 const FVec3 Normal{V.Normal[0], V.Normal[1], V.Normal[2]};
                 const FVec3 Tangent{V.Tangent[0], V.Tangent[1], V.Tangent[2]};
                 const float Area = Normal.Cross(Tangent).LengthSq();
@@ -228,8 +240,7 @@ struct FMeshEntry
                 }
                 else
                 {
-                    if (std::abs(V.UV0[0]) >= 65520.f || std::abs(V.UV0[1]) >= 65520.f
-                        || !FQuantizedStreams::ValidBasis(V)) return false;
+                    if (!FQuantizedStreams::ValidBasis(V)) return false;
                     for (unsigned Axis = 0; Axis < 3; ++Axis)
                     {
                         Bounds.Min[Axis] = std::min(Bounds.Min[Axis], V.Position[Axis]);
@@ -267,11 +278,40 @@ struct FMeshEntry
         return true;
     }
 
+    bool StoreChannels(std::vector<FPackedVertexChannels>& Dest, std::uint32_t Level) const
+    {
+        if (Source.Channels.empty()) return true;
+        const auto& C = Source.Channels[Level];
+        if (C.UV1.empty() && C.Color.empty()) return true;
+        const auto Base = Levels[Level].Vertex;
+        const auto Count = Source.Meta->Lods[Level].VertexCount;
+        Dest.resize(std::size_t{Base} + Count);
+        for (std::size_t I = 0; I < Count; ++I)
+            if (!PackVertexChannels(C.UV1.empty() ? FShaderFloat2{} : C.UV1[I],
+                    C.Color.empty() ? FShaderFloat4{1,1,1,1} : C.Color[I], Dest[Base+I])) return false;
+        return true;
+    }
+
     bool Upload(FScene& Output, std::uint32_t Level)
     {
         if (Levels[Level].Stored) return true;
         if (Source.Meta->bIsSkinned)
-            return Store(Source.Skinned[Level], Output.SkinVertices, Output.Indices, Levels[Level]);
+        {
+            if (!Store(Source.Skinned[Level], Output.SkinVertices, Output.Indices, Levels[Level])) return false;
+            // Skin keeps its float2 attribute binding, but silhouette input
+            // must equal the half2 seen by the shadow casters. Round once on
+            // publication, before any camera, velocity or depth pass.
+            for (auto& V : std::span(Output.SkinVertices).subspan(Levels[Level].Vertex))
+            {
+                for (auto& UV : V.UV0)
+                {
+                    std::uint16_t Half;
+                    if (!QuantizedVertexDetail::EncodeHalf(UV, Half)) return false;
+                    UV = QuantizedVertexDetail::DecodeHalf(Half);
+                }
+            }
+            return StoreChannels(Output.SkinChannels, Level);
+        }
         if (Domain == UINT32_MAX)
         {
             if (Output.QuantizationBounds.size() > UINT16_MAX) return false;
@@ -280,7 +320,7 @@ struct FMeshEntry
         }
         if (!Store(Source.Rigid[Level], Output.Vertices, Output.Indices, Levels[Level])) return false;
         Output.VertexDomains.resize(Output.Vertices.size(), static_cast<std::uint16_t>(Domain));
-        return true;
+        return StoreChannels(Output.Channels, Level);
     }
 };
 
@@ -418,6 +458,7 @@ public:
             if (!Emit(*Proxy)) return false;
         }
         if (!Transforms.empty()) return Fail("Previous transform has no matching proxy instance");
+        if (!Out.MaterialDisplacements.empty() && !ExpandDisplacements()) return false;
         return true;
     }
 
@@ -426,6 +467,45 @@ private:
     {
         Error = Message;
         return false;
+    }
+
+    bool ExpandDisplacements()
+    {
+        // Sections of the same instance are contiguous. Use one envelope
+        // across all its LODs, including per-instance material overrides.
+        auto Remaining = std::span(Out.Candidates);
+        while (!Remaining.empty())
+        {
+            const auto ObjectId = Remaining.front().Draw.ObjectIndex;
+            std::size_t Count = 0;
+            float Limit = 0;
+            for (const auto& Draw : Remaining)
+            {
+                if (Draw.Draw.ObjectIndex != ObjectId) break;
+                Limit = std::max(Limit, Out.MaterialDisplacements[Draw.Draw.MaterialIndex]);
+                ++Count;
+            }
+            if (Limit > 0)
+            {
+                auto Bounds = Remaining.front().HalfSize;
+                for (unsigned Axis = 0; Axis < 3; ++Axis)
+                {
+                    auto& Half = Bounds[Axis];
+                    // Compare the residual. Adding a tiny displacement to a
+                    // very large bound directly can lose it even in double.
+                    const float Large = std::max(Half, Limit), Small = std::min(Half, Limit);
+                    if (Small > double(KMaxScreen) - Large) return Fail("Unrepresentable material displacement");
+                    Half = Large + Small;
+                    if (double(Half) - Large < Small) Half = std::nextafter(Half, KMaxScreen);
+                    const auto Origin = std::abs(Remaining.front().Center[Axis]);
+                    if (std::min(Origin, Half) > double(KMaxScreen) - std::max(Origin, Half))
+                        return Fail("Displaced object bound overflow");
+                }
+                for (auto& Draw : Remaining.first(Count)) std::copy_n(Bounds.begin(), 3, Draw.HalfSize.begin());
+            }
+            Remaining = Remaining.subspan(Count);
+        }
+        return true;
     }
 
     bool IndexSources(const FSceneInput& Input)
@@ -438,6 +518,13 @@ private:
                 return Fail("Invalid or duplicate material row");
         }
         Out.Materials.assign(Input.Materials.begin(), Input.Materials.end());
+        if (!Input.MaterialDisplacements.empty())
+        {
+            if (Input.MaterialDisplacements.size() != Input.Materials.size()
+                || !std::ranges::all_of(Input.MaterialDisplacements, [](float X) { return X >= 0 && std::isfinite(X); }))
+                return Fail("Invalid material displacement table");
+            Out.MaterialDisplacements.assign(Input.MaterialDisplacements.begin(), Input.MaterialDisplacements.end());
+        }
         for (const auto& Mesh : Input.Meshes)
         {
             if (!Mesh.Mesh.IsValid() || !Mesh.Meta || !IsValidMeshMeta(*Mesh.Meta))

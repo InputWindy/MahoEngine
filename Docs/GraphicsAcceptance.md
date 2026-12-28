@@ -1,5 +1,11 @@
 # Graphics 冻结与验收
 
+## 2026-12-28 材质表达第一阶段
+
+**Graphics 整体恢复冻结。** 本轮从 `784a7ec` 开始的材质表达专项授权已结束。共用的表面、世界位置偏移与覆盖率程序替代独立的可见性风摆和遮罩入口。用法与限制见[材质约定](ArtMaterials.md)，测试方法、实景结果和性能代价见[材质专项验收](ArtMaterialAcceptance.md)。本轮未变更 Engine、资产、Gameplay 或原始场景文件。
+
+按[冻结清单算法](GameplayAcceptance.md#冻结清单)核对 `Plugins/Graphics/` 下的 245 个版本库文件，SHA-256 为 `e56a7bf290a22af76838318c3d335a1edc4e78b3be5401713dec5529c604fdb1`。目录外的样例、测试和验收记录单独维护。
+
 ## 2026-12-28 美术场景与材质程序
 
 Graphics 整体恢复冻结。[本轮验收](ArtSceneAcceptance.md) 记录材质表达、时域、场景还原、预算与性能、自动化回放。Windows Development 与 Shipping 各 137/137。Android ARM64 交叉编译，移动档桌面测试与移动实机验收单列。公开编写方式见[美术材质](ArtMaterials.md)，[大场景光照](LargeSceneLighting.md) 记录算法取舍与对照。原有验收章节保留当时的接口、设备与统计口径。

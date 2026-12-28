@@ -63,11 +63,28 @@ static_assert(FTraits::Requirements.MinTextureDimension2D == 512);
 static_assert(FSingle::Requirements.MinTextureDimension2D == 64);
 static_assert(Shadow::TCSMTraits<2, 512>::Requirements.MinTextureDimension2D == 1024);
 static_assert(std::is_same_v<Shadow::TShadowRequests<Shadow::FPrebuiltCSMTraits>::FRequest, Shadow::FCascades>);
+static_assert(FTraits::Requirements.MinPushConstantBytes == 8);
+static_assert(Shadow::FCascadeDepthPasses::SilhouettePushBytes == 32);
+
+FMaterialSilhouettes TestPrograms()
+{
+    FMaterialSilhouettes Programs;
+    REQUIRE(Programs.Add({"offset.x = time;", {}, 1.f}) == 1u);
+    return Programs;
+}
 
 void CheckShadowRequirements(const FRenderer& Renderer)
 {
     auto Caps = Renderer.GetResolvedCaps();
     REQUIRE(CheckRenderRequirements(FTraits::Requirements, Caps));
+    const FShadowPipeline::TProducer<FTraits> Animated{TestPrograms()};
+    const auto Dynamic = Animated.GetRequirements();
+    REQUIRE(Dynamic.MinPushConstantBytes == 32);
+    Caps.Raw.MaxPushConstantBytes = 31;
+    REQUIRE(!CheckRenderRequirements(Dynamic, Caps));
+    REQUIRE(CheckRenderRequirements(FTraits::Requirements, Caps));
+    Caps.Raw.MaxPushConstantBytes = 32;
+    REQUIRE(CheckRenderRequirements(Dynamic, Caps));
     Caps.Raw.MaxTextureDimension2D = 511;
     REQUIRE(!CheckRenderRequirements(FTraits::Requirements, Caps));
     REQUIRE(CheckRenderRequirements(FSingle::Requirements, Caps));
@@ -93,6 +110,9 @@ struct FCase
     bool Single = false;
     bool LateViews = false;
     bool PrebuiltOnly = false;
+    std::uint32_t Program = 0;
+    float MaterialTime = 0;
+    const FMaterialSilhouettes* Programs = nullptr;
 
     bool IsGrid() const { return Source == ESource::Grouped || Source == ESource::Interleaved || Source == ESource::Distinct; }
 };
@@ -169,6 +189,17 @@ public:
     std::string_view GetName() const noexcept override { return "ShadowTest.Source"; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
+        auto Caps = *Ctx.Caps;
+        auto Limited = Ctx;
+        Limited.Caps = &Caps;
+        Caps.Raw.MaxPushConstantBytes = 31;
+        std::string Error;
+        Shadow::FCascadeDepthPasses Passes;
+        REQUIRE(!Passes.Initialize(Limited, Error, TestPrograms()) && !Error.empty());
+        auto Invalid = TestPrograms();
+        Invalid.Programs.front().MaxDisplacement = 0;
+        Error.clear();
+        REQUIRE(!Passes.Initialize(Ctx, Error, Invalid) && !Error.empty());
         auto Upload = [&](Shadow::FImage& Image, const auto& Pixels)
         {
             Image.Texture = Ctx.RHI->CreateTexture(Image.Desc);
@@ -226,6 +257,7 @@ public:
         case EProjection::ParallelXY: First[1] = 1; First[5] = 0; break;
         }
         auto& C = P.Request.Cascades;
+        P.Request.MaterialTime = Test.MaterialTime;
         C.WorldToClip = std::span(P.Matrices).first(Test.Levels);
         C.Strength = Test.Strength;
         C.NormalOffset = C.OffsetPerLevel = 0;
@@ -265,7 +297,9 @@ public:
                 static constexpr FCasters Mesh;
                 P.Draws[0] = {0, 24};
                 P.Draws[1] = {24, Test.BadRange ? 27u : 24u, Alpha, .5f, Test.Opacity};
+                P.Draws[1].Program = Test.Program;
                 SetGeometry(Mesh, P.Draws);
+                P.Geometry.Silhouettes = Test.Programs;
             }
             REQUIRE(P.Geometry.Vertices.IsValid() && P.Geometry.Indices.IsValid());
             P.Request.Geometry = &P.Geometry;
@@ -550,10 +584,13 @@ void CheckCases(FRenderer& Renderer, FReceiver& Receiver, FTaskSystem& Tasks)
         for (auto Projection : {EProjection::NonFinite, EProjection::ZeroW, EProjection::ZeroX,
                                 EProjection::ZeroY, EProjection::ParallelXY})
             Reject({.Source = Source, .Projection = Projection});
+    const auto Unexpected = TestPrograms();
     for (const auto& Bad : {
         FCase{.Levels = 0}, FCase{.Levels = 5}, FCase{.Source = ESource::Missing},
         FCase{.Source = ESource::Both}, FCase{.Opacity = -1}, FCase{.Strength = 2},
         FCase{.BadRange = true},
+        FCase{.Program = 1}, FCase{.Program = 1, .Programs = &Unexpected},
+        FCase{.MaterialTime = std::numeric_limits<float>::quiet_NaN()},
         FCase{.Capture = true, .DepthOnly = true}, FCase{.Capture = true, .BadViewCount = true}})
         Reject(Bad);
 }
@@ -659,6 +696,10 @@ class FShadowFeatureTests final : public FEngineBase
     {
         FSource Source;
         FShadowPipeline::TProducer<FTraits> Shadows;
+        const auto Motion = TestPrograms();
+        FMaterialSilhouettes Dissolve;
+        REQUIRE(Dissolve.Add({{}, "if (time == 0.0) alpha = 0.0;", 0.f}) == 1u);
+        FShadowPipeline::TProducer<FTraits> Moving{Motion}, Fading{Dissolve};
         FShadowPipeline::TProducer<FSingle> Single;
         FShadowPipeline::TProducer<Shadow::FPrebuiltCSMTraits> Prebuilt;
         FReceiver Receiver;
@@ -688,9 +729,38 @@ class FShadowFeatureTests final : public FEngineBase
         Measure(Renderer, Tasks, {.Source = ESource::Distinct}, 16);
         Tasks.Advance(Tasks.Frame() + 1);
         CheckCases(Renderer, Receiver, Tasks);
+        REQUIRE(Renderer.DetachExternalFeature(&Shadows));
+        // Same shader types, program id and resources, opposite silhouettes.
+        // Detaching and reattaching must not reuse a different program's PSO.
+        const auto CheckProgram = [&](bool Shift)
+        {
+            auto& Producer = Shift ? Moving : Fading;
+            REQUIRE(Renderer.AttachExternalFeature(&Producer));
+            FCase Case{.Program = 1, .Programs = Shift ? &Dissolve : &Motion};
+            const auto Render = [&] { return Renderer.RenderFrame(Tasks, {.UserFrameData = &Case}); };
+            REQUIRE(!Render());
+            Case.Programs = Shift ? &Motion : &Dissolve;
+            Case.Program = 2;
+            REQUIRE(!Render());
+            Case.Program = 1;
+            for (const float Time : {0.f, 1.f, 0.f})
+            {
+                Case.MaterialTime = Time;
+                const auto Graph = Render();
+                REQUIRE(Graph && Renderer.WaitForSubmissions());
+                auto Reference = Case;
+                // At t=1 translation moves the masked quad outside its tile.
+                // The coverage-only program erases the same quad at t=0.
+                if (Shift == (Time == 1.f)) Reference.Opacity = 0;
+                CheckPixels(Renderer, Graph, Reference);
+            }
+            REQUIRE(Renderer.DetachExternalFeature(&Producer));
+        };
+        CheckProgram(true);
+        CheckProgram(false);
+        CheckProgram(true);
         // Swap just the policy. The same receiver must work unchanged and
         // requests exceeding this policy's limit must be rejected up front.
-        REQUIRE(Renderer.DetachExternalFeature(&Shadows));
         REQUIRE(Renderer.AttachExternalFeature(&Single));
         const auto Visits = Receiver.Visits;
         FCase Input{.Levels = 2, .Single = true};

@@ -35,7 +35,7 @@ inline bool ValidView(const FView& View)
 {
     const auto& M = View.ViewProjection;
     return Finite(M) && Finite(View.Eye) && Unit(View.Forward) && Unit(View.SunDirection)
-        && Nonnegative(View.SunRadiance) && (M[3] || M[7] || M[11] || M[15]);
+        && std::isfinite(View.Time) && Nonnegative(View.SunRadiance) && (M[3] || M[7] || M[11] || M[15]);
 }
 
 inline FRDGBufferHandle Upload(FRDGGraphView& Graph, const auto& Values, ERHIBufferUsage Usage, const char* Name)

@@ -52,7 +52,11 @@ Gameplay 只发布一份 [FRenderSceneSnapshot](../../../Gameplay/Features/Rende
 ```cpp
 namespace GD = Maho::GPUDriven;
 // Snapshot、Meshes、Instances、Poses、HeightSources、MaterialIds 来自本次冻结的输入。
-const GD::FSceneInput Input{Snapshot, Meshes, Instances, Poses, HeightSources, MaterialIds};
+GD::FSceneInput Input{Snapshot, Meshes, Instances, Poses, HeightSources, MaterialIds};
+std::vector<float> Displacements;
+for (const auto& Row : Surfaces)
+    Displacements.push_back(Row.Program.Silhouette.MaxDisplacement);
+Input.MaterialDisplacements = Displacements;
 auto Scene = Backend->Build(Input, Error);
 if (!Scene) return false;
 
@@ -65,8 +69,30 @@ if (!Virtual) return false;
 
 - 级联适配器 [CreateCascadeCasters](../GeometryRenderFeature/Public/GPUDriven/CascadeCasters.h) 链接 `Maho::GPUDrivenCascadeCasters`。它使用普通顶点和索引缓冲，无需开启 Bindless、多绘制间接、GPU Driven 主绘制或任何虚拟页功能。虚拟页适配器 [CreateVirtualCasters](../GeometryRenderFeature/Public/GPUDriven/ShadowCasters.h) 链接 `Maho::GPUDrivenShadowCasters`。只创建管线选用的投影包。只用现成图集或独立的几何提供方时，可省略整个场景转换。
 - [FShadowScene](../GeometryRenderFeature/Public/GPUDriven/ShadowScene.h) 借用构建结果和材质行，只在创建投影包时读取。`Surfaces` 的材质标识须与场景行表逐行相同。`ShadowMask` 选择能投影的层，独立于相机可见层。实例和材质覆盖沿用场景解析结果。地形通过 `FShadowHeights` 提供匹配版本的高度图第零级红通道，按行连续存储，带整张图集实际宽高。缺失、重复或范围错误均拒绝，不能从 GPU 临时读回。骨骼采用当前帧骨矩阵，样条使用当前曲线与滚转。刚体和样条使用与主绘制相同的位置量化域。
-- 两条路径均跳过半透明。遮罩使用半精度 UV、`UVScaleOffset`、基色 alpha、颜色透明度与裁剪阈值。未绑定贴图时按颜色透明度判定整段去留。有贴图时，CSM 用 `LinearClamp`。要匹配其边界，VSM 注册同一贴图时显式传 `ERHISamplerType::LinearClamp`，由注册者保证槽对应的采样器和图像正确。CSM 不要求注册槽。
+- 两条路径均跳过半透明。遮罩使用半精度 UV、`UVScaleOffset`、基色 alpha、颜色透明度与裁剪阈值。未绑定贴图且未配置覆盖率程序时，按颜色透明度判定整段去留。有贴图时，CSM 用 `LinearClamp`。要匹配其边界，VSM 注册同一贴图时显式传 `ERHISamplerType::LinearClamp`，由注册者保证槽对应的采样器和图像正确。CSM 不要求注册槽。
 - 资产、姿态、蒙版内容、可投影集合、变换或相对原点变化时重建受影响的包。适配器按实例展开并保留全部投影层级，两种布局各自占用设备内存。只移动相机或光线时复用几何。应由管线持有 `Scene` 及所选投影包，替换后旧包保活到最后一张使用它的图退休。首次导入通过 RDG 复制到设备本地，声明、准入或录制失败后可以重试。
+
+### 与主绘制共享材质轮廓
+
+含世界位置偏移的场景在建立空间索引前，按完整材质表的顺序填写 `FSceneInput::MaterialDisplacements`。没有位移的场景可省略整个数组。VSM 还会按照每个簇的实际顶点和对应材质的最大位移，为投影另算保守范围。
+
+对使用世界位置偏移或覆盖率程序的材质，在初始化时从完整材质表提取 [FMaterialSilhouettes](../../Material/Public/Material/SurfaceProgram.h)。使用下面的构造方式替换前面示例的 CSM 实例，并在 VSM 提供方创建前填写同一份配置。
+
+```cpp
+const auto Programs = GD::CollectSilhouettes(Surfaces);
+if (!Programs.IsValid()) return false;
+FShadows::TProducer<FCascades> Cascaded{Programs};
+Maho::VirtualShadow::FLiveConfig PageConfig{};
+PageConfig.Silhouettes = Programs;
+auto PageMap = Maho::VirtualShadow::CreateLive(Context, PageConfig, Error);
+if (!PageMap) return false;
+```
+
+挂载时编译，动态绘制使用从 1 开始的程序编号，0 保留原有静态行为。两种适配器用相同的材质顺序生成投影包。带程序的几何要求表内容及顺序与对应生产者一致，误配时中止声明。空表跳过动态程序的编译。静态 CSM 最少需要 8 字节推送常量，启用动态轮廓的实例需要 32 字节。项目独立使用 CSM 时可直接传入程序表，无需 Material 服务。
+
+将主绘制所用的同一个有限时间值写入 `FShadowView::MaterialTime`。世界位置偏移在骨骼、样条、地形及世界变换之后计算，输入相对世界位置和原始 UV0。覆盖率程序接收原始 UV0 和颜色透明度乘基础贴图 alpha 的结果，允许从常量零恢复覆盖。仅采样贴图时应用 `UVScaleOffset`。只变化时间时复用投影包并保留它的缓存版本，VSM 自动更新动画涉及的页。更换程序需重建对应投影包与生产者。
+
+**使用边界。** 轮廓代码只接收上述输入，不能读取表面着色程序的 UV1、顶点色、自定义纹理、材质实例参数或视图相关值。位移逐轴限制在 `±MaxDisplacement`，有位移代码时必须提供有限正上限。遮罩通过 `alpha >= AlphaCutoff` 时才写深度。不透明行不能指定覆盖率程序。预建图集直接消费提供的数据，应用自行保证其时间和内容有效。
 
 ## 按视图交接
 
@@ -100,7 +126,7 @@ Board.Emplace<Sh::TShadowRequests<FCascades>>().Captures = *Requests;
 
 **[CSM](Public/ShadowRenderFeature/CSM.h)** 使用相对于视图原点的列主序世界到光源裁剪矩阵，深度为正向 [0,1]。项目给定 1 至 4 个沿相机视轴递增的最远距离和向光源侧的额外覆盖距离。`Prepare` 按 Traits 的块大小调用 [BuildCascadeProjections](Public/ShadowRenderFeature/CascadeProjection.h)，使投影中心对齐到整纹素。独立调用投影函数时也支持正向 Z、正交、非对称透视和无限远，斜近裁面不支持。采样按覆盖选择首个有效投影，九点 PCF 限制在该级内部。
 
-- 实时绘制传 [FCascadeGeometry](Public/ShadowRenderFeature/CascadeDepth.h)。每个顶点为相对位置和 UV，索引为 32 位绝对索引。没有贴图的区间直接写深度，遮罩区间以纹理 alpha、透明度和阈值裁剪。`Levels` 的第 i 位控制该段能否绘入第 i 级，默认覆盖全部级。适配器按光源投影的世界纹素大小选择每一级的 LOD，仅合并选择结果、遮罩和绘制状态一致的连续区间。空几何明确清为全亮。`FCascadeDepthPasses` 也能独立生成 D32 图集。
+- 实时绘制传 [FCascadeGeometry](Public/ShadowRenderFeature/CascadeDepth.h)。每个顶点为相对位置和 UV，索引为 32 位绝对索引。静态区间无贴图时直接写深度，带遮罩时使用变换后的 UV。动态区间传原始 UV0、`Program` 和可选的贴图及其变换。`Levels` 的第 i 位控制该段能否绘入第 i 级，默认覆盖全部级。适配器按光源投影的世界纹素大小选择每一级的 LOD，仅合并选择结果、遮罩和绘制状态一致的连续区间。空几何明确清为全亮。`FCascadeDepthPasses` 也能独立生成 D32 图集。
 - 单级、双级、三至四级实时图集分别为 1×1、2×1、2×2 个方形块。`TileResolution` 是每块边长。直接绑定独立实时图集时传 `ECascadePacking::Compact`。`Geometry` 为空时使用已有的 2×2 方形图集，填写外部 `Texture` 和真实描述，或本图的 `GraphTexture`。两种资源来源互斥。支持单采样 D32 和 R32 浮点深度。
 
 **[VSM](Public/ShadowRenderFeature/VSM.h)** 每个视图只提供 `Prebuilt` 或 `Live` 之一。实时请求使用与场景深度匹配的相机和视投影。`Direction` 表示光线传播方向。可选 [默认虚拟页提供方](../../VirtualShadowMap/README.md) 和 [GPU Driven 几何适配器](../GeometryRenderFeature/Public/GPUDriven/ShadowCasters.h)，分别链接 `Maho::VirtualShadowMap` 与 `Maho::GPUDrivenShadowCasters`。
@@ -108,4 +134,9 @@ Board.Emplace<Sh::TShadowRequests<FCascades>>().Captures = *Requests;
 - 同一张图的各视图必须使用各自的 `ILiveShadowMap`，可以共用 `IVirtualCasters`。同一设备与 RDG 实例内按图复用导入结果。在驱动线程上，取得有效执行凭证后、下次声明前，对所有相关视图连续调用 `FLiveVSM::Observe`。即使提交仍在进行也要转交凭证。共享投影几何每图只收到一次通知。缓存是否可复用由页提供方确认。`FVSMFeedback` 只供图内诊断，正常路径不读回、不等待。
 - 投影内容改变时递增版本或提交新旧边界。设备丢失时通知独立提供方，重建设备或 RDG 实例时重新创建投影提供方。正常退出先排空，再释放提供方、资源和服务借用。
 
-[同快照混合测试](../../../../Tests/Integration/GPUDrivenShadowAdapterTests.h) 覆盖实时三视图像素对照、缓存版本与失败恢复。[投影包测试](../../../../Tests/Integration/GPUDrivenShadowSceneTests.h) 覆盖全部网格代理、LOD 和大量实例。[独立 CSM 测试](../../../../Tests/Integration/ShadowFeatureTests.cpp) 覆盖无窗口移动档位、预建和实时图集、遮罩、失败恢复与批次压力。[混合视图测试](../../../../Tests/Integration/GPUDrivenLightingTests.h) 验证同图交换两个后端后的 HDR 读回。[实时 VSM 测试](../../../../Tests/Integration/GPUDrivenLiveShadowTests.h) 覆盖共享几何、独立缓存和压力下的页面有效性。运行结果见 [Graphics 验收](../../../../Docs/GraphicsAcceptance.md)。
+## 验证场景
+
+- [同快照混合测试](../../../../Tests/Integration/GPUDrivenShadowAdapterTests.h) 同时绘制主视图 VSM、实时 CSM 捕获和无阴影参考捕获。固定投影包，按时间平移遮罩、完全消隐，再用原始 UV0 从无贴图的低透明度行恢复覆盖。像素与页反馈分开断言。静态和动画各预热 144 图，再连续提交 96 图，检查批内零阻塞上传、零回读和零资源创建销毁。计时包含三个视图及队列尾部的提交等待。
+- [投影包测试](../../../../Tests/Integration/GPUDrivenShadowSceneTests.h) 验证全套网格代理与 LOD，对 8192 个实例和 24576 个簇分别生成静态及位移投影包。相同程序仍应合并为两个 CSM 绘制区间，动态簇合并后的失效范围须覆盖声明的最大位移。
+- [独立 CSM 测试](../../../../Tests/Integration/ShadowFeatureTests.cpp) 使用无窗口移动档位，检查预建和实时图集、遮罩、失败恢复、批次压力与推送常量边界。保持同一程序编号，轮流挂载只改变位置和只改变覆盖率的程序并核对相反的像素结果，拒绝错误程序表及越界编号。
+- [混合视图测试](../../../../Tests/Integration/GPUDrivenLightingTests.h) 验证同图交换两个后端后的 HDR 读回。[实时 VSM 测试](../../../../Tests/Integration/GPUDrivenLiveShadowTests.h) 覆盖共享几何、独立缓存和压力下的页面有效性。运行结果见 [Graphics 验收](../../../../Docs/GraphicsAcceptance.md)。

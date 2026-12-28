@@ -2,6 +2,7 @@
 #pragma once
 
 #include <RDG/PassParameters.h>
+#include <Material/SurfaceProgram.h>
 #include <ShadowRenderFeature/ShadowView.h>
 
 #include <cstdint>
@@ -18,7 +19,8 @@ struct FRenderFrameContext;
 namespace Maho::Shadow
 {
 // Position is relative to the same world origin as WorldToClip. UV is
-// already transformed for the mask. A packed vertex stream has stride 20.
+// already transformed for a static mask. Draws with a silhouette program
+// use the unmodified mesh UV and transform only the texture lookup.
 struct FCascadeVertex
 {
     FShaderFloat3 Position{};
@@ -56,14 +58,17 @@ inline bool IsCascadeMask(const FRHITextureDesc& Desc) noexcept
 }
 } // namespace Detail
 
-// Draw a nonempty triangle list. With no Alpha texture the draw is opaque.
-// Otherwise keep texture(Alpha, UV).a * Opacity >= Cutoff (linear clamp).
+// Draw a nonempty triangle list. A static draw without a mask is opaque.
+// For an animated draw, pass opacity times the optional linear-clamp mask
+// through the same coverage program as the camera before testing Cutoff.
 struct FCascadeDraw
 {
     std::uint32_t FirstIndex = 0, IndexCount = 0;
     FRDGTextureHandle Alpha{};
     float Cutoff = .5f, Opacity = 1;
     std::uint32_t Levels = 0xf; // bit i selects cascade i
+    std::uint32_t Program = 0; // one-based in Geometry.Silhouettes
+    FShaderFloat4 UVScaleOffset{1,1,0,0};
 };
 
 // This graph's Vertex and Index buffers. The producer guarantees finite
@@ -73,6 +78,7 @@ struct FCascadeGeometry
 {
     FRDGBufferHandle Vertices{}, Indices{};
     std::span<const FCascadeDraw> Draws;
+    const FMaterialSilhouettes* Silhouettes = nullptr; // borrowed during declaration
 };
 
 class ICascadeCasters : public IShadowCasters
@@ -93,17 +99,20 @@ public:
 class FCascadeDepthPasses final
 {
 public:
+    // Program id, time, cutoff, opacity and the texture transform.
+    static constexpr std::uint32_t SilhouettePushBytes =
+        sizeof(std::uint32_t) + sizeof(float) + sizeof(FShaderFloat2) + sizeof(FShaderFloat4);
     FCascadeDepthPasses();
     ~FCascadeDepthPasses();
     FCascadeDepthPasses(const FCascadeDepthPasses&) = delete;
     FCascadeDepthPasses& operator=(const FCascadeDepthPasses&) = delete;
-    [[nodiscard]] bool Initialize(const FRenderContext&, std::string& Error);
+    [[nodiscard]] bool Initialize(const FRenderContext&, std::string& Error, const FMaterialSilhouettes& = {});
 
     // One to four column-major light projections, finest first. Positive
     // viewport height, forward depth [0,1]. The result is a sampleable D32
     // compact atlas of 1x1, 2x1 or 2x2 square tiles. Unused tiles remain at depth one.
     [[nodiscard]] bool Record(const FRenderFrameContext&, std::span<const FShaderMatrix4> WorldToClip,
-        std::uint32_t TileResolution, const FCascadeGeometry&, FRDGTextureHandle& Out) const;
+        std::uint32_t TileResolution, const FCascadeGeometry&, FRDGTextureHandle& Out, float MaterialTime = 0) const;
 
 private:
     struct FState;

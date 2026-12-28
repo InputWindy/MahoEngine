@@ -10,6 +10,7 @@
 #include <string>
 #include <tuple>
 #include <typeindex>
+#include <utility>
 #include <vector>
 
 namespace Maho::Shadow
@@ -178,8 +179,25 @@ class TShadowRenderFeature final : public TRenderFeatureBase<TTraits>
     using FSampling = typename TPipeline::FSampling;
     using FBackend = typename TTraits::Backend;
     using FRequests = TShadowRequests<TTraits>;
+    struct FNoConfig {};
+    static auto DefaultConfig()
+    {
+        if constexpr (requires { typename FBackend::FConfig; }) return typename FBackend::FConfig{};
+        else return FNoConfig{};
+    }
+    using FConfig = decltype(DefaultConfig());
+    FConfig Config{};
     std::optional<FBackend> Backend;
 public:
+    TShadowRenderFeature() = default;
+    explicit TShadowRenderFeature(FConfig Settings) requires (!std::same_as<FConfig, FNoConfig>)
+        : Config(std::move(Settings)) {}
+    [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override
+    {
+        if constexpr (!std::same_as<FConfig, FNoConfig>)
+            return FBackend::Requirements(TTraits::Requirements, Config);
+        else return TTraits::Requirements;
+    }
     using FShadowPipeline = TPipeline;
     using FSamplingPolicy = typename TTraits::FSamplingPolicy;
     template<class... Peers>
@@ -202,7 +220,11 @@ public:
         std::string Error;
         try
         {
-            if (Backend.emplace().Initialize(Context, Error)) return true;
+            if constexpr (!std::same_as<FConfig, FNoConfig>)
+            {
+                if (Backend.emplace().Initialize(Context, Error, Config)) return true;
+            }
+            else if (Backend.emplace().Initialize(Context, Error)) return true;
         }
         catch (...)
         {

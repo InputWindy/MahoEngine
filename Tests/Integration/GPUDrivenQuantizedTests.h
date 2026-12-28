@@ -81,7 +81,7 @@ struct FQuantizedPixels final : IRenderFeature
 
     // Independent analytic reference for the fan. Depth has a 4 cm
     // raised centre above a sloping plane, including non-endpoint codes.
-    void Check(FRun& Run,bool Masked,bool Plain=false) const
+    void Check(FRun& Run,bool Plain) const
     {
         std::vector<float> Depth(2*Area);
         EXPECT(Run.Assets.Device.ReadbackBuffer(Readback,std::as_writable_bytes(std::span(Depth))));
@@ -94,28 +94,24 @@ struct FQuantizedPixels final : IRenderFeature
             const float U=(2.f*float(X)+1.f)/Side-1.f-(First ? -.5f : .5f);
             const float V=(2.f*float(Y)+1.f)/Side-1.f;
             const float Weight=1.f-4.f*std::max(std::abs(U),std::abs(V));
-            const bool Inside=Weight>0;
-            // UV.x spans [-1,1]. The 2x1 point mask retains the right
-            // quarter. Clamping UV before interpolation would keep half.
-            const bool Visible=Inside && (!Masked || U>=.125f);
-            const float Z=Inside ? .5f+.5f*U+.04f*Weight : 0.f;
-            const float MainZ=Visible ? Z : 0.f;
+            const bool Visible=Weight>0;
+            const float Z=Visible ? .5f+.5f*U+.04f*Weight : 0.f;
             // A cyan normal map decodes to (-1,+1,+1). With tangent +Y,
             // changing handedness flips the red response to an X light.
             const bool Lit=First==(Run.View.Sun[0]>0);
             const FPixel Expected= !Visible ? Clear : Plain ? Green : FPixel{std::uint8_t(Lit?147:0),0,0,255};
             FPixel Color{};
             std::memcpy(Color.data(),Run.Pixels.data()+K*4,4);
-            if (!(std::abs(Depth[K]-Z)<.00003f && std::abs(Depth[Area+K]-MainZ)<.00003f
+            if (!(std::abs(Depth[K]-Z)<.00003f && std::abs(Depth[Area+K]-Z)<.00003f
                 && (!Visible || std::abs(Depth[K]-Depth[Area+K])<.00003f) && Color==Expected))
             {
                 std::fprintf(stderr,"quantized (%u,%u) depth %g/%g expected %g/%g RGBA %u,%u,%u,%u\n",
-                    X,Y,Depth[K],Depth[Area+K],Z,MainZ,Color[0],Color[1],Color[2],Color[3]);
+                    X,Y,Depth[K],Depth[Area+K],Z,Z,Color[0],Color[1],Color[2],Color[3]);
                 EXPECT(false);
             }
             Covered+=Visible;
         }
-        EXPECT(Covered==(Masked ? 512u : 2048u));
+        EXPECT(Covered==2048u);
     }
 };
 
@@ -199,11 +195,11 @@ void TestQuantizedMeshes(FRun& Run)
     Run.View={};
     Run.View.Scene=Good;
     Run.View.Sun={1,0,0,1};
-    const auto Draw=[&](bool Resolve,bool Masked=false,bool Plain=false)
+    const auto Draw=[&](bool Resolve,bool Plain=false)
     {
         Run.View.Visibility=Resolve ? &Visibility : nullptr;
         Run.Draw(Static,{2});
-        Reader.Check(Run,Masked,Plain);
+        Reader.Check(Run,Plain);
     };
     Draw(false);
     const auto& Upload=*Run.Assets.Probe;
@@ -222,23 +218,15 @@ void TestQuantizedMeshes(FRun& Run)
     Draw(true);
     EXPECT(Run.Pixels==Opposite && First!=Opposite);
 
-    const std::array<std::uint8_t,2> Mask{0,255};
-    FProgrammableMaterial Clip;
-    Clip.Material=Left;
-    Clip.AlphaClip=.5f;
-    Clip.Width=2;
-    Clip.Height=1;
-    Clip.Mask=Mask;
-    Visibility.Programs={&Clip,1};
     Visibility.bShadeBinning=true;
-    Draw(true,true);
-    const auto Clipped=Run.Pixels;
+    Draw(true);
+    const auto Binned=Run.Pixels;
     const bool Software=Renderer.GetResolvedCaps().Raw.bShaderBufferInt64Atomics;
     if (Software)
     {
         Visibility.SoftwareExtent=64;
-        Draw(true,true);
-        EXPECT(Run.Pixels==Clipped);
+        Draw(true);
+        EXPECT(Run.Pixels==Binned);
     }
     Visibility={};
 
@@ -285,11 +273,11 @@ void TestQuantizedMeshes(FRun& Run)
     Run.View.Scene=Backend->Build(Input,Error);
     EXPECT(Run.View.Scene);
     Run.View.Sun={0,0,1,1};
-    Draw(false,false,true);
+    Draw(false,true);
     const auto Plain=Upload.VertexUploadBytes;
     EXPECT(Plain==Good->Vertices.size()*16 && !Upload.TangentUploadBytes);
     const auto PlainPixels=Run.Pixels;
-    Draw(true,false,true);
+    Draw(true,true);
     EXPECT(Run.Pixels==PlainPixels && !Upload.TangentUploadBytes);
     std::printf("GPUDriven quantized meshes=2 span_ratio=1048576 with_tangents=%llu plain=%llu decode=%llu "
                 "pixels=%u uv_clip=512 software=%u\n",
@@ -317,7 +305,7 @@ void TestQuantizedMeshes(FRun& Run)
         for (unsigned Slot=0;Slot<2;++Slot)
         {
             Run.View.Scene=std::make_shared<FScene>(Mapped ? *MappedLarge : *PlainLarge);
-            Draw(Slot!=0,false,!Mapped);
+            Draw(Slot!=0,!Mapped);
             EXPECT(Run.Pixels==(Mapped ? Opposite : PlainPixels));
             EXPECT(Upload.QuantizedPoolBytes==Wide*16+64 && Upload.VertexDecodeUploadBytes==64);
             EXPECT(Upload.VertexUploadBytes==Wide*16 && Upload.TangentUploadBytes==(Mapped ? Wide*8 : 0u));
@@ -327,12 +315,12 @@ void TestQuantizedMeshes(FRun& Run)
     auto Sparse=std::make_shared<FScene>(*PlainLarge);
     Sparse->Vertices.back().UV0[1]=-3.f;
     Run.View.Scene=Sparse;
-    Draw(true,false,true);
+    Draw(true,true);
     EXPECT(Upload.DeviceCopyBytes==4096 && Upload.DeviceCopyRanges==1);
     EXPECT(Upload.EncodedVertices==4096 && Upload.VertexUploadBytes==4096 && !Upload.IndexUploadBytes
         && !Upload.VertexDecodeUploadBytes && !Upload.ResidentBuffersCreated);
     Run.View.Scene=std::make_shared<FScene>(*PlainLarge);
-    Draw(false,false,true);
+    Draw(false,true);
     EXPECT(!Upload.EncodedVertices && !Upload.ResidentUploadBytes && !Upload.ResidentBuffersCreated
         && !Upload.DeviceCopyBytes && !Upload.DeviceCopyRanges);
     std::printf("GPUDriven equal-size layout switch bytes=%u sparse UV=4096 unchanged=0\n",Wide*16+64);

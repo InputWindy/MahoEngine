@@ -117,6 +117,33 @@ public:
 		return TCompiledShader<S>(CompileProgram(Sources, GetShaderFields<typename S::FParameters>(), Error));
 	}
 
+	// Attachment-time compute variants share the fixed parameter layout and
+	// workgroup size of their type, including generated vertex evaluation.
+	template<class S> requires requires { S::GroupSize; }
+	[[nodiscard]] TCompiledShader<S> CompileCompute(const typename S::FSourceInputs& Inputs,
+		std::string& Error) const
+	{
+		const auto Compute = S::BuildSource(Inputs);
+		FShaderProgramSource Sources{};
+		Sources.Compute = {Compute};
+		Sources.GroupSize = S::GroupSize;
+		return TCompiledShader<S>(CompileProgram(Sources, GetShaderFields<typename S::FParameters>(), Error));
+	}
+
+	/// Graphics variants with attachment-time library inputs. The shader type
+	/// supplies both stages and the matching parameter layout, just as in Compile.
+	template<class S> requires (!requires { S::GroupSize; })
+	[[nodiscard]] TCompiledShader<S> CompileGraphics(const typename S::FSourceInputs& Inputs,
+		std::string& Error) const
+	{
+		const auto Vertex = S::BuildVertex(Inputs);
+		const auto Fragment = S::BuildFragment(Inputs);
+		FShaderProgramSource Sources{};
+		Sources.Vertex = {Vertex};
+		Sources.Fragment = {Fragment};
+		return TCompiledShader<S>(CompileProgram(Sources, GetShaderFields<typename S::FParameters>(), Error));
+	}
+
 	/// @brief Compiles one GLSL stage to SPIR-V 1.3 for the Vulkan 1.1 environment.
 	/// The caller is responsible for optional feature requirements of its shader.
 	[[nodiscard]] virtual bool CompileGlslStageToSpirv(std::string_view Source, EShaderStageType Stage,

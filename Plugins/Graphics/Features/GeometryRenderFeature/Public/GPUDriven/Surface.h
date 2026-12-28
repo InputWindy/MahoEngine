@@ -39,5 +39,20 @@ struct FSurface
     FSurfaceImage ORM{}, EmissionMap{}; // linear multipliers on AO/roughness/metal and emission
     FMaterialSurfaceProgram Program{};
     FVec4 Custom0{}, Custom1{};
+    std::array<FSurfaceImage, 2> Samples{};
+
 };
+
+inline FMaterialSilhouettes CollectSilhouettes(std::span<const FSurface> Surfaces)
+{
+    FMaterialSilhouettes Table;
+    for (const auto& S : Surfaces)
+        if (Table.Add(S.Program.Silhouette) == UINT32_MAX)
+        {
+            // Preserve invalid input for callers that validate before compilation.
+            Table.Programs.push_back(S.Program.Silhouette);
+            break;
+        }
+    return Table;
+}
 } // namespace Maho::GPUDriven

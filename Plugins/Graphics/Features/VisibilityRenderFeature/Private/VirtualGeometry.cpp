@@ -72,18 +72,6 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
         || Input.Scene != View.Scene || !View.Scene || Input.FeedbackBytes != Input.Packet->Records->FeedbackBytes()
         || !std::ranges::all_of(Input.Eye, [](float V) { return std::isfinite(V); })) return false;
     const auto& Data = *Input.Packet->Records;
-    float Displacement = 0;
-    if (View.Visibility)
-    {
-        for (const auto& Program : View.Visibility->Programs)
-        {
-            const auto Limit = Data.WindLimit.find(Program.Material);
-            if (Limit == Data.WindLimit.end()) continue;
-            const float Radius = 1.5f * std::abs(Program.Wind[0]);
-            if (!std::isfinite(Radius) || Radius > Limit->second) return false;
-            Displacement = std::max(Displacement, Radius);
-        }
-    }
     const auto& Caps = Context.Caps->Raw;
     auto& Graph = Context.Builder;
     const auto Flags = Context.Caps->bAsyncComputeActive ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::None;
@@ -111,7 +99,8 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
     // static cut can instead write one sphere per resident cluster behind
     // its existing mask. No extra bindings for either shader.
     const auto WithSpheres = NumCandidates + 4ull * Data.SphereCount;
-    const bool Spheres = Data.SphereCount && Displacement == 0 && !View.DepthOnly && View.Occlusion
+    // Displaced clusters have no sphere slot and retain the expanded box test.
+    const bool Spheres = Data.SphereCount && !View.DepthOnly && View.Occlusion
         && View.Occlusion->Previous.IsValid() && SupportsSphereProjection(View.ViewProjection)
         && WithSpheres <= Caps.MaxStorageBufferRange / sizeof(std::uint32_t);
     const auto Mask = Allocate("Nano.Mask", Spheres ? WithSpheres : NumCandidates, U::TransferSrc);
@@ -125,7 +114,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
         FReset::FParameters{Work, Hits, Ownership, Mask, NumPages, NumCandidates},
         Dispatch2D({std::max({4u, NumPages, NumCandidates}), 1}), Flags)) return false;
     if (!Graph.AddPass("GPUDriven.NanoInstanceCull", Pipelines.GetOrCreateComputePipeline(Programs->Instances),
-        FInstances::FParameters{Instances, Nodes, Work, View.ViewProjection, NumInstances, View.VisibilityMask, Displacement, View.LodScale},
+        FInstances::FParameters{Instances, Nodes, Work, View.ViewProjection, NumInstances, View.VisibilityMask, View.LodScale},
         Dispatch2D({NumInstances, 1}), Flags)) return false;
 
     const auto Arguments = Pipelines.GetOrCreateComputePipeline(Programs->Arguments);
@@ -141,7 +130,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
         const auto From = Depth & 1u;
         if (!DispatchQueue(From)
             || !Graph.AddPass("GPUDriven.NanoNodeBfs", Traversal,
-                FNodes::FParameters{Nodes, Work, Hits, View.ViewProjection, NodeCount, From, Displacement, View.LodScale, Args},
+                FNodes::FParameters{Nodes, Work, Hits, View.ViewProjection, NodeCount, From, View.LodScale, Args},
                 Indirect, Flags)) return false;
     }
     // Eye.w selects forward depth (-1), reverse depth (0), or a reverse
@@ -151,7 +140,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
     if (!DispatchQueue(2u)
         || !Graph.AddPass("GPUDriven.NanoClusterCull", Pipelines.GetOrCreateComputePipeline(Programs->Clusters),
             FClusters::FParameters{Clusters, Work, Mask, Hits, View.ViewProjection, Eye, View.VisibilityMask, NodeCount,
-                Displacement, Args},
+                Args},
             Indirect, Flags)) return false;
     if (!Graph.AddPass("GPUDriven.StreamingFeedback", Pipelines.GetOrCreateComputePipeline(Programs->Feedback),
         FFeedback::FParameters{Hits, Work, Feedback, static_cast<std::uint32_t>(Input.Packet->Revision),
