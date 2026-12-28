@@ -22,3 +22,5 @@ maho_animation_contract(MahoAnimationReplacementTests Gameplay.Animation.Alterna
 maho_animation_contract(MahoAnimationGameplayTests Gameplay.Animation.Framework ECS)
 target_compile_definitions(MahoAnimationGameplayTests PRIVATE MAHO_ANIMATION_GAMEPLAY=1)
 target_link_libraries(MahoAnimationGameplayTests PRIVATE Maho::AnimationFeature)
+
+include(IKTests.cmake)
