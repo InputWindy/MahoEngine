@@ -63,12 +63,14 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
     {
         FKindMask ActiveKinds{};
         bool bQueued = false;
+        std::shared_ptr<const FSkinPalette> Palette;
     };
     struct FCandidate
     {
         FEntity Entity;
         FBinding* Binding;
         FKindMask NextKinds{};
+        std::size_t SkinIndex = FRenderProxyChange::Missing;
     };
     struct FColumns
     {
@@ -85,6 +87,8 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
     IECSRegistry* Registry = nullptr;
     TServiceLease<IRenderSceneService> Service;
     IRenderScene* Scene = nullptr;
+    ISkeletalPoseSource* PoseSource = nullptr;
+    std::size_t NewPalettes = 0;
     FMeshMaterialBindings* Materials = nullptr;
     std::unique_ptr<FMeshMaterialBindings> LocalMaterials;
     std::uint64_t Version = 0;
@@ -242,6 +246,14 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
             Filter.TypeId = Type;
             if (!Collect()) { return false; }
         }
+        if (PoseSource)
+        {
+            // Animation-only changes affect exactly the skeletal mesh chunks.
+            const void* Skin[] = {TypeToken<FSkeletalMeshComponent>()};
+            Query.WithAny = Skin;
+            Filter.TypeId = PoseSource->InputType();
+            if (!Collect()) { return false; }
+        }
         // Removing a column can eliminate the final query match. Read the
         // tick-boundary state, including remove/add within the same tick.
         for (const auto& Event : Events)
@@ -296,6 +308,17 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
                 {
                     Mesh.Pose = Component->Pose;
                     Mesh.PoseRevision = Component->PoseRevision;
+                    if (Component->AnimationSkeleton.IsValid())
+                    {
+                        if (!PoseSource || Mesh.Pose.IsValid() || Mesh.PoseRevision
+                            || !PoseSource->Resolve(Reg, Entity, Component->AnimationSkeleton,
+                                Row.Binding->Palette, Mesh)) { return false; }
+                        if (Mesh.Palette)
+                        {
+                            Row.SkinIndex = Upserts.size();
+                            if (Mesh.Palette != Row.Binding->Palette) { ++NewPalettes; }
+                        }
+                    }
                 }
                 else if constexpr (std::derived_from<T, FInstancedStaticMeshProxy>)
                 {
@@ -340,7 +363,15 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
         {
             auto& Binding = *Row.Binding;
             Binding.bQueued = false;
-            if (Accepted) { Binding.ActiveKinds = Row.NextKinds; }
+            if (Accepted)
+            {
+                Binding.ActiveKinds = Row.NextKinds;
+                if (Row.SkinIndex != FRenderProxyChange::Missing)
+                {
+                    Binding.Palette = std::move(std::get<FSkeletalMeshProxy>(Upserts[Row.SkinIndex].Payload).Palette);
+                }
+                else { Binding.Palette.reset(); }
+            }
             if (Binding.ActiveKinds.none()) { Bindings.erase(Row.Entity); }
         }
         Pending.clear();
@@ -348,12 +379,18 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
         Events.clear();
         Upserts.clear();
         Removals.clear();
+        NewPalettes = 0;
     }
 
     bool Update(const FGameplayTickContext& Context, FRenderFeatureStats& Stats)
     {
         if (!Context.Synchronize<FWorld, FSceneBoundsComponent, FRenderSortComponent,
             TRenderComponent<Ts>...>()) { return false; }
+        if (PoseSource)
+        {
+            const void* Input[] = {PoseSource->InputType()};
+            if (!Context.SynchronizeColumns(Input)) { return false; }
+        }
         try
         {
             if (!CollectChanges(*Registry)) { Finish(false); return false; }
@@ -375,7 +412,7 @@ struct TRenderBindings<Dim, std::variant<Ts...>>
         const bool Accepted = Scene->Apply({Context.Origin, Upserts, Removals});
         if (Accepted)
         {
-            Stats = {Pending.size(), Upserts.size(), Removals.size()};
+            Stats = {Pending.size(), Upserts.size(), Removals.size(), NewPalettes};
             Version = Registry->GetComponentWriteVersion();
             Visibility = Registry->GetVisibilityVersion();
             Cursor = Registry->GetLifecycleEventSequence();
@@ -393,6 +430,13 @@ template <ESpaceDimType Dim>
 TRenderFeature<Dim>::TRenderFeature() noexcept = default;
 
 template <ESpaceDimType Dim>
+TRenderFeature<Dim>::TRenderFeature(std::unique_ptr<ISkeletalPoseSource> Source) noexcept
+    : PoseSource(std::move(Source))
+{
+    if (PoseSource) { Inputs[1] = {PoseSource->ProducerKey(), true}; }
+}
+
+template <ESpaceDimType Dim>
 TRenderFeature<Dim>::~TRenderFeature() = default;
 
 template <ESpaceDimType Dim>
@@ -400,6 +444,7 @@ bool TRenderFeature<Dim>::OnAttach(const FGameplayContext& Context)
 {
     if (State || Context.Dimension != Dim || !Context.Registry || !Context.Services) { return false; }
     auto NewState = std::make_unique<FState>();
+    NewState->PoseSource = PoseSource.get();
     if (!NewState->Open(Context)) { return false; }
     State = std::move(NewState);
     return true;

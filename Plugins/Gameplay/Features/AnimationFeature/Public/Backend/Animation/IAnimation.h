@@ -84,6 +84,7 @@ struct FAnimBonePose
     FVec3 Position{};
     FQuat Rotation{};
     FVec3 Scale{1, 1, 1};
+    bool operator==(const FAnimBonePose&) const noexcept = default;
 };
 
 struct FAnimPlaybackState
@@ -98,6 +99,9 @@ struct FAnimPlaybackState
     bool            bLoop = false;
     bool            bPaused = false;
     bool            bFinished = false; // A non-looping target reached its playback endpoint.
+    // Instance-local. Changes when the sampled skeleton changes or another clip
+    // takes over. Zero for sprite-only clips and after revision exhaustion.
+    std::uint64_t   PoseRevision = 0;
 };
 
 /// Serialize access to each world, including destruction. Separate worlds may be driven

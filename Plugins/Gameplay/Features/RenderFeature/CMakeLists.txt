@@ -19,6 +19,20 @@ target_include_directories(MahoRenderFeature PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(MahoRenderFeature PUBLIC Maho::GameplayFramework Maho::RenderComponent Maho::RenderSceneTypes
     PRIVATE Maho::SceneComponent Maho::RenderScene)
 
+# Explicit composition only. Neither standalone feature depends on the other.
+add_library(MahoAnimationSkin STATIC EXCLUDE_FROM_ALL Private/AnimationSkin.cpp)
+add_library(Maho::AnimationSkin ALIAS MahoAnimationSkin)
+maho_configure_target(MahoAnimationSkin)
+set_target_properties(MahoAnimationSkin PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(MahoAnimationSkin PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Public/AnimationSkin")
+target_link_libraries(MahoAnimationSkin PUBLIC Maho::AnimationFeature Maho::RenderFeature)
+
+# Snapshot consumers may run after the gameplay world has gone away.
+add_library(MahoAnimationSkinGPUDriven INTERFACE)
+add_library(Maho::AnimationSkinGPUDriven ALIAS MahoAnimationSkinGPUDriven)
+target_include_directories(MahoAnimationSkinGPUDriven INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public/SkinGraphics")
+target_link_libraries(MahoAnimationSkinGPUDriven INTERFACE Maho::GPUDrivenTypes)
+
 # Per-graph bindings are optional even for tools using the default scene backend.
 add_library(MahoRenderSceneGraphics STATIC EXCLUDE_FROM_ALL Private/RenderSceneGraphics.cpp)
 add_library(Maho::RenderSceneGraphics ALIAS MahoRenderSceneGraphics)

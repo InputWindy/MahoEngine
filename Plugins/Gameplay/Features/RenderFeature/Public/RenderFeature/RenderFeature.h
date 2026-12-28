@@ -5,6 +5,7 @@
 #include <RenderComponent/RenderComponents.h>
 #include <RenderScene/RenderSceneTypes.h>
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <memory>
@@ -32,6 +33,21 @@ struct FRenderFeatureStats
     std::size_t LastVisitedEntities = 0;
     std::size_t LastUpserts = 0;
     std::size_t LastRemovals = 0;
+    std::size_t LastNewPalettes = 0;
+};
+
+/// Optional, owned by a render feature. InputType is the producer's ECS
+/// column. The producer must outlive the attachment. Resolve runs on the
+/// driver after synchronization and must never retain views into the ECS.
+class ISkeletalPoseSource
+{
+public:
+    virtual ~ISkeletalPoseSource() = default;
+    [[nodiscard]] virtual const void* ProducerKey() const noexcept = 0;
+    [[nodiscard]] virtual const void* InputType() const noexcept = 0;
+    [[nodiscard]] virtual bool Resolve(const IECSRegistry& Registry, FEntity Entity,
+        FAssetGuid Skeleton, const std::shared_ptr<const FSkinPalette>& Previous,
+        FSkeletalMeshProxy& Mesh) = 0;
 };
 
 /// One render scene per attachment. All methods run on the gameplay driver.
@@ -45,6 +61,7 @@ class TRenderFeature final : public IGameplayFeature
 {
 public:
     TRenderFeature() noexcept;
+    explicit TRenderFeature(std::unique_ptr<ISkeletalPoseSource> Source) noexcept;
     ~TRenderFeature() override;
     TRenderFeature(const TRenderFeature&) = delete;
     TRenderFeature& operator=(const TRenderFeature&) = delete;
@@ -55,8 +72,7 @@ public:
     bool SupportsReplay() const noexcept override { return true; }
     std::span<const FGameplayPrerequisite> GetPrerequisites() const noexcept override
     {
-        static const FGameplayPrerequisite Inputs[] = {{TypeToken<TSceneFeature<Dim>>(), false}};
-        return Inputs;
+        return {Inputs.data(), PoseSource ? 2u : 1u};
     }
     bool OnAttach(const FGameplayContext& Context) override;
     void OnTick(const FGameplayTickContext& Context) override;
@@ -100,6 +116,8 @@ private:
     FMeshMaterialOverrides ReadMaterials(FEntity Entity, FMeshComponentKind Kind) const noexcept;
     bool WriteMaterials(FEntity Entity, FMeshComponentKind Kind, const FMeshMaterialOverrides& Values) noexcept;
     struct FState;
+    std::unique_ptr<ISkeletalPoseSource> PoseSource;
+    std::array<FGameplayPrerequisite, 2> Inputs{{{TypeToken<TSceneFeature<Dim>>(), false}, {}}};
     std::unique_ptr<FState> State;
     FRenderFeatureStats Stats;
 };

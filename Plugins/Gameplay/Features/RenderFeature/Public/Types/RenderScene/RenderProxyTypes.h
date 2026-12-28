@@ -6,8 +6,11 @@
 #include <RenderScene/MeshInstances.h>
 #include <RenderScene/MeshMaterials.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace Maho::Gameplay
 {
@@ -48,6 +51,16 @@ struct FStaticMeshProxy
     bool operator==(const FStaticMeshProxy&) const noexcept = default;
 };
 
+// Owned by an immutable render publication. Matrices are column-major,
+// model * inverse bind in skeleton order, before the object transform.
+struct FSkinPalette
+{
+    FAssetGuid Pose{};
+    std::uint64_t Revision = 0;
+    FAssetGuid Skeleton{};
+    std::vector<std::array<float, 16>> Bones;
+};
+
 struct FSkeletalMeshProxy
 {
     FAssetGuid Mesh{};
@@ -57,9 +70,13 @@ struct FSkeletalMeshProxy
     FAssetGuid Pose{};
     std::uint64_t PoseRevision = 0;
     FRenderLod Lod{};
+    // Optional. External pose sources retain their existing ID-only path.
+    std::shared_ptr<const FSkinPalette> Palette{};
     [[nodiscard]] bool IsValid() const noexcept
     {
-        return Mesh.IsValid() && Lod.IsValid() && (Pose.IsValid() || PoseRevision == 0);
+        return Mesh.IsValid() && Lod.IsValid() && (Pose.IsValid() || PoseRevision == 0)
+            && (!Palette || (Pose.IsValid() && PoseRevision && Palette->Pose == Pose
+                && Palette->Revision == PoseRevision && Palette->Skeleton.IsValid() && !Palette->Bones.empty()));
     }
     bool operator==(const FSkeletalMeshProxy&) const noexcept = default;
 };
