@@ -22,6 +22,9 @@ add_library(MahoCore ${_kind}
     Private/HAL/Environment.cpp
     Private/HAL/Input.cpp
     Private/HAL/MemoryMappedFile.cpp
+    Private/HAL/Network.cpp
+    Private/HAL/NetworkNative.cpp
+    Private/HAL/NetworkWaiter.cpp
     Private/HAL/Process.cpp
     Private/HAL/Thread.cpp
     Private/HAL/Window.cpp
@@ -39,7 +42,7 @@ if(WIN32)
     target_sources(MahoCore PRIVATE Private/HAL/Windows/Paths.cpp Private/HAL/Windows/System.cpp
         Private/HAL/Windows/Window.cpp Private/HAL/Windows/Input.cpp)
     target_compile_definitions(MahoCore PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_link_libraries(MahoCore PRIVATE advapi32 psapi shell32 ole32 uuid user32 imm32 windowsapp)
+    target_link_libraries(MahoCore PRIVATE advapi32 psapi shell32 ole32 uuid user32 imm32 windowsapp ws2_32)
 elseif(APPLE)
     target_sources(MahoCore PRIVATE Private/HAL/Apple/Paths.mm Private/HAL/Apple/System.cpp)
     target_sources(MahoCore PRIVATE Private/HAL/Apple/Input.mm)

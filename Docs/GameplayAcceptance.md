@@ -1,5 +1,9 @@
 # Gameplay 冻结与验收
 
+## 2026-12-28 网络同步
+
+**Gameplay 整体重新冻结。** 以 `13333a4` 为基线，新增 [ReplicationFeature](../Plugins/Gameplay/Features/ReplicationFeature/README.md) 与 `WithCompletedTick` 世界交接点。领域继续拥有投影、写权和回放策略。验证范围为已授权会话内的状态、命令和重连连续性。复审覆盖调度、重发资格、确认历史与编码基线。Windows 两配置各通过 159/159 项，最新 245 文件清单、平台限制及复现方式见[网络同步验收](NetworkAcceptance.md#结果与冻结清单)。
+
 ## 2026-12-28 Lua 玩法 P0 至 P5
 
 **Gameplay 整体重新冻结。** 自 `f640441` 开始的局部授权已结束。冻结范围覆盖 `Plugins/Gameplay` 下的 ECS、GameplayFramework、各领域组件、Feature、后端、依赖与构建接线。本次纳入 Lua 动态组件、Feature 装配与权限、九个领域的脚本绑定、批量与增量查询、存档与回放适配。项目侧示例[荷灯夜渡](../Samples/LuaGame/README.md)和测试用于验收，位于冻结目录之外。

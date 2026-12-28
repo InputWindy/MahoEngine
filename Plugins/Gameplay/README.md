@@ -8,6 +8,7 @@
 | 只使用预设组件 | `Maho::<领域>Component` | 无 |
 | 工具独立创建 Registry | [Maho::ECS](ECS/Public/ECS/IECS.h) | `ECS` |
 | 运行一个空世界 | [Maho::GameplayFramework](GameplayFramework/Public/GameplayFramework/GameplayFramework.h) | `ECS` |
+| [世界复制与输入裁决](Features/ReplicationFeature/README.md) | `Maho::ReplicationFeature`，接入传输时用 `Maho::ReplicationNetwork` | `ECS`、`Replication`，可选 `Network` 或 `GameTransport` |
 | 使用场景变换和层级 | [Maho::SceneFeature](Features/SceneFeature/Public/SceneFeature/SceneFeature.h) | `ECS` |
 | 只读渲染快照 | [Maho::RenderSceneTypes](Features/RenderFeature/Public/DrawTypes/RenderScene/RenderSceneTypes.h) | 无 |
 | 工具独立维护渲染场景 | [Maho::RenderScene](Features/RenderFeature/Public/Backend/RenderScene/IRenderScene.h) | `RenderScene` |

@@ -17,7 +17,8 @@
 #error Backend contract exposes a gameplay feature
 #endif
 
-#if __has_include(<SceneComponent/SceneComponents.h>) || __has_include(<PhysicsComponent/PhysicsComponents.h>) \
+#if __has_include(<ReplicationComponent/ReplicationComponent.h>) || __has_include(<ReplicationFeature/ReplicationFeature.h>) \
+    || __has_include(<SceneComponent/SceneComponents.h>) || __has_include(<PhysicsComponent/PhysicsComponents.h>) \
     || __has_include(<NavigationComponent/NavigationComponents.h>) || __has_include(<AnimationComponent/AnimationComponent.h>) \
     || __has_include(<AIComponent/AIComponent.h>) || __has_include(<AudioComponent/AudioComponents.h>) \
     || __has_include(<ScriptComponent/ScriptComponent.h>) || __has_include(<UIComponent/UIComponent.h>)

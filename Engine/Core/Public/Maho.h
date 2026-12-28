@@ -11,6 +11,7 @@
 #include <Core/HAL/Environment.h>
 #include <Core/HAL/Input.h>
 #include <Core/HAL/MemoryMappedFile.h>
+#include <Core/HAL/Network.h>
 #include <Core/HAL/Paths.h>
 #include <Core/HAL/Process.h>
 #include <Core/HAL/System.h>

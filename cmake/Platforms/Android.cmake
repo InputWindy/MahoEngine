@@ -42,6 +42,10 @@ function(maho_platform_application target assets identifier)
     if(CMAKE_BUILD_TYPE STREQUAL "Development")
         set(debuggable true)
     endif()
+    set(network_permission "")
+    if(app_NETWORK)
+        set(network_permission "    <uses-permission android:name=\"android.permission.INTERNET\" />\n")
+    endif()
     configure_file("${MAHO_ROOT}/cmake/Android/AndroidManifest.xml.in"
                    "${stage}/AndroidManifest.xml" @ONLY)
     add_custom_target(${target}_apk

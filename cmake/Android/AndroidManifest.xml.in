@@ -6,7 +6,7 @@
     <uses-sdk android:minSdkVersion="@min_sdk@"
               android:targetSdkVersion="@MAHO_ANDROID_TARGET_SDK@" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <application android:label="@target@"
+@network_permission@    <application android:label="@target@"
                  android:hasCode="true"
                  android:enableOnBackInvokedCallback="true"
                  android:allowBackup="false"

@@ -229,6 +229,17 @@ public:
     [[nodiscard]] const FVec3d& GetOrigin() const noexcept { return Origin; }
     [[nodiscard]] EGameplayTickResult GetLastTickResult() const noexcept { return Result; }
     [[nodiscard]] const FGameplayTickProgress& GetTickProgress() const noexcept { return Progress; }
+    // Synchronous domain handoff at a successful world barrier. A callback
+    // may not advance, detach or destroy the world under another consumer.
+    // This also admits the initial state at tick zero. Exceptions propagate.
+    template<class TVisit>
+    [[nodiscard]] bool WithCompletedTick(TVisit&& Visit)
+    {
+        if (!IsAtRest() || Result != EGameplayTickResult::Success || !Registry) return false;
+        FGuard Guard(Busy);
+        std::forward<TVisit>(Visit)(*Registry, std::as_const(Progress));
+        return true;
+    }
     [[nodiscard]] std::string_view GetFailedFeatureName() const noexcept { return FailedFeature; }
 
     /// Join a deferred tick without advancing time. Repeated calls are safe.

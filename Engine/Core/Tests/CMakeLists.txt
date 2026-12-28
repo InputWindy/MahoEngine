@@ -25,6 +25,12 @@ foreach(group Paths Process System File Library Window MobileWindow Input)
     set_tests_properties(Core.HAL.${group} PROPERTIES TIMEOUT 30)
 endforeach()
 
+add_executable(MahoNetworkHALTests HAL/NetworkTests.cpp)
+maho_configure_target(MahoNetworkHALTests)
+target_link_libraries(MahoNetworkHALTests PRIVATE Maho::Core Threads::Threads)
+add_test(NAME Core.HAL.Network COMMAND MahoNetworkHALTests)
+set_tests_properties(Core.HAL.Network PROPERTIES TIMEOUT 30)
+
 if(WIN32)
     add_executable(MahoWindowsEvents HAL/WindowsEvents.cpp)
     maho_configure_target(MahoWindowsEvents)

@@ -11,6 +11,8 @@ function(add_host name source)
 endfunction()
 add_host(Server GameplayPruned2DTests.cpp Maho::GameplayFramework Maho::SceneSpatialBridge Maho::Inspect)
 maho_link_plugins(Server ECS SpatialAccel)
+add_host(NativeReplication NetworkProcessTests.cpp Maho::ReplicationNetwork)
+maho_link_plugins(NativeReplication ECS Replication Network)
 maho_add_plugin(NAME TestScript MODULE Script
     SOURCES "${integration}/AlternativeScriptBackend.cpp" PRIVATE_DEPS Maho::Script)
 add_host(Replacement ScriptReplacementTests.cpp Maho::Script)
@@ -32,14 +34,16 @@ target_link_libraries(UIWithoutImGui PRIVATE Maho::UI Threads::Threads)
 maho_link_plugins(UIWithoutImGui UI OVERRIDES UI=TestUIBackend)
 
 foreach(contract IN ITEMS RenderScene RenderProxyTypes RenderSceneTypes RenderSceneGraphics RenderComponent RenderFeature RHI ShaderCompiler Audio Asset Script UI UIBackend UIDrawTypes UIRenderFeature
-        AI Animation Physics Navigation SpatialAccel SpatialLease WorldPartition)
+        AI Animation Physics Navigation SpatialAccel SpatialLease WorldPartition
+        Network Replication ReplicationFeature ReplicationNetwork)
     if(NOT TARGET Maho::${contract})
         message(FATAL_ERROR "Missing public contract Maho::${contract}")
     endif()
 endforeach()
 foreach(provider IN ITEMS MahoRenderScene MahoRHI MahoShaderCompiler MahoAudio MahoAsset MahoScriptLua54 MahoAssetCompiler MahoUI
         MahoAI MahoAnimation MahoPhysics MahoNavigation MahoSpatialLease MahoWorldPartition
-        Maho::ThirdParty::MiniAudio Maho::ThirdParty::Lua54)
+        Maho::ThirdParty::MiniAudio Maho::ThirdParty::Lua54
+        MahoGameTransport GameNetworkingSockets_s)
     if(TARGET ${provider})
         message(FATAL_ERROR "Configured unselected provider ${provider}")
     endif()

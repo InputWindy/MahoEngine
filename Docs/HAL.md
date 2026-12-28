@@ -17,6 +17,7 @@ HAL 是 [MahoCore](../Engine/Core/CMakeLists.txt) 内部的平台适配代码。
 | P1 | [Process.h](../Engine/Core/Public/Core/HAL/Process.h) | 直接启动子进程、等待、超时、终止和回收。见[子进程与环境变量](HAL-Process.md) |
 | P1 | [MemoryMappedFile.h](../Engine/Core/Public/Core/HAL/MemoryMappedFile.h) | 映射已有普通文件，按只读或读写方式借用字节视图 |
 | P1 | [DirectoryWatcher.h](../Engine/Core/Public/Core/HAL/DirectoryWatcher.h) | 监听指定目录下的直接子项，报告增删和修改 |
+| 按需启用 | [Network.h](../Engine/Core/Public/Core/HAL/Network.h) | IPv4、IPv6、名称解析、非阻塞 TCP 和 UDP、可唤醒的限时等待。见[网络操作与验证](HAL-Network.md) |
 | 按需启用 | [Window.h](../Engine/Core/Public/Core/HAL/Window.h) | 驱动系统事件、查询显示器、管理原生窗口、短借窗口资源、保护[跨帧呈现目标](WindowSurface.md)、对接系统输入法和键鼠、触点、笔与文件拖放事件 |
 | 按需启用 | [Input.h](../Engine/Core/Public/Core/HAL/Input.h) | 读取手柄、加速度和角速度，控制设备振动 |
 

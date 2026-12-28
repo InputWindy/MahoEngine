@@ -1,5 +1,9 @@
 # Engine 五端验收 · Phase 2.2
 
+## HAL 网络操作重新冻结 · 2026-12-28
+
+本轮加入 [HAL 网络操作](HAL-Network.md)、macOS 进程描述符继承约束和按应用选择的网络权限声明。Runtime 未变。Windows 两配置各通过 159/159 项。完整的 141 文件清单、跨平台验证层级和待验项见[网络同步验收](NetworkAcceptance.md#结果与冻结清单)。下文保留各次验收的历史清单。
+
 ## HAL 与 Window 重新冻结 · 2026-12-24
 
 窗口呈现表面已纳入冻结基线。整个 Engine 和 [Window 插件](WindowInput.md) 均已恢复冻结，维护范围见[协作准则](../AGENTS.md)。Runtime 只在 `AndroidEntryPoint.cpp` 和 `IOSEntryPoint.mm` 转交已有的前后台与活动状态，接线完成后恢复冻结。Windows 两套配置各通过 42/42，重复测试及其他平台的实际验证范围见[窗口呈现表面](WindowSurface.md#验证)。

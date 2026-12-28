@@ -26,6 +26,6 @@ function(maho_add_gameplay_backend module provider directory)
 endfunction()
 
 # Consumers link only the presets that they explicitly use.
-foreach(domain IN ITEMS Scene Render Physics Navigation AI Animation Audio Script UI)
+foreach(domain IN ITEMS Scene Render Physics Navigation AI Animation Audio Script UI Replication)
     add_subdirectory(Features/${domain}Feature)
 endforeach()

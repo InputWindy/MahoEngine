@@ -7,9 +7,19 @@ function(maho_apple_bundle target assets identifier)
     if(NOT PROJECT_VERSION)
         set(PROJECT_VERSION "1.0.0")
     endif()
+    set(local_network_usage "")
+    if(app_LOCAL_NETWORK_REASON)
+        string(REPLACE "&" "&amp;" reason "${app_LOCAL_NETWORK_REASON}")
+        string(REPLACE "<" "&lt;" reason "${reason}")
+        string(REPLACE ">" "&gt;" reason "${reason}")
+        set(local_network_usage "    <key>NSLocalNetworkUsageDescription</key><string>${reason}</string>\n")
+    endif()
+    # Preserve CMake's bundle placeholders for its per-target generation step.
+    set(plist "${CMAKE_CURRENT_BINARY_DIR}/${target}.plist.in")
+    configure_file("${MAHO_ROOT}/cmake/Apple/${CMAKE_SYSTEM_NAME}.plist.in" "${plist}" @ONLY)
     set_target_properties(${target} PROPERTIES
         MACOSX_BUNDLE TRUE
-        MACOSX_BUNDLE_INFO_PLIST "${MAHO_ROOT}/cmake/Apple/${CMAKE_SYSTEM_NAME}.plist.in"
+        MACOSX_BUNDLE_INFO_PLIST "${plist}"
         MACOSX_BUNDLE_GUI_IDENTIFIER "${identifier}"
         MACOSX_BUNDLE_BUNDLE_NAME "${target}"
         MACOSX_BUNDLE_BUNDLE_VERSION 1

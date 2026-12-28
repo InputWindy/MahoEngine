@@ -26,6 +26,7 @@ add_subdirectory(Plugins/Asset/NanoMesh EXCLUDE_FROM_ALL)
 add_subdirectory(Plugins/Asset/StreamingCore EXCLUDE_FROM_ALL)
 add_subdirectory(Plugins/Inspect EXCLUDE_FROM_ALL)
 add_subdirectory(Plugins/Graphics EXCLUDE_FROM_ALL)
+add_subdirectory(Plugins/Network)
 add_subdirectory(Plugins/Gameplay EXCLUDE_FROM_ALL)
 # A normal desktop test build exercises every provider, including the
 # offline tool. Application-only builds default to the requested plugins.

@@ -16,6 +16,7 @@
 #  include <unistd.h>
 #  if MAHO_PLATFORM_MACOS
 #    include <crt_externs.h>
+#    include <fcntl.h>
 #  elif MAHO_PLATFORM_ANDROID && __ANDROID_API__ < 28
 #    include <bit>
 #    include <dlfcn.h>
@@ -157,7 +158,37 @@ FProcess FProcess::Start(const std::filesystem::path& executable,
 #  else
     const auto spawn = ::posix_spawn;
 #  endif
+#  if MAHO_PLATFORM_MACOS
+    // Darwin sets FD_CLOEXEC after socket/accept. A concurrent spawn must
+    // not keep a transient socket (or either wake descriptor) alive. Preserve
+    // only the standard streams that were explicitly open for inheritance.
+    posix_spawnattr_t attributes{};
+    int result = ::posix_spawnattr_init(&attributes);
+    if (result == 0)
+    {
+        result = ::posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        posix_spawn_file_actions_t actions{};
+        if (result == 0 && (result = ::posix_spawn_file_actions_init(&actions)) == 0)
+        {
+            for (int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO})
+            {
+                const int flags = ::fcntl(fd, F_GETFD);
+                if (flags < 0 && errno == EBADF) continue;
+                if (flags < 0) { result = errno; break; }
+                if (!(flags & FD_CLOEXEC))
+                {
+                    result = ::posix_spawn_file_actions_addinherit_np(&actions, fd);
+                    if (result) break;
+                }
+            }
+            if (!result) result = spawn(&pid, path.c_str(), &actions, &attributes, argv.data(), env);
+            ::posix_spawn_file_actions_destroy(&actions);
+        }
+        ::posix_spawnattr_destroy(&attributes);
+    }
+#  else
     const int result = spawn(&pid, path.c_str(), nullptr, nullptr, argv.data(), env);
+#  endif
     if (result != 0)
     {
         error = std::error_code(result, std::generic_category());

@@ -11,6 +11,7 @@
 | 零插件宿主或一次性工具 | [MinimalApp](Samples/MinimalApp/) |
 | 独立 ECS 存储 | [Registry 工厂](Plugins/Gameplay/ECS/Public/ECS/IECSRegistryFactory.h) 和[独立工具测试](Tests/Integration/ECSStandalone.cpp) |
 | 2D、2.5D 和 3D 模拟 | [TGameplayFramework](Plugins/Gameplay/GameplayFramework/Public/GameplayFramework/GameplayFramework.h) 管理每个世界的 Registry、时钟与 Feature |
+| 通信和世界复制 | [Network](Plugins/Network/README.md) 独立提供原生通信与可选的游戏消息后端。[ReplicationFeature](Plugins/Gameplay/Features/ReplicationFeature/README.md) 负责观察者投影、应用确认和重连恢复。[验收与边界](Docs/NetworkAcceptance.md) |
 | 场景、物理、导航、动画和决策 | [预设组件与后端](Plugins/Gameplay/README.md)，项目按需组合 |
 | 音频与脚本 | [AudioFeature](Plugins/Gameplay/Features/AudioFeature/README.md) 和 [ScriptFeature](Plugins/Gameplay/Features/ScriptFeature/README.md)，后端可独立使用 |
 | 窗口、输入和 UI | [Window 与 Input](Docs/WindowInput.md)、[声明式 UI](Docs/UI.md) 由 UIFeature 或独立上下文驱动，项目按图将快照交给 UIRenderFeature |
