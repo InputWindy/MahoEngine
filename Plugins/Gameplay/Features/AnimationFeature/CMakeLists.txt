@@ -3,6 +3,24 @@ maho_add_gameplay_backend(Animation MahoAnimation Private Maho::Math Maho::Simul
 
 maho_add_gameplay_component(Animation Maho::AssetTypes)
 
+# Independent read-only search, with a separate opt-in driver for Gameplay.
+add_library(MahoMotionMatchingInterface INTERFACE)
+add_library(Maho::MotionMatchingInterface ALIAS MahoMotionMatchingInterface)
+target_include_directories(MahoMotionMatchingInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
+target_link_libraries(MahoMotionMatchingInterface INTERFACE Maho::Animation)
+
+add_library(MahoMotionMatching STATIC EXCLUDE_FROM_ALL Private/MotionMatching.cpp)
+add_library(Maho::MotionMatching ALIAS MahoMotionMatching)
+maho_configure_target(MahoMotionMatching)
+set_target_properties(MahoMotionMatching PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(MahoMotionMatching PUBLIC Maho::MotionMatchingInterface)
+
+add_library(MahoMotionPlayback STATIC EXCLUDE_FROM_ALL Private/MotionPlayback.cpp)
+add_library(Maho::MotionPlayback ALIAS MahoMotionPlayback)
+maho_configure_target(MahoMotionPlayback)
+set_target_properties(MahoMotionPlayback PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(MahoMotionPlayback PUBLIC Maho::MotionMatchingInterface Maho::AnimationFeature)
+
 add_library(MahoAnimationFeature STATIC EXCLUDE_FROM_ALL Private/AnimationFeature.cpp)
 add_library(Maho::AnimationFeature ALIAS MahoAnimationFeature)
 maho_configure_target(MahoAnimationFeature)

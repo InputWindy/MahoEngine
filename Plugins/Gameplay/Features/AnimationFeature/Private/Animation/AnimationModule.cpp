@@ -5,6 +5,7 @@
 #include <Core/Module/Module.h>
 
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -82,7 +83,13 @@ struct FPlayer
 
     float Weight() const noexcept
     {
-        return Source.Clip ? static_cast<float>(FadeElapsed / FadeDuration) : 1.0f;
+        if (!Source.Clip) { return 1.0f; }
+        const double Alpha = FadeElapsed / FadeDuration;
+        const auto Rounded = static_cast<float>(Alpha);
+        // Rounding must not switch the sprite before half time or advertise
+        // completion while Play still rejects another positive fade.
+        if (Rounded == 0.5f && Alpha < 0.5) { return std::nextafter(0.5f, 0.0f); }
+        return Rounded == 1.0f ? std::nextafter(1.0f, 0.0f) : Rounded;
     }
 
     void Sample() noexcept
