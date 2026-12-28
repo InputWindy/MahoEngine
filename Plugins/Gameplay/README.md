@@ -16,6 +16,9 @@
 | 用实体组件驱动物理 | [Maho::PhysicsFeature](Features/PhysicsFeature/README.md) | `ECS Physics` |
 | 工具独立混音 | [Maho::Audio](Features/AudioFeature/Public/Backend/Audio/IAudio.h) | `Audio` |
 | 工具独立执行脚本 | [Maho::Script](Features/ScriptFeature/Public/Backend/Script/IScript.h) | `Script` |
+| Lua 定义 ECS 组件和 GameplayFeature | [Maho::ScriptFeature](../../Docs/GameplayLua.md) | `ECS Script`，默认后端另选 `Log VFS Reflect` |
+| 暴露领域组件和命令 | [Maho::GameplayScriptBindings](Features/ScriptFeature/Public/ScriptFeature/GameplayBindings.h) | 按实际挂载的领域选择 |
+| Lua 声明 UI 和读取交互 | [Maho::GameplayScriptUI](Features/ScriptFeature/Public/ScriptFeature/GameplayUI.h) | 另选 `UI` |
 | 只读写 UI 绘制快照 | [Maho::UIDrawTypes](Features/UIFeature/Public/DrawTypes/UIDrawTypes/UIDrawTypes.h) | 无 |
 | 工具独立更新声明式 UI | [Maho::UI](Features/UIFeature/Public/Context/UI/UI.h) | `UI` |
 | 世界按实体控制视图 | [Maho::UIFeature](Features/UIFeature/Public/UIFeature/UIFeature.h) | `ECS UI` |

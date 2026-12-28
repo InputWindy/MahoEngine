@@ -9,6 +9,7 @@
 #include <Runtime/Async/TaskSystem.h>
 
 #include <atomic>
+#include <array>
 #include <concepts>
 #include <cstdint>
 #include <stdexcept>
@@ -16,6 +17,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace Maho
 {
@@ -106,13 +108,28 @@ struct FGameplayTickContext : FGameplayContext
     [[nodiscard]] bool Synchronize() const
     {
         static_assert(sizeof...(Ts) > 0);
+        const void* Types[] = { TypeToken<Ts>()... };
+        return SynchronizeColumns(Types);
+    }
+
+    /// Same ledger for statically and dynamically described non-structural access.
+    [[nodiscard]] bool SynchronizeColumns(std::span<const void* const> Types) const
+    {
         if (!Registry) { return false; }
-        if (!Tasks || !Tasks->LedgerTrackedSlots()) { return CheckProducer(); }
-        std::uint8_t* Tokens[] = { Registry->GetComponentLedgerToken<Ts>()... };
-        for (auto* Token : Tokens) { if (!Token) { return false; } }
+        if (Types.empty() || !Tasks || !Tasks->LedgerTrackedSlots()) { return CheckProducer(); }
+        std::array<std::uint8_t*,KMaxArchetypeComponents> Local;
+        std::vector<std::uint8_t*> Extra;
+        if (Types.size() > Local.size()) { Extra.resize(Types.size()); }
+        auto* Tokens = Extra.empty() ? Local.data() : Extra.data();
+        for (std::size_t I=0; I<Types.size(); ++I)
+        {
+            if (!Types[I]) { return false; }
+            Tokens[I] = Registry->GetOrCreateComponentLedgerTokenRaw(Types[I]);
+            if (!Tokens[I]) { return false; }
+        }
         const auto Fence = Tasks->AddTask("Gameplay.ECS", [&](FTaskBuilder& Builder)
         {
-            for (auto* Token : Tokens) { (void)Builder.Write(*Token); }
+            for (std::size_t I=0; I<Types.size(); ++I) { (void)Builder.Write(*Tokens[I]); }
             return [] {};
         });
         if (!Fence.IsValid()) { return false; }
@@ -140,6 +157,14 @@ struct FGameplayPrerequisite
     bool Required = true;
 };
 
+/// An explicit relative constraint for a provider known only by its logical name.
+/// Resolution requires a unique match, checked at composition changes only.
+struct FGameplayOrderConstraint
+{
+    std::string_view Name;
+    bool Before = false;
+};
+
 /// Driver-only. OnAttach must release partial state on failure. OnDetach runs once for
 /// each successful attachment, in reverse attachment order, with the registry still alive.
 /// Feature and external instance lifetimes must cover every task that captures them.
@@ -152,6 +177,7 @@ public:
     [[nodiscard]] virtual std::int32_t GetOrder() const noexcept { return 0; }
     // Order, keys and prerequisite arrays are immutable for the registration.
     [[nodiscard]] virtual std::span<const FGameplayPrerequisite> GetPrerequisites() const noexcept { return {}; }
+    [[nodiscard]] virtual std::span<const FGameplayOrderConstraint> GetOrderConstraints() const noexcept { return {}; }
     // Explicit opt-in. A fresh world must reproduce the feature from the
     // project's initial values and ordered inputs without external effects.
     [[nodiscard]] virtual bool SupportsReplay() const noexcept { return false; }

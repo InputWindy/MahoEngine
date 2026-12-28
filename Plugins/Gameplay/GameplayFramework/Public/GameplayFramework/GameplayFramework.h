@@ -115,6 +115,15 @@ public:
     }
 
     [[nodiscard]] std::size_t GetFeatureCount() const noexcept { return Features.size(); }
+    /// Valid during attach and detach, before IsInitialized() or after a failed tick.
+    [[nodiscard]] bool IsAttached(const IGameplayFeature& Feature, const IECSRegistry* World) const noexcept
+    {
+        if (!World || Registry != World) { return false; }
+        return std::any_of(Features.begin(), Features.end(), [&](const FEntry& E)
+        {
+            return E.Feature == &Feature && E.Attached != 0;
+        });
+    }
     /// First unsatisfied consumer in stable execution order, or null if valid.
     [[nodiscard]] const IGameplayFeature* ValidateOrder() const noexcept { return InvalidOrder(nullptr); }
     [[nodiscard]] const IGameplayFeature* GetReplayBlocker() const noexcept
@@ -277,6 +286,17 @@ private:
         for (auto It = Features.begin(); It != Features.end(); ++It)
         {
             if (It->Feature == Skip) { continue; }
+            for (const auto& Edge : It->Feature->GetOrderConstraints())
+            {
+                bool Found = false;
+                for (auto Other = Features.begin(); Other != Features.end(); ++Other)
+                {
+                    if (Other->Feature == Skip || Other->Feature->GetName() != Edge.Name) { continue; }
+                    if (Found || (Edge.Before ? Other <= It : Other >= It)) { return It->Feature; }
+                    Found = true;
+                }
+                if (!Found) { return It->Feature; }
+            }
             for (const auto& Req : It->Feature->GetPrerequisites())
             {
                 if (!Req.Key) { return It->Feature; }
@@ -353,9 +373,9 @@ private:
         std::sort(Features.begin(), Features.end(),
             [](const FEntry& A, const FEntry& B) { return A.Attached > B.Attached; });
         const auto Context = BuildContext();
-        for (const auto& Entry : Features)
+        for (auto& Entry : Features)
         {
-            if (Entry.Attached) { Entry.Feature->OnDetach(Context); }
+            if (Entry.Attached) { Entry.Feature->OnDetach(Context); Entry.Attached = 0; }
         }
         Features.clear();
         SubmoduleHost.ShutdownMaterialized(Context);

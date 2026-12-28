@@ -1,0 +1,6 @@
+// Copyright (c) 2026 Maho Engine contributors.
+#pragma once
+namespace Maho
+{
+inline constexpr char GameplayBootstrap[] = R"MahoLua(@GAMEPLAY_API@)MahoLua";
+}

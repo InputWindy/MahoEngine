@@ -1,5 +1,13 @@
 # Gameplay 冻结与验收
 
+## 2026-12-28 Lua 玩法 P0 至 P5
+
+**Gameplay 整体重新冻结。** 自 `f640441` 开始的局部授权已结束。冻结范围覆盖 `Plugins/Gameplay` 下的 ECS、GameplayFramework、各领域组件、Feature、后端、依赖与构建接线。本次纳入 Lua 动态组件、Feature 装配与权限、九个领域的脚本绑定、批量与增量查询、存档与回放适配。项目侧示例[荷灯夜渡](../Samples/LuaGame/README.md)和测试用于验收，位于冻结目录之外。
+
+Windows x64 的 Development 和 Shipping 各通过 144/144 项全量测试，冻结前各重跑 32/32 项 Gameplay 测试。脚本契约、Lua 游戏流程及窗口呈现各重复五轮，两种配置均通过。Development 的脚本契约另通过三轮 AddressSanitizer 检查。Shipping 十万实体单字段整列更新的中位数为 22.493 ms，超过 60 Hz 的单帧预算。性能口径、接口边界与复现步骤见 [Lua 玩法开发](GameplayLua.md)。本轮未在其他平台实测。
+
+按[冻结清单算法](#冻结清单)核对 `Plugins/Gameplay/` 下的 227 个版本库文件，含 ECS 10 个、GameplayFramework 10 个、Features 205 个、顶层构建文件和 README 各 1 个。SHA-256 为 `c628b699710698acbec8acb244daf45de8aadd55d802261f2668114df4eacb34`。下文保留历次验收与当时的清单。
+
 ## 2026-12-28 Gameplay 状态演化 P0 至 P2
 
 **Gameplay 整体重新冻结。** 以 `1ecf8f0` 为基线，纳入写权、时间、连续性、交付、增量传播、预算、装配顺序校验、回放与恢复。冻结范围包括 ECS、GameplayFramework、各领域组件、Feature、后端及构建接线。回放限于显式支持重建的 Feature 和项目声明的观测值。

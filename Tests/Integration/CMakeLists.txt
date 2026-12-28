@@ -610,6 +610,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     maho_link_plugins(MahoScriptTests Log VFS Reflect Script)
     add_test(NAME Integration.Script COMMAND MahoScriptTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoScriptTests>")
     set_tests_properties(Integration.Script PROPERTIES TIMEOUT 60)
+    include(GameplayScriptTests.cmake)
 endif()
 
 # Script plugin build-time replacement contract test (R1-4: swap Lua54 for an alternative language backend).
