@@ -1,10 +1,15 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include <EntryPoint.h>
+#include <GameplaySchema/GameplayFields.h>
 #include <Network/IGameTransport.h>
 #include <ReplicationNetwork/EndpointLink.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
+#include <span>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -391,8 +396,11 @@ bool PublisherPartialWrites(std::size_t PumpBytes, unsigned Attempts)
 struct FMeteredSession final : IGameSession
 {
     std::size_t Credit = 4096;
+    std::size_t Independent = 0, Refill = 45;
     bool Shared = true;
-    unsigned Images = 0, Decisions = 0;
+    unsigned Images = 0, Decisions = 0, Events = 0;
+    std::array<std::byte, 4096> LastEvent{};
+    std::size_t EventSize = 0;
     N Listen(const HAL::FEndpoint&) noexcept override { return N::InvalidArgument; }
     N Connect(const HAL::FEndpoint&, FPeerId&) noexcept override { return N::InvalidArgument; }
     N Accept(FPeerId) noexcept override { return N::InvalidArgument; }
@@ -401,24 +409,157 @@ struct FMeteredSession final : IGameSession
     bool Stats(FPeerId, FPeerStats&) const noexcept override { return false; }
     N Pump() noexcept override
     {
-        Credit = (std::min<std::size_t>)(4096, Credit + 45);
+        Credit = (std::min<std::size_t>)(4096, Credit + Refill);
         return N::Ok;
     }
     FDeliveryWindow Window(FPeerId, EDelivery D) const noexcept override
     {
-        if (!Shared && D == EDelivery::Independent) return {N::Ok, 0, N::BackPressure};
+        if (!Shared && D == EDelivery::Independent) return {N::Ok, Independent, N::BackPressure};
         return {N::Ok, Credit ? Credit - 1 : 0, Credit == 4096 ? N::TooLarge : N::BackPressure, Shared};
     }
     N Send(FPeerId Peer, FMessageView Message) noexcept override
     {
         const auto W = Window(Peer, Message.Delivery);
         if (Message.Body.size() > W.AvailableBytes) return W.NoSpace;
-        Credit -= Message.Body.size() + 1;
+        if (Shared || Message.Delivery == EDelivery::Ordered) Credit -= Message.Body.size() + 1;
         if (Message.Tag == std::byte(EReplicationMessage::Decision)) ++Decisions;
+        else if (Message.Tag == std::byte(EReplicationMessage::Event))
+        {
+            std::ranges::copy(Message.Body, LastEvent.begin());
+            EventSize = Message.Body.size();
+            ++Events;
+        }
         else ++Images;
         return N::Ok;
     }
 };
+
+// Compete a dirty image, a reliable event and (optionally) a decision.
+// Refill less than even the difference in head sizes. Always spending on
+// the smaller head would prevent the larger one from ever fitting.
+enum class EEventCase { Isolated, Small, ThreeWay, Large, Reconnect };
+bool PublisherEventCredit(EDelivery Mode, EEventCase Case)
+{
+    using V = FGameplayValue;
+    using C = ECommandResult;
+    const bool Shared = Case != EEventCase::Isolated;
+    const bool Commands = Case != EEventCase::Small;
+    struct FUnit { std::int32_t HP = 0; };
+    auto Type = FGameplaySchema::Native<FUnit>("Unit", {GameplayFields::Input<FUnit>("HP", &FUnit::HP)}, true);
+    FReplicationModel Publisher(EReplicationRole::Publisher), Subscriber(EReplicationRole::Subscriber, Scope.Observer);
+    FGame A, B;
+    auto* Tx = A.AddFeature<FReplicationFeature>(Scope.World, Publisher);
+    auto* Rx = B.AddFeature<FReplicationFeature>(Scope.World, Subscriber);
+    auto Data = V::MakeMap({});
+    FReplicationCommand Event{2, "Alert", 1, {}, EReplicationDirection::AuthorityToOwner};
+    for (unsigned I = 0; I < (Case == EEventCase::Large ? 24u : 1u); ++I)
+    {
+        auto Key = "Value" + std::to_string(I);
+        Event.Fields.push_back({Key, EGameplayScalar::Int32});
+        Data.TryGetMutableMap()->push_back({Key, V::MakeInt(I)});
+    }
+    for (auto* Model : {&Publisher, &Subscriber})
+    {
+        auto& Schema = Model->Schema();
+        CHECK(Schema.AddDomain({1, "Stats", Type.get(), {{"HP"}}}));
+        CHECK(Schema.AddCommand(Event) && Schema.AddCommand({3, "Input", 1, {{"Value", EGameplayScalar::Int32}}}));
+        CHECK(Schema.Seal());
+    }
+    const FReplicationScope S{Scope.World, Scope.Epoch, Scope.Observer, Publisher.Schema().Version()};
+    unsigned Delivered = 0;
+    CHECK(Publisher.Handle("Input", [](const auto&){ return EReplicationDecision::Accept; }));
+    CHECK(Subscriber.OnEvent("Alert", [&](const auto& Message){ return Message.Sequence == ++Delivered; }));
+    CHECK(Tx && Rx && A.Initialize() && B.Initialize());
+    CHECK(Tx->Open({S, Publisher.Role()}) && Rx->Open({S, Subscriber.Role()}));
+    auto Unit = A.GetRegistry().CreateEntity(FReplicationComponent{1, 1, S.Observer, 1}, FUnit{});
+    const auto Apply = [&]
+    {
+        return Rx->Apply(B, S, Tx->State(S)->Packet()) == R::Success &&
+            Tx->Confirm(S, Rx->State(S)->Ack()) == R::Success;
+    };
+    FMeteredSession Net;
+    TReplicationLink<FGameRoute> Link(*Tx, S, FGameRoute{{1}, Mode});
+    CHECK(Unit.IsValid() && A.Tick({}) == EGameplayTickResult::Success);
+    CHECK(Link.Publish(Net, A, 4096).Accepted() && Apply());
+    const auto Copy = Subscriber.Resolve(1);
+    CHECK(Copy.IsValid());
+    const auto Deliver = [&](unsigned Sequence)
+    {
+        FCommandDecisions Receipt;
+        const auto Packet = std::span(Net.LastEvent).first(Net.EventSize);
+        return Rx->ReceiveEvent(S, Packet) == C::Success && Rx->Dispatch(B) &&
+            Tx->ConfirmEvents(S, Rx->ReceivedEvents(S)->Receipt(), Receipt) == C::Success &&
+            Receipt.Accepted(Sequence);
+    };
+    if (Case == EEventCase::Reconnect)
+    {
+        // Lose event 1, keep the journals and reconnect. Only the grant fits
+        // into the initial full image. During repair the replicated data is
+        // absent, despite unchanged authority and audience.
+        CHECK(Publisher.Emit(Unit, "Alert", Data).Recipients == 1);
+        CHECK(Link.FlushEvents(Net, A, 1) == N::Ok && Net.Events == 1);
+        const FBytes Lost(Net.LastEvent.begin(), Net.LastEvent.begin() + Net.EventSize);
+        TReplicationLink<FGameRoute> Resume(*Tx, S, FGameRoute{{1}, Mode});
+        constexpr auto GrantOnly = KReplicationHeaderBytes + KReplicationOperationBytes + 8;
+        CHECK(Resume.FlushEvents(Net, A, 1) == N::Ok && Net.Events == 1);
+        const auto Limited = Resume.AdvancePublisher(Net, A, KReplicationHeaderBytes);
+        CHECK(Limited.Image.State == R::Budget && Net.Events == 1 && Resume.NeedsPublication());
+        const auto First = Resume.AdvancePublisher(Net, A, GrantOnly);
+        CHECK(First.Image.State == R::Success && First.Image.Accepted() && First.Events == N::Ok && Net.Events == 1);
+        const auto Partial = Tx->State(S)->Staged();
+        CHECK(Partial.Full && !Partial.Complete && Partial.Records.size() == 1);
+        const auto Before = Net.Credit;
+        CHECK(Resume.FlushEvents(Net, A, 1) == N::Ok && Net.Credit == Before);
+        CHECK(Apply());
+        const auto PartialTarget = Subscriber.Resolve(1);
+        CHECK(!PartialTarget.IsValid() || !B.GetRegistry().HasComponent<FUnit>(PartialTarget));
+        const auto Progress = Resume.AdvancePublisher(Net, A, 4096);
+        CHECK(Progress.Image.State == R::Success && Progress.Image.Accepted() && Progress.Events == N::Ok);
+        CHECK(Net.Events == 1 && Tx->Events(S).Pending == 1 && Apply());
+        CHECK(B.GetRegistry().HasComponent<FUnit>(Subscriber.Resolve(1)) && Resume.FlushEvents(Net, A, 1) == N::Ok);
+        CHECK(std::ranges::equal(Lost, std::span(Net.LastEvent).first(Net.EventSize)));
+        CHECK(Net.Events == 2 && Deliver(1) && Delivered == 1);
+        CHECK(!Tx->Events(S).Pending && Resume.FlushEvents(Net, A, 1) == N::Ok && Net.Events == 2);
+        return true;
+    }
+    Net.Shared = Shared;
+    Net.Images = 0;
+    Net.Credit = 0;
+    Net.Independent = 4096;
+    Net.Refill = Shared ? 13 : 0;
+    for (unsigned I = 1; I <= 320; ++I)
+    {
+        CHECK(A.Tick({}) == EGameplayTickResult::Success && Net.Pump() == N::Ok);
+        A.GetRegistry().GetComponent<FUnit>(Unit)->HP = static_cast<std::int32_t>(I);
+        if (!Tx->Events(S).Pending) CHECK(Publisher.Emit(Unit, "Alert", Data).Recipients == 1);
+        if (Commands && !Rx->Commands(S)->Pending())
+        {
+            CHECK(Subscriber.Submit(Copy, "Input", V::MakeMap({{"Value", V::MakeInt(I)}})) == C::Success);
+            CHECK(Tx->ReceiveCommand(S, Rx->Commands(S)->Packet()) == C::Success && Tx->DecideNext(A, S));
+        }
+        const auto Images = Net.Images, Decisions = Net.Decisions, Events = Net.Events;
+        const auto P = Link.AdvancePublisher(Net, A, 4096);
+        CHECK(P.Image.Accepted() || P.Image.Transport == N::BackPressure);
+        CHECK(P.Decisions == N::Ok || P.Decisions == N::BackPressure);
+        CHECK(P.Events == N::Ok || P.Events == N::BackPressure);
+        if (Net.Images != Images) CHECK(Apply());
+        FCommandDecisions Receipt;
+        if (Net.Decisions != Decisions)
+            CHECK(Rx->ConfirmCommands(S, Tx->Received(S)->Receipt(), Receipt) == C::Success && Receipt.Accepted(Net.Decisions));
+        if (Net.Events != Events) CHECK(Deliver(Net.Events));
+        if (!Shared) CHECK(Net.Images == I && !Net.Events && !Net.Decisions);
+    }
+    CHECK(Net.Images > 4 && Delivered == Net.Events);
+    if (Shared) CHECK(Net.Events > 4 && (!Commands || Net.Decisions > 4));
+    else
+    {
+        Net.Credit = 4096;
+        const auto Recovered = Link.AdvancePublisher(Net, A, 4096);
+        CHECK(Recovered.Events == N::Ok && Recovered.Decisions == N::Ok);
+        CHECK(Net.Events == 1 && Net.Decisions == 1 && Deliver(1));
+    }
+    return true;
+}
 
 bool PublisherByteCredit(EDelivery Mode, bool Shared, std::size_t Required, std::size_t Budget)
 {
@@ -712,6 +853,11 @@ class FTest final : public FEngineBase
             for (const auto Attempts : {1u, 2u, 3u})
                 if (!PublisherPartialWrites(Bytes, Attempts)) return 1;
         return SingleSlot() && CommandPressure() && SubscriberBatch(1) && SubscriberBatch(8)
+            && PublisherEventCredit(EDelivery::Independent, EEventCase::Isolated)
+            && PublisherEventCredit(EDelivery::Ordered, EEventCase::Small)
+            && PublisherEventCredit(EDelivery::Independent, EEventCase::ThreeWay)
+            && PublisherEventCredit(EDelivery::Ordered, EEventCase::Large)
+            && PublisherEventCredit(EDelivery::Independent, EEventCase::Reconnect)
             && PublisherByteCredit(EDelivery::Ordered, true, 4095, 4095)
             && PublisherByteCredit(EDelivery::Independent, true, 4095, 4095)
             && PublisherByteCredit(EDelivery::Independent, false, 4095, 4095)

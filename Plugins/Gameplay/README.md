@@ -9,6 +9,7 @@
 | 工具独立创建 Registry | [Maho::ECS](ECS/Public/ECS/IECS.h) | `ECS` |
 | 运行一个空世界 | [Maho::GameplayFramework](GameplayFramework/Public/GameplayFramework/GameplayFramework.h) | `ECS` |
 | [C++ 与 Lua 共享复制协议](../../Docs/ReplicationSchema.md) | `Maho::ReplicationSchema` 负责编解码，`Maho::ReplicationFeature` 接入世界 | 独立编解码无需模块，世界使用 `ECS Replication` |
+| [候选集、对象引用、服务端事件和预测](../../Docs/ReplicationExtensions.md) | `Maho::ReplicationFeature`，空间查询可加 `Maho::ReplicationSpatial` | `ECS Replication`，可选 `SpatialAccel` |
 | [世界复制与输入裁决](Features/ReplicationFeature/README.md) | `Maho::ReplicationFeature`，接入传输时用 `Maho::ReplicationNetwork` | `ECS`、`Replication`，可选 `Network` 或 `GameTransport` |
 | 使用场景变换和层级 | [Maho::SceneFeature](Features/SceneFeature/Public/SceneFeature/SceneFeature.h) | `ECS` |
 | 只读渲染快照 | [Maho::RenderSceneTypes](Features/RenderFeature/Public/DrawTypes/RenderScene/RenderSceneTypes.h) | 无 |

@@ -11,6 +11,7 @@ namespace Maho::Gameplay
 // One ordered lane per agreed scope. A reconnect may retain both ends.
 // Recreating either journal requires a fresh epoch and business reconciliation.
 // Driver-only, no reentry. All spans expire on mutation of their owner.
+enum class ECommandLane : std::uint8_t { Input, Event };
 enum class ECommandResult : std::uint8_t
 {
     Success, Duplicate, Stale, WrongScope, Invalid, Conflict, WindowFull, Capacity
@@ -50,7 +51,7 @@ inline constexpr std::size_t KCommandReceiptBytes = 52;
 class FCommandOutbox final
 {
 public:
-    explicit FCommandOutbox(FReplicationScope Scope, FCommandLimits Limits = {});
+    explicit FCommandOutbox(FReplicationScope Scope, FCommandLimits Limits = {}, ECommandLane Lane = ECommandLane::Input);
     FCommandOutbox(const FCommandOutbox&) = delete;
     FCommandOutbox& operator=(const FCommandOutbox&) = delete;
     [[nodiscard]] ECommandResult Submit(std::uint64_t Step, FReplicationKey Target,
@@ -64,6 +65,13 @@ public:
 private:
     FReplicationScope Session;
     FCommandLimits Budget;
+    ECommandLane Lane;
+    friend class FReplicationModel;
+    // Used only while enqueuing a fanout or revoking an event before send.
+    void UndoEvent() noexcept;
+    // Allocation failure leaves the original packet and budget unchanged.
+    void CancelEvent(std::size_t Index);
+    FCommandView PeekEvent(std::size_t Index) const noexcept;
     std::deque<std::vector<std::byte>> Queue;
     std::size_t Bytes = 0;
     std::uint64_t Through = 0, Decisions = 0;
@@ -72,7 +80,7 @@ private:
 class FCommandInbox final
 {
 public:
-    explicit FCommandInbox(FReplicationScope Scope, FCommandLimits Limits = {});
+    explicit FCommandInbox(FReplicationScope Scope, FCommandLimits Limits = {}, ECommandLane Lane = ECommandLane::Input);
     FCommandInbox(const FCommandInbox&) = delete;
     FCommandInbox& operator=(const FCommandInbox&) = delete;
     [[nodiscard]] ECommandResult Receive(std::span<const std::byte> Packet) noexcept;
@@ -88,6 +96,7 @@ public:
 private:
     FReplicationScope Session;
     FCommandLimits Budget;
+    ECommandLane Lane;
     std::map<std::uint64_t, std::vector<std::byte>> Packets;
     std::size_t Bytes = 0;
     std::uint64_t Through = 0, Decisions = 0;

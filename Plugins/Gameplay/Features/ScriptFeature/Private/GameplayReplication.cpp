@@ -37,6 +37,13 @@ Gameplay::FReplicationField ProjectionField(const FScriptValue& Field)
 {
     if (Field.IsString()) { return {Name(Field)}; }
     Gameplay::FReplicationField Result{Name(Get(Field,"Name"))};
+    if (auto* Reference = Field.FindMapValue("Reference"))
+    {
+        using E = Gameplay::EReplicationReference;
+        if (Reference->AsString() == "Entity") { Result.Reference = E::Entity; }
+        else if (Reference->AsString() == "Parent") { Result.Reference = E::Parent; }
+        else { throw std::runtime_error("invalid replication reference"); }
+    }
     if (Field.FindMapValue("Min") || Field.FindMapValue("Max") || Field.FindMapValue("Bits"))
     {
         Result.Quantization = Gameplay::FReplicationQuantization{
@@ -120,9 +127,16 @@ void FGameplayScripts::FImpl::DeclareReplication(const V& Data)
     }
     for (const auto& D : Commands)
     {
-        Require(Get(D,"Direction").AsString() == "OwnerToAuthority","invalid network command direction");
+        using Dir = Gameplay::EReplicationDirection;
+        const auto Text = Name(Get(D,"Direction"));
+        Dir Route;
+        if (Text == "OwnerToAuthority") Route = Dir::OwnerToAuthority;
+        else if (Text == "AuthorityToOwner") Route = Dir::AuthorityToOwner;
+        else if (Text == "AuthorityToRelevant") Route = Dir::AuthorityToRelevant;
+        else if (Text == "AuthorityToObserver") Route = Dir::AuthorityToObserver;
+        else throw std::runtime_error("invalid network message direction");
         if (!Contract.AddCommand({Unsigned(Get(D,"Id")), Name(Get(D,"Name")),
-            Unsigned(Get(D,"Version")), ParseFields(D)}))
+            Unsigned(Get(D,"Version")), ParseFields(D), Route}))
         {
             throw std::runtime_error(std::string(Contract.Error()));
         }
@@ -133,10 +147,11 @@ void FGameplayScripts::FImpl::DeclareReplication(const V& Data)
     }
 }
 
-bool FGameplayScripts::FImpl::NetworkCommand(std::string_view Key) const
+bool FGameplayScripts::FImpl::NetworkCommand(std::string_view Key, bool Event) const
 {
     if (!Replication) { return false; }
-    for (auto& C : Replication->Schema().Commands()) { if (C.Name == Key) { return true; } }
+    for (auto& C : Replication->Schema().Commands())
+        if (C.Name == Key) return Event == (C.Direction != Gameplay::EReplicationDirection::OwnerToAuthority);
     return false;
 }
 
@@ -163,21 +178,24 @@ void FGameplayScripts::FImpl::SelectExecution(FFeature& F, const V& D)
 
 void FGameplayScripts::FImpl::BindEvents(FFeature& F, const V& D)
 {
+    const auto& Events = List(Get(D,"Events"));
+    const auto& Emits = List(Get(D,"Emits"));
+    Require(F.Phases.contains("OnEvent") == !Events.empty(),"OnEvent requires Events");
     const auto& Handles = List(Get(D,"Handles"));
     const auto& Watches = List(Get(D,"Observe"));
     Require(F.Phases.contains("OnCommand") == !Handles.empty(),"OnCommand requires Handles");
     Require(F.Phases.contains("OnChanged") == !Watches.empty(),"OnChanged requires Observe");
     const bool Decisions = F.Phases.contains("OnDecision");
-    const bool UsesNetwork = D.FindMapValue("Handles") || D.FindMapValue("Observe") ||
+    const bool UsesNetwork = !Events.empty() || !Emits.empty() || D.FindMapValue("Handles") || D.FindMapValue("Observe") ||
         Decisions || !F.Submissions.empty();
     Require(!UsesNetwork || (Replication && !F.Replay), "network gameplay requires a live replication model");
     if (!Replication) { return; }
     const bool Authority = Replication->Role() == Gameplay::EReplicationRole::Publisher;
     const auto Side = Get(D,"Execution").AsString();
-    if (Side == "Client") { Require(Handles.empty(),"clients cannot handle network commands"); }
+    if (Side == "Client") { Require(Handles.empty() && Emits.empty(),"clients cannot handle network commands or emit events"); }
     if (Side == "Authority")
     {
-        Require(Watches.empty() && !Decisions && F.Submissions.empty(),
+        Require(Watches.empty() && Events.empty() && !Decisions && F.Submissions.empty(),
             "authority cannot consume subscriber events or submit network commands");
     }
     // Ownership checks read this column even when the feature does not
@@ -187,6 +205,29 @@ void FGameplayScripts::FImpl::BindEvents(FFeature& F, const V& D)
 
     std::weak_ptr<FListeners> Lifetime = Listeners;
     std::set<std::string> Names;
+    for (const auto& Item : Emits)
+    {
+        auto Key = Name(Item);
+        Require(NetworkCommand(Key,true) && F.Emissions.insert(Key).second,"unknown or duplicate emission " + Key);
+        // Project visibility filters and reference resolution may inspect other columns.
+        if (Authority) F.JoinWorld = true;
+    }
+    for (const auto& Item : Events)
+    {
+        auto Key = Name(Item);
+        Require(NetworkCommand(Key,true) && Names.insert(Key).second,"unknown or duplicate event " + Key);
+        if (Authority) continue;
+        Require(Replication->OnEvent(Key,[this,&F,Lifetime](const Gameplay::FReplicationEvent& Message)
+        {
+            if (Lifetime.expired() || !F.Base.Registry) return false;
+            FEvent Event{Message.Entity,V::MakeMap({
+                {"Entity",V::MakeInt(static_cast<std::int64_t>(Message.Entity.Pack()))},
+                {"Name",V::MakeString(Message.Name)},{"Data",Message.Data},
+                {"Sequence",Counter(Message.Sequence)},{"BaselineStep",Counter(Message.BaselineStep)}
+            })};
+            return Dispatch(F,"OnEvent",nullptr,{},&Event);
+        }),"cannot bind network event " + Key);
+    }
     for (const auto& Item : Handles)
     {
         auto Key = Name(Item);

@@ -60,6 +60,14 @@ struct FEcsComponentWrite
 {
     FComponentTypeDesc         Desc{};
     std::span<const std::byte> Bytes{};
+
+    /// Optional driver-side fixup of the staged copy only. Runs once in edit
+    /// and write order after all targets are known, before any change is live.
+    /// Use tentative handles only in this batch. No registry calls, retention
+    /// of spans, external effects or edits to the inputs. False aborts the
+    /// entire batch. Storage may be unaligned, use byte copies.
+    bool (*Resolve)(void*, std::span<const FEntity>, std::span<std::byte>) noexcept = nullptr;
+    void* Context = nullptr;
 };
 
 /// KInvalidEntity creates a row in CreateGroup. A live target keeps its identity

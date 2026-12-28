@@ -2,7 +2,7 @@
 
 玩家控制一个角色，所有相关玩家看到生命值，持有者额外看到护盾，受击闪光只在本机更新。把数据定义、接收范围和命令处理分开声明，更换玩法实现语言时保持相同的线上定义。
 
-[完整 Lua 与 C++ 双向测试](../Tests/Integration/ReplicationLuaTests.cpp) · [原生多观察者测试](../Tests/Integration/ReplicationModelTests.cpp) · [TCP 重连示例](../Tests/Integration/ReplicationModelLinkTests.cpp)
+[候选集、引用、事件、预测与按端裁剪](ReplicationExtensions.md) · [完整 Lua 与 C++ 双向测试](../Tests/Integration/ReplicationLuaTests.cpp) · [原生多观察者测试](../Tests/Integration/ReplicationModelTests.cpp) · [TCP 重连示例](../Tests/Integration/ReplicationModelLinkTests.cpp)
 
 ## 一份声明的两种写法
 
@@ -109,11 +109,11 @@ struct FServer
 
 ## 协议、身份与写权
 
-1. 同一份契约中领域 ID 全局唯一，领域名在组件内唯一。0 与 `UINT32_MAX` 由协议保留。命令有独立的 ID 和名字空间。组件名、版本、投影字段顺序、类型、枚举集合、量化范围、接收者类别和命令定义须一致。优先级、采样频率、未同步字段和本机偏移不参与协议版本。用 `Schema.Version()` 打开会话，线上还校验具体载荷的布局标记。版本不符拒绝应用，项目负责协商升级。
-2. 支持布尔、定宽整数、有限浮点、向量、GUID、枚举、标签以及展开后的定长字段，如 `Items.1`。浮点或向量可用 `{Name="Speed",Min=0,Max=8,Bits=12}` 量化。每通道 1 到 8 位用一个字节，9 到 16 位用两个字节，超范围拒绝。没有把 ECS 本地 Entity、任意 Lua 表、函数或 VM 引用编码到网络。
+1. 同一份契约中领域 ID 全局唯一，领域名在组件内唯一。0 与 `UINT32_MAX` 由协议保留，声明父依赖时还保留 `UINT32_MAX-1`。命令有独立的 ID 和名字空间。组件名、版本、投影字段顺序、类型、枚举集合、量化范围、接收者类别和命令定义须一致。优先级、采样频率、未同步字段和本机偏移不参与协议版本。用 `Schema.Version()` 打开会话，线上还校验具体载荷的布局标记。版本不符拒绝应用，项目负责协商升级。
+2. 支持布尔、定宽整数、有限浮点、向量、GUID、枚举、标签以及展开后的定长字段，如 `Items.1`。浮点或向量可用 `{Name="Speed",Min=0,Max=8,Bits=12}` 量化。每通道 1 到 8 位用一个字节，9 到 16 位用两个字节，超范围拒绝。[实体引用](ReplicationReferences.md)显式声明为 Entity 或 Parent，线上保存对象号和代次。本地实体句柄、任意 Lua 表、函数和 VM 引用不进入报文。
 3. 权威端为带 `FReplicationComponent` 的实体建立映射。对象号为零时，首次发布分配高半区的单调 ID。项目指定低半区的非零 ID 时必须提供非零对象代次，重用旧号必须递增。模型在世界存续期间记录手工编号的退役代次，大量一次性对象宜用自动编号。一个订阅模型绑定一个观察者。退出可见集销毁该本地副本，重新出现时重新解析句柄。
-4. `SetRelevance` 可在装配前设置项目的可见性谓词，缺省允许全部活动复制对象。先检查相关性，再按领域筛选。可在 Owner 和 NonOwnerRelevant 两个互斥领域为同一字段选择不同精度。客户端持有控制权也不能改已投影字段。权威端用 `Transfer` 变更控制者并推进授权代次。控制权允许提交命令，业务接受仍由处理器决定。
-5. Lua 由上下文检查写权，原生命令用 `TargetWrites` 声明目标字段。原生 Feature 处理本地写入时经过 `Model.Write` 或 `CanWrite`，禁止通过裸 ECS 访问绕过约束。C++ 代码拿到可写 Registry 后仍有直接写内存的能力。角色筛选在脚本加载后生效，脚本顶层代码仍会执行，未提供构建期函数裁剪。
+4. `SetRelevance` 可在装配前设置项目的可见性谓词，缺省允许全部活动复制对象。可用 `SetCandidates` 先收集共享候选集，再逐观察者检查相关性和领域权限。可在 Owner 和 NonOwnerRelevant 两个互斥领域为同一字段选择不同精度。客户端持有控制权也不能改已投影字段。权威端用 `Transfer` 变更控制者并推进授权代次。控制权允许提交命令，业务接受仍由处理器决定。
+5. Lua 由上下文检查写权，原生命令用 `TargetWrites` 声明目标字段。原生 Feature 处理本地写入时经过 `Model.Write` 或 `CanWrite`，禁止通过裸 ECS 访问绕过约束。C++ 代码拿到可写 Registry 后仍有直接写内存的能力。运行时角色筛选在脚本加载后生效，加载的脚本顶层代码仍会执行。要排除另一端的实现，请将私有代码分文件并使用[按端构建](../Tests/Integration/ReplicationRoles/README.md)。
 6. `OnCommand` 或原生 `Handle` 只暂存字段修改。拒绝、延期、非法参数、过期授权或处理异常均不发布补丁。延期后命令保留在队首。C++ 使用 `Call.Set`，`Call.Registry` 提供提交前的只读视图。Lua 闭包和外部副作用不能回滚，不要在裁决期修改它们。
 
 ## 宿主驱动节奏
@@ -125,6 +125,8 @@ struct FServer
 | 客户端输入 | Lua `ctx:Submit` 或原生 `Model.Submit`，从 `Commands(S)` 读取报文 | 驱动客户端发送 |
 | 权威端 | `ReceiveCommand` 后在同步点 `DecideNext(World,S)`，从 `Received(S)` 读取裁决 | `Receive(Event)`，由宿主裁决 |
 | 发布状态 | `Publish(World,S,Budget)`，成功后读 `State(S)->Packet()` | `AdvancePublisher(Net,World,Budget)` |
+| 服务端事件 | Lua `ctx:Emit` 或原生 `Model.Emit`，`PrepareEvent` 成功后发包 | 复用 `AdvancePublisher`，分别检查 `Image`、`Decisions` 和 `Events` |
+| 事件接收与确认 | `ReceiveEvent` 入队，`Dispatch` 后返回事件回执，权威端 `ConfirmEvents` | `Receive(Event,World)` 入队，派发后通过 `Flush` 回执 |
 | 客户端 | `Apply(World,S,Packet)`，成功后回传 `State(S)->Ack()`。裁决经 `ConfirmCommands` 收取 | `Receive(Event,World)` |
 | 交付 | 权威端 `Confirm` 推进基线。客户端 `Dispatch(World)` 派发通知 | 仍由宿主显式 `Dispatch` |
 

@@ -24,6 +24,9 @@ struct FReplicationBinding
     EReplicationRole Role;
     FReplicationLimits State{};
     FCommandLimits Commands{};
+    // Subscriber only. Bound head-of-line waiting for a temporarily absent
+    // target by successful image commits. Zero rejects immediately.
+    std::uint32_t MaxEventWaitImages = 64;
 };
 
 // One driver, explicit handoff at a successful world barrier. The optional
@@ -93,7 +96,8 @@ public:
         const auto [It, Added] = Peers.try_emplace(B.Scope.Observer, B, *Service);
         if (!Added) return false;
         if (It->second.Stream && (!Model || Model->Open(B.Scope, B.Role,
-            It->second.Outbox ? &*It->second.Outbox : nullptr))) return true;
+            It->second.Outbox ? &*It->second.Outbox : nullptr, *It->second.Stream,
+            B.Commands, B.MaxEventWaitImages))) return true;
         Peers.erase(It);
         return false;
     }
@@ -216,8 +220,51 @@ public:
     [[nodiscard]] bool DecideNext(TWorld& World, FReplicationScope S) noexcept
     {
         if (!Model) return false;
-        return DecideImpl(World, S, [&](IECSRegistry&, FReplicationScope Scope, const FCommandView& Command) noexcept
-        { return Model->Decide(Scope, Command); });
+        return DecideImpl(World, S, [&](IECSRegistry&, FReplicationScope Binding, const FCommandView& Command) noexcept
+        { return Model->Decide(Binding, Command); });
+    }
+
+    // Reverse journal. Event payloads can only be borrowed at a successful
+    // world boundary after revalidating this recipient, including on retry.
+    struct FEventProgress { std::uint64_t Confirmed = 0; std::size_t Pending = 0; };
+    [[nodiscard]] FEventProgress Events(FReplicationScope S) const noexcept
+    {
+        const auto* Out = Find(S) && Model ? Model->Events(S) : nullptr;
+        return Out ? FEventProgress{Out->Confirmed(), Out->Pending()} : FEventProgress{};
+    }
+    // BasePending leaves the event queued while a partial image restores
+    // the target. Continue publishing and processing acknowledgements.
+    template<class TWorld>
+    [[nodiscard]] EReplicationResult PrepareEvent(TWorld& World, FReplicationScope S,
+        std::size_t Index, std::span<const std::byte>& Packet) noexcept
+    {
+        using R = EReplicationResult;
+        Packet = {};
+        if (!Model || !Find(S) || !World.IsAttached(*this, Registry)) return R::WrongScope;
+        if (Index >= Events(S).Pending) return R::Invalid;
+        FGuard Guard(Busy);
+        auto Result = R::Invalid;
+        try
+        {
+            if (!World.WithCompletedTick([&](IECSRegistry&, const FGameplayTickProgress&)
+                { Result = Model->PrepareEvent(S, Index, Packet); })) return R::Invalid;
+        }
+        catch (const std::bad_alloc&) { return R::Capacity; }
+        catch (...) { return R::Invalid; }
+        return Result;
+    }
+    [[nodiscard]] ECommandResult ReceiveEvent(FReplicationScope S, std::span<const std::byte> Data) noexcept
+    {
+        return Find(S) && Model ? Model->ReceiveEvent(S, Data) : ECommandResult::WrongScope;
+    }
+    [[nodiscard]] const FCommandInbox* ReceivedEvents(FReplicationScope S) const noexcept
+    {
+        return Find(S) && Model ? Model->ReceivedEvents(S) : nullptr;
+    }
+    [[nodiscard]] ECommandResult ConfirmEvents(FReplicationScope S, std::span<const std::byte> Receipt,
+        FCommandDecisions& Decisions) noexcept
+    {
+        return Find(S) && Model ? Model->ConfirmEvents(S, Receipt, Decisions) : ECommandResult::WrongScope;
     }
 
     // Evaluate already validated domain actions one at a time. A disengaged

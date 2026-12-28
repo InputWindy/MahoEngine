@@ -333,6 +333,7 @@ struct CArchetypeStorage::FEditBatch
     std::size_t Creates = 0;
     std::size_t Destroys = 0;
     bool HasChanges = false;
+    bool HasResolvers = false;
     bool Committed = false;
 
     explicit FEditBatch(CArchetypeStorage& Owner) noexcept
@@ -376,6 +377,7 @@ struct CArchetypeStorage::FEditBatch
         for (auto It = Edit.Writes.begin(); It != Edit.Writes.end(); ++It)
         {
             const auto& Desc = It->Desc;
+            HasResolvers |= It->Resolve != nullptr;
             if (!Desc.TypeId || It->Bytes.size() != Desc.Size) { return false; }
             for (auto Prev = Edit.Writes.begin(); Prev != It; ++Prev)
             {
@@ -488,7 +490,7 @@ struct CArchetypeStorage::FEditBatch
         }
         if (NeedGeneration)
         {
-            // Last fallible step. One generation suffices for all distinct indices.
+            // One generation suffices for all distinct indices.
             const auto Next = NewGeneration();
             if (!Next) { return false; }
             Storage.CurrentGeneration = Next;
@@ -496,10 +498,11 @@ struct CArchetypeStorage::FEditBatch
         return true;
     }
 
-    void Commit(std::span<const FEcsEntityEdit> Edits, std::span<FEntity> Out) noexcept
+    void AssignHandles(std::span<const FEcsEntityEdit> Edits, std::span<FEntity> Out) const noexcept
     {
-        auto& Slots = Storage.EntitySlots;
-        auto& Free = Storage.FreeEntityIndices;
+        const auto& Free = Storage.FreeEntityIndices;
+        auto Remaining = Free.size();
+        auto Next = Storage.EntitySlots.size();
         // Claim only indices that were free before the batch. A destruction in
         // this batch cannot accidentally retarget a subsequent edit.
         for (std::size_t I = 0; I < Edits.size(); ++I)
@@ -510,11 +513,50 @@ struct CArchetypeStorage::FEditBatch
                 Out[I] = Edit.bDestroy ? KInvalidEntity : Edit.Target;
                 continue;
             }
-            const auto Index = Free.empty() ? static_cast<std::uint32_t>(Slots.size()) : Free.back();
-            if (Free.empty()) { Slots.emplace_back(); }
-            else { Free.pop_back(); }
+            const auto Index = Remaining ? Free[--Remaining] : static_cast<std::uint32_t>(Next++);
             Out[I] = {Index, Storage.CurrentGeneration};
         }
+    }
+
+    bool ResolveRows(std::span<const FEcsEntityEdit> Edits)
+    {
+        if (!HasResolvers) { return true; }
+        std::vector<FEntity> Handles(Edits.size());
+        AssignHandles(Edits, Handles);
+        std::size_t Offset = 0;
+        for (std::size_t I = 0; I != Edits.size(); ++I)
+        {
+            const auto& Dest = Destinations[I];
+            for (const auto& Write : Edits[I].Writes)
+            {
+                const auto Size = Write.Desc.Size;
+                std::span<std::byte> Row;
+                if (!Dest.bAlive)
+                {
+                    Row = std::span(InPlaceBytes).subspan(Offset, Size);
+                    Offset += Size;
+                }
+                else if (Write.Resolve && Size)
+                {
+                    const auto& Layout = *Storage.Archetypes[Dest.ArchetypeId];
+                    auto& Chunk = *Layout.Chunks[Dest.ChunkIndex];
+                    auto* Column = Chunk.ColumnPtr(Layout.FindColumn(Write.Desc.TypeId));
+                    Row = {Column + static_cast<std::size_t>(Dest.Row) * Size, Size};
+                }
+                if (Write.Resolve && !Write.Resolve(Write.Context, Handles, Row)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    void Commit(std::span<const FEcsEntityEdit> Edits, std::span<FEntity> Out) noexcept
+    {
+        auto& Slots = Storage.EntitySlots;
+        auto& Free = Storage.FreeEntityIndices;
+        AssignHandles(Edits, Out);
+        const auto Reused = std::min(Creates, Free.size());
+        Free.resize(Free.size() - Reused);
+        Slots.resize(Slots.size() + (Creates - Reused));
 
         const auto Version = HasChanges ? Storage.MarkColumns() : Storage.WriteVersion;
         const auto DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
@@ -576,7 +618,7 @@ bool CArchetypeStorage::ApplyBatch(std::span<const FEcsEntityEdit> Edits, std::s
     try
     {
         FEditBatch Batch(*this);
-        if (!Batch.Prepare(Edits)) { return false; }
+        if (!Batch.Prepare(Edits) || !Batch.ResolveRows(Edits)) { return false; }
         Batch.Commit(Edits, OutEntities);
         return true;
     }

@@ -2,6 +2,7 @@
 #include "GameplayScriptsInternal.h"
 #include <ScriptFeature/GameplayFields.h>
 
+#include <charconv>
 #include <cstring>
 #include <unordered_map>
 
@@ -85,6 +86,30 @@ FScriptValue FGameplayScripts::FImpl::FCall::ReadColumns(
             {
                 auto X = Type.Read(Data,I);
                 Require(!X.IsNull(),"unreadable gameplay field");
+                // A resolved reference read from a replica is itself an
+                // observation. Local Entity fields do not grant this access.
+                auto* Model = Owner.Replication;
+                if (Fields[I].Kind == EGameplayScalar::Entity && X.AsInt() && Model && Model->IsReplica(E))
+                {
+                    const auto Target = FEntity::Unpack(static_cast<std::uint64_t>(X.AsInt()));
+                    const auto* Id = Registry.GetComponentConst<Gameplay::FReplicationComponent>(Target);
+                    if (Id && Model->Resolve(Id->Object) == Target)
+                    {
+                        const bool Owned = Model->IsOwner(E);
+                        using A = Gameplay::EReplicationAudience;
+                        for (const auto& D : Model->Schema().Domains())
+                        {
+                            if (D.Component != &Type || (D.Audience == A::Owner && !Owned) ||
+                                (D.Audience == A::NonOwnerRelevant && Owned)) continue;
+                            const auto Indices = Model->Schema().Indices(D.Id);
+                            if (std::ranges::find(Indices, I) != Indices.end())
+                            {
+                                Observed.insert(Target.Pack());
+                                break;
+                            }
+                        }
+                    }
+                }
                 Columns[I].Value.TryGetMutableArray()->push_back(std::move(X));
             }
         }
@@ -217,6 +242,7 @@ struct FAction
 {
     std::string_view Kind;
     std::string_view Submission;
+    std::uint64_t Observer = 0;
     FEntity Target{};
     std::vector<FRow> Values;
     const FBoundOperation* Command = nullptr;
@@ -341,6 +367,40 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
         auto Kind = Action.Kind = A[0].AsString();
         auto E = Action.Target = Entity(A[1],Kind=="spawn" || Kind=="command");
         Require(!Dead.contains(E),"action after destroy");
+        if (Kind=="emit")
+        {
+            using Dir = Gameplay::EReplicationDirection;
+            const auto Key = A[2].AsString();
+            Require(Owner.Replication && Owner.Replication->Role()==Gameplay::EReplicationRole::Publisher &&
+                Feature.Emissions.contains(Key),"undeclared network event");
+            const auto& Contract = Owner.Replication->Schema();
+            for (const auto& C : Contract.Commands())
+            {
+                if (C.Name != Key) continue;
+                auto* Observer = A[3].FindMapValue("Observer");
+                Require((Observer != nullptr)==(C.Direction==Dir::AuthorityToObserver),"wrong event audience");
+                if (Observer)
+                {
+                    if (Observer->IsInt() && Observer->AsInt()>0)
+                        Action.Observer = static_cast<std::uint64_t>(Observer->AsInt());
+                    else
+                    {
+                        auto Text = Observer->AsString();
+                        Require(Text.size()==16,"invalid event observer");
+                        auto End = Text.data()+Text.size();
+                        const auto Parsed = std::from_chars(Text.data(),End,Action.Observer,16);
+                        Require(Parsed.ec==std::errc{} && Parsed.ptr==End && Action.Observer,"invalid event observer");
+                    }
+                }
+                Action.Params = &Get(A[3],"Data");
+                std::vector<std::byte> Bytes;
+                Require(Contract.EncodeCommand(C.Id,*Action.Params,Bytes),"invalid event data");
+                Action.Submission = Key;
+                break;
+            }
+            Require(Action.Params,"unknown event");
+            continue;
+        }
         if (Kind=="submit")
         {
             auto Key = A[2].AsString();
@@ -415,7 +475,13 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
     for (auto& A : Queue)
     {
         auto E = A.Target;
-        if (!A.Submission.empty())
+        if (A.Kind=="emit")
+        {
+            Require(Owner.Replication->Emit(E,A.Submission,*A.Params,A.Observer).Result == Gameplay::ECommandResult::Success,
+                "network event not admitted");
+            ++Owner.Counters.Commands;
+        }
+        else if (!A.Submission.empty())
         {
             Require(Owner.Replication->Submit(E,A.Submission,*A.Params) == Gameplay::ECommandResult::Success,
                 "network command submission failed");

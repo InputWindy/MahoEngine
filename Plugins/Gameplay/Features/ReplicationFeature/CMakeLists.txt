@@ -22,12 +22,13 @@ target_include_directories(MahoReplicationSchema PUBLIC "${CMAKE_CURRENT_SOURCE_
 target_link_libraries(MahoReplicationSchema PUBLIC Maho::GameplaySchema)
 
 add_library(MahoReplicationModel STATIC EXCLUDE_FROM_ALL
-    Private/ReplicationModel.cpp Private/ReplicaProjection.cpp Private/ReplicaInstall.cpp)
+    Private/ReplicationModel.cpp Private/ReplicaProjection.cpp Private/ReplicaInstall.cpp
+    Private/ReplicaReferences.cpp Private/PredictionMovement.cpp Private/ReplicationEvents.cpp)
 add_library(Maho::ReplicationModel ALIAS MahoReplicationModel)
 maho_configure_target(MahoReplicationModel)
 set_target_properties(MahoReplicationModel PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(MahoReplicationModel PUBLIC Maho::ReplicationSchema Maho::Replication
-    Maho::ReplicationComponent Maho::ReplicationCommands)
+    Maho::ReplicationComponent Maho::ReplicationCommands PRIVATE Maho::SimulationClock)
 
 add_library(MahoReplicationFeature INTERFACE)
 add_library(Maho::ReplicationFeature ALIAS MahoReplicationFeature)
@@ -40,3 +41,9 @@ add_library(MahoReplicationNetwork INTERFACE)
 add_library(Maho::ReplicationNetwork ALIAS MahoReplicationNetwork)
 target_include_directories(MahoReplicationNetwork INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public/Network")
 target_link_libraries(MahoReplicationNetwork INTERFACE Maho::ReplicationFeature Maho::Network)
+
+# Optional scene query adapter. SpatialAccel remains a host choice.
+add_library(MahoReplicationSpatial INTERFACE)
+add_library(Maho::ReplicationSpatial ALIAS MahoReplicationSpatial)
+target_include_directories(MahoReplicationSpatial INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public/Spatial")
+target_link_libraries(MahoReplicationSpatial INTERFACE Maho::ReplicationFeature Maho::SpatialAccel)

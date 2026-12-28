@@ -85,6 +85,7 @@ FFormat Format(E Kind)
     case E::Float4:     return {10, 4, 4};
     case E::EntityGuid: return {11, 16, 1};
     case E::AssetGuid:  return {12, 16, 1};
+    case E::Entity:     return {13, 12, 1};
     default:            return {};
     }
 }
@@ -108,11 +109,27 @@ bool Normalize(FReplicationQuantization& Q)
         Step >= std::max(std::nextafter(Low, High) - Q.Min, Q.Max - std::nextafter(High, Low));
 }
 
-std::size_t Describe(FBytes& Out, const FGameplayField& Field, const FRange& Range = {})
+bool ValidObject(FReplicationObject Id)
+{
+    if (!Id.Object) return !Id.Generation;
+    return Id.Object >= (std::uint64_t{1} << 63) ? Id.Generation == 1 : Id.Generation != 0;
+}
+
+bool TakeObject(FInput& Bytes, FReplicationObject& Out)
+{
+    const auto Object = Take(Bytes, 8);
+    const auto Generation = static_cast<std::uint32_t>(Take(Bytes, 4));
+    if (!ValidObject({Object, Generation})) return false;
+    Out = {Object, Generation};
+    return true;
+}
+
+std::size_t Describe(FBytes& Out, const FGameplayField& Field, const FRange& Range = {},
+    EReplicationReference Reference = EReplicationReference::None)
 {
     const auto F = Format(Field.Kind);
     NameBytes(Out, Field.Name);
-    Put(Out, F.Code, 1);
+    Put(Out, Reference == EReplicationReference::Parent ? 14 : F.Code, 1);
     Put(Out, Field.Choices.size(), 8);
     for (auto Choice : Field.Choices) Put(Out, static_cast<std::uint32_t>(Choice), 4);
     Put(Out, Range ? Range->Bits : 0, 1);
@@ -283,6 +300,8 @@ bool FReplicationSchema::AddDomain(FReplicationDomain D) noexcept
         Put(Description, D.Audience == A::Relevant ? 1 : D.Audience == A::Owner ? 2 : 3, 1);
         NameBytes(Description, C.Name());
         Put(Description, C.Version(), 4);
+        bool HasEntity = false;
+        std::optional<std::size_t> Parent;
         for (auto& Selection : D.Fields)
         {
             const auto Fields = C.Fields();
@@ -290,6 +309,22 @@ bool FReplicationSchema::AddDomain(FReplicationDomain D) noexcept
             if (It == Fields.end() || !It->Writable || !Format(It->Kind).Code)
                 return Fail("unknown, read-only or nonportable component field");
             const auto Index = static_cast<std::size_t>(It - Fields.begin());
+            using Ref = EReplicationReference;
+            if (It->Kind == E::Entity)
+            {
+                if ((Selection.Reference != Ref::Entity && Selection.Reference != Ref::Parent) ||
+                    D.Frequency || C.Read(Row.data(), Index).AsInt(-1) != 0)
+                    return Fail("entity references require explicit mode, a null default and full-rate sampling");
+                HasEntity = true;
+                Layout.ReferenceOffsets.emplace_back(Index, Layout.Size);
+                if (Selection.Reference == Ref::Parent)
+                {
+                    if (Parent || HasParent() || D.Audience != A::Relevant)
+                        return Fail("only one relevant parent field is allowed");
+                    Parent = Index;
+                }
+            }
+            else if (Selection.Reference != Ref::None) return Fail("a reference must be an Entity field");
             if (std::ranges::find(Layout.Fields, Index) != Layout.Fields.end())
                 return Fail("duplicate field in domain");
             for (const auto& Other : Projections)
@@ -308,14 +343,23 @@ bool FReplicationSchema::AddDomain(FReplicationDomain D) noexcept
                 if (!(K == E::Number ? Normalize<double>(*Q) : IsFloat && Normalize<float>(*Q)))
                     return Fail("invalid quantization");
             }
-            Layout.Size += Describe(Description, *It, Selection.Quantization);
+            Layout.Size += Describe(Description, *It, Selection.Quantization, Selection.Reference);
             Layout.Fields.push_back(Index);
         }
         Layout.Tag = Tag(Description);
+        std::ranges::sort(Layout.ReferenceOffsets);
+        if ((Parent || HasParent()) && (D.Id == UINT32_MAX - 1 || Domain(UINT32_MAX - 1)))
+            return Fail("domain reserved for subobject root membership");
         const auto Position = Locate(Projections, D.Id) - Projections.begin();
         Layouts.reserve(Layouts.size() + 1);
         Projections.insert(Projections.begin() + Position, std::move(D));
         Layouts.insert(Layouts.begin() + Position, std::move(Layout));
+        References |= HasEntity;
+        if (Parent)
+        {
+            ParentDomain = Projections[Position].Id;
+            ParentIndex = *Parent;
+        }
         return true;
     }
     catch (...) { return Fail("domain allocation failed"); }
@@ -325,7 +369,7 @@ bool FReplicationSchema::AddCommand(FReplicationCommand C) noexcept
 {
     LastError = {};
     if (IsSealed()) return Fail("replication schema is sealed");
-    if (!C.Id || !C.Version || !ValidName(C.Name) || Command(C.Id) ||
+    if (C.Direction > EReplicationDirection::AuthorityToObserver || !C.Id || !C.Version || !ValidName(C.Name) || Command(C.Id) ||
         std::ranges::find(Actions, C.Name, &FReplicationCommand::Name) != Actions.end())
         return Fail("invalid or duplicate command");
     try
@@ -333,7 +377,7 @@ bool FReplicationSchema::AddCommand(FReplicationCommand C) noexcept
         std::ranges::sort(C.Fields, {}, &FGameplayField::Name);
         for (auto& Field : C.Fields)
         {
-            if (!Field.Writable || !Format(Field.Kind).Code)
+            if (!Field.Writable || !Format(Field.Kind).Code || Field.Kind == E::Entity)
                 return Fail("read-only or nonportable command parameter");
             if (Field.Default.IsNull()) Field.Default = Initial(Field);
         }
@@ -345,6 +389,11 @@ bool FReplicationSchema::AddCommand(FReplicationCommand C) noexcept
         Put(Description, C.Id, 4);
         NameBytes(Description, C.Name);
         Put(Description, C.Version, 4);
+        if (C.Direction != EReplicationDirection::OwnerToAuthority)
+        {
+            Put(Description, 0, 4); // zero-length field name is reserved
+            Put(Description, static_cast<std::uint8_t>(C.Direction), 1);
+        }
         P.Size = TagBytes;
         for (const auto& Field : C.Fields) P.Size += Describe(Description, Field);
         P.Tag = Tag(Description);
@@ -394,7 +443,21 @@ bool FReplicationSchema::Seal() noexcept
     catch (...) { return Fail("schema allocation failed"); }
 }
 
-bool FReplicationSchema::Encode(std::uint32_t Id, const void* Row, FBytes& Out) const noexcept
+bool FReplicationSchema::ReadReference(std::uint32_t Id, FInput Bytes,
+    std::size_t Field, FReplicationObject& Out) const noexcept
+{
+    const auto* D = Domain(Id);
+    if (!IsSealed() || !D) return false;
+    const auto& L = Layouts[D - Projections.data()];
+    if (Bytes.size() != L.Size || Take(Bytes, TagBytes) != L.Tag) return false;
+    const auto It = std::ranges::lower_bound(L.ReferenceOffsets, std::pair{Field, std::size_t{0}});
+    if (It == L.ReferenceOffsets.end() || It->first != Field) return false;
+    Bytes = Bytes.subspan(It->second - TagBytes);
+    return TakeObject(Bytes, Out);
+}
+
+bool FReplicationSchema::Encode(std::uint32_t Id, const void* Row, FBytes& Out,
+    const FIdentify& Identify) const noexcept
 {
     LastError = {};
     const auto* D = Domain(Id);
@@ -408,8 +471,20 @@ bool FReplicationSchema::Encode(std::uint32_t Id, const void* Row, FBytes& Out) 
         for (std::size_t I = 0; I < L.Fields.size(); ++I)
         {
             const auto Field = L.Fields[I];
-            if (!WriteValue(Bytes, D->Component->Fields()[Field], D->Component->Read(Row, Field),
-                    D->Fields[I].Quantization))
+            const auto Value = D->Component->Read(Row, Field);
+            if (D->Fields[I].Reference != EReplicationReference::None)
+            {
+                if (!Value.IsInt() || (Value.AsInt() && !Identify)) return Fail("missing entity mapping");
+                FReplicationObject Object;
+                if (Value.AsInt()) Object = Identify(FEntity::Unpack(static_cast<std::uint64_t>(Value.AsInt())));
+                if (!ValidObject(Object) ||
+                    (D->Fields[I].Reference == EReplicationReference::Parent && Value.AsInt() && !Object.Object))
+                    return Fail("invalid or inaccessible parent or entity identity");
+                Put(Bytes, Object.Object, 8);
+                Put(Bytes, Object.Generation, 4);
+                continue;
+            }
+            if (!WriteValue(Bytes, D->Component->Fields()[Field], Value, D->Fields[I].Quantization))
                 return Fail("unreadable or out-of-range field");
         }
         Out.swap(Bytes);
@@ -418,22 +493,51 @@ bool FReplicationSchema::Encode(std::uint32_t Id, const void* Row, FBytes& Out) 
     catch (...) { return Fail("domain encoding failed"); }
 }
 
-bool FReplicationSchema::Decode(std::uint32_t Id, FInput Bytes, void* Row) const noexcept
+bool FReplicationSchema::Decode(std::uint32_t Id, FInput Bytes, void* Row, const FResolve& Resolve) const noexcept
+{
+    return ReadDomain(Id, Bytes, Row, &Resolve);
+}
+
+bool FReplicationSchema::ValidatePayload(std::uint32_t Id, FInput Bytes) const noexcept
+{
+    return ReadDomain(Id, Bytes, nullptr, nullptr);
+}
+
+bool FReplicationSchema::ReadDomain(std::uint32_t Id, FInput Bytes, void* Row, const FResolve* Resolve) const noexcept
 {
     LastError = {};
     const auto* D = Domain(Id);
-    if (!IsSealed() || !D || (!Row && D->Component->Descriptor().Size)) return Fail("invalid domain or row");
+    if (!IsSealed() || !D || (Resolve && !Row && D->Component->Descriptor().Size)) return Fail("invalid domain or row");
     const auto& L = Layouts[D - Projections.data()];
     if (Bytes.size() != L.Size || Take(Bytes, TagBytes) != L.Tag) return Fail("domain layout mismatch");
     try
     {
-        FBytes Staged(D->Component->Descriptor().Size);
+        FBytes Staged(Resolve ? D->Component->Descriptor().Size : 0);
         if (!Staged.empty()) std::memcpy(Staged.data(), Row, Staged.size());
         for (std::size_t I = 0; I < L.Fields.size(); ++I)
         {
             const auto Field = L.Fields[I];
-            const auto Value = ReadValue(Bytes, D->Component->Fields()[Field].Kind, D->Fields[I].Quantization);
-            if (!D->Component->Write(Staged.data(), Field, Value)) return Fail("invalid domain value");
+            V Value;
+            if (D->Fields[I].Reference != EReplicationReference::None)
+            {
+                FReplicationObject Object;
+                if (!TakeObject(Bytes, Object)) return Fail("malformed entity identity");
+                if (!Resolve) continue;
+                if (Object.Object && !*Resolve) return Fail("missing entity mapping");
+                const FEntity Target = Object.Object ? (*Resolve)(Object) : FEntity{};
+                if (Object.Object && D->Fields[I].Reference == EReplicationReference::Parent && !Target.IsValid())
+                    return Fail("missing subobject parent");
+                Value = V::MakeInt(static_cast<std::int64_t>(Target.Pack()));
+            }
+            else Value = ReadValue(Bytes, D->Component->Fields()[Field].Kind, D->Fields[I].Quantization);
+            if (!Resolve)
+            {
+                const auto& Choices = D->Component->Fields()[Field].Choices;
+                if (Value.IsNull() || (!Choices.empty() &&
+                    !std::binary_search(Choices.begin(), Choices.end(), Value.AsInt())))
+                    return Fail("invalid domain value");
+            }
+            else if (!D->Component->Write(Staged.data(), Field, Value)) return Fail("invalid domain value");
         }
         if (!Staged.empty()) std::memcpy(Row, Staged.data(), Staged.size());
         return true;

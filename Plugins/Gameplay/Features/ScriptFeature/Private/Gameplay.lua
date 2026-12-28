@@ -8,15 +8,17 @@ Maho = M
 package.loaded.maho = M
 local sealed = false
 local phases = {"OnAttach","OnBeginFrame","OnFixedTick","OnTick","OnOriginShift","OnDetach",
-    "OnCommand","OnChanged","OnDecision"}
+    "OnCommand","OnChanged","OnDecision","OnEvent"}
 M.Audience={Relevant="Relevant",Owner="Owner",NonOwnerRelevant="NonOwnerRelevant"}
 M.Authority={Server="Server"}
-M.Direction={OwnerToAuthority="OwnerToAuthority"}
+M.Direction={OwnerToAuthority="OwnerToAuthority",AuthorityToOwner="AuthorityToOwner",
+    AuthorityToRelevant="AuthorityToRelevant",AuthorityToObserver="AuthorityToObserver"}
+M.Reference={Entity="Entity",Parent="Parent"}
 M.Execution={Authority="Authority",Client="Client"}
 M.ChangeSource={Replication="Replication"}
 M.Decision={Accept="Accept",Reject="Reject",Defer="Defer"}
 -- In particular, an unknown execution side must not silently become "run on both".
-for _,values in ipairs{M.Audience,M.Authority,M.Direction,M.Execution,M.ChangeSource,M.Decision} do
+for _,values in ipairs{M.Audience,M.Authority,M.Direction,M.Reference,M.Execution,M.ChangeSource,M.Decision} do
     setmetatable(values,{__index=function(_,key) error("unknown replication option "..tostring(key)) end})
 end
 local function descriptor(kind, default)
@@ -87,11 +89,20 @@ function M.Replication(d)
     assert(not sealed and type(d.Component)=="string" and type(d.Domains)=="table")
     replications[#replications+1]={Component=d.Component,Domains=d.Domains}
 end
-function M.NetworkCommand(d)
+local function network(d)
     assert(not sealed and type(d.Name)=="string")
     commands[#commands+1]={Name=d.Name,Id=d.Id,Version=d.Version==nil and 1 or d.Version,
         Direction=d.Direction,Fields=layout(d.Fields)}
     return d.Name
+end
+
+function M.NetworkCommand(d)
+    assert(d.Direction==M.Direction.OwnerToAuthority,"invalid command direction")
+    return network(d)
+end
+function M.NetworkEvent(d)
+    assert(d.Direction and d.Direction~=M.Direction.OwnerToAuthority,"invalid event direction")
+    return network(d)
 end
 
 function M.GameplayFeature(d)
@@ -108,7 +119,7 @@ function M.GameplayFeature(d)
     handlers[#handlers+1]=callbacks
     features[#features+1]={Name=d.Name,Order=d.Order or 0,After=d.After,Before=d.Before,
         Read=access.Read,Write=access.Write,Commands=access.Commands,
-        Execution=d.Execution,Handles=d.Handles,Observe=d.Observe,
+        Execution=d.Execution,Handles=d.Handles,Observe=d.Observe,Events=d.Events,Emits=access.Emits,
         Structural=access.Structural,Replay=d.Replay,Phases=names}
     return d.Name
 end
@@ -147,6 +158,9 @@ function Context:Destroy(id) append(self,"destroy",id,"",false) end
 function Context:Add(id,name,data) append(self,"add",id,name,data or {}) end
 function Context:Remove(id,name) append(self,"remove",id,name,false) end
 function Context:Command(name,id,data) append(self,"command",id or 0,name,data or {}) end
+function Context:Emit(name,id,data,observer)
+    append(self,"emit",id,name,{Data=data or {},Observer=observer})
+end
 function Context:Submit(name,id,data) append(self,"submit",id,name,data or {}) end
 function Context:IsOwner(id)
     check(self)

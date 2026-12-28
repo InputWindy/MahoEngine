@@ -15,7 +15,7 @@ namespace Maho::Gameplay
 // Recreate this adapter on transport replacement and keep the world's journals.
 // The first publication on a new link always starts from a fresh projection.
 // Never use a link past Close/OnDetach or on a newly assigned player.
-enum class EReplicationMessage : std::uint8_t { Image = 1, Applied, Command, Decision, Rebuild };
+enum class EReplicationMessage : std::uint8_t { Image = 1, Applied, Command, Decision, Rebuild, Event, EventReceipt };
 
 struct FReplicationDelivery
 {
@@ -52,41 +52,115 @@ public:
     // Ordered and independent deliveries may share the same send budget.
     // Yield priority only after an admission blocked the other kind. Calls
     // with no work or no credit must not consume a turn.
-    // While a preferred image needs shared byte credit, defer the smaller
-    // receipt. Retry through AdvancePublisher to preserve this arbitration.
+    // Alternate images with ordered work. Within the ordered lane alternate
+    // events with decisions. A larger head must be able to accumulate shared
+    // byte credit, without stopping an independently funded delivery.
     struct FProgress
     {
         FReplicationDelivery Image;
         ENetworkResult Decisions;
+        ENetworkResult Events = ENetworkResult::Ok;
     };
     template<class TWorld, class TProject = std::nullptr_t>
     [[nodiscard]] FProgress AdvancePublisher(FEndpoint& Net, TWorld& World,
         std::size_t StateBudget, TProject&& Project = nullptr)
     {
-        if (ImageTurn)
+        using N = ENetworkResult;
+        FProgress P{};
+        const auto Events = Feature.Events(Session);
+        const auto Cursor = (std::max)(LastEvent, Events.Confirmed);
+        const bool Waiting = Cursor - Events.Confirmed < Events.Pending;
+        // On reconnect stage the new projection before revalidating any
+        // queued events. The first image may install only part of a replica.
+        if (ImageTurn || (Waiting && Rebuild))
         {
             const auto Window = ImageWindow(Net);
             const bool Shared = !Route.IsMixed() || Window.SharesOrderedCredit;
-            auto Image = PublishInWindow(Net, World, StateBudget, std::forward<TProject>(Project), Window, Shared);
-            // A credit-limited build can make progress as the queue drains.
-            // A permanent route limit, the caller's own budget, a failed
-            // Send or a lack of work cannot reserve space for a future image.
-            const bool Reserve = Shared && Image.State == EReplicationResult::Budget &&
-                Image.Transport == ENetworkResult::BackPressure && StateBudget >= KReplicationHeaderBytes;
-            const auto* Inbox = Reserve ? Feature.Received(Session) : nullptr;
-            auto Decisions = Inbox && Inbox->Decided() != LastDecision ? ENetworkResult::BackPressure : Flush(Net, 1);
-            const bool Sent = Image.Transport == ENetworkResult::Ok &&
-                (Image.State == EReplicationResult::Success || Image.Retried);
-            if (Sent && Decisions == ENetworkResult::BackPressure) ImageTurn = false;
-            return {Image, Decisions};
+            P.Image = PublishInWindow(Net, World, StateBudget, std::forward<TProject>(Project), Window, Shared);
+            // Only a temporarily credit-limited build reserves more space.
+            // A permanent size limit, caller budget, failed Send or idle
+            // projection must not block smaller messages.
+            if (Shared && P.Image.State == EReplicationResult::Budget &&
+                P.Image.Transport == N::BackPressure && StateBudget >= KReplicationHeaderBytes)
+            {
+                const auto* Inbox = Feature.Received(Session);
+                if (Inbox && Inbox->Decided() != LastDecision) P.Decisions = N::BackPressure;
+                if (Waiting) P.Events = N::BackPressure;
+                return P;
+            }
+            FlushControls(Net, World, Waiting, Cursor, P);
+            const bool Sent = P.Image.Transport == N::Ok &&
+                (P.Image.State == EReplicationResult::Success || P.Image.Retried);
+            if (Sent && (P.Decisions == N::BackPressure || P.Events == N::BackPressure)) ImageTurn = false;
+            return P;
         }
-        const auto Before = LastDecision; // Flush also returns Ok for an empty inbox.
-        auto Decisions = Flush(Net, 1);
-        auto Image = Publish(Net, World, StateBudget, std::forward<TProject>(Project));
-        if (LastDecision != Before && Image.Transport == ENetworkResult::BackPressure) ImageTurn = true;
-        return {Image, Decisions};
+        const auto Before = LastDecision;
+        FlushControls(Net, World, Waiting, Cursor, P);
+        const bool Sent = LastDecision != Before || LastEvent > Cursor;
+        const auto Window = ImageWindow(Net);
+        if (!Sent && P.Events == N::BackPressure && Window.Result == N::Ok &&
+            (!Route.IsMixed() || Window.SharesOrderedCredit))
+        {
+            P.Image.Transport = N::BackPressure;
+            return P;
+        }
+        P.Image = PublishInWindow(Net, World, StateBudget, std::forward<TProject>(Project), Window, false);
+        if (Sent && P.Image.Transport == N::BackPressure) ImageTurn = true;
+        return P;
     }
 
+    // Ok includes a link waiting for its first publication or an uninstalled head. A partial image
+    // can remove a replica on reconnect. Wait for confirmation of its repair
+    // without spending ordered credit or retiring the original sequence.
+    template<class TWorld>
+    [[nodiscard]] ENetworkResult FlushEvents(FEndpoint& Net, TWorld& World, std::size_t Limit)
+    {
+        if (!Route.IsValid() || !Limit || !Feature.Received(Session)) return ENetworkResult::InvalidArgument;
+        if (Rebuild) return ENetworkResult::Ok;
+        const auto Events = Feature.Events(Session);
+        LastEvent = (std::max)(LastEvent, Events.Confirmed);
+        for (; Limit && LastEvent - Events.Confirmed < Events.Pending; --Limit)
+        {
+            std::span<const std::byte> Packet;
+            const auto Status = Feature.PrepareEvent(World, Session,
+                static_cast<std::size_t>(LastEvent - Events.Confirmed), Packet);
+            if (Status == EReplicationResult::BasePending) break;
+            if (Status == EReplicationResult::Capacity) return ENetworkResult::ResourceExhausted;
+            if (Status == EReplicationResult::Stopped) return ENetworkResult::Stopping;
+            if (Status != EReplicationResult::Success) return ENetworkResult::InvalidArgument;
+            const auto R = Send(Net, EReplicationMessage::Event, Packet);
+            if (R != ENetworkResult::Ok) return R;
+            ++LastEvent;
+        }
+        return ENetworkResult::Ok;
+    }
+private:
+    template<class TWorld>
+    void FlushControls(FEndpoint& Net, TWorld& World, bool Waiting, std::uint64_t Cursor, FProgress& P)
+    {
+        if (Waiting && EventTurn)
+        {
+            P.Events = FlushEvents(Net, World, 1);
+            if (P.Events == ENetworkResult::BackPressure)
+            {
+                const auto* Inbox = Feature.Received(Session);
+                if (Inbox && Inbox->Decided() != LastDecision) P.Decisions = ENetworkResult::BackPressure;
+                return;
+            }
+            if (LastEvent > Cursor) EventTurn = false;
+            P.Decisions = Flush(Net, 1);
+            return;
+        }
+        const auto Before = LastDecision;
+        P.Decisions = Flush(Net, 1);
+        if (Waiting)
+        {
+            P.Events = FlushEvents(Net, World, 1);
+            EventTurn = LastDecision != Before && P.Events == ENetworkResult::BackPressure;
+        }
+    }
+
+public:
     // Call at rest after a successful tick. Re-project after backpressure
     // instead of replaying data whose relevance/permission may have changed.
     template<class TWorld, class TProject = std::nullptr_t>
@@ -166,6 +240,9 @@ public:
             if (!std::ranges::equal(Body, SessionBytes())) return Invalid();
             Rebuild = true;
             break;
+        case EReplicationMessage::EventReceipt:
+            R.Command = Feature.ConfirmEvents(Session, Body, R.Decisions);
+            break;
         case EReplicationMessage::Applied:
             R.State = Feature.Confirm(Session, Body);
             break;
@@ -206,6 +283,10 @@ public:
             }
             if (R.State == EReplicationResult::Success && Feature.State(Session)->Current().Full)
                 RequestImage = false;
+            break;
+        case EReplicationMessage::Event:
+            R.Command = Feature.ReceiveEvent(Session, Body);
+            if (R.Command == ECommandResult::Stale) LastEventReceipt = 0;
             break;
         case EReplicationMessage::Decision:
             R.Command = Feature.ConfirmCommands(Session, Body, R.Decisions);
@@ -255,12 +336,23 @@ public:
         {
             const auto Next = LastCommand - Out->Confirmed();
             const bool HasCommand = Next < Out->Pending();
+            const auto* Received = Feature.ReceivedEvents(Session);
+            if (Received && Received->Decided() != LastEventReceipt &&
+                (EventReceiptTurn || (!HasCommand && LastApplied == Applied)))
+            {
+                const auto R = Send(Net, EReplicationMessage::EventReceipt, Received->Receipt());
+                if (R != ENetworkResult::Ok) return R;
+                EventReceiptTurn = false;
+                LastEventReceipt = Received->Decided();
+                continue;
+            }
             if (Applied != LastApplied && (!CommandTurn || !HasCommand))
             {
                 const auto R = Send(Net, EReplicationMessage::Applied, State->Ack());
                 if (R != ENetworkResult::Ok) return R;
                 LastApplied = Applied;
                 CommandTurn = true;
+                EventReceiptTurn = true;
                 continue;
             }
             if (!HasCommand) break;
@@ -268,6 +360,7 @@ public:
             if (R != ENetworkResult::Ok) return R;
             ++LastCommand;
             CommandTurn = false;
+            EventReceiptTurn = true;
         }
         return ENetworkResult::Ok;
     }
@@ -307,6 +400,8 @@ private:
     TRoute Route;
     FReplicationRetryCursor Retries;
     bool Rebuild = true, RequestImage = false, CommandTurn = false, ImageTurn = false;
+    bool EventTurn = false, EventReceiptTurn = false;
+    std::uint64_t LastEvent = 0, LastEventReceipt = 0;
     std::uint64_t LastApplied = 0, LastDecision = 0, LastCommand = 0;
 };
 } // namespace Maho::Gameplay

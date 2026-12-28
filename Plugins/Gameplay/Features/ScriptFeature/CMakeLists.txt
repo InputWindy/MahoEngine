@@ -17,6 +17,7 @@ target_include_directories(MahoScriptFeature PRIVATE "${CMAKE_CURRENT_BINARY_DIR
 target_link_libraries(MahoScriptFeature PUBLIC Maho::GameplaySchema PRIVATE Maho::ReplicationModel)
 target_sources(MahoScriptFeature PRIVATE Private/GameplayScripts.cpp Private/GameplayReplication.cpp Private/GameplayAccess.cpp)
 include(GameplayBindings.cmake)
+include(GameplayRoles.cmake)
 
 add_library(MahoGameplayScriptUI STATIC EXCLUDE_FROM_ALL Private/GameplayUI.cpp)
 add_library(Maho::GameplayScriptUI ALIAS MahoGameplayScriptUI)

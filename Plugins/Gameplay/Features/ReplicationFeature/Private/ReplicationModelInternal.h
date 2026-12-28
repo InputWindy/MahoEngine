@@ -31,6 +31,31 @@ struct FSource
     bool Active = false;
     bool Found = false;
 };
+struct FSelection
+{
+    FReplicationGroup Key;
+    FId Step, Write;
+    std::vector<FEntity> Entities;
+    // Driver only. Points into FImpl::Sources, never into ECS. Invalidate
+    // before erasing map nodes. Entity membership survives for revalidation.
+    std::vector<FSource*> Resolved;
+    bool Valid = false;
+};
+struct FInstalledSet
+{
+    FId Sequence = 0;
+    std::vector<FId> Objects;
+};
+struct FPublisherPeer
+{
+    FReplicationScope Scope;
+    IReplicationStream* Stream;
+    std::shared_ptr<FSelection> Selection;
+    mutable FInstalledSet Confirmed, Pending;
+    FCommandOutbox Events;
+    FPublisherPeer(FReplicationScope S, IReplicationStream& State, FCommandLimits Limits)
+        : Scope(S), Stream(&State), Events(S, Limits, ECommandLane::Event) {}
+};
 struct FReplica
 {
     FEntity Entity;
@@ -62,6 +87,17 @@ struct FReplicationModel::FImpl
     FReplicationSchema Schema;
     IECSRegistry* Registry = nullptr;
     FRelevance Relevant;
+    FGroup SelectGroup;
+    FGather Gather;
+    std::map<Replica::FId, Replica::FPublisherPeer> Peers;
+    std::vector<Replica::FSource*> GatheredRefs;
+    Replica::FId ProjectionStep = 0;
+    bool Select(FReplicationScope Scope, Replica::FId Step);
+    std::map<std::uint32_t, std::vector<FEventHandler>> EventHandlers;
+    std::optional<FCommandInbox> Incoming;
+    bool DeliverEvents();
+    bool CanReceive(const Replica::FPublisherPeer& Peer, FEntity E,
+        const FReplicationComponent& Id, EReplicationDirection Direction) const;
     std::map<std::uint32_t, FHandler> Handlers;
     std::vector<Replica::FWatch> Watches;
     FDecision Decisions;
@@ -69,6 +105,8 @@ struct FReplicationModel::FImpl
 
     // Publisher cache is shared by all observers. Selection and permission
     // always run again, even on a tick with no dirty columns.
+    struct FWatermark { std::size_t Grant, Value; };
+    std::map<std::uint32_t, FWatermark> Watermarks;
     std::map<Replica::FId, Replica::FSource> Sources;
     std::map<Replica::FId, std::uint32_t> Retired;
     Replica::FId NextObject = Replica::Automatic;
@@ -78,6 +116,10 @@ struct FReplicationModel::FImpl
     std::vector<FReplicationRow> Rows;
     bool RefreshIdentities();
     bool Refresh();
+    bool Sample(Replica::FSource&, const FReplicationDomain&, std::size_t, double, bool);
+    bool ProjectReferences(std::span<Replica::FSource* const>, FReplicationScope, double, bool);
+    bool VisibleWithParents(FEntity, FReplicationScope) const;
+    bool InSelection(FEntity, FReplicationScope) const;
 
     // One subscriber binding. Rows are ordered by logical object id.
     std::vector<std::pair<Replica::FId, Replica::FReplica>> Replicas;
@@ -85,6 +127,9 @@ struct FReplicationModel::FImpl
     std::vector<std::pair<Replica::FId, bool>> Receipts;
     FCommandOutbox* Outbox = nullptr;
     std::uint64_t LastStep = 0;
+    bool Partial = false;
+    bool WaitingForTarget = false;
+    std::uint32_t WaitedImages = 0, MaxWaitImages = 0;
     bool Install(FReplicationView Old, FReplicationView Next, bool Closing = false);
     FReplicationModelStats Counters;
 };

@@ -199,6 +199,62 @@ bool LuaPair()
     return true;
 }
 
+bool Events()
+{
+    constexpr auto Code = R"lua(
+local M = require("maho")
+local Rep = M.NativeComponent("Replication")
+local Actor = M.Component{Name="Actor",Fields={HP=M.Int32(),Local=M.Int32()}}
+M.Replication{Component=Actor,Domains={{Name="State",Id=1,Fields={"HP"},
+    Audience=M.Audience.Relevant,Authority=M.Authority.Server}}}
+local Splash = M.NetworkEvent{Name="Splash",Id=2,Direction=M.Direction.AuthorityToObserver,
+    Fields={Size=M.Int32()}}
+M.GameplayFeature{Name="Logic",Execution=M.Execution.Authority,
+    Access={Write={Rep,Actor},Structural=true,Emits={Splash}},
+    OnAttach=function(ctx) ctx:Spawn{[Rep]={Controller=21},[Actor]={HP=44}} end,
+    OnTick=function(ctx)
+        if not ctx.Input then return end
+        for e,a in ctx:Query(Actor) do
+            local data={Size=a.HP}
+            ctx:Emit(Splash,e,data,"0000000000000015")
+            data.Size=0
+        end
+    end}
+M.GameplayFeature{Name="Fx",Execution=M.Execution.Client,
+    Access={Write={Actor}},Events={Splash},
+    OnEvent=function(ctx,msg)
+        assert(msg.Sequence==1 and msg.BaselineStep>0 and msg.Name==Splash)
+        local actor=ctx:Get(msg.Entity,Actor)
+        actor.Local=actor.Local+msg.Data.Size
+        ctx:Output(actor.Local)
+    end}
+)lua";
+    FLuaWorld A(Side::Publisher), B(Side::Subscriber);
+    CHECK(A.Open(Code) && B.Open(Code) && Publish(A,B));
+    const auto S = A.Scope;
+    CHECK(A.Scripts.SetInput(Value::MakeBool(true)) && A.Game.Tick({.DeltaTime=1./30})==Tick::Success);
+    std::span<const std::byte> Message;
+    CHECK(A.Link->PrepareEvent(A.Game,S,0,Message)==R::Success);
+    CHECK(B.Link->ReceiveEvent(S,Message)==C::Success && B.Read("Local")==0);
+    CHECK(B.Link->Dispatch(B.Game) && B.Read("Local")==44 && B.Scripts.Output().AsInt()==44);
+    CHECK(B.Link->ReceiveEvent(S,Message)==C::Stale && B.Link->Dispatch(B.Game) && B.Read("Local")==44);
+    FCommandDecisions D;
+    CHECK(A.Link->ConfirmEvents(S,B.Link->ReceivedEvents(S)->Receipt(),D)==C::Success && D.Accepted(1));
+
+    for (const bool MissingPermission : {true,false})
+    {
+        std::string Bad = Code;
+        const std::string_view Body = MissingPermission ? ",Emits={Splash}" : "AuthorityToObserver";
+        Bad.replace(Bad.find(Body),Body.size(),MissingPermission ? "" : "AuthorityToOwner");
+        FLuaWorld X(Side::Publisher), Y(Side::Subscriber);
+        CHECK(X.Open(Bad) && Y.Open(Bad) && Publish(X,Y));
+        CHECK(X.Scripts.SetInput(Value::MakeBool(true)) && X.Game.Tick({})==Tick::FeatureFailed);
+        CHECK(!X.Link->Events(X.Scope).Pending && X.Scripts.Error().find(
+            MissingPermission ? "undeclared network event" : "wrong event audience")!=std::string_view::npos);
+    }
+    return true;
+}
+
 bool Rejections()
 {
     {
@@ -222,6 +278,11 @@ bool Rejections()
         "M.Replication{Component=X,Domains={{Name='D',Id=1,Fields={'A'},Audience='All',Authority='Server'}}}",
         "M.NetworkCommand{Name='Move',Id=1,Direction='Client',Fields={x='int'}}",
         "M.GameplayFeature{Name='Bad',Handles={'Unknown'},OnCommand=function() end}",
+        "M.NetworkEvent{Name='Evt',Id=8,Direction='OwnerToAuthority',Fields={Amount=M.Int32()}}",
+        "M.NetworkEvent{Name='Evt',Id=8,Direction='AuthorityToOwner',Fields={Amount=M.Int32()}} "
+            "M.GameplayFeature{Name='Bad',Execution='Client',Emits={'Evt'},OnTick=function() end}",
+        "M.NetworkEvent{Name='Evt',Id=8,Direction='AuthorityToOwner',Fields={Amount=M.Int32()}} "
+            "M.GameplayFeature{Name='Bad',Execution='Authority',Events={'Evt'},OnEvent=function() end}",
         "M.GameplayFeature{Name='Bad',OnChanged=function() end}"})
     {
         FReplicationModel Model(Side::Publisher);
@@ -379,7 +440,7 @@ class FTest final : public FEngineBase
 {
     int OnRun() override
     {
-        return LuaPair() && Interop(Side::Publisher) && Interop(Side::Subscriber)
+        return LuaPair() && Events() && Interop(Side::Publisher) && Interop(Side::Subscriber)
             && Rejections() && NativeCommands() ? 0 : 1;
     }
 };

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
-#include "ReplicationModelInternal.h"
+#include "ReplicaReferences.h"
+#include <GameplaySchema/GameplayFields.h>
 
 namespace Maho::Gameplay
 {
@@ -107,6 +108,12 @@ bool FReplicationModel::FImpl::RefreshIdentities()
         Source.Active = Change.Active;
     }
     NextObject = Next;
+    for (auto& [Observer, Peer] : Peers)
+    {
+        if (!Peer.Selection) continue;
+        Peer.Selection->Resolved.clear();
+        Peer.Selection->Valid = false;
+    }
     std::erase_if(Sources, [](const auto& Pair) { return !Pair.second.Found; });
     Sources.merge(New);
     Retired.merge(Tombstones);
@@ -150,51 +157,181 @@ bool FReplicationModel::FImpl::Refresh()
     return true;
 }
 
+bool FReplicationModel::SetCandidates(FGroup Select, FGather Collect)
+{
+    if (Impl->Bound || Role() != EReplicationRole::Publisher || !Select || !Collect) return false;
+    Impl->SelectGroup = std::move(Select);
+    Impl->Gather = std::move(Collect);
+    return true;
+}
+
+bool FReplicationModel::FImpl::InSelection(FEntity E, FReplicationScope Scope) const
+{
+    if (!Gather) return true;
+    const auto It = Peers.find(Scope.Observer);
+    if (It == Peers.end() || !It->second.Selection) return false;
+    const auto& Selection = *It->second.Selection;
+    if (Selection.Key != SelectGroup(Scope) ||
+        !std::ranges::binary_search(Selection.Entities, E, std::less<>{})) return false;
+    const auto Write = Registry->GetComponentWriteVersion();
+    const auto Current = [&](const FSelection& Item)
+    {
+        return Item.Valid && Item.Key == Selection.Key && Item.Step == ProjectionStep && Item.Write == Write;
+    };
+    if (Current(Selection)) return true;
+    // A different peer may already have advanced this group. Recheck
+    // membership without mutating the registry or publishing a new image.
+    for (const auto& [Id, Peer] : Peers)
+        if (Peer.Selection && Current(*Peer.Selection))
+            return std::ranges::binary_search(Peer.Selection->Entities, E, std::less<>{});
+    std::vector<FEntity> Updated;
+    return Gather(*Registry, Selection.Key, Updated) && std::ranges::find(Updated, E) != Updated.end();
+}
+
+bool FReplicationModel::FImpl::Select(FReplicationScope Scope, FId Step)
+{
+    auto& Peer = Peers.at(Scope.Observer);
+    auto Previous = std::move(Peer.Selection);
+    const auto Key = SelectGroup(Scope);
+    if (!Key.Group) return false;
+    // Storage is bounded by active peers. Share a sorted, de-duplicated
+    // broad phase only while both the source snapshot and query match.
+    for (const auto& [Observer, Other] : Peers)
+    {
+        const auto& Item = Observer == Scope.Observer ? Previous : Other.Selection;
+        if (Item && Item->Valid && Item->Key == Key && Item->Step == Step && Item->Write == LastWrite)
+        {
+            Peer.Selection = Item;
+            ++Counters.SharedSelections;
+            return true;
+        }
+    }
+    auto Item = std::make_shared<FSelection>();
+    Item->Key = Key;
+    Item->Step = Step;
+    Item->Write = LastWrite;
+    if (!Gather(*Registry, Key, Item->Entities)) return false;
+    auto& List = Item->Entities;
+    std::sort(List.begin(), List.end());
+    List.erase(std::unique(List.begin(), List.end()), List.end());
+    Item->Resolved.reserve((std::min)(List.size(), Sources.size()));
+    for (const auto Entity : List)
+    {
+        const auto* Id = Registry->GetComponentConst<FReplicationComponent>(Entity);
+        if (!Id) continue;
+        const auto It = Sources.find(Id->Object);
+        if (It != Sources.end() && It->second.Entity == Entity) Item->Resolved.push_back(&It->second);
+    }
+    Item->Valid = true;
+    Peer.Selection = std::move(Item);
+    ++Counters.Gathers;
+    return true;
+}
+
+bool FReplicationModel::ProtectWatermark(std::uint32_t Domain, std::string_view Grant, std::string_view Value)
+{
+    const auto* D = Schema().Domain(Domain);
+    if (Role() != EReplicationRole::Publisher || Impl->Bound || !D || Grant == Value ||
+        D->Audience != EReplicationAudience::Owner || Replica::HasReferences(*D)) return false;
+    FImpl::FWatermark Indices{SIZE_MAX, SIZE_MAX};
+    for (const auto Index : Schema().Indices(Domain))
+    {
+        const auto& F = D->Component->Fields()[Index];
+        if (F.Kind != EGameplayScalar::UInt64 || !F.Writable) continue;
+        if (F.Name == Grant) Indices.Grant = Index;
+        if (F.Name == Value) Indices.Value = Index;
+    }
+    return Indices.Grant != SIZE_MAX && Indices.Value != SIZE_MAX &&
+        Impl->Watermarks.emplace(Domain, Indices).second;
+}
+
+bool FReplicationModel::FImpl::Sample(FSource& Source, const FReplicationDomain& D, std::size_t I,
+    double Time, bool Full)
+{
+    auto& Value = Source.Samples[I];
+    const auto& Desc = D.Component->Descriptor();
+    const auto* Row = Registry->GetComponentConstRaw(Source.Entity, Desc.TypeId);
+    if (!Row && (Desc.Size || !Registry->HasComponentRaw(Source.Entity, Desc.TypeId)))
+    {
+        Value.Bytes.clear();
+        return true;
+    }
+    if (Value.Bytes.empty() || Full || (Value.Dirty &&
+        (!D.Frequency || Time < Value.Time || (Time - Value.Time) * D.Frequency >= 1.0 - 1e-7)))
+    {
+        FBytes Masked;
+        if (const auto It = Watermarks.find(D.Id); It != Watermarks.end())
+        {
+            const auto [Grant, Through] = It->second;
+            const auto Epoch = D.Component->Read(Row, Grant);
+            if (!Epoch.IsString()) return false;
+            if (Epoch.AsString() != GameplayFields::ToScalar(Source.Identity.AuthorityEpoch).AsString())
+            {
+                const auto* Begin = static_cast<const std::byte*>(Row);
+                Masked.assign(Begin, Begin + Desc.Size);
+                const auto Zero = GameplayFields::ToScalar(FId{0});
+                if (!D.Component->Write(Masked.data(), Grant, Zero) ||
+                    !D.Component->Write(Masked.data(), Through, Zero) ||
+                    D.Component->Read(Masked.data(), Grant).AsString() != Zero.AsString() ||
+                    D.Component->Read(Masked.data(), Through).AsString() != Zero.AsString()) return false;
+                Row = Masked.data();
+            }
+        }
+        if (!Schema.Encode(D.Id, Row, Value.Bytes)) return false;
+        Value.Time = Time;
+        Value.Dirty = false;
+        ++Counters.Encoded;
+    }
+    else ++Counters.Reused;
+    Rows.push_back({Source.Identity.Key(D.Id), Value.Bytes, D.Priority});
+    return true;
+}
+
 EReplicationResult FReplicationModel::Project(FReplicationScope Scope, IReplicationStream& Stream,
     std::uint64_t Step, double Time, std::size_t Budget, bool Full) try
 {
     using R = EReplicationResult;
     auto& M = *Impl;
     auto& Stats = M.Counters;
-    Stats.Projected = Stats.Encoded = Stats.Reused = 0;
+    Stats.Projected = Stats.Encoded = Stats.Reused = Stats.Visited = 0;
     M.Rows.clear();
     M.Chunks.clear();
+    M.GatheredRefs.clear();
     if (!M.Refresh()) return R::Invalid;
     const auto Domains = Schema().Domains();
-    for (auto& Pair : M.Sources)
+    const bool References = Schema().HasReferences();
+    auto Visit = [&](FSource& Source)
     {
-        auto& Source = Pair.second;
-        if (!Source.Active || (M.Relevant && !M.Relevant(*M.Registry, Source.Entity, Scope))) continue;
+        ++Stats.Visited;
+        if (!Source.Active || (M.Relevant && !M.Relevant(*M.Registry, Source.Entity, Scope))) return true;
+        if (References)
+        {
+            M.GatheredRefs.push_back(&Source);
+            return true;
+        }
         const auto& Id = Source.Identity;
         const bool Owner = Id.Controller == Scope.Observer;
         const auto Start = M.Rows.size();
         for (std::size_t I = 0; I != Domains.size(); ++I)
         {
             const auto& D = Domains[I];
-            auto& Sample = Source.Samples[I];
             if ((D.Audience == EReplicationAudience::Owner && !Owner) ||
                 (D.Audience == EReplicationAudience::NonOwnerRelevant && Owner)) continue;
-            const auto& Desc = D.Component->Descriptor();
-            const auto* Row = M.Registry->GetComponentConstRaw(Source.Entity, Desc.TypeId);
-            if (!Row && (Desc.Size || !M.Registry->HasComponentRaw(Source.Entity, Desc.TypeId)))
-            {
-                Sample.Bytes.clear();
-                continue;
-            }
-            if (Sample.Bytes.empty() || Full || (Sample.Dirty &&
-                (!D.Frequency || Time < Sample.Time || (Time - Sample.Time) * D.Frequency >= 1.0 - 1e-7)))
-            {
-                if (!M.Schema.Encode(D.Id, Row, Sample.Bytes)) return R::Invalid;
-                Sample.Time = Time;
-                Sample.Dirty = false;
-                ++Stats.Encoded;
-            }
-            else ++Stats.Reused;
-            M.Rows.push_back({Id.Key(D.Id), Sample.Bytes, D.Priority});
+            if (!M.Sample(Source, D, I, Time, Full)) return false;
         }
         if (Owner && M.Rows.size() != Start)
             M.Rows.push_back({Id.Key(Control), Source.Grant, UINT32_MAX});
+        return true;
+    };
+    if (M.Gather)
+    {
+        M.ProjectionStep = Step;
+        if (!M.Select(Scope, Step)) return R::Invalid;
+        for (auto* Source : M.Peers.at(Scope.Observer).Selection->Resolved)
+            if (!Visit(*Source)) return R::Invalid;
     }
+    else for (auto& Pair : M.Sources) if (!Visit(Pair.second)) return R::Invalid;
+    if (References && !M.ProjectReferences(M.GatheredRefs, Scope, Time, Full)) return R::Invalid;
     Stats.Projected = M.Rows.size();
     const auto Result = Stream.BuildRows(Step, M.Rows, Budget, Full);
     M.Rows.clear();

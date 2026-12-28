@@ -6,6 +6,8 @@
 
 以拾取道具为例。玩家发出拾取命令，权威世界检查归属、距离和库存后给出接受或拒绝的裁决。背包内容通过状态流发给本人，场景中道具的消失通过各自的可见集发给附近玩家。裁决和两份状态可能在不同时间抵达。必须逐次处理的动作走命令，允许跳过中间值的结果走状态。
 
+[复制扩展](../../../../Docs/ReplicationExtensions.md)介绍空间候选集、[对象引用](../../../../Docs/ReplicationReferences.md)、服务端事件、[移动预测](Prediction.md)和[按端代码裁剪](../../../../Tests/Integration/ReplicationRoles/README.md)。这些能力可以单独选用。
+
 ## 按需接入
 
 | 用途 | 编译目标 | 宿主选用的逻辑模块 |
@@ -15,7 +17,8 @@
 | 通过 Lua 声明状态、命令与回调 | `Maho::ScriptFeature` 和 `Maho::ReplicationFeature` | `ECS Replication Script Log VFS Reflect` |
 | 独立使用[命令日志](Public/Commands/Replication/Commands.h)、[预测与插值历史](Public/Commands/Replication/History.h) | `Maho::ReplicationCommands` | 无 |
 | 工具独立生成、还原和确认[状态流](Public/Backend/Replication/IReplication.h) | `Maho::Replication` | `Replication` |
-| 在玩法世界内投影、应用和裁决 | `Maho::ReplicationFeature` | `ECS Replication` |
+| 在玩法世界内投影、应用、裁决、发事件或纠正移动 | `Maho::ReplicationFeature` | `ECS Replication` |
+| 复用空间索引筛选候选实体 | `Maho::ReplicationSpatial`，可选 `Maho::SceneSpatialBridge` | `ECS Replication SpatialAccel` |
 | 用默认[通信端点](../../../Network/README.md)连接两个世界 | `Maho::ReplicationNetwork` | `ECS Replication Network` |
 | 用可选[游戏消息服务](../../../Network/Public/Network/IGameTransport.h)连接两个世界 | `Maho::ReplicationNetwork` | `ECS Replication GameTransport` |
 
@@ -122,19 +125,19 @@ bool CopyScore()
 | 接收连接 | `Listen` 后等待 `Connected` | `Listen` 指定非零端口。取出 `Incoming` 后手动 `Accept(Event.Peer)` 或 `Disconnect(Event.Peer)` |
 | 绑定已接纳连接 | `FReplicationLink Link{Feature, Scope, FEndpointRoute{Event.Connection}};` | `TReplicationLink<FGameRoute> Link{Feature, Scope, FGameRoute{Event.Peer, Mode}};` |
 
-先检查 `Service`，再检查 `Channel`。主动连接的一端调用 `Connect`，两端都要检查每次 I/O 的结果。下表中 `Net` 为 `*Channel`。游戏消息服务的 `Mode` 须在两端一致，选 `EDelivery::Ordered` 可让全部消息有序，选 `EDelivery::Independent` 允许状态快照丢失或乱序，命令、裁决、应用确认和重建请求仍走有序通道。加密连接建立后仍须验证玩家身份。完整接线见[两种交付方式的双进程重连测试](../../../../Tests/Integration/GameTransportReplicationTests.cpp)。
+先检查 `Service`，再检查 `Channel`。主动连接的一端调用 `Connect`，两端都要检查每次 I/O 的结果。下表中 `Net` 为 `*Channel`。游戏消息服务的 `Mode` 须在两端一致，选 `EDelivery::Ordered` 可让全部消息有序，选 `EDelivery::Independent` 允许状态快照丢失或乱序，命令、事件、裁决、回执、应用确认和重建请求仍走有序通道。加密连接建立后仍须验证玩家身份。完整接线见[两种交付方式的双进程重连测试](../../../../Tests/Integration/GameTransportReplicationTests.cpp)。
 
 | 驱动位置 | 操作 |
 |---|---|
-| 发布方 | 将匹配的消息交给 `Link.Receive(Event)`，按业务预算裁决命令。用 `Link.AdvancePublisher(Net, World, ByteBudget, Project)` 推进状态与裁决，分别检查两项结果。也可分别调用 `Publish` 和 `Flush`。 |
-| 订阅方 | 在世界可访问时调用 `Link.Receive(Event, World, Prepare)`。通过 `Link.Flush(Net, MessageLimit)` 发送应用确认、重建请求和待发命令。 |
+| 发布方 | 将匹配的消息交给 `Link.Receive(Event)`，按业务预算裁决命令。用 `Link.AdvancePublisher(Net, World, ByteBudget, Project)` 推进状态、裁决和事件，分别检查 `Image`、`Decisions` 和 `Events`。使用模型时省略 `Project`，也可分别调用 `Publish`、`Flush` 和 `FlushEvents`。 |
+| 订阅方 | 在世界可访问时调用 `Link.Receive(Event, World, Prepare)`。使用模型时省略 `Prepare` 并在同步点执行 `Feature.Dispatch(World)`。通过 `Link.Flush(Net, MessageLimit)` 发送应用确认、事件回执、重建请求和待发命令。 |
 | 双方 | 区分传输、状态、命令三类返回值。发送回压时继续消费事件并稍后重试，切勿重复提交同一动作。永久超限需调整配置或拆分领域数据。领域临时拒绝应用时，待就绪后调用 `RequestRebuild()` 并继续推进。 |
 
 默认端点适用于可信通信路径，默认使用有序消息。两端已绑定数据报端点、约定远端地址、报文上限和非零路径代次后，可改用 `FEndpointRoute{Id, FDatagramPath{Remote, MaxBytes, Generation}}`。`MaxBytes` 包含消息标记和路径代次，不含 IP、UDP 头，须符合两端配置。此时只有状态快照走数据报。数据报来源和路径代次仅用于路由和过滤旧包。
 
 使用任一独立交付路径时，即使世界没有新变化，宿主仍须按重试节奏驱动发布与确认，才能修复末包丢失。混合链路在等待队首确认时至多提前补发一个相邻包，详见[重发次序](State.md#独立消息的重发次序)。`BasePending` 允许等待缺失的在途基线，`NeedFull` 需要按当前权限重建。
 
-当状态与裁决竞争额度时，使用 `AdvancePublisher`。优先方实际获准发送、另一方受阻时才交接优先权。部分写出、同轮重试、双方都受阻不会消耗轮次。共享发送额度时，状态优先且窗口暂时容不下所需更新，可以暂缓较小的裁决，等待可用字节累积。独立 UDP 的回压不占用 TCP 额度。订阅方在一次 `Flush` 中每接纳一条消息就重新检查命令和应用确认，直到没有待发项、达到条数上限或发送受阻。仍需宿主持久推进传输，检查临时回压和永久超限。
+当状态、裁决与事件竞争额度时，使用 `AdvancePublisher`。优先方实际获准发送、另一方受阻时才交接优先权。部分写出、同轮重试、双方都受阻不会消耗轮次。共享发送额度时，状态优先且窗口暂时容不下所需更新，可以暂缓较小的裁决，等待可用字节累积。独立 UDP 的回压不占用 TCP 额度。订阅方在一次 `Flush` 中每接纳一条消息就重新检查命令和应用确认，直到没有待发项、达到条数上限或发送受阻。仍需宿主持久推进传输，检查临时回压和永久超限。
 
 ### 命令窗口与临时回压
 

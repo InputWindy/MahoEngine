@@ -14,6 +14,11 @@ const FReplicationSchema& FReplicationModel::Schema() const noexcept { return Im
 EReplicationRole FReplicationModel::Role() const noexcept { return Impl->Side; }
 FId FReplicationModel::LocalObserver() const noexcept { return Impl->Local; }
 bool FReplicationModel::IsAttached(const IECSRegistry& R) const noexcept { return Impl->Registry == &R; }
+const FCommandOutbox* FReplicationModel::Commands(FReplicationScope Scope) const noexcept
+{
+    const auto* Out = Impl->Outbox;
+    return Out && Out->Session == Scope ? Out : nullptr;
+}
 const FReplicationModelStats& FReplicationModel::Stats() const noexcept { return Impl->Counters; }
 
 bool FReplicationModel::SetRelevance(FRelevance Filter)
@@ -27,7 +32,7 @@ bool FReplicationModel::Handle(std::string_view Name, FHandler Handler)
 {
     if (Impl->Bound || Role() != EReplicationRole::Publisher || !Handler) return false;
     for (const auto& C : Schema().Commands())
-        if (C.Name == Name) return Impl->Handlers.emplace(C.Id, std::move(Handler)).second;
+        if (C.Name == Name && C.Direction == EReplicationDirection::OwnerToAuthority) return Impl->Handlers.emplace(C.Id, std::move(Handler)).second;
     return false;
 }
 
@@ -88,6 +93,12 @@ void FReplicationModel::Detach() noexcept
     M.Handlers.clear();
     M.Watches.clear();
     M.Relevant = {};
+    M.SelectGroup = {};
+    M.Gather = {};
+    M.EventHandlers.clear();
+    M.Incoming.reset();
+    M.Peers.clear();
+    M.GatheredRefs.clear();
     M.Decisions = {};
     M.Replicas.clear();
     M.Pending.clear();
@@ -98,22 +109,29 @@ void FReplicationModel::Detach() noexcept
     M.Chunks.clear();
 }
 
-bool FReplicationModel::Open(FReplicationScope Scope, EReplicationRole Side, FCommandOutbox* Out)
+bool FReplicationModel::Open(FReplicationScope Scope, EReplicationRole Side, FCommandOutbox* Out,
+    IReplicationStream& Stream, FCommandLimits Limits, std::uint32_t MaxEventWaitImages) try
 {
     auto& M = *Impl;
     if (Scope.Schema != M.Schema.Version() || Side != Role()) return false;
     if (Side == EReplicationRole::Subscriber)
     {
         if (M.Outbox || !Out || M.Local != Scope.Observer) return false;
+        M.Incoming.emplace(Scope, Limits, ECommandLane::Event);
+        M.MaxWaitImages = MaxEventWaitImages;
+        M.WaitingForTarget = false;
+        M.WaitedImages = 0;
         M.Outbox = Out;
     }
+    else if (!M.Peers.try_emplace(Scope.Observer, Scope, Stream, Limits).second) return false;
     return true;
 }
+catch (...) { return false; }
 
 bool FReplicationModel::Close(FReplicationScope Scope)
 {
     auto& M = *Impl;
-    if (Role() == EReplicationRole::Publisher) return true;
+    if (Role() == EReplicationRole::Publisher) return M.Peers.erase(Scope.Observer) != 0;
     if (!M.Outbox || Scope.Observer != M.Local) return false;
     try { if (!M.Install({}, {}, true)) return false; }
     catch (...) { return false; }
@@ -121,7 +139,9 @@ bool FReplicationModel::Close(FReplicationScope Scope)
     M.Counters.PendingChanges = 0;
     M.Receipts.clear();
     M.Outbox = nullptr;
+    M.Incoming.reset();
     M.LastStep = 0;
+    M.Partial = false;
     return true;
 }
 
@@ -217,7 +237,7 @@ ECommandResult FReplicationModel::Submit(FEntity Target, std::string_view Name, 
     if (M.Decisions && M.Receipts.size() + M.Outbox->Pending() >= M.MaxPending) return R::WindowFull;
     for (const auto& C : M.Schema.Commands())
     {
-        if (C.Name != Name) continue;
+        if (C.Name != Name || C.Direction != EReplicationDirection::OwnerToAuthority) continue;
         FBytes Bytes;
         if (!M.Schema.EncodeCommand(C.Id, Data, Bytes)) return R::Invalid;
         return M.Outbox->Submit(M.LastStep, Id.Key(C.Id), Id.AuthorityEpoch, Bytes);
@@ -291,10 +311,10 @@ std::optional<bool> FReplicationModel::Decide(FReplicationScope Scope, const FCo
         const auto* Id = M.Registry->GetComponentConst<FReplicationComponent>(E);
         const auto Handler = M.Handlers.find(Command.Target.Domain);
         if (!Id || !Id->MayControl(Scope.Observer, Command.Target, Command.AuthorityEpoch) ||
-            Handler == M.Handlers.end() || (M.Relevant && !M.Relevant(*M.Registry, E, Scope))) return false;
+            Handler == M.Handlers.end() || !M.VisibleWithParents(E, Scope)) return false;
         const auto* C = M.Schema.Command(Command.Target.Domain);
         FGameplayValue Data;
-        if (!C || !M.Schema.DecodeCommand(C->Id, Command.Payload, Data)) return false;
+        if (!C || C->Direction != EReplicationDirection::OwnerToAuthority || !M.Schema.DecodeCommand(C->Id, Command.Payload, Data)) return false;
         FReplicationInvocation::FPlan Edits;
         FReplicationInvocation Invocation(E, Scope.Observer, Command, C->Name, std::move(Data), *M.Registry, Edits);
         const auto Decision = Handler->second(Invocation);
@@ -338,6 +358,7 @@ bool FReplicationModel::Dispatch()
             if (!IsReplica(N.Change.Entity)) continue;
             if (!M.Watches[N.Index].Callback(N.Change)) { Ok = false; break; }
         }
+        if (Ok) Ok = M.DeliverEvents();
         if (Ok) for (const auto& [Seq, Accepted] : M.Receipts)
             if (!M.Decisions(Seq, Accepted)) { Ok = false; break; }
     }

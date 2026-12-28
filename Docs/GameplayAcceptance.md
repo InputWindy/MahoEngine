@@ -1,5 +1,29 @@
 # Gameplay 冻结与验收
 
+## 2026-12-29 复制扩展验收与冻结
+
+**Gameplay 整体重新冻结。** 以 `61fd05d` 为基线的复制、脚本、ECS 批次及应用端构建选择专项已完成，局部解冻授权结束。Network、Engine 和 Graphics 维持冻结。共享候选集、对象引用与父子依赖、服务端事件、移动预测与纠偏、按端代码裁剪的用法及限制见[复制扩展](ReplicationExtensions.md)。
+
+按[冻结清单算法](#冻结清单)核对 `Plugins/Gameplay/` 下的 265 个 Git 文件，含 ECS 10 个、GameplayFramework 14 个、Features 239 个、顶层构建文件和 README 各 1 个。SHA-256 为 `4fd04d9893b009b4175fbb68c66c01c8a14dc7ecaadb5395e55191c09da2a353`。下方历次记录保留对应基线。
+
+- Windows x64 的 Development 动态与 Shipping 静态均启用外部提供方和 GameTransport，分别通过 174/174 项。事件、预测、引用、异常输入、Lua、连接调度和 TCP 重连七项，两配置各连续通过 20 轮。Development AddressSanitizer 下模型、替代模型、空间候选集、事件、预测、异常输入、引用、Lua、编解码、ECS 批次、连接调度和 TCP 重连十二项各通过三轮。
+- 冻结前在两套 Windows 配置分别复跑 `Gameplay.Replication.*` 和 `Network.Policy`，各通过 26/26 项。[角色测试](../Tests/Integration/ReplicationRoles/README.md)覆盖配置错误、C++ 源清单、链接符号、二进制标记和双世界运行。代码裁剪只覆盖显式声明的源文件和 Lua 模块。复制专项还验证了首次应用与授权缺失、1,200 层父链、授权撤回、失败重试、乱序、断线保留日志、过期事件、重建分包以及快照与有序消息竞争发送额度。
+- Android arm64 API 26 Development 仅交叉编译 ECS、复制后端、Schema、模型、脚本 Feature、领域绑定和 Lua 后端。未打包上机。Linux、macOS 和 iOS 本轮未运行。
+
+### 候选集与移动预测开销
+
+Windows x64 Shipping 在同一台机器上独立运行九轮，以下为各轮中位数的中位数。[空间对照](../Tests/Integration/ReplicationInterestTests.cpp)每轮使用 10,000 个实体、32 个观察者、两个共享查询组，分别在两个世界执行全量遍历和空间筛选。每个观察者仍检查同一份权限谓词，校验每个状态包的字节一致性。计时包含发布与空间索引同步，不含世界 Tick、实体移动、收包、确认或网络传输。每种场景预热一轮，稀疏与移动各计 15 轮，密集计 7 轮。
+
+| 负载 | 全量遍历 | 空间候选集 |
+|---|---:|---:|
+| 每组覆盖 64 个静态对象 | 3.847 ms | 0.101 ms |
+| 每轮交换两组的 128 个对象 | 4.196 ms | 0.430 ms |
+| 每组覆盖全部 10,000 个对象 | 15.687 ms | 16.734 ms |
+
+稀疏区域每轮的逐观察者访问数从 320,000 降为 2,048。若绝大多数对象始终可见，全量遍历能省去空间查询和建表成本。项目通过是否配置 `SetCandidates` 决定路径，计时不作为不同机器上的硬阈值。
+
+[预测压力测试](../Tests/Integration/ReplicationPredictionTests.cpp)在两个本地世界间处理 1,024 个固定步输入，分成 128 批，包含倒序送达、重复命令、延迟快照及状态和裁决交错。逐批断言预测值与权威位置相等，待确认输入清空。九轮耗时中位数为 **5.727 ms**，包含模拟、编解码、应用和裁决，不含网络传输。
+
 ## 2026-12-28 语言无关的 Replication Schema
 
 **Gameplay 整体重新冻结。** 以 `e8b2182` 为基线的复制契约专项已完成，相关局部解冻授权结束。调整范围为公共字段描述、世界外部解绑检查、ECS 原子批次、ReplicationFeature 与 ScriptFeature，以及配套构建、测试和文档。冻结范围为整个 `Plugins/Gameplay/`。Network、Engine、Graphics 未解冻。

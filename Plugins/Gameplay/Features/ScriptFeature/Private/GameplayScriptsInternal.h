@@ -76,7 +76,7 @@ struct FFeatureInfo
     std::map<std::string, FAccess, std::less<>> Access;
     std::vector<const void*> Columns;
     std::map<std::string, FBoundOperation, std::less<>> Commands;
-    std::set<std::string, std::less<>> Submissions;
+    std::set<std::string, std::less<>> Submissions, Emissions;
     std::map<std::string, FCursor> Cursors;
 
     const Schema& Resolve(std::string_view Key, bool Writing) const
@@ -180,7 +180,7 @@ struct FGameplayScripts::FImpl
     void SelectExecution(FFeature& Feature, const V& Declaration);
     void BindEvents(FFeature& Feature, const V& Declaration);
     void BindDecisions();
-    bool NetworkCommand(std::string_view Name) const;
+    bool NetworkCommand(std::string_view Name, bool Event = false) const;
     bool Projected(const FGameplaySchema& Type) const;
     bool Dispatch(FFeature& Feature, std::string_view Phase, const FGameplayTickContext* Tick = nullptr,
                   const FVec3d& Shift = {}, FEvent* Event = nullptr) noexcept;

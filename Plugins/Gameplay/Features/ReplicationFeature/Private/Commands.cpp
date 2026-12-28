@@ -11,6 +11,8 @@ using FBytes = std::span<const std::byte>;
 using FBuffer = std::span<std::byte>;
 constexpr std::uint32_t Command = 0x4D434D31; // MCM1
 constexpr std::uint32_t ReceiptTag = 0x4D435231; // MCR1
+constexpr std::uint32_t EventTag = 0x4D455631; // MEV1
+constexpr std::uint32_t EventAck = 0x4D454131; // MEA1
 constexpr auto Last = (std::numeric_limits<std::uint64_t>::max)();
 
 bool Valid(FReplicationScope S, FCommandLimits L)
@@ -66,7 +68,7 @@ FCommandView Decode(FBytes B)
 }
 } // namespace
 
-FCommandOutbox::FCommandOutbox(FReplicationScope S, FCommandLimits L) : Session(S), Budget(L) {}
+FCommandOutbox::FCommandOutbox(FReplicationScope S, FCommandLimits L, ECommandLane Kind) : Session(S), Budget(L), Lane(Kind) {}
 
 ECommandResult FCommandOutbox::Submit(std::uint64_t Step, FReplicationKey Target,
     std::uint64_t Grant, FBytes Payload) noexcept
@@ -79,7 +81,7 @@ ECommandResult FCommandOutbox::Submit(std::uint64_t Step, FReplicationKey Target
     try
     {
         std::vector<std::byte> B(KCommandHeaderBytes + Payload.size());
-        Header(B, Command, Session, Through + Queue.size() + 1);
+        Header(B, Lane == ECommandLane::Event ? EventTag : Command, Session, Through + Queue.size() + 1);
         Put(B, 44, Step);
         Put(B, 52, Target.Object);
         Put(B, 60, Target.Generation);
@@ -94,6 +96,37 @@ ECommandResult FCommandOutbox::Submit(std::uint64_t Step, FReplicationKey Target
     catch (...) { return ECommandResult::Capacity; }
 }
 
+void FCommandOutbox::UndoEvent() noexcept
+{
+    Bytes -= Queue.back().size();
+    Queue.pop_back();
+}
+
+FCommandView FCommandOutbox::PeekEvent(std::size_t Index) const noexcept
+{
+    return Index < Queue.size() ? Decode(Queue[Index]) : FCommandView{};
+}
+
+void FCommandOutbox::CancelEvent(std::size_t Index)
+{
+    // Keep the sequence gap-free on reconnect but never retransmit a
+    // withdrawn payload, object identity or grant. Empty data is reserved.
+    auto& Held = Queue[Index];
+    if (Held.size() == KCommandHeaderBytes) return;
+    // Release the old allocation along with its byte credit. Resizing in
+    // place would keep a full-sized allocation for each pending cancellation.
+    std::vector<std::byte> B(Held.begin(), Held.begin() + KCommandHeaderBytes);
+    Put(B, 4, static_cast<std::uint32_t>(B.size()));
+    Put(B, 44, std::uint64_t{0});
+    Put(B, 52, Last);
+    Put(B, 60, static_cast<std::uint32_t>(UINT32_MAX));
+    Put(B, 64, static_cast<std::uint32_t>(UINT32_MAX));
+    Put(B, 68, std::uint64_t{1});
+    Put(B, 76, std::uint32_t{0});
+    Bytes -= Held.size() - B.size();
+    Held.swap(B);
+}
+
 FBytes FCommandOutbox::Packet(std::size_t Index) const noexcept
 {
     return Index < Queue.size() ? FBytes(Queue[Index]) : FBytes{};
@@ -103,7 +136,7 @@ ECommandResult FCommandOutbox::Confirm(FBytes B, FCommandDecisions& Out) noexcep
 {
     Out = {};
     if (B.size() != KCommandReceiptBytes || !Valid(Session, Budget)) return ECommandResult::Invalid;
-    const auto Status = Verify(B, ReceiptTag, Session);
+    const auto Status = Verify(B, Lane == ECommandLane::Event ? EventAck : ReceiptTag, Session);
     if (Status != ECommandResult::Success) return Status;
     const auto Seq = Read(B, 36);
     const auto Mask = Read(B, 44);
@@ -124,13 +157,13 @@ ECommandResult FCommandOutbox::Confirm(FBytes B, FCommandDecisions& Out) noexcep
     return ECommandResult::Success;
 }
 
-FCommandInbox::FCommandInbox(FReplicationScope S, FCommandLimits L) : Session(S), Budget(L) {}
+FCommandInbox::FCommandInbox(FReplicationScope S, FCommandLimits L, ECommandLane Kind) : Session(S), Budget(L), Lane(Kind) {}
 
 ECommandResult FCommandInbox::Receive(FBytes B) noexcept
 {
     if (B.size() < KCommandHeaderBytes || !Valid(Session, Budget) ||
         Read<std::uint32_t>(B, 76) != B.size() - KCommandHeaderBytes) return ECommandResult::Invalid;
-    const auto Status = Verify(B, Command, Session);
+    const auto Status = Verify(B, Lane == ECommandLane::Event ? EventTag : Command, Session);
     if (Status != ECommandResult::Success) return Status;
     const auto V = Decode(B);
     if (!V.Target.Object || !V.Target.Generation || !V.Target.Domain || !V.AuthorityEpoch)
@@ -138,7 +171,22 @@ ECommandResult FCommandInbox::Receive(FBytes B) noexcept
     if (V.Sequence <= Through) return ECommandResult::Stale;
     if (V.Sequence - Through > Budget.MaxPending) return ECommandResult::WindowFull;
     if (const auto It = Packets.find(V.Sequence); It != Packets.end())
-        return std::ranges::equal(It->second, B) ? ECommandResult::Duplicate : ECommandResult::Conflict;
+    {
+        auto& Held = It->second;
+        if (std::ranges::equal(Held, B)) return ECommandResult::Duplicate;
+        // A reconnect can revoke an event that was queued but not dispatched.
+        // Revocation wins over delayed data, never over an existing decision.
+        if (Lane != ECommandLane::Event || !V.Payload.empty() || V.Step || V.AuthorityEpoch != 1 ||
+            V.Target != FReplicationKey{Last, UINT32_MAX, UINT32_MAX}) return ECommandResult::Conflict;
+        try
+        {
+            std::vector<std::byte> Cancellation(B.begin(), B.end());
+            Bytes -= Held.size() - Cancellation.size();
+            Held.swap(Cancellation);
+        }
+        catch (...) { return ECommandResult::Capacity; }
+        return ECommandResult::Success;
+    }
     if (V.Payload.size() > Budget.MaxPayloadBytes || B.size() > Budget.MaxBufferedBytes - Bytes)
         return ECommandResult::Capacity;
     // A contiguous prefix can drain. The suffix behind its first hole must
@@ -175,7 +223,7 @@ bool FCommandInbox::Decide(std::uint64_t Sequence, bool Accepted) noexcept
     if (!Sequence || Sequence != Next().Sequence) return false;
     Through = Sequence;
     Decisions = (Decisions << 1) | (Accepted ? 1u : 0u);
-    Header(Result, ReceiptTag, Session, Through);
+    Header(Result, Lane == ECommandLane::Event ? EventAck : ReceiptTag, Session, Through);
     Put(Result, 44, Decisions);
     Bytes -= Packets.begin()->second.size();
     Packets.erase(Packets.begin());

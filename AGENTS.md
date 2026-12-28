@@ -77,7 +77,7 @@ Maho 为由 AI 开发的 2D、2.5D 和 3D 项目提供通用实时运行时，�
 
 ### Gameplay、Graphics 与 Network 的职责
 
-**2026-12-28 Gameplay 整体重新冻结。** 以 `e8b2182` 为基线的复制契约专项结束，局部解冻授权收回。冻结范围覆盖 `Plugins/Gameplay/` 全部组件、Feature、后端、公共协议和构建接线，包括跨语言复制、脚本写权、世界解绑与 ECS 原子批次。冻结期间只做验收、测试、缺陷修复和文档维护，扩展前须明确解冻对应范围。见[复制契约](Docs/ReplicationSchema.md)和[冻结清单](Docs/GameplayAcceptance.md)。其他模块状态不变。
+**复制协议、构建能力、执行角色和对象授权分别声明。** 共享候选集只用于减少筛选工作，各接收者独立判断授权。跨端引用绑定逻辑身份和代次，晚到与撤销不得遗留无效句柄。持久状态、输入裁决和一次性事件分别交付。预测状态与实际确认分开管理，重演不得重复业务副作用。专用端产物排除另一端的私有实现，双端宿主按世界选择行为。见[复制契约](Docs/ReplicationSchema.md)和[复制扩展](Docs/ReplicationExtensions.md)。
 
 **组件定义与复制策略独立。** 组件只描述数据，项目另行声明按领域、接收者和权限划分的复制投影。未选字段默认留在本地。C++ 与 Lua 的组件和玩法行为共用同一份字段、版本、对象身份、授权及交付契约，交换实现语言不应改变线上含义。不要把 VM 句柄、ECS 槽位、地址和原生内存布局传给对端。
 
@@ -151,7 +151,7 @@ Maho 为由 AI 开发的 2D、2.5D 和 3D 项目提供通用实时运行时，�
 
 ## Graphics 与 Gameplay 冻结范围
 
-**2026-12-28 Gameplay 整体重新冻结。** 以 `f640441` 为起点的 Lua 玩法 P0 至 P5 专项已结束，涉及 Gameplay 的局部解冻授权全部收回。冻结范围覆盖 `Plugins/Gameplay` 下的 ECS、GameplayFramework、全部 Feature、组件、后端、依赖与构建接线，包括脚本组件描述、生命周期、领域绑定和回放适配。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展接口、改变既有行为或依赖边界须先由开发者明确解冻对应范围。项目可继续使用现有契约编写 Lua 或 C++ 玩法。见[Lua 玩法开发](Docs/GameplayLua.md)、[状态演化与验证](Docs/GameplayEvolution.md)和[冻结清单](Docs/GameplayAcceptance.md)。其他模块状态不变。
+**2026-12-29 Gameplay 整体重新冻结。** 以 `61fd05d` 为基线的复制扩展专项已结束，涉及 Gameplay 的局部解冻授权全部收回。冻结范围覆盖 `Plugins/Gameplay/` 下的 ECS、GameplayFramework、全部 Feature、组件、后端、公共协议、依赖与构建接线。本次纳入共享候选集、对象引用与父子依赖、服务端事件、移动预测与纠偏、按端代码裁剪。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展接口、改变既有行为或依赖边界须先由开发者明确解冻对应范围。项目可继续使用现有契约编写 Lua 或 C++ 玩法。见[Lua 玩法开发](Docs/GameplayLua.md)、[状态演化与验证](Docs/GameplayEvolution.md)和[冻结清单](Docs/GameplayAcceptance.md)。其他模块状态不变。
 
 **Graphics 的 P0 与 P1 专项局部解冻范围不变。** 以 `9252be2` 为基线，仅限 Graphics 内的对象身份与历史连续性、跨图状态确认、Traits 组合与 Feature 依赖、实例增量传播、RDG 同步范围及必要接线。该专项对 Gameplay 的授权已结束，其他冻结范围与 R0、R1 约束不变。
 

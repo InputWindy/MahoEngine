@@ -227,13 +227,20 @@ bool CloseBarrier(FTaskSystem& Tasks)
 bool Completion(bool ControlOnly, bool AnotherObject)
 {
     FPair P;
-    CHECK(P.Configure() && P.Open());
+    int Calls = 0;
+    CHECK(P.Configure() && P.Replica.Observe("Ship", {"Cargo"}, [&](const auto& Change)
+    {
+        ++Calls;
+        return Change.Initial;
+    }) && P.Open());
     auto First = ControlOnly ? P.Grant() : P.Field(2, 9);
     First.Priority = 10;
     const auto Extra = P.Field(1, 45, 2);
     const auto Budget = KReplicationHeaderBytes + KReplicationOperationBytes + First.Payload.size();
     CHECK(P.Build({First, Extra}, Budget) && !P.Src->State(P.Scope)->Staged().Complete);
     CHECK(P.Apply() == R::Success && P.Dst->State(P.Scope)->Current().Records.size() == 1);
+    CHECK(!P.Read() && !P.Replica.Resolve(1).IsValid() && !P.Replica.Stats().PendingChanges);
+    CHECK(P.Dst->Dispatch(P.B) && !Calls);
     const auto Before = P.Ack();
     FRecords Complete{First};
     if (AnotherObject) Complete.push_back(Extra);
@@ -243,6 +250,54 @@ bool Completion(bool ControlOnly, bool AnotherObject)
     CHECK(P.Apply() == R::Invalid && P.Ack() == Before && !P.Replica.Resolve(2).IsValid());
     CHECK(!P.Dst->State(P.Scope)->Staged().Sequence);
     CHECK(P.Send({P.Grant(), P.Field(2, 9)}) && P.Read() && P.Read()->Cargo == 9);
+    CHECK(P.Dst->Dispatch(P.B) && Calls == 1);
+    return true;
+}
+
+bool PartialGrant()
+{
+    FPair P;
+    int Calls = 0;
+    CHECK(P.Configure() && P.Replica.Observe("Ship", {"Cargo"}, [&](const auto& Change)
+    {
+        ++Calls;
+        return Change.Initial && Change.New.FindMapValue("Cargo")->AsInt() == 8;
+    }) && P.Open());
+    CHECK(P.Send({P.Field(1, 10), P.Field(2, 7), P.Grant()}));
+    const auto E = P.Replica.Resolve(1);
+    CHECK(P.Replica.IsOwner(E) && P.Replica.Stats().PendingChanges == 1);
+    auto Public = P.Field(1, 11), Private = P.Field(2, 8);
+    Public.Priority = Private.Priority = 10;
+    const auto Budget = KReplicationHeaderBytes + 2*KReplicationOperationBytes +
+        Public.Payload.size() + Private.Payload.size();
+    CHECK(P.Build({Public, Private, P.Grant(2)}, Budget) && P.Apply() == R::Success);
+    CHECK(!P.Dst->State(P.Scope)->Current().Complete && P.Dst->State(P.Scope)->Current().Records.size() == 2);
+    CHECK(P.Replica.Resolve(1) == E && !P.Replica.IsOwner(E) && P.Read()->Hull == 11 && P.Read()->Cargo == -1);
+    CHECK(!P.Replica.Stats().PendingChanges && P.Dst->Dispatch(P.B) && !Calls);
+    Public = P.Field(1, 12);
+    Public.Priority = 10;
+    CHECK(P.Build({Public, Private, P.Grant(2)}, Budget) && P.Apply() == R::Success);
+    CHECK(P.Read()->Hull == 12 && P.Read()->Cargo == -1 && !P.Replica.Stats().PendingChanges);
+    CHECK(P.Send({Public, Private, P.Grant(2)}) && P.Replica.Resolve(1) == E && P.Replica.IsOwner(E));
+    CHECK(P.Read()->Cargo == 8 && P.Dst->Dispatch(P.B) && Calls == 1);
+    return true;
+}
+
+bool ReplicaGenerations()
+{
+    FPair P;
+    CHECK(P.Configure() && P.Open());
+    auto New = P.Field(1, 5);
+    New.Key.Generation = 2;
+    CHECK(P.Send({New}) && P.Read()->Hull == 5);
+    CHECK(P.Send({}) && !P.Read());
+    const auto Before = P.Ack();
+    CHECK(P.Build({P.Field(1, 7)}) && P.Apply() == R::Invalid && P.Ack() == Before);
+    CHECK(P.Send({New}) && P.Read()->Hull == 5);
+    New.Key.Object = std::uint64_t{1} << 63;
+    CHECK(P.Build({New}) && P.Apply() == R::Invalid && P.Read()->Hull == 5);
+    New.Key.Generation = 1;
+    CHECK(P.Send({New}) && P.Replica.Resolve(New.Key.Object).IsValid());
     return true;
 }
 
@@ -347,6 +402,8 @@ class FTest final : public FEngineBase
         for (bool Control : {false, true})
             for (bool Other : {false, true}) Passed &= Completion(Control, Other);
         Passed &= RejectedImages();
+        Passed &= PartialGrant();
+        Passed &= ReplicaGenerations();
         Passed &= Notifications();
         Passed &= MixedNotice();
         Passed &= QueueRecovery();

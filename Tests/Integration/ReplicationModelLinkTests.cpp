@@ -40,7 +40,7 @@ struct FPeers
     static constexpr std::uint64_t Object = 701;
     FReplicationScope Scope{41, 1, 31};
     std::unique_ptr<FGameplaySchema> Type;
-    unsigned Calls = 0, Changes = 0;
+    unsigned Calls = 0, Changes = 0, Alerts = 0;
     std::uint64_t Decided = 0;
     bool Accepted = false;
     FEntity Ship{};
@@ -102,9 +102,17 @@ struct FPeers
             CHECK(Schema.AddDomain({1, "Public", Type.get(), {{"Hull"}}}));
             CHECK(Schema.AddDomain({2, "Private", Type.get(), {{"Cargo"}}, Audience::Owner}));
             CHECK(Schema.AddDomain({3, "Traffic", Type.get(), {{"Beacon"}}, Audience::NonOwnerRelevant}));
-            CHECK(Schema.AddCommand({4, "Hit", 1, {{"Amount", EGameplayScalar::Int32}}}) && Schema.Seal());
+            CHECK(Schema.AddCommand({4, "Hit", 1, {{"Amount", EGameplayScalar::Int32}}}));
+            CHECK(Schema.AddCommand({5, "Alert", 1, {{"Code", EGameplayScalar::Int32}},
+                EReplicationDirection::AuthorityToOwner}) && Schema.Seal());
         }
         Scope.Schema = Authority.Schema().Version();
+        CHECK(Replica.OnEvent("Alert", [this](const FReplicationEvent& Message)
+        {
+            const auto* Code = Message.Data.FindMapValue("Code");
+            return Code && Code->AsInt() == 5 && Message.Entity == Replica.Resolve(Object) &&
+                Message.Sequence == ++Alerts;
+        }));
         CHECK(Authority.Handle("Hit", [this](const FReplicationInvocation& Cmd)
         {
             ++Calls;
@@ -186,6 +194,19 @@ struct FPeers
         CHECK(!Replica.Write(Copy, *Type, 0, Value::MakeInt(0)) && Replica.Write(Copy, *Type, 3, Value::MakeInt(77)));
         CHECK(B.GetRegistry().AddComponent(Copy, FSelection{5}));
 
+        // A reconnect loses the in-flight packet but preserves its journal.
+        CHECK(Authority.Emit(Ship, "Alert", Value::MakeMap({{"Code", Value::MakeInt(5)}})).Recipients == 1);
+        FNetworkEvent Lost, Alert, Ack;
+        CHECK(Publish->FlushEvents(*Tx, A, 1) == N::Ok && Wait(*Rx, Lost));
+        CHECK(Connect() && Sync(true) && Subscribe->Receive(Lost, B).Transport == N::InvalidArgument);
+        const auto Progress = Publish->AdvancePublisher(*Tx, A, 4096);
+        CHECK(Progress.Events == N::Ok && Progress.Image.Accepted() && Wait(*Rx, Alert));
+        CHECK(Subscribe->Receive(Alert, B).Command == C::Success && Alerts == 0);
+        CHECK(Subscribe->Receive(Alert, B).Command == C::Duplicate && Dest->Dispatch(B) && Alerts == 1);
+        CHECK(Subscribe->Flush(*Rx, 1) == N::Ok && Wait(*Tx, Ack));
+        CHECK(Publish->Receive(Ack).Decisions.Accepted(1) && !Source->Events(Scope).Pending);
+        CHECK(Publish->Receive(Ack).Command == C::Duplicate && Dest->Dispatch(B) && Alerts == 1);
+
         // The authority commits once. Hold its decision outside the old TCP
         // route, withdraw the grant, and reconnect with both journals intact.
         CHECK(SendCommand(Copy, 7) && Source->DecideNext(A, Scope) && Calls == 1);
@@ -203,6 +224,10 @@ struct FPeers
         CHECK(State->Local == 77 && Selected && Selected->Color == 5);
         CHECK(Replica.Submit(Copy, "Hit", Value::MakeMap({{"Amount", Value::MakeInt(3)}})) == C::WrongScope);
         FNetworkEvent Retry;
+        CHECK(Subscribe->Flush(*Rx, 1) == N::Ok && Wait(*Tx, Retry));
+        // The new link also retries the last event ACK. A one-message
+        // budget must make progress on both the receipt and command.
+        CHECK(Publish->Receive(Retry).Command == C::Duplicate);
         CHECK(Subscribe->Flush(*Rx, 1) == N::Ok && Wait(*Tx, Retry));
         CHECK(Publish->Receive(Retry).Command == C::Stale && !Source->DecideNext(A, Scope));
         CHECK(Receipt(1, true) && Calls == 1);
