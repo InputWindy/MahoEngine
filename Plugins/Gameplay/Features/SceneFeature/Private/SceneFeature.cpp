@@ -239,6 +239,7 @@ void TSceneFeature<Dim>::OnDetach(const FGameplayContext& Context) noexcept
     try { (void)Registry->RemoveSingleton<FWorldOriginState>(); }
     catch (...) { ReportError("Scene origin teardown failed"); }
     Registry = nullptr;
+    Placements.reset();
     Nodes.clear();
     ByGuid.clear();
     Stats = {};

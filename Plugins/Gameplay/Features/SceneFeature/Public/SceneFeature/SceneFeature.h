@@ -12,6 +12,7 @@
 #include <memory>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Maho
@@ -85,6 +86,10 @@ public:
 
     std::string_view GetName() const noexcept override { return "Scene"; }
     const void* GetExclusiveKey() const noexcept override { return TypeToken<TSceneFeature>(); }
+    bool CanDetachExternal() const noexcept override
+    {
+        return !Assembling && (!Placements || Placements->empty());
+    }
     std::int32_t GetOrder() const noexcept override { return 10; }
     bool SupportsReplay() const noexcept override { return !Desc.bWorldPartition && !Desc.bEditingLeases; }
     bool OnAttach(const FGameplayContext& Context) override;
@@ -119,6 +124,7 @@ public:
     [[nodiscard]] FSceneGraphStats GetStats() const noexcept;
 
 private:
+    template <ESpaceDimType> friend class TSceneAssembly;
     static constexpr std::uint32_t KMaxDepth = 128;
     static constexpr FExtents DefaultHalfExtents() noexcept
     {
@@ -157,6 +163,11 @@ private:
     ISpatialLeaseSession* Editing = nullptr;
     std::unique_ptr<FPartitionStreamingBridge> Streaming;
     IECSRegistry* Registry = nullptr;
+    // One root namespace per live instance in this attachment. A streamed
+    // controller may release its reservation after scene teardown.
+    using FPlacements = std::unordered_set<FEntityGuid, FEntityGuidHasher>;
+    std::shared_ptr<FPlacements> Placements;
+    bool Assembling = false;
     TSpatialSyncBridge<FSceneBoundsComponent> Spatial;
     std::unordered_map<FEntityGuid, FEntity, FEntityGuidHasher> ByGuid;
     std::unordered_map<FEntity, FLinks, FEntityHasher> Nodes;

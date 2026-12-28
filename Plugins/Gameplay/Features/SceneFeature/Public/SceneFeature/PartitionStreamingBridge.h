@@ -71,7 +71,10 @@ using FCellAsyncLoadFn = TUniqueFunction<bool(const FCellKey& Key, const FCellDe
 
 /// @brief Runs on the main thread when a cell finishes loading, receiving its dedicated `FChunkGroupId`
 ///        so the project can spawn whatever ECS entities/components belong to that cell.
-using FCellMaterializeFn = TUniqueFunction<void(const FCellKey& Key, FChunkGroupId GroupId,
+///        Return false to reject this load. The bridge runs the unload hooks, destroys
+///        the group, notifies the partition and continues with other completions.
+///        Exceptions perform the same cleanup and then propagate to the driver.
+using FCellMaterializeFn = TUniqueFunction<bool(const FCellKey& Key, FChunkGroupId GroupId,
     IECSRegistry& Registry, const FCellLoadedPayload& Payload)>;
 
 /// @brief Runs on the main thread right before the cell's ECS chunk group is bulk-destroyed on unload,
@@ -423,10 +426,11 @@ private:
             }
             Stats.CostUsed += Cost;
             Stats.Oversized |= Cap && Cost > Cap;
+            bool Accepted = false;
             try
             {
-                MaterializeCellPayload(Item.Key, Item.Payload);
-                if (!Partition->NotifyCellLoaded(Item.Key, Item.LoadGen))
+                Accepted = MaterializeCellPayload(Item.Key, Item.Payload);
+                if (Accepted && !Partition->NotifyCellLoaded(Item.Key, Item.LoadGen))
                 {
                     OnCellUnloadRequested(Item.Key);
                     ++Stats.Stale;
@@ -440,6 +444,13 @@ private:
                 (void)Partition->NotifyCellLoadFailed(Item.Key, Item.LoadGen);
                 throw;
             }
+            if (!Accepted)
+            {
+                ++Stats.Failed;
+                OnCellUnloadRequested(Item.Key);
+                (void)Partition->NotifyCellLoadFailed(Item.Key, Item.LoadGen);
+                continue;
+            }
             ++Stats.Materialized;
         }
     }
@@ -451,7 +462,7 @@ private:
         std::vector<FPackedInstanceCluster> Clusters;
     };
 
-    void MaterializeCellPayload(const FCellKey& Key, const FCellLoadedPayload& Payload)
+    [[nodiscard]] bool MaterializeCellPayload(const FCellKey& Key, const FCellLoadedPayload& Payload)
     {
         // Allocate only at materialization. Pending or cancelled loads never own ECS groups.
         OnCellUnloadRequested(Key);
@@ -468,10 +479,7 @@ private:
         Registry->SetPartitionGroupActive(GroupId, false);
         Binding.Clusters      = Payload.PackedClusters;
 
-        if (CellMaterializer)
-        {
-            CellMaterializer(Key, GroupId, *Registry, Payload);
-        }
+        return !CellMaterializer || CellMaterializer(Key, GroupId, *Registry, Payload);
     }
 
     IECSRegistry*           Registry  = nullptr;

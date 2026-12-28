@@ -13,6 +13,7 @@
 | 2D、2.5D 和 3D 模拟 | [TGameplayFramework](Plugins/Gameplay/GameplayFramework/Public/GameplayFramework/GameplayFramework.h) 管理每个世界的 Registry、时钟与 Feature |
 | 通信和世界复制 | [Network](Plugins/Network/README.md) 独立提供原生通信与可选的游戏消息后端。[ReplicationFeature](Plugins/Gameplay/Features/ReplicationFeature/README.md) 负责观察者投影、应用确认和重连恢复。[验收与边界](Docs/NetworkAcceptance.md) |
 | 场景、物理、导航、动画和决策 | [预设组件与后端](Plugins/Gameplay/README.md)，项目按需组合 |
+| 美术与玩法并行开发 | [Scene Asset、Prefab 和场景装配](Docs/SceneAssembly.md) 用木门演示角色绑定、实例覆盖和保留玩法状态的重导入 |
 | 音频与脚本 | [AudioFeature](Plugins/Gameplay/Features/AudioFeature/README.md) 和 [ScriptFeature](Plugins/Gameplay/Features/ScriptFeature/README.md)，后端可独立使用 |
 | 窗口、输入和 UI | [Window 与 Input](Docs/WindowInput.md)、[声明式 UI](Docs/UI.md) 由 UIFeature 或独立上下文驱动，项目按图将快照交给 UIRenderFeature |
 | 渲染场景 | [Gameplay RenderFeature](Plugins/Gameplay/Features/RenderFeature/README.md) 将 2D、2.5D 和 3D 代理交给独立的 `IRenderScene`，按图共享只读快照 |

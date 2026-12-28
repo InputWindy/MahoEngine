@@ -1,5 +1,13 @@
 # Gameplay 冻结与验收
 
+## 2026-12-29 场景装配验收与冻结
+
+**Gameplay 和 Asset 重新冻结。** 从 `ccaa3ec` 开放的场景资产专项已结束。冻结范围包括[资产格式](SceneAssetFormat.md)、组合计划、世界装配与协调更新、ECS 槽位回收和分区物化。项目的 `SetCellMaterializer` 回调需明确返回是否接受本次装配。返回 `false` 时清理本次分组，其他完成项仍可继续。异常仍向上传播。
+
+按[冻结清单算法](#冻结清单)核对 `Plugins/Gameplay/` 下的 269 个 Git 文件，含 ECS 10 个、GameplayFramework 14 个、Features 243 个、顶层构建文件和 README 各 1 个。SHA-256 为 `e9d7e9ee9636426b603a55c1a3f4c9da2639dd184edfd99e6667d01a22397cdb`。Asset 和整体清单见[架构基线](ArchitectureBaseline.md)。
+
+Windows x64 两种配置各通过 181/181 项。木门验证达到 Lua 行为和只读渲染代理。320 轮增量装配与空世界重建对照覆盖了 26 次拒绝和重试。首次整批发布 30,000 个实体的 Shipping 中位耗时为 56.032 ms，大场景需按成本拆分预载。完整条件、复测命令和未验范围见[场景装配](SceneAssembly.md)。
+
 ## 2026-12-29 复制扩展验收与冻结
 
 **Gameplay 整体重新冻结。** 以 `61fd05d` 为基线的复制、脚本、ECS 批次及应用端构建选择专项已完成，局部解冻授权结束。Network、Engine 和 Graphics 维持冻结。共享候选集、对象引用与父子依赖、服务端事件、移动预测与纠偏、按端代码裁剪的用法及限制见[复制扩展](ReplicationExtensions.md)。

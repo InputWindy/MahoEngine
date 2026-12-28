@@ -12,6 +12,16 @@ namespace Maho::EcsDetail
 {
 namespace
 {
+// Every live slot can be released by a partition unload. Reserve the return
+// path before publishing new entities, never after the first tombstone.
+template<class T>
+void ReserveSlots(std::vector<T>& Items, std::size_t Required)
+{
+    if (Required > Items.capacity())
+    {
+        Items.reserve(std::max(Required, Items.capacity() + Items.capacity() / 2));
+    }
+}
 
 // Zero reports exhaustion. Wrapping to one could revive a handle from any registry.
 [[nodiscard]] constexpr std::uint32_t NextGeneration(std::uint32_t Last) noexcept
@@ -473,15 +483,9 @@ struct CArchetypeStorage::FEditBatch
         auto& Slots = Storage.EntitySlots;
         const auto Reused = std::min(Creates, Free.size());
         if (Creates - Reused > UINT32_MAX - Slots.size()) { return false; }
-        const auto Reserve = [](auto& Items, std::size_t Required)
-        {
-            if (Required > Items.capacity())
-            {
-                Items.reserve(std::max(Required, Items.capacity() + Items.capacity() / 2));
-            }
-        };
-        Reserve(Slots, Slots.size() + (Creates - Reused));
-        Reserve(Free, Free.size() - Reused + Destroys);
+        const auto Required = Slots.size() + (Creates - Reused);
+        ReserveSlots(Slots, Required);
+        ReserveSlots(Free, Required);
 
         bool NeedGeneration = Creates && !Storage.CurrentGeneration;
         for (std::size_t I = Free.size() - Reused; I < Free.size(); ++I)
@@ -675,7 +679,11 @@ FEntity CArchetypeStorage::CreateEntity(FChunkGroupId ChunkGroup,
         if (!Next) { return KInvalidEntity; }
         CurrentGeneration = Next;
     }
-    if (!Reuse) { EntitySlots.emplace_back(); }
+    if (!Reuse)
+    {
+        ReserveSlots(FreeEntityIndices, EntitySlots.size() + 1);
+        EntitySlots.emplace_back();
+    }
     std::size_t   ChunkIdx = 0;
     std::uint32_t Row      = 0;
     try

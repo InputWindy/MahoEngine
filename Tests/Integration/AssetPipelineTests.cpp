@@ -873,6 +873,7 @@ int TestCellOwnership()
         IECSRegistry& Registry, const FCellLoadedPayload&)
     {
         Owned.push_back(Registry.CreateEntityInPartition(Group));
+        return Owned.back().IsValid();
     });
     Bridge->SetCellAfterUnloadCallback([&Released](const FCellKey&, FChunkGroupId, IECSRegistry&) { ++Released; });
     REQUIRE(World.Tick({}) == EGameplayTickResult::Success);
@@ -1283,7 +1284,9 @@ protected:
                 const Maho::FCellKey& Key, Maho::FChunkGroupId, Maho::IECSRegistry&,
                 const Maho::FCellLoadedPayload&)
             {
-                Requests += CellStreamer.AcquireCellAssets(Key, { &Guid, 1 });
+                const auto Acquired = CellStreamer.AcquireCellAssets(Key, { &Guid, 1 });
+                Requests += Acquired;
+                return Acquired == 1;
             });
             Bridge->SetCellBeforeUnloadCallback([&CellStreamer](
                 const Maho::FCellKey& Key, Maho::FChunkGroupId, Maho::IECSRegistry&)

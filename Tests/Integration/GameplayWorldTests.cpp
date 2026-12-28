@@ -961,7 +961,7 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
         [Scene, &SavedDeltas](const FCellKey& Key, FChunkGroupId GroupId, IECSRegistry& Reg, const FCellLoadedPayload& Payload)
         {
             const auto* Bps = std::any_cast<std::vector<FProjectCellBlueprint>>(&Payload.UserData);
-            if (Bps == nullptr) { return; }
+            if (Bps == nullptr) { return false; }
             const auto DeltaIt = SavedDeltas.find(Key);
             for (const FProjectCellBlueprint& Bp : *Bps)
             {
@@ -986,11 +986,10 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
                     }
                 }
                 const FEntity E = Scene->SpawnNode(Bp.Guid, Xform, Bp.LocalHalfExtents, GroupId);
-                if (E.IsValid())
-                {
-                    (void)Reg.AddComponent(E, FProjectStreamRole{ Bp.bCellScoped, bRestored, State });
-                }
+                if (!E.IsValid() || !Reg.AddComponent(E, FProjectStreamRole{ Bp.bCellScoped, bRestored, State }))
+                    return false;
             }
+            return true;
         });
 
     Scene->GetStreamingBridge()->SetCellBeforeUnloadCallback(
@@ -1138,7 +1137,7 @@ bool TestStreamingReattach()
     auto Active = [&] { return Session->GetCellState(Cell.Key) == ECellStateType::Activated; };
     auto Spawn = [](const FCellKey&, FChunkGroupId Group, IECSRegistry& R, const FCellLoadedPayload&)
     {
-        (void)R.CreateEntityInPartition(Group, FPositionComp{});
+        return R.CreateEntityInPartition(Group, FPositionComp{}).IsValid();
     };
     (void)Session->UpdateStreaming(0, 0, 0);
     (void)Session->UpdateStreaming(0, 0, 0);
@@ -1219,6 +1218,7 @@ bool TestStreamingBackpressure()
     Bridge.SetCellMaterializer([&](const FCellKey& Key, FChunkGroupId, IECSRegistry&, const FCellLoadedPayload&)
     {
         Delivered.push_back(Key.CoordX);
+        return true;
     });
     std::uint64_t Wait = 0;
     std::size_t PeakOutstanding = 0;
@@ -1282,6 +1282,7 @@ bool TestStreamingCompletionCosts()
     Bridge.SetCellMaterializer([&](const FCellKey& Key, FChunkGroupId, IECSRegistry&, const FCellLoadedPayload&)
     {
         Delivered.push_back(Key.CoordX);
+        return true;
     });
     (void)Partition.UpdateStreaming(0, 0, 0);
     CHECK(WaitForLoader() && Bridge.GetCompletionStats().Outstanding == 9);

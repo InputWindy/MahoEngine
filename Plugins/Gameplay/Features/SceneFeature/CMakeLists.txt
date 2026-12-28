@@ -16,10 +16,11 @@ add_library(Maho::SceneSpatialBridge ALIAS MahoSceneSpatialBridge)
 target_include_directories(MahoSceneSpatialBridge INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
 target_link_libraries(MahoSceneSpatialBridge INTERFACE Maho::ECS Maho::SpatialAccel)
 
-add_library(MahoSceneFeature STATIC EXCLUDE_FROM_ALL Private/SceneFeature.cpp)
+add_library(MahoSceneFeature STATIC EXCLUDE_FROM_ALL Private/SceneFeature.cpp
+    Private/SceneAssembly.cpp Private/SceneComposition.cpp)
 add_library(Maho::SceneFeature ALIAS MahoSceneFeature)
 maho_configure_target(MahoSceneFeature)
 set_target_properties(MahoSceneFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(MahoSceneFeature PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Public")
-target_link_libraries(MahoSceneFeature PUBLIC Maho::GameplayFramework Maho::SceneComponent
+target_link_libraries(MahoSceneFeature PUBLIC Maho::GameplayFramework Maho::SceneComponent Maho::Asset
     Maho::WorldOriginTracker Maho::SceneSpatialBridge Maho::WorldPartition Maho::SpatialLease)
