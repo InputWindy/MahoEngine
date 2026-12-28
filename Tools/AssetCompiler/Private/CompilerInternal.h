@@ -28,6 +28,8 @@ namespace Maho::AssetCompiler::Detail
     std::vector<std::byte>& OutBytes, std::string& OutError);
 [[nodiscard]] bool WritePhysicalFile(const std::filesystem::path& Path,
     std::span<const std::byte> Bytes, std::string& OutError);
+[[nodiscard]] bool PackageOutputs(const std::filesystem::path& Root,
+    std::span<const FCompiledAssetOutput> Outputs, const std::filesystem::path& Pak, std::string& Error);
 
 /// @brief Two-level disk DDC (`StepA/<hex>.bin`, `StepB/<hex>.bin`) with atomic-style write.
 [[nodiscard]] std::uint64_t HashCombine64(std::uint64_t Seed, std::uint64_t Value) noexcept;

@@ -3,6 +3,7 @@
 /// @brief Core single-pass AssetCompiler driver: `.meta` JSON read/write, two-level DDC,
 ///        LZ4 chunk encoding, directory traversal, and VFS `.mpak` v1 packaging.
 #include "CompilerInternal.h"
+#include <Asset/SceneAssetCodec.h>
 
 #include <lz4.h>
 
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <sstream>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 namespace Maho::AssetCompiler::Detail
@@ -70,6 +72,12 @@ bool ReadPhysicalFile(const std::filesystem::path& Path,
     if (Size < 0)
     {
         OutError = "failed to query file size: " + PathToUtf8(Path);
+        return false;
+    }
+    if (Size > static_cast<std::streamoff>(SceneAssetCodecDetail::MaxBytes)
+        && ToLowerAscii(PathToUtf8(Path.extension())) == ".mcell")
+    {
+        OutError = "scene source exceeds the MCEL size limit";
         return false;
     }
     OutBytes.resize(static_cast<std::size_t>(Size));
@@ -218,10 +226,10 @@ namespace
     const std::string Pattern = "\"" + std::string(Key) + "\"";
     std::size_t Pos = Text.find(Pattern);
     if (Pos == std::string_view::npos) { return false; }
-    Pos = Text.find(':', Pos + Pattern.size());
-    if (Pos == std::string_view::npos) { return false; }
-    Pos = Text.find('"', Pos + 1u);
-    if (Pos == std::string_view::npos) { return false; }
+    Pos = Text.find_first_not_of(" \r\n\t", Pos + Pattern.size());
+    if (Pos == std::string_view::npos || Text[Pos] != ':') { return false; }
+    Pos = Text.find_first_not_of(" \r\n\t", Pos + 1u);
+    if (Pos == std::string_view::npos || Text[Pos] != '"') { return false; }
     const std::size_t End = Text.find('"', Pos + 1u);
     if (End == std::string_view::npos) { return false; }
     Out.assign(Text.substr(Pos + 1u, End - (Pos + 1u)));
@@ -380,15 +388,49 @@ EAssetType DetectAssetTypeFromExtension(const std::filesystem::path& SourcePath)
     {
         return EAssetType::AudioClip;
     }
-    if (Ext == ".json" || Ext == ".marc" || Ext == ".mmat" || Ext == ".mcell" || Ext == ".mdata")
+    if (Ext == ".mcell") { return EAssetType::WorldCell; }
+    if (Ext == ".json" || Ext == ".marc" || Ext == ".mmat" || Ext == ".mdata")
     {
         return EAssetType::DataAsset;
     }
     return EAssetType::Unknown;
 }
 
-bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
+namespace
+{
+// The scene exporter owns the identity. Keep it across renames and reuse
+// the exact runtime codec's validation and direct-dependency rules.
+bool ReadCellDefinition(std::span<const std::byte> Bytes, FAssetMetaSettings& Meta, std::string& Error)
+{
+    if (Bytes.empty()) { Error = "empty .mcell"; return false; }
+    std::string_view Text(reinterpret_cast<const char*>(Bytes.data()), Bytes.size());
+    if (Text.starts_with("MARC")) { return true; }
+    if (Text.starts_with("\xEF\xBB\xBF")) { Text.remove_prefix(3); }
+    const auto First = Text.find_first_not_of(" \r\n\t");
+    if (First != Text.npos && (Text[First] == '{' || Text[First] == '[') && Text.find('\0') == Text.npos)
+    {
+        return true; // Existing JSON world cells keep their original encoding.
+    }
+    FSceneAsset Scene;
+    if (!DeserializeSceneAsset(Bytes, Scene))
+    {
+        Error = "invalid MCEL scene bytes, version or checksum";
+        return false;
+    }
+    if (!CollectSceneAssetDependencies(Scene, Meta.ExtraDependencies))
+    {
+        Error = "invalid or excessive direct scene dependencies";
+        return false;
+    }
+    Meta.Guid = Scene.Guid;
+    Meta.ExplicitType = EAssetType::WorldCell;
+    Meta.ReflectedTypeName = SceneAssetCodecDetail::TypeTag;
+    return true;
+}
+
+bool ResolveSourceMeta(const std::filesystem::path& SourcePath,
     std::string_view CanonicalVirtualBase,
+    std::span<const std::byte> Source,
     FAssetMetaSettings& OutMeta,
     bool bWriteIfMissing,
     std::string& OutError)
@@ -396,8 +438,12 @@ bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
     OutMeta = FAssetMetaSettings{};
     OutMeta.Guid = FAssetGuid::FromPath(CanonicalVirtualBase);
 
-    const bool MeshSource = DetectAssetTypeFromExtension(SourcePath) == EAssetType::StaticMesh;
-    const std::filesystem::path MetaPath = SourcePath.string() + ".meta";
+    const auto SourceType = DetectAssetTypeFromExtension(SourcePath);
+    const bool MeshSource = SourceType == EAssetType::StaticMesh;
+    if (SourceType == EAssetType::WorldCell && !ReadCellDefinition(Source, OutMeta, OutError)) { return false; }
+    const bool Scene = OutMeta.ExplicitType == EAssetType::WorldCell;
+    auto MetaPath = SourcePath;
+    MetaPath += ".meta";
     std::error_code Ec;
     if (std::filesystem::is_regular_file(MetaPath, Ec) && !Ec)
     {
@@ -409,7 +455,40 @@ bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
         const std::string_view Text(reinterpret_cast<const char*>(Bytes.data()), Bytes.size());
 
         std::string StrVal;
-        if (ExtractJsonStringField(Text, "guid", StrVal))
+        const bool HasGuid = ExtractJsonStringField(Text, "guid", StrVal);
+        if (Scene)
+        {
+            FAssetGuid Guid{};
+            if (!HasGuid || Text.find("\"guid\"") != Text.rfind("\"guid\"")
+                || !FAssetGuid::Parse(StrVal, Guid) || Guid != OutMeta.Guid)
+            {
+                OutError = "scene .meta GUID missing or different from MCEL identity";
+                return false;
+            }
+            std::string Tag;
+            constexpr std::string_view TagField = "\"reflectedTypeName\"";
+            if (Text.find(TagField) != Text.npos && (Text.find(TagField) != Text.rfind(TagField)
+                || !ExtractJsonStringField(Text, "reflectedTypeName", Tag)
+                || (!Tag.empty() && Tag != OutMeta.ReflectedTypeName)))
+            {
+                OutError = "scene .meta type conflicts with MCEL";
+                return false;
+            }
+            constexpr std::string_view CompressionField = "\"compression\"";
+            if (Text.find(CompressionField) != Text.npos)
+            {
+                if (Text.find(CompressionField) != Text.rfind(CompressionField)
+                    || !ExtractJsonStringField(Text, "compression", StrVal))
+                {
+                    OutError = "invalid scene .meta compression";
+                    return false;
+                }
+                if (StrVal == "None") { OutMeta.Compression = EAssetCompressionType::None; }
+                else if (StrVal != "LZ4") { OutError = "unsupported scene .meta compression"; return false; }
+            }
+            return true;
+        }
+        if (HasGuid)
         {
             FAssetGuid Parsed{};
             if (FAssetGuid::Parse(StrVal, Parsed) && Parsed.IsValid())
@@ -472,6 +551,18 @@ bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
     return true;
 }
 
+} // namespace
+
+bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
+    std::string_view CanonicalVirtualBase, FAssetMetaSettings& OutMeta,
+    bool bWriteIfMissing, std::string& OutError)
+{
+    std::vector<std::byte> Bytes;
+    if (DetectAssetTypeFromExtension(SourcePath) == EAssetType::WorldCell
+        && !Detail::ReadPhysicalFile(SourcePath, Bytes, OutError)) { return false; }
+    return ResolveSourceMeta(SourcePath, CanonicalVirtualBase, Bytes, OutMeta, bWriteIfMissing, OutError);
+}
+
 FCompileResult CompileSingleFile(const std::filesystem::path& SourcePath,
     const std::filesystem::path& SourceRoot,
     const std::filesystem::path& OutputRoot,
@@ -496,8 +587,10 @@ FCompileResult CompileSingleFile(const std::filesystem::path& SourcePath,
     RelOutBase.replace_extension(".masset");
     const std::string CanonicalVirtualBase = Detail::BuildVirtualPath(Options.VirtualRoot, RelOutBase);
 
+    std::vector<std::byte> SourceBytes;
     FAssetMetaSettings Meta{};
-    if (!LoadOrCreateMeta(SourcePath, CanonicalVirtualBase, Meta, Options.bWriteSidecarMeta, Result.Error))
+    if (!Detail::ReadPhysicalFile(SourcePath, SourceBytes, Result.Error)
+        || !ResolveSourceMeta(SourcePath, CanonicalVirtualBase, SourceBytes, Meta, Options.bWriteSidecarMeta, Result.Error))
     {
         return Result;
     }
@@ -508,12 +601,6 @@ FCompileResult CompileSingleFile(const std::filesystem::path& SourcePath,
     if (Meta.ExplicitType != EAssetType::Unknown)
     {
         Type = Meta.ExplicitType;
-    }
-
-    std::vector<std::byte> SourceBytes;
-    if (!Detail::ReadPhysicalFile(SourcePath, SourceBytes, Result.Error))
-    {
-        return Result;
     }
 
     bool bOk = false;
@@ -548,6 +635,49 @@ FCompileResult CompileSingleFile(const std::filesystem::path& SourcePath,
     return Result;
 }
 
+namespace
+{
+// A loose VFS mount scans the whole directory. An older alias of a renamed
+// scene can otherwise win by enumeration order. Never delete unrelated files.
+bool CheckLooseScenes(const std::filesystem::path& Root, std::span<const FCompiledAssetOutput> Outputs,
+    std::string& Error)
+{
+    std::unordered_set<FAssetGuid, FAssetGuidHasher> Scenes;
+    for (const auto& Out : Outputs)
+    {
+        if (Out.AssetType == EAssetType::WorldCell) { Scenes.insert(Out.Guid); }
+    }
+    if (Scenes.empty()) { return true; }
+    std::unordered_set<std::filesystem::path> Current;
+    for (const auto& Out : Outputs) { Current.insert(Out.OutputFilePath.lexically_normal()); }
+    std::error_code Ec;
+    for (std::filesystem::recursive_directory_iterator It(Root, Ec), End; !Ec && It != End; It.increment(Ec))
+    {
+        const auto& Path = It->path();
+        if (Current.erase(Path.lexically_normal())
+            || Detail::ToLowerAscii(Detail::PathToUtf8(Path.extension())) != ".masset") { continue; }
+        if (!It->is_regular_file(Ec)) { if (Ec) { break; } continue; }
+        std::array<std::byte, KAssetFixedHeaderBytes> Prefix{};
+        FAssetFixedHeaderInfo Fixed;
+        std::ifstream File(Path, std::ios::binary);
+        if (!File.read(reinterpret_cast<char*>(Prefix.data()), Prefix.size())
+            || !PeekAssetFixedHeader(Prefix, Fixed) || Scenes.contains(Fixed.Guid))
+        {
+            Error = "unreadable or duplicate loose scene identity, use a clean output directory: "
+                + Detail::PathToUtf8(Path);
+            return false;
+        }
+    }
+    if (Ec) { Error = Ec.message(); return false; }
+    if (!Current.empty())
+    {
+        Error = "missing or aliased loose asset path, use a clean output directory";
+        return false;
+    }
+    return true;
+}
+}
+
 FDirectoryCompileSummary CompileDirectory(const std::filesystem::path& SourceRoot,
     const std::filesystem::path& OutputRoot,
     const FCompileOptions& Options,
@@ -563,10 +693,10 @@ FDirectoryCompileSummary CompileDirectory(const std::filesystem::path& SourceRoo
     }
 
     std::vector<std::filesystem::path> Sources;
-    for (const auto& Entry : std::filesystem::recursive_directory_iterator(SourceRoot, Ec))
+    for (std::filesystem::recursive_directory_iterator It(SourceRoot, Ec), End; !Ec && It != End; It.increment(Ec))
     {
-        if (Ec) { break; }
-        if (!Entry.is_regular_file()) { continue; }
+        const auto& Entry = *It;
+        if (!Entry.is_regular_file(Ec)) { if (Ec) { break; } continue; }
         const std::string Ext = Detail::ToLowerAscii(Detail::PathToUtf8(Entry.path().extension()));
         if (Ext == ".meta") { continue; }
         if (DetectAssetTypeFromExtension(Entry.path()) != EAssetType::Unknown)
@@ -574,8 +704,31 @@ FDirectoryCompileSummary CompileDirectory(const std::filesystem::path& SourceRoo
             Sources.push_back(Entry.path());
         }
     }
+    if (Ec)
+    {
+        Summary.Errors.push_back("cannot enumerate all sources: " + Ec.message());
+        Summary.Failures = 1;
+        return Summary;
+    }
     std::sort(Sources.begin(), Sources.end());
 
+    // Reject aliases before creating sidecars or overwriting a primary output.
+    std::unordered_set<std::string> Paths;
+    for (const auto& Src : Sources)
+    {
+        auto Output = Src.lexically_relative(SourceRoot);
+        Output.replace_extension(".masset");
+        if (!Paths.insert(Detail::ToLowerAscii(Detail::PathToUtf8(Output))).second)
+        {
+            Summary.Errors.push_back("duplicate primary output: " + Detail::PathToUtf8(Output));
+            ++Summary.Failures;
+        }
+    }
+    if (Summary.Failures != 0) { return Summary; }
+
+    // Check the actual manifest too. It includes generated companions.
+    Paths.clear();
+    std::unordered_set<FAssetGuid, FAssetGuidHasher> Identities;
     for (const std::filesystem::path& Src : Sources)
     {
         ++Summary.SourceFilesProcessed;
@@ -588,6 +741,11 @@ FDirectoryCompileSummary CompileDirectory(const std::filesystem::path& SourceRoo
         }
         for (const FCompiledAssetOutput& Out : One.Outputs)
         {
+            if (!Identities.insert(Out.Guid).second || !Paths.insert(Detail::ToLowerAscii(Out.VirtualPath)).second)
+            {
+                Summary.Errors.push_back("conflicting asset GUID or path: " + Out.VirtualPath);
+                ++Summary.Failures;
+            }
             ++Summary.AssetsProduced;
             if (Out.bDdcStepAHit) { ++Summary.DdcStepAHits; }
             if (Out.bDdcStepBHit) { ++Summary.DdcStepBHits; }
@@ -595,10 +753,19 @@ FDirectoryCompileSummary CompileDirectory(const std::filesystem::path& SourceRoo
         }
     }
 
-    if (Summary.Failures == 0u && !OptionalPakOutputPath.empty())
+    if (Summary.Failures == 0u && OptionalPakOutputPath.empty())
+    {
+        std::string Error;
+        if (!CheckLooseScenes(OutputRoot, Summary.Outputs, Error))
+        {
+            ++Summary.Failures;
+            Summary.Errors.push_back(std::move(Error));
+        }
+    }
+    else if (Summary.Failures == 0u)
     {
         std::string PakErr;
-        if (!PackageDirectoryToPak(OutputRoot, OptionalPakOutputPath, PakErr))
+        if (!Detail::PackageOutputs(OutputRoot, Summary.Outputs, OptionalPakOutputPath, PakErr))
         {
             ++Summary.Failures;
             Summary.Errors.push_back("PackageDirectoryToPak: " + PakErr);
@@ -620,6 +787,19 @@ bool PackageDirectoryToPak(const std::filesystem::path& CookedRoot,
         return false;
     }
 
+    std::vector<FCompiledAssetOutput> Files;
+    for (std::filesystem::recursive_directory_iterator It(CookedRoot, Ec), End; !Ec && It != End; It.increment(Ec))
+    {
+        if (It->is_regular_file(Ec)) { Files.emplace_back().OutputFilePath = It->path(); }
+        if (Ec) { break; }
+    }
+    if (Ec) { OutError = Ec.message(); return false; }
+    return Detail::PackageOutputs(CookedRoot, Files, PakOutputPath, OutError);
+}
+
+bool Detail::PackageOutputs(const std::filesystem::path& CookedRoot, std::span<const FCompiledAssetOutput> Files,
+    const std::filesystem::path& PakOutputPath, std::string& OutError)
+{
     struct FPakItem
     {
         std::string            RelPath;
@@ -628,17 +808,35 @@ bool PackageDirectoryToPak(const std::filesystem::path& CookedRoot,
         std::uint64_t          Offset = 0;
     };
 
+    // VFS v1 accepts up to 262144 distinct entries and 1024 bytes per path.
+    if (Files.size() > 262144u) { OutError = "too many package entries"; return false; }
     std::vector<FPakItem> Items;
-    for (const auto& Entry : std::filesystem::recursive_directory_iterator(CookedRoot, Ec))
+    for (const auto& Output : Files)
     {
-        if (Ec) { break; }
-        if (!Entry.is_regular_file()) { continue; }
-        const std::filesystem::path Rel = std::filesystem::relative(Entry.path(), CookedRoot, Ec);
-        if (Ec) { continue; }
+        const auto& File = Output.OutputFilePath;
+        const auto Rel = File.lexically_relative(CookedRoot);
+        if (Rel.empty() || Rel.is_absolute() || Rel != Rel.lexically_normal() || *Rel.begin() == "..")
+        {
+            OutError = "invalid package entry path";
+            return false;
+        }
         FPakItem Item{};
         Item.RelPath = Detail::PathToUtf8(Rel);
-        if (!Detail::ReadPhysicalFile(Entry.path(), Item.Bytes, OutError))
+        if (Item.RelPath.size() > 1024 || Item.RelPath.find_first_of(":\\") != std::string::npos)
         {
+            OutError = "unsupported package entry path";
+            return false;
+        }
+        if (!Detail::ReadPhysicalFile(File, Item.Bytes, OutError))
+        {
+            return false;
+        }
+        // Two distinct paths in the source tree can alias on the host file
+        // system. Check the bytes that will be packed against the manifest.
+        FAssetFixedHeaderInfo Fixed;
+        if (Output.Guid.IsValid() && (!PeekAssetFixedHeader(Item.Bytes, Fixed) || Fixed.Guid != Output.Guid))
+        {
+            OutError = "package file does not match the compiled GUID: " + Item.RelPath;
             return false;
         }
         Item.Hash64 = ComputeAssetHash64(Item.Bytes.data(), Item.Bytes.size());
@@ -653,6 +851,10 @@ bool PackageDirectoryToPak(const std::filesystem::path& CookedRoot,
 
     std::sort(Items.begin(), Items.end(),
         [](const FPakItem& A, const FPakItem& B) { return A.RelPath < B.RelPath; });
+    for (std::size_t I = 1; I < Items.size(); ++I)
+    {
+        if (Items[I - 1].RelPath == Items[I].RelPath) { OutError = "duplicate package path"; return false; }
+    }
 
     // Build VFS `.mpak` v1 binary image (exact wire format of `Plugins/Common/VFS/Private/PakFormat.h`).
     static constexpr std::array<std::byte, 4> KPakMagic = {

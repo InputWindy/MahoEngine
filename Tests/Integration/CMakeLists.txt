@@ -578,6 +578,18 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS AND TARGET Maho::AssetCompiler)
     maho_link_plugins(MahoAssetPipelineTests Log VFS Asset ECS WorldPartition)
     add_test(NAME Integration.AssetPipeline COMMAND MahoAssetPipelineTests WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoAssetPipelineTests>")
     set_tests_properties(Integration.AssetPipeline PROPERTIES TIMEOUT 120)
+
+    add_executable(MahoSceneCompilerTests SceneCompilerTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoSceneCompilerTests)
+    target_link_libraries(MahoSceneCompilerTests PRIVATE
+        Maho::Runtime Maho::VFS Maho::Asset Maho::AssetCompiler Maho::SceneFeature)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoSceneCompilerTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoSceneCompilerTests VFS Asset)
+    add_test(NAME Integration.SceneCompiler COMMAND MahoSceneCompilerTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoSceneCompilerTests>")
+    set_tests_properties(Integration.SceneCompiler PROPERTIES TIMEOUT 120)
 endif()
 
 # Asset plugin build-time replacement contract test (R1-4).

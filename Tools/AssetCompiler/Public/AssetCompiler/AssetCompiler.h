@@ -101,6 +101,7 @@ struct FDirectoryCompileSummary
 
 /// @brief Loads `<SourcePath>.meta` if present, or synthesizes deterministic defaults (and writes
 ///        the sidecar `.meta` if `bWriteIfMissing == true`).
+///        For MCEL cells the source owns the GUID. A conflicting sidecar fails the import.
 [[nodiscard]] bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
     std::string_view CanonicalVirtualBase,
     FAssetMetaSettings& OutMeta,
@@ -119,6 +120,8 @@ struct FDirectoryCompileSummary
 
 /// @brief Recursively compiles an entire source content directory into `OutputRoot`,
 ///        optionally packing all produced `.masset` files into a `.mpak` archive.
+///        The archive contains only this invocation's manifest. For a loose mount, use
+///        a dedicated clean directory. On failure some files may already have been written.
 [[nodiscard]] FDirectoryCompileSummary CompileDirectory(const std::filesystem::path& SourceRoot,
     const std::filesystem::path& OutputRoot,
     const FCompileOptions& Options,

@@ -4,6 +4,7 @@
 ///        Validates header/magic, infers type & encoding (`Json` / `MarcV1` / `Raw`), extracts
 ///        optional `"$type"` tag from UTF-8 JSON payloads, and packs into `.masset` v1 with DDC.
 #include "CompilerInternal.h"
+#include <Asset/SceneAssetCodec.h>
 
 #include <cstring>
 #include <string>
@@ -39,6 +40,17 @@ namespace
     return std::string(Text.substr(Pos + 1u, End - (Pos + 1u)));
 }
 
+// Scene cache entries carry a checksum bound to this particular request.
+// A truncated entry or an entry copied from another key is a cache miss.
+[[nodiscard]] bool CheckSceneCache(std::uint64_t Key, std::vector<std::byte>& Image)
+{
+    if (Image.size() <= 8) { return false; }
+    FAssetBinaryReader Trailer(std::span<const std::byte>(Image).last(8));
+    std::uint64_t Stamp{};
+    if (!Trailer.ReadU64(Stamp)) { return false; }
+    Image.resize(Image.size() - 8);
+    return Stamp == HashCombine64(Key, ComputeAssetHash64(Image.data(), Image.size()));
+}
 } // namespace
 
 bool CompileDataAsset(const std::filesystem::path& SourcePath,
@@ -63,11 +75,12 @@ bool CompileDataAsset(const std::filesystem::path& SourcePath,
     if (Meta.ExplicitType != EAssetType::Unknown) { AssetType = Meta.ExplicitType; }
 
     EAssetDataEncoding Encoding = EAssetDataEncoding::Raw;
+    const bool IsScene = Ext == ".mcell" && Meta.ExplicitType == EAssetType::WorldCell;
     if (IsMarcV1Payload(SourceBytes) || Ext == ".marc")
     {
         Encoding = EAssetDataEncoding::MarcV1;
     }
-    else if (Ext == ".json" || Ext == ".mmat" || Ext == ".mcell")
+    else if (Ext == ".json" || Ext == ".mmat" || (Ext == ".mcell" && !IsScene))
     {
         Encoding = EAssetDataEncoding::Json;
     }
@@ -76,6 +89,11 @@ bool CompileDataAsset(const std::filesystem::path& SourcePath,
     if (TypeName.empty() && Encoding == EAssetDataEncoding::Json)
     {
         TypeName = TryExtractJsonDollarType(SourceBytes);
+    }
+    if (!IsScene && AssetType == EAssetType::WorldCell && TypeName == SceneAssetCodecDetail::TypeTag)
+    {
+        OutError = "Maho.SceneAsset requires an MCEL scene";
+        return false;
     }
 
     std::uint64_t KeyB = HashCombine64(KAssetCompilerVersion, SourceHash);
@@ -86,9 +104,13 @@ bool CompileDataAsset(const std::filesystem::path& SourcePath,
     KeyB = HashCombine64(KeyB, Meta.Guid.Low);
     KeyB = HashString64(KeyB, VirtualPath);
     KeyB = HashString64(KeyB, TypeName);
+    if (IsScene) { KeyB = HashCombine64(KeyB, KSceneAssetSchemaVersion); }
 
     std::vector<std::byte> FinalImage;
-    if (DdcLoad(Options.DdcDirectory, "DataStepB", KeyB, FinalImage))
+    const bool IsCell = AssetType == EAssetType::WorldCell;
+    const auto* Bucket = IsCell ? "SceneStepB" : "DataStepB";
+    if (DdcLoad(Options.DdcDirectory, Bucket, KeyB, FinalImage)
+        && (!IsCell || CheckSceneCache(KeyB, FinalImage)))
     {
         if (!WritePhysicalFile(AbsOut, FinalImage, OutError)) { return false; }
         FCompiledAssetOutput Out{};
@@ -97,7 +119,7 @@ bool CompileDataAsset(const std::filesystem::path& SourcePath,
         Out.VirtualPath    = VirtualPath;
         Out.OutputFilePath = AbsOut;
         Out.OutputBytes    = FinalImage.size();
-        Out.bDdcStepAHit   = true;
+        Out.bDdcStepAHit   = !IsScene; // The source definition was always validated.
         Out.bDdcStepBHit   = true;
         OutOutputs.push_back(std::move(Out));
         return true;
@@ -118,7 +140,7 @@ bool CompileDataAsset(const std::filesystem::path& SourcePath,
     FAssetHeader Header{};
     Header.AssetType      = AssetType;
     Header.TargetPlatform = EAssetTargetPlatform::Neutral;
-    Header.SchemaVersion  = 1u;
+    Header.SchemaVersion  = IsScene ? KSceneAssetSchemaVersion : 1u;
     Header.Guid           = Meta.Guid;
     Header.SourceHash64   = SourceHash;
     Header.VirtualPath    = VirtualPath;
@@ -131,7 +153,15 @@ bool CompileDataAsset(const std::filesystem::path& SourcePath,
         return false;
     }
 
-    DdcStore(Options.DdcDirectory, "DataStepB", KeyB, FinalImage);
+    if (IsCell && !Options.DdcDirectory.empty())
+    {
+        const auto Size = FinalImage.size();
+        const auto Stamp = HashCombine64(KeyB, ComputeAssetHash64(FinalImage.data(), Size));
+        FAssetBinaryWriter(FinalImage).WriteU64(Stamp);
+        DdcStore(Options.DdcDirectory, Bucket, KeyB, FinalImage);
+        FinalImage.resize(Size);
+    }
+    else { DdcStore(Options.DdcDirectory, Bucket, KeyB, FinalImage); }
     if (!WritePhysicalFile(AbsOut, FinalImage, OutError)) { return false; }
 
     FCompiledAssetOutput Out{};
