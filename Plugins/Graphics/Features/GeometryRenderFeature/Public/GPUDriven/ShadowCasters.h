@@ -29,8 +29,11 @@ namespace Maho::GPUDriven
 // cut. Landscape casters require matching CPU height samples. The caller supplies the actual
 // ShaderRead texture descriptions and matching live bindless slots. Rebuild
 // and invalidate cached shadows when any contributing input changes.
+// MinSpatialClusters enables Morton grouping at that many published clusters.
+// Each group of at most 64 adds one 48-byte bounds row. Set to zero to keep
+// the linear stream, e.g. when all bounds overlap or the table is at capacity.
 // Returns null with Error on failure. Allocation exceptions may propagate.
 [[nodiscard]] std::unique_ptr<Shadow::IVirtualCasters> CreateVirtualCasters(IRHIResources& Device,
     const FShadowScene& Input, std::string& Error,
-    std::span<const FNanoSection> Sections = {});
+    std::span<const FNanoSection> Sections = {}, std::uint32_t MinSpatialClusters = 1024);
 } // namespace Maho::GPUDriven

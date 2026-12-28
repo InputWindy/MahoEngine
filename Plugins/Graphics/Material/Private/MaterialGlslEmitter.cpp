@@ -4,6 +4,7 @@
 /// @brief Implementation of the dynamic-capacity GLSL 460 parameter ABI emitter & built-in `Unlit` model.
 
 #include "MaterialGlslEmitter.h"
+#include <Material/SurfaceProgram.h>
 
 #include "MaterialTemplate.h"
 #include <RHI/SpirVBindings.h>
@@ -334,33 +335,7 @@ void BuildMaterialEmitContext(
 
 void FBuiltInUnlitShadingModel::EmitLibraryGlsl(const FMaterialEmitContext&, std::string& OutGlsl) const
 {
-	OutGlsl = R"(// ── Built-in Unlit Shading Model ──
-struct FMaterialPixelParams {
-    vec3 WorldPos;
-    vec3 WorldNormal;
-    vec2 UV0;
-    vec4 VertexColor;
-    uint InstanceId;
-};
-struct FMaterialSurfaceOut {
-    vec3  BaseColor;
-    vec3  Emissive;
-    vec3  Normal;
-    float Roughness;
-    float Metallic;
-    float Opacity;
-};
-FMaterialSurfaceOut MahoDefaultSurface() {
-    FMaterialSurfaceOut s;
-    s.BaseColor = vec3(1.0);
-    s.Emissive  = vec3(0.0);
-    s.Normal    = vec3(0.0, 0.0, 1.0);
-    s.Roughness = 0.5;
-    s.Metallic  = 0.0;
-    s.Opacity   = 1.0;
-    return s;
-}
-)";
+	OutGlsl = MaterialSurfaceABI;
 }
 
 void FBuiltInUnlitShadingModel::EmitEvaluateGlsl(const FMaterialEmitContext&, std::string& OutGlsl) const

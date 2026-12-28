@@ -9,7 +9,7 @@
 #if defined(_MSC_VER)
 #	pragma warning(push, 0)
 #endif
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 #if defined(_MSC_VER)
 #	pragma warning(pop)
 #endif
@@ -1146,6 +1146,7 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 {
 	Caps                                = FRHICapabilities{};
 	Caps.ApiVersion                     = ApiVersion;
+	Caps.bReadOnlyDepthAttachment      = DynFns.bUseDynamicRendering || GetApiVersion() >= VK_API_VERSION_1_3;
 	Caps.bNativeRenderingScopes         = DynFns.bUseDynamicRendering;
 	Caps.ShaderFormat                   = ERHIShaderFormat::SpirV;
 	Caps.bSamplerAnisotropy             = HardwareSupport.bSamplerAnisotropy;

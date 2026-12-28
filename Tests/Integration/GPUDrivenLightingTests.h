@@ -10,6 +10,7 @@ struct FLightingProbe final : IRenderFeature
     FRHIBufferHandle Readback{};
     FLightingImage Pool{}, Cascade{};
     bool HasCounters = false;
+    std::uint64_t ReservoirBytes = 0;
 
     std::string_view GetName() const noexcept override { return "GPUDriven.TestLighting"; }
     std::int32_t GetOrder() const noexcept override { return 602; }
@@ -61,6 +62,8 @@ struct FLightingProbe final : IRenderFeature
             || !Images->Main.GBuffer.BaseColorMetallic.IsValid()
             || Images->Main.GBuffer.BaseColorMetallic == Images->Main.SceneColor.Texture) return Ctx.RequestAbort();
         const auto Src = Out->Lighting.Counters;
+        const auto Reservoir=Out->Lighting.Reservoirs;
+        ReservoirBytes=Reservoir.IsValid() ? Ctx.Builder.GetBufferSize(Reservoir) : 0;
         HasCounters = Src.IsValid();
         if (!HasCounters) return;
         const auto Dst = Ctx.Builder.ImportExternalBuffer(Desc.DebugName, Readback, Desc, ERHIBufferState::TransferDst);
@@ -222,6 +225,52 @@ void CheckSunPenumbra(const FRun& Run, FLighting& Light, const FLightingImage& P
     Light.Camera=SavedCamera;
 }
 
+// Check the actual graph buffer size and isolate the sampling and reuse
+// timestamps. Counters are copied by the test pass only. Never wait per graph.
+unsigned MeasureMegaLights(FRun& Run, const FLightingProbe& Probe, const FMegaLights& Settings, FRHIExtent2D Extent)
+{
+    auto& Renderer=Run.Assets.Renderer;
+    const auto Before=Run.Assets.Device.GetCounters();
+    constexpr unsigned Warmup=8, Samples=24;
+    std::array<FRDGExecution,Warmup+Samples> Graphs;
+    unsigned Timed=0;
+    std::uint64_t Last=0;
+    double SampleMs=0, ReuseMs=0;
+    for (unsigned I=0; I<Graphs.size(); ++I)
+    {
+        Graphs[I]=Run.Enqueue(Static,1,0);
+        EXPECT(Probe.ReservoirBytes==8ull*Extent.Width*Extent.Height);
+        if (I<Warmup) continue;
+        const auto& Timings=Renderer.GetLastGpuTimings();
+        if (Timings.empty()) continue;
+        const auto Id=Timings.front().GraphId;
+        if (Id<Graphs[Warmup].GraphId || Id<=Last) continue;
+        double Sample=-1, Reuse=-1;
+        for (const auto& T : Timings)
+        {
+            if (T.GraphId!=Id) continue;
+            if (T.PassName=="GPUDriven.MegaLightsSampling") Sample=T.DurationMs;
+            if (T.PassName=="GPUDriven.MegaLightsReuse") Reuse=T.DurationMs;
+        }
+        if (Sample<0 || (Settings.SpatialSamples>1 && Reuse<0)) continue;
+        if (Settings.SpatialSamples==1) EXPECT(Reuse<0);
+        Last=Id;
+        SampleMs+=Sample;
+        if (Reuse>=0) ReuseMs+=Reuse;
+        ++Timed;
+    }
+    EXPECT(Renderer.WaitForSubmissions());
+    for (const auto& G:Graphs) EXPECT(G.GetStatus()==ERDGSubmitStatus::Accepted);
+    const auto After=Run.Assets.Device.GetCounters();
+    EXPECT(After.Readbacks==Before.Readbacks && After.BlockingUploads==Before.BlockingUploads);
+    const auto Passes=Renderer.GetLastCompileStats().ExecutedPassCount;
+    std::printf("MegaLights extent=%ux%u taps=%u bytes=%llu passes=%u samples=%u ",Extent.Width,Extent.Height,
+        Settings.SpatialSamples,static_cast<unsigned long long>(Settings.ReservoirBytesFor(Extent)),Passes,Timed);
+    if (Timed) std::printf("gpu_sample_avg_us=%.2f gpu_reuse_avg_us=%.2f\n",SampleMs*1000/Timed,ReuseMs*1000/Timed);
+    else std::printf("gpu_sample_avg_us=n/a gpu_reuse_avg_us=n/a\n");
+    return Passes;
+}
+
 void CheckLighting(FRun& Run)
 {
     auto& Renderer = Run.Assets.Renderer;
@@ -265,6 +314,34 @@ void CheckLighting(FRun& Run)
         EXPECT(Run.Tasks.Advance(Frame).Frame==Frame);
         EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}));
     };
+    EXPECT(Measure() == 0);
+    Light.Background = FHemisphereBackground{{1,-1,0},{1,0,1}};
+    RejectLighting();
+    Light.Background = FHemisphereBackground{{1,0,0},{1,0,1}};
+    {
+        const auto Graph = Run.Enqueue(Static,1,0);
+        EXPECT(Renderer.WaitForSubmissions() && Graph.GetStatus()==ERDGSubmitStatus::Accepted);
+        Run.Read(Graph.Slot);
+        // The orthographic view has only horizontal rays. Every background
+        // pixel sees the midpoint, and occupied pixels remain unaffected.
+        const auto Sky = (Side/2*Side + Side*9/10)*4;
+        EXPECT(Run.Pixels[Sky]==std::byte{255} && Run.Pixels[Sky+1]==std::byte{0});
+        EXPECT(std::abs(std::to_integer<int>(Run.Pixels[Sky+2])-128)<=1);
+        EXPECT(Run.Pixels[(Side/2*Side+unsigned(.59f*Side))*4]==std::byte{0});
+    }
+    // At this translation the two unprojected float positions would
+    // coincide. The orthographic ray must still see the same horizon.
+    Run.View.ViewProjection[14] = -1.e8f;
+    {
+        const auto Graph = Run.Enqueue(Static,1,0);
+        EXPECT(Renderer.WaitForSubmissions() && Graph.GetStatus()==ERDGSubmitStatus::Accepted);
+        Run.Read(Graph.Slot);
+        const auto Sky = (Side/2*Side + Side*9/10)*4;
+        EXPECT(Run.Pixels[Sky]==std::byte{255} && Run.Pixels[Sky+1]==std::byte{0});
+        EXPECT(std::abs(std::to_integer<int>(Run.Pixels[Sky+2])-128)<=1);
+    }
+    Run.View.ViewProjection[14] = 0;
+    Light.Background.reset();
     EXPECT(Measure() == 0);
     // The green pixel is exactly one metre along -Z from this eye. At the
     // density base, ln(2) halves radiance on a horizontal one-metre ray.
@@ -355,6 +432,29 @@ void CheckLighting(FRun& Run)
         && Counts[7] && Counts[8]);
     const auto Candidates = Counts[6];
     const auto Merges = Counts[8];
+    static_assert(FMegaLights{}.ReservoirBytesFor({3840,2160}) == 132710400);
+    static_assert(FMegaLights{}.ReservoirBytesFor({UINT32_MAX,UINT32_MAX}) == 0);
+    static_assert(FMegaLights{65}.ReservoirBytesFor({1,1}) == 0);
+    static_assert(FMegaLights{1,1,0}.ReservoirBytesFor({1,1}) == 0);
+    const auto FullBytes = Light.Mega.ReservoirBytesFor({Side,Side});
+    EXPECT(FullBytes == 16u*Side*Side);
+    Light.Mega.MaxReservoirBytes = FullBytes-1;
+    RejectLighting();
+    Light.Mega.MaxReservoirBytes = FullBytes;
+    EXPECT(std::abs(Measure()-Single)<=2 && Counts[7] && Counts[8]);
+    const auto WithReuse=MeasureMegaLights(Run,Probe,Light.Mega,{Side,Side});
+    Light.Mega.SpatialSamples = 1;
+    EXPECT(Light.Mega.ReservoirBytesFor({Side,Side}) == FullBytes/2);
+    Light.Mega.MaxReservoirBytes = FullBytes/2-1;
+    RejectLighting();
+    Light.Mega.MaxReservoirBytes = FullBytes/2;
+    EXPECT(std::abs(Measure()-Single)<=2 && Counts[5] && Counts[6] == Candidates && Counts[7] && !Counts[8]);
+    EXPECT(MeasureMegaLights(Run,Probe,Light.Mega,{Side,Side})+1==WithReuse);
+    Light.Mega = {64,16,1,17713,FullBytes};
+    EXPECT(std::abs(Measure()-Single)<=2 && Counts[5] && Counts[6] == Counts[5]*64 && Counts[8]);
+    Light.Mega.SpatialSamples = 17;
+    RejectLighting();
+    Light.Mega = {};
     Light.Lights = {};
     Light.Path = ELightPath::Clustered;
 
@@ -374,6 +474,79 @@ void CheckLighting(FRun& Run)
     EXPECT(Indirect==127 || Indirect==128);
     Cache.DepthTolerance = .01f;
     EXPECT(Measure()==0);
+    {
+        // The same raw tables, texture handles and pixels with and without
+        // the lookup. Scatter the input order and leave a partial final leaf.
+        using Clock = std::chrono::steady_clock;
+        constexpr unsigned N = 4099;
+        std::vector<FSurfaceCard> Input(N,Card);
+        std::vector<FSurfaceCardSet> Objects(N,Set);
+        for (unsigned I=0; I<N; ++I)
+        {
+            const float X = float(int((I*251u)%N) - int(N/2))*8.f;
+            Input[I].WorldOrigin[0] = Objects[I].WorldBoundsCenter[0] = X;
+            Objects[I].WorldBoundsExtent[3] = 3;
+            Objects[I].Meta[2] = I;
+        }
+        SurfaceCache::FCardLookup Lookup;
+        Cache.DepthTolerance = .4f;
+        Cache.Cards = Input;
+        Cache.Objects = Objects;
+        const auto BuildStart = Clock::now();
+        EXPECT(Lookup.Build(Objects));
+        const auto BuildUs = std::chrono::duration<double,std::micro>(Clock::now()-BuildStart).count();
+        EXPECT(Lookup.Matches(Objects) && Lookup.Nodes() == 1025);
+        EXPECT(Lookup.Packet().size_bytes() == SurfaceCache::FCardLookup::TableBytes(N,true));
+        const auto Time = [&](const SurfaceCache::FCardLookup* Index)
+        {
+            Cache.Lookup = Index;
+            const auto Before = Device.GetCounters();
+            constexpr unsigned Warmup = 8, Samples = 16;
+            std::array<FRDGExecution,Warmup+Samples> Runs;
+            std::uint64_t Previous = 0;
+            unsigned Timed = 0;
+            double Sum = 0;
+            for (unsigned I=0; I<Runs.size(); ++I)
+            {
+                Runs[I] = Run.Enqueue(Static,1,0);
+                if (I < Warmup) continue;
+                for (const auto& Stamp : Renderer.GetLastGpuTimings())
+                {
+                    if (Stamp.PassName != "GPUDriven.Lighting" || Stamp.GraphId < Runs[Warmup].GraphId
+                        || Stamp.GraphId <= Previous) continue;
+                    Previous = Stamp.GraphId;
+                    Sum += Stamp.DurationMs;
+                    ++Timed;
+                }
+            }
+            EXPECT(Renderer.WaitForSubmissions());
+            for (const auto& Graph : Runs) EXPECT(Graph.GetStatus() == ERDGSubmitStatus::Accepted);
+            const auto After = Device.GetCounters();
+            EXPECT(After.Readbacks == Before.Readbacks && After.BlockingUploads == Before.BlockingUploads);
+            std::printf("SurfaceCache mode=%s objects=%u lookup_build_us=%.2f nodes=%u input_bytes=%llu "
+                "lighting_samples=%u lighting_avg_us=%.2f\n", Index ? "indexed" : "linear",N,
+                Index ? BuildUs : 0.,Index ? Index->Nodes() : 0,
+                static_cast<unsigned long long>(SurfaceCache::FCardLookup::TableBytes(N,Index!=nullptr)),
+                Timed,Timed ? Sum*1000/Timed : 0.);
+            EXPECT(Measure() == Indirect);
+            return Run.Pixels;
+        };
+        const auto Reference = Time(nullptr);
+        EXPECT(Time(&Lookup) == Reference);
+        // Old bounds cannot be used after an edit. Rebuild and include a
+        // radius-free set, which must stay queryable at any distance.
+        Objects.back().WorldBoundsExtent[3] = 0;
+        Input.back().WorldOrigin[0] = 0;
+        RejectLighting();
+        EXPECT(Lookup.Build(Objects) && Measure() == Indirect && Run.Pixels == Reference);
+        Cache.DepthTolerance = 1.01f;
+        const auto Wide = Measure();
+        Cache.Lookup = nullptr;
+        EXPECT(Measure() == Wide);
+        Cache.Cards = {&Card,1};
+        Cache.Objects = {&Set,1};
+        Cache.DepthTolerance = .01f;
+    }
     Light.SurfaceCache = nullptr;
 
     FShadowProjection Projection;

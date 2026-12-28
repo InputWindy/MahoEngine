@@ -73,6 +73,9 @@ struct FRenderFrameParams
 {
     /// @brief Logical view extent for this frame (`{0, 0}` = use live swapchain extent or current extent).
     FRHIExtent2D TargetExtent{};
+    /// @brief Internal scene grid. {0,0} follows the display. Changing just
+    ///        this value never drains the device or dispatches OnResize.
+    FRHIExtent2D RenderExtent{};
     /// @brief Read-only project packet borrowed for this RenderFrame call. Finish the
     ///        producer before entry. Hooks and features copy recording inputs by value
     ///        or capture shared ownership of an immutable snapshot, including its storage.
@@ -638,6 +641,16 @@ public:
             }
         }
 
+        const auto SceneExtent = Params.RenderExtent == FRHIExtent2D{} ? EffectiveExtent : Params.RenderExtent;
+        const auto MaxDimension = ResolvedCaps.Raw.MaxTextureDimension2D;
+        if (!SceneExtent.Width || !SceneExtent.Height
+            || (MaxDimension && std::max({SceneExtent.Width, SceneExtent.Height,
+                                          EffectiveExtent.Width, EffectiveExtent.Height}) > MaxDimension))
+        {
+            LastError = "Invalid scene or display extent";
+            return {};
+        }
+
         if (EffectiveExtent != CurrentExtent && EffectiveExtent.Width > 0u && EffectiveExtent.Height > 0u)
         {
             if (!WaitForSubmissions() || !DrainDevice()) return {};
@@ -677,7 +690,8 @@ public:
         FRenderFrameContext FrameCtx{ Graph.View(), RdgLease->Pipelines() };
         FrameCtx.Blackboard    = &Blackboard;
         FrameCtx.Caps          = &ResolvedCaps;
-        FrameCtx.TargetExtent  = CurrentExtent;
+        FrameCtx.TargetExtent  = SceneExtent;
+        FrameCtx.DisplayExtent = CurrentExtent;
         FrameCtx.FrameNumber   = Tasks.Frame();
         FrameCtx.UserFrameData = Params.UserFrameData;
         FrameCtx.bRequestAbort = &bAbortRequested;

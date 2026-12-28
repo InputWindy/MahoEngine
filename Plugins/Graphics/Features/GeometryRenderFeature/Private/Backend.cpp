@@ -373,6 +373,10 @@ public:
         if (!Out.Snapshot || !Out.Snapshot->Revision || Out.Snapshot->Dimension != ESpaceDimType::Space3D
             || !Out.Snapshot->Origin.IsFinite()) return Fail("Expected a published 3D render scene");
         if (!IndexSources(Input)) return false;
+        for (const auto& Previous : Input.PreviousTransforms)
+            if (!ValidMatrix(Previous.World) || !Transforms.emplace(
+                std::tuple{Previous.Proxy.Object, Previous.Proxy.Kind, Previous.Instance}, &Previous.World).second)
+                return Fail("Invalid or duplicate previous transform");
 
         std::unordered_set<FRenderProxyKey, FProxyHash> Seen;
         std::vector<const FRenderProxy*> Fixed;
@@ -413,6 +417,7 @@ public:
             Batch.ObjectIndex = static_cast<std::uint32_t>(Out.Objects.size());
             if (!Emit(*Proxy)) return false;
         }
+        if (!Transforms.empty()) return Fail("Previous transform has no matching proxy instance");
         return true;
     }
 
@@ -478,12 +483,21 @@ private:
         }, P.Payload);
     }
 
-    bool Object(const FMat4& World, FAabb3 Bounds)
+    bool Object(const FMat4& World, FAabb3 Bounds, FRenderProxyKey Key, std::uint32_t Instance = 0)
     {
         if (Out.Objects.size() >= MaxRecords<FVertexObjectData>) return Fail("Object address overflow");
         auto& Data = Out.Objects.emplace_back();
         std::ranges::copy(World.M, Data.World.begin());
         Data.PreviousWorld = Data.World;
+        if (!Transforms.empty())
+        {
+            const auto It = Transforms.find({Key.Object,Key.Kind,Instance});
+            if (It != Transforms.end())
+            {
+                Data.PreviousWorld = *It->second;
+                Transforms.erase(It);
+            }
+        }
         if (!ValidMatrix(Data.World)) return Fail("Singular or non-finite object transform");
         const auto Center = Bounds.Center();
         const auto Half = Bounds.HalfExtent();
@@ -594,9 +608,9 @@ private:
                 const auto* Item = Stream->Find(Proxy.Instances, I);
                 if (!Item || !Item->IsValid()) return Fail("Invalid instance transform");
                 const auto World = Parent * Item->LocalTransform.ToRelativeMatrix();
-                if (!Object(World, InstanceBounds(Meta, World))) return false;
+                if (!Object(World, InstanceBounds(Meta, World), P.Key(), I)) return false;
             }
-            else if (!Object(Parent, P.RelativeWorldAabb)) return false;
+            else if (!Object(Parent, P.RelativeWorldAabb, P.Key())) return false;
             if constexpr (!Skinned && !std::is_same_v<T, FSplineMeshProxy>)
             {
                 if (!CoverDecodedPositions(Candidate, Out.Objects.back().World, Mesh.Bounds))
@@ -632,7 +646,7 @@ private:
         FLodWindows Windows;
         if (!Windows.Build(Proxy.Lod, Hints.empty() ? 1 : Hints.size(),
             [&](auto I) { return Hints.empty() ? 1.f : Hints[I]; })) return Fail("Invalid landscape LOD range");
-        if (!Object(World, P.RelativeWorldAabb)) return false;
+        if (!Object(World, P.RelativeWorldAabb, P.Key())) return false;
         auto& Batch = Out.Batches.back();
         Batch.Geometry = EGeometry::Landscape;
         Batch.Heightmap = Source.Heightmap;
@@ -679,6 +693,7 @@ private:
     FScene& Out;
     std::string& Error;
     std::unordered_map<FAssetGuid, std::uint32_t, FAssetGuidHasher> Rows;
+    std::map<std::tuple<std::uint64_t, ERenderProxyKind, std::uint32_t>, const FShaderMatrix4*> Transforms;
     std::map<FRevisionKey, FMeshEntry> Meshes;
     std::map<FRevisionKey, const FMeshInstanceStreamView*> Streams;
     std::map<FRevisionKey, const FPoseSource*> Poses;

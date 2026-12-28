@@ -2,6 +2,7 @@
 #pragma once
 
 #include <RDG/IRDG.h>
+#include <RDG/PassParameters.h>
 
 #include <cstdint>
 #include <vector>
@@ -45,6 +46,33 @@ struct FSceneDepth
     bool ReverseZ = true;
 };
 
+// Optional sampled RGBA16F motion on the internal scene grid. XY is previous
+// minus current stable UV (+Y down), including camera motion. Z is expected
+// previous device depth. W > 0 supplies motion, W == 0 requests static depth
+// reprojection, W < 0 rejects history. Jitter never enters velocity.
+struct FSceneVelocity
+{
+    FRDGTextureHandle Texture{};
+};
+
+// Column-major clip transforms. A geometry pass uses RasterViewProjection
+// for coverage. Its motion output uses the two stable transforms. When
+// HasHistory is false PreviousViewProjection is the current stable transform.
+struct FTemporalProjection
+{
+    FShaderMatrix4 StableViewProjection{}, RasterViewProjection{}, PreviousViewProjection{};
+    FShaderFloat2 JitterUV{};
+    bool HasHistory = false;
+    std::uint64_t GraphId = 0;
+    [[nodiscard]] bool operator==(const FTemporalProjection&) const noexcept = default;
+};
+
+struct FTemporalViews
+{
+    FTemporalProjection Main{};
+    std::vector<FTemporalProjection> Captures;
+};
+
 // Optional deferred attachments. See the producer's material encoding for
 // the surface words. Never treat the base colour/metallic pair as lit RGB.
 struct FGBuffer
@@ -60,6 +88,7 @@ struct FRenderViewResources
     FDisplayColor DisplayColor{};
     FOutputColor OutputColor{};
     bool bDepthOnly = false;
+    FSceneVelocity Velocity{};
 };
 
 // One typed entry per graph. Captures use the producer's immutable view-list

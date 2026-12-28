@@ -15,7 +15,7 @@ struct FRasterSource;
 struct FResolvedViews;
 // The slot owner publishes per-view draw inputs. A disabled material
 // permutation is not registered with IMaterial, even on a capable GPU.
-template<class TTransparency = void, bool Resolve = true>
+template<class TTransparency = void, bool Resolve = true, bool Velocity = false>
 struct TGeometryTraits
 {
     using FInput = FView;
@@ -26,6 +26,9 @@ struct TGeometryTraits
     using FProduces = std::conditional_t<std::is_void_v<TTransparency>, std::tuple<FOutput, FRasterSource, TResolveMode<Resolve>>,
         std::tuple<FOutput, FRasterSource, TResolveMode<Resolve>, TTransparency>>;
     static constexpr bool bResolve = Resolve;
+    // Four targets only in the velocity specialization. The projection comes
+    // from FTemporalViews for this graph, not from implicit frame state.
+    static constexpr bool bVelocity = Velocity;
     static const Translucency::FPass* Pass()
     {
         if constexpr (std::is_void_v<TTransparency>) return nullptr;
@@ -48,13 +51,13 @@ struct TGeometryTraits
         R.SampleCount = ERHISampleCount::Count1;
         R.ShaderFormat = ERHIShaderFormat::SpirV;
         R.MinIndirectDrawCount = 1;
-        R.MinColorAttachments = 3;
+        R.MinColorAttachments = Velocity ? 4 : 3;
         R.MinPushConstantBytes = Resolve ? 96 : 80;
         R.MinBindlessTextures = 1;
         R.MinComputeWorkGroupInvocations = 64;
         R.MinComputeWorkGroupSize = {64, 1, 1};
         R.MinComputeWorkGroupCount = {1, 1, 1};
-        R.MinUniformBufferRange = sizeof(FMaterialGlobalConstants);
+        R.MinUniformBufferRange = Velocity ? 2*sizeof(FShaderMatrix4) : sizeof(FMaterialGlobalConstants);
         R.MinStorageBufferRange = sizeof(FCandidate);
         return R;
     }();
@@ -65,13 +68,17 @@ struct TGeometryTraits
 class FGeometryBackend : public IRenderFeature
 {
 protected:
-    FGeometryBackend(std::vector<FSurface>, FRenderRequirements, const Translucency::FPass*, bool);
+    FGeometryBackend(std::vector<FSurface>, FRenderRequirements, const Translucency::FPass*, bool, bool);
 public:
     ~FGeometryBackend() override;
     FGeometryBackend(const FGeometryBackend&) = delete;
     FGeometryBackend& operator=(const FGeometryBackend&) = delete;
     [[nodiscard]] FRenderRequirements GetRequirements() const noexcept override;
-    [[nodiscard]] bool IsReady() const;
+    [[nodiscard]] EMaterialPermutationState GetProgramState(FMaterialCompileDiagnostic* Diagnostic = nullptr) const;
+    [[nodiscard]] bool IsReady() const { return GetProgramState() == EMaterialPermutationState::Ready; }
+    // Render driver only. Call between graph declarations. One atomic
+    // instance-data edit, no recompilation, texture or pipeline replacement.
+    [[nodiscard]] bool SetSurfaceData(FAssetGuid Material, FVec4 Custom0, FVec4 Custom1);
     // Driver-only. Valid until the next attach attempt or destruction.
     [[nodiscard]] std::string_view GetAttachError() const noexcept;
     [[nodiscard]] bool WasReleased() const noexcept;
@@ -95,7 +102,7 @@ class TGeometryRenderFeature final : public TTraits::FBackend
 public:
     using FFeatureTraits = TTraits;
     explicit TGeometryRenderFeature(std::vector<FSurface> Surfaces)
-        : FBackend(std::move(Surfaces), TTraits::Requirements, TTraits::Pass(), TTraits::bResolve) {}
+        : FBackend(std::move(Surfaces), TTraits::Requirements, TTraits::Pass(), TTraits::bResolve, TTraits::bVelocity) {}
     std::string_view GetName() const noexcept override { return TTraits::Name; }
     std::int32_t GetOrder() const noexcept override { return TTraits::Order; }
     bool IsRequired() const noexcept override { return TTraits::Required; }

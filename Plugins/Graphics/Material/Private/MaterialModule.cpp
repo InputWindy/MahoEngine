@@ -1625,19 +1625,25 @@ public:
 		return ShaderMap.FindComputePipeline(LastGoodJobLocked(*Inst, Key, false), SubKey);
 	}
 
-	bool IsPermutationReady(FMaterialInstanceHandle Instance,
-		std::string_view VertexFactoryName, std::string_view PassName) const override
+	EMaterialPermutationState GetPermutationState(FMaterialInstanceHandle Instance,
+		std::string_view VertexFactoryName, std::string_view PassName,
+		FMaterialCompileDiagnostic* Diagnostic) const override
 	{
+		if (Diagnostic) *Diagnostic = {};
 		const std::lock_guard  Lock(Mutex);
 		const FInstanceRecord* Inst = FindInstanceLocked(Instance);
-		if (Inst == nullptr) return false;
+		if (Inst == nullptr) return EMaterialPermutationState::Unavailable;
 		const FMaterialRecord* Master = FindMaterialLocked(Inst->ParentMaterial);
-		if (Master == nullptr) return false;
+		if (Master == nullptr) return EMaterialPermutationState::Unavailable;
 
 		const std::string PermKey = MakePermKey(VertexFactoryName, PassName);
 		const std::size_t JobIdx  = ResolveJobForInstanceLocked(*Inst, *Master, PermKey);
 		const FMaterialShaderJob* Job = ShaderMap.FindJob(JobIdx);
-		return Job != nullptr && Job->State == EMaterialShaderJobState::Ready;
+		if (!Job) return EMaterialPermutationState::Unavailable;
+		if (Job->State == EMaterialShaderJobState::Ready) return EMaterialPermutationState::Ready;
+		if (Job->State != EMaterialShaderJobState::Failed) return EMaterialPermutationState::Pending;
+		if (Diagnostic) *Diagnostic = Job->Diagnostic;
+		return EMaterialPermutationState::Failed;
 	}
 
 	std::uint32_t GetInstanceIndex(FMaterialInstanceHandle Instance,
@@ -2940,8 +2946,11 @@ private:
 	template <typename T>
 	bool RegisterTemplateLocked(std::unordered_map<std::string, const T*>& Registry, const T* Value)
 	{
-		if (bStopping || !bInitialized || !Value || Value->GetName().empty()) return false;
-		const auto [It, Inserted] = Registry.try_emplace(std::string(Value->GetName()), Value);
+		if (bStopping || !bInitialized || !Value) return false;
+		const auto Name = Value->GetName();
+		// The NUL delimiter in MakePermKey must be unambiguous.
+		if (Name.empty() || Name.find('\0') != Name.npos) return false;
+		const auto [It, Inserted] = Registry.try_emplace(std::string(Name), Value);
 		if (!Inserted) return false;
 		try
 		{

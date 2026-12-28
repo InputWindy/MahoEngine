@@ -127,18 +127,18 @@ struct TSDROutputBackend<TConfig>::FState
     {
         auto& Graph = Ctx.Builder;
         const auto Desc = Graph.GetTextureDesc(Display.Texture);
-        if (!Desc || !IsSampledViewColor(*Desc, Ctx.TargetExtent, Display.Alpha)
+        if (!Desc || !IsSampledViewColor(*Desc, Ctx.GetDisplayExtent(), Display.Alpha)
             || (!IsSDR(Desc->Format) && Desc->Format != ERHIFormat::R16G16B16A16_SFloat)) return false;
 
         auto Transform = ERHISurfaceTransform::Identity;
-        auto Physical = Ctx.TargetExtent;
+        auto Physical = Ctx.GetDisplayExtent();
         FRDGTextureHandle Target{};
         if constexpr (Present)
         {
             Transform = Graph.GetSwapchainTransform();
             Physical = Graph.GetSwapchainExtent();
             if (!IsSDR(Graph.GetSwapchainFormat()) || Transform > ERHISurfaceTransform::Rotate270
-                || LogicalViewExtent(Physical, Transform) != Ctx.TargetExtent) return false;
+                || LogicalViewExtent(Physical, Transform) != Ctx.GetDisplayExtent()) return false;
             Target = Graph.ImportSwapchainTexture();
         }
         else
@@ -167,7 +167,7 @@ struct TSDROutputBackend<TConfig>::FState
         typename FEncode::FParameters P{};
         P.RenderTargets[0] = {Target, ERHILoadOp::DontCare, ERHIStoreOp::Store};
         P.Display = Display.Texture;
-        if constexpr (Present) P.Lookup.DisplayLookup = DisplayLookup(Ctx.TargetExtent, Transform);
+        if constexpr (Present) P.Lookup.DisplayLookup = DisplayLookup(Ctx.GetDisplayExtent(), Transform);
         P.Encode = Config.Encoding == EOutputEncoding::SRGB && !HardwareSRGB(Attachment->Format);
         if (!Graph.AddPass("Output.Encode", Pipeline, P, [](FGraphicsPassContext& Cmd) { Cmd.Draw(3); })) return false;
         Out = {Target, Config.Encoding, Display.Alpha};

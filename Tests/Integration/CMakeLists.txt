@@ -300,6 +300,13 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
         set_tests_properties(Graphics.${name}Pipeline PROPERTIES TIMEOUT 120 RESOURCE_LOCK GraphicsPC
             ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
     endfunction()
+    maho_test_render_pipeline(Temporal)
+    target_link_libraries(MahoTemporalPipelineTests PRIVATE Maho::TemporalRenderFeature Maho::Window)
+    maho_link_plugins(MahoTemporalPipelineTests Log Paths Config Window ShaderCompiler RHI RDG)
+    add_test(NAME Graphics.TemporalPipeline.Window COMMAND MahoTemporalPipelineTests --window
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoTemporalPipelineTests>")
+    set_tests_properties(Graphics.TemporalPipeline.Window PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 RESOURCE_LOCK GraphicsPC
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
     maho_test_render_pipeline(Sprite)
     target_link_libraries(MahoSpritePipelineTests PRIVATE Maho::SpriteRenderFeature Maho::Math Maho::SpriteCSM Maho::CascadedShadowBackend)
     maho_link_plugins(MahoSpritePipelineTests Log Paths Config VFS Reflect Archive RHI ShaderCompiler RDG Material)
@@ -351,7 +358,7 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     target_sources(MahoGPUDrivenTests PRIVATE GPUDrivenAdmissionTests.cpp ShadowVertexTests.cpp)
     set_source_files_properties(GPUDrivenAdmissionTests.cpp ShadowVertexTests.cpp PROPERTIES
         INCLUDE_DIRECTORIES "${MAHO_ROOT}/Plugins/Graphics/Features/GeometryRenderFeature/Private")
-    target_link_libraries(MahoGPUDrivenTests PRIVATE Maho::Runtime Maho::SpriteRenderFeature Maho::PostProcessRenderFeature Maho::OutputRenderFeature Maho::GPUDrivenBackend
+    target_link_libraries(MahoGPUDrivenTests PRIVATE Maho::MaterialBaking Maho::Runtime Maho::SpriteRenderFeature Maho::PostProcessRenderFeature Maho::OutputRenderFeature Maho::GPUDrivenBackend
         Maho::GeometryRenderFeature Maho::HZBRenderFeature Maho::LightingRenderFeature Maho::UIRenderFeature Maho::RenderScene Maho::RenderSceneGraphics Maho::SpatialAccel Maho::NanoMesh Maho::StreamingGPU Maho::VFS
         Maho::SurfaceCache Maho::VirtualShadowMap Maho::GPUDrivenShadowCasters Maho::GPUDrivenCascadeCasters
         Maho::CascadedShadowBackend Maho::VirtualShadowBackend)
@@ -362,6 +369,31 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     add_test(NAME Graphics.GPUDriven COMMAND MahoGPUDrivenTests
         WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoGPUDrivenTests>")
     set_tests_properties(Graphics.GPUDriven PROPERTIES TIMEOUT 120 RESOURCE_LOCK GraphicsPC
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+
+    set(replay_root "${MAHO_ROOT}/Samples/GraphicsValidation")
+    add_executable(MahoSceneReplayTests SceneReplayTests.cpp
+        "${replay_root}/Private/Scene.cpp" "${replay_root}/Private/Replay.cpp" "${replay_root}/Private/Metrics.cpp"
+        "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoSceneReplayTests)
+    target_include_directories(MahoSceneReplayTests PRIVATE "${replay_root}/Public")
+    target_link_libraries(MahoSceneReplayTests PRIVATE Maho::Runtime Maho::SpriteRenderFeature Maho::PostProcessRenderFeature Maho::OutputRenderFeature Maho::GPUDrivenBackend Maho::TemporalRenderFeature
+        Maho::GeometryRenderFeature Maho::HZBRenderFeature Maho::LightingRenderFeature Maho::UIRenderFeature Maho::RenderScene Maho::RenderSceneGraphics Maho::SpatialAccel Maho::NanoMesh Maho::StreamingGPU Maho::VFS
+        Maho::SurfaceCache Maho::VirtualShadowMap Maho::GPUDrivenShadowCasters Maho::GPUDrivenCascadeCasters
+        Maho::CascadedShadowBackend Maho::VirtualShadowBackend)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoSceneReplayTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoSceneReplayTests Log Paths Config VFS Reflect Archive RHI ShaderCompiler RDG Material RenderScene SpatialAccel)
+    add_test(NAME Graphics.SceneReplay COMMAND MahoSceneReplayTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoSceneReplayTests>")
+    set_tests_properties(Graphics.SceneReplay PROPERTIES TIMEOUT 180 RESOURCE_LOCK GraphicsPC
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+
+    add_test(NAME Graphics.SceneReplay.Temporal COMMAND MahoSceneReplayTests
+        --temporal --sorted-alpha --single-queue --output Saved/SceneReplayTemporal
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoSceneReplayTests>")
+    set_tests_properties(Graphics.SceneReplay.Temporal PROPERTIES TIMEOUT 180 RESOURCE_LOCK GraphicsPC
         ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
 
     # RenderFramework build-time pruning verification: links ONLY Log + Paths + Config + RHI + RDG (ZERO Material/ShaderCompiler/Window).

@@ -106,6 +106,7 @@ constexpr FRenderRequirements MeshRequirements()
     R.MultiDrawIndirect = true;
     R.DrawIndirectFirstInstance = true;
     R.ReverseZ = true;
+    R.ReadOnlyDepthAttachment = true;
     R.DepthFormat = ERHIFormat::D32_SFloat;
     R.SampleCount = ERHISampleCount::Count1;
     R.ShaderFormat = ERHIShaderFormat::SpirV;

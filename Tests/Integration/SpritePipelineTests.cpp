@@ -139,19 +139,30 @@ FUIDrawSnapshot MakeUI()
     return P;
 }
 
+void WaitForProgram(IMaterialService& Materials, FMaterialInstanceHandle Instance)
+{
+    const auto Limit = FClock::now() + std::chrono::seconds(20);
+    FMaterialCompileDiagnostic Diagnostic;
+    for (;;)
+    {
+        const auto State = Materials.GetPermutationState(Instance, FactoryName, PassName, &Diagnostic);
+        if (State == EMaterialPermutationState::Ready) return;
+        if (State == EMaterialPermutationState::Failed)
+            throw std::runtime_error(Diagnostic.Section + ":" + std::to_string(Diagnostic.Line)
+                + " " + Diagnostic.Message);
+        REQUIRE(State == EMaterialPermutationState::Pending && FClock::now() < Limit);
+        Materials.PumpAsyncCompilations();
+        std::this_thread::yield();
+    }
+}
+
 FMaterialInstanceHandle Populate(FBatchBackend& Batch, IMaterialService& Materials)
 {
     constexpr std::array<std::uint8_t, 4> White{255, 255, 255, 255};
     REQUIRE(Batch.AddAtlas({1, 1}, std::as_bytes(std::span(White))) == 0u);
     const auto Tint = Batch.CreateInstance({1, 0, 0, .5f});
     REQUIRE(Tint.IsValid());
-    const auto Limit = FClock::now() + std::chrono::seconds(20);
-    while (!Materials.IsPermutationReady(Tint, FactoryName, PassName))
-    {
-        REQUIRE(FClock::now() < Limit);
-        Materials.PumpAsyncCompilations();
-        std::this_thread::yield();
-    }
+    WaitForProgram(Materials, Tint);
     return Tint;
 }
 
@@ -159,9 +170,9 @@ struct FImage
 {
     std::vector<std::byte> Data;
     template<class TRenderer, class TPacket>
-    FImage(TRenderer& Renderer, FTaskSystem& Tasks, const TPacket& Packet)
+    FImage(TRenderer& Renderer, FTaskSystem& Tasks, const TPacket& Packet, FRHIExtent2D Internal = {})
     {
-        const auto Result = Renderer.RenderFrame(Tasks, {.UserFrameData = &Packet});
+        const auto Result = Renderer.RenderFrame(Tasks, {.RenderExtent = Internal, .UserFrameData = &Packet});
         REQUIRE(Result);
         Tasks.Wait(Result.Task);
         REQUIRE(Result.GetStatus() == ERDGSubmitStatus::Accepted);
@@ -249,8 +260,11 @@ struct FShadowPolicy : TPolicy<FPlaneCanvas>
         if (!Ctx.UserFrameData) return;
         const auto& Frame = *static_cast<const FShadowFrame*>(Ctx.UserFrameData);
         Ctx.Blackboard->Emplace<FPlaneRequest>(Frame.Layer);
-        if (!Frame.bEmit) return;
+        if (Frame.bEmit) EmitShadow(Ctx, Frame.Strength);
+    }
 
+    static void EmitShadow(const FRenderFrameContext& Ctx, float Strength)
+    {
         // A live caster covers the left half of an orthographic receiver.
         static constexpr std::array<Shadow::FCascadeVertex, 4> Vertices{{
             {{-1, -1, .2f}}, {{0, -1, .2f}}, {{0, 1, .2f}}, {{-1, 1, .2f}}
@@ -272,7 +286,7 @@ struct FShadowPolicy : TPolicy<FPlaneCanvas>
         Shadow::FCSMRequest Request{};
         Request.Cascades.WorldToClip = Matrices;
         Request.Cascades.NormalOffset = Request.Cascades.OffsetPerLevel = 0;
-        Request.Cascades.Strength = Frame.Strength;
+        Request.Cascades.Strength = Strength;
         Request.Geometry = Ctx.Builder.AllocObject<Shadow::FCascadeGeometry>(Geometry);
         if (!Request.Geometry) return Ctx.RequestAbort();
         const auto* Bound = Ctx.Builder.AllocObject<Shadow::FCSMRequest>(Request);
@@ -280,6 +294,45 @@ struct FShadowPolicy : TPolicy<FPlaneCanvas>
         Ctx.Blackboard->Emplace<Shadow::TShadowRequests<FCascade>>().Main = Bound;
     }
 };
+
+struct FPrograms
+{
+    static constexpr std::array<std::string_view,2> Programs{
+        R"glsl(
+            surf.BaseColor *= custom0.rgb;
+            ao = custom0.a;
+            surf.Emissive = custom1.rgb;
+        )glsl",
+        R"glsl(
+            surf.BaseColor = vec3(mp.WorldPos.x > 8.0 ? 0.25 : 0.75, uv.x, abs(dx.x)*4.0);
+        )glsl"};
+};
+
+struct FInvalidPrograms
+{
+    static constexpr std::array<std::string_view,1> Programs{"surf.Metallic = 0.5;"};
+};
+
+struct FCompilerError
+{
+    static constexpr std::array<std::string_view,2> Programs{
+        "surf.BaseColor *= custom0.rgb;",
+        "surf.BaseColor = invalidSpriteExpression;"};
+};
+
+template<class TSprite, bool Shadowed>
+struct TProgramPolicy : TPolicy<TSprite>
+{
+    static void OnBeforeRecordInline(const FRenderFrameContext& Ctx)
+    {
+        using FInput = typename TSprite::FInput;
+        if (!Ctx.UserFrameData) return;
+        Ctx.Blackboard->Emplace<FInput>(*static_cast<const FInput*>(Ctx.UserFrameData));
+        if constexpr (Shadowed) FShadowPolicy::EmitShadow(Ctx, 1);
+    }
+};
+static_assert(!std::same_as<TCanvasTraits<FSceneColor, FPrograms>::FInput, FCanvas::FInput>);
+static_assert(!std::same_as<TPlaneCSMTraits<FPrograms>::FInput, FPlaneRequest>);
 
 class FSpritePipelineTests final : public FEngineBase
 {
@@ -355,6 +408,8 @@ class FSpritePipelineTests final : public FEngineBase
         {
             REQUIRE(!Views->Main.SceneColor.Texture.IsValid());
             REQUIRE(Renderer.GetLastCompileStats().ExecutedPassCount == 3);
+            const FImage Scaled(Renderer, Tasks, P, {16,8});
+            REQUIRE(Scaled.Data == Image.Data);
         }
         else REQUIRE(Views->Main.SceneColor.Texture.IsValid());
         if constexpr (std::same_as<TSprite, FOverlay>)
@@ -431,13 +486,7 @@ class FSpritePipelineTests final : public FEngineBase
         const auto Instance = Batch.CreateInstance({1, 1, 1, 1}, .5f);
         REQUIRE(Instance.IsValid());
         auto& Materials = *Renderer.GetMaterial();
-        const auto Limit = FClock::now() + std::chrono::seconds(20);
-        while (!Materials.IsPermutationReady(Instance, FactoryName, PassName))
-        {
-            REQUIRE(FClock::now() < Limit);
-            Materials.PumpAsyncCompilations();
-            std::this_thread::yield();
-        }
+        WaitForProgram(Materials, Instance);
         const FSprite Sprite{Instance, {0, 0, 32, 16}, {0, 0, 1, 1}, 0, 0, 1};
         const FReceiverPlane Plane{{-1, -1, .7f}, {2.f/32, 0, 0}, {0, 2.f/16, 0}};
         FShadowFrame P{{{&Sprite, 1}, {0, .25f, 0, .5f}, Plane}};
@@ -468,6 +517,118 @@ class FSpritePipelineTests final : public FEngineBase
         REQUIRE(Batch.WasCleanupSuccessful());
     }
 
+    void UnsupportedSurface()
+    {
+        using FBad = TSpriteRenderFeature<TCanvasTraits<FSceneColor, FInvalidPrograms>>;
+        FBad Sprite;
+        FLight Post;
+        FOutput Output;
+        TRenderFramework<ERenderProfile::Canvas2D,TProgramPolicy<FBad,false>> Renderer;
+        REQUIRE(Renderer.AssemblePipeline(Sprite, Post, Output));
+        REQUIRE(!Renderer.Initialize(WorkerPool(), {.InitialExtent=Size}));
+        REQUIRE(Sprite.GetBackend().WasCleanupSuccessful());
+        REQUIRE(Sprite.GetBackend().GetAttachError().find("program 1") != std::string_view::npos);
+    }
+
+    void CompilerDiagnostic()
+    {
+        using FBad = TSpriteRenderFeature<TCanvasTraits<FSceneColor, FCompilerError>>;
+        FBad Sprite;
+        FLight Post;
+        FOutput Output;
+        TRenderFramework<ERenderProfile::Canvas2D,TProgramPolicy<FBad,false>> Renderer;
+        REQUIRE(Renderer.AssemblePipeline(Sprite, Post, Output));
+        REQUIRE(Renderer.Initialize(WorkerPool(), {.InitialExtent=Size}));
+        auto& Batch = Sprite.GetBackend();
+        const auto I = Batch.CreateInstance();
+        REQUIRE(I.IsValid());
+        auto& Materials = *Renderer.GetMaterial();
+        const auto Limit = FClock::now() + std::chrono::seconds(20);
+        FMaterialCompileDiagnostic Diagnostic;
+        while (Materials.GetPermutationState(I, FactoryName, PassName, &Diagnostic) == EMaterialPermutationState::Pending)
+        {
+            REQUIRE(FClock::now() < Limit);
+            Materials.PumpAsyncCompilations();
+            std::this_thread::yield();
+        }
+        REQUIRE(Materials.GetPermutationState(I, FactoryName, PassName, &Diagnostic) == EMaterialPermutationState::Failed);
+        REQUIRE(Diagnostic.Section == "SpriteVariant2" && Diagnostic.Line == 1 && !Diagnostic.Message.empty());
+        Renderer.Shutdown();
+        REQUIRE(Batch.WasCleanupSuccessful());
+    }
+
+    template<bool Plane>
+    void Authored()
+    {
+        using T = std::conditional_t<Plane, TPlaneCSMTraits<FPrograms>, TCanvasTraits<FSceneColor,FPrograms>>;
+        using FStage = TSpriteRenderFeature<T>;
+        FStage Canvas;
+        FShadow ShadowFeature;
+        FLight Post;
+        FOutput Output;
+        TRenderFramework<ERenderProfile::Canvas2D,TProgramPolicy<FStage,Plane>> Renderer;
+        if constexpr (Plane) REQUIRE(Renderer.AssemblePipeline(ShadowFeature, Canvas, Post, Output));
+        else REQUIRE(Renderer.AssemblePipeline(Canvas, Post, Output));
+        REQUIRE(Renderer.Initialize(WorkerPool(), {.InitialExtent=Size}));
+        auto& Tasks = TaskSystem();
+        Tasks.Advance(Tasks.Frame() + 1);
+        auto& Batch = Canvas.GetBackend();
+        constexpr std::array<std::uint8_t,8> Pixels{255,255,255,128, 255,255,255,0};
+        REQUIRE(Batch.AddAtlas({1,2}, std::as_bytes(std::span(Pixels))) == 0u);
+        const auto Handle = Batch.CreateInstance();
+        REQUIRE(Handle.IsValid());
+        auto& Materials = *Renderer.GetMaterial();
+        WaitForProgram(Materials, Handle);
+
+        // All programs share the same material row and atlas run.
+        const auto Quad = [&](float X, float Width)
+        {
+            return FProgramSprite{FSprite{Handle, {X,0,Width,16}}, 1, {.8f,.4f,0,.5f}, {0,.1f,.5f,0}};
+        };
+        std::array Items{Quad(0,16), Quad(16,8), FProgramSprite{FSprite{Handle,{24,0,8,16}},2}};
+        typename FStage::FInput Request{Items};
+        if constexpr (Plane) Request.Plane = {{-1,-1,.7f}, {2.f/32,0,0}, {0,2.f/16,0}};
+        const auto Check = [&]
+        {
+            FImage Image(Renderer, Tasks, Request);
+            REQUIRE(Batch.GetStats().Visible == 3 && Batch.GetStats().Draws == 1);
+            Image.Check(4, 2, {Plane ? 0 : 51, Plane ? 13 : 38, 64, 128});
+            Image.Check(18, 2, {51,38,64,128});
+            Image.Check(28, 2, {Plane ? 96 : 32,72,64,128});
+            Image.Check(4, 11, {0,0,0,0});
+            Image.Check(28, 11, {0,0,0,0});
+        };
+        Check();
+        const auto Reject = [&]
+        {
+            REQUIRE(!Renderer.RenderFrame(Tasks, {.UserFrameData=&Request}));
+            REQUIRE(!Renderer.GetBlackboard().template Contains<typename FStage::FInput>());
+        };
+        const auto Original = Items[1];
+        Items[1].Rect.X = -100;
+        Items[1].Program = 3;
+        Reject(); // Even offscreen variants must be valid.
+        Items[1] = Original;
+        Items[1].Custom1[2] = std::numeric_limits<float>::quiet_NaN();
+        Reject();
+        Items[1].Program = 0;
+        Items[1].Custom1 = {};
+        Reject(); // Program zero consumes no custom inputs.
+        Items[1].Custom0 = {};
+        FImage(Renderer, Tasks, Request).Check(18, 2, {128,128,128,128});
+
+        Items[1] = Original;
+        Items[1].Custom1 = {0,0,1,0};
+        REQUIRE(Materials.SetInstanceVector(Handle, "Tint", {1,0,1,.5f}));
+        FImage(Renderer, Tasks, Request).Check(18, 2, {26,0,64,64});
+        Items[1] = Original;
+        REQUIRE(Materials.SetInstanceVector(Handle, "Tint", {1,1,1,1}));
+        for (std::size_t I = 0; I < Renderer.GetRDG()->GetSlotCount(); ++I) Check();
+        REQUIRE(!Renderer.GetRHI()->GetCounters().ValidationErrors);
+        Renderer.Shutdown();
+        REQUIRE(Batch.WasCleanupSuccessful());
+    }
+
     int OnRun() override try
     {
         Run<FCanvas, FLight>();
@@ -476,6 +637,10 @@ class FSpritePipelineTests final : public FEngineBase
         Run<FDisplayCanvas, FLight>();
         Run<FOverlay, FLight>();
         Shadowed();
+        UnsupportedSurface();
+        CompilerDiagnostic();
+        Authored<false>();
+        Authored<true>();
         return 0;
     }
     catch (const std::exception& Ex)

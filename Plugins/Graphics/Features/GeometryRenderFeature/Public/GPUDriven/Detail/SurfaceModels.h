@@ -1,10 +1,78 @@
 // Adapted from Maho2 GPUDriven (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 #pragma once
+#include <Material/SurfaceProgram.h>
+#include <Material/MaterialTemplates.h>
+#include <string>
 #include <string_view>
 
 namespace Maho::GPUDriven
 {
+// Both paths interpolate world positions first. Perspective division
+// happens at the covered pixel. A missing/behind-camera history is rejected.
+inline constexpr std::string_view MotionSource = R"glsl(
+layout(location=3) out vec4 SceneMotion;
+mat4 motionMatrix(uint i) {
+    return mat4(uintBitsToFloat(MotionView[i]), uintBitsToFloat(MotionView[i+1u]),
+                uintBitsToFloat(MotionView[i+2u]), uintBitsToFloat(MotionView[i+3u]));
+}
+vec4 surfaceMotion(vec3 world, vec3 previous) {
+    vec4 c = motionMatrix(0u) * vec4(world, 1);
+    vec4 p = motionMatrix(4u) * vec4(previous, 1);
+    if (!(c.w > 0.0 && p.w > 0.0 && p.z >= 0.0 && p.z <= p.w)) return vec4(0,0,0,-1);
+    vec2 delta = 0.5 * (p.xy / p.w - c.xy / c.w);
+    if (!all(lessThanEqual(abs(delta),vec2(1)))) return vec4(0,0,0,-1);
+    return vec4(delta, p.z / p.w, 1.0);
+}
+)glsl";
+
+inline constexpr std::string_view SurfaceSampler = R"glsl(
+vec4 SurfaceTexture(uint ref, vec2 uv, vec2 dx, vec2 dy) {
+    return textureGrad(uMahoBindlessTextures[nonuniformEXT(ref & SurfaceSlotMask)], uv, dx, dy);
+}
+vec4 SurfaceBase(uint row, vec2 uv, vec2 dx, vec2 dy) {
+    if (PARAM_FOR_Textured(row)) return SurfaceTexture(PARAM_FOR_Albedo(row), uv, dx, dy);
+    return vec4(1.0);
+}
+)glsl";
+inline constexpr std::string_view SurfaceSignature = R"glsl(
+void Surface(in FMaterialPixelParams mp, vec4 WorldTangent, vec2 dx, vec2 dy,
+             inout FMaterialSurfaceOut surf, out float ao) {
+)glsl";
+
+inline void AppendSurfaceBase(std::string& Out)
+{
+    Out += "\nconst uint SurfaceSlotMask = " + std::to_string(FMaterialTextureRef::KSlotMask) + "u;\n";
+    Out += MaterialCoverage;
+    Out += SurfaceSampler;
+}
+
+inline void AppendSurfaceProgram(const FMaterialEmitContext& Ctx, std::string& Out)
+{
+    AppendSurfaceBase(Out);
+    Out += MaterialSurfaceMaps;
+    for (const auto& [Name, Code] : Ctx.WrappedCodeBlocks)
+        if (Name.starts_with("Variant"))
+            AppendMaterialVariant(Out, Name, Code);
+    Out += SurfaceSignature;
+    Out += Ctx.FindWrappedCodeBlock("Surface");
+    Out += Ctx.FindWrappedCodeBlock("Dispatch");
+    Out += "}\n";
+}
+
+inline void HashSurfaceProgram(FMaterialHasher& H) noexcept
+{
+    H.AppendText(MotionSource);
+    H.AppendText(MaterialSurfaceABI);
+    H.AppendText(MaterialSurfaceMaps);
+    H.AppendText(MaterialSurfaceSignature);
+    H.AppendText(MaterialFinishSurface);
+    H.AppendText(MaterialCoverage);
+    H.AppendText(SurfaceSampler);
+    H.AppendText(SurfaceSignature);
+    H.AppendU32(FMaterialTextureRef::KSlotMask);
+}
+
 // Both vertex-factory and visibility paths must publish the same surface.
 // A positive RGB shared exponent leaves three bits for the model. The other
 // word carries the toon shadow colour and occlusion. No sampler per model.

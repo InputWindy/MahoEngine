@@ -185,6 +185,8 @@ void CheckSurfaceCache(FRun& Run)
     for (unsigned I=0;I<Full.size();++I) { Full[I]=M; Full[I].Resolution=16; Full[I].Id=I; }
     EXPECT(!P.Cache->Build(Full,128,Test,Error) && Test.Cards.size()==PriorCards);
     EXPECT(P.Cache->Build({Full.data(),64},128,Test,Error) && Test.Cards.size()==64 && Test.PhysicalPages==1);
+    EXPECT(Test.Lookup.Nodes()==15 && Test.Lookup.Matches(Test.Objects));
+    EXPECT(!P.Capture.Lookup.Nodes());
     SC::FSkyDome Dome;
     Dome.HorizonColor=Dome.ZenithColor=Dome.GroundColor={.25f,.25f,.25f};
     Dome.SunDiskIntensity=0;
@@ -288,6 +290,14 @@ void CheckSurfaceCache(FRun& Run)
     P.Request.Capture=&Test;
     P.Request.Update=SC::EUpdate::Upload;
     EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.RelitCards==64);
+    EXPECT(P.Output.Binding.IndexedObjects);
+    // Same size and object IDs, different bound. The immutable capture must
+    // reject the altered data before uploading a stale lookup packet.
+    Test.Objects[2].WorldBoundsCenter[0] += 1.f;
+    const auto Number = Run.Tasks.Frame()+1;
+    EXPECT(Run.Tasks.Advance(Number).Frame==Number);
+    EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}));
+    Test.Objects[2].WorldBoundsCenter[0] -= 1.f;
     P.Request.Update=SC::EUpdate::Relight;
     P.Request.CardBudget=1;
     P.Request.SunRadiance={.5f,.5f,.5f};

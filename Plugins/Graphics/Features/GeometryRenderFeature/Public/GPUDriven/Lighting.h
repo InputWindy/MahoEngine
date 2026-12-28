@@ -8,7 +8,10 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
+
+namespace Maho::SurfaceCache { class FCardLookup; }
 
 namespace Maho::GPUDriven
 {
@@ -36,6 +39,24 @@ struct FMegaLights
     std::uint32_t SpatialSamples = 5;  // [1,16], including the pixel itself
     std::uint32_t Radius = 1;          // [1,4096], in pixels
     std::uint32_t Seed = 0;
+    // Logical bytes per lit view, before RDG aliasing or heap alignment. Zero
+    // imposes no project cap. A lower cap rejects the request without changing
+    // sample counts, shading resolution or rendering path.
+    std::uint64_t MaxReservoirBytes = 0;
+
+    [[nodiscard]] constexpr bool IsValid() const noexcept
+    {
+        return Candidates && Candidates <= 64 && SpatialSamples && SpatialSamples <= 16 && Radius && Radius <= 4096;
+    }
+
+    // The first reservoir is already final if no neighbours are requested.
+    // Zero reports an unsupported extent or invalid search settings.
+    [[nodiscard]] constexpr std::uint64_t ReservoirBytesFor(FRHIExtent2D Extent) const noexcept
+    {
+        const auto Pixels = std::uint64_t{Extent.Width} * Extent.Height;
+        if (Pixels > UINT32_MAX/64 || !IsValid()) return 0;
+        return Pixels * (SpatialSamples == 1 ? 8 : 16);
+    }
 };
 
 using FLightingImage = Shadow::FImage;
@@ -54,6 +75,17 @@ struct FSurfaceCache
     // the card tables and sky (no other card images, spans or SkySH allowed).
     const SurfaceCache::FBinding* Provider = nullptr;
     float SpecularScale = 1;
+    // Optional prebuilt CPU index for a raw table. Rebuild on changes.
+    // Providers declare their own object layout through FBinding.
+    const SurfaceCache::FCardLookup* Lookup = nullptr;
+};
+
+// Optional visible background in linear scene units. SkySH and reflection
+// probes illuminate surfaces independently. Empty pixels stay transparent
+// when a view does not request a background.
+struct FHemisphereBackground
+{
+    FShaderFloat3 Upper{}, Lower{};
 };
 
 // Borrowed only during graph declaration. FView::Sun supplies the direction
@@ -83,14 +115,18 @@ struct FLighting
     // Ambient response belongs to the receiver, independent of shadow technique.
     float AmbientLift = 0;
     bool bRequireShadows = false; // reject a missing sampling packet on this view
+    std::optional<FHemisphereBackground> Background{};
 };
 
 struct FLightingOutput
 {
     FRDGBufferHandle LightGrid{}; // 16 x 9 x 24 (offset, count) pairs + 32 light masks (1024 bits) per cell
-    FRDGBufferHandle Reservoirs{}; // final selected light, M, weight, target, 4 words per pixel
+    // One uint2 per pixel. Word 0 holds light ID in the low 16 bits (0xffff
+    // for no light) and sample multiplicity in the high 16. Word 1 is the
+    // unquantized FP32 estimator weight, reinterpreted as a uint.
+    FRDGBufferHandle Reservoirs{};
     // [0..4] lights, occupied cells, assigned indices, assignments beyond 32, max occupancy.
-    // [5..8] shaded pixels, evaluated candidates, valid reservoirs across both passes, spatial merges.
+    // [5..8] shaded pixels, evaluated candidates, valid reservoirs across executed passes, spatial merges.
     FRDGBufferHandle Counters{};
 };
 } // namespace Maho::GPUDriven

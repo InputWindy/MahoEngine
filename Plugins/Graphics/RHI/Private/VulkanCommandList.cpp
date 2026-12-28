@@ -367,7 +367,7 @@ void FVulkanCommandList::BeginRendering(const FRHIRenderingInfo& Info)
 				return Fail();
 			// Neither STORE (writes) nor DONT_CARE (discards) preserves read-only
 			// semantics. Dynamic rendering provides STORE_OP_NONE, as does core 1.3.
-			if (!Context.DynamicFunctions().bUseDynamicRendering && Context.GetApiVersion() < VK_API_VERSION_1_3)
+			if (!Context.Capabilities().bReadOnlyDepthAttachment)
 				return Fail(ERHIRecordingError::Unsupported);
 		}
 

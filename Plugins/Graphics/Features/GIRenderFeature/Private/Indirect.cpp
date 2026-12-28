@@ -1,6 +1,7 @@
 // Adapted from Maho2 GPUDriven (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
 #include <GIRenderFeature/GIRenderFeature.h>
+#include <SurfaceCache/CardLookup.h>
 #include <algorithm>
 #include <cmath>
 
@@ -42,17 +43,21 @@ FTexture Sampled(FRDGGraphView& Graph, const FLightingImage& Image, std::string_
 
 bool BuildCards(const FRenderFrameContext& Ctx, const FSurfaceCache& Cache, FIndirect& Data)
 {
+    using SurfaceCache::FCardLookup;
     auto& Graph = Ctx.Builder;
     auto& Inputs = Data.CardInputs;
     if (const auto* P = Cache.Provider)
     {
-        if (!Cache.Cards.empty() || !Cache.Objects.empty() || Cache.Radiance.Texture.IsValid()
+        if (Cache.Lookup || !Cache.Cards.empty() || !Cache.Objects.empty() || Cache.Radiance.Texture.IsValid()
             || Cache.Depth.Texture.IsValid() || Cache.Radiance.GraphTexture.IsValid()
             || Cache.Depth.GraphTexture.IsValid() || !Nonnegative(Cache.Scale)
             || !Positive(Cache.DepthTolerance) || !Nonnegative(Cache.SpecularScale)
             || !P->CardCount || !P->ObjectCount || P->CardCount>(1u<<24) || P->ObjectCount>P->CardCount
             || Graph.GetBufferSize(P->Cards)!=P->CardCount*sizeof(FSurfaceCard)
-            || Graph.GetBufferSize(P->Objects)!=P->ObjectCount*sizeof(FSurfaceCardSet)) return false;
+            || (P->IndexedObjects && !FCardLookup::NodeCount(P->ObjectCount))
+            || Graph.GetBufferSize(P->Objects)!=FCardLookup::TableBytes(P->ObjectCount,P->IndexedObjects)
+            || Graph.GetBufferSize(P->Objects)>Ctx.Caps->Raw.MaxStorageBufferRange
+            || Graph.GetBufferSize(P->Cards)>Ctx.Caps->Raw.MaxStorageBufferRange) return false;
         const auto R = Graph.GetTextureDesc(P->Radiance);
         const auto D = Graph.GetTextureDesc(P->Depth);
         const auto S = Graph.GetTextureDesc(P->SkyCube);
@@ -66,6 +71,8 @@ bool BuildCards(const FRenderFrameContext& Ctx, const FSurfaceCache& Cache, FInd
         Data.Gi={float(P->CardCount),float(P->ObjectCount),float(R->Width),Cache.DepthTolerance};
         Data.Scale[0]=Cache.Scale;
         Data.Scale[3]=Cache.SpecularScale;
+        if (P->IndexedObjects && Cache.DepthTolerance <= 1)
+            Data.LookupNodes = FCardLookup::NodeCount(P->ObjectCount);
         Inputs={P->Cards,P->Objects,P->Radiance,P->Depth};
         Data.SkyInputs={P->SkyCube};
         return true;
@@ -85,7 +92,7 @@ bool BuildCards(const FRenderFrameContext& Ctx, const FSurfaceCache& Cache, FInd
     {
         if ((Card.Meta[3] & 3) != 3) continue;
         const auto& R = Card.AtlasRect;
-        if (!Finite(Card.WorldOrigin) || !Finite(Card.WorldAxisXExtentX) || !Finite(Card.WorldAxisYExtentY)
+        if (!Finite(Card.CenterExtentZ) || !Finite(Card.WorldOrigin) || !Finite(Card.WorldAxisXExtentX) || !Finite(Card.WorldAxisYExtentY)
             || !Finite(Card.WorldAxisZ) || !Unit({Card.WorldAxisZ[0], Card.WorldAxisZ[1], Card.WorldAxisZ[2]})
             || !Finite(R) || R[0]<0 || R[1]<0 || R[2]<1 || R[3]<0
             || R[0]+R[2]>Edge || R[1]+(R[3]>.5f ? R[3] : R[2])>Edge) return false;
@@ -104,7 +111,14 @@ bool BuildCards(const FRenderFrameContext& Ctx, const FSurfaceCache& Cache, FInd
     Data.Gi = {static_cast<float>(Cache.Cards.size()), static_cast<float>(Cache.Objects.size()), Edge, Cache.DepthTolerance};
     Data.Scale[0] = Cache.Scale;
     Inputs.CardTable = Upload(Graph, Cache.Cards, EBuffer::Storage, "GPUDriven.CardTable");
-    Inputs.CardSets = Upload(Graph, Cache.Objects, EBuffer::Storage, "GPUDriven.CardSets");
+    if (Cache.Lookup && Cache.Lookup->Nodes() && Cache.DepthTolerance <= 1)
+    {
+        if (!Cache.Lookup->Matches(Cache.Objects)
+            || Cache.Lookup->Packet().size_bytes() > Ctx.Caps->Raw.MaxStorageBufferRange) return false;
+        Data.LookupNodes = Cache.Lookup->Nodes();
+        Inputs.CardSets = Upload(Graph, Cache.Lookup->Packet(), EBuffer::Storage, "GPUDriven.CardIndex");
+    }
+    else Inputs.CardSets = Upload(Graph, Cache.Objects, EBuffer::Storage, "GPUDriven.CardSets");
     return Inputs.CardTable.IsValid() && Inputs.CardSets.IsValid();
 }
 

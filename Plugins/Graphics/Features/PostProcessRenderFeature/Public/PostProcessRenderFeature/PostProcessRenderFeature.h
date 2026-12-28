@@ -63,7 +63,7 @@ struct TColorTransform
     {
         const auto Desc = Ctx.Builder.GetTextureDesc(Display.Texture);
         if (!Desc || Display.Texture == View.SceneColor.Texture || Display.Alpha != View.SceneColor.Alpha
-            || !IsSampledViewColor(*Desc, Ctx.TargetExtent, Display.Alpha)) return false;
+            || !IsSampledViewColor(*Desc, Ctx.GetDisplayExtent(), Display.Alpha)) return false;
         View.DisplayColor = Display;
         return true;
     }
@@ -149,7 +149,7 @@ public:
             // Skip a canvas authored in display light, reject double transforms.
             const auto Desc = Ctx.Builder.GetTextureDesc(View.DisplayColor.Texture);
             if (View.SceneColor.Texture.IsValid() || !Desc
-                || !IsSampledViewColor(*Desc, Ctx.TargetExtent, View.DisplayColor.Alpha)) Ctx.RequestAbort();
+                || !IsSampledViewColor(*Desc, Ctx.GetDisplayExtent(), View.DisplayColor.Alpha)) Ctx.RequestAbort();
             return;
         }
         const FInput Input = TTraits::Read(View);

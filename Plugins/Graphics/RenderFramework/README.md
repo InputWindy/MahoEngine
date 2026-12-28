@@ -52,13 +52,20 @@ if (!Renderer.Initialize(WorkerPool(), std::move(Desc))) return false;
 | --- | --- |
 | Canvas2D 样例 | Material、单采样、显式图集。材质布局沿用设备 ABI，图集无需 Bindless 槽 |
 | Forward3D 样例 | Material、Bindless、反向深度、固定纹理使用的最高槽位和最大边长 |
-| GPUDriven 几何 | Material、ShaderCompiler、Bindless、间接绘制及计数、首实例、3 个颜色附件、96 字节推送常量、纹理槽位和尺寸 |
+| GPUDriven 几何 | Material、ShaderCompiler、Bindless、间接绘制及计数、首实例、3 个颜色附件（速度特化为 4 个）、96 字节推送常量、纹理槽位和尺寸 |
 | Visibility 与 MaterialResolve | NanoMesh 至少 92 字节推送常量。可见性缓冲路径需要 64×1 和 8×8 工作组、X 方向 32 组以及 4132 字节存储范围 |
-| LightCulling 与 Lighting | 分簇清除需要 X 方向至少 1836 组。延迟光照使用 ShaderCompiler、单采样反向 D32、416 字节视图常量。动态光源数量和分辨率按图检查 |
+| LightCulling 与 Lighting | 分簇清除需要 X 方向至少 1836 组。延迟光照使用 ShaderCompiler、单采样反向 D32、448 字节视图常量（`LightingRows` × 16）。动态光源数量和分辨率按图检查 |
 | Translucency | 复用几何程序，使用固定数量的间接绘制，不要求间接计数功能 |
 | Shadow | 按 Traits 区分实时 CSM、实时 VSM、无纹理 VSM 和两种预建数据 |
+| 时域重建 | 单采样 D32、可采样场景深度、2 个颜色附件、96 字节推送常量。物体速度是可选输入 |
 | PostProcess | 轻量、移动和桌面分别需要 4、8、12 字节推送常量，桌面开启 Bloom 需要 16 字节 |
 | UI | 叠加可选，独立画布是必需的颜色来源。需要 ShaderCompiler、一个颜色附件与 12 字节推送常量 |
 | Output | 离屏无需窗口。直接呈现另需有效表面和启用的直接交换链路径 |
 
 表中列出主要差异。当前使用 GLSL 编译服务或对应材质程序的实现声明 SPIR-V，框架本身不限定着色器格式。纯采样数据交付不要求编译器。所有校验均使用现有 RHI 公共能力，不在框架里查询平台接口。
+
+## 场景尺寸与显示尺寸
+
+`FRenderFrameParams::TargetExtent` 控制离屏或窗口的逻辑显示尺寸。`RenderExtent` 指定当前图的内部场景尺寸，留空跟随显示。`FRenderFrameContext::TargetExtent` 提供内部尺寸，`GetDisplayExtent()` 提供逻辑显示尺寸。单独改变内部尺寸不会触发 `OnResize` 或排空设备。窗口实际变化继续走 `NotifyResize`，包括表面旋转和失败重试。后处理、UI 和输出均在显示尺寸执行。
+
+管线可装配[时域重建](../Features/TemporalRenderFeature/README.md)，在常规后处理前将场景光重建到显示网格。相机视图通过 `FTemporalViews` 共享投影，`FRenderViewResources::Velocity` 传递可选物体运动。相机所有者确认提交结果，RDG 统一同步外部历史。框架不选择分辨率策略，也不隐式缩放图像。

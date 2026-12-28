@@ -238,6 +238,10 @@ struct FMaterialStaticAnalysisResult
 	std::uint32_t MaxTexCoordUsed   = 0;
 };
 
+// The exact requested permutation. Unavailable includes stale handles and
+// pruned combinations. Only Pending benefits from pumping compiler jobs.
+enum class EMaterialPermutationState : std::uint8_t { Unavailable, Pending, Ready, Failed };
+
 struct FMaterialCompileDiagnostic
 {
 	bool          bSuccess = false;

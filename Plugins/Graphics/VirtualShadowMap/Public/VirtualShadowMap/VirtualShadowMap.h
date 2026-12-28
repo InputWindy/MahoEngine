@@ -182,17 +182,22 @@ struct FLiveRequest
     // Change it on replacement or invalidate both old and new world bounds.
     std::uint64_t Revision = 0;
     std::span<const FBounds> Invalidate;
+    // For a view discontinuity ignore previous resolution pressure on this
+    // graph. Valid overlapping page contents remain eligible for reuse.
+    bool CameraCut = false;
 };
 
 struct FLiveResult
 {
     FVirtualShadows Shadows{};
-    // 16 GPU uint32 words, also TransferSrc. 0 issued draws, 1 requested,
+    // First 18 GPU uint32 words, also TransferSrc. 0 issued draws, 1 requested,
     // 2 hits, 3 raster pages, 4 pool misses, 5 incomplete pages discarded,
     // 6 requested draws, 7 submitted triangles, 8 full-resolution requests,
     // 9 applied coarsening levels, 10 dirty levels (mask), 11 previous and
     // 12 target coarsening, 13 idle candidates, 14 evictions from those
-    // candidates, 15 consecutive graphs with room to restore resolution.
+    // candidates, 15 consecutive graphs with room to restore resolution,
+    // 16 accepted spatial groups (zero for a plain stream), 17 clusters
+    // reaching fine page tests.
     // Work totals are modulo 2^32. Missing pages are never published.
     FRDGBufferHandle Counters{};
 };

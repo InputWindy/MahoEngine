@@ -1,0 +1,56 @@
+# GPU Driven 场景回放
+
+[SceneReplay.h](Public/GraphicsValidation/SceneReplay.h) 提供可复用的离屏入口。[MahoSceneReplayTests](../../Tests/Integration/SceneReplayTests.cpp) 用无窗口的 `FEngineBase` 驱动它。应用在驱动线程借用独占 RHI、同一工作池和 `FTaskSystem`。只启动一台设备，运行期间不切换插件，不依赖编辑器。
+
+## 运行
+
+从 Maho 根目录执行。下例假定已配置 Windows Development，`$scene` 和 `$old` 分别指向本机另存的场景包和历史基准目录。无需外部数据即可运行两个 CTest 用例。
+
+```powershell
+cmake --build --preset windows-development --target MahoSceneReplayTests
+ctest --preset windows-development -R '^Graphics\.SceneReplay(\.Temporal)?$' --output-on-failure
+$exe = '.\Binaries\Windows\x64\Development\MahoSceneReplayTests.exe'
+& $exe --output Saved/Calibration
+& $exe --reference Saved/Calibration --output Saved/Replay
+& $exe --scene $scene --width 1800 --height 1200 --sorted-alpha --single-queue --reference-linear $old --frames 32 --output Saved/Island
+& $exe --scene $scene --width 1800 --height 1200 --single-queue --temporal --frames 32 --output Saved/IslandTemporal
+& $exe --scene $scene --width 3240 --height 2160 --single-queue --frames 32 --output Saved/Stress
+& $exe --scene $scene --width 3240 --height 2160 --single-queue --frames 32 --linear-casters --reference Saved/Stress --output Saved/StressLinear
+```
+
+- 默认宽高 384 × 256，按相机画幅固定 3∶2，最小 192 × 128，最大 4095 × 2730。稳定测量默认 16 张图，`--frames` 范围 4 到 2048。
+- `--shadow-pool` 设置 VSM 页池边长，默认 32，范围 8 到 64。默认从 1024 簇开始使用空间分组，`--linear-casters` 强制逐簇测试，便于对照。
+- `--isle-sky` 为浮空岛启用可见背景。它取原导出 `worldFx.skyLight` 的上下半球颜色，按世界 Y 方向线性插值，不改变天空 SH、曝光或阳光。原包没有独立的天空图像，这里是显式演绎选择。历史参考包含黑底，故该选项与 `--reference-linear` 互斥。报告中的 `isle_sky` 记录选择。校准场景拒绝此参数。
+- 默认使用加权 OIT。旧基准使用排序 Alpha，比较时须选 `--sorted-alpha` 并保持相同分辨率和时域开关。半透明云层的合成方式会直接改变像素。
+- `--temporal` 开启 Temporal 特化。固定几何使用深度重投影，硬切重置投影采样和历史。动态物体速度另由时域测试验收。
+- `--single-queue` 关闭异步计算偏好，适合检查图形队列上的完整计时。默认根据设备启用可用队列。需要支持 Bindless、多绘制间接命令及组合内全部硬件要求的 GPU。
+- 图片和 `report.json` 默认写到当前目录的 `Saved/SceneReplay`。输入、参考和输出应放在不同目录。每次运行会覆盖同名产物。批处理应同时检查退出码及报告的 `passed`。开始回放后若中途失败，会留下带 `incomplete` 的失败标志。输出未成功打开或参数解析失败时以非零退出码为准。
+
+## 画面来源与判据
+
+默认校准场景含四块几何，使用正交投影、无光照表面和 Clamp 色调映射。红色区域经 sRGB 纹理解码及最终编码应回到 128。绿色区域通过自定义材质程序读取 UV 和实例常量，在 255 与 137 间切换。中央近处蓝色遮罩验证反向深度。黄色透明条进入真实透明合成。逐像素解析校验跳过透明条、几何和色带边缘的亚像素区，要求背景、蓝、红、绿四类样本都存在，任一 RGB 通道误差不超过 2。这个判据独立于历史截图。
+
+`--scene` 读取本机 外部岛屿校准场景 离线导出 v1 的 `scene.bin` 和 `cameras.txt`。该格式仅用于固定语料回归，导入器校验小端标量、文件长度、材质贴图格式、行数、索引数和投影。包内共 1009 个材质分段、126 份材质、96 张单层纹理、19,750,468 个三角形和 13 个固定机位。平移已烘入顶点和包围盒。只使用导出的几何、UV0、材质贴图、机位和投影，光照沿用历史回放的方向光与天空球谐系数。真实资产、原项目和历史图像不随代码分发。
+
+两套场景都通过 RenderScene 快照、SpatialAccel 层次数据、GPU 可见性、HZB 与复测、材质解析、实时 VSM、天空间接光、延迟光照、透明、可选时域、后处理和 sRGB 输出。浮空岛使用完整静态网格和 ACES，曝光为 −0.5 EV。此回放没有附加局部光源，不评估 NanoMesh、资源流送、光照卡片、骨骼变形或交换链显示。
+
+| 检查 | 通过条件 |
+|---|---|
+| `coverage` | 每个输出图至少 1% 像素有通道大于 8，峰值大于 24 |
+| `reference` | 同分辨率 P6 图，RGB 平均绝对误差 ≤ 1，任一通道绝对误差超过 8 的像素占比 ≤ 1% |
+| `linear_reference`、`replay` | 平均绝对误差 ≤ 0.75，超过 8 的占比 ≤ 0.75% |
+| `temporal` | 与硬切首样比较，平均绝对误差 < 5，超过 8 的占比 < 25% |
+| `cut`、`motion`、`moved` | 首尾固定机位超过 8 的占比 > 1.5%。平移相邻帧平均绝对误差 < 24，超过 8 的占比 < 75%。平移末帧须有变化 |
+
+`--reference` 要求所有同名 RGB8 P6 图，包括运动第 4 和第 8 步。`--reference-linear` 要求每个固定机位有 `probe-<机位>-all.rgba`，历史文件存线性 RGB8，故比较前对当前 sRGB 输出做反变换。两类参考均只读，忽略 alpha。初次生成的同版本截图只能作重复性对照，判定美术正确性仍需经过审核的外部基准。
+
+## 故障与性能
+
+首图记录冷装入预算，后续使用同一精确上限。硬切回首视角后，将几何和纹理两项上限分别缩小 1 字节，各拒绝一张图，再在完整声明后主动取消一张图。随后恢复并对比图像，检查取消时未发布黑板结果，开启时域时还校验历史未推进。外部资源在未决提交完成后才释放。
+
+每次回放包含首图、静止历史、各机位硬切、最后机位的槽轮转、回切和失败恢复、8 步连续平移、6 张预热图、66 张退役观察图、连续测量及最后复检。`retire` 覆盖 RDG 的 64 图闲置回收周期和双槽轮转，要求不新增临时资源。`retirement_destroys` 单列此阶段回收数，所有图逐张保留临时资源变化。稳态不回读，要求常驻上传、设备拷贝和 RDG 临时对象创建与销毁均为零。图像与 VSM 计数器只在诊断图回读。VSM 统计前 18 个字的布局见 [FLiveResult](../../Plugins/Graphics/VirtualShadowMap/Public/VirtualShadowMap/VirtualShadowMap.h)。漏页、未完成投影、发出命令数不匹配、阻塞上传和验证错误或警告都会导致失败。
+
+- `render_ms` 统计 RenderFrame 返回时延，`to_admission_ms` 从同一时点起算至 CPU 提交确认。两者均可能含槽位等待。导入、挂载和诊断回读另外计时。
+- `--require-timings` 额外要求 GPU 时间戳有效，每个固定机位有完整的图形队列区间，稳态至少一张图有数据且未返回的图数不超过飞行槽数。记录 `timing_coverage`。驱动在原有提交确认之后读取已回收的时间戳，提交前快照可能仍指向旧图。刻意拒绝构图之前，先让所有固定机位经过一次槽轮转。
+- `gpu_graphics_sum_ms` 与 `shadow_graphics_sum_ms` 只累加已返回、GraphId 一致且区间数等于执行 Pass 数减去异步计算 Pass 数的图形队列时间戳。查询容量不足时整张图的计时缺测。另列 `vsm_bin_ms` 投影分桶和 `vsm_raster_ms` 物理页光栅化。异步计算和未回收区间不在其中，缺测时省略，百分位按最近秩统计。样本数以 `count` 为准，不能据此推算整机帧率。
+- `device_resident_bytes` 为 GPUDriven 常驻设备几何缓冲，`material_texture_bytes` 为按实际引用纹理去重的紧密 mip 总量，`material_textures` 为对应数量。设备上报的别名堆和其资源估算值可能重叠，不能相加作为总显存占用。

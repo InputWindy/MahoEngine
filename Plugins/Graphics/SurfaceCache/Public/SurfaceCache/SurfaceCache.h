@@ -3,6 +3,7 @@
 #pragma once
 
 #include <SurfaceCache/CardTypes.h>
+#include <SurfaceCache/CardLookup.h>
 #include <SurfaceCache/ScreenSpace.h>
 #include <Math/IMath.h>
 #include <RenderFramework/IRenderFeature.h>
@@ -36,6 +37,7 @@ struct FCapture
     std::vector<FSurfaceCard> Cards;
     std::vector<FSurfaceCardSet> Objects;
     std::vector<std::byte> Texels;
+    FCardLookup Lookup;
 };
 
 struct FSkyDome

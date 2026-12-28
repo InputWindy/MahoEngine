@@ -22,6 +22,13 @@ target_link_libraries(MahoMaterialInterface INTERFACE
     Maho::ShaderCompiler
 )
 
+# Optional, synchronous surface baking before meshlet generation. Assets
+# and author functions need no Material service or graphics device.
+add_library(MahoMaterialBaking INTERFACE)
+add_library(Maho::MaterialBaking ALIAS MahoMaterialBaking)
+target_include_directories(MahoMaterialBaking INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
+target_link_libraries(MahoMaterialBaking INTERFACE Maho::Asset)
+
 maho_add_plugin(
     NAME MahoMaterial
     MODULE Material

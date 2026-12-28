@@ -64,13 +64,39 @@ void TestSurfaceModels(FRun& Run, std::optional<FGeometry>& Feature)
     Alpha.Albedo = {};
     Alpha.Blend = ESurfaceBlend::Translucent;
     Surfaces.push_back(Alpha);
-    constexpr unsigned Rows = 4096;
+    const auto ProgramRow = static_cast<unsigned>(Surfaces.size());
+    for (unsigned I = 0; I < 4; ++I)
+    {
+        auto& S = Surfaces.emplace_back();
+        S.Material = {66,I+1u};
+        S.Model = ESurfaceModel::Unlit;
+        S.Custom0 = {0,.5f,.25f,0};
+        S.Custom1 = {.25f,0,.25f,0};
+        S.Program.Body = I == 0
+            ? "surf.BaseColor = custom0.rgb * step(-0.9, mp.WorldPos.x); surf.Emissive = custom1.rgb;"
+            : "surf.BaseColor = vec3(0,1,0) * step(-0.1, uv.x);";
+        if (I == 2)
+        {
+            S.Program.Body = "surf = MahoDefaultSurface(); surf.BaseColor = vec3(0,1,0);";
+            S.Blend = ESurfaceBlend::Translucent;
+            S.Color.W = .5f;
+        }
+        if (I == 3) { S.Blend = ESurfaceBlend::Masked; S.Color.W = .1f; }
+    }
+    constexpr unsigned Rows = 4096, Programs = 32;
     const auto Offset = static_cast<unsigned>(Surfaces.size());
     for (unsigned I = 0; I < Rows; ++I)
     {
         auto& S = Surfaces.emplace_back();
         S.Material = {90, I+1u};
-        S.Color = {float(I%128*2)/255.f, float(I/128*8)/255.f, 1, 1};
+        S.Custom0 = {float(I%128*2)/255.f, float(I/128*8)/255.f, 1, 1};
+        // The 32 bodies use different response curves. Each has 128
+        // instances and must reconstruct the same blue reference channel.
+        const auto Gain = I % Programs + 1;
+        S.Custom1 = {0,0,1.f/float(Gain),0};
+        S.Program.Body = "surf.BaseColor = vec3(custom0.xy, 0); ";
+        S.Program.Body += I%2 ? "surf.Emissive.b = " : "surf.BaseColor.b = ";
+        S.Program.Body += "custom1.b * " + std::to_string(Gain) + ".0;";
         S.Model = ESurfaceModel::Unlit;
     }
     Feature.emplace(Surfaces);
@@ -113,6 +139,30 @@ void TestSurfaceModels(FRun& Run, std::optional<FGeometry>& Feature)
         return Result;
     };
     View.Lighting = &Light;
+    const auto A = Draw(ProgramRow), B = Draw(ProgramRow+1);
+    const auto Compiles = Renderer.GetMaterial()->GetStats().ShaderCompileCount;
+    const auto Id = Surfaces[ProgramRow].Material;
+    EXPECT(!Feature->SetSurfaceData({}, {}, {}));
+    EXPECT(!Feature->SetSurfaceData(Surfaces[0].Material, {}, {})); // no authored inputs
+    EXPECT(!Feature->SetSurfaceData(Id, {NAN,0,0,0}, {}));
+    EXPECT(Draw(ProgramRow) == A);
+    EXPECT(Feature->SetSurfaceData(Id,{1,0,0,0},{}));
+    EXPECT(Draw(ProgramRow,true) == Red && Draw(ProgramRow) == Red);
+    EXPECT(Feature->SetSurfaceData(Id,Surfaces[ProgramRow].Custom0,Surfaces[ProgramRow].Custom1));
+    EXPECT(Renderer.GetMaterial()->GetStats().ShaderCompileCount == Compiles);
+    EXPECT(A[0] == 64 && A[1] >= 127 && A[1] <= 128 && A[2] >= 127 && A[2] <= 128);
+    EXPECT(B[0] == 0 && B[1] == 255 && B[2] == 0);
+    for (bool Compact : {false,true})
+    {
+        Raster.bShadeBinning = Compact;
+        EXPECT(A == Draw(ProgramRow,true) && B == Draw(ProgramRow+1,true));
+    }
+    Raster = {};
+    const auto Blended = Draw(ProgramRow+2, false, .8f);
+    EXPECT(Blended[0] >= 126 && Blended[1] >= 126 && Blended[2] == 0);
+    EXPECT(Draw(ProgramRow+3) != B);
+    std::printf("GPUDriven authored surfaces direct/resolve/compact A=%u,%u,%u B=%u,%u,%u alpha=%u,%u\n",
+        A[0],A[1],A[2],B[0],B[1],B[2],Blended[0],Blended[1]);
     std::array<FPixel,5> Pixels{};
     for (unsigned I = 0; I < Pixels.size(); ++I)
     {
@@ -226,8 +276,32 @@ void TestSurfaceModels(FRun& Run, std::optional<FGeometry>& Feature)
         ++Seen[R/2 + G/8*128];
     }
     EXPECT(std::ranges::all_of(Seen, [](unsigned N){return N==4;}));
-    std::printf("GPUDriven materials=%u instances=%u warmup=%u graphs=%u cpu_submit_avg_us=%.2f\n",
-        Rows, GridSize, Warmup, Frames, Us);
+    const auto ReferencePixels = Run.Pixels;
+    const auto BeforeEdits = Renderer.GetMaterial()->GetStats().ShaderCompileCount;
+    const auto Edit = [&](bool Reset)
+    {
+        const auto Start = std::chrono::steady_clock::now();
+        for (unsigned I = 0; I < Rows; ++I)
+        {
+            const auto& S = Surfaces[Offset + I];
+            EXPECT(Feature->SetSurfaceData(S.Material, Reset ? S.Custom0 : FVec4{},
+                Reset ? S.Custom1 : FVec4{}));
+        }
+        return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now() - Start).count();
+    };
+    const auto EditUs = Edit(false);
+    const auto Black = Run.Enqueue(Instances, 1, 0);
+    const auto RestoreUs = Edit(true);
+    const auto Restored = Run.Enqueue(Instances, 1, 0);
+    EXPECT(Black.Slot != Restored.Slot && Renderer.WaitForSubmissions());
+    EXPECT(Black.GetStatus()==ERDGSubmitStatus::Accepted && Restored.GetStatus()==ERDGSubmitStatus::Accepted);
+    Run.Read(Black.Slot);
+    for (std::size_t I = 0; I < Run.Pixels.size(); ++I)
+        EXPECT(Run.Pixels[I] == ((I % 4 == 3) ? std::byte{255} : std::byte{0}));
+    Run.Read(Restored.Slot);
+    EXPECT(Run.Pixels == ReferencePixels && Renderer.GetMaterial()->GetStats().ShaderCompileCount == BeforeEdits);
+    std::printf("GPUDriven materials=%u programs=%u instances=%u warmup=%u graphs=%u cpu_submit_avg_us=%.2f "
+        "change_us=%.2f restore_us=%.2f recompiles=0\n", Rows, Programs, GridSize, Warmup, Frames, Us, EditUs, RestoreUs);
     View = {};
     EXPECT(SurfaceAssets.Release());
     EXPECT(!Assets.Device.GetCounters().ValidationErrors);

@@ -38,7 +38,7 @@ struct FCull
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= Params.Count) return;
-    uint base = i*20u;
+    uint base = i*28u;
     if (uintBitsToFloat(ForwardObjects[base+11u]) <= 0.0) return;
     vec4 bounds = uintBitsToFloat(uvec4(ForwardObjects[base], ForwardObjects[base+1u],
                                        ForwardObjects[base+2u], ForwardObjects[base+17u]));
@@ -121,8 +121,8 @@ void FGPUVisibility::Abandon() noexcept { Mesh.Abandon(); Programs.reset(); }
 bool FGPUVisibility::Record(const FRenderFrameContext& Context, const FInput& View, FOutput& Out) const
 {
     const auto Count = View.Objects.size();
-    if (!Programs || !Context.Caps || !Detail::ValidView(View) || Count > UINT32_MAX/20
-        || Count > Context.Caps->Raw.MaxStorageBufferRange / 80) return false;
+    if (!Programs || !Context.Caps || !Detail::ValidView(View) || Count > UINT32_MAX/28
+        || Count > Context.Caps->Raw.MaxStorageBufferRange / 112) return false;
 
     // Each populated opaque section owns a disjoint interval of compacted
     // instance IDs. Alpha gets one ordered command per candidate. Visibility
@@ -134,7 +134,7 @@ bool FGPUVisibility::Record(const FRenderFrameContext& Context, const FInput& Vi
     {
         const auto& Object = View.Objects[I];
         if (!Mesh.ValidObject(Object)) return false;
-        if (Object.AlbedoOpacity[3] < 1) { Transparent.push_back({Mesh.SortKey(Object,View.Forward), I}); continue; }
+        if (Object.UsesAlpha()) { Transparent.push_back({Mesh.SortKey(Object,View.Forward), I}); continue; }
         auto& Batch = Map[Object.Section];
         if (Batch == UINT32_MAX)
         {

@@ -54,6 +54,19 @@ struct FHeightSource
     std::span<const float> LodHints;
 };
 
+// Sparse rigid/instance movement keyed by snapshot identity, never by GPU
+// row. Index follows the current proxy's instance stream (zero otherwise).
+// The publisher maps a stable simulation instance to its current index,
+// supplying the last submitted relative transform in the prior view origin.
+// Omitted identities retain their current pose. Invalidate the view history
+// for topology changes or origin rebases without corresponding transforms.
+struct FPreviousTransform
+{
+    Gameplay::FRenderProxyKey Proxy{};
+    std::uint32_t Instance = 0;
+    FShaderMatrix4 World = FVertexObjectData::Identity;
+};
+
 struct FSceneInput
 {
     Gameplay::FRenderSceneSnapshot Snapshot;
@@ -62,6 +75,7 @@ struct FSceneInput
     std::span<const FPoseSource> Poses;
     std::span<const FHeightSource> Heights;
     std::span<const FAssetGuid> Materials; // Stable row order shared with the rendering host.
+    std::span<const FPreviousTransform> PreviousTransforms{};
 };
 
 enum class EGeometry : std::uint32_t { Rigid, Skin, Spline, Landscape };

@@ -6,6 +6,7 @@
 #include "Translucency.h"
 #include <RenderScene/RenderSceneGraphics.h>
 #include "Programs.h"
+#include <RHI/TextureLayout.h>
 #include "GeometryUpload.h"
 #include <GPUDriven/Detail/VirtualGeometryData.h>
 #include <GPUDriven/Detail/HierarchyData.h>
@@ -60,6 +61,16 @@ struct FResident : Private::FSceneBuffers
     FQuantizedVertexLayout Layout;
     std::vector<std::shared_ptr<const FQuantizedStreams>> Prefix;
     std::vector<FSurfaceImage> Images;
+    std::uint64_t DeviceBytes = 0, TextureBytes = 0;
+
+    [[nodiscard]] bool AdmitResidency(const FResidencyLimits& Limits, FSceneUploadStats& Stats) const noexcept
+    {
+        Stats.MaterialTextures = static_cast<std::uint32_t>(Images.size());
+        Stats.MaterialTextureBytes = TextureBytes;
+        Stats.DeviceResidentBytes = DeviceBytes;
+        Stats.QuantizedPoolBytes = Vertices.Desc.SizeBytes;
+        return DeviceBytes <= Limits.DeviceGeometryBytes && TextureBytes <= Limits.MaterialTextureBytes;
+    }
     std::vector<std::uint32_t> Ranges;
     std::vector<std::uint32_t> BatchBlends, TaggedRows, Transparent;
     std::vector<Private::FTransparentRun> UnsortedRuns;
@@ -73,7 +84,7 @@ struct FResident : Private::FSceneBuffers
     }
 
     bool Plan(IRHIResources& RHI, const FRHICapabilities& Caps, const FPrograms& Programs,
-              std::span<const FSurface> Surfaces, FResident* Previous,
+              std::span<const FSurface> Surfaces, FResident* Previous, const FResidencyLimits& Limits,
               std::vector<FRHIHostBufferWrite>& Writes, FSceneUploadStats& Stats)
     {
         const auto& S = *Scene;
@@ -154,6 +165,12 @@ struct FResident : Private::FSceneBuffers
         std::ranges::sort(Images, {}, [](const auto& Image) { return Image.Texture.Index; });
         const auto Duplicate = std::ranges::unique(Images, {}, &FSurfaceImage::Texture);
         Images.erase(Duplicate.begin(), Duplicate.end());
+        for (const auto& Image : Images)
+        {
+            const auto Payload = RHI::Texture2DPayloadBytes(Image.Desc);
+            if (!Payload || Payload > Limits.MaterialTextureBytes - TextureBytes) return false;
+            TextureBytes += Payload;
+        }
         Device = &RHI;
         Writes.reserve(Buffers().size());
         // The CPU copy can be newer than the last successful GPU transfer
@@ -165,6 +182,16 @@ struct FResident : Private::FSceneBuffers
         {
             if (!Size) return true;
             if (HasFlag(Usage, U::Storage) && Size > Caps.MaxStorageBufferRange) return false;
+            // Dynamic object, command and material tables remain host-written
+            // at admission. Geometry and its spatial/NanoMesh hierarchy are
+            // consumed repeatedly on the device.
+            const bool Local = Field != &FResident::Objects && Field != &FResident::Candidates
+                && Field != &FResident::Windows && Field != &FResident::Rows && Field != &FResident::TransparentIDs;
+            if (Local)
+            {
+                if (Size > Limits.DeviceGeometryBytes - DeviceBytes) return false;
+                DeviceBytes += Size;
+            }
             auto& To = this->*Field;
             if (Previous && (Previous->*Field).Desc.SizeBytes == Size)
             {
@@ -172,11 +199,6 @@ struct FResident : Private::FSceneBuffers
                 To.Owned = false;
                 return true;
             }
-            // Dynamic object, command and material tables remain host-written
-            // at admission. Geometry and its spatial/NanoMesh hierarchy are
-            // consumed repeatedly on the device.
-            const bool Local = Field != &FResident::Objects && Field != &FResident::Candidates
-                && Field != &FResident::Windows && Field != &FResident::Rows && Field != &FResident::TransparentIDs;
             To.Desc = {Size, Local ? Usage | U::TransferDst : Usage,
                 Local ? ERHIMemoryUsage::GpuOnly : ERHIMemoryUsage::CpuToGpu, Name};
             To.Handle = RHI.CreateBuffer(To.Desc);
@@ -438,7 +460,7 @@ FRDGTextureHandle FindHeight(FRDGGraphView& Graph, FHeightTable& Heights, const 
 struct FDraw
 {
     FRHIPipelineHandle Pipeline;
-    std::uint32_t UniformSlot, TableSlot, VisibleSlot;
+    std::uint32_t UniformSlot, TableSlot, VisibleSlot, MotionSlot;
     std::uint32_t First, Count, BatchIndex;
     std::variant<TRDGPassInputs<FQuantizedVertexParameters>, TRDGPassInputs<FSkinVertexParameters>,
                  TRDGPassInputs<FSkinDepthParameters>,
@@ -448,7 +470,7 @@ struct FDraw
 bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPrograms& Programs,
                 const FInputs& Resources, const FOutput& Output, const FRDGRenderTargetBindingSlots& Targets,
                 const FResident& Pool, std::uint32_t BlendMask,
-                std::span<const Private::FTransparentRun> Runs = {})
+                std::span<const Private::FTransparentRun> Runs = {}, FRDGBufferHandle Motion = {})
 {
     auto& Graph = Context.Builder;
     const auto& Scene = *View.Scene;
@@ -462,6 +484,7 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
     return Graph.AddPass(Name, Targets,
         [&](IRDGPassBuilder& Pass, const FRHIRenderTargetLayout& Target) -> FRDGExecuteFn
     {
+        if (Motion.IsValid() && !Pass.ReadBuffer(Motion, B::UniformRead)) return {};
         if (!Pass.ReadBuffer(Resources.Globals, B::UniformRead) || !Pass.ReadBuffer(Resources.Table)
             || !Pass.ReadBuffer(Output.Visible) || !Pass.ReadBuffer(Output.Commands, B::IndirectRead)
             || (!Translucent && !Pass.ReadBuffer(Output.Counts, B::IndirectRead))) return {};
@@ -488,13 +511,16 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
                 Depth.ReverseZ ? ERHICompareOp::Greater : ERHICompareOp::Less, BlendMask == MaskedMask, Translucent);
             if (!PSO.IsValid()) return {};
             const bool Clip = BlendMask == MaskedMask;
-            const auto& Binding = Programs.Bindings(Batch.Geometry, View.DepthOnly != nullptr, Clip);
+            const auto& Binding = Programs.Bindings(Batch.Geometry, View.DepthOnly != nullptr, Clip, Translucent);
+            const auto Fields = Binding.GetParameterBindings();
+            if (Fields.size() != (Motion.IsValid() ? 4u : 3u)) return {};
             const auto Emit = [&](const auto& Factory, auto Values)
             {
                 auto Inputs = Binding.PrepareGeometry(Graph, Pass, Factory, Values);
                 if (!Inputs) return false;
                 Draws.push_back({PSO, Binding.MaterialGlobalsUboSlot, Binding.MaterialParamSsboSlot,
-                    Binding.GetParameterBindings()[2].Slot, Translucent ? Runs[I].First : Batch.First,
+                    Fields[2].Slot, Motion.IsValid() ? Fields[3].Slot : 0u,
+                    Translucent ? Runs[I].First : Batch.First,
                     Translucent ? Runs[I].Count : Batch.Count, BatchIndex, std::move(*Inputs)});
                 return true;
             };
@@ -549,7 +575,7 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
             }
         }
         return [Draws = std::move(Draws), Depth, Globals = Resources.Globals, Table = Resources.Table,
-                Indirect = Output.Commands, CountBuffer = Output.Counts, Visible = Output.Visible, Translucent,
+                Indirect = Output.Commands, CountBuffer = Output.Counts, Visible = Output.Visible, Translucent, Motion,
                 Push = FPassParameters{View.ViewProjection, Sun}](const FRDGPassContext& Ctx)
         {
             auto& Cmd = Ctx.CommandList;
@@ -570,6 +596,7 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, const FPr
                     Cmd.BindUniformBuffer(Draw.UniformSlot, Ctx.GetRHIBuffer(Globals, B::UniformRead));
                     Cmd.BindStorageBuffer(Draw.TableSlot, Ctx.GetRHIBuffer(Table, B::ShaderRead));
                     Cmd.BindStorageBuffer(Draw.VisibleSlot, Ctx.GetRHIBuffer(Visible, B::ShaderRead));
+                    if (Motion.IsValid()) Cmd.BindUniformBuffer(Draw.MotionSlot, Ctx.GetRHIBuffer(Motion, B::UniformRead));
                     Cmd.PushConstants(0, std::as_bytes(std::span(&Push, 1)));
                 }
                 std::visit([&](const auto& Inputs) { Inputs.Bind(Ctx); }, Draw.Geometry);
@@ -664,6 +691,7 @@ struct FRasterInputs
     const FPrograms* Programs{};
     FInputs Resources;
     std::vector<FRDGRenderTargetBindingSlots> Targets;
+    std::vector<FRDGBufferHandle> Motion;
 };
 } // namespace
 
@@ -672,7 +700,7 @@ struct FGeometryBackend::FState
     std::vector<FSurface> Surfaces;
     FRenderRequirements ConfigRequirements{};
     const Translucency::FPass* TranslucentPass{};
-    bool bResolve{};
+    bool bResolve{}, bVelocity{};
     std::string AttachError;
     FPrograms Programs;
     IRHIResources* Device = nullptr;
@@ -697,7 +725,7 @@ struct FGeometryBackend::FState
         };
         if (Matches(Slots[Index]))
         {
-            Stats.QuantizedPoolBytes = Slots[Index]->Vertices.Desc.SizeBytes;
+            if (!Slots[Index]->AdmitResidency(View.Residency, Stats)) return {};
             return Slots[Index];
         }
 
@@ -717,9 +745,9 @@ struct FGeometryBackend::FState
             Resources->Nano = Nano;
             // Only the driver reads or writes Slots. A shared entry is immutable.
             if (Slots[Index].use_count() == 1) Previous = Slots[Index].get();
-            if (!Resources->Plan(*Device, Context.Caps->Raw, Programs, Surfaces, Previous, Writes, Stats)) return {};
+            if (!Resources->Plan(*Device, Context.Caps->Raw, Programs, Surfaces, Previous, View.Residency, Writes, Stats)) return {};
         }
-        Stats.QuantizedPoolBytes = Resources->Vertices.Desc.SizeBytes;
+        if (!Resources->AdmitResidency(View.Residency, Stats)) return {};
         // Plan only borrows old handles. Abandoning the graph before admission
         // keeps the old packet intact. A partial write invalidates the cache.
         // Resources and the attachment own all source bytes until this returns.
@@ -783,9 +811,6 @@ struct FGeometryBackend::FState
             Pool = Prepare(Context, View, Stats);
             if (!Pool || !Pool->Transfer.Record(Graph,Pins,"GPUDriven.UploadGeometry",
                     Stats.DeviceCopyBytes,Stats.DeviceCopyRanges)) return false;
-            for (const auto* Buffer : Pool->Buffers())
-                if (Buffer->Desc.Memory == ERHIMemoryUsage::GpuOnly)
-                    Stats.DeviceResidentBytes += Buffer->Desc.SizeBytes;
         }
         else
         {
@@ -812,6 +837,7 @@ struct FGeometryBackend::FState
         Requests.Views.resize(Count + 1);
         Requests.EnableResolve = bResolve;
         Raster.Targets.resize(Count + 1);
+        if (bVelocity) Raster.Motion.resize(Count + 1);
         Raster.Pool = Pool.get();
         Raster.Programs = &Programs;
         if (Pool)
@@ -913,6 +939,24 @@ struct FGeometryBackend::FState
                 1, Context.Caps->DepthFormat, T::DepthStencilAttachment | T::Sampled, "GPUDriven.Depth"});
             Targets[0] = {View.Lighting ? Images.GBuffer.BaseColorMetallic : Images.SceneColor.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
             Targets[1] = {Images.GBuffer.NormalRoughness, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,1,1}};
+            if (!Raster.Motion.empty())
+            {
+                const auto Finite = [](float V) { return std::isfinite(V); };
+                const auto* Temporal = Context.Blackboard->Find<FTemporalViews>();
+                const FTemporalProjection* Projection = !Temporal ? nullptr : Index == 0 ? &Temporal->Main
+                    : Index <= Temporal->Captures.size() ? &Temporal->Captures[Index-1] : nullptr;
+                if (!Projection || Projection->GraphId != Graph.GetGraphId()
+                    || Projection->RasterViewProjection != View.ViewProjection
+                    || !std::ranges::all_of(Projection->StableViewProjection, Finite)
+                    || !std::ranges::all_of(Projection->PreviousViewProjection, Finite)) return false;
+                Raster.Motion[Index] = Uniform(Graph, std::array{Projection->StableViewProjection,
+                                                                Projection->PreviousViewProjection});
+                if (!Raster.Motion[Index].IsValid()) return false;
+                Images.Velocity.Texture = Graph.CreateTransientTexture({Extent.Width,Extent.Height,1,
+                    ERHIFormat::R16G16B16A16_SFloat, T::ColorAttachment | T::Sampled | T::TransferSrc,
+                    "GPUDriven.Velocity"});
+                Targets[3] = {Images.Velocity.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
+            }
             Targets[2] = {Images.GBuffer.SurfaceData, ERHILoadOp::Clear, ERHIStoreOp::Store, {0,0,0,0}};
             Targets.DepthStencil = {Images.SceneDepth.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
         }
@@ -922,12 +966,13 @@ struct FGeometryBackend::FState
 };
 
 FGeometryBackend::FGeometryBackend(std::vector<FSurface> Surfaces, FRenderRequirements Requirements,
-    const Translucency::FPass* Transparency, bool Resolve)
+    const Translucency::FPass* Transparency, bool Resolve, bool Velocity)
     : State(std::make_unique<FState>())
 {
     State->ConfigRequirements = Requirements;
     State->TranslucentPass = Transparency;
     State->bResolve = Resolve;
+    State->bVelocity = Velocity;
     State->Surfaces = std::move(Surfaces);
     auto& R = State->ConfigRequirements;
     // Slots can be sparse. The packed material slot mask excludes the invalid
@@ -948,9 +993,14 @@ FRenderRequirements FGeometryBackend::GetRequirements() const noexcept
     return State->ConfigRequirements;
 }
 
-bool FGeometryBackend::IsReady() const
+EMaterialPermutationState FGeometryBackend::GetProgramState(FMaterialCompileDiagnostic* Diagnostic) const
 {
-    return State->Device && State->Programs.IsReady();
+    return State->Programs.GetState(Diagnostic);
+}
+
+bool FGeometryBackend::SetSurfaceData(FAssetGuid Id, FVec4 Custom0, FVec4 Custom1)
+{
+    return State->Programs.SetSurfaceData(Id, Custom0, Custom1);
 }
 
 std::string_view FGeometryBackend::GetAttachError() const noexcept { return State->AttachError; }
@@ -969,7 +1019,7 @@ bool FGeometryBackend::OnAttach(const FRenderContext& Context)
         auto& Diagnostic = S.AttachError;
         Diagnostic.clear();
         S.Slots.resize(Context.RDG->GetSlotCount());
-        if (!S.Slots.empty() && S.Programs.Initialize(Context, S.Surfaces, Diagnostic, S.TranslucentPass, S.bResolve))
+        if (!S.Slots.empty() && S.Programs.Initialize(Context, S.Surfaces, Diagnostic, S.TranslucentPass, S.bResolve, S.bVelocity))
         {
             Diagnostic.clear();
             return true;
@@ -1030,6 +1080,7 @@ namespace
 {
 void LoadAttachments(FRDGRenderTargetBindingSlots& Targets)
 {
+    if (Targets[3].Texture.IsValid()) Targets[3].Load = ERHILoadOp::Load;
     Targets[0].Load = Targets[1].Load = Targets[2].Load = Targets.DepthStencil.Load = ERHILoadOp::Load;
 }
 
@@ -1051,6 +1102,7 @@ bool Rasterize(const FRenderFrameContext& Context, const FVisibilityPasses* Reso
                 return [](const FRDGPassContext&) {};
             });
     }
+    const auto Motion = Raster.Motion.empty() ? FRDGBufferHandle{} : Raster.Motion[Index];
     if (Late) LoadAttachments(Targets);
     const auto& Pool = *Raster.Pool;
     const auto& Resources = Raster.Resources;
@@ -1062,20 +1114,20 @@ bool Rasterize(const FRenderFrameContext& Context, const FVisibilityPasses* Reso
     {
         if (!Resolve || !Resolve->Record(Context, View, Pass, {Programs.Service(), Programs.Instance(),
             Resources.Globals, Resources.Table, Resources.Objects, Resources.Vertices, Resources.Indices,
-            Resources.Textures, Late, Programs.Slots(), Pool.MaxRigidCorners, Targets})) return false;
+            Resources.Textures, Late, Programs.Slots(), Pool.MaxRigidCorners, Targets, Motion})) return false;
         LoadAttachments(Targets);
         if ((Pool.DeformedBlends & OpaqueMask)
-            && !DrawDirect(Context, View, Programs, Resources, Pass, Targets, Pool, OpaqueMask)) return false;
+            && !DrawDirect(Context, View, Programs, Resources, Pass, Targets, Pool, OpaqueMask, {}, Motion)) return false;
     }
     else
     {
         const auto Mask = View.DepthOnly ? OpaqueMask : OpaqueMask | MaskedMask;
-        if (!DrawDirect(Context, View, Programs, Resources, Pass, Targets, Pool, Mask)) return false;
+        if (!DrawDirect(Context, View, Programs, Resources, Pass, Targets, Pool, Mask, {}, Motion)) return false;
     }
     if (Selected.Masked.Counts.IsValid())
     {
         Targets.DepthStencil.Load = ERHILoadOp::Load;
-        if (!DrawDirect(Context, View, Programs, Resources, Selected.Masked, Targets, Pool, MaskedMask)) return false;
+        if (!DrawDirect(Context, View, Programs, Resources, Selected.Masked, Targets, Pool, MaskedMask, {}, Motion)) return false;
     }
     if (Late)
     {

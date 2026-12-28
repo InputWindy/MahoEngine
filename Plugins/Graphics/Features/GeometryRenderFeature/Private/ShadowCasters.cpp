@@ -81,7 +81,63 @@ struct FGeometry
     std::vector<FCluster> Clusters;
     std::vector<FMaterial> Materials;
     std::vector<FSurfaceImage> Textures;
+    U32 ClusterGroups = 0;
 };
+
+// Projecting a single dirty page should not visit every caster. Spatially
+// group immutable cluster records once per publication. Vertex/index streams
+// and all material and replacement-group references stay unchanged.
+bool GroupClusters(FGeometry& Out, U64 Limit)
+{
+    auto& Rows = Out.Clusters;
+    const auto Count = static_cast<U32>(Rows.size());
+    const auto Groups = (Count+63u)/64u;
+    if (Count+Groups > Limit/sizeof(FCluster) || Count+Groups > UINT32_MAX/12u) return false;
+    FCluster Bounds;
+    for (const auto& Row : Rows)
+    {
+        Bounds.Include(Row.Min);
+        Bounds.Include(Row.Max);
+    }
+    std::array<double,3> Scale{};
+    for (unsigned K=0; K<3; ++K)
+        if (Bounds.Min[K] != Bounds.Max[K]) Scale[K] = 1023. / (double(Bounds.Max[K])-Bounds.Min[K]);
+    for (auto& Row : Rows)
+    {
+        U32 Key = 0;
+        for (unsigned K=0; K<3; ++K)
+        {
+            const auto Center = (double(Row.Min[K])+Row.Max[K])*.5;
+            const auto Grid = static_cast<U32>((Center - Bounds.Min[K])*Scale[K] + .5);
+            Key |= Spread[std::min(Grid,1023u)] << K;
+        }
+        Row.Reserved = Key;
+    }
+    std::ranges::sort(Rows,[](const FCluster& A, const FCluster& B)
+    {
+        return A.Reserved == B.Reserved ? A.FirstIndex < B.FirstIndex : A.Reserved < B.Reserved;
+    });
+    Rows.resize(Count+Groups);
+    for (U32 G=0; G<Groups; ++G)
+    {
+        auto& Group = Rows[Count+G];
+        Group.SelfError = MaxFloat;
+        bool Unbounded = false;
+        for (U32 I=64u*G; I<std::min(Count,64u*(G+1u)); ++I)
+        {
+            auto& Member = Rows[I];
+            Member.Reserved = 0;
+            Group.Include(Member.Min);
+            Group.Include(Member.Max);
+            Group.SelfError = std::min(Group.SelfError,Member.SelfError);
+            Group.ParentError = std::max(Group.ParentError,Member.ParentError);
+            Unbounded |= Member.ParentError == 0;
+        }
+        if (Unbounded) Group.ParentError = 0;
+    }
+    Out.ClusterGroups = Groups;
+    return true;
+}
 
 class FBuilder
 {
@@ -89,7 +145,8 @@ public:
     FBuilder(const FShadowScene& Input, const FRHICapabilities& Limits, FGeometry& Result)
         : Scene(Input.Scene), Surfaces(Input.Surfaces), Caps(Limits), Out(Result), Remap(Input) {}
 
-    bool Build(const FShadowScene& Input, std::span<const FNanoSection> Sections, std::string& Error)
+    bool Build(const FShadowScene& Input, std::span<const FNanoSection> Sections, U32 MinSpatialClusters,
+               std::string& Error)
     {
         const auto Fail = [&](const char* Reason) { Error = Reason; return false; };
         std::vector<Private::FShadowSection> Selected;
@@ -151,6 +208,8 @@ public:
             if (Out.Clusters.size() > Limit / sizeof(FCluster) || Out.Clusters.size() > UINT32_MAX / 12u)
                 return Fail("Shadow caster cluster table exceeds device limits");
         }
+        if (MinSpatialClusters && Out.Clusters.size() >= MinSpatialClusters && !GroupClusters(Out,Limit))
+            return Fail("Shadow caster spatial groups exceed device limits");
         return true;
     }
 
@@ -436,6 +495,7 @@ public:
     {
         if (Source.Clusters.empty()) return true;
         Textures = std::move(Source.Textures);
+        ClusterGroups = Source.ClusterGroups;
         return Buffers.Upload({{
             {"GPUDriven.ShadowVertices", U::Storage, std::as_bytes(std::span(Source.Vertices))},
             {"GPUDriven.ShadowIndices", U::Index, std::as_bytes(std::span(Source.Indices))},
@@ -462,7 +522,8 @@ public:
                 || !Next.Clusters.IsValid() || !Next.Materials.IsValid()) return false;
             Next.VertexCount = static_cast<U32>(Buffers[0].Desc.SizeBytes / sizeof(FVertex));
             Next.IndexCount = static_cast<U32>(Buffers[1].Desc.SizeBytes / sizeof(U32));
-            Next.ClusterCount = static_cast<U32>(Buffers[2].Desc.SizeBytes / sizeof(FCluster));
+            Next.ClusterGroupCount = ClusterGroups;
+            Next.ClusterCount = static_cast<U32>(Buffers[2].Desc.SizeBytes / sizeof(FCluster)) - ClusterGroups;
             Next.MaterialCount = static_cast<U32>(Buffers[3].Desc.SizeBytes / sizeof(FMaterial));
         }
         if (!Textures.empty())
@@ -485,6 +546,7 @@ public:
 
 private:
     U64 Revision = 0;
+    U32 ClusterGroups = 0;
     Private::TShadowBuffers<4> Buffers;
     std::vector<FSurfaceImage> Textures;
 };
@@ -492,7 +554,7 @@ private:
 
 std::unique_ptr<Shadow::IVirtualCasters> CreateVirtualCasters(IRHIResources& Device, const FShadowScene& Input,
     std::string& Error,
-    std::span<const FNanoSection> Sections)
+    std::span<const FNanoSection> Sections, std::uint32_t MinSpatialClusters)
 {
     Error.clear();
     if (!Device.IsInitialized())
@@ -501,7 +563,7 @@ std::unique_ptr<Shadow::IVirtualCasters> CreateVirtualCasters(IRHIResources& Dev
         return {};
     }
     FGeometry Geometry;
-    if (!FBuilder(Input,Device.GetCapabilities(),Geometry).Build(Input,Sections,Error)) return {};
+    if (!FBuilder(Input,Device.GetCapabilities(),Geometry).Build(Input,Sections,MinSpatialClusters,Error)) return {};
     auto Casters = std::make_unique<FShadowCasters>(Device);
     if (!Casters->Upload(Geometry))
     {

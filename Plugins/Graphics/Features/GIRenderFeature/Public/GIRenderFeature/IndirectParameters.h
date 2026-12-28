@@ -26,6 +26,7 @@ struct FIndirect
     FCardInputs CardInputs{};
     FSkyInputs SkyInputs{};
     std::size_t Mode = 0;
+    std::uint32_t LookupNodes = 0;
 };
 
 } // namespace Maho::GPUDriven::LightingShaders

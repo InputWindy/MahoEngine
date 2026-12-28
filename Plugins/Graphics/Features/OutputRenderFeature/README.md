@@ -26,7 +26,7 @@ if (!Renderer.AssemblePipeline(UI, Screen)) return false;
 两个 Traits 的输入均为 `FDisplayColor`，输出均为 `FOutputColor`。离屏和窗口的后端及 Shader 参数布局按编译期配置分别实例化。前者需要 4 字节推送常量，后者加上旋转参数共需 20 字节。窗口路径固定为 sRGB，无法选择离屏目标名或线性编码。`TRenderFramework::SupportsPipeline` 会拒绝在同一管线重复声明终端。
 
 - 离屏选择 `TOutputRenderFeature<FOutputTraits>`，采用每槽一个具名 RGBA8 UNorm 目标。默认 `TargetName = "Output.Color"`、`Encoding = EOutputEncoding::Linear`，便于检查线性数值。指定 `SRGB` 时生成供显示使用的编码字节。宿主可在测试中通过目标名和提交槽读取结果。不得在目标存续期间用同名登记替换它。
-- 窗口选择 `TOutputRenderFeature<FPresentOutputTraits>`，要求存在可直接绘制的 SDR 交换链。主视图和 UI 一起按表面旋转。UNorm 附件由片元执行 sRGB 编码，sRGB 附件由硬件编码。共享输出独占本图的呈现声明。其他特性和项目钩子不得另行调用 `SetPresentSource` 或 `ImportSwapchainTexture`。`TargetExtent` 是逻辑画面尺寸，表面为 90° 或 270° 时宽高与交换链图像相反。输出按像素中心反向查找，一一对应且不缩放。
+- 窗口选择 `TOutputRenderFeature<FPresentOutputTraits>`，要求存在可直接绘制的 SDR 交换链。主视图和 UI 一起按表面旋转。UNorm 附件由片元执行 sRGB 编码，sRGB 附件由硬件编码。共享输出独占本图的呈现声明。其他特性和项目钩子不得另行调用 `SetPresentSource` 或 `ImportSwapchainTexture`。`Ctx.GetDisplayExtent()` 是逻辑画面尺寸，表面为 90° 或 270° 时宽高与交换链图像相反。输出按像素中心反向查找，一一对应且不缩放。
 - RGB 需要编码时在所有线性合成结束后统一转换，保留线性 alpha。预乘输入先在线性光下完成预乘再编码。读取对应 sRGB 图像后得到预乘线性 RGB。以 UNorm 采样编码字节时须自行解码，禁止直接再次参与线性混合。
 
 实例绑定到单个渲染宿主。挂接、声明、尺寸变更和释放均由驱动线程串行执行。检查挂接、图提交及最终状态。正常退出由宿主排空后释放具名目标，设备故障路径只释放 CPU 引用。该 Feature 每张颜色图声明一次全屏绘制，不发起 CPU 读回或自行等待设备。端到端回归见 [UIRenderOnlyTests](../../../../Tests/Integration/UIRenderOnlyTests.cpp)。

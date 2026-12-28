@@ -3,6 +3,8 @@
 // and device readback. Only the downstream count probe is test-specific.
 #include <Core/Module/ServiceRegistry.h>
 #include <EntryPoint.h>
+#include <RHI/TextureLayout.h>
+#include <Material/VertexFactories/SurfaceBake.h>
 #include <NanoMesh/NanoMeshCodec.h>
 #include <NanoMesh/NanoMeshHierarchy.h>
 #include <StreamingCore/Readback.h>
@@ -78,7 +80,7 @@ constexpr auto VirtualPath = CombineRenderRequirements(Sh::FVSMTraits::Requireme
 constexpr auto CascadePath = CombineRenderRequirements(FCSMPolicy::Requirements,
     TLightResolve<FCascadesOnly>::Requirements);
 static_assert(VirtualPath.MultiDrawIndirect && VirtualPath.Bindless && VirtualPath.MinVertexClipDistances == 4);
-static_assert(!CascadePath.MultiDrawIndirect && !CascadePath.Bindless && CascadePath.MinUniformBufferRange == 416);
+static_assert(!CascadePath.MultiDrawIndirect && !CascadePath.Bindless && CascadePath.MinUniformBufferRange == GPUDriven::LightingShaders::LightingRows * sizeof(FShaderFloat4));
 static_assert(CascadePath.MinTextureDimension2D == 2048 && VirtualPath.DepthFormat == ERHIFormat::D32_SFloat);
 static_assert(TLightResolve<FShadowPipeline>::ResolveVariantCount == 27);
 static_assert(FCascadesOnly::Supports<FCSMPolicy> && !FCascadesOnly::Supports<Sh::FVSMTraits>);
@@ -186,7 +188,7 @@ unsigned Pattern(unsigned Column, unsigned Row)
 
 enum class EScene { Fixed, All, Grid, Pair };
 
-std::shared_ptr<const FScene> BuildScene(EScene Set)
+std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false)
 {
     FMeshAssetMeta Meta;
     Meta.BoundsMin[0] = -.36f;
@@ -202,7 +204,21 @@ std::shared_ptr<const FScene> BuildScene(EScene Set)
     const auto Backend = CreateBackend();
     EXPECT(Backend);
     std::string Error;
-    const std::array RigidData{MakeMesh<FStaticMeshLodPayload>(true), MakeMesh<FStaticMeshLodPayload>(false)};
+    std::array RigidData{MakeMesh<FStaticMeshLodPayload>(true), MakeMesh<FStaticMeshLodPayload>(false)};
+    if (Motion)
+    {
+        // Displace both sides of the silhouette before quantization. Direct,
+        // pulled and caster geometry consume the same frozen asset revision.
+        auto Cooked = BakeSurfaceVertices<FStaticMeshLodPayload>(Meta,RigidData,
+            [](unsigned, unsigned Slot, auto& Vertex)
+            {
+                Vertex.Position[0] += Slot==0 ? -.125f : .125f;
+                return true;
+            });
+        EXPECT(Cooked && Cooked->Meta.BoundsMin[0] < -.48f && Cooked->Meta.BoundsMax[0] > .48f);
+        Meta = Cooked->Meta;
+        std::ranges::move(Cooked->Levels,RigidData.begin());
+    }
     if (Set == EScene::Grid)
     {
         Meta.Lods[1].ScreenSizeHint = .01f;
@@ -251,6 +267,10 @@ std::shared_ptr<const FScene> BuildScene(EScene Set)
         P.Payload = std::move(Payload);
         P.RelativePosition = {0, 0, .5f};
         P.RelativeWorldAabb = {{X - .36f, -.4f, .5f}, {X + .36f, .4f, .5f}};
+        if (Motion)
+        {
+            P.RelativeWorldAabb = {{-2.f,-2.f,-2.f},{2.f,2.f,2.f}};
+        }
         P.VisibilityMask = Layer;
         return P;
     };
@@ -326,7 +346,23 @@ std::shared_ptr<const FScene> BuildScene(EScene Set)
         Merged.Lod.Min = 1;
         Add(Merged, Cluster);
     }
-    auto Scene = Backend->Build({Publish(Proxies), Sources, {&StreamView, 1}, {&Palette, 1}, {&Tile, 1}, Materials}, Error);
+    FSceneInput Input{Publish(Proxies), Sources, {&StreamView, 1}, {&Palette, 1}, {&Tile, 1}, Materials};
+    std::array<FPreviousTransform,2> Prior{};
+    if (Motion)
+    {
+        const auto Object = std::ranges::find(Proxies, unsigned(Static), &FRenderProxy::VisibilityMask);
+        EXPECT(Object != Proxies.end());
+        Prior[0].Proxy = Object->Key();
+        Prior[0].World[12] = .25f;
+        Prior[0].World[14] = .5f;
+        Prior[1] = Prior[0];
+        Input.PreviousTransforms = Prior;
+        EXPECT(!Backend->Build(Input, Error)); // duplicate
+        Prior[1].Instance = 1;
+        EXPECT(!Backend->Build(Input, Error)); // stale instance
+        Input.PreviousTransforms = std::span(Prior).first(1);
+    }
+    auto Scene = Backend->Build(Input, Error);
     if (!Scene) std::fprintf(stderr, "GPUDriven scene build failed: %s\n", Error.c_str());
     EXPECT(Scene && Scene->Batches.size() == (IncludeRigid ? 4u : 3u));
     return Scene;
@@ -344,6 +380,7 @@ public:
     enum class EReject { None, BeforeExecute, AfterUpload, Recording };
     EReject Reject = EReject::None;
     bool DidReject = false;
+    bool ExpectMotion = false;
     bool HasLate = false;
     FCounts Late{};
     std::string_view GetName() const noexcept override { return "GPUDriven.TestCounts"; }
@@ -383,6 +420,24 @@ public:
         const auto Bytes = Out->BatchCount * sizeof(std::uint32_t);
         const auto* Images = Ctx.Blackboard->Find<FRenderViews>();
         if (!Images || !Images->Main.SceneDepth.Texture.IsValid()) return Ctx.RequestAbort();
+        if (Images->Main.Velocity.Texture.IsValid() != ExpectMotion) return Ctx.RequestAbort();
+        if (const auto Motion = Images->Main.Velocity.Texture; Motion.IsValid())
+        {
+            if (!Images->Captures.empty()) return Ctx.RequestAbort();
+            if (!Ctx.Builder.AddPass("Test.Motion", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+            {
+                if (!P.ReadTexture(Motion, ERHITextureState::TransferSrc)
+                    || !P.WriteBuffer(Dst, ERHIBufferState::TransferDst)) return {};
+                return [=](const FRDGPassContext& C)
+                {
+                    FRHITextureCopyRegion Region{};
+                    Region.TextureOffset = {int(.41f * Side), Side / 2, 0};
+                    Region.Extent = {1,1,1};
+                    C.CommandList.CopyTextureToBuffer(C.GetRHITexture(Motion), C.GetRHIBuffer(Dst),
+                        Region, 2 * sizeof(FCounts));
+                };
+            }, ERDGPassFlags::NeverCull)) return Ctx.RequestAbort();
+        }
         const auto& Captures = Images->Captures;
         if (!std::ranges::all_of(Captures, [](const auto& V) { return V.bDepthOnly && V.SceneDepth.Texture.IsValid(); }))
         {
@@ -703,9 +758,9 @@ void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceI
     ++Limit.Raw.MaxTextureDimension2D;
     --Limit.Raw.MaxUniformBufferRange;
     EXPECT(!CheckRenderRequirements(Light, Limit));
-    Limit.Raw.MaxUniformBufferRange = 416;
+    Limit.Raw.MaxUniformBufferRange = GPUDriven::LightingShaders::LightingRows * sizeof(FShaderFloat4);
     EXPECT(CheckRenderRequirements(Bare, Limit) && CheckRenderRequirements(Cascaded, Limit));
-    Limit.Raw.MaxUniformBufferRange = 415;
+    --Limit.Raw.MaxUniformBufferRange;
     EXPECT(!CheckRenderRequirements(Bare, Limit) && !CheckRenderRequirements(Cascaded, Limit));
 
     // Check each optional texture independently using declarations only. Never
@@ -922,6 +977,23 @@ struct FRun
         Draw(Static, {2});
         Pixel(-.18f, Red);
         Pixel(.18f, Green);
+        // Two uses of one external texture count once. Shrinking either
+        // budget must reject even on a warm slot. At exact capacity the
+        // same scene must recover without dropping a visible draw.
+        const auto TextureBytes = RHI::Texture2DPayloadBytes(Assets.Albedo.Desc);
+        const auto DeviceBytes = Assets.Probe->DeviceResidentBytes;
+        EXPECT(Assets.Probe->MaterialTextures == 1 && Assets.Probe->MaterialTextureBytes == TextureBytes);
+        EXPECT(TextureBytes && DeviceBytes);
+        for (bool Texture : {true,false})
+        {
+            View.Residency = {DeviceBytes - !Texture, TextureBytes - Texture};
+            Tasks.Advance(Tasks.Frame()+1);
+            EXPECT(!Assets.Renderer.RenderFrame(Tasks,{.UserFrameData=&View}));
+        }
+        View.Residency = {DeviceBytes,TextureBytes};
+        Draw(Static, {2});
+        Pixel(-.18f, Red);
+        View.Residency = {};
         // The same cyan texture is a tangent-space (-1,1,1) normal on the
         // left section and albedo on the terrain. The right has a flat normal.
         View.Sun = {-1, 0, 0, 1};
@@ -1272,6 +1344,11 @@ struct FRun
 #include "GPUDrivenDepthTests.h"
 #include "GPUDrivenQuantizedTests.h"
 #include "GPUDrivenSurfaceTests.h"
+MAHO_BEGIN_SHADER_PARAMETERS(FWrongPassParameters)
+    MAHO_SHADER_VALUE(FShaderMatrix4, ViewProjection)
+    MAHO_SHADER_VALUE(FShaderFloat4, Sun)
+MAHO_END_SHADER_PARAMETERS()
+#include "GPUDrivenMotionTests.h"
 #include "NanoMeshCutTests.h"
 #include "GPUDrivenVirtualGeometryTests.h"
 #include "GPUDrivenLightingTests.h"
@@ -1352,6 +1429,12 @@ class FGPUDrivenTests final : public FEngineBase
         EXPECT(ComputeFlatCullThreads(0, 4) == 0);
         EXPECT(ComputeFlatCullThreads(65, 1) == 128);
         EXPECT(ComputeFlatCullThreads(UINT32_MAX, UINT32_MAX) == UINT32_MAX);
+        static_assert(RHI::GetFormatLinearSize(ERHIFormat::BC1_SRGB,5,7,1,1) == 32);
+        static_assert(RHI::GetFormatLinearSize(ERHIFormat::ASTC_6x6_UNorm,7,7,1,1) == 64);
+        static_assert(!RHI::GetFormatLinearSize(ERHIFormat::R16G16B16A16_SFloat, UINT32_MAX,UINT32_MAX,1,1));
+        static_assert(RHI::Texture2DPayloadBytes({5,7,3,ERHIFormat::BC1_UNorm}) == 48);
+        static_assert(!RHI::Texture2DPayloadBytes({5,7,4,ERHIFormat::BC1_UNorm}));
+        static_assert(!RHI::Texture2DPayloadBytes({UINT32_MAX,UINT32_MAX,2,ERHIFormat::R8_UNorm}));
         CheckShadowVertices();
         CheckShadowScenePackets(Renderer, *Device);
         TestGPUDrivenAdmission(*Device);
@@ -1365,6 +1448,67 @@ class FGPUDrivenTests final : public FEngineBase
             FGeometry Bad({FSurface{Ground, {}, Assets.Albedo, Conflict}});
             EXPECT(!Renderer.AttachExternalFeature(&Bad));
             EXPECT(Bad.WasReleased() && !Renderer.GetFeatureCount());
+        }
+        {
+            struct FWrongPass final : IMaterialPassTemplate
+            {
+                std::string_view GetName() const noexcept override { return "Test.WrongLayout"; }
+                bool ShouldCompile(const FMaterialAsset&, const FMaterialStaticAnalysisResult&,
+                    const IMaterialVertexFactory&) const noexcept override { return true; }
+                std::vector<EShaderStageType> GetRequiredStages(const FMaterialAsset&,
+                    const FMaterialStaticAnalysisResult&) const override { return {}; }
+                FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&,
+                    const IMaterialVertexFactory& VF, bool Bindless) const noexcept override
+                {
+                    // Valid for a material, missing the mesh recorder's visible rows.
+                    return FMaterialPassBindingLayout::FromParameters<FWrongPassParameters>(VF, Bindless);
+                }
+                bool EmitStageGlsl(EShaderStageType, const FMaterialEmitContext&,
+                    std::string&, std::string&) const override { return false; }
+                FMaterialHash128 GetCodeHash() const noexcept override { return {}; }
+            };
+            struct FWrongTraits : TGeometryTraits<Translucency::FAlphaTraits>
+            {
+                static const Translucency::FPass* Pass()
+                {
+                    static const FWrongPass Shader;
+                    static const auto Value = Translucency::FPass::Bind<Translucency::FAlphaTraits>(Shader);
+                    return &Value;
+                }
+            };
+            TGeometryRenderFeature<FWrongTraits> Bad({FSurface{Ground}});
+            EXPECT(!Renderer.AttachExternalFeature(&Bad) && Bad.WasReleased()
+                && Bad.GetAttachError().find("Translucency pass layout") != std::string_view::npos);
+        }
+        {
+            for (const char* Code : {"discard;", "surf.Opacity = 0.0;", "ao = fwidth(uv.x);", "#define X 1", "}",
+                                      "surf.BaseColor = PARAM_BaseColor.xyz;", "ao = texelFetch(test,0).x;"})
+            {
+                FSurface Invalid{Ground};
+                Invalid.Program.Body = Code;
+                FGeometry Bad({Invalid});
+                EXPECT(!Renderer.AttachExternalFeature(&Bad) && Bad.WasReleased() && !Bad.GetAttachError().empty());
+            }
+        }
+        {
+            FSurface Invalid{Ground};
+            Invalid.Program.Body = "// first line\nsurf.BaseColor = MissingSurfaceInput;";
+            FGeometry Bad({Invalid});
+            EXPECT(Renderer.AttachExternalFeature(&Bad));
+            FMaterialCompileDiagnostic Diagnostic;
+            const auto End = std::chrono::steady_clock::now()+std::chrono::seconds(30);
+            while (Bad.GetProgramState(&Diagnostic) == EMaterialPermutationState::Pending
+                && std::chrono::steady_clock::now()<End)
+            {
+                Material.PumpAsyncCompilations();
+                std::this_thread::yield();
+            }
+            const auto State = Bad.GetProgramState(&Diagnostic);
+            EXPECT(Renderer.DetachExternalFeature(&Bad));
+            std::printf("GPUDriven bad expression section=%s line=%u %s\n", Diagnostic.Section.c_str(),
+                Diagnostic.Line,Diagnostic.Message.c_str());
+            EXPECT(State == EMaterialPermutationState::Failed && Diagnostic.Section=="Variant1" && Diagnostic.Line==2);
+            EXPECT(Bad.GetProgramState()==EMaterialPermutationState::Unavailable && Bad.WasReleased());
         }
         Feature.emplace(std::vector<FSurface>{
             {Left, {1, 0, 0, 1}, {}, Assets.Albedo}, {Right, {0, 1, 0, 1}}, {Override, {0, 0, 1, 1}},
@@ -1417,6 +1561,7 @@ class FGPUDrivenTests final : public FEngineBase
         CheckSurfaceCache(Run);
         TestLargeMaterial(Run);
         TestSurfaceModels(Run, Feature);
+        TestMotion(Run);
         EXPECT(Renderer.AttachExternalFeature(&UntexturedVSM));
         TestLiveShadows(Run);
         EXPECT(Renderer.DetachExternalFeature(&UntexturedVSM));

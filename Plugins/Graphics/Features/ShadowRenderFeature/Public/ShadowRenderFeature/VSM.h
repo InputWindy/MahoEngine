@@ -22,6 +22,7 @@ struct FLiveVSM
     FShaderMatrix4 ViewProjection{};
     FShaderFloat3 Camera{};
     FShaderFloat3 Direction{0,0,-1}; // light travel
+    bool CameraCut = false; // evaluate this view's own pressure immediately
 
     // On the declaration driver, report each submission before reuse. This
     // neither waits for retirement nor transfers ownership of the providers.
@@ -37,6 +38,7 @@ struct FVSMSettings
 {
     VirtualShadow::FClipmapResolution Resolution{};
     VirtualShadow::FShadowFilter Filter{2.e-7f,4,4,1.f};
+    bool CameraCut = false;
 };
 
 struct FVSMRequest
@@ -114,7 +116,7 @@ struct TVSMTraits
         };
         const auto* Packet = Graph.AllocObject<FPacket>(FLiveVSM{&Provider, &Casters,
             Settings.Resolution, Settings.Filter, Casters.CacheRevision(), {},
-            View.ViewProjection, View.Camera, View.Direction}, Graph.GetGraphId());
+            View.ViewProjection, View.Camera, View.Direction, Settings.CameraCut}, Graph.GetGraphId());
         return Packet ? &Packet->Request : nullptr;
     }
 

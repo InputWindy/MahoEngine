@@ -33,6 +33,8 @@ struct FSurfaceCardSet
 };
 
 // Read-only graph-local views. Card and object counts must match the table sizes.
+// For IndexedObjects upload FCardLookup::Packet() in Objects and preserve
+// ObjectCount. Otherwise Objects is exactly ObjectCount plain object records.
 // The sky cube holds linear radiance, with six faces per mip, ordered +X/-X/+Y/-Y/+Z/-Z.
 struct FBinding
 {
@@ -40,6 +42,7 @@ struct FBinding
     FRDGTextureHandle Radiance{}, Depth{}, SkyCube{};
     std::uint32_t CardCount{}, ObjectCount{};
     std::array<FShaderFloat3, 9> SkySH{};
+    bool IndexedObjects = false;
 };
 
 static_assert(sizeof(FSurfaceCard)==112 && sizeof(FSurfaceCardSet)==80);

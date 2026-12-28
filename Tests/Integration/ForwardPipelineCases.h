@@ -29,8 +29,16 @@ using FClock = std::chrono::steady_clock;
 constexpr FRHIExtent2D Size{320,180};
 using FCascades = Shadow::TCSMTraits<2,128>;
 using FShadows = Shadow::TShadowPipeline<FCascades::FSamplingPolicy>;
-using FMobile = Forward::TForwardPipeline<Forward::TMobileTraits<>, FShadows>;
-using FPlus = Forward::TForwardPipeline<Forward::TForwardPlusTraits<>, FShadows>;
+struct FSurfaces
+{
+    static constexpr std::array<std::string_view,2> Programs{
+        "surf.BaseColor = custom0.rgb * step(-0.9, mp.WorldPos.x); surf.Emissive = custom1.rgb;",
+        "surf.BaseColor = vec3(0,1,0) * step(-0.1, uv.x);"};
+};
+using FMobile = Forward::TForwardPipeline<Forward::TMobileTraits<
+    Forward::FCPUVisibility, Forward::FSimpleLights, Forward::FBakedGI, FSurfaces>, FShadows>;
+using FPlus = Forward::TForwardPipeline<Forward::TForwardPlusTraits<
+    Forward::FGPUVisibility, Forward::FClusteredLights, Forward::FBakedGI, FSurfaces>, FShadows>;
 
 #define CHECK(Expr) do { if (!(Expr)) throw std::runtime_error( \
     std::string("ForwardPipeline line ") + std::to_string(__LINE__) + " failed " #Expr); } while (false)

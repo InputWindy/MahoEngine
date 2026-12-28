@@ -1102,6 +1102,11 @@ protected:
 			EXPECT(Mat->FindVertexFactory(Mesh3DVF.GetName()) == &Mesh3DVF);
 			EXPECT(!Mat->FindVertexFactory("Unknown.Mesh"));
 			EXPECT(Mat->RegisterShadingModel(&SimpleLitModel));
+			struct FInvalidName final : FSprite2DPassTemplate
+			{
+				std::string_view GetName() const noexcept override { return {"A\0B", 3}; }
+			} InvalidName;
+			EXPECT(!Mat->RegisterPassTemplate(&InvalidName));
 			EXPECT(Mat->RegisterPassTemplate(&SpritePass));
 			EXPECT(Mat->RegisterPassTemplate(&ForwardPass));
 			EXPECT(Mat->RegisterPassTemplate(&GBufferPass));

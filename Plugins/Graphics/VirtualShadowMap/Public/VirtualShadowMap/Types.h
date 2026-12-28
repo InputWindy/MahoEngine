@@ -29,6 +29,11 @@ struct FPageGeometry
     FRDGBufferHandle Vertices{}, Indices{}, Clusters{}, Materials{};
     std::uint32_t VertexCount = 0, IndexCount = 0, ClusterCount = 0, MaterialCount = 0;
     std::span<const FRDGTextureHandle> Textures;
+    // Optional acceleration. Append one cluster-sized summary per contiguous
+    // group of 64 clusters (final group may be short). Its box and LOD
+    // interval must cover every member. ClusterCount excludes these rows.
+    // Zero selects the plain cluster stream, with no extra buffers or passes.
+    std::uint32_t ClusterGroupCount = 0;
 };
 
 using Shadow::FImage;

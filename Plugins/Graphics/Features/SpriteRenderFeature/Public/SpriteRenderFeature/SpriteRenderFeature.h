@@ -1,15 +1,19 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #pragma once
-#include <tuple>
 
 #include <RenderFramework/IRenderFeature.h>
 #include <RenderFramework/RenderResources.h>
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace Maho::Sprite
@@ -27,22 +31,38 @@ struct FSprite
     std::uint32_t OverlayAtlas = 0;
 };
 
+// Only the authored specialization extends the CPU and GPU instance.
+// Program is 1-based. Zero uses the original atlas crossfade and tint.
+struct FProgramSprite : FSprite
+{
+    std::uint32_t Program = 0;
+    FShaderFloat4 Custom0{}, Custom1{};
+};
+
+struct FDefaultSurfaces
+{
+    static constexpr std::array<std::string_view, 0> Programs{};
+};
+
 // Put a typed request on the graph blackboard. Its span is only borrowed
 // during declaration. Later entries cover earlier ones. FSceneColor receives
 // scene light before post processing. FDisplayColor bypasses that transform.
-template<class TColor>
+template<class TColor, class TItem = FSprite>
 struct TCanvasRequest
 {
     static constexpr bool bDeclarationOnly = true;
-    std::span<const FSprite> Sprites;
+    std::span<const TItem> Sprites;
     FRHIClearColor Clear{0, 0, 0, 0}; // Linear premultiplied RGBA.
 };
 
-struct FSceneOverlayRequest
+template<class TItem>
+struct TSceneOverlayRequest
 {
     static constexpr bool bDeclarationOnly = true;
-    std::span<const FSprite> Sprites;
+    std::span<const TItem> Sprites;
 };
+
+using FSceneOverlayRequest = TSceneOverlayRequest<FSprite>;
 
 struct FBatchStats
 {
@@ -60,16 +80,17 @@ struct FBatchStats
 // packet or stale instance cancels the graph. Retry with fresh inputs.
 struct FNoPlane {};
 
-template<class TPlane>
+template<class TPlane, bool Authored = false>
 class TBatchBackend
 {
 public:
+    using FItem = std::conditional_t<Authored, FProgramSprite, FSprite>;
     TBatchBackend() = default;
     TBatchBackend(const TBatchBackend&) = delete;
     TBatchBackend& operator=(const TBatchBackend&) = delete;
 
-    [[nodiscard]] bool Initialize(const FRenderContext& Ctx);
-    [[nodiscard]] bool Record(const FRenderFrameContext& Ctx, std::span<const FSprite> Sprites,
+    [[nodiscard]] bool Initialize(const FRenderContext& Ctx, std::span<const std::string_view> Programs = {});
+    [[nodiscard]] bool Record(const FRenderFrameContext& Ctx, std::span<const FItem> Sprites,
                               FRDGRenderTargetBinding Target, const TPlane& Plane);
     void Shutdown(const FRenderContext& Ctx) noexcept;
     void DeviceFault() noexcept;
@@ -78,6 +99,8 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> AddAtlas(FRHIExtent2D Size, std::span<const std::byte> Pixels);
     [[nodiscard]] FMaterialInstanceHandle CreateInstance(FVec4 Tint = {1, 1, 1, 1}, float Overlay = 0);
     [[nodiscard]] bool DestroyInstance(FMaterialInstanceHandle Handle);
+    // Driver-only. Valid until the next Initialize attempt or destruction.
+    [[nodiscard]] std::string_view GetAttachError() const noexcept { return AttachError; }
     [[nodiscard]] FBatchStats GetStats() const noexcept { return Stats; }
     [[nodiscard]] bool WasCleanupSuccessful() const noexcept { return bClean; }
 
@@ -96,6 +119,8 @@ private:
     FMaterialPassBindingLayout Bindings;
     bool bFactory = false, bPass = false, bClean = true;
     FBatchStats Stats{};
+    std::uint32_t ProgramCount = 0;
+    std::string AttachError;
     void Reset() noexcept;
 };
 
@@ -127,10 +152,13 @@ struct FBatchTraits
 
 // A transparent canvas is a producer, a scene overlay is a single Load
 // attachment pass. They never share an untyped frame pointer with 3D geometry.
-template<class TColor> requires (std::same_as<TColor, FSceneColor> || std::same_as<TColor, FDisplayColor>)
+template<class TColor, class TSurfaces = FDefaultSurfaces>
+    requires (std::same_as<TColor, FSceneColor> || std::same_as<TColor, FDisplayColor>)
 struct TCanvasTraits : FBatchTraits
 {
-    using FInput = TCanvasRequest<TColor>;
+    using Surfaces = TSurfaces;
+    using Backend = TBatchBackend<FNoPlane, !Surfaces::Programs.empty()>;
+    using FInput = TCanvasRequest<TColor, typename Backend::FItem>;
     using FOutput = TColor;
     using FProduces = std::tuple<FOutput>;
     static constexpr std::int32_t Order = 0;
@@ -144,7 +172,8 @@ struct TCanvasTraits : FBatchTraits
         if (!(C.A >= 0 && C.A <= 1)) return false;
         for (float V : {C.R, C.G, C.B})
             if (!(V >= 0 && V <= (Scene && C.A > 0 ? 65504.f : C.A))) return false;
-        const auto Handle = Ctx.Builder.CreateTransientTexture({Ctx.TargetExtent.Width, Ctx.TargetExtent.Height, 1,
+        const auto Grid = Scene ? Ctx.TargetExtent : Ctx.GetDisplayExtent();
+        const auto Handle = Ctx.Builder.CreateTransientTexture({Grid.Width, Grid.Height, 1,
             ERHIFormat::R16G16B16A16_SFloat, ERHITextureUsage::ColorAttachment | ERHITextureUsage::Sampled,
             Scene ? "Sprite.SceneColor" : "Sprite.DisplayColor"});
         if (!Handle.IsValid()) return false;
@@ -161,9 +190,12 @@ struct TCanvasTraits : FBatchTraits
     }
 };
 
-struct FSceneOverlayTraits : FBatchTraits
+template<class TSurfaces = FDefaultSurfaces>
+struct TSceneOverlayTraits : FBatchTraits
 {
-    using FInput = FSceneOverlayRequest;
+    using Surfaces = TSurfaces;
+    using Backend = TBatchBackend<FNoPlane, !Surfaces::Programs.empty()>;
+    using FInput = TSceneOverlayRequest<typename Backend::FItem>;
     using FConsumes = std::tuple<FSceneColor>;
     using FOutput = FSceneColor;
     static constexpr std::int32_t Order = 500;
@@ -189,6 +221,8 @@ struct FSceneOverlayTraits : FBatchTraits
     static void Publish(const FRenderFrameContext&, FOutput) noexcept {}
 };
 
+using FSceneOverlayTraits = TSceneOverlayTraits<>;
+
 template<class TTraits>
 class TSpriteRenderFeature final : public TRenderFeatureBase<TTraits>
 {
@@ -200,7 +234,12 @@ public:
     [[nodiscard]] auto& GetBackend() noexcept { return Backend; }
     [[nodiscard]] const auto& GetBackend() const noexcept { return Backend; }
 
-    bool OnAttach(const FRenderContext& Ctx) override { return Backend.Initialize(Ctx); }
+    bool OnAttach(const FRenderContext& Ctx) override
+    {
+        if constexpr (requires { requires (!TTraits::Surfaces::Programs.empty()); })
+            return Backend.Initialize(Ctx, TTraits::Surfaces::Programs);
+        else return Backend.Initialize(Ctx);
+    }
     void OnDetach(const FRenderContext& Ctx) noexcept override { Backend.Shutdown(Ctx); }
     void OnDeviceFault() noexcept override { Backend.DeviceFault(); }
     void OnRecord(const FRenderFrameContext& Ctx) override

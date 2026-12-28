@@ -335,7 +335,7 @@ struct FUIDrawBackend::FImpl
         auto& Graph = Ctx.Builder;
         auto* Views = Ctx.Blackboard->Find<FRenderViews>();
         if (Graph.GetPresentSource().IsValid() || (Views && Views->Main.OutputColor.Texture.IsValid())) return false;
-        const auto Extent = Ctx.TargetExtent;
+        const auto Extent = Ctx.GetDisplayExtent();
         FRDGTextureHandle Target{};
         FDrawPass Draw{};
         if (CanvasClear)

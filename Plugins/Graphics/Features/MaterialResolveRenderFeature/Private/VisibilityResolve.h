@@ -18,6 +18,11 @@ MAHO_BEGIN_SHADER_PARAMETERS(FResolveParameters)
     MAHO_SHADER_VALUE(std::uint32_t, Compact)
 MAHO_END_SHADER_PARAMETERS()
 
+MAHO_BEGIN_SHADER_PARAMETERS(FVelocityResolveParameters)
+    MAHO_INCLUDE_SHADER_PARAMETERS(FResolveParameters, Base)
+    MAHO_UNIFORM_BUFFER(MotionView, 8)
+MAHO_END_SHADER_PARAMETERS()
+
 // Classification emits one quad per occupied tile, or per binned pixel.
 // Tile edges are shared and clipped by the attachment viewport.
 inline constexpr auto ResolveVertex = R"glsl(
@@ -34,22 +39,24 @@ void main() {
 inline constexpr auto ResolveFragment = R"glsl(
 layout(location=0) out vec4 Color;
 layout(location=1) out vec4 NormalRoughness;
-vec3 sampleGrad(uint ref, vec2 uv, vec2 dx, vec2 dy) {
-    return textureGrad(uMahoBindlessTextures[nonuniformEXT(ref & TextureSlotMask)], uv, dx, dy).rgb;
-}
-
 void main() {
     uvec2 key = texelFetch(Identifiers, ivec2(gl_FragCoord.xy), 0).xy;
     if (key.x == 0u) discard;
     uvec4 row = drawAt(key.x - 1u);
     uint j = rasterProgram(row.w);
-    mat4 model = modelAt(row.x);
+    uint object = row.x * 36u;
     uint i0 = vertexAt(row, key.y * 3u);
     uint i1 = vertexAt(row, key.y * 3u + 1u);
     uint i2 = vertexAt(row, key.y * 3u + 2u);
-    vec4 p0 = Params.ViewProjection * (model * vec4(displace(VFQuantizedPosition(i0), j), 1.0));
-    vec4 p1 = Params.ViewProjection * (model * vec4(displace(VFQuantizedPosition(i1), j), 1.0));
-    vec4 p2 = Params.ViewProjection * (model * vec4(displace(VFQuantizedPosition(i2), j), 1.0));
+    vec3 q0 = displace(VFQuantizedPosition(i0), j);
+    FVertexFactoryOutput v0 = VFQuantizedSample(i0,q0,q0,object,row.w);
+    vec4 p0 = Params.ViewProjection * vec4(v0.WorldPosition, 1.0);
+    vec3 q1 = displace(VFQuantizedPosition(i1), j);
+    FVertexFactoryOutput v1 = VFQuantizedSample(i1,q1,q1,object,row.w);
+    vec4 p1 = Params.ViewProjection * vec4(v1.WorldPosition, 1.0);
+    vec3 q2 = displace(VFQuantizedPosition(i2), j);
+    FVertexFactoryOutput v2 = VFQuantizedSample(i2,q2,q2,object,row.w);
+    vec4 p2 = Params.ViewProjection * vec4(v2.WorldPosition, 1.0);
 
     // Perspective-correct barycentrics without dividing by a vertex's clip W:
     // solve sum(weight_i * (clip.xy_i - ndc * clip.w_i)) == 0. This also
@@ -63,50 +70,33 @@ void main() {
     float sum = dot(area, vec3(1));
     if (sum == 0.0) discard;
     vec3 t = area / sum;
-    mat3x2 tex = mat3x2(VFQuantizedUV(i0),VFQuantizedUV(i1),VFQuantizedUV(i2));
+    mat3x2 tex = mat3x2(v0.UV0,v1.UV0,v2.UV0);
     vec2 uv = tex * t;
     vec3 gx = cross(y, w) * (2.0 / Params.Extent.x);
     vec3 gy = cross(w, x) * (2.0 / Params.Extent.y);
     vec2 dx = (tex * gx - uv * dot(gx, vec3(1))) / sum;
     vec2 dy = (tex * gy - uv * dot(gy, vec3(1))) / sum;
 
-    vec4 transform = PARAM_FOR_UVScaleOffset(row.w);
-    uv = uv * transform.xy + transform.zw;
-    dx *= transform.xy;
-    dy *= transform.xy;
-    vec3 orm = vec3(1.0, PARAM_FOR_Roughness(row.w), PARAM_FOR_Metallic(row.w));
-    if (PARAM_FOR_HasORM(row.w)) {
-        orm *= clamp(sampleGrad(PARAM_FOR_ORM(row.w),uv,dx,dy), 0.0, 1.0);
-        orm.g = max(orm.g, 0.04);
-    }
-    vec4 e = PARAM_FOR_EmissionModel(row.w);
-    if (PARAM_FOR_HasEmission(row.w)) e.rgb *= sampleGrad(PARAM_FOR_EmissionMap(row.w),uv,dx,dy);
+    vec3 n = mat3(v0.WorldNormal,v1.WorldNormal,v2.WorldNormal) * t;
+    vec4 tangent = mat3x4(v0.WorldTangent,v1.WorldTangent,v2.WorldTangent) * t;
+    vec3 world = mat3(v0.WorldPosition,v1.WorldPosition,v2.WorldPosition) * t;
+#ifdef MAHO_VELOCITY
+    vec3 previous = mat3(v0.PreviousWorldPosition,v1.PreviousWorldPosition,v2.PreviousWorldPosition) * t;
+    // Time-dependent displacement without an earlier pose must reject
+    // history rather than publishing an incorrect zero-motion vector.
+    SceneMotion = j != 0u && uintBitsToFloat(RasterData[j+4u]) != 0.0
+        ? vec4(0,0,0,-1) : surfaceMotion(world,previous);
+#endif
+    FMaterialPixelParams mp = FMaterialPixelParams(world, n, uv, vec4(1.0), row.w);
+    FMaterialSurfaceOut surf = MahoDefaultSurface();
+    float ao;
+    Surface(mp, tangent, dx, dy, surf, ao);
+    vec4 e = vec4(surf.Emissive, PARAM_FOR_EmissionModel(row.w).w);
     vec3 tint = PARAM_FOR_TintClip(row.w).xyz;
-    vec3 albedo = PARAM_FOR_BaseColor(row.w).rgb;
-    if (PARAM_FOR_Textured(row.w)) albedo *= sampleGrad(PARAM_FOR_Albedo(row.w), uv, dx, dy);
-    mat3 m = mat3(model);
-    mat3 cofactors = mat3(cross(m[1],m[2]), cross(m[2],m[0]), cross(m[0],m[1]));
-    float orientation = sign(dot(m[0], cofactors[0]));
-    vec3 local0 = VFQuantizedNormal(i0), local1 = VFQuantizedNormal(i1), local2 = VFQuantizedNormal(i2);
-    vec3 n0 = normalize(cofactors * local0) * orientation;
-    vec3 n1 = normalize(cofactors * local1) * orientation;
-    vec3 n2 = normalize(cofactors * local2) * orientation;
-    vec3 n = normalize(mat3(n0,n1,n2) * t);
-    if (PARAM_FOR_HasNormal(row.w)) {
-        vec4 t0 = VFQuantizedTangent(i0, local0), t1 = VFQuantizedTangent(i1, local1), t2 = VFQuantizedTangent(i2, local2);
-        vec3 a0 = m * t0.xyz, a1 = m * t1.xyz, a2 = m * t2.xyz;
-        vec3 a = mat3(normalize(a0 - n0 * dot(a0,n0)), normalize(a1 - n1 * dot(a1,n1)),
-                      normalize(a2 - n2 * dot(a2,n2))) * t;
-        a = normalize(a - n * dot(a, n));
-        float hand = sign(dot(t, vec3(t0.w,t1.w,t2.w))) * orientation;
-        vec3 b = cross(n, a) * hand;
-        vec3 local = sampleGrad(PARAM_FOR_NormalMap(row.w), uv, dx, dy) * 2.0 - 1.0;
-        n = normalize(mat3(a,b,n) * local);
-    }
-    EncodedSurface = packSurface(e,tint,orm.r);
-    Color = Params.Deferred != 0u ? vec4(albedo, orm.b)
-        : vec4(forwardSurface(albedo,n,e,tint,Params.Sun.xyz,Params.Sun.w,orm.r),1.0);
-    NormalRoughness = vec4(n,orm.g);
+    EncodedSurface = packSurface(e,tint,ao);
+    Color = Params.Deferred != 0u ? vec4(surf.BaseColor, surf.Metallic)
+        : vec4(forwardSurface(surf.BaseColor,surf.Normal,e,tint,Params.Sun.xyz,Params.Sun.w,ao),1.0);
+    NormalRoughness = vec4(surf.Normal,surf.Roughness);
 }
 )glsl";
 
@@ -129,9 +119,11 @@ public:
     }
     catch (...) { return {}; }
 
-    FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset&, const IMaterialVertexFactory& VF,
+    FMaterialPassBindingLayout GetBindingLayout(const FMaterialAsset& Asset, const IMaterialVertexFactory& VF,
                                                 bool Bindless) const noexcept override
     {
+        if (!Asset.FindCodeBlock("Velocity").empty())
+            return FMaterialPassBindingLayout::FromParameters<FVelocityResolveParameters>(VF, Bindless);
         return FMaterialPassBindingLayout::FromParameters<FResolveParameters>(VF, Bindless);
     }
 
@@ -150,12 +142,21 @@ public:
             return true;
         }
         if (Stage != EShaderStageType::Fragment) return false;
-        Out += "\nconst uint TextureSlotMask = " + std::to_string(FMaterialTextureRef::KSlotMask) + "u;\n";
+        if (!Ctx.FindWrappedCodeBlock("Velocity").empty())
+        {
+            Out += "\n#define MAHO_VELOCITY\n";
+            Out += MotionSource;
+        }
+        Out += Ctx.ShadingModelLibraryGlsl;
+        AppendSurfaceProgram(Ctx, Out);
         Out += ProgramSource;
         Out += GeometrySource;
-        Out += QuantizedVertex::Position;
-        Out += QuantizedVertex::UV;
-        Out += QuantizedVertex::Basis;
+        if (Ctx.VertexFactoryGlsl.empty())
+        {
+            Error = "Visibility resolve requires a fragment-capable vertex factory";
+            return false;
+        }
+        Out += Ctx.VertexFactoryGlsl;
         Out += SurfaceEncoding;
         Out += ResolveFragment;
         return true;
@@ -167,13 +168,12 @@ public:
         static const auto Hash = []() noexcept
         {
             FMaterialHasher H;
-            H.AppendText("GPUDriven.VisResolve.1");
+            H.AppendText("GPUDriven.VisResolve.2");
+            HashSurfaceProgram(H);
             H.AppendText(ResolveVertex);
             H.AppendText(ProgramSource);
             H.AppendText(GeometrySource);
-            H.AppendText(QuantizedVertex::Position);
-            H.AppendText(QuantizedVertex::UV);
-            H.AppendText(QuantizedVertex::Basis);
+            // The material permutation includes the selected vertex factory hash.
             H.AppendText(SurfaceEncoding);
             H.AppendText(ResolveFragment);
             return H.Finalize128();

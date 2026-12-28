@@ -71,7 +71,7 @@ public:
             const auto* Lights = Forward::TGraphOutput<Forward::FSimpleList>::Read(Ctx);
             CHECK(Draws && Draws->Opaque.size() == 3 && Draws->Alpha.size() == 1);
             CHECK(Lights && Lights->Count == 1);
-            CHECK(Ctx.Builder.GetBufferSize(Draws->Objects) == 4*80);
+            CHECK(Ctx.Builder.GetBufferSize(Draws->Objects) == 4*112);
         }
     }
     void Check() const requires Desktop
@@ -95,7 +95,7 @@ public:
     }
 };
 
-template<bool Desktop>
+template<bool Desktop, bool Atlas = false>
 void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
 {
     In.Objects.clear();
@@ -105,6 +105,12 @@ void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
         O.PositionScale = {float(I%32)/16.f - .96875f + (I < 1024 ? 0 : 4),
                            float((I/32)%32)/16.f - .96875f, .4f, .025f};
         O.Section = I % 3;
+        if constexpr (Atlas)
+        {
+            O.AtlasRegion = I % 2;
+            O.Program = I % 4;
+            O.Custom0 = {.5f,.2f,.7f,1};
+        }
         O.AlbedoOpacity[3] = I % 16 == 0 ? .5f : 1.f;
         In.Objects.push_back(O);
     }
@@ -162,9 +168,9 @@ void Measure(auto& Renderer, FTaskSystem& Tasks, FInput& In)
         std::ranges::sort(Samples);
         return Samples[(Samples.size()-1)*P/100];
     };
-    std::printf("Forward path=%s %ux%u instances=2048 lights=32 graphs=%zu render_us_p50=%.2f render_us_p95=%.2f"
+    std::printf("Forward path=%s atlas=%d %ux%u instances=2048 lights=32 graphs=%zu render_us_p50=%.2f render_us_p95=%.2f"
                 " gpu_samples=%zu gpu_forward_sum_us_p50=%.2f gpu_forward_sum_us_p95=%.2f creates=%llu destroys=%llu\n",
-                Desktop ? "ForwardPlus" : "Mobile", Size.Width, Size.Height, Cpu.size(),
+                Desktop ? "ForwardPlus" : "Mobile", int(Atlas), Size.Width, Size.Height, Cpu.size(),
                 Percentile(Cpu,50), Percentile(Cpu,95), Gpu.size(), Percentile(Gpu,50), Percentile(Gpu,95),
                 static_cast<unsigned long long>(Creates), static_cast<unsigned long long>(Destroys));
     CHECK(!Creates && !Destroys);
@@ -199,6 +205,13 @@ void Run(const FWorkerPool& Pool, FTaskSystem& Tasks)
     CHECK(Renderer.GetActiveFeatureCount() == 9);
     auto Caps = Renderer.GetResolvedCaps();
     CHECK(Caps.bMultiDrawIndirectActive == Desktop && !Caps.bBindlessActive && !Renderer.GetMaterial());
+    CHECK(CheckRenderRequirements(FPath::FTranslucency::FFeatureTraits::Requirements, Caps));
+    auto Small = Caps;
+    Small.Raw.MaxStorageBufferRange = 111;
+    CHECK(!CheckRenderRequirements(FPath::FVisibility::FFeatureTraits::Requirements, Small));
+    Caps.Raw.bReadOnlyDepthAttachment = false;
+    CHECK(!CheckRenderRequirements(FPath::FTranslucency::FFeatureTraits::Requirements, Caps));
+    CHECK(CheckRenderRequirements(FPath::FLightingTraits::Requirements, Caps));
     Caps.bMultiDrawIndirectActive = false;
     CHECK(!CheckRenderRequirements(FPlus::FVisibility::FFeatureTraits::Requirements, Caps));
     CHECK(CheckRenderRequirements(FMobile::FVisibility::FFeatureTraits::Requirements, Caps));
@@ -237,6 +250,15 @@ void Run(const FWorkerPool& Pool, FTaskSystem& Tasks)
     };
 
     Tasks.Advance(Tasks.Frame()+1);
+    In.Objects[0].Program = 1;
+    In.Objects[0].Custom0 = {0,0,0,0};
+    In.Objects[0].Custom1 = {1,0,0,0};
+    Expect(Read(), 80, 90, {128,0,0,255});
+    In.Objects[0].Program = 2;
+    Expect(Read(), 80, 90, {0,85,0,255});
+    In.Objects[0].Program = 3;
+    CHECK(!Renderer.RenderFrame(Tasks, {.UserFrameData = &In}));
+    In.Objects[0] = Base;
     const auto Baked = Read();
     Expect(Baked, 80, 90, {0,85,0,255});
     In.Sun = {2,0,0};
@@ -349,6 +371,8 @@ void ProjectShaderFailure()
     Lighting.OnDetach(Context);
 }
 
+#include "ForwardAtlasCases.h"
+
 class FForwardPipelineTests final : public FEngineBase
 {
     int OnRun() override try
@@ -357,6 +381,8 @@ class FForwardPipelineTests final : public FEngineBase
         Run<false>(WorkerPool(), TaskSystem());
         Run<true>(WorkerPool(), TaskSystem());
         Run<true,true>(WorkerPool(), TaskSystem());
+        RunAtlas<false>(WorkerPool(), TaskSystem());
+        RunAtlas<true>(WorkerPool(), TaskSystem());
         return 0;
     }
     catch (const std::exception& E)

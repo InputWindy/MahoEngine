@@ -17,6 +17,8 @@
 | UI | 共用 | 共用 | 共用 | 共用 |
 | Output | 共用 | 共用 | 共用 | 共用 |
 
+[美术材质](../../../Docs/ArtMaterials.md) 说明四条管线如何共享表面声明和按需装配的输入。[时域重建](TemporalRenderFeature/README.md) 是可选的 HDR 阶段，在常规后处理前运行。需要相机历史、投影、单采样深度和对应的硬件能力。纯画布没有深度时不加入。GPU Driven 的物体速度由几何特化提供。其他路径按输入契约提供速度或只补偿相机运动。
+
 ## 每列对应的实际路径
 
 - **2D** 用 `ERenderProfile::Canvas2D`。[Sprite](SpriteRenderFeature/README.md) 在 CPU 剔除旋转矩形，合批绘制双图集，按输入顺序做预乘 Alpha 混合。场景线性画布接轻量后处理。显示线性画布可以直接交给 UI。选用 `FPlaneCSMTraits` 时用平面接收方向光阴影。见 [SpritePipelineTests](../../../Tests/Integration/SpritePipelineTests.cpp)。

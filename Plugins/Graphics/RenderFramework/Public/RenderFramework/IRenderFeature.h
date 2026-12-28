@@ -52,6 +52,7 @@ struct FRenderFrameContext
     IRDGPipelineCache&         Pipelines;
     FRenderBlackboard*         Blackboard    = nullptr;
     const FResolvedRenderCaps* Caps          = nullptr;
+    /// Internal main scene grid. Independent captures may have their own grid.
     FRHIExtent2D               TargetExtent{};
     /// Consistent slot allocation captured before feature declaration when material pumping is enabled.
     FMaterialParameterSnapshot Parameters{};
@@ -61,6 +62,14 @@ struct FRenderFrameContext
     const void*                UserFrameData = nullptr;
     /// @brief Set to `true` by a feature to abort submission of the current frame cleanly.
     bool*                      bRequestAbort = nullptr;
+
+    /// Logical presentation grid. An unspecified display matches the scene.
+    FRHIExtent2D               DisplayExtent{};
+
+    [[nodiscard]] FRHIExtent2D GetDisplayExtent() const noexcept
+    {
+        return DisplayExtent == FRHIExtent2D{} ? TargetExtent : DisplayExtent;
+    }
 
     void RequestAbort() const noexcept
     {
@@ -103,7 +112,7 @@ public:
         return true;
     }
 
-    /// @brief Called whenever the active render target extent changes (window resize or off-screen extent change).
+    /// @brief Called whenever the logical display extent changes (window resize or off-screen extent change).
     virtual void OnResize(const FRenderContext& Context, FRHIExtent2D NewExtent)
     {
         (void)Context;

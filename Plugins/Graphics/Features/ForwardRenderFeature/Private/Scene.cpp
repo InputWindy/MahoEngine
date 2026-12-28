@@ -9,12 +9,23 @@ FMeshBuffers::FMeshBuffers(FMeshes Meshes) : Bank(std::move(Meshes)) {}
 
 bool FMeshBuffers::Initialize(const FRenderContext& Context)
 {
-    static_assert(sizeof(FVertex) == 36);
+    static_assert(sizeof(FVertex) == 44);
     if (!Context.RHI || Handles[0].IsValid() || Bank.Vertices.empty() || Bank.Vertices.size() > UINT32_MAX
         || Bank.Indices.empty() || Bank.Indices.size() > UINT32_MAX
         || Bank.Sections.empty() || Bank.Sections.size() > UINT32_MAX) return false;
     for (const auto& V : Bank.Vertices)
-        if (!Finite(V.Position) || !Unit(V.Normal) || !Nonnegative(V.Baked)) return false;
+        if (!Finite(V.Position) || !Unit(V.Normal) || !Nonnegative(V.Baked) || !Finite(V.UV)) return false;
+    if (!Bank.Tangents.empty())
+    {
+        if (Bank.Tangents.size()!=Bank.Vertices.size()) return false;
+        for (std::size_t I=0; I<Bank.Tangents.size(); ++I)
+        {
+            const auto& T = Bank.Tangents[I];
+            const auto& N = Bank.Vertices[I].Normal;
+            if (!Unit(FShaderFloat3{T[0],T[1],T[2]}) || std::abs(T[3])!=1.f
+                || std::abs(T[0]*N[0]+T[1]*N[1]+T[2]*N[2])>.001f) return false;
+        }
+    }
     Centres.clear();
     Centres.reserve(Bank.Sections.size());
     Radii.clear();
@@ -42,19 +53,22 @@ bool FMeshBuffers::Initialize(const FRenderContext& Context)
         Centres.push_back({std::midpoint(Lo[0],Hi[0]), std::midpoint(Lo[1],Hi[1]), std::midpoint(Lo[2],Hi[2])});
         Radii.push_back(Radius);
     }
-    const std::array Bytes{std::as_bytes(std::span(Bank.Vertices)), std::as_bytes(std::span(Bank.Indices))};
+    const std::array Bytes{std::as_bytes(std::span(Bank.Vertices)), std::as_bytes(std::span(Bank.Indices)),
+                           std::as_bytes(std::span(Bank.Tangents))};
+    const auto Streams = Bank.Tangents.empty() ? 2u : 3u;
     Descriptors[0] = {Bytes[0].size(), ERHIBufferUsage::Vertex, ERHIMemoryUsage::CpuToGpu, "Forward.Mesh"};
     Descriptors[1] = {Bytes[1].size(), ERHIBufferUsage::Index, ERHIMemoryUsage::CpuToGpu, "Forward.Indices"};
-    std::array<FRHIHostBufferWrite, 2> Writes{};
+    Descriptors[2] = {Bytes[2].size(), ERHIBufferUsage::Vertex, ERHIMemoryUsage::CpuToGpu, "Forward.Tangents"};
+    std::array<FRHIHostBufferWrite, 3> Writes{};
     try
     {
-        for (std::size_t I = 0; I < Handles.size(); ++I)
+        for (std::size_t I = 0; I < Streams; ++I)
         {
             Handles[I] = Context.RHI->CreateBuffer(Descriptors[I]);
             if (!Handles[I].IsValid()) { Release(Context); return false; }
             Writes[I] = {Handles[I], Bytes[I]};
         }
-        if (Context.RHI->WriteHostBuffers(Writes)) return true;
+        if (Context.RHI->WriteHostBuffers(std::span(Writes).first(Streams))) return true;
     }
     catch (...)
     {
@@ -75,6 +89,7 @@ bool FMeshBuffers::ValidObject(const FObject& O) const
 {
     if (O.Section >= Radii.size() || !Unit(O.Rotation) || !Finite(O.PositionScale)
         || O.PositionScale[3] <= 0 || !std::isfinite(Radius(O)) || !Nonnegative(O.Emission)
+        || !Finite(O.Custom0) || !Finite(O.Custom1) || O.Program>65535u || O.AtlasRegion>32767u
         || !(O.Roughness >= 0 && O.Roughness <= 1 && O.Metallic >= 0 && O.Metallic <= 1)
         || !std::ranges::all_of(O.AlbedoOpacity, [](float V) { return V >= 0 && V <= 1; })) return false;
     return true;
@@ -112,11 +127,12 @@ bool FMeshBuffers::Import(const FRenderFrameContext& Context, const FView& View,
         FShaderFloat4 PositionScale, Rotation, AlbedoOpacity;
         FShaderFloat3 Emission;
         float Roughness, Metallic, Radius;
-        std::uint32_t Command, Padding;
+        std::uint32_t Command, Program;
+        FShaderFloat4 Custom0, Custom1;
     };
-    static_assert(sizeof(FRow) == 80);
+    static_assert(sizeof(FRow) == 112 && offsetof(FRow, Program) == 76);
     const auto Count = Commands.empty() ? Visible.size() : View.Objects.size();
-    if (!Handles[0].IsValid() || !Context.Caps || !ValidView(View) || Count > UINT32_MAX / 20
+    if (!Handles[0].IsValid() || !Context.Caps || !ValidView(View) || Count > UINT32_MAX / 28
         || Count > Context.Caps->Raw.MaxStorageBufferRange / sizeof(FRow)
         || (!Commands.empty() && Commands.size() != Count)) return false;
     // A clear-only view binds one row, referenced by no draw.
@@ -125,8 +141,10 @@ bool FMeshBuffers::Import(const FRenderFrameContext& Context, const FView& View,
     for (std::size_t I = 0; I < Count; ++I)
     {
         const auto& O = View.Objects[Commands.empty() ? Visible[I] : I];
+        // One material selector keeps both visibility shaders on the same 112-byte stride.
+        const auto Surface = O.Program | (O.AtlasRegion<<16) | (O.UsesAlpha() ? 0x80000000u : 0u);
         Packed.push_back({O.PositionScale, O.Rotation, O.AlbedoOpacity, O.Emission, O.Roughness, O.Metallic,
-                          Radius(O), Commands.empty() ? 0 : Commands[I], 0});
+                          Radius(O), Commands.empty() ? 0 : Commands[I], Surface, O.Custom0, O.Custom1});
     }
     if (Packed.empty()) Packed.emplace_back();
     auto& Graph = Context.Builder;
@@ -134,6 +152,12 @@ bool FMeshBuffers::Import(const FRenderFrameContext& Context, const FView& View,
                                                ERHIBufferState::VertexInput);
     Out.Indices = Graph.ImportExternalBuffer(Descriptors[1].DebugName, Handles[1], Descriptors[1],
                                               ERHIBufferState::IndexInput);
+    if (Handles[2].IsValid())
+    {
+        Out.Tangents = Graph.ImportExternalBuffer(Descriptors[2].DebugName, Handles[2], Descriptors[2],
+                                                   ERHIBufferState::VertexInput);
+        if (!Out.Tangents.IsValid()) return false;
+    }
     Out.Objects = Upload(Graph, Packed, ERHIBufferUsage::Storage, "Forward.Objects");
     Out.GraphId = Graph.GetGraphId();
     return Out.Vertices.IsValid() && Out.Indices.IsValid() && Out.Objects.IsValid();

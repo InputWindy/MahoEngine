@@ -1,5 +1,9 @@
 # Graphics 冻结与验收
 
+## 2026-12-28 美术场景与材质程序
+
+Graphics 整体恢复冻结。[本轮验收](ArtSceneAcceptance.md) 记录材质表达、时域、场景还原、预算与性能、自动化回放。Windows Development 与 Shipping 各 137/137。Android ARM64 交叉编译，移动档桌面测试与移动实机验收单列。公开编写方式见[美术材质](ArtMaterials.md)，[大场景光照](LargeSceneLighting.md) 记录算法取舍与对照。原有验收章节保留当时的接口、设备与统计口径。
+
 ## 2026-12-28 四条渲染管线与 Graphics 重新冻结
 
 [组合表、装配代码和各管线限制](../Plugins/Graphics/Features/README.md) 是本轮接口基线。整个 `Plugins/Graphics` 恢复冻结。原集中绘制入口已删除。各 Feature 选择后端、类型化输入输出及相应 Shader 参数块，[RenderFramework](../Plugins/Graphics/RenderFramework/README.md) 校验并装配。Gameplay 仍发布原有快照。Engine、Gameplay、资产实现本轮没有修改。后续各节中的旧类名、目标和测量仅记录当时版本。

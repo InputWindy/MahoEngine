@@ -84,6 +84,7 @@ struct FCoarsen
         MAHO_SHADER_VALUE(std::uint32_t, Slots)
         MAHO_SHADER_VALUE(std::uint32_t, Budget)
         MAHO_SHADER_VALUE(std::uint32_t, MaxShift)
+        MAHO_SHADER_VALUE(std::uint32_t, CameraCut)
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source=R"glsl(#version 460
 #include <Maho/Parameters.glsl>
@@ -92,7 +93,7 @@ vec2 origin(uint level) {
     return 128.*uintBitsToFloat(uvec2(ProjectionData[b+12u],ProjectionData[b+13u]));
 }
 void main(){
-    if(Counters[8]<=Params.Budget && Cache[2u*Params.Slots]==0u)return;
+    if(Counters[8]<=Params.Budget && (Params.CameraCut!=0u || Cache[2u*Params.Slots]==0u))return;
     uint i=gl_GlobalInvocationID.x;
     if(Feedback[i]==0u)return;
     uint level=i/16384u;
@@ -131,6 +132,7 @@ struct FPressure
         MAHO_SHADER_VALUE(std::uint32_t, Pages)
         MAHO_SHADER_VALUE(std::uint32_t, Budget)
         MAHO_SHADER_VALUE(std::uint32_t, MaxShift)
+        MAHO_SHADER_VALUE(std::uint32_t, CameraCut)
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source=R"glsl(#version 460
 #include <Maho/Parameters.glsl>
@@ -139,7 +141,7 @@ uint demand(uint shift){
 }
 void main(){
     uint state=2u*Params.Slots;
-    uint previous=min(Params.MaxShift,Cache[state]);
+    uint previous=Params.CameraCut!=0u ? 0u : min(Params.MaxShift,Cache[state]);
     uint target=0u;
     while(target<Params.MaxShift && demand(target)>Params.Budget)++target;
     uint shift=target, stable=0u;

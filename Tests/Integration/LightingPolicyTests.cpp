@@ -275,7 +275,7 @@ class FLightingPolicyTests final : public FEngineBase
 #elif MAHO_TEST_SHADOW_MODE == 3
         REQUIRE(R.MinUniformBufferRange == FProjectSampling::Requirements.MinUniformBufferRange);
 #else
-        REQUIRE(R.MinUniformBufferRange == 416);
+        REQUIRE(R.MinUniformBufferRange == GPUDriven::LightingShaders::LightingRows * sizeof(FShaderFloat4));
 #endif
         FRenderFrameworkDesc Desc;
         Desc.InitialExtent = Extent;

@@ -126,6 +126,9 @@ public:
     static constexpr std::array<FRHIVertexBinding, 0> Streams{};
     static constexpr std::array<FVertexInput, 0> Inputs{};
     static constexpr bool SupportsCompute = false;
+    // Explicit opt-in for storage pulling in a visibility resolve. Vertex
+    // attributes are unavailable in fragment and compute stages.
+    static constexpr bool SupportsFragment = false;
 
     std::string_view GetName() const noexcept final { return T::Name; }
     std::string_view GetUsageTag() const noexcept final { return T::Name; }
@@ -143,7 +146,9 @@ public:
     void EmitGlsl(EShaderStageType Stage, const FMaterialEmitContext&, std::string& Out) const final
     {
         Out.clear();
-        if (Stage != EShaderStageType::Vertex && !(T::SupportsCompute && Stage == EShaderStageType::Compute))
+        static_assert(!(T::SupportsCompute || T::SupportsFragment) || (T::Streams.empty() && T::Inputs.empty()));
+        if (Stage != EShaderStageType::Vertex && !(T::SupportsCompute && Stage == EShaderStageType::Compute)
+            && !(T::SupportsFragment && Stage == EShaderStageType::Fragment))
             return;
         for (const auto& A : T::Inputs)
         {
@@ -164,6 +169,7 @@ public:
             H.AppendText("StandardVF.1");
             H.AppendText(T::Name);
             H.AppendBool(T::SupportsCompute);
+            H.AppendBool(T::SupportsFragment);
             for (const auto& Field : GetShaderFields<Parameters>())
             {
                 H.AppendText(Field.Name);

@@ -33,6 +33,7 @@ struct FGpuView
     std::array<FShaderFloat4, 9> Sky{};
     FShaderFloat4 Gi{}, Scale{};
     FShaderFloat4 FogColorDensity{}, FogParams{};
+    FShaderFloat4 BackgroundUpper{}, BackgroundLower{};
 };
 
 struct FGpuLight
@@ -85,12 +86,17 @@ bool BuildView(const FRenderFrameContext& Ctx, const FView& View, const FLightin
     const auto Scale = 24.f / std::log(L.Far/L.Near);
     if (!Positive(Scale)) return false;
     Data.SunRgbLog = {L.SunRadiance[0]*View.Sun[3], L.SunRadiance[1]*View.Sun[3], L.SunRadiance[2]*View.Sun[3], Scale};
+    if (L.Background)
+    {
+        if (!Radiance(L.Background->Upper) || !Radiance(L.Background->Lower)) return false;
+        Data.BackgroundUpper = Extend(L.Background->Upper,1);
+        Data.BackgroundLower = Extend(L.Background->Lower,1);
+    }
     Data.FogColorDensity = Extend(L.FogColor,L.FogDensity);
     Data.FogParams = {L.FogHeightFalloff,L.FogStartDistance,L.FogBaseHeight,L.AmbientLift};
     const auto& M = L.Mega;
     const bool Mega = L.Path == ELightPath::MegaLights;
-    if (Mega && (!M.Candidates || M.Candidates > 64 || !M.SpatialSamples || M.SpatialSamples > 16
-        || !M.Radius || M.Radius > 4096)) return false;
+    if (Mega && !M.IsValid()) return false;
     const auto MaxLights = Mega ? MaxMegaLights : MaxGridLights;
     if (L.Lights.size() > MaxLights) return false;
     Lights.reserve(L.Lights.size());
@@ -245,9 +251,17 @@ bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View,
     std::vector<FGpuLight> Lights;
     if (!BuildView(Ctx, View, Matches, SceneLights, U, Lights)
         || Lights.size()*sizeof(FGpuLight) > Caps.MaxStorageBufferRange) return false;
+    if (!Lights.empty() && L.Path == ELightPath::MegaLights)
+    {
+        const auto Bytes = L.Mega.ReservoirBytesFor(Ctx.TargetExtent);
+        const auto Single = Bytes / (L.Mega.SpatialSamples == 1 ? 1u : 2u);
+        if (!Bytes || Single > Caps.MaxStorageBufferRange
+            || (L.Mega.MaxReservoirBytes && Bytes > L.Mega.MaxReservoirBytes)) return false;
+    }
     U.Sky = Indirect.Sky;
     U.Scale = Indirect.Scale;
     U.Gi = Indirect.Gi;
+    U.Search[3] = Indirect.LookupNodes;
     Bind.CardInputs = Indirect.CardInputs;
     Bind.SkyInputs = Indirect.SkyInputs;
     const auto Params = Upload(Graph, std::span(&U,1), EBuffer::Uniform, "GPUDriven.LightView");
@@ -274,15 +288,20 @@ bool FLightingPasses::Prepare(const FRenderFrameContext& Ctx, const FView& View,
         }
         else
         {
-            const auto Pixels = std::uint64_t{Ctx.TargetExtent.Width} * Ctx.TargetExtent.Height;
-            if (Pixels > Caps.MaxStorageBufferRange/16 || Pixels > UINT32_MAX/64) return false;
-            const auto First = Storage(Graph, Pixels*4, "GPUDriven.CandidatesRIS");
-            Result.Reservoirs = Storage(Graph, Pixels*4, "GPUDriven.Reservoirs");
-            if (!Dispatch(Ctx, "GPUDriven.MegaLightsSampling", Programs->Sample,
-                    TMega<false>::FParameters{Bind.Surface, Table, Result.Counters, {}, First}, Ctx.TargetExtent)
-                || !Dispatch(Ctx, "GPUDriven.MegaLightsReuse", Programs->Reuse,
-                    TMega<true>::FParameters{Bind.Surface, Table, Result.Counters, {First}, Result.Reservoirs},
-                    Ctx.TargetExtent)) return false;
+            const auto Words = std::uint64_t{Ctx.TargetExtent.Width} * Ctx.TargetExtent.Height * 2;
+            const bool Reuse = L.Mega.SpatialSamples > 1;
+            const auto First = Storage(Graph, Words, Reuse ? "GPUDriven.CandidatesRIS" : "GPUDriven.Reservoirs");
+            if (!First.IsValid() || !Dispatch(Ctx, "GPUDriven.MegaLightsSampling", Programs->Sample,
+                    TMega<false>::FParameters{Bind.Surface, Table, Result.Counters, {}, First}, Ctx.TargetExtent))
+                return false;
+            Result.Reservoirs = First;
+            if (Reuse)
+            {
+                Result.Reservoirs = Storage(Graph, Words, "GPUDriven.Reservoirs");
+                if (!Result.Reservoirs.IsValid() || !Dispatch(Ctx, "GPUDriven.MegaLightsReuse", Programs->Reuse,
+                        TMega<true>::FParameters{Bind.Surface, Table, Result.Counters, {First}, Result.Reservoirs},
+                        Ctx.TargetExtent)) return false;
+            }
             Bind.LocalInputs = {Table, Result.Reservoirs};
         }
     }

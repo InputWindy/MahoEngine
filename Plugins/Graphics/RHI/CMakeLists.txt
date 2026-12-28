@@ -7,9 +7,15 @@
 # Third-party isolation is a build-level guarantee:
 #   - `Maho::RHI` is header-only and carries zero Vulkan / VMA / platform SDK includes;
 #   - `Vulkan::Vulkan` is linked PRIVATE to `MahoRHI` only;
-#   - `vulkan/vulkan.h`, `vma/vk_mem_alloc.h` and platform WSI headers appear only under Private/.
+#   - `vulkan/vulkan.h`, `vk_mem_alloc.h` and platform WSI headers appear only under Private/.
 
 find_package(Vulkan REQUIRED)
+# The Android NDK supplies Vulkan headers, but not the VMA header. Use
+# the SDK's allocator in isolation so it cannot shadow the target vulkan.h.
+find_path(MAHO_VMA_INCLUDE_DIR vk_mem_alloc.h
+    HINTS "${Vulkan_INCLUDE_DIR}/vma" "$ENV{VULKAN_SDK}/Include/vma"
+    PATH_SUFFIXES vma
+    NO_CMAKE_FIND_ROOT_PATH REQUIRED)
 
 maho_add_plugin(
     NAME MahoRHI
@@ -29,6 +35,7 @@ maho_add_plugin(
 )
 
 target_link_libraries(MahoRHI PRIVATE Vulkan::Vulkan)
+target_include_directories(MahoRHI SYSTEM PRIVATE "${MAHO_VMA_INCLUDE_DIR}")
 
 if(MAHO_PLATFORM STREQUAL "Windows")
     target_compile_definitions(MahoRHI PRIVATE
@@ -51,6 +58,7 @@ if(BUILD_TESTING AND NOT MAHO_MOBILE)
                 Private/VulkanCommandList.cpp Private/VulkanRHIModule.cpp
         PRIVATE_DEPS Maho::RHI Maho::Runtime Maho::Config Maho::Log)
     target_link_libraries(MahoRHIFaultTest PRIVATE Vulkan::Vulkan)
+    target_include_directories(MahoRHIFaultTest SYSTEM PRIVATE "${MAHO_VMA_INCLUDE_DIR}")
     get_target_property(_rhi_definitions MahoRHI COMPILE_DEFINITIONS)
     list(FILTER _rhi_definitions INCLUDE REGEX "^(VK_USE_PLATFORM_|WIN32_LEAN_AND_MEAN|NOMINMAX)")
     target_compile_definitions(MahoRHIFaultTest PRIVATE MAHO_TEST_RHI_EXECUTION=1 ${_rhi_definitions})

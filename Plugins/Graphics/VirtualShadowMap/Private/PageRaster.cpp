@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "PageRaster.h"
+#include <Material/SurfaceProgram.h>
 
 #include <RHI/SpirVBindings.h>
 #include <ShaderCompiler/GlslParameters.h>
@@ -106,13 +107,13 @@ void main() {
 #ifdef MASK_TEXTURES
             vec4 transform = uintBitsToFloat(uvec4(PageMaterials[i],PageMaterials[i+1u],
                                                    PageMaterials[i+2u],PageMaterials[i+3u]));
-            vec2 uv = UV*transform.xy + transform.zw;
+            vec2 uv = materialUV(UV,transform);
             alpha *= texture(Albedo[nonuniformEXT(slot)], uv).a;
 #else
             discard;
 #endif
         }
-        if (alpha < uintBitsToFloat(PageMaterials[i+5u])) discard;
+        if (!materialCovered(alpha, uintBitsToFloat(PageMaterials[i+5u]))) discard;
     }
     DepthBits = floatBitsToUint(gl_FragCoord.z);
 #endif
@@ -137,6 +138,7 @@ bool Compile(IShaderCompiler& Compiler, bool Clear, bool Bindless, FShaderProgra
     if (Bindless)
         Header += "layout(set=" + std::to_string(SpirVBindings::BindlessSet)
             + ",binding=" + std::to_string(SpirVBindings::BindlessTexture) + ") uniform sampler2D Albedo[];\n";
+    if (!Clear) Header += MaterialCoverage;
     return Compiler.CompileGlslStageToSpirvWithDiagnostics(Header + Fragment, EShaderStageType::Fragment,
         "VSM.PageFragment", Out.Fragment, Error);
 }

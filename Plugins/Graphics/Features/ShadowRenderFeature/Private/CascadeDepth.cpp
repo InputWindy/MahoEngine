@@ -4,6 +4,7 @@
 #include "CascadeProjection.h"
 
 #include <RenderFramework/IRenderFeature.h>
+#include <Material/SurfaceProgram.h>
 
 #include <algorithm>
 #include <array>
@@ -83,14 +84,22 @@ void main()
     UV = InUV;
 }
 )";
-    static constexpr std::string_view FragmentSource = R"(#version 450
-#include <Maho/Parameters.glsl>
+    struct FFragment
+    {
+        operator std::string_view() const
+        {
+            static const std::string Text = "#version 450\n#include <Maho/Parameters.glsl>\n"
+                + std::string(MaterialCoverage) + R"glsl(
 layout(location = 0) in vec2 UV;
 void main()
 {
-    if (texture(DepthMask, UV).a * Params.MaskParams.y < Params.MaskParams.x) discard;
+    if (!materialCovered(texture(DepthMask, UV).a * Params.MaskParams.y, Params.MaskParams.x)) discard;
 }
-)";
+)glsl";
+            return Text;
+        }
+    };
+    static constexpr FFragment FragmentSource{};
 };
 
 template<class S>

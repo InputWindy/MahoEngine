@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace Maho::GPUDriven
@@ -22,6 +23,11 @@ MAHO_END_SHADER_PARAMETERS()
 MAHO_BEGIN_SHADER_PARAMETERS(FOpaqueParameters)
     MAHO_INCLUDE_SHADER_PARAMETERS(FPassParameters, View)
     MAHO_READ_BUFFER(VisibleRows)
+MAHO_END_SHADER_PARAMETERS()
+
+MAHO_BEGIN_SHADER_PARAMETERS(FVelocityOpaqueParameters)
+    MAHO_INCLUDE_SHADER_PARAMETERS(FOpaqueParameters, Base)
+    MAHO_UNIFORM_BUFFER(MotionView, 8)
 MAHO_END_SHADER_PARAMETERS()
 
 static_assert(sizeof(FPassParameters) == 80 && offsetof(FPassParameters, Sun) == 64);
@@ -40,13 +46,15 @@ public:
     FPrograms& operator=(const FPrograms&) = delete;
 
     [[nodiscard]] bool Initialize(const FRenderContext& Context, std::span<const FSurface> Surfaces, std::string& Error,
-        const Translucency::FPass* TranslucentPass, bool Resolve);
+        const Translucency::FPass* TranslucentPass, bool Resolve, bool Velocity);
     [[nodiscard]] const Translucency::FPass* Transparency() const noexcept { return BlendPass; }
-    [[nodiscard]] bool IsReady() const;
+    [[nodiscard]] EMaterialPermutationState GetState(FMaterialCompileDiagnostic* Diagnostic) const;
+    [[nodiscard]] bool SetSurfaceData(FAssetGuid Id, FVec4 Custom0, FVec4 Custom1);
     [[nodiscard]] FRHIPipelineHandle Pipeline(EGeometry Geometry, const FRHIRenderTargetLayout& Targets,
         ERHICompareOp Compare, bool Clip, bool Translucent) const;
-    [[nodiscard]] const FMaterialPassBindingLayout& Bindings(EGeometry Geometry, bool Depth, bool Clip) const
+    [[nodiscard]] const FMaterialPassBindingLayout& Bindings(EGeometry Geometry, bool Depth, bool Clip, bool Blended) const
     {
+        if (Blended) return BlendedLayouts.at(static_cast<std::size_t>(Geometry));
         return Layouts.at(static_cast<std::size_t>(Geometry) + (Depth ? (Clip ? 8u : 4u) : 0u));
     }
     [[nodiscard]] std::span<const std::uint32_t> Slots() const noexcept { return Rows; }
@@ -62,7 +70,10 @@ private:
     const Translucency::FPass* BlendPass = nullptr;
     FMaterialHandle Master{};
     std::array<FMaterialPassBindingLayout, 12> Layouts{};
+    std::array<FMaterialPassBindingLayout, 4> BlendedLayouts{};
+    bool bVelocity = false;
     std::vector<FMaterialInstanceHandle> Instances;
+    std::unordered_map<FAssetGuid, FMaterialInstanceHandle, FAssetGuidHasher> Authored;
     std::vector<std::uint32_t> Rows;
     std::size_t RegisteredFactories = 0;
     bool RegisteredPass = false, RegisteredTranslucent = false;

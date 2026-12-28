@@ -86,9 +86,9 @@ bool TBackend<TConfig>::Record(const FRenderFrameContext& Ctx, FSceneColor Sourc
 {
     if (!Programs || !Ctx.Builder) return false;
     const auto Desc = Ctx.Builder.GetTextureDesc(Source.Texture);
-    if (!Desc || Desc->Format != FloatColor || !IsSampledViewColor(*Desc, Ctx.TargetExtent, Source.Alpha))
+    if (!Desc || Desc->Format != FloatColor || !IsSampledViewColor(*Desc, Ctx.GetDisplayExtent(), Source.Alpha))
         return false;
-    const auto Display = MakeTarget(Ctx.Builder, "PostProcess.DisplayColor", Ctx.TargetExtent);
+    const auto Display = MakeTarget(Ctx.Builder, "PostProcess.DisplayColor", Ctx.GetDisplayExtent());
     if (!Display.IsValid() || !Programs->Record(Ctx, Config, Source, Display)) return false;
     Out = {Display, Source.Alpha};
     return true;

@@ -5,6 +5,8 @@
 #include <RenderFramework/RenderResources.h>
 #include <ShadowRenderFeature/ShadowRenderFeature.h>
 
+#include <Material/SurfaceProgram.h>
+#include <algorithm>
 #include <concepts>
 #include <utility>
 
@@ -117,28 +119,83 @@ struct FBakedGI
     }
 };
 
-template<class TVisibility = FCPUVisibility, class TLights = FSimpleLights, class TIndirect = FBakedGI>
+struct FDefaultSurfaces
+{
+    static constexpr std::array<std::string_view,0> Programs{};
+};
+
+// One subrectangle in base-level texels, aligned to every supplied mip.
+// All four images share that layout. UVScaleOffset maps mesh UV into the tile.
+struct FAtlasRegion
+{
+    std::uint32_t X{}, Y{}, Width{}, Height{};
+    FShaderFloat4 UVScaleOffset{1,1,0,0};
+};
+
+// Publish on the board for this graph only. RGBA8_SRGB (base and emission),
+// RGBA8_UNorm or RGBA16Float (linear data) are supported. Supply neutral
+// tiles for unused channels. The shader uses the linear clamp sampler.
+struct FMaterialAtlas
+{
+    static constexpr bool bDeclarationOnly = true;
+    FRDGTextureHandle Albedo{}, ORM{}, Normal{}, Emission{};
+    std::span<const FAtlasRegion> Regions;
+};
+
+struct FNoMaps
+{
+    static constexpr bool bAtlas = false;
+    MAHO_BEGIN_PASS_PARAMETERS(FParameters)
+    MAHO_END_PASS_PARAMETERS()
+};
+
+struct FAtlasMaps
+{
+    static constexpr bool bAtlas = true;
+    MAHO_BEGIN_PASS_PARAMETERS(FParameters)
+        MAHO_VERTEX_BUFFER(1, ForwardTangents)
+        MAHO_READ_BUFFER(ForwardRegions)
+        MAHO_SAMPLED_TEXTURE_2D(ForwardBase, LinearClamp)
+        MAHO_SAMPLED_TEXTURE_2D(ForwardORM, LinearClamp)
+        MAHO_SAMPLED_TEXTURE_2D(ForwardNormal, LinearClamp)
+        MAHO_SAMPLED_TEXTURE_2D(ForwardEmission, LinearClamp)
+    MAHO_END_PASS_PARAMETERS()
+    [[nodiscard]] static bool Bind(const FRenderFrameContext&, std::span<const FObject>,
+                                   FRDGBufferHandle Tangents, FParameters&);
+};
+
+template<class TVisibility = FCPUVisibility, class TLights = FSimpleLights, class TIndirect = FBakedGI,
+         class TSurfaces = FDefaultSurfaces, class TMaps = FNoMaps>
 struct TMobileTraits
 {
     using Visibility = TVisibilityTraits<TVisibility>;
     using LightCulling = TLightCullingTraits<TLights>;
     using Indirect = TIndirect;
+    using Surfaces = TSurfaces;
+    using Maps = TMaps;
 };
 
-template<class TVisibility = FGPUVisibility, class TLights = FClusteredLights, class TIndirect = FBakedGI>
-using TForwardPlusTraits = TMobileTraits<TVisibility, TLights, TIndirect>;
+template<class TVisibility = FGPUVisibility, class TLights = FClusteredLights, class TIndirect = FBakedGI,
+         class TSurfaces = FDefaultSurfaces, class TMaps = FNoMaps>
+using TForwardPlusTraits = TMobileTraits<TVisibility, TLights, TIndirect, TSurfaces, TMaps>;
 
 namespace Detail
 {
-[[nodiscard]] std::string VertexProgram(const char* Instance);
-[[nodiscard]] std::string FragmentProgram(const char* Lights, const char* GI, const char* Shadow);
-[[nodiscard]] FRHIGraphicsPipelineState RasterState(bool Transparent) noexcept;
+[[nodiscard]] std::string VertexProgram(const char* Instance, bool Atlas);
+[[nodiscard]] std::string FragmentProgram(const char* Lights, const char* GI, const char* Shadow,
+                                          std::span<const std::string_view> Programs, bool Atlas);
+[[nodiscard]] FRHIGraphicsPipelineState RasterState(bool Transparent, bool Atlas) noexcept;
 [[nodiscard]] bool CreateTargets(const FRenderFrameContext&, FRDGRenderTargetBindingSlots&);
 
-template<class TDraws, class TLights, class TGI, class TSampling>
+template<class TDraws, class TLights, class TGI, class TSampling, class TSurfaces, class TMaps>
 struct TLightingShader
 {
     using FDraws = TDraws;
+    static constexpr auto& Programs = TSurfaces::Programs;
+    static_assert(Programs.size() <= 65535u);
+    using FMapBackend = TMaps;
+    using FMaps = typename TMaps::FParameters;
+    static constexpr bool bAtlas = TMaps::bAtlas;
     using FGeometry = typename TDraws::FParameters;
     using FLighting = typename TLights::FParameters;
     using FShadow = typename TSampling::FParameters;
@@ -150,6 +207,7 @@ struct TLightingShader
         MAHO_INCLUDE_SHADER_PARAMETERS(FGeometry, Geometry)
         MAHO_INCLUDE_SHADER_PARAMETERS(FLighting, Lights)
         MAHO_INCLUDE_SHADER_PARAMETERS(FShadow, Shadow)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FMaps, Maps)
         MAHO_SHADER_VALUE(FShaderMatrix4, ViewProjection)
         MAHO_SHADER_VALUE(FShaderFloat4, EyeWidth)
         MAHO_SHADER_VALUE(FShaderFloat4, SunHeight)
@@ -163,7 +221,7 @@ struct TLightingShader
         {
             const char* Text = TDraws::VertexSource();
             if (!Text || !*Text) return {};
-            static const auto Source = VertexProgram(Text);
+            static const auto Source = VertexProgram(Text,bAtlas);
             return Source;
         }
     };
@@ -175,7 +233,7 @@ struct TLightingShader
             const char* GI = TGI::Source();
             const char* Shadow = TSampling::Source();
             if (!Lights || !*Lights || !GI || !*GI || !Shadow || !*Shadow) return {};
-            static const auto Source = FragmentProgram(Lights, GI, Shadow);
+            static const auto Source = FragmentProgram(Lights, GI, Shadow, Programs,bAtlas);
             return Source;
         }
     };
@@ -211,7 +269,7 @@ struct TLightingTraits
     using FSampling = std::tuple_element_t<std::tuple_size_v<FPolicies> - 1, FPolicies>;
     using FInput = FView;
     using Backend = Detail::TLightingShader<typename TProfile::Visibility::Backend::FOutput,
-        typename TProfile::LightCulling::Backend::FOutput, FGI, FSampling>;
+        typename TProfile::LightCulling::Backend::FOutput, FGI, FSampling, typename TProfile::Surfaces, typename TProfile::Maps>;
     using FOutput = Detail::TAlphaPacket<Backend>;
     using FConsumes = std::tuple<FVisibility, FLights>;
     using FProduces = std::tuple<FOutput, FSceneColor, FSceneDepth>;
@@ -228,6 +286,11 @@ private:
         R.SampleCount = ERHISampleCount::Count1;
         R.ShaderFormat = ERHIShaderFormat::SpirV;
         R.MinColorAttachments = 1;
+        if constexpr (Backend::bAtlas)
+        {
+            R.MinTextureDimension2D = 1;
+            R.MinStorageBufferRange = sizeof(FAtlasRegion);
+        }
         R.MinPushConstantBytes = sizeof(FShaderMatrix4) + 3*sizeof(FShaderFloat4);
         R = CombineRenderRequirements(R, FShadowPipeline::Requirements);
         return CombineRenderRequirements(R, FGI::Requirements);
@@ -252,6 +315,12 @@ public:
     {
         if (!Context.ShaderCompiler || Compiled || Opaque.IsValid()) return false;
         Error.clear();
+        for (const auto Body : FShader::Programs)
+            if (Body.empty() || !FMaterialSurfaceProgram::IsPortable(Body))
+            {
+                Error = "Invalid forward surface program";
+                return false;
+            }
         Compiled = Context.ShaderCompiler->Compile<FShader>(Error);
         return static_cast<bool>(Compiled);
     }
@@ -269,7 +338,16 @@ public:
         if (!View || !Draws || !Lights || !FShadowPipeline::Read(*Board, Shadows)
             || (Shadows && !Shadows->Captures.empty())) return Context.RequestAbort();
 
+        if (std::ranges::any_of(View->Objects, [](const auto& Object)
+            { return Object.Program > FShader::Programs.size()
+                || (!FShader::bAtlas && Object.AtlasRegion); })) return Context.RequestAbort();
         typename FShader::FParameters P{};
+        if constexpr (FShader::bAtlas)
+        {
+            if (!FShader::FMapBackend::Bind(Context,View->Objects,Draws->Tangents,P.Maps))
+                return Context.RequestAbort();
+        }
+        else if (Board->Contains<FMaterialAtlas>()) return Context.RequestAbort();
         if constexpr (!std::same_as<FSampling, Shadow::FNoShadow>)
         {
             const auto* Packet = Shadows ? Shadows->Main.template Get<FSampling>() : nullptr;
@@ -279,8 +357,8 @@ public:
         if (!Opaque.IsValid() || !Alpha.IsValid())
         {
             if (!Compiled) return Context.RequestAbort();
-            auto A = Context.Pipelines.PrepareGraphicsPipeline(Compiled, Detail::RasterState(false));
-            auto B = Context.Pipelines.PrepareGraphicsPipeline(Compiled, Detail::RasterState(true));
+            auto A = Context.Pipelines.PrepareGraphicsPipeline(Compiled, Detail::RasterState(false,FShader::bAtlas));
+            auto B = Context.Pipelines.PrepareGraphicsPipeline(Compiled, Detail::RasterState(true,FShader::bAtlas));
             if (!A.IsValid() || !B.IsValid()) return Context.RequestAbort();
             Opaque = std::move(A);
             Alpha = std::move(B);
@@ -319,7 +397,11 @@ struct TAlphaTraits
     static constexpr std::string_view Name = "Forward.Alpha";
     static constexpr std::int32_t Order = 400;
     static constexpr bool Required = true;
-    static constexpr auto Requirements = TLighting::Requirements;
+    static constexpr auto Requirements = [] {
+        auto R = TLighting::Requirements;
+        R.ReadOnlyDepthAttachment = true;
+        return R;
+    }();
 };
 
 template<class TTraits>

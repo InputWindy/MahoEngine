@@ -21,4 +21,4 @@ add_library(Maho::VirtualShadowMap ALIAS MahoVirtualShadowMap)
 maho_configure_target(MahoVirtualShadowMap)
 set_target_properties(MahoVirtualShadowMap PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(MahoVirtualShadowMap PUBLIC Maho::VirtualShadowMapInterface
-    PRIVATE Maho::StreamingCore)
+    PRIVATE Maho::StreamingCore Maho::Material)

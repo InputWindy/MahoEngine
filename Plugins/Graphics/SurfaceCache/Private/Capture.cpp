@@ -270,6 +270,11 @@ bool Build(std::span<const FMesh> Meshes, std::uint32_t Edge, FCapture& Out, std
         }
     }
     Result.PhysicalPages = static_cast<std::uint32_t>(Alloc.ActivePages.size());
+    if (!Result.Lookup.Build(Result.Objects))
+    {
+        Error = "SurfaceCache: invalid object lookup.";
+        return false;
+    }
     Out = std::move(Result);
     return true;
 }

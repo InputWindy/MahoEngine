@@ -42,8 +42,40 @@ PC 组合使用 `TForwardPlusTraits<>` 和 `FDesktopPostProcessTraits`，在策�
 - 可替换 `TMobileTraits` 或 `TForwardPlusTraits` 的可见性、光源筛选和间接光实现。着色器片段在挂载时生成，选用的 C++ 类型须对应稳定的着色器源码。替换后端要遵守相同的资源寿命和错误处理约定。
 - HZB 为选装项。链接 `Maho::ForwardHZB`，加入 [FExportDepth 和 FBuildHZB](Public/ForwardRenderFeature/ForwardHZB.h)，按 `HZB::FHistory::Describe` 创建并发布 `Forward::FHZBTarget`。金字塔来自本图不透明深度，按需交给消费者。历史轮换和后续遮挡算法由项目选择。叠加精灵可挂载 `Sprite::TSpriteRenderFeature<Sprite::FSceneOverlayTraits>`，另启用 Material。两个附加功能均不进入默认组合。
 
+## 可选材质图集
+
+移动端与 PC 都可通过第四个 Traits 参数提供编译期材质程序表，通过第五个参数选择图集。默认 `FNoMaps` 保持 44 字节顶点和 112 字节实例，不需要材质图集、切线流或额外采样器。下例在移动档启用图集和一个表面着色程序。图集版同样无需 Bindless 或 Material 服务。
+
+```cpp
+struct FPaint
+{
+    static constexpr std::array<std::string_view,1> Programs{
+        "surf.BaseColor *= mix(vec3(1.0), custom0.rgb, step(0.5, fract(uv.x * 4.0)));"};
+};
+using FProfile = Forward::TMobileTraits<Forward::FCPUVisibility, Forward::FSimpleLights,
+    Forward::FBakedGI, FPaint, Forward::FAtlasMaps>;
+using FAtlasPath = Forward::TForwardPipeline<FProfile, FShadows>;
+
+Object.Program = 1;
+Object.Custom0 = {1,.5f,.25f,0};
+Object.AtlasRegion = 1;
+// 在主视图声明时传入同一张图的纹理。Regions 须保持到声明结束。
+static constexpr std::array<Forward::FAtlasRegion,2> Regions{{
+    {0,0,512,512}, {512,0,512,512}
+}};
+Context.Blackboard->Emplace<Forward::FMaterialAtlas>(
+    Forward::FMaterialAtlas{Albedo, ORM, Normal, Emission, Regions});
+```
+
+- 四张 RDG 纹理共享宽高、mip 数量与矩形布局。输入为单采样二维 RGBA8 UNorm 或 RGBA16F 线性图，基础色和发光图还支持 RGBA8 sRGB。所有槽位都要绑定。空白区域由项目提供中性值，例如白色乘数或朝向正 Z 的切线空间法线。
+- `FMeshes::Tangents` 与顶点一一对应，xyz 是与法线正交的局部单位切线，w 取正负 1 表示手性。带图集时额外绑定每顶点 16 字节的切线流。实例旋转作用于切线和法线。
+- `FObject::AtlasRegion` 为从 0 开始的区域号，最多 32768 个区域。矩形以基准层像素表示，整张图的宽高和每个矩形的坐标、尺寸须对齐到最粗 mip 的网格。每个 mip 都要按区域独立生成，最小区域在最粗层至少占一个像素。着色器先应用区域的 `UVScaleOffset`，由变换后的局部 UV 梯度和区域尺寸计算 LOD，再按较粗采样层缩进半个纹素并钳制坐标，避免相邻区域渗色。
+- 基础色和发光分别与实例颜色相乘。ORM 各通道依次控制环境光遮蔽、粗糙度和金属度。表面程序随后通过通用 `FMaterialSurfaceProgram` 约定修改材质，可读原始 `mp.UV0`、变换后的 `uv`、`dx`、`dy` 以及两组实例常量。`Program=0` 使用现有结果，1 至 65535 选择表中的对应程序。透明度独立保留。
+- 实例透明度小于 1 时自动归入透明排序。完全不透明的实例色需要使用纹理 alpha 时，显式启用 `FObject::AlphaBlend`。透明合成使用实例与纹理 alpha 的乘积。不透明路径始终输出 1。此选项不创建裁剪式阴影投射器。
+
 ## 验收
 
 - [Graphics.ForwardPipeline](../../../../Tests/Integration/ForwardPipelineTests.cpp) 比较阴影、点光源、烘焙间接光、前后遮挡、透明混色、UI 和最终输出的像素，检查间接命令和灯光掩码，覆盖无效输入、项目着色器失败后重试及可选异步计算。
-- 压测使用 320 × 180、2048 个实例、3 个 Section、32 盏点光源，一半实例置于视锥外。预热 144 张图，连续测量 96 张，检查临时资源创建、销毁、阻塞上传和回读计数。CPU 项统计整个 `RenderFrame` 调用，含槽位复用开销。GPU 项只统计已回收且完整的同图 `Forward.` 计时之和，排除阴影、后处理、UI 和输出。并行 Pass 的区间可能重叠。
+- [ForwardAtlasCases](../../../../Tests/Integration/ForwardAtlasCases.h) 验证两种可见性后端共用同一图集协议。覆盖相邻色块、梯度选择 mip、切线旋转与镜像、ORM、发光、直通透明度、程序赋值以及错误输入后的恢复。
+- 默认及图集压测使用 320 × 180、2048 个实例、3 个 Section、32 盏点光源，一半实例置于视锥外。预热 144 张图，连续测量 96 张，检查临时资源创建、销毁、阻塞上传和回读计数。CPU 项统计整个 `RenderFrame` 调用，含槽位复用开销。GPU 项只统计已回收且完整的同图 `Forward.` 计时之和，排除阴影、后处理、UI 和输出。并行 Pass 的区间可能重叠。
 - [Graphics.ForwardOverlayPipeline](../../../../Tests/Integration/ForwardOverlayPipelineTests.cpp) 在两档上分别装配 HZB 和场景精灵，读取实际深度层级和叠加后的颜色。以上测试在桌面 GPU 上验证移动档组合时，计时仅代表所用桌面设备。

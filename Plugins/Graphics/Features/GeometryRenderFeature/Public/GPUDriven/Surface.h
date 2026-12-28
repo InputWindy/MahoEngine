@@ -2,11 +2,14 @@
 #pragma once
 
 #include <GPUDriven/Backend.h>
+#include <Material/SurfaceProgram.h>
 #include <RHI/IRHI.h>
 
 namespace Maho::GPUDriven
 {
-// Materials are immutable for an attachment. The owner retains all external
+// GUIDs, programs, images and constants other than Custom0/1 are fixed
+// for an attachment. SetSurfaceData edits the attached material row.
+// The owner retains all external
 // images and registrations until the framework drains and detaches the feature.
 // Each slot must name the supplied texture. External images enter in ShaderRead
 // state. The owner passes their actual descriptions, including dimensions.
@@ -34,5 +37,7 @@ struct FSurface
     FShaderFloat3 Emission{};
     FShaderFloat3 ShadowTint{.25f,.25f,.35f};
     FSurfaceImage ORM{}, EmissionMap{}; // linear multipliers on AO/roughness/metal and emission
+    FMaterialSurfaceProgram Program{};
+    FVec4 Custom0{}, Custom1{};
 };
 } // namespace Maho::GPUDriven

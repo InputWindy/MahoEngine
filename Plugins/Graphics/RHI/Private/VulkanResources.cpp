@@ -442,47 +442,6 @@ static_assert([]
 
 } // namespace
 
-/// @brief Bytes per pixel of the color formats a CPU-side pixel copy can address (`0` == this format
-///        cannot be uploaded from / copied to host pixel data at all, e.g. a depth format).
-///
-/// Defined OUTSIDE the anonymous namespace (declared in `VulkanTypes.h`) because the recording path
-/// sizes a `CopyBufferToTexture`'s transfer and enforces the texel-block alignment of its source offset
-/// with the very same table: one answer for both the blocking one-shot upload and the frame-recorded
-/// copy, so the two can never disagree about a format's texel size.
-///
-/// @note The two integer formats are deliberately NOT part of `IsCapturableRgba8Format` above: a
-///       `R32_UInt` page table copied out as "RGBA8" would hand a caller four meaningless bytes per entry.
-[[nodiscard]] std::uint32_t GetFormatBytesPerPixel(ERHIFormat Format) noexcept
-{
-	switch (Format)
-	{
-	case ERHIFormat::R8G8B8A8_UNorm:
-	case ERHIFormat::R8G8B8A8_SRGB:
-	case ERHIFormat::B8G8R8A8_UNorm:
-	case ERHIFormat::B8G8R8A8_SRGB:
-		return 4;
-	case ERHIFormat::R16G16B16A16_SFloat:
-		return 8;
-	case ERHIFormat::R8_UNorm:
-		return 1;
-	case ERHIFormat::R16_SFloat:
-		return 2;
-	case ERHIFormat::R32_SFloat:
-		return 4;
-	case ERHIFormat::R16G16_SFloat:
-		return 4;
-	case ERHIFormat::R32_UInt:
-		return 4; // VT page table entry / packed index
-	case ERHIFormat::R32G32_UInt:
-		return 8; // visibility buffer {InstanceId, PackedTri}
-	case ERHIFormat::D32_SFloat:
-	case ERHIFormat::D24_UNorm_S8_UInt:
-	case ERHIFormat::Unknown:
-	default: // Compressed formats use GetFormatBlockBytes, never plain pixels.
-		return 0;
-	}
-}
-
 FVulkanResourceManager::~FVulkanResourceManager()
 {
 	Shutdown();

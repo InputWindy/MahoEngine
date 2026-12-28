@@ -11,7 +11,7 @@
 
 namespace Maho::GPUDriven::LightingShaders
 {
-inline constexpr std::uint32_t LightingRows = 26;
+inline constexpr std::uint32_t LightingRows = 28;
 inline constexpr std::uint32_t GridWords = 16 * 9 * 24 * (32 + 2);
 MAHO_BEGIN_SHADER_PARAMETERS(FSurfaceParameters)
     MAHO_UNIFORM_BUFFER(LightingData, LightingRows)

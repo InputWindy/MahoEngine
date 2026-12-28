@@ -55,7 +55,7 @@ bool FCPUVisibility::Record(const FRenderFrameContext& Context, const FInput& Vi
         const auto& Object = View.Objects[I];
         if (!Mesh.ValidObject(Object)) return false;
         if (!Frustum.Intersects(Object.PositionScale, Mesh.Radius(Object))) continue;
-        if (Object.AlbedoOpacity[3] == 1) Result.Opaque.push_back(Draw(I));
+        if (!Object.UsesAlpha()) Result.Opaque.push_back(Draw(I));
         else if (Object.AlbedoOpacity[3] > 0) Transparent.push_back({Mesh.SortKey(Object,View.Forward),I});
     }
     Detail::SortAlpha(Transparent);

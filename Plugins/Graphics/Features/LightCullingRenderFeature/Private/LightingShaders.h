@@ -182,7 +182,7 @@ void main() {
     uvec2 p=gl_GlobalInvocationID.xy;
     uvec2 extent=uvec2(textureSize(ReverseDepth,0));
     if (any(greaterThanEqual(p,extent))) return;
-    uint b=(p.y*extent.x+p.x)*4u;
+    uint b=(p.y*extent.x+p.x)*2u;
     SurfacePoint s;
     uint chosen=0xffffffffu, count=0u;
     float weight=0.0, target=0.0;
@@ -206,11 +206,12 @@ void main() {
                 source+=KDMegaLightsSpiral[(bits>>8u)&7u]*stepSize;
             }
             if (any(lessThan(source,ivec2(0))) || any(greaterThanEqual(source,ivec2(extent)))) continue;
-            uint origin=(uint(source.y)*extent.x+uint(source.x))*4u;
-            uint i=Previous[origin];
+            uint origin=(uint(source.y)*extent.x+uint(source.x))*2u;
+            uint entry=Previous[origin];
+            uint i=entry&0xffffu;
             if (i>=config.x) continue;
-            uint multiplicity=Previous[origin+1u];
-            float inverseProposal=uintBitsToFloat(Previous[origin+2u])*float(multiplicity);
+            uint multiplicity=entry>>16u;
+            float inverseProposal=uintBitsToFloat(Previous[origin+1u])*float(multiplicity);
 #else
             uint i=KDMegaLightsCandidateIndex(seed,tap,config.x);
             float inverseProposal=float(config.x);
@@ -236,10 +237,10 @@ void main() {
     }
     float result=target>0.0 ? (weight/float(count))/target : 0.0;
     if (chosen!=0xffffffffu) atomicAdd(LightCounters[7],1u);
-    Reservoir[b]=chosen;
-    Reservoir[b+1u]=count;
-    Reservoir[b+2u]=floatBitsToUint(result);
-    Reservoir[b+3u]=floatBitsToUint(target);
+    // At most 4096 lights and 64 * 16 samples. No observer reads the
+    // target after normalization. The weight retains full FP32 precision.
+    Reservoir[b]=(chosen&0xffffu)|(count<<16u);
+    Reservoir[b+1u]=floatBitsToUint(result);
 }
 )glsl";
 };

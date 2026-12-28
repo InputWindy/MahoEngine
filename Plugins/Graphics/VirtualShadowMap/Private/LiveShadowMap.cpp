@@ -146,7 +146,8 @@ class FLiveProvider final : public ILiveShadowMap
     TCompiledShader<FPageMasks> Masks;
     TCompiledShader<FPageRanks> Ranks;
     TCompiledShader<FAssignPages> Assign;
-    TCompiledShader<FBinCasters> Bin;
+    TCompiledShader<TBinCasters<false>> Bin;
+    TCompiledShader<TBinCasters<true>> BinGroups;
     TCompiledShader<FRevokePages> Revoke;
     FPageRaster Raster;
     FHistory Last;
@@ -179,7 +180,8 @@ public:
             || !(Pressure=Compiler.Compile<FPressure>(Error)) || !(Coarsen=Compiler.Compile<FCoarsen>(Error))
             || !(Keep=Compiler.Compile<FKeepPages>(Error)) || !(Masks=Compiler.Compile<FPageMasks>(Error))
             || !(Ranks=Compiler.Compile<FPageRanks>(Error)) || !(Assign=Compiler.Compile<FAssignPages>(Error))
-            || !(Bin=Compiler.Compile<FBinCasters>(Error)) || !(Revoke=Compiler.Compile<FRevokePages>(Error))) return false;
+            || !(Bin=Compiler.Compile<TBinCasters<false>>(Error))
+            || !(BinGroups=Compiler.Compile<TBinCasters<true>>(Error)) || !(Revoke=Compiler.Compile<FRevokePages>(Error))) return false;
         Config=Options;
         Device=Ctx.RHI;
         const auto Pixels=PageSize*Side;
@@ -200,6 +202,8 @@ public:
             || !R.Resolution.Levels || R.Resolution.Levels>17) return false;
         const auto& Settings=R.Resolution;
         const unsigned Levels=Settings.Levels, Entries=Levels*TableStride, N=R.Geometry.ClusterCount;
+        const auto Groups=R.Geometry.ClusterGroupCount;
+        const auto Rows=std::uint64_t{N}+Groups;
         const auto& Caps=Ctx.Caps->Raw;
         const auto Limit=Caps.MaxStorageBufferRange;
         const auto Depth=G.GetTextureDesc(R.Depth);
@@ -211,7 +215,8 @@ public:
             || (Depth->Height+7ull)/8>Caps.MaxComputeWorkGroupCount[1]
             || Levels*256u>Caps.MaxComputeWorkGroupCount[0] || Entries*20ull>Limit
             || R.Invalidate.size()>Limit/(Levels*16ull)
-            || (N && (N*48ull>Limit || G.GetBufferSize(R.Geometry.Clusters)<N*48ull
+            || (Groups && Groups!=(std::uint64_t{N}+63)/64) || Rows>UINT32_MAX/12u
+            || (N && (Rows*48ull>Limit || G.GetBufferSize(R.Geometry.Clusters)<Rows*48ull
                        || N>UINT32_MAX/Slots))) return false;
 
         FDirectional Sun{};
@@ -271,7 +276,7 @@ public:
         const auto MarkWords=Pages*(1u+MaxShift)+MaxShift;
         const auto Marks=Temp(MarkWords*4ull,"VSM.Feedback");
         const auto Table=Temp(Entries*4ull,"VSM.LiveTable",U::TransferSrc);
-        const auto Counts=Temp(64,"VSM.Stats",U::Indirect|U::TransferSrc);
+        const auto Counts=Temp(72ull,"VSM.Stats",U::Indirect|U::TransferSrc);
         const unsigned Blocks=std::max(PageBlocks,SlotBlocks);
         const auto Bits=Temp(Blocks*48ull,"VSM.Masks");
         const auto Starts=Temp((Blocks+1)*24ull,"VSM.Ranks");
@@ -287,16 +292,16 @@ public:
                 FReset::FParameters{Buffer,Words},Dispatch2D({std::min(Words,MaxThreads),1}));
         };
         const float Cone=R.Filter.Rays ? std::tan(R.Filter.SourceAngle*(std::numbers::pi_v<float>/360.f)) : 0.f;
-        if (!Zero(Rejected,DirtyWords) || !Zero(Marks,MarkWords) || !Zero(Table,Entries) || !Zero(Counts,16)
+        if (!Zero(Rejected,DirtyWords) || !Zero(Marks,MarkWords) || !Zero(Table,Entries) || !Zero(Counts,18)
             || (!Accepted && !Zero(State,3u*Slots+2u))
             || !G.AddPass("VSM.MarkDepth",Pipes.GetOrCreateComputePipeline(Mark),
                 FMarkLive::FParameters{R.Depth,Projections,Marks,Counts,R.ClipToWorld,
                     Levels,Settings.Border,Cone,R.Filter.RayNear,R.Filter.RayLengthScale},Dispatch2D({Depth->Width,Depth->Height}))
             || (MaxShift && !G.AddPass("VSM.Coarsen",Pipes.GetOrCreateComputePipeline(Coarsen),
-                FCoarsen::FParameters{Projections,Marks,Counts,State,Levels,Slots,Budget,MaxShift},
+                FCoarsen::FParameters{Projections,Marks,Counts,State,Levels,Slots,Budget,MaxShift,unsigned(R.CameraCut)},
                 Dispatch2D({Pages,1})))
             || !G.AddPass("VSM.Pressure",Pipes.GetOrCreateComputePipeline(Pressure),
-                FPressure::FParameters{State,Counts,Marks,Table,Slots,Pages,Budget,MaxShift},Dispatch2D({1,1}))
+                FPressure::FParameters{State,Counts,Marks,Table,Slots,Pages,Budget,MaxShift,unsigned(R.CameraCut)},Dispatch2D({1,1}))
             || !G.AddPass("VSM.Retain",Pipes.GetOrCreateComputePipeline(Keep),
                 FKeepPages::FParameters{Marks,Delta,Edits,State,Table,Counts,Jobs,
                     Side,unsigned(KeepLayout),unsigned(Reuse),static_cast<unsigned>(R.Invalidate.size()),Config.RetainGraphs,Pages},Dispatch2D({Slots,1}))
@@ -312,10 +317,18 @@ public:
         {
             Commands=Temp(Capacity*20ull,"VSM.PageCommands",U::Indirect);
             Draws=Temp(Capacity*8ull,"VSM.PageDraws");
-            if (!G.AddPass("VSM.BinCasters",Pipes.GetOrCreateComputePipeline(Bin),
-                FBinCasters::FParameters{Projections,R.Geometry.Clusters,Table,Commands,Draws,Counts,
-                    Rejected,Marks,Side,Capacity,N,Pages,static_cast<float>(Budget0)},Dispatch2D({std::min(N,MaxThreads),1}))
-                || !G.AddPass("VSM.Revoke",Pipes.GetOrCreateComputePipeline(Revoke),
+            if (Groups)
+            {
+                if (!G.AddPass("VSM.BinCasters",Pipes.GetOrCreateComputePipeline(BinGroups),
+                    TBinCasters<true>::FParameters{Projections,R.Geometry.Clusters,Table,Commands,Draws,Counts,
+                        Rejected,Marks,Side,Capacity,N,Pages,static_cast<float>(Budget0)},
+                    Dispatch2D({std::min(Groups*32u,MaxThreads),1}))) return false;
+            }
+            else if (!G.AddPass("VSM.BinCasters",Pipes.GetOrCreateComputePipeline(Bin),
+                TBinCasters<false>::FParameters{Projections,R.Geometry.Clusters,Table,Commands,Draws,Counts,
+                    Rejected,Marks,Side,Capacity,N,Pages,static_cast<float>(Budget0)},
+                    Dispatch2D({std::min(N,MaxThreads),1}))) return false;
+            if (!G.AddPass("VSM.Revoke",Pipes.GetOrCreateComputePipeline(Revoke),
                     FRevokePages::FParameters{Rejected,Marks,State,Table,Counts,Jobs,Slots,Pages},Dispatch2D({Slots,1}))) return false;
         }
         if (!Raster.Record(Ctx,R.Geometry,Pool,Accepted,Side,Jobs,Draws,Commands,Counts,Capacity)) return false;

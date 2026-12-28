@@ -43,7 +43,7 @@ struct TBackend<FPostProcessConfig>::FPrograms
                 const FSceneColor Source, FRDGTextureHandle Display)
     {
         auto& Graph = Ctx.Builder;
-        const auto Extent = Ctx.TargetExtent;
+        const auto Extent = Ctx.GetDisplayExtent();
         const auto Exposure = std::exp2(Options.ExposureEV);
         const auto Curve = static_cast<std::uint32_t>(Options.ToneMapping);
         const auto Premul = static_cast<std::uint32_t>(Source.Alpha == ERenderAlpha::Premultiplied);

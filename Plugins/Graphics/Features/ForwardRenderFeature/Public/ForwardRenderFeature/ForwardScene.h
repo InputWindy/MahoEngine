@@ -21,6 +21,7 @@ struct FVertex
     FShaderFloat3 Position{};
     FShaderFloat3 Normal{0,0,1};
     FShaderFloat3 Baked{};
+    FShaderFloat2 UV{};
 };
 
 struct FSection
@@ -33,6 +34,9 @@ struct FMeshes
     std::vector<FVertex> Vertices;
     std::vector<std::uint32_t> Indices;
     std::vector<FSection> Sections;
+    // Required by FAtlasMaps only. Object-space unit tangent, handedness +/-1.
+    // One per vertex. A mesh cannot change tangent frame without a vertex seam.
+    std::vector<FShaderFloat4> Tangents;
 };
 
 struct FObject
@@ -44,6 +48,13 @@ struct FObject
     float Roughness = .7f;
     float Metallic = 0;
     std::uint32_t Section = 0;
+    // Zero selects the input values, otherwise a one-based profile program.
+    std::uint32_t Program = 0;
+    FShaderFloat4 Custom0{}, Custom1{};
+    // Upper limits are 65535 for Program and 32767 for this zero-based index.
+    std::uint32_t AtlasRegion = 0;
+    bool AlphaBlend = false; // also blend texture coverage when tint alpha is one
+    [[nodiscard]] bool UsesAlpha() const noexcept { return AlphaBlend || AlbedoOpacity[3] < 1; }
 };
 
 struct FPointLight
@@ -73,7 +84,7 @@ namespace Detail
 struct FGeometry
 {
     std::uint64_t GraphId = 0;
-    FRDGBufferHandle Vertices{}, Indices{}, Objects{};
+    FRDGBufferHandle Vertices{}, Indices{}, Objects{}, Tangents{};
 };
 
 class FMeshBuffers
@@ -99,8 +110,8 @@ private:
     FMeshes Bank;
     std::vector<float> Radii;
     std::vector<FShaderFloat3> Centres;
-    std::array<FRHIBufferHandle, 2> Handles{};
-    std::array<FRHIBufferDesc, 2> Descriptors{};
+    std::array<FRHIBufferHandle, 3> Handles{};
+    std::array<FRHIBufferDesc, 3> Descriptors{};
 };
 } // namespace Detail
 
@@ -158,7 +169,7 @@ public:
     void Release(const FRenderContext& Context) noexcept { Mesh.Release(Context); }
     void Abandon() noexcept { Mesh.Abandon(); }
     bool Record(const FRenderFrameContext&, const FInput&, FOutput&) const;
-    static constexpr FRenderRequirements Requirements{.MinStorageBufferRange = 80};
+    static constexpr FRenderRequirements Requirements{.MinStorageBufferRange = 112};
 };
 
 class FGPUVisibility final

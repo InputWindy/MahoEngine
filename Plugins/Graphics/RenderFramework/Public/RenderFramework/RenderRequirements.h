@@ -31,6 +31,7 @@ struct FRenderRequirements
     bool ExtendedStorageImageFormats = false;
     bool DirectSwapchain = false;
     bool DepthAttachment = false;
+    bool ReadOnlyDepthAttachment = false;
     std::optional<bool> ReverseZ{};
     ERHIFormat DepthFormat = ERHIFormat::Unknown;
     std::optional<ERHISampleCount> SampleCount{};
@@ -87,6 +88,7 @@ struct FRenderRequirements
     A.ExtendedStorageImageFormats |= B.ExtendedStorageImageFormats;
     A.DirectSwapchain |= B.DirectSwapchain;
     A.DepthAttachment |= B.DepthAttachment;
+    A.ReadOnlyDepthAttachment |= B.ReadOnlyDepthAttachment;
     A.MinIndirectDrawCount = std::max(A.MinIndirectDrawCount, B.MinIndirectDrawCount);
     A.MinVertexClipDistances = std::max(A.MinVertexClipDistances, B.MinVertexClipDistances);
     A.MinTextureDimension2D = std::max(A.MinTextureDimension2D, B.MinTextureDimension2D);
@@ -174,11 +176,12 @@ struct FResolvedRenderCaps
     Require(R.DrawIndirectCount, D.bDrawIndirectCount, "DrawIndirectCount");
     Require(R.DrawIndirectFirstInstance, D.bDrawIndirectFirstInstance, "DrawIndirectFirstInstance");
     Require(R.ShaderBufferInt64Atomics, D.bShaderBufferInt64Atomics, "ShaderBufferInt64Atomics");
+    Require(R.ReadOnlyDepthAttachment, D.bReadOnlyDepthAttachment, "ReadOnlyDepthAttachment");
     Require(R.ExtendedStorageImageFormats, D.bExtendedStorageImageFormats, "ExtendedStorageImageFormats");
     Require(R.DirectSwapchain, D.bSupportsDirectSwapchainRender, "DirectSwapchain", Caps.bDirectSwapchainActive);
     if (R.ReverseZ && *R.ReverseZ != Caps.bReverseZ)
         Report("ReverseZ", *R.ReverseZ ? "requires reverse depth" : "requires forward depth");
-    if (R.DepthAttachment && !IsDepthFormat(Caps.DepthFormat))
+    if ((R.DepthAttachment || R.ReadOnlyDepthAttachment) && !IsDepthFormat(Caps.DepthFormat))
         Report("DepthFormat", "requires a depth attachment");
     if (R.DepthFormat != ERHIFormat::Unknown && R.DepthFormat != Caps.DepthFormat)
         Report("DepthFormat", "does not match the active profile");

@@ -86,11 +86,14 @@ mat4 VFQuantizedMatrix(uint i) {
 }
 )glsl";
 inline constexpr char Rigid[] = R"glsl(
+FVertexFactoryOutput VFQuantizedSample(uint vertex, vec3 p, vec3 previous, uint object, uint material) {
+    vec3 n = VFQuantizedNormal(vertex);
+    return VFTransformVertex(p, previous, n, VFQuantizedTangent(vertex,n), VFQuantizedUV(vertex),
+                             VFQuantizedMatrix(object), VFQuantizedMatrix(object+16u), material);
+}
 FVertexFactoryOutput VFQuantizedRigid(uint vertex, uint object, uint material) {
     vec3 p = VFQuantizedPosition(vertex);
-    vec3 n = VFQuantizedNormal(vertex);
-    return VFTransformVertex(p, p, n, VFQuantizedTangent(vertex,n), VFQuantizedUV(vertex),
-                             VFQuantizedMatrix(object), VFQuantizedMatrix(object+16u), material);
+    return VFQuantizedSample(vertex,p,p,object,material);
 }
 )glsl";
 } // namespace QuantizedVertex
@@ -180,6 +183,7 @@ struct FQuantizedGPUSceneFactory final : TStandardVertexFactory<FQuantizedGPUSce
 {
     static constexpr std::string_view Name = "QuantizedGPUScene";
     static constexpr bool SupportsCompute = true;
+    static constexpr bool SupportsFragment = true;
     static constexpr std::array<std::string_view, 6> Source{QuantizedVertex::Position, QuantizedVertex::UV,
         QuantizedVertex::Basis, QuantizedVertex::Object, QuantizedVertex::Rigid, R"glsl(
 FVertexFactoryOutput GetVertexFactoryOutput(uint corner, uint instance) {

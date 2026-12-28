@@ -17,18 +17,23 @@ struct FReceiverPlane
     FShaderFloat3 PixelY{0,1,0};
 };
 
-struct FPlaneRequest
+template<class TItem>
+struct TPlaneRequest
 {
     static constexpr bool bDeclarationOnly = true;
-    std::span<const FSprite> Sprites;
+    std::span<const TItem> Sprites;
     FRHIClearColor Clear{0,0,0,0};
     FReceiverPlane Plane{};
 };
 
-struct FPlaneCSMTraits : TCanvasTraits<FSceneColor>
+using FPlaneRequest = TPlaneRequest<FSprite>;
+
+template<class TSurfaces = FDefaultSurfaces>
+struct TPlaneCSMTraits : TCanvasTraits<FSceneColor, TSurfaces>
 {
-    using Backend = TBatchBackend<FReceiverPlane>;
-    using FInput = FPlaneRequest;
+    using Backend = TBatchBackend<FReceiverPlane, !TSurfaces::Programs.empty()>;
+    using FInput = TPlaneRequest<typename Backend::FItem>;
+    using FOutput = FSceneColor;
     using FShadowPipeline = Shadow::TShadowPipeline<Shadow::FCSMSampling>;
     static constexpr std::int32_t Order = 200;
     static constexpr auto Requirements = []() consteval
@@ -41,11 +46,13 @@ struct FPlaneCSMTraits : TCanvasTraits<FSceneColor>
 
     static bool Bind(const FRenderFrameContext& Ctx, const FInput& In, FRDGRenderTargetBinding& Target, FOutput& Out)
     {
-        return TCanvasTraits<FSceneColor>::Bind(Ctx, {In.Sprites, In.Clear}, Target, Out);
+        return TCanvasTraits<FSceneColor, TSurfaces>::Bind(Ctx, {In.Sprites, In.Clear}, Target, Out);
     }
-    static bool Draw(const FRenderFrameContext& Ctx, Backend& Batch, const FInput& In, FRDGRenderTargetBinding Target)
+    static bool Draw(const FRenderFrameContext& Ctx, auto& Batch, const FInput& In, FRDGRenderTargetBinding Target)
     {
         return Batch.Record(Ctx, In.Sprites, Target, In.Plane);
     }
 };
+
+using FPlaneCSMTraits = TPlaneCSMTraits<>;
 } // namespace Maho::Sprite

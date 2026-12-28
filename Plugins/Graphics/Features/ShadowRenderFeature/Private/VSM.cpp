@@ -41,6 +41,7 @@ bool TVirtualShadowBackend<WithTextures>::Record(const FRenderFrameContext& Cont
     std::ranges::copy(Inverse.M, Request.ClipToWorld.begin());
     Request.Revision = Live->Revision;
     Request.Invalidate = Live->Invalidate;
+    Request.CameraCut = Live->CameraCut;
     VirtualShadow::FLiveResult Result;
     if (Shared) Request.Geometry = *Shared;
     else if (!Live->Casters->Import(Context.Builder, Request.Geometry)) return false;

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #pragma once
 #include <VirtualShadowMap/VirtualShadowMap.h>
+#include <string>
 
 namespace Maho::VirtualShadow::Detail
 {
@@ -235,9 +236,11 @@ void main(){
 )glsl";
 };
 
-// Project the cluster once per populated dirty level. Do not dispatch
-// one copy of the scene per page. No readback or per-page host loop.
-struct FBinCasters
+// One dispatch tests spatial groups and visits only intersecting members.
+// Both layouts use the same fine page test. Grouped input needs neither a
+// list allocation nor an extra indirect dispatch per view.
+template<bool Grouped>
+struct TBinCasters
 {
     static constexpr FShaderGroupSize GroupSize{64,1,1};
     MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
@@ -255,11 +258,50 @@ struct FBinCasters
         MAHO_SHADER_VALUE(std::uint32_t, Pages)
         MAHO_SHADER_VALUE(float, BaseError)
     MAHO_END_SHADER_PARAMETERS()
-    static constexpr auto Source = R"glsl(#version 460
+    static inline const auto Source = std::string("#version 460\n") + (Grouped ? "#define SPATIAL_GROUPS\n" : "") + R"glsl(
 #include <Maho/Parameters.glsl>
 vec4 columnAt(uint i){
     return uintBitsToFloat(uvec4(ProjectionData[i],ProjectionData[i+1u],ProjectionData[i+2u],ProjectionData[i+3u]));
 }
+#ifdef SPATIAL_GROUPS
+bool touchesDirty(uint level,vec3 center,vec3 ext){
+    uint p=level*44u;
+    mat4 m=mat4(columnAt(p),columnAt(p+4u),columnAt(p+8u),columnAt(p+12u));
+    vec3 uvz=(m*vec4(center,1)).xyz;
+    mat3 mag=mat3(abs(m[0].xyz),abs(m[1].xyz),abs(m[2].xyz));
+    // Broader than the fine test, including the rounding of union bounds.
+    vec3 span=mag*ext+1.e-5*(vec3(1)+abs(m[3].xyz)+mag*(abs(center)+ext));
+    if(any(isnan(uvz))||any(isinf(uvz))||any(isnan(span))||any(isinf(span)))return true;
+    if(any(lessThan(uvz+span,vec3(0)))||any(greaterThan(uvz-span,vec3(1))))return false;
+    uvec2 a=uvec2(clamp((uvz.xy-span.xy)*128.,vec2(0),vec2(127)));
+    uvec2 b=uvec2(clamp((uvz.xy+span.xy)*128.,vec2(0),vec2(127)));
+    uint base=Params.Side*Params.Side+level*512u;
+    for(uint y=a.y;y<=b.y;++y)for(uint w=a.x>>5u;w<=(b.x>>5u);++w){
+        uint bits=Rejected[base+y*4u+w];
+        if(w==(a.x>>5u))bits&=0xffffffffu<<(a.x&31u);
+        if(w==(b.x>>5u))bits&=0xffffffffu>>(31u-(b.x&31u));
+        if(bits!=0u)return true;
+    }
+    return false;
+}
+
+uint coarseLevels(uint g){
+    uint c=(Params.ClusterCount+g)*12u;
+    vec3 lo=uintBitsToFloat(uvec3(Clusters[c],Clusters[c+1u],Clusters[c+2u]));
+    vec3 hi=uintBitsToFloat(uvec3(Clusters[c+4u],Clusters[c+5u],Clusters[c+6u]));
+    vec3 center=lo*.5+hi*.5, ext=hi*.5-lo*.5;
+    vec2 error=uintBitsToFloat(uvec2(Clusters[c+9u],Clusters[c+10u]));
+    uint levels=Counters[10], hits=0u;
+    while(levels!=0u){
+        uint level=uint(findLSB(levels));
+        levels&=levels-1u;
+        float budget=Params.BaseError*float(1u<<level);
+        if(budget<error.x || (error.y>0. && budget>=error.y))continue;
+        if(touchesDirty(level,center,ext)) hits|=1u<<level;
+    }
+    return hits;
+}
+#endif
 void emitDraw(uint slot,uint c){
     uint i=atomicAdd(Counters[6],1u);
     if(i>=Params.Capacity){atomicOr(Rejected[slot],1u);return;}
@@ -270,60 +312,79 @@ void emitDraw(uint slot,uint c){
     atomicAdd(Counters[0],1u);
     atomicAdd(Counters[7],n/3u);
 }
-void main(){
-    if(Counters[3]==0u)return;
-    for(uint i=gl_GlobalInvocationID.x;i<Params.ClusterCount;i+=gl_NumWorkGroups.x*64u) {
-        uint c=i*12u;
-        vec3 lo=uintBitsToFloat(uvec3(Clusters[c],Clusters[c+1u],Clusters[c+2u]));
-        vec3 hi=uintBitsToFloat(uvec3(Clusters[c+4u],Clusters[c+5u],Clusters[c+6u]));
-        vec3 center=lo*.5+hi*.5, ext=hi*.5-lo*.5;
-        // Identical thresholds for every page in one orthographic level.
-        // Select whole replacement groups, including across tile borders.
-        vec2 error=uintBitsToFloat(uvec2(Clusters[c+9u],Clusters[c+10u]));
-        uint activeLevels=Counters[10];
-        while(activeLevels!=0u){
-            uint level=uint(findLSB(activeLevels));
-            activeLevels&=activeLevels-1u;
-            float budget=Params.BaseError*float(1u<<level);
-            if(budget<error.x || (error.y>0. && budget>=error.y))continue;
-            uint p=level*44u;
-            mat4 m=mat4(columnAt(p),columnAt(p+4u),columnAt(p+8u),columnAt(p+12u));
-            vec3 uvz=(m*vec4(center,1)).xyz;
-            mat3 mag=mat3(abs(m[0].xyz),abs(m[1].xyz),abs(m[2].xyz));
-            vec3 eps=2.e-6*(vec3(1)+abs(m[3].xyz)+mag*(abs(center)+ext));
-            vec3 span=mag*ext+eps;
-            if(any(lessThan(uvz+span,vec3(0)))||any(greaterThan(uvz-span,vec3(1))))continue;
-            uvec2 a=uvec2(clamp((uvz.xy-span.xy)*128.,vec2(0),vec2(127)));
-            uvec2 b=uvec2(clamp((uvz.xy+span.xy)*128.,vec2(0),vec2(127)));
-            // Also test the normals of all three projected box edges.
-            // Together with the XY bounds these are the separating axes
-            // of the projected 3D box and the square page.
-            vec3 u=vec3(m[0].x,m[1].x,m[2].x);
-            vec3 v=vec3(m[0].y,m[1].y,m[2].y);
-            vec3 d=abs(u.yzx*v.zxy-u.zxy*v.yzx);
-            vec3 radius=d.yzx*ext.zxy+d.zxy*ext.yzx
-                +(eps.x+1./256.)*abs(v)+(eps.y+1./256.)*abs(u);
-            uint base=Counters[9]*Params.Pages+level*16384u;
-            // Intersect a row with the dirty-page mask before loading the
-            // table. Wide bounds otherwise visit thousands of empty pages.
-            for(uint y=a.y;y<=b.y;++y)for(uint w=a.x>>5u;w<=(b.x>>5u);++w) {
-                uint bits=Rejected[Params.Side*Params.Side+level*512u+y*4u+w];
-                if(w==(a.x>>5u))bits&=0xffffffffu<<(a.x&31u);
-                if(w==(b.x>>5u))bits&=0xffffffffu>>(31u-(b.x&31u));
-                while(bits!=0u){
-                    uint x=w*32u+uint(findLSB(bits));
-                    bits&=bits-1u;
-                    float farthest=1.-float(Feedback[base+y*128u+x]-1u)/256.;
-                    if(uvz.z+span.z<farthest)continue;
-                    vec2 delta=(vec2(x,y)+.5)/128.-uvz.xy;
-                    if(any(greaterThan(abs(delta.x*v-delta.y*u),radius)))continue;
-                    uint entry=Table[level*21845u+y*128u+x];
-                    uint slot=(entry&1023u)+((entry>>10u)&1023u)*Params.Side;
-                    emitDraw(slot,c);
-                }
+void testCluster(uint i,uint activeLevels){
+    uint c=i*12u;
+    vec3 lo=uintBitsToFloat(uvec3(Clusters[c],Clusters[c+1u],Clusters[c+2u]));
+    vec3 hi=uintBitsToFloat(uvec3(Clusters[c+4u],Clusters[c+5u],Clusters[c+6u]));
+    vec3 center=lo*.5+hi*.5, ext=hi*.5-lo*.5;
+    // Identical thresholds for every page in one orthographic level.
+    // Select whole replacement groups, including across tile borders.
+    vec2 error=uintBitsToFloat(uvec2(Clusters[c+9u],Clusters[c+10u]));
+    while(activeLevels!=0u){
+        uint level=uint(findLSB(activeLevels));
+        activeLevels&=activeLevels-1u;
+        float budget=Params.BaseError*float(1u<<level);
+        if(budget<error.x || (error.y>0. && budget>=error.y))continue;
+        uint p=level*44u;
+        mat4 m=mat4(columnAt(p),columnAt(p+4u),columnAt(p+8u),columnAt(p+12u));
+        vec3 uvz=(m*vec4(center,1)).xyz;
+        mat3 mag=mat3(abs(m[0].xyz),abs(m[1].xyz),abs(m[2].xyz));
+        vec3 eps=2.e-6*(vec3(1)+abs(m[3].xyz)+mag*(abs(center)+ext));
+        vec3 span=mag*ext+eps;
+        if(any(lessThan(uvz+span,vec3(0)))||any(greaterThan(uvz-span,vec3(1))))continue;
+        uvec2 a=uvec2(clamp((uvz.xy-span.xy)*128.,vec2(0),vec2(127)));
+        uvec2 b=uvec2(clamp((uvz.xy+span.xy)*128.,vec2(0),vec2(127)));
+        // Also test the normals of all three projected box edges.
+        // Together with the XY bounds these are the separating axes
+        // of the projected 3D box and the square page.
+        vec3 u=vec3(m[0].x,m[1].x,m[2].x);
+        vec3 v=vec3(m[0].y,m[1].y,m[2].y);
+        vec3 d=abs(u.yzx*v.zxy-u.zxy*v.yzx);
+        vec3 radius=d.yzx*ext.zxy+d.zxy*ext.yzx
+            +(eps.x+1./256.)*abs(v)+(eps.y+1./256.)*abs(u);
+        uint base=Counters[9]*Params.Pages+level*16384u;
+        // Intersect a row with the dirty-page mask before loading the
+        // table. Wide bounds otherwise visit thousands of empty pages.
+        for(uint y=a.y;y<=b.y;++y)for(uint w=a.x>>5u;w<=(b.x>>5u);++w) {
+            uint bits=Rejected[Params.Side*Params.Side+level*512u+y*4u+w];
+            if(w==(a.x>>5u))bits&=0xffffffffu<<(a.x&31u);
+            if(w==(b.x>>5u))bits&=0xffffffffu>>(31u-(b.x&31u));
+            while(bits!=0u){
+                uint x=w*32u+uint(findLSB(bits));
+                bits&=bits-1u;
+                float farthest=1.-float(Feedback[base+y*128u+x]-1u)/256.;
+                if(uvz.z+span.z<farthest)continue;
+                vec2 delta=(vec2(x,y)+.5)/128.-uvz.xy;
+                if(any(greaterThan(abs(delta.x*v-delta.y*u),radius)))continue;
+                uint entry=Table[level*21845u+y*128u+x];
+                uint slot=(entry&1023u)+((entry>>10u)&1023u)*Params.Side;
+                emitDraw(slot,c);
             }
         }
     }
+}
+void main(){
+    if(Counters[3]==0u)return;
+#ifdef SPATIAL_GROUPS
+    // Two sets of 32 invocations share a workgroup but never share data.
+    // No assumptions about native subgroup width or ballot support.
+    uint groups=(Params.ClusterCount+63u)/64u;
+    uint lane=gl_GlobalInvocationID.x%32u;
+    for(uint g=gl_GlobalInvocationID.x/32u;g<groups;g+=gl_NumWorkGroups.x*2u){
+        uint levels=coarseLevels(g);
+        if(levels==0u)continue;
+        uint count=min(64u,Params.ClusterCount-g*64u);
+        if(lane==0u){
+            atomicAdd(Counters[16],1u);
+            atomicAdd(Counters[17],count);
+        }
+        for(uint j=lane;j<count;j+=32u)testCluster(g*64u+j,levels);
+    }
+#else
+    uint stride=gl_NumWorkGroups.x*64u;
+    if(gl_GlobalInvocationID.x==0u)Counters[17]=Params.ClusterCount;
+    for(uint i=gl_GlobalInvocationID.x;i<Params.ClusterCount;i+=stride)testCluster(i,Counters[10]);
+#endif
 }
 )glsl";
 };

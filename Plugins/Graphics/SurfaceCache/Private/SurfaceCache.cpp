@@ -107,7 +107,7 @@ bool Validate(const FRequest& R)
         if (First!=O.Meta[1]) return false;
         Next+=First;
     }
-    return Next==A.Cards.size();
+    return Next==A.Cards.size() && (!A.Lookup.Nodes() || A.Lookup.Matches(A.Objects));
 }
 
 FRDGBufferHandle Upload(FRDGGraphView& Graph, const auto& V, BU Usage, std::string_view Name)
@@ -279,7 +279,8 @@ public:
         const auto& Caps=Ctx.Caps->Raw;
         if (A.Edge>Caps.MaxTextureDimension2D || sizeof(FUniform)>Caps.MaxUniformBufferRange
             || A.Cards.size()*sizeof(FSurfaceCard)>Caps.MaxStorageBufferRange
-            || A.Objects.size()*sizeof(FSurfaceCardSet)>Caps.MaxStorageBufferRange) return false;
+            || FCardLookup::TableBytes(static_cast<unsigned>(A.Objects.size()),A.Lookup.Nodes()!=0)
+                >Caps.MaxStorageBufferRange) return false;
         auto& Graph=Ctx.Builder;
         const auto Descs=Describe(A.Edge,R.Sky->Edge);
         FOutput Result;
@@ -300,7 +301,9 @@ public:
         Bound.SkyCube=I[Sky];
         Bound.SkySH=R.Sky->SH;
         Bound.Cards=Upload(Graph,A.Cards,BU::Storage,"SurfaceCache.Cards");
-        Bound.Objects=Upload(Graph,A.Objects,BU::Storage,"SurfaceCache.Objects");
+        Bound.IndexedObjects=A.Lookup.Nodes()!=0;
+        Bound.Objects=Bound.IndexedObjects ? Upload(Graph,A.Lookup.Packet(),BU::Storage,"SurfaceCache.ObjectIndex")
+                                           : Upload(Graph,A.Objects,BU::Storage,"SurfaceCache.Objects");
         Bound.CardCount=static_cast<unsigned>(A.Cards.size());
         Bound.ObjectCount=static_cast<unsigned>(A.Objects.size());
         if (!Bound.Cards.IsValid() || !Bound.Objects.IsValid()) return false;

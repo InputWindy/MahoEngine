@@ -38,6 +38,16 @@ struct FDepthTarget
 template<bool Resolve> struct TResolveMode {};
 template<bool History> struct THistoryMode {};
 
+// Admission limits per immutable scene packet (shared by captures). Includes
+// all referenced material mips, even for currently hidden sections. The owner
+// may supply another packet after a rejection. Never drops a draw or evicts
+// externally owned images. Does not count in-flight older packets or staging.
+struct FResidencyLimits
+{
+    std::uint64_t DeviceGeometryBytes = UINT64_MAX;
+    std::uint64_t MaterialTextureBytes = UINT64_MAX;
+};
+
 struct FView
 {
     static constexpr bool bDeclarationOnly = true;
@@ -52,6 +62,7 @@ struct FView
     const FLighting* Lighting = nullptr;
     const FOcclusion* Occlusion = nullptr;
     const FDepthTarget* DepthOnly = nullptr;
+    FResidencyLimits Residency{}; // Main view controls admission for the entire graph.
     float LodScale = 1.f; // positive, larger values request finer detail
 };
 
@@ -74,6 +85,9 @@ struct FCaptures
 // Consume the numbers as submitted work only after successful admission.
 struct FSceneUploadStats
 {
+    // Unique referenced external material images, tightly packed mip bytes.
+    std::uint64_t MaterialTextureBytes = 0;
+    std::uint32_t MaterialTextures = 0;
     std::uint64_t ResidentUploadBytes = 0;
     std::uint64_t VertexUploadBytes = 0, IndexUploadBytes = 0;
     // VertexUploadBytes includes the optional tangent stream. The header and

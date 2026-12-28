@@ -88,6 +88,7 @@ public:
 	///        the unregistering thread from within a callback. Success
 	///        fences all internal uses, including CompileCheck. External users of Find* pointers
 	///        must independently serialize their use with unregister, shutdown and module unload.
+	/// Factory and pass names must be stable, nonempty and contain no embedded NULs.
 	virtual bool RegisterVertexFactory(const IMaterialVertexFactory* Factory) = 0;
 	virtual bool UnregisterVertexFactory(std::string_view Name) = 0;
 	[[nodiscard]] virtual const IMaterialVertexFactory* FindVertexFactory(
@@ -216,9 +217,16 @@ public:
 		std::string_view PassName,
 		EMaterialPipelinePolicy Policy = EMaterialPipelinePolicy::Exact) = 0;
 
-	/// @brief True once the latest shader permutation for `(Instance, VFName, PassName)` is compiled & ready.
-	[[nodiscard]] virtual bool IsPermutationReady(FMaterialInstanceHandle Instance,
-		std::string_view VertexFactoryName, std::string_view PassName) const = 0;
+	/// Query without pumping, waiting or resolving a fallback. The optional
+	/// diagnostic is reset on each query and copied out on Failed.
+	[[nodiscard]] virtual EMaterialPermutationState GetPermutationState(FMaterialInstanceHandle Instance,
+		std::string_view VertexFactoryName, std::string_view PassName,
+		FMaterialCompileDiagnostic* Diagnostic = nullptr) const = 0;
+	[[nodiscard]] bool IsPermutationReady(FMaterialInstanceHandle Instance,
+		std::string_view VertexFactoryName, std::string_view PassName) const
+	{
+		return GetPermutationState(Instance, VertexFactoryName, PassName) == EMaterialPermutationState::Ready;
+	}
 
 	/// Header index or KMaterialInvalidSlot for a stale handle or a different requested master.
 	[[nodiscard]] virtual std::uint32_t GetInstanceIndex(

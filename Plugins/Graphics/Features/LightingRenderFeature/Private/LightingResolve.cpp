@@ -118,78 +118,101 @@ vec3 GDSurfaceCacheCardRadiance(vec3 WorldPos, vec3 N, out float OutWeight)
   vec3  Accum = vec3(0.0);
   uint  ObjectCount = uint(max(uintBitsToFloat(LightingData[22]).y, 0.0));
   uint  CardCount   = uint(max(uintBitsToFloat(LightingData[22]).x, 0.0));
-  for (uint ObjectIndex = 0u; ObjectIndex < ObjectCount; ++ObjectIndex)
+  // A hit descends to the next node. A miss jumps over the entire subtree.
+  // Empty/small indices use one range over the plain table. No truncation.
+  uint nodes = LightingData[12].w, node = 0u;
+  do
   {
-    // World units only. Atlas resolution must never change the coverage.
-    // A custom provider may omit the conservative radius by leaving it zero.
-    uint base = ObjectIndex * 20u;
-    vec4 range = uintBitsToFloat(objectRow(base+4u));
-    if (range.w > 0.0 && uintBitsToFloat(LightingData[22]).w <= 1.0)
-    {
-      vec3 delta = WorldPos - uintBitsToFloat(objectRow(base)).xyz;
-      if (dot(delta,delta) > range.w * range.w) continue;
+    uint begin = 0u, end = ObjectCount;
+    if (nodes != 0u) {
+      uint offset = ObjectCount * 20u + node * 8u;
+      uvec4 a = objectRow(offset), b = objectRow(offset+4u);
+      ++node;
+      if (any(lessThan(WorldPos,uintBitsToFloat(a.xyz))) ||
+          any(greaterThan(WorldPos,uintBitsToFloat(b.xyz)))) {
+          node = max(node,min(a.w,nodes));
+          continue;
+      }
+      if (b.w == 0u || b.w > ObjectCount) continue;
+      begin = b.w-1u;
+      end = min(begin+8u,ObjectCount);
     }
-    uvec4 meta = objectRow(base+8u);
-    if ((meta.w & 1u) == 0u || meta.y == 0u) continue;
-    vec3 Extent = range.xyz;
-    uint FirstSlot = meta.z;
-    for (uint Direction = 0u; Direction < 6u; ++Direction)
+    for (uint item = begin; item < end; ++item)
     {
-      uint Lookup = CardSets[base+12u+Direction];
-      uint First  = Lookup & 0xFFFFu;
-      uint Count  = (Lookup >> 16u) & 0xFFu;
-      for (uint Entry = 0u; Entry < Count; ++Entry)
+      uint ObjectIndex = item;
+      if (nodes != 0u) ObjectIndex = CardSets[ObjectCount*20u + nodes*8u + item];
+      if (ObjectIndex >= ObjectCount) continue;
+      // World units only. Atlas resolution must never change the coverage.
+      // A custom provider may omit the conservative radius by leaving it zero.
+      uint base = ObjectIndex * 20u;
+      vec4 range = uintBitsToFloat(objectRow(base+4u));
+      if (range.w > 0.0 && uintBitsToFloat(LightingData[22]).w <= 1.0)
       {
-        uint Slot = FirstSlot + First + Entry;
-        if (Slot >= CardCount)
+        vec3 delta = WorldPos - uintBitsToFloat(objectRow(base)).xyz;
+        if (dot(delta,delta) > range.w * range.w) continue;
+      }
+      uvec4 meta = objectRow(base+8u);
+      if ((meta.w & 1u) == 0u || meta.y == 0u) continue;
+      vec3 Extent = range.xyz;
+      uint FirstSlot = meta.z;
+      for (uint Direction = 0u; Direction < 6u; ++Direction)
+      {
+        uint Lookup = CardSets[base+12u+Direction];
+        uint First  = Lookup & 0xFFFFu;
+        uint Count  = (Lookup >> 16u) & 0xFFu;
+        for (uint Entry = 0u; Entry < Count; ++Entry)
         {
-          break;
+          uint Slot = FirstSlot + First + Entry;
+          if (Slot >= CardCount)
+          {
+            break;
+          }
+          GDSurfaceCacheCard Card = loadCard(Slot);
+          if ((Card.Meta.w & 3u) != 3u)
+          {
+            continue;
+          }
+          vec3  AxisX = Card.WorldAxisXExtentX.xyz;
+          vec3  AxisY = Card.WorldAxisYExtentY.xyz;
+          vec3  AxisZ = normalize(Card.WorldAxisZ.xyz);
+          float Align = max(dot(N, AxisZ), 0.0);
+          float Weight = Align * Align * Align * Align;
+          if (Weight <= 0.0)
+          {
+            continue;
+          }
+          float HalfU = abs(AxisX.x) * Extent.x + abs(AxisX.y) * Extent.y + abs(AxisX.z) * Extent.z;
+          float HalfV = abs(AxisY.x) * Extent.x + abs(AxisY.y) * Extent.y + abs(AxisY.z) * Extent.z;
+          if (Card.CenterExtentZ.w>0.0) {
+            HalfU=Card.WorldAxisXExtentX.w;
+            HalfV=Card.WorldAxisYExtentY.w;
+          }
+          if (HalfU <= 1.0e-5 || HalfV <= 1.0e-5)
+          {
+            continue;
+          }
+          vec3  Delta = WorldPos - Card.WorldOrigin.xyz;
+          float U     = dot(Delta, AxisX) / HalfU;
+          float V     = dot(Delta, AxisY) / HalfV;
+          if (abs(U) > 1.0 || abs(V) > 1.0)
+          {
+            continue;
+          }
+          float Thickness  = Card.CenterExtentZ.w>0.0 ? Card.CenterExtentZ.w : max(0.25 * min(HalfU, HalfV), 1.0e-3);
+          float Along      = dot(Delta, AxisZ) / Thickness;
+          float LocalDepth = Along * 0.5 + 0.5;
+          vec2  Uv         = GDSurfaceCacheAtlasUv(Card, U, V);
+          float Stored     = textureLod(CardDepth, Uv, 0.0).r;
+          if (Stored >= 1.0 || abs(LocalDepth - Stored) >= uintBitsToFloat(LightingData[22]).w)
+          {
+            continue;
+          }
+          Accum += textureLod(CardRadiance, Uv, 0.0).rgb * Weight;
+          OutWeight += Weight;
         }
-        GDSurfaceCacheCard Card = loadCard(Slot);
-        if ((Card.Meta.w & 3u) != 3u)
-        {
-          continue;
-        }
-        vec3  AxisX = Card.WorldAxisXExtentX.xyz;
-        vec3  AxisY = Card.WorldAxisYExtentY.xyz;
-        vec3  AxisZ = normalize(Card.WorldAxisZ.xyz);
-        float Align = max(dot(N, AxisZ), 0.0);
-        float Weight = Align * Align * Align * Align;
-        if (Weight <= 0.0)
-        {
-          continue;
-        }
-        float HalfU = abs(AxisX.x) * Extent.x + abs(AxisX.y) * Extent.y + abs(AxisX.z) * Extent.z;
-        float HalfV = abs(AxisY.x) * Extent.x + abs(AxisY.y) * Extent.y + abs(AxisY.z) * Extent.z;
-        if (Card.CenterExtentZ.w>0.0) {
-          HalfU=Card.WorldAxisXExtentX.w;
-          HalfV=Card.WorldAxisYExtentY.w;
-        }
-        if (HalfU <= 1.0e-5 || HalfV <= 1.0e-5)
-        {
-          continue;
-        }
-        vec3  Delta = WorldPos - Card.WorldOrigin.xyz;
-        float U     = dot(Delta, AxisX) / HalfU;
-        float V     = dot(Delta, AxisY) / HalfV;
-        if (abs(U) > 1.0 || abs(V) > 1.0)
-        {
-          continue;
-        }
-        float Thickness  = Card.CenterExtentZ.w>0.0 ? Card.CenterExtentZ.w : max(0.25 * min(HalfU, HalfV), 1.0e-3);
-        float Along      = dot(Delta, AxisZ) / Thickness;
-        float LocalDepth = Along * 0.5 + 0.5;
-        vec2  Uv         = GDSurfaceCacheAtlasUv(Card, U, V);
-        float Stored     = textureLod(CardDepth, Uv, 0.0).r;
-        if (Stored >= 1.0 || abs(LocalDepth - Stored) >= uintBitsToFloat(LightingData[22]).w)
-        {
-          continue;
-        }
-        Accum += textureLod(CardRadiance, Uv, 0.0).rgb * Weight;
-        OutWeight += Weight;
       }
     }
-  }
+  } while (node < nodes);
   return (OutWeight > 0.0) ? (Accum / OutWeight) : vec3(0.0);
 }
 )glsl";
@@ -215,10 +238,10 @@ vec3 directLocal(SurfacePoint s,uint i) {
 vec3 localIrradiance(SurfacePoint s,ivec2 p) {
     uint lightCount=LightingData[11].x;
 #ifdef DIRECT_RESERVOIRS
-        uint r=4u*(uint(p.y)*uint(textureSize(ReverseDepth,0).x)+uint(p.x));
-        uint i=LightLists[r];
+        uint r=2u*(uint(p.y)*uint(textureSize(ReverseDepth,0).x)+uint(p.x));
+        uint i=LightLists[r]&0xffffu;
         if (i>=lightCount) return vec3(0);
-        return directLocal(s,i)*uintBitsToFloat(LightLists[r+2u]);
+        return directLocal(s,i)*uintBitsToFloat(LightLists[r+1u]);
 #else
     vec2 uv=gl_FragCoord.xy/vec2(textureSize(ReverseDepth,0));
     uvec2 xy=min(uvec2(uv*vec2(16,9)),uvec2(15,8));
@@ -242,12 +265,26 @@ vec3 localIrradiance(SurfacePoint s,ivec2 p) {
 void main() {
     ivec2 pixel=ivec2(gl_FragCoord.xy);
     SurfacePoint s;
-    if (!surfaceAt(pixel,s)) { Color=vec4(0); return; }
+    if (!surfaceAt(pixel,s)) {
+        Color=vec4(0);
+        if (row(26u).w > 0.0 && texelFetch(ReverseDepth,pixel,0).r == 0.0) {
+            // Ray between near and far in homogeneous coordinates. This
+            // also handles orthographic views and infinite far distances.
+            vec2 ndc=gl_FragCoord.xy*(2.0/vec2(textureSize(ReverseDepth,0)))-1.0;
+            mat4 inv=matrixAt(0u);
+            vec4 b=inv*vec4(ndc,0,1), dz=inv[2];
+            // Cancel the shared translation algebraically before rounding
+            // the near position. A large orthographic offset can swallow dz.
+            vec3 ray=normalize(b.xyz*dz.w-dz.xyz*b.w);
+            Color=mix(row(27u),row(26u),0.5+0.5*ray.y);
+        }
+        return;
+    }
     if (s.model == 3u) { Color=vec4(GDApplyHeightFog(s.base+s.emission,s.world),1); return; }
     vec3 incident=GDSurfaceCacheSkyIrradiance(s.n)*row(23u).y;
 #ifdef INDIRECT_CARDS
     float total;
-    incident+=GDSurfaceCacheCardRadiance(s.world,s.n,total)*row(23u).x;
+    if (row(23u).x > 0.0) incident+=GDSurfaceCacheCardRadiance(s.world,s.n,total)*row(23u).x;
 #endif
     float ambientLift=row(25u).w;
     incident = max(incident,vec3(0))*s.ao*(1.0+ambientLift);

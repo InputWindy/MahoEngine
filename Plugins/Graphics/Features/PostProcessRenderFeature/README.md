@@ -2,6 +2,8 @@
 
 `Maho::PostProcessRenderFeature` 只依赖 `Maho::RenderFramework` 的公共接口。项目选择 ShaderCompiler、RDG 和 RHI，按需将这个 Feature 挂到 2D、前向或 GPU Driven 的场景绘制之后。挂接和声明均由框架驱动线程串行调用。声明顺序为 800，GPU 依赖由 RDG 推导。
 
+三种后处理都在 `Ctx.GetDisplayExtent()` 对应的逻辑显示网格运行。使用动态分辨率时，先通过[时域重建](../TemporalRenderFeature/README.md)或项目选择的升采样实现发布同尺寸的 `SceneColor`。输入尺寸不匹配会拒绝本图。
+
 ```cpp
 #include <PostProcessRenderFeature/PostProcessRenderFeature.h>
 

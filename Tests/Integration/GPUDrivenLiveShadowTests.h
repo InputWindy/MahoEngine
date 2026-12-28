@@ -59,7 +59,7 @@ std::shared_ptr<const FScene> MakeScene()
 
 struct FSnapshot
 {
-    std::array<std::uint32_t,16> Counts{};
+    std::array<std::uint32_t,18> Counts{};
     // Two rows straddling the origin in the first directional clipmap.
     std::array<std::uint32_t,4> Pages{};
     unsigned Published() const
@@ -67,7 +67,7 @@ struct FSnapshot
         return static_cast<unsigned>(std::ranges::count_if(Pages,[](auto X) { return (X & 0x80000000u)!=0; }));
     }
 };
-static_assert(sizeof(FSnapshot)==80);
+static_assert(sizeof(FSnapshot)==88);
 
 struct FProbe final : IRenderFeature
 {
@@ -160,14 +160,14 @@ struct FProbe final : IRenderFeature
             return [=](const FRDGPassContext& C)
             {
                 const auto Target = C.GetRHIBuffer(Dst);
-                C.CommandList.CopyBuffer(C.GetRHIBuffer(Counts),Target,64);
+                C.CommandList.CopyBuffer(C.GetRHIBuffer(Counts),Target,sizeof(FSnapshot::Counts));
                 if (CaptureCounts.IsValid())
                     C.CommandList.CopyBuffer(C.GetRHIBuffer(CaptureCounts),Target,64,0,sizeof(FSnapshot));
                 constexpr auto N = VirtualShadow::RootPages;
                 for (unsigned I=0; I<2; ++I)
                 {
                     const auto At = (N/2-1+I)*N + N/2-1;
-                    C.CommandList.CopyBuffer(C.GetRHIBuffer(Table),Target,8,At*4ull,64+I*8ull);
+                    C.CommandList.CopyBuffer(C.GetRHIBuffer(Table),Target,8,At*4ull,offsetof(FSnapshot,Pages)+I*8ull);
                 }
             };
         },ERDGPassFlags::NeverCull)) Ctx.RequestAbort();
@@ -178,13 +178,20 @@ struct FCountedCasters final : Sh::IVirtualCasters
 {
     Sh::IVirtualCasters& Source;
     mutable unsigned Imports = 0, Submissions = 0;
+    mutable unsigned Clusters = 0, Groups = 0;
+    enum class EMode { Original, Linear, Invalid } Mode = EMode::Original;
     explicit FCountedCasters(Sh::IVirtualCasters& Value) : Source(Value) {}
 
     void OnDeviceFault() noexcept override { Source.OnDeviceFault(); }
     bool Import(FRDGGraphView& G, VirtualShadow::FPageGeometry& Out) const override
     {
         ++Imports;
-        return Source.Import(G,Out);
+        if (!Source.Import(G,Out)) return false;
+        Clusters=Out.ClusterCount;
+        Groups=Out.ClusterGroupCount;
+        if (Mode==EMode::Linear) Out.ClusterGroupCount=0;
+        if (Mode==EMode::Invalid) ++Out.ClusterGroupCount;
+        return true;
     }
     void OnSubmission(const FRDGExecution& Execution) const noexcept override
     {
@@ -232,8 +239,10 @@ void TestLiveShadows(FRun& Run)
         ERHITextureUsage::Sampled | ERHITextureUsage::TransferDst,"Test.LeafAlpha"};
     Image.Texture = Device.CreateTexture(Image.Desc);
     constexpr FPixel Full{255,255,255,255}, Hole{255,255,255,0};
-    constexpr std::array Texels{Full,Full,Hole,Hole};
-    EXPECT(Image.Texture.IsValid() && Device.UploadTextureBlocking(Image.Texture,std::as_bytes(std::span(Texels))));
+    const auto Texels = BakeSurfaceCoverage(4,1,std::array{Full,Full,Full,Full},
+        [](float U, float, const auto&) { return U < .5f ? 1.f : 0.f; });
+    EXPECT(Texels && (*Texels)[1]==Full && (*Texels)[2]==Hole);
+    EXPECT(Image.Texture.IsValid() && Device.UploadTextureBlocking(Image.Texture,std::as_bytes(std::span(*Texels))));
     Image.BindlessIndex = Device.RegisterBindlessTexture(Image.Texture, ERHISamplerType::LinearClamp);
     EXPECT(Image.BindlessIndex != KInvalidBindlessIndex);
     std::vector<FSurface> Surfaces{{Left,{1,1,1,1},Image},{Right,{0,1,0,1}},
@@ -291,7 +300,7 @@ void TestLiveShadows(FRun& Run)
         const auto Build = [&](const FScene& Data)
         {
             return CreateVirtualCasters(Device.ResourceAccess(),{Data,Surfaces,Test::Leaf},Error,
-                std::span(Parts).first(1));
+                std::span(Parts).first(1),1);
         };
         auto Invisible = Surfaces;
         Invisible[0].Albedo = {};
@@ -545,6 +554,111 @@ void TestLiveShadows(FRun& Run)
     Shadows.Invalidate = {};
     EXPECT(Sample().Counts[2]==4 && Samples()==Lit);
 
+    // Spatial culling must preserve the exact masked result on full and
+    // partial redraws. Leave the useful casters in the final short group.
+    {
+        auto Grid=*Scene;
+        const auto It=std::ranges::find(Grid.Candidates,Test::Distant,&FCandidate::VisibilityMask);
+        EXPECT(It!=Grid.Candidates.end());
+        auto C=*It;
+        auto O=Grid.Objects[C.Draw.ObjectIndex];
+        auto& Batch=Grid.Batches[C.Batch];
+        EXPECT(Batch.First+Batch.Count==Grid.Candidates.size());
+        constexpr unsigned Extra=262144;
+        Grid.Objects.reserve(Grid.Objects.size()+Extra);
+        Grid.Candidates.reserve(Grid.Candidates.size()+Extra);
+        for (unsigned I=0; I<Extra; ++I)
+        {
+            C.Center[0]=O.World[12]=-4.f-.1f*float(I%256);
+            C.Center[1]=O.World[13]=-4.f-.1f*float(I/256);
+            C.Draw.ObjectIndex=static_cast<unsigned>(Grid.Objects.size());
+            Grid.Objects.push_back(O);
+            Grid.Candidates.push_back(C);
+            ++Batch.Count;
+        }
+        std::string Error;
+        const auto Begin=std::chrono::steady_clock::now();
+        auto Large=CreateVirtualCasters(Device.ResourceAccess(),{Grid,Surfaces,Base | Test::Patch},Error);
+        const double BuildUs=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-Begin).count();
+        EXPECT(Large);
+        Test::FCountedCasters Data(*Large);
+        Shadows.Casters=&Data;
+        using EMode=Test::FCountedCasters::EMode;
+        Data.Mode=EMode::Invalid;
+        const auto Number=Run.Tasks.Frame()+1;
+        EXPECT(Run.Tasks.Advance(Number).Frame==Number);
+        EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}));
+        EXPECT(Data.Groups==Extra/64+1 && Data.Clusters==Extra+3);
+        Data.Mode=EMode::Linear;
+        ++Shadows.Revision;
+        const auto Linear=Sample();
+        const auto Reference=Run.Pixels;
+        EXPECT(!Linear.Counts[16] && Linear.Counts[17]==Data.Clusters && Samples()==Darker);
+        Data.Mode=EMode::Original;
+        ++Shadows.Revision;
+        const auto Compact=Sample();
+        EXPECT(Compact.Pages==Linear.Pages && Run.Pixels==Reference);
+        EXPECT(std::equal(Linear.Counts.begin(),Linear.Counts.begin()+11,Compact.Counts.begin()));
+        EXPECT(Compact.Counts[16]>0 && Compact.Counts[16]<=2 && Compact.Counts[17]<=128);
+        const auto Cached=Sample();
+        EXPECT(!Cached.Counts[16] && !Cached.Counts[17] && Cached.Counts[2]==4 && Run.Pixels==Reference);
+        Shadows.Invalidate={&Area,1};
+        const auto Local=Sample();
+        EXPECT(Local.Counts[2]==3 && Local.Counts[3]==1 && Local.Counts[7]==4);
+        EXPECT(Local.Counts[16] && Local.Counts[17]<=128 && Run.Pixels==Reference);
+
+        // Measure only complete GPU timing snapshots from this series. No
+        // feedback readback or host wait between the measured submissions.
+        Probe.Capture=false;
+        for (auto Mode : {EMode::Linear,EMode::Original})
+        {
+            Data.Mode=Mode;
+            constexpr unsigned Frames=32;
+            std::array<FRDGExecution,Frames> Results;
+            std::array<unsigned,Frames> Intervals{};
+            std::array<double,Frames> Cost{};
+            unsigned SamplesTaken=0;
+            const auto Before=Device.GetCounters();
+            for (unsigned I=0; I<Frames; ++I)
+            {
+                Results[I]=Run.Enqueue(Test::Receiver,1,0);
+                Intervals[I]=Renderer.GetLastCompileStats().TimedPassCount;
+                (void)Shadows.Observe(Results[I]);
+                const auto& Times=Renderer.GetLastGpuTimings();
+                if (Times.empty() || !Times.front().GraphId) continue;
+                const auto Id=Times.front().GraphId;
+                const auto G=std::ranges::find(Results,Id,&FRDGExecution::GraphId);
+                if (G==Results.end()) continue;
+                auto& Expected=Intervals[G-Results.begin()];
+                if (Expected!=Times.size()) continue;
+                Expected=0;
+                for (const auto& T:Times)
+                {
+                    if (T.GraphId!=Id || T.PassName!="VSM.BinCasters") continue;
+                    Cost[SamplesTaken++]=T.DurationMs*1000;
+                    break;
+                }
+            }
+            EXPECT(Renderer.WaitForSubmissions());
+            for (const auto& G:Results) EXPECT(G.GetStatus()==ERDGSubmitStatus::Accepted);
+            EXPECT(Device.GetCounters().Readbacks==Before.Readbacks && Device.GetCounters().BlockingUploads==Before.BlockingUploads);
+            Run.Read(Results.back().Slot);
+            EXPECT(Run.Pixels==Reference);
+            std::ranges::sort(std::span(Cost).first(SamplesTaken));
+            std::printf("VSM mode=%s clusters=%u groups=%u fine=%u build_us=%.2f samples=%u ",
+                Mode==EMode::Original?"grouped":"linear",Data.Clusters,Data.Groups,
+                Mode==EMode::Original?Local.Counts[17]:Linear.Counts[17],BuildUs,SamplesTaken);
+            if (SamplesTaken) std::printf("gpu_bin_p50_us=%.2f gpu_bin_p95_us=%.2f\n",
+                Cost[SamplesTaken/2],Cost[SamplesTaken*95/100]);
+            else std::printf("gpu_bin_p50_us=n/a gpu_bin_p95_us=n/a\n");
+        }
+        Probe.Capture=true;
+        Shadows.Casters=Original.get();
+        Shadows.Invalidate={};
+        ++Shadows.Revision;
+        EXPECT(Sample().Counts[3]==4 && Samples()==Lit);
+    }
+
     // A cold, over-budget receiver set must select a complete coarse
     // map before rasterization. Holding this view must not oscillate as
     // the coarser level becomes cheaper. Check the final image as well.
@@ -566,6 +680,21 @@ void TestLiveShadows(FRun& Run)
         const auto Room=Sample(0);
         EXPECT(Room.Counts[9]==2-I/10 && !Room.Counts[8] && !Room.Counts[4]);
     }
+    // A declared cut must not inherit a previous view's pressure. Even on
+    // the first graph, an overloaded new view must still respect the budget.
+    Shadows.CameraCut=true;
+    EXPECT(Sample().Counts[9]==2);
+    Shadows.Resolution.NearRadius=16;
+    Shadows.CameraCut=false;
+    const auto Continuous=Sample();
+    EXPECT(Continuous.Counts[9]==2 && !Continuous.Counts[12] && !Continuous.Counts[15]);
+    Shadows.CameraCut=true;
+    const auto Fresh=Sample();
+    EXPECT(Fresh.Counts[1]==4 && !Fresh.Counts[9] && !Fresh.Counts[11] && !Fresh.Counts[15] && Samples()==Lit);
+    EXPECT(Sample().Counts[2]==4 && Samples()==Lit);
+    Shadows.CameraCut=false;
+    EXPECT(!Sample().Counts[9]);
+    Shadows.Resolution.NearRadius=4;
     Shadows.Resolution.MaxPressureLevels=0;
     const auto Fixed=Sample();
     EXPECT(!Fixed.Counts[9] && Fixed.Counts[4]==Fixed.Counts[8]-4 && Fixed.Counts[4]>0);

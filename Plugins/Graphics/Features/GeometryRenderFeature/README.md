@@ -13,7 +13,7 @@
 ## 如何接入
 
 1. 项目按图选取 `Gameplay::FRenderSceneSnapshot`，另行提供网格的全部 LOD 载荷、实例流、姿态、地形参数和材质 GUID 行表。它们只需活到同步的 `Build` 返回。使用同一后端实例时串行调用，失败检查空结果和诊断。替代后端也须保证数据不可变、所有顶点及活跃骨骼索引有效、变形满足对应工厂契约。
-2. 用同一顺序的 `FSurface` 数组创建绘制 Feature。宿主用 `AssemblePipeline` 组装所选特化，再初始化 RenderFramework。两次都须检查返回值。由宿主推进 Material 异步编译，确认 `IsReady()` 后提交第一张图。宿主在构建时声明 RHI、ShaderCompiler、RDG、Material 和所需依赖。只有需要实际发布 Gameplay 快照的宿主才需安装 RenderScene。
+2. 用同一顺序的 `FSurface` 数组创建绘制 Feature。宿主用 `AssemblePipeline` 组装所选特化，再初始化 RenderFramework。两次都须检查返回值。由宿主推进 Material 异步编译，用 `GetProgramState(&Diagnostic)` 查询，在 Ready 时提交第一张图。Failed 和 Unavailable 必须处理，避免无限等待。宿主在构建时声明 RHI、ShaderCompiler、RDG、Material 和所需依赖。只有需要实际发布 Gameplay 快照的宿主才需安装 RenderScene。
 3. 在项目的 `OnBeforeRecordInline` 或更早执行的 Feature 内把 `FView` 写入图的黑板。若使用项目的 `UserFrameData`，由项目解释其类型。采用相对于快照原点的列主序视投影矩阵和 [0,1] 裁剪深度。颜色视图使用反向 Z。提供与每个地形 GUID 对应的高度纹理。视图内的借用覆盖本图声明阶段。
 4. 用 [FRenderViews](../../RenderFramework/Public/RenderFramework/RenderResources.h) 传递本图主视图与各捕获视图的附件。主视图的专用中间数据在 `FOutput`，捕获数据在 `FCaptureOutputs`。捕获按 `FCaptures` 的下标对应，实际声明顺序可以不同。空场景 `BatchCount == 0`，没有间接缓冲区。声明期保持输入视图及其借用不变，给后续 Pass 复制需要的句柄和参数。黑板中的句柄不会自动保留 Pass，也不能作为下一张图的历史。
 5. 同一 Material 服务上，此 Feature 独占 Quantized、Skin、QuantizedSpline、Landscape 四个表面工厂、对应深度变体、QuantizedGPUScene 工厂及绘制模板的注册。资源所有者保证外部纹理、实际描述、ShaderRead 初始状态与 Bindless 登记一致。外部资源、Feature 以及生产者的对象和删除器必须存活到最后一次使用结束。宿主检查卸载结果，排空并解除挂载后再回收所借纹理与槽位。设备故障按 RenderFramework 的设备销毁协议处理。
@@ -30,6 +30,13 @@ FView View{Scene, ViewProjection};
 View.Heights = HeightImages;
 Context.Blackboard->Emplace<FView>(View);
 ```
+
+## 材质、速度和预算
+
+- 参见[美术材质](../../../../Docs/ArtMaterials.md)。`FSurface::Program` 可在相同光照模型下独立编写表面逻辑。两组自定义参数支持 `SetSurfaceData` 更新。一个材质 GUID 对应一行，多个实例共用一行也将共用变化。覆盖率在程序外维护，投影和主视图使用同一份烘焙几何及覆盖率数据。
+- `TGeometryTraits<TTransparency, Resolve, Velocity>` 的最后一个模板参数默认关闭。开启后，要求四个颜色附件和至少 128 字节的统一缓冲范围。主视图和每个颜色捕获都须提供本图的 `FTemporalViews` 投影，光栅矩阵与该视图完全一致。深度捕获和透明阶段不写速度。直接绘制和可见性解析均用前后世界位置和稳定投影写 `Velocity`。变形运动的准确性受到工厂上一时刻姿态数据的限制。历史管理见[时域重建](../TemporalRenderFeature/README.md)。
+- 主视图 `FView::Residency` 限制本图使用的设备本地几何缓冲容量和唯一材质纹理的紧密 mip 字节数。默认无限制。覆盖其他视图共享的常驻集。用 `FSceneUploadStats::DeviceResidentBytes`、`MaterialTextures` 和 `MaterialTextureBytes` 查询。纹理依句柄去重，按块压缩格式向上取整。预算不足时拒绝该图，之前已经确认的版本可继续使用。这些数值不含驱动对齐、其他飞行槽、暂存和着色附件，也不自动触发资源淘汰。
+- `FLighting::Background` 可明确提供线性上下半球背景。逆投影同时适配透视和正交相机。只处理深度为空的像素，透明阶段在其上合成。留空时背景透明。它与照亮表面的天空 SH、环境反射贴图彼此独立。
 
 ## 量化池
 
@@ -102,7 +109,7 @@ GeometryFeature.Observe(Execution);
 | 遮挡与补画 | 每个相机按 `FOcclusion::Describe` 创建独立的两张金字塔。首图、尺寸改变和相机切换时不传历史图。前一图遮挡的物体会用本图首轮深度再测一次，解除遮挡时在同一图加载原附件并补画。提交被接纳后才交换历史和目标。对具有有效包围球的 NanoMesh 簇，在支持的投影下对屏幕矩形做保守收紧。近裁剪面相交、非对称透视、风摆或缺少包围球时保留包围盒 |
 | 可见性 | [FVisibility](Public/GPUDriven/Visibility.h) 选择按三角形 ID 解析、每 8×8 像素的材质分类，或精确的计数、预留、散射和校验。小三角形可启用计算光栅，以一次 64 位原子写入深度和 ID。硬件与软件批次共同生成间接参数，风摆和 R8 蒙版在两条路径使用相同的参数 |
 | 材质 | `FSurface` 的模型包括 DefaultLit、StylizedToon、SubsurfaceFoliage、Unlit、WaterOptical。支持 UV 缩放偏移、基色与法线、ORM、自发光和卡通阴影色。ORM 的 G、B 通道分别乘以材质的粗糙度和金属度。第三个附件存放共享指数自发光、模型、阴影色和环境遮蔽。Masked 在写深度前用材质透明度与基色贴图的 alpha 做裁剪。可编程风摆和单独的 R8 蒙版用于走可见性路径的不透明刚体 |
-| 光照 | [FLighting](Public/GPUDriven/Lighting.h) 接入快照和项目灯光。可选 16×9×24 分簇网格，或 MegaLights 候选采样与空间复用。延迟光照使用法线、金属度、粗糙度、模型、场景深度和间接光。延迟光照可选指数高度雾，以相对坐标的 Y 轴表示高度，密度 0 时关闭。轻量直绘与透明前向只使用方向光参数 |
+| 光照 | [FLighting](Public/GPUDriven/Lighting.h) 接入快照和项目灯光。可选 16×9×24 分簇网格，或 MegaLights 候选采样与空间复用。用 `FMegaLights::ReservoirBytesFor` 估算单视图缓冲总字节数，`MaxReservoirBytes` 非零时超过预算会拒绝该图。`SpatialSamples=1` 省去复用 Pass 和一份缓冲。延迟光照使用法线、金属度、粗糙度、模型、场景深度和间接光。延迟光照可选指数高度雾，以相对坐标的 Y 轴表示高度，密度 0 时关闭。轻量直绘与透明前向只使用方向光参数 |
 | 阴影 | 延迟光照按视图消费 `FShadows::FViews`。`FLighting::bRequireShadows` 要求本视图有有效的采样输入。无阴影视图不绑定深度图集或页表。`AmbientLift` 由光照控制。项目可交付本图纯深度视图生成的级联图集，见[图集测试](../../../../Tests/Integration/GPUDrivenDepthTests.h) |
 | 加权 OIT | RGBA16F 附件累积加权颜色与权重，R16F 附件累积光学深度，合成时恢复覆盖率。无需 CPU 排序。颜色近似，重叠半透明层不保证与精确排序逐像素一致。详见 [OIT 测试](../../../../Tests/Integration/GPUDrivenOITTests.h) |
 | 排序 Alpha | 光照完成后只读深度，使用独立的单颜色附件前向 Pass 做 alpha 混合。CPU 只对通过视图掩码的透明候选按包围盒中心投影深度从远到近排序，同深度按候选编号排序。GPU 继续判断 LOD、空间可见性、遮挡和实际绘制，剔除的间接指令写零。排序成本为 O(T log T)，T 为参与排序的透明候选数量。相交表面和同一段内的自遮挡仍可能出现混合误差。主计数与补画计数不含半透明。若排序列表非空，`TranslucentCount` 记录所有批次通过剔除的数量 |
@@ -118,7 +125,7 @@ GeometryFeature.Observe(Execution);
 - `Shadow::FLiveVSM::Resolution` 和 `Filter` 分别选择 [VSM](../../VirtualShadowMap/README.md) 的分辨率策略和光源采样。默认按实际视图的深度、投影与屏幕尺寸选择 Clipmap，方向光采用 4 × 4 SMRT。硬阴影设置 `Filter.Rays = 0`。页表、滤波和跨级查找均归 VSM。
 - 每个实时虚拟页视图有独立的缓存提供方。投影数据、遮罩图像及 bindless 槽保活到最后一次使用退休，正常退出先排空再释放。设备故障时分别调用投影数据和页提供方的 `OnDeviceFault`。更新版本及局部失效的规则见 [VirtualShadowMap](../../VirtualShadowMap/README.md)。参见[当前图接入测试](../../../../Tests/Integration/GPUDrivenLiveShadowTests.h)。
 - [VirtualShadowMap](../../VirtualShadowMap/README.md) 的纯数据目标为 `Maho::VirtualShadowMapTypes`，提供方接口为 `Maho::VirtualShadowMapInterface`，默认提供方为 `Maho::VirtualShadowMap`。上游 Feature 通过 `IVirtualShadowMap::Record` 提交接收点、光源、遮挡数据和世界空间投射三角形或图内缓冲。输出的 `Shadows` 填入同图的 `Shadow::FVSMRequest::Prebuilt`。方向光、点光六面和聚光使用独立页表区间，128×128 物理页按驻留和失效状态更新。同一实例一次只允许一张尚未执行的图。执行后用 `Observe` 关联图，只有接纳的结果可以复用。独立图集使用不同实例，局部失效覆盖变化前后包围盒。可选 `MarkDepth` 在后续 Pass 根据真实深度计算接收掩码与页需求。参见 [VSM 接入测试](../../../../Tests/Integration/GPUDrivenVirtualShadowTests.h)。
-- [SurfaceCache](../../SurfaceCache/Public/SurfaceCache/SurfaceCache.h) 在 CPU 构建网格卡片和天空 SH、立方体各级 mip。项目选用默认 `Maho::SurfaceCache` 或自行装配 `ISurfaceCache`。首次 `Upload` 后，使用同一组持久纹理进行按预算的 `Relight` 或 `ReadOnly`。通过 `FSurfaceCache::Provider` 交付同图卡片、深度、辐射图集和天空。也可单独选择 [屏幕探针和混合反射](../../SurfaceCache/Public/SurfaceCache/ScreenSpace.h)。历史和当前目标不能共用同一资源。只读视图可以共享图集。需要不同光照结果时分别持有驻留集，或先消费前一版结果再更新。覆盖球能排除较远对象，卡片查询仍会遍历对象表。VoxelSDF 单列，当前路径不依赖它。参见 [图集与屏幕空间测试](../../../../Tests/Integration/GPUDrivenSurfaceCacheTests.h)。
+- [SurfaceCache](../../SurfaceCache/Public/SurfaceCache/SurfaceCache.h) 在 CPU 构建网格卡片和天空 SH、立方体各级 mip。项目选用默认 `Maho::SurfaceCache` 或自行装配 `ISurfaceCache`。首次 `Upload` 后，使用同一组持久纹理进行按预算的 `Relight` 或 `ReadOnly`。通过 `FSurfaceCache::Provider` 交付同图卡片、深度、辐射图集和天空。也可单独选择 [屏幕探针和混合反射](../../SurfaceCache/Public/SurfaceCache/ScreenSpace.h)。历史和当前目标不能共用同一资源。只读视图可以共享图集。需要不同光照结果时分别持有驻留集，或先消费前一版结果再更新。默认烘焙为多对象表建立空间索引，原始表可通过 `FSurfaceCache::Lookup` 显式使用同一布局。VoxelSDF 单列，当前路径不依赖它。参见 [图集与屏幕空间测试](../../../../Tests/Integration/GPUDrivenSurfaceCacheTests.h)。
 
 ## 主视图的层次选择
 

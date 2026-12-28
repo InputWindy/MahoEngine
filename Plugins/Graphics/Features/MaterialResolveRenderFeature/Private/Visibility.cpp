@@ -104,7 +104,7 @@ bool ResolveTiles(const FRenderFrameContext& Context, const FView& View, const F
     const auto Load = Inputs.Load ? ERHILoadOp::Load : ERHILoadOp::Clear;
     auto Targets = Inputs.Targets;
     Targets.DepthStencil = {};
-    for (unsigned I=0; I<3; ++I) Targets[I].Load = Load;
+    for (auto& Color : Targets.Colors) if (Color.Texture.IsValid()) Color.Load = Load;
     Targets[1].Clear = {0, 0, 0, 0};
 
     constexpr std::array<std::uint32_t, 6> IndexData{0, 1, 2, 2, 1, 3};
@@ -120,27 +120,33 @@ bool ResolveTiles(const FRenderFrameContext& Context, const FView& View, const F
         const auto Pipeline = Inputs.Material.GetGraphicsPipeline(Inputs.Instance, Factory.GetName(),
             Resolve.GetName(), Desc, EMaterialPipelinePolicy::Exact);
         if (!Pipeline.IsValid()) return {};
-        const auto Params = Graph.PrepareInputs(Pass, FResolveParameters{Results.Ids, Bins, RasterData,
-            View.ViewProjection, View.Sun, Extent, View.Lighting ? 1u : 0u, Compact ? 1u : 0u}, Layout.GetParameterBindings(), {});
-        const auto Geometry = Layout.PrepareGeometry(Graph, Pass, Factory, Pool);
-        if (!Params || !Geometry || !Pass.ReadBuffer(Inputs.Globals, B::UniformRead)
-            || !Pass.ReadBuffer(Inputs.Table) || !Pass.ReadBuffer(Quad, B::IndexInput)
-            || !Pass.ReadBuffer(Args, B::IndirectRead)) return {};
-        for (auto Texture : Inputs.Textures) if (!Pass.ReadTexture(Texture)) return {};
-        return [Pipeline, Quad, Params, Geometry, Globals = Inputs.Globals, Table = Inputs.Table,
-                Ubo = Layout.MaterialGlobalsUboSlot, Rows = Layout.MaterialParamSsboSlot,
-                Args, Compact](const FRDGPassContext& Ctx)
+        const FResolveParameters Base{Results.Ids, Bins, RasterData, View.ViewProjection,
+            View.Sun, Extent, View.Lighting ? 1u : 0u, Compact ? 1u : 0u};
+        const auto Prepare = [&](const auto& P) -> FRDGExecuteFn
         {
-            auto& Cmd = Ctx.CommandList;
-            Cmd.BindPipeline(Pipeline);
-            Cmd.BindUniformBuffer(Ubo, Ctx.GetRHIBuffer(Globals, B::UniformRead));
-            Cmd.BindStorageBuffer(Rows, Ctx.GetRHIBuffer(Table, B::ShaderRead));
-            Cmd.BindIndexBuffer(Ctx.GetRHIBuffer(Quad, B::IndexInput));
-            Params->Bind(Ctx);
-            Geometry->Bind(Ctx);
-            Cmd.DrawIndexedIndirect(Ctx.GetRHIBuffer(Args, B::IndirectRead),
-                Compact ? 0u : BinWords * sizeof(std::uint32_t), 1);
+            const auto Params = Graph.PrepareInputs(Pass, P, Layout.GetParameterBindings(), {});
+            const auto Geometry = Layout.PrepareGeometry(Graph, Pass, Factory, Pool);
+            if (!Params || !Geometry || !Pass.ReadBuffer(Inputs.Globals, B::UniformRead)
+                || !Pass.ReadBuffer(Inputs.Table) || !Pass.ReadBuffer(Quad, B::IndexInput)
+                || !Pass.ReadBuffer(Args, B::IndirectRead)) return {};
+            for (auto Texture : Inputs.Textures) if (!Pass.ReadTexture(Texture)) return {};
+            return [Pipeline, Quad, Params, Geometry, Globals = Inputs.Globals, Table = Inputs.Table,
+                    Ubo = Layout.MaterialGlobalsUboSlot, Rows = Layout.MaterialParamSsboSlot,
+                    Args, Compact](const FRDGPassContext& Ctx)
+            {
+                auto& Cmd = Ctx.CommandList;
+                Cmd.BindPipeline(Pipeline);
+                Cmd.BindUniformBuffer(Ubo, Ctx.GetRHIBuffer(Globals, B::UniformRead));
+                Cmd.BindStorageBuffer(Rows, Ctx.GetRHIBuffer(Table, B::ShaderRead));
+                Cmd.BindIndexBuffer(Ctx.GetRHIBuffer(Quad, B::IndexInput));
+                Params->Bind(Ctx);
+                Geometry->Bind(Ctx);
+                Cmd.DrawIndexedIndirect(Ctx.GetRHIBuffer(Args, B::IndirectRead),
+                    Compact ? 0u : BinWords * sizeof(std::uint32_t), 1);
+            };
         };
+        if (Inputs.Motion.IsValid()) return Prepare(FVelocityResolveParameters{Base, Inputs.Motion});
+        return Prepare(Base);
     });
 }
 } // namespace
@@ -164,7 +170,7 @@ struct FVisibilityPasses::FShaders
     TCompiledShader<FResetSoftware> ResetSoftware;
     TCompiledShader<FSoftware> Software;
     TCompiledShader<FEmitDepth> EmitDepth;
-    FMaterialPassBindingLayout ResolveLayout;
+    FMaterialPassBindingLayout ResolveLayout, VelocityLayout;
     // Like the feature itself, pipeline preparation runs on the serial
     // declaration driver. Recorders retain frozen pipeline state only.
     mutable TGraphicsPipeline<FHardware> Raster;
@@ -187,6 +193,12 @@ bool FVisibilityPasses::Initialize(const FRenderContext& Context, std::string& E
         && (!Compile(S->ClusterArguments) || !Compile(S->ClusterGather)
             || !Compile(S->ResetSoftware) || !Compile(S->Software) || !Compile(S->EmitDepth))) return false;
     S->ResolveLayout = FMaterialPassBindingLayout::FromParameters<FResolveParameters>(Factory, true);
+    S->VelocityLayout = FMaterialPassBindingLayout::FromParameters<FVelocityResolveParameters>(Factory, true);
+    if (!S->VelocityLayout.IsValid(true))
+    {
+        Error = S->VelocityLayout.GetError();
+        return false;
+    }
     if (!S->ResolveLayout.IsValid(true))
     {
         Error = S->ResolveLayout.GetError();
@@ -370,6 +382,7 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
                 FShadeValidate::FParameters{V.ShadeBins, V.ShadeArguments, V.MaterialBins, Count, MaxX},
                 Dispatch2D({64, 1}), Async)) return false;
     }
-    return ResolveTiles(Context, View, Inputs, Output, Pool, Data, S.ResolveLayout, Extent);
+    return ResolveTiles(Context, View, Inputs, Output, Pool, Data,
+        Inputs.Motion.IsValid() ? S.VelocityLayout : S.ResolveLayout, Extent);
 }
 } // namespace Maho::GPUDriven

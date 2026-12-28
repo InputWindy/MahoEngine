@@ -124,6 +124,7 @@ struct FRHICapabilities
 {
 	ERHIShaderFormat ShaderFormat                  = ERHIShaderFormat::Unknown;
 	std::uint32_t    ApiVersion                    = 0;     ///< Opaque backend revision for diagnostics only.
+	bool             bReadOnlyDepthAttachment     = false; ///< Load/preserve depth with writes forbidden.
 	bool             bNativeRenderingScopes        = false; ///< Attachment lists executed without a cached render pass.
 	bool             bFineGrainedBarriers          = false; ///< Per-barrier source/destination stages.
 	bool             bSamplerAnisotropy            = false; ///< Required by both Aniso samplers.
