@@ -634,6 +634,8 @@ void IdentityHistory(const IBackend& Backend)
     CHECK(!ResolveObjectHistory(*Missing,Moved.get(),Rows));
 }
 
+#include "GPUDrivenLandscapeBackendTests.h"
+
 void DeformationHistory(const IBackend& Backend)
 {
     FData Data;
@@ -1003,6 +1005,7 @@ try
     BadInputs(*Backend);
     IdentityHistory(*Backend);
     DeformationHistory(*Backend);
+    LandscapeBindings(*Backend);
     HistoryStress(*Backend);
     IncrementalTransforms(*Backend,10000);
     IncrementalTransforms(*Backend,100000);

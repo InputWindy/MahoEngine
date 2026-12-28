@@ -47,11 +47,15 @@ struct FSurface
     // Ordered by the shader's SampleGrad/SampleLevel and GetValue indices.
     std::vector<FSurfaceImage> Samples{};
     std::vector<FShaderFloat4> Values{};
+    FLandscapeKey Landscape{}; // Empty for ordinary surfaces and unpainted terrain.
+    // Per-control component requirements are rechecked after author bindings.
+    std::vector<std::uint8_t> LandscapeMasks{};
 
     // Named assignment for a compiled source. The definition is frozen
     // before attachment. Missing fields are rejected by program validation.
     [[nodiscard]] bool Bind(std::string_view Name, FSurfaceImage Image)
     {
+        if (Landscape.IsValid() && Name.starts_with("TerrainWeight")) return false;
         const auto* Field = Program.Find(Name);
         if (!Field || Field->Type != EMaterialInput::Texture2D || Field->Index >= Program.TextureCount
             || !Image.Texture.IsValid()) return false;
@@ -70,6 +74,14 @@ struct FSurface
         return true;
     }
 };
+
+[[nodiscard]] inline std::vector<FLandscapeBinding> CollectLandscapeBindings(std::span<const FSurface> Surfaces)
+{
+    std::vector<FLandscapeBinding> Bindings;
+    for (const auto& S : Surfaces)
+        if (S.Landscape != FLandscapeKey{}) Bindings.push_back({S.Landscape, S.Material});
+    return Bindings;
+}
 
 inline FMaterialSilhouettes CollectSilhouettes(std::span<const FSurface> Surfaces)
 {

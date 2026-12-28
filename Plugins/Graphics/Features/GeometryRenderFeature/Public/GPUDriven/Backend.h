@@ -67,6 +67,21 @@ struct FHeightSource
     std::span<const float> LodHints;
 };
 
+// The same authored material can be painted differently on every tile.
+// Weightmap identifies the complete ordered group of control textures.
+struct FLandscapeKey
+{
+    FAssetGuid Material{}, Weightmap{};
+    bool operator==(const FLandscapeKey&) const noexcept = default;
+    [[nodiscard]] bool IsValid() const noexcept { return Material.IsValid() && Weightmap.IsValid(); }
+};
+
+struct FLandscapeBinding
+{
+    FLandscapeKey Key;
+    FAssetGuid Surface{}; // Unique material instance row, not an array offset.
+};
+
 struct FSceneInput
 {
     Gameplay::FRenderSceneSnapshot Snapshot;
@@ -78,6 +93,8 @@ struct FSceneInput
     // Optional per-material world-space displacement bounds, one per row.
     // Applied to every section and LOD of an object before spatial indexing.
     std::span<const float> MaterialDisplacements{};
+    // Only needed for painted tiles. Missing and ambiguous assignments fail Build.
+    std::span<const FLandscapeBinding> LandscapeBindings{};
 };
 
 enum class EGeometry : std::uint32_t { Rigid, Skin, Spline, Landscape };
@@ -113,6 +130,7 @@ struct FBatch
     FLandscapeVertexData Tile{};
     FAssetGuid Heightmap{};
     std::uint32_t Width = 0, Height = 0;
+    FLandscapeKey Landscape{};
 };
 
 // CPU only. Proxy, Object and Batch index this scene's own immutable rows.

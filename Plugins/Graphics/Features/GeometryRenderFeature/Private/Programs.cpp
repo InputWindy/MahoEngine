@@ -4,6 +4,7 @@
 #include <Material/VertexFactories/Varyings.h>
 #include <RHI/TextureLayout.h>
 #include <GPUDriven/Detail/SurfaceModels.h>
+#include <GPUDriven/Landscape.h>
 #include <MaterialResolveRenderFeature/VisibilityBuffer.h>
 
 #include <cmath>
@@ -524,6 +525,7 @@ bool ValidSurfaces(std::span<const FSurface> Surfaces)
     };
     for (const auto& Surface : Surfaces)
     {
+        if (!LandscapeDetail::ValidPaint(Surface)) return false;
         if (!Surface.Material.IsValid() || !Seen.insert(Surface.Material).second || !Surface.Color.IsFinite()
             || !(Surface.Color.W >= 0 && Surface.Color.W <= 1)
             || !Surface.Custom0.IsFinite() || !Surface.Custom1.IsFinite()
