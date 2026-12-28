@@ -41,6 +41,7 @@ FRenderProxy Make(std::size_t Index)
     switch (Kind)
     {
     case EKind::Sprite: P.Payload = FSpriteProxy{Id}; break;
+    case EKind::Billboard: P.Payload = FBillboardProxy{Id}; break;
     case EKind::StaticMesh: P.Payload = FStaticMeshProxy{Id}; break;
     case EKind::SkeletalMesh: P.Payload = FSkeletalMeshProxy{Id}; break;
     case EKind::Light: P.Payload = FLightProxy{}; break;

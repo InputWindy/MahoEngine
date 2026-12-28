@@ -18,12 +18,12 @@ namespace Maho::Gameplay
 enum class ERenderProxyKind : std::uint8_t
 {
     Sprite, StaticMesh, SkeletalMesh, Light, Camera, Decal, Landscape, Foliage, HLOD,
-    InstancedStaticMesh, DynamicMesh, SplineMesh
+    InstancedStaticMesh, DynamicMesh, SplineMesh, Billboard
 };
 
 using FRenderProxyPayload = std::variant<FSpriteProxy, FStaticMeshProxy, FSkeletalMeshProxy,
     FLightProxy, FCameraProxy, FDecalProxy, FLandscapeProxy, FFoliageProxy, FHLODProxy,
-    FInstancedStaticMeshProxy, FDynamicMeshProxy, FSplineMeshProxy>;
+    FInstancedStaticMeshProxy, FDynamicMeshProxy, FSplineMeshProxy, FBillboardProxy>;
 
 // Scene-local logical identity. Object includes the generation when produced by ECS.
 // Neither the iteration order nor a dense array offset is a persistent identifier.

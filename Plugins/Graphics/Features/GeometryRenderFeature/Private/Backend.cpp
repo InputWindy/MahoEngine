@@ -416,6 +416,7 @@ public:
                 switch (Proxy.Key().Kind)
                 {
                 case ERenderProxyKind::Sprite:
+                case ERenderProxyKind::Billboard:
                 case ERenderProxyKind::Camera:
                 case ERenderProxyKind::Light:
                 case ERenderProxyKind::Decal: break;
@@ -883,6 +884,7 @@ public:
                 switch (A.Key().Kind)
                 {
                 case ERenderProxyKind::Sprite:
+                case ERenderProxyKind::Billboard:
                 case ERenderProxyKind::Camera:
                 case ERenderProxyKind::Light:
                 case ERenderProxyKind::Decal: break;

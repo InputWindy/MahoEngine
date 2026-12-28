@@ -106,6 +106,7 @@ struct TRenderComponent<FHLODProxy>
 };
 
 using FSpriteComponent = TRenderComponent<FSpriteProxy>;
+using FBillboardComponent = TRenderComponent<FBillboardProxy>;
 using FStaticMeshComponent = TRenderComponent<FStaticMeshProxy>;
 using FSkeletalMeshComponent = TRenderComponent<FSkeletalMeshProxy>;
 using FLightComponent = TRenderComponent<FLightProxy>;
