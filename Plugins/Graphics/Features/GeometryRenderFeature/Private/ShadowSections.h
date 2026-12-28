@@ -122,6 +122,7 @@ struct FShadowInputs
 struct FShadowSection
 {
     const FCandidate* Candidate;
+    std::uint32_t CandidateIndex;
     float MinTexel = 0, MaxTexel = 0;
     bool Programmed = false;
     bool DisableDisplacement = false;
@@ -185,7 +186,7 @@ inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowS
             if (S.Albedo.Texture != FRHITextureHandle{} || S.Albedo.BindlessIndex != KInvalidBindlessIndex)
                 return Fail("Incomplete shadow mask binding");
         }
-        auto& Section = Selected.emplace_back(FShadowSection{&C});
+        auto& Section = Selected.emplace_back(FShadowSection{&C, static_cast<std::uint32_t>(I)});
         const auto& Silhouette = S.Program.Silhouette;
         Section.DisableDisplacement = !Silhouette.WorldPositionOffset.empty()
             && !C.Intent.Allows(Gameplay::ERenderParticipation::VertexDisplacement);

@@ -131,7 +131,6 @@ void TestMaterialVaryings(FRun& Run)
     FGeometry Geometry(std::move(Surfaces));
     FCountProbe Counts;
     FAssets Owned{Device,Renderer};
-    FRun::FScopedObserver Observer(Run,Geometry);
     Owned.Attach(Geometry,Counts);
     WaitForPrograms(Geometry,*Renderer.GetMaterial());
     std::string Diagnostic;

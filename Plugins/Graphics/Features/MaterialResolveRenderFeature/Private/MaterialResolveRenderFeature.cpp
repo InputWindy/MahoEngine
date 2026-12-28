@@ -35,7 +35,8 @@ bool FMaterialResolveBackend::Record(const FRenderFrameContext& Ctx, const FSele
         if (HZ && Output.Pyramid.IsValid())
         {
             const auto& Images = Index ? Views->Captures[Index-1] : Views->Main;
-            HZ->Views[Index] = {Images.SceneDepth.Texture, Output.Pyramid};
+            if (!Request.View || !Request.View->Occlusion) return false;
+            HZ->Views[Index] = {Images.SceneDepth.Texture, Output.Pyramid, Request.View->Occlusion};
         }
         return Raster->Draw(Ctx, Resolve.get(), Request, Selected.Views[Index], Index, Output, false);
     };

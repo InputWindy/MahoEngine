@@ -59,16 +59,15 @@ public:
     void Shutdown() noexcept;
     void DeviceFault() noexcept;
 
-    // Prepare before geometry. Success reserves this history until Observe
-    // or Discard. Prepare returns false if a prior submission is unresolved.
+    // Prepare before geometry. The history follows this declaration's RDG
+    // ticket until cancellation or submission. A second reservation while
+    // Pending fails. The next Prepare or Resize also polls automatically.
     [[nodiscard]] bool Prepare(const FRenderFrameContext& Ctx, const FCamera& Camera,
                                FTemporalProjection& Out) noexcept;
-    // Pass the exact execution returned by RenderFrame. Only Accepted commits
-    // the alternate image. Discard after cancelled declaration / exception.
-    [[nodiscard]] bool Observe(const FRDGExecution& Execution) noexcept;
+    // Driver only. Accepted commits a recorded resolve exactly once. Invalid
+    // includes cancellation and accepted graphs with no resolve for this view.
     [[nodiscard]] ERDGSubmitStatus Poll() noexcept;
-    void Discard() noexcept;
-    [[nodiscard]] std::uint64_t GetCommittedGraphId() const noexcept { return CommittedGraph; }
+    [[nodiscard]] std::uint64_t GetCommittedGraphId() noexcept { (void)Poll(); return CommittedGraph; }
     [[nodiscard]] FRHIExtent2D GetDisplayExtent() const noexcept { return Extent; }
 
 private:
@@ -94,7 +93,7 @@ private:
     ERenderAlpha PreviousAlpha{};
     bool PreviousReverseZ{};
     FCandidate Candidate{};
-    FRDGExecution Pending{};
+    FRDGSubmissionTicket Pending{};
     ERDGSubmitStatus Status = ERDGSubmitStatus::Invalid;
 };
 

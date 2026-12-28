@@ -369,7 +369,7 @@ void FScene::Load(const FOptions& Options)
             Rows.Sources[I].Channels={&Channels[I],1};
         }
     }
-    Geometry = Backend->Build({Snapshot,Rows.Sources,{},{},{},Rows.Materials,{},Displacements},Error);
+    Geometry = Backend->Build({Snapshot,Rows.Sources,{},{},{},Rows.Materials,Displacements},Error);
     if (!Geometry) throw std::runtime_error("geometry build " + Error);
     auto Spatial = GetSpatialAccelService();
     Require(bool(Spatial),"SpatialAccel unavailable");

@@ -2,6 +2,7 @@
 // MIT license, see LICENSE.Maho2.txt.
 #pragma once
 
+#include <GIRenderFeature/IndirectParameters.h>
 #include <LightCullingRenderFeature/LightParameters.h>
 #include <tuple>
 #include <type_traits>
@@ -9,6 +10,20 @@
 
 namespace Maho::GPUDriven::LightingShaders
 {
+inline constexpr std::uint32_t LightingRows = 23;
+struct FResources
+{
+    FRDGBufferHandle View{};
+    FSurfaceInputs Surface{};
+    FLocalInputs LocalInputs{};
+    FCardInputs CardInputs{};
+    FSkyInputs SkyInputs{};
+    std::size_t Mode = 0;
+};
+
+[[nodiscard]] bool PrepareLighting(const FRenderFrameContext&, const FView&, const FRenderViewResources&,
+    const FSurfaceLayout&, const FLightList&, const FSurfaceInputs* ReservoirSurface, const FIndirect&, FResources&);
+
 [[nodiscard]] std::string BuildFragmentSource(unsigned Local, bool Cards, bool Sky, const char* ShadowSource,
                                                MaterialLighting::FModels Models);
 
@@ -24,7 +39,8 @@ struct TResolve
     static constexpr auto AttributeCount = MaterialLighting::PayloadCount(TShading::Models);
     using FModelInputs = TModelInputs<AttributeCount>;
     MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
-        MAHO_INCLUDE_SHADER_PARAMETERS(FSurfaceParameters, SurfaceInputs)
+        MAHO_UNIFORM_BUFFER(LightingData, LightingRows)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FSurfaceTextures, SurfaceInputs)
         MAHO_INCLUDE_SHADER_PARAMETERS(FModelInputs, Attributes)
         MAHO_INCLUDE_SHADER_PARAMETERS(FLights, Lights)
         MAHO_INCLUDE_SHADER_PARAMETERS(FGi, Gi)
@@ -73,8 +89,9 @@ class TResolveSet<TPolicy, std::index_sequence<I...>, TShading>
     bool Shade(const FRenderFrameContext& Ctx, const FResources& Bind, const TPolicy& Sampling, FRDGTextureHandle Target)
     {
         typename TFinal<Index>::FParameters P{};
-        P.SurfaceInputs = Bind.Surface;
-        P.Attributes = Bind.ModelInputs<TFinal<Index>::AttributeCount>();
+        P.LightingData = Bind.View;
+        P.SurfaceInputs = Bind.Surface.Textures;
+        P.Attributes = Bind.Surface.ModelInputs<TFinal<Index>::AttributeCount>();
         if constexpr (Index % 3) P.Lights = Bind.LocalInputs;
         if constexpr (Index >= 3) P.Gi = Bind.CardInputs;
         if constexpr (Index >= 6) P.SkyInputs = Bind.SkyInputs;

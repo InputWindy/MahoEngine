@@ -116,6 +116,7 @@ struct FSource final : TRenderFeatureBase<FSourceTraits>
     Temporal::FCamera Camera{.ViewProjection = Identity, .HistoryWeight = .5f, .MotionFalloff = 0};
     float Center = .25f, Other = .75f, Depth = .5f, Alpha = 1;
     bool Vary = true, Motion = false, Reverse = true, SplitDepth = false;
+    bool CheckReservation = false;
     FShaderFloat4 Velocity{};
     EError Error{};
     unsigned Resizes = 0;
@@ -203,6 +204,14 @@ struct FSource final : TRenderFeatureBase<FSourceTraits>
             return Ctx.RequestAbort();
         Requests.Main = Main;
         Last = Projections.Main;
+        if (CheckReservation)
+        {
+            // No execution exists yet. Neither a second proposal for this
+            // camera nor an unused proposal on B may advance the history.
+            FTemporalProjection Unused{};
+            if (Main->Poll() != ERDGSubmitStatus::Pending || Main->Prepare(Ctx, Camera, Unused)
+                || !B.Prepare(Ctx, Camera, Unused)) return Ctx.RequestAbort();
+        }
         if (Capture)
         {
             if (!Capture->Prepare(Ctx, Camera, Projections.Captures.emplace_back())
@@ -262,19 +271,12 @@ class FTemporalApp final : public FEngineBase
     FOverlay UI;
     FOutput Output;
     FRenderer Renderer;
-    FRDGExecution Last;
     std::vector<std::byte> Bytes;
-
-    void Discard() noexcept { Source.A.Discard(); Source.B.Discard(); }
 
     bool Run(FRHIExtent2D RenderSize = {}, bool Read = true, FRenderBudgetPlan Budget = {})
     {
         const auto Graph = Renderer.RenderFrame(TaskSystem(), {.RenderExtent = RenderSize, .Budget = Budget});
-        if (!Graph)
-        {
-            Discard();
-            return false;
-        }
+        if (!Graph) return false;
         const auto& Board = Renderer.GetBlackboard();
         const auto* Result = Board.Find<Temporal::FResult>();
         if (Board.Contains<Temporal::FRequests>() || !Result || !Result->Main.Color.IsValid()
@@ -282,12 +284,10 @@ class FTemporalApp final : public FEngineBase
             || Result->Main.VelocityUsed != (Source.Last.HasHistory && Source.Motion)
             || (Source.Capture && (Result->Captures.size() != 1 || !Result->Captures[0].Color.IsValid()
                 || Result->Captures[0].Color == Result->Main.Color))) return false;
-        if (Last && Source.Main->Observe(Last)) return false;
-        if (!Source.Main->Observe(Graph) || (Source.Capture && !Source.Capture->Observe(Graph))
-            || !Renderer.WaitForSubmissions() || Source.Main->Poll() != ERDGSubmitStatus::Accepted
-            || Source.Main->GetCommittedGraphId() != Graph.GraphId || Source.Main->Observe(Graph)
-            || (Source.Capture && Source.Capture->Poll() != ERDGSubmitStatus::Accepted)) return false;
-        Last = Graph;
+        if (!Renderer.WaitForSubmissions() || Source.Main->GetCommittedGraphId() != Graph.GraphId
+            || Source.Main->Poll() != ERDGSubmitStatus::Accepted || Source.Main->GetCommittedGraphId() != Graph.GraphId
+            || (Source.Capture && (Source.Capture->Poll() != ERDGSubmitStatus::Accepted
+                || Source.Capture->GetCommittedGraphId() != Graph.GraphId))) return false;
         if (!Read) return true;
         std::uint32_t W{}, H{};
         return Renderer.GetRDG()->ReadbackRenderTarget("Output.Color", Graph.Slot, W, H, Bytes)
@@ -324,7 +324,6 @@ class FTemporalApp final : public FEngineBase
         if (Windowed) return WindowTest();
         const auto Result = Validate();
         if (Result) std::printf("Temporal failure %d: %s\n", Result, Renderer.GetLastError().data());
-        Last = {};
         Renderer.Shutdown();
         return Result;
     }
@@ -376,12 +375,10 @@ class FTemporalApp final : public FEngineBase
                 const auto G = Host.RenderFrame(TaskSystem(), {.RenderExtent = Scene});
                 if (!G)
                 {
-                    Discard();
                     std::printf("Temporal: window recording failed: %s\n", Host.GetLastError().data());
                     return false;
                 }
-                if (!Source.A.Observe(G) || !Host.WaitForSubmissions()
-                    || Source.A.Poll() != ERDGSubmitStatus::Accepted) return false;
+                if (!Host.WaitForSubmissions() || Source.A.Poll() != ERDGSubmitStatus::Accepted) return false;
                 const auto Swapchain = Host.GetRHI()->GetSwapchainInfo();
                 return G.GetSubmitResult().Presentation == ERHIPresentationResult::Presented
                     && Source.Last.HasHistory == HasHistory && UI.GetLastFrameStats().DrawCalls == 1
@@ -418,7 +415,10 @@ class FTemporalApp final : public FEngineBase
         if (!Renderer.AssemblePipeline(Source, Resolve, Failure, Post, UI, Output)
             || !Renderer.Initialize(WorkerPool(), {.InitialExtent = Extent})) return 1;
         TaskSystem().Advance(1);
-        if (!Run() || Source.Last.HasHistory || !Check(.25f)) return 2;
+        Source.CheckReservation = true;
+        if (!Run() || Source.Last.HasHistory || !Check(.25f)
+            || Source.B.Poll() != ERDGSubmitStatus::Invalid || Source.B.GetCommittedGraphId()) return 2;
+        Source.CheckReservation = false;
         Source.Center = .75f;
         if (!Run() || !Source.Last.HasHistory || !Check(.5f)) return 3;
         // Two graphs in one application frame. An unjittered translation
@@ -519,7 +519,7 @@ class FTemporalApp final : public FEngineBase
         C.JitterPixels = {};
         Source.Center = .75f;
         Failure.Cancel = true;
-        if (!Reject()) return 27;
+        if (!Reject() || Source.A.Poll() != ERDGSubmitStatus::Invalid) return 27;
         Failure.Cancel = false;
         const auto Before = Source.A.GetCommittedGraphId();
         C.SourceId = 31;
@@ -527,7 +527,6 @@ class FTemporalApp final : public FEngineBase
         {
             const auto Failed = Renderer.RenderFrame(TaskSystem());
             if (!Failed) return 28;
-            (void)Source.A.Observe(Failed);
             if (Renderer.WaitForSubmissions() || Source.A.Poll() != ERDGSubmitStatus::Failed
                 || Source.A.GetCommittedGraphId() != Before) return 29;
         }
@@ -559,14 +558,37 @@ class FTemporalApp final : public FEngineBase
         if (!Run({1,1}) || Source.Resizes != 1 || !Check(.25f)) return 38;
 
         if (!Renderer.NotifyResize(Extent) || !Stability()) return 42;
+        if (!RetryWithoutPolling()) return 45;
         return Benchmark();
+    }
+
+    bool RetryWithoutPolling()
+    {
+        // All three graphs share a single application frame. Do not touch
+        // either history between attempts, including the cancellation.
+        Source.Capture = &Source.B;
+        Source.Camera = {.ViewProjection = Identity, .CameraCut = true, .HistoryWeight = .5f, .MotionFalloff = 0};
+        Source.Center = .25f;
+        const auto Seed = Renderer.RenderFrame(TaskSystem());
+        if (!Seed || !Renderer.WaitForSubmissions()) return false;
+        Failure.Cancel = true;
+        Source.Camera.SourceId = 8;
+        Source.Center = 0.f;
+        if (Renderer.RenderFrame(TaskSystem())) return false;
+        Failure.Cancel = false;
+        Source.Camera.SourceId = 0;
+        Source.Camera.CameraCut = false;
+        Source.Center = .75f;
+        if (!Run() || !Source.Last.HasHistory || Source.Last.PreviousGraphId != Seed.GraphId
+            || !Check(.5f)) return false;
+        Source.Capture = nullptr;
+        return true;
     }
 
     bool Reject(FRHIExtent2D Size = {}, FRenderBudgetPlan Budget = {})
     {
         const auto Before = Source.Main->GetCommittedGraphId();
         if (Renderer.RenderFrame(TaskSystem(), {.RenderExtent = Size, .Budget = Budget})) return false;
-        Discard();
         return Before == Source.Main->GetCommittedGraphId();
     }
 

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Maho Engine contributors.
-// Comprehensive `TRenderFramework<Profile, TTraits>` integration test suite:
+// Render framework profile and policy integration tests:
 //   1. Built-in presets (`Canvas2D`, `MobileForward3D`, `GPUDriven`) + project-defined custom
 //      enum profile `EMyRenderProfile::StylizedToon` (via C++20 `auto Profile` NTTP, zero engine edits).
 //   2. `ResolveRenderCaps` pure capability negotiation:
@@ -316,7 +316,7 @@ struct FHeadlessDrivenTraits : TExtendRenderPolicy<TRenderTraits<ERenderProfile:
 
 bool TestHeadlessGPUDrivenProfile()
 {
-    using Traits = TRenderFramework<ERenderProfile::GPUDriven, FHeadlessDrivenTraits>::FTraits;
+    using Traits = TRenderFrameworkWithPolicy<FHeadlessDrivenTraits>::FTraits;
     static_assert(!Traits::bUseWindowSurface && Traits::bUseMaterial && Traits::bUseShaderCompiler);
     for (unsigned Mask = 0; Mask < 8; ++Mask)
     {

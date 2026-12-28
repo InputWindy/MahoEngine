@@ -25,10 +25,9 @@ namespace Maho::GraphicsValidation
 namespace GD = GPUDriven;
 using FShadows = Shadow::TShadowPipeline<Shadow::FVSMSampling>;
 using FVisibility = GD::TVisibilityRenderFeature<GD::TVisibilityTraits<true,false,true>>;
-using FRaster = GD::TMaterialResolveRenderFeature<GD::TMaterialResolveTraits<true,true>>;
 using FIndirect = GD::TIndirectTraits<false>;
-using FLights = GD::TLightCullingTraits<FShadows,FIndirect,false,true>;
-using FLighting = GD::TDeferredLightingTraits<FLights>;
+using FLights = GD::TLightCullingTraits<false,true>;
+using FLighting = GD::TDeferredLightingTraits<FLights,FShadows,FIndirect>;
 
 struct FShot
 {
@@ -36,7 +35,7 @@ struct FShot
     bool Cut{}, Reject{}, Inspect{};
     FShaderFloat2 Jitter{};
     GD::FResidencyLimits Limits{};
-    float Time{}, PreviousTime{};
+    float Time{};
     mutable bool RejectReached{};
 };
 
@@ -55,8 +54,6 @@ class FSource final : public TRenderFeatureBase<FSourceTraits>
     std::unique_ptr<Shadow::IVirtualCasters> Casters;
     std::unique_ptr<VirtualShadow::ILiveShadowMap> Provider;
     std::array<FRHITextureHandle,2> History{};
-    unsigned Current = 0;
-    GD::FOcclusion LastAccepted{};
     GD::FOcclusion Occlusion{};
     Temporal::FHistory Reprojection;
     GD::FVisibility Visibility{};
@@ -97,7 +94,7 @@ public:
         Casters.reset();
         Provider.reset();
         for (auto& T : History) if (T.IsValid()) Context.RHI->DestroyTexture(std::exchange(T,{}));
-        LastAccepted = {};
+        Occlusion.Reset();
     }
 
     void OnResize(const FRenderContext& Context, FRHIExtent2D Extent) override
@@ -111,8 +108,7 @@ public:
             T = Context.RHI->CreateTexture(GD::FOcclusion::Describe(Extent));
             Require(T.IsValid(),"resize occlusion history");
         }
-        Current=0;
-        LastAccepted = {};
+        Occlusion.Reset();
         if (Options.Temporal) Require(Reprojection.Initialize(*Context.RHI,Extent),"resize temporal history");
     }
 
@@ -124,7 +120,7 @@ public:
         Casters.reset();
         Provider.reset();
         History = {};
-        LastAccepted = {};
+        Occlusion.Reset();
     }
 
     void OnRecord(const FRenderFrameContext& Ctx) override
@@ -135,7 +131,6 @@ public:
         auto& View = Ctx.Blackboard->Emplace<GD::FView>();
         View.Scene = Scene.Geometry;
         View.MaterialTime = Shot.Time;
-        View.PreviousMaterialTime = Shot.PreviousTime;
         View.Residency = Shot.Limits;
         View.Hierarchy = Scene.Hierarchy;
         if (Options.ProgramMaterials)
@@ -174,7 +169,7 @@ public:
         Visibility.NearDistance = Camera.Near;
         View.Lighting = &Light;
         View.Visibility = &Visibility;
-        Occlusion = LastAccepted.Prepare(History[Current],Ctx.TargetExtent,0,Shot.Cut);
+        if (!Occlusion.Prepare(History,Ctx.TargetExtent,0,Shot.Cut)) return Ctx.RequestAbort();
         View.Occlusion = &Occlusion;
         Shadow::FShadowView ShadowView{View.ViewProjection,Camera.Eye,{-View.Sun[0],-View.Sun[1],-View.Sun[2]}};
         ShadowView.MaterialTime = View.MaterialTime;
@@ -192,26 +187,10 @@ public:
         Ctx.Blackboard->Emplace<Shadow::TShadowRequests<Shadow::FVSMTraits>>().Main = Request;
     }
 
-    void DiscardPending()
+    void CheckHistory(std::uint64_t Expected)
     {
-        if (Options.Temporal) Reprojection.Discard();
-    }
-    void Discard(std::uint64_t Previous)
-    {
-        if (!Options.Temporal) return;
-        DiscardPending();
-        Require(Reprojection.GetCommittedGraphId()==Previous,"cancelled graph changed history");
-    }
-
-    void Accept(const FRDGExecution& Execution)
-    {
-        Casters->Observe(Execution);
-        Require(Provider->Observe(Execution),"shadow admission");
-        if (Options.Temporal)
-            Require(Reprojection.Observe(Execution) && Reprojection.Poll()==ERDGSubmitStatus::Accepted
-                && Reprojection.GetCommittedGraphId()==Execution.GraphId,"history admission");
-        LastAccepted = Occlusion;
-        Current ^= 1;
+        Require(Occlusion.GetCommittedGraphId()==Expected,"occlusion history mismatch");
+        if (Options.Temporal) Require(Reprojection.GetCommittedGraphId()==Expected,"temporal history mismatch");
     }
 };
 
@@ -240,7 +219,7 @@ public:
     FSource Source;
     GD::TGeometryRenderFeature<GD::TGeometryTraits<TBlend,true,MaterialMotion>> Geometry;
     FVisibility Select;
-    FRaster Raster;
+    GD::TMaterialResolveRenderFeature<decltype(Geometry), FVisibility> Raster;
     HZB::THZBRenderFeature<HZB::FComputeTraits> Depth;
     TGraphRenderFeature<GD::FRetestTraits> Retest;
     FShadows::TProducer<Shadow::FVSMTraits> Shadows;

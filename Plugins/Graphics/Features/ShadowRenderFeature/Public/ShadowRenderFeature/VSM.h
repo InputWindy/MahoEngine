@@ -24,15 +24,6 @@ struct FLiveVSM
     FShaderFloat3 Direction{0,0,-1}; // light travel
     bool CameraCut = false; // evaluate this view's own pressure immediately
     float MaterialTime = 0;
-
-    // On the declaration driver, report each submission before reuse. This
-    // neither waits for retirement nor transfers ownership of the providers.
-    [[nodiscard]] bool Observe(const FRDGExecution& Execution) const noexcept
-    {
-        if (!Casters || !Provider) return false;
-        Casters->Observe(Execution);
-        return Provider->Observe(Execution);
-    }
 };
 
 struct FVSMSettings
@@ -111,7 +102,6 @@ struct TVSMTraits
     using Backend = TVirtualShadowBackend<WithTextures>;
 
     // Driver only. Publish in this graph. Null requires aborting the graph.
-    // Observe Casters and Provider after submission, before their next use.
     // The provider must use a single revision domain for its lifetime.
     [[nodiscard]] static const FRequest* Prepare(FRDGGraphView& Graph, const FShadowView& View,
         const IVirtualCasters& Casters, VirtualShadow::ILiveShadowMap& Provider,

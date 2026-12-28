@@ -69,7 +69,15 @@ void PrepareCards(FCardProducer& Cards)
 
 // The blue UI triangle overlaps half of the magenta scene sprite. This
 // fixture only supplies inputs. All drawing belongs to AssemblePipeline.
-struct FInputs final : IRenderFeature
+struct FInputTraits
+{
+    using FProduces = std::tuple<Maho::Sprite::FSceneOverlayRequest, FUIDrawSnapshot>;
+    static constexpr std::string_view Name = "Test.MatrixInputs";
+    static constexpr int Order = -1;
+    static constexpr bool Required = true;
+    static constexpr auto Requirements = Sh::FVSMTraits::Requirements;
+};
+struct FInputs final : TRenderFeatureBase<FInputTraits>
 {
     std::shared_ptr<const FScene> Scene;
     std::vector<FSurface> MaterialsForShadow;
@@ -80,8 +88,6 @@ struct FInputs final : IRenderFeature
     FOcclusion History;
     FUIDrawSnapshot Overlay;
     std::array<Maho::Sprite::FSprite, 1> Markers{};
-    std::string_view GetName() const noexcept override { return "Test.MatrixInputs"; }
-    std::int32_t GetOrder() const noexcept override { return -1; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
         try
@@ -108,7 +114,6 @@ struct FInputs final : IRenderFeature
                 OnDetach(Ctx);
                 return false;
             }
-            History = FOcclusion{}.Prepare(Pyramids[0], {Side,Side}, 0);
             Shadows.Provider = Map.get();
             Shadows.Casters = Casters.get();
             Shadows.Resolution.NearRadius = 16;
@@ -123,7 +128,7 @@ struct FInputs final : IRenderFeature
     void OnDetach(const FRenderContext& Ctx) noexcept override
     {
         Shadows = {};
-        History = {};
+        History.Reset();
         if (Map) Map->Shutdown();
         Map.reset();
         Casters.reset();
@@ -133,7 +138,7 @@ struct FInputs final : IRenderFeature
     void OnDeviceFault() noexcept override
     {
         Shadows = {};
-        History = {};
+        History.Reset();
         if (Map) Map->OnDeviceFault();
         if (Casters) Casters->OnDeviceFault();
         Map.reset();
@@ -143,13 +148,9 @@ struct FInputs final : IRenderFeature
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
         using FRequest = Maho::Sprite::FSceneOverlayRequest;
+        if (!History.Prepare(Pyramids, Ctx.TargetExtent, 0)) return Ctx.RequestAbort();
         Ctx.Blackboard->Emplace<FRequest>(FRequest{Markers});
         Ctx.Blackboard->Emplace<FUIDrawSnapshot>(Overlay);
-    }
-    void Publish(const FRDGExecution& Execution)
-    {
-        EXPECT(Execution.GetStatus() == ERDGSubmitStatus::Accepted && Shadows.Observe(Execution));
-        History = History.Prepare(History.Current == Pyramids[0] ? Pyramids[1] : Pyramids[0], {Side,Side}, 0);
     }
 };
 } // namespace DesktopMatrix
@@ -159,9 +160,9 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
     namespace Tr = Maho::Translucency;
     namespace Test = LiveShadowTest;
     using FMatrixGeometry = TGeometryRenderFeature<TGeometryTraits<Tr::FWeightedOITTraits>>;
-    using FMatrixLights = TLightCullingTraits<FVirtualOnly,FGI,false,true>;
-    using FDeferred = TDeferredLightingTraits<FMatrixLights>;
-    static_assert(!FMatrixLights::bClustered && FMatrixLights::bMega && FMatrixLights::bCards);
+    using FMatrixLights = TLightCullingTraits<false,true>;
+    using FDeferred = TDeferredLightingTraits<FMatrixLights,FVirtualOnly,FGI>;
+    static_assert(!FMatrixLights::bClustered && FMatrixLights::bMega && FGI::Cards);
     static_assert(FDeferred::ResolveVariantCount == 12);
     DesktopMatrix::FInputs Inputs;
     Inputs.Scene = Test::MakeScene();
@@ -176,7 +177,8 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
     ShadowInput.Live = &Inputs.Shadows;
     FMatrixGeometry Geometry(Inputs.MaterialsForShadow);
     FSelectionFeature Selection;
-    FRasterFeature Raster;
+    TMaterialResolveRenderFeature<FMatrixGeometry, FSelectionFeature> Raster;
+    static_assert(std::is_same_v<decltype(Raster), FRasterFeature>);
     FHZBFeature HZBPass;
     FRetestFeature Retest;
     FVirtualOnly::TProducer<Sh::FVSMTraits> VSM;
@@ -193,10 +195,7 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
     FRenderer Renderer;
     // Intentionally reverse registration. Execution order follows the traits.
     EXPECT(Renderer.AssemblePipeline(Output, UI, Post, Sprites, OIT, Lighting, Lights, GI, VSM,
-                                     Retest, HZBPass, Raster, Selection, Geometry));
-    EXPECT(Renderer.AttachExternalFeature(&Inputs));
-    EXPECT(Renderer.AttachExternalFeature(&ShadowInput));
-    EXPECT(Renderer.AttachExternalFeature(&Cards));
+                                     Retest, HZBPass, Raster, Selection, Geometry, Inputs, ShadowInput, Cards));
     FRenderFrameworkDesc Desc;
     Desc.DebugName = "GPUDriven.Matrix";
     Desc.InitialExtent = {Side,Side};
@@ -222,7 +221,6 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
 
     FAssets Assets{Device,Renderer};
     FRun Run{Assets,Tasks,ShadowInput,{},{}};
-    FRun::FScopedObserver Observer{Run,Geometry};
     FSurfaceCache Cache;
     Cache.Provider = &Cards.Output.Binding;
     FLocalLight Point;
@@ -253,10 +251,11 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
     std::array<bool,2> AtlasResident{};
     const auto Submit = [&]()
     {
-        const bool Reproject = Inputs.History.Previous.IsValid();
+        const bool Reproject = Inputs.History.GetCommittedGraphId() != 0;
         const auto Execution = Run.Enqueue(AllLayers,1,0);
         EXPECT(Renderer.WaitForSubmissions());
-        Inputs.Publish(Execution);
+        EXPECT(Execution.GetStatus() == ERDGSubmitStatus::Accepted);
+        EXPECT(Inputs.History.GetCommittedGraphId() == Execution.GraphId);
         const auto& Board = Renderer.GetBlackboard();
         const auto* Scene = Board.Find<GPUDriven::FOutput>();
         const auto* Shadows = Board.Find<Sh::FVSMFeedback>();
@@ -268,6 +267,8 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
         EXPECT(Batch.GetStats().Visible == 1 && Batch.GetStats().Draws == 1);
         EXPECT(Scene && Scene->HierarchyMask.IsValid() && Scene->VirtualGeometry.Mask.IsValid());
         EXPECT(Scene->Pyramid.IsValid() && Scene->Visibility.Ids.IsValid());
+        EXPECT(Inputs.History.GetCommittedGraphId() == Execution.GraphId);
+        EXPECT(!Board.Contains<HZB::FRequests>());
         EXPECT(Retested && Retested->Count == (Reproject ? 1u : 0u));
         EXPECT(Scene->Lighting.Reservoirs.IsValid() && !Scene->Lighting.LightGrid.IsValid());
         EXPECT(Shadows && Shadows->Main.Counters.IsValid() && Shadows->Main.PageTable.IsValid());
@@ -278,7 +279,6 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
         EXPECT(Execution.Slot < AtlasResident.size());
         EXPECT(UI.GetLastFrameStats().AtlasUploads == (AtlasResident[Execution.Slot] ? 0u : 1u));
         AtlasResident[Execution.Slot] = true;
-        EXPECT(Cards.Cache->Observe(Execution));
         if (Cards.Output.Update == SC::EUpdate::ReadOnly) EXPECT(!Cards.Output.TextureUploadBytes);
         return Execution;
     };
@@ -307,10 +307,11 @@ void TestGPUDrivenPipeline(const FWorkerPool& Pool, FTaskSystem& Tasks, IRHI& De
     // A clustered request cannot silently take the MegaLights path. Rejected
     // graphs must not rotate the history or publish page cache changes.
     Light.Path = ELightPath::Clustered;
+    const auto BeforeAbort = Inputs.History.GetCommittedGraphId();
     const auto Number = Tasks.Frame()+1;
     EXPECT(Tasks.Advance(Number).Frame == Number);
     EXPECT(!Renderer.RenderFrame(Tasks,{.UserFrameData=&Run.View}));
-    EXPECT(!Cards.Cache->Observe({})); // Cancel the already declared card binding too.
+    EXPECT(Inputs.History.Poll() == ERDGSubmitStatus::Invalid && Inputs.History.GetCommittedGraphId() == BeforeAbort);
     EXPECT(!Renderer.GetBlackboard().Find<GPUDriven::FOutput>() && !Renderer.GetBlackboard().Find<FView>());
     Light.Path = ELightPath::MegaLights;
     Run.Read(Submit().Slot);

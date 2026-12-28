@@ -21,7 +21,7 @@ struct FPreviewPolicy : TRenderTraits<ERenderProfile::GPUDriven>
     static constexpr bool bRequireMultiDrawIndirect = true;
     static constexpr bool bUseGpuTimings = true;
 };
-using FPreviewRenderer = TRenderFramework<ERenderProfile::GPUDriven,FPreviewPolicy>;
+using FPreviewRenderer = TRenderFrameworkWithPolicy<FPreviewPolicy>;
 using FPipeline = TIslandPipeline<Translucency::FWeightedOITTraits,true>;
 
 struct FCloseRequested {};
@@ -155,14 +155,13 @@ void PresentIsland(FPreviewWindow& Window, const FOptions& Options, std::string_
         const auto N=Tasks.Frame()+1;
         Require(Tasks.Advance(N).Frame==N,"preview task advance");
         const float Next=Time+float(Delta);
-        const FShot Shot{View,Cut,false,false,Temporal::Jitter(Sample),{},Next,Cut ? Next : Time};
+        const FShot Shot{View,Cut,false,false,Temporal::Jitter(Sample),{},Next};
         const auto Work=Renderer.RenderFrame(Tasks,{.UserFrameData=&Shot});
         if (!Work)
         {
             // Direct output acquires before scheduling. No graph was submitted,
             // so forget its history and allow a bounded re-acquire on the next
             // event pump. Never replay an issued or failed device submission.
-            Pipeline.Source.DiscardPending();
             if (Device.RHI->GetDeviceFault()!=ERHIDeviceFault::None || !Device.RHI->HasPresentationSurface()
                 || ++AcquireMisses>2)
                 throw std::runtime_error("preview record "+std::string(Renderer.GetLastError()));
@@ -172,9 +171,9 @@ void PresentIsland(FPreviewWindow& Window, const FOptions& Options, std::string_
             continue;
         }
         AcquireMisses=0;
-        Pipeline.Geometry.Observe(Work);
-        Require(Renderer.WaitForSubmissions() && Work.GetStatus()==ERDGSubmitStatus::Accepted,"preview submission");
-        Pipeline.Source.Accept(Work);
+        Tasks.Wait(Work.Task);
+        Require(Work.GetStatus()==ERDGSubmitStatus::Accepted,"preview submission");
+        Pipeline.Source.CheckHistory(Work.GraphId);
         Time=Next;
         const auto Status=Work.GetSubmitResult().Presentation;
         Cut=Status!=ERHIPresentationResult::Presented;

@@ -76,6 +76,7 @@ struct TVisibilityTraits
     using FOutput = FSelectedViews;
     using FConsumes = std::tuple<FInput>;
     using FProduces = std::tuple<FOutput, THistoryMode<History>>;
+    static constexpr bool bHistory = History;
     struct FBackend : FSelectionBackend
     {
         bool Initialize(const FRenderContext& Ctx)

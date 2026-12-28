@@ -55,8 +55,8 @@ Maho::FMaterialShadingModel{
 namespace GD = Maho::GPUDriven;
 using FGeometry = GD::TGeometryTraits<void, true, false, FArtShading>;
 using FGI = GD::TIndirectTraits<true>;
-using FLights = GD::TLightCullingTraits<Maho::Shadow::TShadowPipeline<>, FGI, true, true, FArtShading>;
-using FLighting = GD::TDeferredLightingTraits<FLights>;
+using FLights = GD::TLightCullingTraits<true, true, FArtShading>;
+using FLighting = GD::TDeferredLightingTraits<FLights, Maho::Shadow::TShadowPipeline<>, FGI>;
 
 GD::FSurface Surface;
 Surface.Material = MaterialId;
@@ -71,7 +71,7 @@ Surface.Program.Body = R"glsl(
 )glsl";
 ```
 
-将以上 Geometry、LightCulling、Lighting 的 Traits 分别传给对应 Feature，配合可见性、材质解析、间接光和输出 Feature 装配。示例省略阴影，选用 CSM 或 VSM 时替换 `TShadowPipeline`。几何和灯光裁剪须用同一份策略。静态组合由 `TShadingMode` 检查，外部独立装配还会校验本张图上的模型签名、纹理类型、尺寸、数量与别名。
+将以上 Geometry、LightCulling、Lighting 的 Traits 分别传给对应 Feature，配合可见性、材质解析、间接光和输出 Feature 装配。示例省略阴影，选用 CSM 或 VSM 时替换光照的 `TShadowPipeline`。几何、MegaLights 和延迟光照须使用同一份着色策略。仅使用分簇时写 `TLightCullingTraits<true, false>`，将 `FArtShading` 直接传给 `TDeferredLightingTraits` 的第 4 个参数。静态组合由 `TShadingMode` 检查，外部独立装配还会校验本张图上的模型签名、纹理类型、尺寸、数量与别名。
 
 `Surface.Model` 可以是内置的 `ESurfaceModel` 或表中的名称。材质程序可以逐像素选择项目模型。编译时，GPU Driven 通过 `IMaterialShadingModel` 注册 `GPUDriven.Surface`，把项目提供的模型源码写进主材质代码块。直绘与可见性解析都使用同一段表面计算和编码。着色程序不按实例参数值创建变体。
 

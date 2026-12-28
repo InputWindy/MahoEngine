@@ -281,6 +281,7 @@ bool FGraphCompiler::Initialize(IRHI& InRHI, const FWorkerPool& InPool, std::siz
 {
 	if (InSlotCount == 0 || InSlotCount > KMaxRDGSlots) return false;
 	Shutdown();
+	bLostHistory.store(false, std::memory_order_release);
 	RHI            = &InRHI;
 	Pool           = &InPool;
 	ActiveSlot = 0;
@@ -922,22 +923,67 @@ void FGraphCompiler::ImportHistory(FRDGSlotState& State)
 	}
 }
 
-void FGraphCompiler::PublishAccesses(FRDGSlotState& State, std::span<const std::uint32_t> AlivePasses)
+namespace
 {
-	const bool MultiQueue = RHI->GetCapabilities().bSupportsAsyncComputeBatches;
-	State.Signals.resize(State.CompiledBatches.size());
-	for (const auto Index : AlivePasses)
+// Select a batch only after the pass's external waits are known. Collect
+// publication destinations until the selected batch has a signal to share.
+struct FPassPublication
+{
+	struct FDestination { FRDGResourceVersion* Version; bool Write; };
+	std::vector<FDestination> Destinations;
+	// A mandatory wait covers all earlier points on the same remote queue.
+	// An unconfirmed reader may disappear and must never stand in for another.
+	std::array<const FRDGQueueSignal*, 2> Covered{};
+	std::array<std::vector<std::size_t>, 2> Readers;
+	std::size_t FirstWait = 0;
+
+	bool Collect(FRDGSlotState& State, const FRDGPassNode& Pass, bool MultiQueue, bool LocalJoin)
 	{
-		const auto& Pass = State.Passes[Index];
+		Destinations.clear();
+		FirstWait = State.Waits.size();
 		const auto Queue = static_cast<std::size_t>(Pass.Queue);
 		const auto Other = 1 - Queue;
-		const auto Batch = Pass.BatchIndex;
+		auto Wait = [&](const std::shared_ptr<FRDGQueueSignal>& Source, bool Reader)
+		{
+			// A join with a batch in this graph already follows every older
+			// submission on the opposite queue. Content validity is independent.
+			if (LocalJoin || !Source || Source->Submission == State.Publication) return;
+			auto& Known = Covered[Queue];
+			if (Known && Known->Sequence >= Source->Sequence) return;
+			// Track at most one frontier per pending submission. If a signal also
+			// supplies mandatory data, strengthen its first wait in place.
+			const bool Optional = Reader && Source->Submission->Status.load(std::memory_order_acquire)
+				!= ESubmitStatus::Accepted;
+			auto& Pending = Readers[Queue];
+			auto It = std::ranges::find_if(Pending, [&](std::size_t I)
+			{
+				return State.Waits[I].Source->Submission == Source->Submission;
+			});
+			if (It != Pending.end())
+			{
+				auto& Prior = State.Waits[*It];
+				if (Prior.Source->Sequence >= Source->Sequence)
+				{
+					if (!Optional)
+					{
+						Known = Prior.Source.get();
+						Prior.bReader = false;
+					}
+					return;
+				}
+			}
+			if (!Optional) Known = Source.get();
+			else if (It != Pending.end()) *It = State.Waits.size();
+			else Pending.push_back(State.Waits.size());
+			State.Waits.push_back({UINT32_MAX, Source, Reader});
+		};
 		auto Edit = [&](FRDGResourceHistory& History) -> FRDGResourceVersion&
 		{
 			if (!History.Versions.empty() && History.Versions.back().Submission != State.Publication)
 			{
 				const auto& Prior = History.Versions.back().Producer;
-				if (Prior && Prior->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted)
+				if (Prior && Prior->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted
+					&& std::ranges::find(State.Prerequisites, Prior) == State.Prerequisites.end())
 					State.Prerequisites.push_back(Prior);
 			}
 			return History.Edit(State.Publication);
@@ -957,31 +1003,15 @@ void FGraphCompiler::PublishAccesses(FRDGSlotState& State, std::span<const std::
 				{
 					const auto& Prior = History.Versions[I - 1];
 					const bool Reader = Prior.Producer != Prior.Submission;
-					if (const auto& Source = Prior.LastAccess[Other])
-						State.Waits.push_back({Batch, Source, Reader});
+					Wait(Prior.LastAccess[Other], Reader);
 					if (!Reader) break;
 				}
 			}
 			else if (!Write)
 			{
-				const auto& Source = Version.LastWriter[Other];
-				if (Source && Source->Submission != State.Publication)
-					State.Waits.push_back({Batch, Source});
+				Wait(Version.LastWriter[Other], false);
 			}
-			auto& Signal = State.Signals[Batch];
-			if (!Signal)
-			{
-				Signal = std::make_shared<FRDGQueueSignal>();
-				Signal->Submission = State.Publication;
-				State.CompiledBatches[Batch].bExportPoint = true;
-			}
-			if (Write)
-			{
-				Version.LastWriter = {};
-				Version.LastAccess = {};
-				Version.LastWriter[Queue] = Signal;
-			}
-			Version.LastAccess[Queue] = Signal;
+			Destinations.push_back({&Version, Write});
 		};
 		for (const auto& A : Pass.TextureAccesses)
 		{
@@ -1003,8 +1033,36 @@ void FGraphCompiler::PublishAccesses(FRDGSlotState& State, std::span<const std::
 			Version.BufferStates[Queue] = A.DesiredState;
 			Version.Writes[Queue] = A.bIsWrite;
 		}
+		return FirstWait != State.Waits.size();
 	}
-}
+
+	void Publish(FRDGSlotState& State, const FRDGPassNode& Pass)
+	{
+		if (Destinations.empty()) return;
+		const auto Batch = Pass.BatchIndex;
+		for (auto I = FirstWait; I < State.Waits.size(); ++I) State.Waits[I].Batch = Batch;
+		auto& Signal = State.Signals[Batch];
+		if (!Signal)
+		{
+			Signal = std::make_shared<FRDGQueueSignal>();
+			Signal->Sequence = {State.Order, Batch};
+			Signal->Submission = State.Publication;
+			State.CompiledBatches[Batch].bExportPoint = true;
+		}
+		const auto Queue = static_cast<std::size_t>(Pass.Queue);
+		for (const auto& [Version, Write] : Destinations)
+		{
+			if (Write)
+			{
+				Version->LastWriter = {};
+				Version->LastAccess = {};
+				Version->LastWriter[Queue] = Signal;
+			}
+			Version->LastAccess[Queue] = Signal;
+		}
+	}
+};
+} // namespace
 
 bool FRDGSlotState::ResolveWaits() noexcept
 {
@@ -1515,6 +1573,8 @@ void FGraphCompiler::DeriveBarriersAndBatches(FRDGSlotState& State,
 	// queue don't re-wait older batches or silently drop waits beyond 4 entries.
 	// A queue may keep appending independent passes until the other queue
 	// consumes its signal, or it needs a new wait of its own.
+	FPassPublication Publication;
+	const bool MultiQueue = RHI->GetCapabilities().bSupportsAsyncComputeBatches;
 	std::array<std::uint32_t, 2> OpenBatches{ UINT32_MAX, UINT32_MAX };
 	std::array<std::uint32_t, 2> QueueMaxWaitedOtherBatch{
 		FRHISubmitBatch::KInvalidBatchIndex, FRHISubmitBatch::KInvalidBatchIndex };
@@ -1612,8 +1672,11 @@ void FGraphCompiler::DeriveBarriersAndBatches(FRDGSlotState& State,
 			&& (AlreadyWaited == FRHISubmitBatch::KInvalidBatchIndex
 				|| RequiredOtherBatch > AlreadyWaited);
 
+		const bool ExternalWait = Publication.Collect(State, Pass, MultiQueue,
+			bHasNewCrossWait || AlreadyWaited != FRHISubmitBatch::KInvalidBatchIndex);
+		if (ExternalWait) ++OutStats.CrossGraphWaitBatchCount;
 		auto& Tail = OpenBatches[SelfQueueIdx];
-		if (Tail == UINT32_MAX || bHasNewCrossWait)
+		if (Tail == UINT32_MAX || bHasNewCrossWait || ExternalWait)
 		{
 			FRHISubmitBatch Batch{};
 			Batch.Queue = Pass.Queue;
@@ -1630,8 +1693,10 @@ void FGraphCompiler::DeriveBarriersAndBatches(FRDGSlotState& State,
 			Tail = static_cast<std::uint32_t>(State.CompiledBatches.size());
 			State.CompiledBatches.push_back(Batch);
 			State.BatchCursors.push_back(0);
+			State.Signals.emplace_back();
 		}
 		Pass.BatchIndex = Tail;
+		Publication.Publish(State, Pass);
 		++State.BatchCursors[Tail];
 	}
 
@@ -1698,7 +1763,8 @@ FRHICommandListHandle RecordPass(IRHI& Rhi, FRDGSlotState& State, const FRDGPass
 }
 } // namespace
 
-bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
+bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FGraphRecording& Draft,
+	FTaskHandle TimingReadback, FTaskHandle PreviousOutput, FTaskHandle PreviousSubmit,
 	const FSubmission& Status, std::atomic<std::uint32_t>* PendingAsyncCounter,
 	FTaskHandle& OutSubmitTaskHandle)
 {
@@ -1740,9 +1806,20 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 		return false;
 	}
 
-	DeriveBarriersAndBatches(State, AlivePasses, Stats);
+	// Culling, PSO preparation and placement use descriptors only. Join the
+	// selected slot at the first CPU write or direct image acquisition.
+	if (!Draft.Preparations.empty() || bDirect)
+	{
+		System.Wait(State.AdmissionHandle);
+		if (!State.bAdmitted.load(std::memory_order_acquire)) return false;
+		for (auto& Prepare : Draft.Preparations)
+			if (!Prepare() || State.bBuildError) return false;
+		Draft.Preparations.clear();
+		if (bDirect && !AcquireOutput(PreviousOutput)) return false;
+	}
+
 	State.Publication = Status;
-	PublishAccesses(State, AlivePasses);
+	DeriveBarriersAndBatches(State, AlivePasses, Stats);
 	Stats.TimedPassCount = (std::min)(State.GpuIntervalCapacity,
 		Stats.ExecutedPassCount - Stats.AsyncComputePassCount);
 	if (Present.IsValid())
@@ -1893,7 +1970,7 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 
 	FScopedAsyncTaskCounter SubmitCounter(PendingAsyncCounter);
 	OutSubmitTaskHandle = System.AddTask("RDG.SubmitGraph",
-		[Rhi, Slot, StatePtr, Admission, TimingReadback, PreviousSubmit,
+		[this, Rhi, Slot, StatePtr, Admission, TimingReadback, PreviousSubmit,
 			Uploads = std::move(State.PendingUploads),
 			SubmitCounter = std::move(SubmitCounter)](FTaskBuilder& TaskBuilder) mutable
 		{
@@ -1904,7 +1981,7 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 			if (TimingReadback.IsValid()) TaskBuilder.DependsOn(TimingReadback);
 
 			return FTaskCallable{
-				[Rhi, Slot, StatePtr, Uploads = std::move(Uploads),
+				[this, Rhi, Slot, StatePtr, Uploads = std::move(Uploads),
 					SubmitCounter = std::move(SubmitCounter)]()
 				{
 				// The recording join covers every chunk and its captured pass list.
@@ -1914,11 +1991,14 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 				// the entire graph. Never submit a subset with incomplete transitions.
 				const auto& RhiBatches = StatePtr->CompiledBatches;
 				auto& Result = *StatePtr->Publication;
+				// AddTask may have to join this job before propagating an
+				// exception. Its actual result still wins over draft cancellation.
+				Result.Scheduled();
 				using Stage = ERDGFailureStage;
 				auto& Failure = Result.Failure;
 				if (!StatePtr->bAdmitted.load(std::memory_order_acquire))
 					Failure.Stage = Stage::Admission;
-				else if (Failure.Stage == Stage::None && !StatePtr->ResolveWaits())
+				else if (Failure.Stage == Stage::None && (HasLostHistory() || !StatePtr->ResolveWaits()))
 					Failure.Stage = Stage::Dependency;
 				else if (Failure.Stage == Stage::None && std::ranges::any_of(StatePtr->ExecutedCommandHandles,
 					[](FRHICommandListHandle H) { return !H.IsValid(); }))
@@ -1942,6 +2022,8 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 							auto& Points = StatePtr->ExportedPoints;
 							Points.resize(std::ranges::any_of(RhiBatches, &FRHISubmitBatch::bExportPoint)
 								? RhiBatches.size() : 0);
+							// A throwing backend cannot prove that no commands reached the GPU.
+							Result.DeviceResult.Status = ERHISubmitStatus::Failed;
 							Result.DeviceResult = Rhi->SubmitBatches(Slot, RhiBatches, Points);
 							if (Result.DeviceResult)
 							{
@@ -1955,6 +2037,11 @@ bool FGraphCompiler::CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingR
 					StatePtr->HostWrites.clear();
 				}
 				const bool Accepted = Failure.Stage == Stage::None;
+				// Submission jobs are ordered, including jobs already scheduled
+				// before this failure. Never publish an unprovable rollback.
+				if (!Accepted && Result.DeviceResult.Status != ERHISubmitStatus::NotSubmitted
+					&& Result.DeviceResult.Status != ERHISubmitStatus::Rejected)
+					bLostHistory.store(true, std::memory_order_release);
 				Result.Status.store(Accepted ? ESubmitStatus::Accepted : ESubmitStatus::Failed,
 					std::memory_order_release);
 				if (!Accepted)

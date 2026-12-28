@@ -25,7 +25,7 @@ struct FPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::GPUDriven>,Re
         }
     }
 };
-using FRenderer = TRenderFramework<ERenderProfile::GPUDriven,FPolicy>;
+using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
 
 struct FProbeTraits
 {
@@ -119,7 +119,7 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
 
     GD::FResidencyLimits Exact{};
     unsigned NextSample = 0;
-    float AcceptedTime=0, MaterialTime=0;
+    float MaterialTime=0;
     const auto Submit = [&](const FCamera& Camera, bool Cut, std::string_view Phase, bool Inspect)
     {
         const auto Number = Tasks.Frame()+1;
@@ -130,7 +130,7 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         if (DenyGeometry) --Limits.DeviceGeometryBytes;
         if (DenyTextures) --Limits.MaterialTextureBytes;
         const FShot Input{Camera,Cut,Phase=="reject",Inspect,
-            Options.Temporal ? Temporal::Jitter(Sample) : FShaderFloat2{},Limits,MaterialTime,Cut ? MaterialTime : AcceptedTime};
+            Options.Temporal ? Temporal::Jitter(Sample) : FShaderFloat2{},Limits,MaterialTime};
         FFrame Row{};
         Row.Phase = Phase;
         Row.Camera = Camera.Name;
@@ -140,7 +140,7 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         Row.Cut = Cut;
         Row.Jitter = Input.Jitter;
         Row.MaterialTime=Input.Time;
-        Row.PreviousMaterialTime=Input.PreviousTime;
+        Row.PreviousMaterialTime=Cut || Report.Frames.empty() ? Input.Time : Report.Frames.back().MaterialTime;
         const auto T = FClock::now();
         FRDGExecution Work;
         const bool DenyCold = Phase=="reject_cold", DenyResident = Phase=="reject_resident";
@@ -149,14 +149,9 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
                           FRenderAllocation{.Feature=&Geometry,.WorkItems=0,.Bytes=DenyCold ? 0 : Bytes-unsigned(DenyResident)}};
         FRHIResourceInspectStats BeforeCold{};
         if (DenyCold) Device.GetResourceInspectStats(BeforeCold);
-        try { Work = Renderer.RenderFrame(Tasks,{.UserFrameData=&Input,.Budget={.Allocations=Grants}}); }
-        catch (...)
-        {
-            Source.Discard(Report.Frames.empty() ? 0 : Report.Frames.back().Id);
-            throw;
-        }
+        Work = Renderer.RenderFrame(Tasks,{.UserFrameData=&Input,.Budget={.Allocations=Grants}});
         Row.CpuMs = Elapsed(T);
-        if (!Work) Source.Discard(Report.Frames.empty() ? 0 : Report.Frames.back().Id);
+        if (!Work) Source.CheckHistory(Report.Frames.empty() ? 0 : Report.Frames.back().Id);
         if (DenyCold || DenyResident)
         {
             Require(!Work && Grants[1].Usage.Rejected && !Renderer.GetBlackboard().Contains<FRenderViews>(),
@@ -185,11 +180,10 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
             return FImage{};
         }
         if (!Work) throw std::runtime_error("render " + std::string(Renderer.GetLastError()));
-        Geometry.Observe(Work);
-        Require(Renderer.WaitForSubmissions() && Work.GetStatus()==ERDGSubmitStatus::Accepted,"graph submission");
+        Tasks.Wait(Work.Task);
+        Require(Work.GetStatus()==ERDGSubmitStatus::Accepted,"graph submission");
         Row.SubmitMs = Elapsed(T);
-        Source.Accept(Work);
-        AcceptedTime=Input.Time;
+        Source.CheckHistory(Work.GraphId);
         NextSample = Sample+1;
         Row.Id = Work.GraphId;
         Row.Stats = Renderer.GetLastCompileStats();
@@ -264,12 +258,17 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
     Report.Compare("return","replay",Back,First);
     // Reject a warmed packet on each budget independently. No accepted
     // history or sample index may advance until the exact limits are restored.
-    static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_resident",false));
-    static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_geometry",false));
-    static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_textures",false));
-    if (MaterialMotion) MaterialTime=.75f;
-    static_cast<void>(Submit(Scene.Cameras.back(),true,"reject",false));
-    MaterialTime=0;
+    const auto RejectWarm = [&]
+    {
+        const auto SavedTime = MaterialTime;
+        static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_resident",false));
+        static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_geometry",false));
+        static_cast<void>(Submit(Scene.Cameras.back(),true,"reject_textures",false));
+        if (MaterialMotion) MaterialTime=.75f;
+        static_cast<void>(Submit(Scene.Cameras.back(),true,"reject",false));
+        MaterialTime=SavedTime;
+    };
+    if (!Options.DeferRejections) RejectWarm();
     const auto Recovery = Submit(Front,false,"recovery",true);
     Report.Compare("recovery","replay",Recovery,Repeat);
 
@@ -320,6 +319,7 @@ bool Run(const FOptions& Options, FScene& Scene, const FWorkerPool& Pool, FTaskS
         if (Options.CaptureHistory) Report.Capture(Options,"settled",Settled);
         Report.Compare("steady",Options.Temporal ? "temporal" : "replay",Settled,First);
     }
+    if (Options.DeferRejections) RejectWarm();
     Renderer.Shutdown();
     Report.End = Device.GetCounters();
     return Report.Write(Options,Scene);

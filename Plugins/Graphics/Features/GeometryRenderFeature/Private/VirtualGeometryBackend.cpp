@@ -26,6 +26,18 @@ namespace
 {
 constexpr auto KMaximum = std::numeric_limits<float>::max();
 
+void CopyIdentities(const FScene& Source, FScene& Out)
+{
+    Out.Identities = Source.Identities;
+    if (Out.Identities.empty()) return;
+    if (!Source.SourceMaterialRows.empty()) Out.SourceMaterialRows = Source.SourceMaterialRows;
+    else
+    {
+        Out.SourceMaterialRows.reserve(Source.Candidates.size());
+        for (const auto& C : Source.Candidates) Out.SourceMaterialRows.push_back(C.Draw.MaterialIndex);
+    }
+}
+
 bool Finite(const auto& V)
 {
     return std::ranges::all_of(V, [](float A) { return std::isfinite(A); });
@@ -449,6 +461,7 @@ struct FPublication
         Out.Snapshot = Source.Snapshot;
         Out.Materials = Source.Materials;
         Out.Objects = Source.Objects;
+        CopyIdentities(Source, Out);
         Out.SkinVertices = Source.SkinVertices;
         Out.SkinChannels = Source.SkinChannels;
         Out.MaterialDisplacements = Source.MaterialDisplacements;
@@ -735,7 +748,7 @@ struct FCookedPool
         Domain = static_cast<std::uint16_t>(Out.QuantizationBounds.size());
         if (!Private::NanoBounds(Asset, Out.QuantizationBounds.emplace_back())) return false;
         Out.Indices.insert(Out.Indices.end(), Asset.Indices.begin(), Asset.Indices.end());
-        if (!Sparse && !AppendVertices(Asset, Out.Vertices, Out.Channels, Extra, 0, &Out.QuantizationBounds.back())) return false;
+        if (!Sparse && !AppendVertices(Asset, Out.Vertices.Edit(), Out.Channels, Extra, 0, &Out.QuantizationBounds.back())) return false;
         if (!Sparse) Out.VertexDomains.resize(Out.Vertices.size(), Domain);
         std::vector<std::uint32_t> Generators(Asset.Groups.size(), KVirtualRoot);
         for (const auto& Cluster : Asset.Clusters)
@@ -864,6 +877,7 @@ static bool ExpandNanoMesh(const FScene& Source, std::span<const FNanoSection> S
     Out.Materials = Source.Materials;
     Out.MaterialDisplacements = Source.MaterialDisplacements;
     Out.Objects = Source.Objects;
+    CopyIdentities(Source, Out);
     Out.Batches = Source.Batches;
     Out.QuantizationBounds = Source.QuantizationBounds;
     if (!Sparse)

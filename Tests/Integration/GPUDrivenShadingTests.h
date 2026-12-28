@@ -20,9 +20,18 @@ void TestProjectShading(FRun& Run, FBothLights& StandardLights, FLightingFeature
 {
     using FStage = TGeometryTraits<Translucency::FAlphaTraits,true,false,FTestShading>;
     using FObjects = TGeometryRenderFeature<FStage>;
-    using FPaths = TLightCullingTraits<Sh::TShadowPipeline<>,FGI,true,true,FTestShading>;
+    using FPaths = TLightCullingTraits<true,true,FTestShading>;
     using FCull = TLightCullingRenderFeature<FPaths>;
-    using FLit = TLightingRenderFeature<TDeferredLightingTraits<FPaths>>;
+    using FLit = TLightingRenderFeature<TDeferredLightingTraits<FPaths,Sh::TShadowPipeline<>,FGI>>;
+    using FGrid = TLightCullingTraits<true,false>;
+    using FGridFeature = TLightCullingRenderFeature<FGrid>;
+    using FGridLighting = TLightingRenderFeature<TDeferredLightingTraits<FGrid,Sh::TShadowPipeline<>,FGI,FTestShading>>;
+    static_assert(std::is_same_v<FGrid, TLightCullingTraits<true,false,FTestShading>>);
+    static_assert(!std::is_same_v<FPaths, FLightPaths>);
+    static_assert(FRenderer::SupportsPipeline<FObjects,FSelectionFeature,FRasterFeature,FHZBFeature,
+        FRetestFeature,FAlphaFeature,TGIRenderFeature<FGI>,FGridFeature,FGridLighting>());
+    static_assert(!FRenderer::SupportsPipeline<FGeometry,FSelectionFeature,FRasterFeature,FHZBFeature,
+        FRetestFeature,FAlphaFeature,TGIRenderFeature<FGI>,FGridFeature,FGridLighting>());
     static_assert(FStage::Requirements.MinColorAttachments==5);
     static_assert(TGeometryTraits<void,true,true,FTestShading>::Requirements.MinColorAttachments==6);
     static_assert(TGeometryTraits<>::Requirements.MinColorAttachments==3);
@@ -114,7 +123,6 @@ void TestProjectShading(FRun& Run, FBothLights& StandardLights, FLightingFeature
         bool Clean = false;
         ~FGuard() { if (!Clean) Host.Shutdown(); }
     } Guard{Renderer};
-    FRun::FScopedObserver Observe{Run,Objects};
     EXPECT(Renderer.AttachExternalFeature(&Objects));
     WaitForPrograms(Objects,*Renderer.GetMaterial());
     auto& View = Run.View;
@@ -157,6 +165,14 @@ void TestProjectShading(FRun& Run, FBothLights& StandardLights, FLightingFeature
     EXPECT(Draw(false)==Magenta && Draw(true)==Magenta);
     for (unsigned I=0; I<4; ++I)
     {
+        // Only a real reservoir consumes these images before the resolve.
+        // Swapping two valid handles between the two reads must still fail.
+        const FLocalLight Probe{{-.18f,0,-.5f},3};
+        if (I == 3)
+        {
+            Light.Lights = {&Probe,1};
+            Light.Path = ELightPath::MegaLights;
+        }
         Corrupt.Entered = false;
         Corrupt.Case = I;
         const auto Id = Run.Tasks.Frame()+1;
@@ -164,6 +180,8 @@ void TestProjectShading(FRun& Run, FBothLights& StandardLights, FLightingFeature
         EXPECT(Renderer.AttachExternalFeature(&Corrupt));
         const auto Job = Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&View});
         EXPECT(Renderer.DetachExternalFeature(&Corrupt));
+        Light.Lights = {};
+        Light.Path = ELightPath::Clustered;
         EXPECT(Corrupt.Entered && !Job && Draw(false)==Magenta);
     }
     Visibility.bShadeBinning = true;

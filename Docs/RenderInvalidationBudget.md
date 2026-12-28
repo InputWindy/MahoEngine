@@ -7,8 +7,8 @@
 - [RenderScene](../Plugins/Gameplay/Features/RenderFeature/Public/DrawTypes/RenderScene/RenderSceneTypes.h) 的 `Snapshot->ChangesSince(Base)` 返回借自当前包的可选跨度。相同包返回空跨度。连续发布记录新增、移除、修改与压紧搬迁后的最终索引。快照不强持有上一包。复制、跨场景、缺少记录或跳版时返回空的 optional，消费者检查全量。单独比较世界原点。
 - 灯光筛选缓存灯所在的行，每个视图仍从当前包取值、检查图层与资格。仅几何变化不会强迫重建灯光目录。投影端用专属几何、遮罩和变形数据比较贡献，时间无关的材质程序不因时间本身使投影过期。采样资源内容无法证明相等时保守失效。
 - [VSM 投影](../Plugins/Graphics/Features/GeometryRenderFeature/Public/GPUDriven/ShadowCasters.h) 通过每个发布流独立的 `FVirtualCasterHistory` 记录前驱。图像内容需由生产方保证 `ImageRevision` 有效，未知时填零。仅在前驱与实际缓存吻合时使用增量，否则重建。计算过变更或成功创建新投影包不代表 GPU 已经更新页面。
-- [SurfaceCache](../Plugins/Graphics/SurfaceCache/README.md) 按捕获、天空、驻留资源、局部光新旧范围、太阳和阴影内容版本选卡片。未给投影内容版本时保守重算。驻留图的声明完成后，宿主调用 `Observe(Execution)`，构图取消时传 `{}`。未接纳的结果不计命中。切换资源、无贡献者和退出时遵循后端的重置与资源寿命契约。
-- 每个独立视图持有自己的 HZB 和时域历史。`SourceId` 表示稳定来源和坐标空间，连续相机运动与每图抖动不改变身份。切镜、来源替换、网格不匹配都要按各自接口处理。HZB 的 `Prepare` 从最近一次被接纳的值派生候选，精确深度尺寸必须匹配，即使填充后纹理大小相同。时域由 `Observe` 和 `Poll` 推进。只有在 GPU 不再访问时才能销毁历史资源。
+- [SurfaceCache](../Plugins/Graphics/SurfaceCache/README.md) 按捕获、天空、驻留资源、局部光新旧范围、太阳和阴影内容版本选卡片。未给投影内容版本时保守重算。驻留声明自动取得[本图的只读提交票据](RenderHistory.md)。未接纳的结果不计命中。切换资源、无贡献者和退出时遵循后端的重置与资源寿命契约。
+- 每个独立视图持有自己的 HZB 和时域历史。`SourceId` 表示稳定来源和坐标空间，连续相机运动与每图抖动不改变身份。切镜、来源替换、网格不匹配都要按各自接口处理。HZB 的 `Prepare` 从最近一次被接纳的值派生候选，精确深度尺寸必须匹配，即使填充后纹理大小相同。下一次准备自动核对提交结果，也可用 `Poll` 非阻塞查询。只有在 GPU 不再访问时才能销毁历史资源。
 
 ## 每次构图给出份额
 

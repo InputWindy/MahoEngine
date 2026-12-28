@@ -282,6 +282,7 @@ bool FReport::Write(const FOptions& O, const FScene& Scene) const
         << R"(,"translucent":)" << D.Translucent << R"(,"cast_shadow_rows":)" << D.Casters << R"(,"cameras":)" << Scene.Cameras.size() << '}'
         << R"(,"import_ms":)" << ImportMs << R"(,"initialize_ms":)" << InitializeMs << R"(,"loaded_memory":)";
     Memory(Out,Loaded);
+    Out << R"(,"defer_rejections":)" << O.DeferRejections;
     Out << R"(,"cancelled_after_record":)" << Rejected << R"(,"lower_geometry_budget_rejected":)" << GeometryRejected
         << R"(,"lower_texture_budget_rejected":)" << TexturesRejected << R"(,"stable_residency":)" << Resident
         << R"(,"retirement_creates":)" << RetirementCreates << R"(,"retirement_destroys":)" << RetirementDestroys
@@ -345,6 +346,8 @@ bool FReport::Write(const FOptions& O, const FScene& Scene) const
         const auto& P=F.Stats.Transient;
         Out << R"(,"passes":)" << F.Stats.ExecutedPassCount << R"(,"timed_passes":)" << F.Stats.TimedPassCount
             << R"(,"async_passes":)" << F.Stats.AsyncComputePassCount
+            << R"(,"submit_batches":)" << F.Stats.SubmitBatchCount
+            << R"(,"cross_graph_wait_batches":)" << F.Stats.CrossGraphWaitBatchCount
             << R"(,"resident_upload_bytes":)" << F.Upload << R"(,"device_copy_bytes":)" << F.Copies
             << R"(,"device_resident_bytes":)" << F.DeviceResidentBytes
             << R"(,"material_textures":)" << F.MaterialTextures << R"(,"material_texture_bytes":)" << F.MaterialTextureBytes

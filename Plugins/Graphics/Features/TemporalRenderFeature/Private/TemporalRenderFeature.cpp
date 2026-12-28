@@ -104,7 +104,7 @@ bool FResolveBackend::Resolve(const FRenderFrameContext& Ctx, FRenderViewResourc
     auto& Graph = Ctx.Builder;
     auto& Candidate = History.Candidate;
     if (History.RHI != Programs->Device || Candidate.Recorded || !Projection.GraphId
-        || Projection.GraphId != Graph.GetGraphId() || Projection != Candidate.Projection
+        || History.Pending != Graph.SubmissionTicket() || Projection != Candidate.Projection
         || !ValidInputs(Graph, View, Candidate.Grid)) return false;
 
     const auto Size = History.Extent;

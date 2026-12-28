@@ -195,7 +195,7 @@ struct FProbe final : IRenderFeature
 struct FCountedCasters final : Sh::IVirtualCasters
 {
     Sh::IVirtualCasters& Source;
-    mutable unsigned Imports = 0, Submissions = 0;
+    mutable unsigned Imports = 0;
     mutable unsigned Clusters = 0, Groups = 0;
     enum class EMode { Original, Linear, Invalid } Mode = EMode::Original;
     explicit FCountedCasters(Sh::IVirtualCasters& Value) : Source(Value) {}
@@ -210,11 +210,6 @@ struct FCountedCasters final : Sh::IVirtualCasters
         if (Mode==EMode::Linear) Out.ClusterGroupCount=0;
         if (Mode==EMode::Invalid) ++Out.ClusterGroupCount;
         return true;
-    }
-    void OnSubmission(const FRDGExecution& Execution) const noexcept override
-    {
-        ++Submissions;
-        Source.Observe(Execution);
     }
 };
 
@@ -271,7 +266,6 @@ void TestLiveShadows(FRun& Run)
     Feature.emplace(Surfaces);
     EXPECT(Renderer.AttachExternalFeature(&*Feature));
     Owned.Attached = &*Feature;
-    FRun::FScopedObserver Observer{Run,*Feature};
     WaitForPrograms(*Feature,*Renderer.GetMaterial());
 
     const auto Scene = Test::MakeScene();
@@ -474,11 +468,6 @@ void TestLiveShadows(FRun& Run)
         const auto Submitted = Run.Enqueue(Mask,ProjectionScale,0);
         EXPECT(Renderer.WaitForSubmissions() && Submitted.GetStatus()==ERDGSubmitStatus::Accepted);
         EXPECT(Probe.Declared == bool(Run.ShadowInput.Live));
-        if (Probe.Declared)
-        {
-            EXPECT(Shadows.Observe(Submitted));
-            EXPECT(!Shadows.Observe(Submitted));
-        }
         const auto After = Device.GetCounters();
         EXPECT(After.Readbacks == Before.Readbacks && After.BlockingUploads == Before.BlockingUploads);
         // Nothing on the render path consumes feedback on the CPU. The test
@@ -666,7 +655,6 @@ void TestLiveShadows(FRun& Run)
             {
                 Results[I]=Run.Enqueue(Test::Receiver,1,0);
                 Intervals[I]=Renderer.GetLastCompileStats().TimedPassCount;
-                (void)Shadows.Observe(Results[I]);
                 const auto& Times=Renderer.GetLastGpuTimings();
                 if (Times.empty() || !Times.front().GraphId) continue;
                 const auto Id=Times.front().GraphId;
@@ -855,9 +843,18 @@ void TestLiveShadows(FRun& Run)
     Shadows.Resolution.QualityBias = std::numeric_limits<float>::quiet_NaN();
     Reject(Test::FProbe::EReject::None,false);
     Shadows.Resolution=Baseline;
+    // Abandon a different caster revision after the atlas is declared.
+    // Returning to the accepted one must still hit every page.
+    for (auto Stage : {Test::FProbe::EReject::Abort,Test::FProbe::EReject::Admission})
+    {
+        ++Shadows.Revision;
+        Reject(Stage,true);
+        --Shadows.Revision;
+        const auto Stable=Sample();
+        EXPECT(Stable.Counts[2]==4 && !Stable.Counts[3] && Stable.Published()==4);
+        EXPECT((Samples()==std::array<unsigned,4>{}));
+    }
     ++Shadows.Revision;
-    Reject(Test::FProbe::EReject::Abort,true);
-    Reject(Test::FProbe::EReject::Admission,true);
     const auto Restored = Sample();
     EXPECT(Restored.Pages==Cold.Pages);
     EXPECT(Restored.Counts[3]==4 && !Restored.Counts[2] && Restored.Published()==4);
@@ -907,7 +904,6 @@ void TestLiveShadows(FRun& Run)
         // Sharing the page writer is invalid. The aborted graph must not
         // poison either the next caster import or the main cache reservation.
         Reject(Test::FProbe::EReject::None,false);
-        EXPECT(Shared.Submissions==0);
         Pair.Secondary.Provider=Probe.Maps[1].get();
         Run.Budget.Allocations=Grants;
         for (unsigned I=0; I<2; ++I)
@@ -920,11 +916,6 @@ void TestLiveShadows(FRun& Run)
             const auto Graph=Run.Enqueue(Test::Receiver,1,0);
             EXPECT(Probe.Declared && Shared.Imports==Before+1);
             EXPECT(Renderer.WaitForSubmissions() && Graph.GetStatus()==ERDGSubmitStatus::Accepted);
-            auto& First=I ? Pair.Secondary : Pair.Primary;
-            auto& Second=I ? Pair.Primary : Pair.Secondary;
-            EXPECT(First.Observe(Graph));
-            EXPECT(Second.Observe(Graph));
-            EXPECT(Shared.Submissions==I+1);
             Run.Read(Graph.Slot);
             Test::FSnapshot Main;
             std::array<std::uint32_t,20> Capture{};
@@ -945,12 +936,7 @@ void TestLiveShadows(FRun& Run)
     Shadows.Revision = 0;
     Shadows.Casters = Original.get();
     Probe.Capture = false;
-    const auto Submit = [&]
-    {
-        const auto G = Run.Enqueue(Test::Receiver,1,0);
-        (void)Shadows.Observe(G);
-        return G;
-    };
+    const auto Submit = [&] { return Run.Enqueue(Test::Receiver,1,0); };
     constexpr unsigned Warmup=72, Frames=96;
     for (unsigned I=0; I<Warmup; ++I) Submit();
     EXPECT(Renderer.WaitForSubmissions());

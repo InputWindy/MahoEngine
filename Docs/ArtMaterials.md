@@ -105,7 +105,7 @@ if (!Leaf.Bind("Detail", DetailImage)
 - **视图。** 3D 表面可读 `mp.Time`、`mp.CameraPosition`、`mp.ScreenUV` 和 `mp.WorldTangent`。GPU Driven 依次采用光照相机、可见性相机或独立直绘的 `DirectCamera`。无切线的输入不提供有效切线基。光照和模型输出见[项目着色模型与 GBuffer](SurfaceLighting.md)。
 - **位移。** 在工厂完成蒙皮、样条、地形和世界变换后，用原始 `uv0`、相对世界坐标 `world` 和 `time` 计算世界轴偏移。每轴限幅到正负 `MaxDisplacement`。按行填写 `FSceneInput::MaterialDisplacements`，必须覆盖所用材质的上限，构建保守剔除边界。位移不自动重算切线基。
 - **覆盖。** 基础颜色 alpha 乘基色纹理 alpha 后，以 `uv0` 和 `time` 修正 `alpha`。仅遮罩和透明材质可声明。位移和覆盖率可以共享只读顶点属性、常量和显式 LOD 纹理，不可依赖视图、屏幕导数或可变的像素着色结果。遮罩的相等阈值写入深度，透明混合不写独立运动或投影。
-- **时间。** 在同一快照中冻结本次 `FView::MaterialTime` 与上次成功提交的 `PreviousMaterialTime`。切镜时重置历史，失败的提交不推进时间。GPU Driven 的 Velocity 特化使用两次变形结果，新出现的遮罩像素写负的有效标记以拒绝错误历史。颜色、深度捕获必须使用同一当前时间。历史 UV、基础贴图及阈值假定不变，换资产需重置历史。
+- **时间。** 同一场景的主视图与捕获冻结相同的 `FView::MaterialTime`，几何后端自动取得上次成功提交的时间。切镜时重置历史，失败的提交不推进时间。GPU Driven 的 Velocity 特化使用两次变形结果，新出现的遮罩像素写负的有效标记以拒绝错误历史。颜色、深度捕获必须使用同一当前时间。历史 UV、基础贴图及阈值假定不变，换资产需重置历史。
 - **阴影。** 用同一批表面生成 `CollectSilhouettes`，挂载相应的 [CSM 或实时方向光 VSM](../Plugins/Graphics/Features/ShadowRenderFeature/README.md)，将同一时间传给 `FShadowView::MaterialTime`。投影包校验轮廓表。静止时间可复用 VSM 页，时间变化只使动画包围体覆盖的页失效。预建阴影由生产方保证时刻正确。
 - **其他档位。** [Mobile Forward 与 Forward+](../Plugins/Graphics/Features/ForwardRenderFeature/README.md) 用 Traits 选择附加通道、程序表和采样槽，按 `FView::Time` 驱动变形、遮罩和 CSM，未增加独立的 Velocity 输出。Sprite 保留无光照子集。
 

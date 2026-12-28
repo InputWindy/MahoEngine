@@ -775,28 +775,30 @@ void TestVirtualGeometry(FRun& Run)
             View.ViewProjection[14] = .35f;
             View.ViewProjection[15] = 1.5f; // A translated camera, w = 1.5 - z.
         }
-        auto History = FOcclusion{}.Prepare(Images.A, {Side, Side}, 0);
+        FOcclusion History;
+        const std::array Pyramids{Images.A, Images.B};
+        EXPECT(History.Prepare(Pyramids, {Side, Side}, 0));
         View.Occlusion = &History;
         View.Scene = Box.Scene;
         View.VirtualGeometry = &Box;
         DrawChecked("seed sphere comparison", Dynamic | Cluster, {FineDraws + 2});
-        History = History.Prepare(Images.B, {Side, Side}, 0);
+        EXPECT(History.Prepare(Pyramids, {Side, Side}, 0));
         DrawChecked("anchor only", Dynamic | Cluster, {FineDraws + 2});
         Run.Pixel(-.18f, Blue);
         View.Scene = Tight.Scene;
         View.VirtualGeometry = &Tight;
         if (Perspective) { View.Hierarchy = BuildHierarchy(View.Scene, *Spatial); EXPECT(View.Hierarchy); }
-        History = History.Prepare(Images.A, {Side, Side}, 0);
+        EXPECT(History.Prepare(Pyramids, {Side, Side}, 0));
         DrawChecked("tight cluster sphere", Dynamic | Cluster, {2});
         EXPECT(Uploads.HasLate && !Uploads.Late[0]);
         Run.Pixel(-.18f, Blue);
-        History = History.Prepare(Images.B, {Side, Side}, 0);
+        EXPECT(History.Prepare(Pyramids, {Side, Side}, 0));
         DrawChecked("sphere disocclusion", Cluster, {});
         EXPECT(Uploads.HasLate && Uploads.Late[0] == FineDraws);
         Run.Pixel(0.f, Yellow);
-        History = History.Prepare(Images.A, {Side, Side}, 0, true);
+        EXPECT(History.Prepare(Pyramids, {Side, Side}, 0, true));
         DrawChecked("seed sphere fallback", Dynamic | Cluster, {FineDraws + 2});
-        History = History.Prepare(Images.B, {Side, Side}, 0);
+        EXPECT(History.Prepare(Pyramids, {Side, Side}, 0));
         if (Perspective) View.ViewProjection[8] = .1f; // Off-axis projection.
         else
         {

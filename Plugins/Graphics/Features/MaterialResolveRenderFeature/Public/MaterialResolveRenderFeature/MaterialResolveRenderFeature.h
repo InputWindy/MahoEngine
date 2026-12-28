@@ -38,6 +38,8 @@ private:
     std::shared_ptr<const FVisibilityPasses> Resolve;
 };
 
+namespace VisibilityDetail
+{
 template<bool Visibility, bool HZBEnabled>
 struct TMaterialResolveTraits
 {
@@ -95,9 +97,13 @@ bool TMaterialResolveTraits<V, H>::FBackend::Record(const FRenderFrameContext& C
         if (!Request.View || Request.View->Occlusion) return false;
     return FMaterialResolveBackend::Record(Ctx, In, Out);
 }
+} // namespace VisibilityDetail
 
-template<class TTraits>
-using TMaterialResolveRenderFeature = TGraphRenderFeature<TTraits>;
+// Only the two producer modes affect rasterization. Geometry with different
+// transparency, motion or shading choices can share one raster specialization.
+template<class TGeometry, class TSelection>
+using TMaterialResolveRenderFeature = TGraphRenderFeature<VisibilityDetail::TMaterialResolveTraits<
+    TGeometry::FFeatureTraits::bResolve, TSelection::FFeatureTraits::bHistory>>;
 
 // The retest is a consumer of a finished pyramid, so the second geometry
 // phase can never accidentally contribute to the history it tests against.

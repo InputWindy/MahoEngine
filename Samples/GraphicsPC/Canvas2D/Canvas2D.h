@@ -41,6 +41,6 @@ struct FCanvasTraits : Sprite::FBatchTraits
     static void Publish(const FRenderFrameContext& Ctx, const FOutput& Out);
 };
 
-using FRenderer = TRenderFramework<ERenderProfile::Canvas2D, FTraits>;
+using FRenderer = TRenderFrameworkWithPolicy<FTraits>;
 using FCanvasFeature = Sprite::TSpriteRenderFeature<FCanvasTraits>;
 } // namespace Maho::PCCanvas

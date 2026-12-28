@@ -67,8 +67,7 @@ class FGeometryUpload
     };
     std::vector<FDestination> Destinations;
     std::shared_ptr<FGeometryStaging> Stage;
-    FRDGExecution Pending;
-    std::uint64_t Declared = 0;
+    std::vector<FRDGSubmissionTicket> Pending;
 
 public:
     // Only new private host storage is written here. Borrowed slot-owned
@@ -121,21 +120,20 @@ public:
     // Retry the sealed ranges until an execution carrying them is accepted.
     bool Ready() noexcept
     {
-        if (Pending.GetStatus() == ERDGSubmitStatus::Accepted)
+        // A sealed copy may be shared by multiple open graphs. Once any
+        // copy succeeds, keep open drafts in the set: re-importing one of
+        // them must not drop the pin it already registered for its slot.
+        std::erase_if(Pending, [&](const FRDGSubmissionTicket& Ticket)
         {
-            Destinations.clear();
-            Stage.reset();
-            Pending = {};
-        }
+            const auto Status = Ticket.GetStatus();
+            if (Status == ERDGSubmitStatus::Accepted && Stage)
+            {
+                Destinations.clear();
+                Stage.reset();
+            }
+            return Status != ERDGSubmitStatus::Pending || (!Stage && Ticket.IsScheduled());
+        });
         return !Stage;
-    }
-
-    void Observe(const FRDGExecution& Execution) noexcept
-    {
-        if (Execution.GraphId != Declared || !Execution || Ready()) return;
-        // Retain the oldest pending result if declaration outruns submission.
-        if (Pending.GetStatus() != ERDGSubmitStatus::Pending
-            || Execution.GetStatus() == ERDGSubmitStatus::Accepted) Pending = Execution;
     }
 
     void OnDeviceFault() noexcept
@@ -150,7 +148,8 @@ public:
     {
         using B = ERHIBufferState;
         if (!Graph.IsValid()) return false;
-        if (Declared == Graph.GetGraphId()) return true;
+        if (!Pending.empty() && std::ranges::find(Pending,Graph.SubmissionTicket()) != Pending.end())
+            return true;
         if (Ready()) return Pins.Hold(Graph,{});
         if (!Pins.Hold(Graph,Stage)) return false;
         const auto Src = Stage->Source.Import(Graph,B::TransferSrc);
@@ -181,7 +180,7 @@ public:
                 }
             };
         },ERDGPassFlags::NeverCull)) return false;
-        Declared=Graph.GetGraphId();
+        Pending.push_back(Graph.SubmissionTicket());
         return true;
     }
 };

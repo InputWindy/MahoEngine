@@ -5,6 +5,13 @@ target_include_directories(MahoGPUDrivenTypes INTERFACE "${CMAKE_CURRENT_SOURCE_
 target_link_libraries(MahoGPUDrivenTypes INTERFACE Maho::RenderSceneTypes Maho::Asset Maho::Material
     Maho::ShadowImage Maho::SurfaceCacheTypes Maho::HZBTypes)
 
+# Both independent scene producers and the renderer can resolve a transition.
+# This must not pull the default scene producer into a replacement backend.
+add_library(MahoGPUDrivenObjectHistory STATIC EXCLUDE_FROM_ALL Private/ObjectHistory.cpp)
+maho_configure_target(MahoGPUDrivenObjectHistory)
+set_target_properties(MahoGPUDrivenObjectHistory PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(MahoGPUDrivenObjectHistory PUBLIC Maho::GPUDrivenTypes)
+
 # The CPU producer needs neither the graphics driver nor an ECS world.
 add_library(MahoGPUDrivenBackend STATIC EXCLUDE_FROM_ALL
     Private/Backend.cpp Private/VirtualGeometryBackend.cpp Private/Hierarchy.cpp)
@@ -12,7 +19,7 @@ add_library(Maho::GPUDrivenBackend ALIAS MahoGPUDrivenBackend)
 maho_configure_target(MahoGPUDrivenBackend)
 set_target_properties(MahoGPUDrivenBackend PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(MahoGPUDrivenBackend PUBLIC Maho::GPUDrivenTypes Maho::Runtime Maho::VFS
-    PRIVATE Maho::RenderSceneGraphics Maho::RenderScene Maho::SpatialAccel Maho::NanoMesh Maho::StreamingCore)
+    PRIVATE MahoGPUDrivenObjectHistory Maho::RenderSceneGraphics Maho::RenderScene Maho::SpatialAccel Maho::NanoMesh Maho::StreamingCore)
 
 # Only the resident owner registers material variants.
 add_library(MahoGeometryRenderFeature STATIC EXCLUDE_FROM_ALL
@@ -22,7 +29,7 @@ maho_configure_target(MahoGeometryRenderFeature)
 set_target_properties(MahoGeometryRenderFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(MahoGeometryRenderFeature PUBLIC Maho::GPUDrivenTypes Maho::RenderFramework
     Maho::TranslucencyRenderFeature Maho::MaterialResolveRenderFeature
-    PRIVATE Maho::RenderSceneGraphics Maho::NanoMeshTypes)
+    PRIVATE MahoGPUDrivenObjectHistory Maho::RenderSceneGraphics Maho::NanoMeshTypes)
 # Optional adapter from prepared GPU Driven geometry to VSM caster streams.
 add_library(MahoGPUDrivenShadowCasters STATIC EXCLUDE_FROM_ALL Private/ShadowCasters.cpp)
 add_library(Maho::GPUDrivenShadowCasters ALIAS MahoGPUDrivenShadowCasters)

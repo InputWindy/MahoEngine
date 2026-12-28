@@ -44,6 +44,9 @@ void TestSurfaceBake()
 struct FTestProjection final : IRenderFeature
 {
     bool Stale = true, Reversed = false, StaticCamera = false;
+    FRDGSubmissionTicket Last;
+    std::uint64_t PreviousGraphId = 0;
+    std::optional<std::uint64_t> OverrideGraphId;
     std::string_view GetName() const noexcept override { return "Test.Projection"; }
     std::int32_t GetOrder() const noexcept override { return -5; }
     void OnRecord(const FRenderFrameContext& Ctx) override
@@ -53,10 +56,154 @@ struct FTestProjection final : IRenderFeature
         Projection.StableViewProjection = Projection.PreviousViewProjection = FVertexObjectData::Identity;
         if (!StaticCamera) Projection.PreviousViewProjection[13] = Reversed ? .125f : -.125f;
         if (!StaticCamera) Projection.JitterUV = {.5f/Side,0};
-        Projection.HasHistory = true;
+        if (Last.GetStatus() == ERDGSubmitStatus::Accepted) PreviousGraphId = Last.GraphId;
+        Last = Ctx.Builder.SubmissionTicket();
+        Projection.HasHistory = PreviousGraphId != 0;
+        Projection.PreviousGraphId = OverrideGraphId.value_or(PreviousGraphId);
         Projection.GraphId = Ctx.Builder.GetGraphId() + unsigned(Stale);
     }
 };
+
+// Compare every colour and velocity sample to a full import with the same
+// accepted sequence. Only the incremental run sees a failed recording after
+// host writes. That slot and the last accepted history then disagree.
+void TestSparseTransforms(FRun& Run, FCountProbe& Probe, unsigned Count)
+{
+    const unsigned Changed = Count/3;
+    FMeshAssetMeta Meta{};
+    Meta.BoundsMin[0]=-.36f; Meta.BoundsMax[0]=.36f;
+    Meta.BoundsMin[1]=-.4f; Meta.BoundsMax[1]=.4f;
+    Meta.BoundingRadius=.54f;
+    Meta.MaterialSlots={{"Left",Left}};
+    Meta.Lods={{0,4,6,0,1.f,{{0,6,0}}}};
+    std::array Levels{MakeMesh<FStaticMeshLodPayload>(false)};
+    const FMeshSource Source{Mesh,0,&Meta,Levels,{}};
+    const auto Backend = CreateBackend();
+    auto& Renderer = Run.Assets.Renderer;
+    const auto Slots = Renderer.GetRDG()->GetSlotCount();
+    using FClock = std::chrono::steady_clock;
+    using FUs = std::chrono::duration<double,std::micro>;
+    std::vector<std::vector<FCountProbe::FHalfPixel>> Motion;
+    std::vector<std::vector<std::byte>> Colors;
+    for (const bool Sparse : {true,false})
+    {
+        FTestSceneStream World;
+        std::vector<FMeshInstance> Items(Count);
+        for (unsigned I = 0; I < Count; ++I)
+        {
+            Items[I].Identity = {Count-I,3}; // unrelated to the dense row
+            Items[I].LocalTransform.Position.X = 4.;
+        }
+        Items.back().LocalTransform.Position.X = .5;
+        FMeshInstanceStreamView Stream{InstanceStreamId,0,Items};
+        FInstancedStaticMeshProxy Group{Mesh,{}, {InstanceStreamId,0,Count,0}, {}};
+        FRenderProxy Proxy{};
+        Proxy.Object = 7;
+        Proxy.RelativePosition.Z = .5f;
+        Proxy.RelativeWorldAabb = {{-2,-1,0},{5,1,1}};
+        Proxy.VisibilityMask = Instances;
+        auto& Target = Items[Changed];
+        std::string Error;
+        std::vector<double> Pack, Enqueue;
+        std::uint64_t MaxBytes = 0, MaxRows = 0, MaxHistory = 0;
+        const auto Publish = [&](double X)
+        {
+            Target.LocalTransform.Position.X = X;
+            Group.Instances.Revision = ++Stream.Revision;
+            Proxy.Payload = Group;
+            const auto Scene = World.Publish({&Proxy,1});
+            if (Sparse && Stream.Revision > 1)
+            {
+                const FMeshInstanceTransformChange Move{Proxy.Key(),Target.Identity,Target.LocalTransform};
+                Run.View.Scene = Backend->UpdateTransforms(*Run.View.Scene,Scene,{&Move,1},Error);
+            }
+            else Run.View.Scene = Backend->Build({Scene,{&Source,1},{&Stream,1},{},{},Materials},Error);
+            EXPECT(Run.View.Scene && Error.empty());
+        };
+        Run.View = {};
+        // Reuse exactly one packet across all slots. Start in the default
+        // shared mode, then opt in before the first edit. Only the writable
+        // tables need a private allocation in the remaining slots.
+        Publish(-.75);
+        std::uint64_t WarmBytes = 0;
+        for (const bool Reserve : {false,true})
+        {
+            Run.View.Residency.bReserveInstanceTables = Reserve;
+            for (std::size_t I = 0; I < 3*Slots+1; ++I)
+            {
+                const auto G = Run.Enqueue(Instances,1,0);
+                EXPECT(Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
+                Run.Read(G.Slot);
+                if (I>=2*Slots) EXPECT(!Probe.ResidentUploadBytes && !Probe.ResidentBuffersCreated);
+                if (!Reserve) continue;
+                EXPECT(!Probe.DeviceCopyBytes && !Probe.EncodedVertices && !Probe.CandidateRowsPlanned);
+                if (Probe.ResidentUploadBytes)
+                {
+                    EXPECT(Probe.ResidentBuffersCreated==2);
+                    EXPECT(Probe.ResidentUploadBytes==Count*(sizeof(FVertexObjectData)+sizeof(FCandidate)));
+                }
+                WarmBytes += Probe.ResidentUploadBytes;
+            }
+        }
+        EXPECT(WarmBytes==(Slots-1)*Count*(sizeof(FVertexObjectData)+sizeof(FCandidate)));
+        const auto Frames = 2*Slots+10;
+        for (std::size_t I=0; I<Frames; ++I)
+        {
+            if (Sparse && I==2*Slots+2)
+            {
+                Publish(-1.25);
+                Probe.Reject = FCountProbe::EReject::Recording;
+                const auto Failed = Run.Enqueue(Instances,1,0);
+                EXPECT(!Renderer.GetRDG()->WaitForSubmissions() && Failed.GetStatus()==ERDGSubmitStatus::Failed
+                    && Failed.GetFailure().Stage==ERDGFailureStage::Recording);
+                Probe.Reject = FCountProbe::EReject::None;
+            }
+            const auto Start = FClock::now();
+            // Repeating the last pose must clear the previous motion row.
+            const auto Step = std::min(I, Frames-2);
+            Publish(-.625 + double(Step%9)/32.);
+            const auto Packed = FClock::now();
+            const auto Graph = Run.Enqueue(Instances,1,0);
+            const auto Scheduled = FClock::now();
+            EXPECT(Renderer.WaitForSubmissions() && Graph.GetStatus()==ERDGSubmitStatus::Accepted);
+            Run.Read(Graph.Slot);
+            Probe.Check(Run.Assets.Device,*Run.View.Scene,{2});
+            const auto Pixels = Probe.ReadVelocity(Run.Assets.Device);
+            if (Sparse)
+            {
+                Motion.push_back(Pixels);
+                Colors.push_back(Run.Pixels);
+            }
+            else EXPECT(Motion[I]==Pixels && Colors[I]==Run.Pixels);
+            if (I>2*Slots)
+            {
+                Pack.push_back(FUs(Packed-Start).count());
+                Enqueue.push_back(FUs(Scheduled-Packed).count());
+            }
+            MaxBytes = std::max(MaxBytes, Probe.ResidentUploadBytes);
+            MaxHistory = std::max(MaxHistory, Probe.HistoryRowsCompared);
+            MaxRows = std::max(MaxRows, Probe.ObjectRowsCompared+Probe.CandidateRowsCompared);
+            if (Sparse)
+            {
+                EXPECT(!Probe.CandidateRowsPlanned && !Probe.EncodedVertices && !Probe.DeviceCopyBytes);
+                EXPECT(Probe.HistoryRowsCompared <= TSceneRows<FVertexObjectData>::PageSize);
+                EXPECT(Probe.ObjectRowsCompared <= TSceneRows<FVertexObjectData>::PageSize);
+                EXPECT(Probe.CandidateRowsCompared <= TSceneRows<FCandidate>::PageSize);
+                EXPECT(Probe.ResidentUploadBytes <= sizeof(FVertexObjectData)+sizeof(FCandidate));
+            }
+            else EXPECT(Probe.CandidateRowsPlanned==Count);
+            const auto& Sample = Pixels[Side*Side/2+Side/4];
+            EXPECT(Sample[3]==0x3c00 && ((Sample[0]&0x7fff)<=1)==(I+1==Frames));
+        }
+        std::ranges::sort(Pack);
+        std::ranges::sort(Enqueue);
+        std::printf("gpu_driven_render mode=%s count=%u slots=%zu samples=%zu pack_p50_us=%.3f enqueue_p50_us=%.3f "
+            "history_max=%llu slot_rows_max=%llu upload_max=%llu warm_private_bytes=%llu\n", Sparse?"delta":"full", Count,
+            std::size_t(Slots), Pack.size(), Pack[Pack.size()/2], Enqueue[Enqueue.size()/2],
+            static_cast<unsigned long long>(MaxHistory), static_cast<unsigned long long>(MaxRows),
+            static_cast<unsigned long long>(MaxBytes), static_cast<unsigned long long>(WarmBytes));
+    }
+}
 
 void TestMotion(FRun& Run)
 {
@@ -77,7 +224,6 @@ void TestMotion(FRun& Run)
     FCountProbe Counts;
     Counts.ExpectMotion = true;
     FAssets Owned{Host.Device,Renderer};
-    FRun::FScopedObserver Observer(Run,Geometry);
     Owned.Attach(Geometry,Counts);
     WaitForPrograms(Geometry,*Renderer.GetMaterial());
     EXPECT(Renderer.AttachExternalFeature(&Projection));
@@ -88,23 +234,51 @@ void TestMotion(FRun& Run)
         ~FCleanup() { (void)Renderer.DetachExternalFeature(&Pass); }
     } Cleanup{Renderer,Projection};
     Run.View = {};
-    Run.View.Scene = BuildScene(EScene::All,true);
+    FTestSceneStream World;
+    const auto Earlier = BuildScene(EScene::All,true,{},false,&World,.25f);
+    const auto Current = BuildScene(EScene::All,true,{},false,&World);
+    Run.View.Scene = Current;
     Run.View.Heights = {&Host.HeightImage,1};
     Run.Tasks.Advance(Run.Tasks.Frame()+1);
     EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}));
     Projection.Stale = false;
     FVisibility Visibility{};
+    const auto Draw = [&](const auto& Scene)
+    {
+        Run.View.Scene = Scene;
+        const auto G = Run.Enqueue(Static,1,1.f/Side);
+        EXPECT(Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
+        Run.Read(G.Slot);
+    };
     // Change sign in the second graph. Reusing stale readback bytes must fail.
     for (unsigned Step = 0; Step < 3; ++Step)
     {
         const bool Resolve = Step != 0;
         Projection.Reversed = Step == 1;
         Run.View.Visibility = Resolve ? &Visibility : nullptr;
-        const auto G = Run.Enqueue(Static,1,1.f/Side);
-        EXPECT(Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
+        Draw(Earlier);
+        if (Step == 0)
+        {
+            // A later feature rejects the attempted step. Only the previous
+            // accepted graph may contribute the next motion vector.
+            Counts.Reject = FCountProbe::EReject::BeforeExecute;
+            Run.View.Scene = Current;
+            Run.Tasks.Advance(Run.Tasks.Frame()+1);
+            EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}) && Counts.DidReject);
+            Counts.Reject = FCountProbe::EReject::None;
+        }
+        if (Step == 1)
+        {
+            Counts.Reject = FCountProbe::EReject::Recording;
+            Run.View.Scene = Current;
+            const auto Failed = Run.Enqueue(Static,1,1.f/Side);
+            EXPECT(!Renderer.GetRDG()->WaitForSubmissions() && Failed.GetStatus()==ERDGSubmitStatus::Failed
+                && Failed.GetFailure().Stage==ERDGFailureStage::Recording);
+            Counts.Reject = FCountProbe::EReject::None;
+        }
         // Submission acceptance is not device completion. The synchronous
         // graphics capture retires the preceding velocity transfer as well.
-        Run.Read(G.Slot);
+        Draw(Current);
         Run.Pixel(-.18f, {255,255,255,255});
         Run.Pixel(0.f, Clear); // the baked gap survives both raster paths
         const auto Pixel = Counts.ReadCaptures(Host.Device)[0];
@@ -114,7 +288,23 @@ void TestMotion(FRun& Run)
         std::printf("GPUDriven velocity resolve=%d half=%x,%x,%x,%x\n",int(Resolve),Pixel[0],Pixel[1],Pixel[2],Pixel[3]);
         EXPECT(std::abs(int(Pixel[0])-0x3000)<=1 && std::abs(int(Pixel[1])-(Projection.Reversed ? 0x2c00 : 0xac00))<=1);
         EXPECT(std::abs(int(Pixel[2])-0x3800)<=1 && Pixel[3]==0x3c00);
+        Draw(Current);
+        const auto Still = Counts.ReadCaptures(Host.Device)[0];
+        EXPECT((Still[0]&0x7fff)<=1 && Still[3]==0x3c00);
+        // Re-entering an older view cannot pair its projection with a more
+        // recent object pose, even if the current geometry did not change.
+        for (const auto Unrelated : {1u,0u})
+        {
+            Projection.OverrideGraphId = Unrelated;
+            Draw(Current);
+            EXPECT(Counts.ReadCaptures(Host.Device)[0][3]==0xbc00);
+        }
+        Projection.OverrideGraphId.reset();
     }
+    Projection.StaticCamera = true;
+    Counts.FullMotion = true;
+    TestSparseTransforms(Run,Counts,10000);
+    TestSparseTransforms(Run,Counts,100000);
     Run.View = {};
     EXPECT(Owned.Release());
 }
@@ -215,14 +405,35 @@ void TestInstanceHistory(FRun& Run, FCountProbe& Counts, unsigned Paths)
     EXPECT(Backend);
     auto& View=Run.View;
     View={};
-    View.PreviousMaterialTime=View.MaterialTime=.5f;
+    View.MaterialTime=.5f;
     FVisibility Vis;
     for (unsigned Path=0; Path<Paths; ++Path)
     {
         Vis.bShadeBinning=Path==2;
         Vis.SoftwareExtent=Path==3 ? 64u : 0u;
         View.Visibility=Path ? &Vis : nullptr;
-        std::array<FPreviousTransform,2> Prior{};
+        FTestSceneStream World;
+        Items={};
+        Items[0].Identity={1,1};
+        Items[1].Identity={2,1};
+        Items[0].LocalTransform.Position.X=-.5;
+        Items[1].LocalTransform.Position.X=.5;
+        const auto PublishItems=[&]
+        {
+            Group.Instances={InstanceStreamId,0,2,++Stream.Revision};
+            Proxy.Payload=Group;
+            FSceneInput Input{World.Publish({&Proxy,1}),{&Source,1},{&Stream,1},{},{},Materials};
+            Input.MaterialDisplacements=Bounds;
+            std::string Error;
+            View.Scene=Backend->Build(Input,Error);
+            EXPECT(View.Scene && View.Scene->Objects.size()==2);
+        };
+        const auto Draw=[&]
+        {
+            const auto G=Run.Enqueue(Instances,1,0);
+            EXPECT(Run.Assets.Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
+            Run.Read(G.Slot);
+        };
         // Each sequence keeps a stable view purpose. Toggle a different
         // role on the control instance to catch cross-view invalidation.
         View.IndirectCapture=Path==2;
@@ -237,26 +448,9 @@ void TestInstanceHistory(FRun& Run, FCountProbe& Counts, unsigned Paths)
             Items[0].VisibilityMask=Step==6 ? Foliage : Instances;
             Items[1].Intent.Set(View.IndirectCapture ? E::MainView : E::Capture,Step%2==0);
             Items[1].VisibilityMask=Step%2==0 ? unsigned(Instances) : Instances|Foliage;
-            Group.Instances={InstanceStreamId,0,2,++Stream.Revision};
-            Proxy.Payload=Group;
-            FSceneInput Input{Publish({&Proxy,1}),{&Source,1},{&Stream,1},{},{},Materials};
-            Input.MaterialDisplacements=Bounds;
-            std::string Error;
-            if (Step)
-            {
-                Input.PreviousTransforms=Prior;
-                if (Step==1)
-                {
-                    Prior[0].Intent->Flags|=0x80000000u;
-                    EXPECT(!Backend->Build(Input,Error));
-                    Prior[0].Intent->Flags&=FRenderIntent::AllFlags;
-                }
-            }
-            View.Scene=Backend->Build(Input,Error);
-            EXPECT(View.Scene && View.Scene->Objects.size()==2);
-            const auto G=Run.Enqueue(Instances,1,0);
-            EXPECT(Run.Assets.Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
-            Run.Read(G.Slot);
+            PublishItems();
+            if (!Step) Draw(); // first accepted publication of this scene
+            Draw();
             const auto Motion=Counts.ReadVelocity(Run.Assets.Device);
             for (unsigned K=0;K<Side*Side;++K)
             {
@@ -273,10 +467,29 @@ void TestInstanceHistory(FRun& Run, FCountProbe& Counts, unsigned Paths)
                     EXPECT(false);
                 }
             }
-            for (unsigned I=0; I<2; ++I)
+        }
+        // The same pair of positions can represent a permutation, physical
+        // exchange, or death and replacement. Verify both material sections.
+        for (unsigned Step=0;Step<6;++Step)
+        {
+            if (Step==0) std::swap(Items[0],Items[1]);
+            if (Step==1) std::swap(Items[0].Identity,Items[1].Identity);
+            if (Step==2) ++Items[0].Identity.Generation;
+            if (Step==4) EXPECT(Items[0].OverrideMaterials.SetMaterial(0,Right)
+                && Items[0].OverrideMaterials.SetMaterial(1,Left));
+            if (Step!=3 && Step!=5) PublishItems();
+            Draw();
+            const auto Pixels=Counts.ReadVelocity(Run.Assets.Device);
+            for (const unsigned X : {Side/6,Side/3,2*Side/3,5*Side/6})
             {
-                Prior[I]={Proxy.Key(),I,View.Scene->Objects[I].World,
-                    Items[I].Intent.Resolve(Proxy.Intent),Items[I].VisibilityMask & Proxy.VisibilityMask};
+                const bool LeftHalf=X<Side/2;
+                const auto& M=Pixels[Side*Side/2+X];
+                if ((Step==2 || Step==4) && !LeftHalf) EXPECT(M[3]==0xbc00);
+                else
+                {
+                    const int DX=Step==1 ? (LeftHalf ? 0x3800 : 0xb800) : 0;
+                    EXPECT(M[3]==0x3c00 && (DX ? std::abs(int(M[0])-DX)<=1 : (M[0]&0x7fff)<=1));
+                }
             }
         }
     }
@@ -359,7 +572,6 @@ void TestAnimatedSurface(FRun& Run)
     Depth.LightMain=false;
     FReadDepthAtlas Reader;
     FAssets Owned{Device,Renderer};
-    FRun::FScopedObserver Observer(Run,Geometry);
     Owned.Attach(Geometry,Counts);
     WaitForPrograms(Geometry,*Renderer.GetMaterial());
     EXPECT(!Geometry.SetSurfaceValue(Materials[0],0,{}));
@@ -391,9 +603,8 @@ void TestAnimatedSurface(FRun& Run)
     Reject();
     Bounds[1]=.125f;
     View.Scene=BuildScene(EScene::All,false,Bounds);
-    View.PreviousMaterialTime=NAN;
+    View.MaterialTime=NAN;
     Reject();
-    View.PreviousMaterialTime=0;
     View.MaterialTime=INFINITY;
     Reject();
     View.MaterialTime=0;
@@ -421,10 +632,19 @@ void TestAnimatedSurface(FRun& Run)
         View.Visibility=Path ? &Vis : nullptr;
         std::vector<float> Depths(Side*Side);
         float Previous=0;
+        View.MaterialTime=Previous;
+        const auto Seed=Run.Enqueue(Static,1,0);
+        EXPECT(Renderer.WaitForSubmissions() && Seed.GetStatus()==ERDGSubmitStatus::Accepted);
+        // Rejection after the geometry declaration must not advance the
+        // material clock for either coverage or WPO.
+        View.MaterialTime = .625f;
+        Counts.Reject = FCountProbe::EReject::BeforeExecute;
+        Run.Tasks.Advance(Run.Tasks.Frame()+1);
+        EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&View}));
+        Counts.Reject = FCountProbe::EReject::None;
         for (const float Time : {0.f,1.f,.5f,.5f,0.f,-0.f,0.f})
         {
             View.MaterialTime=Time;
-            View.PreviousMaterialTime=Previous;
             const auto G=Run.Enqueue(Static,1,0);
             EXPECT(Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
             Run.Read(G.Slot);

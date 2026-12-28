@@ -13,6 +13,7 @@ using namespace LightingShaders;
 using FTexture = FRDGTextureHandle;
 using FBuffer = FRDGBufferHandle;
 using EBuffer = ERHIBufferUsage;
+static_assert(sizeof(FSurfaceCard) == 112 && sizeof(FSurfaceCardSet) == 80);
 bool Finite(const auto& Values)
 {
     return std::ranges::all_of(Values, [](float V) { return std::isfinite(V); });

@@ -22,9 +22,6 @@
 ///        - Defaults initialize directly from the compile-time Policy (zero-config R1-3), while
 ///          allowing runtime tier tables / settings to override or toggle optional paths without
 ///          instantiating redundant `TRenderFramework` template clones per device tier.
-///   3. Backward Compatibility:
-///        - `TRenderTraits<Profile>` and built-in `ERenderProfile` presets remain first-class and
-///          compose seamlessly on top of `FEmptyRenderPolicy`.
 #pragma once
 
 #include <Core/Base/Platform.h>
@@ -247,7 +244,7 @@ using TBuildConfigShaderCompiler = TPruneShaderCompiler<TBase>;
 /// @brief Convenience macro for assembling a project render policy from mixins under `#if` build branches.
 #define MAHO_COMPOSE_RENDER_POLICY(Name, ...) using Name = ::Maho::TComposeRenderPolicy<__VA_ARGS__>
 
-// ── 4. Legacy / Canonical Profile Enum & TRenderTraits<Profile> (Fully Preserved) ────────────────
+// ── 4. Profile presets and TRenderTraits<Profile> ───────────────────────────────────────────────
 
 /// @brief Built-in canonical render profiles. Projects may ALSO pass their own enum values to
 ///        `TRenderFramework<MyProject::EMyRenderProfile::StylizedToon>` or pass a macro-assembled
@@ -259,7 +256,6 @@ enum class ERenderProfile : std::uint16_t
     MobileForward3D = 2, ///< RHI + RDG + Material; Reverse-Z Forward 3D, prefers TBDR transient & direct swapchain
     GPUDriven       = 3, ///< RHI + RDG + Material; HDR FP16 + Reverse-Z, prefers Bindless & AsyncCompute
     DesktopForward3D = 4, ///< GPU visibility, instancing and clustered lighting, no bindless requirement
-    CustomPolicy    = 0xFFFF, ///< Sentinel profile used by `TRenderFrameworkWithPolicy<TPolicy>`
 };
 
 /// @brief Default compile-time render traits. Specialize for `<Profile>` in engine or project code.

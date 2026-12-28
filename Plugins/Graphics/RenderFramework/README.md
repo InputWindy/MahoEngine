@@ -4,7 +4,9 @@
 
 ## 管线装配
 
-[四列组合及完整示例](../Features/README.md)给出 2D、移动前向、PC Forward+、PC GPU Driven 的选择。项目显式持有每个实例，先在空框架调用 `Renderer.AssemblePipeline(Stages...)`，再调用 `Initialize`。装配失败不会留下半套登记。框架借用所有实例，保持其地址稳定，直至 `Shutdown`。已组成管线的实例不能单独摘除。独立试验、外部数据提供方或诊断仍可使用单项挂接接口。
+[四列组合及完整示例](../Features/README.md)给出 2D、移动前向、PC Forward+、PC GPU Driven 的选择。项目显式持有每个实例，先在空框架调用 `Renderer.AssemblePipeline(Stages...)`，再调用 `Initialize`。输入提供方、诊断探针与绘制阶段一起装配。装配失败不会留下半套登记。装配成功后，框架借用全部实例，项目须保持其地址稳定，直至 `Shutdown`。
+
+装配时验证的生产者集合在 `Shutdown` 前保持不变。框架拒绝单项追加和摘除，初始化失败后重试也遵守这一限制。可选项仍能用 `SetFeatureEnabled` 启停。需要动态挂接的独立试验可直接使用 `AddFeature`、`AttachExternalFeature` 和 `DetachExternalFeature`，这种用法只预检各实例的能力需求，项目须自行保证生产者唯一和依赖完整。
 
 [SupportsPipeline](Public/RenderFramework/RenderFramework.h) 在编译期通过 [TRenderWiring](Public/RenderFramework/RenderPipeline.h) 校验静态依赖。类型可用 `std::tuple` 显式声明下列关系。
 
@@ -21,6 +23,8 @@
 
 ## 项目如何选择
 
+预设档位用 `TRenderFramework<Profile>`，它直接展开为 `TRenderFrameworkWithPolicy<TRenderTraits<Profile>>`。项目已有明确策略时用 `TRenderFrameworkWithPolicy<FProjectPolicy>`，包括从某个预设派生或用 `TComposeRenderPolicy` 组合的策略。运行时的 `FRenderDeviceProfile` 仍可收紧设备要求或调整质量。
+
 ```cpp
 using namespace Maho;
 using FRenderer = TRenderFramework<ERenderProfile::MobileForward3D>;
@@ -29,8 +33,9 @@ using FShadowPipeline = Shadow::TShadowPipeline<FCascades::FSamplingPolicy>;
 using FShadows = FShadowPipeline::TProducer<FCascades>;
 
 static_assert(FRenderer::SupportsFeature<FShadows>());
+FShadows Shadows;
 FRenderer Renderer;
-if (!Renderer.AddFeature<FShadows>()) return false;
+if (!Renderer.AssemblePipeline(Shadows)) return false;
 if (!Renderer.Initialize(WorkerPool(), std::move(Desc))) return false;
 ```
 
@@ -52,9 +57,9 @@ if (!Renderer.Initialize(WorkerPool(), std::move(Desc))) return false;
 | --- | --- |
 | Canvas2D 样例 | Material、单采样、显式图集。材质布局沿用设备 ABI，图集无需 Bindless 槽 |
 | Forward3D 样例 | Material、Bindless、反向深度、固定纹理使用的最高槽位和最大边长 |
-| GPUDriven 几何 | Material、ShaderCompiler、Bindless、间接绘制及计数、首实例、3 个颜色附件（速度特化为 4 个）、96 字节推送常量、纹理槽位和尺寸 |
+| GPUDriven 几何 | Material、ShaderCompiler、Bindless、间接绘制及计数、首实例、至少 3 个颜色附件（速度特化为 4 个，再加模型附加属性）、直绘 112 字节或编入可见性解析时 128 字节推送常量、纹理槽位和尺寸 |
 | Visibility 与 MaterialResolve | NanoMesh 至少 92 字节推送常量。可见性缓冲路径需要 64×1 和 8×8 工作组、X 方向 32 组以及 4132 字节存储范围 |
-| LightCulling 与 Lighting | 分簇清除需要 X 方向至少 1836 组。延迟光照使用 ShaderCompiler、单采样反向 D32、448 字节视图常量（`LightingRows` × 16）。动态光源数量和分辨率按图检查 |
+| LightCulling 与 Lighting | 分簇清除需要 X 方向至少 1836 组，分桶使用 80 字节视图常量。MegaLights 需要单采样反向 D32 和 112 字节视图常量。延迟光照使用 ShaderCompiler、单采样反向 D32、368 字节视图常量（`LightingRows` × 16）。动态光源数量和分辨率按图检查 |
 | Translucency | 复用几何程序，使用固定数量的间接绘制，不要求间接计数功能 |
 | Shadow | 按 Traits 区分实时 CSM、实时 VSM、无纹理 VSM 和两种预建数据 |
 | 时域重建 | 单采样 D32、可采样场景深度、2 个颜色附件、96 字节推送常量。物体速度是可选输入 |

@@ -2,21 +2,109 @@
 // copyright (c) 2026 InputWindy. MIT license, see LICENSE.Maho2.txt.
 #include <LightingRenderFeature/LightingResolve.h>
 #include <LightCullingRenderFeature/Detail/SurfaceLighting.h>
+#include <algorithm>
+#include <cmath>
 
 namespace Maho::GPUDriven::LightingShaders
 {
+namespace
+{
+// Rows 0..3 inverse VP, 4 camera/near, 5 sun/far, 6 radiance/slice scale,
+// 7 light and lookup counts, 8..16 sky SH, 17..18 card data, 19..20 fog,
+// 21..22 background. No culling-only projection or sampling settings.
+struct FDeferredView
+{
+    FShaderMatrix4 Inverse{};
+    FShaderFloat4 CameraNear{}, SunFar{}, SunRgbLog{};
+    std::array<std::uint32_t, 4> Counts{};
+    std::array<FShaderFloat4, 9> Sky{};
+    FShaderFloat4 Gi{}, Scale{};
+    FShaderFloat4 FogColorDensity{}, FogParams{};
+    FShaderFloat4 BackgroundUpper{}, BackgroundLower{};
+};
+static_assert(sizeof(FDeferredView) == LightingRows * 16);
+
+bool Nonnegative(float V) { return V >= 0 && std::isfinite(V); }
+bool Radiance(const FShaderFloat3& Value)
+{
+    return std::ranges::all_of(Value, Nonnegative);
+}
+FShaderFloat4 Extend(const FShaderFloat3& V, float W)
+{
+    return {V[0], V[1], V[2], W};
+}
+} // namespace
+
+bool PrepareLighting(const FRenderFrameContext& Ctx, const FView& View, const FRenderViewResources& From,
+    const FSurfaceLayout& Layout, const FLightList& List, const FSurfaceInputs* ReservoirSurface,
+    const FIndirect& Indirect, FResources& Bind)
+{
+    const auto& L = *View.Lighting;
+    if (!(L.AmbientLift >= 0 && L.AmbientLift <= 1) || !Radiance(L.SunRadiance)
+        || !std::isfinite(L.Near) || L.Near < .001f || !std::isfinite(L.Far) || L.Far <= L.Near
+        || !Radiance(L.FogColor) || !Nonnegative(L.FogDensity) || !Nonnegative(L.FogHeightFalloff)
+        || !Nonnegative(L.FogStartDistance) || !std::isfinite(L.FogBaseHeight)
+        || (List.Sun && View.Sun[3] > 0)) return false;
+    if (ReservoirSurface)
+    {
+        // The reservoir already validated these exact images and computed
+        // the inverse transform. A different layout or reordered MRT is invalid.
+        if (!ReservoirSurface->Matches(From)
+            || From.GBuffer.ShadingSignature != std::array{Layout.Signature.High, Layout.Signature.Low}) return false;
+        Bind.Surface = *ReservoirSurface;
+    }
+    else if (!Layout.Bind(Ctx, View, From, Bind.Surface)) return false;
+    FDeferredView U{};
+    U.Inverse = Bind.Surface.Inverse;
+    U.CameraNear = Bind.Surface.Eye;
+    U.CameraNear[3] = List.Near;
+    U.SunFar = {View.Sun[0], View.Sun[1], View.Sun[2], L.Far};
+    U.SunRgbLog = {L.SunRadiance[0]*View.Sun[3], L.SunRadiance[1]*View.Sun[3],
+                   L.SunRadiance[2]*View.Sun[3], List.SliceScale};
+    if (List.Sun)
+    {
+        U.SunFar = Extend(List.Sun->Direction, L.Far);
+        U.SunRgbLog = Extend(List.Sun->Radiance, List.SliceScale);
+    }
+    if (L.Background)
+    {
+        if (!Radiance(L.Background->Upper) || !Radiance(L.Background->Lower)) return false;
+        U.BackgroundUpper = Extend(L.Background->Upper,1);
+        U.BackgroundLower = Extend(L.Background->Lower,1);
+    }
+    U.FogColorDensity = Extend(L.FogColor,L.FogDensity);
+    U.FogParams = {L.FogHeightFalloff,L.FogStartDistance,L.FogBaseHeight,L.AmbientLift};
+    U.Sky = Indirect.Sky;
+    U.Scale = Indirect.Scale;
+    U.Gi = Indirect.Gi;
+    U.Counts = {List.Count, Indirect.LookupNodes, 0, 0};
+    Bind.CardInputs = Indirect.CardInputs;
+    Bind.SkyInputs = Indirect.SkyInputs;
+    Bind.Mode = 3u * Indirect.Mode;
+    if (List.Count)
+    {
+        const bool Grid = List.Buffers.LightGrid.IsValid();
+        if (Grid == bool(ReservoirSurface) || Grid != (L.Path == ELightPath::Clustered)) return false;
+        Bind.LocalInputs = {List.Table, Grid ? List.Buffers.LightGrid : List.Buffers.Reservoirs};
+        Bind.Mode += Grid ? 1u : 2u;
+    }
+    Bind.View = Ctx.Builder.CreateTransientBuffer({sizeof(U), ERHIBufferUsage::Uniform,
+        ERHIMemoryUsage::CpuToGpu, "GPUDriven.LightView"}, std::as_bytes(std::span(&U, 1)));
+    return Bind.View.IsValid();
+}
+
 // Maho2 GPUDrivenShaders.h: integrate exponential height density and scale
 // by the fraction of the ray beyond the clear start distance. Evaluating
 // from the denser endpoint and accumulating optical depth in log space
 // avoids 0 * infinity on long descending rays.
 inline constexpr char HeightFog[] = R"glsl(
 vec3 GDApplyHeightFog(vec3 linearColor,vec3 worldPos) {
-    vec4 fog=row(24u);
+    vec4 fog=row(19u);
     if (!(fog.w>0.0)) return linearColor;
-    vec3 eye=row(8u).xyz;
+    vec3 eye=row(4u).xyz;
     vec3 toEye=eye-worldPos;
     float distanceToEye=length(toEye);
-    vec3 params=row(25u).xyz;
+    vec3 params=row(20u).xyz;
     float rayLength=distanceToEye-params.y;
     if (!(distanceToEye>1.e-4 && rayLength>0.0) || isinf(distanceToEye)) return linearColor;
     float k=max(params.x,1.e-5);
@@ -29,10 +117,10 @@ vec3 GDApplyHeightFog(vec3 linearColor,vec3 worldPos) {
     // exp(-exp(5)) is already below the smallest representable float.
     float opticalDepth=exp(min(log(fog.w)+log(rayLength)+logShape-k*h,5.0));
     float transmission=exp(-opticalDepth);
-    vec3 sun=row(10u).xyz;
+    vec3 sun=row(6u).xyz;
     vec3 inscatter=fog.rgb;
     if (any(greaterThan(sun,vec3(0)))) {
-        float phase=pow(clamp(dot(toEye/distanceToEye,normalize(row(9u).xyz)),0.0,1.0),8.0);
+        float phase=pow(clamp(dot(toEye/distanceToEye,normalize(row(5u).xyz)),0.0,1.0),8.0);
         inscatter*=vec3(1.0)+1.5*phase*sun;
     }
     return linearColor*transmission+inscatter*(1.0-transmission);
@@ -60,7 +148,7 @@ void GDSh9Basis(vec3 Direction, out float Basis[9])
 
 vec3 GDSurfaceCacheSkyIrradiance(vec3 N)
 {
-  float T  = clamp(uintBitsToFloat(LightingData[23]).z, -1.0, 1.0);
+  float T  = clamp(uintBitsToFloat(LightingData[18]).z, -1.0, 1.0);
   float T2 = T * T;
   float T3 = T2 * T;
   float T4 = T2 * T2;
@@ -75,7 +163,7 @@ vec3 GDSurfaceCacheSkyIrradiance(vec3 N)
   {
     float Scale = ((Index == 0) ? 1.0 : ((Index < 4) ? (2.0 / 3.0) : 0.25));
     float Cone  = ((Index == 0) ? KCone0 : ((Index < 4) ? KCone1 : KCone2));
-    Accum += uintBitsToFloat(LightingData[13 + Index]).xyz * (Scale * Cone * Basis[Index]);
+    Accum += uintBitsToFloat(LightingData[8 + Index]).xyz * (Scale * Cone * Basis[Index]);
   }
   return Accum;
 }
@@ -109,18 +197,18 @@ vec2 GDSurfaceCacheAtlasUv(GDSurfaceCacheCard Card, float U, float V)
   float VirtualY = (Card.CenterExtentZ.w<=0.0 && EdgeY >= 127.5) ? 127.0 : EdgeY;
   vec2  Local = clamp(vec2(U, V) * 0.5 + 0.5, vec2(0.0), vec2(1.0));
   vec2  Texel = Card.AtlasRect.xy + vec2(0.5) + Local * vec2(VirtualX - 1.0, VirtualY - 1.0);
-  return Texel / max(uintBitsToFloat(LightingData[22]).z, 1.0);
+  return Texel / max(uintBitsToFloat(LightingData[17]).z, 1.0);
 }
 
 vec3 GDSurfaceCacheCardRadiance(vec3 WorldPos, vec3 N, out float OutWeight)
 {
   OutWeight = 0.0;
   vec3  Accum = vec3(0.0);
-  uint  ObjectCount = uint(max(uintBitsToFloat(LightingData[22]).y, 0.0));
-  uint  CardCount   = uint(max(uintBitsToFloat(LightingData[22]).x, 0.0));
+  uint  ObjectCount = uint(max(uintBitsToFloat(LightingData[17]).y, 0.0));
+  uint  CardCount   = uint(max(uintBitsToFloat(LightingData[17]).x, 0.0));
   // A hit descends to the next node. A miss jumps over the entire subtree.
   // Empty/small indices use one range over the plain table. No truncation.
-  uint nodes = LightingData[12].w, node = 0u;
+  uint nodes = LightingData[7].y, node = 0u;
   do
   {
     uint begin = 0u, end = ObjectCount;
@@ -146,7 +234,7 @@ vec3 GDSurfaceCacheCardRadiance(vec3 WorldPos, vec3 N, out float OutWeight)
       // A custom provider may omit the conservative radius by leaving it zero.
       uint base = ObjectIndex * 20u;
       vec4 range = uintBitsToFloat(objectRow(base+4u));
-      if (range.w > 0.0 && uintBitsToFloat(LightingData[22]).w <= 1.0)
+      if (range.w > 0.0 && uintBitsToFloat(LightingData[17]).w <= 1.0)
       {
         vec3 delta = WorldPos - uintBitsToFloat(objectRow(base)).xyz;
         if (dot(delta,delta) > range.w * range.w) continue;
@@ -203,7 +291,7 @@ vec3 GDSurfaceCacheCardRadiance(vec3 WorldPos, vec3 N, out float OutWeight)
           float LocalDepth = Along * 0.5 + 0.5;
           vec2  Uv         = GDSurfaceCacheAtlasUv(Card, U, V);
           float Stored     = textureLod(CardDepth, Uv, 0.0).r;
-          if (Stored >= 1.0 || abs(LocalDepth - Stored) >= uintBitsToFloat(LightingData[22]).w)
+          if (Stored >= 1.0 || abs(LocalDepth - Stored) >= uintBitsToFloat(LightingData[17]).w)
           {
             continue;
           }
@@ -220,7 +308,8 @@ vec3 GDSurfaceCacheCardRadiance(vec3 WorldPos, vec3 N, out float OutWeight)
 std::string BuildFragmentSource(unsigned HasLocal, bool HasCards, bool HasSky, const char* ShadowSource,
                                 MaterialLighting::FModels Models)
 {
-    return std::string(Header) + Common + SurfaceLibrary(Models, MaterialLighting::EStage::Deferred) + Sky + HeightFog
+    return std::string(Header) + Common + (HasLocal == 1 ? GridSlice : "")
+        + SurfaceLibrary(Models, MaterialLighting::EStage::Deferred) + Sky + HeightFog
         + (HasLocal ? std::string("#define DIRECT_LOCAL\n") + Local : "")
         + (HasLocal == 2 ? "#define DIRECT_RESERVOIRS\n" : "")
         + (HasCards ? std::string("#define INDIRECT_CARDS\n") + Cards : "")
@@ -237,7 +326,7 @@ vec3 directLocal(SurfacePoint s,uint i,bool receiveShadow) {
     return c;
 }
 vec3 localIrradiance(SurfacePoint s,ivec2 p,bool receiveShadow) {
-    uint lightCount=LightingData[11].x;
+    uint lightCount=LightingData[7].x;
 #ifdef DIRECT_RESERVOIRS
         uint r=2u*(uint(p.y)*uint(textureSize(ReverseDepth,0).x)+uint(p.x));
         uint i=LightLists[r]&0xffffu;
@@ -246,7 +335,7 @@ vec3 localIrradiance(SurfacePoint s,ivec2 p,bool receiveShadow) {
 #else
     vec2 uv=gl_FragCoord.xy/vec2(textureSize(ReverseDepth,0));
     uvec2 xy=min(uvec2(uv*vec2(16,9)),uvec2(15,8));
-    uint cell=(sliceOf(s.clipW)*9u+xy.y)*16u+xy.x;
+    uint cell=(sliceOf(s.clipW,row(4u).w,row(6u).w)*9u+xy.y)*16u+xy.x;
     uint remaining=LightLists[cell*2u+1u];
     uint b=LightLists[cell*2u];
     vec3 sum=vec3(0);
@@ -269,7 +358,7 @@ void main() {
     bool receiveShadow;
     if (!surfaceAt(pixel,s,receiveShadow)) {
         Color=vec4(0);
-        if (row(26u).w > 0.0 && texelFetch(ReverseDepth,pixel,0).r == 0.0) {
+        if (row(21u).w > 0.0 && texelFetch(ReverseDepth,pixel,0).r == 0.0) {
             // Ray between near and far in homogeneous coordinates. This
             // also handles orthographic views and infinite far distances.
             vec2 ndc=gl_FragCoord.xy*(2.0/vec2(textureSize(ReverseDepth,0)))-1.0;
@@ -278,17 +367,17 @@ void main() {
             // Cancel the shared translation algebraically before rounding
             // the near position. A large orthographic offset can swallow dz.
             vec3 ray=normalize(b.xyz*dz.w-dz.xyz*b.w);
-            Color=mix(row(27u),row(26u),0.5+0.5*ray.y);
+            Color=mix(row(22u),row(21u),0.5+0.5*ray.y);
         }
         return;
     }
     if (s.model == 3u) { Color=vec4(GDApplyHeightFog(s.base+s.emission,s.world),1); return; }
-    vec3 incident=GDSurfaceCacheSkyIrradiance(s.n)*row(23u).y;
+    vec3 incident=GDSurfaceCacheSkyIrradiance(s.n)*row(18u).y;
 #ifdef INDIRECT_CARDS
     float total;
-    if (row(23u).x > 0.0) incident+=GDSurfaceCacheCardRadiance(s.world,s.n,total)*row(23u).x;
+    if (row(18u).x > 0.0) incident+=GDSurfaceCacheCardRadiance(s.world,s.n,total)*row(18u).x;
 #endif
-    float ambientLift=row(25u).w;
+    float ambientLift=row(20u).w;
     incident = max(incident,vec3(0))*s.ao*(1.0+ambientLift);
     vec3 c=incident*s.base*(1.0-s.metal), reflected=vec3(0.);
     float nv=clamp(dot(s.n,s.v),0.0,1.0);
@@ -301,16 +390,16 @@ void main() {
     float grazing=pow(1.0-clamp(dot(s.n,s.v),0.0,1.0),5.0);
     vec3 F=f0+(max(vec3(1.0-s.rough),f0)-f0)*grazing;
     float lod=s.rough*float(textureQueryLevels(SkyCube)-1);
-    reflected=textureLod(SkyCube,reflect(-s.v,s.n),lod).rgb*row(23u).y*row(23u).w;
+    reflected=textureLod(SkyCube,reflect(-s.v,s.n),lod).rgb*row(18u).y*row(18u).w;
     c+=reflected*F;
 #endif
 #ifdef MAHO_PROJECT_MODELS
     if (s.model>=8u) c=ProjectIndirect(s,incident,reflected);
 #endif
-    vec3 sun=row(10u).xyz;
+    vec3 sun=row(6u).xyz;
     if (any(greaterThan(sun,vec3(0)))) {
         float visibility = (receiveShadow ? SampleDirectionalShadow(s.world,s.n,gl_FragCoord.xy) : 1.0)*(1.0-.5*ambientLift);
-        vec3 L = row(9u).xyz;
+        vec3 L = row(5u).xyz;
         float nl=clamp(dot(s.n,L),-1.0,1.0);
         vec3 h = L+s.v;
         float nh=dot(h,h)>1e-12 ? max(dot(s.n,normalize(h)),0.) : 0.;

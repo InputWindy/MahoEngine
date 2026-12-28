@@ -101,7 +101,7 @@ bool FVirtualGeometryPasses::Record(const FRenderFrameContext& Context, const FV
     const auto WithSpheres = NumCandidates + 4ull * Data.SphereCount;
     // Displaced clusters have no sphere slot and retain the expanded box test.
     const bool Spheres = Data.SphereCount && !View.DepthOnly && View.Occlusion
-        && View.Occlusion->Previous.IsValid() && SupportsSphereProjection(View.ViewProjection)
+        && View.Occlusion->Previous().IsValid() && SupportsSphereProjection(View.ViewProjection)
         && WithSpheres <= Caps.MaxStorageBufferRange / sizeof(std::uint32_t);
     const auto Mask = Allocate("Nano.Mask", Spheres ? WithSpheres : NumCandidates, U::TransferSrc);
     const auto Feedback = Allocate("Nano.Feedback", std::uint64_t{NumPages} + KVirtualFeedbackHeader, U::TransferSrc);

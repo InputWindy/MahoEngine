@@ -38,7 +38,6 @@ struct FCardCaptureSource
 
 // Bound card tables and SH belong to one graph only. The lighting consumer
 // cannot substitute a different sky, atlas or camera list after preparation.
-struct FResolvedViews;
 struct FIndirectViews
 {
     std::uint64_t GraphId{};
@@ -50,9 +49,8 @@ bool PrepareIndirect(const FRenderFrameContext&, const FLighting&, LightingShade
 template<bool SurfaceCache>
 struct TIndirectTraits
 {
-    using FInput = FRenderViews;
+    using FInput = FView;
     struct FOutput : FIndirectViews {};
-    using FConsumes = std::tuple<FResolvedViews>;
     using FProduces = std::tuple<FOutput>;
     static constexpr bool Cards = SurfaceCache;
     static constexpr std::string_view Name = Cards ? "GI.SurfaceCache" : "GI.SkySH";
@@ -62,15 +60,13 @@ struct TIndirectTraits
     struct FBackend
     {
         bool Initialize(const FRenderContext&) { return true; }
-        bool Record(const FRenderFrameContext& Ctx, const FInput& Images, FOutput& Out) const
+        bool Record(const FRenderFrameContext& Ctx, const FInput& Main, FOutput& Out) const
         {
             Out.GraphId = Ctx.Builder.GetGraphId();
-            Out.Views.resize(1 + Images.Captures.size());
-            return Private::VisitColorViews(Ctx, [&](const FView& View, auto&, auto&, std::size_t Index)
+            return Private::PrepareColorViews(Ctx, Main, Out.Views, [&](const FView& View, std::size_t, auto& Data)
             {
-                if (!View.Lighting) return true;
                 if constexpr (!Cards) if (View.Lighting->SurfaceCache) return false;
-                return PrepareIndirect(Ctx, *View.Lighting, Out.Views[Index]);
+                return PrepareIndirect(Ctx, *View.Lighting, Data);
             });
         }
     };

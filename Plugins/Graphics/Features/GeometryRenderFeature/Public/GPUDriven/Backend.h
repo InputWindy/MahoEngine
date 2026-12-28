@@ -4,15 +4,17 @@
 #pragma once
 
 #include <Asset/AssetFormat.h>
+#include <GPUDriven/Detail/SceneRows.h>
 #include <Material/VertexFactories.h>
 #include <Material/VertexFactories/QuantizedCodec.h>
 #include <RenderScene/RenderSceneTypes.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace Maho::GPUDriven
@@ -50,7 +52,6 @@ struct FPoseSource
     std::uint64_t Revision = 0;
     FAssetGuid Skeleton{};
     std::span<const FShaderMatrix4> Bones; // Current palette including inverse bind.
-    std::span<const FShaderMatrix4> PreviousBones; // Empty explicitly disables motion.
 };
 
 // The feature resolves the matching sampled image when the graph is built.
@@ -66,25 +67,6 @@ struct FHeightSource
     std::span<const float> LodHints;
 };
 
-// Sparse instance history keyed by snapshot identity, never by GPU
-// row. Index follows the current proxy's instance stream (zero otherwise).
-// The publisher maps a stable simulation instance to its current index,
-// supplying the last submitted relative transform in the prior view origin.
-// Omitted identities retain their current pose and eligibility. For changes
-// submit the previous resolved intent and effective layer mask, even when
-// the transform is stationary. An omitted field means unchanged. Republish
-// after the transition so the same rejection does not persist. Invalidate
-// view history for topology changes, view-layer changes or origin rebases
-// without corresponding transforms.
-struct FPreviousTransform
-{
-    Gameplay::FRenderProxyKey Proxy{};
-    std::uint32_t Instance = 0;
-    FShaderMatrix4 World = FVertexObjectData::Identity;
-    std::optional<Gameplay::FRenderIntent> Intent{};
-    std::optional<std::uint32_t> VisibilityMask{};
-};
-
 struct FSceneInput
 {
     Gameplay::FRenderSceneSnapshot Snapshot;
@@ -93,7 +75,6 @@ struct FSceneInput
     std::span<const FPoseSource> Poses;
     std::span<const FHeightSource> Heights;
     std::span<const FAssetGuid> Materials; // Stable row order shared with the rendering host.
-    std::span<const FPreviousTransform> PreviousTransforms{};
     // Optional per-material world-space displacement bounds, one per row.
     // Applied to every section and LOD of an object before spatial indexing.
     std::span<const float> MaterialDisplacements{};
@@ -127,11 +108,33 @@ struct FBatch
     EGeometry Geometry = EGeometry::Rigid;
     std::uint32_t First = 0, Count = 0;
     std::uint32_t ObjectIndex = 0; // Fixed factories only.
-    std::vector<FShaderMatrix4> Bones, PreviousBones;
+    std::vector<FShaderMatrix4> Bones;
     FSplineVertexData Spline{};
     FLandscapeVertexData Tile{};
     FAssetGuid Heightmap{};
     std::uint32_t Width = 0, Height = 0;
+};
+
+// CPU only. Proxy, Object and Batch index this scene's own immutable rows.
+// The proxy key, stream and instance identity determine continuity. Keep
+// eligibility before section, LOD or cluster expansion.
+struct FObjectIdentity
+{
+    std::size_t Proxy = 0;
+    std::uint32_t Object = 0;
+    std::uint32_t Batch = 0;
+    Gameplay::FMeshInstanceId Instance{};
+    Gameplay::FRenderIntent Intent{};
+    std::uint32_t VisibilityMask = 0;
+    std::uint32_t FirstSection = 0, SectionCount = 0;
+
+    [[nodiscard]] auto Key(const Gameplay::FRenderScenePacket& Scene) const noexcept
+    {
+        const auto Owner = Scene[Proxy].Key();
+        // Sort by stable slot first so renewing a single occupant does not
+        // scramble an otherwise ordered producer stream.
+        return std::tuple{Owner.Object, Owner.Kind, Instance.Index, Instance.Generation};
+    }
 };
 
 struct FScene
@@ -141,11 +144,18 @@ struct FScene
     // GPUDriven reserves Padding[1] for excluded prior layers and Padding[2]
     // for rejected view-purpose bits. Zero in both words retains history.
     // Fixed factories use the same two words in the object or tile uniform.
-    std::vector<FVertexObjectData> Objects;
-    std::vector<FStaticMeshVertex> Vertices;
+    TSceneRows<FVertexObjectData> Objects;
+    // One per object, ordered by Key for a linear merge across publications.
+    // Only anonymous instances may have equal keys. A replacement backend
+    // can omit this array to reject all cross-publication history.
+    TSceneRows<FObjectIdentity, false> Identities;
+    // Identity section ranges refer to Candidates. A virtual cut can expand
+    // or remove clusters, so it retains only the original material row IDs.
+    std::vector<std::uint32_t> SourceMaterialRows;
+    TSceneRows<FStaticMeshVertex, false> Vertices;
     std::vector<FSkinnedMeshVertex> SkinVertices;
-    std::vector<std::uint32_t> Indices; // Local to each LOD. Landscape indices are grid point IDs.
-    std::vector<FCandidate> Candidates;
+    TSceneRows<std::uint32_t, false> Indices; // Local to each LOD. Landscape indices are grid point IDs.
+    TSceneRows<FCandidate> Candidates;
     std::vector<FBatch> Batches;
     // A packed NanoMesh pool contains overlapping replacement levels.
     // Every camera must evaluate its virtual cut before drawing this scene.
@@ -154,12 +164,42 @@ struct FScene
     // A streamed cut carries its base domains followed by the fixed file
     // domains. Its immutable packet owns the actual geometry streams.
     std::vector<FQuantizedBounds> QuantizationBounds;
-    std::vector<std::uint16_t> VertexDomains; // Exactly one per Vertices entry.
+    TSceneRows<std::uint16_t, false> VertexDomains; // Exactly one per Vertices entry.
     // Absolute vertex IDs in the respective pools. Shared LODs are stored
     // once, without padding for plain meshes or holes in semantic indices.
     FVertexChannelStore Channels, SkinChannels;
     std::vector<float> MaterialDisplacements;
+
+    // Only a validated publication can establish a common rigid layout.
+    // Editable copies and replacement packets cannot inherit this proof.
+    [[nodiscard]] bool SharesRigidLayout(const FScene& Other) const noexcept
+    {
+        return Layout && Layout == Other.Layout && Publication.lock().get() == this
+            && Other.Publication.lock().get() == &Other;
+    }
+
+private:
+    friend class FSceneCompiler;
+    struct FInstanceLayout;
+    std::shared_ptr<const FInstanceLayout> Layout;
+    std::weak_ptr<const FScene> Publication;
 };
+
+// Both scenes are immutable. Use the last accepted submission of the same
+// history stream, not the last attempted Build. Null rejects all history.
+// Empty Out selects Current.Objects (unchanged). Otherwise Out covers all
+// current rows, with previous transforms and eligibility for this transition
+// only. PriorBatches maps fixed batches to compatible deformation inputs
+// in Previous. UINT32_MAX or an empty map selects the current deformation.
+// Synchronous, safe on independent outputs. Invalid packets return false.
+// Allocation exceptions may propagate. Neither scene retains the other.
+[[nodiscard]] bool ResolveObjectHistory(const FScene& Current, const FScene* Previous,
+    std::vector<FVertexObjectData>& Out, std::vector<std::uint32_t>* PriorBatches = nullptr);
+
+// Page-preserving version used during admission. Compared counts current
+// rows inspected for motion, excluding page-directory comparisons.
+[[nodiscard]] bool ResolveObjectHistory(const FScene& Current, const FScene* Previous,
+    TSceneRows<FVertexObjectData>& Out, std::vector<std::uint32_t>* PriorBatches, std::uint64_t& Compared);
 
 // Replace at composition time. Build is synchronous, not reentrant. No ECS,
 // graphics device, module registration or render loop is needed. The caller
@@ -175,6 +215,15 @@ class IBackend
 public:
     virtual ~IBackend() = default;
     [[nodiscard]] virtual std::shared_ptr<const FScene> Build(const FSceneInput& Input, std::string& Error) const = 0;
+
+    // Apply the complete set of local transform replacements to a rigid
+    // packet with known identities. All resources, materials and other
+    // instance fields are inherited. Snapshot must directly follow Base's
+    // publication. Use Build for layout changes, missed updates, or a null
+    // result. Same synchronous borrowing and error contract as Build.
+    [[nodiscard]] virtual std::shared_ptr<const FScene> UpdateTransforms(const FScene& Base,
+        Gameplay::FRenderSceneSnapshot Snapshot, std::span<const Gameplay::FMeshInstanceTransformChange> Changes,
+        std::string& Error) const = 0;
 };
 [[nodiscard]] std::unique_ptr<IBackend> CreateBackend();
 } // namespace Maho::GPUDriven

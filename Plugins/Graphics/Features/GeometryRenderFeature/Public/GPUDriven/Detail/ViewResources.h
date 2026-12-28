@@ -5,6 +5,25 @@
 
 namespace Maho::GPUDriven::Private
 {
+// Some producers only need the frozen camera list. Preserve the same indices
+// as VisitColorViews without reading any raster outputs or depth attachments.
+template<class T, class Fn>
+bool PrepareColorViews(const FRenderFrameContext& Ctx, const FView& Main, std::vector<T>& Out, Fn&& Prepare)
+{
+    if (!Ctx.Blackboard || !Ctx.Caps) return false;
+    const auto* Captures = Ctx.Blackboard->Find<FCaptures>();
+    const auto Extra = Captures ? Captures->Views : std::span<const FView>{};
+    Out.resize(1 + Extra.size());
+    const auto One = [&](const FView& View, std::size_t Index)
+    {
+        return View.DepthOnly || !View.Lighting || Prepare(View, Index, Out[Index]);
+    };
+    if (!One(Main, 0)) return false;
+    for (std::size_t I = 0; I < Extra.size(); ++I)
+        if (!One(Extra[I], I + 1)) return false;
+    return true;
+}
+
 // Capture indices are the identities in this graph, irrespective of the order
 // in which the geometry producer declared depth and colour passes.
 template<class Fn>

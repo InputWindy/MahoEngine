@@ -2,11 +2,7 @@
 // MIT license, see LICENSE.Maho2.txt.
 #pragma once
 
-#include <GIRenderFeature/IndirectParameters.h>
-#include <ShaderCompiler/IShaderCompiler.h>
-#include <Material/SurfaceLighting.h>
-#include <RenderScene/RenderSceneTypes.h>
-#include <functional>
+#include <GPUDriven/View.h>
 #include <memory>
 #include <span>
 #include <string>
@@ -14,15 +10,9 @@
 
 namespace Maho::GPUDriven::LightingShaders
 {
-inline constexpr std::uint32_t LightingRows = 28;
+inline constexpr std::uint32_t GridRows = 5, ReservoirRows = 7;
 inline constexpr std::uint32_t GridWords = 16 * 9 * 24 * (32 + 2);
-MAHO_BEGIN_SHADER_PARAMETERS(FSurfaceParameters)
-    MAHO_UNIFORM_BUFFER(LightingData, LightingRows)
-    MAHO_SAMPLED_TEXTURE_2D(BaseMetal, NearestClamp)
-    MAHO_SAMPLED_TEXTURE_2D(NormalRoughness, NearestClamp)
-    MAHO_SAMPLED_TEXTURE_2D(ReverseDepth, NearestClamp)
-    MAHO_SAMPLED_UINT_TEXTURE_2D(SurfaceData, NearestClamp)
-MAHO_END_SHADER_PARAMETERS()
+
 MAHO_BEGIN_SHADER_PARAMETERS(FUnused)
 MAHO_END_SHADER_PARAMETERS()
 MAHO_BEGIN_SHADER_PARAMETERS(FLocalInputs)
@@ -30,13 +20,53 @@ MAHO_BEGIN_SHADER_PARAMETERS(FLocalInputs)
     MAHO_READ_BUFFER(LightLists)
 MAHO_END_SHADER_PARAMETERS()
 
+// The scene light index sees both local and directional emitters in one
+// traversal. It forwards the latter to lighting without scanning twice.
+struct FDirectionalLight
+{
+    FShaderFloat3 Direction{}, Radiance{};
+};
+
+// Preserve the exact source values behind nonzero table references. The
+// consumer can match these without rescanning every emitter or inverting
+// a packed reciprocal radius. No sampling policy participates in extraction.
+struct FProjectedEmitter
+{
+    std::uint32_t Projection{};
+    ELocalLight Type{};
+    FShaderFloat3 Position{};
+    float Radius{};
+};
+
+struct FLightList
+{
+    FLightingOutput Buffers{};
+    FRDGBufferHandle Table{};
+    std::uint32_t Count{};
+    float Near{}, SliceScale{};
+    std::optional<FDirectionalLight> Sun;
+    std::vector<FProjectedEmitter> Projected;
+};
+
+// Only MegaLights reads the same surfaces as deferred lighting. Keep
+// sampled inputs so the resolve cannot accidentally shade a different set.
+MAHO_BEGIN_SHADER_PARAMETERS(FSurfaceTextures)
+    MAHO_SAMPLED_TEXTURE_2D(BaseMetal, NearestClamp)
+    MAHO_SAMPLED_TEXTURE_2D(NormalRoughness, NearestClamp)
+    MAHO_SAMPLED_TEXTURE_2D(ReverseDepth, NearestClamp)
+    MAHO_SAMPLED_UINT_TEXTURE_2D(SurfaceData, NearestClamp)
+MAHO_END_SHADER_PARAMETERS()
+
 template<std::size_t N>
 using TModelInputs = TSampledTextures<"ModelAttribute", N, ERHISamplerType::NearestClamp>;
 
-struct FResources
+struct FSurfaceInputs
 {
+    FShaderMatrix4 Inverse{};
+    FShaderFloat4 Eye{};
+    FSurfaceTextures Textures{};
     decltype(FGBuffer::Attributes) Attributes{};
-    decltype(FGBuffer::ShadingSignature) ShadingSignature{};
+
     template<std::size_t N>
     [[nodiscard]] TModelInputs<N> ModelInputs() const
     {
@@ -45,15 +75,23 @@ struct FResources
             for (std::size_t I=0; I<N; ++I) Out[I] = Attributes[I];
         return Out;
     }
-    FSurfaceParameters Surface{};
-    FLocalInputs LocalInputs{};
-    FCardInputs CardInputs{};
-    FSkyInputs SkyInputs{};
-    std::size_t Mode = 0;
+    [[nodiscard]] bool Matches(const FRenderViewResources&) const noexcept;
 };
 
-// Geometry, light lists and GI are independent of the sampling policy.
-class FLightingPasses final
+struct FSurfaceLayout
+{
+    FMaterialHash128 Signature{};
+    std::uint32_t AttributeCount{};
+    [[nodiscard]] bool Initialize(MaterialLighting::FModels);
+    [[nodiscard]] bool Bind(const FRenderFrameContext&, const FView&, const FRenderViewResources&, FSurfaceInputs&) const;
+};
+
+struct FMegaLightList : FLightList
+{
+    FSurfaceInputs Sampled{};
+};
+
+class FLightPasses final
 {
 public:
     // Only stable row numbers are retained. Every read resolves against
@@ -66,13 +104,24 @@ public:
         [[nodiscard]] bool Update(const Gameplay::FRenderSceneSnapshot& Scene);
         [[nodiscard]] bool CaptureCandidateFloor(std::span<const FView> Views, std::uint64_t& Floor);
     };
-    using FMatch = std::function<bool(const FLocalLight&)>;
-    [[nodiscard]] bool Initialize(const FRenderContext&, std::string& Error, bool Clustered, bool Mega, MaterialLighting::FModels);
-    [[nodiscard]] bool Prepare(const FRenderFrameContext&, const FView&, std::size_t ViewIndex, const FRenderViewResources&,
-        const FIndirect&, FLightingOutput&, const FMatch&, FSceneLights&, std::uint64_t& CaptureFloor, FResources&) const;
+    [[nodiscard]] bool Initialize(const FRenderContext&, bool Clustered, bool Mega);
+    [[nodiscard]] bool Prepare(const FRenderFrameContext&, const FView&, std::size_t ViewIndex, FLightList&);
+    FSceneLights SceneLights;
 private:
     struct FPrograms;
     std::shared_ptr<const FPrograms> Programs;
 };
 
+// Different translation unit. A clustered-only consumer needs no reservoir
+// program, GBuffer decoder, or project shading model specialization.
+class FMegaPasses final
+{
+public:
+    [[nodiscard]] bool Initialize(const FRenderContext&, MaterialLighting::FModels);
+    [[nodiscard]] bool Record(const FRenderFrameContext&, const FView&, std::size_t ViewIndex,
+        std::uint64_t& CaptureFloor, FMegaLightList&) const;
+private:
+    struct FPrograms;
+    std::shared_ptr<const FPrograms> Programs;
+};
 } // namespace Maho::GPUDriven::LightingShaders

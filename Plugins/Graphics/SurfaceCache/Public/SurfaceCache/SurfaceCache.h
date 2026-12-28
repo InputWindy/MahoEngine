@@ -162,10 +162,8 @@ public:
     [[nodiscard]] virtual bool BakeSky(const FSkyDome& Dome, std::uint32_t FaceEdge, FSky& Out) const = 0;
     [[nodiscard]] virtual bool Initialize(const FRenderContext& Ctx, std::string& Error) = 0;
     [[nodiscard]] virtual bool Record(const FRenderFrameContext& Ctx, const FRequest& Request, FOutput& Out) = 0;
-    // Observe each resident execution before the next declaration. Pass {}
-    // on abort. The provider never waits. Share one binding for readers of
-    // the same atlas in a graph. Pending submissions are not cache hits.
-    [[nodiscard]] virtual bool Observe(const FRDGExecution& Execution) noexcept = 0;
+    // Share one resident binding per graph. Record polls prior submissions
+    // without waiting. Aborted declarations cannot publish candidate state.
     // Reset on empty contributors, external atlas replacement or device loss.
     // Release any retained submission before releasing the RDG service.
     virtual void Reset() noexcept = 0;

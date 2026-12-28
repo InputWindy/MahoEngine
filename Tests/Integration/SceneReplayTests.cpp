@@ -20,6 +20,7 @@ class FSceneReplayTests final : public Maho::FEngineBase
         {
             const std::string_view Flag = Args[I];
             if (Flag=="--require-timings") { Options.RequireTimings = true; continue; }
+            if (Flag=="--defer-rejections") { Options.DeferRejections = true; continue; }
             if (Flag=="--capture-history") { Options.CaptureHistory = true; continue; }
             if (Flag=="--soft-sun") { Options.SoftSun = true; continue; }
             if (Flag=="--program-materials")

@@ -66,12 +66,12 @@ using FShadowPipeline = Sh::TShadowPipeline<FCSMPolicy::FSamplingPolicy, Sh::FVS
 using FGeometry = TGeometryRenderFeature<TGeometryTraits<Translucency::FAlphaTraits>>;
 using FAlphaFeature = Translucency::TRenderFeature<Translucency::FAlphaTraits>;
 using FSelectionFeature = TVisibilityRenderFeature<TVisibilityTraits<true, true, true>>;
-using FRasterFeature = TMaterialResolveRenderFeature<TMaterialResolveTraits<true, true>>;
+using FRasterFeature = TMaterialResolveRenderFeature<FGeometry, FSelectionFeature>;
 using FHZBFeature = HZB::THZBRenderFeature<HZB::FComputeTraits>;
 using FRetestFeature = TGraphRenderFeature<FRetestTraits>;
 using FGI = TIndirectTraits<true>;
-template<class S> using TLightPaths = TLightCullingTraits<S, FGI, true, true>;
-template<class S> using TLightResolve = TDeferredLightingTraits<TLightPaths<S>>;
+using FLightPaths = TLightCullingTraits<true, true>;
+template<class S> using TLightResolve = TDeferredLightingTraits<FLightPaths, S, FGI>;
 using FLightingFeature = TLightingRenderFeature<TLightResolve<FShadowPipeline>>;
 using FCascadesOnly = Sh::TShadowPipeline<FCSMPolicy::FSamplingPolicy>;
 
@@ -111,19 +111,30 @@ struct FPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::GPUDriven>, R
         Ctx.UserFrameData = nullptr;
     }
 };
-using FRenderer = TRenderFramework<ERenderProfile::GPUDriven, FPolicy>;
+using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
 using FDirect = TGeometryRenderFeature<TGeometryTraits<void, false>>;
 using FFlat = TVisibilityRenderFeature<TVisibilityTraits<false, false, false>>;
-using FPlainRaster = TMaterialResolveRenderFeature<TMaterialResolveTraits<false, false>>;
+using FPlainRaster = TMaterialResolveRenderFeature<FDirect, FFlat>;
+using FDirectHistory = TMaterialResolveRenderFeature<FDirect, FSelectionFeature>;
+using FResolveOnly = TMaterialResolveRenderFeature<FGeometry, FFlat>;
 static_assert(FRenderer::SupportsPipeline<FDirect, FFlat, FPlainRaster>());
-static_assert(!FRenderer::SupportsPipeline<FGeometry, FFlat, FPlainRaster>());
+static_assert(FRenderer::SupportsPipeline<FDirect, FSelectionFeature, FDirectHistory, FHZBFeature, FRetestFeature>());
+static_assert(FRenderer::SupportsPipeline<FGeometry, FFlat, FResolveOnly, FAlphaFeature>());
+// Reusing a raster stage with just one mismatched producer must fail.
+static_assert(!FRenderer::SupportsPipeline<FGeometry, FFlat, FPlainRaster, FAlphaFeature>());
 static_assert(!FRenderer::SupportsPipeline<FDirect, FSelectionFeature, FPlainRaster>());
+static_assert(!FRenderer::SupportsPipeline<FDirect, FFlat, FPlainRaster, FHZBFeature, FRetestFeature>());
 static_assert(!FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FAlphaFeature>());
 static_assert(!FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FHZBFeature, FAlphaFeature>());
 static_assert(!FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FRetestFeature, FAlphaFeature>());
 static_assert(!FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FHZBFeature, FRetestFeature>());
 static_assert(FRenderer::SupportsPipeline<FGeometry, FSelectionFeature, FRasterFeature, FHZBFeature, FRetestFeature, FAlphaFeature>());
-using FBothLights = TLightCullingRenderFeature<TLightPaths<FShadowPipeline>>;
+using FBothLights = TLightCullingRenderFeature<FLightPaths>;
+static_assert(FRenderer::SupportsPipeline<TGIRenderFeature<FGI>>());
+static_assert(FRenderer::SupportsPipeline<FDirect, FFlat, FPlainRaster, FBothLights>());
+static_assert(!FRenderer::SupportsPipeline<FDirect, FFlat, FPlainRaster, FBothLights, FLightingFeature>());
+static_assert(!FRenderer::SupportsPipeline<FDirect, FFlat, FPlainRaster,
+    TGIRenderFeature<TIndirectTraits<false>>, FBothLights, FLightingFeature>());
 static_assert(!FRenderer::SupportsPipeline<TGIRenderFeature<FGI>, FBothLights, FLightingFeature>());
 static_assert(!FRenderer::SupportsPipeline<FDirect, FFlat, FPlainRaster, TGIRenderFeature<FGI>, FBothLights, FLightingFeature,
     FCascadesOnly::TProducer<FCSMPolicy>>());
@@ -142,17 +153,23 @@ enum ELayer : std::uint32_t
     Skin = 1, Spline = 2, Landscape = 4, Static = 8, Dynamic = 16, Instances = 32, Foliage = 64, Cluster = 128
 };
 
+struct FTestSceneStream
+{
+    TServiceLease<IRenderSceneService> Service = GetService<IRenderSceneService>();
+    IRenderScene* Scene = Service ? Service->CreateScene(ESpaceDimType::Space3D) : nullptr;
+    ~FTestSceneStream() { if (Scene) Service->DestroyScene(Scene); }
+    FRenderSceneSnapshot Publish(std::span<const FRenderProxy> Proxies) const
+    {
+        EXPECT(Scene && Scene->Apply({{}, Proxies, {}}));
+        auto Snapshot = Scene->Snapshot();
+        EXPECT(Snapshot && Snapshot->Size() == Proxies.size());
+        return Snapshot;
+    }
+};
+
 FRenderSceneSnapshot Publish(std::span<const FRenderProxy> Proxies)
 {
-    auto Service = GetService<IRenderSceneService>();
-    EXPECT(Service);
-    auto* Scene = Service->CreateScene(ESpaceDimType::Space3D);
-    EXPECT(Scene);
-    const bool Applied = Scene->Apply({{}, Proxies, {}});
-    auto Snapshot = Scene->Snapshot();
-    Service->DestroyScene(Scene);
-    EXPECT(Applied && Snapshot && Snapshot->Size() == Proxies.size());
-    return Snapshot;
+    return FTestSceneStream{}.Publish(Proxies);
 }
 
 // The fine mesh has one quad per slot. Coarse geometry uses the third
@@ -191,7 +208,8 @@ unsigned Pattern(unsigned Column, unsigned Row)
 
 enum class EScene { Fixed, All, Grid, Pair };
 
-std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::span<const float> Displacements = {}, bool SplitUses = false)
+std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::span<const float> Displacements = {},
+    bool SplitUses = false, const FTestSceneStream* Stream = nullptr, float StaticX = 0.f)
 {
     FMeshAssetMeta Meta;
     Meta.BoundsMin[0] = -.36f;
@@ -290,7 +308,7 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::s
     // deformations can move the source mesh to opposite halves of the view.
     auto Bone = FVertexObjectData::Identity;
     Bone[12] = -.48f;
-    const FPoseSource Palette{Pose, 9, Skeleton, {&Bone, 1}, {}};
+    const FPoseSource Palette{Pose, 9, Skeleton, {&Bone, 1}};
     FSkeletalMeshProxy Actor{};
     Actor.Mesh = Skinned;
     Actor.Pose = Pose;
@@ -307,7 +325,7 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::s
         Add(Actor, Skin, .48f).RelativePosition.X = .20f;
         auto Other = FVertexObjectData::Identity;
         Other[12] = .28f;
-        const std::array Poses{Palette, FPoseSource{Pose, 10, Skeleton, {&Other, 1}, {}}};
+        const std::array Poses{Palette, FPoseSource{Pose, 10, Skeleton, {&Other, 1}}};
         auto Pair = Backend->Build({Publish(Proxies), Sources, {}, Poses, {}, Materials}, Error);
         EXPECT(Pair && Pair->Batches.size() == 2);
         return Pair;
@@ -330,7 +348,7 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::s
     const bool IncludeRigid = Set == EScene::All;
     if (IncludeRigid)
     {
-        Add(FStaticMeshProxy{Mesh}, Static);
+        Add(FStaticMeshProxy{Mesh}, Static).RelativePosition.X = StaticX;
         FDynamicMeshProxy Runtime{};
         Runtime.Mesh = Mesh;
         Runtime.GeometryRevision = 17;
@@ -368,23 +386,9 @@ std::shared_ptr<const FScene> BuildScene(EScene Set, bool Motion = false, std::s
         Merged.Lod.Min = 1;
         Add(Merged, Cluster);
     }
-    FSceneInput Input{Publish(Proxies), Sources, {&StreamView, 1}, {&Palette, 1}, {&Tile, 1}, Materials};
+    FSceneInput Input{Stream ? Stream->Publish(Proxies) : Publish(Proxies),
+        Sources, {&StreamView, 1}, {&Palette, 1}, {&Tile, 1}, Materials};
     Input.MaterialDisplacements=Displacements;
-    std::array<FPreviousTransform,2> Prior{};
-    if (Motion)
-    {
-        const auto Object = std::ranges::find(Proxies, unsigned(Static), &FRenderProxy::VisibilityMask);
-        EXPECT(Object != Proxies.end());
-        Prior[0].Proxy = Object->Key();
-        Prior[0].World[12] = .25f;
-        Prior[0].World[14] = .5f;
-        Prior[1] = Prior[0];
-        Input.PreviousTransforms = Prior;
-        EXPECT(!Backend->Build(Input, Error)); // duplicate
-        Prior[1].Instance = 1;
-        EXPECT(!Backend->Build(Input, Error)); // stale instance
-        Input.PreviousTransforms = std::span(Prior).first(1);
-    }
     if (SplitUses)
     {
         const auto Saved=Items[1].Intent;
@@ -720,10 +724,10 @@ void CheckGPUDrivenRequirements(const FResolvedRenderCaps& Caps, const FSurfaceI
     const FGeometryBackend& Feature, const FLightingFeature& Lighting,
     const FAlphaFeature& Translucency)
 {
-    constexpr auto Resolve = TMaterialResolveTraits<true, true>::Requirements;
-    constexpr auto Direct = TMaterialResolveTraits<false, false>::Requirements;
-    constexpr auto Grid = TLightCullingTraits<FShadowPipeline, FGI, true, false>::Requirements;
-    constexpr auto Reservoir = TLightCullingTraits<FShadowPipeline, FGI, false, true>::Requirements;
+    constexpr auto Resolve = FRasterFeature::FFeatureTraits::Requirements;
+    constexpr auto Direct = FPlainRaster::FFeatureTraits::Requirements;
+    constexpr auto Grid = TLightCullingTraits<true, false>::Requirements;
+    constexpr auto Reservoir = TLightCullingTraits<false, true>::Requirements;
     auto Reduced = Caps;
     Reduced.Raw.MaxPushConstantBytes = 91;
     EXPECT(!CheckRenderRequirements((TVisibilityTraits<true, true, false>::Requirements), Reduced));
@@ -849,7 +853,15 @@ void WaitForPrograms(FGeometryBackend& Feature, IMaterialService& Material)
 
 // A project chooses the shadow source independently of the renderer.
 // Requests borrow the test's data only for the current graph declaration.
-struct FTestShadowInput final : IRenderFeature
+struct FTestShadowInputTraits
+{
+    static constexpr std::string_view Name = "Test.ShadowInput";
+    static constexpr int Order = 10;
+    static constexpr bool Required = true;
+    static constexpr FRenderRequirements Requirements{};
+};
+
+struct FTestShadowInput final : TRenderFeatureBase<FTestShadowInputTraits>
 {
     enum class EMode { Full, Untextured, PrebuiltOnly, MismatchedCSM };
     EMode Mode = EMode::Full;
@@ -857,8 +869,6 @@ struct FTestShadowInput final : IRenderFeature
     Sh::FLiveVSM* Live = nullptr;
     const Sh::FCascades* Cascades = nullptr;
 
-    std::string_view GetName() const noexcept override { return "Test.ShadowInput"; }
-    std::int32_t GetOrder() const noexcept override { return 10; }
     void Reset() noexcept { Mode = EMode::Full; Prebuilt = nullptr; Live = nullptr; Cascades = nullptr; }
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
@@ -905,21 +915,9 @@ struct FRun
     FTestShadowInput& ShadowInput;
     FView View{};
     std::vector<std::byte> Pixels;
-    FGeometryBackend* Other = nullptr;
     FRenderBudgetPlan Budget{};
     const IRenderFeature* ShadowStage = nullptr;
     const IRenderFeature* LightStage = nullptr;
-    struct FScopedObserver
-    {
-        FRun& Run;
-        FScopedObserver(FRun& Host, FGeometryBackend& Feature) : Run(Host)
-        {
-            EXPECT(!Run.Other && !Run.Assets.Attached);
-            Run.Other = &Feature;
-        }
-        ~FScopedObserver() { Run.Other = nullptr; }
-    };
-
     FRDGExecution Enqueue(std::uint32_t Mask, float Scale, float Offset)
     {
         auto& Renderer = Assets.Renderer;
@@ -935,9 +933,6 @@ struct FRun
             std::fprintf(stderr, "GPUDriven mask %u submission failed: %.*s\n", Mask, static_cast<int>(Error.size()), Error.data());
         }
         EXPECT(Result);
-        auto* Feature = Other ? Other : Assets.Attached;
-        EXPECT(Feature);
-        Feature->Observe(Result);
         return Result;
     }
 
@@ -1490,7 +1485,7 @@ class FGPUDrivenTests final : public FEngineBase
             // used below for GPU-driven rendering. No live producer is needed.
             using FMobilePolicy = TExtendRenderPolicy<TRenderTraits<ERenderProfile::MobileForward3D>,
                 RenderPolicyMixins::THeadlessSurface>;
-            TRenderFramework<ERenderProfile::MobileForward3D, FMobilePolicy> Mobile;
+            TRenderFrameworkWithPolicy<FMobilePolicy> Mobile;
             FRenderFrameworkDesc MobileDesc;
             MobileDesc.DebugName = "MobileShadowAdmission";
             MobileDesc.InitialExtent = {Side, Side};
@@ -1514,7 +1509,7 @@ class FGPUDrivenTests final : public FEngineBase
         FHZBFeature HZBPass;
         FRetestFeature Retest;
         TGIRenderFeature<FGI> GI;
-        TLightCullingRenderFeature<TLightPaths<FShadowPipeline>> Lights;
+        FBothLights Lights;
         FLightingFeature Lighting;
         FAlphaFeature Translucency;
         FPostProcessConfig Transform;

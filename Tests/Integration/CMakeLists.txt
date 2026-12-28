@@ -330,6 +330,19 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     set_tests_properties(Graphics.ShadowFeature PROPERTIES TIMEOUT 120 RESOURCE_LOCK GraphicsPC
         ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
 
+    # No GI, shadow backend, lighting resolve, raster feature or material service.
+    add_executable(MahoClusteredLightTests ClusteredLightTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoClusteredLightTests)
+    target_link_libraries(MahoClusteredLightTests PRIVATE Maho::Runtime Maho::LightCullingRenderFeature)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoClusteredLightTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoClusteredLightTests Log Paths Config RHI ShaderCompiler RDG)
+    add_test(NAME Graphics.Lighting.Clustered COMMAND MahoClusteredLightTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoClusteredLightTests>")
+    set_tests_properties(Graphics.Lighting.Clustered PROPERTIES TIMEOUT 120 RESOURCE_LOCK GraphicsPC
+        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1")
+
     # Each executable instantiates only its chosen lighting shader layouts.
     function(maho_test_lighting_policy name mode)
         set(target "MahoLighting${name}Tests")

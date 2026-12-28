@@ -136,7 +136,6 @@ void TestMaterialResources(FRun& Run)
         bool Done{};
         ~FGuard() { if (!Done) Renderer.Shutdown(); }
     } Guard{Host};
-    FRun::FScopedObserver Observer(Run,Geometry);
     EXPECT(Host.AttachExternalFeature(&Upstream) && Host.AttachExternalFeature(&Geometry));
     WaitForPrograms(Geometry,*Host.GetMaterial());
     const auto Compiles = Host.GetMaterial()->GetStats().ShaderCompileCount;

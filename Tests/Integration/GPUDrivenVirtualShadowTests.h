@@ -162,8 +162,7 @@ void TestVirtualShadows(FRun& Run)
     {
         const auto Before = Device.GetCounters();
         const auto Result = Run.Enqueue(Static,1,0);
-        EXPECT(Renderer.WaitForSubmissions() && Probe.Provider->Observe(Result));
-        EXPECT(!Probe.Provider->Observe(Result));
+        EXPECT(Renderer.WaitForSubmissions() && Result.GetStatus()==ERDGSubmitStatus::Accepted);
         EXPECT(Device.GetCounters().Readbacks == Before.Readbacks
             && Device.GetCounters().BlockingUploads == Before.BlockingUploads);
         Run.Read(Result.Slot);
@@ -192,12 +191,13 @@ void TestVirtualShadows(FRun& Run)
     {
         FRDGBuilder A(Rdg), B(Rdg);
         EXPECT(Declare(A));
-        EXPECT(!Declare(B) && !Declare(A) && !Probe.Provider->Observe({}));
+        EXPECT(!Declare(B) && !Declare(A));
         EXPECT(!Declare(B) && !A.HasBuildError() && !B.HasBuildError());
         A.Abort();
         EXPECT(Declare(B) && !Declare(B));
         // Destruction aborts B without an execution object.
     }
+    const auto RejectWrites = [&]
     {
         const auto Frame = Run.Tasks.Frame()+1;
         EXPECT(Run.Tasks.Advance(Frame).Frame==Frame);
@@ -214,10 +214,11 @@ void TestVirtualShadows(FRun& Run)
         const auto Failed=Fault.Execute(Run.Tasks);
         EXPECT(Failed && !Rdg.WaitForSubmissions() && Failed.GetStatus()==ERDGSubmitStatus::Failed);
         EXPECT(Failed.GetFailure().Stage==ERDGFailureStage::Recording);
-        EXPECT(!Probe.Provider->Observe(Failed));
+        EXPECT(Failed.GetSubmitResult().Status==ERHISubmitStatus::NotSubmitted);
         FRDGBuilder Next(Rdg);
-        EXPECT(Declare(Next) && !Probe.Provider->Observe(Failed) && !Declare(Next));
-    }
+        EXPECT(Declare(Next) && !Declare(Next));
+    };
+    RejectWrites();
 
     const auto Bright = Measure();
     EXPECT(Bright>4 && Probe.ProjectionCount==3 && Probe.Stats.Drawn==1);
@@ -229,6 +230,15 @@ void TestVirtualShadows(FRun& Run)
     const auto Address = Probe.First.Address;
     const auto Tile = Probe.First.Entry & 0xfffffu;
     EXPECT(Measure()==0 && Probe.Stats.Drawn==0 && Probe.Stats.Reused==1);
+    // Reject three competing plans that would remove the blocker. The old
+    // accepted mapping and physical tile must both survive with no redraw.
+    Request.Casters = {};
+    ++Request.Revision;
+    RejectWrites();
+    Request.Casters = Blocker;
+    --Request.Revision;
+    EXPECT(Measure()==0 && Probe.Stats.Drawn==0 && Probe.Stats.Reused==1);
+    EXPECT(Tile==(Probe.First.Entry & 0xfffffu));
     Sun.Origin[0] += .125f; // one page in the second light-space axis
     EXPECT(Measure()==0 && Probe.Stats.Reused==1 && Address != Probe.First.Address);
     EXPECT(Tile == (Probe.First.Entry&0xfffffu));
@@ -316,13 +326,7 @@ void TestVirtualShadows(FRun& Run)
     // enter any pass. The test captures the final graph after submission.
     Request.Revision=0;
     constexpr unsigned Warmup=72, Frames=64;
-    const auto Enqueue = [&]
-    {
-        const auto Submitted = Run.Enqueue(Static,1,0);
-        // Hand off the consumed declaration, with no wait even when pending.
-        (void)Probe.Provider->Observe(Submitted);
-        return Submitted;
-    };
+    const auto Enqueue = [&] { return Run.Enqueue(Static,1,0); };
     for (unsigned I=0; I<Warmup; ++I) Enqueue();
     EXPECT(Renderer.WaitForSubmissions());
     FRHIResourceInspectStats Before{}, After{};

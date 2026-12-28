@@ -91,10 +91,6 @@ public:
     [[nodiscard]] bool WasReleased() const noexcept;
     bool OnAttach(const FRenderContext& Context) override;
     void OnRecord(const FRenderFrameContext& Context) override;
-    // On the driver, pass each successful RenderFrame result immediately,
-    // before the next declaration. No wait. Unconfirmed uploads are
-    // repeated since the graph may have failed after admission.
-    void Observe(const FRDGExecution& Execution) noexcept;
     void OnDetach(const FRenderContext& Context) noexcept override;
     void OnDeviceFault() noexcept override;
 private:

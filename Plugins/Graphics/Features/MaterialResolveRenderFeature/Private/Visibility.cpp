@@ -61,7 +61,7 @@ bool ResolveTiles(const FRenderFrameContext& Context, const FView& View, const F
         Desc.CullMode = ERHICullMode::None;
         if (Compact) Desc.Topology = ERHIPrimitiveTopology::PointList;
         const FResolveParameters Base{Results.Ids, Results.TileBins, View.ViewProjection,
-            View.Sun, Extent, View.Lighting ? 1u : 0u, Compact ? 1u : 0u, {View.MaterialTime,View.PreviousMaterialTime},View.MaterialEye()};
+            View.Sun, Extent, View.Lighting ? 1u : 0u, Compact ? 1u : 0u, {View.MaterialTime,Inputs.Motion.IsValid() ? Inputs.PreviousMaterialTime : View.MaterialTime},View.MaterialEye()};
         if (!Pass.ReadBuffer(Inputs.Globals, B::UniformRead) || !Pass.ReadBuffer(Inputs.Table)
             || !Pass.ReadBuffer(Index, B::IndexInput) || !Pass.ReadBuffer(Args, B::IndirectRead)) return {};
         for (auto Texture : Inputs.Textures) if (!Pass.ReadTexture(Texture)) return {};
@@ -333,8 +333,8 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     {
         for (const auto& Batch : Scene.Batches)
             if (Batch.Geometry == EGeometry::Rigid)
-                for (const auto& Candidate : std::span(Scene.Candidates).subspan(Batch.First, Batch.Count))
-                    Corners = std::max(Corners, Candidate.IndexCount);
+                for (std::size_t I = Batch.First; I < std::size_t(Batch.First) + Batch.Count; ++I)
+                    Corners = std::max(Corners, Scene.Candidates[I].IndexCount);
     }
     if (!Corners || Corners > UINT32_MAX - 2048 || std::uint64_t{Corners} * 4 > Device.MaxStorageBufferRange)
         return false;

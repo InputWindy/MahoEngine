@@ -119,7 +119,11 @@ if (!Render->SetMaterial<FSkeletalMeshComponent>(Entity, 1, Cloth)) { return fal
 
 ### 实例流、动态网格与样条
 
+若需要跨发布的运动历史，在每个实例上填写 `Items[i].Identity = {StableIndex, Generation}`。在同一场景、代理和逻辑流内保持稳定，换占用者时更新非零代数。不要让旧身份重新指向另一个对象。移动、换序和压紧只改变数据行及内容版本。全零表示匿名，仍可独立绘制，跨包时无法匹配旧实例。重复的已知身份会被默认几何后端拒绝。详见[对象身份与历史连续性](../../../../Docs/RenderHistory.md)。
+
 实例化静态网格和植被通过 [FMeshInstanceRange](Public/Types/RenderScene/MeshInstances.h) 引用同一格式的冻结实例流。组件和代理只携带区间。单个实例的变换相对批次，项目须提供覆盖完整批次的世界包围盒。实例流内容变化时更新版本，并保留旧版本直到所有使用者结束。区间必须非空，最后一个绝对索引须能用 32 位无符号整数表示。
+
+若同一批中只有局部变换变化，生产方可以随新快照冻结 [FMeshInstanceTransformChange](Public/DrawTypes/RenderScene/RenderSceneTypes.h) 数组。每条记录包含代理键、带代数的实例身份和替换后的完整局部变换。它们仅描述本次相对于直接前态的变更。仍需更新代理的流版本与覆盖范围。多个代理引用同一段流时，对每个受影响的代理分别提交。未列出的实例及其他字段全部沿用，生产方负责保证清单完整。更新身份、顺序、实例数、变换以外的属性或资产时提供新全流。消费方错过发布、无法确认前态或不支持该操作时也要能取得完整输入。
 
 ```cpp
 FInstancedStaticMeshComponent Lamps{};

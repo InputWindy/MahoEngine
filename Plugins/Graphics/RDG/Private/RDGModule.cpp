@@ -792,7 +792,8 @@ bool FRDGModule::ReadbackRenderTarget(std::string_view Name, std::size_t Slot,
 				break;
 			}
 		}
-		if (!Latest || Latest->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted) return false;
+		if (Builder.HasLostHistory() || !Latest
+			|| Latest->Status.load(std::memory_order_acquire) != ESubmitStatus::Accepted) return false;
 		History->Resolve(Target.Texture.Generation);
 		const auto& Version = History->Versions.back();
 		if (Version.Layout == ERHITextureState::Undefined) return false;
@@ -938,10 +939,11 @@ bool FRDGModule::GetLastGraphGpuTimings(std::vector<FRDGPassGpuTiming>& OutTimin
 std::shared_ptr<Detail::IRDGRecording> FRDGModule::OpenGraph(FRDGGraphOptions Options)
 {
 	auto Draft = std::make_shared<FGraphRecording>();
+	Draft->Submission = std::make_shared<::Maho::Detail::FRDGSubmission>();
 	{
 		const std::lock_guard Lock(RecordingMutex);
 		if (!bInitialized || !RHILease || !SlotCount || bStopping.load(std::memory_order_acquire)
-			|| LastId == UINT64_MAX) return {};
+			|| Builder.HasLostHistory() || LastId == UINT64_MAX) return {};
 		if (Recordings.size() >= NextSweep)
 		{
 			std::erase_if(Recordings, [](const auto& Weak) { return Weak.expired(); });
@@ -966,7 +968,7 @@ std::shared_ptr<Detail::IRDGRecording> FRDGModule::OpenGraph(FRDGGraphOptions Op
 FRDGExecution FRDGModule::ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem& System) noexcept
 {
 	if (!bInitialized || !RHILease || bStopping.load(std::memory_order_acquire) || !System.Frame()
-		|| LastOrder == UINT64_MAX || std::exchange(bDriving, true)) return {};
+		|| Builder.HasLostHistory() || LastOrder == UINT64_MAX || std::exchange(bDriving, true)) return {};
 	const FDriverScope Scope{bDriving};
 
 	auto& Draft = static_cast<FGraphRecording&>(Graph);
@@ -1026,22 +1028,13 @@ FRDGExecution FRDGModule::ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem
 		bGpuTimingsEnabled = Timed;
 		if (bRead) TimingReadback = AddTimingReadbackTask(System, Slot, Admission, Source, PreviousOrder);
 
-		if (!Draft.Preparations.empty() || Builder.IsDirect())
-		{
-			System.Wait(Admission);
-			if (!Admitted->load(std::memory_order_acquire)) return Abort();
-			for (auto& Prepare : Draft.Preparations)
-				if (!Prepare()) return Abort();
-			Draft.Preparations.clear();
-			if (!Builder.AcquireOutput(PresentationTail ? PresentationTail->Handle : KInvalidTaskHandle))
-				return Abort();
-		}
-
-		auto Status = std::make_shared<::Maho::Detail::FRDGSubmission>();
+		auto Status = Draft.Submission;
 		FTaskHandle Submit{};
-		if (!Builder.CompileAndDispatch(System, TimingReadback,
+		if (!Builder.CompileAndDispatch(System, Draft, TimingReadback,
+			PresentationTail ? PresentationTail->Handle : KInvalidTaskHandle,
 			SubmitTail ? SubmitTail->Handle : KInvalidTaskHandle, Status,
 			&PendingAsyncTaskCount, Submit)) return Abort();
+		Status->Scheduled();
 		SlotTask.System = &System;
 		SlotTask.Handle = Submit;
 		SlotTask.Order = Order;
@@ -1059,6 +1052,12 @@ FRDGExecution FRDGModule::ExecuteGraph(Detail::IRDGRecording& Graph, FTaskSystem
 		{
 			Draft.Preparations.clear();
 			Builder.DiscardGraph();
+			// If task registration threw after joining a dispatched job there
+			// is no slot handle to retire. Preserve the aggregate failure.
+			const auto& Record = *Draft.Submission;
+			bRetiredFailure |= Record.Dispatch.load(std::memory_order_acquire)
+				== Detail::FRDGSubmission::EDispatch::Scheduled
+				&& Record.Status.load(std::memory_order_acquire) == ESubmitStatus::Failed;
 		}
 		if (Admission.IsValid()) System.Wait(Admission);
 		if (TimingReadback.IsValid()) System.Wait(TimingReadback);

@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -292,6 +293,8 @@ struct FCompiledOut final : TRenderFeatureBase<FFullServices>
 };
 
 using FPrunedRenderer = TRenderFramework<ERenderProfile::HeadlessCompute>;
+static_assert(std::is_same_v<FPrunedRenderer,
+    TRenderFrameworkWithPolicy<TRenderTraits<ERenderProfile::HeadlessCompute>>>);
 static_assert(!FPrunedRenderer::SupportsFeature<FServiceProbe>());
 static_assert(TRenderFramework<ERenderProfile::Canvas2D>::SupportsFeature<FServiceProbe>());
 
@@ -334,6 +337,8 @@ struct FRead final : TRenderFeatureBase<FReadTraits>
 {
     unsigned Mode = 0;
     bool Pruned = false;
+    bool RejectAttach = false;
+    bool OnAttach(const FRenderContext&) override { return !RejectAttach; }
     FRenderRequirements GetRequirements() const noexcept override { return {.Material = Pruned}; }
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
@@ -367,7 +372,8 @@ bool RunAssemblyTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     Board.Emplace<FMayThrow>(42);
     try { Board.Emplace<FMayThrow>(0); CHECK(false); } catch (const FAttachFailure&) {}
     CHECK(Board.HasRequiredResults() && Board.Find<FMayThrow>()->Value == 42);
-    FWrite Write;
+    FWrite Write, Duplicate;
+    IRenderFeature* Erased = &Duplicate;
     FRead Read;
     FPrunedRenderer Renderer;
     Read.Pruned = true;
@@ -375,9 +381,20 @@ bool RunAssemblyTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     Read.Pruned = false;
     CHECK(Renderer.AssemblePipeline(Read, Write) && Renderer.GetFeatureCount() == 2u);
     CHECK(!Renderer.AssemblePipeline(Write, Read) && !Renderer.DetachExternalFeature(&Read));
+    CHECK(!Renderer.AttachExternalFeature(Erased) && !Renderer.AddFeature<FWrite>());
+    CHECK(Renderer.GetFeatureCount() == 2u && Renderer.GetLastError().find("AssemblePipeline") != std::string_view::npos);
+    Read.RejectAttach = true;
+    FRenderFrameworkDesc Rejected{};
+    Rejected.InitialExtent = {16,16};
+    CHECK(!Renderer.Initialize(Pool, std::move(Rejected)));
+    CHECK(Renderer.GetFeatureCount() == 2u && !Renderer.GetActiveFeatureCount());
+    CHECK(!Renderer.AttachExternalFeature(Erased) && !Renderer.DetachExternalFeature(&Read));
+    Read.RejectAttach = false;
     FRenderFrameworkDesc Desc{};
     Desc.InitialExtent = {16,16};
     CHECK(Renderer.Initialize(Pool, std::move(Desc)));
+    CHECK(!Renderer.AttachExternalFeature(Erased) && !Renderer.AddFeature<FWrite>());
+    CHECK(Renderer.GetActiveFeatureCount() == 2u && !Renderer.DetachExternalFeature(&Write));
     for (unsigned Mode : {0u, 1u, 0u, 2u, 0u, 3u, 0u})
     {
         Read.Mode = Mode;
@@ -394,6 +411,8 @@ bool RunAssemblyTests(FTaskSystem& Tasks, const FWorkerPool& Pool)
     }
     CHECK(Renderer.WaitForSubmissions());
     Renderer.Shutdown();
+    CHECK(Renderer.AttachExternalFeature(Erased) && Renderer.DetachExternalFeature(Erased));
+    CHECK(Renderer.AssemblePipeline(Write, Read));
     return true;
 }
 

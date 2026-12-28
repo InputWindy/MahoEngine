@@ -81,6 +81,7 @@ struct FVisibilityInputs
     // opaque candidates, before GPU culling. An empty list has no draws.
     // The provider retains this set with its validated candidate buffer.
     std::span<const std::uint32_t> ActiveResolvePrograms{};
+    float PreviousMaterialTime{}; // Supplied by geometry from the accepted scene.
 };
 
 [[nodiscard]] const IMaterialVertexFactory& VisibilityFactory() noexcept;

@@ -306,6 +306,62 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 			Count, Reported, Bad, std::chrono::duration<double, std::milli>(Clock::now() - Start).count());
 	}
 
+	// Older and Newer are written by distinct submissions. The unrelated
+	// prefix must not inherit either wait. Reusing a point, or a point already
+	// covered by a newer wait, must not fragment the rest of the queue.
+	void WaitScope(bool Reverse)
+	{
+		const bool Async = Device.GetCapabilities().bSupportsAsyncComputeBatches;
+		const Bits Consumer = Reverse ? Bits::AsyncCompute : Bits::None;
+		const Bits Producer = Reverse ? Bits::None : Bits::AsyncCompute;
+		constexpr unsigned Copies = 128;
+		(void)Tasks.Advance(Tick++);
+		FOutput Older(Device), Newer(Device), Prefix(Device), Result(Device, Copies), Independent(Device);
+		FDrain Drain{RDG};
+		// An invalid first import must fail CPU compilation before executing
+		// a registered write, even when the selected slot is already idle.
+		FRDGBuilder Invalid(RDG);
+		const auto Bad = Invalid.ImportExternalBuffer("WrongState", Prefix.Handle, Prefix.Desc, Buf::UniformRead);
+		REQUIRE(Bad.IsValid());
+		Fill(Invalid, Bad, 1, Consumer);
+		bool Prepared = false;
+		REQUIRE(Invalid.OnSlotReady([&Prepared] { Prepared = true; return true; }));
+		const auto Cancelled = Invalid.SubmissionTicket();
+		REQUIRE(!Invalid.Execute(Tasks) && !Prepared && Cancelled.GetStatus() == ERDGSubmitStatus::Invalid);
+		FRDGBuilder Read(RDG), First(RDG), Second(RDG);
+		Fill(First, Older.Import(First, "Old"), 7, Producer);
+		Fill(Second, Newer.Import(Second, "New"), 13, Producer);
+		const auto Old = Older.Import(Read, "Old"), New = Newer.Import(Read, "New");
+		const auto Out = Result.Import(Read, "Output");
+		Fill(Read, Prefix.Import(Read, "Independent"), 19, Consumer);
+		for (unsigned I = 0; I < Copies; ++I)
+			Copy(Read, I % 2 ? New : Old, Out, I, Consumer);
+		REQUIRE(First.Execute(Tasks) && Second.Execute(Tasks));
+		const auto Start = Clock::now();
+		const auto Snap = Submit(Read);
+		const auto Drained = Clock::now();
+		const auto& Passes = Snap.Passes;
+		REQUIRE(Passes.size() == 1 + Copies);
+		REQUIRE(Snap.Stats.CrossGraphWaitBatchCount == (Async ? 2u : 0u));
+		REQUIRE(Snap.Stats.SubmitBatchCount == (Async ? 3u : 1u));
+		REQUIRE(Passes[0].BatchIndex == 0 && Passes[1].BatchIndex == (Async ? 1u : 0u));
+		for (unsigned I = 2; I <= Copies; ++I) REQUIRE(Passes[I].BatchIndex == (Async ? 2u : 0u));
+		REQUIRE(!Prefix.Mismatches([](unsigned) { return 19u; }));
+		REQUIRE(!Result.Mismatches([](unsigned I) { return I / Words % 2 ? 13u : 7u; }));
+		std::printf("scope reverse=%d passes=%u batches=%u externalWaits=%u submitAndDrain=%.3fms\n",
+			Reverse, Snap.Stats.ExecutedPassCount, Snap.Stats.SubmitBatchCount, Snap.Stats.CrossGraphWaitBatchCount,
+			std::chrono::duration<double, std::milli>(Drained - Start).count());
+
+		// Overwriting a resource must also join the last reader on another queue.
+		FRDGBuilder Overwrite(RDG);
+		Fill(Overwrite, Independent.Import(Overwrite, "Independent"), 29, Producer);
+		Fill(Overwrite, Older.Import(Overwrite, "Overwrite"), 31, Producer);
+		const auto Write = Submit(Overwrite);
+		REQUIRE(Write.Passes.size() == 2 && Write.Passes[1].BatchIndex == (Async ? 1u : 0u));
+		REQUIRE(Write.Stats.CrossGraphWaitBatchCount == (Async ? 1u : 0u));
+		REQUIRE(!Older.Mismatches([](unsigned) { return 31u; }));
+	}
+
 	void SharedCapture()
 	{
 		(void)Tasks.Advance(Tick++);
@@ -424,6 +480,18 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 			const bool Overwrite = Kind == ECase::Overwrite;
 			const auto First = Kind == ECase::SameQueue ? Bits::None : Bits::AsyncCompute;
 			auto Seed = Begin();
+			std::vector<std::unique_ptr<FOutput>> Shared;
+			std::unique_ptr<FOutput> Preserved;
+			FDrain Scope{RDG};
+			if (Triple && Kind == ECase::OtherQueue)
+			{
+				Preserved = std::make_unique<FOutput>(Device, 32);
+				for (unsigned I = 0; I != 32; ++I)
+				{
+					Shared.emplace_back(std::make_unique<FOutput>(Device));
+					Fill(Seed, Shared.back()->Import(Seed, "Source"), 37, Bits::None);
+				}
+			}
 			Fill(Seed, Input.Import(Seed, "Input"), 97, Bits::None);
 			Fill(Seed, BufferResult.Import(Seed, "BufferResult"), 42, Bits::None);
 			Fill(Seed, TextureResult.Import(Seed, "TextureResult"), 42, Bits::None);
@@ -477,8 +545,26 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 			FRDGBuilder Tail;
 			if (Triple)
 			{
-				// Join readers on both queues, or inherit the producer through B.
 				Tail = FRDGBuilder(RDG);
+				// The two pending submissions each read all 32 resources.
+				// A will fail. B survives. Each writer must retain B's wait, but
+				// only the first writer needs to begin a new batch for these waits.
+				if (Preserved)
+				{
+					const auto Dst = Preserved->Import(B, "Preserved");
+					for (unsigned I = 0; I < Shared.size(); ++I)
+					{
+						const auto Buffer = Shared[I]->Import(A, "Source");
+						REQUIRE(A.AddPass("Read", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
+						{
+							REQUIRE(P.ReadBuffer(Buffer, Buf::TransferSrc));
+							return [](const FRDGPassContext&) {};
+						}, Bits::NeverCull | Bits::AsyncCompute));
+						Copy(B, Shared[I]->Import(B, "Source"), Dst, I, Bits::AsyncCompute);
+						Fill(Tail, Shared[I]->Import(Tail, "Source"), 59, Bits::None);
+					}
+				}
+				// Join readers on both queues, or inherit the producer through B.
 				const auto Src = Input.Import(Tail, "Input");
 				if (!Reject) Fill(Tail, Src, 102, Bits::AsyncCompute);
 				else
@@ -514,6 +600,14 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 				if (Triple) Followup = Tail.Execute(Tasks);
 				REQUIRE(Failed && Survivor && (!Triple || Followup));
 				REQUIRE(Failed.GetStatus() == ERDGSubmitStatus::Pending);
+				if (!Shared.empty())
+				{
+					FRDGGraphInspectSnapshot Plan;
+					REQUIRE(RDG.GetLastCompiledGraphSnapshot(Plan) && Plan.GraphId == Followup.GraphId);
+					REQUIRE(Plan.Passes.size() == Shared.size() + 1);
+					for (std::size_t I = 0; I < Shared.size(); ++I) REQUIRE(Plan.Passes[I].BatchIndex == 0);
+					REQUIRE(Plan.Stats.SubmitBatchCount == (Device.GetCapabilities().bSupportsAsyncComputeBatches ? 2u : 1u));
+				}
 			}
 			Tasks.Wait();
 			REQUIRE(!Gate->TimedOut && !RDG.WaitForSubmissions() && RDG.WaitForSubmissions());
@@ -523,6 +617,8 @@ void main() { data[gl_GlobalInvocationID.x] += increment; }
 			REQUIRE(Failed.GetFailure().Stage == ERDGFailureStage::Recording);
 			REQUIRE(Survivor.GetFailure().Stage == (Reject ? ERDGFailureStage::Dependency : ERDGFailureStage::None));
 			REQUIRE(Device.WaitIdle());
+			if (Preserved) REQUIRE(!Preserved->Mismatches([](unsigned) { return 37u; }));
+			for (const auto& Resource : Shared) REQUIRE(!Resource->Mismatches([](unsigned) { return 59u; }));
 			const unsigned Result = Reject ? 97u : Triple ? 102u : Overwrite ? 101u : 97u;
 			REQUIRE(!Input.Mismatches([=](unsigned) { return Result; }));
 			REQUIRE(!BufferResult.Mismatches([=](unsigned) { return Reject || Overwrite ? 42u : 97u; }));
@@ -1012,6 +1108,8 @@ class FQueueStressApp final : public FEngineBase
 				Run.TexturePool();
 				Run.ChainAndFanout(*Compiler);
 				Run.CrossGraphs();
+				Run.WaitScope(false);
+				Run.WaitScope(true);
 				Run.SharedCapture();
 				Run.ReaderIsolation(WorkerPool());
 				Run.RecycledFailure();

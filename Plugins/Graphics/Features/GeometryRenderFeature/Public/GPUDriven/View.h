@@ -52,6 +52,10 @@ struct FResidencyLimits
 {
     std::uint64_t DeviceGeometryBytes = UINT64_MAX;
     std::uint64_t MaterialTextureBytes = UINT64_MAX;
+    // Prepare private host-visible object and candidate storage in each
+    // visited slot for incremental rigid scenes. Off keeps static packets
+    // shared between slots. Never reserves storage for virtual cuts.
+    bool bReserveInstanceTables = false;
 };
 
 struct FView
@@ -66,12 +70,11 @@ struct FView
     const FVirtualGeometry* VirtualGeometry = nullptr;
     const FVisibility* Visibility = nullptr;
     const FLighting* Lighting = nullptr;
-    const FOcclusion* Occlusion = nullptr;
+    FOcclusion* Occlusion = nullptr; // Borrowed on the driver during declaration.
     const FDepthTarget* DepthOnly = nullptr;
     FResidencyLimits Residency{}; // Main view controls admission for the entire graph.
     float LodScale = 1.f; // positive, larger values request finer detail
     float MaterialTime = 0; // Same frozen instant for every view and shadow.
-    float PreviousMaterialTime = 0; // Last accepted pose, never an attempted draw.
     // Forward-only direct views have no separate lighting or visibility camera.
     FShaderFloat3 DirectCamera{};
     // Explicit upstream graph snapshots for this view. A material cannot
@@ -124,6 +127,9 @@ struct FSceneUploadStats
     std::uint64_t EncodedVertices = 0;
     std::uint64_t TangentUploadBytes = 0, VertexDecodeUploadBytes = 0, QuantizedPoolBytes = 0;
     std::uint64_t GeometryUploadWindows = 0, ResidentBuffersCreated = 0;
+    // CPU rows inspected. Page identity checks do not visit their rows.
+    std::uint64_t HistoryRowsCompared = 0, CandidateRowsPlanned = 0;
+    std::uint64_t ObjectRowsCompared = 0, CandidateRowsCompared = 0;
     // Device copies include retries, even if no new host data was written.
     // DeviceResidentBytes excludes staging and host-visible table storage.
     std::uint64_t DeviceCopyBytes = 0, DeviceCopyRanges = 0, DeviceResidentBytes = 0;

@@ -198,7 +198,7 @@ public:
             std::size_t Size = C.IndexCount;
             if (!Hierarchies.empty())
             {
-                const auto It = Hierarchies.find(static_cast<U32>(&C - Scene.Candidates.data()));
+                const auto It = Hierarchies.find(S.CandidateIndex);
                 if (It != Hierarchies.end()) Size = It->second->Asset->Indices.size();
             }
             if (Private::ConstantHole(Surfaces[C.Draw.MaterialIndex])) continue;
@@ -241,7 +241,7 @@ public:
             if (Private::ConstantHole(Surface)) continue;
             const auto MaxVertices = S.Programmed ? PrefixLimit : VertexLimit;
             const auto It = Hierarchies.empty() ? Hierarchies.end()
-                : Hierarchies.find(static_cast<U32>(S.Candidate - Scene.Candidates.data()));
+                : Hierarchies.find(S.CandidateIndex);
             if (It != Hierarchies.end())
             {
                 if (!NanoSection(S,*It->second,MaxVertices))
@@ -612,10 +612,6 @@ public:
             {"GPUDriven.ShadowClusters", U::Storage, std::as_bytes(std::span(Source.Clusters))},
             {"GPUDriven.ShadowMaterials", U::Storage, Materials}
         }});
-    }
-    void OnSubmission(const FRDGExecution& Execution) const noexcept override
-    {
-        Buffers.Observe(Execution);
     }
 
     bool Import(FRDGGraphView& Graph, VirtualShadow::FPageGeometry& Out) const override

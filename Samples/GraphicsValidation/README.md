@@ -53,6 +53,8 @@ $exe = '.\Binaries\Windows\x64\Development\MahoSceneReplayTests.exe'
 - `--shadow-pool` 设置 VSM 页池边长，默认 32，范围 8 到 64。默认从 1024 簇开始使用空间分组，`--linear-casters` 强制逐簇测试，便于对照。
 - `--isle-sky` 为浮空岛启用可见背景。它取原导出 `worldFx.skyLight` 的上下半球颜色，按世界 Y 方向线性插值，不改变天空 SH、曝光或阳光。原包没有独立的天空图像，这里是显式演绎选择。历史参考包含黑底，故该选项与 `--reference-linear` 互斥。报告中的 `isle_sky` 记录选择。校准场景拒绝此参数。
 - 默认使用加权 OIT。旧基准使用排序 Alpha，比较时须选 `--sorted-alpha` 并保持相同分辨率和时域开关。半透明云层的合成方式会直接改变像素。
+- 报告按图记录 `submit_batches` 和 `cross_graph_wait_batches`。后者计数编译时需要跨图等待的批次，设备上实际等待时长还取决于生产队列进度。移除 `--single-queue` 可在支持的设备上观察异步计算。计时只覆盖图形队列。
+- `--defer-rejections` 把四次热态拒图测试移至拍摄后，保留相同的有效图顺序。对比默认运行的同名 PPM 和恢复图阴影页数，验证拒图是否污染历史。详见[历史验收](../../Docs/RenderHistory.md)。
 - `--capture-history` 在输出目录额外保存首个机位的第二张图 `stationary`，无材质动画时还保存稳态结束的 `settled`。它使用已有读回结果，不在稳态计时中增加读回。可以结合 `--temporal` 对比切镜和静止累积，见[阴影采样验收](../../Docs/ShadowSamplingAcceptance.md)。
 - `--temporal` 开启 Temporal 特化。固定几何使用深度重投影，硬切重置投影采样和历史。动态物体速度另由时域测试验收。
 - `--single-queue` 关闭异步计算偏好，适合检查图形队列上的完整计时。默认根据设备启用可用队列。需要支持 Bindless、多绘制间接命令及组合内全部硬件要求的 GPU。

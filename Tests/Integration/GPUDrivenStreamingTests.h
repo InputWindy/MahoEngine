@@ -46,7 +46,7 @@ void TestStreaming(FRun& Run)
     const auto Draft = Ring.Acquire(Size);
     EXPECT(Draft && !Ring.Commit(Draft, {}) && !Broken.Cancel(Draft) && Ring.Cancel(Draft) && !Ring.Cancel(Draft));
     const auto Saved = Run.View;
-    auto History = FOcclusion{}.Prepare(Resources.Images[0], {Side, Side}, 0);
+    FOcclusion History;
     FLighting Light{};
     Light.SkySH[0] = {1,1,1};
     FVisibility Raster{};
@@ -70,6 +70,7 @@ void TestStreaming(FRun& Run)
         if (!Cut)
         {
             View.VirtualGeometry = nullptr;
+            EXPECT(History.Prepare(Resources.Images, {Side, Side}, 0));
             const auto Number = Run.Tasks.Frame() + 1;
             EXPECT(Run.Tasks.Advance(Number).Frame == Number);
             EXPECT(!Renderer.RenderFrame(Run.Tasks, {.UserFrameData = &View}));
@@ -82,10 +83,10 @@ void TestStreaming(FRun& Run)
             Ticket = Ring.Acquire(Size);
             EXPECT(Ticket && Ring.Poll(Ticket, Bytes) == E::Invalid);
             Geometry.FeedbackDestination = Ticket.Destination;
+            EXPECT(History.Prepare(Resources.Images, {Side, Side}, 0));
             Latest = Run.Enqueue(Static, 1, 0);
             EXPECT(Ring.Commit(Ticket, Latest) && !Ring.Commit(Ticket, Latest) && !Ring.Cancel(Ticket));
             EXPECT(Renderer.WaitForSubmissions() && Latest.GetStatus() == ERDGSubmitStatus::Accepted);
-            History = History.Prepare(Resources.Images[History.Current == Resources.Images[0] ? 1 : 0], {Side, Side}, 0);
         }
         EXPECT(!Ring.Acquire(Size) && Ring.Poll(Draft, Bytes) == E::Invalid);
         EXPECT(Ring.Poll(Tickets.front(), Bytes.first(Size - 1)) == E::Invalid);
@@ -115,7 +116,7 @@ void TestStreaming(FRun& Run)
     }
     // The stress case uses the same lights and camera for all graph slots.
     // Force one full cut, then exercise both HZB phases on the same 8192
-    // instances. Wait only for CPU submission before swapping the history.
+    // instances. Wait only for CPU submission. Each Prepare advances its own pair.
     Source = BuildScene(EScene::Grid);
     EXPECT(BuildVirtualTree(*Source, Tree, Error));
     Requests.resize(Tree.Parents.size());
@@ -127,12 +128,11 @@ void TestStreaming(FRun& Run)
     View.Scene = Geometry.Scene;
     View.Heights = {};
     Light.SkySH[0] = {4,4,4};
-    History = FOcclusion{}.Prepare(History.Current, {Side, Side}, 1);
     const auto Step = [&]
     {
+        EXPECT(History.Prepare(Resources.Images, {Side, Side}, 1));
         auto Graph = Run.Enqueue(Instances, 1, 0);
         EXPECT(Renderer.WaitForSubmissions() && Graph.GetStatus() == ERDGSubmitStatus::Accepted);
-        History = History.Prepare(Resources.Images[History.Current == Resources.Images[0] ? 1 : 0], {Side, Side}, 1);
         return Graph;
     };
     constexpr unsigned Warm = 72, Count = 64;
@@ -150,6 +150,7 @@ void TestStreaming(FRun& Run)
         Times[I] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - T0).count();
     }
     const auto Final = Renderer.GetRDG()->GetTransientStats();
+    EXPECT(History.GetCommittedGraphId() == Submissions.back().GraphId);
     Device.GetResourceInspectStats(After);
     Run.CheckSteady("combined", Before, After, Initial, Final, Counters, Submissions);
     Run.Read(Submissions.back().Slot);

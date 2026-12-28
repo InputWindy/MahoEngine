@@ -34,6 +34,16 @@ struct FRenderProxyKey
     bool operator==(const FRenderProxyKey&) const noexcept = default;
 };
 
+// Complete transform replacement in a fixed instance layout. The enclosing
+// publication identifies the new stream revision. These values never borrow
+// the producer's live array. Omitted identities retain their previous values.
+struct FMeshInstanceTransformChange
+{
+    FRenderProxyKey Proxy{};
+    FMeshInstanceId Identity{};
+    FTransform3D LocalTransform{};
+};
+
 struct FRenderProxy
 {
     std::uint64_t Object = 0;
@@ -108,6 +118,18 @@ struct FRenderScenePacket
         return std::span<const FRenderProxyChange>{Changes};
     }
 
+    // Proxy keys are scene-local. Retain only the weak ownership identity of
+    // the first publication, even if intermediate snapshots have gone away.
+    // Copies and independently assembled packets start a new identity scope.
+    [[nodiscard]] static bool SameScene(const FRenderSceneSnapshot& A, const FRenderSceneSnapshot& B) noexcept
+    {
+        if (!A || !B) { return false; }
+        if (A == B) { return true; }
+        const auto Left = Source(A);
+        const auto Right = Source(B);
+        return !Left.owner_before(Right) && !Right.owner_before(Left);
+    }
+
     // Producer only, before publication. Weak endpoints prevent a chain of
     // retained snapshots and reject copies or unrelated scenes at the same
     // revision. Standalone packets without a predecessor need no change set.
@@ -115,12 +137,18 @@ struct FRenderScenePacket
                            std::vector<FRenderProxyChange>&& Entries) noexcept
     {
         Next->Previous = Base;
+        Next->Root = Base ? Source(Base) : Next;
         Next->Publication = Next;
         Next->Changes = std::move(Entries);
     }
 
 private:
-    std::weak_ptr<const FRenderScenePacket> Previous, Publication;
+    static std::weak_ptr<const FRenderScenePacket> Source(const FRenderSceneSnapshot& Snapshot) noexcept
+    {
+        return Snapshot->Publication.lock() == Snapshot ? Snapshot->Root : std::weak_ptr<const FRenderScenePacket>(Snapshot);
+    }
+
+    std::weak_ptr<const FRenderScenePacket> Previous, Publication, Root;
     std::vector<FRenderProxyChange> Changes;
 };
 } // namespace Maho::Gameplay

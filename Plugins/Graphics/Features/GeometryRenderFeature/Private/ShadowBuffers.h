@@ -60,7 +60,6 @@ public:
         Pins.OnDeviceFault();
     }
 
-    void Observe(const FRDGExecution& Execution) const noexcept { Transfer.Observe(Execution); }
     bool Record(FRDGGraphView& Graph, std::string_view Name) const
     {
         std::uint64_t Bytes = 0, Ranges = 0;

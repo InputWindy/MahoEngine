@@ -3,6 +3,7 @@
 #include "CaptureInternal.h"
 #include "CardUpdates.h"
 #include <optional>
+#include <RenderFramework/Detail/AtlasHistory.h>
 #include "SurfaceCacheShaders.h"
 #include <cstring>
 
@@ -213,20 +214,7 @@ class FProvider final : public ISurfaceCache
                               TCompiledShader<TRelight<true,false>>,TCompiledShader<TRelight<true,true>>>;
     FVariants Variants;
     bool Ready=false;
-    std::optional<FCardHistory> Last, Proposed;
-    std::uint64_t Awaiting=0;
-    FRDGExecution Submitted{};
-
-    // No wait for a pending graph. Until submission is confirmed the old
-    // textures may already have changed. A subsequent writer initializes all
-    // cards instead of claiming a hit on either unconfirmed version.
-    void Confirm() noexcept
-    {
-        if (Submitted.GetStatus()==ERDGSubmitStatus::Accepted) Last=std::move(Proposed);
-        else Last.reset();
-        Proposed.reset();
-        Submitted={};
-    }
+    Maho::Detail::TAtlasHistory<FCardHistory> History;
 
     template<bool Bounce,bool Shadow>
     bool Dispatch(const FRenderFrameContext& Ctx,const FRequest& R,const FOutput& Out,
@@ -276,38 +264,13 @@ public:
 
     void Reset() noexcept override
     {
-        Last.reset();
-        Proposed.reset();
-        Awaiting=0;
-        Submitted={};
-    }
-
-    bool Observe(const FRDGExecution& Execution) noexcept override
-    {
-        const auto Status=Execution.GetStatus();
-        if (!Awaiting || Awaiting!=Execution.GraphId || !Execution
-            || (Status!=ERDGSubmitStatus::Accepted && Status!=ERDGSubmitStatus::Pending))
-        {
-            // A read-only declaration could not have changed the atlas.
-            // Losing its submission must not discard the last accepted bake.
-            if (Proposed) Reset();
-            else Awaiting=0;
-            return false;
-        }
-        Awaiting=0;
-        if (Proposed)
-        {
-            Submitted=Execution;
-            if (Status==ERDGSubmitStatus::Accepted) Confirm();
-        }
-        return true;
+        History.Reset();
     }
 
     bool Record(const FRenderFrameContext& Ctx,const FRequest& R,FOutput& Out) override
     {
-        if (!Ready || !Ctx.Caps || (R.Resident && Awaiting)) return false;
-        if (R.Resident && Proposed) Confirm();
-        const auto* Prior=R.Resident && Last ? &*Last : nullptr;
+        const FCardHistory* Prior=nullptr;
+        if (!Ready || !Ctx.Caps || (R.Resident && !History.Resolve(Prior))) return false;
         if (!Validate(Ctx.Builder,R,Prior)) return false;
         const auto& A=*R.Capture;
         const auto& Caps=Ctx.Caps->Raw;
@@ -385,10 +348,9 @@ public:
         {
             if (R.Resident)
             {
-                Awaiting=Graph.GetGraphId();
-                if (!Order.empty() || Result.Binding.DeferredCards || !Prior
-                    || Prior->Lights!=Next.Lights || Prior->Global!=Next.Global)
-                    Proposed=std::move(Next);
+                const bool Changed=!Order.empty() || Result.Binding.DeferredCards || !Prior
+                    || Prior->Lights!=Next.Lights || Prior->Global!=Next.Global;
+                if (Changed ? !History.Stage(Graph,std::move(Next)) : !History.StageReadOnly(Graph)) return false;
             }
             Ctx.Budget.Charge(Result.RelitCards);
             Out=Result;

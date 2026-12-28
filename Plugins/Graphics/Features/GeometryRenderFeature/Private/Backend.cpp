@@ -34,7 +34,7 @@ constexpr std::size_t MaxRecords = UINT32_MAX / (sizeof(T) / sizeof(std::uint32_
 // Preflight a complete instance range. Only reserve for a group larger
 // than the existing capacity so many small groups retain geometric growth.
 template<class T>
-bool ReserveGroup(std::vector<T>& Records, std::uint64_t Count)
+bool ReserveGroup(TSceneRows<T>& Records, std::uint64_t Count)
 {
     if (Count > MaxRecords<T> - Records.size()) return false;
     if (Count > Records.capacity()) Records.reserve(Records.size() + static_cast<std::size_t>(Count));
@@ -113,31 +113,30 @@ bool RegularBlend(const FSkinnedMeshVertex& V, const FPoseSource& Pose)
     // Single influences use a matrix already checked when indexing poses.
     if (Active <= 1) return Active == 1;
     for (auto& Weight : Weights) Weight /= Total;
-    const auto Regular = [&](std::span<const FShaderMatrix4> Bones)
+    FVec3 X{}, Y{}, Z{};
+    for (unsigned I = 0; I < 4; ++I)
     {
-        FVec3 X{}, Y{}, Z{};
-        for (unsigned I = 0; I < 4; ++I)
-        {
-            const auto W = Weights[I];
-            if (W == 0) continue;
-            const auto& M = Bones[V.BoneIndices[I]];
-            X += FVec3{M[0], M[1], M[2]} * W;
-            Y += FVec3{M[4], M[5], M[6]} * W;
-            Z += FVec3{M[8], M[9], M[10]} * W;
-        }
-        const float Det = X.Dot(Y.Cross(Z));
-        return std::isfinite(Det) && Det != 0;
-    };
-    return Regular(Pose.Bones) && (Pose.PreviousBones.empty() || Pose.PreviousBones.data() == Pose.Bones.data()
-        || Regular(Pose.PreviousBones));
+        const auto W = Weights[I];
+        if (W == 0) continue;
+        const auto& M = Pose.Bones[V.BoneIndices[I]];
+        X += FVec3{M[0], M[1], M[2]} * W;
+        Y += FVec3{M[4], M[5], M[6]} * W;
+        Z += FVec3{M[8], M[9], M[10]} * W;
+    }
+    const float Det = X.Dot(Y.Cross(Z));
+    return std::isfinite(Det) && Det != 0;
 }
 
 // Use the full affine product, including shear from an instance rotating
 // inside a non-uniformly scaled parent. Do not transform the batch AABB.
-FAabb3 InstanceBounds(const FMeshAssetMeta& Meta, const FMat4& World)
+FAabb3 LocalBounds(const FMeshAssetMeta& Meta)
 {
-    const FAabb3 Local{{Meta.BoundsMin[0], Meta.BoundsMin[1], Meta.BoundsMin[2]},
-                       {Meta.BoundsMax[0], Meta.BoundsMax[1], Meta.BoundsMax[2]}};
+    return {{Meta.BoundsMin[0], Meta.BoundsMin[1], Meta.BoundsMin[2]},
+            {Meta.BoundsMax[0], Meta.BoundsMax[1], Meta.BoundsMax[2]}};
+}
+
+FAabb3 InstanceBounds(const FAabb3& Local, const FMat4& World)
+{
     const auto E = Local.HalfExtent();
     const auto Extent = [&](int Row)
     {
@@ -279,7 +278,7 @@ struct FMeshEntry
         if (Levels[Level].Stored) return true;
         if (Source.Meta->bIsSkinned)
         {
-            if (!Store(Source.Skinned[Level], Output.SkinVertices, Output.Indices, Levels[Level])) return false;
+            if (!Store(Source.Skinned[Level], Output.SkinVertices, Output.Indices.Edit(), Levels[Level])) return false;
             // Skin keeps its float2 attribute binding, but silhouette input
             // must equal the half2 seen by the shadow casters. Round once on
             // publication, before any camera, velocity or depth pass.
@@ -300,7 +299,7 @@ struct FMeshEntry
             Domain = static_cast<std::uint32_t>(Output.QuantizationBounds.size());
             Output.QuantizationBounds.push_back(Bounds);
         }
-        if (!Store(Source.Rigid[Level], Output.Vertices, Output.Indices, Levels[Level])) return false;
+        if (!Store(Source.Rigid[Level], Output.Vertices.Edit(), Output.Indices.Edit(), Levels[Level])) return false;
         Output.VertexDomains.resize(Output.Vertices.size(), static_cast<std::uint16_t>(Domain));
         return StoreChannels(Output.Channels, Level);
     }
@@ -387,6 +386,8 @@ bool PrepareSpline(const FSplineMeshSegment& Segment, const FMeshEntry& Mesh,
 class FBuild
 {
 public:
+    std::map<std::size_t, FAabb3> InstanceBoxes;
+    bool KnownInstances = true;
     FBuild(FScene& Scene, std::string& Diagnostic) : Out(Scene), Error(Diagnostic) {}
 
     bool Run(const FSceneInput& Input)
@@ -395,13 +396,8 @@ public:
         if (!Out.Snapshot || !Out.Snapshot->Revision || Out.Snapshot->Dimension != ESpaceDimType::Space3D
             || !Out.Snapshot->Origin.IsFinite()) return Fail("Expected a published 3D render scene");
         if (!IndexSources(Input)) return false;
-        for (const auto& Previous : Input.PreviousTransforms)
-            if (!ValidMatrix(Previous.World) || (Previous.Intent && !Previous.Intent->IsValid())
-                || !Transforms.emplace(std::tuple{Previous.Proxy.Object, Previous.Proxy.Kind, Previous.Instance}, &Previous).second)
-                return Fail("Invalid or duplicate previous instance state");
-
         std::unordered_set<FRenderProxyKey, FProxyHash> Seen;
-        std::vector<const FRenderProxy*> Fixed;
+        std::vector<std::size_t> Fixed;
         const auto& Pages = Out.Snapshot->Pages;
         if (!Pages.empty() && !Pages.back()) return Fail("Null scene page");
         Seen.reserve(Out.Snapshot->Size());
@@ -411,8 +407,10 @@ public:
             if (!Page || Page->Proxies.empty() || Page->Proxies.size() > FRenderProxyPage::Capacity
                 || (I + 1 < Pages.size() && Page->Proxies.size() != FRenderProxyPage::Capacity))
                 return Fail("Invalid render scene pagination");
-            for (const auto& Proxy : Page->Proxies)
+            for (std::size_t J = 0; J < Page->Proxies.size(); ++J)
             {
+                const auto& Proxy = Page->Proxies[J];
+                ProxyIndex = I * FRenderProxyPage::Capacity + J;
                 if (!IsValidRenderProxy(Proxy) || !Seen.insert(Proxy.Key()).second)
                     return Fail("Invalid or duplicate render proxy");
                 switch (Proxy.Key().Kind)
@@ -423,7 +421,7 @@ public:
                 case ERenderProxyKind::Decal: break;
                 case ERenderProxyKind::SkeletalMesh:
                 case ERenderProxyKind::SplineMesh:
-                case ERenderProxyKind::Landscape: Fixed.push_back(&Proxy); break;
+                case ERenderProxyKind::Landscape: Fixed.push_back(ProxyIndex); break;
                 default:
                     if (Out.Batches.empty()) Out.Batches.emplace_back();
                     if (!Emit(Proxy)) return false;
@@ -432,12 +430,13 @@ public:
         }
         // The GPU appends to one contiguous rigid range. Fixed streams then
         // use one draw range per object, in original scene order.
-        for (const auto* Proxy : Fixed)
+        for (const auto Index : Fixed)
         {
+            ProxyIndex = Index;
             auto& Batch = Out.Batches.emplace_back();
             Batch.First = static_cast<std::uint32_t>(Out.Candidates.size());
             Batch.ObjectIndex = static_cast<std::uint32_t>(Out.Objects.size());
-            if (!Emit(*Proxy)) return false;
+            if (!Emit((*Out.Snapshot)[Index])) return false;
         }
         // Selected LODs were validated during packing. Validate every
         // remaining source without allocating any additional vertex payload.
@@ -446,8 +445,15 @@ public:
                 if (!Mesh.Levels[I].Stored && !FVertexChannelStore::Validate(
                         Mesh.Source.Meta->Lods[I].VertexCount, Mesh.Source.Channels[I].Streams))
                     return Fail("Invalid vertex channels on unselected LOD");
-        if (!Transforms.empty()) return Fail("Previous transform has no matching proxy instance");
-        if (!Out.MaterialDisplacements.empty() && !ExpandDisplacements()) return false;
+        if (!Out.MaterialDisplacements.empty() && !ExpandDisplacements(Out.Candidates.Edit())) return false;
+        // Keep the GPU draw order untouched. The identity rows double as the
+        // duplicate check and merge index. Already ordered input stays linear.
+        const auto Key = [&](const FObjectIdentity& Row) { return Row.Key(*Out.Snapshot); };
+        if (!std::ranges::is_sorted(Out.Identities, {}, Key))
+            std::ranges::sort(Out.Identities, {}, Key);
+        for (std::size_t I = 1; I < Out.Identities.size(); ++I)
+            if (Out.Identities[I].Instance.IsKnown() && Key(Out.Identities[I]) == Key(Out.Identities[I-1]))
+                return Fail("Duplicate instance identity in proxy");
         return true;
     }
 
@@ -458,11 +464,11 @@ private:
         return false;
     }
 
-    bool ExpandDisplacements()
+public:
+    bool ExpandDisplacements(std::span<FCandidate> Remaining)
     {
         // Sections of the same instance are contiguous. Use one envelope
         // across all its LODs, including per-instance material overrides.
-        auto Remaining = std::span(Out.Candidates);
         while (!Remaining.empty())
         {
             const auto ObjectId = Remaining.front().Draw.ObjectIndex;
@@ -498,6 +504,7 @@ private:
         return true;
     }
 
+private:
     bool IndexSources(const FSceneInput& Input)
     {
         if (Input.Materials.size() > UINT32_MAX) return Fail("Material table overflow");
@@ -535,8 +542,7 @@ private:
         {
             if (!Pose.Pose.IsValid() || !Pose.Skeleton.IsValid() || Pose.Bones.empty()
                 || Pose.Bones.size() > MaxRecords<FShaderMatrix4>
-                || (!Pose.PreviousBones.empty() && Pose.Bones.size() != Pose.PreviousBones.size())
-                || !std::ranges::all_of(Pose.Bones, ValidMatrix) || !std::ranges::all_of(Pose.PreviousBones, ValidMatrix)
+                || !std::ranges::all_of(Pose.Bones, ValidMatrix)
                 || !Poses.emplace(FRevisionKey{Pose.Pose, Pose.Revision}, &Pose).second)
                 return Fail("Invalid or duplicate bone palette");
         }
@@ -562,35 +568,12 @@ private:
         }, P.Payload);
     }
 
-    bool Object(const FMat4& World, FAabb3 Bounds, FRenderProxyKey Key, std::uint32_t Instance = 0)
+    bool Object(const FMat4& World, FAabb3 Bounds, FMeshInstanceId Instance = {})
     {
         if (Out.Objects.size() >= MaxRecords<FVertexObjectData>) return Fail("Object address overflow");
         auto& Data = Out.Objects.emplace_back();
         std::ranges::copy(World.M, Data.World.begin());
         Data.PreviousWorld = Data.World;
-        if (!Transforms.empty())
-        {
-            const auto It = Transforms.find({Key.Object,Key.Kind,Instance});
-            if (It != Transforms.end())
-            {
-                const auto& Previous = *It->second;
-                Data.PreviousWorld = Previous.World;
-                // Store rejection, so unchanged instances cost no extra
-                // storage and retain the zero-initialized object record.
-                if (Previous.VisibilityMask && (Candidate.VisibilityMask & ~*Previous.VisibilityMask))
-                    Data.Padding[1] = ~*Previous.VisibilityMask;
-                if (Previous.Intent)
-                {
-                    using E = ERenderParticipation;
-                    constexpr auto WPO = E::VertexDisplacement;
-                    constexpr auto Views = static_cast<std::uint32_t>(E::MainView)
-                        | static_cast<std::uint32_t>(E::Capture) | static_cast<std::uint32_t>(E::ContributeGI);
-                    Data.Padding[2] = Previous.Intent->Allows(WPO) != Candidate.Intent.Allows(WPO)
-                        ? Views : Candidate.Intent.Flags & ~Previous.Intent->Flags & Views;
-                }
-                Transforms.erase(It);
-            }
-        }
         if (!ValidMatrix(Data.World)) return Fail("Singular or non-finite object transform");
         const auto Center = Bounds.Center();
         const auto Half = Bounds.HalfExtent();
@@ -599,6 +582,9 @@ private:
         Candidate.HalfSize = {Half.X, Half.Y, Half.Z, 0};
         Candidate.Draw.ObjectIndex = static_cast<std::uint32_t>(Out.Objects.size() - 1);
         Candidate.Batch = static_cast<std::uint32_t>(Out.Batches.size() - 1);
+        Out.Identities.push_back({ProxyIndex, Candidate.Draw.ObjectIndex, Candidate.Batch, Instance,
+                                 Candidate.Intent, Candidate.VisibilityMask,
+                                 static_cast<std::uint32_t>(Out.Candidates.size()), 0});
         return true;
     }
 
@@ -615,6 +601,7 @@ private:
         Candidate.Draw.MaterialIndex = Row->second;
         Candidate.IndexCount = Count;
         Out.Candidates.push_back(Candidate);
+        ++Out.Identities.back().SectionCount;
         ++Out.Batches.back().Count;
         return true;
     }
@@ -625,7 +612,6 @@ private:
         if (!Proxy.Pose.IsValid())
         {
             Batch.Bones.assign(Mesh.RequiredBones, FVertexObjectData::Identity);
-            Batch.PreviousBones = Batch.Bones;
             return true;
         }
         const auto It = Poses.find({Proxy.Pose, Proxy.PoseRevision});
@@ -646,9 +632,7 @@ private:
                 Checked.set(Level);
             }
         }
-        const auto Previous = Pose.PreviousBones.empty() ? Pose.Bones : Pose.PreviousBones;
         Batch.Bones.assign(Pose.Bones.begin(), Pose.Bones.end());
-        Batch.PreviousBones.assign(Previous.begin(), Previous.end());
         return true;
     }
 
@@ -677,6 +661,7 @@ private:
             if (It == Streams.end() || !It->second->Find(Range, 0)) return Fail("Missing or incomplete instance range");
             Stream = It->second;
             Count = Range.Count;
+            InstanceBoxes.emplace(ProxyIndex, LocalBounds(Meta));
         }
         else if constexpr (Skinned)
         {
@@ -691,6 +676,7 @@ private:
         for (const auto& Window : Windows) SectionsPerObject += Meta.Lods[Window.Level].Submeshes.size();
         if (!ReserveGroup(Out.Objects, Count) || !ReserveGroup(Out.Candidates, SectionsPerObject * Count))
             return Fail("Instance range exceeds shader address space");
+        if (Count > Out.Identities.capacity()) Out.Identities.reserve(Out.Objects.capacity());
         for (const auto& Window : Windows)
             if (!Mesh.Upload(Out, Window.Level)) return Fail("Mesh buffer or 16-bit domain address overflow");
         for (std::uint32_t I = 0; I < Count; ++I)
@@ -699,12 +685,13 @@ private:
             {
                 const auto* Item = Stream->Find(Proxy.Instances, I);
                 if (!Item || !Item->IsValid()) return Fail("Invalid instance transform or intent");
+                KnownInstances &= Item->Identity.IsKnown();
                 Candidate.Intent = Item->Intent.Resolve(P.Intent);
                 Candidate.VisibilityMask = P.VisibilityMask & Item->VisibilityMask;
                 const auto World = Parent * Item->LocalTransform.ToRelativeMatrix();
-                if (!Object(World, InstanceBounds(Meta, World), P.Key(), I)) return false;
+                if (!Object(World, InstanceBounds(LocalBounds(Meta), World), Item->Identity)) return false;
             }
-            else if (!Object(Parent, P.RelativeWorldAabb, P.Key())) return false;
+            else if (!Object(Parent, P.RelativeWorldAabb)) return false;
             if constexpr (!Skinned && !std::is_same_v<T, FSplineMeshProxy>)
             {
                 if (!CoverDecodedPositions(Candidate, Out.Objects.back().World, Mesh.Bounds))
@@ -740,7 +727,7 @@ private:
         FLodWindows Windows;
         if (!Windows.Build(Proxy.Lod, Hints.empty() ? 1 : Hints.size(),
             [&](auto I) { return Hints.empty() ? 1.f : Hints[I]; })) return Fail("Invalid landscape LOD range");
-        if (!Object(World, P.RelativeWorldAabb, P.Key())) return false;
+        if (!Object(World, P.RelativeWorldAabb)) return false;
         auto& Batch = Out.Batches.back();
         Batch.Geometry = EGeometry::Landscape;
         Batch.Heightmap = Source.Heightmap;
@@ -787,7 +774,7 @@ private:
     FScene& Out;
     std::string& Error;
     std::unordered_map<FAssetGuid, std::uint32_t, FAssetGuidHasher> Rows;
-    std::map<std::tuple<std::uint64_t, ERenderProxyKind, std::uint32_t>, const FPreviousTransform*> Transforms;
+    std::size_t ProxyIndex = 0;
     std::map<FRevisionKey, FMeshEntry> Meshes;
     std::map<FRevisionKey, const FMeshInstanceStreamView*> Streams;
     std::map<FRevisionKey, const FPoseSource*> Poses;
@@ -798,21 +785,170 @@ private:
     FCandidate Candidate{};
 };
 
-class FBackend final : public IBackend
+// Bounds are the only mesh metadata needed after a full import. Restrict the
+// fast path to packets with invariant identity, section and batch layouts.
+bool SameBatch(FRenderProxy Old, const FRenderProxy& Next)
 {
+    if (Old.Key() != Next.Key() || !IsValidRenderProxy(Next)) return false;
+    Old.RelativeWorldAabb = Next.RelativeWorldAabb;
+    const auto Range = [](auto& P) -> decltype(auto)
+    {
+        if (auto* Item = std::get_if<FFoliageProxy>(&P.Payload)) return (Item->Instances);
+        return (std::get<FInstancedStaticMeshProxy>(P.Payload).Instances);
+    };
+    if (Range(Old).Revision == Range(Next).Revision) return false;
+    Range(Old).Revision = Range(Next).Revision;
+    return Old == Next;
+}
+} // namespace
+
+struct FScene::FInstanceLayout
+{
+    std::map<std::size_t, FAabb3> Boxes;
+};
+
+class FSceneCompiler final : public IBackend
+{
+    static void Seal(const std::shared_ptr<FScene>& Scene) noexcept
+    {
+        Scene->Publication = Scene;
+        Scene->Objects.Sealed = Scene->Candidates.Sealed = Scene->Identities.Sealed = true;
+        Scene->Vertices.Sealed = Scene->Indices.Sealed = Scene->VertexDomains.Sealed = true;
+    }
+
 public:
     std::shared_ptr<const FScene> Build(const FSceneInput& Input, std::string& Error) const override
     {
         Error.clear();
         auto Scene = std::make_shared<FScene>();
-        if (!FBuild(*Scene, Error).Run(Input)) return {};
+        FBuild Compiler(*Scene, Error);
+        if (!Compiler.Run(Input)) return {};
+        if (Compiler.KnownInstances && !Compiler.InstanceBoxes.empty() && Scene->Batches.size() == 1
+            && Scene->Batches.front().Geometry == EGeometry::Rigid)
+        {
+            auto Layout = std::make_shared<FScene::FInstanceLayout>();
+            Layout->Boxes = std::move(Compiler.InstanceBoxes);
+            Scene->Layout = std::move(Layout);
+            Seal(Scene);
+        }
         return Scene;
     }
+
+    std::shared_ptr<const FScene> UpdateTransforms(const FScene& Base, FRenderSceneSnapshot Snapshot,
+        std::span<const FMeshInstanceTransformChange> Changes, std::string& Error) const override
+    {
+        Error.clear();
+        const auto Fail = [&](const char* Message) -> std::shared_ptr<const FScene>
+        {
+            Error = Message;
+            return {};
+        };
+        if (!Snapshot || !Base.SharesRigidLayout(Base) || Snapshot->Dimension != Base.Snapshot->Dimension
+            || Snapshot->Origin != Base.Snapshot->Origin || !Snapshot->Revision
+            || !FRenderScenePacket::SameScene(Base.Snapshot, Snapshot))
+            return Fail("Expected the same rigid scene and origin");
+        if (Snapshot == Base.Snapshot && Changes.empty()) return Base.Publication.lock();
+        const auto Proxies = Snapshot->ChangesSince(Base.Snapshot);
+        if (!Proxies || Snapshot->Revision <= Base.Snapshot->Revision
+            || Snapshot->Pages.size() != Base.Snapshot->Pages.size())
+            return Fail("Missing direct predecessor or changed scene layout");
+        std::unordered_set<std::size_t> Declared, Revised;
+        for (const auto& Proxy : *Proxies)
+        {
+            const auto I = Proxy.Before;
+            if (I != Proxy.After || I >= Base.Snapshot->Size() || !Declared.insert(I).second
+                || (*Base.Snapshot)[I].Key() != Proxy.Key)
+                return Fail("Expected only instance revisions and their world bounds to change");
+        }
+        // Even an alternative publisher cannot establish continuity by
+        // omitting a change or reporting an index outside a page.
+        std::size_t Verified = 0;
+        for (std::size_t I = 0; I < Snapshot->Pages.size(); ++I)
+        {
+            const auto& Current = Snapshot->Pages[I];
+            const auto& Before = Base.Snapshot->Pages[I];
+            if (Current == Before) continue;
+            if (!Current || Current->Proxies.size() != Before->Proxies.size())
+                return Fail("Invalid instance scene pagination");
+            for (std::size_t J = 0; J < Current->Proxies.size(); ++J)
+            {
+                const auto& A = Before->Proxies[J];
+                const auto& B = Current->Proxies[J];
+                if (A == B) continue;
+                const auto Index = I*FRenderProxyPage::Capacity+J;
+                if (!Declared.contains(Index) || A.Key() != B.Key() || !IsValidRenderProxy(B))
+                    return Fail("Incomplete update or changed instance layout");
+                // These proxy kinds are deliberately absent from Run's
+                // geometry. A following camera must not force a full import.
+                switch (A.Key().Kind)
+                {
+                case ERenderProxyKind::Sprite:
+                case ERenderProxyKind::Camera:
+                case ERenderProxyKind::Light:
+                case ERenderProxyKind::Decal: break;
+                default:
+                    if (!Base.Layout->Boxes.contains(Index) || !SameBatch(A,B))
+                        return Fail("Changed geometry or batch layout");
+                    Revised.insert(Index);
+                }
+                ++Verified;
+            }
+        }
+        if (Verified != Declared.size()) return Fail("Unchanged instance stream revision");
+        auto Next = std::make_shared<FScene>(Base);
+        Next->Snapshot = std::move(Snapshot);
+        std::unordered_set<std::uint32_t> Written;
+        std::vector<FCandidate> Sections;
+        FBuild Compiler(*Next, Error);
+        for (const auto& Change : Changes)
+        {
+            const auto Key = std::tuple{Change.Proxy.Object, Change.Proxy.Kind,
+                                        Change.Identity.Index, Change.Identity.Generation};
+            const auto KeyOf = [&](const FObjectIdentity& Row) { return Row.Key(*Base.Snapshot); };
+            const auto Row = std::ranges::lower_bound(Base.Identities, Key, {}, KeyOf);
+            if (!Change.Identity.IsKnown() || Row == Base.Identities.end() || KeyOf(*Row) != Key
+                || !Revised.contains(Row->Proxy) || !Written.insert(Row->Object).second)
+                return Fail("Unknown, duplicate or unrevised instance identity");
+            FMeshInstance Instance;
+            Instance.LocalTransform = Change.LocalTransform;
+            if (!Instance.IsValid()) return Fail("Invalid local transform");
+            const auto& P = (*Next->Snapshot)[Row->Proxy];
+            const auto World = FMat4::MakeTRS(P.RelativePosition, P.Rotation, P.Scale)
+                * Instance.LocalTransform.ToRelativeMatrix();
+            auto Object = Base.Objects[Row->Object];
+            std::ranges::copy(World.M, Object.World.begin());
+            Object.PreviousWorld = Object.World;
+            const auto Bounds = InstanceBounds(Base.Layout->Boxes.at(Row->Proxy), World);
+            const auto Center = Bounds.Center(), Half = Bounds.HalfExtent();
+            if (!ValidMatrix(Object.World) || !Bounds.IsValid() || !Center.IsFinite() || !Half.IsFinite())
+                return Fail("Invalid instance transform or bounds");
+            Sections.clear();
+            for (std::size_t I = Row->FirstSection; I < Row->FirstSection + Row->SectionCount; ++I)
+            {
+                auto& C = Sections.emplace_back(Base.Candidates[I]);
+                C.Center = {Center.X, Center.Y, Center.Z, C.Center[3]};
+                C.HalfSize = {Half.X, Half.Y, Half.Z, C.HalfSize[3]};
+                const auto Domain = Base.VertexDomains[C.Draw.VertexOffset];
+                if (!CoverDecodedPositions(C, Object.World, Base.QuantizationBounds[Domain]))
+                    return Fail("Unrepresentable decoded instance bounds");
+            }
+            if (!Next->MaterialDisplacements.empty() && !Compiler.ExpandDisplacements(Sections)) return {};
+            auto& Objects = Next->Objects;
+            Objects.EditPage(Row->Object / Objects.PageSize)[Row->Object % Objects.PageSize] = Object;
+            auto& Table = Next->Candidates;
+            for (std::size_t I = 0; I < Sections.size(); ++I)
+            {
+                const auto At = Row->FirstSection + I;
+                Table.EditPage(At/Table.PageSize)[At%Table.PageSize] = Sections[I];
+            }
+        }
+        Seal(Next);
+        return Next;
+    }
 };
-} // namespace
 
 std::unique_ptr<IBackend> CreateBackend()
 {
-    return std::make_unique<FBackend>();
+    return std::make_unique<FSceneCompiler>();
 }
 } // namespace Maho::GPUDriven

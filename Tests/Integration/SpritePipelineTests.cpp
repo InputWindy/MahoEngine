@@ -104,7 +104,7 @@ struct TPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::Canvas2D>, Re
 };
 
 template<class TSprite>
-using TRenderer = TRenderFramework<ERenderProfile::Canvas2D, TPolicy<TSprite>>;
+using TRenderer = TRenderFrameworkWithPolicy<TPolicy<TSprite>>;
 
 static_assert(TRenderer<FCanvas>::SupportsPipeline<FCanvas, FLight, FUI, FOutput>());
 using FUICanvas = TUIRenderFeature<FUICanvasTraits>;
@@ -509,7 +509,7 @@ class FSpritePipelineTests final : public FEngineBase
         FLight Post;
         FUI UI;
         FOutput Output;
-        TRenderFramework<ERenderProfile::Canvas2D, FShadowPolicy> Renderer;
+        TRenderFrameworkWithPolicy<FShadowPolicy> Renderer;
         REQUIRE(Renderer.AssemblePipeline(Output, UI, Post, Canvas, ShadowFeature));
         FRenderFrameworkDesc Desc;
         Desc.InitialExtent = Size;
@@ -575,7 +575,7 @@ class FSpritePipelineTests final : public FEngineBase
         FBad Sprite;
         FLight Post;
         FOutput Output;
-        TRenderFramework<ERenderProfile::Canvas2D,TProgramPolicy<FBad,false>> Renderer;
+        TRenderFrameworkWithPolicy<TProgramPolicy<FBad,false>> Renderer;
         REQUIRE(Renderer.AssemblePipeline(Sprite, Post, Output));
         REQUIRE(!Renderer.Initialize(WorkerPool(), {.InitialExtent=Size}));
         REQUIRE(Sprite.GetBackend().WasCleanupSuccessful());
@@ -588,7 +588,7 @@ class FSpritePipelineTests final : public FEngineBase
         FBad Sprite;
         FLight Post;
         FOutput Output;
-        TRenderFramework<ERenderProfile::Canvas2D,TProgramPolicy<FBad,false>> Renderer;
+        TRenderFrameworkWithPolicy<TProgramPolicy<FBad,false>> Renderer;
         REQUIRE(Renderer.AssemblePipeline(Sprite, Post, Output));
         REQUIRE(Renderer.Initialize(WorkerPool(), {.InitialExtent=Size}));
         auto& Batch = Sprite.GetBackend();
@@ -618,7 +618,7 @@ class FSpritePipelineTests final : public FEngineBase
         FShadow ShadowFeature;
         FLight Post;
         FOutput Output;
-        TRenderFramework<ERenderProfile::Canvas2D,TProgramPolicy<FStage,Plane>> Renderer;
+        TRenderFrameworkWithPolicy<TProgramPolicy<FStage,Plane>> Renderer;
         if constexpr (Plane) REQUIRE(Renderer.AssemblePipeline(ShadowFeature, Canvas, Post, Output));
         else REQUIRE(Renderer.AssemblePipeline(Canvas, Post, Output));
         REQUIRE(Renderer.Initialize(WorkerPool(), {.InitialExtent=Size}));

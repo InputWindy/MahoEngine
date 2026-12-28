@@ -6,12 +6,14 @@
 
 namespace Maho::Forward
 {
-// Optional. The project supplies a current-graph pyramid created with
-// HZB::FHistory::Describe, or imports its own history image of that shape.
-// History rotation and retirement are owned by the project.
+// Optional. Supply a transient pyramid created with HZB::FHistory::Describe,
+// or a target from History->Import and its owner. The history tracks the
+// actual producer's ticket. The project controls GPU resource retirement.
 struct FHZBTarget
 {
+    static constexpr bool bDeclarationOnly = true;
     FRDGTextureHandle Current{};
+    HZB::FHistory* History{};
 };
 
 struct FDepthExport
@@ -24,7 +26,7 @@ struct FDepthExport
         if (!Target || !Depth.ReverseZ || !Context.Builder.GetTextureDesc(Depth.Texture)
             || !Context.Builder.GetTextureDesc(Target->Current)) return false;
         Context.Blackboard->RequireResult<HZB::FPyramids>();
-        Out.Views.push_back({Depth.Texture, Target->Current});
+        Out.Views.push_back({Depth.Texture, Target->Current, Target->History});
         return true;
     }
 };

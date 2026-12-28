@@ -96,6 +96,7 @@ struct FRDGCompileStats
 	std::uint32_t AsyncComputePassCount    = 0;
 	std::uint32_t TimedPassCount           = 0; ///< Graphics intervals scheduled, including zero-duration samples.
 	std::uint32_t SubmitBatchCount         = 0;
+	std::uint32_t CrossGraphWaitBatchCount = 0; ///< Planned waits. Failed speculative readers may drop out at submit.
 	std::uint32_t TransientTextureCount    = 0;
 	std::uint32_t TransientBufferCount     = 0;
 	std::uint64_t UnaliasedTransientBytes  = 0;
@@ -303,6 +304,7 @@ namespace Detail
 {
 // Construction and deletion stay in the module that knows the concrete type.
 using FRDGObject = std::unique_ptr<const void, void (*)(const void*) noexcept>;
+struct FRDGSubmission;
 
 // Contract implemented by the selected RDG backend. Only FRDGBuilder owns a recording.
 class IRDGRecording
@@ -310,6 +312,9 @@ class IRDGRecording
 public:
 	[[nodiscard]] virtual bool IsOpen() const noexcept = 0;
 	virtual void Cancel() noexcept = 0;
+	// OpenGraph allocates the same result that ExecuteGraph gives to the submit task.
+	// Cancel must invalidate it even after a failed compile consumed the draft.
+	std::shared_ptr<FRDGSubmission> Submission;
 	// Invoke the factory synchronously at most once. Retain ownership until all
 	// recording callbacks and captures are gone. Failure faults the declaration.
 	[[nodiscard]] virtual const void* AllocObject(TUniqueFunction<FRDGObject()> Construct) noexcept = 0;
@@ -369,28 +374,52 @@ namespace Detail
 struct FRDGSubmission
 {
 	std::atomic<ERDGSubmitStatus> Status{ERDGSubmitStatus::Pending};
+	// The compiler may already have published internal resource dependencies
+	// when dispatch fails. Its Failed marker must survive builder cancellation.
+	enum class EDispatch : std::uint8_t { Declaring, Scheduled, Cancelled };
+	std::atomic<EDispatch> Dispatch{EDispatch::Declaring};
+	void Scheduled() noexcept { Dispatch.store(EDispatch::Scheduled, std::memory_order_release); }
+	void CancelDeclaration() noexcept
+	{
+		auto State = EDispatch::Declaring;
+		Dispatch.compare_exchange_strong(State, EDispatch::Cancelled, std::memory_order_release);
+	}
 	FRHISubmitResult DeviceResult{}; // Published with Status, independent of slot reuse.
 	FRDGFailure Failure{}; // Published by the release-store of Failed.
 };
 }
 
-/// @brief A valid Task joins this graph's CPU recording and submission only.
-/// Wait it on the same task system. GPU completion and presentation are separate.
-struct FRDGExecution
+/// Read-only result shared by all declarations in one graph. Does not retain the
+/// graph, its callbacks or any history owners. Hold the RDG lease while in use.
+/// Pending covers declaration and asynchronous submission. Invalid after abort
+/// or rejection before scheduling. Accepted does not imply GPU completion.
+struct FRDGSubmissionTicket
 {
-	FTaskHandle Task{};
 	std::uint64_t GraphId = 0;
 	std::size_t Slot = SIZE_MAX;
 
-	FRDGExecution() = default;
-	FRDGExecution(FTaskHandle Handle, std::uint64_t Id, std::size_t Index,
+	FRDGSubmissionTicket() = default;
+	[[nodiscard]] bool operator==(const FRDGSubmissionTicket&) const noexcept = default;
+	FRDGSubmissionTicket(std::uint64_t Id, std::size_t Index,
 		std::shared_ptr<const Detail::FRDGSubmission> Result) noexcept
-		: Task(Handle), GraphId(Id), Slot(Index), Submission(std::move(Result)) {}
+		: GraphId(Id), Slot(Index), Submission(std::move(Result)) {}
+	/// Presence only. An aborted graph still has a result.
+	[[nodiscard]] explicit operator bool() const noexcept { return bool(Submission); }
+	[[nodiscard]] bool IsScheduled() const noexcept
+	{
+		return Submission && Submission->Dispatch.load(std::memory_order_acquire)
+			== Detail::FRDGSubmission::EDispatch::Scheduled;
+	}
 	/// Independent of later graph executions and slot reuse. Keep the service
 	/// lease while retaining execution results. Accepted does not mean GPU complete.
 	[[nodiscard]] ERDGSubmitStatus GetStatus() const noexcept
 	{
-		return Submission ? Submission->Status.load(std::memory_order_acquire) : ERDGSubmitStatus::Invalid;
+		if (!Submission) return ERDGSubmitStatus::Invalid;
+		using E = Detail::FRDGSubmission::EDispatch;
+		const auto Dispatch = Submission->Dispatch.load(std::memory_order_acquire);
+		if (Dispatch == E::Declaring) return ERDGSubmitStatus::Pending;
+		if (Dispatch == E::Cancelled) return ERDGSubmitStatus::Invalid;
+		return Submission->Status.load(std::memory_order_acquire);
 	}
 	/// Before publication, or if the graph failed before submitting, Status is NotSubmitted.
 	/// The presentation result belongs to this graph, including after subsequent submissions.
@@ -404,10 +433,20 @@ struct FRDGExecution
 	{
 		return GetStatus() == ERDGSubmitStatus::Failed ? Submission->Failure : FRDGFailure{};
 	}
-	[[nodiscard]] operator bool() const noexcept { return Task.IsValid(); }
-
 private:
 	std::shared_ptr<const Detail::FRDGSubmission> Submission;
+};
+
+/// A valid Task joins this graph's CPU recording and submission only.
+/// Wait it on the same task system. GPU completion and presentation are separate.
+struct FRDGExecution : FRDGSubmissionTicket
+{
+	FTaskHandle Task{};
+	FRDGExecution() = default;
+	FRDGExecution(FTaskHandle Handle, std::uint64_t Id, std::size_t Index,
+		std::shared_ptr<const Detail::FRDGSubmission> Result) noexcept
+		: FRDGSubmissionTicket(Id, Index, std::move(Result)), Task(Handle) {}
+	[[nodiscard]] operator bool() const noexcept { return Task.IsValid(); }
 };
 
 /// Borrowed declaration access for features. Only the owning builder can consume
@@ -424,6 +463,11 @@ class FRDGGraphView
 public:
 	[[nodiscard]] explicit operator bool() const noexcept { return IsValid(); }
 	[[nodiscard]] bool IsValid() const noexcept { return Recording && Recording->IsOpen(); }
+	[[nodiscard]] FRDGSubmissionTicket SubmissionTicket() const noexcept
+	{
+		if (!IsValid()) return {};
+		return {Recording->GetGraphId(), Recording->GetSlot(), Recording->Submission};
+	}
 
 	/// Construct one immutable CPU snapshot on the declaration thread. The returned
 	/// pointer is borrowed by this graph only. Capture it by value in any number
@@ -451,7 +495,7 @@ public:
 	}
 
 	/// Register a synchronous driver callback only for CPU writes to slot-owned
-	/// storage. Execute waits for this slot before the callbacks. Failure cancels
+	/// storage. Runs after placement and slot admission, before recording. Failure cancels
 	/// submission. No callback runs for abandoned graphs.
 	[[nodiscard]] bool OnSlotReady(TUniqueFunction<bool()> Prepare)
 	{
@@ -647,6 +691,7 @@ public:
 	using FRDGGraphView::IsValid;
 	using FRDGGraphView::HasBuildError;
 	using FRDGGraphView::GetGraphId;
+	using FRDGGraphView::SubmissionTicket;
 	using FRDGGraphView::GetSlot;
 	using FRDGGraphView::AllocObject;
 	using FRDGGraphView::OnSlotReady;

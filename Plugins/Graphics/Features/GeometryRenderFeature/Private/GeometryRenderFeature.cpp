@@ -17,6 +17,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
@@ -50,15 +51,9 @@ FRDGBufferHandle Uniform(FRDGGraphView& Graph, const V& Data)
         "GPUDriven.Uniform"}, std::as_bytes(std::span(&Data, 1)));
 }
 
-// A scene packet is immutable. A slot retains its input buffers until
-// OnSlotReady for its next graph or a successful drain. No recorded callback
-// captures a feature, mutable scene, service pointer or producer span.
-struct FResident : Private::FSceneBuffers
+// Independent of the current transform and the last submitted transform.
+struct FDrawPlan
 {
-    Private::FGeometryUpload Transfer;
-    std::shared_ptr<const FScene> Scene;
-    std::shared_ptr<const FHierarchy> Tree;
-    std::shared_ptr<const FVirtualRecords> Nano;
     FQuantizedVertexLayout Layout;
     std::vector<std::uint32_t> ChannelHeader, SkinHeader;
     std::vector<std::shared_ptr<const FQuantizedStreams>> Prefix;
@@ -78,6 +73,35 @@ struct FResident : Private::FSceneBuffers
     bool UniformResolveUses = true;
     std::uint32_t ExtraCommands{}, ExtraCounters{};
     std::uint64_t DeviceBytes = 0, TextureBytes = 0;
+    std::vector<std::uint32_t> Ranges;
+    std::vector<std::uint32_t> TaggedRows, Transparent;
+    std::vector<Private::FTransparentRun> UnsortedRuns;
+    Private::FDrawLayers TransparentLayers{};
+    std::uint32_t Blends = 0, DeformedBlends = 0;
+    std::uint32_t MaxRigidCorners = 0;
+};
+
+// A scene packet is immutable. A slot retains its input buffers until
+// OnSlotReady for its next graph or a successful drain. No recorded callback
+// captures a feature, mutable scene, service pointer or producer span.
+struct FResident : Private::FSceneBuffers, FDrawPlan
+{
+    Private::FGeometryUpload Transfer;
+    std::shared_ptr<const FScene> Scene;
+    // Motion belongs to a transition, never to the immutable scene itself.
+    // Static reuse takes no extra object storage or lookup.
+    std::shared_ptr<const FScene> MotionBase;
+    TSceneRows<FVertexObjectData> MotionObjects;
+    std::vector<std::uint32_t> PriorBatches;
+    const auto& ObjectRows() const noexcept { return MotionObjects.empty() ? Scene->Objects : MotionObjects; }
+    const FBatch& PreviousBatch(std::size_t Index) const noexcept
+    {
+        if (MotionBase && Index < PriorBatches.size() && PriorBatches[Index] < MotionBase->Batches.size())
+            return MotionBase->Batches[PriorBatches[Index]];
+        return Scene->Batches[Index];
+    }
+    std::shared_ptr<const FHierarchy> Tree;
+    std::shared_ptr<const FVirtualRecords> Nano;
 
     void DescribeResidency(FSceneUploadStats& Stats) const noexcept
     {
@@ -91,16 +115,86 @@ struct FResident : Private::FSceneBuffers
         return DeviceBytes <= Limits.DeviceGeometryBytes && TextureBytes <= Limits.MaterialTextureBytes
             && Budget.ReserveBytes(DeviceBytes) && Budget.ReserveBytes(TextureBytes);
     }
-    std::vector<std::uint32_t> Ranges;
-    std::vector<std::uint32_t> TaggedRows, Transparent;
-    std::vector<Private::FTransparentRun> UnsortedRuns;
-    Private::FDrawLayers TransparentLayers{};
-    std::uint32_t Blends = 0, DeformedBlends = 0;
-    std::uint32_t MaxRigidCorners = 0;
-
     const FScene& Geometry() const noexcept
     {
         return Nano && Nano->BaseScene ? *Nano->BaseScene : *Scene;
+    }
+
+    bool ReusableLayout(const FScene& Next)
+    {
+        return !Tree && !Nano && !ExtraCounters && Transparent.empty()
+            && Next.SharesRigidLayout(*Scene) && Transfer.Ready();
+    }
+
+    bool PrivateTables() const noexcept
+    {
+        return !Objects.Readers && !Candidates.Readers;
+    }
+
+    // Only borrow an exclusive retiring slot. Plan uses the immutable CPU
+    // mirror of its actual bytes, including any previous motion overlay.
+    // A failed admission cannot publish a partially modified mirror.
+    bool ReuseRigid(FResident& Previous, bool Exclusive, std::vector<FRHIHostBufferWrite>& Writes,
+                    FSceneUploadStats& Stats)
+    {
+        static_cast<FDrawPlan&>(*this) = Previous;
+        Device = Previous.Device;
+        const auto New = Buffers(), Old = Previous.Buffers();
+        for (std::size_t I = 0; I < New.size(); ++I)
+        {
+            if (!Old[I]->Handle.IsValid()) continue;
+            if (!Exclusive)
+            {
+                // The donor may still be used by another graph. Share only
+                // immutable geometry and tables with accepted contents.
+                if (New[I] == &Objects || New[I] == &Candidates)
+                {
+                    New[I]->Desc = Old[I]->Desc;
+                    New[I]->Handle = Device->CreateBuffer(New[I]->Desc);
+                    if (!New[I]->Handle.IsValid()) return false;
+                    New[I]->Owned = true;
+                    ++Stats.ResidentBuffersCreated;
+                    continue;
+                }
+                if (!Old[I]->Readers) Old[I]->Readers = std::make_shared<Private::FBuffer::FReaders>();
+            }
+            // Shared static allocations keep their reader count. The
+            // remaining buffers are adopted only in OnSlotReady.
+            *New[I] = *Old[I];
+            New[I]->Owned = false;
+        }
+        const auto Update = [&]<class T>(const Private::FBuffer& To, const TSceneRows<T>& Current,
+                                          const TSceneRows<T>& Before, std::uint64_t& Compared)
+        {
+            static_assert(std::is_trivially_copyable_v<T>);
+            if (To.Owned)
+            {
+                Stats.ResidentUploadBytes += To.Desc.SizeBytes;
+                if (!Current.IsPaged()) Writes.push_back({To.Handle, std::as_bytes(Current.Contiguous()), 0});
+                else for (std::size_t I = 0; I < Current.PageCount(); ++I)
+                    Writes.push_back({To.Handle, std::as_bytes(Current.Page(I)), I*Current.PageSize*sizeof(T)});
+                return;
+            }
+            Current.VisitChangedPages(Before, [&](std::size_t I, auto Rows, auto Prior)
+            {
+                Compared += Rows.size();
+                std::size_t Start = 0;
+                for (std::size_t J = 0; J <= Rows.size(); ++J)
+                {
+                    if (J < Rows.size() && std::memcmp(&Rows[J], &Prior[J], sizeof(T))) continue;
+                    if (J > Start)
+                    {
+                        const auto Bytes = std::as_bytes(Rows.subspan(Start, J-Start));
+                        Writes.push_back({To.Handle, Bytes, (I * Current.PageSize + Start) * sizeof(T)});
+                        Stats.ResidentUploadBytes += Bytes.size();
+                    }
+                    Start = J+1;
+                }
+            });
+        };
+        Update(Objects, ObjectRows(), Previous.ObjectRows(), Stats.ObjectRowsCompared);
+        Update(Candidates, Scene->Candidates, Previous.Scene->Candidates, Stats.CandidateRowsCompared);
+        return true;
     }
 
     bool Plan(IRHIResources& RHI, const FRHICapabilities& Caps, const FPrograms& Programs,
@@ -109,6 +203,14 @@ struct FResident : Private::FSceneBuffers
               std::vector<FRHIHostBufferWrite>& Writes, FSceneUploadStats& Stats)
     {
         const auto& S = *Scene;
+        const bool CanBorrow = Previous && Exclusive && Previous->PrivateTables();
+        if (Previous && (CanBorrow || Limits.bReserveInstanceTables)
+            && !Tree && !Nano && Previous->ReusableLayout(S))
+        {
+            if (!Previous->AdmitResidency(Limits, Budget)) return false;
+            return ReuseRigid(*Previous, CanBorrow, Writes, Stats);
+        }
+        Stats.CandidateRowsPlanned = S.Candidates.size();
         if (!S.Snapshot || S.Materials.size() != Surfaces.size() || Programs.Slots().size() != Surfaces.size()
             || (!S.MaterialDisplacements.empty() && S.MaterialDisplacements.size() != Surfaces.size())
             || S.Candidates.empty() || S.Batches.empty()
@@ -140,14 +242,15 @@ struct FResident : Private::FSceneBuffers
                 || Batch.Count > Caps.MaxIndirectDrawCount || Batch.Geometry > EGeometry::Landscape
                 || (Batch.Geometry != EGeometry::Rigid && Batch.ObjectIndex >= S.Objects.size())) return false;
             Instances |= Batch.Geometry == EGeometry::Rigid;
-            if (Batch.Geometry == EGeometry::Skin && (Batch.Bones.empty() || Batch.Bones.size() != Batch.PreviousBones.size()
+            if (Batch.Geometry == EGeometry::Skin && (Batch.Bones.empty()
                 || Batch.Bones.size() > Caps.MaxStorageBufferRange / sizeof(FShaderMatrix4))) return false;
             if (Batch.Geometry == EGeometry::Landscape && (!Batch.Heightmap.IsValid()
                 || !Batch.Tile.Fits(Batch.Width, Batch.Height))) return false;
             const auto Start=Direct.size();
             std::uint32_t BatchMask = 0;
-            for (const auto& Item : std::span(S.Candidates).subspan(Next, Batch.Count))
+            for (std::size_t RowIndex = Next; RowIndex < Next+Batch.Count; ++RowIndex)
             {
+                const auto& Item = S.Candidates[RowIndex];
                 const auto& D = Item.Draw;
                 if (!Item.Intent.IsValid() || Item.Batch != Ranges.size() || D.ObjectIndex >= S.Objects.size()
                     || D.MaterialIndex >= S.Materials.size() || D.IndexOffset >= IndexCount
@@ -181,7 +284,7 @@ struct FResident : Private::FSceneBuffers
                         UnsortedRuns.back().Layers.Include(Item);
                     }
                     TransparentLayers.Include(Item);
-                    Transparent.push_back(static_cast<std::uint32_t>(&Item - S.Candidates.data()));
+                    Transparent.push_back(static_cast<std::uint32_t>(RowIndex));
                 }
                 BatchMask |= BlendBit(Mode);
                 if (Batch.Geometry == EGeometry::Rigid && Mode == ESurfaceBlend::Opaque)
@@ -329,7 +432,9 @@ struct FResident : Private::FSceneBuffers
                     To.Owned = false;
                     return true;
                 }
-                if (Published && !Streaming && !(Previous->Nano && Previous->Nano->BaseScene) && Unchanged())
+                const bool Reserve = Limits.bReserveInstanceTables && !Tree && !Nano && S.SharesRigidLayout(S)
+                    && (Field == &FResident::Objects || Field == &FResident::Candidates);
+                if (!Reserve && Published && !Streaming && !(Previous->Nano && Previous->Nano->BaseScene) && Unchanged())
                 {
                     if (!From.Readers) From.Readers = std::make_shared<Private::FBuffer::FReaders>();
                     To = From;
@@ -377,6 +482,39 @@ struct FResident : Private::FSceneBuffers
         {
             if (!Allocate(Field, Name, Usage, Bytes(Current).size(), [&]{ return Same(Current,Old); })) return false;
             Diff(this->*Field, Bytes(Current), Bytes(Old));
+            return true;
+        };
+        const auto AddRows = [&]<class T>(Private::FBuffer FResident::* Field, std::string_view Name,
+            const TSceneRows<T>& Current, const TSceneRows<T>& Before, std::uint64_t& Compared)
+        {
+            if (!Current.IsPaged() && !Before.IsPaged())
+            {
+                if (Previous && Current.Contiguous().data() != Before.Contiguous().data())
+                    Compared += Current.size();
+                return Add(Field, Name, U::Storage, Current.Contiguous(), Before.Contiguous());
+            }
+            const auto Equal = [&]
+            {
+                if (Before.size() != Current.size()) return false;
+                for (std::size_t I = 0; I < Current.PageCount(); ++I)
+                {
+                    const auto A = Current.Page(I), Other = Before.Page(I);
+                    if (A.data() == Other.data()) continue;
+                    Compared += A.size();
+                    if (!Same(A, Other)) return false;
+                }
+                return true;
+            };
+            if (!Allocate(Field,Name,U::Storage,Current.size()*sizeof(T),Equal)) return false;
+            const auto& To = this->*Field;
+            if (To.Readers) return true;
+            for (std::size_t I = 0; I < Current.PageCount(); ++I)
+            {
+                const auto A = Current.Page(I);
+                const auto Prior = !To.Owned ? Before.Page(I) : std::span<const T>{};
+                if (!To.Owned && A.data()!=Prior.data()) Compared += A.size();
+                Diff(To,Bytes(A),Bytes(Prior),I*Current.PageSize*sizeof(T));
+            }
             return true;
         };
         const auto& Old = Previous ? *Previous->Scene : S;
@@ -522,14 +660,15 @@ struct FResident : Private::FSceneBuffers
                 if (WriteVertices || WriteIndices || WriteChannels) ++Stats.GeometryUploadWindows;
             }
         }
-        if ((Instances && !Add(&FResident::Objects, "GPUDriven.Objects", U::Storage, S.Objects, Old.Objects))
+        if ((Instances && !AddRows(&FResident::Objects, "GPUDriven.Objects", ObjectRows(),
+                    Previous ? Previous->ObjectRows() : ObjectRows(), Stats.ObjectRowsCompared))
             || !Add(&FResident::SkinVertices, "GPUDriven.SkinVertices", U::Vertex,
                     Mesh.SkinVertices, PriorMesh.SkinVertices)
             || !Allocate(&FResident::SkinChannels, "GPUDriven.SkinChannels", U::Storage,
                          (SkinHeader.size() + Mesh.SkinChannels.Words().size()) * Word, [&]{
                              return Same(SkinHeader,Previous->SkinHeader)
                                  && Same(Mesh.SkinChannels.Words(),PriorMesh.SkinChannels.Words()); })
-            || !Add(&FResident::Candidates, "GPUDriven.Candidates", U::Storage, S.Candidates, Old.Candidates)
+            || !AddRows(&FResident::Candidates, "GPUDriven.Candidates", S.Candidates, Old.Candidates, Stats.CandidateRowsCompared)
             || (!UnsortedRuns.empty() && !Add(&FResident::TransparentIDs, "Translucency.CandidateIDs", U::Storage,
                     Transparent, Previous ? Previous->Transparent : Transparent))
             || !Add(&FResident::Windows, "GPUDriven.Windows", U::Storage, Ranges, Previous ? Previous->Ranges : Ranges))
@@ -621,7 +760,7 @@ bool ValidView(const FView& View)
     const auto Finite = [](float V) { return std::isfinite(V); };
     if (!std::isfinite(View.LodScale) || View.LodScale <= 0) return false;
     if (!View.Scene || !View.Scene->Snapshot || !std::ranges::all_of(View.ViewProjection, Finite)
-        || !std::ranges::all_of(View.MaterialEye(), Finite) || !Finite(View.MaterialTime) || !Finite(View.PreviousMaterialTime)
+        || !std::ranges::all_of(View.MaterialEye(), Finite) || !Finite(View.MaterialTime)
         || !std::ranges::all_of(View.Sun, Finite) || View.Sun[3] < 0 || View.Sun[3] > 1) return false;
     if (View.Scene->bRequiresVirtualCut != (View.VirtualGeometry != nullptr)) return false;
     const auto& L = View.Sun;
@@ -669,7 +808,8 @@ struct FDraw
 bool DrawDirect(const FRenderFrameContext& Context, const FView& View, std::size_t ViewIndex, const FPrograms& Programs,
                 const FInputs& Resources, const FOutput& Output, const FRDGRenderTargetBindingSlots& Targets,
                 const FResident& Pool, std::uint32_t BlendMask,
-                std::span<const Private::FTransparentRun> Runs = {}, FRDGBufferHandle Motion = {})
+                std::span<const Private::FTransparentRun> Runs = {}, FRDGBufferHandle Motion = {},
+                float PreviousMaterialTime = 0)
 {
     auto& Graph = Context.Builder;
     const auto& Scene = *View.Scene;
@@ -781,11 +921,16 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, std::size
                 const bool HasChannels = !Pool.Geometry().SkinChannels.empty();
                 if (New)
                 {
-                    auto Data = Scene.Objects[Batch.ObjectIndex];
+                    auto Data = Pool.ObjectRows()[Batch.ObjectIndex];
                     Data.Padding[0] = HasChannels ? 1u : 0u;
                     Object = Uniform(Graph, Data);
                     Bones = Palette(Batch.Bones);
-                    if (!View.DepthOnly) Previous = Palette(Batch.PreviousBones);
+                    if (!View.DepthOnly)
+                    {
+                        const auto& Prior = Pool.PreviousBatch(BatchIndex);
+                        if (Prior.Bones.size() != Batch.Bones.size()) return {};
+                        Previous = &Prior == &Batch ? Bones : Palette(Prior.Bones);
+                    }
                 }
                 // An empty directory makes the binding unreachable. Bind an
                 // existing read-only buffer without inventing dummy geometry.
@@ -810,8 +955,10 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, std::size
                 auto& D = Entry->second;
                 if (New)
                 {
-                    D.Object = Uniform(Graph, Scene.Objects[Batch.ObjectIndex]);
-                    D.Current = Uniform(Graph, Batch.Spline);
+                    D.Object = Uniform(Graph, Pool.ObjectRows()[Batch.ObjectIndex]);
+                    auto Spline = Batch.Spline;
+                    Spline.Previous = Pool.PreviousBatch(BatchIndex).Spline.Current;
+                    D.Current = Uniform(Graph, Spline);
                 }
                 FQuantizedSplineParameters P{Resources.Vertices, Resources.Indices, D.Object, D.Current};
                 if (!EmitGeometry(TQuantizedSplineFactory<>{}, TQuantizedSplineFactory<DepthFetch<false>>{},
@@ -821,7 +968,12 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, std::size
             case EGeometry::Landscape:
             {
                 auto [Entry, New] = Deformations.try_emplace(BatchIndex);
-                if (New) Entry->second.Current = Uniform(Graph, Batch.Tile);
+                if (New)
+                {
+                    auto Tile = Batch.Tile;
+                    Tile.Object = Pool.ObjectRows()[Batch.ObjectIndex];
+                    Entry->second.Current = Uniform(Graph, Tile);
+                }
                 FLandscapeVertexParameters P{Resources.Indices, FindHeight(Graph, Heights, Batch), Entry->second.Current};
                 if (!EmitGeometry(FLandscapeVertexFactory{}, TLandscapeDepthFactory<false>{},
                                   TLandscapeDepthFactory<true>{}, P)) return {};
@@ -832,7 +984,7 @@ bool DrawDirect(const FRenderFrameContext& Context, const FView& View, std::size
         return [Draws = std::move(Draws), Depth, Globals = Resources.Globals, Table = Resources.Table,
                 Indirect = Output.Commands, CountBuffer = Output.Counts, Visible = Output.Visible, Translucent, Motion,
                 Push = FPassParameters{View.ViewProjection, Sun,
-                    {View.MaterialTime,View.PreviousMaterialTime,float(Context.TargetExtent.Width),float(Context.TargetExtent.Height)},
+                    {View.MaterialTime,Motion.IsValid() ? PreviousMaterialTime : View.MaterialTime,float(Context.TargetExtent.Width),float(Context.TargetExtent.Height)},
                     View.MaterialEye()}](const FRDGPassContext& Ctx)
         {
             auto& Cmd = Ctx.CommandList;
@@ -953,6 +1105,8 @@ struct FRasterInputs
     FRDGBufferHandle SelectionRows{};
     std::vector<FRDGRenderTargetBindingSlots> Targets;
     std::vector<FRDGBufferHandle> Motion;
+    std::uint64_t PreviousGraphId = 0;
+    float PreviousMaterialTime = 0;
 };
 } // namespace
 
@@ -968,7 +1122,36 @@ struct FGeometryBackend::FState
     IRHIResources* Device = nullptr;
     std::vector<std::shared_ptr<FResident>> Slots;
     Private::FGeometryPins Pins;
-    std::uint64_t Declared = 0;
+    struct FSubmittedScene
+    {
+        FRDGSubmissionTicket Ticket;
+        std::shared_ptr<const FScene> Scene;
+        float MaterialTime = 0;
+    };
+    FSubmittedScene Accepted;
+    std::deque<FSubmittedScene> Candidates;
+
+    // Graph ids identify projections, not ordering across slots. Consume the
+    // driver's actual submission order and never advance on a rejected graph.
+    bool ConfirmScenes() noexcept
+    {
+        // Do not let an earlier asynchronous submission hide a cancelled
+        // tail or a second draft that could execute out of declaration order.
+        while (!Candidates.empty() && !Candidates.back().Ticket.IsScheduled())
+        {
+            if (Candidates.back().Ticket.GetStatus() == ERDGSubmitStatus::Pending) return false;
+            Candidates.pop_back();
+        }
+        while (!Candidates.empty())
+        {
+            auto& Next = Candidates.front();
+            const auto Status = Next.Ticket.GetStatus();
+            if (Status == ERDGSubmitStatus::Pending) break;
+            if (Status == ERDGSubmitStatus::Accepted) Accepted = std::move(Next);
+            Candidates.pop_front();
+        }
+        return true;
+    }
     bool Released = true;
 
     std::shared_ptr<FResident> Prepare(const FRenderFrameContext& Context, const FView& View,
@@ -981,11 +1164,14 @@ struct FGeometryBackend::FState
             ? View.VirtualGeometry->Packet->Records : nullptr;
         if ((View.VirtualGeometry && (!Nano || Nano->Scene != View.Scene))
             || (View.Hierarchy && View.Hierarchy->Scene != View.Scene)) return {};
+        const auto Base = bVelocity && Accepted.Scene != View.Scene ? Accepted.Scene : nullptr;
         const auto Matches = [&](const auto& Entry)
         {
-            return Entry && Entry->Scene == View.Scene && Entry->Tree == View.Hierarchy && Entry->Nano == Nano;
+            return Entry && Entry->Scene == View.Scene && Entry->MotionBase == Base && Entry->Tree == View.Hierarchy && Entry->Nano == Nano;
         };
-        if (Matches(Slots[Index]))
+        const bool Reserve = View.Residency.bReserveInstanceTables && !View.Hierarchy && !Nano
+            && View.Scene->SharesRigidLayout(*View.Scene);
+        if (Matches(Slots[Index]) && (!Reserve || (Slots[Index].use_count()==1 && Slots[Index]->PrivateTables())))
         {
             if (!Slots[Index]->AdmitResidency(View.Residency, Context.Budget)) return {};
             Slots[Index]->DescribeResidency(Stats);
@@ -997,18 +1183,27 @@ struct FGeometryBackend::FState
         FResident* Previous = nullptr;
         // Mutable streaming cuts use a separate high-water allocation per
         // flight slot. Sharing those would force a full copy at every change.
-        if (!Nano || !Nano->BaseScene)
+        if (!Reserve && (!Nano || !Nano->BaseScene))
             for (const auto& Entry : Slots)
                 if (Matches(Entry)) { Resources = Entry; break; }
         if (!Resources)
         {
             Resources = std::make_shared<FResident>();
             Resources->Scene = View.Scene;
+            Resources->MotionBase = Base;
+            if (Base && !ResolveObjectHistory(*View.Scene, Base.get(), Resources->MotionObjects,
+                    &Resources->PriorBatches, Stats.HistoryRowsCompared)) return {};
             Resources->Tree = View.Hierarchy;
             Resources->Nano = Nano;
             // Only the driver reads or writes Slots. A shared entry is immutable.
-            if (Slots[Index].use_count() == 1) Previous = Slots[Index].get();
-            if (!Resources->Plan(*Device, Context.Caps->Raw, Programs, Surfaces, Slots[Index].get(),
+            auto* Source = Slots[Index].get();
+            // A cold slot can borrow another slot's admitted rigid draw
+            // plan. It never inherits that slot's motion or writable tables.
+            if (Reserve && (!Source || !Source->ReusableLayout(*View.Scene)))
+                for (const auto& Entry : Slots)
+                    if (Entry && Entry->ReusableLayout(*View.Scene)) { Source = Entry.get(); break; }
+            if (Source == Slots[Index].get() && Slots[Index].use_count() == 1) Previous = Source;
+            if (!Resources->Plan(*Device, Context.Caps->Raw, Programs, Surfaces, Source,
                     Previous != nullptr, View.Residency, Context.Budget, Writes, Stats)) return {};
         }
         else if (!Resources->AdmitResidency(View.Residency, Context.Budget)) return {};
@@ -1040,8 +1235,8 @@ struct FGeometryBackend::FState
         {
             const auto* X = A.Occlusion;
             const auto* Y = BView.Occlusion;
-            if (X && Y && (X->Current == Y->Current || X->Current == Y->Previous
-                || Y->Current == X->Previous)) return true;
+            if (X && Y && (X->Current() == Y->Current() || X->Current() == Y->Previous()
+                || Y->Current() == X->Previous())) return true;
             return A.VirtualGeometry && BView.VirtualGeometry
                 && A.VirtualGeometry->FeedbackDestination.IsValid()
                 && A.VirtualGeometry->FeedbackDestination == BView.VirtualGeometry->FeedbackDestination;
@@ -1067,6 +1262,7 @@ struct FGeometryBackend::FState
                     if (SharesWrites(Prior, Capture) || Conflicts(Prior.DepthOnly, Capture.DepthOnly)) return false;
             }
         }
+        if (bVelocity && !ConfirmScenes()) return false;
         // Admission and host writes happen exactly once per slot, even if
         // multiple independent cameras reference this packet in the graph.
         FOutput Main{};
@@ -1106,7 +1302,12 @@ struct FGeometryBackend::FState
         Requests.Views.resize(Count + 1);
         Requests.EnableResolve = bResolve;
         Raster.Targets.resize(Count + 1);
-        if (bVelocity) Raster.Motion.resize(Count + 1);
+        if (bVelocity)
+        {
+            Raster.Motion.resize(Count + 1);
+            Raster.PreviousGraphId = Accepted.Ticket.GraphId;
+            Raster.PreviousMaterialTime = Accepted.Scene ? Accepted.MaterialTime : View.MaterialTime;
+        }
         Raster.Pool = Pool.get();
         Raster.Programs = &Programs;
         if (Pool)
@@ -1156,7 +1357,7 @@ struct FGeometryBackend::FState
                 if (!PrepareView(Context, Captures->Views[I], Raster, Views.Captures[I], Result.Views[I],
                     Requests.Views[I+1], I+1)) return false;
         }
-        Declared = Graph.GetGraphId();
+        if (bVelocity) Candidates.push_back({Graph.SubmissionTicket(), View.Scene, View.MaterialTime});
         return true;
     }
 
@@ -1202,14 +1403,7 @@ struct FGeometryBackend::FState
                 ERHIFormat::R32G32_UInt, T::ColorAttachment | T::Sampled, "GPUDriven.SurfaceData"});
             if (View.Occlusion)
             {
-                const auto& H = *View.Occlusion;
-                // Distinct depth grids can produce identical padded pyramids.
-                // Validate the unpadded source before importing either image.
-                if (H.SourceExtent != Extent || !H.Current.IsValid() || H.Current == H.Previous) return false;
-                const auto Desc = FOcclusion::Describe(Extent);
-                Output.Pyramid = Graph.ImportExternalTexture("GPUDriven.Current", H.Current, Desc, ERHITextureState::Undefined);
-                if (H.Previous.IsValid()) Previous = Graph.ImportExternalTexture("GPUDriven.Previous", H.Previous, Desc);
-                if (!Output.Pyramid.IsValid() || (H.Previous.IsValid() && !Previous.IsValid())) return false;
+                if (!View.Occlusion->Import(Graph, Extent, Output.Pyramid, Previous)) return false;
             }
             Images.SceneDepth.Texture = Graph.CreateTransientTexture({Context.TargetExtent.Width, Context.TargetExtent.Height,
                 1, Context.Caps->DepthFormat, T::DepthStencilAttachment | T::Sampled, "GPUDriven.Depth"});
@@ -1231,8 +1425,13 @@ struct FGeometryBackend::FState
                     std::array<std::uint32_t,4> Selection;
                 };
                 static_assert(sizeof(FMotionView)==9*16);
+                // A skipped capture can reference an older camera than the last
+                // accepted object pose. No object layer may reuse that pair.
+                const bool Stale = Projection->HasHistory && (!Projection->PreviousGraphId
+                    || Projection->PreviousGraphId != Raster.PreviousGraphId);
                 Raster.Motion[Index] = Uniform(Graph, FMotionView{Projection->StableViewProjection,
-                    Projection->PreviousViewProjection, {static_cast<std::uint32_t>(View.Purpose(Index)),View.VisibilityMask,0,0}});
+                    Projection->PreviousViewProjection, {static_cast<std::uint32_t>(View.Purpose(Index)),
+                        Stale ? 0u : View.VisibilityMask,0,0}});
                 if (!Raster.Motion[Index].IsValid()) return false;
                 Images.Velocity.Texture = Graph.CreateTransientTexture({Extent.Width,Extent.Height,1,
                     ERHIFormat::R16G16B16A16_SFloat, T::ColorAttachment | T::Sampled | T::TransferSrc,
@@ -1345,24 +1544,16 @@ bool FGeometryBackend::OnAttach(const FRenderContext& Context)
 
 void FGeometryBackend::OnRecord(const FRenderFrameContext& Context)
 {
-    State->Declared = 0;
     const auto* View = Context.Blackboard ? Context.Blackboard->Find<FView>() : nullptr;
     if (!Context.Caps || !State->Device || !View || !ValidView(*View) || !State->Record(Context, *View))
         Context.RequestAbort();
 }
 
-void FGeometryBackend::Observe(const FRDGExecution& Execution) noexcept
-{
-    auto& S = *State;
-    if (!Execution || Execution.GraphId != S.Declared || Execution.Slot >= S.Slots.size()) return;
-    S.Declared = 0;
-    if (auto& Packet = S.Slots[Execution.Slot]) Packet->Transfer.Observe(Execution);
-}
-
 void FGeometryBackend::OnDetach(const FRenderContext& Context) noexcept
 {
     auto& S = *State;
-    S.Declared = 0;
+    S.Candidates.clear();
+    S.Accepted = {};
     S.Slots.clear();
     S.Pins = {};
     S.Released = S.Programs.Release(Context);
@@ -1379,7 +1570,8 @@ void FGeometryBackend::OnDeviceFault() noexcept
             Resident->Transfer.OnDeviceFault();
         }
     S.Pins.OnDeviceFault();
-    S.Declared = 0;
+    S.Candidates.clear();
+    S.Accepted = {};
     S.Slots.clear();
     S.Programs.OnDeviceFault();
     S.Device = nullptr;
@@ -1434,20 +1626,20 @@ bool Rasterize(const FRenderFrameContext& Context, const FVisibilityPasses* Reso
         if (!Resolve || !Resolve->Record(Context, View, Pass, {Programs.Service(), Programs.ResolvePrograms(),
             Resources.Globals, Resources.Table, Resources.Objects, Resources.Vertices, Resources.Indices,
             Resources.Textures, Late, Pool.MaxRigidCorners, Targets, Motion,
-            Programs.Visibility(), Raster.SelectionRows, Pool.DisplacementImages, Active})) return false;
+            Programs.Visibility(), Raster.SelectionRows, Pool.DisplacementImages, Active, Raster.PreviousMaterialTime})) return false;
         LoadAttachments(Targets);
         if ((Pool.DeformedBlends & OpaqueMask)
-            && !DrawDirect(Context, View, Index, Programs, Resources, Pass, Targets, Pool, OpaqueMask, {}, Motion)) return false;
+            && !DrawDirect(Context, View, Index, Programs, Resources, Pass, Targets, Pool, OpaqueMask, {}, Motion, Raster.PreviousMaterialTime)) return false;
     }
     else
     {
         const auto Mask = View.DepthOnly ? OpaqueMask : OpaqueMask | MaskedMask;
-        if (!DrawDirect(Context, View, Index, Programs, Resources, Pass, Targets, Pool, Mask, {}, Motion)) return false;
+        if (!DrawDirect(Context, View, Index, Programs, Resources, Pass, Targets, Pool, Mask, {}, Motion, Raster.PreviousMaterialTime)) return false;
     }
     if (Selected.Masked.Counts.IsValid())
     {
         Targets.DepthStencil.Load = ERHILoadOp::Load;
-        if (!DrawDirect(Context, View, Index, Programs, Resources, Selected.Masked, Targets, Pool, MaskedMask, {}, Motion)) return false;
+        if (!DrawDirect(Context, View, Index, Programs, Resources, Selected.Masked, Targets, Pool, MaskedMask, {}, Motion, Raster.PreviousMaterialTime)) return false;
     }
     if (Late)
     {

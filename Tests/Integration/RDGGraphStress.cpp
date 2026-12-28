@@ -106,7 +106,13 @@ struct FGraphStress
 	{
 		const auto Id = Graph.GetGraphId();
 		const auto Index = Graph.GetSlot();
+		const auto Ticket = Graph.SubmissionTicket();
+		Check(Ticket && Ticket == Graph.View().SubmissionTicket() && !Ticket.IsScheduled()
+			&& Ticket.GetStatus() == ERDGSubmitStatus::Pending, "one declaration result");
 		const auto Scheduled = Graph.Execute(Tasks);
+		Check(Ticket.IsScheduled() == bool(Scheduled) && !Graph.SubmissionTicket()
+			&& (Scheduled ? Ticket == Scheduled : Ticket.GetStatus() == ERDGSubmitStatus::Invalid),
+			"graph did not settle the original ticket");
 		Check(!Scheduled || (Scheduled.GraphId == Id && Scheduled.Slot == Index), "execution identity");
 		if (Scheduled) Tasks.Wait(Scheduled.Task);
 		Check(!Graph && !Graph.IsValid() && !Graph.GetGraphId() && Graph.GetSlot() == SIZE_MAX,
@@ -635,7 +641,9 @@ struct FGraphStress
 		for (auto It = Order.rbegin(); It != Order.rend(); ++It)
 		{
 			const auto N = *It;
+			const auto Ticket = Drafts[N].SubmissionTicket();
 			auto Graph = std::move(Drafts[N]);
+			Check(Ticket == Graph.SubmissionTicket() && !Drafts[N].SubmissionTicket(), "reverse draft identity");
 			const auto Id = Graph.GetGraphId();
 			const auto Index = Graph.GetSlot();
 			if (N % 8 == 3) Graph.Abort();
@@ -644,8 +652,12 @@ struct FGraphStress
 			{
 				const auto Execution = Graph.Execute(Tasks);
 				Require(Execution && Execution.GraphId == Id && Execution.Slot == Index && !Graph, "reverse execution");
+				Check(Ticket == Execution && Ticket.IsScheduled(), "parallel ticket assigned to wrong graph");
 				LastExecuted = Id;
 			}
+			if (N % 8 == 3 || N % 8 == 7)
+				Check(!Ticket.IsScheduled() && Ticket.GetStatus() == ERDGSubmitStatus::Invalid,
+					"cancelled parallel draft retained a pending ticket");
 			FRDGGraphInspectSnapshot Snap;
 			Require(Rdg.GetLastCompiledGraphSnapshot(Snap) && Snap.GraphId == LastExecuted,
 				"snapshot must follow execution order, not declaration order");
@@ -834,8 +846,9 @@ struct FGraphStress
 				std::none_of(Probe->Inputs.begin(), Probe->Inputs.end(), [](const auto& P) { return P.expired(); }),
 				"recording lost an immutable input before dispatch");
 			const auto Epoch = Rhi.GetCurrentFrameEpoch();
+			const auto Ticket = Graph.SubmissionTicket();
 			const auto Execution = Graph.Execute(Tasks);
-			Require(Execution && Execution.Task.IsValid(), "schedule frozen recording");
+			Require(Execution && Execution.Task.IsValid() && Ticket == Execution, "schedule frozen recording");
 			const auto Status = Fail ? ERDGSubmitStatus::Failed : ERDGSubmitStatus::Accepted;
 			// A downstream application task may consume the completion handle. All captures,
 			// including those from other chunks after a fault, must already be gone when it starts.
@@ -853,7 +866,8 @@ struct FGraphStress
 			Tasks.Wait(Consumer);
 			Check(Probe->Joined.load(), "completion published before final status or capture cleanup");
 			const bool Drained = Rdg.WaitForSubmissions();
-			Check(Drained == !Fail && Execution.GetStatus() == Status,
+			Check(Drained == !Fail && Execution.GetStatus() == Status && Ticket.GetStatus() == Status
+				&& Ticket.GetFailure().Stage == Execution.GetFailure().Stage,
 				"recording result disagrees with submission status");
 			Check(Rdg.GetLastCompileStats().ExecutedPassCount == Count, "recording pressure was culled");
 			const auto Error = Execution.GetFailure();
@@ -883,10 +897,12 @@ struct FGraphStress
 		FRDGTextureHandle Old{};
 		for (unsigned N = 0; N < 24; ++N)
 		{
+			FRDGSubmissionTicket Ticket;
 			std::weak_ptr<const int> Token, ObjectToken;
 			{
 				FRDGBuilder Candidate(Rdg);
 				Observe(Candidate);
+				Ticket = Candidate.SubmissionTicket();
 				const auto* Object = Candidate.AllocObject<std::shared_ptr<const int>>(std::make_shared<const int>(42));
 				Require(Object != nullptr, "cancellable graph object");
 				ObjectToken = *Object;
@@ -918,6 +934,8 @@ struct FGraphStress
 				}
 			}
 			Check(Token.expired() && ObjectToken.expired(), "cancelled graph retained a closure or an object");
+			Check(Ticket && !Ticket.IsScheduled() && Ticket.GetStatus() == ERDGSubmitStatus::Invalid,
+				"aborted or abandoned builder leaked a pending ticket");
 		}
 		FRDGGraphInspectSnapshot Last{};
 		Check(Rhi.GetCurrentFrameEpoch() == Epoch && Rdg.GetLastCompiledGraphSnapshot(Last)

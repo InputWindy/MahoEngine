@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Sole pluggable extension contract (`IRenderFeature`) for `TRenderFramework<Profile, TTraits>`.
+/// @brief Sole pluggable extension contract (`IRenderFeature`) for the render framework.
 ///
 /// Architectural Model:
 ///   - Symmetric to `IGameplayFeature` in `Plugins/Gameplay/GameplayFramework`:
@@ -82,7 +82,7 @@ struct FRenderFrameContext
 /// Callbacks run serially on the driver. Do not reenter the framework from a callback.
 /// Failed or throwing OnAttach must clean up its own partial state. OnRecord and OnResize
 /// may propagate exceptions. Recording closures must not depend on the feature after drain.
-/// @brief Sole pluggable extension contract for `TRenderFramework<Profile, TTraits>`.
+/// @brief Sole pluggable extension contract for the render framework.
 class IRenderFeature
 {
 public:

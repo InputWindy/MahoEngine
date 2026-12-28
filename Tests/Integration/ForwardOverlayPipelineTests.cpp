@@ -18,6 +18,7 @@ struct FOverlayInput
     FInput Scene;
     std::span<const Sprite::FSprite> Sprites;
     bool OmitTarget = false, BadTarget = false;
+    HZB::FHistory* History{};
 };
 
 template<bool Desktop>
@@ -33,6 +34,15 @@ struct TOverlayPolicy : TPolicy<Desktop>
         FHostInputs::OnBeforeRecordInline(Base);
         Context.Blackboard->Emplace<FSpriteOverlay::FInput>(FSpriteOverlay::FInput{In.Sprites});
         if (In.OmitTarget) return;
+        if (In.History)
+        {
+            FRDGTextureHandle Old{};
+            auto& Out = Context.Blackboard->Emplace<Forward::FHZBTarget>();
+            Out.History = In.History;
+            if (!In.History->Import(Context.Builder, Context.TargetExtent, Out.Current, Old))
+                return Context.RequestAbort();
+            return;
+        }
         auto Desc = HZB::FHistory::Describe(Context.TargetExtent);
         Desc.Usage = Desc.Usage | ERHITextureUsage::TransferSrc;
         if (In.BadTarget) Desc.MipLevels = 1;
@@ -57,14 +67,26 @@ class FCheckHZB final : public TRenderFeatureBase<FCheckTraits>
     FRHIBufferDesc Desc{sizeof(FResults), ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuToCpu, "Test.Mips"};
     FRHIBufferHandle Buffer{};
 public:
+    HZB::FHistory History;
+    std::array<FRHITextureHandle, 2> Images{};
+    bool Cancel = false, Fail = false;
     bool OnAttach(const FRenderContext& Context) override
     {
-        Buffer = Context.RHI->CreateBuffer(Desc);
-        return Buffer.IsValid();
+        try
+        {
+            Buffer = Context.RHI->CreateBuffer(Desc);
+            for (auto& Image : Images) Image = Context.RHI->CreateTexture(HZB::FHistory::Describe(Size));
+            if (Buffer.IsValid() && Images[0].IsValid() && Images[1].IsValid()) return true;
+        }
+        catch (...) { OnDetach(Context); throw; }
+        OnDetach(Context);
+        return false;
     }
-    void OnDeviceFault() noexcept override { Buffer = {}; }
+    void OnDeviceFault() noexcept override { History.Reset(); Images = {}; Buffer = {}; }
     void OnDetach(const FRenderContext& Context) noexcept override
     {
+        History.Reset();
+        for (auto& Image : Images) if (Image.IsValid()) Context.RHI->DestroyTexture(std::exchange(Image, {}));
         if (Buffer.IsValid()) Context.RHI->DestroyBuffer(std::exchange(Buffer, {}));
     }
     void OnRecord(const FRenderFrameContext& Context) override
@@ -74,6 +96,19 @@ public:
         const auto Image = Pyramids->Views[0];
         const auto Texture = Context.Builder.GetTextureDesc(Image);
         CHECK(Texture && Texture->MipLevels >= 5 && Texture->Width > Size.Width/2);
+        const auto* Target = Context.Blackboard->Find<Forward::FHZBTarget>();
+        CHECK(Target);
+        if (Target->History)
+        {
+            CHECK(History.Poll() == ERDGSubmitStatus::Pending);
+            if (Cancel) return Context.RequestAbort();
+            if (Fail)
+                CHECK(Context.Builder.AddPass("Test.FailedHZB", [](IRDGPassBuilder&) -> FRDGExecuteFn
+                {
+                    return [](const FRDGPassContext&) { throw std::runtime_error("Expected HZB failure"); };
+                }, ERDGPassFlags::NeverCull));
+            return;
+        }
         const auto Dst = Context.Builder.ImportExternalBuffer(Desc.DebugName, Buffer, Desc, ERHIBufferState::TransferDst);
         CHECK(Context.Builder.AddPass("Test.ProbeForwardHZB", [=](IRDGPassBuilder& P) -> FRDGExecuteFn
         {
@@ -188,6 +223,29 @@ void RunOverlay(const FWorkerPool& Pool, FTaskSystem& Tasks)
         Expect(Image, 240, 90, {0,51,85,255});
         Expect(Image, 1, 1, {255,0,0,255});
     }
+    // One acceptance, declaration cancellation and asynchronous failure
+    // followed by recovery. The failed camera must not replace the old one.
+    In.History = &Check.History;
+    CHECK(Check.History.Prepare(Check.Images, Size, 42));
+    {
+        const auto Seed = Submit();
+        CHECK(Seed && Renderer.WaitForSubmissions());
+        CHECK(Check.History.Prepare(Check.Images, Size, 9));
+        CHECK(Check.History.GetCommittedGraphId() == Seed.GraphId && !Check.History.Previous().IsValid());
+        Check.Cancel = true;
+        CHECK(!Submit());
+        Check.Cancel = false;
+        CHECK(Check.History.Prepare(Check.Images, Size, 9));
+        Check.Fail = true;
+        const auto Failed = Submit();
+        CHECK(Failed && !Renderer.WaitForSubmissions());
+        CHECK(Check.History.Poll() == ERDGSubmitStatus::Failed && Check.History.GetCommittedGraphId() == Seed.GraphId);
+        Check.Fail = false;
+        CHECK(Check.History.Prepare(Check.Images, Size, 42) && Check.History.Previous() == Check.Images[0]);
+        const auto Recovery = Submit();
+        CHECK(Recovery && Renderer.WaitForSubmissions() && Check.History.GetCommittedGraphId() == Recovery.GraphId);
+    }
+    CHECK(!Renderer.GetBlackboard().Contains<HZB::FRequests>() && !Renderer.GetBlackboard().Contains<Forward::FHZBTarget>());
     CHECK(!Renderer.GetRHI()->GetCounters().ValidationErrors);
     CHECK(!Renderer.GetRHI()->GetCounters().ValidationWarnings);
     Renderer.Shutdown();

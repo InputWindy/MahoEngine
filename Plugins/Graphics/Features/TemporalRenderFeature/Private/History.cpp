@@ -62,7 +62,7 @@ bool FHistory::Initialize(IRHIResources& Device, FRHIExtent2D Size)
 
 bool FHistory::Resize(FRHIExtent2D Size)
 {
-    if (!RHI || Poll() == ERDGSubmitStatus::Pending || Candidate.Projection.GraphId) return false;
+    if (!RHI || Poll() == ERDGSubmitStatus::Pending) return false;
     if (Extent == Size) return true;
 
     // Keep both previous pages intact on failure. Resize is only legal after drain.
@@ -107,7 +107,7 @@ void FHistory::DeviceFault() noexcept
 bool FHistory::Prepare(const FRenderFrameContext& Ctx, const FCamera& Camera,
                        FTemporalProjection& Out) noexcept
 {
-    if (!RHI || !Ctx.Builder || Poll() == ERDGSubmitStatus::Pending || Candidate.Projection.GraphId)
+    if (!RHI || !Ctx.Builder || Poll() == ERDGSubmitStatus::Pending)
         return false;
     const auto GraphId = Ctx.Builder.GetGraphId();
     const auto Grid = Camera.RenderExtent == FRHIExtent2D{} ? Ctx.TargetExtent : Camera.RenderExtent;
@@ -129,6 +129,7 @@ bool FHistory::Prepare(const FRenderFrameContext& Ctx, const FCamera& Camera,
     P.StableViewProjection = Camera.ViewProjection;
     P.HasHistory = CommittedGraph && Next.SourceId == PreviousSourceId
         && !Camera.CameraCut && Camera.HistoryWeight > 0;
+    P.PreviousGraphId = P.HasHistory ? CommittedGraph : 0;
     P.PreviousViewProjection = P.HasHistory ? Previous : P.StableViewProjection;
     P.JitterUV = {Camera.JitterPixels[0] / static_cast<float>(Grid.Width),
                   Camera.JitterPixels[1] / static_cast<float>(Grid.Height)};
@@ -149,19 +150,11 @@ bool FHistory::Prepare(const FRenderFrameContext& Ctx, const FCamera& Camera,
         std::ranges::copy(Transform.M, Next.ClipToPrevious.begin());
         if (!Finite(Next.ClipToPrevious)) return false;
     }
+    Pending = Ctx.Builder.SubmissionTicket();
+    if (!Pending) return false;
     Candidate = Next;
-    Status = ERDGSubmitStatus::Invalid; // Prepared, not yet observed.
     Out = P;
     return true;
-}
-
-bool FHistory::Observe(const FRDGExecution& Execution) noexcept
-{
-    if (!Execution || !Candidate.Recorded || Pending || Execution.GraphId != Candidate.Projection.GraphId)
-        return false;
-    Pending = Execution;
-    const auto State = Poll();
-    return State == ERDGSubmitStatus::Pending || State == ERDGSubmitStatus::Accepted;
 }
 
 ERDGSubmitStatus FHistory::Poll() noexcept
@@ -169,6 +162,8 @@ ERDGSubmitStatus FHistory::Poll() noexcept
     if (!Pending) return Status;
     Status = Pending.GetStatus();
     if (Status == ERDGSubmitStatus::Pending) return Status;
+    if (Status == ERDGSubmitStatus::Accepted && !Candidate.Recorded)
+        Status = ERDGSubmitStatus::Invalid;
     if (Status == ERDGSubmitStatus::Accepted)
     {
         Front ^= 1u;
@@ -183,8 +178,4 @@ ERDGSubmitStatus FHistory::Poll() noexcept
     return Status;
 }
 
-void FHistory::Discard() noexcept
-{
-    if (!Pending) Candidate = {};
-}
 } // namespace Maho::Temporal

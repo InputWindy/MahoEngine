@@ -1,20 +1,14 @@
 // Adapted from Maho2 GPUDriven and VirtualShadowMap 73e19235e358,
 // copyright (c) 2026 InputWindy. MIT license, see LICENSE.Maho2.txt.
 #pragma once
+#include <LightCullingRenderFeature/Detail/LightGrid.h>
 #include <Material/SurfaceLighting.h>
 
 namespace Maho::GPUDriven::LightingShaders
 {
-inline constexpr char Header[] = R"glsl(#version 460
-#include <Maho/Parameters.glsl>
-)glsl";
-
 inline constexpr char Common[] = R"glsl(
 vec4 row(uint i) { return uintBitsToFloat(LightingData[i]); }
 mat4 matrixAt(uint i) { return mat4(row(i),row(i+1u),row(i+2u),row(i+3u)); }
-uint sliceOf(float w) {
-    return uint(clamp(floor(log(max(w,row(8u).w)/row(8u).w)*row(10u).w),0.0,23.0));
-}
 )glsl";
 
 inline constexpr char Surface[] = R"glsl(
@@ -43,7 +37,7 @@ bool surfaceAt(ivec2 p, out SurfacePoint s, out bool receiveShadow) {
     s.clipW = 1.0/position.w;
     s.world = position.xyz*s.clipW;
     s.n = normalize(normal.xyz);
-    vec3 view = row(8u).xyz-s.world;
+    vec3 view = row(4u).xyz-s.world;
     s.v = dot(view,view)>1e-12 ? normalize(view) : s.n;
     s.base = max(albedo.rgb,vec3(0.0));
     s.metal = clamp(albedo.a,0.0,1.0);

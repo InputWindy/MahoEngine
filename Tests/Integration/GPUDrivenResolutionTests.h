@@ -60,7 +60,6 @@ void TestLargeMaterial(FRun& Run)
             const auto N = Run.Tasks.Frame()+1;
             EXPECT(Run.Tasks.Advance(N).Frame == N);
             const auto Graph = Renderer.RenderFrame(Run.Tasks, {.TargetExtent=Extent, .UserFrameData=&View});
-            Run.Assets.Attached->Observe(Graph);
             EXPECT(Graph && Renderer.WaitForSubmissions() && Graph.GetStatus() == ERDGSubmitStatus::Accepted);
             std::uint32_t W{}, H{};
             EXPECT(Renderer.GetRDG()->ReadbackRenderTarget("Output.Color", Graph.Slot,

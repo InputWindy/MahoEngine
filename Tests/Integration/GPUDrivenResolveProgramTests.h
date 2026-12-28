@@ -175,7 +175,6 @@ void TestMaskedOnlyResolve(FRun& Host)
     Guard.Attached = &Feature;
     WaitForPrograms(Feature,*Renderer.GetMaterial());
     FRun Run{Host.Assets,Host.Tasks,Host.ShadowInput};
-    FRun::FScopedObserver Observer{Run,Feature};
     Run.View.Scene = BuildScene(EScene::All);
     Run.View.Heights = {&Host.Assets.HeightImage,1};
     FVisibility Raster{};

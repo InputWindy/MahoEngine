@@ -4,7 +4,6 @@
 #include <RenderFramework/DispatchLimits.h>
 
 #include <algorithm>
-#include <bit>
 #include <cstdint>
 #include <string>
 
@@ -61,32 +60,6 @@ void main() {
         MAHO_WRITE_TEXTURE_2D(Output, R32_SFloat)
     MAHO_END_SHADER_PARAMETERS()
 };
-
-FRHITextureDesc FHistory::Describe(FRHIExtent2D Extent) noexcept
-{
-    // bit_ceil of half the extent is representable even for UINT32_MAX.
-    const auto Half = [](std::uint32_t N) { return N ? std::bit_ceil(N / 2u + N % 2u) : 0u; };
-    const auto Width = Half(Extent.Width);
-    const auto Height = Half(Extent.Height);
-    return {Width, Height, static_cast<std::uint32_t>(std::bit_width((std::max)(Width, Height))),
-        ERHIFormat::R32_SFloat, ERHITextureUsage::Sampled | ERHITextureUsage::Storage, "GPUDriven.HZB"};
-}
-
-std::uint64_t FHistory::RequiredBytes(FRHIExtent2D Extent) noexcept
-{
-    if (!Extent.Width || !Extent.Height) return 0;
-    const auto Desc = Describe(Extent);
-    std::uint64_t Bytes = 0;
-    for (std::uint32_t Mip = 0; Mip < Desc.MipLevels; ++Mip)
-    {
-        const auto Width = (std::max)(1u, Desc.Width >> Mip);
-        const auto Height = (std::max)(1u, Desc.Height >> Mip);
-        const auto Texels = std::uint64_t{Width} * Height;
-        if (Texels > (UINT64_MAX - Bytes) / 4) return 0;
-        Bytes += Texels * 4;
-    }
-    return Bytes;
-}
 
 bool FCompute::Initialize(const FRenderContext& Context)
 {

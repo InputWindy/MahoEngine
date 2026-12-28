@@ -6,7 +6,7 @@ void TestWeightedOIT(FRun& Run)
     namespace Tr = Maho::Translucency;
     using FOITGeometry = TGeometryRenderFeature<TGeometryTraits<Tr::FWeightedOITTraits>>;
     using FSelectionStage = TVisibilityRenderFeature<TVisibilityTraits<true, true, false>>;
-    using FResolveStage = TMaterialResolveRenderFeature<TMaterialResolveTraits<true, false>>;
+    using FResolveStage = TMaterialResolveRenderFeature<FOITGeometry, FSelectionStage>;
     using FOIT = Tr::TRenderFeature<Tr::FWeightedOITTraits>;
     using FAlpha = Tr::TRenderFeature<Tr::FAlphaTraits>;
     static_assert(FRenderer::SupportsPipeline<FOITGeometry, FSelectionStage, FResolveStage, FOIT>());
@@ -107,7 +107,6 @@ void TestWeightedOIT(FRun& Run)
     Attached.Add(Blend);
     Attached.Add(Corrupt);
     Attached.Add(Inspect);
-    FRun::FScopedObserver Observer{Run, Geometry};
     WaitForPrograms(Geometry, *Renderer.GetMaterial());
     Run.ShadowInput.Reset();
 
@@ -118,7 +117,7 @@ void TestWeightedOIT(FRun& Run)
     const auto Layers = [&](float Z, bool Reversed, unsigned Background, unsigned Foreground)
     {
         auto Scene = std::make_shared<FScene>(*Base);
-        std::erase_if(Scene->Candidates, [](const FCandidate& C)
+        std::erase_if(Scene->Candidates.Edit(), [](const FCandidate& C)
         {
             return C.VisibilityMask != Static && C.VisibilityMask != Dynamic;
         });

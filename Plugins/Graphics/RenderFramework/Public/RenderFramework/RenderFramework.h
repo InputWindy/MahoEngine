@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Pure-mechanism, stage-free Graphics Render Framework scaffold (`TRenderFramework<Profile, TTraits>`).
+/// @brief Stage-free graphics framework selected by profile or explicit policy.
 ///
 /// Architectural Model (symmetric to `TGameplayFramework<Dim, GameType, TTraits>`):
 ///   - Zero built-in shaders, zero fixed `ERenderStage` enum, zero hard-coded scene/mesh/camera models.
@@ -89,18 +89,18 @@ struct FRenderFrameParams
     FRenderBudgetPlan Budget{};
 };
 
-/// @brief Composable, stage-free Graphics Render Framework template specialized by `<Profile, TTraits>`.
-template <auto Profile, typename TTraits = TRenderTraits<Profile>>
-class TRenderFramework
+/// @brief Explicit policy entry point. A profile resolves to the same class below.
+template <typename TTraits>
+class TRenderFrameworkWithPolicy
 {
 public:
     using FTraits = TTraits;
 
-    TRenderFramework() = default;
-    ~TRenderFramework() { Shutdown(); }
+    TRenderFrameworkWithPolicy() = default;
+    ~TRenderFrameworkWithPolicy() { Shutdown(); }
 
-    TRenderFramework(const TRenderFramework&) = delete;
-    TRenderFramework& operator=(const TRenderFramework&) = delete;
+    TRenderFrameworkWithPolicy(const TRenderFrameworkWithPolicy&) = delete;
+    TRenderFrameworkWithPolicy& operator=(const TRenderFrameworkWithPolicy&) = delete;
 
     /// Compile-time service pruning only. Device and per-instance requirements
     /// are checked during preflight even for types that pass this query.
@@ -124,8 +124,8 @@ public:
     }
 
     // Register atomically before initialization. Instances are borrowed until
-    // Shutdown. A component cannot be detached from a live typed pipeline.
-    // Additional project probes and external providers can be attached later.
+    // Shutdown. Include probes and external providers here. The set is
+    // closed after validation, including during initialization retries.
     template<class... T>
         requires (SupportsPipeline<T...>())
     [[nodiscard]] bool AssemblePipeline(T&... Stages)
@@ -152,7 +152,7 @@ public:
                 if (LastError.empty()) LastError = "Duplicate render feature in pipeline";
                 return false;
             }
-            for (auto& Entry : Features) Entry.bPipeline = true;
+            bPipelineAssembled = true;
             return true;
         }
         catch (...)
@@ -162,7 +162,7 @@ public:
         }
     }
 
-    /// @brief Registers an owned `IRenderFeature` constructed in-place.
+    /// @brief Registers an owned `IRenderFeature` outside a typed pipeline.
     ///        Can be called before `Initialize()` (attached during `Initialize()`) or after `Initialize()`
     ///        (checked for compatibility & attached immediately; returns `nullptr` if required & incompatible
     ///        or if `OnAttach()` fails).
@@ -170,6 +170,7 @@ public:
         requires std::derived_from<TFeature, IRenderFeature>
     TFeature* AddFeature(TArgs&&... Args)
     {
+        if (!CanRegisterFeature()) return nullptr;
         constexpr bool Pruned = []
         {
             if constexpr (requires { typename TFeature::FFeatureTraits; })
@@ -191,11 +192,11 @@ public:
         }
     }
 
-    /// @brief Attaches a non-owning external `IRenderFeature*`. Caller retains ownership and must keep
+    /// @brief Attaches an external `IRenderFeature*` outside a typed pipeline. Caller must keep
     ///        the object alive until `DetachExternalFeature()` or `Shutdown()`.
     bool AttachExternalFeature(IRenderFeature* Feature)
     {
-        if (Feature == nullptr) { return false; }
+        if (!Feature || !CanRegisterFeature()) return false;
         for (const FFeatureEntry& Entry : Features)
         {
             if (Entry.Feature == Feature) { return false; }
@@ -206,12 +207,11 @@ public:
     /// @brief Detaches a previously attached external feature immediately (invokes `OnDetach()` if attached).
     bool DetachExternalFeature(IRenderFeature* Feature) noexcept
     {
-        if (Feature == nullptr) { return false; }
+        if (!Feature || bPipelineAssembled) return false;
         for (auto It = Features.begin(); It != Features.end(); ++It)
         {
             if (It->Feature == Feature && !It->Owned)
             {
-                if (It->bPipeline) return false;
                 if (It->bAttached)
                 {
                     if (!RhiLease || !RhiLease->IsInitialized() || HasDeviceFailure()) return false;
@@ -566,6 +566,7 @@ public:
     {
         ReleaseFeatures();
         Features.clear();
+        bPipelineAssembled = false;
 
         // 2. Tear down graphics services in exact reverse dependency order.
         TeardownServices();
@@ -942,8 +943,14 @@ private:
         bool                            bEnabled        = true;
         bool                            bAttached       = false;
         bool                            bRequestedEnabled = true;
-        bool                            bPipeline       = false;
     };
+
+    bool CanRegisterFeature()
+    {
+        if (!bPipelineAssembled) return true;
+        LastError = "Include all features in AssemblePipeline before initialization";
+        return false;
+    }
 
     static FRenderAllocation* FindAllocation(const FRenderBudgetPlan& Plan, const IRenderFeature* Feature) noexcept
     {
@@ -1191,6 +1198,7 @@ private:
     std::string                  DebugName              = "Renderer";
     FRenderDeviceProfile         ActiveDeviceProfile{};
     bool                         bInitialized           = false;
+    bool                         bPipelineAssembled     = false;
     bool                         bOwnsRHIDeviceLifetime = false;
     bool                         bOwnsRDGLifetime       = false;
     bool                         bOwnsMaterialLifetime  = false;
@@ -1217,9 +1225,8 @@ private:
     std::uint64_t              NextFeatureSeq = 0;
 };
 
-/// @brief Direct policy-driven alias for projects assembling platform/target render policies via
-///        `TComposeRenderPolicy<...>` / `MAHO_COMPOSE_RENDER_POLICY(...)` under `#if` build macros.
-template <typename TPolicy>
-using TRenderFrameworkWithPolicy = TRenderFramework<ERenderProfile::CustomPolicy, TPolicy>;
+/// @brief Use a built-in profile or a project specialization of TRenderTraits.
+template <auto Profile>
+using TRenderFramework = TRenderFrameworkWithPolicy<TRenderTraits<Profile>>;
 
 } // namespace Maho

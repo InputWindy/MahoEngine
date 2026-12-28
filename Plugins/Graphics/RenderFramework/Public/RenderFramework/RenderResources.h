@@ -65,6 +65,8 @@ struct FTemporalProjection
     FShaderFloat2 JitterUV{};
     bool HasHistory = false;
     std::uint64_t GraphId = 0;
+    // Accepted source of PreviousViewProjection. Zero for no tracked view history.
+    std::uint64_t PreviousGraphId = 0;
     [[nodiscard]] bool operator==(const FTemporalProjection&) const noexcept = default;
 };
 

@@ -107,8 +107,8 @@ using FP = Sh::TShadowPipeline<Sh::FCSMSampling, Sh::FVSMSampling>;
 #endif
 
 using FGI = GD::TIndirectTraits<false>;
-using FLightPath = GD::TLightCullingTraits<FP, FGI, false, false>;
-using FResolve = GD::TDeferredLightingTraits<FLightPath>;
+using FLightPath = GD::TLightCullingTraits<false, false>;
+using FResolve = GD::TDeferredLightingTraits<FLightPath, FP, FGI>;
 using FLighting = GD::TLightingRenderFeature<FResolve>;
 using FPolicy = TComposeRenderPolicy<RenderPolicyMixins::TMobileTBDRArch, RenderPolicyMixins::THeadlessSurface,
     RenderPolicyMixins::TPruneMaterial, RenderPolicyMixins::TEnableShaderCompiler>;

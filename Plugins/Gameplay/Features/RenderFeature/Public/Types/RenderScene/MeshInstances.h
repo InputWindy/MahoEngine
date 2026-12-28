@@ -27,6 +27,19 @@ struct FMeshInstanceRange
     bool operator==(const FMeshInstanceRange&) const noexcept = default;
 };
 
+// Scoped to a proxy and logical stream. The producer keeps Index stable
+// across compaction, sorting and stream revisions. Reuse needs a fresh
+// generation (retire the slot before it wraps). {} is explicitly anonymous:
+// consumers may not infer continuity from a row or a matching transform.
+struct FMeshInstanceId
+{
+    std::uint32_t Index = 0;
+    std::uint32_t Generation = 0;
+
+    [[nodiscard]] constexpr bool IsKnown() const noexcept { return Generation != 0; }
+    bool operator==(const FMeshInstanceId&) const noexcept = default;
+};
+
 // An optional CPU representation for both ISM and foliage. Transforms are
 // relative to the batch. Empty overrides inherit the entire batch binding.
 struct FMeshInstance
@@ -35,10 +48,12 @@ struct FMeshInstance
     FMeshMaterialOverrides OverrideMaterials{};
     FRenderIntentOverrides Intent{};
     std::uint32_t VisibilityMask = ~0u; // Intersect with the proxy layers.
+    FMeshInstanceId Identity{};
 
     [[nodiscard]] bool IsValid() const noexcept
     {
-        return Intent.IsValid() && LocalTransform.Position.IsFinite() && LocalTransform.Scale.IsFinite()
+        return (Identity.IsKnown() || !Identity.Index) && Intent.IsValid()
+            && LocalTransform.Position.IsFinite() && LocalTransform.Scale.IsFinite()
             && LocalTransform.Rotation.IsFinite()
             && std::abs(LocalTransform.Rotation.LengthSq() - 1.0f) <= 0.001f;
     }

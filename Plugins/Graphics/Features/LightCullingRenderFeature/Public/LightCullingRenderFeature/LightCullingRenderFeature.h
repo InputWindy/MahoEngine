@@ -1,106 +1,97 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #pragma once
-#include <GIRenderFeature/GIRenderFeature.h>
+#include <GPUDriven/Detail/ViewResources.h>
 #include <LightCullingRenderFeature/LightParameters.h>
-#include <ShadowRenderFeature/ShadowRenderFeature.h>
+#include <tuple>
+#include <type_traits>
 
 namespace Maho::GPUDriven
 {
-// Distinct shader layouts for a clustered grid, a reservoir and no lights.
-// A project selecting both paths chooses per view; a single-path build
-// never compiles the other compute programs or lighting variants.
-// Charge grid and reservoir storage in bytes. A soft item is one MegaLights
-// candidate at one pixel. Clustered binning never consumes this allowance.
-template<class TShadows, class TGI, bool Clustered, bool Mega, class TShading = FStandardShading>
-struct TLightCullingTraits
+struct FResolvedViews;
+
+namespace LightingShaders
 {
-    using FShadowPipeline = TShadows;
-    using FShading = TShading;
-    static_assert(MaterialLighting::PayloadCount(TShading::Models) <= FGBuffer::MaxAttributes);
-    using FInput = typename TGI::FOutput;
+template<bool Clustered, class TMegaShading>
+struct TLightLists
+{
+    static constexpr bool bClustered = Clustered, bMega = !std::is_void_v<TMegaShading>;
+    using FMegaShading = TMegaShading;
+    using FInput = FView;
     struct FOutput
     {
         std::uint64_t GraphId{};
-        std::vector<LightingShaders::FResources> Views;
+        std::vector<std::conditional_t<bMega, FMegaLightList, FLightList>> Views;
     };
-    using FConsumes = std::tuple<FInput, TShadingMode<TShading>>;
+    using FConsumes = std::conditional_t<bMega, std::tuple<FResolvedViews, TShadingMode<TMegaShading>>, std::tuple<>>;
     using FProduces = std::tuple<FOutput>;
-    static constexpr bool bClustered = Clustered, bMega = Mega, bCards = TGI::Cards;
     static constexpr std::string_view Name = "LightCulling";
     static constexpr int Order = 180;
     static constexpr bool Required = true;
     static constexpr FRenderRequirements Requirements = []
     {
         FRenderRequirements R{};
-        R.ShaderCompiler = true;
-        R.ShaderFormat = ERHIShaderFormat::SpirV;
-        R.MinUniformBufferRange = LightingShaders::LightingRows * sizeof(FShaderFloat4);
-        if constexpr (Mega || Clustered)
+        if constexpr (bMega || Clustered)
         {
-            R.MinComputeWorkGroupSize = {64, Mega ? 8u : 1u, 1};
+            R.ShaderCompiler = true;
+            R.ShaderFormat = ERHIShaderFormat::SpirV;
+            R.MinUniformBufferRange = (bMega ? ReservoirRows : GridRows) * sizeof(FShaderFloat4);
+            R.MinComputeWorkGroupSize = {64, bMega ? 8u : 1u, 1};
             R.MinComputeWorkGroupInvocations = 64;
-            R.MinComputeWorkGroupCount = {Clustered ? (LightingShaders::GridWords + 63u) / 64u : 1u, 1, 1};
+            R.MinComputeWorkGroupCount = {Clustered ? (GridWords + 63u) / 64u : 1u, 1, 1};
             R.MinPushConstantBytes = 4;
-            R.MinStorageBufferRange = Clustered ? LightingShaders::GridWords * sizeof(std::uint32_t) : 64u;
+            R.MinStorageBufferRange = Clustered ? GridWords * sizeof(std::uint32_t) : 64u;
+        }
+        if constexpr (bMega)
+        {
+            R.ReverseZ = true;
+            R.DepthFormat = ERHIFormat::D32_SFloat;
+            R.SampleCount = ERHISampleCount::Count1;
         }
         return R;
     }();
 
     struct FBackend
     {
-        LightingShaders::FLightingPasses Passes;
-        // A CPU index of immutable facts. No view filtering, projected
-        // light data or GPU results survive a declaration.
-        LightingShaders::FLightingPasses::FSceneLights SceneLights;
+        FLightPasses Passes;
+        std::conditional_t<bMega, FMegaPasses, FUnused> Reservoirs;
 
         bool Initialize(const FRenderContext& Ctx)
         {
-            std::string Error;
-            return Passes.Initialize(Ctx, Error, Clustered, Mega, TShading::Models);
+            if (!Passes.Initialize(Ctx, Clustered, bMega)) return false;
+            if constexpr (bMega) return Reservoirs.Initialize(Ctx, TMegaShading::Models);
+            return true;
         }
 
-        bool Record(const FRenderFrameContext& Ctx, const FInput& GI, FOutput& Out)
+        bool Record(const FRenderFrameContext& Ctx, const FInput& Main, FOutput& Out)
         {
-            const typename TShadows::FViews* Shadows = nullptr;
-            const auto* Images = Ctx.Blackboard->Find<FRenderViews>();
-            if (!Images || GI.GraphId != Ctx.Builder.GetGraphId() || GI.Views.size() != Images->Captures.size() + 1
-                || !TShadows::Read(*Ctx.Blackboard, Shadows) || (Shadows && !Shadows->MatchesViews(*Images))) return false;
-            Out.GraphId = GI.GraphId;
-            Out.Views.resize(GI.Views.size());
+            Out.GraphId = Ctx.Builder.GetGraphId();
             std::uint64_t CaptureFloor = 0;
-            if constexpr (Mega)
+            if constexpr (bMega)
             {
-                if (Ctx.Budget.WorkItems != UINT64_MAX && !Images->Captures.empty())
+                if (Ctx.Budget.WorkItems != UINT64_MAX)
                 {
                     const auto* Inputs = Ctx.Blackboard->Find<FCaptures>();
-                    if (!Inputs || Inputs->Views.size() != Images->Captures.size()
-                        || !SceneLights.CaptureCandidateFloor(Inputs->Views, CaptureFloor)) return false;
+                    if (Inputs && !Passes.SceneLights.CaptureCandidateFloor(Inputs->Views, CaptureFloor)) return false;
                 }
             }
-            const typename TShadows::FSampling Empty{};
-            return Private::VisitColorViews(Ctx, [&](const FView& View, auto& Geometry,
-                                                     const FRenderViewResources& From, std::size_t Index)
+            return Private::PrepareColorViews(Ctx, Main, Out.Views, [&](const FView& View, std::size_t Index, auto& List)
             {
-                const auto* Packet = Shadows ? Shadows->Find(Index) : nullptr;
-                const auto& Sampling = Packet ? *Packet : Empty;
-                if (!View.Lighting) return !Sampling.IsEnabled() && From.SceneColor.Texture.IsValid();
-                if (View.Lighting->bRequireShadows && !Sampling.IsEnabled()) return false;
-                if (!Sampling.IsValidFor(Ctx.Builder) || From.SceneColor.Texture.IsValid()) return false;
-                return Sampling.Visit([&](const auto& Bound)
-                {
-                    const auto Match = [&](const FLocalLight& Light)
-                    {
-                        using Shadow::ELocal;
-                        const auto Kind = Light.Type == ELocalLight::Point ? ELocal::Point : ELocal::Spot;
-                        return Bound.MatchesLocalLight(Light.ShadowProjection, Kind, Light.Position, Light.Radius);
-                    };
-                    return Passes.Prepare(Ctx, View, Index, From, GI.Views[Index], Geometry.Lighting,
-                        Match, SceneLights, CaptureFloor, Out.Views[Index]);
-                });
+                if (!Passes.Prepare(Ctx, View, Index, List)) return false;
+                if constexpr (bMega)
+                    if (List.Count && View.Lighting->Path == ELightPath::MegaLights)
+                        return Reservoirs.Record(Ctx, View, Index, CaptureFloor, List);
+                return true;
             });
         }
     };
 };
+} // namespace LightingShaders
+
+// The shading policy only participates in reservoir selection. With that
+// path pruned, all material configurations instantiate exactly one grid type.
+template<bool Clustered, bool Mega, class TShading = FStandardShading>
+    requires (!Mega || !std::is_void_v<TShading>)
+using TLightCullingTraits = LightingShaders::TLightLists<Clustered, std::conditional_t<Mega, TShading, void>>;
 
 template<class TTraits>
 using TLightCullingRenderFeature = TGraphRenderFeature<TTraits>;

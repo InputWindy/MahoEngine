@@ -27,6 +27,7 @@ class FRHIFailureTests final : public FEngineBase
 #pragma warning(disable: 4996)
 #endif
         const char* Mode = std::getenv("MAHO_TEST_RHI_FAILURE");
+        const bool GraphFault = std::getenv("MAHO_TEST_RDG_FAULT") != nullptr;
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -142,6 +143,49 @@ class FRHIFailureTests final : public FEngineBase
             Device->ShutdownDevice();
             CHECK_GPU(!Device->IsInitialized() && !Device->GetCounters().ValidationErrors);
             CHECK_GPU(!Device->GetFramesInFlight() && !Device->GetParallelWorkerSlots() && !Device->IsSlotComplete(0));
+            return 0;
+        }
+        if (GraphFault)
+        {
+            FRHIInitDesc Init{};
+            Init.FramesInFlight = 2;
+            Init.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount();
+            CHECK_GPU(Device->Initialize(std::move(Init)));
+            if (!Device->GetCapabilities().bSupportsAsyncComputeBatches)
+            {
+                Device->ShutdownDevice();
+                return 77;
+            }
+            auto RDG = GetRDGService();
+            CHECK_GPU(RDG && RDG->Initialize(WorkerPool()));
+            auto& Tasks = TaskSystem();
+            (void)Tasks.Advance(1);
+            FRDGBuilder First(*RDG), Stale(*RDG);
+            for (const auto Flags : {ERDGPassFlags::None, ERDGPassFlags::AsyncCompute})
+            {
+                CHECK_GPU(First.AddPass("Fault", [](IRDGPassBuilder&) -> FRDGExecuteFn
+                {
+                    return [](const FRDGPassContext&) {};
+                }, Flags | ERDGPassFlags::NeverCull));
+            }
+            const auto Ticket = First.SubmissionTicket();
+            const auto Issued = First.Execute(Tasks);
+            CHECK_GPU(Issued);
+            Tasks.Wait(Issued.Task);
+            CHECK_GPU(Ticket.GetStatus() == ERDGSubmitStatus::Failed
+                && Ticket.GetFailure().Stage == ERDGFailureStage::Submission
+                && Ticket.GetSubmitResult().Status == ERHISubmitStatus::Partial);
+            CHECK_GPU(!RDG->WaitForSubmissions());
+            // Draining clears the diagnostic, never the uncertainty about GPU accesses.
+            CHECK_GPU(!Stale.Execute(Tasks) && !FRDGBuilder(*RDG));
+            RDG->Shutdown();
+            Device->ShutdownDevice();
+            CHECK_GPU(Device->Initialize({.ParallelWorkerSlots = WorkerPool().GetParallelSlotCount()}));
+            CHECK_GPU(RDG->Initialize(WorkerPool()));
+            FRDGBuilder Next(*RDG);
+            CHECK_GPU(Next && Next.Execute(Tasks) && RDG->WaitForSubmissions());
+            RDG->Shutdown();
+            Device->ShutdownDevice();
             return 0;
         }
         if (Point == "UploadBuffer")

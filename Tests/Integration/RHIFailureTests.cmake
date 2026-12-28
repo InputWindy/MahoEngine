@@ -11,6 +11,10 @@ foreach(point IN ITEMS Fence Submit Partial Present AttachSyncException AttachWa
     set_tests_properties(Integration.RHIFailure.${point} PROPERTIES
         TIMEOUT 45 ENVIRONMENT "MAHO_TEST_RHI_FAILURE=${point}" SKIP_RETURN_CODE 77)
 endforeach()
+add_test(NAME Integration.RHIFailure.GraphPartial COMMAND MahoRHIFailureTests
+    WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIFailureTests>")
+set_tests_properties(Integration.RHIFailure.GraphPartial PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77
+    ENVIRONMENT "MAHO_TEST_RHI_FAILURE=Partial;MAHO_TEST_RDG_FAULT=1")
 add_test(NAME Integration.RHIFailure.GraphUpload COMMAND MahoRHIFailureTests
     WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoRHIFailureTests>")
 set_tests_properties(Integration.RHIFailure.GraphUpload PROPERTIES

@@ -21,6 +21,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Maho::RDG
@@ -84,6 +85,8 @@ using FSubmission = std::shared_ptr<::Maho::Detail::FRDGSubmission>;
 
 struct FRDGQueueSignal
 {
+	// Driver order on a single source queue, known even before the device point exists.
+	std::pair<std::uint64_t, std::uint32_t> Sequence{};
 	FRHIQueuePoint Point{};
 	FSubmission Submission;
 };
@@ -382,6 +385,7 @@ public:
 	[[nodiscard]] bool IsOpen() const noexcept override { return Data.bActive; }
 	void Cancel() noexcept override
 	{
+		if (Submission) Submission->CancelDeclaration();
 		if (!Data.bActive) return;
 		Data.bActive = false;
 		Data.Passes.clear();
@@ -510,9 +514,8 @@ public:
 	/// Return the previous generation of this slot if it recorded GPU intervals.
 	[[nodiscard]] std::uint64_t BeginGraph(FTaskSystem& System, FGraphRecording& Recording,
 		FTaskHandle AdmissionHandle, std::uint64_t Order);
-	bool AcquireOutput(FTaskHandle PreviousOutput);
 	void EndGraph();
-	[[nodiscard]] bool IsDirect() const noexcept { return Active().DirectSwapchainTarget.IsValid(); }
+	[[nodiscard]] bool HasLostHistory() const noexcept { return bLostHistory.load(std::memory_order_acquire); }
 	void ReleasePins(std::size_t Slot) noexcept
 	{
 		for (auto& Node : Slots[Slot].Textures) Node.TargetPin.reset();
@@ -521,7 +524,8 @@ public:
 	/// @brief Phase 2: compiles the declared DAG (dead-pass culling, intra-graph transient memory
 	///        aliasing, barrier derivation, multi-queue batching) and dispatches parallel recording
 	///        tasks onto `System`. Returns `false` if compilation failed.
-	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FTaskHandle TimingReadback, FTaskHandle PreviousSubmit,
+	[[nodiscard]] bool CompileAndDispatch(FTaskSystem& System, FGraphRecording& Draft,
+		FTaskHandle TimingReadback, FTaskHandle PreviousOutput, FTaskHandle PreviousSubmit,
 		const FSubmission& Status, std::atomic<std::uint32_t>* PendingAsyncCounter,
 		FTaskHandle& OutSubmitTaskHandle);
 
@@ -563,7 +567,7 @@ private:
 	std::unordered_map<std::uint32_t, FRDGResourceHistory> TextureHistory;
 	std::unordered_map<std::uint32_t, FRDGResourceHistory> BufferHistory;
 	void ImportHistory(FRDGSlotState& State);
-	void PublishAccesses(FRDGSlotState& State, std::span<const std::uint32_t> AlivePasses);
+	bool AcquireOutput(FTaskHandle PreviousOutput);
 	void BuildDependenciesAndCull(FRDGSlotState& State, std::vector<std::uint32_t>& OutAlivePasses);
 	bool AllocateTransientResources(FRDGSlotState& State, std::span<const std::uint32_t> AlivePasses,
 		FRDGCompileStats& OutStats);
@@ -578,6 +582,9 @@ private:
 	const FWorkerPool*      Pool                   = nullptr;
 	FTaskSystem*            TaskSystem             = nullptr;
 	std::size_t             ActiveSlot             = 0;
+	// A failed device submission may have changed layouts or left readers in
+	// flight without exporting points. No later graph can infer a safe state.
+	std::atomic<bool> bLostHistory{false};
 	FRDGTransientStats Activity{};
 	FRDGTransientStats Totals{};
 	mutable std::mutex      SnapshotMutex;

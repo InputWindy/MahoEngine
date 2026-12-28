@@ -117,7 +117,6 @@ void CheckSkin()
     B.Bones[2][0] = -1;
     // Only slots 1 and 3 contribute. Weights 15:45 give a local point of
     // (3,-1,6). Previous bones must never influence current shadow depth.
-    B.PreviousBones.assign(3, FVertexObjectData::Identity);
     FSkinnedMeshVertex V;
     V.Position[0] = 1;
     V.Position[1] = 2;

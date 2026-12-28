@@ -91,6 +91,50 @@ struct FSnapshotShadows final : IRenderFeature
     }
 };
 
+void CheckCasterUploadInterleave(FRun& Run, const FSnapshotShadows::FVersion& Casters, bool ExecuteSecondFirst)
+{
+    auto& RDG = *Run.Assets.Renderer.GetRDG();
+    const auto Frame = Run.Tasks.Frame() + 1;
+    EXPECT(Run.Tasks.Advance(Frame).Frame == Frame);
+    FRDGBuilder A(RDG);
+    for (std::size_t I = 1; I < RDG.GetSlotCount(); ++I)
+    {
+        FRDGBuilder Skip(RDG);
+        EXPECT(Skip.IsValid());
+    }
+    FRDGBuilder B(RDG);
+    EXPECT(A.GetSlot() == B.GetSlot() && A.GetGraphId() != B.GetGraphId());
+    const auto Import = [&](FRDGBuilder& Graph)
+    {
+        const std::array<FShaderMatrix4, 1> Projection{FVertexObjectData::Identity};
+        Sh::FCascadeGeometry Cascades{};
+        VirtualShadow::FPageGeometry Pages{};
+        EXPECT(Casters.Cascaded->Import(Graph.View(), Projection, 1024, Cascades));
+        EXPECT(Casters.Virtual->Import(Graph.View(), Pages));
+        EXPECT(Cascades.Vertices.IsValid() && Pages.Vertices.IsValid());
+    };
+    const auto Submit = [&](FRDGBuilder& Graph)
+    {
+        const auto Result = Graph.Execute(Run.Tasks);
+        EXPECT(Result && RDG.WaitForSubmissions() && Result.GetStatus() == ERDGSubmitStatus::Accepted);
+        FRDGGraphInspectSnapshot Snapshot{};
+        EXPECT(RDG.GetLastCompiledGraphSnapshot(Snapshot) && Snapshot.GraphId == Result.GraphId);
+        for (const auto Name : {"CSM.UploadGeometry", "GPUDriven.UploadShadowGeometry"})
+        {
+            EXPECT(std::ranges::count_if(Snapshot.Passes, [Name](const auto& Pass)
+                { return Pass.bAlive && Pass.Name == Name; }) == 1);
+        }
+    };
+    Import(A);
+    Import(B);
+    if (ExecuteSecondFirst) Submit(B);
+    // Before B is scheduled, a second import in A must not duplicate its
+    // uploads. After B is accepted, it must not release A's staging pins.
+    Import(A);
+    Submit(A);
+    if (!ExecuteSecondFirst) Submit(B);
+}
+
 void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>& Surfaces)
 {
     auto& Renderer = Run.Assets.Renderer;
@@ -389,13 +433,9 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         EXPECT(First.View().GetBufferSize(Pages.Materials)
             == 4 * (Fields.VertexWords() * 4 + (Fields.MaterialWords() + 8) * 2));
     }
-    const auto Submit = [&]
-    {
-        const auto G = Run.Enqueue(Receiver, 1, 0);
-        Source.Active->Cascaded->Observe(G);
-        Source.Active->Virtual->Observe(G);
-        return G;
-    };
+    CheckCasterUploadInterleave(Run, Source.Versions[5], false);
+    CheckCasterUploadInterleave(Run, Source.Versions[6], true);
+    const auto Submit = [&] { return Run.Enqueue(Receiver, 1, 0); };
 
     // Both staged uploads must survive an abandoned graph, failed admission,
     // and a graph that was scheduled but rejected during parallel recording.
@@ -409,11 +449,16 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         EXPECT(!Renderer.RenderFrame(Run.Tasks, {.UserFrameData=&Run.View}) && Probe.Declared);
     }
     Probe.Reject = FProbe::EReject::None;
-    Readback.Reject = FCountProbe::EReject::Recording;
-    const auto Failed = Submit();
-    EXPECT(!Renderer.GetRDG()->WaitForSubmissions() && Failed.GetStatus() == ERDGSubmitStatus::Failed);
-    EXPECT(Failed.GetFailure().Stage == ERDGFailureStage::Recording && !Source.Map->Observe(Failed));
-    Readback.Reject = FCountProbe::EReject::None;
+    const auto FailRecording = [&]
+    {
+        Readback.Reject = FCountProbe::EReject::Recording;
+        const auto Failed = Submit();
+        EXPECT(!Renderer.GetRDG()->WaitForSubmissions() && Failed.GetStatus() == ERDGSubmitStatus::Failed);
+        EXPECT(Failed.GetFailure().Stage == ERDGFailureStage::Recording);
+        EXPECT(Failed.GetSubmitResult().Status == ERHISubmitStatus::NotSubmitted);
+        Readback.Reject = FCountProbe::EReject::None;
+    };
+    FailRecording();
     EXPECT(Device.GetCounters().Readbacks == BeforeAbort.Readbacks
         && Device.GetCounters().BlockingUploads == BeforeAbort.BlockingUploads);
 
@@ -441,7 +486,6 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
             const auto Before = Device.GetCounters();
             const auto G = Submit();
             EXPECT(Renderer.WaitForSubmissions() && G.GetStatus() == ERDGSubmitStatus::Accepted);
-            EXPECT(Source.Map->Observe(G));
             EXPECT(Device.GetCounters().Readbacks == Before.Readbacks
                 && Device.GetCounters().BlockingUploads == Before.BlockingUploads);
             if (Keys[Version]) EXPECT(Source.Revision == Keys[Version]);
@@ -458,6 +502,20 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         }
     }
 
+    // Recording a flipped opacity mask fails after an accepted graph.
+    // Neither the VSM baseline nor either capture may inherit that version.
+    {
+        Source.Active = &Source.Versions[1];
+        FailRecording();
+        Source.Active = &Source.Versions[0];
+        const auto Retry = Submit();
+        EXPECT(Renderer.WaitForSubmissions() && Retry.GetStatus() == ERDGSubmitStatus::Accepted);
+        Pixels(Retry.Slot, true, false);
+        FSnapshot Feedback;
+        EXPECT(Device.ReadbackBuffer(Probe.Readback, std::as_writable_bytes(std::span(&Feedback, 1))));
+        EXPECT(Feedback.Published() == 4 && Feedback.Counts[2] == 4 && !Feedback.Counts[3]);
+    }
+
     // Keep providers, caster revision and geometry identical while changing
     // only the sampled time. Reject stale pages, reuse unchanged samples.
     Source.Active = &Source.Versions[5];
@@ -470,7 +528,6 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
             const auto Before = Device.GetCounters();
             const auto G = Submit();
             EXPECT(Renderer.WaitForSubmissions() && G.GetStatus() == ERDGSubmitStatus::Accepted);
-            EXPECT(Source.Map->Observe(G));
             EXPECT(Device.GetCounters().Readbacks == Before.Readbacks
                 && Device.GetCounters().BlockingUploads == Before.BlockingUploads);
             Pixels(G.Slot, Step != 1u, Step == 1u || Step == 2u);
@@ -493,7 +550,7 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         Source.Active = &Source.Versions[Step.Version];
         Source.MaterialTime = static_cast<float>(Step.Time);
         const auto G = Submit();
-        EXPECT(Renderer.WaitForSubmissions() && Source.Map->Observe(G));
+        EXPECT(Renderer.WaitForSubmissions() && G.GetStatus() == ERDGSubmitStatus::Accepted);
         Pixels(G.Slot, Step.LeftLit, Step.RightLit);
         FSnapshot Feedback;
         EXPECT(Device.ReadbackBuffer(Probe.Readback, std::as_writable_bytes(std::span(&Feedback, 1))));
@@ -508,7 +565,7 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         const bool Visible = Step == 1u || Step == 2u;
         Source.MaterialTime = Visible ? 1.f : 0.f;
         const auto G = Submit();
-        EXPECT(Renderer.WaitForSubmissions() && Source.Map->Observe(G));
+        EXPECT(Renderer.WaitForSubmissions() && G.GetStatus() == ERDGSubmitStatus::Accepted);
         // Submission acceptance does not retire the GPU copy to Probe.
         // The synchronous color capture completes after all graph commands.
         Run.Read(G.Slot);
@@ -536,7 +593,7 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
     {
         Source.Active = &Source.Versions[Step.Version];
         const auto G = Submit();
-        EXPECT(Renderer.WaitForSubmissions() && Source.Map->Observe(G));
+        EXPECT(Renderer.WaitForSubmissions() && G.GetStatus() == ERDGSubmitStatus::Accepted);
         Run.Read(G.Slot);
         FSnapshot Feedback;
         EXPECT(Device.ReadbackBuffer(Probe.Readback, std::as_writable_bytes(std::span(&Feedback, 1))));
@@ -564,9 +621,7 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
             // Drive both packets with a moving clock. The unprogrammed one
             // should ignore it and remain eligible for normal page reuse.
             Source.MaterialTime = static_cast<float>((I + 1u) % 2u);
-            const auto G = Submit();
-            (void)Source.Map->Observe(G);
-            return G;
+            return Submit();
         };
         constexpr unsigned Warmup = 144, Frames = 96;
         for (unsigned I = 0; I < Warmup; ++I) Enqueue(I);

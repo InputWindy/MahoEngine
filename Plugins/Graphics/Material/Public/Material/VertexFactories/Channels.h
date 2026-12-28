@@ -5,6 +5,7 @@
 #include <RDG/PassParameters.h>
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -60,7 +61,18 @@ class FVertexChannelStore
         std::vector<FField> Fields;
     };
     std::vector<FRange> Ranges;
-    std::vector<std::uint32_t> Payload;
+    // Published scene revisions share the encoded vertex payload. The only
+    // writable references stay inside Append/AppendVertex. Allocate first,
+    // then replace the shared pointer so a failed copy preserves the source.
+    using FWords = std::vector<std::uint32_t>;
+    std::shared_ptr<FWords> SharedWords;
+
+    FWords& EditWords()
+    {
+        if (!SharedWords) SharedWords = std::make_shared<FWords>();
+        else if (SharedWords.use_count() != 1) SharedWords = std::make_shared<FWords>(*SharedWords);
+        return *SharedWords;
+    }
     friend class FVertexChannelDirectory;
 
     static constexpr std::uint32_t Limit = 1u << 30u;
@@ -143,7 +155,7 @@ class FVertexChannelStore
         const auto Id = Key(Kind, Index);
         const auto It = std::ranges::lower_bound(R->Fields, Id, {}, &FField::Key);
         if (It == R->Fields.end() || It->Key != Id) return Missing;
-        const auto* P = Payload.data() + R->Start + (Vertex - R->First) * R->Stride + It->Offset;
+        const auto* P = Words().data() + R->Start + (Vertex - R->First) * R->Stride + It->Offset;
         FShaderFloat4 Value{};
         if (It->Format == F::UNorm8x4)
             for (unsigned I=0; I<4; ++I) Value[I] = float((P[0] >> (I*8)) & 255u) / 255.f;
@@ -158,7 +170,10 @@ class FVertexChannelStore
 public:
     [[nodiscard]] bool empty() const noexcept { return Ranges.empty(); }
     [[nodiscard]] std::uint32_t EndVertex() const noexcept { return empty() ? 0 : Ranges.back().End; }
-    [[nodiscard]] std::span<const std::uint32_t> Words() const noexcept { return Payload; }
+    [[nodiscard]] std::span<const std::uint32_t> Words() const noexcept
+    {
+        return SharedWords ? std::span<const std::uint32_t>(*SharedWords) : std::span<const std::uint32_t>{};
+    }
     [[nodiscard]] bool IsDense() const noexcept { return Ranges.size() == 1 && Ranges.front().First == 0; }
     [[nodiscard]] std::uint32_t DenseStride() const noexcept { return IsDense() ? Ranges.front().Stride : 0; }
     [[nodiscard]] bool Has(std::uint32_t Vertex, EVertexChannel Kind, std::uint32_t Index) const noexcept
@@ -205,7 +220,7 @@ public:
         if (First < EndVertex() || Count > UINT32_MAX-First || Extra == this) return false;
         if (Channels.empty() && !Extra) return true;
         if (!Count || Channels.size() > UINT32_MAX/4u) return false;
-        FRange R{First, First + Count, static_cast<std::uint32_t>(Payload.size()), 0, {}};
+        FRange R{First, First + Count, static_cast<std::uint32_t>(Words().size()), 0, {}};
         if (Extra)
         {
             if (!Extra->IsDense() || ExtraFirst > Extra->EndVertex() || Count > Extra->EndVertex()-ExtraFirst)
@@ -215,11 +230,12 @@ public:
         }
         const auto Base = R.Stride;
         if (!Prepare(R, Count, Channels)) return false;
+        auto& Payload = EditWords();
         Payload.resize(R.Start + Count * R.Stride);
         auto* P = Payload.data() + R.Start;
         for (std::uint32_t I = 0; I < Count; ++I, P += R.Stride)
         {
-            if (Extra) std::copy_n(Extra->Payload.data() + (ExtraFirst + I) * Extra->DenseStride(),
+            if (Extra) std::copy_n(Extra->Words().data() + (ExtraFirst + I) * Extra->DenseStride(),
                                    Extra->DenseStride(), P);
             auto Offset = Base;
             for (const auto& C : Channels)
@@ -250,9 +266,10 @@ public:
         if (Dest < EndVertex() || Dest == UINT32_MAX || this == &Source) return false;
         const auto* R = Source.Find(Vertex);
         if (!R) return true;
-        if (R->Stride > UINT32_MAX-Payload.size()) return false;
+        if (R->Stride > UINT32_MAX-Words().size()) return false;
+        auto& Payload = EditWords();
         const auto Start = static_cast<std::uint32_t>(Payload.size());
-        const auto* P = Source.Payload.data() + R->Start + (Vertex-R->First)*R->Stride;
+        const auto* P = Source.Words().data() + R->Start + (Vertex-R->First)*R->Stride;
         Payload.insert(Payload.end(), P, P + R->Stride);
         if (!empty() && EndVertex() == Dest && Ranges.back().Fields == R->Fields) ++Ranges.back().End;
         else
@@ -288,9 +305,9 @@ public:
         std::uint32_t WordBase = 0)
     {
         if (Store.empty()) return true;
-        if (Store.EndVertex() > UINT32_MAX-VertexBase || Store.Payload.size() > UINT32_MAX-WordBase
+        if (Store.EndVertex() > UINT32_MAX-VertexBase || Store.Words().size() > UINT32_MAX-WordBase
             || Store.Ranges.front().First + VertexBase < End) return false;
-        const auto Required = std::max(RequiredWords, WordBase + static_cast<std::uint32_t>(Store.Payload.size()));
+        const auto Required = std::max(RequiredWords, WordBase + static_cast<std::uint32_t>(Store.Words().size()));
         const auto NewEntries = Entries.size() + 4ull * Store.Ranges.size();
         std::uint64_t NewFields = Fields.size();
         for (const auto& R : Store.Ranges) NewFields += 2ull + 2ull * R.Fields.size();

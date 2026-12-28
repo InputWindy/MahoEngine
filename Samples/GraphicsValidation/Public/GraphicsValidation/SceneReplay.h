@@ -20,6 +20,7 @@ struct FOptions
     std::uint32_t Width = 384, Height = 256, Frames = 16, ShadowPool = 32;
     std::uint32_t ShadowPageTarget = UINT32_MAX;
     bool RequireTimings = false;
+    bool DeferRejections = false; // Control trace: same faults after the measured camera sequence.
     bool IsleMaterials = false, AnimateMaterials = false, LayeredMaterials = false;
     bool ProgramMaterials = false, SoftSun = false, CaptureHistory = false;
     bool IsleSky = false; // v1 manifest hemisphere colors on uncovered pixels

@@ -28,8 +28,8 @@ using FShadows = Sh::TShadowPipeline<
     FCascades::FSamplingPolicy, FVirtual::FSamplingPolicy>;
 namespace GD = Maho::GPUDriven;
 using FGI = GD::TIndirectTraits<true>;
-using FLists = GD::TLightCullingTraits<FShadows, FGI, true, true>;
-using FResolve = GD::TDeferredLightingTraits<FLists>;
+using FLists = GD::TLightCullingTraits<true, true>;
+using FResolve = GD::TDeferredLightingTraits<FLists, FShadows, FGI>;
 static_assert(FResolve::ResolveVariantCount == 27);
 
 FShadows::TProducer<FCascades> Cascaded;
@@ -117,7 +117,7 @@ Board.Emplace<Sh::TShadowRequests<FVirtual>>().Main = Main;
 Board.Emplace<Sh::TShadowRequests<FCascades>>().Captures = *Requests;
 ```
 
-两种 `Prepare` 都将请求留在本图。传入的相机、距离数组等只借用到函数返回。请求指针不可跨图保存，CSM 已选 LOD 的请求也不能换贴图分辨率。返回空指针或抛出异常时中止声明。每次成功调度后在驱动线程、下次声明之前，把同一份 `FRDGExecution` 分别交给 `Cascaded->Observe`、`Virtual->Observe` 和 `PageMap->Observe`。按每张图实际使用的资源通知，包括待提交的执行凭证。处理页缓存确认结果，并按框架契约检查最终提交状态。不要保留请求指针来做提交确认。
+两种 `Prepare` 都将请求留在本图。传入的相机、距离数组等只借用到函数返回。请求指针不可跨图保存，CSM 已选 LOD 的请求也不能换贴图分辨率。返回空指针或抛出异常时中止声明。上传端和 VSM 页池在声明时取得本图的 RDG 提交票据，各自核对历史是否可用。宿主按框架契约检查最终提交状态，无需逐个确认或取消。
 
 默认 `CreateVirtualCasters` 为每个不可变包分配独立的缓存版本。重复使用同一包保留版本，换包即使 Gameplay 版本相同也重画。每个页提供方在其整个生命周期内使用同一个版本来源。手工管理局部失效时独立使用 `FLiveVSM` 和自己的版本，提交新旧世界边界。自定义几何的 `CacheRevision()` 默认为 0，表示不跨图复用页内容。
 
@@ -135,7 +135,7 @@ Board.Emplace<Sh::TShadowRequests<FCascades>>().Captures = *Requests;
 
 **[VSM](Public/ShadowRenderFeature/VSM.h)** 每个视图只提供 `Prebuilt` 或 `Live` 之一。实时请求使用与场景深度匹配的相机和视投影。`Direction` 表示光线传播方向。可选 [默认虚拟页提供方](../../VirtualShadowMap/README.md) 和 [GPU Driven 几何适配器](../GeometryRenderFeature/Public/GPUDriven/ShadowCasters.h)，分别链接 `Maho::VirtualShadowMap` 与 `Maho::GPUDrivenShadowCasters`。
 
-- 同一张图的各视图必须使用各自的 `ILiveShadowMap`，可以共用 `IVirtualCasters`。同一设备与 RDG 实例内按图复用导入结果。在驱动线程上，取得有效执行凭证后、下次声明前，对所有相关视图连续调用 `FLiveVSM::Observe`。即使提交仍在进行也要转交凭证。共享投影几何每图只收到一次通知。缓存是否可复用由页提供方确认。`FVSMFeedback` 只供图内诊断，正常路径不读回、不等待。
+- 同一张图的各视图必须使用各自的 `ILiveShadowMap`，可以共用 `IVirtualCasters`。同一设备与 RDG 实例内按图复用导入结果。取消、准入拒绝和提交前录制失败均不得覆盖已接纳的页映射。上一图已调度且仍在提交时，新图直接重画需要的页。缓存是否可复用由页提供方确认。`FVSMFeedback` 只供图内诊断，正常路径不读回、不等待。
 - 投影内容改变时递增版本或提交新旧边界。设备丢失时通知独立提供方，重建设备或 RDG 实例时重新创建投影提供方。正常退出先排空，再释放提供方、资源和服务借用。
 
 ## 验证场景

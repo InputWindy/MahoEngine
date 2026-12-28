@@ -166,6 +166,19 @@ void TestOcclusion(FRun& Run, const FHZBFeature& HZBPass)
     View.Hierarchy = Hierarchy;
     FOcclusion H{};
     View.Occlusion = &H;
+    const std::array Pyramids{Images.A, Images.B};
+    {
+        // Even equal graph-local handle indices cannot identify the writer.
+        auto& RDG = *Run.Assets.Renderer.GetRDG();
+        FRDGBuilder First(RDG), Second(RDG);
+        FRDGTextureHandle Target{}, Prior{};
+        EXPECT(H.Prepare(Pyramids, Grid, 1) && H.Import(First.View(), Grid, Target, Prior));
+        EXPECT(H.Poll() == ERDGSubmitStatus::Pending && !H.Prepare(Pyramids, Grid, 1));
+        EXPECT(!H.Import(Second.View(), Grid, Target, Prior));
+        EXPECT(!H.MarkRecorded(Second.View(), {}, Target));
+        First.Abort();
+        EXPECT(H.Poll() == ERDGSubmitStatus::Invalid && !H.GetCommittedGraphId());
+    }
 
     // Keep an object occluded, then remove the occluder. The previously
     // hidden object must reappear in the very same submission.
@@ -176,27 +189,28 @@ void TestOcclusion(FRun& Run, const FHZBFeature& HZBPass)
     for (unsigned Mode : {0u, 1u})
     {
         View.Visibility = Mode ? &Raster : nullptr;
-        FOcclusion Accepted{};
-        H = Accepted.Prepare(Images.A, Grid, 7);
+        H.Reset();
+        EXPECT(H.Prepare(Pyramids, Grid, 7) && !H.Previous().IsValid());
         Run.Draw(Dynamic | Static, {4});
-        Accepted = H; // Draw verifies acceptance.
+        const auto Accepted = H.GetCommittedGraphId();
+        EXPECT(Accepted && H.Poll() == ERDGSubmitStatus::Accepted);
         EXPECT(!Probe.HasLate);
         EXPECT(Limit.Usage.OverTarget && Limit.Usage.Bytes == PyramidBytes
             && Limit.Usage.Charged == PyramidBytes / 4 && !Limit.Usage.Rejected);
         Run.Pixel(-.18f, Blue);
         // The padded pyramid shape alone cannot identify its depth grid.
         EXPECT(FOcclusion::Describe({Side-1,Side}).Width == Desc.Width);
-        EXPECT(!Accepted.Prepare(Images.B, {Side-1,Side}, 7).Previous.IsValid());
-        EXPECT(!Accepted.Prepare(Images.B, Grid, 7, true).Previous.IsValid());
-        EXPECT(!Accepted.Prepare(Images.A, Grid, 7).Current.IsValid());
-        H = Accepted.Prepare(Images.B, Grid, 7);
+        EXPECT(H.Prepare(Pyramids, {Side-1,Side}, 7) && !H.Previous().IsValid());
+        EXPECT(H.Prepare(Pyramids, Grid, 7, true) && !H.Previous().IsValid() && H.Current() == Images.B);
+        EXPECT(!H.Prepare({Images.A, Images.A}, Grid, 7) && !H.Current().IsValid());
+        EXPECT(H.Prepare(Pyramids, Grid, 7));
         const auto Mismatched = Run.Tasks.Frame() + 1;
         EXPECT(Run.Tasks.Advance(Mismatched).Frame == Mismatched);
         EXPECT(!Run.Assets.Renderer.RenderFrame(Run.Tasks, {.RenderExtent = {Side-1, Side},
             .UserFrameData = &View, .Budget = Run.Budget}));
         EXPECT(!Limit.Usage.GraphId && Run.Assets.Renderer.GetLastError().find("Geometry.GPUResident") != std::string_view::npos);
-        H = Accepted.Prepare(Images.B, Grid, 8);
-        EXPECT(!H.Previous.IsValid() && H.Current == Images.B);
+        EXPECT(H.Prepare(Pyramids, Grid, 8));
+        EXPECT(!H.Previous().IsValid() && H.Current() == Images.B);
         Limit.Bytes = PyramidBytes - 1;
         const auto Frame = Run.Tasks.Frame() + 1;
         EXPECT(Run.Tasks.Advance(Frame).Frame == Frame);
@@ -205,14 +219,14 @@ void TestOcclusion(FRun& Run, const FHZBFeature& HZBPass)
         // Retry the old source after rejection. The first pyramid remains
         // usable and the budget must not count that input a second time.
         Limit.Bytes = PyramidBytes;
-        H = Accepted.Prepare(Images.B, Grid, 7);
-        EXPECT(H.Previous == Images.A);
+        EXPECT(H.Prepare({Images.B, Images.A}, Grid, 7));
+        EXPECT(H.GetCommittedGraphId() == Accepted && H.Previous() == Images.A && H.Current() == Images.B);
         Run.Draw(Dynamic | Static, {2});
-        Accepted = H;
         EXPECT(!Limit.Usage.Rejected && Limit.Usage.Bytes == PyramidBytes);
         EXPECT(Probe.HasLate && Probe.Late == FCounts{});
         Run.Pixel(-.18f, Blue);
-        H = Accepted.Prepare(Images.A, Grid, 7);
+        EXPECT(H.Prepare(Pyramids, Grid, 7));
+        EXPECT(H.GetCommittedGraphId() != Accepted && H.Previous() == Images.B && H.Current() == Images.A);
         Run.Draw(Static, {});
         EXPECT(Probe.HasLate && Probe.Late[0] == 2);
         Run.Pixel(-.18f, Red);
@@ -236,9 +250,9 @@ void TestOcclusion(FRun& Run, const FHZBFeature& HZBPass)
     View.Hierarchy = {};
     View.Scene = Middle;
     View.Visibility = nullptr;
-    H = FOcclusion{}.Prepare(Images.A, Grid, 1);
+    EXPECT(H.Prepare(Pyramids, Grid, 1));
     Run.Draw(Dynamic | Static, {4});
-    H = H.Prepare(Images.B, Grid, 1);
+    EXPECT(H.Prepare(Pyramids, Grid, 1));
     Run.Draw(Dynamic | Static, {2});
     EXPECT(Probe.HasLate && Probe.Late == FCounts{});
     Run.Pixel(-.18f, Blue);
@@ -265,10 +279,10 @@ void TestOcclusion(FRun& Run, const FHZBFeature& HZBPass)
     }
     EXPECT(Front == 2);
     View.Scene = Gap;
-    H = FOcclusion{}.Prepare(Images.A, Grid, 2);
+    EXPECT(H.Prepare(Pyramids, Grid, 2));
     Run.Draw(Dynamic | Static, {4});
     Run.Pixel(.25f, Green);
-    H = H.Prepare(Images.B, Grid, 2);
+    EXPECT(H.Prepare(Pyramids, Grid, 2));
     Run.Draw(Dynamic | Static, {4});
     EXPECT(Probe.HasLate && Probe.Late == FCounts{});
     Run.Pixel(.25f, Green);

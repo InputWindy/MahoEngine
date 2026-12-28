@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Maho Engine contributors.
+#include <RenderFramework/Detail/AtlasHistory.h>
 #include "LiveShaders.h"
 #include "LiveResolution.h"
 #include "PageRaster.h"
@@ -153,11 +154,7 @@ class FLiveProvider final : public ILiveShadowMap
     TCompiledShader<TBinCasters<true>> BinGroups;
     TCompiledShader<FRevokePages> Revoke;
     FPageRaster Raster;
-    FHistory Last;
-    std::weak_ptr<const FHistory> Declaration;
-    std::uint64_t Pending = 0;
-    FRDGExecution InFlight;
-    bool Accepted = false;
+    Maho::Detail::TAtlasHistory<std::shared_ptr<const FHistory>> History;
 
 public:
     ~FLiveProvider() override { Shutdown(); }
@@ -202,7 +199,8 @@ public:
     {
         Out={};
         auto& G=Ctx.Builder;
-        if (!Device || !Ctx.Caps || !G || !Declaration.expired() || G.GetGraphId()==Pending
+        const std::shared_ptr<const FHistory>* Prior = nullptr;
+        if (!Device || !Ctx.Caps || !G || !History.Resolve(Prior)
             || !R.Resolution.Levels || R.Resolution.Levels>17) return false;
         const auto* Programs=R.Geometry.Silhouettes;
         const auto& Transition=R.Geometry.Transition;
@@ -240,9 +238,9 @@ public:
         H->Animated=Programs && !R.Geometry.TimeInvariant;
         const double Budget0=4.*Settings.NearRadius*H->GeometryError/(PageSize*RootPages);
         if (std::ldexp(Budget0,int(Levels)-1)>std::numeric_limits<float>::max()) return false;
-        // Observe can be called immediately after dispatch. Recheck a
-        // pending submission once without imposing a host or device wait.
-        if (InFlight && InFlight.GetStatus()==ERDGSubmitStatus::Accepted) Accepted=true;
+        const bool Accepted=Prior!=nullptr;
+        const FHistory Empty;
+        const auto& Last=Accepted ? **Prior : Empty;
         const bool KeepLayout=Accepted && Last.Projections.size()==Levels;
         // A material may distinguish -0 from +0 through floatBitsToUint.
         const bool TimeChanged=H->Animated &&
@@ -369,6 +367,7 @@ public:
         }
         if (!Raster.Record(Ctx,R.Geometry,Pool,Accepted,Side,Jobs,Draws,Commands,Counts,Capacity,R.MaterialTime)) return false;
 
+        if (!History.Stage(G,H)) return false;
         Out.Shadows.Projections=H->Projections;
         Out.Shadows.GraphPageTable=Table;
         Out.Shadows.PhysicalPool={{},AtlasDesc,Pool};
@@ -376,24 +375,7 @@ public:
         Out.Shadows.NearRadius=Settings.NearRadius;
         Out.Shadows.Filter=R.Filter;
         Out.Counters=Counts;
-        Last=*H;
-        InFlight={};
-        Pending=G.GetGraphId();
-        Declaration=H;
-        Accepted=false;
         return true;
-    }
-
-    bool Observe(const FRDGExecution& Execution) noexcept override
-    {
-        if (!Execution || Execution.GraphId!=Pending || !Pending) return false;
-        const auto Status=Execution.GetStatus();
-        if (Status==ERDGSubmitStatus::Invalid) return false;
-        Declaration.reset();
-        Accepted=Status==ERDGSubmitStatus::Accepted;
-        if (Status==ERDGSubmitStatus::Pending) InFlight=Execution;
-        else { Pending=0; InFlight={}; }
-        return Accepted;
     }
 
     void Shutdown() noexcept override
@@ -408,10 +390,7 @@ public:
         Atlas={};
         Cache={};
         Device=nullptr;
-        Declaration.reset();
-        Pending=0;
-        InFlight={};
-        Accepted=false;
+        History={};
     }
 };
 } // namespace

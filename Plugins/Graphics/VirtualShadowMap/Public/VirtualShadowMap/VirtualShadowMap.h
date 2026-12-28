@@ -115,12 +115,11 @@ struct FFeedback
 // during declaration of the same graph. Bind the atlas through this provider
 // only. One declaration per graph, with one open declaration per provider.
 // Use separate providers for independent views that need different atlases.
-// After Execute, call Observe even for a pending submission to allow the next
-// declaration without waiting. Only Accepted returns true and permits reuse.
-// Pending may be observed again before the next declaration. Otherwise the
-// next graph clears the pool. An aborted builder, a rejected Execute, or CPU
-// retirement releases the declaration automatically. A conflicting Record
-// is rejected before adding any pass. Abandon a graph on declaration error.
+// The provider tracks graph submission through RDG. Only an accepted atlas
+// is reusable. Pending writers require a full refill without waiting. An
+// aborted builder or failure before device submission preserves the previous
+// mapping. A conflicting Record is rejected before adding any pass. Abandon
+// a graph on declaration error.
 // Shutdown after drain, or OnDeviceFault instead if draining failed. The
 // owner must release the provider while its implementation is still loaded.
 class IVirtualShadowMap
@@ -132,7 +131,6 @@ public:
     // Use these marks as feedback for streaming, independent of current residency.
     [[nodiscard]] virtual bool MarkDepth(const FRenderFrameContext&, const FResult&,
                                           const FDepthInput&, FFeedback&) = 0;
-    [[nodiscard]] virtual bool Observe(const FRDGExecution&) noexcept = 0;
     virtual void Shutdown() noexcept = 0;
     virtual void OnDeviceFault() noexcept = 0;
 };
@@ -144,8 +142,8 @@ public:
 inline constexpr std::uint32_t LivePushConstantBytes =
     sizeof(FShaderMatrix4) + sizeof(std::uint32_t) + 4 * sizeof(float);
 
-// The provider owns its atlas. An instance may have one unobserved recording.
-// Same driver, RDG resource domain and stop rules as IVirtualShadowMap.
+// The provider owns its atlas. Same declaration, submission, RDG resource
+// domain and stop rules as IVirtualShadowMap.
 struct FLiveConfig
 {
     std::uint32_t PoolPagesXY = 32;
@@ -218,9 +216,6 @@ public:
     virtual ~ILiveShadowMap() = default;
     // Borrow inputs during declaration. Abandon the graph on false.
     [[nodiscard]] virtual bool Record(const FRenderFrameContext&, const FLiveRequest&, FLiveResult&) = 0;
-    // A pending result can be observed again. The next live declaration
-    // rechecks it once without waiting and rebuilds unless accepted.
-    [[nodiscard]] virtual bool Observe(const FRDGExecution&) noexcept = 0;
     virtual void Shutdown() noexcept = 0;
     virtual void OnDeviceFault() noexcept = 0;
 };

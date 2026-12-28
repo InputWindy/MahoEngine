@@ -2,7 +2,14 @@
 // MIT license, see LICENSE.Maho2.txt.
 // Included in GPUDrivenTests.cpp after FRun.
 namespace SC = Maho::SurfaceCache;
-struct FCardProducer final : IRenderFeature
+struct FCardProducerTraits
+{
+    static constexpr std::string_view Name = "Test.SurfaceCache";
+    static constexpr int Order = -12;
+    static constexpr bool Required = true;
+    static constexpr FRenderRequirements Requirements{.ShaderCompiler = true};
+};
+struct FCardProducer final : TRenderFeatureBase<FCardProducerTraits>
 {
     std::unique_ptr<SC::ISurfaceCache> Cache=SC::CreateSurfaceCache();
     SC::FCapture Capture;
@@ -15,8 +22,6 @@ struct FCardProducer final : IRenderFeature
     FRDGTextureHandle PreviousDepth{};
     bool Transient=false;
     bool InvalidInputRejected=false;
-    std::string_view GetName() const noexcept override { return "Test.SurfaceCache"; }
-    std::int32_t GetOrder() const noexcept override { return -12; }
     bool OnAttach(const FRenderContext& Ctx) override
     {
         std::string Error;
@@ -284,7 +289,6 @@ void CheckSurfaceCache(FRun& Run)
     {
         const auto G=Run.Enqueue(Static,1,0);
         EXPECT(Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
-        if (P.Request.Capture && !P.Transient) EXPECT(P.Cache->Observe(G));
         Run.Read(G.Slot);
         constexpr unsigned X=static_cast<unsigned>(.59f*Side);
         return std::to_integer<int>(Run.Pixels[(Side/2*Side+X)*4+1]);
@@ -363,7 +367,6 @@ void CheckSurfaceCache(FRun& Run)
     for (auto& G : Runs)
     {
         G=Run.Enqueue(Static,1,0);
-        EXPECT(P.Cache->Observe(G));
         EXPECT(!P.Output.TextureUploadBytes && !P.Output.HistoryCopyBytes && !P.Output.RelitTiles
             && P.Output.Update==SC::EUpdate::ReadOnly);
     }
@@ -431,13 +434,16 @@ void CheckSurfaceCache(FRun& Run)
         EXPECT(!Submit() && Allocation.Usage.Rejected);
         Allocation.Bytes=UINT64_MAX;
         P.AbortAfterRecord=true;
-        EXPECT(!Submit() && !P.Cache->Observe({}));
+        EXPECT(!Submit());
+        // The rejected writer never touched the old atlas. Reverting to its
+        // lighting is a read-only hit without host-side cancellation.
         P.AbortAfterRecord=false;
+        P.Request.SunRadiance={};
+        EXPECT(std::abs(Measure()-Cold)<=1 && P.Output.Update==SC::EUpdate::ReadOnly);
+        P.Request.SunRadiance={.5f,.5f,.5f};
+        P.Cache->Reset(); // A cold bake is mandatory even with zero work allowance.
         const auto G=Submit();
-        EXPECT(G && Renderer.WaitForSubmissions() && P.Cache->Observe(G));
-        auto* Geometry=Run.Other ? Run.Other : Run.Assets.Attached;
-        EXPECT(Geometry);
-        Geometry->Observe(G);
+        EXPECT(G && Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
         EXPECT(Allocation.Usage.OverTarget && Allocation.Usage.Charged==64
             && Allocation.Usage.Bytes>P.Output.TextureUploadBytes
             && P.Output.OverBudgetCards==64 && P.Output.Update==SC::EUpdate::Upload);

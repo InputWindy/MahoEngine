@@ -14,7 +14,7 @@
 
 管线可同时编入多套策略。CPU 侧的 `std::variant` 每个视图只存一个活动值。声明光照 Pass 时访问这个值，选取对应的着色器变体并填入采样参数。未选策略不产生资源绑定，也不会给这次 Pass 增加 RDG 资源依赖。硬件能力按所装配的 Feature 合并，和单次 Pass 的参数布局分别计算。
 
-同样，[间接光](../Plugins/Graphics/Features/GIRenderFeature/Public/GIRenderFeature/IndirectParameters.h)提供卡片和天空块，[光源筛选](../Plugins/Graphics/Features/LightCullingRenderFeature/Public/LightCullingRenderFeature/LightParameters.h)提供表面和局部光块。未启用局部光时不绑定局部光表。开启桌面 Bloom 时，[提亮、模糊和显示变换](../Plugins/Graphics/Features/PostProcessRenderFeature/Private/PostProcessShaders.h)各自声明使用的参数。
+[间接光](../Plugins/Graphics/Features/GIRenderFeature/Public/GIRenderFeature/IndirectParameters.h)提供卡片和天空块，[光源筛选](../Plugins/Graphics/Features/LightCullingRenderFeature/Public/LightCullingRenderFeature/LightParameters.h)提供局部光表和筛选结果。分簇只读取灯表中的包围球和分桶用的视图常量。MegaLights 与[延迟光照](../Plugins/Graphics/Features/LightingRenderFeature/Public/LightingRenderFeature/LightingResolve.h)共享表面解码，分别绑定采样和光照常量。未启用局部光时不绑定局部光表。开启桌面 Bloom 时，[提亮、模糊和显示变换](../Plugins/Graphics/Features/PostProcessRenderFeature/Private/PostProcessShaders.h)各自声明使用的参数。
 
 ### 材质像素输入和 Pass 绑定
 

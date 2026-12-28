@@ -1,5 +1,6 @@
 // Adapted from Maho2 VirtualShadowMap (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
+#include <RenderFramework/Detail/AtlasHistory.h>
 #include "PageCache.h"
 #include "Shaders.h"
 
@@ -30,13 +31,9 @@ class FProvider final : public IVirtualShadowMap
     TCompiledShader<TMarkDepth<true>> BitsDepth;
     TCompiledShader<FRaster> Raster;
     TGraphicsPipeline<FRaster> Pipeline;
-    FPageCache Cache;
-    // A declaration can write the shared atlas in the future. A graph-owned
-    // snapshot is the lifetime token: abort, rejection and CPU retirement all
-    // release it without retaining a graph reference or calling into its owner.
+    Maho::Detail::TAtlasHistory<FPageCache> History;
+    // Used only to validate the projected rows handed back to MarkDepth.
     std::weak_ptr<const FSnapshot> OpenDeclaration;
-    std::uint64_t PendingGraph = 0;
-    bool Ready = false, CanObserve = false;
 
     bool BuildTable(const FRenderFrameContext& Ctx, const FSnapshot& S, FResult& Out)
     {
@@ -141,8 +138,8 @@ public:
     bool Record(const FRenderFrameContext& Ctx, const FRequest& R, FResult& Out) override
     {
         Out = {};
-        if (!Pool.IsValid() || !Ctx.Caps || !Ctx.Builder || !OpenDeclaration.expired()
-            || PendingGraph == Ctx.Builder.GetGraphId()) return false;
+        const FPageCache* Prior = nullptr;
+        if (!Pool.IsValid() || !Ctx.Caps || !Ctx.Builder || !History.Resolve(Prior)) return false;
         const auto Limit = Ctx.Caps->Raw.MaxStorageBufferRange;
         if (R.GraphCasters.IsValid())
         {
@@ -164,9 +161,9 @@ public:
             || Snapshot.Pages.size()*sizeof(FShaderMatrix4)>Limit) return false;
         // Keep committed mappings intact if any allocation is refused by
         // the eviction policy. Only switch the plan after full declaration.
-        const bool Load = Ready;
+        const bool Load = Prior != nullptr;
         FPageCache Next;
-        if (Load) Next = Cache;
+        if (Load) Next = *Prior;
         else Next.Reset(Config);
         std::vector<FShaderMatrix4> Draws;
         if (!Next.Plan(Config,R,Snapshot,Draws,Result.Stats)) return false;
@@ -184,11 +181,8 @@ public:
             Result.Shadows.NearRadius = R.Sun->NearRadius;
         }
         if (!BuildTable(Ctx,*S,Result) || !RasterPages(Ctx,S,R,Draws,Load,Result)) return false;
-        Cache = std::move(Next);
+        if (!History.Stage(Ctx.Builder, std::move(Next))) return false;
         OpenDeclaration = Frozen;
-        PendingGraph = Ctx.Builder.GetGraphId();
-        Ready = false;
-        CanObserve = true;
         Out = Result;
         return true;
     }
@@ -200,7 +194,7 @@ public:
         auto& G = Ctx.Builder;
         const auto& Data = Input.Shadows;
         const auto Projected = OpenDeclaration.lock();
-        if (!Pool.IsValid() || !G || !Ctx.Caps || G.GetGraphId()!=PendingGraph || Depth.Dilation>1
+        if (!Pool.IsValid() || !G || !Ctx.Caps || !History.Matches(G) || Depth.Dilation>1
             || !Projected || Data.Projections.data()!=Projected->Lights.data()
             || Data.Projections.size()!=Projected->Lights.size()
             || !Finite(Depth.ClipToWorld) || !Positive(Data.PixelScale) || Data.Projections.empty()
@@ -234,19 +228,6 @@ public:
         return true;
     }
 
-    bool Observe(const FRDGExecution& Execution) noexcept override
-    {
-        if (!CanObserve || !Execution || Execution.GraphId != PendingGraph) return false;
-        const auto Status = Execution.GetStatus();
-        if (Status == ERDGSubmitStatus::Invalid) return false;
-        // Execute has consumed this declaration and ordered it against later
-        // atlas users. Pending work may advance without reusing its contents.
-        OpenDeclaration.reset();
-        Ready = Status == ERDGSubmitStatus::Accepted;
-        CanObserve = Status == ERDGSubmitStatus::Pending;
-        return Ready;
-    }
-
     void Shutdown() noexcept override
     {
         if (Rhi && Pool.IsValid()) Rhi->DestroyTexture(Pool);
@@ -258,7 +239,7 @@ public:
         Rhi = nullptr;
         Pool = {};
         OpenDeclaration.reset();
-        Ready = CanObserve = false;
+        History = {};
     }
 };
 } // namespace Detail

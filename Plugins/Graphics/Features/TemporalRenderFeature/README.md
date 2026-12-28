@@ -20,7 +20,7 @@
 
 同一个历史对象改用另一个场景、相机或坐标系时，将 `FCamera::SourceId` 切换成对应序列的稳定标识。独占一个来源时可以保持默认值。相机正常移动、捕获列表换序和场景对象更新时保持标识不变。来源改变或切镜后，几何阶段就能看到 `HasHistory == false`。只有提交被接纳才同时发布新来源、矩阵和图像。取消或失败后重试时仍须提交本次来源和切镜状态。
 
-在挂载前可用 `FHistory::RequiredBytes(DisplayExtent)` 预估两组 RGBA16F 和 R32F 历史页的常驻逻辑字节数，每个显示像素 24 字节。返回零表示尺寸无效或计算溢出。调整显示尺寸时须另留旧页的临时空间。每次声明按所选相机累加这项占用，不重复计算输入的颜色、深度和速度。硬预算不足时拒绝整图，宿主应丢弃所有未提交候选。软工作量按显示像素计，超出时仍完整写入历史，防止未更新区域参与后续重投影。
+在挂载前可用 `FHistory::RequiredBytes(DisplayExtent)` 预估两组 RGBA16F 和 R32F 历史页的常驻逻辑字节数，每个显示像素 24 字节。返回零表示尺寸无效或计算溢出。调整显示尺寸时须另留旧页的临时空间。每次声明按所选相机累加这项占用，不重复计算输入的颜色、深度和速度。硬预算不足时拒绝整图，历史对象根据该图的提交票据自动丢弃候选。软工作量按显示像素计，超出时仍完整写入历史，防止未更新区域参与后续重投影。
 
 相机提供方、后端、其他 Feature 和框架均在驱动线程使用。每个相机持有一个不可复制的 `History`。在提供方的 `OnAttach` 初始化，`OnResize` 在框架排空后重建历史，失败时报告并重试。`OnDetach` 调用 `Shutdown()`。若框架转入 `OnDeviceFault`，仅调用 `DeviceFault()`。不得在 GPU 在途或服务借用已释放时析构仍拥有纹理的历史。
 
@@ -52,26 +52,14 @@ Frame.Blackboard->RequireResult<Temporal::FResult>();
 
 ```cpp
 // Renderer 已装配场景生产者、Resolve、Post、UI、Output 等。
-FRDGExecution Graph;
-try {
-    Graph = Renderer.RenderFrame(Tasks, {.RenderExtent = InternalSize});
-} catch (...) {
-    History.Discard();
-    throw;
-}
-if (!Graph) {
-    History.Discard();
-    return false;
-}
-const bool Observed = History.Observe(Graph);
-const bool Submitted = Renderer.WaitForSubmissions();
-const auto Status = History.Poll();
-return Observed && Submitted && Status == ERDGSubmitStatus::Accepted;
+const auto Graph = Renderer.RenderFrame(Tasks, {.RenderExtent = InternalSize});
+if (!Graph || !Renderer.WaitForSubmissions()) return false;
+return History.GetCommittedGraphId() == Graph.GraphId;
 ```
 
-每个调用过 `Prepare` 的视图都要观察同一张图的结果。上例用 CPU 提交检查点简化控制流。异步宿主可以直接轮询每张图的 `Poll()`，并按框架协议定期收回提交结果。`Pending` 时不能重用该历史，其他相机可继续独立构图。`Accepted` 才切换读写页并记住稳定矩阵。GPU 跨图读写同步由 RDG 根据外部纹理句柄和代次推导。只保存图内句柄无法延长图外资源寿命。前一图已提交后，本应用帧可以再次使用同一相机。
+`Prepare` 取得当前图的只读提交票据。下一次 `Prepare`、`Resize`、`GetCommittedGraphId` 或显式 `Poll` 会非阻塞地读取结果。处于 `Pending` 时不能重用该历史，其他相机可继续独立构图。仅实际声明了该相机重建的图在 `Accepted` 后切换读写页并记住稳定矩阵。即使整图提交成功，只有相机准备、未写入历史时也会丢弃该候选。录制或提交失败、构图取消及异常退出均保留上次有效页。若存在匹配历史，`FTemporalProjection::PreviousGraphId` 标明上一份可用投影的来源图，缺少匹配历史时为零。
 
-`Discard()` 仅用于本图未提交的情况。录制或提交任务失败时，`Poll` 保留上次有效页。`Accepted` 只确认提交，呈现状态需要另外检查。应用自行决定输出被跳过时是否在下一图切镜。
+上例用 CPU 提交检查点简化控制流。异步宿主可按框架协议定期收回提交结果。前一图已提交后，本应用帧可以再次使用同一相机。GPU 跨图读写同步由 RDG 根据外部纹理句柄和代次推导。只保存图内句柄无法延长图外资源寿命。`Accepted` 只确认提交，呈现状态需要另外检查。应用自行决定输出被跳过时是否在下一图切镜。
 
 ## 像素协议
 

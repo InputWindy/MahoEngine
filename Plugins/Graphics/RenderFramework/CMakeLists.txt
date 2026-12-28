@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Maho Engine contributors.
-# Pure header-only Graphics Render Framework assembly scaffold (`TRenderFramework<Profile, TTraits>`).
+# Header-only graphics framework for profile presets and explicit policies.
 # Links ONLY INTERFACE headers — zero plugin implementations are forced onto any project's link line.
 # Projects declare only the plugins their specialization actually uses via `maho_link_plugins(...)`.
 add_library(MahoRenderFrameworkInterface INTERFACE)

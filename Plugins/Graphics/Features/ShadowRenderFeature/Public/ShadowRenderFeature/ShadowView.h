@@ -18,7 +18,7 @@ struct FShadowView
 // Immutable device geometry. Use a single RDG service and device on their
 // driver. Keep the packet, borrowed registrations, images, RDG lease and
 // device alive until all consuming graphs retire. Destroy before shutdown.
-// Notify once per execution (all views together), before the next import.
+// Imports track their own graph submission through RDG on the driver.
 // Acceptance allows reuse but does not retire staging. No GPU waits.
 class IShadowCasters
 {
@@ -30,15 +30,5 @@ public:
 
     // Only on loss. Release references without calling a dead device.
     virtual void OnDeviceFault() noexcept = 0;
-    void Observe(const FRDGExecution& Execution) const noexcept
-    {
-        if (!Execution || Execution.GraphId == LastSubmission) return;
-        LastSubmission = Execution.GraphId;
-        OnSubmission(Execution);
-    }
-protected:
-    virtual void OnSubmission(const FRDGExecution&) const noexcept {}
-private:
-    mutable std::uint64_t LastSubmission = 0;
 };
 } // namespace Maho::Shadow

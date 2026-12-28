@@ -164,7 +164,6 @@ public:
     }
 
     void OnDeviceFault() noexcept override { Buffers.OnDeviceFault(); }
-    void OnSubmission(const FRDGExecution& Execution) const noexcept override { Buffers.Observe(Execution); }
 
     bool Import(FRDGGraphView& Graph, std::span<const FShaderMatrix4> Matrices, U32 Tile,
                 FCascadeGeometry& Out) const override

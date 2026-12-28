@@ -13,11 +13,17 @@ namespace Maho::HZB
 struct FDepth
 {
     FRDGTextureHandle Depth, Pyramid;
+    FHistory* History{}; // Optional for a graph-local pyramid.
 };
-struct FRequests { std::vector<FDepth> Views; };
+struct FRequests
+{
+    static constexpr bool bDeclarationOnly = true;
+    std::vector<FDepth> Views;
+};
 struct FPyramids { std::vector<FRDGTextureHandle> Views; };
 
-// The caller owns both images and publishes history only after submission.
+// A tracked pyramid becomes eligible for reuse only after all mips were
+// recorded and the RDG ticket was accepted.
 class FCompute
 {
 public:
@@ -31,11 +37,14 @@ public:
         for (const auto& Request : In.Views)
         {
             if (Request.Pyramid.IsValid() != Request.Depth.IsValid()) return false;
+            if (Request.History && !Request.Pyramid.IsValid()) return false;
             if (Request.Pyramid.IsValid())
             {
                 for (const auto Prior : Out.Views)
                     if (Prior == Request.Pyramid) return false;
                 if (!Record(Context, Request.Depth, Request.Pyramid)) return false;
+                if (Request.History
+                    && !Request.History->MarkRecorded(Context.Builder, Request.Depth, Request.Pyramid)) return false;
             }
             Out.Views.push_back(Request.Pyramid);
         }

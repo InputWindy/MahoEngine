@@ -489,7 +489,7 @@ void CheckLightRowIndex()
     }
     Rows[1].Payload = Rows.back().Payload = FLightProxy{};
     EXPECT(Live->Apply({{}, Rows, {}}));
-    LightingShaders::FLightingPasses::FSceneLights Index;
+    LightingShaders::FLightPasses::FSceneLights Index;
     EXPECT(Index.Update(Live->Snapshot()) && Index.Visited == Count && Index.Rows.size() == 2);
     EXPECT(Index.Update(Live->Snapshot()) && !Index.Visited);
     Rows.front().RelativePosition.X = 9;
