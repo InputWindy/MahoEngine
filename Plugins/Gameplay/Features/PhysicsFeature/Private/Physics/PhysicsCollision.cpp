@@ -194,8 +194,9 @@ void FBody::UpdateBounds() noexcept
     Bounds = FAabb3::FromCenterExtent(Desc.State.Position, E);
 }
 
-void FWorld::FindContacts()
+void FWorld::FindContacts(FPairs& Sample)
 {
+    Sample.clear();
     Pending.clear();
     if (Active.size() < 2) return;
 
@@ -232,6 +233,14 @@ void FWorld::FindContacts()
             Hit.B = { Active[J], B.Generation, WorldId };
             Hit.bSensor = Sensor;
             Pending.push_back(Hit);
+            if (Sensor)
+            {
+                FPhysicsOverlapPair Pair{
+                    {Hit.A, A.Desc.UserData, A.Desc.UserTag, A.Desc.bSensor},
+                    {Hit.B, B.Desc.UserData, B.Desc.UserTag, B.Desc.bSensor}};
+                if (Hit.A.Index > Hit.B.Index) std::swap(Pair.A, Pair.B);
+                Sample.push_back(Pair);
+            }
         }
     }
 }

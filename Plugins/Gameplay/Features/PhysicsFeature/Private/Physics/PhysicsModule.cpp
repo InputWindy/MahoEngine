@@ -47,7 +47,7 @@ public:
         if (Desc.Dimension > ESpaceDimType::Space3D || !Desc.Gravity.IsFinite()
             || (Desc.Dimension == ESpaceDimType::Space2D && Desc.Gravity.Z != 0)
             || !(Desc.FixedDeltaTime > 0 && Desc.FixedDeltaTime <= 1)
-            || Desc.SubSteps == 0 || Desc.SubSteps > 32 || Desc.SolverIterations == 0
+            || Desc.SubSteps == 0 || Desc.SubSteps > 32 || !Desc.OverlapEventCapacity || Desc.SolverIterations == 0
             || Desc.SolverIterations > 64 || static_cast<float>(Desc.FixedDeltaTime / Desc.SubSteps) <= 0)
         {
             return nullptr;

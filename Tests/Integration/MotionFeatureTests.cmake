@@ -4,7 +4,7 @@
 set(_motion_physics "${MAHO_ROOT}/Plugins/Gameplay/Features/PhysicsFeature/Private/Physics")
 maho_add_plugin(NAME TestPhysicsStrict MODULE Physics
     SOURCES "${_motion_physics}/PhysicsModule.cpp" "${_motion_physics}/PhysicsWorld.cpp"
-            "${_motion_physics}/PhysicsCollision.cpp"
+            "${_motion_physics}/PhysicsCollision.cpp" "${_motion_physics}/PhysicsOverlap.cpp"
     PRIVATE_DEPS Maho::Physics)
 unset(_motion_physics)
 if(MSVC)

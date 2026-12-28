@@ -116,6 +116,7 @@ bool FPhysicsFeature::OnAttach(const FGameplayContext& Context)
     Desc.Dimension = Context.Dimension;
     Desc.Name = Name;
     Desc.FixedDeltaTime = Context.FixedDeltaTime;
+    Desc.OverlapEventCapacity = OverlapEventCapacity;
     World = Lease->CreateWorld(Desc);
     if (!World) { return false; }
     Service = std::move(Lease);
@@ -218,6 +219,7 @@ bool FPhysicsFeature::Sync(const FGameplayTickContext& Context, bool bStep)
                 && Binding.Body.AngularVelocity == Body.AngularVelocity) { return; }
 
             auto Desc = Describe(E, Body.Config, Collider);
+            Desc.UserTag = EntityTag;
             auto& State = Desc.State;
             if (Bound)
             {

@@ -532,6 +532,7 @@ foreach(case IN ITEMS SceneAssemblyStress SceneAssemblyContracts SceneAssemblySt
     set_tests_properties(Gameplay.${case} PROPERTIES TIMEOUT 180)
 endforeach()
 
+include(PhysicsOverlapTests.cmake)
 add_executable(MahoGameplayWorldTests GameplayWorldTests.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
 maho_configure_target(MahoGameplayWorldTests)
 target_link_libraries(MahoGameplayWorldTests PRIVATE Maho::Runtime Maho::SceneFeature)

@@ -56,13 +56,22 @@ public:
     bool ShiftOrigin(const FVec3d& Delta) noexcept override;
     bool Raycast(const FRay3& Ray, FPhysicsRaycastHit& Out, std::uint64_t Mask) const noexcept override;
     std::span<const FPhysicsContact> GetContacts() const noexcept override { return Contacts; }
+    std::span<const FPhysicsOverlapPair> GetOverlaps() const noexcept override;
+    FPhysicsOverlapCursor GetOverlapCursor() const noexcept override { return {WorldId, Sequence}; }
+    FPhysicsOverlapRead ReadOverlapEvents(FPhysicsOverlapCursor& Cursor,
+        std::span<FPhysicsOverlapEvent> Output) const noexcept override;
 
 private:
     [[nodiscard]] bool Valid(FPhysicsBodyHandle Handle) const noexcept;
     [[nodiscard]] bool Accepts(const FPhysicsBodyDesc& Desc) const noexcept;
     [[nodiscard]] bool Integrate(float Dt) noexcept;
     [[nodiscard]] bool Solve() noexcept;
-    void FindContacts();
+    using FPairs = std::vector<FPhysicsOverlapPair>;
+    void FindContacts(FPairs& Sample);
+    bool StageOverlaps(std::uint32_t SubStep);
+    bool CommitOverlaps();
+    void EndOverlaps(FPhysicsBodyHandle Handle) noexcept;
+    void IndexOverlaps() const noexcept;
 
     std::string Name;
     FPhysicsWorldDesc Settings;
@@ -75,5 +84,19 @@ private:
     std::vector<FPhysicsContact> Contacts;
     std::vector<FPhysicsContact> Pending;
     std::vector<FConstraint> Constraints;
+
+    // Never mutate the published pairs or history while a step can still fail.
+    std::array<FPairs, 2> Samples;
+    std::vector<FPhysicsOverlapEvent> Staged;
+    std::vector<FPhysicsOverlapEvent> History;
+    std::uint64_t Steps = 0, Sequence = 0, StagedCount = 0;
+
+    // Two intrusive next indices per pair. Retire only incident pairs when
+    // unloading a partition. Compact once on the next observation or step.
+    struct FLinks { std::size_t NextA, NextB; };
+    mutable FPairs Pairs;
+    mutable std::vector<FLinks> Links;
+    mutable std::vector<std::size_t> Heads;
+    mutable bool Retired = false;
 };
 }
