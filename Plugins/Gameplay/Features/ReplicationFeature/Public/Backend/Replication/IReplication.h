@@ -48,7 +48,11 @@ public:
     // BasePending allows a retransmission. NeedFull requests a new projection
     // when the base is unavailable and retry cannot close the gap.
     [[nodiscard]] virtual EReplicationResult Stage(std::span<const std::byte> Packet) noexcept = 0;
-    [[nodiscard]] virtual EReplicationResult Commit() noexcept = 0;
+    // Run Install exactly once with a valid staged candidate and no further
+    // fallible stream work. A false result preserves both the current image
+    // and its ACK. No reentry. The caller discards or retries the candidate.
+    using FInstall = bool (*)(void*) noexcept;
+    [[nodiscard]] virtual EReplicationResult Commit(FInstall Install = nullptr, void* Context = nullptr) noexcept = 0;
     virtual void Discard() noexcept = 0;
     [[nodiscard]] virtual std::span<const std::byte> Ack() const noexcept = 0;
 

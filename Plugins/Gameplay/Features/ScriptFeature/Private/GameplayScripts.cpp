@@ -118,7 +118,8 @@ bool FGameplayScripts::Bind(std::unique_ptr<FGameplaySchema> S)
 
 bool FGameplayScripts::Bind(FGameplayCapability Op)
 {
-    if (Impl->Sealed || Impl->Closed || !Op.Invoke || Op.Name.empty()) { return false; }
+    if (Impl->Sealed || Impl->Closed || !Op.Invoke || Op.Name.empty() ||
+        (Op.Query && !Op.TargetWrites.empty())) { return false; }
     auto Key = Op.Name;
     return Impl->Operations.try_emplace(std::move(Key), std::move(Op)).second;
 }
@@ -134,6 +135,7 @@ bool FGameplayScripts::FImpl::Fail(std::string_view Message) noexcept
 void FGameplayScripts::FImpl::Close() noexcept
 {
     Closed = true;
+    Listeners.reset();
     VM.reset();
     Runtime.Reset();
     Operations.clear();
@@ -176,17 +178,22 @@ bool FGameplayScripts::Load(const FServiceRegistry& Services, std::string_view S
                 S.Fail("gameplay action budget exceeded");
                 return TScriptResult<V>::Ok({});
             }));
-        for (bool IsQuery : {true, false})
+        using FMethod = V (FImpl::FCall::*)(const FScriptArray&);
+        const std::pair<const char*, FMethod> Methods[] = {
+            {"query",&FImpl::FCall::Query}, {"inspect",&FImpl::FCall::Inspect},
+            {"get",&FImpl::FCall::Lookup}, {"isOwner",&FImpl::FCall::IsOwner}, {"resolve",&FImpl::FCall::Resolve}
+        };
+        for (auto [MethodName, Method] : Methods)
         {
-            Checked(S.VM->RegisterHostFunction("__GameplayHost", IsQuery ? "query" : "inspect",
-                [&S, IsQuery](const FScriptHostCallContext&, const FScriptArray& Args) noexcept
+            Checked(S.VM->RegisterHostFunction("__GameplayHost", MethodName,
+                [&S, Method](const FScriptHostCallContext&, const FScriptArray& Args) noexcept
                 {
                     using R = TScriptResult<V>;
                     try
                     {
                         Require(S.Current != nullptr, "operation outside a gameplay phase");
                         for (const auto& A : Args) { Require(Plain(A), "invalid operation argument"); }
-                        return R::Ok(IsQuery ? S.Current->Query(Args) : S.Current->Inspect(Args));
+                        return R::Ok((S.Current->*Method)(Args));
                     }
                     catch (const std::exception& E) { S.Fail(E.what()); }
                     catch (...) { S.Fail("gameplay callback failed"); }
@@ -207,18 +214,14 @@ bool FGameplayScripts::Load(const FServiceRegistry& Services, std::string_view S
     return false;
 }
 
-void FGameplayScripts::FImpl::Declare(const V& Data)
+std::vector<FGameplayField> GameplayScriptDetail::ParseFields(const V& Data)
 {
-    auto Label = Name(Get(Data,"Name"));
-    Require(Get(Data,"Version").IsInt(), "expected integer schema version");
-    auto Version = Get(Data,"Version").AsInt();
-    Require(Version > 0 && Version <= UINT32_MAX, "invalid schema version");
     std::vector<FGameplayField> Fields;
     const auto& Declarations = List(Get(Data,"Fields"));
     for (auto& Field : Declarations)
     {
         auto K = Kind(Get(Field,"Kind").AsString());
-        auto Initial = Get(Field,"Default");
+        auto Initial = Snapshot(Get(Field,"Default"));
         if (Initial.IsNull()) { Initial = Zero(K); }
         Require(K != EGameplayScalar::Entity || (Initial.IsInt() && !Initial.AsInt()), "default entity must be null");
         Fields.push_back({Name(Get(Field,"Name")), K, std::move(Initial)});
@@ -231,7 +234,16 @@ void FGameplayScripts::FImpl::Declare(const V& Data)
             Fields.back().Choices.push_back(static_cast<std::int32_t>(X.AsInt()));
         }
     }
-    auto Definition = Schema::Dynamic(Label, static_cast<std::uint32_t>(Version), std::move(Fields));
+    return Fields;
+}
+
+void FGameplayScripts::FImpl::Declare(const V& Data)
+{
+    auto Label = Name(Get(Data,"Name"));
+    Require(Get(Data,"Version").IsInt(), "expected integer schema version");
+    auto Version = Get(Data,"Version").AsInt();
+    Require(Version > 0 && Version <= UINT32_MAX, "invalid schema version");
+    auto Definition = Schema::Dynamic(Label, static_cast<std::uint32_t>(Version), ParseFields(Data));
     Require(bool(Definition), "invalid component " + Label);
     Require(Types.try_emplace(Label,std::move(Definition)).second, "duplicate component " + Label);
 }
@@ -240,12 +252,14 @@ void FGameplayScripts::FImpl::Parse(const V& Data)
 {
     Require(Plain(Data) && Data.IsMap(), "invalid gameplay declarations");
     for (auto& D : List(Get(Data,"Components"))) { Declare(D); }
+    DeclareReplication(Data);
     auto& Setup = *Features.emplace_back(std::make_unique<FFeature>(*this,0));
     Setup.Order = INT32_MIN;
     Setup.Label = "GameplaySchemas";
     Setup.Replay = true;
     std::set<std::string> Labels{Setup.Label};
-    for (auto& D : List(Get(Data,"Features")))
+    const auto& Declarations = List(Get(Data,"Features"));
+    for (auto& D : Declarations)
     {
         auto& F = *Features.emplace_back(std::make_unique<FFeature>(*this,Features.size()));
         F.Label = Name(Get(D,"Name"));
@@ -257,12 +271,14 @@ void FGameplayScripts::FImpl::Parse(const V& Data)
         F.Replay = Flag(D,"Replay");
         for (auto& P : List(Get(D,"Phases"))) { F.Phases.insert(Name(P)); }
         Require(!F.Phases.empty(),"missing lifecycle callbacks");
+        SelectExecution(F,D);
         for (bool Write : {false,true})
         {
             for (auto& X : List(Get(D,Write ? "Write" : "Read")))
             {
                 auto Key = Name(X);
                 auto It = Types.find(Key);
+                if (!F.Enabled && It == Types.end()) { continue; }
                 Require(It != Types.end(), "unknown component " + Key);
                 const auto* Type = It->second.get();
                 if (F.Access.insert_or_assign(Key,FAccess{Type,Write}).second) { F.Columns.push_back(Type->Descriptor().TypeId); }
@@ -271,10 +287,29 @@ void FGameplayScripts::FImpl::Parse(const V& Data)
         for (auto& X : List(Get(D,"Commands")))
         {
             auto Key = Name(X);
+            if (NetworkCommand(Key))
+            {
+                Require(!F.Replay, "network submission cannot be replayed");
+                F.Submissions.insert(Key);
+                continue;
+            }
+            if (!F.Enabled) { continue; }
             auto It = Operations.find(Key);
             Require(It != Operations.end(),"unknown command " + Key);
             Require(!F.Replay || It->second.ReplaySafe, "unsafe command for replay");
-            F.Commands.emplace(Key,&It->second);
+            FBoundOperation Bound{&It->second,{}};
+            for (auto& Write : It->second.TargetWrites)
+            {
+                auto Type = Types.find(Write.Component);
+                Require(Type != Types.end(),"unknown command component " + Write.Component);
+                const auto Fields = Type->second->Fields();
+                const auto Field = std::ranges::find(Fields,Write.Field,&FGameplayField::Name);
+                Require(Field != Fields.end() && Field->Writable,"invalid command write " + Write.Component + "." + Write.Field);
+                Bound.Writes.push_back({Type->second.get(), static_cast<std::size_t>(Field-Fields.begin())});
+                const auto* Id = Type->second->Descriptor().TypeId;
+                if (std::find(F.Columns.begin(),F.Columns.end(),Id)==F.Columns.end()) { F.Columns.push_back(Id); }
+            }
+            F.Commands.emplace(Key,std::move(Bound));
             if (!It->second.AdditionalColumns) { F.JoinWorld = true; continue; }
             for (auto ID : *It->second.AdditionalColumns)
             {
@@ -282,10 +317,21 @@ void FGameplayScripts::FImpl::Parse(const V& Data)
                 if (std::find(F.Columns.begin(),F.Columns.end(),ID)==F.Columns.end()) { F.Columns.push_back(ID); }
             }
         }
+        if (!F.Enabled) { continue; }
         for (auto& X : List(Get(D,"After"))) { F.Names.push_back(Name(X)); }
         auto Split = F.Names.size();
         for (auto& X : List(Get(D,"Before"))) { F.Names.push_back(Name(X)); }
         for (std::size_t I=0; I<F.Names.size(); ++I) { F.Edges.push_back({F.Names[I], I>=Split}); }
+    }
+    // Register callbacks in the same stable order the framework uses for Tick.
+    std::vector<FFeature*> Ordered;
+    for (auto& F : Features) { if (F->Index) { Ordered.push_back(F.get()); } }
+    std::stable_sort(Ordered.begin(),Ordered.end(),[](auto* A,auto* B){ return A->Order < B->Order; });
+    for (auto* F : Ordered) { BindEvents(*F,Declarations[F->Index-1]); }
+    BindDecisions();
+    if (Replication && !Replication->Schema().Seal())
+    {
+        throw std::runtime_error(std::string(Replication->Schema().Error()));
     }
     for (auto& F : Features) { Registration.push_back(F.get()); }
 }
@@ -305,6 +351,11 @@ bool FGameplayScripts::InstallFailed()
 bool FGameplayScripts::FImpl::FFeature::OnAttach(const FGameplayContext& Ctx)
 {
     if (!Ctx.Registry || Ctx.Services != Owner.Services || !Owner.VM) { return Owner.Fail("wrong gameplay world"); }
+    if (!Enabled) { return true; }
+    if (Index && Owner.Replication && !Owner.Replication->IsAttached(*Ctx.Registry))
+    {
+        return Owner.Fail("replication model is not attached to this gameplay world");
+    }
     if (!Index)
     {
         for (auto& [Key, Type] : Owner.Types)
@@ -319,28 +370,31 @@ bool FGameplayScripts::FImpl::FFeature::OnAttach(const FGameplayContext& Ctx)
 }
 void FGameplayScripts::FImpl::FFeature::OnDetach(const FGameplayContext&) noexcept
 {
+    if (!Enabled) { return; }
     if (Phases.contains("OnDetach")) { Owner.Dispatch(*this,"OnDetach"); }
     Base = {};
     if (!Index) { Owner.Close(); }
 }
 bool FGameplayScripts::FImpl::FFeature::OnOriginShift(const FVec3d& Delta)
 {
+    if (!Enabled) { return true; }
     Base.Origin = Base.Origin + Delta;
     return !Phases.contains("OnOriginShift") || Owner.Dispatch(*this,"OnOriginShift",nullptr,Delta);
 }
 void FGameplayScripts::FImpl::FFeature::Tick(std::string_view Phase, const FGameplayTickContext& Ctx)
 {
-    if (!Phases.contains(Phase)) { return; }
+    if (!Enabled || !Phases.contains(Phase)) { return; }
     if (!(Structural || JoinWorld ? Ctx.SynchronizeAll() : Ctx.SynchronizeColumns(Columns))
         || !Owner.Dispatch(*this,Phase,&Ctx)) { Ctx.Fail(); }
 }
 
 bool FGameplayScripts::FImpl::Dispatch(FFeature& Feature, std::string_view Phase,
-    const FGameplayTickContext* Tick, const FVec3d& Shift) noexcept
+    const FGameplayTickContext* Tick, const FVec3d& Shift, FEvent* Event) noexcept
 {
     try
     {
-        Require(VM && !Current, "reentrant gameplay dispatch");
+        Require(VM && Feature.Base.Registry && !Current, "inactive or reentrant gameplay dispatch");
+        Require(!Replication || Replication->IsAttached(*Feature.Base.Registry), "detached replication model");
         FCall Call{*this, Feature, *Feature.Base.Registry, Phase, 0, 0, false, {}, {}, 0, {}};
         struct FReset { FCall*& Active; ~FReset() { Active = nullptr; } } Reset{Current};
         Current = &Call;
@@ -355,11 +409,35 @@ bool FGameplayScripts::FImpl::Dispatch(FFeature& Feature, std::string_view Phase
             {"FixedDeltaTime",V::MakeDouble(Feature.Base.FixedDeltaTime)},{"ElapsedTime",V::MakeDouble(Clock.ElapsedTime)},
             {"SubStepIndex",V::MakeInt(Tick ? Tick->SubStepIndex : 0)},
             {"OriginShift",V::MakeArray({V::MakeDouble(Shift.X),V::MakeDouble(Shift.Y),V::MakeDouble(Shift.Z)})}});
-        auto Response = VM->CallFunction("", "__GameplayDispatch",
-            {V::MakeInt(Feature.Index), V::MakeString(Phase), std::move(Context)});
+        FScriptArray Args{V::MakeInt(Feature.Index), V::MakeString(Phase), std::move(Context)};
+        if (Event)
+        {
+            Call.Invocation = Event->Invocation;
+            Args.emplace_back(std::move(Event->Details));
+            if (Event->Entity.IsValid())
+            {
+                Require(Call.Registry.IsAlive(Event->Entity) &&
+                    Call.Registry.IsPartitionGroupActive(Call.Registry.GetEntityPartitionGroup(Event->Entity)),
+                    "inactive replication entity");
+                Call.Observed.insert(Event->Entity.Pack());
+                Args.emplace_back(V::MakeInt(static_cast<std::int64_t>(Event->Entity.Pack())));
+            }
+        }
+        auto Response = VM->CallFunction("", "__GameplayDispatch", Args);
         if (!Response && Response.Error.Code == EScriptErrorCode::InstructionLimitExceeded) { ++Counters.BudgetFailures; }
         const auto Packet = Checked(std::move(Response));
         if (Call.Failed) { return false; }
+        if (Phase == "OnCommand")
+        {
+            Require(Event && Packet.IsMap(), "missing command decision");
+            auto Decision = Get(Packet,"Decision").AsString();
+            if (Decision == "Reject") { return true; }
+            if (Decision == "Defer") { Event->Decision = Gameplay::EReplicationDecision::Defer; return true; }
+            Require(Decision == "Accept", "invalid command decision");
+            Call.Publish(Packet);
+            Event->Decision = Gameplay::EReplicationDecision::Accept;
+            return true;
+        }
         Call.Publish(Packet);
         return true;
     }

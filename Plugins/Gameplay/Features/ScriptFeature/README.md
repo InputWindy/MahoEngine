@@ -1,7 +1,20 @@
 # ScriptFeature
 
 新玩法入口见 [Lua 玩法开发](../../../../Docs/GameplayLua.md) 和 [荷灯夜渡](../../../../Samples/LuaGame/README.md)。
-[FGameplayScripts](Public/ScriptFeature/GameplayScripts.h) 在世界装配时加载脚本，注册原生与动态 ECS 组件，并将每个脚本行为挂入既有框架。`Maho::GameplayScriptBindings` 和 `Maho::GameplayScriptUI` 可独立选用。下文说明原有的轻量实体脚本工厂。
+[FGameplayScripts](Public/ScriptFeature/GameplayScripts.h) 在世界装配时加载脚本，注册原生与动态 ECS 组件，并将每个脚本行为挂入既有框架。`Maho::GameplayScriptBindings` 和 `Maho::GameplayScriptUI` 可独立选用。
+
+## Lua 玩法与网络复制
+
+单机脚本无需装配 Replication。联机宿主另选 `Maho::ReplicationFeature` 和 `Replication` 模块。为每个世界依次构造 `FReplicationModel`、`FGameplayScripts` 和 Gameplay 框架，将同一个模型交给 `FReplicationFeature` 和 `Scripts.BindReplication(Model)`。在 `Load` 前注册原生组件和能力。`Load` 把 Lua 声明加入模型并封存协议。使用 `Model.Schema().Version()` 建立双方一致的作用域。加载失败时丢弃本次模型与脚本，正常退出时先关闭世界。完整宿主和双向原生互操作见[复制测试](../../../../Tests/Integration/ReplicationLuaTests.cpp)。
+
+- `M.Replication` 选择组件的字段和接收者。可以在同一个组件内分别声明 `Relevant`、`Owner`、`NonOwnerRelevant` 域。订阅端可以写本地字段。已加入任一投影的字段由权威端发布。订阅端不能销毁副本或增删副本上的复制组件。
+- `M.Execution.Authority` 的行为可用 `ctx:Spawn{[M.NativeComponent("Replication")]={Controller=21},[Actor]={}}` 创建对象。身份组件的创建权限仍需 `Structural=true` 和两个组件的 `Write`。对象号由模型分配。读取 `Object`、`Controller` 和 `AuthorityEpoch` 得到 16 位十六进制字符串。`ctx:Resolve(object)` 查询当前活动实体，找不到时返回 nil。`ctx:Get(entity, component)` 只接受本次查询、解析、命令或通知已经观察到的实体，缺少组件时返回 nil。
+- `M.Execution.Client` 的行为通过 `Access.Commands={Attack}` 声明提交权。用 `ctx:IsOwner(entity)` 检查控制权，再调用 `ctx:Submit(Attack,entity,{Amount=7})`。参数在提交时复制，随当前回调的有序动作交给发件箱。实际裁决结果由确认后的 `OnDecision(ctx,decision)` 提供，包含 `Sequence` 和 `Accepted`。
+- 权威行为以 `Handles={Attack}` 和 `OnCommand(ctx,cmd)` 处理命令。读取 `cmd.Entity`、`Name`、`Data`、`Sender`、`Sequence` 和 `Step`。后三项在有符号整数范围内是 Lua 整数，超出范围时使用 16 位十六进制字符串。只允许普通查询和字段补丁。不要推进增量游标、写输出、排入结构动作和外部命令，或把待裁决的业务状态写进 Lua 闭包。返回 `M.Decision.Accept` 后模型统一提交补丁。`Reject`、`Defer` 和异常都会丢弃补丁，延期的命令可以再次裁决。脚本错误可通过 `Scripts.Error()` 查看。
+- 订阅行为用 `Observe={{Component=Actor, Fields={"HP"}, Source=M.ChangeSource.Replication}}` 选择字段，同时声明该组件的读或写权限。宿主在已完成的世界同步点调用 `Dispatch`，触发 `OnChanged(ctx,entity,change)` 和命令结果通知。`change.Old` 与 `change.New` 只包含选择的字段，`change.Initial` 标识首次安装。
+- 订阅端脚本和复制模型访问同一个原生组件时共用同一份 `FGameplaySchema`。原生操作通过 `FGameplayCapability::TargetWrites` 列出目标实体上可能写入的可复制字段。框架在发布补丁前和执行操作前检查写权。例如 `Navigation.SetGoal` 会同时写入三个坐标和请求号，这四个字段中的任一项由服务器发布时都会拒绝整个操作。只同步区域掩码时仍可在本地设置目标。其他实体的写入由原生操作自行通过模型的 `CanWrite` 或 `Write` 检查。
+
+## 轻量实体脚本工厂
 
 `Maho::ScriptComponent` 定义脚本资产标识、实例初值、启用开关和结果。`Maho::ScriptFeature` 使用公共的 [IScriptRuntime 和 IScriptVM](Public/Backend/Script/IScript.h)。应用链接 Feature，并在 `maho_link_plugins` 中声明 `ECS Script`。工具可单独链接 `Maho::Script`、装配 `Script` 并使用 VM。构建时用 `OVERRIDES Script=<目标>` 选择后端。
 

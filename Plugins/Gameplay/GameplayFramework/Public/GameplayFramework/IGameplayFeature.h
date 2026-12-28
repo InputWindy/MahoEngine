@@ -188,6 +188,9 @@ public:
     virtual void OnBeginFrame(const FGameplayTickContext&) {}
     virtual void OnFixedTick(const FGameplayTickContext&) {}
     virtual void OnTick(const FGameplayTickContext&) {}
+    // A live external detach may leave world-owned state behind. This veto
+    // never applies to shutdown or rollback, which discard the whole world.
+    [[nodiscard]] virtual bool CanDetachExternal() const noexcept { return true; }
     virtual void OnDetach(const FGameplayContext&) noexcept {}
 };
 

@@ -59,9 +59,9 @@ public:
         FReplicationDelivery Image;
         ENetworkResult Decisions;
     };
-    template<class TWorld, class TProject>
+    template<class TWorld, class TProject = std::nullptr_t>
     [[nodiscard]] FProgress AdvancePublisher(FEndpoint& Net, TWorld& World,
-        std::size_t StateBudget, TProject&& Project)
+        std::size_t StateBudget, TProject&& Project = nullptr)
     {
         if (ImageTurn)
         {
@@ -89,9 +89,9 @@ public:
 
     // Call at rest after a successful tick. Re-project after backpressure
     // instead of replaying data whose relevance/permission may have changed.
-    template<class TWorld, class TProject>
+    template<class TWorld, class TProject = std::nullptr_t>
     [[nodiscard]] FReplicationDelivery Publish(FEndpoint& Net, TWorld& World,
-        std::size_t StateBudget, TProject&& Project)
+        std::size_t StateBudget, TProject&& Project = nullptr)
     {
         return PublishInWindow(Net, World, StateBudget, std::forward<TProject>(Project), ImageWindow(Net), false);
     }
@@ -179,8 +179,8 @@ public:
     }
 
     // Subscriber validates and materializes images on the world driver.
-    template<class TWorld, class TPrepare>
-    [[nodiscard]] FReplicationDelivery Receive(const FEvent& Event, TWorld& World, TPrepare&& Prepare)
+    template<class TWorld, class TPrepare = std::nullptr_t>
+    [[nodiscard]] FReplicationDelivery Receive(const FEvent& Event, TWorld& World, TPrepare&& Prepare = nullptr)
     {
         const auto Message = Route.Inspect(Event);
         if (!Message || Message->Body.empty()) return Invalid();
@@ -208,7 +208,7 @@ public:
                 RequestImage = false;
             break;
         case EReplicationMessage::Decision:
-            R.Command = Out->Confirm(Body, R.Decisions);
+            R.Command = Feature.ConfirmCommands(Session, Body, R.Decisions);
             break;
         default: return Invalid();
         }

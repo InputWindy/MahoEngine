@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <tuple>
 
 namespace Maho::EcsDetail
 {
@@ -151,6 +152,7 @@ FArchetype* CArchetypeStorage::GetOrCreateArchetype(const std::vector<const void
         }
     }
 
+    if (Archetypes.size() >= UINT32_MAX) { return nullptr; }
     auto Arch = std::make_unique<FArchetype>();
     Arch->Id          = static_cast<std::uint32_t>(Archetypes.size());
     Arch->SortedTypes = SortedTypes;
@@ -207,41 +209,17 @@ FArchetype* CArchetypeStorage::GetOrCreateArchetype(const std::vector<const void
     return Archetypes.back().get();
 }
 
-void CArchetypeStorage::RegisterNonFullChunk(FArchetype& Arch, FChunkGroupId Group, std::size_t ChunkIdx)
-{
-    auto& List = Arch.NonFullChunksByGroup[Group];
-    if (std::find(List.begin(), List.end(), ChunkIdx) == List.end())
-    {
-        List.push_back(ChunkIdx);
-    }
-}
-
 bool CArchetypeStorage::AllocateRow(FArchetype& Arch, FChunkGroupId Group,
     std::size_t& OutChunkIdx, std::uint32_t& OutRow)
 {
-    auto It = Arch.NonFullChunksByGroup.find(Group);
-    if (It != Arch.NonFullChunksByGroup.end())
+    auto It = Arch.Groups.find(Group);
+    if (It != Arch.Groups.end() && It->second.NonFull)
     {
-        auto& List = It->second;
-        while (!List.empty())
-        {
-            const std::size_t Idx = List.back();
-            if (Idx < Arch.Chunks.size() && Arch.Chunks[Idx] != nullptr)
-            {
-                FChunk& Ch = *Arch.Chunks[Idx];
-                if (Ch.ChunkGroup == Group && Ch.Count < Ch.Capacity)
-                {
-                    OutChunkIdx = Idx;
-                    OutRow      = Ch.Count++;
-                    if (Ch.Count >= Ch.Capacity)
-                    {
-                        List.pop_back();
-                    }
-                    return true;
-                }
-            }
-            List.pop_back();
-        }
+        auto& Ch = *It->second.NonFull;
+        OutChunkIdx = Ch.Index;
+        OutRow = Ch.Count++;
+        if (Ch.Count == Ch.Capacity) { It->second.Unlink(Ch); }
+        return true;
     }
 
     auto NewChunk = std::make_unique<FChunk>();
@@ -264,13 +242,13 @@ bool CArchetypeStorage::AllocateRow(FArchetype& Arch, FChunkGroupId Group,
     Header->Chunk     = NewChunk.get();
 
     const std::size_t NewIdx = Arch.Chunks.size();
+    NewChunk->Index = NewIdx;
     Arch.Chunks.push_back(std::move(NewChunk));
     try
     {
-        if (Arch.Chunks[NewIdx]->Count < Arch.Chunks[NewIdx]->Capacity)
-        {
-            RegisterNonFullChunk(Arch, Group, NewIdx);
-        }
+        auto& GroupChunks = Arch.Groups[Group];
+        ++GroupChunks.Count;
+        if (Arch.ChunkCapacity > 1) { GroupChunks.Link(*Arch.Chunks[NewIdx]); }
     }
     catch (...)
     {
@@ -284,7 +262,7 @@ bool CArchetypeStorage::AllocateRow(FArchetype& Arch, FChunkGroupId Group,
     return true;
 }
 
-void CArchetypeStorage::RemoveRowSwapBack(FArchetype& Arch, std::size_t ChunkIdx, std::uint32_t Row)
+void CArchetypeStorage::RemoveRowSwapBack(FArchetype& Arch, std::size_t ChunkIdx, std::uint32_t Row) noexcept
 {
     FChunk& Ch = *Arch.Chunks[ChunkIdx];
     const std::size_t DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
@@ -309,19 +287,19 @@ void CArchetypeStorage::RemoveRowSwapBack(FArchetype& Arch, std::size_t ChunkIdx
     --Ch.Count;
     if (Ch.Count == 0)
     {
+        auto Group = Arch.Groups.find(Ch.ChunkGroup);
+        if (Ch.Capacity > 1) { Group->second.Unlink(Ch); }
+        if (--Group->second.Count == 0) { Arch.Groups.erase(Group); }
         const std::size_t LastChunkIdx = Arch.Chunks.size() - 1u;
         if (ChunkIdx != LastChunkIdx)
         {
             Arch.Chunks[ChunkIdx] = std::move(Arch.Chunks[LastChunkIdx]);
             FChunk& MovedChunk = *Arch.Chunks[ChunkIdx];
+            MovedChunk.Index = ChunkIdx;
             auto* MovedEnts    = reinterpret_cast<FEntity*>(MovedChunk.Memory + DataStart);
             for (std::uint32_t R = 0; R < MovedChunk.Count; ++R)
             {
                 EntitySlots[MovedEnts[R].Index].ChunkIndex = ChunkIdx;
-            }
-            if (MovedChunk.Count < MovedChunk.Capacity)
-            {
-                RegisterNonFullChunk(Arch, MovedChunk.ChunkGroup, ChunkIdx);
             }
         }
         Arch.Chunks.pop_back();
@@ -329,17 +307,280 @@ void CArchetypeStorage::RemoveRowSwapBack(FArchetype& Arch, std::size_t ChunkIdx
     }
     else if (Ch.Count == Ch.Capacity - 1u)
     {
-        RegisterNonFullChunk(Arch, Ch.ChunkGroup, ChunkIdx);
+        Arch.Groups.find(Ch.ChunkGroup)->second.Link(Ch);
     }
 }
 
-void CArchetypeStorage::EmitEntityDestroyEvents(const FArchetype& Arch, FEntity Entity, FChunkGroupId Group)
+void CArchetypeStorage::EmitEntityDestroyEvents(const FArchetype& Arch, FEntity Entity, FChunkGroupId Group) noexcept
 {
     for (const void* TypeId : Arch.SortedTypes)
     {
         LifecycleRing.Push(EEcsLifecycleEventType::ComponentRemoved, Entity, TypeId, Group);
     }
     LifecycleRing.Push(EEcsLifecycleEventType::EntityDestroyed, Entity, nullptr, Group);
+}
+
+// Preparation appends only to unused rows. Live rows, their slots, timestamps
+// and event cursors remain untouched until every fallible operation has passed.
+struct CArchetypeStorage::FEditBatch
+{
+    CArchetypeStorage& Storage;
+    const std::size_t OriginalLayouts;
+    std::vector<const void*> NewComponents;
+    std::vector<FEntitySlot> Destinations;
+    std::vector<FEntitySlot> OldRows;
+    std::vector<std::byte> InPlaceBytes;
+    std::size_t Creates = 0;
+    std::size_t Destroys = 0;
+    bool HasChanges = false;
+    bool Committed = false;
+
+    explicit FEditBatch(CArchetypeStorage& Owner) noexcept
+        : Storage(Owner), OriginalLayouts(Owner.Archetypes.size()) {}
+
+    ~FEditBatch()
+    {
+        if (Committed) { return; }
+        // Reverse allocation order means each reserved row is still its chunk's
+        // tail and each newly emptied chunk is its archetype's tail.
+        for (auto It = Destinations.rbegin(); It != Destinations.rend(); ++It)
+        {
+            if (It->bAlive)
+            {
+                Storage.RemoveRowSwapBack(*Storage.Archetypes[It->ArchetypeId], It->ChunkIndex, It->Row);
+            }
+        }
+        while (Storage.Archetypes.size() > OriginalLayouts) { Storage.Archetypes.pop_back(); }
+        for (const void* Type : NewComponents) { Storage.Components.erase(Type); }
+    }
+
+    bool PrepareRow(const FEcsEntityEdit& Edit, FEntitySlot& Destination, std::vector<const void*>& Types)
+    {
+        const bool Create = Edit.Target == KInvalidEntity;
+        const FEntitySlot* Source = Create ? nullptr : &Storage.EntitySlots[Edit.Target.Index];
+        const FArchetype* Old = Source ? Storage.Archetypes[Source->ArchetypeId].get() : nullptr;
+        if (Edit.bDestroy)
+        {
+            if (Create || !Edit.Writes.empty() || !Edit.RemoveTypes.empty()) { return false; }
+            OldRows.push_back(*Source);
+            ++Destroys;
+            HasChanges = true;
+            return true;
+        }
+
+        if (Edit.Writes.size() > KMaxArchetypeComponents || Edit.RemoveTypes.size() > KMaxArchetypeComponents)
+        {
+            return false;
+        }
+        bool Move = Create || !Edit.RemoveTypes.empty();
+        for (auto It = Edit.Writes.begin(); It != Edit.Writes.end(); ++It)
+        {
+            const auto& Desc = It->Desc;
+            if (!Desc.TypeId || It->Bytes.size() != Desc.Size) { return false; }
+            for (auto Prev = Edit.Writes.begin(); Prev != It; ++Prev)
+            {
+                if (Prev->Desc.TypeId == Desc.TypeId) { return false; }
+            }
+            if (std::find(Edit.RemoveTypes.begin(), Edit.RemoveTypes.end(), Desc.TypeId) != Edit.RemoveTypes.end())
+            {
+                return false;
+            }
+            if (!Storage.IsComponentRegistered(Desc.TypeId)) { NewComponents.push_back(Desc.TypeId); }
+            if (!Storage.RegisterComponent(Desc)) { return false; }
+            if (!Old || !Old->HasType(Desc.TypeId)) { Move = true; }
+        }
+        HasChanges |= Move || !Edit.Writes.empty();
+        if (!Move)
+        {
+            // Snapshot only supplied values. A caller may swap existing values
+            // or borrow a column from an entity destroyed in the same batch.
+            for (const auto& Write : Edit.Writes)
+            {
+                if (!Write.Bytes.empty())
+                {
+                    InPlaceBytes.insert(InPlaceBytes.end(), Write.Bytes.begin(), Write.Bytes.end());
+                }
+            }
+            return true;
+        }
+
+        Types.clear();
+        if (Old) { Types = Old->SortedTypes; }
+        for (const void* Type : Edit.RemoveTypes)
+        {
+            const auto It = std::find(Types.begin(), Types.end(), Type);
+            if (It == Types.end()) { return false; }
+            Types.erase(It);
+        }
+        for (const auto& Write : Edit.Writes)
+        {
+            if (!Old || !Old->HasType(Write.Desc.TypeId)) { Types.push_back(Write.Desc.TypeId); }
+        }
+        if (Types.size() > KMaxArchetypeComponents) { return false; }
+        std::sort(Types.begin(), Types.end());
+        auto* Layout = Storage.GetOrCreateArchetype(Types);
+        if (!Layout) { return false; }
+        const auto Group = Old ? Old->Chunks[Source->ChunkIndex]->ChunkGroup : Edit.CreateGroup;
+        if (!Storage.AllocateRow(*Layout, Group, Destination.ChunkIndex, Destination.Row)) { return false; }
+        Destination.ArchetypeId = Layout->Id;
+        Destination.bAlive = true;
+        if (Source) { OldRows.push_back(*Source); }
+        else { ++Creates; }
+
+        auto& Chunk = *Layout->Chunks[Destination.ChunkIndex];
+        for (std::size_t Col = 0; Col < Types.size(); ++Col)
+        {
+            const auto Size = Layout->Sizes[Col];
+            if (!Size) { continue; }
+            const auto Write = std::find_if(Edit.Writes.begin(), Edit.Writes.end(),
+                [Type = Types[Col]](const auto& W) { return W.Desc.TypeId == Type; });
+            const void* From = Write != Edit.Writes.end() ? Write->Bytes.data()
+                : Storage.GetComponentConst(Edit.Target, Types[Col]);
+            std::memcpy(Chunk.ColumnPtr(Col) + static_cast<std::size_t>(Destination.Row) * Size, From, Size);
+        }
+        return true;
+    }
+
+    bool Prepare(std::span<const FEcsEntityEdit> Edits)
+    {
+        std::vector<std::uint32_t> Targets;
+        for (const auto& Edit : Edits)
+        {
+            if (Edit.Target == KInvalidEntity) { continue; }
+            if (Edit.CreateGroup != KGlobalChunkGroup || !Storage.IsAlive(Edit.Target)) { return false; }
+            Targets.push_back(Edit.Target.Index);
+        }
+        std::sort(Targets.begin(), Targets.end());
+        if (std::adjacent_find(Targets.begin(), Targets.end()) != Targets.end()) { return false; }
+
+        Destinations.resize(Edits.size());
+        std::vector<const void*> Types;
+        for (std::size_t I = 0; I < Edits.size(); ++I)
+        {
+            if (!PrepareRow(Edits[I], Destinations[I], Types)) { return false; }
+        }
+
+        // Descending locations ensure swap-back can move only final rows.
+        // Neither a row nor a chunk pending removal can change its address.
+        std::sort(OldRows.begin(), OldRows.end(), [](const FEntitySlot& A, const FEntitySlot& B) noexcept
+        {
+            return std::tie(A.ArchetypeId, A.ChunkIndex, A.Row) > std::tie(B.ArchetypeId, B.ChunkIndex, B.Row);
+        });
+
+        auto& Free = Storage.FreeEntityIndices;
+        auto& Slots = Storage.EntitySlots;
+        const auto Reused = std::min(Creates, Free.size());
+        if (Creates - Reused > UINT32_MAX - Slots.size()) { return false; }
+        const auto Reserve = [](auto& Items, std::size_t Required)
+        {
+            if (Required > Items.capacity())
+            {
+                Items.reserve(std::max(Required, Items.capacity() + Items.capacity() / 2));
+            }
+        };
+        Reserve(Slots, Slots.size() + (Creates - Reused));
+        Reserve(Free, Free.size() - Reused + Destroys);
+
+        bool NeedGeneration = Creates && !Storage.CurrentGeneration;
+        for (std::size_t I = Free.size() - Reused; I < Free.size(); ++I)
+        {
+            NeedGeneration |= Slots[Free[I]].Generation == Storage.CurrentGeneration;
+        }
+        if (NeedGeneration)
+        {
+            // Last fallible step. One generation suffices for all distinct indices.
+            const auto Next = NewGeneration();
+            if (!Next) { return false; }
+            Storage.CurrentGeneration = Next;
+        }
+        return true;
+    }
+
+    void Commit(std::span<const FEcsEntityEdit> Edits, std::span<FEntity> Out) noexcept
+    {
+        auto& Slots = Storage.EntitySlots;
+        auto& Free = Storage.FreeEntityIndices;
+        // Claim only indices that were free before the batch. A destruction in
+        // this batch cannot accidentally retarget a subsequent edit.
+        for (std::size_t I = 0; I < Edits.size(); ++I)
+        {
+            const auto& Edit = Edits[I];
+            if (Edit.Target != KInvalidEntity)
+            {
+                Out[I] = Edit.bDestroy ? KInvalidEntity : Edit.Target;
+                continue;
+            }
+            const auto Index = Free.empty() ? static_cast<std::uint32_t>(Slots.size()) : Free.back();
+            if (Free.empty()) { Slots.emplace_back(); }
+            else { Free.pop_back(); }
+            Out[I] = {Index, Storage.CurrentGeneration};
+        }
+
+        const auto Version = HasChanges ? Storage.MarkColumns() : Storage.WriteVersion;
+        const auto DataStart = AlignUp(sizeof(FChunkHeader), alignof(FEntity));
+        std::size_t Offset = 0;
+        for (std::size_t I = 0; I < Edits.size(); ++I)
+        {
+            const auto& Edit = Edits[I];
+            if (Edit.bDestroy)
+            {
+                auto& Slot = Slots[Edit.Target.Index];
+                const auto& Arch = *Storage.Archetypes[Slot.ArchetypeId];
+                Storage.EmitEntityDestroyEvents(Arch, Edit.Target, Arch.Chunks[Slot.ChunkIndex]->ChunkGroup);
+                Slot.bAlive = false;
+                Free.push_back(Edit.Target.Index);
+                continue;
+            }
+            auto& Slot = Slots[Out[I].Index];
+            if (Destinations[I].bAlive)
+            {
+                Slot = Destinations[I];
+                Slot.Generation = Out[I].Generation;
+                auto& Ch = *Storage.Archetypes[Slot.ArchetypeId]->Chunks[Slot.ChunkIndex];
+                reinterpret_cast<FEntity*>(Ch.Memory + DataStart)[Slot.Row] = Out[I];
+                std::fill(Ch.LastWriteFrames.begin(), Ch.LastWriteFrames.end(), Storage.CurrentFrame);
+                std::fill(Ch.LastWriteVersions.begin(), Ch.LastWriteVersions.end(), Version);
+                for (const void* Type : Edit.RemoveTypes)
+                {
+                    Storage.LifecycleRing.Push(EEcsLifecycleEventType::ComponentRemoved, Edit.Target, Type, Ch.ChunkGroup);
+                }
+                continue;
+            }
+            auto& Arch = *Storage.Archetypes[Slot.ArchetypeId];
+            auto& Ch = *Arch.Chunks[Slot.ChunkIndex];
+            for (const auto& Write : Edit.Writes)
+            {
+                const auto Col = Arch.FindColumn(Write.Desc.TypeId);
+                const auto Size = Write.Desc.Size;
+                Ch.LastWriteFrames[Col] = Storage.CurrentFrame;
+                Ch.LastWriteVersions[Col] = Version;
+                if (!Size) { continue; }
+                std::memcpy(Ch.ColumnPtr(Col) + static_cast<std::size_t>(Slot.Row) * Size, InPlaceBytes.data() + Offset, Size);
+                Offset += Size;
+            }
+        }
+        for (const auto& Old : OldRows)
+        {
+            Storage.RemoveRowSwapBack(*Storage.Archetypes[Old.ArchetypeId], Old.ChunkIndex, Old.Row);
+        }
+        Storage.LiveEntityCount += Creates;
+        Storage.LiveEntityCount -= Destroys;
+        Committed = true;
+    }
+};
+
+bool CArchetypeStorage::ApplyBatch(std::span<const FEcsEntityEdit> Edits, std::span<FEntity> OutEntities) noexcept
+{
+    if (Edits.size() != OutEntities.size()) { return false; }
+    if (Edits.empty()) { return true; }
+    try
+    {
+        FEditBatch Batch(*this);
+        if (!Batch.Prepare(Edits)) { return false; }
+        Batch.Commit(Edits, OutEntities);
+        return true;
+    }
+    catch (...) { return false; }
 }
 
 FEntity CArchetypeStorage::CreateEntity(FChunkGroupId ChunkGroup,
@@ -492,7 +733,7 @@ void CArchetypeStorage::Clear()
             }
         }
         Arch->Chunks.clear();
-        Arch->NonFullChunksByGroup.clear();
+        Arch->Groups.clear();
     }
 
     for (std::uint32_t I = 0; I < EntitySlots.size(); ++I)
@@ -807,6 +1048,7 @@ std::size_t CArchetypeStorage::DestroyChunkGroup(FChunkGroupId ChunkGroup)
             {
                 Arch->Chunks[Idx] = std::move(Arch->Chunks[LastIdx]);
                 FChunk& Moved     = *Arch->Chunks[Idx];
+                Moved.Index = Idx;
                 const auto* MEnts = reinterpret_cast<const FEntity*>(Moved.Memory + DataStart);
                 for (std::uint32_t R = 0; R < Moved.Count; ++R)
                 {
@@ -816,19 +1058,7 @@ std::size_t CArchetypeStorage::DestroyChunkGroup(FChunkGroupId ChunkGroup)
             Arch->Chunks.pop_back();
             --TotalChunkCount;
         }
-        Arch->NonFullChunksByGroup.erase(ChunkGroup);
-        // Rebuild remaining non-full indices after swap-back compaction for this archetype.
-        for (auto& [Grp, List] : Arch->NonFullChunksByGroup)
-        {
-            List.clear();
-        }
-        for (std::size_t C = 0; C < Arch->Chunks.size(); ++C)
-        {
-            if (Arch->Chunks[C]->Count < Arch->Chunks[C]->Capacity)
-            {
-                Arch->NonFullChunksByGroup[Arch->Chunks[C]->ChunkGroup].push_back(C);
-            }
-        }
+        Arch->Groups.erase(ChunkGroup);
     }
 
     InactiveGroups.erase(ChunkGroup);

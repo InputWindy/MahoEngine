@@ -54,6 +54,27 @@ struct FComponentTypeDesc
     std::string_view Name;
 };
 
+/// A complete local component value. Bytes must match Desc.Size exactly (empty
+/// for tags). The value may refer to a component in this registry before the batch.
+struct FEcsComponentWrite
+{
+    FComponentTypeDesc         Desc{};
+    std::span<const std::byte> Bytes{};
+};
+
+/// KInvalidEntity creates a row in CreateGroup. A live target keeps its identity
+/// and group, and CreateGroup must be left at its default. Writes add or replace
+/// components. RemoveTypes must exist. Each type may occur at most once across
+/// both lists. Destruction requires a live target and two empty lists.
+struct FEcsEntityEdit
+{
+    FEntity                            Target{};
+    std::span<const FEcsComponentWrite> Writes{};
+    std::span<const void* const>        RemoveTypes{};
+    bool                               bDestroy = false;
+    FChunkGroupId                      CreateGroup = KGlobalChunkGroup;
+};
+
 /// @brief Read-only summary of one ECS Archetype for runtime introspection.
 struct FArchetypeInspectInfo
 {
@@ -202,6 +223,14 @@ public:
     virtual FEntity CreateEntityInPartitionRaw(FChunkGroupId ChunkGroup,
         std::span<const FComponentTypeDesc> Types,
         std::span<const void* const> InitialData) = 0;
+
+    /// Driver-only atomic structural change. Each live target may appear once.
+    /// The caller owns edit metadata and separate output storage for this call.
+    /// Return one handle per edit in input order (KInvalidEntity for destruction).
+    /// Validation, capacity or allocation failure leaves entities, registrations,
+    /// layouts, versions, lifecycle events and the entire output span unchanged.
+    [[nodiscard]] virtual bool ApplyBatchRaw(std::span<const FEcsEntityEdit> Edits,
+        std::span<FEntity> OutEntities) noexcept = 0;
 
     virtual bool DestroyEntity(FEntity Entity) = 0;
     [[nodiscard]] virtual bool IsAlive(FEntity Entity) const noexcept = 0;

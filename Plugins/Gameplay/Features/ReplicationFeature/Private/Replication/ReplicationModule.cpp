@@ -138,10 +138,11 @@ public:
         return EResult::Success;
     }
 
-    EResult Commit() noexcept override
+    EResult Commit(FInstall Install, void* Context) noexcept override
     {
         if (!OnDriver() || Stopping) { return EResult::Stopped; }
         if (!Candidate.Header.Sequence) { return EResult::Invalid; }
+        if (Install && !Install(Context)) { return EResult::Invalid; }
         if (Confirmed.Header.Sequence)
         {
             Remember(std::move(Confirmed));

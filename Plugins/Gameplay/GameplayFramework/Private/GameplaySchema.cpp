@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Maho Engine contributors.
-#include <ScriptFeature/GameplaySchema.h>
+#include <GameplaySchema/GameplaySchema.h>
 
 #include <Asset/AssetTypes.h>
 #include <ECS/EntityGuid.h>

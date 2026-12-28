@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Maho Engine contributors.
-maho_add_gameplay_backend(Script MahoScriptLua54 Private)
+maho_add_gameplay_backend(Script MahoScriptLua54 Private Maho::GameplayValues)
 
 maho_add_gameplay_component(Script Maho::AssetTypes)
 
@@ -14,7 +14,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/Private/Gameplay.lua" GAMEPLAY_API)
 configure_file(Private/GameplayBootstrap.h.in GameplayBootstrap.h @ONLY)
 target_include_directories(MahoScriptFeature PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_sources(MahoScriptFeature PRIVATE Private/GameplayScripts.cpp Private/GameplaySchema.cpp Private/GameplayAccess.cpp)
+target_link_libraries(MahoScriptFeature PUBLIC Maho::GameplaySchema PRIVATE Maho::ReplicationModel)
+target_sources(MahoScriptFeature PRIVATE Private/GameplayScripts.cpp Private/GameplayReplication.cpp Private/GameplayAccess.cpp)
 include(GameplayBindings.cmake)
 
 add_library(MahoGameplayScriptUI STATIC EXCLUDE_FROM_ALL Private/GameplayUI.cpp)

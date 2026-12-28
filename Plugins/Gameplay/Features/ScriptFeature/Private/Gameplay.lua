@@ -3,10 +3,22 @@
 local host = __GameplayHost
 __GameplayHost = nil
 local M, components, features, handlers = {}, {}, {}, {}
+local replications, commands = {}, {}
 Maho = M
 package.loaded.maho = M
 local sealed = false
-local phases = {"OnAttach","OnBeginFrame","OnFixedTick","OnTick","OnOriginShift","OnDetach"}
+local phases = {"OnAttach","OnBeginFrame","OnFixedTick","OnTick","OnOriginShift","OnDetach",
+    "OnCommand","OnChanged","OnDecision"}
+M.Audience={Relevant="Relevant",Owner="Owner",NonOwnerRelevant="NonOwnerRelevant"}
+M.Authority={Server="Server"}
+M.Direction={OwnerToAuthority="OwnerToAuthority"}
+M.Execution={Authority="Authority",Client="Client"}
+M.ChangeSource={Replication="Replication"}
+M.Decision={Accept="Accept",Reject="Reject",Defer="Defer"}
+-- In particular, an unknown execution side must not silently become "run on both".
+for _,values in ipairs{M.Audience,M.Authority,M.Direction,M.Execution,M.ChangeSource,M.Decision} do
+    setmetatable(values,{__index=function(_,key) error("unknown replication option "..tostring(key)) end})
+end
 local function descriptor(kind, default)
     return function(value)
         if value == nil then value = default end
@@ -55,17 +67,32 @@ local function flatten(out,fields,prefix,depth)
     end
 end
 
+local function layout(declarations)
+    local fields={}
+    flatten(fields,declarations,"",0)
+    table.sort(fields,function(a,b) return a.Name<b.Name end)
+    return fields
+end
 function M.Component(d)
     assert(not sealed and type(d.Name)=="string")
-    local fields={}
-    flatten(fields,d.Fields,"",0)
+    local fields=layout(d.Fields)
     assert(#fields>0 or d.Tag==true,"empty component must be a tag")
-    table.sort(fields,function(a,b) return a.Name<b.Name end)
     components[#components+1]={Name=d.Name,Version=d.Version or 1,Fields=fields}
     return d.Name
 end
 function M.Tag(name) return M.Component{Name=name,Fields={},Tag=true} end
 function M.NativeComponent(name) return name end
+
+function M.Replication(d)
+    assert(not sealed and type(d.Component)=="string" and type(d.Domains)=="table")
+    replications[#replications+1]={Component=d.Component,Domains=d.Domains}
+end
+function M.NetworkCommand(d)
+    assert(not sealed and type(d.Name)=="string")
+    commands[#commands+1]={Name=d.Name,Id=d.Id,Version=d.Version==nil and 1 or d.Version,
+        Direction=d.Direction,Fields=layout(d.Fields)}
+    return d.Name
+end
 
 function M.GameplayFeature(d)
     assert(not sealed and type(d.Name)=="string")
@@ -81,13 +108,14 @@ function M.GameplayFeature(d)
     handlers[#handlers+1]=callbacks
     features[#features+1]={Name=d.Name,Order=d.Order or 0,After=d.After,Before=d.Before,
         Read=access.Read,Write=access.Write,Commands=access.Commands,
+        Execution=d.Execution,Handles=d.Handles,Observe=d.Observe,
         Structural=access.Structural,Replay=d.Replay,Phases=names}
     return d.Name
 end
 function __GameplaySeal()
     assert(not sealed)
     sealed=true
-    return {Components=components,Features=features}
+    return {Components=components,Features=features,Replications=replications,NetworkCommands=commands}
 end
 
 local Context={}
@@ -119,6 +147,15 @@ function Context:Destroy(id) append(self,"destroy",id,"",false) end
 function Context:Add(id,name,data) append(self,"add",id,name,data or {}) end
 function Context:Remove(id,name) append(self,"remove",id,name,false) end
 function Context:Command(name,id,data) append(self,"command",id or 0,name,data or {}) end
+function Context:Submit(name,id,data) append(self,"submit",id,name,data or {}) end
+function Context:IsOwner(id)
+    check(self)
+    return host.isOwner(id)
+end
+function Context:Resolve(object)
+    check(self)
+    return host.resolve(object)
+end
 function Context:Inspect(name,id,data)
     check(self)
     return host.inspect(name,id or 0,copy(data or {}))
@@ -175,6 +212,12 @@ local function row(c,name,ids,i,fields)
         end,
         __metatable=false
     })
+end
+function Context:Get(id,name)
+    check(self)
+    assert(not self.dense[name],"query a dense output only once per phase")
+    local fields=host.get(id,name)
+    if fields then return row(self,name,{id},1,fields) end
 end
 local function columns(c,name,ids,fields,writable)
     local result={}
@@ -247,12 +290,22 @@ function Context:QueryChunks(...) return iterate(self,false,true,...) end
 function Context:QueryChanged(...) return iterate(self,true,false,...) end
 function Context:ChangedChunks(...) return iterate(self,true,true,...) end
 
-function __GameplayDispatch(index,phase,ctx)
+function __GameplayDispatch(index,phase,ctx,event,entity)
     ctx.live=true
     ctx.dirty,ctx.patches,ctx.actions,ctx.dense={},{},{},{}
     setmetatable(ctx,{__index=Context,__metatable=false})
-    local result=handlers[index][phase](ctx)
+    local callback=handlers[index][phase]
+    local ok,result
+    if phase=="OnChanged" then ok,result=pcall(callback,ctx,entity,event)
+    elseif event then ok,result=pcall(callback,ctx,event)
+    else ok,result=pcall(callback,ctx) end
     ctx.live=false
+    if not ok then error(result,0) end
+    local decision
+    if phase=="OnCommand" then
+        decision=result
+        if decision~="Accept" then return {Decision=decision} end
+    end
     assert(result~=false,phase.." rejected")
-    return {Patches=ctx.patches,Actions=ctx.actions,Output=ctx.output}
+    return {Patches=ctx.patches,Actions=ctx.actions,Output=ctx.output,Decision=decision}
 end

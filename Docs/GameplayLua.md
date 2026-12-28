@@ -1,5 +1,7 @@
 # Lua 玩法开发
 
+联机项目参见 [C++ 和 Lua 共用的复制契约](ReplicationSchema.md)，包含角色选择、字段权限、命令裁决与接收通知。单机宿主无需加载复制或通信模块。
+
 本轮在 `gameengine` 的 `f640441` 上完成 Lua 玩法 P0 至 P5。开发入口是 [GameplayScripts.h](../Plugins/Gameplay/Features/ScriptFeature/Public/ScriptFeature/GameplayScripts.h)，可运行游戏见[荷灯夜渡](../Samples/LuaGame/README.md)。Engine、ECS 存储、Graphics 和 Lua 第三方源码沿用原有实现。
 
 ## 数据和行为如何组合

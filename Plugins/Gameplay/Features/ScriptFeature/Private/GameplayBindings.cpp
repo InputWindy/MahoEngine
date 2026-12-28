@@ -259,6 +259,9 @@ FResult SetGoal(const FGameplayContext& C, FEntity E, const FValue& Args)
 
 bool BindGameplayComponents(FGameplayScripts& Scripts)
 {
+    // Position and velocity operations write published or transient fields
+    // that cannot be selected by a replication domain. SetGoal changes four
+    // projectable inputs, including Z in a planar world and the request ID.
     return BindMotion(Scripts) && BindBehavior(Scripts) && BindAppearance(Scripts)
         && Scripts.Bind(FGameplayCapability{"Scene.SetLocalPosition", false, true, SetPosition, {},
             std::vector<const void*>{TypeToken<FRigidBodyComponent>(),TypeToken<FLocalTransform2DComponent>(),
@@ -267,7 +270,8 @@ bool BindGameplayComponents(FGameplayScripts& Scripts)
         && Scripts.Bind(FGameplayCapability{"Physics.GetLinearVelocity", true, true, LinearVelocity, {},
             std::vector<const void*>{TypeToken<FRigidBodyComponent>()}})
         && Scripts.Bind(FGameplayCapability{"Navigation.SetGoal", false, true, SetGoal, {},
-            std::vector<const void*>{TypeToken<FNavAgentComponent>()}});
+            std::vector<const void*>{},{{"NavAgent","goalX"},{"NavAgent","goalY"},
+                {"NavAgent","goalZ"},{"NavAgent","requestId"}}});
 }
 
 bool Detail::BindSceneParent(FGameplayScripts& Scripts,

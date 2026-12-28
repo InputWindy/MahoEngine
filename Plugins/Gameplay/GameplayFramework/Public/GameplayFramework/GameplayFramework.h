@@ -106,6 +106,7 @@ public:
             {
                 if (InvalidOrder(Feature)) { return false; }
                 JoinPending();
+                if (!Feature->CanDetachExternal()) { return false; }
                 Feature->OnDetach(BuildContext());
             }
             Features.erase(It);

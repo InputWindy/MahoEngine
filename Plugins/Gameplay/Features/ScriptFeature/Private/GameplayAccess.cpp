@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "GameplayScriptsInternal.h"
+#include <ScriptFeature/GameplayFields.h>
 
 #include <cstring>
 #include <unordered_map>
@@ -26,20 +27,80 @@ FEntity FGameplayScripts::FImpl::FCall::Entity(const V& Id, bool Optional) const
     return E;
 }
 
-void FGameplayScripts::FImpl::FCall::CheckArguments(const FGameplayCapability& Op, const V& Params) const
+void FGameplayScripts::FImpl::FCall::CheckArguments(const FBoundOperation& Op, FEntity Target, const V& Params) const
 {
-    for (auto& Key : Op.EntityArguments) { (void)Entity(Get(Params,Key),true); }
+    for (auto& Key : Op.Capability->EntityArguments) { (void)Entity(Get(Params,Key),true); }
+    Require(Target.IsValid() || Op.Writes.empty(), "command requires a target");
+    if (!Owner.Replication) { return; }
+    for (auto& Write : Op.Writes)
+    {
+        Require(Owner.Replication->CanWrite(Target,*Write.Type,Write.Index),
+            "native command cannot modify a replicated field");
+    }
 }
 
 FScriptValue FGameplayScripts::FImpl::FCall::Inspect(const FScriptArray& Args)
 {
     Require(Args.size() == 3, "invalid query parameters");
     auto& Op = Feature.Operation(Args[0].AsString(), true);
-    CheckArguments(Op,Args[2]);
-    auto Answer = Op.Invoke(Feature.Base, Entity(Args[1],true), Snapshot(Args[2]));
+    const auto Target = Entity(Args[1],true);
+    CheckArguments(Op,Target,Args[2]);
+    auto Answer = Op.Capability->Invoke(Feature.Base,Target,Snapshot(Args[2]));
     Require(Answer.bOk, Answer.Error.Message);
     Require(Plain(Answer.Value),"query returned a non-value");
     return std::move(Answer.Value);
+}
+
+void FGameplayScripts::FImpl::FCall::Charge(std::size_t Count, std::size_t Width)
+{
+    if (Count > Owner.Options.MaxRowsPerCall - Rows ||
+        (Width && Count > (Owner.Options.MaxFieldsPerCall - Cells) / Width))
+    {
+        ++Owner.Counters.BudgetFailures;
+        throw std::runtime_error("gameplay data budget exceeded");
+    }
+    Rows += Count;
+    Cells += Count * Width;
+    Owner.Counters.Rows += Count;
+}
+
+FScriptValue FGameplayScripts::FImpl::FCall::ReadColumns(
+    const Schema& Type, std::span<const FEntity> Entities)
+{
+    auto Fields = Type.Fields();
+    FScriptMap Columns;
+    Columns.reserve(Fields.size());
+    for (auto& Field : Fields)
+    {
+        Columns.push_back({Field.Name,V::MakeArray()});
+        Columns.back().Value.TryGetMutableArray()->reserve(Entities.size());
+    }
+    if (!Fields.empty())
+    {
+        for (auto E : Entities)
+        {
+            auto* Data = Registry.GetComponentConstRaw(E,Type.Descriptor().TypeId);
+            Require(Data != nullptr,"missing query row");
+            for (std::size_t I=0; I<Fields.size(); ++I)
+            {
+                auto X = Type.Read(Data,I);
+                Require(!X.IsNull(),"unreadable gameplay field");
+                Columns[I].Value.TryGetMutableArray()->push_back(std::move(X));
+            }
+        }
+    }
+    return V::MakeMap(std::move(Columns));
+}
+
+FScriptValue FGameplayScripts::FImpl::FCall::Lookup(const FScriptArray& Args)
+{
+    Require(Args.size() == 2,"invalid component lookup");
+    const auto E = Entity(Args[0]);
+    const auto& Type = Feature.Resolve(Args[1].AsString(),false);
+    ++Owner.Counters.Queries;
+    if (!Registry.HasComponentRaw(E,Type.Descriptor().TypeId)) { return {}; }
+    Charge(1,Type.Fields().size());
+    return ReadColumns(Type,{&E,1});
 }
 
 FScriptValue FGameplayScripts::FImpl::FCall::Query(const FScriptArray& Args)
@@ -70,6 +131,7 @@ FScriptValue FGameplayScripts::FImpl::FCall::Query(const FScriptArray& Args)
     bool Full = true;
     if (Args[1].AsBool())
     {
+        Require(!Invocation,"command decisions cannot advance query cursors");
         const FCursor Now{Registry.GetComponentWriteVersion(), Registry.GetVisibilityVersion(),
                           Registry.GetLifecycleEventSequence()};
         Next[Key] = Now;
@@ -112,15 +174,7 @@ FScriptValue FGameplayScripts::FImpl::FCall::Query(const FScriptArray& Args)
     {
         auto Entities = Chunk.GetEntities();
         if (Entities.empty()) { continue; }
-        if (Entities.size() > Owner.Options.MaxRowsPerCall - Rows ||
-            (Width && Entities.size() > (Owner.Options.MaxFieldsPerCall - Cells) / Width))
-        {
-            ++Owner.Counters.BudgetFailures;
-            throw std::runtime_error("gameplay data budget exceeded");
-        }
-        Rows += Entities.size();
-        Cells += Entities.size()*Width;
-        Owner.Counters.Rows += Entities.size();
+        Charge(Entities.size(),Width);
         ++Owner.Counters.Chunks;
         FScriptArray Packet, Packed;
         Packed.reserve(Entities.size());
@@ -129,32 +183,7 @@ FScriptValue FGameplayScripts::FImpl::FCall::Query(const FScriptArray& Args)
             Packed.push_back(V::MakeInt(static_cast<std::int64_t>(E.Pack())));
         }
         Packet.push_back(V::MakeArray(std::move(Packed)));
-        for (auto* T : Selected)
-        {
-            auto Fields = T->Fields();
-            FScriptMap Columns;
-            Columns.reserve(Fields.size());
-            for (auto& Field : Fields)
-            {
-                Columns.push_back({Field.Name,V::MakeArray()});
-                Columns.back().Value.TryGetMutableArray()->reserve(Entities.size());
-            }
-            if (!Fields.empty())
-            {
-                for (auto E : Entities)
-                {
-                    auto* Data = Registry.GetComponentConstRaw(E,T->Descriptor().TypeId);
-                    Require(Data != nullptr,"missing query row");
-                    for (std::size_t I=0; I<Fields.size(); ++I)
-                    {
-                        auto X = T->Read(Data,I);
-                        Require(!X.IsNull(),"unreadable gameplay field");
-                        Columns[I].Value.TryGetMutableArray()->push_back(std::move(X));
-                    }
-                }
-            }
-            Packet.push_back(V::MakeMap(std::move(Columns)));
-        }
+        for (auto* T : Selected) { Packet.push_back(ReadColumns(*T,Entities)); }
         // A synchronous query borrows only until publication. Structural commands
         // run after these spans have been consumed. No ECS addresses enter Lua.
         Batches.push_back(Entities);
@@ -187,9 +216,10 @@ std::size_t FieldIndex(const Schema& Type, std::string_view Name)
 struct FAction
 {
     std::string_view Kind;
+    std::string_view Submission;
     FEntity Target{};
     std::vector<FRow> Values;
-    const FGameplayCapability* Command = nullptr;
+    const FBoundOperation* Command = nullptr;
     const V* Params = nullptr;
     const Schema* Removal = nullptr;
 };
@@ -199,6 +229,8 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
 {
     Require(Packet.IsMap() && Plain(Packet), "invalid gameplay result");
     const auto& Actions = List(Get(Packet,"Actions"));
+    Require(!Invocation || (Actions.empty() && !Packet.FindMapValue("Output")),
+        "a command decision may only stage field edits");
     if (Actions.size() > Owner.Options.MaxActionsPerCall)
     {
         ++Owner.Counters.BudgetFailures;
@@ -227,6 +259,7 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
         auto& P = List(Batch);
         Require(P.size()==4,"invalid column patch");
         auto& Type = Feature.Resolve(P[0].AsString(),true);
+        Require(!Owner.Replication || Type.Name() != "Replication","replication identity is read-only");
         auto Index = FieldIndex(Type,P[1].AsString());
         const auto Token = P[2].IsInt() ? P[2].AsInt() : 0;
         Require(Token>=0 && std::uint64_t(Token)<=Batches.size(), "invalid chunk");
@@ -237,7 +270,7 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
         Require(Values.size()==(Sparse ? Sparse->size() : Dense.size()),"mismatched column length");
         Require(Values.size()<=Cells-Assignments,"too many field assignments");
         Assignments += Values.size();
-        if (Changes.empty())
+        if (Changes.empty() && !Invocation)
         {
             Changes.reserve(std::min(Rows,Assignments*Patches.size()));
             Storage.reserve(std::min(Rows,Assignments*Patches.size())*Type.Descriptor().Size);
@@ -245,6 +278,17 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
         for (std::size_t I=0; I<Values.size(); ++I)
         {
             auto Target = Sparse ? Entity((*Sparse)[I]) : Dense[I];
+            Require(!Owner.Replication || Owner.Replication->CanWrite(Target,Type,Index),
+                "replicated field is server-authoritative");
+            if (Invocation)
+            {
+                // The model commits this plan only after the complete handler
+                // succeeds. Neither the ECS nor other gameplay outputs change here.
+                auto& Field = Type.Fields()[Index];
+                if (Field.Kind == EGameplayScalar::Entity) { (void)Entity(Values[I],true); }
+                Require(Invocation->Set(Target,Type,Field.Name,Values[I]),"invalid network command edit");
+                continue;
+            }
             auto& Desc = Type.Descriptor();
             auto* Source = Registry.GetComponentConstRaw(Target,Desc.TypeId);
             Require(Source != nullptr,"missing component patch target");
@@ -262,6 +306,7 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
             Edit(Type,Storage.data()+Offset,Index,Values[I]);
         }
     }
+    if (Invocation) { return; }
 
     std::vector<FAction> Queue;
     Queue.reserve(Actions.size());
@@ -270,10 +315,23 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
     auto PrepareRow = [&](FAction& Action, std::string_view Key, const V& Fields)
     {
         auto& S = Feature.Resolve(Key,true);
+        const bool Identity = Owner.Replication && Key == "Replication";
+        Require(!Identity || (Action.Kind == "spawn" &&
+            Owner.Replication->Role() == Gameplay::EReplicationRole::Publisher),
+            "only an authority spawn can create replication identity");
         auto& Row = Action.Values.emplace_back(S,Action.Target);
         Require(S.Initialize(Row.Data.data()),"component not constructible by scripts");
         Require(Fields.IsMap(),"expected component fields");
-        for (auto& Pair : *Fields.TryGetMap()) { Edit(S,Row.Data.data(),FieldIndex(S,Pair.Key),Pair.Value); }
+        for (auto& Pair : *Fields.TryGetMap())
+        {
+            const auto Index = FieldIndex(S,Pair.Key);
+            if (Identity && Pair.Key == "Controller" && Pair.Value.IsInt())
+            {
+                Require(Pair.Value.AsInt() >= 0,"negative replication controller");
+                Edit(S,Row.Data.data(),Index,GameplayFields::ToScalar(static_cast<std::uint64_t>(Pair.Value.AsInt())));
+            }
+            else { Edit(S,Row.Data.data(),Index,Pair.Value); }
+        }
     };
     for (auto& Item : Actions)
     {
@@ -283,11 +341,29 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
         auto Kind = Action.Kind = A[0].AsString();
         auto E = Action.Target = Entity(A[1],Kind=="spawn" || Kind=="command");
         Require(!Dead.contains(E),"action after destroy");
+        if (Kind=="submit")
+        {
+            auto Key = A[2].AsString();
+            Require(Owner.Replication && Feature.Submissions.contains(Key) && Owner.Replication->IsOwner(E),
+                "unauthorized network command");
+            const auto& Contract = Owner.Replication->Schema();
+            std::vector<std::byte> Bytes;
+            for (const auto& C : Contract.Commands())
+            {
+                if (C.Name != Key) { continue; }
+                Require(Contract.EncodeCommand(C.Id,A[3],Bytes),"invalid network command arguments");
+                Action.Submission = Key;
+                Action.Params = &A[3];
+                break;
+            }
+            Require(Action.Params,"unknown network command");
+            continue;
+        }
         if (Kind=="command")
         {
             Action.Command = &Feature.Operation(A[2].AsString(),false);
             Action.Params = &A[3];
-            CheckArguments(*Action.Command,*Action.Params);
+            CheckArguments(*Action.Command,E,*Action.Params);
             continue;
         }
         Require(Feature.Structural, "missing structural permission");
@@ -300,8 +376,15 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
             std::sort(Action.Values.begin(),Action.Values.end(),[](auto& L,auto& R){ return L.Type->Name()<R.Type->Name(); });
             continue;
         }
-        if (Kind=="destroy") { Dead.insert(E); continue; }
+        const bool Replica = Owner.Replication && Owner.Replication->IsReplica(E);
+        if (Kind=="destroy")
+        {
+            Require(!Replica,"cannot destroy a replica");
+            Dead.insert(E);
+            continue;
+        }
         auto& Type = Feature.Resolve(A[2].AsString(),true);
+        Require(!Replica || !Owner.Projected(Type),"cannot change replica component membership");
         auto [It,Inserted] = Membership.try_emplace(E);
         auto& IDs = It->second;
         if (Inserted) { Require(Registry.GetEntityComponentTypes(E,IDs),"missing entity"); }
@@ -332,11 +415,17 @@ void FGameplayScripts::FImpl::FCall::Publish(const V& Packet)
     for (auto& A : Queue)
     {
         auto E = A.Target;
-        if (A.Command)
+        if (!A.Submission.empty())
+        {
+            Require(Owner.Replication->Submit(E,A.Submission,*A.Params) == Gameplay::ECommandResult::Success,
+                "network command submission failed");
+            ++Owner.Counters.Commands;
+        }
+        else if (A.Command)
         {
             Require(!E.IsValid() || Registry.IsAlive(E),"stale command target");
-            CheckArguments(*A.Command,*A.Params);
-            auto Receipt = A.Command->Invoke(Feature.Base,E,Snapshot(*A.Params));
+            CheckArguments(*A.Command,E,*A.Params);
+            auto Receipt = A.Command->Capability->Invoke(Feature.Base,E,Snapshot(*A.Params));
             Require(Receipt.bOk,Receipt.Error.Message);
             ++Owner.Counters.Commands;
         }

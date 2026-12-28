@@ -13,6 +13,7 @@
 
 namespace Maho
 {
+namespace Gameplay { class FReplicationModel; }
 
 /// Public gameplay operations are independent of VM stack and backend types.
 /// A query is pure. A command is submitted in order after successful field validation.
@@ -27,8 +28,15 @@ struct FGameplayCapability
     /// Additional entity arguments follow the target's observation rule. Zero is null.
     std::vector<std::string> EntityArguments{};
     /// Nullopt requires a full join. An explicit list narrows the join to these
-    /// extra ECS types, and forbids structural changes. Empty means no ECS access.
+    /// extra ECS types, and forbids structural changes. TargetWrites always
+    /// contributes its own columns, even when this list is empty.
     std::optional<std::vector<const void*>> AdditionalColumns{};
+    /// Declare the script-writable fields this command can edit on its target.
+    /// The driver joins these columns and checks replication authority before
+    /// publishing any patches, then again before invocation. A command with
+    /// writes requires an entity. Other targets remain the provider's responsibility.
+    struct FTargetWrite { std::string Component, Field; };
+    std::vector<FTargetWrite> TargetWrites{};
 };
 
 struct FGameplayScriptOptions
@@ -61,6 +69,11 @@ public:
 
     bool Bind(std::unique_ptr<FGameplaySchema> Schema);
     bool Bind(FGameplayCapability Capability);
+    /// Optional, before Load. The model belongs to the same world and must
+    /// outlive its scripts. Load adds Lua declarations and seals its schema.
+    /// Discard both on load failure. Stop using the schema before destroying
+    /// Scripts, which owns the component descriptors borrowed by the model.
+    bool BindReplication(Gameplay::FReplicationModel& Model);
     bool Load(const FServiceRegistry& Services, std::string_view Source,
               std::string_view Name = "game.lua");
     template <ESpaceDimType Dim, typename Traits>

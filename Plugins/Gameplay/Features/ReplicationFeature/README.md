@@ -1,5 +1,7 @@
 # ReplicationFeature
 
+项目使用 [Replication Schema](../../../../Docs/ReplicationSchema.md) 选择要同步的字段和命令。C++ 与 Lua 共用[领域描述和编码器](Public/ReplicationFeature/ReplicationSchema.h)与[世界模型](Public/ReplicationFeature/ReplicationModel.h)。下文的原始记录接口适用于自己提供投影与准备函数的项目，同一绑定只选一种模式。
+
 [复制 Feature](Public/ReplicationFeature/ReplicationFeature.h) 按观察者同步一个世界中获准公开的状态，并把该观察者的输入按序交给玩法裁决。**项目决定谁能看到什么、谁能写入什么、何时生效。** 注册组件不会自动把实体发给其他玩家。
 
 以拾取道具为例。玩家发出拾取命令，权威世界检查归属、距离和库存后给出接受或拒绝的裁决。背包内容通过状态流发给本人，场景中道具的消失通过各自的可见集发给附近玩家。裁决和两份状态可能在不同时间抵达。必须逐次处理的动作走命令，允许跳过中间值的结果走状态。
@@ -9,6 +11,8 @@
 | 用途 | 编译目标 | 宿主选用的逻辑模块 |
 |---|---|---|
 | 共享[值类型](Public/Types/Replication/ReplicationTypes.h)或[实体标识](Public/Components/ReplicationComponent/ReplicationComponent.h) | `Maho::ReplicationTypes` 或 `Maho::ReplicationComponent` | 无 |
+| 纯 C++ 编解码与契约检查 | `Maho::ReplicationSchema` | 无 |
+| 通过 Lua 声明状态、命令与回调 | `Maho::ScriptFeature` 和 `Maho::ReplicationFeature` | `ECS Replication Script Log VFS Reflect` |
 | 独立使用[命令日志](Public/Commands/Replication/Commands.h)、[预测与插值历史](Public/Commands/Replication/History.h) | `Maho::ReplicationCommands` | 无 |
 | 工具独立生成、还原和确认[状态流](Public/Backend/Replication/IReplication.h) | `Maho::Replication` | `Replication` |
 | 在玩法世界内投影、应用和裁决 | `Maho::ReplicationFeature` | `ECS Replication` |
@@ -26,10 +30,10 @@ maho_link_plugins(Host ECS Replication Network)
 
 - 会话层先确认对端身份、授权范围和数据版本，再由两端按相同的 `FReplicationScope{World, Epoch, Observer, Schema}` 打开绑定，各字段均非零。连接 ID、地址和收到的报文字段都不能证明玩家身份。一个 Feature 内每个 `Observer` 同时只能有一个绑定，构造时可指定容量。
 - 一条绑定内，`Publisher` 发布状态、接收命令并给出裁决，`Subscriber` 应用状态、提交命令并接收裁决。专用服务器可为每位客户端各建一条绑定。房主也可以同时运行本地玩法。对等连接若需要双向发布，须分开约定两条投影、各自的写权和消息路由。连接的发起方不决定写权。
-- 记录键为 `(Object, Generation, Domain)`。对象复用时换代，同一投影内同一对象各领域的代次须一致。项目维护逻辑键到本地实体的映射。禁止把 ECS 槽位、地址或 C++ 对象布局当作跨进程协议。
+- 记录键为 `(Object, Generation, Domain)`。对象复用时换代，同一投影内同一对象各领域的代次须一致。原始接口由项目维护逻辑键到本地实体的映射，Schema 模式由模型维护。禁止把 ECS 槽位、地址或 C++ 对象布局当作跨进程协议。
 - `FReplicationComponent` 可保存对象、代次、控制者和授权代次。控制权变更后递增或更换 `AuthorityEpoch`，使旧授权失效。`MayControl` 只核对已接纳的观察者、对象代次与授权，项目还需校验具体领域、动作、时机与参数。
 
-## 最小示例 · 两个世界同步一个值
+## 原始记录示例 · 两个世界同步一个值
 
 在已装载 `ECS` 和 `Replication` 的宿主驱动线程调用 `CopyScore()`。两个世界预先各有一个本地实体。示例只公开一字节积分，立即借用状态包和确认包，便于单独检查投影、提交和基线推进。完整场景见[世界契约测试](../../../../Tests/Integration/ReplicationWorldTests.cpp)。
 

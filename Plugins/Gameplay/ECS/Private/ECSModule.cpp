@@ -74,6 +74,12 @@ public:
         return Storage.CreateEntity(ChunkGroup, Types, InitialData);
     }
 
+    [[nodiscard]] bool ApplyBatchRaw(std::span<const Maho::FEcsEntityEdit> Edits,
+        std::span<Maho::FEntity> OutEntities) noexcept override
+    {
+        return Storage.ApplyBatch(Edits, OutEntities);
+    }
+
     bool DestroyEntity(Maho::FEntity Entity) override { return Storage.DestroyEntity(Entity); }
     [[nodiscard]] bool IsAlive(Maho::FEntity Entity) const noexcept override { return Storage.IsAlive(Entity); }
     [[nodiscard]] std::size_t GetEntityCount() const noexcept override { return Storage.GetEntityCount(); }

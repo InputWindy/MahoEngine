@@ -1,8 +1,42 @@
 # Gameplay 冻结与验收
 
+## 2026-12-28 语言无关的 Replication Schema
+
+**Gameplay 整体重新冻结。** 以 `e8b2182` 为基线的复制契约专项已完成，相关局部解冻授权结束。调整范围为公共字段描述、世界外部解绑检查、ECS 原子批次、ReplicationFeature 与 ScriptFeature，以及配套构建、测试和文档。冻结范围为整个 `Plugins/Gameplay/`。Network、Engine、Graphics 未解冻。
+
+操作示例、会话和回调边界见[复制契约](ReplicationSchema.md)。[编解码](../Tests/Integration/ReplicationCodecTests.cpp)覆盖固定字节样本、版本、枚举和量化。[ECS 批次](../Tests/Integration/ReplicationECSTests.cpp)覆盖混合换型、失败回滚、别名与版本。[异常输入](../Tests/Integration/ReplicationAdversarialTests.cpp)覆盖部分状态、身份冲突、待派发通知撤权、关闭同步点和多字段失败。[Lua 互通](../Tests/Integration/ReplicationLuaTests.cpp)覆盖纯 Lua 以及 C++、Lua 互换角色，含原生命令写权。[TCP 回环](../Tests/Integration/ReplicationModelLinkTests.cpp)覆盖断线、命令重发、迟到裁决、授权与对象换代。[多观察者和负载](../Tests/Integration/ReplicationModelTests.cpp)由默认与替代状态流运行同一套测试。
+
+- Windows x64 Development 动态、Shipping 静态开启外部提供方与 GameTransport，各通过 166/166 项。上述七项新增测试在 Development AddressSanitizer 下各通过三轮。除两个负载测试外，另五项在 Windows 两配置下各通过十二轮。独立宿主直接提取[文档](ReplicationSchema.md)的两个代码块，验证 C++ 权威端与 Lua 客户端从启动到裁决。
+- 独立 ECS 失败注入使用构建时替换的内存后端，依次让 51 个 16 KiB 块分配点返回空，检查原状态不变和重试成功。未逐项注入标准库分配失败。
+- Android arm64 API 26 Development 交叉编译了 ECS、Schema、复制模型、复制后端、脚本 Feature、领域绑定和 Lua 5.4 后端静态库。未打包或上机。Linux、macOS 和 iOS 本轮未实测。
+
+按[冻结清单算法](#冻结清单)核对 `Plugins/Gameplay/` 的 256 个 Git 文件，含 ECS 10 个、GameplayFramework 14 个、Features 230 个、顶层构建文件和 README 各 1 个。SHA-256 为 `f5620c0c849ff9b003fe32f369fab49dcfcd61ae9cb785676ce1d5b83f48e27d`。下方历次记录保留对应基线。
+
+### 一万实体的 CPU 成本
+
+Windows Shipping 单进程、两个 3D 世界、一个观察者、每个实体只同步一个 Int32。为测量全量路径，报文上限放宽至 2 MiB。计时包含 `Publish`、`Apply` 和 `Confirm`，排除创建源实体、修改源数据、世界 Tick、网络往返和 Lua 回调。每种负载运行 36 次，各执行五轮，表中为各轮 p50 与 p95 的中位数。字节数为状态报文，另有确认和传输开销。
+
+| 每次变化 | 重编码行数 | 状态字节 | 默认 p50 / p95 | 替代 p50 / p95 |
+|---|---:|---:|---:|---:|
+| 仅推进 Tick | 0 | 80 | 0.274 / 0.307 ms | 0.266 / 0.283 ms |
+| 改一行 | 314 | 112 | 0.647 / 0.962 ms | 0.626 / 0.980 ms |
+| 改全部 | 10,000 | 320,080 | 5.718 / 7.169 ms | 5.010 / 6.130 ms |
+
+首次投影并新建一万个副本的五轮中位数，默认为 8.079 ms，替代为 7.287 ms。ECS 在块级记录变化，单行写入会重新编码所在块，线上只更新变化记录。身份索引按生命周期、可见性与身份列版本复查。每个观察者仍需筛选候选对象，数据量与玩家数量不能由本表线性外推。该测试不覆盖多机公网、并发万人或大型动态容器。
+
+```powershell
+cmake --preset windows-development -DMAHO_BUILD_SAMPLES=ON -DMAHO_TEST_EXTERNAL_PROVIDERS=ON -DMAHO_TEST_GAME_TRANSPORT=ON
+cmake --build --preset windows-development
+ctest --preset windows-development --output-on-failure
+cmake --preset windows-shipping -DMAHO_BUILD_SAMPLES=ON -DMAHO_TEST_EXTERNAL_PROVIDERS=ON -DMAHO_TEST_GAME_TRANSPORT=ON
+cmake --build --preset windows-shipping
+ctest --preset windows-shipping --output-on-failure
+ctest --preset windows-shipping -V --repeat until-fail:5 -R '^Gameplay\.Replication\.(Model|PackedModel)$'
+```
+
 ## 2026-12-28 网络同步
 
-**Gameplay 整体重新冻结。** 以 `13333a4` 为基线，新增 [ReplicationFeature](../Plugins/Gameplay/Features/ReplicationFeature/README.md) 与 `WithCompletedTick` 世界交接点。领域继续拥有投影、写权和回放策略。验证范围为已授权会话内的状态、命令和重连连续性。复审覆盖调度、重发资格、确认历史与编码基线。Windows 两配置各通过 159/159 项，最新 245 文件清单、平台限制及复现方式见[网络同步验收](NetworkAcceptance.md#结果与冻结清单)。
+**Gameplay 整体重新冻结。** 以 `13333a4` 为基线，新增 [ReplicationFeature](../Plugins/Gameplay/Features/ReplicationFeature/README.md) 与 `WithCompletedTick` 世界交接点。领域继续拥有投影、写权和回放策略。验证范围为已授权会话内的状态、命令和重连连续性。复审覆盖调度、重发资格、确认历史与编码基线。Windows 两配置各通过 159/159 项，当时的 245 文件清单、平台限制及复现方式见[网络同步验收](NetworkAcceptance.md#结果与冻结清单)。
 
 ## 2026-12-28 Lua 玩法 P0 至 P5
 

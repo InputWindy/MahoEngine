@@ -32,6 +32,9 @@ struct FChunk
     std::uint32_t              Count          = 0;
     FChunkGroupId              ChunkGroup     = KGlobalChunkGroup;
     bool                       bActive        = true;
+    std::size_t                Index          = 0;
+    FChunk*                    PrevNonFull    = nullptr;
+    FChunk*                    NextNonFull    = nullptr;
     std::vector<std::size_t>   ColumnOffsets;
     std::vector<std::uint64_t> LastWriteFrames;
     std::vector<std::uint64_t> LastWriteVersions;
@@ -55,6 +58,29 @@ struct FChunk
     }
 };
 
+// Embedded links keep swap-back and rollback allocation-free. The group entry
+// is created alongside its first chunk and lives even when every chunk is full.
+struct FGroupChunks
+{
+    std::size_t Count = 0;
+    FChunk* NonFull = nullptr;
+
+    void Link(FChunk& Chunk) noexcept
+    {
+        Chunk.NextNonFull = NonFull;
+        if (NonFull) { NonFull->PrevNonFull = &Chunk; }
+        NonFull = &Chunk;
+    }
+
+    void Unlink(FChunk& Chunk) noexcept
+    {
+        if (Chunk.PrevNonFull) { Chunk.PrevNonFull->NextNonFull = Chunk.NextNonFull; }
+        else { NonFull = Chunk.NextNonFull; }
+        if (Chunk.NextNonFull) { Chunk.NextNonFull->PrevNonFull = Chunk.PrevNonFull; }
+        Chunk.PrevNonFull = Chunk.NextNonFull = nullptr;
+    }
+};
+
 struct FArchetype
 {
     std::uint32_t                         Id = 0;
@@ -66,8 +92,7 @@ struct FArchetype
     std::unordered_map<const void*, std::size_t> TypeToColumn;
 
     std::vector<std::unique_ptr<FChunk>>  Chunks;
-    /// @brief O(1) lookup of non-full chunk indices per ChunkGroup (eliminates O(N^2) AllocateRow).
-    std::unordered_map<FChunkGroupId, std::vector<std::size_t>> NonFullChunksByGroup;
+    std::unordered_map<FChunkGroupId, FGroupChunks> Groups;
 
     [[nodiscard]] std::size_t FindColumn(const void* TypeId) const noexcept
     {
@@ -208,6 +233,8 @@ public:
         std::span<const FComponentTypeDesc> Types,
         std::span<const void* const> InitialData);
 
+    [[nodiscard]] bool ApplyBatch(std::span<const FEcsEntityEdit> Edits, std::span<FEntity> OutEntities) noexcept;
+
     bool DestroyEntity(FEntity Entity);
     [[nodiscard]] bool IsAlive(FEntity Entity) const noexcept;
     void Clear();
@@ -253,6 +280,8 @@ public:
     static void* GetColumnDataStatic(const void* ChunkHandle, const void* TypeId, std::uint32_t Mask) noexcept;
 
 private:
+    struct FEditBatch;
+
     struct FChunkHandleInfo
     {
         const FArchetype* Archetype = nullptr;
@@ -262,9 +291,8 @@ private:
     [[nodiscard]] FArchetype* GetOrCreateArchetype(const std::vector<const void*>& SortedTypes);
     [[nodiscard]] bool AllocateRow(FArchetype& Arch, FChunkGroupId Group,
         std::size_t& OutChunkIdx, std::uint32_t& OutRow);
-    void RemoveRowSwapBack(FArchetype& Arch, std::size_t ChunkIdx, std::uint32_t Row);
-    void RegisterNonFullChunk(FArchetype& Arch, FChunkGroupId Group, std::size_t ChunkIdx);
-    void EmitEntityDestroyEvents(const FArchetype& Arch, FEntity Entity, FChunkGroupId Group);
+    void RemoveRowSwapBack(FArchetype& Arch, std::size_t ChunkIdx, std::uint32_t Row) noexcept;
+    void EmitEntityDestroyEvents(const FArchetype& Arch, FEntity Entity, FChunkGroupId Group) noexcept;
     void MatchArchetypes(const FEntityQueryDesc& Desc, std::vector<std::uint32_t>& OutIds) const;
 
     std::unordered_map<const void*, FComponentRecord> Components;

@@ -77,6 +77,13 @@ Maho 为由 AI 开发的 2D、2.5D 和 3D 项目提供通用实时运行时，�
 
 ### Gameplay、Graphics 与 Network 的职责
 
+**2026-12-28 Gameplay 整体重新冻结。** 以 `e8b2182` 为基线的复制契约专项结束，局部解冻授权收回。冻结范围覆盖 `Plugins/Gameplay/` 全部组件、Feature、后端、公共协议和构建接线，包括跨语言复制、脚本写权、世界解绑与 ECS 原子批次。冻结期间只做验收、测试、缺陷修复和文档维护，扩展前须明确解冻对应范围。见[复制契约](Docs/ReplicationSchema.md)和[冻结清单](Docs/GameplayAcceptance.md)。其他模块状态不变。
+
+**组件定义与复制策略独立。** 组件只描述数据，项目另行声明按领域、接收者和权限划分的复制投影。未选字段默认留在本地。C++ 与 Lua 的组件和玩法行为共用同一份字段、版本、对象身份、授权及交付契约，交换实现语言不应改变线上含义。不要把 VM 句柄、ECS 槽位、地址和原生内存布局传给对端。
+
+- **以接收者为单位交付。** 先决定授权集，再判断变化与预算。撤权、换代和对象离开可见集时清除对应副本或字段，保留仍获授权的值及本地表现。只对已经提交的变化发布通知，重复包、准备失败与回滚不得产生业务效果。
+- **写权随字段和阶段确定。** 权威状态由其所属领域发布，客户端通过有序命令表达意图。以已绑定的观察者、对象代次与授权代次裁决，业务拒绝不得留下半次写入。回调在合法的玩法同步点运行，传输回调不执行脚本。用不同语言交叉收发、丢包重连和权限切换检验这些约束。
+
 **Network 与 Gameplay、Graphics 平级，三个功能域按需组合。** 通用通信须能脱离 ECS、Gameplay 世界、图形设备和游戏帧循环独立使用。单机玩法与离线渲染无需 Network，无头联机模拟无需 Graphics，纯通信宿主无需 Gameplay。用这些组合检验依赖方向，不据此预设框架数量或插件目录。
 
 - **HAL 适配原生网络操作。** 仅承接标准库无法覆盖的系统能力、错误与资源生命周期。Core 不依赖 Network，不决定连接策略、游戏时间或玩法规则。
@@ -164,7 +171,7 @@ Maho 为由 AI 开发的 2D、2.5D 和 3D 项目提供通用实时运行时，�
 **冻结范围包括 `Plugins/Graphics` 和 `Plugins/Gameplay`。** 覆盖两个目录的公共契约、默认实现、依赖、构建接入和随附后端。此前针对 PC GPU Driven、UI 拆分和 VertexFactory 的图形局部解冻均已结束。冻结期间只做验收、测试、缺陷修复和文档维护。新增能力、扩展公共接口、改变既有行为或依赖边界，须先由开发者明确解冻对应范围。
 
 - **[Graphics](Docs/GraphicsAcceptance.md)。** RHI 提供图形设备操作。RDG 按图、Pass 和资源声明编排依赖、录制和提交，通过 `RenderTargetBindingSlots` 推导附件格式和采样数。Material 统一维护 [VertexFactory](Docs/ShaderParameters.md#vertexfactory)、几何布局、取数代码和材质变体，复用 Shader 参数协议。RDG 只按声明处理输入资源和绑定，不登记工厂。项目通过 `TRenderFramework` 的策略和 Feature 选择可见性、LOD、Section、实例和材质。
-- **[Gameplay](Docs/GameplayAcceptance.md)。** 覆盖独立 ECS、GameplayFramework 及 Features 中九个领域的组件、行为、公开值类型、快照、后端和图形适配。独立引用、后端替换和跨世界隔离继续适用。Gameplay 不持有图内资源，不决定具体绘制流程。
+- **[Gameplay](Docs/GameplayAcceptance.md)。** 覆盖独立 ECS、GameplayFramework 及 Features 中全部领域的组件、行为、公开值类型、快照、后端和图形适配。独立引用、后端替换和跨世界隔离继续适用。Gameplay 不持有图内资源，不决定具体绘制流程。
 - **项目侧开发。** 可在冻结目录之外用现有公共接口增加项目组件、Feature、后端、工厂、着色器和样例。资产层仅将 [NanoMesh](Plugins/Asset/NanoMesh/README.md)、[StreamingCore](Plugins/Asset/StreamingCore/README.md) 及其构建接线纳入同一冻结约束。其他 Asset 能力、资产编译器、样例和其他模块的原有范围保持不变。Windows 日常验收同时覆盖 Development 和 Shipping。各平台实测范围以验收记录为准。
 
 ## 窗口呈现表面 · 重新冻结
