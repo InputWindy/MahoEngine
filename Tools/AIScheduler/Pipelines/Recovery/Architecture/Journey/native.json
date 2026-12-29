@@ -1,0 +1,15 @@
+{
+  "limits":{"jobs":1,"calls":500,"points":500,"attempts":1,"noProgress":3,"backoff":2,"maxNew":0},
+  "resources":{"provider":1},
+  "roles":{
+    "journey":{
+      "kind":"agent","timeout":330,
+      "inputs":["{here}/../../../../Pool/skills.py","{here}/../../../../Pool/provider.py",
+                "{here}/prompt_assets.py","{here}/Prompts/01-project.md",
+                "{here}/Prompts/02-lead.md","{here}/Prompts/03-worker.md"],
+      "skills":{"maho-game-logic-recovery":"{here}/../../../../Skills/maho-game-logic-recovery/SKILL.md"},
+      "worker":["{python}","-B","-X","utf8","{here}/native.py","serve","{context}","{artifact}"],
+      "verify":["{python}","-B","-X","utf8","{here}/native.py","verify","{context}","{artifact}","{verdict}"]
+    }
+  }
+}

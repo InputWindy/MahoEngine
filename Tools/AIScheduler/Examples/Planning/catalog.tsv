@@ -1,0 +1,4 @@
+project	copy	文案检查
+goal	colors	copy	核对短句中的颜色词
+task	plan	colors	安排清洗和词频检查	90	planner	2	local	-	Blue  red blue RED	优先清洗原文并创建词频检查任务	sample	v1	auto
+task	normalize	colors	统一大小写和空格	30	formatter	1	local	plan	Blue  red blue RED	输出单行小写文本	sample	v1	auto

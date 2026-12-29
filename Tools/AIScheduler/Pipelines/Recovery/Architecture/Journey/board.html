@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>旁观主 Agent · Maho 调度工作台</title>
+<style>
+:root{color-scheme:dark;--bg:#0e141e;--panel:#161f2b;--edge:#29384b;--dim:#9aafc6;--mint:#50dfc1;--sky:#91beff;--gold:#ffbf68;--red:#ffa097;--mono:Consolas,monospace}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;color:#e9eff8;background:var(--bg);overflow-wrap:anywhere}
+h1,h2,h3,p,ol,dl,dd{margin:0}
+h1{font-size:24px}h2{font-size:16px}h3{font-size:18px}
+small,dt,.sub,footer{color:var(--dim);font-size:13px}
+code{font:13px/1.5 var(--mono)}
+button,a{font:inherit;color:inherit;background:none;border:0;cursor:pointer;text-decoration:none}
+button{padding:0}
+button:hover,a:hover{filter:brightness(1.14)}
+:focus-visible{outline:2px solid var(--mint);outline-offset:-2px}
+[hidden]{display:none!important}
+svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.wrap{width:min(1490px,95%);margin:auto}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.spread{justify-content:space-between}
+header{background:var(--panel);border-bottom:1px solid var(--edge)}
+header .wrap{min-height:60px;padding-block:10px}
+.brand{font-size:18px;font-weight:650;letter-spacing:.05em}
+.brand span{font-weight:500;letter-spacing:0;font-size:14px;color:#c1d1e2;padding-left:14px;border-left:1px solid #42526a;margin-left:5px}
+.mark{background:var(--mint);color:#0d2730;width:32px;height:32px;border-radius:8px;padding:5px;stroke-width:3}
+.label,.tag{display:inline-flex;align-items:center;gap:7px;border-radius:5px;background:#263549;color:#becee2;padding:3px 9px;font-size:13px}
+.label:before{display:block;content:"";background:currentColor;width:6px;height:6px;flex:none;border-radius:50%}
+.live,.INTEGRATED{color:var(--mint);background:#143936}
+.WORKING,.READY,.info{color:var(--sky);background:#20334f}
+.REWORK,.CHECKING,.warning{background:#3c3020;color:var(--gold)}
+.failed,.BLOCKED{background:#41282b;color:var(--red)}
+.btn{display:inline-flex;gap:8px;justify-content:center;align-items:center;padding:7px 12px;background:#202e41;border:1px solid #34465c;border-radius:6px}
+.primary{background:var(--mint);color:#0c292b;border-color:var(--mint);font-weight:600}
+.intro{margin:18px 0}
+.intro>div:first-child{flex:1 1 390px}
+#status{color:#c6d5e7}
+#previewMeta{text-align:right}
+#error{padding:9px 14px;margin-bottom:14px;border-radius:6px}
+.grid{display:grid;grid-template-columns:minmax(0,42fr) minmax(0,58fr);gap:16px}
+.panel{border-radius:10px;border:1px solid var(--edge);background:var(--panel);overflow:hidden}
+.bar{min-height:51px;padding:12px 17px;border-bottom:1px solid var(--edge)}
+.bar h2 small{margin-left:6px;font:14px var(--mono);color:var(--mint)}
+section,aside{min-height:0}
+.guest{display:flex;flex-direction:column}
+#screen{position:relative;width:100%;height:clamp(230px,21vw,348px);background:#080d14;display:flex;align-items:center;justify-content:center;padding:0;cursor:zoom-in}
+#screen:disabled{cursor:default}
+#frame{width:100%;height:100%;display:block;object-fit:contain}
+#zoom{display:flex;position:absolute;right:11px;bottom:10px;padding:7px;border-radius:6px;background:#09111ee6;border:1px solid #46515f}
+.guestFoot{padding:12px 17px}
+#action{max-height:5em;overflow:auto;margin-top:5px}
+.stats{display:grid;gap:10px;grid-template-columns:repeat(4,minmax(0,1fr))}
+.stats .panel{padding:11px 15px}
+.stats b{font:600 26px/1.3 var(--mono);display:block}
+.stats .panel:last-child{border-color:#285651;background:#142a2c}
+#integrated{color:var(--mint)}
+.overview{display:flex;flex-direction:column;gap:14px}
+.routePanel{display:flex;flex-direction:column;flex:1 1 320px}
+#routeBody,#orders,#detail,.guestFoot p{scrollbar-color:#3b5169 transparent;scrollbar-width:thin}
+#routeBody{flex:1;height:0;overflow:auto;padding:14px 18px}
+#summary{padding:10px 13px;color:#cbd9eb;background:#101a27;border-left:2px solid var(--mint);border-radius:0 5px 5px 0;white-space:pre-line}
+#design{margin-top:12px}
+#design summary{cursor:pointer;color:var(--mint)}
+#architecture{white-space:pre-wrap;overflow-wrap:anywhere;color:#cbd9eb;margin-top:8px}
+#route{list-style:none;padding:0 0 0 2px;counter-reset:step;margin-top:16px}
+#route li{position:relative;counter-increment:step;padding:0 0 16px 39px;color:#cbd7e6}
+#route li:not(:last-child):after{content:"";position:absolute;top:26px;bottom:3px;left:12px;border-left:1px solid #39556b}
+#route li:before{content:counter(step,decimal-leading-zero);position:absolute;top:0;left:0;width:25px;text-align:center;font:13px/24px var(--mono);background:#1d3442;color:#97d9df;border-radius:6px}
+#route li:last-child{padding-bottom:0}
+.lower{margin-top:16px;grid-template-columns:minmax(0,58fr) minmax(0,42fr);align-items:start}
+select{font:13px "Microsoft YaHei",sans-serif;border:1px solid #33475c;background:#101925;color:#c7d6e9;border-radius:6px;padding:5px 9px;max-width:100%}
+.follow{display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--dim);font-size:13px}
+.follow input{margin:0;accent-color:var(--mint)}
+.cols{width:100%;display:grid;grid-template-columns:26px minmax(0,2fr) minmax(0,1fr) 90px;align-items:center;gap:12px;text-align:left;padding:11px 17px;border-bottom:1px solid var(--edge)}
+.cols>:last-child{justify-self:end}
+.tablehead{background:#111a27;padding-block:9px}
+.cols code{color:var(--dim);display:block}
+.ellipsis{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#orders{overflow:auto;max-height:62vh}
+#orders button:last-child{border-bottom:0}
+#orders button:hover{background:#1c2c3c}
+#orders [aria-pressed=true]{background:#19323a;box-shadow:inset 3px 0 var(--mint)}
+#orders [aria-pressed=true] .num{color:var(--mint)}
+.empty{padding:34px 18px;text-align:center;color:var(--dim)}
+#detail{padding:14px 17px;max-height:max(400px,67vh);overflow:auto}
+#detail h3{margin-bottom:6px}
+#detail p{color:#c9d7e9;white-space:pre-line}
+#detail h4{color:var(--dim);font-size:13px;font-weight:500;margin:12px 0 4px}
+.result{margin-top:14px;border-left:2px solid var(--sky);padding:9px 12px;background:#101923;border-radius:0 6px 6px 0}
+#detail .result h4{margin-top:0}
+.result.ok{border-color:var(--mint)}
+.result.issue{border-color:var(--gold)}
+dl{border-top:1px solid var(--edge);margin-top:16px;padding-top:14px;display:grid;grid-template-columns:66px minmax(0,1fr);gap:9px}
+dd{display:flex;flex-wrap:wrap;gap:6px;color:#ccdced}
+.tag{font:12px/1.55 var(--mono);padding:2px 7px;background:#223248;max-width:100%}
+button.tag{color:var(--sky);text-align:left}
+button.tag:hover{text-decoration:underline}
+footer{padding:14px 0 22px;gap:5px}
+dialog{padding:0;border:1px solid #384b60;border-radius:10px;color:inherit;background:#0d131e;max-width:96vw;max-height:96vh}
+dialog::backdrop{background:#02060edf}
+dialog img{display:block;max-width:94vw;max-height:calc(94vh - 80px);object-fit:contain}
+dialog .bar{padding-block:8px}
+@media(max-width:1080px){
+ .grid{gap:12px;grid-template-columns:minmax(0,45fr) minmax(0,55fr)}
+ .lower{grid-template-columns:minmax(0,54fr) minmax(0,46fr)}
+ .stats{gap:6px}.stats .panel{padding:10px}
+ .cols{grid-template-columns:20px minmax(0,1fr) 85px;gap:8px;padding-inline:12px}
+ .cols>:nth-child(3){display:none}
+ .bar{padding-inline:13px}
+}
+@media(max-width:790px){
+ .wrap{width:93%}.grid{grid-template-columns:minmax(0,1fr)}
+ .brand{font-size:16px}.brand span{padding-left:8px;margin-left:0}
+ header .wrap{min-height:52px}.clock{display:none}
+ .intro{margin:13px 0}.intro h1{font-size:21px}
+ .intro>div:first-child{flex-basis:100%}
+ #previewMeta{text-align:left}#screen{height:clamp(218px,58vw,340px)}
+ .routePanel{flex:0 1 auto}
+ #routeBody{height:auto;max-height:300px;flex:auto;padding:12px 14px}
+ #orders{max-height:330px}
+ #selection{scroll-margin:10px}
+ #detail{max-height:none}
+ .stats b{font-size:22px}.stats small{font-size:12px}
+}
+@media(max-width:430px){
+ .brand span{display:none}.stats .panel{padding:8px}
+ #session{width:100%}
+ .btn{padding:6px 9px}
+ .stats{gap:5px}.stats small{font-size:11px}
+}
+</style>
+</head>
+<body>
+<header><div class="wrap row spread">
+ <div class="row brand"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 19 6 5l6 11 6-11 4 14"/></svg>MAHO<span>调度工作台</span></div>
+ <div class="row">
+  <span id="connection" class="label" role="status">连接中</span>
+  <small class="clock" id="clock">每 5 秒刷新</small>
+  <button class="btn" id="refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>刷新</button>
+ </div>
+</div></header>
+<main class="wrap">
+ <div class="row spread intro">
+  <div><h1 id="projectTitle">当前项目</h1><p id="status">正在读取调度状态…</p></div>
+  <div class="row">
+   <small id="previewMeta" role="status">新 Web 工程筹备中</small>
+   <a class="btn primary" hidden id="preview" target="_blank" rel="noopener noreferrer">
+    <span id="previewText">打开 Web 预览</span>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4 9 15M10 5H4v15h15v-6"/></svg>
+   </a>
+  </div>
+ </div>
+ <p class="warning" hidden id="error" role="alert"></p>
+ <div class="grid">
+  <section class="panel guest">
+   <div class="row spread bar"><h2>来宾画面</h2><span id="guestStatus" class="label">等待试玩</span></div>
+   <button id="screen" disabled aria-label="放大来宾当前画面" aria-haspopup="dialog">
+    <img id="frame" alt="隔离来宾最近采集的游戏画面" hidden>
+    <span class="sub" id="noFrame">等待首张画面</span>
+    <span id="zoom" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+   </button>
+   <div class="guestFoot">
+    <div class="row spread"><span class="sub" id="frameInfo">暂无采集记录</span><code class="sub" id="session"></code></div>
+    <p id="action">等待主 Agent 的操作记录</p>
+   </div>
+  </section>
+  <div class="overview">
+   <div class="stats">
+    <div class="panel"><small>主 Agent 派单</small><b id="total">—</b></div>
+    <div class="panel"><small id="builder">子 Agent 施工中</small><b id="working">—</b></div>
+    <div class="panel"><small>验收中</small><b id="checking">—</b></div>
+    <div class="panel"><small>已接入 Web</small><b id="integrated">—</b></div>
+   </div>
+   <section class="panel routePanel">
+    <div class="row spread bar"><h2>主 Agent 的操作路径 <small id="length"></small></h2><code id="lead" class="sub"></code></div>
+    <div id="routeBody">
+     <p id="summary">等待主 Agent 归纳试玩结果</p>
+     <details id="design" hidden><summary>主 Agent 的 Web 架构设计</summary><p id="architecture"></p></details>
+     <ol id="route"></ol>
+    </div>
+   </section>
+  </div>
+ </div>
+ <div class="grid lower">
+  <section class="panel">
+   <div class="row spread bar">
+    <h2>模块工单 <small id="count"></small></h2>
+    <div class="row">
+     <label class="follow"><input type="checkbox" id="follow" checked>跟随当前</label>
+     <select id="filter" aria-label="按状态筛选工单"><option value="">全部状态</option></select>
+    </div>
+   </div>
+   <div class="cols tablehead sub"><span>#</span><span>模块 / 工单编号</span><span>前置工单</span><span>状态</span></div>
+   <div id="orders"></div>
+  </section>
+  <aside class="panel" id="selection">
+   <div class="row spread bar"><h2>主 Agent 验收</h2><span id="decision"></span></div>
+   <div id="detail"><p class="empty">暂无可查看的工单</p></div>
+  </aside>
+ </div>
+ <footer class="row spread"><span>只读旁观 · 仅显示当前项目的采集帧与已发布的 Web 版本。</span><span id="meta"></span></footer>
+</main>
+<dialog id="viewer" aria-label="来宾画面">
+ <div class="row spread bar"><span id="caption"></span><button id="close" class="btn">关闭</button></div>
+ <div id="enlarged"></div>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const list = value => Array.isArray(value) ? value : [];
+const label = (id,text) => {
+ const value = String(text ?? '');
+ if($(id).textContent!==value) $(id).textContent=value;
+};
+const make = (tag,text,cls) => {
+ const el=document.createElement(tag);
+ if(text!=null) el.textContent=text;
+ if(cls) el.className=cls;
+ return el;
+};
+const phases=new Map([
+ ['READY','待派发'],['WAITING','等待前置'],['WORKING','施工中'],['CHECKING','验收中'],
+ ['REWORK','已打回'],['BLOCKED','受阻'],['INTEGRATED','已接入']
+]);
+const guestPhases=new Map([['running','试玩中'],['failed','试玩失败'],['partial','部分记录'],['complete','本轮已结束']]);
+for(const [key,text] of phases) $('filter').add(new Option(text,key));
+function badge(status){
+ return make('span',phases.get(status)||'未知状态','label '+(phases.has(status)?status:''));
+}
+function shortDate(value){
+ if(!value) return '';
+ const date=new Date(value);
+ return isNaN(date.getTime())?String(value):date.toLocaleString('zh-CN',{hour12:false});
+}
+
+// One image element is shared with the dialog so zoom never requests a different frame.
+const screen=$('screen'), frame=$('frame'), viewer=$('viewer');
+let currentFrame='';
+function picture(on, message){
+ screen.disabled=!on;
+ frame.hidden=$('zoom').hidden=!on;
+ $('noFrame').hidden=on;
+ label('noFrame',message);
+ if(!on && viewer.open) viewer.close();
+}
+screen.onclick=()=>{
+ $('enlarged').append(frame);
+ viewer.showModal();
+};
+$('close').onclick=()=>viewer.close();
+viewer.onclose=()=>screen.prepend(frame);
+viewer.onclick=e=>{if(e.target===viewer) viewer.close()};
+frame.onload=()=>picture(true,'');
+frame.onerror=()=>{
+ currentFrame='';
+ picture(false,'画面暂不可用，下次刷新重试');
+};
+function guest(p){
+ const status=String(p.status||'');
+ label('guestStatus',guestPhases.get(status)||status||'等待试玩');
+ $('guestStatus').className='label '+(status==='running'?'live':status==='partial'?'warning':status==='failed'?'failed':'');
+ label('session',p.session);
+ const info=p.session ? '已采集 '+(p.frames??0)+' 帧 · '+(p.observations??0)+' 条观测' : '暂无采集记录';
+ label('frameInfo',info);
+ label('caption','来宾画面 · '+info);
+ label('action',p.action ? '最近操作目标　'+p.action : '等待主 Agent 的操作记录');
+ const version=String(p.frame||'');
+ if(!version){
+  currentFrame='';
+  frame.removeAttribute('src');
+  picture(false,'等待来宾画面');
+ }else if(version!==currentFrame){
+  currentFrame=version;
+  frame.src='/frame.png?v='+encodeURIComponent(version);
+ }
+}
+
+let tickets=[], selected='', lastTickets='', lastRoute='';
+const filter=$('filter'), orders=$('orders'), follow=$('follow');
+function choose(id, manual=false){
+ selected=id;
+ if(manual) follow.checked=false;
+ for(const b of orders.children){
+  if(b.tagName==='BUTTON') b.setAttribute('aria-pressed',String(b.dataset.id===id));
+ }
+ const panel=$('detail'), t=tickets.find(x=>x.id===id);
+ const scroll=manual?0:panel.scrollTop;
+ $('decision').replaceChildren();
+ if(!t){
+  panel.replaceChildren(make('p','暂无可查看的工单','empty'));
+  return;
+ }
+ $('decision').append(badge(t.status));
+ panel.replaceChildren(make('h3',t.title),make('p',t.goal));
+ if(t.reason){
+  const issue=['REWORK','BLOCKED'].includes(t.status);
+  const box=make('div',null,'result '+(issue?'issue':t.status==='INTEGRATED'?'ok':''));
+  const title=t.status==='REWORK'?'打回原因':t.status==='BLOCKED'?'受阻原因':t.reviewer&&!['WORKING','CHECKING'].includes(t.status)?'主 Agent 裁决':'处理说明';
+  box.append(make('h4',title),make('p',t.reason));
+  panel.append(box);
+ }
+ panel.append(make('h4','验收标准'),make('p',t.acceptance||'尚未登记'));
+ const pending=['WORKING','CHECKING'].includes(t.status);
+ if(t.summary) panel.append(make('h4',pending?'上次交付摘要':'交付摘要'),make('p',t.summary));
+ if(t.limits) panel.append(make('h4',pending?'上次验证范围':'验证范围'),make('p',t.limits));
+ const prior=list(t.history).filter(item=>item.attempt<t.attempts);
+ if(prior.length){
+  const decisions=new Map([['REWORK','打回'],['NEEDS','补充前置'],['BLOCK','受阻'],['TEST','补测'],['INTEGRATE','接入']]);
+  for(const item of prior.reverse()){
+   panel.append(make('h4','第 '+item.attempt+' 次施工 · '+(decisions.get(item.decision)||'已处理')),make('p',item.reason));
+  }
+ }
+ const details=make('dl');
+ function fact(name,nodes){
+  const dd=make('dd');
+  if(nodes.length) dd.append(...nodes); else dd.textContent='—';
+  details.append(make('dt',name),dd);
+ }
+ fact('前置工单',list(t.depends).map(key=>{
+  const dep=tickets.find(x=>x.id===key);
+  if(!dep) return make('code',key,'tag');
+  const link=make('button',dep.title+' · '+(phases.get(dep.status)||'未知'),'tag');
+  link.title=key;
+  link.onclick=()=>{
+   follow.checked=false; filter.value=''; selected=key;
+   renderOrders();
+   const row=orders.querySelector('[aria-pressed=true]');
+   row?.focus({preventScroll:true});
+   row?.scrollIntoView({block:'nearest'});
+   choose(key,true);
+  };
+  return link;
+ }));
+ fact('网页入口',t.path?[make('code',t.path)]:[]);
+ fact('试玩依据',list(t.evidence).map(key=>make('code',key,'tag')));
+ fact('改动文件',list(t.writes).map(key=>make('code',key,'tag')));
+ const checks=t.reviewer?' · '+(pending?'上次验收':'验收')+'通过 '+(t.checks??0)+' 项检查':'';
+ fact('施工记录',[(t.attempts??0)+' 次施工'+checks]);
+ fact('施工任务',t.worker?[make('code',t.worker)]:[]);
+ fact('验收任务',t.reviewer?[make('code',t.reviewer)]:[]);
+ panel.append(details);
+ panel.scrollTop=scroll;
+ if(manual && matchMedia('(max-width:790px)').matches) $('selection').scrollIntoView({block:'start'});
+}
+function renderOrders(){
+ const rows=tickets.filter(t=>!filter.value||filter.value===t.status);
+ label('count',filter.value?rows.length+' / '+tickets.length:tickets.length);
+ const scroll=orders.scrollTop;
+ const focus=orders.contains(document.activeElement)?document.activeElement.dataset.id:null;
+ orders.replaceChildren();
+ rows.forEach(t=>{
+  const row=make('button',null,'cols');
+  row.dataset.id=t.id;
+  row.setAttribute('aria-controls','selection');
+  const name=make('span',t.title);
+  name.append(make('code',t.id,'ellipsis'));
+  const deps=make('code',list(t.depends).join(' · ')||'—','ellipsis');
+  deps.title=deps.textContent;
+  row.append(make('code',String(tickets.indexOf(t)+1).padStart(2,'0'),'num'),name,deps,badge(t.status));
+  row.onclick=()=>choose(t.id,true);
+  orders.append(row);
+  if(focus===t.id) row.focus({preventScroll:true});
+ });
+ if(!rows.length) orders.append(make('p',tickets.length?'当前状态下没有工单':'等待主 Agent 生成工单','empty'));
+ orders.scrollTop=scroll;
+ const before=selected;
+ if(follow.checked || !rows.some(t=>t.id===selected)){
+  selected=(rows.find(t=>['WORKING','CHECKING'].includes(t.status))||
+            rows.find(t=>t.status==='REWORK')||rows.find(t=>t.id===before)||rows[0])?.id||'';
+ }
+ if(before!==selected) $('detail').scrollTop=0;
+ choose(selected);
+ if(follow.checked){
+  const row=orders.querySelector('[aria-pressed=true]');
+  if(row){
+   const bounds=orders.getBoundingClientRect(), box=row.getBoundingClientRect();
+   if(box.top<bounds.top || box.bottom>bounds.bottom) orders.scrollTop+=box.top-bounds.top;
+  }
+ }
+}
+filter.onchange=()=>{selected='';orders.scrollTop=0;renderOrders()};
+follow.onchange=()=>{if(follow.checked) filter.value='';renderOrders()};
+
+function render(state){
+ const name=state.project?.title||'当前项目';
+ label('projectTitle',name);
+ document.title=name+' · Maho 调度工作台';
+ guest(state.player||{});
+ const paused=state.paused?(state.service?.running?'正在暂停':'已暂停'):'';
+ label('status',[state.project?.id?.slice(0,12),paused,state.status===paused?'':(state.status||'等待调度任务')].filter(Boolean).join(' · '));
+ const preview=$('preview'), head=String(state.head||'');
+ const ready=state.preview==='/web/index.html' && head && head!==state.base;
+ label('builder',ready?'子 Agent 施工中':'主 Agent 建工程');
+ preview.hidden=!ready;
+ if(ready) preview.setAttribute('href',state.preview);
+ else preview.removeAttribute('href');
+ label('previewMeta',ready?'已发布 '+head.slice(0,9):state.entry?'新 Web 工程 · 首版待验收':'新 Web 工程筹备中');
+ $('previewMeta').title=ready?head:'';
+ label('lead',state.lead);
+ label('summary',state.summary||'等待主 Agent 归纳试玩结果');
+ $('design').hidden=!state.architecture;
+ label('architecture',state.architecture);
+ const route=list(state.route), path=JSON.stringify(route);
+ if(path!==lastRoute){
+  lastRoute=path;
+  label('length',route.length?route.length+' 步':'');
+  $('route').replaceChildren(...route.map(item=>make('li',item)));
+ }
+ const current=list(state.tickets), json=JSON.stringify(current);
+ if(json!==lastTickets){
+  tickets=current;
+  label('total',tickets.length);
+  for(const key of ['working','checking','integrated']) label(key,tickets.filter(t=>t.status===key.toUpperCase()).length);
+  renderOrders();
+  lastTickets=json;
+ }
+ label('meta',[state.updated?'工单更新于 '+shortDate(state.updated):'',state.calls!=null?'模型调用 '+state.calls+' 次':''].filter(Boolean).join(' · '));
+}
+let busy=false, fetched=false;
+async function poll(){
+ if(busy) return;
+ busy=true;
+ $('refresh').disabled=true;
+ const request=new AbortController(), limit=setTimeout(()=>request.abort(),4500);
+ try{
+  const response=await fetch('/state.json',{cache:'no-store',mode:'same-origin',redirect:'error',signal:request.signal});
+  if(!response.ok) throw new Error();
+  const data=await response.json();
+  if(!data || typeof data!=='object' || Array.isArray(data)) throw new Error();
+  render(data);
+  fetched=true;
+  label('connection','本地旁观');
+  $('connection').className='label live';
+  label('clock',new Date().toLocaleTimeString('zh-CN',{hour12:false})+' · 每 5 秒刷新');
+  $('error').hidden=true;
+ }catch{
+  label('connection','连接中断');
+  $('connection').className='label failed';
+  if(!fetched) label('status','暂时无法读取调度状态');
+  label('error',(fetched?'当前保留上次成功读取的状态。':'')+'本地服务暂不可用，5 秒后自动重试。');
+  $('error').hidden=false;
+ }finally{
+  clearTimeout(limit);
+  $('refresh').disabled=false;
+  busy=false;
+ }
+}
+if(location.protocol==='http:' && location.hostname==='127.0.0.1'){
+ $('refresh').onclick=poll;
+ poll();
+ setInterval(poll,5000);
+}else{
+ label('connection','仅限本机');
+ label('status','请通过 127.0.0.1 的本机旁观服务打开看板。');
+ $('refresh').disabled=true;
+}
+</script>
+</body>
+</html>

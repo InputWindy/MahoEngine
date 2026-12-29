@@ -1,0 +1,35 @@
+{
+  "limits": {
+    "jobs": 2,
+    "points": 10,
+    "calls": 3,
+    "maxNew": 1,
+    "attempts": 2,
+    "noProgress": 2,
+    "backoff": 1
+  },
+  "resources": {"local": 2},
+  "roles": {
+    "planner": {
+      "kind": "planner",
+      "canCreate": ["analyst"],
+      "timeout": 15,
+      "worker": ["{python}", "-I", "-B", "{here}/worker.py", "{context}", "{artifact}"],
+      "verify": ["{python}", "-I", "-B", "{here}/verify.py", "{context}", "{artifact}", "{verdict}"]
+    },
+    "formatter": {
+      "kind": "job",
+      "timeout": 15,
+      "worker": ["{python}", "-I", "-B", "{here}/worker.py", "{context}", "{artifact}"],
+      "verify": ["{python}", "-I", "-B", "{here}/verify.py", "{context}", "{artifact}", "{verdict}"],
+      "regress": ["{python}", "-I", "-B", "{here}/regression.py", "{task}", "{artifact}", "{regression}"]
+    },
+    "analyst": {
+      "kind": "agent",
+      "timeout": 15,
+      "worker": ["{python}", "-I", "-B", "{here}/worker.py", "{context}", "{artifact}"],
+      "verify": ["{python}", "-I", "-B", "{here}/verify.py", "{context}", "{artifact}", "{verdict}"],
+      "regress": ["{python}", "-I", "-B", "{here}/regression.py", "{task}", "{artifact}", "{regression}"]
+    }
+  }
+}
