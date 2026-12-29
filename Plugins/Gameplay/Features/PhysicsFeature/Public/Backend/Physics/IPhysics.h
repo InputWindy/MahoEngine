@@ -28,6 +28,7 @@ struct FPhysicsBodyHandle
 };
 
 inline constexpr FPhysicsBodyHandle KInvalidPhysicsBody{};
+inline constexpr std::uint32_t KDefaultOverlapEventCapacity = 4096;
 
 struct FPhysicsWorldDesc
 {
@@ -37,6 +38,7 @@ struct FPhysicsWorldDesc
     std::string_view Name;
     std::uint32_t    SubSteps = 2;         ///< 1..32 per Step. Smaller steps reduce tunneling.
     std::uint32_t    SolverIterations = 6; ///< 1..64 per substep.
+    std::uint32_t    OverlapEventCapacity = KDefaultOverlapEventCapacity; ///< Nonzero. Per world, shared by readers.
 };
 
 /// Units are meters, seconds, kilograms and radians. The pose origin is the center of mass.
@@ -67,6 +69,58 @@ struct FPhysicsBodyDesc
     std::uint64_t     Layer = 1;          ///< Nonzero set of query/collision bits.
     std::uint64_t     CollidesWith = ~std::uint64_t{ 0 }; ///< Both directions must match.
     std::uint64_t     UserData = 0;
+    std::uint8_t      UserTag = 0; ///< Opaque discriminator for UserData. Leave zero for direct bodies in Feature worlds.
+};
+
+/// Copied at contact time. The body may be gone by delivery, including on End.
+struct FPhysicsOverlapBody
+{
+    FPhysicsBodyHandle Handle{};
+    std::uint64_t UserData = 0;
+    std::uint8_t UserTag = 0;
+    bool bSensor = false;
+    bool operator==(const FPhysicsOverlapBody&) const noexcept = default;
+};
+
+/// One entry per pair, including sensor vs sensor. A has the smaller body index.
+struct FPhysicsOverlapPair
+{
+    FPhysicsOverlapBody A{}, B{};
+    bool operator==(const FPhysicsOverlapPair&) const noexcept = default;
+
+    [[nodiscard]] const FPhysicsOverlapBody* Other(FPhysicsBodyHandle Body) const noexcept
+    {
+        if (Body == A.Handle) return &B;
+        if (Body == B.Handle) return &A;
+        return nullptr;
+    }
+};
+
+enum class EPhysicsOverlap : std::uint8_t { Begin, Stay, End };
+
+struct FPhysicsOverlapEvent
+{
+    FPhysicsOverlapPair Pair{};
+    std::uint64_t Sequence = 0; ///< Starts at 1, consecutive within a world.
+    std::uint64_t Step = 0;     ///< Number of successful fixed steps including this one.
+    std::uint32_t SubStep = 0;  ///< 1..SubSteps. Zero denotes destruction between steps.
+    EPhysicsOverlap Phase = EPhysicsOverlap::Begin;
+    bool operator==(const FPhysicsOverlapEvent&) const noexcept = default;
+};
+
+struct FPhysicsOverlapCursor
+{
+    std::uint64_t World = 0;
+    std::uint64_t Sequence = 0;
+    bool operator==(const FPhysicsOverlapCursor&) const noexcept = default;
+};
+
+enum class EPhysicsOverlapRead : std::uint8_t { Complete, More, Overflow, InvalidCursor };
+
+struct FPhysicsOverlapRead
+{
+    EPhysicsOverlapRead Status = EPhysicsOverlapRead::Complete;
+    std::size_t Count = 0;
 };
 
 struct FPhysicsContact
@@ -123,6 +177,18 @@ public:
     /// Last substep, before separation. Pairs need a dynamic body or a sensor.
     /// Borrow valid until the next successful world mutation or destruction.
     [[nodiscard]] virtual std::span<const FPhysicsContact> GetContacts() const noexcept = 0;
+
+    /// Last sampled sensor pairs, minus destroyed bodies. Sorted by (A.Index, B.Index).
+    /// Borrow valid until the next successful world mutation or destruction.
+    [[nodiscard]] virtual std::span<const FPhysicsOverlapPair> GetOverlaps() const noexcept = 0;
+    [[nodiscard]] virtual FPhysicsOverlapCursor GetOverlapCursor() const noexcept = 0;
+    /// Independent readers start at {} or the current cursor. Begin/End per substep,
+    /// Stay for pairs surviving the first substep, in pair order. Destruction ends
+    /// remaining pairs immediately. Failed steps publish nothing. More means read again.
+    /// On Overflow or InvalidCursor, nothing is written or advanced. Restore membership
+    /// from GetOverlaps() and resume at GetOverlapCursor() before further mutation.
+    [[nodiscard]] virtual FPhysicsOverlapRead ReadOverlapEvents(FPhysicsOverlapCursor& Cursor,
+        std::span<FPhysicsOverlapEvent> Output) const noexcept = 0;
 };
 
 /// @brief Thread-safe world ownership. Stop rejects new worlds. Existing leases may

@@ -6,8 +6,11 @@
 #include <RenderScene/MeshInstances.h>
 #include <RenderScene/MeshMaterials.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 namespace Maho::Gameplay
 {
@@ -39,6 +42,38 @@ struct FSpriteProxy
     bool operator==(const FSpriteProxy&) const noexcept = default;
 };
 
+enum class EBillboardFacing : std::uint8_t { ViewPlane, Camera, LockedAxis };
+enum class EBillboardSize : std::uint8_t { World, Pixels };
+
+// The anchor is the entity position. Pivot is normalized from the top left.
+// World sizes use entity XY scale. Pixel sizes stay constant on the scene grid.
+// The locked axis is in world space and remains vertical on the quad.
+struct FBillboardProxy
+{
+    FAssetGuid Texture{};
+    FVec2 Size{1, 1};
+    FVec2 Pivot{.5f, .5f};
+    FVec4 UV{0, 0, 1, 1};
+    FVec4 Tint{1, 1, 1, 1};
+    FVec3 Axis{0, 1, 0};
+    EBillboardFacing Facing = EBillboardFacing::ViewPlane;
+    EBillboardSize Units = EBillboardSize::World;
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+        return Texture.IsValid() && Size.IsFinite() && Size.X > 0 && Size.Y > 0
+            && Pivot.X >= 0 && Pivot.X <= 1 && Pivot.Y >= 0 && Pivot.Y <= 1
+            && UV.IsFinite() && Tint.IsFinite() && Tint.W >= 0 && Tint.W <= 1
+            && Tint.X >= 0 && Tint.Y >= 0 && Tint.Z >= 0
+            && Tint.X <= 65504 && Tint.Y <= 65504 && Tint.Z <= 65504
+            && Facing <= EBillboardFacing::LockedAxis && Units <= EBillboardSize::Pixels
+            && (Units != EBillboardSize::Pixels || Facing == EBillboardFacing::ViewPlane)
+            && Axis.IsFinite() && (Facing != EBillboardFacing::LockedAxis
+                || (std::isfinite(Axis.LengthSq()) && Axis.LengthSq() > KMathEpsilonSq));
+    }
+    bool operator==(const FBillboardProxy&) const noexcept = default;
+};
+
 struct FStaticMeshProxy
 {
     FAssetGuid Mesh{};
@@ -46,6 +81,16 @@ struct FStaticMeshProxy
     FRenderLod Lod{};
     [[nodiscard]] bool IsValid() const noexcept { return Mesh.IsValid() && Lod.IsValid(); }
     bool operator==(const FStaticMeshProxy&) const noexcept = default;
+};
+
+// Owned by an immutable render publication. Matrices are column-major,
+// model * inverse bind in skeleton order, before the object transform.
+struct FSkinPalette
+{
+    FAssetGuid Pose{};
+    std::uint64_t Revision = 0;
+    FAssetGuid Skeleton{};
+    std::vector<std::array<float, 16>> Bones;
 };
 
 struct FSkeletalMeshProxy
@@ -57,9 +102,13 @@ struct FSkeletalMeshProxy
     FAssetGuid Pose{};
     std::uint64_t PoseRevision = 0;
     FRenderLod Lod{};
+    // Optional. External pose sources retain their existing ID-only path.
+    std::shared_ptr<const FSkinPalette> Palette{};
     [[nodiscard]] bool IsValid() const noexcept
     {
-        return Mesh.IsValid() && Lod.IsValid() && (Pose.IsValid() || PoseRevision == 0);
+        return Mesh.IsValid() && Lod.IsValid() && (Pose.IsValid() || PoseRevision == 0)
+            && (!Palette || (Pose.IsValid() && PoseRevision && Palette->Pose == Pose
+                && Palette->Revision == PoseRevision && Palette->Skeleton.IsValid() && !Palette->Bones.empty()));
     }
     bool operator==(const FSkeletalMeshProxy&) const noexcept = default;
 };

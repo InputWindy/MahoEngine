@@ -55,6 +55,9 @@ struct TRenderComponent<FSkeletalMeshProxy>
     FRenderLod Lod{};
     std::uint32_t VisibilityMask = ~0u;
     FRenderIntent Intent{};
+    // Opt in per mesh with the skinned asset's SkeletonGuid. Leave Pose and
+    // PoseRevision empty in this mode. No animation component means bind pose.
+    FAssetGuid AnimationSkeleton{};
 };
 
 template <>
@@ -106,6 +109,7 @@ struct TRenderComponent<FHLODProxy>
 };
 
 using FSpriteComponent = TRenderComponent<FSpriteProxy>;
+using FBillboardComponent = TRenderComponent<FBillboardProxy>;
 using FStaticMeshComponent = TRenderComponent<FStaticMeshProxy>;
 using FSkeletalMeshComponent = TRenderComponent<FSkeletalMeshProxy>;
 using FLightComponent = TRenderComponent<FLightProxy>;

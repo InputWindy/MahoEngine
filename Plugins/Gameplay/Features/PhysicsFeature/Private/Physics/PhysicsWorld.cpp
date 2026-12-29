@@ -138,6 +138,7 @@ FPhysicsBodyHandle FWorld::CreateBody(const FPhysicsBodyDesc& Desc) noexcept
 bool FWorld::DestroyBody(FPhysicsBodyHandle Handle) noexcept
 {
     if (!Valid(Handle)) return false;
+    EndOverlaps(Handle);
     auto& Body = Bodies[Handle.Index];
     Body.Active = false;
     if (++Body.Generation != 0) // Retire exhausted slots rather than reviving old handles.
@@ -240,27 +241,31 @@ bool FWorld::Integrate(float Dt) noexcept
 
 bool FWorld::Step(double Delta) noexcept
 {
-    if (!(Delta > 0 && Delta <= 1)) return false;
+    if (!(Delta > 0 && Delta <= 1) || Steps == UINT64_MAX) return false;
     const float Dt = static_cast<float>(Delta / Settings.SubSteps);
     if (!(Dt > 0)) return false;
     try { Backup.resize(Bodies.size()); }
     catch (...) { return false; }
     for (auto I : Active) Backup[I] = Bodies[I].Desc.State;
     bool Success = true;
+    if (Retired) (void)GetOverlaps();
+    StagedCount = 0;
     try
     {
         for (std::uint32_t I = 0; I < Settings.SubSteps; ++I)
         {
             if (!Integrate(Dt)) { Success = false; break; }
-            FindContacts();
+            FindContacts(Samples[I % 2]);
             Constraints.resize(Pending.size());
-            if (!Solve()) { Success = false; break; }
+            if (!Solve() || !StageOverlaps(I)) { Success = false; break; }
         }
+        if (Success && StagedCount) Success = CommitOverlaps();
     }
     catch (...) { Success = false; }
     if (Success)
     {
         Contacts.swap(Pending);
+        ++Steps;
         return true;
     }
     for (auto I : Active)

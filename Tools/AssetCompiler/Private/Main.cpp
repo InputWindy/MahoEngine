@@ -7,7 +7,7 @@
 ///                     [--target windows|linux|macos|android|ios|neutral]
 ///                     [--ddc <cache_dir>] [--pak <output.mpak>]
 ///                     [--virtual-root /Content] [--no-meta] [--no-compress]
-#include <AssetCompiler/AssetCompiler.h>
+#include "CompilerInternal.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -23,7 +23,7 @@ void PrintUsage()
         "Usage: MahoAssetCompiler --input <path> --output <dir> [options]\n"
         "  --target <windows|linux|macos|android|ios|neutral>  Target platform (default: windows)\n"
         "  --ddc <dir>                                         Two-level DDC cache directory\n"
-        "  --pak <file.mpak>                                   Also package cooked dir into .mpak\n"
+        "  --pak <file.mpak>                                   Package this run's outputs into .mpak\n"
         "  --virtual-root </Content>                           Virtual root prefix (default: /Content)\n"
         "  --no-meta                                           Do not write sidecar .meta files\n"
         "  --no-compress                                       Store chunks uncompressed\n");
@@ -89,7 +89,7 @@ int main(int Argc, char** Argv)
         if (!PakPath.empty())
         {
             std::string PakErr;
-            if (!Maho::AssetCompiler::PackageDirectoryToPak(OutputRoot, PakPath, PakErr))
+            if (!Maho::AssetCompiler::Detail::PackageOutputs(OutputRoot, Res.Outputs, PakPath, PakErr))
             {
                 std::fprintf(stderr, "[AssetCompiler] PAK FAIL: %s\n", PakErr.c_str());
                 return 1;

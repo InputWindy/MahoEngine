@@ -19,6 +19,8 @@ class FPhysicsFeature final : public IGameplayFeature
 {
 public:
     FPhysicsFeature() = default;
+    explicit FPhysicsFeature(std::uint32_t InOverlapEventCapacity) noexcept
+        : OverlapEventCapacity(InOverlapEventCapacity) {}
     FPhysicsFeature(const FPhysicsFeature&) = delete;
     FPhysicsFeature& operator=(const FPhysicsFeature&) = delete;
 
@@ -38,12 +40,22 @@ public:
     [[nodiscard]] IPhysicsWorld* GetWorld() const noexcept { return World; }
     /// Re-query after any ECS or configuration change. A replacement body has a different handle.
     [[nodiscard]] FPhysicsBodyHandle GetBody(FEntity Entity) const noexcept;
+    /// Historical identity including a retired generation, or invalid for direct bodies.
+    /// For live access also require GetBody(Entity) == Endpoint.Handle after synchronization.
+    [[nodiscard]] FEntity GetOverlapEntity(const FPhysicsOverlapBody& Endpoint) const noexcept
+    {
+        if (!World || Endpoint.UserTag != EntityTag || Endpoint.Handle.World != World->GetOverlapCursor().World)
+            return {};
+        return FEntity::Unpack(Endpoint.UserData);
+    }
     /// Totals for this tick, including all catch-up steps. Candidate rows come
     /// from dirty input chunks. Readbacks exclude static bodies and direct users.
     [[nodiscard]] std::size_t GetLastCandidateCount() const noexcept { return LastCandidates; }
     [[nodiscard]] std::size_t GetLastReadbackCount() const noexcept { return LastReadbacks; }
 
 private:
+    static constexpr std::uint8_t EntityTag = 1;
+    std::uint32_t OverlapEventCapacity = KDefaultOverlapEventCapacity;
     struct FBinding
     {
         FPhysicsBodyHandle Handle{};

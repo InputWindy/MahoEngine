@@ -30,6 +30,7 @@ struct FAnimationComponent
     std::size_t BoneCount = 0;
     std::uint32_t SpriteFrame = 0;
     float BlendAlpha = 1;
+    std::uint64_t PoseRevision = 0; // Readback only, scoped to a live instance.
 };
 
 static_assert(std::is_trivially_copyable_v<FAnimationComponent>);

@@ -1,6 +1,6 @@
 # Maho 引擎架构冻结基线
 
-2026-12-29，`gameengine`。在 `ccaa3ec` 的架构冻结基线上完成场景资产专项，Asset 和 Gameplay 重新冻结，收回本次局部解冻授权。其余模块及共享构建保持原基线。新增游戏功能遵循 [Agent 开发范式](../AGENTS.md#架构冻结后的-agent-开发范式)。
+2026-12-29，`gameengine`。在场景资产基线 `a238f21` 上集成八个专项。Gameplay、Graphics 和 AssetCompiler 的本轮局部授权已结束。Engine 和共享构建保持原基线。新增游戏功能遵循 [Agent 开发范式](../AGENTS.md#架构冻结后的-agent-开发范式)。
 
 ## 必须保持的边界
 
@@ -19,30 +19,45 @@
 
 ## 清单与复核
 
+本页记录集成版本。[单项清单](Freeze/) 中各项均以 `a238f21` 为起点，保留对应独立提交的摘要、测量和限制。多个专项修改了相同目录，复核集成版本时使用下表。
+
 按[冻结清单算法](GameplayAcceptance.md#冻结清单)读取 Git 中的文件。插件基线使用下方的 `Plugins` 目录树对象，Engine 和共享构建沿用 `ccaa3ec`。每个范围分别排序和计算，合计行将全部文件统一排序后计算。目录内随附的文档、第三方源码及许可一并计入。清单用于发现差异，具体变化按上述契约与模块冻结规则审查。
 
 | 范围 | 文件数 | SHA-256 |
 |---|---:|---|
 | `Engine/` | 141 | `3bb948bbf5c88340513f0ef12101a4b5b46f0ce6d50a66851bc5dd090e7cb8dd` |
-| `Plugins/` | 631 | `052c6b1919dbdff6adf0fbfbb3b1763627d209dfabb6d86f5f664488a8924645` |
+| `Plugins/` | 655 | `3acfcfce8631052a1173871edb23f365f67a60c2ff1cb3ffa00a9aa1ba5688dc` |
 | `cmake/`、根 `CMakeLists.txt`、`CMakePresets.json` | 23 | `ffd95b4f0883b0a5c56339229ca20489e4e2f2fb01619e520189fe8799ea674c` |
-| 合计 | 795 | `ef4636d6876acdbbe4f6648329b2c6b68170eb83f5d7813b2fbd5fdf5c53edd6` |
+| 合计 | 819 | `9a5afa94cb960e8c046d943448741f5dacc8de2e0493c4ee69396c27d3b3dc52` |
 
-插件清单包含 App 10、Asset 27、Common 32、Gameplay 269、Graphics 269、Inspect 7 和 Network 17 个文件。两个更新目录的摘要已计入上表。
+插件清单包含 App 10、Asset 27、Common 32、Gameplay 288、Graphics 274、Inspect 7 和 Network 17 个文件。下表单列本轮变更范围和多个专项共同改动的子目录。`Tools/AssetCompiler/` 单独核对，不计入上表的引擎、插件和共享构建合计。
 
 | 本次重新冻结的范围 | 文件数 | SHA-256 |
 |---|---:|---|
-| `Plugins/Asset/` | 27 | `15d8fdd37669ddca08d7387602d5e5747b6efb44358451638d2da67a44b3f270` |
-| `Plugins/Gameplay/` | 269 | `e9d7e9ee9636426b603a55c1a3f4c9da2639dd184edfd99e6667d01a22397cdb` |
+| `Plugins/Gameplay/` | 288 | `e004e7ed93e2633a7f1fb96243bd6ca37208d715a14bcc1dcb173ccc86872ce6` |
+| `Plugins/Graphics/` | 274 | `d7553f4789577ac51ae6d5bcb588e9c901c0643a5ace9b7a7d916d70522d05ae` |
+| `Plugins/Gameplay/Features/AnimationFeature/` | 20 | `1c1e45a3df39665c548446e35ec4808c88b5b783f4b788c282810543661c6f05` |
+| `Plugins/Gameplay/Features/RenderFeature/` | 19 | `4b12ef98a8a15cfd7faa73ac4027bc6f43c05bcabb683fc571734b8ea1de7aa4` |
+| `Plugins/Graphics/Features/GeometryRenderFeature/` | 40 | `0de2b8ea14577e299ec4f52c30e8c21ee9335e7a01910adc7deda2f281a86c0a` |
+| `Tools/AssetCompiler/` | 9 | `3d3e8ddcd451ac379f64807d33c70317319c091f2dc95682a3e901ec07c8d991` |
 
-从仓库根目录复核时，可将下列命令中的 `HEAD` 换成待查版本。第一条对比插件目录树，第二条对比引擎和共享构建。
+从仓库根目录复核时，可将下列命令中的 `HEAD` 换成待查版本。三条命令依次对比插件目录树、引擎与共享构建、资产编译器。
 
 ```sh
-git diff --stat 75f5be463607092f89f26deea69b9d0068ba4c26 HEAD:Plugins
+git diff --stat 7930f58ee6b225b382c0d5d128e4ec7ef7f94739 HEAD:Plugins
 git diff --stat ccaa3ec3f9226dc9d3078a0dae718c8494160e82 HEAD -- Engine cmake CMakeLists.txt CMakePresets.json
+git diff --stat 79d4bfd HEAD -- Tools/AssetCompiler
 ```
 
 ## 冻结验收
+
+### 八个专项集成
+
+- 动画接入[自动蒙皮](Freeze/AnimationSkin.md)、[逆向运动学](Freeze/IK.md)和[动作匹配](Freeze/MotionMatching.md)。同一网格选择一个姿态来源。
+- 玩法接入[传感器重叠](Freeze/PhysicsOverlap.md)和[空间感知](Freeze/AIPerception.md)。[场景编译](Freeze/SceneCompiler.md)贯通场景定义、资产包和运行时加载。
+- 绘制接入[多视图 Billboard](Freeze/Billboard.md)和[地形多层材质](Freeze/LandscapeLayers.md)。两者均有 Vulkan 像素读回测试。
+
+同一份集成源码在 Windows x64 干净目录中配置和构建，启用外部提供方和 GameTransport。Development 动态链接通过 196/196 项，用时 154.76 秒。Shipping 静态链接通过 196/196 项，用时 129.94 秒。测试包括新增的 15 项和原有 GPUDriven 场景中的地形、混合代理回归。其他平台本轮未运行。
 
 ### 场景资产与装配
 

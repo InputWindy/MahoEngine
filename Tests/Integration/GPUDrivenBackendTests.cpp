@@ -265,6 +265,7 @@ void Mixed(const IBackend& Backend)
         Place(FHLODProxy{Mesh, {}, 17, 2, Finest}, 8),
         Place(Spline, 16), Group, Place(Leaves, 32),
         Place(FLandscapeProxy{Atlas, Paint, {}, 5, 3}, 64),
+        Place(FBillboardProxy{Atlas}),
         Place(FCameraProxy{}), Place(FLightProxy{}), Place(FSpriteProxy{Atlas}), Place(FDecalProxy{Base})});
     const auto S = Build(Backend, Data.Input(Snapshot));
     CHECK(S->Objects.size() == 9 && S->Batches.size() == 4 && S->Candidates.size() == 18);
@@ -344,7 +345,8 @@ void Mixed(const IBackend& Backend)
     Reject(Backend, Data.Input(Snapshot));
     CHECK(Skin.Bones.at(0)[12] == 12);
     CHECK(S->Materials.front() == Detail && S->SkinVertices.front().Position[1] == 0);
-    CHECK(S->Snapshot->Size() == 12 && (*S->Snapshot)[5] == Group);
+    CHECK(S->Snapshot->Size() == 13 && (*S->Snapshot)[5] == Group);
+    CHECK(std::get<FBillboardProxy>((*S->Snapshot)[8].Payload).Texture == Atlas);
 }
 
 void SkinBlends(const IBackend& Backend)
@@ -633,6 +635,8 @@ void IdentityHistory(const IBackend& Backend)
     CHECK(!ResolveObjectHistory(*Moved,Missing.get(),Rows));
     CHECK(!ResolveObjectHistory(*Missing,Moved.get(),Rows));
 }
+
+#include "GPUDrivenLandscapeBackendTests.h"
 
 void DeformationHistory(const IBackend& Backend)
 {
@@ -1003,6 +1007,7 @@ try
     BadInputs(*Backend);
     IdentityHistory(*Backend);
     DeformationHistory(*Backend);
+    LandscapeBindings(*Backend);
     HistoryStress(*Backend);
     IncrementalTransforms(*Backend,10000);
     IncrementalTransforms(*Backend,100000);

@@ -5,6 +5,7 @@
 #include <Runtime/EngineBase.h>
 #include <Runtime/Async/TaskSystem.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -276,6 +277,49 @@ void CheckParallelWorlds(FTaskSystem& Tasks)
     Tasks.Wait(Done);
 }
 
+void CheckTransientOverlap(IPhysicsService& Physics, ESpaceDimType Dimension)
+{
+    FPhysicsWorldDesc Desc{};
+    Desc.Dimension = Dimension;
+    Desc.Gravity = {};
+    Desc.SubSteps = 4;
+    Desc.OverlapEventCapacity = 0;
+    MAHO_VERIFY(!Physics.CreateWorld(Desc));
+    Desc.OverlapEventCapacity = 2;
+    auto* World = Physics.CreateWorld(Desc);
+    MAHO_VERIFY(World);
+    FPhysicsBodyDesc Sensor;
+    Sensor.Motion = EPhysicsMotion::Static;
+    Sensor.bSensor = true;
+    Sensor.Shape = EPhysicsShape::Box;
+    Sensor.HalfExtent = {.25f, .5f, .5f};
+    Sensor.UserData = 17;
+    const auto Volume = World->CreateBody(Sensor);
+    FPhysicsBodyDesc Traveller;
+    Traveller.Radius = .25f;
+    Traveller.State.Position = {-4, 0, 0};
+    Traveller.State.LinearVelocity = {8, 0, 0};
+    Traveller.UserData = 29;
+    const auto Body = World->CreateBody(Traveller);
+    MAHO_VERIFY(Volume.IsValid() && Body.IsValid() && World->Step(1));
+    MAHO_VERIFY(World->GetContacts().empty() && World->GetOverlaps().empty());
+    const auto State = Read(*World, Body);
+    MAHO_VERIFY(State.Position.X == 4 && State.LinearVelocity.X == 8);
+    FPhysicsOverlapCursor Cursor{};
+    std::array<FPhysicsOverlapEvent, 2> Events{};
+    const auto Result = World->ReadOverlapEvents(Cursor, Events);
+    MAHO_VERIFY(Result.Count == 2 && Result.Status == EPhysicsOverlapRead::Complete);
+    MAHO_VERIFY(Events[0].Phase == EPhysicsOverlap::Begin && Events[0].SubStep == 2);
+    MAHO_VERIFY(Events[1].Phase == EPhysicsOverlap::End && Events[1].SubStep == 3);
+    MAHO_VERIFY(Events[0].Pair == Events[1].Pair && Events[0].Step == 1 && Events[1].Step == 1);
+    const auto& Pair = Events[0].Pair;
+    MAHO_VERIFY(Pair.A.Handle == Volume && Pair.A.UserData == 17 && Pair.A.bSensor);
+    MAHO_VERIFY(Pair.B.Handle == Body && Pair.B.UserData == 29 && !Pair.B.bSensor);
+    MAHO_VERIFY(Pair.Other(Volume) == &Pair.B && Pair.Other(Body) == &Pair.A && !Pair.Other({}));
+    MAHO_VERIFY(World->GetOverlapCursor() == Cursor && Cursor.Sequence == 2);
+    MAHO_VERIFY(Physics.DestroyWorld(World));
+}
+
 void CheckWorkload(IPhysicsService& Physics)
 {
     FPhysicsWorldDesc Desc;
@@ -304,6 +348,7 @@ void CheckWorkload(IPhysicsService& Physics)
     for (int I = 0; I < Frames; ++I) MAHO_VERIFY(World->Step(Desc.FixedDeltaTime));
     const auto Stepped = std::chrono::steady_clock::now();
     MAHO_VERIFY(World->GetBodyCount() == 1025 && World->GetContacts().size() == 1024);
+    MAHO_VERIFY(World->GetOverlapCursor().Sequence == 0 && World->GetOverlaps().empty());
     FPhysicsRaycastHit Hit;
     for (int I = 0; I < Rays; ++I)
     {
@@ -330,6 +375,7 @@ class FPhysicsTestApp final : public FEngineBase
         {
             CheckFallingBodies(*Physics, Dimension);
             CheckQueries(*Physics, Dimension);
+            CheckTransientOverlap(*Physics, Dimension);
         }
         CheckParallelWorlds(TaskSystem());
         MAHO_VERIFY(Physics->GetWorldCount() == 0);

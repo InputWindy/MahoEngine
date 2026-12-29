@@ -257,6 +257,8 @@ struct FResident : Private::FSceneBuffers, FDrawPlan
                     || !Item.IndexCount || Item.IndexCount % 3 || Item.IndexCount > IndexCount - D.IndexOffset
                     || D.VertexOffset > INT32_MAX || (Batch.Geometry != EGeometry::Rigid && D.ObjectIndex != Batch.ObjectIndex))
                     return false;
+                if (Batch.Landscape != Surfaces[D.MaterialIndex].Landscape
+                    || (Batch.Landscape.IsValid() && Batch.Geometry != EGeometry::Landscape)) return false;
                 if (Batch.Geometry == EGeometry::Rigid || Batch.Geometry == EGeometry::Spline)
                     WithTangents |= Surfaces[D.MaterialIndex].NormalMap.Texture.IsValid();
                 const auto Mode = Surfaces[D.MaterialIndex].Blend;

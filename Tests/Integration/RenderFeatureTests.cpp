@@ -277,8 +277,10 @@ bool GeometryLods()
     Dynamic.GeometryRevision = 5;
     FSplineMeshComponent Rail{};
     Rail.Mesh = Static.Mesh;
+    FBillboardComponent Marker{};
+    Marker.Proxy.Texture = {14, 3};
     const auto E = Reg.CreateEntityInPartition(4, FWorldTransform3DComponent{}, Sprite(), Static, Skin,
-        FLightComponent{}, FCameraComponent{}, Decal, Land, Trees, Group, Props, Dynamic, Rail);
+        FLightComponent{}, FCameraComponent{}, Decal, Land, Trees, Group, Props, Dynamic, Rail, Marker);
     CHECK(E.IsValid());
     constexpr FAssetGuid Paint{20, 1}, Cloth{20, 2}, Leaves{20, 3}, Baked{20, 4};
     constexpr FAssetGuid Wood{20, 5}, Stone{20, 6}, Steel{20, 7};
@@ -294,7 +296,7 @@ bool GeometryLods()
     CHECK(Full && Full->Size() == Count);
     for (const auto Kind : {EKind::Sprite, EKind::StaticMesh, EKind::SkeletalMesh, EKind::Light, EKind::Camera,
                             EKind::Decal, EKind::Landscape, EKind::Foliage, EKind::HLOD,
-                            EKind::InstancedStaticMesh, EKind::DynamicMesh, EKind::SplineMesh})
+                            EKind::InstancedStaticMesh, EKind::DynamicMesh, EKind::SplineMesh, EKind::Billboard})
     {
         CHECK(Find(Full, E, Kind));
     }

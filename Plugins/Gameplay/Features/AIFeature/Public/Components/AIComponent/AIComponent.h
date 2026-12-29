@@ -23,6 +23,11 @@ struct FAIAgentComponent
     std::uint32_t State = 0;
     std::uint32_t Action = 0;
     std::uint64_t Revision = 0;
+
+    // Optional perception input. Only its producer writes this overlay. The project
+    // owns all of Facts, including bits shared with perception.
+    std::uint64_t PerceptionFacts = 0;
+    [[nodiscard]] constexpr std::uint64_t EffectiveFacts() const noexcept { return Facts | PerceptionFacts; }
 };
 
 static_assert(std::is_trivially_copyable_v<FAIAgentComponent>);

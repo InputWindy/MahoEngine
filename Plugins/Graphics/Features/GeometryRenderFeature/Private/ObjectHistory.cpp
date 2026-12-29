@@ -94,7 +94,8 @@ bool Compatible(const FRenderProxy& Current, const FRenderProxy& Previous, const
             // The height factory samples the current grid for both projections.
             const auto& A = Batch.Tile;
             const auto& B = Prior.Tile;
-            return Now.Heightmap == Old->Heightmap && A.QuadsX == B.QuadsX && A.QuadsY == B.QuadsY
+            return Now.Heightmap == Old->Heightmap && Now.Weightmap == Old->Weightmap && Now.Material == Old->Material
+                && A.QuadsX == B.QuadsX && A.QuadsY == B.QuadsY
                 && A.OffsetX == B.OffsetX && A.OffsetY == B.OffsetY && A.Spacing == B.Spacing
                 && A.HeightScale == B.HeightScale && A.HeightBias == B.HeightBias;
         }

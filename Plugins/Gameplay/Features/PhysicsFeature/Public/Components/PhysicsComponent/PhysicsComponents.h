@@ -73,6 +73,20 @@ struct FColliderComponent
     bool operator==(const FColliderComponent&) const noexcept = default;
 };
 
+/// Creation recipe for a non-blocking volume. Add Body and Collider alongside the
+/// root transform. Use Kinematic for a moving volume. No extra ECS column or body.
+struct FPhysicsVolume
+{
+    explicit constexpr FPhysicsVolume(FColliderComponent Shape = {}) noexcept : Collider(Shape)
+    {
+        Body.Config.Motion = EPhysicsMotion::Static;
+        Collider.bSensor = true;
+    }
+
+    FRigidBodyComponent Body{};
+    FColliderComponent Collider{};
+};
+
 static_assert(std::is_trivially_copyable_v<FRigidBodyComponent>
     && std::is_trivially_copyable_v<FRigidBodyInputComponent>
     && std::is_trivially_copyable_v<FColliderComponent>);

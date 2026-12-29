@@ -5,6 +5,7 @@
 #include <Core/Module/Module.h>
 
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -79,36 +80,52 @@ struct FPlayer
     double FadeElapsed = 0;
     bool Paused = false;
     std::vector<FAnimBonePose> Pose;
+    std::uint64_t PoseRevision = 0;
 
     float Weight() const noexcept
     {
-        return Source.Clip ? static_cast<float>(FadeElapsed / FadeDuration) : 1.0f;
+        if (!Source.Clip) { return 1.0f; }
+        const double Alpha = FadeElapsed / FadeDuration;
+        const auto Rounded = static_cast<float>(Alpha);
+        // Rounding must not switch the sprite before half time or advertise
+        // completion while Play still rejects another positive fade.
+        if (Rounded == 0.5f && Alpha < 0.5) { return std::nextafter(0.5f, 0.0f); }
+        return Rounded == 1.0f ? std::nextafter(1.0f, 0.0f) : Rounded;
     }
 
-    void Sample() noexcept
+    void Sample(bool ClipChanged = false) noexcept
     {
         const auto& To = *Target.Clip;
         const float T = Weight();
+        bool Changed = ClipChanged;
         for (std::size_t I = 0; I < Pose.size(); ++I)
         {
-            const auto B = To.Bones[I].SampleAt(Target.Time, To.Step);
-            if (!Source.Clip) { Pose[I] = B; continue; }
-            const auto A = Source.Clip->Bones[I].SampleAt(Source.Time, Source.Clip->Step);
-            Pose[I] = {Blend(A.Position, B.Position, T), Blend(A.Rotation, B.Rotation, T),
-                       Blend(A.Scale, B.Scale, T)};
+            auto B = To.Bones[I].SampleAt(Target.Time, To.Step);
+            if (Source.Clip)
+            {
+                const auto A = Source.Clip->Bones[I].SampleAt(Source.Time, Source.Clip->Step);
+                B = {Blend(A.Position, B.Position, T), Blend(A.Rotation, B.Rotation, T),
+                     Blend(A.Scale, B.Scale, T)};
+            }
+            Changed = Changed || Pose[I] != B;
+            Pose[I] = B;
         }
+        if (Changed && PoseRevision) { PoseRevision = NextValue(PoseRevision); }
     }
 
     void Play(const std::shared_ptr<const FClip>& Clip, const FAnimPlayParams& Params,
               double BlendSeconds) noexcept
     {
+        const bool First = !Target.Clip;
+        const bool Changed = Target.Clip != Clip;
         Source = BlendSeconds > 0 ? std::move(Target) : FPlayhead{};
         Target = {Clip, 0.0, Params.Rate, Params.bLoop};
         Target.Seek(Params.StartSeconds);
         FadeDuration = BlendSeconds;
         FadeElapsed = 0;
         Paused = false;
-        Sample();
+        Sample(Changed);
+        if (First && !Pose.empty()) { PoseRevision = 1; }
     }
 
     bool CanAdvance() const noexcept
@@ -287,7 +304,7 @@ public:
         const auto& Sprite = Weight < 0.5f ? Player->Source : To;
         Out = {To.Clip->Handle, To.Time, To.Rate, Weight, Player->Pose.size(),
                Sprite.Clip->SpriteAt(Sprite.Time), !Sprite.Clip->Sprites.empty(),
-               To.Loop, Player->Paused, To.Finished()};
+               To.Loop, Player->Paused, To.Finished(), Player->PoseRevision};
         return true;
     }
 

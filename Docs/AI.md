@@ -1,6 +1,6 @@
 # AI 默认后端
 
-应用通过 `maho_link_plugins(Host AI)` 选用默认实现，消费者只链接 `Maho::AI`。在服务借用期间创建世界，向世界注册不可变状态表，再为各实体建立实例。玩法在模拟前写入事实位，模拟后按动作 ID 和版本号消费决策。2D、2.5D 和 3D 共用同一份逻辑。距离、遮挡、移动和动画分别由项目选用的空间、导航和动画模块提供。AI 插件没有对这些模块的硬依赖。
+应用通过 `maho_link_plugins(Host AI)` 选用默认实现，消费者只链接 `Maho::AI`。在服务借用期间创建世界，向世界注册不可变状态表，再为各实体建立实例。玩法在模拟前写入事实位，模拟后按动作 ID 和版本号消费决策。2D、2.5D 和 3D 共用同一份逻辑。需要由空间目标产生事实时，可挂载[感知 Feature](AIPerception.md)。AI 插件没有对空间、导航和动画模块的硬依赖。
 
 需要 ECS 驱动时，链接 `Maho::AIFeature`，清单选用 `ECS AI`。用 `Game.AddFeature<FAIFeature>()` 挂载，初始化后按资产标识调用 `RegisterProgram`，并为实体添加 [FAIAgentComponent](../Plugins/Gameplay/Features/AIFeature/Public/Components/AIComponent/AIComponent.h)。项目写入事实位，在 Tick 之后读取状态、动作和版本。示例见[决策与动画联合测试](../Tests/Integration/DecisionFeatureTests.cpp)。
 
@@ -16,7 +16,7 @@
 
 独立使用后端时，`IAIWorld::GetDecision` 返回相同的决策数据。先核对 `Agent` 的世界、槽位和代次，再比较同一实例的修订。Feature 管理的实例只读，禁止通过返回的句柄自行修改、推进或销毁。重启、替换程序和跨 Tick 的分区失活再激活会重建实例，旧修订不可跨生命周期使用。
 
-- `FactsRevision` 从 1 开始，每次后端接受不同事实后递增。相同事实不重排。同一次组件同步前的多次编辑只提交最终值。
+- `FactsRevision` 从 1 开始，每次后端接受不同事实后递增。组件提交的值为 `EffectiveFacts()`，即项目的 `Facts` 与可选的 `PerceptionFacts` 按位或。相同事实不重排。同一次组件同步前的多次编辑只提交最终值。
 - `ConsumedFactsRevision` 从 0 开始，每次实际出队时确认最新事实。首次评估后，`EvaluatedAt` 记录最近一次求值时 AI 世界的累计秒数。重评定时条件时可能只更新时间。
 - `Revision` 从 1 开始，只在状态转换时递增。查询消费进度不会改写 ECS 或触发求值。
 

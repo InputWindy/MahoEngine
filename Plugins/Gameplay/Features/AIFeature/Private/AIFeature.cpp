@@ -50,19 +50,20 @@ struct FAIFeature::FState
 
     bool Apply(FEntity Entity, const FAIAgentComponent& C, FBinding& B)
     {
+        const auto Facts = C.EffectiveFacts();
         if (!B.MatchesAgent(C))
         {
             const auto Program = Programs.find(C.Program);
             if (Program == Programs.end()) { return false; }
             if (B.Agent.IsValid() && !Release(B)) { return false; }
-            B.Agent = World->CreateAgent(Program->second, C.Facts, C.InitialState);
+            B.Agent = World->CreateAgent(Program->second, Facts, C.InitialState);
             if (!B.Agent.IsValid()) { return false; }
             B.Program = C.Program;
             B.InitialState = C.InitialState;
             B.Request = C.Request;
         }
-        else if (B.Facts != C.Facts && !World->SetFacts(B.Agent, C.Facts)) { return false; }
-        B.Facts = C.Facts;
+        else if (B.Facts != Facts && !World->SetFacts(B.Agent, Facts)) { return false; }
+        B.Facts = Facts;
         return Outputs.Include(Entity, B.Agent);
     }
 
@@ -146,7 +147,7 @@ bool FAIFeature::GetDecision(FEntity Entity, FAIDecision& Out) const noexcept
     if (!B) { return false; }
     const auto& Registry = std::as_const(*State->Registry);
     const auto* C = Registry.GetComponentConst<FAIAgentComponent>(Entity);
-    return C && B->MatchesAgent(*C) && B->Facts == C->Facts
+    return C && B->MatchesAgent(*C) && B->Facts == C->EffectiveFacts()
         && Registry.IsPartitionGroupActive(Registry.GetEntityPartitionGroup(Entity))
         && State->World->GetDecision(B->Agent, Out);
 }

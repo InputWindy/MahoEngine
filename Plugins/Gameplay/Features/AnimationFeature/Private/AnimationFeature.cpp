@@ -3,16 +3,59 @@
 #include <Core/Diagnostics/Fatal.h>
 #include <GameplayFramework/ComponentBindings.h>
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace Maho
 {
 
 struct FAnimationFeature::FState
 {
+    // One inverse bind table per named skeleton. The backend owns the sampled
+    // locals. A second clip cannot silently change the mesh's joint ordering.
+    struct FRig
+    {
+        struct FJoint { std::string Name; std::int32_t Parent; };
+        std::vector<FJoint> Joints;
+        std::vector<FMat4> InverseBind;
+        std::size_t Users = 0;
+
+        bool Init(std::span<const FSkeletonBoneDesc> Bones)
+        {
+            Joints.reserve(Bones.size());
+            InverseBind.reserve(Bones.size());
+            for (const auto& Bone : Bones)
+            {
+                auto& Matrix = InverseBind.emplace_back();
+                std::ranges::copy(Bone.InverseBindMat, Matrix.M);
+                if (!FAnimSkinSample::IsValidMatrix(Matrix)) { return false; }
+                Joints.push_back({Bone.Name, Bone.ParentIndex});
+            }
+            return true;
+        }
+
+        bool Matches(std::span<const FSkeletonBoneDesc> Bones) const noexcept
+        {
+            if (Bones.size() != Joints.size()) { return false; }
+            for (std::size_t I = 0; I < Bones.size(); ++I)
+            {
+                if (Bones[I].Name != Joints[I].Name || Bones[I].ParentIndex != Joints[I].Parent
+                    || !std::ranges::equal(Bones[I].InverseBindMat, InverseBind[I].M)) { return false; }
+            }
+            return true;
+        }
+    };
+
+    struct FClip
+    {
+        FAnimClipHandle Handle{};
+        FAssetGuid Skeleton{};
+    };
+
     struct FBinding
     {
         FAnimInstanceHandle Instance{};
@@ -35,7 +78,8 @@ struct FAnimationFeature::FState
     TServiceLease<IAnimationService> Service;
     IAnimationWorld* World = nullptr;
     IECSRegistry* Registry = nullptr;
-    std::unordered_map<FAssetGuid, FAnimClipHandle, FAssetGuidHasher> Clips;
+    std::unordered_map<FAssetGuid, FClip, FAssetGuidHasher> Clips;
+    std::unordered_map<FAssetGuid, FRig, FAssetGuidHasher> Rigs;
     TComponentBindings<FAnimationComponent, FBinding> Bindings;
     TBindingOutputs<FAnimInstanceHandle> Outputs;
     FComponentSyncStats Stats{};
@@ -49,6 +93,44 @@ struct FAnimationFeature::FState
         if (World && !Service->DestroyWorld(World)) { ReportError("Animation feature world destruction failed"); }
     }
 
+    bool Register(FClip& Entry, const FAnimClipDesc& Desc)
+    {
+        if (Desc.SkeletonGuid.IsValid() && !Desc.Skeleton.empty())
+        {
+            auto It = Rigs.find(Desc.SkeletonGuid);
+            if (It == Rigs.end())
+            {
+                FRig Rig;
+                if (!Rig.Init(Desc.Skeleton)) { return false; }
+                It = Rigs.emplace(Desc.SkeletonGuid, std::move(Rig)).first;
+            }
+            else if (!It->second.Matches(Desc.Skeleton)) { return false; }
+            ++It->second.Users;
+            Entry.Skeleton = Desc.SkeletonGuid;
+        }
+        Entry.Handle = World->RegisterClip(Desc);
+        if (Entry.Handle.IsValid()) { return true; }
+        ReleaseRig(Entry);
+        return false;
+    }
+
+    void ReleaseRig(const FClip& Entry) noexcept
+    {
+        if (!Entry.Skeleton.IsValid()) { return; }
+        const auto It = Rigs.find(Entry.Skeleton);
+        if (!--It->second.Users) { Rigs.erase(It); }
+    }
+
+    const FBinding* SampledBinding(FEntity Entity) const noexcept
+    {
+        if (!Published) { return nullptr; }
+        const auto* B = Bindings.Find(Entity);
+        if (!B) { return nullptr; }
+        const auto* C = Registry->GetComponentConst<FAnimationComponent>(Entity);
+        return C && B->Matches(*C) && Registry->IsPartitionGroupActive(Registry->GetEntityPartitionGroup(Entity))
+            ? B : nullptr;
+    }
+
     bool Apply(FEntity Entity, const FAnimationComponent& C, FBinding& B)
     {
         if (!std::isfinite(C.BlendSeconds) || C.BlendSeconds < 0) { return false; }
@@ -59,13 +141,13 @@ struct FAnimationFeature::FState
             const FAnimPlayParams Params{C.StartSeconds, C.Rate, C.bLoop};
             if (!B.Instance.IsValid())
             {
-                B.Instance = World->CreateInstance(Clip->second, Params);
+                B.Instance = World->CreateInstance(Clip->second.Handle, Params);
                 if (!B.Instance.IsValid()) { return false; }
             }
             else
             {
                 const double Blend = B.Clip != C.Clip ? C.BlendSeconds : 0;
-                if (!World->Play(B.Instance, Clip->second, Params, Blend)) { return false; }
+                if (!World->Play(B.Instance, Clip->second.Handle, Params, Blend)) { return false; }
             }
             B.bPaused = false; // Play resumes the instance.
         }
@@ -92,7 +174,8 @@ struct FAnimationFeature::FState
         if (!C || !World->GetPlayback(Instance, Playback)) { return false; }
         if (C->TimeSeconds == Playback.TimeSeconds && C->SpriteFrame == Playback.SpriteFrame
             && C->bHasSprite == Playback.bHasSprite && C->bFinished == Playback.bFinished
-            && C->BlendAlpha == Playback.BlendAlpha && C->BoneCount == Playback.BoneCount) { return true; }
+            && C->BlendAlpha == Playback.BlendAlpha && C->BoneCount == Playback.BoneCount
+            && C->PoseRevision == Playback.PoseRevision) { return true; }
         auto* Out = Registry->GetComponent<FAnimationComponent>(Entity);
         if (!Out) { return false; }
         Out->TimeSeconds = Playback.TimeSeconds;
@@ -101,6 +184,7 @@ struct FAnimationFeature::FState
         Out->bFinished = Playback.bFinished;
         Out->BlendAlpha = Playback.BlendAlpha;
         Out->BoneCount = Playback.BoneCount;
+        Out->PoseRevision = Playback.PoseRevision;
         ++Stats.WrittenRows;
         return true;
     }
@@ -165,16 +249,17 @@ FComponentSyncStats FAnimationFeature::GetLastSyncStats() const noexcept
 bool FAnimationFeature::RegisterClip(FAssetGuid Id, const FAnimClipDesc& Clip) noexcept
 {
     if (!State || !Id.IsValid()) { return false; }
+    bool Inserted = false;
     try
     {
         // Reserve the entry before the backend allocates anything.
         const auto [It, Added] = State->Clips.try_emplace(Id);
         if (!Added) { return false; }
-        It->second = State->World->RegisterClip(Clip);
-        if (It->second.IsValid()) { return true; }
+        Inserted = true;
+        if (State->Register(It->second, Clip)) { return true; }
         State->Clips.erase(It);
     }
-    catch (...) { return false; }
+    catch (...) { if (Inserted) { State->Clips.erase(Id); } }
     return false;
 }
 
@@ -182,7 +267,8 @@ bool FAnimationFeature::UnregisterClip(FAssetGuid Id) noexcept
 {
     if (!State) { return false; }
     const auto It = State->Clips.find(Id);
-    if (It == State->Clips.end() || !State->World->UnregisterClip(It->second)) { return false; }
+    if (It == State->Clips.end() || !State->World->UnregisterClip(It->second.Handle)) { return false; }
+    State->ReleaseRig(It->second);
     State->Clips.erase(It);
     return true;
 }
@@ -206,13 +292,24 @@ void FAnimationFeature::OnTick(const FGameplayTickContext& Context)
 bool FAnimationFeature::CopyPose(FEntity Entity, std::span<FAnimBonePose> Local,
     std::span<FMat4> Model) const noexcept
 {
-    if (!State || !State->Published) { return false; }
-    const auto* B = State->Bindings.Find(Entity);
-    if (!B) { return false; }
-    const auto* C = State->Registry->GetComponentConst<FAnimationComponent>(Entity);
-    return C && B->Matches(*C)
-        && State->Registry->IsPartitionGroupActive(State->Registry->GetEntityPartitionGroup(Entity))
-        && State->World->CopyPose(B->Instance, Local, Model);
+    const auto* B = State ? State->SampledBinding(Entity) : nullptr;
+    return B && State->World->CopyPose(B->Instance, Local, Model);
+}
+
+FAnimSkinSample FAnimationFeature::GetSkinSample(const IECSRegistry& Registry, FEntity Entity,
+    FAssetGuid Skeleton) const noexcept
+{
+    if (!State || &Registry != State->Registry || !Skeleton.IsValid()) { return {}; }
+    const auto* B = State->SampledBinding(Entity);
+    if (!B) { return {}; }
+    const auto Clip = State->Clips.find(B->Clip);
+    if (Clip == State->Clips.end() || Clip->second.Skeleton != Skeleton) { return {}; }
+    const auto Rig = State->Rigs.find(Skeleton);
+    FAnimPlaybackState Current;
+    if (Rig == State->Rigs.end() || !State->World->GetPlayback(B->Instance, Current)
+        || Current.Clip != Clip->second.Handle || !Current.PoseRevision
+        || Current.BoneCount != Rig->second.InverseBind.size()) { return {}; }
+    return {B->Instance, Current.PoseRevision, Rig->second.InverseBind};
 }
 
 } // namespace Maho

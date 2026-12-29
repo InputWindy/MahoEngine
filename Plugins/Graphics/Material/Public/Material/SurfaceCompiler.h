@@ -41,6 +41,37 @@ struct FMaterialSourceError
     }
 };
 
+namespace MaterialExpressionDetail
+{
+inline constexpr auto IsLetter = [](char C)
+{
+    return (C>='a' && C<='z') || (C>='A' && C<='Z') || C=='_';
+};
+inline constexpr auto IsWord = [](char C) { return IsLetter(C) || (C>='0' && C<='9'); };
+
+// Consume one word, punctuation mark or comment from authored source.
+// An empty result is a comment. npos is an unterminated block comment.
+[[nodiscard]] inline std::string_view NextToken(std::string_view Code, std::size_t& Cursor) noexcept
+{
+    const auto Begin = Cursor;
+    if (Code.substr(Cursor,2)=="//")
+    {
+        Cursor=std::min(Code.find('\n',Cursor+2),Code.size());
+        return {};
+    }
+    if (Code.substr(Cursor,2)=="/*")
+    {
+        Cursor=Code.find("*/",Cursor+2);
+        if (Cursor!=Code.npos) Cursor+=2;
+        return {};
+    }
+    if (IsWord(Code[Cursor]))
+        while (Cursor<Code.size() && IsWord(Code[Cursor])) ++Cursor;
+    else ++Cursor;
+    return Code.substr(Begin,Cursor-Begin);
+}
+} // namespace MaterialExpressionDetail
+
 // Pure CPU front end. The result owns all strings, names and stage usage.
 // Failure publishes no partial program. Normal C++ allocation errors may
 // propagate. A subsequent target compile still validates GLSL typing.
@@ -66,11 +97,8 @@ struct FMaterialSourceError
         }
         return false;
     };
-    const auto IsLetter = [](char C)
-    {
-        return (C>='a' && C<='z') || (C>='A' && C<='Z') || C=='_';
-    };
-    const auto IsWord = [&](char C) { return IsLetter(C) || (C>='0' && C<='9'); };
+    using MaterialExpressionDetail::IsLetter;
+    using MaterialExpressionDetail::IsWord;
     if (Source.Name.empty() || Source.Name.find('\0') != Text::npos)
     {
         Fail(0,{},"Expected a nonempty material name");
@@ -134,21 +162,9 @@ struct FMaterialSourceError
         while (Cursor<Code.size())
         {
             const auto Begin = Cursor;
-            if (Code.substr(Cursor,2)=="//")
-            {
-                Cursor=std::min(Code.find('\n',Cursor+2),Code.size());
-                continue;
-            }
-            if (Code.substr(Cursor,2)=="/*")
-            {
-                Cursor=Code.find("*/",Cursor+2);
-                if (Cursor==Text::npos) return Fail(Begin,{},"Unterminated block comment");
-                Cursor+=2;
-                continue;
-            }
-            if (!IsWord(Code[Cursor])) { ++Cursor; continue; }
-            while (Cursor<Code.size() && IsWord(Code[Cursor])) ++Cursor;
-            const auto Fn=Code.substr(Begin,Cursor-Begin);
+            const auto Fn=MaterialExpressionDetail::NextToken(Code,Cursor);
+            if (Cursor==Text::npos) return Fail(Begin,{},"Unterminated block comment");
+            if (Fn.empty() || !IsWord(Fn.front())) continue;
             const auto Graph = MaterialExpressionDetail::GraphInput(Fn);
             const bool Texture=Fn=="SampleLevel" || Fn=="SampleGrad";
             const bool Payload=Fn=="GetPayload" || Fn=="SetPayload";

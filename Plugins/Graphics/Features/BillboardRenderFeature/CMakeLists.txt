@@ -1,0 +1,7 @@
+# Copyright (c) 2026 Maho Engine contributors.
+add_library(MahoBillboardRenderFeature STATIC EXCLUDE_FROM_ALL Private/BillboardRenderFeature.cpp)
+add_library(Maho::BillboardRenderFeature ALIAS MahoBillboardRenderFeature)
+maho_configure_target(MahoBillboardRenderFeature)
+set_target_properties(MahoBillboardRenderFeature PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(MahoBillboardRenderFeature PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Public")
+target_link_libraries(MahoBillboardRenderFeature PUBLIC Maho::RenderFramework Maho::RenderSceneTypes)

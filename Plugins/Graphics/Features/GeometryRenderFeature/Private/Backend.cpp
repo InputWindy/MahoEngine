@@ -416,6 +416,7 @@ public:
                 switch (Proxy.Key().Kind)
                 {
                 case ERenderProxyKind::Sprite:
+                case ERenderProxyKind::Billboard:
                 case ERenderProxyKind::Camera:
                 case ERenderProxyKind::Light:
                 case ERenderProxyKind::Decal: break;
@@ -515,6 +516,14 @@ private:
                 return Fail("Invalid or duplicate material row");
         }
         Out.Materials.assign(Input.Materials.begin(), Input.Materials.end());
+        for (const auto& [Key, Surface] : Input.LandscapeBindings)
+        {
+            const auto Row = Rows.find(Surface);
+            if (!Key.IsValid() || Row == Rows.end()
+                || !Painted.emplace(std::pair{Key.Material, Key.Weightmap}, Surface).second
+                || !PaintedRows.insert(Row->second).second)
+                return Fail("Missing or ambiguous landscape material binding");
+        }
         if (!Input.MaterialDisplacements.empty())
         {
             if (Input.MaterialDisplacements.size() != Input.Materials.size()
@@ -593,6 +602,8 @@ private:
     {
         const auto Row = Rows.find(Material);
         if (Row == Rows.end()) return Fail("Missing section material row");
+        if (!PaintedRows.empty() && !Out.Batches.back().Landscape.IsValid() && PaintedRows.contains(Row->second))
+            return Fail("Painted landscape row used without a weightmap");
         if (Out.Candidates.size() >= MaxRecords<FCandidate>) return Fail("Candidate address overflow");
         Candidate.Center[3] = Window.Low;
         Candidate.HalfSize[3] = Window.High;
@@ -719,7 +730,13 @@ private:
 
     bool EmitLandscape(const FRenderProxy& P, const FLandscapeProxy& Proxy, const FMat4& World)
     {
-        if (Proxy.Weightmap.IsValid()) return Fail("Landscape weightmaps require a layered material");
+        auto Material = Proxy.Material;
+        if (Proxy.Weightmap.IsValid())
+        {
+            const auto Found = Painted.find({Proxy.Material, Proxy.Weightmap});
+            if (Found == Painted.end()) return Fail("Unbound landscape material and weightmap");
+            Material = Found->second;
+        }
         const auto It = Heights.find(Proxy.Heightmap);
         if (It == Heights.end()) return Fail("Missing landscape heightmap");
         const auto& Source = *It->second;
@@ -730,6 +747,7 @@ private:
         if (!Object(World, P.RelativeWorldAabb)) return false;
         auto& Batch = Out.Batches.back();
         Batch.Geometry = EGeometry::Landscape;
+        if (Proxy.Weightmap.IsValid()) Batch.Landscape = {Proxy.Material, Proxy.Weightmap};
         Batch.Heightmap = Source.Heightmap;
         Batch.Width = Source.Width;
         Batch.Height = Source.Height;
@@ -766,7 +784,7 @@ private:
                     }
                 }
             }
-            if (!Section(Window, 0, Range->second, static_cast<std::uint32_t>(Size), Proxy.Material)) return false;
+            if (!Section(Window, 0, Range->second, static_cast<std::uint32_t>(Size), Material)) return false;
         }
         return true;
     }
@@ -780,6 +798,8 @@ private:
     std::map<FRevisionKey, const FPoseSource*> Poses;
     std::map<std::tuple<FAssetGuid, FAssetGuid, std::uint64_t>, std::bitset<KMaxMeshLods>> CheckedBlends;
     std::unordered_map<FAssetGuid, const FHeightSource*, FAssetGuidHasher> Heights;
+    std::map<std::pair<FAssetGuid, FAssetGuid>, FAssetGuid> Painted;
+    std::unordered_set<std::uint32_t> PaintedRows;
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> Grids;
     std::vector<FResolvedMeshSection> Sections;
     FCandidate Candidate{};
@@ -883,6 +903,7 @@ public:
                 switch (A.Key().Kind)
                 {
                 case ERenderProxyKind::Sprite:
+                case ERenderProxyKind::Billboard:
                 case ERenderProxyKind::Camera:
                 case ERenderProxyKind::Light:
                 case ERenderProxyKind::Decal: break;

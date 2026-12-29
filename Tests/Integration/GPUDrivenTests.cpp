@@ -16,6 +16,7 @@
 #include <GPUDriven/VirtualStreaming.h>
 #include <SpatialAccel/ISpatialAccel.h>
 #include <GPUDriven/GeometryRenderFeature.h>
+#include <GPUDriven/Landscape.h>
 #include <GPUDriven/ShadowCasters.h>
 #include <GPUDriven/CascadeCasters.h>
 #include <MaterialResolveRenderFeature/MaterialResolveRenderFeature.h>
@@ -1454,6 +1455,7 @@ MAHO_BEGIN_SHADER_PARAMETERS(FWrongPassParameters)
 MAHO_END_SHADER_PARAMETERS()
 #include "GPUDrivenMotionTests.h"
 #include "GPUDrivenChannelTests.h"
+#include "GPUDrivenLandscapeTests.h"
 #include "GPUDrivenVaryingTests.h"
 #include "GPUDrivenResourceTests.h"
 #include "GPUDrivenShadingTests.h"
@@ -1676,6 +1678,7 @@ class FGPUDrivenTests final : public FEngineBase
         TestMaterialFrontend();
         TestAnimatedSurface(Run);
         TestMaterialChannels(Run);
+        TestLandscapeLayers(Run);
         TestMaterialVaryings(Run);
         TestMaterialResources(Run);
         TestProjectShading(Run, Lights, Lighting);
