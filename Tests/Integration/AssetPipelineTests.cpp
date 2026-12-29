@@ -1215,22 +1215,37 @@ protected:
             Maho::FAssetHeader GoodHdr{};
             REQUIRE(Maho::ParseAssetHeader(GoodBytes, GoodHdr, GoodBytes.size()));
             REQUIRE(!GoodHdr.Chunks.empty());
-            // Flip the first actual payload byte of the DataBlob chunk (not alignment padding!)
-            const std::size_t TargetOffset = static_cast<std::size_t>(GoodHdr.Chunks.back().FileOffset);
-            REQUIRE(TargetOffset < GoodBytes.size());
-            GoodBytes[TargetOffset] ^= std::byte{ 0xFF };
-            REQUIRE(VFS->WriteFile("/Corrupt/Bad.masset", GoodBytes));
-
             Maho::FAssetRecord BadRec{};
             BadRec.Guid        = Maho::FAssetGuid::FromPath("/Corrupt/Bad.masset", 0xBADu);
             BadRec.AssetType   = Maho::EAssetType::DataAsset;
             BadRec.VirtualPath = "/Corrupt/Bad.masset";
             REQUIRE(Asset->RegisterAssetRecord(BadRec));
-
-            const Maho::FAssetHandle BadHandle = Asset->LoadSync(BadRec.Guid);
-            REQUIRE(BadHandle.IsValid());
-            REQUIRE(Asset->GetLoadState(BadHandle) == Maho::EAssetLoadState::Failed);
-            REQUIRE(Asset->Release(BadHandle));
+            const auto Rejected = [&](std::string_view Reason)
+            {
+                bool Detected = false;
+                const auto BadHandle = Asset->LoadAsync(BadRec.Guid, {}, [&](const Maho::FAssetLoadCompletion& Done)
+                {
+                    Detected = Done.State == Maho::EAssetLoadState::Failed && !Done.Asset
+                        && Done.Error.find(Reason) != std::string::npos;
+                });
+                Asset->FlushAsyncLoads();
+                return BadHandle.IsValid() && Asset->Release(BadHandle) && Detected;
+            };
+            // A valid file at the wrong registry identity must fail before decoding.
+            REQUIRE(VFS->WriteFile(BadRec.VirtualPath, GoodBytes));
+            REQUIRE(Rejected("identity"));
+            GoodHdr.Guid = BadRec.Guid;
+            GoodHdr.VirtualPath = BadRec.VirtualPath;
+            Maho::FAssetChunkWriteInput Damaged;
+            Damaged.Kind = Maho::EAssetChunkKind::DataBlob;
+            Damaged.StoredBytes = Blob->Bytes;
+            REQUIRE(!Damaged.StoredBytes.empty());
+            Damaged.UncompressedSize = Damaged.StoredBytes.size();
+            Damaged.ContentHash64 = Maho::ComputeAssetHash64(Damaged.StoredBytes.data(), Damaged.StoredBytes.size());
+            Damaged.StoredBytes.front() ^= std::byte{0xFF};
+            REQUIRE(Maho::BuildAssetFileImage(GoodHdr, { &Damaged, 1 }, GoodBytes));
+            REQUIRE(VFS->WriteFile(BadRec.VirtualPath, GoodBytes));
+            REQUIRE(Rejected("hash"));
             REQUIRE(VFS->Unmount(MemMount));
         }
 

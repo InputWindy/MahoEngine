@@ -13,6 +13,14 @@
 
 add_library(MahoMaterialInterface INTERFACE)
 add_library(Maho::Material ALIAS MahoMaterialInterface)
+add_library(MahoSurfaceDocument INTERFACE)
+add_library(Maho::SurfaceDocument ALIAS MahoSurfaceDocument)
+target_include_directories(MahoSurfaceDocument INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
+target_link_libraries(MahoSurfaceDocument INTERFACE Maho::AssetTypes)
+add_library(MahoSurfaceAsset INTERFACE)
+add_library(Maho::SurfaceAsset ALIAS MahoSurfaceAsset)
+target_link_libraries(MahoSurfaceAsset INTERFACE Maho::SurfaceDocument Maho::Asset)
+target_link_libraries(MahoMaterialInterface INTERFACE Maho::SurfaceDocument)
 target_include_directories(MahoMaterialInterface INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/Public")
 target_link_libraries(MahoMaterialInterface INTERFACE
     Maho::Core

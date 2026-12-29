@@ -1,6 +1,8 @@
 # Maho 引擎架构冻结基线
 
-2026-12-29，`gameengine`。在场景资产基线 `a238f21` 上集成八个专项。Gameplay、Graphics 和 AssetCompiler 的本轮局部授权已结束。Engine 和共享构建保持原基线。新增游戏功能遵循 [Agent 开发范式](../AGENTS.md#架构冻结后的-agent-开发范式)。
+2026-12-29，`gameengine`。在八项集成基线 `b6cff81` 上完成 [MaterialX 材质资产](MaterialX.md)专项。Asset、Graphics 和 AssetCompiler 的本轮局部授权已结束。Engine、Gameplay 和共享构建契约保持原基线。新增游戏功能遵循 [Agent 开发范式](../AGENTS.md#架构冻结后的-agent-开发范式)。
+
+2026-12-29，静态网格 `COLOR_0` 追加验收完成。Asset 两个头文件的专项授权已收回，详见下文。未改动 Engine、Graphics 或共享构建契约。
 
 ## 必须保持的边界
 
@@ -19,37 +21,44 @@
 
 ## 清单与复核
 
-本页记录集成版本。[单项清单](Freeze/) 中各项均以 `a238f21` 为起点，保留对应独立提交的摘要、测量和限制。多个专项修改了相同目录，复核集成版本时使用下表。
-
-按[冻结清单算法](GameplayAcceptance.md#冻结清单)读取 Git 中的文件。插件基线使用下方的 `Plugins` 目录树对象，Engine 和共享构建沿用 `ccaa3ec`。每个范围分别排序和计算，合计行将全部文件统一排序后计算。目录内随附的文档、第三方源码及许可一并计入。清单用于发现差异，具体变化按上述契约与模块冻结规则审查。
+[历史单项清单](Freeze/)记录各自的独立验收。八项集成版使用 `b6cff81` 复核，下表包括材质专项及其后的静态顶点色变更。按[冻结清单算法](GameplayAcceptance.md#冻结清单)读取文件，去除开头的 UTF-8 BOM 并把 CRLF 转为 LF。合计行将所有纳入文件统一排序后计算。随插件分发的文档、第三方源码与许可计入所属目录。表内共享构建采用原有已冻结版本，本次未更改这三处。工作区中独立于本专项的其他工具与根构建改动未计入。
 
 | 范围 | 文件数 | SHA-256 |
 |---|---:|---|
 | `Engine/` | 141 | `3bb948bbf5c88340513f0ef12101a4b5b46f0ce6d50a66851bc5dd090e7cb8dd` |
-| `Plugins/` | 655 | `3acfcfce8631052a1173871edb23f365f67a60c2ff1cb3ffa00a9aa1ba5688dc` |
+| `Plugins/` | 660 | `4846ee20d428166663e940c237f5271d492e9528e93eecc7b45994fc7c33a2ed` |
 | `cmake/`、根 `CMakeLists.txt`、`CMakePresets.json` | 23 | `ffd95b4f0883b0a5c56339229ca20489e4e2f2fb01619e520189fe8799ea674c` |
-| 合计 | 819 | `9a5afa94cb960e8c046d943448741f5dacc8de2e0493c4ee69396c27d3b3dc52` |
+| 合计 | 824 | `2ddf94c4f71d81640f2c6f0c89ca7af9a98bca3e7af0407be0639fcd6cafa534` |
 
-插件清单包含 App 10、Asset 27、Common 32、Gameplay 288、Graphics 274、Inspect 7 和 Network 17 个文件。下表单列本轮变更范围和多个专项共同改动的子目录。`Tools/AssetCompiler/` 单独核对，不计入上表的引擎、插件和共享构建合计。
+插件清单包含 App 10、Asset 28、Common 32、Gameplay 288、Graphics 278、Inspect 7 和 Network 17 个文件。下列子目录分别校验。资产编译器单列，不计入上表合计。
 
 | 本次重新冻结的范围 | 文件数 | SHA-256 |
 |---|---:|---|
-| `Plugins/Gameplay/` | 288 | `e004e7ed93e2633a7f1fb96243bd6ca37208d715a14bcc1dcb173ccc86872ce6` |
-| `Plugins/Graphics/` | 274 | `d7553f4789577ac51ae6d5bcb588e9c901c0643a5ace9b7a7d916d70522d05ae` |
-| `Plugins/Gameplay/Features/AnimationFeature/` | 20 | `1c1e45a3df39665c548446e35ec4808c88b5b783f4b788c282810543661c6f05` |
-| `Plugins/Gameplay/Features/RenderFeature/` | 19 | `4b12ef98a8a15cfd7faa73ac4027bc6f43c05bcabb683fc571734b8ea1de7aa4` |
-| `Plugins/Graphics/Features/GeometryRenderFeature/` | 40 | `0de2b8ea14577e299ec4f52c30e8c21ee9335e7a01910adc7deda2f281a86c0a` |
-| `Tools/AssetCompiler/` | 9 | `3d3e8ddcd451ac379f64807d33c70317319c091f2dc95682a3e901ec07c8d991` |
+| `Plugins/Asset/` | 28 | `19602b0d4bc552f3cf2fa977a2073b347bdac4adcce491e3736098215a699248` |
+| `Plugins/Graphics/` | 278 | `c89b1a7e5000336f332bb0ea30c1717cacbdcfa07e578b4171600fab17ec971f` |
+| `Plugins/Graphics/Material/` | 45 | `84693aec8b32956fb2fb05aa41f4ae5b384cb7491f484e9ba8834a2e5206cf91` |
+| `Plugins/Graphics/Features/GeometryRenderFeature/` | 41 | `1cd0862f126a981e1b48eecba9b5d138cdc04bbce38ea85fd52d91bb5e5cf247` |
+| `Plugins/Graphics/Features/ForwardRenderFeature/` | 10 | `9d6cbb2be7deb5f84ed4167fdd06a8d94d156c62acc633054c2bdb6c9f161e70` |
+| `Tools/AssetCompiler/` | 22 | `c1cabdd8e3b1ec07a0595967f11271651378dccf3decef8f21f37abfa813be04` |
 
-从仓库根目录复核时，可将下列命令中的 `HEAD` 换成待查版本。三条命令依次对比插件目录树、引擎与共享构建、资产编译器。
+从仓库根目录对照本次专项与上一版集成时，另用 `git status --short` 核对尚未提交的新文件。
 
 ```sh
-git diff --stat 7930f58ee6b225b382c0d5d128e4ec7ef7f94739 HEAD:Plugins
+git diff --stat b6cff81 -- Plugins/Asset Plugins/Graphics Tools/AssetCompiler Tests/Integration
 git diff --stat ccaa3ec3f9226dc9d3078a0dae718c8494160e82 HEAD -- Engine cmake CMakeLists.txt CMakePresets.json
-git diff --stat 79d4bfd HEAD -- Tools/AssetCompiler
 ```
 
 ## 冻结验收
+
+### 静态网格顶点色
+
+`color0` 工单仅解冻 AssetTypes.h 和 AssetFormat.h。静态网格可以在各 MeshLod 旁保存同级 MeshColor0，线性 RGBA float4 的数量必须等于本级顶点数。调用方按需读取，使用现有 FMeshSource.Channels。无色资产沿用原有布局。AssetCompiler 按颜色和顶点共同重排并更新缓存版本。未扩充骨骼网格、第二套颜色或自动材质翻译。
+
+Windows x64 Development 和 Shipping 各通过 8 项相关 CTest，覆盖资产管线、流送、替换、场景、世界与材质。另以 Blender 色缝和真实地面检查运行时按级回读，两种配置均保留 5 个色缝顶点及透明度，地面 3 个 LOD 共 7,385 条颜色，LOD0 与源值最大通道偏差 0.00000763。损坏、截断、数量不匹配及多个颜色集拒绝，旧无色包回读通过。全场景发布的相机类型仍另案处理。本次未跑全量 CTest 或其他平台。
+
+### MaterialX 材质资产
+
+在 Windows x64 开启外部提供方、GameTransport 和 MaterialX 后，Development 动态链接通过 199/199 项，用时 133.72 秒。Shipping 静态链接通过 199/199 项，用时 116.84 秒。场景资产、世界依赖、材质编译、异步资产、像素读回及资产管线六项在两种配置下又各连续通过 5 轮。独立验证禁用 MaterialX 的工具和不构建离线工具的运行时。专项以两张真实云片材质、77 个实例核对资产包到像素的运行链路。支持的材质输入、严格拒绝、排序误差与平台限制见[专项记录](MaterialX.md#复核)。
 
 ### 八个专项集成
 

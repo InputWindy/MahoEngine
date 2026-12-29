@@ -16,7 +16,11 @@ bool FMeshBuffers::Initialize(const FRenderContext& Context, FSurfacePolicy Surf
     if (Surfaces.Programs.size() > 65535u || Surfaces.VertexChannels != !Bank.Channels.empty()
         || Bank.Channels.EndVertex() > Bank.Vertices.size()) return false;
     for (const auto& P : Surfaces.Programs)
-        if (!P.IsValid() || P.Inputs().GraphResources || (P.Body.empty() && P.Silhouette.Empty())) return false;
+    {
+        const auto Usage = P.Inputs();
+        if (!P.IsValid() || Usage.GraphResources || Usage.OpticalOpacity
+            || (P.Body.empty() && P.Silhouette.Empty())) return false;
+    }
     Policy = Surfaces;
     ValueWidths.clear();
     ValueWidths.reserve(1 + Policy.Programs.size());

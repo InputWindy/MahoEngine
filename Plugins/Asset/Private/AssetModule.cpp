@@ -15,6 +15,7 @@
 ///     `Ready` only once `InFlightIO == 0`, `AssetIO` has no pending tasks, and all mailboxes /
 ///     callbacks / factories have been cleared.
 #include <Asset/IAsset.h>
+#include <Asset/ResidentAsset.h>
 #include <Core/Module/Module.h>
 #include <Log/ILog.h>
 #include <Runtime/Async/Async.h>
@@ -37,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -77,72 +79,11 @@ void LogAsset(Maho::FServiceRegistry* Services, Maho::ELogLevel Level, std::stri
     return true;
 }
 
-/// @brief Built-in generic decoded asset storing the parsed header and all resident chunks.
-class FGenericAssetObject final : public Maho::IAssetObject
+class FGenericAssetObject final : public Maho::FResidentAsset
 {
 public:
-    FGenericAssetObject(Maho::FAssetHeader InHeader, std::vector<Maho::FAssetChunkData>&& InChunks)
-        : Header(std::move(InHeader))
-        , Chunks(std::move(InChunks))
-    {
-        RecalculateFootprint();
-    }
-
-    [[nodiscard]] Maho::FAssetGuid GetGuid() const noexcept override { return Header.Guid; }
-    [[nodiscard]] Maho::EAssetType GetAssetType() const noexcept override { return Header.AssetType; }
-    [[nodiscard]] std::uint64_t    GetMemoryFootprintBytes() const noexcept override { return MemoryBytes; }
-    [[nodiscard]] const Maho::FAssetHeader& GetHeader() const noexcept override { return Header; }
-
-    [[nodiscard]] const Maho::FAssetChunkData* FindChunk(Maho::EAssetChunkKind Kind,
-        std::uint16_t LevelIndex) const noexcept override
-    {
-        for (const Maho::FAssetChunkData& C : Chunks)
-        {
-            if (C.Kind == Kind && C.LevelIndex == LevelIndex)
-            {
-                return &C;
-            }
-        }
-        return nullptr;
-    }
-
-    [[nodiscard]] std::span<const Maho::FAssetChunkData> GetResidentChunks() const noexcept override
-    {
-        return Chunks;
-    }
-
-    void UpsertChunk(Maho::FAssetChunkData&& NewChunk)
-    {
-        for (Maho::FAssetChunkData& C : Chunks)
-        {
-            if (C.Kind == NewChunk.Kind && C.LevelIndex == NewChunk.LevelIndex)
-            {
-                C = std::move(NewChunk);
-                RecalculateFootprint();
-                return;
-            }
-        }
-        Chunks.push_back(std::move(NewChunk));
-        RecalculateFootprint();
-    }
-
-private:
-    void RecalculateFootprint() noexcept
-    {
-        std::uint64_t Bytes = sizeof(FGenericAssetObject)
-            + Header.VirtualPath.size() + Header.TypeTag.size()
-            + Header.Dependencies.size() * sizeof(Maho::FAssetGuid)
-            + Header.Chunks.size() * sizeof(Maho::FAssetChunkDesc);
-        for (const Maho::FAssetChunkData& C : Chunks)
-        {
-            Bytes += sizeof(Maho::FAssetChunkData) + C.Bytes.size();
-        }
-        MemoryBytes = Bytes;
-    }
-
-    Maho::FAssetHeader                 Header;
-    std::vector<Maho::FAssetChunkData> Chunks;
-    std::uint64_t                      MemoryBytes = 0;
+    using FResidentAsset::FResidentAsset;
+    using FResidentAsset::UpsertChunk;
 };
 
 /// @brief Reads `.masset` header from VFS using strictly bounded `ReadFileRange` calls.
@@ -291,6 +232,12 @@ private:
 
 class FAssetService final : public Maho::IAssetService
 {
+    struct FActiveCall
+    {
+        explicit FActiveCall(std::atomic<std::size_t>& Calls) noexcept : Count(Calls) { ++Count; }
+        ~FActiveCall() { --Count; }
+        std::atomic<std::size_t>& Count;
+    };
 public:
     explicit FAssetService(Maho::FServiceRegistry* InServices)
         : Services(InServices)
@@ -324,45 +271,40 @@ public:
 
     void BeginStop() noexcept
     {
-        const bool bAlreadyStopping = bStopping.exchange(true, std::memory_order_acq_rel);
-        if (bAlreadyStopping) { return; }
-
-        // Clear waiting callbacks under lock so no external closures survive module stop.
-        try
-        {
-            std::lock_guard Lock(Mutex);
-            for (auto& Slot : Slots)
-            {
-                Slot.PendingCallbacks.clear();
-            }
-            PendingChunkCallbacks.clear();
-            Factories.clear();
-        }
-        catch (...) {}
+        bStopping.store(true);
     }
 
     [[nodiscard]] bool PollStopReady() noexcept
     {
+        // Include callers between slot reservation and Post, inline IO and
+        // the completion consumer itself. No new work can enter after stop.
+        if (ActiveCalls.load() != 0u) { return false; }
         if (InFlightAssetIO.load(std::memory_order_acquire) != 0u) { return false; }
         if (InFlightChunkIO.load(std::memory_order_acquire) != 0u) { return false; }
         if (bHasAsyncIO && !IOServer.IsIdle()) { return false; }
 
-        // Destroy any remaining queued callbacks, factories, or captures before reporting Ready (R0-3).
         try
         {
             CompletedAssetMailbox.Clear();
             CompletedChunkMailbox.Clear();
+            // Factories, custom objects and captures can release other assets
+            // in their destructors. Detach under Mutex and destroy outside it.
+            decltype(PendingAssetCompletions) Assets;
+            decltype(PendingChunkCompletions) Chunks;
+            decltype(PendingChunkCallbacks) ChunkCallbacks;
+            decltype(Factories) Decoders;
+            std::vector<std::vector<Maho::FAssetLoadCallback>> Callbacks;
             std::lock_guard Lock(Mutex);
-            PendingAssetCompletions.clear();
-            PendingChunkCompletions.clear();
-            PendingChunkCallbacks.clear();
-            Factories.clear();
             for (auto& Slot : Slots)
             {
-                Slot.PendingCallbacks.clear();
+                if (!Slot.PendingCallbacks.empty()) { Callbacks.emplace_back().swap(Slot.PendingCallbacks); }
             }
+            Assets.swap(PendingAssetCompletions);
+            Chunks.swap(PendingChunkCompletions);
+            ChunkCallbacks.swap(PendingChunkCallbacks);
+            Decoders.swap(Factories);
         }
-        catch (...) {}
+        catch (...) { return false; }
         return true;
     }
 
@@ -376,14 +318,10 @@ public:
                 IOServer.Shutdown();
                 bHasAsyncIO = false;
             }
-            CompletedAssetMailbox.Clear();
-            CompletedChunkMailbox.Clear();
+            (void)PollStopReady();
+            decltype(Slots) Retired;
             std::lock_guard Lock(Mutex);
-            PendingAssetCompletions.clear();
-            PendingChunkCompletions.clear();
-            PendingChunkCallbacks.clear();
-            Factories.clear();
-            Slots.clear();
+            Retired.swap(Slots);
             GuidToSlot.clear();
             FreeSlots.clear();
             RegistryByGuid.clear();
@@ -516,14 +454,20 @@ public:
     {
         if (bStopping.load(std::memory_order_acquire) || !Factory) { return false; }
         std::lock_guard Lock(Mutex);
-        Factories[Type] = std::move(Factory);
+        if (bStopping.load(std::memory_order_acquire)) { return false; }
+        Factories[Type].swap(Factory);
         return true;
     }
 
     void UnregisterFactory(Maho::EAssetType Type) override
     {
+        std::shared_ptr<Maho::IAssetFactory> Retired;
         std::lock_guard Lock(Mutex);
-        Factories.erase(Type);
+        if (const auto It = Factories.find(Type); It != Factories.end())
+        {
+            Retired = std::move(It->second);
+            Factories.erase(It);
+        }
     }
 
     // ── 3. Async / Sync Loading ──────────────────────────────────────────────────────────────
@@ -532,157 +476,59 @@ public:
         const Maho::FAssetLoadOptions& Options,
         Maho::FAssetLoadCallback OnComplete) override
     {
-        if (bStopping.load(std::memory_order_acquire) || !Guid.IsValid())
+        FActiveCall Active(ActiveCalls);
+        if (bStopping.load() || !Guid.IsValid())
         {
             return {};
         }
 
-        Maho::FAssetRecord Record{};
         Maho::FAssetHandle Handle{};
-        std::uint64_t      LoadGen = 0;
-        bool               bNeedDispatchIO = false;
-        bool               bAlreadyReady   = false;
-        std::shared_ptr<Maho::IAssetObject> ExistingAsset;
-        std::shared_ptr<Maho::IAssetFactory> Factory;
-        std::vector<Maho::FAssetGuid> DepsToLoad;
-
+        FPendingRead Primary;
+        std::vector<FPendingRead> Dependencies;
+        FAssetIOCompletion Immediate;
         {
             std::lock_guard Lock(Mutex);
             const auto RecIt = RegistryByGuid.find(Guid);
-            if (RecIt == RegistryByGuid.end())
+            if (bStopping.load(std::memory_order_acquire) || RecIt == RegistryByGuid.end()) { return {}; }
+            Handle = PrepareReadLocked(RecIt->second, Primary);
             {
-                return {};
-            }
-            Record = RecIt->second;
-
-            if (const auto Fit = Factories.find(Record.AssetType); Fit != Factories.end())
-            {
-                Factory = Fit->second;
-            }
-
-            std::uint32_t SlotIdx = 0;
-            const auto ExistingIt = GuidToSlot.find(Guid);
-            if (ExistingIt != GuidToSlot.end())
-            {
-                SlotIdx = ExistingIt->second;
-                FSlot& Slot = Slots[SlotIdx];
-                Slot.RefCount += 1u;
-                Slot.LastUseSeq = ++AccessSeq;
-                Handle = { SlotIdx, Slot.Generation };
-
-                if (Slot.State == Maho::EAssetLoadState::Ready && Slot.Asset)
+                FSlot& Slot = Slots[Handle.Index];
+                ++Slot.RefCount;
+                if (Slot.State == Maho::EAssetLoadState::Ready && OnComplete)
                 {
-                    LoadGen = Slot.LoadGen;
-                    bAlreadyReady = true;
-                    ExistingAsset = Slot.Asset;
+                    Immediate.Handle = Handle;
+                    Immediate.Guid = Guid;
+                    Immediate.LoadGen = Slot.LoadGen;
+                    Immediate.bAlreadyReady = true;
+                    Immediate.bSucceeded = true;
+                    Immediate.Asset = Slot.Asset;
+                    Immediate.DirectCallback = std::move(OnComplete);
                 }
-                else if (Slot.State == Maho::EAssetLoadState::Queued
-                    || Slot.State == Maho::EAssetLoadState::Loading)
-                {
-                    if (OnComplete)
-                    {
-                        Slot.PendingCallbacks.push_back(std::move(OnComplete));
-                    }
-                }
-                else
-                {
-                    // Previously failed or cancelled; retry with a new LoadGen.
-                    Slot.State   = Maho::EAssetLoadState::Queued;
-                    Slot.LoadGen = ++NextLoadGen;
-                    Slot.Error.clear();
-                    LoadGen = Slot.LoadGen;
-                    if (OnComplete)
-                    {
-                        Slot.PendingCallbacks.push_back(std::move(OnComplete));
-                    }
-                    bNeedDispatchIO = true;
-                }
-            }
-            else
-            {
-                if (!FreeSlots.empty())
-                {
-                    SlotIdx = FreeSlots.back();
-                    FreeSlots.pop_back();
-                }
-                else
-                {
-                    SlotIdx = static_cast<std::uint32_t>(Slots.size());
-                    Slots.emplace_back();
-                }
-
-                FSlot& Slot = Slots[SlotIdx];
-                Slot.Generation  = (Slot.Generation == 0u) ? 1u : (Slot.Generation + 1u);
-                if (Slot.Generation == 0u) { Slot.Generation = 1u; }
-                Slot.bInUse      = true;
-                Slot.Guid        = Guid;
-                Slot.VirtualPath = Record.VirtualPath;
-                Slot.AssetType   = Record.AssetType;
-                Slot.RefCount    = 1u;
-                Slot.LastUseSeq  = ++AccessSeq;
-                Slot.State       = Maho::EAssetLoadState::Queued;
-                Slot.LoadGen     = ++NextLoadGen;
-                Slot.Asset.reset();
-                Slot.Error.clear();
-                Slot.PendingCallbacks.clear();
-                if (OnComplete)
+                else if (OnComplete)
                 {
                     Slot.PendingCallbacks.push_back(std::move(OnComplete));
                 }
-
-                GuidToSlot[Guid] = SlotIdx;
-                Handle           = { SlotIdx, Slot.Generation };
-                LoadGen          = Slot.LoadGen;
-                bNeedDispatchIO  = true;
             }
-
-            if (Options.bLoadDependencies && bNeedDispatchIO)
+            // Acquire each direct pin in the same critical section as the
+            // caller's reference. This also covers a cached or prefetched slot.
+            if (Options.bLoadDependencies)
             {
-                DepsToLoad = Record.Dependencies;
+                PinDependenciesLocked(Handle, Dependencies);
             }
         }
 
-        // Enqueue dependency loads recursively (without holding Mutex).
-        for (const Maho::FAssetGuid& DepGuid : DepsToLoad)
+        // Never dispatch under the lock. In a standalone host IO may run inline.
+        auto DepOptions = Options;
+        DepOptions.bLoadDependencies = false;
+        for (auto& Dep : Dependencies)
         {
-            if (DepGuid.IsValid() && DepGuid != Guid)
-            {
-                Maho::FAssetLoadOptions DepOpts = Options;
-                DepOpts.bLoadDependencies = false; // prevent cycles; 1-hop eager prefetch
-                const Maho::FAssetHandle DepHandle = LoadAsync(DepGuid, DepOpts, {});
-                if (DepHandle.IsValid())
-                {
-                    std::lock_guard Lock(Mutex);
-                    if (Handle.Index < Slots.size() && Slots[Handle.Index].Generation == Handle.Generation)
-                    {
-                        Slots[Handle.Index].HeldDependencies.push_back(DepHandle);
-                    }
-                }
-            }
+            DispatchAssetIO(Dep.Handle, std::move(Dep.Record), Dep.LoadGen, DepOptions, std::move(Dep.Factory));
         }
-
-        if (bAlreadyReady)
+        if (Primary.Handle.IsValid())
         {
-            if (OnComplete)
-            {
-                FAssetIOCompletion Immediate{};
-                Immediate.Handle        = Handle;
-                Immediate.Guid          = Guid;
-                Immediate.LoadGen       = LoadGen;
-                Immediate.bAlreadyReady = true;
-                Immediate.bSucceeded    = true;
-                Immediate.Asset         = std::move(ExistingAsset);
-                Immediate.DirectCallback = std::move(OnComplete);
-                CompletedAssetMailbox.Push(std::move(Immediate));
-            }
-            return Handle;
+            DispatchAssetIO(Handle, std::move(Primary.Record), Primary.LoadGen, Options, std::move(Primary.Factory));
         }
-
-        if (bNeedDispatchIO)
-        {
-            DispatchAssetIO(Handle, Record, LoadGen, Options, std::move(Factory));
-        }
-
+        if (Immediate.DirectCallback) { CompletedAssetMailbox.Push(std::move(Immediate)); }
         return Handle;
     }
 
@@ -754,7 +600,8 @@ public:
         Maho::FAssetChunkCallback OnComplete) override
     {
         (void)Priority;
-        if (bStopping.load(std::memory_order_acquire) || !Handle.IsValid())
+        FActiveCall Active(ActiveCalls);
+        if (bStopping.load() || !Handle.IsValid())
         {
             return {};
         }
@@ -892,7 +739,7 @@ public:
             if (Handle.Index >= Slots.size()) { return false; }
             FSlot& Slot = Slots[Handle.Index];
             if (!Slot.bInUse || Slot.Generation != Handle.Generation) { return false; }
-            if (Slot.RefCount != 1u) { return false; }
+            if (Slot.RefCount != 1u || Slot.DependencyRefs != 0u) { return false; }
             if (Slot.State != Maho::EAssetLoadState::Queued && Slot.State != Maho::EAssetLoadState::Loading)
             {
                 return false;
@@ -900,6 +747,7 @@ public:
             // Bump LoadGen so any in-flight IO completion is dropped cleanly as stale.
             Slot.LoadGen = ++NextLoadGen;
             Slot.State   = Maho::EAssetLoadState::Cancelled;
+            UnpinDependenciesLocked(Slot);
             Guid         = Slot.Guid;
             CancelledCbs.swap(Slot.PendingCallbacks);
         }
@@ -931,26 +779,15 @@ public:
     bool Release(Maho::FAssetHandle Handle) override
     {
         if (!Handle.IsValid()) { return false; }
-        std::vector<Maho::FAssetHandle> DepsToRelease;
+        std::lock_guard Lock(Mutex);
+        if (Handle.Index >= Slots.size()) { return false; }
+        FSlot& Slot = Slots[Handle.Index];
+        if (!Slot.bInUse || Slot.Generation != Handle.Generation || Slot.RefCount == 0u)
         {
-            std::lock_guard Lock(Mutex);
-            if (Handle.Index >= Slots.size()) { return false; }
-            FSlot& Slot = Slots[Handle.Index];
-            if (!Slot.bInUse || Slot.Generation != Handle.Generation || Slot.RefCount == 0u)
-            {
-                return false;
-            }
-            Slot.RefCount -= 1u;
-            Slot.LastUseSeq = ++AccessSeq;
-            if (Slot.RefCount == 0u)
-            {
-                DepsToRelease.swap(Slot.HeldDependencies);
-            }
+            return false;
         }
-        for (const Maho::FAssetHandle& Dep : DepsToRelease)
-        {
-            (void)Release(Dep);
-        }
+        Slot.LastUseSeq = ++AccessSeq;
+        if (--Slot.RefCount == 0u) { UnpinDependenciesLocked(Slot); }
         return true;
     }
 
@@ -1001,7 +838,8 @@ public:
 
     std::size_t PumpCompleted(std::size_t MaxCompletions) override
     {
-        if (bStopping.load(std::memory_order_acquire)) { return 0; }
+        FActiveCall Active(ActiveCalls);
+        if (bStopping.load()) { return 0; }
 
         // Drain mailboxes into local deterministic FIFO queues.
         {
@@ -1094,7 +932,7 @@ public:
             if (!S.bInUse) { continue; }
             const std::uint64_t Footprint = S.Asset ? S.Asset->GetMemoryFootprintBytes() : 0u;
             CurrentBytes += Footprint;
-            if (S.RefCount == 0u
+            if (S.RefCount == 0u && S.DependencyRefs == 0u
                 && S.State != Maho::EAssetLoadState::Queued
                 && S.State != Maho::EAssetLoadState::Loading)
             {
@@ -1127,6 +965,7 @@ public:
             S.bInUse = false;
             S.Guid   = {};
             S.VirtualPath.clear();
+            S.Dependencies = std::vector<FDependency>{};
             Retired.push_back(std::move(S.Asset));
             S.Error.clear();
             S.PendingCallbacks.clear();
@@ -1188,7 +1027,7 @@ public:
             Info.VirtualPath = Slot.VirtualPath;
             Info.AssetType   = Slot.AssetType;
             Info.State       = Slot.State;
-            Info.RefCount    = Slot.RefCount;
+            Info.RefCount    = Slot.RefCount + Slot.DependencyRefs;
             Info.LoadGen     = Slot.LoadGen;
             Info.LastUseSeq  = Slot.LastUseSeq;
             Info.LastError   = Slot.Error;
@@ -1202,6 +1041,12 @@ public:
     }
 
 private:
+    struct FDependency
+    {
+        Maho::FAssetGuid Guid{};
+        Maho::FAssetHandle Pin{};
+    };
+
     struct FSlot
     {
         std::uint32_t                            Generation = 0;
@@ -1209,15 +1054,123 @@ private:
         Maho::FAssetGuid                         Guid{};
         std::string                              VirtualPath;
         Maho::EAssetType                         AssetType  = Maho::EAssetType::Unknown;
+        // Only caller references can hold outgoing direct dependencies.
+        // Incoming dependency pins keep this slot resident, never its children.
         std::uint32_t                            RefCount   = 0;
+        std::uint32_t                            DependencyRefs = 0;
         std::uint64_t                            LastUseSeq = 0;
         std::uint64_t                            LoadGen    = 0;
         Maho::EAssetLoadState                    State      = Maho::EAssetLoadState::Unloaded;
         std::shared_ptr<Maho::IAssetObject>      Asset;
         std::string                              Error;
         std::vector<Maho::FAssetLoadCallback>    PendingCallbacks;
-        std::vector<Maho::FAssetHandle>          HeldDependencies;
+        std::vector<FDependency>                 Dependencies;
     };
+
+    struct FPendingRead
+    {
+        Maho::FAssetHandle Handle{};
+        Maho::FAssetRecord Record;
+        std::uint64_t LoadGen = 0;
+        std::shared_ptr<Maho::IAssetFactory> Factory;
+    };
+
+    // A new read is needed only on a miss or retry. Callers attach either
+    // a handle reference or a dependency pin before releasing Mutex.
+    Maho::FAssetHandle PrepareReadLocked(const Maho::FAssetRecord& Record, FPendingRead& Read)
+    {
+        std::uint32_t Index;
+        if (const auto It = GuidToSlot.find(Record.Guid); It != GuidToSlot.end())
+        {
+            Index = It->second;
+            FSlot& Slot = Slots[Index];
+            Slot.LastUseSeq = ++AccessSeq;
+            if (Slot.State == Maho::EAssetLoadState::Ready || Slot.State == Maho::EAssetLoadState::Queued
+                || Slot.State == Maho::EAssetLoadState::Loading)
+            {
+                return { Index, Slot.Generation };
+            }
+        }
+        else
+        {
+            if (FreeSlots.empty())
+            {
+                Index = static_cast<std::uint32_t>(Slots.size());
+                Slots.emplace_back();
+            }
+            else
+            {
+                Index = FreeSlots.back();
+                FreeSlots.pop_back();
+            }
+            FSlot& Slot = Slots[Index];
+            if (++Slot.Generation == 0u) { ++Slot.Generation; }
+            Slot.bInUse = true;
+            Slot.Guid = Record.Guid;
+            Slot.LastUseSeq = ++AccessSeq;
+            GuidToSlot.emplace(Record.Guid, Index);
+        }
+        FSlot& Slot = Slots[Index];
+        Slot.VirtualPath = Record.VirtualPath;
+        Slot.AssetType = Record.AssetType;
+        Slot.State = Maho::EAssetLoadState::Queued;
+        Slot.LoadGen = ++NextLoadGen;
+        Slot.Error.clear();
+        // Preserve the exact manifest of this load across re-registration
+        // and warm hits, without calling a custom asset under Mutex.
+        Slot.Dependencies.clear();
+        if (!Record.Dependencies.empty())
+        {
+            std::unordered_set<Maho::FAssetGuid, Maho::FAssetGuidHasher> Seen;
+            Seen.reserve(Record.Dependencies.size());
+            for (const auto Guid : Record.Dependencies)
+            {
+                if (Guid.IsValid() && Guid != Record.Guid && Seen.insert(Guid).second)
+                {
+                    Slot.Dependencies.push_back({ Guid, {} });
+                }
+            }
+        }
+        Read.Handle = { Index, Slot.Generation };
+        Read.Record = Record;
+        Read.LoadGen = Slot.LoadGen;
+        if (const auto It = Factories.find(Record.AssetType); It != Factories.end()) { Read.Factory = It->second; }
+        return Read.Handle;
+    }
+
+    void PinDependenciesLocked(Maho::FAssetHandle Owner, std::vector<FPendingRead>& Reads)
+    {
+        const auto Count = Slots[Owner.Index].Dependencies.size();
+        for (std::size_t I = 0; I < Count; ++I)
+        {
+            // PrepareReadLocked may grow Slots, so do not retain slot references.
+            const auto Dep = Slots[Owner.Index].Dependencies[I];
+            if (Dep.Pin.IsValid() && Slots[Dep.Pin.Index].State != Maho::EAssetLoadState::Failed) { continue; }
+            const auto It = RegistryByGuid.find(Dep.Guid);
+            if (It == RegistryByGuid.end()) { continue; }
+            // A failed child can be retried without taking another reference.
+            FPendingRead Read;
+            const auto Child = PrepareReadLocked(It->second, Read);
+            if (!Dep.Pin.IsValid())
+            {
+                Slots[Owner.Index].Dependencies[I].Pin = Child;
+                ++Slots[Child.Index].DependencyRefs;
+            }
+            if (Read.Handle.IsValid()) { Reads.push_back(std::move(Read)); }
+        }
+    }
+
+    void UnpinDependenciesLocked(FSlot& Owner)
+    {
+        for (auto& Dep : Owner.Dependencies)
+        {
+            if (!Dep.Pin.IsValid()) { continue; }
+            auto& Child = Slots[Dep.Pin.Index];
+            --Child.DependencyRefs;
+            Child.LastUseSeq = ++AccessSeq;
+            Dep.Pin = {};
+        }
+    }
 
     struct FAssetIOCompletion
     {
@@ -1289,6 +1242,16 @@ private:
                 {
                     Done.bSucceeded = false;
                 }
+                else if (Header.Guid != Record.Guid || Header.AssetType != Record.AssetType
+                    || (Record.ChunkCount && (Header.Dependencies != Record.Dependencies
+                        || Header.TypeTag != Record.TypeTag || Header.SchemaVersion != Record.SchemaVersion
+                        || Header.TargetPlatform != Record.TargetPlatform || Header.SourceHash64 != Record.SourceHash64
+                        || Header.Chunks.size() != Record.ChunkCount || FileSize != Record.FileSizeBytes)))
+                {
+                    // A path may have been remounted or recooked since its header was scanned.
+                    Done.Error = "asset identity or dependencies changed since registration, rescan required";
+                    Done.bSucceeded = false;
+                }
                 else
                 {
                     TotalBytesReadFromVFS.fetch_add(BytesRead, std::memory_order_relaxed);
@@ -1322,6 +1285,14 @@ private:
                             if (Factory)
                             {
                                 Done.Asset = Factory->DecodeOnIOThread(Header, std::move(DecodedChunks), Done.Error);
+                                if (Done.Asset && (Done.Asset->GetGuid() != Record.Guid
+                                    || Done.Asset->GetAssetType() != Record.AssetType
+                                    || Done.Asset->GetHeader().Guid != Record.Guid
+                                    || Done.Asset->GetHeader().AssetType != Record.AssetType))
+                                {
+                                    Done.Asset.reset();
+                                    Done.Error = "factory returned an asset with a different identity";
+                                }
                             }
                             else
                             {
@@ -1453,6 +1424,7 @@ private:
             {
                 Slot.Asset.reset();
                 Slot.State = Maho::EAssetLoadState::Failed;
+                UnpinDependenciesLocked(Slot);
                 Slot.Error = Done.Error;
                 TotalAssetsFailed.fetch_add(1u, std::memory_order_relaxed);
             }
@@ -1537,6 +1509,7 @@ private:
     Maho::FServiceRegistry* Services = nullptr;
 
     std::atomic<bool>        bStopping{ false };
+    std::atomic<std::size_t> ActiveCalls{ 0 };
     std::atomic<std::size_t> InFlightAssetIO{ 0 };
     std::atomic<std::size_t> InFlightChunkIO{ 0 };
     bool                     bHasAsyncIO = false;

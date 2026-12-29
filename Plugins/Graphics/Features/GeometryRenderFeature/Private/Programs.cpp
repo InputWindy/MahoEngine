@@ -153,6 +153,9 @@ void main() {
     if (!materialCovered(surf.Opacity, tintClip.w)) discard;
     vec4 e = surfaceEmission(surf,MaterialRow);
 #ifdef MAHO_GPU_TRANSLUCENT
+#ifdef MAHO_OPTICAL_OPACITY
+    surf.Opacity *= mahoOpticalOpacity;
+#endif
     writeTranslucent(forwardSurface(surf,World,e,tintClip.xyz,Params.Sun.xyz,Params.Sun.w,ao),
                      surf.Opacity);
 #else
@@ -329,7 +332,11 @@ public:
         Out += Ctx.ShadingModelLibraryGlsl;
         if constexpr (Blended) Out += "\n#define MAHO_GPU_TRANSLUCENT\n";
         Out += "\nlayout(location=0) out vec4 Color;\n";
-        if constexpr (Blended) Out += TBlend::Writer;
+        if constexpr (Blended)
+        {
+            Out += TBlend::Writer;
+            Out += Ctx.FindWrappedCodeBlock("OpticalOpacity");
+        }
         Out += "\nlayout(location=4) in vec4 WorldTangent;\n";
         AppendSurfaceProgram(Ctx, Out);
         std::string Evaluate;
@@ -462,6 +469,12 @@ float surfaceOpacity(uint row, float alpha, vec2 uv0, float time) {
     }
     else Library += "\n#define surfacePosition(r,p,uv,t) (p)\n#define surfaceOpacity(r,a,uv,t) (a)\n";
     Asset.SetCodeBlock("Silhouette", std::move(Library));
+    if (Inputs.OpticalOpacity)
+        Asset.SetCodeBlock("OpticalOpacity", R"glsl(
+#define MAHO_OPTICAL_OPACITY
+float mahoOpticalOpacity = 1.0;
+void SetOpticalOpacity(float value) { mahoOpticalOpacity = clamp(value, 0.0, 1.0); }
+)glsl");
     if (!Program.Body.empty())
     {
         Asset.SetCodeBlock("SurfaceBody", Program.Body);
@@ -632,7 +645,14 @@ bool FPrograms::Register(std::span<const FSurface> Surfaces, std::string& Error,
     RowPrograms.reserve(Surfaces.size());
     for (const auto& S : Surfaces)
     {
-        if (S.Program.Inputs().Payloads > Attributes || ModelIndex(S) == UINT32_MAX)
+        const auto Inputs = S.Program.Inputs();
+        if (Inputs.OpticalOpacity && (S.Blend != ESurfaceBlend::Translucent || !BlendPass))
+        {
+            Error = "SetOpticalOpacity requires a translucent material and pass at surface "
+                + std::to_string(&S - Surfaces.data()) + " " + S.Program.Name;
+            return false;
+        }
+        if (Inputs.Payloads > Attributes || ModelIndex(S) == UINT32_MAX)
         {
             Error = "Undeclared model or payload at surface " + std::to_string(&S - Surfaces.data());
             return false;

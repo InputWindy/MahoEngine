@@ -96,6 +96,7 @@ ctest --test-dir Build/pruned -C Development -R '^(Build[.]ProviderSelection|E2E
 | [Docs/WindowInput.md](Docs/WindowInput.md) / [Docs/WindowSurface.md](Docs/WindowSurface.md) | 窗口呈现表面跨帧保护与输入动作映射 |
 | [Gameplay](Plugins/Gameplay/README.md) | ECS、组件、Feature 和可替换后端 |
 | [世界后端](Docs/Phase1Reliability.md) | 物理、导航、动画和 AI 的能力与限制 |
+| [MaterialX 材质资产](Docs/MaterialX.md) | 从 DCC 图编译成资产包，按 GUID 异步加载和绑定实例 |
 | [Shader 参数](Docs/ShaderParameters.md) | 参数声明、材质、附件和 Pass 接入 |
 | [RHI](Plugins/Graphics/RHI/README.md) / [RDG](Plugins/Graphics/RDG/README.md) | 设备抽象、图构建、资源生命周期和执行 |
 | [Graphics 验收](Docs/GraphicsAcceptance.md) | 图形冻结基线、VertexFactory GPU 回读和测试方法 |

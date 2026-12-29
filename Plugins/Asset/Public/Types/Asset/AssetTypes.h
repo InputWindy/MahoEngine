@@ -235,6 +235,7 @@ enum class EAssetChunkKind : std::uint16_t
     AudioPcm   = 5, ///< LevelIndex = streaming PCM page index (0..N-1)
     DataBlob   = 6, ///< MARC v1 / UTF-8 JSON / raw custom payload
     Meshlets   = 7, ///< Optional GPU-driven meshlet cluster data (LevelIndex = LOD)
+    MeshColor0 = 8, ///< Optional linear RGBA per static vertex (LevelIndex = corresponding MeshLod)
 };
 
 enum class EAssetLoadState : std::uint8_t

@@ -1,5 +1,8 @@
 # Graphics 冻结与验收
 
+**2026-12-29 材质资产专项收尾。** MaterialX 离线前端、表面编解码、实例绑定和按管线校验光学透明度已验收，Graphics 恢复冻结。最新清单见[架构基线](ArchitectureBaseline.md)，[专项记录](MaterialX.md)单列闭环验证、实景误差和未覆盖的语义。以下为历史版本。
+
+
 ## 2026-12-29 对象历史、图提交和管线依赖
 
 **P0、P1 专项结束，Graphics 整体重新冻结。** 从 `9252be2` 到 `1ecf8f0` 的变更随[引擎架构基线](ArchitectureBaseline.md)收录。截至 `b4c78aa`，Graphics 目录、实景样例和回放入口与 `1ecf8f0` 相同。按[冻结清单算法](GameplayAcceptance.md#冻结清单)复核 `Plugins/Graphics/` 的 269 个 Git 文件，SHA-256 为 `d5c8f8744d92a7e154f5d4162e320177252c6595c69db1e82e03ec22d529c033`。下文保留各历史版本的清单。

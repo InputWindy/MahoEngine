@@ -8,6 +8,7 @@
 #include <Runtime/EngineBase.h>
 #include <VFS/IVFS.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <span>
@@ -174,12 +175,141 @@ bool TestSharedAsset()
     return true;
 }
 
+bool TestDirectDependencies(FTaskSystem& Tasks)
+{
+    auto Vfs = GetVFS();
+    auto Assets = GetAssetService();
+    CHECK(Vfs && Assets);
+    const auto Mount = Vfs->MountMemory("/Dependency");
+    CHECK(Mount.IsValid());
+    constexpr FAssetGuid Mesh{ 23, 1 }, A{ 23, 2 }, B{ 23, 3 }, Texture{ 23, 4 };
+    constexpr FAssetGuid Broken{ 23, 5 }, MissingMip{ 23, 6 }, Parent{ 23, 7 };
+    constexpr FAssetGuid Left{ 23, 8 }, Right{ 23, 9 };
+    const auto Write = [&](FAssetGuid Guid, EAssetType Type, std::vector<FAssetGuid> Dependencies, bool Damage = false)
+    {
+        FAssetHeader Header;
+        Header.Guid = Guid;
+        Header.AssetType = Type;
+        Header.VirtualPath = "/Dependency/" + Guid.ToString() + ".masset";
+        Header.Dependencies = std::move(Dependencies);
+        FAssetChunkWriteInput Chunk;
+        Chunk.StoredBytes.resize(32);
+        Chunk.UncompressedSize = Chunk.StoredBytes.size();
+        Chunk.ContentHash64 = ComputeAssetHash64(Chunk.StoredBytes.data(), Chunk.StoredBytes.size());
+        if (Damage) { Chunk.StoredBytes.back() ^= std::byte{ 1 }; }
+        std::vector<std::byte> Image;
+        return BuildAssetFileImage(Header, { &Chunk, 1 }, Image) && Vfs->WriteFile(Header.VirtualPath, Image);
+    };
+    const auto Refs = [&](FAssetGuid Guid)
+    {
+        std::vector<FAssetSlotInspectInfo> Slots;
+        Assets->EnumerateLoadedSlots(Slots);
+        for (const auto& Slot : Slots) { if (Slot.Guid == Guid) { return Slot.RefCount; } }
+        return UINT32_MAX;
+    };
+    CHECK(Write(Mesh, EAssetType::StaticMesh, { A }));
+    CHECK(Write(A, EAssetType::Material, { Texture, Texture }));
+    CHECK(Write(B, EAssetType::Material, { Texture }));
+    CHECK(Write(Texture, EAssetType::Texture, {}));
+    CHECK(Write(Broken, EAssetType::Material, { Texture }, true));
+    CHECK(Write(MissingMip, EAssetType::Texture, {}, true));
+    CHECK(Write(Parent, EAssetType::Material, { MissingMip }));
+    CHECK(Write(Left, EAssetType::DataAsset, { Right, Left }));
+    CHECK(Write(Right, EAssetType::DataAsset, { Left }));
+    CHECK(Assets->ScanContentRoot("/Dependency") == 9);
+
+    // The mesh prefetches just the material. Explicit use, including a
+    // warm hit with no surviving caller, must also pin the texture.
+    const auto Model = Assets->LoadSync(Mesh);
+    CHECK(Assets->GetAsset(Model) && Assets->FindLoadedAsset(A) && !Assets->FindLoadedAsset(Texture));
+    const auto First = Assets->LoadSync(A);
+    CHECK(Assets->GetAsset(First) && Assets->FindLoadedAsset(Texture) && Refs(Texture) == 1);
+    CHECK(Assets->Release(First) && !Assets->Release(First) && Refs(A) == 1);
+    CHECK(Assets->CollectGarbage() == 1 && !Assets->FindLoadedAsset(Texture));
+    const auto Cached = Assets->LoadSync(A);
+    const auto Other = Assets->LoadSync(B);
+    CHECK(Assets->FindLoadedAsset(Texture) && Refs(Texture) == 2);
+    CHECK(Assets->Release(Other) && Assets->CollectGarbage() == 1 && Refs(Texture) == 1);
+    CHECK(Assets->Release(Model) && Assets->Release(Cached) && Assets->CollectGarbage() == 3);
+
+    // Re-registering the GUID must not change the dependencies of a read
+    // already in flight, even if its first caller opted out of prefetch.
+    FAssetRecord Base;
+    CHECK(Assets->FindRecordByGuid(B, Base));
+    const auto Bare = Assets->LoadAsync(B, { .bLoadDependencies = false });
+    CHECK(Bare.IsValid() && Refs(Texture) == UINT32_MAX);
+    auto Replacement = Base;
+    Replacement.Dependencies = { MissingMip };
+    CHECK(Assets->RegisterAssetRecord(Replacement));
+    const auto Upgraded = Assets->LoadAsync(B);
+    CHECK(Upgraded.IsValid() && Refs(Texture) == 1 && Refs(MissingMip) == UINT32_MAX);
+    Assets->FlushAsyncLoads();
+    CHECK(Assets->GetAsset(Upgraded) && Assets->FindLoadedAsset(Texture));
+    CHECK(Assets->Release(Upgraded) && Refs(Texture) == 1);
+    CHECK(Assets->Release(Bare) && Assets->CollectGarbage() == 2);
+    CHECK(Assets->RegisterAssetRecord(Base));
+
+    // No pump yet. Cancellation can race the old read. A stale completion
+    // must not drop the retry's pin, even while the cancelled handle survives.
+    const auto Old = Assets->LoadAsync(B);
+    CHECK(Assets->CancelLoad(Old) && Refs(Texture) == 0);
+    const auto Retry = Assets->LoadAsync(B);
+    CHECK(Assets->Release(Old) && Refs(Texture) == 1);
+    CHECK(Assets->Release(Retry) && Refs(Texture) == 0);
+    const auto Loading = Assets->LoadAsync(B);
+    Assets->FlushAsyncLoads();
+    CHECK(Assets->GetAsset(Loading) && Assets->FindLoadedAsset(Texture) && Refs(Texture) == 1);
+    CHECK(Assets->Release(Loading) && Assets->CollectGarbage() == 2);
+
+    // Retry a failed owner and then retry a failed child of a ready owner.
+    const auto Bad = Assets->LoadSync(Broken);
+    CHECK(Assets->GetLoadState(Bad) == EAssetLoadState::Failed && Refs(Texture) == 0);
+    CHECK(Write(Broken, EAssetType::Material, { Texture }));
+    const auto Fixed = Assets->LoadSync(Broken);
+    CHECK(Assets->GetAsset(Fixed) && Refs(Texture) == 1);
+    CHECK(Assets->Release(Bad) && Assets->Release(Fixed) && Assets->CollectGarbage() == 2);
+    const auto Original = Assets->LoadSync(Parent);
+    CHECK(Assets->GetAsset(Original) && !Assets->FindLoadedAsset(MissingMip));
+    CHECK(Write(MissingMip, EAssetType::Texture, {}));
+    const auto Again = Assets->LoadSync(Parent);
+    CHECK(Assets->FindLoadedAsset(MissingMip) && Refs(MissingMip) == 1);
+    CHECK(Assets->Release(Original) && Assets->Release(Again) && Assets->CollectGarbage() == 2);
+
+    const auto L = Assets->LoadAsync(Left);
+    const auto R = Assets->LoadAsync(Right);
+    Assets->FlushAsyncLoads();
+    CHECK(Assets->GetAsset(L) && Assets->GetAsset(R) && Refs(Left) == 2 && Refs(Right) == 2);
+    CHECK(Assets->Release(L) && Refs(Right) == 1 && Assets->CollectGarbage() == 0);
+    CHECK(Assets->Release(R) && Assets->CollectGarbage() == 2);
+
+    std::atomic<bool> Good{true};
+    Tasks.Advance(1);
+    const auto Batch = Tasks.ParallelFor("Asset.SharedDependency", 256, 4, [&](FTaskBuilder&)
+    {
+        return [&](std::size_t Begin, std::size_t End)
+        {
+            for (auto I = Begin; I < End; ++I)
+            {
+                const auto Handle = Assets->LoadAsync(I % 2 ? A : B);
+                if (!Handle.IsValid() || !Assets->Release(Handle)) { Good = false; }
+            }
+        };
+    });
+    CHECK(Batch.IsValid());
+    Tasks.Wait(Batch);
+    Assets->FlushAsyncLoads();
+    CHECK(Good.load() && Refs(Texture) == 0 && Assets->CollectGarbage() == 3);
+    Assets->ClearRegistry();
+    CHECK(Vfs->Unmount(Mount));
+    return true;
+}
+
 class FWorldAssetTests final : public FEngineBase
 {
     int OnRun() override
     {
         const bool Worlds = TestIndependentWorlds();
-        return TestSharedAsset() && Worlds ? 0 : 1;
+        return TestSharedAsset() && TestDirectDependencies(TaskSystem()) && Worlds ? 0 : 1;
     }
 };
 } // namespace

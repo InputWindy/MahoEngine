@@ -100,7 +100,11 @@ struct FAssetLoadOptions
     /// When true, streams every chunk in the `.masset` immediately.
     /// When false, loads only `Metadata` + lowest-detail tail chunk (for progressive streaming).
     bool               bLoadAllChunks      = true;
-    /// Automatically enqueue dependency GUIDs listed in the `.masset` header.
+    /// Prefetch registered direct dependencies, including on a cache hit or
+    /// when upgrading a prefetched asset to a caller-owned load. Each owner
+    /// pins a given dependency once until its last caller releases, or the
+    /// load fails or is cancelled. Pins do not propagate to another hop.
+    /// Ready describes the requested asset. Check dependencies separately.
     bool               bLoadDependencies   = true;
 };
 

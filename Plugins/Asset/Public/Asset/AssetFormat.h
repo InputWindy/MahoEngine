@@ -608,6 +608,45 @@ struct FMeshletDesc
 };
 static_assert(sizeof(FMeshletDesc) == 32 && std::is_trivially_copyable_v<FMeshletDesc>);
 
+/// Linear COLOR_0. An absent chunk leaves the existing vertex layout and
+/// material default unchanged. A present stream covers the full matching LOD.
+struct FMeshColor0
+{
+    float R = 1.f, G = 1.f, B = 1.f, A = 1.f;
+};
+static_assert(sizeof(FMeshColor0) == 16 && std::is_trivially_copyable_v<FMeshColor0>);
+
+[[nodiscard]] inline bool IsFiniteMeshColor0(const FMeshColor0& C) noexcept
+{
+    return std::isfinite(C.R) && std::isfinite(C.G) && std::isfinite(C.B) && std::isfinite(C.A);
+}
+
+[[nodiscard]] inline bool SerializeMeshColor0(std::span<const FMeshColor0> Values,
+    std::uint32_t VertexCount, std::vector<std::byte>& Out)
+{
+    if (!VertexCount || VertexCount > KAssetMaxPodElements || Values.size() != VertexCount
+        || !std::all_of(Values.begin(), Values.end(), IsFiniteMeshColor0)) { return false; }
+    std::vector<std::byte> Bytes;
+    FAssetBinaryWriter Writer(Bytes);
+    Writer.WriteU32(1); // COLOR_0 version, independent of the base LOD layout
+    Writer.WritePodArray<FMeshColor0>(Values);
+    Out.swap(Bytes);
+    return true;
+}
+
+[[nodiscard]] inline bool DeserializeMeshColor0(std::span<const std::byte> Bytes,
+    std::uint32_t VertexCount, std::vector<FMeshColor0>& Out)
+{
+    FAssetBinaryReader Reader(Bytes);
+    std::uint32_t Version{};
+    std::vector<FMeshColor0> Values;
+    if (!VertexCount || VertexCount > KAssetMaxPodElements || !Reader.ReadU32(Version) || Version != 1
+        || !Reader.ReadPodArray<FMeshColor0>(Values, VertexCount) || Values.size() != VertexCount
+        || Reader.Remaining() || !std::all_of(Values.begin(), Values.end(), IsFiniteMeshColor0)) { return false; }
+    Out.swap(Values);
+    return true;
+}
+
 struct FStaticMeshLodPayload
 {
     std::vector<FStaticMeshVertex> Vertices;

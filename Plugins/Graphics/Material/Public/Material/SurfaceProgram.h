@@ -19,13 +19,14 @@ enum class EMaterialInput : std::uint8_t
     GraphTexture2D, GraphTextureCube, GraphDepth, GraphBuffer
 };
 
-// Each field is the exclusive upper bound of the statically referenced indices.
+// Each count is the exclusive upper bound of the statically referenced indices.
 // Absent semantics allocate no storage. The concrete backend validates its own
 // vertex, descriptor and interpolator limits before it creates a pipeline.
 struct FMaterialInputUsage
 {
     std::uint32_t UVs{}, Colors{}, Textures{}, Values{}, Data{}, Payloads{};
     std::uint32_t VaryingPacks{}, GraphResources{};
+    bool OpticalOpacity{}; // Requires a translucent pass with surface-stage opacity.
     constexpr void Include(const FMaterialInputUsage& Other) noexcept
     {
         UVs = std::max(UVs,Other.UVs);
@@ -36,6 +37,7 @@ struct FMaterialInputUsage
         Payloads = std::max(Payloads,Other.Payloads);
         VaryingPacks = std::max(VaryingPacks,Other.VaryingPacks);
         GraphResources = std::max(GraphResources,Other.GraphResources);
+        OpticalOpacity |= Other.OpticalOpacity;
     }
     constexpr bool operator==(const FMaterialInputUsage&) const noexcept = default;
 };
@@ -64,6 +66,7 @@ namespace MaterialExpressionDetail
         noexcept(std::is_same_v<TVisit,std::nullptr_t> || std::is_nothrow_invocable_v<TVisit&,std::string_view,std::uint32_t>)
     {
         unsigned Depth = 0;
+        bool PendingOpacityCall = false;
         while (!Code.empty())
         {
             if (Code.starts_with("//"))
@@ -80,6 +83,15 @@ namespace MaterialExpressionDetail
                 continue;
             }
             const char C = Code.front();
+            if (PendingOpacityCall && C != ' ' && C != '\t' && C != '\r' && C != '\n')
+            {
+                PendingOpacityCall = false;
+                if (C == '(')
+                {
+                    if (Geometry || Unlit) return false;
+                    Inputs.OpticalOpacity = true;
+                }
+            }
             if (C == '#' || C == '\\' || C == 0) return false;
             if (C == '{') ++Depth;
             if (C == '}')
@@ -96,6 +108,11 @@ namespace MaterialExpressionDetail
             while (N < Code.size() && Word(Code[N])) ++N;
             const auto Token = Code.substr(0,N);
             Code.remove_prefix(N);
+            if (Token == "SetOpticalOpacity")
+            {
+                PendingOpacityCall = true;
+                continue;
+            }
             auto* InputExtent = Token == "GetUV" || Token == "GetUVDx" || Token == "GetUVDy" ? &Inputs.UVs
                 : Token == "GetColor" ? &Inputs.Colors : Token == "GetData" ? &Inputs.Data
                 : Token == "GetValue" ? &Inputs.Values
@@ -347,6 +364,10 @@ struct FMaterialBinding
 
 // Samples use explicit derivatives in shading or explicit LOD in any stage.
 // The declared channels are owned by the row, not the shader permutation.
+// In GPUDriven translucent bodies SetOpticalOpacity(float) sets a factor in
+// [0,1] (default 1). This multiplies coverage only when compositing. The
+// restricted unlit sprite dialect has no camera or optical output. Mesh
+// programs, including unlit mesh models, use the full surface dialect.
 struct FMaterialSurfaceProgram
 {
     std::string Body{};

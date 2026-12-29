@@ -4,6 +4,7 @@
 ///        LZ4 chunk encoding, directory traversal, and VFS `.mpak` v1 packaging.
 #include "CompilerInternal.h"
 #include <Asset/SceneAssetCodec.h>
+#include <Material/SurfaceAsset.h>
 
 #include <lz4.h>
 
@@ -59,7 +60,7 @@ std::string BuildVirtualPath(std::string_view VirtualRoot,
 }
 
 bool ReadPhysicalFile(const std::filesystem::path& Path,
-    std::vector<std::byte>& OutBytes, std::string& OutError)
+    std::vector<std::byte>& OutBytes, std::string& OutError, std::size_t MaxBytes)
 {
     OutBytes.clear();
     std::ifstream F(Path, std::ios::binary | std::ios::ate);
@@ -72,6 +73,11 @@ bool ReadPhysicalFile(const std::filesystem::path& Path,
     if (Size < 0)
     {
         OutError = "failed to query file size: " + PathToUtf8(Path);
+        return false;
+    }
+    if (static_cast<std::uintmax_t>(Size) > MaxBytes)
+    {
+        OutError = "file exceeds the permitted size: " + PathToUtf8(Path.filename());
         return false;
     }
     if (Size > static_cast<std::streamoff>(SceneAssetCodecDetail::MaxBytes)
@@ -123,6 +129,8 @@ bool WritePhysicalFile(const std::filesystem::path& Path,
             return false;
         }
     }
+    F.close();
+    if (!F) { OutError = "failed to finish writing output file: " + PathToUtf8(Path); return false; }
     return true;
 }
 
@@ -153,14 +161,14 @@ namespace
 } // namespace
 
 bool DdcLoad(const std::filesystem::path& DdcDir, std::string_view Bucket,
-    std::uint64_t KeyHash, std::vector<std::byte>& OutBytes)
+    std::uint64_t KeyHash, std::vector<std::byte>& OutBytes, std::size_t MaxBytes)
 {
     if (DdcDir.empty()) { return false; }
     const std::filesystem::path File = DdcDir / Bucket / (Hex64(KeyHash) + ".ddc");
     std::error_code Ec;
     if (!std::filesystem::is_regular_file(File, Ec) || Ec) { return false; }
     std::string Ignored;
-    return ReadPhysicalFile(File, OutBytes, Ignored);
+    return ReadPhysicalFile(File, OutBytes, Ignored, MaxBytes);
 }
 
 void DdcStore(const std::filesystem::path& DdcDir, std::string_view Bucket,
@@ -389,6 +397,7 @@ EAssetType DetectAssetTypeFromExtension(const std::filesystem::path& SourcePath)
         return EAssetType::AudioClip;
     }
     if (Ext == ".mcell") { return EAssetType::WorldCell; }
+    if (Ext == ".mtlx") { return EAssetType::Material; }
     if (Ext == ".json" || Ext == ".marc" || Ext == ".mmat" || Ext == ".mdata")
     {
         return EAssetType::DataAsset;
@@ -428,31 +437,120 @@ bool ReadCellDefinition(std::span<const std::byte> Bytes, FAssetMetaSettings& Me
     return true;
 }
 
+// Optional fields use the same defaults as ordinary texture compilation.
+// An explicitly malformed identity or color setting must never silently pick
+// a different texture. The AssetCompiler sidecar format is flat, UTF-8 JSON.
+bool ReadMaterialMeta(std::string_view Text, FAssetMetaSettings& Meta, bool Texture, std::string& Error)
+{
+    if (Text.starts_with("\xEF\xBB\xBF")) { Text.remove_prefix(3); }
+    constexpr std::string_view Space = " \r\n\t";
+    const auto Begin = Text.find_first_not_of(Space);
+    const auto End = Text.find_last_not_of(Space);
+    if (Begin == Text.npos || Text[Begin] != '{' || Text[End] != '}' || Text.find('\0') != Text.npos
+        || Text.find_first_of("{}[]", Begin + 1) != End)
+    {
+        Error = "expected a flat MaterialX .meta object";
+        return false;
+    }
+    auto Field = [&](std::string_view Name, auto& Value)
+    {
+        const auto Key = "\"" + std::string(Name) + "\"";
+        auto Pos = Text.find(Key);
+        if (Pos == Text.npos) { return true; }
+        if (Text.rfind(Key) != Pos) { return false; }
+        Pos = Text.find_first_not_of(Space, Pos + Key.size());
+        if (Pos == Text.npos || Text[Pos] != ':') { return false; }
+        Pos = Text.find_first_not_of(Space, Pos + 1);
+        if (Pos == Text.npos) { return false; }
+        if constexpr (std::is_same_v<decltype(Value), bool&>)
+        {
+            if (!ExtractJsonBoolField(Text, Name, Value)) { return false; }
+            Pos += Value ? 4u : 5u;
+        }
+        else
+        {
+            if (!ExtractJsonStringField(Text, Name, Value)) { return false; }
+            Pos += Value.size() + 2u;
+        }
+        Pos = Text.find_first_not_of(Space, Pos);
+        return Pos != Text.npos && (Text[Pos] == ',' || Text[Pos] == '}');
+    };
+    std::string Guid = Meta.Guid.ToString();
+    if (!Field("guid", Guid) || !FAssetGuid::Parse(Guid, Meta.Guid) || !Meta.Guid.IsValid())
+    {
+        Error = "invalid MaterialX .meta GUID";
+        return false;
+    }
+    if (Texture)
+    {
+        std::string Format = "Unknown";
+        if (!Field("srgb", Meta.bSRGB) || !Field("normalMap", Meta.bIsNormalMap)
+            || !Field("overrideFormat", Format))
+        {
+            Error = "invalid MaterialX texture color settings";
+            return false;
+        }
+        Meta.OverrideFormat = ParseTextureFormatName(Format);
+        if (Meta.OverrideFormat == EAssetTextureFormat::Unknown && Format != "Unknown")
+        {
+            Error = "invalid MaterialX texture overrideFormat";
+            return false;
+        }
+        return true;
+    }
+    std::string Tag, Compression = "LZ4";
+    if (!Field("reflectedTypeName", Tag) || (!Tag.empty() && Tag != Meta.ReflectedTypeName)
+        || !Field("compression", Compression) || (Compression != "None" && Compression != "LZ4"))
+    {
+        Error = "invalid MaterialX .meta type or compression";
+        return false;
+    }
+    if (Compression == "None") { Meta.Compression = EAssetCompressionType::None; }
+    return true;
+}
+
 bool ResolveSourceMeta(const std::filesystem::path& SourcePath,
     std::string_view CanonicalVirtualBase,
     std::span<const std::byte> Source,
     FAssetMetaSettings& OutMeta,
     bool bWriteIfMissing,
-    std::string& OutError)
+    std::string& OutError,
+    bool TextureDependency = false)
 {
     OutMeta = FAssetMetaSettings{};
     OutMeta.Guid = FAssetGuid::FromPath(CanonicalVirtualBase);
 
     const auto SourceType = DetectAssetTypeFromExtension(SourcePath);
+    const bool MaterialX = SourceType == EAssetType::Material;
+    if (MaterialX)
+    {
+        OutMeta.ExplicitType = EAssetType::Material;
+        OutMeta.ReflectedTypeName = SurfaceAssetDetail::TypeTag;
+    }
     const bool MeshSource = SourceType == EAssetType::StaticMesh;
     if (SourceType == EAssetType::WorldCell && !ReadCellDefinition(Source, OutMeta, OutError)) { return false; }
     const bool Scene = OutMeta.ExplicitType == EAssetType::WorldCell;
     auto MetaPath = SourcePath;
     MetaPath += ".meta";
     std::error_code Ec;
+    if (MaterialX || TextureDependency)
+    {
+        const auto Status = std::filesystem::symlink_status(MetaPath, Ec);
+        if (Status.type() != std::filesystem::file_type::not_found && (Ec || !std::filesystem::is_regular_file(Status)))
+        {
+            OutError = "MaterialX requires a regular .meta file";
+            return false;
+        }
+    }
     if (std::filesystem::is_regular_file(MetaPath, Ec) && !Ec)
     {
         std::vector<std::byte> Bytes;
-        if (!Detail::ReadPhysicalFile(MetaPath, Bytes, OutError))
+        if (!Detail::ReadPhysicalFile(MetaPath, Bytes, OutError, MaterialX || TextureDependency ? 65536u : SIZE_MAX))
         {
             return false;
         }
         const std::string_view Text(reinterpret_cast<const char*>(Bytes.data()), Bytes.size());
+        if (MaterialX || TextureDependency) { return ReadMaterialMeta(Text, OutMeta, TextureDependency, OutError); }
 
         std::string StrVal;
         const bool HasGuid = ExtractJsonStringField(Text, "guid", StrVal);
@@ -553,6 +651,12 @@ bool ResolveSourceMeta(const std::filesystem::path& SourcePath,
 
 } // namespace
 
+bool Detail::LoadMaterialTextureMeta(const std::filesystem::path& Path, std::string_view VirtualPath,
+    FAssetMetaSettings& Meta, std::string& Error)
+{
+    return ResolveSourceMeta(Path, VirtualPath, {}, Meta, false, Error, true);
+}
+
 bool LoadOrCreateMeta(const std::filesystem::path& SourcePath,
     std::string_view CanonicalVirtualBase, FAssetMetaSettings& OutMeta,
     bool bWriteIfMissing, std::string& OutError)
@@ -570,13 +674,20 @@ FCompileResult CompileSingleFile(const std::filesystem::path& SourcePath,
 {
     FCompileResult Result{};
     std::error_code Ec;
-    std::filesystem::path RelPath = std::filesystem::relative(SourcePath, SourceRoot, Ec);
+    EAssetType Type = DetectAssetTypeFromExtension(SourcePath);
+    const bool MaterialX = Type == EAssetType::Material;
+    const auto Root = MaterialX && SourceRoot.empty() ? std::filesystem::path(".") : SourceRoot;
+    std::filesystem::path RelPath = std::filesystem::relative(SourcePath, Root, Ec);
+    if (MaterialX && (Ec || RelPath.empty() || RelPath.has_root_path() || *RelPath.begin() == ".."))
+    {
+        Result.Error = "MaterialX document must be inside the source root";
+        return Result;
+    }
     if (Ec || RelPath.empty() || Detail::PathToUtf8(RelPath).rfind("..", 0) == 0)
     {
         RelPath = SourcePath.filename();
     }
 
-    EAssetType Type = DetectAssetTypeFromExtension(SourcePath);
     if (Type == EAssetType::Unknown)
     {
         Result.Error = "unsupported source extension: " + Detail::PathToUtf8(SourcePath);
@@ -587,12 +698,27 @@ FCompileResult CompileSingleFile(const std::filesystem::path& SourcePath,
     RelOutBase.replace_extension(".masset");
     const std::string CanonicalVirtualBase = Detail::BuildVirtualPath(Options.VirtualRoot, RelOutBase);
 
-    std::vector<std::byte> SourceBytes;
+    std::vector<std::byte> SourceBytes, CookedSurface;
     FAssetMetaSettings Meta{};
-    if (!Detail::ReadPhysicalFile(SourcePath, SourceBytes, Result.Error)
-        || !ResolveSourceMeta(SourcePath, CanonicalVirtualBase, SourceBytes, Meta, Options.bWriteSidecarMeta, Result.Error))
+    if (!Detail::ReadPhysicalFile(SourcePath, SourceBytes, Result.Error, MaterialX ? 4u * 1024u * 1024u : SIZE_MAX)
+        || !ResolveSourceMeta(SourcePath, CanonicalVirtualBase, SourceBytes, Meta,
+            !MaterialX && Options.bWriteSidecarMeta, Result.Error))
     {
         return Result;
+    }
+    if (MaterialX)
+    {
+        if (!Detail::PrepareMaterialX(SourcePath, Root, SourceBytes, Options, Meta, CookedSurface, Result.Error))
+        {
+            return Result;
+        }
+        auto Sidecar = SourcePath;
+        Sidecar += ".meta";
+        if (Options.bWriteSidecarMeta && !std::filesystem::exists(Sidecar, Ec))
+        {
+            const auto Json = SerializeMetaJson(Meta, false);
+            if (!Detail::WritePhysicalFile(Sidecar, std::as_bytes(std::span(Json)), Result.Error)) { return Result; }
+        }
     }
     if (!Options.bEnableCompression)
     {
@@ -623,7 +749,7 @@ FCompileResult CompileSingleFile(const std::filesystem::path& SourcePath,
     case EAssetType::Material:
     case EAssetType::WorldCell:
         bOk = Detail::CompileDataAsset(SourcePath, SourceBytes, Meta, RelPath, OutputRoot,
-            Options, Result.Outputs, Result.Error);
+            Options, Result.Outputs, Result.Error, CookedSurface);
         break;
     default:
         Result.Error = "unsupported asset type";

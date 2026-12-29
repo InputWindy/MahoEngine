@@ -180,7 +180,8 @@ void CollectNodeHierarchy(const aiNode* Node,
 }
 
 template <typename TVertex>
-void OptimizeVertexIndexBuffers(std::vector<TVertex>& Vertices, std::vector<std::uint32_t>& Indices)
+void OptimizeVertexIndexBuffers(std::vector<TVertex>& Vertices, std::vector<std::uint32_t>& Indices,
+    std::vector<FMeshColor0>& Colors)
 {
     if (Vertices.empty() || Indices.size() < 3u) { return; }
 
@@ -188,9 +189,16 @@ void OptimizeVertexIndexBuffers(std::vector<TVertex>& Vertices, std::vector<std:
     // The remap is indexed by source vertex. Decimation can leave more
     // source vertices than indices, especially with shared source accessors.
     std::vector<std::uint32_t> Remap(Vertices.size());
-    const std::size_t UniqueVertices = meshopt_generateVertexRemap(
-        Remap.data(), Indices.data(), Indices.size(),
-        Vertices.data(), Vertices.size(), sizeof(TVertex));
+    // The complete attribute tuple determines whether corners can be welded.
+    // The optional stream must follow both welding and the final fetch remap.
+    const meshopt_Stream Streams[] = {
+        {Vertices.data(), sizeof(TVertex), sizeof(TVertex)},
+        {Colors.data(), sizeof(FMeshColor0), sizeof(FMeshColor0)}};
+    const std::size_t UniqueVertices = Colors.empty()
+        ? meshopt_generateVertexRemap(Remap.data(), Indices.data(), Indices.size(),
+            Vertices.data(), Vertices.size(), sizeof(TVertex))
+        : meshopt_generateVertexRemapMulti(Remap.data(), Indices.data(), Indices.size(),
+            Vertices.size(), Streams, 2);
 
     std::vector<std::uint32_t> NewIndices(Indices.size());
     std::vector<TVertex>       NewVertices(UniqueVertices);
@@ -206,10 +214,26 @@ void OptimizeVertexIndexBuffers(std::vector<TVertex>& Vertices, std::vector<std:
         &NewVertices[0].Position[0], UniqueVertices, sizeof(TVertex), 1.05f);
 
     // 4. Vertex fetch locality optimization
-    const std::size_t FinalVerts = meshopt_optimizeVertexFetch(
-        NewVertices.data(), NewIndices.data(), NewIndices.size(),
-        NewVertices.data(), UniqueVertices, sizeof(TVertex));
-    NewVertices.resize(FinalVerts);
+    if (Colors.empty())
+    {
+        const std::size_t FinalVerts = meshopt_optimizeVertexFetch(
+            NewVertices.data(), NewIndices.data(), NewIndices.size(),
+            NewVertices.data(), UniqueVertices, sizeof(TVertex));
+        NewVertices.resize(FinalVerts);
+    }
+    else
+    {
+        std::vector<FMeshColor0> Welded(UniqueVertices);
+        meshopt_remapVertexBuffer(Welded.data(), Colors.data(), Colors.size(), sizeof(FMeshColor0), Remap.data());
+        const std::size_t Count = meshopt_optimizeVertexFetchRemap(
+            Remap.data(), NewIndices.data(), NewIndices.size(), UniqueVertices);
+        Colors.resize(Count);
+        Vertices.resize(Count);
+        meshopt_remapVertexBuffer(Colors.data(), Welded.data(), UniqueVertices, sizeof(FMeshColor0), Remap.data());
+        meshopt_remapVertexBuffer(Vertices.data(), NewVertices.data(), UniqueVertices, sizeof(TVertex), Remap.data());
+        meshopt_remapIndexBuffer(Indices.data(), NewIndices.data(), NewIndices.size(), Remap.data());
+        return;
+    }
 
     Vertices = std::move(NewVertices);
     Indices  = std::move(NewIndices);
@@ -368,8 +392,10 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
     {
         std::uint32_t MaterialSlot;
         TPayload Original;
+        std::vector<FMeshColor0> Colors;
     };
     std::vector<FSection> Sections;
+    bool HasColor0 = false;
     const float Scale = Meta.ScaleFactor;
     for (unsigned M = 0; M < Scene.mNumMeshes; ++M)
     {
@@ -402,6 +428,33 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
             }
         }
 
+        std::vector<FMeshColor0> Colors;
+        if constexpr (!Skinned)
+        {
+            for (unsigned Set = 1; Set < AI_MAX_NUMBER_OF_COLOR_SETS; ++Set)
+            {
+                if (Mesh->HasVertexColors(Set))
+                {
+                    OutError = "Static meshes support only COLOR_0";
+                    return false;
+                }
+            }
+            if (Mesh->HasVertexColors(0))
+            {
+                HasColor0 = true;
+                Colors.reserve(Mesh->mNumVertices);
+                for (unsigned V = 0; V < Mesh->mNumVertices; ++V)
+                {
+                    const auto& C = Mesh->mColors[0][V];
+                    Colors.push_back({C.r, C.g, C.b, C.a});
+                    if (!IsFiniteMeshColor0(Colors.back()))
+                    {
+                        OutError = "Non-finite static mesh COLOR_0";
+                        return false;
+                    }
+                }
+            }
+        }
         TPayload Data;
         Data.Vertices.reserve(Mesh->mNumVertices);
         Data.Indices.reserve(static_cast<std::size_t>(Mesh->mNumFaces) * 3u);
@@ -455,8 +508,8 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
         }
 
         if (Data.Indices.empty()) { continue; }
-        OptimizeVertexIndexBuffers(Data.Vertices, Data.Indices);
-        Sections.push_back({Mesh->mMaterialIndex, std::move(Data)});
+        OptimizeVertexIndexBuffers(Data.Vertices, Data.Indices, Colors);
+        Sections.push_back({Mesh->mMaterialIndex, std::move(Data), std::move(Colors)});
     }
     if (Sections.empty())
     {
@@ -471,6 +524,7 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
     for (std::uint32_t Level = 0; Level < LodCount; ++Level)
     {
         TPayload Lod;
+        std::vector<FMeshColor0> LodColors;
         FMeshletPayload Meshlets;
         FMeshLodDesc Desc;
         Desc.LodIndex = Level;
@@ -481,6 +535,8 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
             const auto& Source = Section.Original;
             const auto* Data = &Source;
             TPayload Reduced;
+            const auto* Colors = &Section.Colors;
+            std::vector<FMeshColor0> ReducedColors;
             if (Level && Source.Indices.size() >= 12u)
             {
                 const auto Target = std::max<std::size_t>(1, (Source.Indices.size() / 3u) >> Level) * 3u;
@@ -493,7 +549,9 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
                 {
                     Reduced.Indices.resize(Result);
                     Reduced.Vertices = Source.Vertices;
-                    OptimizeVertexIndexBuffers(Reduced.Vertices, Reduced.Indices);
+                    ReducedColors = Section.Colors;
+                    OptimizeVertexIndexBuffers(Reduced.Vertices, Reduced.Indices, ReducedColors);
+                    Colors = &ReducedColors;
                     Data = &Reduced;
                 }
             }
@@ -524,6 +582,12 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
                 Sub.MeshletCount = static_cast<std::uint32_t>(Meshlets.Meshlets.size()) - Sub.MeshletOffset;
             }
             Lod.Vertices.insert(Lod.Vertices.end(), Data->Vertices.begin(), Data->Vertices.end());
+            if (HasColor0)
+            {
+                // Mixed source sections use the renderer's white default for missing colors.
+                if (Colors->empty()) { LodColors.resize(Lod.Vertices.size()); }
+                else { LodColors.insert(LodColors.end(), Colors->begin(), Colors->end()); }
+            }
             for (const auto Index : Data->Indices) { Lod.Indices.push_back(BaseVertex + Index); }
             Desc.Submeshes.push_back(Sub);
         }
@@ -538,6 +602,15 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
         if constexpr (Skinned) { SerializeSkinnedMeshLod(Lod, Bytes); }
         else { SerializeStaticMeshLod(Lod, Bytes); }
         MeshChunks.push_back(MakeChunkInput(EAssetChunkKind::MeshLod, ChunkIndex, Bytes, Meta.Compression));
+        if (HasColor0)
+        {
+            if (!SerializeMeshColor0(LodColors, Desc.VertexCount, Bytes))
+            {
+                OutError = "Invalid static mesh COLOR_0 LOD stream";
+                return false;
+            }
+            MeshChunks.push_back(MakeChunkInput(EAssetChunkKind::MeshColor0, ChunkIndex, Bytes, Meta.Compression));
+        }
         if (Desc.MeshletCount)
         {
             SerializeMeshlets(Meshlets, Bytes);
@@ -592,7 +665,7 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
     // of the public mesh schema so previous bundles without an input list cannot match.
     if (!Options.DdcDirectory.empty())
     {
-        KeyB = HashString64(KeyB, "mesh source inputs v1");
+        KeyB = HashString64(KeyB, "mesh source inputs v2 / static COLOR_0");
         KeyB = HashString64(KeyB, PathToUtf8(std::filesystem::absolute(SourcePath)));
     }
 

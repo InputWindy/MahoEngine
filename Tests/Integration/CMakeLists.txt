@@ -569,6 +569,21 @@ if(MAHO_TEST_EXTERNAL_PROVIDERS)
     set_tests_properties(Gameplay.WorldAssets PROPERTIES TIMEOUT 60)
 endif()
 
+include(MaterialXAssetTests.cmake)
+include(MaterialXRenderTests.cmake)
+if(MAHO_TEST_EXTERNAL_PROVIDERS AND TARGET Maho::AssetCompiler AND MAHO_ASSET_MATERIALX)
+    add_executable(MahoMaterialXCompilerTests MaterialXCompilerTests.cpp
+        "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+    maho_configure_target(MahoMaterialXCompilerTests)
+    target_link_libraries(MahoMaterialXCompilerTests PRIVATE Maho::Runtime Maho::AssetCompiler)
+    if(MAHO_PLATFORM STREQUAL "MacOS")
+        target_sources(MahoMaterialXCompilerTests PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+    endif()
+    maho_link_plugins(MahoMaterialXCompilerTests)
+    add_test(NAME Integration.MaterialXCompiler COMMAND MahoMaterialXCompilerTests
+        WORKING_DIRECTORY "$<TARGET_FILE_DIR:MahoMaterialXCompilerTests>")
+    set_tests_properties(Integration.MaterialXCompiler PROPERTIES TIMEOUT 120)
+endif()
 if(MAHO_TEST_EXTERNAL_PROVIDERS AND TARGET Maho::AssetCompiler)
     # Asset Pipeline E2E: Single-pass offline DCC -> .masset/.mpak (Texture BC7/ASTC, StaticMesh+LOD+Meshlets,
     # SkeletalMesh+Skeleton+Animation, Audio PCM pages, DataAsset, 2-level DDC) + Runtime AssetIO async streaming.

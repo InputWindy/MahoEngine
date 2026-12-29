@@ -49,6 +49,14 @@ Context.Blackboard->Emplace<FView>(View);
 - 主视图 `FView::Residency` 限制本图使用的设备本地几何缓冲容量和唯一材质纹理的紧密 mip 字节数。默认无限制。覆盖其他视图共享的常驻集。用 `FSceneUploadStats::DeviceResidentBytes`、`MaterialTextures` 和 `MaterialTextureBytes` 查询。纹理依句柄去重，按块压缩格式向上取整。预算不足时拒绝该图，之前已经确认的版本可继续使用。这些数值不含驱动对齐、其他飞行槽、暂存和着色附件，也不自动触发资源淘汰。
 - `FLighting::Background` 可明确提供线性上下半球背景。逆投影同时适配透视和正交相机。只处理深度为空的像素，透明阶段在其上合成。留空时背景透明。它与照亮表面的天空 SH、环境反射贴图彼此独立。
 
+## 绑定材质文档与半透明输出
+
+[BindSurfaceDocument](Public/GPUDriven/SurfaceDocument.h) 在挂载前将一份 `FSurfaceDocument` 与一组实例数据绑定为独立的 `FSurface` 行。同一份文档可以多次绑定。分别传入唯一的材质 GUID，按 `FSurfaceParameter::Property` 提供外部属性，按 `FSurfaceTexture::Name` 提供采样图像。必需属性缺失、图像缺失、未知键或重复键会返回失败并保留原行，未覆盖的可选属性使用文档默认值。挂载后用 `FSurfaceParameter::Name` 更新允许编辑的数值。
+
+图像由调用方按资产标识解析并保持存活。依据 `SRGB` 选择硬件解码或预先线性化的颜色数据，Alpha 使用线性值。按 `Clamp` 与 `Nearest` 选择地址模式和过滤方式，在 RHI 登记对应采样器。不同的采样方式要传入各自的登记槽。绑定函数不读取文件，也无法从槽号反查采样器或预处理过程。
+
+GPU Driven 的半透明表面程序可调用 `SetOpticalOpacity(value)`。最终送入排序 Alpha 或加权 OIT 的不透明度为覆盖率乘以限制在 [0,1] 的光学系数，未设置时系数为 1。该系数仅影响混合，不能用于遮罩裁剪、深度或投影。可用 `normalize(mp.WorldPos - mp.CameraPosition)` 取得 MaterialX 从眼睛指向表面的世界方向。每个视图的相机与网格共用场景原点，来自 `Lighting->Camera`、`Visibility->Camera` 或仅直绘时的 `DirectCamera`。使用光学系数的程序必须选择 `ESurfaceBlend::Translucent` 并装配半透明 Pass。见[多实例与相机移动的像素回读](../../../../Tests/Integration/MaterialXRenderTests.cpp)。
+
 ## 局部更新刚体实例
 
 [IBackend::UpdateTransforms](Public/GPUDriven/Backend.h) 接收上次构建的不可变包、直接后继快照和 [Gameplay 的实例变换记录](../../../Gameplay/Features/RenderFeature/README.md#实例流动态网格与样条)。项目在提取时按变化实例生成记录。只允许实例化静态网格和植被的局部变换、相应的流版本与批次包围盒发生变化。相机、光源、精灵与贴花可在原位置保持同键更新。首次输入、跨场景、漏掉中间发布、改动布局或资源时调用 `Build`。默认实现要求整个几何包只含刚体且批内实例均有身份，替代后端可明确报出需要完整输入。更新被拒绝时原包保持可用。

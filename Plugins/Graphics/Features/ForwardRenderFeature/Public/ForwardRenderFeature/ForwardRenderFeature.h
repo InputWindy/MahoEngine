@@ -387,6 +387,11 @@ public:
                 Error = "Invalid forward surface program";
                 return false;
             }
+            if (Program.Inputs().OpticalOpacity)
+            {
+                Error = "SetOpticalOpacity requires GPUDriven translucency: " + Program.Name;
+                return false;
+            }
             Count = std::max(Count,Program.TextureCount);
         }
         if (Count != FShader::Layout.TextureCount)
