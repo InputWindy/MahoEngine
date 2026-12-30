@@ -1,4 +1,6 @@
-# MahoEngine · gameengine
+# MahoEngine · classicRTS
+
+本分支提供 [ClassicRTS 即时战略示例](Samples/ClassicRTS/README.md)。在仓库根目录运行 `./Samples/ClassicRTS/Build.ps1 -Verify` 可构建并运行两局无头模拟。图形遭遇战使用本地数据包，接入方式见示例说明。
 
 `gameengine` 是通用 C++20 游戏引擎的开发基线。这里维护跨项目插件、框架、公共样例和契约测试。具体游戏的宿主、资产和项目特化留在各自的模板分支。
 

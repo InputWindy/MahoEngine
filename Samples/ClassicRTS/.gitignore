@@ -1,0 +1,11 @@
+# Only the example script is tracked. Runtime input and test captures stay local.
+/Content/*
+!/Content/Commander.lua
+/Skirmish/
+/Release/
+/Preview/
+/Screens/
+*.ppm
+*.sav
+*.log
+controls.cfg
