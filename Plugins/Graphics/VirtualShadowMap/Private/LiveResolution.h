@@ -28,11 +28,24 @@ struct FMarkLive
 vec4 readVector(uint i) {
     return uintBitsToFloat(uvec4(ProjectionData[i],ProjectionData[i+1u],ProjectionData[i+2u],ProjectionData[i+3u]));
 }
+// The live path has at most 17 * 16384 pages. The quantized depth
+// bound is in [1,257], so a 19-bit page and a 9-bit bound fit in a
+// single atomic word. Even a request for page zero is nonzero.
+shared uint pageBounds[64];
+void publishBound(uint word) {
+    if(atomicMax(Feedback[word>>9u],word&511u)==0u)atomicAdd(Counters[8],1u);
+}
 void mark(uint level,ivec2 p,uint farthest) {
     uint i=level*16384u+uint(p.y)*128u+uint(p.x);
-    if(atomicMax(Feedback[i],farthest)==0u)atomicAdd(Counters[8],1u);
+    uint slot=(uint(p.x)+7u*uint(p.y)+19u*level)&63u;
+    uint word=(i<<9u)|farthest;
+    uint old=atomicMax(pageBounds[slot],word);
+    // For the same page, max(word) keeps the exact farthest bound.
+    // For different pages, the larger packed key stays in the slot.
+    // Forward the loser immediately, including an evicted aggregate.
+    if(old!=0u && (old>>9u)!=i)publishBound(min(old,word));
 }
-void main(){
+void requestPages(){
     ivec2 xy=ivec2(gl_GlobalInvocationID.xy), extent=textureSize(Depth,0);
     if(any(greaterThanEqual(xy,extent)))return;
     float z=texelFetch(Depth,xy,0).x;
@@ -63,6 +76,16 @@ void main(){
     // One interval covers small Z motion without churning cached pages.
     uint farthest=1u+uint(ceil((1.-uvz.z)*256.));
     for(int y=lo.y;y<=hi.y;++y)for(int x=lo.x;x<=hi.x;++x)mark(level,ivec2(x,y),farthest);
+}
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    pageBounds[lane]=0u;
+    barrier();
+    // Invalid depth and clipped invocations still reach both barriers.
+    requestPages();
+    barrier();
+    uint word=pageBounds[lane];
+    if(word!=0u)publishBound(word);
 }
 )glsl";
 };

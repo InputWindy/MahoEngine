@@ -65,6 +65,7 @@ class FGeometryUpload
         FRDGBufferHandle To;
         std::vector<FRegion> Regions;
     };
+    bool PreservePrefix = false;
     std::vector<FDestination> Destinations;
     std::shared_ptr<FGeometryStaging> Stage;
     std::vector<FRDGSubmissionTicket> Pending;
@@ -73,8 +74,9 @@ public:
     // Only new private host storage is written here. Borrowed slot-owned
     // tables are left in Writes, in their original order, for admission.
     bool Prepare(IRHIResources& Device, std::span<FBuffer* const> Buffers,
-                 std::vector<FRHIHostBufferWrite>& Writes)
+                 std::vector<FRHIHostBufferWrite>& Writes, bool Retained = false)
     {
+        PreservePrefix = Retained;
         using U = ERHIBufferUsage;
         std::uint64_t Offset = 0;
         std::vector<FRHIHostBufferWrite> Data;
@@ -159,7 +161,10 @@ public:
         Batch.reserve(Destinations.size());
         for (const auto& Dest : Destinations)
         {
-            const auto To = Dest.Target.Import(Graph,B::Undefined);
+            // Partial updates preserve a previously accepted prefix.
+            const auto Initial = !PreservePrefix || Dest.Regions.front().To == 0 ? B::Undefined
+                : HasFlag(Dest.Target.Desc.Usage, ERHIBufferUsage::Index) ? B::IndexInput : B::ShaderRead;
+            const auto To = Dest.Target.Import(Graph,Initial);
             if (!To.IsValid()) return false;
             Batch.push_back({To,Dest.Regions});
             Copies += Dest.Regions.size();

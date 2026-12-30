@@ -462,9 +462,7 @@ FMaterialAsset MakeMaster(bool Resolve, const FMaterialSurfaceProgram& Program)
 vec3 surfacePosition(uint row, vec3 world, vec2 uv0, float time) {
     return materialPosition(uint(PARAM_FOR_SilhouetteId(row)),world,uv0,time);
 }
-float surfaceOpacity(uint row, float alpha, vec2 uv0, float time) {
-    return materialOpacity(uint(PARAM_FOR_SilhouetteId(row)),alpha,uv0,time);
-}
+#define surfaceOpacity(row,a,uv0,t) materialOpacity(uint(PARAM_FOR_SilhouetteId(row)),a,uv0,t)
 )glsl";
     }
     else Library += "\n#define surfacePosition(r,p,uv,t) (p)\n#define surfaceOpacity(r,a,uv,t) (a)\n";

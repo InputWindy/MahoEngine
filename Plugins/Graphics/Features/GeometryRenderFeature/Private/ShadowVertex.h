@@ -119,6 +119,52 @@ public:
         return true;
     }
 
+    // Retained casters can share these exact inputs across instances.
+    // Preserve the order of all active UNorm16 lanes and the actual sum.
+    struct FInfluences
+    {
+        std::array<float,4> Weights{};
+        std::array<std::uint16_t,4> Bones{};
+
+        explicit FInfluences(const FSkinnedMeshVertex& V) noexcept
+        {
+            float Total = 0;
+            unsigned N = 0;
+            for (unsigned I=0; I<4; ++I)
+            {
+                const float W = V.BoneWeights[I] / 65535.f;
+                Total += W;
+                if (!W) continue;
+                Weights[N] = W;
+                Bones[N++] = V.BoneIndices[I];
+            }
+            for (unsigned I=0; I<N; ++I) Weights[I] /= Total;
+        }
+
+        bool operator<(const FInfluences& B) const noexcept
+        {
+            return Bones != B.Bones ? Bones < B.Bones : Weights < B.Weights;
+        }
+    };
+
+    // One product per distinct set of influences within this selected
+    // object and palette. Keep all four rows and the original association.
+    bool SkinMatrix(const FInfluences& V, FMat4& Result) const noexcept
+    {
+        if (!V.Weights[0]) return false;
+        FMat4 Blend{{}};
+        for (unsigned I=0; I<4 && V.Weights[I]; ++I)
+        {
+            if (V.Bones[I] >= Batch->Bones.size()) return false;
+            const auto& Bone = Batch->Bones[V.Bones[I]];
+            for (unsigned K=0; K<16; ++K) Blend.M[K] += V.Weights[I] * Bone[K];
+        }
+        const float Det = Blend.Col(0).XYZ().Dot(Blend.Col(1).XYZ().Cross(Blend.Col(2).XYZ()));
+        if (!std::isfinite(Det) || Det == 0) return false;
+        Result = World * Blend;
+        return true;
+    }
+
 private:
     static FVec3 Vector(const FShaderFloat3& V) noexcept { return {V[0], V[1], V[2]}; }
 
@@ -135,26 +181,9 @@ private:
     // UNorm16 sum. Keep all four rows through the world * skin product.
     bool Skin(const FSkinnedMeshVertex& V, FVec3& P) const noexcept
     {
-        std::array<float, 4> Weights{};
-        float Total = 0;
-        for (unsigned I = 0; I < 4; ++I)
-        {
-            Weights[I] = V.BoneWeights[I] / 65535.f;
-            Total += Weights[I];
-        }
-        if (!Total) return false;
-        FMat4 Blend{{}};
-        for (unsigned I = 0; I < 4; ++I)
-        {
-            if (!Weights[I]) continue;
-            if (V.BoneIndices[I] >= Batch->Bones.size()) return false;
-            const auto& Bone = Batch->Bones[V.BoneIndices[I]];
-            const float W = Weights[I] / Total;
-            for (unsigned K = 0; K < 16; ++K) Blend.M[K] += W * Bone[K];
-        }
-        const float Det = Blend.Col(0).XYZ().Dot(Blend.Col(1).XYZ().Cross(Blend.Col(2).XYZ()));
-        if (!std::isfinite(Det) || Det == 0) return false;
-        P = ((World * Blend) * FVec4{V.Position[0],V.Position[1],V.Position[2],1.f}).XYZ();
+        FMat4 Transform;
+        if (!SkinMatrix(FInfluences(V),Transform)) return false;
+        P = (Transform * FVec4{V.Position[0],V.Position[1],V.Position[2],1.f}).XYZ();
         return true;
     }
 

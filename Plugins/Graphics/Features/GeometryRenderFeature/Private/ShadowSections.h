@@ -129,7 +129,7 @@ struct FShadowSection
 };
 
 inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowSection>& Selected,
-                                 std::string& Error)
+                                 std::string& Error, std::size_t Begin = 0)
 {
     const auto Fail = [&](const char* Reason) { Error = Reason; return false; };
     const auto& Scene = Input.Scene;
@@ -143,9 +143,12 @@ inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowS
         return Fail("Invalid shadow surface or geometry table");
     if (!Input.Mask) return true;
 
-    if (Input.Mask == UINT32_MAX) Selected.reserve(Scene.Candidates.size());
+    // Begin is an already validated, unchanged rigid range. No object
+    // may contribute sections on both sides of the boundary.
+    if (Begin > Scene.Candidates.size()) return Fail("Invalid shadow section range");
+    if (Input.Mask == UINT32_MAX) Selected.reserve(Scene.Candidates.size()-Begin);
     std::vector<const FCandidate*> Last(Scene.Objects.size());
-    for (std::size_t I = 0; I < Scene.Candidates.size(); ++I)
+    for (std::size_t I = Begin; I < Scene.Candidates.size(); ++I)
     {
         const auto& C = Scene.Candidates[I];
         if (!C.Intent.IsValid()) return Fail("Invalid shadow render intent");
@@ -240,6 +243,13 @@ class FShadowRemap
     std::uint32_t Object = UINT32_MAX, Batch = 0, Base = 0, Binding = 0, First = 0;
 public:
     explicit FShadowRemap(const FShadowScene& Input) : Reader(Input.Scene, Input.Heights) {}
+
+    // Local indices restart at zero when the preceding stream was sealed.
+    void Reset() noexcept
+    {
+        Remap.clear();
+        Object = UINT32_MAX;
+    }
 
     template<class TAppend>
     bool Map(const FCandidate& C, std::span<const std::uint32_t> Source, std::uint32_t Group,

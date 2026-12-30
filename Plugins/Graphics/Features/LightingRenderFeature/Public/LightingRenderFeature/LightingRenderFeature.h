@@ -10,7 +10,8 @@ namespace Maho::GPUDriven
 struct FLitViews { std::size_t Count = 0; };
 
 template<class TLights, class TShadowPipeline, class TGI,
-         class TShading = std::conditional_t<TLights::bMega, typename TLights::FMegaShading, FStandardShading>>
+         class TShading = std::conditional_t<TLights::bMega, typename TLights::FMegaShading, FStandardShading>,
+         bool WithPanorama = false, bool WithDiffuseVolume = false, bool FilterSun = false>
 struct TDeferredLightingTraits
 {
     using FShading = TShading;
@@ -28,11 +29,19 @@ struct TDeferredLightingTraits
         using Local = std::conditional_t<TLights::bClustered,
             std::conditional_t<TLights::bMega, std::index_sequence<0,1,2>, std::index_sequence<0,1>>,
             std::conditional_t<TLights::bMega, std::index_sequence<0,2>, std::index_sequence<0>>>;
-        return []<std::size_t... I>(std::index_sequence<I...>)
+        const auto Layouts = []<std::size_t... I>(std::index_sequence<I...>)
         {
             if constexpr (TGI::Cards) return std::index_sequence<I..., (I+3)..., (I+6)...>{};
             else return std::index_sequence<I...>{};
         }(Local{});
+        return []<std::size_t... I>(std::index_sequence<I...>)
+        {
+            if constexpr (WithPanorama && WithDiffuseVolume)
+                return std::index_sequence<I..., (I+9)..., (I+18)..., (I+27)...>{};
+            else if constexpr (WithDiffuseVolume) return std::index_sequence<I..., (I+18)...>{};
+            else if constexpr (WithPanorama) return std::index_sequence<I..., (I+9)...>{};
+            else return std::index_sequence<I...>{};
+        }(Layouts);
     }
     using FVariants = decltype(Variants());
     static constexpr std::size_t ResolveVariantCount =
@@ -59,11 +68,11 @@ public:
 };
 
 
-template<class TLights, class TShadowPipeline, class TGI, class TShading>
-struct TDeferredLightingTraits<TLights, TShadowPipeline, TGI, TShading>::FBackend
+template<class TLights, class TShadowPipeline, class TGI, class TShading, bool WithPanorama, bool WithDiffuseVolume, bool FilterSun>
+struct TDeferredLightingTraits<TLights, TShadowPipeline, TGI, TShading, WithPanorama, WithDiffuseVolume, FilterSun>::FBackend
 {
     using FPolicies = typename TShadowPipeline::FPolicies;
-    decltype(LightingShaders::ResolveSets<FVariants,FShading>(static_cast<FPolicies*>(nullptr))) Resolve;
+    decltype(LightingShaders::ResolveSets<FVariants,FShading,FilterSun>(static_cast<FPolicies*>(nullptr))) Resolve;
     LightingShaders::FSurfaceLayout Layout;
 
     bool Initialize(const FRenderContext& Ctx)
@@ -110,7 +119,7 @@ struct TDeferredLightingTraits<TLights, TShadowPipeline, TGI, TShading>::FBacken
                     if (!Bound.MatchesLocalLight(Light.Projection, Kind, Light.Position, Light.Radius)) return false;
                 }
                 using TPolicy = std::remove_cvref_t<decltype(Bound)>;
-                auto& Set = std::get<LightingShaders::TResolveSet<TPolicy, FVariants, FShading>>(Resolve);
+                auto& Set = std::get<LightingShaders::TResolveSet<TPolicy, FVariants, FShading, FilterSun>>(Resolve);
                 if (!Set.Record(Ctx, Bind, Bound, Target)) return false;
                 Geometry.Lighting = List.Buffers;
                 Images.SceneColor = {Target, ERenderAlpha::Opaque};

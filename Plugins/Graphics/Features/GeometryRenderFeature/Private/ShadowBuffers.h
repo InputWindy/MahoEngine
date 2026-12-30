@@ -32,25 +32,56 @@ public:
         std::string_view Name;
         ERHIBufferUsage Usage;
         std::span<const std::byte> Bytes;
+        std::span<const std::byte> Prefix{};
+        // Nonzero only for a counted stream. Unused capacity is never
+        // interpreted as data, and a tight allocation is always sufficient.
+        std::uint64_t Headroom = 0;
     };
 
-    bool Upload(const std::array<FStream,N>& Streams)
+    // A producer may donate an exclusive, retired packet with identical
+    // prefix bytes. Never take its allocations until the upload is accepted.
+    bool Retire() noexcept
+    {
+        if (!Device || !Transfer.Ready()) return false;
+        Pins = {};
+        Transfer = {};
+        return true;
+    }
+
+    bool Upload(const std::array<FStream,N>& Streams, TShadowBuffers* Retired = nullptr)
     {
         std::vector<FRHIHostBufferWrite> Writes;
-        Writes.reserve(N);
+        Writes.reserve(N*2);
+        std::size_t Count = 0;
         std::array<FBuffer*,N> Targets{};
         for (std::size_t I = 0; I < N; ++I)
         {
             const auto& S = Streams[I];
-            if (S.Bytes.empty()) continue; // no optional silhouette columns
+            const auto Size = S.Bytes.size() + S.Prefix.size();
+            if (!Size) continue;
             auto& B = Buffers[I];
-            B.Desc = {S.Bytes.size(), S.Usage | ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuOnly, S.Name};
-            B.Handle = Device->CreateBuffer(B.Desc);
+            B.Desc = {Size, S.Usage | ERHIBufferUsage::TransferDst, ERHIMemoryUsage::GpuOnly, S.Name};
+            const auto* Old = Retired && Retired->Device == Device ? &Retired->Buffers[I] : nullptr;
+            const bool Take = Old && Old->Handle.IsValid() && Old->Desc.Usage == B.Desc.Usage
+                && (Old->Desc.SizeBytes == Size || (S.Headroom && Old->Desc.SizeBytes > Size));
+            if (Take) B.Desc.SizeBytes = Old->Desc.SizeBytes;
+            else if (S.Headroom)
+            {
+                const auto Limit = Device->GetCapabilities().MaxStorageBufferRange;
+                if (Size <= Limit && S.Headroom <= Limit-Size) B.Desc.SizeBytes += S.Headroom;
+            }
+            B.Handle = Take ? std::exchange(Retired->Buffers[I].Handle,{}) : Device->CreateBuffer(B.Desc);
+            if (!B.Handle.IsValid() && B.Desc.SizeBytes != Size)
+            {
+                B.Desc.SizeBytes = Size;
+                B.Handle = Device->CreateBuffer(B.Desc);
+            }
             if (!B.Handle.IsValid()) return false;
-            Writes.push_back({B.Handle, S.Bytes});
-            Targets[Writes.size()-1] = &B;
+            if (!Take && !S.Prefix.empty()) Writes.push_back({B.Handle, S.Prefix});
+            if (!S.Bytes.empty()) Writes.push_back({B.Handle, S.Bytes, S.Prefix.size()});
+            if (!Take || !S.Bytes.empty()) Targets[Count++] = &B;
         }
-        return Transfer.Prepare(*Device, std::span(Targets).first(Writes.size()), Writes) && Writes.empty();
+        return Transfer.Prepare(*Device, std::span(Targets).first(Count), Writes, Retired != nullptr) && Writes.empty();
     }
     void OnDeviceFault() noexcept
     {

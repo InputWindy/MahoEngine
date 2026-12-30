@@ -171,7 +171,7 @@ struct FScene
     // or remove clusters, so it retains only the original material row IDs.
     std::vector<std::uint32_t> SourceMaterialRows;
     TSceneRows<FStaticMeshVertex, false> Vertices;
-    std::vector<FSkinnedMeshVertex> SkinVertices;
+    TSceneRows<FSkinnedMeshVertex, false> SkinVertices;
     TSceneRows<std::uint32_t, false> Indices; // Local to each LOD. Landscape indices are grid point IDs.
     TSceneRows<FCandidate> Candidates;
     std::vector<FBatch> Batches;
@@ -188,12 +188,24 @@ struct FScene
     FVertexChannelStore Channels, SkinChannels;
     std::vector<float> MaterialDisplacements;
 
-    // Only a validated publication can establish a common rigid layout.
+    // Only a validated publication can establish a common draw layout.
     // Editable copies and replacement packets cannot inherit this proof.
-    [[nodiscard]] bool SharesRigidLayout(const FScene& Other) const noexcept
+    [[nodiscard]] bool SharesDrawLayout(const FScene& Other) const noexcept
     {
         return Layout && Layout == Other.Layout && Publication.lock().get() == this
             && Other.Publication.lock().get() == &Other;
+    }
+    [[nodiscard]] bool SharesMotionLayout(const FScene& Other) const noexcept
+    {
+        if (!KnownInstances || !SharesDrawLayout(Other)) return false;
+        for (std::size_t I = 0; I < Batches.size(); ++I)
+            if (Batches[I].Geometry != EGeometry::Rigid && (Batches[I].Geometry != EGeometry::Skin
+                || Batches[I].Bones.size() != Other.Batches[I].Bones.size())) return false;
+        return true;
+    }
+    [[nodiscard]] bool SharesRigidLayout(const FScene& Other) const noexcept
+    {
+        return Batches.size() == 1 && Batches[0].Geometry == EGeometry::Rigid && SharesDrawLayout(Other);
     }
 
 private:
@@ -201,6 +213,7 @@ private:
     struct FInstanceLayout;
     std::shared_ptr<const FInstanceLayout> Layout;
     std::weak_ptr<const FScene> Publication;
+    bool KnownInstances = false;
 };
 
 // Both scenes are immutable. Use the last accepted submission of the same
@@ -244,4 +257,13 @@ public:
         std::string& Error) const = 0;
 };
 [[nodiscard]] std::unique_ptr<IBackend> CreateBackend();
+
+// Publish a direct successor of a default-backend scene. Only skeletal
+// transforms, bounds and pose bindings may change among geometry proxies.
+// Supply every new palette. Omitted unchanged palettes and all mesh,
+// material, displacement and other asset data are inherited from Base.
+// On a missed publication, asset edit, LOD or layout change use Build.
+// No state is committed on failure and no previous scene is retained.
+[[nodiscard]] std::shared_ptr<const FScene> UpdatePoses(const FScene& Base,
+    Gameplay::FRenderSceneSnapshot Snapshot, std::span<const FPoseSource> Poses, std::string& Error);
 } // namespace Maho::GPUDriven

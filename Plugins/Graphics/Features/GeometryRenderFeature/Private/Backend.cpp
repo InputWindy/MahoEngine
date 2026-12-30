@@ -9,9 +9,11 @@
 #include <array>
 #include <bitset>
 #include <cmath>
+#include <compare>
 #include <functional>
 #include <limits>
 #include <map>
+#include <set>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -96,9 +98,37 @@ bool ValidMatrix(const FShaderMatrix4& M)
     return std::isfinite(Det) && Det != 0;
 }
 
+// RegularBlend reads only these two attributes. Keep the exact UNorm16
+// values and the original addition order, including repeated indices.
+// Even zero-weight lanes retain their original positions. Only identical
+// tuples are merged, with no tolerance, remapping or renormalization.
+struct FBlendInputs
+{
+    std::array<std::uint16_t,4> BoneIndices{}, BoneWeights{};
+    auto operator<=>(const FBlendInputs&) const = default;
+};
+
+using FBlendSet = std::shared_ptr<const std::vector<FBlendInputs>>;
+FBlendSet CollectBlends(std::span<const FSkinnedMeshVertex> Vertices)
+{
+    std::vector<FBlendInputs> Inputs;
+    for (const auto& V : Vertices)
+    {
+        unsigned Active = 0;
+        for (auto Weight : V.BoneWeights) Active += Weight != 0;
+        // Mesh validation already rejects empty weights and bounds every
+        // nonzero index. Single influences need only ValidMatrix per bone.
+        if (Active > 1) Inputs.push_back({std::to_array(V.BoneIndices), std::to_array(V.BoneWeights)});
+    }
+    std::ranges::sort(Inputs);
+    const auto End = std::unique(Inputs.begin(), Inputs.end());
+    return std::make_shared<const std::vector<FBlendInputs>>(Inputs.begin(), End);
+}
+
 // Mirror FSkinVertexFactory's normalized UNorm16 weights. The affine
 // translation has no effect on the normal transform's determinant.
-bool RegularBlend(const FSkinnedMeshVertex& V, const FPoseSource& Pose)
+template<class T>
+bool RegularBlend(const T& V, const FPoseSource& Pose)
 {
     std::array<float, 4> Weights{};
     float Total = 0;
@@ -278,7 +308,7 @@ struct FMeshEntry
         if (Levels[Level].Stored) return true;
         if (Source.Meta->bIsSkinned)
         {
-            if (!Store(Source.Skinned[Level], Output.SkinVertices, Output.Indices.Edit(), Levels[Level])) return false;
+            if (!Store(Source.Skinned[Level], Output.SkinVertices.Edit(), Output.Indices.Edit(), Levels[Level])) return false;
             // Skin keeps its float2 attribute binding, but silhouette input
             // must equal the half2 seen by the shadow casters. Round once on
             // publication, before any camera, velocity or depth pass.
@@ -383,10 +413,20 @@ bool PrepareSpline(const FSplineMeshSegment& Segment, const FMeshEntry& Mesh,
     return false;
 }
 
+// Immutable mesh facts for pose-only publication. No source payloads,
+// snapshots, bone palettes or pointers into an asset lease are retained.
+struct FSkinBinding
+{
+    FAssetGuid Skeleton;
+    std::uint32_t Batch, RequiredBones;
+    std::vector<FBlendSet> Blends;
+};
+
 class FBuild
 {
 public:
     std::map<std::size_t, FAabb3> InstanceBoxes;
+    std::map<std::size_t, FSkinBinding> Skins;
     bool KnownInstances = true;
     FBuild(FScene& Scene, std::string& Diagnostic) : Out(Scene), Error(Diagnostic) {}
 
@@ -690,6 +730,22 @@ private:
         if (Count > Out.Identities.capacity()) Out.Identities.reserve(Out.Objects.capacity());
         for (const auto& Window : Windows)
             if (!Mesh.Upload(Out, Window.Level)) return Fail("Mesh buffer or 16-bit domain address overflow");
+        if constexpr (Skinned)
+        {
+            auto& Binding = Skins[ProxyIndex];
+            Binding.Skeleton = Meta.SkeletonGuid;
+            Binding.RequiredBones = Mesh.RequiredBones;
+            Binding.Batch = static_cast<std::uint32_t>(Out.Batches.size()-1);
+            for (const auto& Window : Windows)
+                if (Mesh.Blended[Window.Level])
+                {
+                    // A stored skin LOD has exactly one nonempty vertex
+                    // interval. Share this set across all its scene proxies.
+                    auto& Set = BlendsByOffset[Mesh.Levels[Window.Level].Vertex];
+                    if (!Set) Set = CollectBlends(Mesh.Source.Skinned[Window.Level].Vertices);
+                    Binding.Blends.push_back(Set);
+                }
+        }
         for (std::uint32_t I = 0; I < Count; ++I)
         {
             if constexpr (Instanced)
@@ -797,6 +853,7 @@ private:
     std::map<FRevisionKey, const FMeshInstanceStreamView*> Streams;
     std::map<FRevisionKey, const FPoseSource*> Poses;
     std::map<std::tuple<FAssetGuid, FAssetGuid, std::uint64_t>, std::bitset<KMaxMeshLods>> CheckedBlends;
+    std::map<std::uint32_t, FBlendSet> BlendsByOffset;
     std::unordered_map<FAssetGuid, const FHeightSource*, FAssetGuidHasher> Heights;
     std::map<std::pair<FAssetGuid, FAssetGuid>, FAssetGuid> Painted;
     std::unordered_set<std::uint32_t> PaintedRows;
@@ -825,60 +882,26 @@ bool SameBatch(FRenderProxy Old, const FRenderProxy& Next)
 struct FScene::FInstanceLayout
 {
     std::map<std::size_t, FAabb3> Boxes;
+    std::map<std::size_t, FSkinBinding> Skins;
 };
 
 class FSceneCompiler final : public IBackend
 {
-    static void Seal(const std::shared_ptr<FScene>& Scene) noexcept
+    template<class F>
+    static bool CheckChanges(const FScene& Base, const FRenderSceneSnapshot& Snapshot, std::string& Error, F&& Accept)
     {
-        Scene->Publication = Scene;
-        Scene->Objects.Sealed = Scene->Candidates.Sealed = Scene->Identities.Sealed = true;
-        Scene->Vertices.Sealed = Scene->Indices.Sealed = Scene->VertexDomains.Sealed = true;
-    }
-
-public:
-    std::shared_ptr<const FScene> Build(const FSceneInput& Input, std::string& Error) const override
-    {
-        Error.clear();
-        auto Scene = std::make_shared<FScene>();
-        FBuild Compiler(*Scene, Error);
-        if (!Compiler.Run(Input)) return {};
-        if (Compiler.KnownInstances && !Compiler.InstanceBoxes.empty() && Scene->Batches.size() == 1
-            && Scene->Batches.front().Geometry == EGeometry::Rigid)
-        {
-            auto Layout = std::make_shared<FScene::FInstanceLayout>();
-            Layout->Boxes = std::move(Compiler.InstanceBoxes);
-            Scene->Layout = std::move(Layout);
-            Seal(Scene);
-        }
-        return Scene;
-    }
-
-    std::shared_ptr<const FScene> UpdateTransforms(const FScene& Base, FRenderSceneSnapshot Snapshot,
-        std::span<const FMeshInstanceTransformChange> Changes, std::string& Error) const override
-    {
-        Error.clear();
-        const auto Fail = [&](const char* Message) -> std::shared_ptr<const FScene>
-        {
-            Error = Message;
-            return {};
-        };
-        if (!Snapshot || !Base.SharesRigidLayout(Base) || Snapshot->Dimension != Base.Snapshot->Dimension
-            || Snapshot->Origin != Base.Snapshot->Origin || !Snapshot->Revision
-            || !FRenderScenePacket::SameScene(Base.Snapshot, Snapshot))
-            return Fail("Expected the same rigid scene and origin");
-        if (Snapshot == Base.Snapshot && Changes.empty()) return Base.Publication.lock();
+        const auto Fail = [&](const char* Message) { Error = Message; return false; };
         const auto Proxies = Snapshot->ChangesSince(Base.Snapshot);
         if (!Proxies || Snapshot->Revision <= Base.Snapshot->Revision
             || Snapshot->Pages.size() != Base.Snapshot->Pages.size())
             return Fail("Missing direct predecessor or changed scene layout");
-        std::unordered_set<std::size_t> Declared, Revised;
+        std::unordered_set<std::size_t> Declared;
         for (const auto& Proxy : *Proxies)
         {
             const auto I = Proxy.Before;
             if (I != Proxy.After || I >= Base.Snapshot->Size() || !Declared.insert(I).second
                 || (*Base.Snapshot)[I].Key() != Proxy.Key)
-                return Fail("Expected only instance revisions and their world bounds to change");
+                return Fail("Expected stable proxy identities and indices");
         }
         // Even an alternative publisher cannot establish continuity by
         // omitting a change or reporting an index outside a page.
@@ -897,7 +920,7 @@ public:
                 if (A == B) continue;
                 const auto Index = I*FRenderProxyPage::Capacity+J;
                 if (!Declared.contains(Index) || A.Key() != B.Key() || !IsValidRenderProxy(B))
-                    return Fail("Incomplete update or changed instance layout");
+                    return Fail("Incomplete update or changed proxy layout");
                 // These proxy kinds are deliberately absent from Run's
                 // geometry. A following camera must not force a full import.
                 switch (A.Key().Kind)
@@ -908,14 +931,172 @@ public:
                 case ERenderProxyKind::Light:
                 case ERenderProxyKind::Decal: break;
                 default:
-                    if (!Base.Layout->Boxes.contains(Index) || !SameBatch(A,B))
+                    if (!Accept(Index, A, B))
                         return Fail("Changed geometry or batch layout");
-                    Revised.insert(Index);
                 }
                 ++Verified;
             }
         }
-        if (Verified != Declared.size()) return Fail("Unchanged instance stream revision");
+        if (Verified != Declared.size()) return Fail("Unchanged proxy in change set");
+        return true;
+    }
+    static void Seal(const std::shared_ptr<FScene>& Scene) noexcept
+    {
+        Scene->Publication = Scene;
+        Scene->Objects.Sealed = Scene->Candidates.Sealed = Scene->Identities.Sealed = true;
+        Scene->Vertices.Sealed = Scene->Indices.Sealed = Scene->VertexDomains.Sealed = true;
+        Scene->SkinVertices.Sealed = true;
+    }
+
+public:
+    std::shared_ptr<const FScene> Build(const FSceneInput& Input, std::string& Error) const override
+    {
+        Error.clear();
+        auto Scene = std::make_shared<FScene>();
+        FBuild Compiler(*Scene, Error);
+        if (!Compiler.Run(Input)) return {};
+        if (!Compiler.Skins.empty() || (Compiler.KnownInstances && !Compiler.InstanceBoxes.empty()
+            && Scene->Batches.size() == 1 && Scene->Batches.front().Geometry == EGeometry::Rigid))
+        {
+            auto Layout = std::make_shared<FScene::FInstanceLayout>();
+            Layout->Boxes = std::move(Compiler.InstanceBoxes);
+            Layout->Skins = std::move(Compiler.Skins);
+            Scene->Layout = std::move(Layout);
+            Scene->KnownInstances = Compiler.KnownInstances;
+        }
+        // Build owns all writable views. Share immutable pool storage even
+        // when a mixed packet cannot use rigid transform-only publication.
+        Seal(Scene);
+        return Scene;
+    }
+
+    static std::shared_ptr<const FScene> Poses(const FScene& Base, FRenderSceneSnapshot Snapshot,
+        std::span<const FPoseSource> Sources, std::string& Error)
+    {
+        Error.clear();
+        const auto Fail = [&](const char* Message) -> std::shared_ptr<const FScene>
+        {
+            Error = Message;
+            return {};
+        };
+        if (!Snapshot || !Base.Layout || Base.Layout->Skins.empty() || Base.Publication.lock().get() != &Base
+            || Snapshot->Dimension != Base.Snapshot->Dimension || Snapshot->Origin != Base.Snapshot->Origin
+            || !Snapshot->Revision || !FRenderScenePacket::SameScene(Base.Snapshot, Snapshot))
+            return Fail("Expected the same published skinned scene and origin");
+        if (Snapshot == Base.Snapshot && Sources.empty()) return Base.Publication.lock();
+
+        std::map<FRevisionKey, const FPoseSource*> Inputs;
+        for (const auto& P : Sources)
+            if (!P.Pose.IsValid() || !P.Skeleton.IsValid() || P.Bones.empty() || P.Bones.size() > MaxRecords<FShaderMatrix4>
+                || !std::ranges::all_of(P.Bones, ValidMatrix)
+                || !Inputs.emplace(FRevisionKey{P.Pose,P.Revision}, &P).second)
+                return Fail("Invalid or duplicate pose source");
+
+        std::vector<std::size_t> Changed;
+        if (!CheckChanges(Base, Snapshot, Error, [&](std::size_t I, FRenderProxy Before, const FRenderProxy& After)
+        {
+            if (!Base.Layout->Skins.contains(I) || !std::holds_alternative<FSkeletalMeshProxy>(After.Payload)) return false;
+            Before.RelativePosition = After.RelativePosition;
+            Before.Rotation = After.Rotation;
+            Before.Scale = After.Scale;
+            Before.RelativeWorldAabb = After.RelativeWorldAabb;
+            auto& A = std::get<FSkeletalMeshProxy>(Before.Payload);
+            const auto& B = std::get<FSkeletalMeshProxy>(After.Payload);
+            A.Pose = B.Pose;
+            A.PoseRevision = B.PoseRevision;
+            A.Palette = B.Palette;
+            Changed.push_back(I);
+            return Before == After;
+        })) return {};
+
+        auto Next = std::make_shared<FScene>(Base);
+        Next->Snapshot = std::move(Snapshot);
+        FBuild Compiler(*Next,Error);
+        std::vector<FCandidate> Sections;
+        for (const auto I : Changed)
+        {
+            const auto& Binding = Base.Layout->Skins.at(I);
+            auto& Batch = Next->Batches[Binding.Batch];
+            const auto& P = (*Next->Snapshot)[I];
+            const auto& Skin = std::get<FSkeletalMeshProxy>(P.Payload);
+            const auto& Prior = std::get<FSkeletalMeshProxy>((*Base.Snapshot)[I].Payload);
+            if (!Skin.Pose.IsValid())
+                Batch.Bones.assign(Binding.RequiredBones, FVertexObjectData::Identity);
+            else if (Prior.Pose != Skin.Pose || Prior.PoseRevision != Skin.PoseRevision || Prior.Palette != Skin.Palette)
+            {
+                const auto It = Inputs.find({Skin.Pose,Skin.PoseRevision});
+                if (It == Inputs.end() || It->second->Skeleton != Binding.Skeleton
+                    || It->second->Bones.size() < Binding.RequiredBones) return Fail("Missing or incompatible pose");
+                const auto& Pose = *It->second;
+                for (const auto& Set : Binding.Blends)
+                    for (const auto& InputsForVertex : *Set)
+                        if (!RegularBlend(InputsForVertex,Pose)) return Fail("Singular or non-finite skinning blend");
+                Batch.Bones.assign(Pose.Bones.begin(),Pose.Bones.end());
+            }
+            auto Object = Base.Objects[Batch.ObjectIndex];
+            const auto World = FMat4::MakeTRS(P.RelativePosition,P.Rotation,P.Scale);
+            std::ranges::copy(World.M,Object.World.begin());
+            Object.PreviousWorld = Object.World;
+            const auto Center = P.RelativeWorldAabb.Center(), Half = P.RelativeWorldAabb.HalfExtent();
+            if (!ValidMatrix(Object.World) || !P.RelativeWorldAabb.IsValid() || !Center.IsFinite() || !Half.IsFinite())
+                return Fail("Invalid pose transform or bounds");
+            auto& Objects = Next->Objects;
+            Objects.EditPage(Batch.ObjectIndex/Objects.PageSize)[Batch.ObjectIndex%Objects.PageSize] = Object;
+            Sections.clear();
+            for (std::size_t J = 0; J < Batch.Count; ++J)
+            {
+                auto& C = Sections.emplace_back(Base.Candidates[Batch.First+J]);
+                C.Center = {Center.X,Center.Y,Center.Z,C.Center[3]};
+                C.HalfSize = {Half.X,Half.Y,Half.Z,C.HalfSize[3]};
+            }
+            if (!Next->MaterialDisplacements.empty() && !Compiler.ExpandDisplacements(Sections)) return {};
+            auto& Table = Next->Candidates;
+            for (std::size_t J = 0; J < Batch.Count; ++J)
+            {
+                const auto At = Batch.First+J;
+                Table.EditPage(At/Table.PageSize)[At%Table.PageSize] = Sections[J];
+            }
+        }
+        // Shared palette keys must produce identical bones on every consumer,
+        // including instances whose proxy stayed unchanged.
+        std::set<FRevisionKey> Matched;
+        for (const auto& [Index,Binding] : Base.Layout->Skins)
+        {
+            const auto& S = std::get<FSkeletalMeshProxy>((*Next->Snapshot)[Index].Payload);
+            const auto It = Inputs.find({S.Pose,S.PoseRevision});
+            if (It == Inputs.end()) continue;
+            const auto& Pose = *It->second;
+            if (Binding.Skeleton != Pose.Skeleton ||
+                !std::ranges::equal(Pose.Bones,Next->Batches[Binding.Batch].Bones))
+                return Fail("Inconsistent palette for a shared pose revision");
+            Matched.insert(It->first);
+        }
+        if (Matched.size() != Inputs.size()) return Fail("Unreferenced pose source");
+        Seal(Next);
+        return Next;
+    }
+
+    std::shared_ptr<const FScene> UpdateTransforms(const FScene& Base, FRenderSceneSnapshot Snapshot,
+        std::span<const FMeshInstanceTransformChange> Changes, std::string& Error) const override
+    {
+        Error.clear();
+        const auto Fail = [&](const char* Message) -> std::shared_ptr<const FScene>
+        {
+            Error = Message;
+            return {};
+        };
+        if (!Snapshot || !Base.SharesRigidLayout(Base) || Snapshot->Dimension != Base.Snapshot->Dimension
+            || Snapshot->Origin != Base.Snapshot->Origin || !Snapshot->Revision
+            || !FRenderScenePacket::SameScene(Base.Snapshot, Snapshot))
+            return Fail("Expected the same rigid scene and origin");
+        if (Snapshot == Base.Snapshot && Changes.empty()) return Base.Publication.lock();
+        std::unordered_set<std::size_t> Revised;
+        if (!CheckChanges(Base, Snapshot, Error, [&](std::size_t Index, const auto& A, const auto& B)
+        {
+            if (!Base.Layout->Boxes.contains(Index) || !SameBatch(A,B)) return false;
+            Revised.insert(Index);
+            return true;
+        })) return {};
         auto Next = std::make_shared<FScene>(Base);
         Next->Snapshot = std::move(Snapshot);
         std::unordered_set<std::uint32_t> Written;
@@ -967,6 +1148,12 @@ public:
         return Next;
     }
 };
+
+std::shared_ptr<const FScene> UpdatePoses(const FScene& Base, FRenderSceneSnapshot Snapshot,
+    std::span<const FPoseSource> Poses, std::string& Error)
+{
+    return FSceneCompiler::Poses(Base, std::move(Snapshot), Poses, Error);
+}
 
 std::unique_ptr<IBackend> CreateBackend()
 {

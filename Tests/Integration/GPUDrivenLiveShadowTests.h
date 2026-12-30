@@ -197,6 +197,7 @@ struct FCountedCasters final : Sh::IVirtualCasters
     Sh::IVirtualCasters& Source;
     mutable unsigned Imports = 0;
     mutable unsigned Clusters = 0, Groups = 0;
+    VirtualShadow::FPageGeometry::FTransition Transition{};
     enum class EMode { Original, Linear, Invalid } Mode = EMode::Original;
     explicit FCountedCasters(Sh::IVirtualCasters& Value) : Source(Value) {}
 
@@ -205,6 +206,7 @@ struct FCountedCasters final : Sh::IVirtualCasters
     {
         ++Imports;
         if (!Source.Import(G,Out)) return false;
+        if (Transition.From) Out.Transition=Transition;
         Clusters=Out.ClusterCount;
         Groups=Out.ClusterGroupCount;
         if (Mode==EMode::Linear) Out.ClusterGroupCount=0;
@@ -580,11 +582,79 @@ void TestLiveShadows(FRun& Run)
     EXPECT(Patch.Counts[0]==2 && Patch.Counts[6]==2 && Patch.Counts[7]==4);
     EXPECT((Darker[0]==0) != (Darker[2]==0));
     EXPECT((Darker[0]==Lit[0] || Darker[2]==Lit[2]) && !Darker[1] && !Darker[3]);
+    {
+        // Move the patch to the adjacent page across the 63/64 word
+        // boundary. Also dirty a third page through the explicit list.
+        auto Moved=*Scene;
+        const auto It=std::ranges::find(Moved.Candidates,Test::Patch,&FCandidate::VisibilityMask);
+        EXPECT(It!=Moved.Candidates.end());
+        It->Center[1]=Moved.Objects[It->Draw.ObjectIndex].World[13]=-.2f;
+        std::string Error;
+        auto MovedCasters=CreateVirtualCasters(Device.ResourceAccess(),{Moved,Surfaces,Base | Test::Patch},Error);
+        EXPECT(MovedCasters);
+        Test::FCountedCasters Data(*MovedCasters);
+        const VirtualShadow::FBounds Destination{{-.28f,-.31f,.8f},{-.08f,-.09f,.9f}};
+        const VirtualShadow::FBounds Third{{.08f,.09f,.8f},{.28f,.31f,.9f}};
+        const std::array Delta{Area,Destination};
+        const std::array Explicit{Third,Third};
+        Data.Transition={Shadows.Revision,Shadows.Revision+1,Delta};
+        ++Shadows.Revision;
+        Shadows.Casters=&Data;
+        Shadows.Invalidate=Explicit;
+        const auto Update=Sample();
+        EXPECT(Update.Counts[2]==1 && Update.Counts[3]==3 && Samples()!=Darker);
+        const auto Updated=Run.Pixels;
+        Shadows.Invalidate={};
+        EXPECT(Sample().Counts[2]==4 && Run.Pixels==Updated);
+        ++Shadows.Revision;
+        Data.Transition={};
+        EXPECT(Sample().Counts[3]==4 && Run.Pixels==Updated);
+        ++Shadows.Revision;
+        Shadows.Casters=Edited.get();
+        EXPECT(Sample().Counts[3]==4 && Samples()==Darker);
+        Shadows.Invalidate={&Area,1};
+    }
     Shadows.Casters = Original.get();
     const auto Removed = Sample();
     EXPECT(Removed.Counts[2]==3 && Removed.Counts[3]==1 && Removed.Counts[0]==1 && Samples()==Lit);
     Shadows.Invalidate = {};
     EXPECT(Sample().Counts[2]==4 && Samples()==Lit);
+
+    {
+        // Two pages per receiver pixel along each axis. The map clips
+        // the fully covered centre to 64x64 unique requests. Each 8x8
+        // group necessarily collides in the 64-entry aggregation table.
+        const auto Saved=Shadows.Resolution;
+        Shadows.Resolution.NearRadius=.125f;
+        const auto Dense=Sample(Test::Receiver,2.f);
+        EXPECT(Dense.Counts[8]==4096 && Dense.Counts[1]==4096 && Dense.Counts[4]==4092);
+
+        // Force the highest level while retaining half-metre pages.
+        // Exercise both extreme addresses and the other word boundaries.
+        const VirtualShadow::FBounds Low{{-.28f,-.31f,.8f},{-.08f,-.09f,.9f}};
+        const VirtualShadow::FBounds High{{.08f,.09f,.8f},{.28f,.31f,.9f}};
+        const VirtualShadow::FBounds Outside{{99,99,0},{100,100,1}};
+        const std::array Diagonal{Low,High,Outside,Low};
+        Shadows.Resolution.QualityBias=16;
+        Shadows.Resolution.MaxPressureLevels=0;
+        struct FCase { unsigned Levels; float Offset; };
+        for (auto C : {FCase{1,31.5f},FCase{5,16.f},FCase{13,-16.f},FCase{17,-31.5f}})
+        {
+            const auto Bit=1u<<(C.Levels-1u);
+            Shadows.Resolution.Levels=C.Levels;
+            Shadows.Resolution.NearRadius=16.f/float(Bit);
+            Light.Camera[0]=Light.Camera[1]=C.Offset;
+            const auto First=Sample();
+            EXPECT(First.Counts[8]==4 && First.Counts[10]==Bit && First.Counts[3]==4);
+            Shadows.Invalidate=Diagonal;
+            const auto Partial=Sample();
+            EXPECT(Partial.Counts[2]==2 && Partial.Counts[3]==2 && Partial.Counts[10]==Bit);
+            Shadows.Invalidate={};
+        }
+        Shadows.Resolution=Saved;
+        Light.Camera[0]=Light.Camera[1]=0;
+        EXPECT(Sample().Counts[3]==4 && Samples()==Lit);
+    }
 
     // Spatial culling must preserve the exact masked result on full and
     // partial redraws. Leave the useful casters in the final short group.
@@ -847,6 +917,10 @@ void TestLiveShadows(FRun& Run)
     // Returning to the accepted one must still hit every page.
     for (auto Stage : {Test::FProbe::EReject::Abort,Test::FProbe::EReject::Admission})
     {
+        Shadows.Invalidate={&Area,1};
+        Reject(Stage,true);
+        Shadows.Invalidate={};
+        EXPECT(Sample().Counts[2]==4);
         ++Shadows.Revision;
         Reject(Stage,true);
         --Shadows.Revision;

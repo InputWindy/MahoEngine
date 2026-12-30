@@ -281,8 +281,30 @@ struct FMaterialSilhouettes
 )glsl";
         std::string Vertex = "\nvec3 materialPosition(uint program, const vec3 world, const vec2 uv0, const float time) {\n"
             "    switch(program) {\n";
-        std::string Mask = "\nfloat materialOpacity(uint program, float alpha, const vec2 uv0, const float time) {\n"
-            "    switch(program) {\n";
+        // Coverage is evaluated at a raster sample. Expand the coordinate at
+        // the call site only: vertex and compute libraries share this source.
+        // Each 2x2 quadrant spans all four quartiles. The 4-pixel period also
+        // preserves phase across aligned shadow pages and atlas tiles.
+        const bool Ordered = std::ranges::any_of(Programs, [](const auto& P)
+        {
+            return P.Coverage.find("OrderedCoverage") != std::string::npos;
+        });
+        std::string Mask;
+        if (Ordered)
+        {
+            Mask = R"glsl(
+float mahoOrderedCoverage(float alpha,uvec2 p) {
+    uint a=(p.x^p.y)&3u, b=p.y&3u;
+    uint rank=((a&1u)<<3u)|((b&1u)<<2u)|(a&2u)|(b>>1u);
+    return float(alpha>(float(rank)+.5)/16.);
+}
+#define OrderedCoverage(a) mahoOrderedCoverage((a),mahoSampleCell)
+#define materialOpacity(id,a,uv,t) mahoRasterOpacity(id,a,uv,t,uvec2(gl_FragCoord.xy))
+float mahoRasterOpacity(uint program, float alpha, const vec2 uv0, const float time, const uvec2 mahoSampleCell) {
+)glsl";
+        }
+        else Mask = "\nfloat materialOpacity(uint program, float alpha, const vec2 uv0, const float time) {\n";
+        Mask += "    switch(program) {\n";
         std::uint32_t Id = 0;
         for (const auto& P : Programs)
         {
@@ -298,7 +320,7 @@ struct FMaterialSilhouettes
                 Mask += Label + P.Coverage + "\n        return clamp(alpha,0.0,1.0);\n    }\n";
         }
         return Library + Vertex + "    default: return world;\n    }\n}\n" + Mask
-            + "    default: return alpha;\n    }\n}\n";
+            + "    default: return alpha;\n    }\n}\n" + (Ordered ? "#undef OrderedCoverage\n" : "");
     }
 };
 

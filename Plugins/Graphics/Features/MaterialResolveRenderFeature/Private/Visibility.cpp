@@ -127,6 +127,7 @@ const IMaterialPassTemplate& VisibilityTemplate() noexcept { return Resolve; }
 struct FVisibilityMaterials
 {
     std::uint32_t MaterialCount{}, SlotCount{}, ProgramCount{}, OrderedCount{}, OrderOffset{};
+    std::uint32_t SingleDisplacementSlot = UINT32_MAX;
     std::vector<std::uint32_t> Remap;
     bool HasDisplacementImages{};
     std::vector<bool> NeedsImages;
@@ -187,12 +188,17 @@ std::shared_ptr<const FVisibilityMaterials> CompileVisibilityMaterials(
             return Invalid("Visibility silhouette mapping too large");
         S->Remap.resize(S->SlotCount * Stride, 0u);
         std::vector<bool> Set(S->SlotCount);
+        std::uint32_t DisplacedSlots = 0;
         for (const auto& Row : Rows)
         {
             const auto& [Slot, Program, Textures, Values, ResolveProgram] = Row;
             auto* Out = S->Remap.data() + Slot * Stride;
             if (Set[Slot] && (Out[0] != Program || Stride != 1))
                 return Invalid("Conflicting silhouettes for one visibility slot");
+            // Material rows can alias one physical slot. Count each unique
+            // displaced slot once, after checking its resource mapping.
+            if (Program && !Set[Slot])
+                S->SingleDisplacementSlot = ++DisplacedSlots == 1 ? Slot : UINT32_MAX;
             Set[Slot] = true;
             *Out++ = Program;
             std::ranges::copy(Textures,Out);
@@ -412,7 +418,7 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     Targets[0] = {V.Ids, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 0, 0}};
     Targets.DepthStencil = {Inputs.Targets.DepthStencil.Texture, Inputs.Load ? ERHILoadOp::Load : ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
     if (!Graph.AddPass("GPUDriven.VisBuffer", M.Raster, FHardware::FParameters{Pool, Data, View.ViewProjection,
-        Identity, Commands, Counts, Targets, View.MaterialTime, Offset, Displacement},
+        Identity, Commands, Counts, Targets, View.MaterialTime, Offset, M.SingleDisplacementSlot, Displacement},
         [Ranges](FGraphicsPassContext& Cmd, const FHardware::FParameters& P)
         {
             for (const auto& Range : Ranges)

@@ -56,6 +56,10 @@ struct FResidencyLimits
     // visited slot for incremental rigid scenes. Off keeps static packets
     // shared between slots. Never reserves storage for virtual cuts.
     bool bReserveInstanceTables = false;
+    // For spatial hierarchies (excluding virtual cuts), keep objects,
+    // candidates and draw windows on device. These allocations count
+    // against DeviceGeometryBytes. Off retains host-visible tables.
+    bool bDeviceHierarchyTables = false;
 };
 
 struct FView

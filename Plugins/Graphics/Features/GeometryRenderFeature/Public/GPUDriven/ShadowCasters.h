@@ -56,4 +56,25 @@ struct FVirtualCasterHistory
     const FShadowScene& Input, std::string& Error,
     std::span<const FNanoSection> Sections = {}, std::uint32_t MinSpatialClusters = 1024,
     FVirtualCasterHistory* History = nullptr);
+
+// Optional two-phase path for overlapping CPU work with an in-flight packet.
+// A draft owns its CPU rows and a snapshot of the comparison baseline. It does
+// not allocate GPU buffers or advance History. Keep the device, module and
+// referenced textures, descriptions and registrations alive and unchanged.
+// Only preparation borrows the input scene and sections. Dropping a draft is
+// safe. Publication consumes it even on failure, on the same live device and
+// with the same history state (or no history at either call). Publish after
+// retiring the prior GPU user to allow exclusive buffer reuse.
+struct FVirtualCasterDraft;
+struct FDestroyVirtualCasterDraft
+{
+    void operator()(FVirtualCasterDraft* Draft) const noexcept;
+};
+using FPreparedVirtualCasters = std::unique_ptr<FVirtualCasterDraft, FDestroyVirtualCasterDraft>;
+
+[[nodiscard]] FPreparedVirtualCasters PrepareVirtualCasters(IRHIResources& Device,
+    const FShadowScene& Input, std::string& Error, std::span<const FNanoSection> Sections = {},
+    std::uint32_t MinSpatialClusters = 1024, const FVirtualCasterHistory* History = nullptr);
+[[nodiscard]] std::unique_ptr<Shadow::IVirtualCasters> PublishVirtualCasters(IRHIResources& Device,
+    FPreparedVirtualCasters Draft, std::string& Error, FVirtualCasterHistory* History = nullptr);
 } // namespace Maho::GPUDriven

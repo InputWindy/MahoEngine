@@ -70,6 +70,57 @@ void main() {
 )glsl";
 };
 
+// Thin-lens circle of confusion in screen pixels. The sign distinguishes
+// near and far defocus. Reject a nearer surface unless its disk covers the
+// destination, and keep in-focus silhouettes from leaking onto the sky.
+struct FLensGather
+{
+    MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
+        MAHO_SAMPLED_TEXTURE_2D(Scene, LinearClamp)
+        MAHO_SAMPLED_TEXTURE_2D(Depth, NearestClamp)
+        MAHO_SHADER_VALUE(float, Bias)
+        MAHO_SHADER_VALUE(float, Scale)
+        MAHO_SHADER_VALUE(float, FilterRadius)
+        MAHO_RENDER_TARGET_BINDING_SLOTS()
+    MAHO_END_SHADER_PARAMETERS()
+    static constexpr auto VertexSource = Vertex;
+    static constexpr auto FragmentSource = R"glsl(#version 460
+#include <Maho/Parameters.glsl>
+layout(location=0) out vec4 Color;
+float coc(float d) { return clamp(Params.Bias-Params.Scale*d,-12.0,12.0); }
+void main() {
+    ivec2 p=ivec2(gl_FragCoord.xy);
+    vec2 inverseSize=1.0/vec2(textureSize(Scene,0));
+    float center=coc(texelFetch(Depth,p,0).r);
+    float radius=length(vec2(center,Params.FilterRadius));
+    Color=texelFetch(Scene,p,0);
+    if (radius<0.45) return;
+    vec4 sum=Color;
+    float total=1.0;
+    vec2 dir=vec2(1.0,0.0);
+    for (int i=0; i<20; ++i) {
+        float r=radius*sqrt((float(i)+0.5)/20.0);
+        vec2 uv=(gl_FragCoord.xy+dir*r)*inverseSize;
+        float sampleRadius=coc(textureLod(Depth,uv,0).r);
+        // Signed radii increase monotonically with distance. A nearer
+        // sample can only obscure the pixel within its own blur disc.
+        // A more distant surface may show through a blurred silhouette
+        // within the receiver disc. Limit the contribution from a much
+        // wider foreground disc by the ratio of the sampled areas.
+        float source=length(vec2(sampleRadius,Params.FilterRadius));
+        bool nearer=sampleRadius<center;
+        float extent=nearer ? source : radius;
+        float w=smoothstep(r-0.75,r+0.5,extent);
+        if (nearer) w*=min(1.,radius*radius/max(source*source,1.e-6));
+        sum+=textureLod(Scene,uv,0)*w;
+        total+=w;
+        dir=mat2(-0.73736888,0.67549029,-0.67549029,-0.73736888)*dir;
+    }
+    Color=mix(Color,sum/total,smoothstep(0.45,1.0,radius));
+}
+)glsl";
+};
+
 MAHO_BEGIN_SHADER_PARAMETERS(FBloom)
     MAHO_SAMPLED_TEXTURE_2D(BloomImage, LinearClamp)
     MAHO_SHADER_VALUE(float, BloomStrength)
@@ -78,9 +129,14 @@ MAHO_BEGIN_SHADER_PARAMETERS(FNoBloom)
 MAHO_END_SHADER_PARAMETERS()
 
 // The variant without bloom binds just one texture and requires no filtering.
-template<bool WithBloom>
+MAHO_BEGIN_SHADER_PARAMETERS(FLattice)
+    MAHO_SAMPLED_TEXTURE_2D(DisplayLattice, LinearClamp)
+MAHO_END_SHADER_PARAMETERS()
+
+template<bool WithBloom, bool WithLattice = false>
 struct TToneMap
 {
+    using FTransform = std::conditional_t<WithLattice, FLattice, FNoBloom>;
     using FGlow = std::conditional_t<WithBloom, FBloom, FNoBloom>;
     MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
         MAHO_SAMPLED_TEXTURE_2D(Scene, NearestClamp)
@@ -88,14 +144,25 @@ struct TToneMap
         MAHO_SHADER_VALUE(std::uint32_t, Curve)
         MAHO_SHADER_VALUE(std::uint32_t, Premultiplied)
         MAHO_INCLUDE_SHADER_PARAMETERS(FGlow, Glow)
+        MAHO_INCLUDE_SHADER_PARAMETERS(FTransform, Transform)
         MAHO_RENDER_TARGET_BINDING_SLOTS()
     MAHO_END_SHADER_PARAMETERS()
 
     static constexpr auto VertexSource = Vertex;
     static inline const auto FragmentSource = std::string("#version 460\n#include <Maho/Parameters.glsl>\n")
-        + (WithBloom ? "#define MAHO_WITH_BLOOM\n" : "") + R"glsl(
+        + (WithBloom ? "#define MAHO_WITH_BLOOM\n" : "")
+        + (WithLattice ? "#define MAHO_WITH_LATTICE\n" : "") + R"glsl(
 layout(location=0) out vec4 Color;
 vec3 mapToDisplay(vec3 x) {
+#ifdef MAHO_WITH_LATTICE
+    vec2 size=vec2(textureSize(DisplayLattice,0));
+    vec3 p=clamp(log2(vec3(1)+256.0*x)/16.0,0.0,1.0)*(size.y-1.0);
+    float lo=min(floor(p.z),size.y-2.0);
+    vec2 a=vec2(p.x+lo*size.y,p.y)+0.5;
+    vec3 lower=textureLod(DisplayLattice,a/size,0).rgb;
+    vec3 upper=textureLod(DisplayLattice,(a+vec2(size.y,0))/size,0).rgb;
+    return clamp(mix(lower,upper,p.z-lo),0.0,1.0);
+#else
     if (Params.Curve == 1u) return x / (1.0 + x);
     if (Params.Curve == 2u) {
         // Above 8 the fitted curve already saturates. Bound only its
@@ -104,6 +171,7 @@ vec3 mapToDisplay(vec3 x) {
         x = (x * (2.51*x + 0.03)) / (x * (2.43*x + 0.59) + 0.14);
     }
     return clamp(x, 0.0, 1.0);
+#endif
 }
 void main() {
     vec4 s = texelFetch(Scene, ivec2(gl_FragCoord.xy), 0);

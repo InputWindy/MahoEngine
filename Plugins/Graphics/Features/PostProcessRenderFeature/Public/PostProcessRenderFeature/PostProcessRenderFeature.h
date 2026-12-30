@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -15,7 +16,24 @@ namespace Maho
 {
 // Component-wise curves in linear sRGB primaries. ACES denotes the fitted
 // filmic curve, not a full color management transform.
-enum class EToneMapping : std::uint8_t { Clamp, Reinhard, ACES };
+enum class EToneMapping : std::uint8_t { Clamp, Reinhard, ACES, LogLattice };
+
+// Perspective lens, specified in metres. Focus is measured along the optical
+// axis. This optional gather requires a same-resolution reverse-Z depth image.
+struct FDepthOfField
+{
+    float Lens = 0, SensorWidth = 0, FNumber = 0, FocusDistance = 0;
+    float Near = 0, Far = 0;
+    // Optional reconstruction footprint in render pixels, in quadrature with defocus.
+    float FilterRadius = 0;
+};
+
+// A camera may override the configured distance on the current frame's
+// blackboard. A missing row keeps a fixed-focus lens.
+struct FLensFocus
+{
+    float Distance = 0;
+};
 
 struct FPostProcessConfig
 {
@@ -23,6 +41,13 @@ struct FPostProcessConfig
     float ExposureEV = 0;     // Scene exposure multiplier 2^EV, finite [-24,24].
     float BloomStrength = 0;  // Zero removes the bloom chain. Finite [0,65504].
     float BloomThreshold = 1; // Peak channel threshold before exposure. Finite, nonnegative.
+    // Optional RGB display transform, supplied only for LogLattice. Upload
+    // linear display RGB to a sampled RGBA16F strip of N blue slices, red
+    // horizontal and green vertical. Each axis spans log2(1+256*x) in [0,16].
+    // Owner retains the ShaderRead texture through graph retirement.
+    FRHITextureHandle Lattice{};
+    FRHITextureDesc LatticeDesc{};
+    std::optional<FDepthOfField> DepthOfField{};
 };
 
 // Compact variants have no configurable curve or bloom. They use independent

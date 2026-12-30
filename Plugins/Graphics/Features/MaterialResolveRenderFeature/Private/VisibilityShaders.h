@@ -235,6 +235,7 @@ struct FHardware
         MAHO_RENDER_TARGET_BINDING_SLOTS()
         MAHO_SHADER_VALUE(float, MaterialTime)
         MAHO_SHADER_VALUE(std::uint32_t, ProgramOffset)
+        MAHO_SHADER_VALUE(std::uint32_t, SingleDisplacementSlot)
         MAHO_TEXTURE_READS(Displacement)
     MAHO_END_SHADER_PARAMETERS()
     using FSourceInputs = FMaterialSilhouettes;
@@ -250,7 +251,14 @@ void main() {
     uint corner = uint(gl_VertexIndex);
     uvec4 row = drawAt(i);
     Key = uvec2(i + 1u, corner / 3u);
-    vec3 world = rasterWorld(vertexAt(row,corner),modelAt(row.x),rasterProgram(row.w));
+    // A single displaced slot leaves all other vertices independent of
+    // the selection table. Keep the full program and object-intent checks
+    // for matching slots and for attachments with multiple displacements.
+    uint program = 0u;
+    if (Params.SingleDisplacementSlot == 0xffffffffu ||
+        (row.w & 0x3fffffffu) == Params.SingleDisplacementSlot)
+        program = rasterProgram(row.w);
+    vec3 world = rasterWorld(vertexAt(row,corner),modelAt(row.x),program);
     gl_Position = Params.ViewProjection * vec4(world,1.0);
 }
 )glsl";
@@ -417,12 +425,15 @@ struct FClassify
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source = R"glsl(#version 460
 #include <Maho/Parameters.glsl>
-shared uint groups[8];
-shared uint anyPixel;
+// At most 64 valid pixels in an 8 x 8 tile. The low seven bits count
+// all fragments, the next seven count software fragments. Neither field
+// can carry into the other, including an entirely software-rasterized tile.
+shared uint histogram[256];
+shared uint total;
 void main() {
     uint lane = gl_LocalInvocationIndex;
-    if (lane < 8u) groups[lane] = 0u;
-    if (lane == 0u) anyPixel = 0u;
+    for (uint i = lane; i < 256u; i += 64u) histogram[i] = 0u;
+    if (lane == 0u) total = 0u;
     barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (all(lessThan(p, textureSize(Identifiers, 0)))) {
@@ -435,24 +446,29 @@ void main() {
             float d = length(pos - Params.CameraNear.xyz);
             uint depth = uint(clamp(floor(log2(max(d / Params.CameraNear.w, 1.0))), 0.0, 7.0));
             uint bin = depth * 32u + (row & 31u);
-            uint route = RasterCommands[5u*i+1u] == 0u ? 2u : 1u;
-            atomicOr(groups[bin >> 5u], 1u << (bin & 31u));
-            atomicOr(anyPixel, 1u);
-            if (atomicAdd(Bins[bin*4u], 1u) == 0u) atomicAdd(Bins[1024u], 1u);
-            atomicOr(Bins[bin*4u + 1u], route);
-            atomicAdd(Bins[1026u], 1u);
-            if (route == 2u) atomicAdd(Bins[1027u], 1u);
+            uint sampleCounts = RasterCommands[5u*i+1u] == 0u ? 129u : 1u;
+            atomicAdd(histogram[bin], sampleCounts);
+            atomicAdd(total, sampleCounts);
         }
     }
     barrier();
-    if (anyPixel == 0u) return;
+    if (total == 0u) return;
     uint tile = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     uint count = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
-    if (lane == 0u) TileBins[atomicAdd(Bins[1029u], 1u)] = tile;
+    if (lane == 0u) {
+        atomicAdd(Bins[1026u], total & 127u);
+        if (total >= 128u) atomicAdd(Bins[1027u], total >> 7u);
+        TileBins[atomicAdd(Bins[1029u], 1u)] = tile;
+    }
     // A distinct pair needs at least one pixel. TileBins reserves exactly
     // count + 2*pixelCount words, including partially covered edge tiles.
     for (uint i = lane; i < 256u; i += 64u) {
-        if ((groups[i >> 5u] & (1u << (i & 31u))) == 0u) continue;
+        uint packedCounts = histogram[i];
+        if (packedCounts == 0u) continue;
+        uint pixels = packedCounts & 127u, software = packedCounts >> 7u;
+        uint routes = (pixels > software ? 1u : 0u) | (software > 0u ? 2u : 0u);
+        if (atomicAdd(Bins[i*4u], pixels) == 0u) atomicAdd(Bins[1024u], 1u);
+        atomicOr(Bins[i*4u + 1u], routes);
         uint dst = count + 2u * atomicAdd(Bins[1025u], 1u);
         TileBins[dst] = tile;
         TileBins[dst+1u] = i;

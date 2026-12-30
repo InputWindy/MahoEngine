@@ -85,6 +85,8 @@ public:
     [[nodiscard]] std::size_t capacity() const noexcept { return Base->capacity(); }
     [[nodiscard]] bool empty() const noexcept { return Base->empty(); }
     [[nodiscard]] std::size_t PageCount() const noexcept { return (size()+PageSize-1)/PageSize; }
+    // A copy of an editable publication must materialize its own storage.
+    [[nodiscard]] bool SharesOnCopy() const noexcept { return Sealed; }
     [[nodiscard]] bool IsPaged() const noexcept { return bool(Pages); }
     [[nodiscard]] bool Owns(const FRows& Rows) const noexcept { return Base.get() == &Rows; }
     [[nodiscard]] std::span<const T> Contiguous() const noexcept
@@ -196,6 +198,7 @@ public:
     auto begin() { return Edit().begin(); }
     auto end() { return Edit().end(); }
     void clear() { Edit().clear(); }
+    void assign(std::size_t Count, const T& Value) { Edit().assign(Count, Value); }
     void reserve(std::size_t Count) { Edit().reserve(Count); }
     void resize(std::size_t Count, const T& Value = {}) { Edit().resize(Count, Value); }
     void pop_back() { Edit().pop_back(); }

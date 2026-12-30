@@ -538,11 +538,12 @@ void TestAnimatedSurface(FRun& Run)
     L.Program.Silhouette.MaxDisplacement=R.Program.Silhouette.MaxDisplacement=.125f;
     L.Program.Silhouette.WorldPositionOffset=R.Program.Silhouette.WorldPositionOffset=
         "offset.x=GetValue(0).x*time*SampleLevel(2,GetUV(0),0.0).r;";
-    // Raw UV.x spans [-1,1]. At t=1 only its last quarter remains.
+    // At t=1 retain half the raster samples in the last UV quarter.
     // At t=.5 the other three quarters hit the exact coverage threshold.
     R.Program.Silhouette.Coverage=R"glsl(
         if (floatBitsToUint(time)==0x80000000u) alpha=0.0;
         else alpha *= SampleLevel(2,GetUV(0),0.0).r*(1.0-time*(1.0-step(0.5,uv0.x)));
+        if (time==1.) alpha=OrderedCoverage(.5*alpha);
     )glsl";
     auto Invalid=L.Program;
     for (const auto* Bad : {"GetUV(65535)", "GetColor(-1)", "GetData(1+1)", "GetValue(time)",
@@ -654,8 +655,9 @@ void TestAnimatedSurface(FRun& Run)
             {
                 const float X=(2.f*(K%Side)+1.f)/Side-1.f-(Displace ? .125f*Time : 0.f);
                 const float Y=(2.f*(K/Side)+1.f)/Side-1.f;
-                const bool Inside=std::abs(X)<.36f && std::abs(Y)<.4f && (X<0 || (!std::signbit(Time) && (X>.27f || Time<=.5f)));
-                const bool InvalidHistory=Inside && X>0 && ((X<.27f && Previous>.5f) || std::signbit(Previous));
+                const bool Retained = X>.27f && ((K%Side + K/Side) & 1u)==0;
+                const bool Inside=std::abs(X)<.36f && std::abs(Y)<.4f && (X<0 || (!std::signbit(Time) && (Retained || Time<=.5f)));
+                const bool InvalidHistory=Inside && X>0 && ((!Retained && Previous>.5f) || std::signbit(Previous));
                 const FPixel Expected=Inside ? (X<0 ? FPixel{255,0,255,255} : Green) : Clear;
                 FPixel Actual{};
                 std::memcpy(Actual.data(),Run.Pixels.data()+K*4,4);

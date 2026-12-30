@@ -183,7 +183,7 @@ bool ResolveObjectHistory(const FScene& Current, const FScene* Previous, TSceneR
 {
     if (&Out == &Current.Objects || (Previous && &Out == &Previous->Objects)) return false;
     Compared = 0;
-    if (!Previous || !Current.SharesRigidLayout(*Previous))
+    if (!Previous || !Current.SharesMotionLayout(*Previous))
     {
         if (&Current != Previous) Compared = Current.Objects.size();
         return ResolveObjectHistory(Current, Previous, Out.Edit(), PriorBatches);
@@ -191,6 +191,13 @@ bool ResolveObjectHistory(const FScene& Current, const FScene* Previous, TSceneR
     if (PriorBatches) PriorBatches->clear();
     Out = {};
     if (&Current == Previous) return true;
+    if (PriorBatches)
+        for (std::size_t I = 0; I < Current.Batches.size(); ++I)
+            if (Current.Batches[I].Geometry == EGeometry::Skin)
+            {
+                if (PriorBatches->empty()) PriorBatches->assign(Current.Batches.size(), UINT32_MAX);
+                (*PriorBatches)[I] = static_cast<std::uint32_t>(I);
+            }
     // The common layout proves non-anonymous identities, object indices,
     // materials, layers and eligibility unchanged, including over skipped
     // or rejected publications. The old transform is always read from the

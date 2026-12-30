@@ -31,6 +31,7 @@
 #include <RenderFramework/RenderFramework.h>
 #include <RenderScene/IRenderScene.h>
 #include <Runtime/EngineBase.h>
+#include "GPUDrivenRefitWorkloads.h"
 
 #include <algorithm>
 #include <array>
@@ -569,7 +570,7 @@ struct FAssets
     IRHI& Device;
     FRenderer& Renderer;
     FHeightTexture HeightImage{Height};
-    FSurfaceImage Albedo{};
+    FSurfaceImage Albedo{}, Lattice{};
     FGeometryBackend* Attached = nullptr;
     FCountProbe* Probe = nullptr;
 
@@ -615,7 +616,7 @@ struct FAssets
         Probe = nullptr;
         if (Attached && !Renderer.DetachExternalFeature(Attached)) return false;
         Attached = nullptr;
-        if (!Albedo.Texture.IsValid() && !HeightImage.Texture.IsValid()) return true;
+        if (!Albedo.Texture.IsValid() && !HeightImage.Texture.IsValid() && !Lattice.Texture.IsValid()) return true;
         if (!Device.IsInitialized() || Device.GetDeviceFault() != ERHIDeviceFault::None) return false;
         try
         {
@@ -628,6 +629,8 @@ struct FAssets
             Albedo.Texture = {};
             if (HeightImage.Texture.IsValid()) Device.DestroyTexture(HeightImage.Texture);
             HeightImage.Texture = {};
+            if (Lattice.Texture.IsValid()) Device.DestroyTexture(Lattice.Texture);
+            Lattice.Texture = {};
             return true;
         }
         catch (...) { return false; }
@@ -1463,6 +1466,9 @@ MAHO_END_SHADER_PARAMETERS()
 #include "GPUDrivenVirtualGeometryTests.h"
 #include "GPUDrivenLightingTests.h"
 #include "GPUDrivenVisibilityTests.h"
+#include "GPUDrivenRefitTests.h"
+#include "GPUDrivenPoseUpdateTests.h"
+#include "GPUDrivenVariationTests.h"
 #include "GPUDrivenSurfaceCacheTests.h"
 #include "GPUDrivenVirtualShadowTests.h"
 #include "GPUDrivenLiveShadowTests.h"
@@ -1472,8 +1478,17 @@ MAHO_END_SHADER_PARAMETERS()
 
 class FGPUDrivenTests final : public FEngineBase
 {
+    bool Workloads = false;
+    bool OnParseCommandLine(int Count, const char* const* Args) override
+    {
+        Workloads = Count == 2 && std::string_view(Args[1]) == "--refit-workloads";
+        return true;
+    }
     int OnRun() override
     {
+        if (Workloads) return Maho::GPUDriven::RefitWorkloads::Run();
+        TestIncrementalPoses();
+        TestIncrementalHierarchyRefit();
         auto Device = GetRHI();
         EXPECT(Device);
         std::optional<FGeometry> Feature;
@@ -1516,7 +1531,9 @@ class FGPUDrivenTests final : public FEngineBase
         FAlphaFeature Translucency;
         FPostProcessConfig Transform;
         Transform.ToneMapping = EToneMapping::Clamp;
-        TPostProcessRenderFeature<FDesktopPostProcessTraits> Post(Transform);
+        using FDesktopPost = TPostProcessRenderFeature<FDesktopPostProcessTraits>;
+        FDesktopPost Post(Transform);
+        std::optional<FDesktopPost> Optical;
         TOutputRenderFeature<FOutputTraits> Output;
         FRenderer Renderer;
         FRenderFrameworkDesc Desc;
@@ -1636,7 +1653,42 @@ class FGPUDrivenTests final : public FEngineBase
         EXPECT(Renderer.AttachExternalFeature(&CSM));
         EXPECT(Renderer.AttachExternalFeature(&Lighting));
         EXPECT(Renderer.AttachExternalFeature(&Translucency));
-        EXPECT(Renderer.AttachExternalFeature(&Post));
+        FPostProcessConfig Optics;
+        Optics.ToneMapping = EToneMapping::LogLattice;
+        Optics.DepthOfField = FDepthOfField{.05f,.036f,8.f,1.f,.1f,10.f,1.f};
+        {
+            FDesktopPost MissingLattice(Optics);
+            EXPECT(!Renderer.AttachExternalFeature(&MissingLattice));
+            EXPECT(!MissingLattice.GetAttachError().empty());
+        }
+        // Two blue slices, red runs along X and green along Y. Scene
+        // primaries map to the middle of the log range. Twice the input
+        // therefore saturates the cyclically permuted display channel.
+        auto& Image = Assets.Lattice;
+        Image.Desc = {4,2,1,ERHIFormat::R16G16B16A16_SFloat,
+                      ERHITextureUsage::Sampled | ERHITextureUsage::TransferDst,"Test.DisplayLattice"};
+        Image.Texture = Device->CreateTexture(Image.Desc);
+        EXPECT(Image.Texture.IsValid());
+        std::array<std::array<std::uint16_t,4>,8> Samples{};
+        for (unsigned I=0; I<Samples.size(); ++I)
+        {
+            Samples[I][0] = I & 2u ? 0x4000 : 0;
+            Samples[I][1] = I & 1u ? 0x4000 : 0;
+            Samples[I][2] = I & 4u ? 0x4000 : 0;
+            Samples[I][3] = 0x3c00;
+        }
+        EXPECT(Device->UploadTextureBlocking(Image.Texture,std::as_bytes(std::span(Samples))));
+        Optics.Lattice = Image.Texture;
+        Optics.LatticeDesc = Image.Desc;
+        {
+            auto Bad = Optics;
+            Bad.DepthOfField->FocusDistance = Bad.DepthOfField->Lens;
+            FDesktopPost Singular(Bad);
+            EXPECT(!Renderer.AttachExternalFeature(&Singular));
+            EXPECT(!Singular.GetAttachError().empty());
+        }
+        Optical.emplace(Optics);
+        EXPECT(Renderer.AttachExternalFeature(&*Optical));
         EXPECT(Renderer.AttachExternalFeature(&Output));
         Assets.Attach(*Feature, Probe);
         WaitForPrograms(*Feature, Material);
@@ -1644,8 +1696,27 @@ class FGPUDrivenTests final : public FEngineBase
         FRun Run{Assets, TaskSystem(), ShadowInput, {}, {}};
         Run.ShadowStage = &VSM;
         Run.LightStage = &Lights;
+        Run.View.Scene = BuildScene(EScene::Fixed);
+        Run.View.Heights = {&Assets.HeightImage,1};
+        Run.Draw(Skin | Spline, {0,2,2,0});
+        Run.Pixel(-.66f, Green);
+        Run.Pixel(-.30f, Red);
+        Run.Pixel(.66f, Blue);
+        Run.Pixel(.95f, Clear);
+        bool SoftEdge = false;
+        for (std::size_t I=3; I<Run.Pixels.size(); I+=sizeof(FPixel))
+        {
+            const auto Alpha = std::to_integer<unsigned>(Run.Pixels[I]);
+            SoftEdge |= Alpha > 0 && Alpha < 255;
+        }
+        EXPECT(SoftEdge);
+        EXPECT(Renderer.DetachExternalFeature(&Output));
+        EXPECT(Renderer.DetachExternalFeature(&*Optical));
+        EXPECT(Renderer.AttachExternalFeature(&Post));
+        EXPECT(Renderer.AttachExternalFeature(&Output));
         Run.Fixed();
         Run.Rigid();
+        TestGPUDrivenVariations(Run);
         std::printf("GPUDriven TestOcclusion\n");
         TestOcclusion(Run, HZBPass);
         std::printf("GPUDriven TestVirtualGeometry\n");

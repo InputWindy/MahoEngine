@@ -21,7 +21,7 @@ struct FKeepPages
         MAHO_SHADER_VALUE(std::uint32_t, Side)
         MAHO_SHADER_VALUE(std::uint32_t, KeepLayout)
         MAHO_SHADER_VALUE(std::uint32_t, Reuse)
-        MAHO_SHADER_VALUE(std::uint32_t, Edits)
+        MAHO_SHADER_VALUE(std::uint32_t, HasEdits)
         MAHO_SHADER_VALUE(std::uint32_t, Retain)
         MAHO_SHADER_VALUE(std::uint32_t, Pages)
     MAHO_END_SHADER_PARAMETERS()
@@ -41,10 +41,10 @@ bool keep(uint slot) {
     uint farthest=Feedback[offset+level*16384u+uint(xy.y)*128u+uint(xy.x)];
     bool used=farthest!=0u;
     bool refresh=Params.Reuse==0u || farthest>Cache[slots*2u+2u+slot];
-    for(uint j=0u;j<Params.Edits&&!refresh;++j){
-        uint b=4u*(level*Params.Edits+j);
-        if(uint(xy.x)>=Invalid[b] && uint(xy.y)>=Invalid[b+1u] &&
-           uint(xy.x)<=Invalid[b+2u] && uint(xy.y)<=Invalid[b+3u]) refresh=true;
+    // Query the destination page, including when it is temporarily idle.
+    if(!refresh && Params.HasEdits!=0u){
+        uint b=level*512u+uint(xy.y)*4u+(uint(xy.x)>>5u);
+        refresh=(Invalid[b] & (1u<<(uint(xy.x)&31u)))!=0u;
     }
     if(!used){
         // Never cache an invalidated page, even if it was outside the

@@ -25,6 +25,15 @@ struct FMaterialShadingModel
     std::uint32_t PayloadCount;
     std::string_view Direct;
     std::string_view Indirect;
+    // Deferred-only options. With specular probes enabled and no cube,
+    // sample reflected radiance from the volume. No new attachments.
+    bool ProbeReflection = false;
+    // float(SurfacePoint s): fraction of incident diffuse from the reverse
+    // hemisphere for a thin sheet. Does not flip the specular normal.
+    std::string_view BackWeight{};
+    // vec4(SurfacePoint s): RGB diffusion lengths in world units and weight.
+    // Applies to a Lambertian sun term with the visibility filter enabled.
+    std::string_view SunDiffusion{};
 };
 
 struct FStandardShading
@@ -69,6 +78,8 @@ using FIndex = std::unordered_map<std::string_view,std::uint32_t>;
             || M.Direct.empty() || M.Indirect.empty()
             || !MaterialExpressionDetail::Check(M.Direct, false, false, Used)
             || !MaterialExpressionDetail::Check(M.Indirect, false, false, Used)
+            || (!M.BackWeight.empty() && !MaterialExpressionDetail::Check(M.BackWeight, false, false, Used))
+            || (!M.SunDiffusion.empty() && !MaterialExpressionDetail::Check(M.SunDiffusion, false, false, Used))
             || Used.Payloads > M.PayloadCount) return false;
         Used.Payloads = 0;
         if (Used != FMaterialInputUsage{}) return false;
@@ -83,13 +94,16 @@ using FIndex = std::unordered_map<std::string_view,std::uint32_t>;
 {
     if (Models.empty()) return {};
     FMaterialHasher H;
-    H.AppendText("Maho.SurfaceLighting.2");
+    H.AppendText("Maho.SurfaceLighting.3");
     for (const auto& M : Models)
     {
         H.AppendText(M.Name);
         H.AppendU32(M.PayloadCount);
         H.AppendText(M.Direct);
         H.AppendText(M.Indirect);
+        H.AppendU32(M.ProbeReflection ? 1u : 0u);
+        H.AppendText(M.BackWeight);
+        H.AppendText(M.SunDiffusion);
     }
     return H.Finalize128();
 }

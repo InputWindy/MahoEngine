@@ -87,6 +87,7 @@ struct FDrawPlan
 struct FResident : Private::FSceneBuffers, FDrawPlan
 {
     Private::FGeometryUpload Transfer;
+    bool DeviceTables = false;
     std::shared_ptr<const FScene> Scene;
     // Motion belongs to a transition, never to the immutable scene itself.
     // Static reuse takes no extra object storage or lookup.
@@ -134,7 +135,7 @@ struct FResident : Private::FSceneBuffers, FDrawPlan
     // Only borrow an exclusive retiring slot. Plan uses the immutable CPU
     // mirror of its actual bytes, including any previous motion overlay.
     // A failed admission cannot publish a partially modified mirror.
-    bool ReuseRigid(FResident& Previous, bool Exclusive, std::vector<FRHIHostBufferWrite>& Writes,
+    bool ReuseTables(FResident& Previous, bool Exclusive, std::vector<FRHIHostBufferWrite>& Writes,
                     FSceneUploadStats& Stats)
     {
         static_cast<FDrawPlan&>(*this) = Previous;
@@ -203,12 +204,46 @@ struct FResident : Private::FSceneBuffers, FDrawPlan
               std::vector<FRHIHostBufferWrite>& Writes, FSceneUploadStats& Stats)
     {
         const auto& S = *Scene;
+        DeviceTables = Limits.bDeviceHierarchyTables && Tree && !Nano;
         const bool CanBorrow = Previous && Exclusive && Previous->PrivateTables();
+        // Sealed pose/transform descendants keep every draw window and
+        // material binding. Only a retired slot can lend mutable arrays.
+        if (CanBorrow && !Nano && !Previous->Nano && DeviceTables == Previous->DeviceTables && Previous->Transfer.Ready()
+            && S.SharesDrawLayout(*Previous->Scene) && bool(Tree) == bool(Previous->Tree)
+            && (!Tree || (Tree->Topology == Previous->Tree->Topology
+                && Tree->Nodes.size() == Previous->Tree->Nodes.size() && !Previous->Nodes.Readers)))
+        {
+            for (const auto& Batch : S.Batches)
+                if (Batch.Geometry == EGeometry::Skin && (Batch.Bones.empty()
+                    || Batch.Bones.size() > Caps.MaxStorageBufferRange / sizeof(FShaderMatrix4))) return false;
+            if (!Previous->AdmitResidency(Limits, Budget) || !ReuseTables(*Previous, true, Writes, Stats))
+                return false;
+            // The slot can lag the refit's parent by several accepted or
+            // rejected submissions. Compare against its own CPU mirror.
+            if (Tree && Tree->Storage != Previous->Tree->Storage)
+            {
+                const auto Now = std::as_bytes(std::span(Tree->Nodes));
+                const auto Before = std::as_bytes(std::span(Previous->Tree->Nodes));
+                constexpr auto Block = FHierarchy::BlockBytes;
+                const auto& A = Tree->Mirror;
+                const auto& BMirror = Previous->Tree->Mirror;
+                const bool Related = A && BMirror && A->Pool == BMirror->Pool;
+                for (std::size_t At = 0; At < Now.size(); At += Block)
+                {
+                    if (Related && A->Blocks[At/Block] == BMirror->Blocks[At/Block]) continue;
+                    const auto Chunk = Now.subspan(At, std::min(Block, Now.size()-At));
+                    if (!std::memcmp(Chunk.data(), Before.data()+At, Chunk.size())) continue;
+                    Writes.push_back({Nodes.Handle, Chunk, At});
+                    Stats.ResidentUploadBytes += Chunk.size();
+                }
+            }
+            return Transfer.Prepare(RHI, Buffers(), Writes, true);
+        }
         if (Previous && (CanBorrow || Limits.bReserveInstanceTables)
             && !Tree && !Nano && Previous->ReusableLayout(S))
         {
             if (!Previous->AdmitResidency(Limits, Budget)) return false;
-            return ReuseRigid(*Previous, CanBorrow, Writes, Stats);
+            return ReuseTables(*Previous, CanBorrow, Writes, Stats);
         }
         Stats.CandidateRowsPlanned = S.Candidates.size();
         if (!S.Snapshot || S.Materials.size() != Surfaces.size() || Programs.Slots().size() != Surfaces.size()
@@ -411,18 +446,18 @@ struct FResident : Private::FSceneBuffers, FDrawPlan
         {
             if (!Size) return true;
             if (HasFlag(Usage, U::Storage) && Size > Caps.MaxStorageBufferRange) return false;
-            // Dynamic object, command and material tables remain host-written
-            // at admission. Geometry and its spatial/NanoMesh hierarchy are
-            // consumed repeatedly on the device.
-            const bool Local = Field != &FResident::Objects && Field != &FResident::Candidates
-                && Field != &FResident::Windows && Field != &FResident::Rows && Field != &FResident::TransparentIDs;
+            const bool DrawTable = Field == &FResident::Objects || Field == &FResident::Candidates
+                || Field == &FResident::Windows;
+            const bool Local = (!DrawTable || DeviceTables) && Field != &FResident::Rows
+                && Field != &FResident::TransparentIDs;
+            const auto Memory = Local ? ERHIMemoryUsage::GpuOnly : ERHIMemoryUsage::CpuToGpu;
             if (Local)
             {
                 if (Size > Limits.DeviceGeometryBytes - DeviceBytes || !Budget.ReserveBytes(Size)) return false;
                 DeviceBytes += Size;
             }
             auto& To = this->*Field;
-            if (Previous && (Previous->*Field).Desc.SizeBytes == Size)
+            if (Previous && (Previous->*Field).Desc.SizeBytes == Size && (Previous->*Field).Desc.Memory == Memory)
             {
                 auto& From = Previous->*Field;
                 if (Exclusive && !From.Shared())
@@ -444,8 +479,7 @@ struct FResident : Private::FSceneBuffers, FDrawPlan
                     return true;
                 }
             }
-            To.Desc = {Size, Local ? Usage | U::TransferDst : Usage,
-                Local ? ERHIMemoryUsage::GpuOnly : ERHIMemoryUsage::CpuToGpu, Name};
+            To.Desc = {Size, Local ? Usage | U::TransferDst : Usage, Memory, Name};
             To.Handle = RHI.CreateBuffer(To.Desc);
             To.Owned = To.Handle.IsValid();
             Stats.ResidentBuffersCreated += To.Owned;
@@ -731,7 +765,7 @@ struct FResident : Private::FSceneBuffers, FDrawPlan
                 Stats.VertexUploadBytes += Write.Data.size();
             if (Write.Buffer == Indices.Handle) Stats.IndexUploadBytes += Write.Data.size();
         }
-        return Transfer.Prepare(RHI,Buffers(),Writes);
+        return Transfer.Prepare(RHI,Buffers(),Writes,DeviceTables && Published && Previous && Previous->DeviceTables);
     }
 };
 
@@ -1169,7 +1203,8 @@ struct FGeometryBackend::FState
         const auto Base = bVelocity && Accepted.Scene != View.Scene ? Accepted.Scene : nullptr;
         const auto Matches = [&](const auto& Entry)
         {
-            return Entry && Entry->Scene == View.Scene && Entry->MotionBase == Base && Entry->Tree == View.Hierarchy && Entry->Nano == Nano;
+            return Entry && Entry->Scene == View.Scene && Entry->MotionBase == Base && Entry->Tree == View.Hierarchy
+                && Entry->Nano == Nano && Entry->DeviceTables == (View.Residency.bDeviceHierarchyTables && View.Hierarchy && !Nano);
         };
         const bool Reserve = View.Residency.bReserveInstanceTables && !View.Hierarchy && !Nano
             && View.Scene->SharesRigidLayout(*View.Scene);

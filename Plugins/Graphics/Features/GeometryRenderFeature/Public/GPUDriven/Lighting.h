@@ -91,6 +91,22 @@ struct FHemisphereBackground
     FShaderFloat3 Upper{}, Lower{};
 };
 
+// Six cosine-convolved diffuse irradiances divided by pi, in linear RGB.
+// The RGBA16F 2D atlas stores +X,-X,+Y,-Y,+Z,-Z along X, with Z rows
+// inside Y slices. Corner is the outside of the first cell, in view-relative
+// world units. Samples outside the grid fall back to SkySH.
+struct FDiffuseVolume
+{
+    FRDGTextureHandle Atlas{};
+    FShaderFloat3 Corner{};
+    float Spacing = 0;
+    std::array<std::uint32_t,3> Cells{};
+    // Approximate low-frequency environment reflections for standard PBR
+    // receivers. Uses the same six directions and SkySH outside the grid.
+    // A specular cube, when present, takes precedence.
+    bool bApproximateReflections = false;
+};
+
 // Borrowed only during graph declaration. FView::Sun supplies the direction
 // and weight. SkySH are real L2 radiance coefficients in Maho basis order.
 struct FLighting
@@ -119,6 +135,14 @@ struct FLighting
     float AmbientLift = 0;
     bool bRequireShadows = false; // reject a missing sampling packet on this view
     std::optional<FHemisphereBackground> Background{};
+    // Optional scene-linear equirectangular sky in this graph, mutually
+    // exclusive with Background. +Y up, -Z at u=.5, +X at u=.75, v=0 south.
+    FRDGTextureHandle Panorama{};
+    float FogSunStrength = 1.5f; // zero for isotropic scattering
+    // Receiver-space horizon sampling of opaque depth. Radius is in
+    // world units. Zero disables it. Does not attenuate direct light.
+    float OcclusionRadius = 0, OcclusionStrength = 1;
+    std::optional<FDiffuseVolume> DiffuseVolume{};
 };
 
 struct FLightingOutput

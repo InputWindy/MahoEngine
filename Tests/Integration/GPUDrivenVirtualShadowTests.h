@@ -107,8 +107,119 @@ struct FShadowFeedback final : IRenderFeature
     }
 };
 
+// Move the same Y-invariant depth field between a boundary row and
+// an interior row. The former must use scalar clipmap lookup, while
+// the latter can march four strata at a time. The entire inspected
+// band (including the cone and filter footprint) fits inside one row.
+// Compare final pixels through the public pipeline, with no shader switch.
+void CheckDirectionalShadowPackets(FRun& Run)
+{
+    auto& Renderer=Run.Assets.Renderer;
+    FLightingProbe Probe;
+    EXPECT(Renderer.AttachExternalFeature(&Probe));
+    struct FGuard
+    {
+        FRun& Host;
+        FLightingProbe& Pass;
+        FView Previous;
+        ~FGuard()
+        {
+            Host.View=Previous;
+            Host.ShadowInput.Reset();
+            if (!Host.Assets.Renderer.DetachExternalFeature(&Pass)) Host.Assets.Renderer.Shutdown();
+        }
+    } Guard{Run,Probe,Run.View};
+    Run.ShadowInput.Reset();
+    Run.View={};
+    Run.View.Scene=BuildScene(EScene::All);
+    Run.View.Heights={&Run.Assets.HeightImage,1};
+    Run.View.Sun={0,0,1,1};
+    FLighting Light;
+    Light.Camera={.18f,0,1.5f};
+    Light.SunRadiance.fill(.5f);
+    Light.bRequireShadows=true;
+    Run.View.Lighting=&Light;
+
+    constexpr unsigned Edge=Side/2+12, Stride=VirtualShadow::TableStride;
+    constexpr float EdgeWorld=2.f*Edge/Side-1.f;
+    constexpr unsigned Blocked=0xc8000000u, Sky=Blocked|1025u;
+    std::array<FShadowProjection,2> Levels{};
+    std::vector<std::uint32_t> Pages(2*Stride);
+    FVirtualShadows Shadow{Levels,Pages,{},Probe.Pool,2,8.f};
+    Shadow.Filter.RayNear=1.8f;
+    Shadow.Filter.SourceAngle=10.f;
+    Shadow.JitterPixels={-.25f,1.f/6.f};
+    Run.ShadowInput.Prebuilt=&Shadow;
+
+    const auto Compare=[&](unsigned Rays, unsigned Steps, unsigned LeftPage, unsigned RightPage)
+    {
+        Shadow.Filter.Rays=Rays;
+        Shadow.Filter.Steps=Steps;
+        const auto Read=[&](unsigned Row)
+        {
+            std::ranges::fill(Pages,0u);
+            for (unsigned I=0; I<2; ++I)
+            {
+                auto& P=Levels[I];
+                const unsigned Boundary=I ? 40u : 64u;
+                auto& M=P.WorldToShadowUv;
+                M=FVertexObjectData::Identity;
+                M[0]=I ? 1.f/64 : 1.f/32;
+                M[5]=I ? 1.f/512 : 1.f/256;
+                // On the fine plane the blocker is .75, on the coarse
+                // plane it is .375. Both represent the same 1.5 m gap.
+                M[10]=I ? 1.f/16 : 1.f/8;
+                M[14]=I ? .25f : .5f;
+                if (!I && RightPage!=Sky) { M[10]=.25f; M[14]=.1875f; }
+                M[12]=float(Boundary)/128-EdgeWorld*M[0];
+                M[13]=(float(Row)+.5f)/128;
+                auto& V=P.ShadowViewToClip;
+                V=FVertexObjectData::Identity;
+                V[0]=2*M[0]; V[5]=2*M[5]; V[10]=M[10]; V[14]=.5f;
+                P.Meta={I*Stride,0,16384,2};
+                P.LightParams={EdgeWorld,0,1.5f,8};
+                P.Params[2]=float(I);
+                for (unsigned X=Boundary-2; X<Boundary+2; ++X)
+                    Pages[I*Stride+Row*128+X]=I ? (X<Boundary ? (Blocked|1u) : 0u)
+                                                   : (X<Boundary ? LeftPage : RightPage);
+            }
+            const auto Graph=Run.Enqueue(Static,1,0);
+            EXPECT(Renderer.WaitForSubmissions() && Graph.GetStatus()==ERDGSubmitStatus::Accepted);
+            Run.Read(Graph.Slot);
+            std::array<std::byte,16*20> Band{};
+            unsigned Index=0;
+            for (unsigned Y=Side/2-8; Y<Side/2+8; ++Y)
+            for (unsigned X=Edge-10; X<Edge+10; ++X)
+                Band[Index++]=Run.Pixels[(Y*Side+X)*4+1];
+            return Band;
+        };
+        const auto Scalar=Read(0);
+        EXPECT(Read(64)==Scalar);
+        return Scalar;
+    };
+    const auto Hard=Compare(0,1,Blocked,Sky);
+    EXPECT(Hard.front()==std::byte{} && std::to_integer<unsigned>(Hard[19])>10);
+    EXPECT(Compare(8,12,Blocked,Sky)!=Hard);
+    Compare(1,4,Blocked,Sky);
+    Compare(3,7,Blocked,Sky); // unaligned step count
+    Compare(5,8,Blocked,Sky);
+    Compare(15,12,Blocked,Sky);
+    Compare(16,32,Blocked,Sky);
+    // A missing fine page, a redirect and a tile outside this two-page
+    // atlas must all recover the same coarser blocker across the seam.
+    const auto CoarseReference=Compare(8,12,0u,Sky);
+    EXPECT(Compare(8,12,Blocked|(1u<<20),Sky)==CoarseReference);
+    EXPECT(Compare(8,12,Blocked|2u,Sky)==CoarseReference);
+    // The physical slit interrupts the lower layer without changing
+    // the receiver, the upper layer or the sample sequence.
+    const auto Closed=Compare(8,12,Blocked,Blocked|1u);
+    EXPECT(Compare(8,12,Blocked,Blocked|1024u)!=Closed);
+    EXPECT(Run.Assets.Device.GetCounters().ValidationErrors==0);
+}
+
 void TestVirtualShadows(FRun& Run)
 {
+    CheckDirectionalShadowPackets(Run);
     auto& Renderer = Run.Assets.Renderer;
     auto& Device = Run.Assets.Device;
     FShadowProbe Probe;

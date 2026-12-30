@@ -133,14 +133,17 @@ public:
         EXPECT(Count <= 256 && Quads <= Tiles && Pairs <= Pixels && Quads <= Pairs);
         EXPECT(Software <= Pixels && Pixels <= Side * Side);
         EXPECT(Data[1028] == 6 && Data[1030] == 0 && Data[1031] == 0 && Data[1032] == 0);
-        std::uint32_t Active = 0, SeenPixels = 0;
+        std::uint32_t Active = 0, SeenPixels = 0, Routes = 0;
         for (unsigned I = 0; I < 256; ++I)
         {
             if (Data[I*4] > 0) ++Active;
             SeenPixels += Data[I*4];
             EXPECT(Data[I*4+1] <= 3u && bool(Data[I*4+1]) == bool(Data[I*4]));
+            Routes |= Data[I*4+1];
+            EXPECT(!Data[I*4+2] && !Data[I*4+3]);
         }
         EXPECT(SeenPixels == Pixels && Active == Count);
+        EXPECT(Routes == ((Pixels > Software ? 1u : 0u) | (Software ? 2u : 0u)));
         std::array<bool, Tiles> Occupied{};
         for (unsigned I = 0; I < Quads; ++I)
         {
@@ -149,13 +152,21 @@ public:
             Occupied[Tile] = true;
         }
         std::vector<bool> Seen(Tiles * 256);
+        std::array<unsigned,256> BinTiles{};
+        std::array<unsigned,Tiles> TileCounts{};
         for (unsigned I = 0; I < Pairs; ++I)
         {
             const auto Tile = Data[BinWords+Tiles+2*I], Bin = Data[BinWords+Tiles+2*I+1];
             EXPECT(Tile < Tiles && Occupied[Tile] && Bin < 256 && Data[4*Bin] > 0);
             EXPECT(!Seen[Tile*256 + Bin]);
             Seen[Tile*256 + Bin] = true;
+            ++BinTiles[Bin];
+            ++TileCounts[Tile];
         }
+        for (unsigned I=0; I<256; ++I)
+            EXPECT(BinTiles[I] <= Data[I*4] && Data[I*4] <= 64u*BinTiles[I]);
+        for (unsigned I=0; I<Tiles; ++I)
+            EXPECT(bool(TileCounts[I]) == Occupied[I] && TileCounts[I] <= 64u);
         EXPECT(Shade == HasShade);
         if (HasShade)
         {
@@ -163,6 +174,9 @@ public:
             EXPECT(S[0] == Pixels && S[3] == Pixels && S[4] == Pixels);
             EXPECT(S[1] == S[8] && S[1] <= Pixels && bool(S[1]) == bool(Pixels));
             EXPECT(S[2] == 0 && S[5] == 0 && S[6] * 4u + S[7] == Pixels);
+            // The full grid alternates distinct materials at each horizontal
+            // pixel. Every 2x2 group must use the mixed-row scatter path.
+            if (Full) EXPECT(!S[6] && S[7] == Pixels);
             EXPECT(S[9] == 1 && S[10] == 1 && !S[11]);
         }
         if (Expected == ERoute::Software || Expected == ERoute::Mixed) EXPECT(HasCluster);
@@ -291,6 +305,24 @@ void TestVisibility(FRun& Run)
         Run.Draw(Static, {}, 1, 3);
         Probe.Check(Device, ERoute::Empty, false, true);
         Run.Pixel(0, Clear);
+        // A lit view exercises deferred compact points and the original
+        // fragment path on identical geometry. Keep the background visible
+        // and check every output byte, including both edges of the silhouette.
+        FLighting Light;
+        Light.Camera = {.18f,0,1.5f};
+        Light.SkySH[0] = {1,1,1};
+        Run.View.Lighting = &Light;
+        Run.View.Sun = {0,0,1,0};
+        Options.bShadeBinning = false;
+        Run.Draw(Static, {2});
+        Probe.Check(Device, ERoute::Hardware);
+        const auto LitTiles = Run.Pixels;
+        EXPECT(std::to_integer<int>(LitTiles[(Side/2*Side + unsigned(.59f*Side))*4+1]) > 0);
+        Options.bShadeBinning = true;
+        Run.Draw(Static, {2});
+        Probe.Check(Device, ERoute::Hardware, false, true);
+        EXPECT(LitTiles == Run.Pixels);
+        Run.View.Lighting = nullptr;
         Options.bShadeBinning = false;
         Run.View.Sun = {-1, 0, 0, 1};
         Run.Draw(Static, {2});
@@ -323,6 +355,12 @@ void TestVisibility(FRun& Run)
             Run.Pixel(-.3f, Red);
             Run.Pixel(-.06f, Blue);
             Run.Pixel(.9f, Red);
+            const auto MixedPixels = Run.Pixels;
+            Options.bShadeBinning = true;
+            Run.Draw(Instances, {4}, 1, .3f);
+            Probe.Check(Device, ERoute::Mixed, false, true);
+            EXPECT(MixedPixels == Run.Pixels);
+            Options.bShadeBinning = false;
         }
         else Reject();
 
@@ -331,6 +369,11 @@ void TestVisibility(FRun& Run)
         Run.Draw(Instances, {2 * GridSize});
         Run.CheckGrid(0);
         Probe.Check(Device, ERoute::Hardware, true);
+        Options.bShadeBinning = true;
+        Run.Draw(Instances, {2 * GridSize});
+        Run.CheckGrid(0);
+        Probe.Check(Device, ERoute::Hardware, true, true);
+        Options.bShadeBinning = false;
         if (HasSoftware)
         {
             Options.SoftwareExtent = 8;

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <Material/VertexFactories/Usage.h>
+#include <RenderFramework/RenderTraits.h>
 
 #include "VisibilityShaders.h"
 #include <GPUDriven/Detail/SurfaceModels.h>
@@ -26,9 +27,9 @@ MAHO_BEGIN_SHADER_PARAMETERS(FVelocityResolveParameters)
     MAHO_UNIFORM_BUFFER(MotionView, 9)
 MAHO_END_SHADER_PARAMETERS()
 
-// In compact mode the index buffer already contains the exact visible
-// pixel addresses. A point at its center owns one sample with no helper
-// triangles. The single-program tiled path retains its original quad.
+// One point owns one pixel. A fragment shader can still execute helper
+// lanes for that point. For supported deferred materials, shade the exact
+// sample in the vertex invocation and forward its uncompressed outputs.
 inline constexpr auto ResolveVertex = R"glsl(
 void main() {
     gl_PointSize = 1.0;
@@ -36,6 +37,9 @@ void main() {
         uint address = uint(gl_VertexIndex), width = uint(Params.Extent.x);
         vec2 pixel = vec2(address % width, address / width) + 0.5;
         gl_Position = vec4(pixel * 2.0 / Params.Extent - 1.0, 0.0, 1.0);
+#ifdef MAHO_RESOLVE_POINT_VERTEX
+        if (Params.Deferred != 0u) resolveAt(pixel);
+#endif
         return;
     }
     uint tile = TileBins[gl_InstanceIndex];
@@ -48,17 +52,40 @@ void main() {
 )glsl";
 
 inline constexpr auto ResolveFragment = R"glsl(
+#ifdef MAHO_RESOLVE_POINT_VERTEX
+layout(location=0) flat out vec4 Color;
+layout(location=1) flat out vec4 NormalRoughness;
+// Clip against X, which also rejects the point with depth clamp enabled.
+#define MAHO_RESOLVE_REJECT { gl_Position = vec4(3.,0.,0.,1.); return; }
+#else
 layout(location=0) out vec4 Color;
 layout(location=1) out vec4 NormalRoughness;
+#define MAHO_RESOLVE_REJECT discard
+#ifdef MAHO_RESOLVE_POINT_FRAGMENT
+layout(location=0) flat in vec4 PointColor;
+layout(location=1) flat in vec4 PointNormal;
+layout(location=2) flat in uvec2 PointEncoded;
+#ifdef MAHO_VELOCITY
+layout(location=3) flat in vec4 PointMotion;
+#endif
+#ifdef MAHO_PAYLOAD_COUNT
+#ifdef MAHO_VELOCITY
+layout(location=4) flat in vec4 PointAttributes[MAHO_PAYLOAD_COUNT];
+#else
+layout(location=3) flat in vec4 PointAttributes[MAHO_PAYLOAD_COUNT];
+#endif
+#endif
+#endif
+#endif
 void resolveUV(mat3x2 channel, vec3 t, vec3 gx, vec3 gy, float sum,
                out vec2 uv, out vec2 dx, out vec2 dy) {
     uv = channel*t;
     dx = (channel*gx - uv*dot(gx,vec3(1))) / sum;
     dy = (channel*gy - uv*dot(gy,vec3(1))) / sum;
 }
-void main() {
-    uvec2 key = texelFetch(Identifiers, ivec2(gl_FragCoord.xy), 0).xy;
-    if (key.x == 0u) discard;
+void resolveAt(vec2 screenPos) {
+    uvec2 key = texelFetch(Identifiers, ivec2(screenPos), 0).xy;
+    if (key.x == 0u) MAHO_RESOLVE_REJECT;
     uvec4 row = drawAt(key.x - 1u);
     uint drawRow = row.w;
     row.w &= 0x3fffffffu;
@@ -118,13 +145,13 @@ void main() {
     // solve sum(weight_i * (clip.xy_i - ndc * clip.w_i)) == 0. This also
     // works for clipped hardware triangles crossing the eye plane. Derive
     // texture gradients analytically, not across unrelated pixel quads.
-    vec2 ndc = gl_FragCoord.xy * (2.0 / Params.Extent) - 1.0;
+    vec2 ndc = screenPos * (2.0 / Params.Extent) - 1.0;
     vec3 w = vec3(p0.w, p1.w, p2.w);
     vec3 x = vec3(p0.x, p1.x, p2.x) - w * ndc.x;
     vec3 y = vec3(p0.y, p1.y, p2.y) - w * ndc.y;
     vec3 area = cross(x, y);
     float sum = dot(area, vec3(1));
-    if (sum == 0.0) discard;
+    if (sum == 0.0) MAHO_RESOLVE_REJECT;
     vec3 t = area / sum;
     mat3x2 tex = mat3x2(v0.UV0,v1.UV0,v2.UV0);
     vec2 uv = tex * t;
@@ -164,21 +191,92 @@ void main() {
     SceneMotion = history ? surfaceMotion(world,previous) : vec4(0,0,0,-1);
 #endif
     FMaterialPixelParams mp = FMaterialPixelParams(world, n, uv, row.w, Params.MaterialTimes.x,
-        tangent,Params.MaterialEye.xyz,gl_FragCoord.xy/Params.Extent);
+        tangent,Params.MaterialEye.xyz,screenPos/Params.Extent);
     FMaterialSurfaceOut surf = MahoDefaultSurface();
     float ao;
     Surface(mp, tangent, dx, dy, surf, ao);
     vec4 e = surfaceEmission(surf,row.w);
     vec3 tint = PARAM_FOR_TintClip(row.w).xyz;
     EncodedSurface = packSurface(e,tint,ao);
+#ifdef MAHO_RESOLVE_POINT_VERTEX
+    Color = vec4(surf.BaseColor, surf.Metallic);
+#else
     Color = Params.Deferred != 0u ? vec4(surf.BaseColor, surf.Metallic)
         : vec4(forwardSurface(surf,world,e,tint,Params.Sun.xyz,Params.Sun.w,ao),1.0);
+#endif
     NormalRoughness = vec4(surf.Normal,encodeRoughness(surf.Roughness,drawRow));
 }
+#ifndef MAHO_RESOLVE_POINT_VERTEX
+void main() {
+#ifdef MAHO_RESOLVE_POINT_FRAGMENT
+    if (Params.Compact != 0u && Params.Deferred != 0u) {
+        Color = PointColor;
+        NormalRoughness = PointNormal;
+        EncodedSurface = PointEncoded;
+#ifdef MAHO_VELOCITY
+        SceneMotion = PointMotion;
+#endif
+#ifdef MAHO_PAYLOAD_COUNT
+        for (int i=0; i<MAHO_PAYLOAD_COUNT; ++i) ModelAttributes[i] = PointAttributes[i];
+#endif
+        return;
+    }
+#endif
+    resolveAt(gl_FragCoord.xy);
+}
+#endif
 )glsl";
 
 class FResolveTemplate final : public IMaterialPassTemplate
 {
+#if MAHO_RENDER_TARGET_DESKTOP && !MAHO_RENDER_TARGET_MOBILE && (MAHO_PLATFORM_WINDOWS || MAHO_PLATFORM_LINUX)
+    static constexpr bool DesktopPoints = true;
+#else
+    static constexpr bool DesktopPoints = false;
+#endif
+
+    // Both stages must make the same decision. Inspect only the immutable
+    // master, analysis and template identities, never stage-specific text.
+    static bool CanShadePoints(const FMaterialEmitContext& Ctx) noexcept
+    {
+        if (!DesktopPoints || !Ctx.Master || !Ctx.Analysis || !Ctx.ShadingModel ||
+            !Ctx.VertexFactory || !Ctx.Master->Extensions.empty()) return false;
+        const auto& A = *Ctx.Analysis;
+        if (A.bIsMasked || A.bIsTranslucent || A.bUsesPixelDepthOffset || A.bUsesCustomLighting ||
+            A.bReadsSceneColor || A.bReadsSceneDepth || A.bNeedsDerivatives || A.bUsesVirtualTexture)
+            return false;
+        // A replacement factory or model can have a different set of
+        // declarations or stage dependencies even under the same name.
+        static const auto SurfaceKey = []() noexcept
+        {
+            FMaterialHasher H;
+            H.AppendText(MaterialSurfaceABI);
+            H.AppendText(SurfaceEncoding);
+            return H.Finalize128();
+        }();
+        if (Ctx.ShadingModel->GetCodeHash() != SurfaceKey ||
+            Ctx.VertexFactory->GetCodeHash() != FQuantizedGPUSceneFactory{}.GetCodeHash()) return false;
+
+        FMaterialInputUsage Used{};
+        if (!MaterialExpressionDetail::Check(Ctx.Master->FindCodeBlock("SurfaceBody"), false, false, Used)
+            || Used.GraphResources) return false;
+        // Catch implicit texture helpers, fragment built-ins, side effects
+        // and derivative variants outside the material expression dialect.
+        // The generated sampling macros use explicit LOD or gradients.
+        for (const auto& Block : Ctx.Master->CodeBlocks)
+        {
+            const std::string_view Code = Block.Code;
+            for (const auto Token : {"gl_", "dFdx", "dFdy", "fwidth", "discard", "demote",
+                     "terminateInvocation", "MahoSample", "subgroup", "interpolateAt", "atomic",
+                     "imageStore", "barrier", "##", "\\"})
+                if (Code.find(Token) != Code.npos) return false;
+            for (auto P=Code.find("texture"); P!=Code.npos; P=Code.find("texture",P+7))
+                if (!Code.substr(P).starts_with("textureGrad(") && !Code.substr(P).starts_with("textureLod("))
+                    return false;
+        }
+        return true;
+    }
+
 public:
     std::string_view GetName() const noexcept override { return "GPUDriven.VisResolve"; }
     bool ShouldCompile(const FMaterialAsset& Asset, const FMaterialStaticAnalysisResult&,
@@ -213,17 +311,37 @@ public:
             return false;
         }
         Out = Ctx.VersionHeaderGlsl + Ctx.StaticSwitchDefinesGlsl + Ctx.ParameterAbiGlsl;
-        if (Stage == EShaderStageType::Vertex)
+        const bool Vertex = Stage == EShaderStageType::Vertex;
+        if (!Vertex && Stage != EShaderStageType::Fragment) return false;
+        const bool Points = CanShadePoints(Ctx);
+        if (Vertex && !Points)
         {
             Out += ResolveVertex;
             return true;
         }
-        if (Stage != EShaderStageType::Fragment) return false;
+        if (Points)
+            Out += Vertex ? "\n#define MAHO_RESOLVE_POINT_VERTEX\n" : "\n#define MAHO_RESOLVE_POINT_FRAGMENT\n";
+        // Only the standard attachment declarations are exported by the
+        // vertex stage. Leave function parameters and author code intact.
+        const auto AppendAttachments = [&](std::string_view Source)
+        {
+            if (Vertex)
+            {
+                constexpr std::string_view Marker = ") out ";
+                for (auto P=Source.find(Marker); P!=Source.npos; P=Source.find(Marker))
+                {
+                    Out += Source.substr(0,P);
+                    Out += ") flat out ";
+                    Source.remove_prefix(P+Marker.size());
+                }
+            }
+            Out += Source;
+        };
         if (!Ctx.FindWrappedCodeBlock("Velocity").empty())
         {
             Out += "\n#define MAHO_VELOCITY\n";
             Out += MotionEligibility;
-            Out += MotionSource;
+            AppendAttachments(MotionSource);
         }
         Out += Ctx.ShadingModelLibraryGlsl;
         Out += "\n#define MAHO_VARYING_RESOLVE\n#define MAHO_EVALUATE_VERTEX\n";
@@ -241,8 +359,9 @@ public:
         if (!Ctx.ShadingModel) return false;
         std::string Evaluate;
         Ctx.ShadingModel->EmitEvaluateGlsl(Ctx, Evaluate);
-        Out += Evaluate;
+        AppendAttachments(Evaluate);
         Out += ResolveFragment;
+        if (Vertex) Out += ResolveVertex;
         return true;
     }
     catch (...) { return false; }
@@ -252,7 +371,8 @@ public:
         static const auto Hash = []() noexcept
         {
             FMaterialHasher H;
-            H.AppendText("GPUDriven.VisResolve.2");
+            H.AppendText("GPUDriven.VisResolve.3");
+            H.AppendBool(DesktopPoints);
             HashSurfaceProgram(H);
             H.AppendText(ResolveVertex);
             H.AppendText(GeometrySource);

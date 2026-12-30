@@ -127,6 +127,23 @@ FRect ProjectEdit(const FBounds& Box, const FShaderMatrix4& M)
     return R;
 }
 
+// Match FKeepPages' mip-zero address after scrolling. ProjectEdit returns
+// inclusive bounds, with an inverted interval for an off-map box.
+static_assert(RootPages==128);
+constexpr unsigned RowWords=RootPages/32u;
+constexpr unsigned EditWords=RootPages*RowWords;
+void MarkEdit(std::span<std::uint32_t> Mask, const FRect& R)
+{
+    if (R[0]>R[2] || R[1]>R[3]) return;
+    const auto First=R[0]/32u, Last=R[2]/32u;
+    for (unsigned X=First; X<=Last; ++X)
+    {
+        const auto Left=X==First ? UINT32_MAX<<(R[0]&31u) : UINT32_MAX;
+        const auto Right=X==Last ? UINT32_MAX>>(31u-(R[2]&31u)) : UINT32_MAX;
+        for (unsigned Y=R[1]; Y<=R[3]; ++Y) Mask[Y*RowWords+X]|=Left&Right;
+    }
+}
+
 template<class C>
 FRDGBufferHandle UploadWords(FRDGGraphView& Graph, const C& Values, const char* Name)
 {
@@ -260,8 +277,13 @@ public:
         const auto EditCount=Animated.size()+R.Invalidate.size()+Changes.size();
         if (EditCount>UINT32_MAX/(4u*Levels)) return false;
         std::vector<std::array<unsigned,3>> Scroll(Levels);
-        std::vector<FRect> Invalid;
-        Invalid.reserve(EditCount*Levels);
+        // Keep the allocation stable for this clipmap. An in-flight view
+        // may consume the same animated time twice or skip a revision.
+        // Switching the buffer size on those frames makes a warm slot
+        // retire the idle size class, then allocate it on the next edit.
+        // The existing table range check covers this smaller bitmap.
+        const bool HasEdits=Reuse && EditCount!=0;
+        std::vector<std::uint32_t> Invalid(Levels*EditWords);
         for (const auto Boxes:{R.Invalidate,R.Geometry.AnimatedBounds,Changes})
         for (const auto& Box:Boxes)
         {
@@ -283,11 +305,13 @@ public:
             // light direction. Leave at least twice the receiver radius.
             M[14]=static_cast<float>(std::round(double(M[14])*8.)*.125);
             if (KeepLayout) Scroll[I]=ScrollDelta(Last.Projections[I].WorldToShadowUv,M);
-            for (const auto& Box:R.Invalidate) Invalid.push_back(ProjectEdit(Box,M));
-            for (const auto& Box:Animated) Invalid.push_back(ProjectEdit(Box,M));
-            for (const auto& Box:Changes) Invalid.push_back(ProjectEdit(Box,M));
+            if (HasEdits && Scroll[I][0])
+            {
+                auto Mask=std::span(Invalid).subspan(I*EditWords,EditWords);
+                for (const auto Boxes:{R.Invalidate,Animated,Changes})
+                for (const auto& Box:Boxes) MarkEdit(Mask,ProjectEdit(Box,M));
+            }
         }
-        if (Invalid.empty()) Invalid.push_back({});
         if (!G.AllocObject<std::shared_ptr<const FHistory>>(H)) return false;
         const auto Projections=UploadWords(G,H->Projections,"VSM.LiveProjections");
         const auto Delta=UploadWords(G,Scroll,"VSM.Scroll");
@@ -338,7 +362,7 @@ public:
                 FPressure::FParameters{State,Counts,Marks,Table,Slots,Pages,Budget,MaxShift,unsigned(R.CameraCut)},Dispatch2D({1,1}))
             || !G.AddPass("VSM.Retain",Pipes.GetOrCreateComputePipeline(Keep),
                 FKeepPages::FParameters{Marks,Delta,Edits,State,Table,Counts,Jobs,
-                    Side,unsigned(KeepLayout),unsigned(Reuse),static_cast<unsigned>(EditCount),Config.RetainGraphs,Pages},Dispatch2D({Slots,1}))
+                    Side,unsigned(KeepLayout),unsigned(Reuse),unsigned(HasEdits),Config.RetainGraphs,Pages},Dispatch2D({Slots,1}))
             || !G.AddPass("VSM.Masks",Pipes.GetOrCreateComputePipeline(Masks),
                 FPageMasks::FParameters{Marks,Table,State,Counts,Bits,Pages,Slots},Dispatch2D({Blocks*64u,1}))
             || !G.AddPass("VSM.Ranks",Pipes.GetOrCreateComputePipeline(Ranks),

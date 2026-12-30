@@ -1,8 +1,12 @@
 # Maho 引擎架构冻结基线
 
+2026-12-30，T28 的 GeometryRenderFeature、MaterialResolveRenderFeature、VirtualShadowMap 与验收测试恢复冻结。新增混合场景姿态增量发布、可选的设备端绘制表和分块复用。外部消费者需重编，输入约束与 Windows 验收范围见[共享几何与阴影更新](GraphicsAcceptance.md#t28-共享几何与阴影更新)。Engine、Gameplay、RHI、RDG、其他领域与共享构建保持原基线。
+
 2026-12-29，`gameengine`。在八项集成基线 `b6cff81` 上完成 [MaterialX 材质资产](MaterialX.md)专项。Asset、Graphics 和 AssetCompiler 的本轮局部授权已结束。Engine、Gameplay 和共享构建契约保持原基线。新增游戏功能遵循 [Agent 开发范式](../AGENTS.md#架构冻结后的-agent-开发范式)。
 
 2026-12-29，静态网格 `COLOR_0` 追加验收完成。Asset 两个头文件的专项授权已收回，详见下文。未改动 Engine、Graphics 或共享构建契约。
+
+2026-12-30，Graphics 的几何、延迟光照和桌面后处理完成[实景回放专项](GraphicsAcceptance.md#实景回放与光照)。本轮改动限于这三个 Feature、Material 的表面光照与覆盖表达式及集成测试，包含虚拟阴影准备与发布的分离、薄层反射透射和定向光扩散，验收后恢复冻结。Engine、共享构建和其他领域维持原基线。
 
 ## 必须保持的边界
 
@@ -21,23 +25,27 @@
 
 ## 清单与复核
 
-[历史单项清单](Freeze/)记录各自的独立验收。八项集成版使用 `b6cff81` 复核，下表包括材质专项及其后的静态顶点色变更。按[冻结清单算法](GameplayAcceptance.md#冻结清单)读取文件，去除开头的 UTF-8 BOM 并把 CRLF 转为 LF。合计行将所有纳入文件统一排序后计算。随插件分发的文档、第三方源码与许可计入所属目录。表内共享构建采用原有已冻结版本，本次未更改这三处。工作区中独立于本专项的其他工具与根构建改动未计入。
+[历史单项清单](Freeze/)记录各自的独立验收。八项集成版使用 `b6cff81` 复核，下表包括材质、静态顶点色、实景回放和 T28 共享几何与阴影更新。按[冻结清单算法](GameplayAcceptance.md#冻结清单)读取文件，去除开头的 UTF-8 BOM 并把 CRLF 转为 LF。合计行将所有纳入文件统一排序后计算。随插件分发的文档、第三方源码与许可计入所属目录。表内共享构建采用原有已冻结版本，本次未更改这三处。工作区中独立于本专项的其他工具与根构建改动未计入。
 
 | 范围 | 文件数 | SHA-256 |
 |---|---:|---|
 | `Engine/` | 141 | `3bb948bbf5c88340513f0ef12101a4b5b46f0ce6d50a66851bc5dd090e7cb8dd` |
-| `Plugins/` | 660 | `4846ee20d428166663e940c237f5271d492e9528e93eecc7b45994fc7c33a2ed` |
+| `Plugins/` | 660 | `3c18c83cfc9aea6e3db6481220b62ecc9caa047c2f85117d44e7e7cd2980b0ad` |
 | `cmake/`、根 `CMakeLists.txt`、`CMakePresets.json` | 23 | `ffd95b4f0883b0a5c56339229ca20489e4e2f2fb01619e520189fe8799ea674c` |
-| 合计 | 824 | `2ddf94c4f71d81640f2c6f0c89ca7af9a98bca3e7af0407be0639fcd6cafa534` |
+| 合计 | 824 | `47090b1eb5bd8ceccda05142526c32d578f097586bd58705a558500cef88086e` |
 
 插件清单包含 App 10、Asset 28、Common 32、Gameplay 288、Graphics 278、Inspect 7 和 Network 17 个文件。下列子目录分别校验。资产编译器单列，不计入上表合计。
 
 | 本次重新冻结的范围 | 文件数 | SHA-256 |
 |---|---:|---|
 | `Plugins/Asset/` | 28 | `19602b0d4bc552f3cf2fa977a2073b347bdac4adcce491e3736098215a699248` |
-| `Plugins/Graphics/` | 278 | `c89b1a7e5000336f332bb0ea30c1717cacbdcfa07e578b4171600fab17ec971f` |
-| `Plugins/Graphics/Material/` | 45 | `84693aec8b32956fb2fb05aa41f4ae5b384cb7491f484e9ba8834a2e5206cf91` |
-| `Plugins/Graphics/Features/GeometryRenderFeature/` | 41 | `1cd0862f126a981e1b48eecba9b5d138cdc04bbce38ea85fd52d91bb5e5cf247` |
+| `Plugins/Graphics/` | 278 | `67ea907d3654f8134f35db06c257bab51f6370c9126a7f1be270857b447e9ff0` |
+| `Plugins/Graphics/Material/` | 45 | `0acc5a08691c3456de20a6b59b992549110d1df7b27f5d743d6652adbe60111d` |
+| `Plugins/Graphics/Features/GeometryRenderFeature/` | 41 | `a21d09d4e18b7e1b2bd8d6f479229cf06cce6be2f5a79e11ba7a0ef6056fc02d` |
+| `Plugins/Graphics/Features/MaterialResolveRenderFeature/` | 8 | `2fc0d7c51ebb15f20a62b84c6636b67485f986790bbbc2cadb04d96161aaec6e` |
+| `Plugins/Graphics/VirtualShadowMap/` | 17 | `3f5272e85a3a235f022c68b58e7142d9ac75eec0a01741ab6c8aab1a873860db` |
+| `Plugins/Graphics/Features/LightingRenderFeature/` | 4 | `5986047baeb62504a2eb727a825845d40a0d012564c73b02350b35a35947c08a` |
+| `Plugins/Graphics/Features/PostProcessRenderFeature/` | 8 | `696ae81b67303187df23314616be7a6ba710c4fda0ef73e6237626950926de85` |
 | `Plugins/Graphics/Features/ForwardRenderFeature/` | 10 | `9d6cbb2be7deb5f84ed4167fdd06a8d94d156c62acc633054c2bdb6c9f161e70` |
 | `Tools/AssetCompiler/` | 22 | `c1cabdd8e3b1ec07a0595967f11271651378dccf3decef8f21f37abfa813be04` |
 

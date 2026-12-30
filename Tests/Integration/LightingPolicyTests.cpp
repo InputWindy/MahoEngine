@@ -108,12 +108,26 @@ using FP = Sh::TShadowPipeline<Sh::FCSMSampling, Sh::FVSMSampling>;
 
 using FGI = GD::TIndirectTraits<false>;
 using FLightPath = GD::TLightCullingTraits<false, false>;
-using FResolve = GD::TDeferredLightingTraits<FLightPath, FP, FGI>;
+using FDefaultResolve = GD::TDeferredLightingTraits<FLightPath, FP, FGI>;
+#if MAHO_TEST_SHADOW_MODE == 0
+struct FTransport
+{
+    static constexpr std::array Models{
+        FMaterialShadingModel{"Probe",0,"return radiance*s.base*max(dot(s.n,L),0.)/KD_BRDF_PI;",
+            "return reflected;",true,"return .25;","return vec4(.2,.1,.05,.8);"}};
+};
+using FResolve = GD::TDeferredLightingTraits<FLightPath, FP, FGI, FTransport, true, true, true>;
+static_assert(FResolve::ResolveVariantCount == 4);
+#elif MAHO_TEST_SHADOW_MODE == 3
+using FResolve = GD::TDeferredLightingTraits<FLightPath, FP, FGI, FStandardShading, false, false, true>;
+#else
+using FResolve = FDefaultResolve;
+#endif
 using FLighting = GD::TLightingRenderFeature<FResolve>;
 using FPolicy = TComposeRenderPolicy<RenderPolicyMixins::TMobileTBDRArch, RenderPolicyMixins::THeadlessSurface,
     RenderPolicyMixins::TPruneMaterial, RenderPolicyMixins::TEnableShaderCompiler>;
 using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
-static_assert(FResolve::ResolveVariantCount == (MAHO_TEST_SHADOW_MODE == 0 ? 1 : MAHO_TEST_SHADOW_MODE == 4 ? 3 : 2));
+static_assert(FDefaultResolve::ResolveVariantCount == (MAHO_TEST_SHADOW_MODE == 0 ? 1 : MAHO_TEST_SHADOW_MODE == 4 ? 3 : 2));
 static_assert(FRenderer::SupportsFeature<FLighting>());
 
 bool Clear(FRDGGraphView& Graph, const FRDGRenderTargetBindingSlots& Targets)
@@ -124,7 +138,7 @@ bool Clear(FRDGGraphView& Graph, const FRDGRenderTargetBindingSlots& Targets)
     });
 }
 
-enum class ECase { Unshadowed, Missing, Mismatch, Bound };
+enum class ECase { Unshadowed, Missing, Mismatch, Bound, Sky, Probes, Metal, ReflectedMetal, ProbeOn, ProbeOff, EvenSun, BadSky, BadGrid };
 
 struct FInputs final : IRenderFeature
 {
@@ -209,6 +223,53 @@ struct FInputs final : IRenderFeature
         T[1] = {G.NormalRoughness, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 1, .8f}};
         T[2] = {G.SurfaceData, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 0, 0}};
         T.DepthStencil = {Main.SceneDepth.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store, .5f};
+#if MAHO_TEST_SHADOW_MODE == 0
+        const auto Signature = MaterialLighting::Signature(FTransport::Models);
+        G.ShadingSignature = {Signature.High,Signature.Low};
+        Light.Panorama = {};
+        Light.DiffuseVolume.reset();
+        const auto Solid = [&](unsigned W, unsigned H, float Red)
+        {
+            const auto Image = Graph.CreateTransientTexture({W,H,1,EPixelFormat::R16G16B16A16_SFloat,Usage,"Policy.Environment"});
+            FRDGRenderTargetBindingSlots Target{};
+            Target[0] = {Image,ERHILoadOp::Clear,ERHIStoreOp::Store,{Red,0,0,1}};
+            if (!Clear(Graph,Target)) Ctx.RequestAbort();
+            return Image;
+        };
+        if (Test == ECase::Sky || Test == ECase::BadSky)
+        {
+            Light.Panorama = Solid(Test == ECase::Sky ? 8 : 7,4,.25f);
+            T.DepthStencil = {Main.SceneDepth.Texture, ERHILoadOp::Clear, ERHIStoreOp::Store, 0.f};
+        }
+        const bool Metal = Test == ECase::Metal || Test == ECase::ReflectedMetal;
+        if (Test == ECase::Probes || Metal || Test == ECase::BadGrid)
+        {
+            // Four cubical samples along each axis, six faces per X row.
+            Light.Panorama = Solid(8,4,.25f);
+            Light.DiffuseVolume = GD::FDiffuseVolume{Solid(24,Test == ECase::BadGrid ? 15 : 16,.125f),
+                                                     {-2,-2,-2},1,{4,4,4},Test == ECase::ReflectedMetal};
+            if (Metal)
+            {
+                // A white conductor has no diffuse lobe. With no sun and no
+                // specular cube the volume is its only possible energy source.
+                View.Sun[3] = 0;
+                T[0] = {G.BaseColorMetallic, ERHILoadOp::Clear, ERHIStoreOp::Store, {1, 1, 1, 1}};
+                T[1] = {G.NormalRoughness, ERHILoadOp::Clear, ERHIStoreOp::Store, {0, 0, 1, .04f}};
+            }
+            T[2] = {G.SurfaceData,ERHILoadOp::Clear,ERHIStoreOp::Store,{0,float(0xff000000u),0,0}};
+        }
+        if (Test==ECase::ProbeOn || Test==ECase::ProbeOff || Test==ECase::EvenSun)
+        {
+            // 0x04000008 is exactly representable as float. Model 8 with
+            // AO 4/255 and radiance 8 must read back 32 in the red channel.
+            T[2] = {G.SurfaceData,ERHILoadOp::Clear,ERHIStoreOp::Store,{float(7u<<29u),float(0x04000008u),0,0}};
+            if (Test!=ECase::EvenSun)
+            {
+                View.Sun[3] = 0;
+                Light.DiffuseVolume = GD::FDiffuseVolume{Solid(24,16,8.f),{-2,-2,-2},1,{4,4,4},Test==ECase::ProbeOn};
+            }
+        }
+#endif
         Published = Clear(Graph, T) && Publish(Ctx);
         if (!Published) Ctx.RequestAbort();
     }
@@ -314,7 +375,7 @@ class FLightingPolicyTests final : public FEngineBase
             const auto Records = Output.Records;
             const auto Result = Renderer.RenderFrame(Tasks);
             REQUIRE(Input.Published);
-            if (Test == ECase::Missing || Test == ECase::Mismatch)
+            if (Test == ECase::Missing || Test == ECase::Mismatch || Test == ECase::BadSky || Test == ECase::BadGrid)
             {
                 REQUIRE(!Result && Output.Records == Records);
                 return -1;
@@ -332,6 +393,19 @@ class FLightingPolicyTests final : public FEngineBase
         REQUIRE(Lit > 16 && Lit < 250);
         REQUIRE(Draw(ECase::Missing) == -1);
         REQUIRE(Draw(ECase::Mismatch) == -1);
+#if MAHO_TEST_SHADOW_MODE == 0
+        REQUIRE(Draw(ECase::BadSky) == -1);
+        REQUIRE(Draw(ECase::BadGrid) == -1);
+        REQUIRE(std::abs(Draw(ECase::Sky)-64) <= 1);
+        REQUIRE(std::abs(Draw(ECase::Probes)-Lit-32) <= 2);
+        REQUIRE(Draw(ECase::Metal) == 0);
+        REQUIRE(std::abs(Draw(ECase::ReflectedMetal)-32) <= 1);
+        REQUIRE(std::abs(Draw(ECase::ProbeOn)-32) <= 1);
+        REQUIRE(Draw(ECase::ProbeOff)==0);
+        // A spatially constant irradiance must survive normalized diffusion.
+        REQUIRE(std::abs(Draw(ECase::EvenSun)-81)<=1);
+        REQUIRE(Draw(ECase::Metal) == 0);
+#endif
 #if MAHO_TEST_SHADOW_MODE == 3
         REQUIRE(std::abs(4 * Draw(ECase::Bound) - Lit) <= 3);
 #elif MAHO_TEST_SHADOW_MODE != 0

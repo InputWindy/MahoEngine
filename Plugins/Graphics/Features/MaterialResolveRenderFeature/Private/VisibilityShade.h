@@ -48,7 +48,14 @@ struct FShadeCount
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source = R"glsl(#version 460
 #include <Maho/Parameters.glsl>
+// Up to 256 pixels per workgroup. Within the local table each row
+// owns one disjoint range. Higher slot IDs use direct global atomics.
+shared uint counts[256];
 void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint localRows = min(Params.Capacity, 256u);
+    for (uint i=lane; i<localRows; i+=64u) counts[i] = 0u;
+    barrier();
     ivec2 first = ivec2(gl_GlobalInvocationID.xy) * 2;
     ivec2 size = textureSize(Identifiers, 0);
     uvec4 rows = uvec4(Params.Capacity);
@@ -58,18 +65,27 @@ void main() {
         uint id = texelFetch(Identifiers, p, 0).x;
         if (id != 0u) rows[j] = VisibleRows[(id-1u)*4u+3u] & 0x3fffffffu;
     }
-    if (all(equal(rows, rows.xxxx))) {
-        if (rows.x >= Params.Capacity) return;
-        uint base = 12u + rows.x*8u;
-        atomicAdd(Bins[base], 4u);
-        atomicAdd(Bins[base+5u], 1u);
-    } else {
-        for (int j=0; j<4; ++j) {
-            if (rows[j] >= Params.Capacity) continue;
-            uint base = 12u + rows[j]*8u;
-            atomicAdd(Bins[base], 1u);
-            atomicAdd(Bins[base+6u], 1u);
+    // Low 9 bits count pixels. High bits count intact 2x2 quads.
+    bool quad = all(equal(rows, rows.xxxx));
+    for (int j=0; j<(quad ? 1 : 4); ++j) {
+        uint row = rows[j];
+        if (row >= Params.Capacity) continue;
+        if (row < localRows) atomicAdd(counts[row], quad ? (1u<<9u) + 4u : 1u);
+        else {
+            uint base = 12u + row*8u;
+            atomicAdd(Bins[base], quad ? 4u : 1u);
+            atomicAdd(Bins[base + (quad ? 5u : 6u)], 1u);
         }
+    }
+    barrier();
+    for (uint row=lane; row<localRows; row+=64u) {
+        uint n = counts[row];
+        if (n == 0u) continue;
+        uint pixels = n & 511u, quads = n >> 9u;
+        uint base = 12u + row*8u;
+        atomicAdd(Bins[base], pixels);
+        if (quads != 0u) atomicAdd(Bins[base+5u], quads);
+        if (pixels > 4u*quads) atomicAdd(Bins[base+6u], pixels - 4u*quads);
     }
 }
 )glsl";
@@ -150,7 +166,14 @@ struct FShadeScatter
     MAHO_END_SHADER_PARAMETERS()
     static constexpr auto Source = R"glsl(#version 460
 #include <Maho/Parameters.glsl>
+// Up to 256 pixels per workgroup. Within the local table each row
+// owns one disjoint range. Higher slot IDs use direct global atomics.
+shared uint counts[256];
 void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint localRows = min(Params.Capacity, 256u);
+    for (uint i=lane; i<localRows; i+=64u) counts[i] = 0u;
+    barrier();
     ivec2 first = ivec2(gl_GlobalInvocationID.xy) * 2;
     ivec2 size = textureSize(Identifiers, 0);
     uvec4 rows = uvec4(Params.Capacity);
@@ -163,22 +186,42 @@ void main() {
     uint width = uint(size.x);
     uint origin = uint(first.y)*width + uint(first.x);
     uvec4 addr = origin + uvec4(0u, 1u, width, width+1u);
-    if (all(equal(rows, rows.xxxx))) {
-        if (rows.x >= Params.Capacity) return;
-        uint base = 12u + rows.x*8u;
-        uint dst = atomicAdd(Bins[base+4u], 4u);
-        if (dst+3u >= Bins[base+3u]) return;
-        for (int j=0; j<4; ++j) Pixels[dst+uint(j)] = addr[j];
-        atomicAdd(Bins[base+1u], 4u);
-    } else {
-        for (int j=0; j<4; ++j) {
-            if (rows[j] >= Params.Capacity) continue;
-            uint base = 12u + rows[j]*8u;
-            uint dst = atomicAdd(Bins[base+4u], 1u);
-            if (dst >= Bins[base+3u]) continue;
-            Pixels[dst] = addr[j];
-            atomicAdd(Bins[base+1u], 1u);
+    bool quad = all(equal(rows, rows.xxxx));
+    uint len = quad ? 4u : 1u;
+    uvec4 offsets = uvec4(0u);
+    for (int j=0; j<(quad ? 1 : 4); ++j) {
+        uint row = rows[j];
+        if (row >= Params.Capacity) continue;
+        if (row < localRows) offsets[j] = atomicAdd(counts[row], len);
+        else {
+            uint base = 12u + row*8u;
+            uint dst = atomicAdd(Bins[base+4u], len), end = Bins[base+3u];
+            if (dst <= end && len <= end-dst) {
+                for (uint k=0u; k<len; ++k) Pixels[dst+k] = addr[uint(j)+k];
+                atomicAdd(Bins[base+1u], len);
+            }
         }
+    }
+    barrier();
+    // Reuse counts as a shared base address, including for incomplete tiles.
+    for (uint row=lane; row<localRows; row+=64u) {
+        uint n = counts[row];
+        if (n == 0u) continue;
+        uint base = 12u + row*8u;
+        uint dst = atomicAdd(Bins[base+4u], n), end = Bins[base+3u];
+        counts[row] = 0xffffffffu;
+        if (dst <= end && n <= end-dst) {
+            counts[row] = dst;
+            atomicAdd(Bins[base+1u], n);
+        }
+    }
+    barrier();
+    for (int j=0; j<(quad ? 1 : 4); ++j) {
+        uint row = rows[j];
+        if (row >= localRows) continue;
+        uint dst = counts[row];
+        if (dst == 0xffffffffu) continue;
+        for (uint k=0u; k<len; ++k) Pixels[dst+offsets[j]+k] = addr[uint(j)+k];
     }
 }
 )glsl";

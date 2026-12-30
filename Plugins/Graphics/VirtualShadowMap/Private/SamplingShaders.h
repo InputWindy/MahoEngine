@@ -120,6 +120,138 @@ bool vsmFitReceiver(inout VsmReceiver r, ivec2 cell) {
 // world units divided by the source tangent, shared across all directions.
 // support.x is the smallest disc containing both a skipped lower layer's
 // cone and its observed interval. support.y is the first sampled opening.
+
+// Keep the three relevant addresses in their native 10+10 layout.
+// BindSampling checks the backing projection count. Invalid samples
+// read only tile zero and transfer the entire ray to the scalar path.
+int vsmRayMap(uint address, uvec2 limits) {
+    uint entry=VsmPageTable[address];
+    uvec2 tile=uvec2(entry,entry>>10u)&1023u;
+    bool valid=(entry&0x83f00000u)==0x80000000u && all(lessThan(tile,limits));
+    return valid ? int(entry&0xfffffu) : int(0x80000000u);
+}
+struct VsmRayPages {
+    ivec2 origin;
+    ivec4 packedTiles;
+};
+VsmRayPages vsmNeighbours(VsmReceiver r, ivec2 base, vec2 drift) {
+    int address=int(r.first)*21845+base.y*128+base.x;
+    int x=drift.x<0.?-1:1, y=drift.y<0.?-128:128;
+    uvec2 limits=uvec2(textureSize(VsmPhysicalDepth,0))>>7u;
+    int home=(r.tile.x>>7)|(r.tile.y<<3);
+    return VsmRayPages(base*128, ivec4(home,vsmRayMap(uint(address+x),limits),
+        vsmRayMap(uint(address+y),limits),vsmRayMap(uint(address+x+y),limits)));
+}
+// Only the address correction depends on a page transition. Keep
+// the four depth fetches and the receiver calculation outside this
+// branch, so a mixed wave does not execute its texture operations twice.
+float vsmPacketDepth(int page, int x, int y) {
+    ivec2 tile=(ivec2(page,page>>10)&1023)<<7;
+    return vsmDepth(tile,ivec2(x,y));
+}
+vec4 vsmDepthPacket(VsmReceiver r, VsmRayPages pages, vec2 drift, vec2 delta, vec4 t, inout int status) {
+    ivec4 x=ivec4(floor(r.localTexel.x+delta.x*t));
+    ivec4 y=ivec4(floor(r.localTexel.y+delta.y*t));
+    ivec4 p=pages.packedTiles;
+    ivec4 ids=ivec4(p.x);
+    // The remaining points of the packet are nearer the receiver.
+    // Preserve local floor for home taps and recompute global UVs
+    // only at transitions. Near a seam the latter may round back
+    // onto the receiver's page, so select the tile after rounding.
+    if (uint(x.x|y.x)>=128u) {
+        bvec4 home=lessThan(uvec4(x|y),uvec4(128));
+        ivec4 gx=ivec4((r.plane.center.x+(drift.x*t)*r.plane.units.x)*16384.)-pages.origin.x;
+        ivec4 gy=ivec4((r.plane.center.y+(drift.y*t)*r.plane.units.y)*16384.)-pages.origin.y;
+        x=mix(gx,x,home);
+        y=mix(gy,y,home);
+        bvec4 sameX=lessThan(uvec4(x),uvec4(128));
+        bvec4 sameY=lessThan(uvec4(y),uvec4(128));
+        ivec4 row0=mix(ivec4(p.y),ivec4(p.x),sameX);
+        ivec4 row1=mix(ivec4(p.w),ivec4(p.z),sameX);
+        ids=mix(row1,row0,sameY);
+        status|=ids.x|ids.y|ids.z|ids.w;
+    }
+    vec4 depth=vec4(vsmPacketDepth(ids.x,x.x,y.x),vsmPacketDepth(ids.y,x.y,y.y),
+                    vsmPacketDepth(ids.z,x.z,y.z),vsmPacketDepth(ids.w,x.w,y.w));
+    vec4 dx=(vec4(x)+.5-r.localTexel.x)/(r.plane.units.x*16384.);
+    vec4 dy=(vec4(y)+.5-r.localTexel.y)/(r.plane.units.y*16384.);
+    vec4 slope=vec4(dot(r.gradient,vec2(dx.x,dy.x)),dot(r.gradient,vec2(dx.y,dy.y)),
+                    dot(r.gradient,vec2(dx.z,dy.z)),dot(r.gradient,vec2(dx.w,dy.w)));
+    vec4 h=(depth-r.plane.center.z-vsmRow(1u).w)/r.plane.units.z;
+    h=h-slope-r.slopeBias*r.plane.units.w;
+    return mix(vec4(-3.402823e38),h,greaterThan(depth,vec4(0)));
+}
+bool vsmSunHitPacket(VsmReceiver r, vec2 drift, float radial, float distanceLimit, uint steps,
+                     float phase, float centerHeight, inout vec2 support, inout int status) {
+    // A blocker belongs to the nearest sample's interval. A nearer layer
+    // first seen behind the ray is not itself evidence of a hit.
+    float upper=3.402823e38;
+    bool covered=centerHeight>0.;
+    float layer=3.402823e38;
+    vec2 delta=drift*r.plane.units.xy*16384.;
+    // March the interval boundaries relative to that same plane.
+    float rise=max(0.,1.-dot(r.gradient,drift));
+    ivec2 base=ivec2(r.plane.center.xy*128.);
+    VsmRayPages pages=vsmNeighbours(r,base,drift);
+    for (uint i=0u;i<steps;i+=4u) {
+        // Only the fourth stratum can be the last. Integrate
+        // the same four sample and boundary distances together.
+        vec4 x=vec4(uvec4(steps-i)-uvec4(1u,2u,3u,4u))+phase;
+        vec4 y=x-.5;
+        if (i+4u==steps) y.w=.5*x.w;
+        x/=float(steps);
+        y/=float(steps);
+        vec4 t=distanceLimit*(x*x);
+        vec4 boundaries=distanceLimit*(y*y);
+        vec4 values=vsmDepthPacket(r,pages,drift,delta,t,status);
+        float ha=values.x,hb=values.y,hc=values.z,hd=values.w;
+        // The upper edge of each complete interval is independent
+        // of the other three depths. Resolve all four intersections
+        // before touching the layer state, retaining the first hit.
+        vec4 lo=boundaries*rise;
+        bool hitA=ha>lo.x && ha<=upper;
+        bool hitB=hb>lo.y && hb<=lo.x;
+        bool hitC=hc>lo.z && hc<=lo.y;
+        bool hitD=hd>lo.w && hd<=lo.z;
+        bool hitAB=hitA||hitB;
+        bool hitABC=hitAB||hitC;
+        bool hit=hitABC||hitD;
+        bool gap=min(min(ha,hb),min(hc,hd))<=0.;
+        // With a nonpositive centre no ray can write support.x.
+        // Before a positive centre sees its first gap, either it
+        // stays covered (hit) or that gap discards the whole layer.
+        // A missing sample in the fallback forces support.y=0.
+        if (centerHeight>0. && (gap || !covered)) {
+            // Distances decrease, so the last gap strictly before
+            // the first hit is the minimum for this group.
+            float opening=hd<=0. && !hitABC ? t.w :
+                          hc<=0. && !hitAB  ? t.z :
+                          hb<=0. && !hitA   ? t.y : t.x;
+            bool opened=ha<=0. || (!hitA && hb<=0.) ||
+                        (!hitAB && hc<=0.) || (!hitABC && hd<=0.);
+            support.y=opened ? min(support.y,opening*radial) : support.y;
+            covered=covered && !gap;
+            vec4 h=vec4(ha,hb,hc,hd);
+            vec4 layerAt=mix(vec4(3.402823e38),max(h,lo*radial),lessThanEqual(h,lo));
+            // Fold from the far side. Only the suffix following
+            // the last actual gap can reach the next interval.
+            float v=ha<=0. ? 3.402823e38 : min(layer,layerAt.x);
+            v=hb<=0. ? 3.402823e38 : min(v,layerAt.y);
+            v=hc<=0. ? 3.402823e38 : min(v,layerAt.z);
+            layer=hd<=0. ? 3.402823e38 : min(v,layerAt.w);
+        }
+        if (hit) return true;
+        upper=lo.w;
+    }
+    if (covered || (centerHeight>0. && centerHeight<=upper)) return true;
+    if (centerHeight>upper && layer<3.402823e38 && rise>0.)
+        support.x=min(support.x,layer/rise);
+    return false;
+}
+)glsl" R"glsl(
+
+// The ordinary lookup only executes if the projected cone was
+// outside the fast envelope, or a requested page was not resident.
 bool vsmSunHit(VsmReceiver r, vec2 drift, float radial, float distanceLimit, uint steps,
                float phase, float centerHeight, inout vec2 support) {
     // A blocker belongs to the nearest sample's interval. A nearer layer
@@ -215,18 +347,45 @@ float VsmSunVisibility(vec3 world, vec3 normal, vec2 pixel) {
     vec2 jitter=vsmRow(4u).xy;
     float rotation=fract(vsmRotation(pixel)+jitter.x);
     float shift=fract(vsmRotation(pixel.yx+vec2(19.,73.))+jitter.y);
+    // The largest radial stratum bounds every direction for either
+    // pairing policy. Reserve a full texel for rounding at the page
+    // seams. The interior condition also makes all neighbour table
+    // addresses valid, even if a page itself turns out to be absent.
+    bool paired=(rays&1u)==0u;
+    uint strata=paired ? rays>>1u : rays;
+    float outer=sqrt((float(strata)-.5)/float(strata));
+    vec2 reach=p.units.xy*(16384.*config.w*limit);
+    bool direct=(steps&3u)==0u && tile.x>=0 &&
+                all(greaterThanEqual(p.center.xy,vec2(1./128.))) &&
+                all(lessThan(p.center.xy,vec2(127./128.))) &&
+                all(lessThan(reach*outer,vec2(127.)));
     uint hits=0u;
     vec2 support=vec2(3.402823e38);
-    for (uint i=0u; i<rays; ++i) {
+    // For eight rays the original directions sorted by light-plane
+    // azimuth are 0,6,5,2,1,7,4,3 before adding the pixel's rotation.
+    // A cyclic permutation keeps neighbouring pixels looking towards the
+    // same sector on each iteration. Radii, travel strata and drift all
+    // use the original index. Hits are summed as integers and both
+    // support components are reductions by min, independent of ray order.
+    uint sector=uint(rotation*8.);
+    for (uint j=0u; j<rays; ++j) {
+        uint i=direct && rays==8u ? (0x34712560u>>(((j-sector)&7u)*4u))&7u : j;
         // Pair opposite points on even budgets. Equal travel strata for
         // both halves preserve half coverage at the centre of a straight edge.
-        bool paired=(rays&1u)==0u;
         uint k=paired ? i>>1u : i;
         float radial;
-        vec2 disc=vsmDisc(k,paired ? rays>>1u : rays,rotation,radial);
+        vec2 disc=vsmDisc(k,strata,rotation,radial);
         vec2 drift=disc*((paired && (i&1u)!=0u) ? -config.w : config.w);
         float phase=fract(shift+.41421356*float(k));
-        if (vsmSunHit(r,drift,radial,limit,steps,phase,height,support)) ++hits;
+        vec2 trial=support;
+        int valid=direct ? 0 : -1;
+        bool blocked=false;
+        if (direct) blocked=vsmSunHitPacket(r,drift,radial,limit,steps,phase,height,trial,valid);
+        // Discard every provisional update on a missing page. A
+        // coarser tap can change both the interval and the layer.
+        if (valid<0) blocked=vsmSunHit(r,drift,radial,limit,steps,phase,height,support);
+        else support=trial;
+        hits+=uint(blocked);
     }
     // A single-depth page can hide the lower layer completely on some
     // rays. Infer continuous overlap only within the sampled closed disc.
