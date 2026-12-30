@@ -1,7 +1,9 @@
 #version 460
 // Adapted from Maho2 GPUDriven (73e19235e358), copyright (c) 2026 InputWindy.
 // MIT license, see LICENSE.Maho2.txt.
-// Offline T31 work-list fixture. Bindings are local to this test, not SDK ABI.
+// Offline work-list fixture. Bindings are local to this test, not SDK ABI.
+// Define PACKED_ROWS together for GUIDE, COUNT and SCATTER to enable T33.
+// Identifiers and VisibleRows must refer to the same snapshot in all passes.
 #if defined(COUNT) || defined(SCATTER) || defined(GUIDE)
 layout(local_size_x=8,local_size_y=8) in;
 #else
@@ -23,6 +25,47 @@ layout(binding=11,std140) uniform Constants {
     vec4 Screen;
     uint Capacity, Programs, OrderOffset, MaxX, Rate;
 } Params;
+
+#if defined(COUNT) || defined(SCATTER)
+// One decoder keeps allocation and emission in agreement. Padded invocations
+// contribute zero tasks and still reach all barriers in the caller.
+bool taskRows(ivec2 first, ivec2 size, out uvec4 rows) {
+    rows=uvec4(Params.Capacity);
+    uint cell=gl_GlobalInvocationID.y*uint((size.x+1)/2)+gl_GlobalInvocationID.x;
+    uint quadrant=(gl_GlobalInvocationID.x&1u)|((gl_GlobalInvocationID.y&1u)<<1u);
+    bool scheduled=(Params.Rate&8u)!=0u || ((Params.Rate&4u)!=0u && (Params.Rate&3u)!=quadrant);
+#ifdef PACKED_ROWS
+    uint word=0u;
+    if (all(lessThan(first,size))) word=RateMask[cell];
+    if ((word&0x80000000u)!=0u) {
+        rows=uvec4(word&0x3fffffffu);
+        return scheduled && (word&0x40000000u)!=0u;
+    }
+    if ((word&0x40000000u)!=0u) {
+        uvec4 r=(uvec4(word)>>uvec4(0u,7u,14u,21u))&uvec4(127u);
+        rows=mix(r,uvec4(Params.Capacity),equal(r,uvec4(127u)));
+        return false;
+    }
+    if (word==0u) return false;
+    // A mixed block with at least one large physical slot needs a full lookup.
+    bool wide=false;
+#else
+    uvec2 firstKey=uvec2(0);
+    bool wide=scheduled && all(lessThan(first+1,size)) && RateMask[cell]!=0u;
+#endif
+    for (int j=0; j<4; ++j) {
+        ivec2 p=first+ivec2(j&1,j>>1);
+        if (any(greaterThanEqual(p,size))) continue;
+        uvec2 key=texelFetch(Identifiers,p,0).xy;
+#ifndef PACKED_ROWS
+        if (j==0) firstKey=key;
+        wide=wide && key.x!=0u && all(equal(firstKey,key));
+#endif
+        if (key.x!=0u) rows[j]=VisibleRows[(key.x-1u)*4u+3u]&0x3fffffffu;
+    }
+    return wide;
+}
+#endif
 
 #ifdef GUIDE
 // Screen.xy = inverse extent, Screen.zw = current jitter in UV.
@@ -48,13 +91,47 @@ void main() {
     ivec2 pos=ivec2(gl_GlobalInvocationID.xy)*2;
     ivec2 extent=textureSize(Identifiers,0);
     if(any(greaterThanEqual(pos,extent))) return;
+    uint cell=gl_GlobalInvocationID.y*uint((extent.x+1)/2)+gl_GlobalInvocationID.x;
+#ifdef PACKED_ROWS
+    uvec2 a=texelFetch(Identifiers,pos,0).xy;
+    uvec2 b=uvec2(0), c=uvec2(0), d=uvec2(0);
+    bool right=pos.x+1<extent.x, down=pos.y+1<extent.y;
+    if (right) b=texelFetch(Identifiers,pos+ivec2(1,0),0).xy;
+    if (down) c=texelFetch(Identifiers,pos+ivec2(0,1),0).xy;
+    if (right && down) d=texelFetch(Identifiers,pos+ivec2(1,1),0).xy;
+    uvec4 ids=uvec4(a.x,b.x,c.x,d.x);
+    uint n=uint(a.x!=0u)+uint(b.x!=0u)+uint(c.x!=0u)+uint(d.x!=0u);
+    // Empty = 0. Mixed slots that cannot be encoded use the fallback word 1.
+    uint word=uint(n!=0u);
+    if (n==4u && all(equal(ids,ids.xxxx))) {
+        // A shared row needs a common draw. A wide task additionally needs
+        // matching primitives and a valid guide for this input view.
+        bool oneKey=all(equal(uvec3(b.y,c.y,d.y),a.yyy));
+        bool allowed=Params.Rate!=0u && oneKey && coherentBlock(pos);
+        uint row=VisibleRows[(a.x-1u)*4u+3u]&0x3fffffffu;
+        word=0x80000000u|(uint(allowed)<<30u)|row;
+    } else if (n!=0u) {
+        // 127 means missing only in this four-slot encoding. A real slot
+        // at or above that value must never be truncated or treated as absent.
+        uvec4 r=uvec4(127u);
+        bool fits=true;
+        for (int j=0;j<4;++j) {
+            if (ids[j]==0u) continue;
+            r[j]=VisibleRows[(ids[j]-1u)*4u+3u]&0x3fffffffu;
+            fits=fits && r[j]<127u;
+        }
+        if (fits) word=0x40000000u|r.x|(r.y<<7u)|(r.z<<14u)|(r.w<<21u);
+    }
+    RateMask[cell]=word;
+#else
     uint n=0u;
     for(int j=0;j<4;++j) {
         ivec2 q=pos+ivec2(j&1,j>>1);
         if(all(lessThan(q,extent)) && texelFetch(Identifiers,q,0).x!=0u) ++n;
     }
     bool allowed=Params.Rate!=0u && n==4u && coherentBlock(pos);
-    RateMask[gl_GlobalInvocationID.y*uint((extent.x+1)/2)+gl_GlobalInvocationID.x]=uint(allowed);
+    RateMask[cell]=uint(allowed);
+#endif
     // Independent reference counter, cleared by the harness before dispatch.
     if(n!=0u) atomicAdd(TileStats[1026],n);
 }
@@ -84,23 +161,8 @@ void main() {
     barrier();
     ivec2 first = ivec2(gl_GlobalInvocationID.xy) * 2;
     ivec2 size = textureSize(Identifiers, 0);
-    uvec4 rows = uvec4(Params.Capacity);
-    uvec2 firstKey=uvec2(0);
-    // In refresh mode one quarter of the blocks run at full rate per phase.
-    // The others may share the centre only after a 64-bit geometry match.
-    uint quadrant=(gl_GlobalInvocationID.x&1u)|((gl_GlobalInvocationID.y&1u)<<1u);
-    bool scheduled=(Params.Rate&8u)!=0u || ((Params.Rate&4u)!=0u && (Params.Rate&3u)!=quadrant);
-    bool wide=scheduled && all(lessThan(first+1,size)) &&
-        RateMask[gl_GlobalInvocationID.y*uint((size.x+1)/2)+gl_GlobalInvocationID.x]!=0u;
-    for (int j=0; j<4; ++j) {
-        ivec2 p = first + ivec2(j & 1, j >> 1);
-        if (any(greaterThanEqual(p, size))) continue;
-        uvec2 key = texelFetch(Identifiers,p,0).xy;
-        if(j==0) firstKey=key;
-        wide=wide && key.x!=0u && all(equal(firstKey,key));
-        uint id=key.x;
-        if (id != 0u) rows[j] = VisibleRows[(id-1u)*4u+3u] & 0x3fffffffu;
-    }
+    uvec4 rows;
+    bool wide=taskRows(first,size,rows);
     // T31 private bins count material invocations. One wide task covers
     // four source pixels. Keep pixel coverage validation independent.
     // Low 9 bits count tasks, high bits count wide tasks.
@@ -184,23 +246,8 @@ void main() {
     barrier();
     ivec2 first = ivec2(gl_GlobalInvocationID.xy) * 2;
     ivec2 size = textureSize(Identifiers, 0);
-    uvec4 rows = uvec4(Params.Capacity);
-    uvec2 firstKey=uvec2(0);
-    // In refresh mode one quarter of the blocks run at full rate per phase.
-    // The others may share the centre only after a 64-bit geometry match.
-    uint quadrant=(gl_GlobalInvocationID.x&1u)|((gl_GlobalInvocationID.y&1u)<<1u);
-    bool scheduled=(Params.Rate&8u)!=0u || ((Params.Rate&4u)!=0u && (Params.Rate&3u)!=quadrant);
-    bool wide=scheduled && all(lessThan(first+1,size)) &&
-        RateMask[gl_GlobalInvocationID.y*uint((size.x+1)/2)+gl_GlobalInvocationID.x]!=0u;
-    for (int j=0; j<4; ++j) {
-        ivec2 p = first + ivec2(j & 1, j >> 1);
-        if (any(greaterThanEqual(p, size))) continue;
-        uvec2 key = texelFetch(Identifiers,p,0).xy;
-        if(j==0) firstKey=key;
-        wide=wide && key.x!=0u && all(equal(firstKey,key));
-        uint id=key.x;
-        if (id != 0u) rows[j] = VisibleRows[(id-1u)*4u+3u] & 0x3fffffffu;
-    }
+    uvec4 rows;
+    bool wide=taskRows(first,size,rows);
     uint width = uint(size.x);
     uint origin = uint(first.y)*width + uint(first.x);
     uvec4 addr = origin + uvec4(0u, 1u, width, width+1u);

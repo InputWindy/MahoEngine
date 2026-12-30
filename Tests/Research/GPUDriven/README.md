@@ -2,16 +2,39 @@
 
 [优化手册](../../../Docs/GraphicsPlaybook.md) · [验收与冻结记录](../../../Docs/GraphicsAcceptance.md) · [实验模板](TrialTemplate.md) · [分组实测](measurements.csv)
 
-本目录保存 T29–T31 的独立算法和数据摘要，默认构建不引用这里的着色器。SDK 共享几何、姿态、绘制表和投影缓存的验收见 T28。项目专属的材质分支、单视图历史接线、Vulkan 设备选择、回放宿主、角色和场景资产均未纳入。无需游戏内容即可检查索引与离线编译，重放原关卡仍需外部项目。
+本目录保存 T29–T40 的独立算法和数据摘要，默认构建不引用这里的着色器。SDK 共享几何、姿态、绘制表和投影缓存的验收见 T28。项目专属的材质分支、单视图历史接线、Vulkan 设备选择、回放宿主、角色和场景资产均未纳入。无需游戏内容即可检查索引与离线编译，重放原关卡仍需外部项目。
+
+[T32–T40 结论与反例](../../../Docs/GraphicsTerrace.md) · [实时测量](realtime.csv) · [同帧画质](quality.csv)
 
 ## 在仓库根目录复核
 
 ```sh
-python -B Tests/Research/GPUDriven/worklist.py
+python -B Tests/Research/GPUDriven/verify.py --cpu-only
 python -B Tests/Research/GPUDriven/verify.py
 ```
 
-第一条只需 Python 3.10 或更高版本，检查 1,100 组覆盖、计数编码、边界地址、AO 方向、半影偏移和对径采样。第二条包含第一条，并使用 PATH 下的 glslc 编译 6 种太阳采样和 6 个工作列表阶段，检测到 spirv-val 时验证 Vulkan 1.2 SPIR-V。临时中间产物不进入源码目录。离线编译只验证着色器可编译，不做像素或性能断言。
+第一条只需 Python 3.10 或更高版本，覆盖工作列表、方向采样、精度边界和实时时钟统计。第二条包含第一条，并使用 PATH 下的 glslc 编译 7 个太阳采样变体、9 个工作列表内核、3 个 AO 变体和 4 组顶点与片元着色器，共 27 项。检测到 spirv-val 时逐个验证 Vulkan 1.2 SPIR-V。临时中间产物不进入源码目录。离线验证不执行 GPU 绘制。
+
+## T32–T40 的独立测试
+
+- [AO 方向轮换](TemporalAxis.frag) 用 `AO_PHASES=1/2/4` 选择全量、T31 或 T32。依次输入有效抖动符号 `-- ++ +- -+` 时，固定像素四帧访问全部方向。横向抖动为零时退回全量，仅纵向缺失退回两相位。[参考模型](temporal_axis.py)检查对齐的 2 × 2 块和移动表面反例。
+- [材质行编码](Worklist.comp) 在 GUIDE、COUNT、SCATTER 同时定义 `PACKED_ROWS`，三者共用同一快照，Rate 为零仍生成元数据。每块一字，0 表示空，1 表示回读。最高两位 10 和 11 表示相同绘制的 30 位行号，分别禁止和许可合并。01 表示四个 7 位行号，127 表示缺失。混合块中任意真实行号大于等于 127 就回读。宽点仍需完整的绘制和图元键匹配。[CPU 模型](worklist.py)覆盖原有 1,100 组图像和新增 200,160 次编码与调度校验，含 65,304 次预期越容量。
+- [紧凑传输](Transfer.glsl) 用 `TRANSFER=0/1/2/3` 选择完整浮点、半精度打包、向零截断再打包或片元末端转换。两个阶段保持同一模式，仅顶点阶段定义 `POINT_VERTEX`。此处用三个浮点附件和一个整数附件抽出精度边界。[CPU 模型](transfer.py)遍历有限半精度值、相邻浮点值和中点，另查超界与特殊值处理。不能据此推断设备的舍入和次正规数处理。
+- [太阳双射线](Sun/README.md) 仅供对照。[反例](Sun/cycle.py)展示四帧均值和间隔四帧差值同时正确时，单帧仍可能闪烁。
+
+## 用自己的采集复算
+
+下列命令从本目录运行，参数为外部运行目录。两次性能采集须属于同一组、同一版本。画质采集按参考和候选顺序传入。
+
+```sh
+python -B terrace_trace.py fixed1 fixed2
+python -B terrace_live.py --audit live1 live2
+python -B terrace_quality.py reference trial
+```
+
+- [实时复算](terrace_live.py)读取 cpu.csv 的 tick、frame_ms、casters_ms 和 laps.csv 的 tick、lap、seconds。四圈各 14 秒，按起点去掉第 0 圈。分位数按全部间隔作线性插值。每秒的 FPS 按该秒起始的间隔数除以这些间隔的总时长计算。`--audit` 强制检查每次 run.json 的成功状态、无头实时模式、构建标识、登记的哈希、分辨率、采样参数和时间重叠。未保存清单时可省略该选项。脚本不读取二进制文件。
+- [画质复算](terrace_quality.py)另需 NumPy 与 Pillow。run.json 记录成功的 4K quality 采集，cpu.csv 中 tick、action、clip、free 必须对齐。Screenshots 中每个 RGB BMP 文件名第二段为帧号，以短横线分隔。标准帧取 560 到 1119 每隔 47 帧，加 586–593。扩展采集加入 832–847，帧 842 共用。统计 24 个固定 128 × 128 区域有符号亮度误差的周期分量。motion 与 seated 为连续帧 RGB 误差变化的绝对均值，未做运动补偿。
+- [固定步进](measurements.csv)、[实时吞吐](realtime.csv)与[画质对照](quality.csv)分表保存。版本名见[实验结论](../../../Docs/GraphicsTerrace.md)。sunB-first 是早期同版本采集，复测差异用于估计波动。图像表的 changed 按 35 帧累计，patch、tick、x、y 记录最差局部均值和位置。脚本不需要把原始追踪或图片复制到仓库。
 
 ## 实验演进
 

@@ -1,5 +1,6 @@
 """CPU model of the private compact task invariants, including tiny/odd extents and sparse rows."""
 from collections import Counter
+from itertools import product
 from random import Random
 R=Random(31)
 def test(w,h,kind,phase,pattern):
@@ -57,6 +58,117 @@ def main():
                 blocks=sum(t[1] for t in tests),covered=sum(t[2] for t in tests))
     assert result['cases']==1100
     print(result)
+
+
+ROW_MASK = (1 << 30) - 1
+MIXED = 1 << 30
+UNIFORM = 1 << 31
+WIDE = 1 << 23
+
+
+def encode_rows(keys, table, guide):
+    """T33 GUIDE packs exactly one word per aligned 2x2 cell."""
+    ids = tuple(draw for draw, _ in keys)
+    if not any(ids):
+        return 0
+    if ids[0] and len(set(ids)) == 1:
+        approved = guide and len({tri for _, tri in keys}) == 1
+        return UNIFORM | (int(approved) << 30) | (table[ids[0]] & ROW_MASK)
+    word = MIXED
+    for j, draw in enumerate(ids):
+        row = table[draw] & ROW_MASK if draw else 127
+        if draw and row >= 127:
+            return 1
+        word |= row << (7 * j)
+    return word
+
+
+def decode_rows(word, keys, table, cap):
+    """COUNT and SCATTER both use the encoded word and the original snapshot."""
+    if word & UNIFORM:
+        return (word & ROW_MASK,) * 4, bool(word & MIXED)
+    if word & MIXED:
+        rows = [(word >> k) & 127 for k in (0, 7, 14, 21)]
+        return tuple(cap if r == 127 else r for r in rows), False
+    if word == 0:
+        return (cap,) * 4, False
+    assert word == 1
+    return tuple(table[d] & ROW_MASK if d else cap for d, _ in keys), False
+
+
+def packed_cells():
+    # These ten keys include a primitive-only difference, two draws sharing
+    # row zero, high draw flags, the hole sentinel and both atomic paths.
+    table = (0, 0xc0000000, 0x40000000, 0x8000007e, 127, 128, 255, 256, 0xffffffff)
+    choices = [(i, 0) for i in range(len(table))] + [(1, 0xffffffff)]
+    for keys in product(choices, repeat=4):
+        yield keys, table, 257, 4, 2, 2
+
+    # Include the final partial block and a padded lane beyond the viewport.
+    # The large capacity tests the codec only, without allocating a table.
+    for w, h in ((1, 1), (1, 7), (5, 1), (3, 3), (17, 18), (3840, 2160), (4096, 2048)):
+        for x, y in (((w - 1) & ~1, (h - 1) & ~1), (2 * ((w+1)//2), 0)):
+            for cap in (1, 126, 127, 128, 255, 256, 257, ROW_MASK + 1):
+                for key in choices:
+                    keys = tuple(key if x+(j&1) < w and y+(j>>1) < h else (0, 0)
+                                 for j in range(4))
+                    yield keys, table, cap, w, x, y
+
+
+def packed_coverage():
+    modes = Counter()
+    checks = invalid = 0
+    for keys, table, cap, width, x, y in packed_cells():
+        # Reference tasks use the full visibility keys without any encoding.
+        raw = tuple((table[d] & ROW_MASK) if d else cap for d, _ in keys)
+        present = sum(d != 0 for d, _ in keys)
+        bad = any(d and raw[j] >= cap for j, (d, _) in enumerate(keys))
+        origin = y*width + x
+        quadrant = (x//2 % 2) + 2*(y//2 % 2)
+        for guide in (False, True):
+            word = encode_rows(keys, table, guide)
+            rows, eligible = decode_rows(word, keys, table, cap)
+            assert 0 <= word < 1 << 32 and rows == raw
+            uniform_draw = present == 4 and len({k[0] for k in keys}) == 1
+            if not present:
+                assert word == 0
+                modes["empty"] += 1
+            elif uniform_draw:
+                assert word & UNIFORM
+                modes["uniform"] += 1
+            elif any(d and raw[j] >= 127 for j, (d, _) in enumerate(keys)):
+                assert word == 1
+                modes["fallback"] += 1
+            else:
+                assert word >> 28 == 4
+                modes["mixed"] += 1
+            for rate in (0, *range(4, 12)):
+                scheduled = bool(rate & 8 or (rate & 4 and rate & 3 != quadrant))
+                wide = scheduled and eligible
+                permitted = rate >= 8 or (4 <= rate < 8 and rate-4 != quadrant)
+                expected = permitted and guide and present == 4 and len(set(keys)) == 1
+                assert wide == expected
+                if wide:
+                    emitted = [(rows[0], origin | WIDE)] if rows[0] < cap else []
+                else:
+                    emitted = [(row, origin + (j&1) + (j>>1)*width)
+                               for j, row in enumerate(rows) if row < cap]
+                reference = []
+                for j, (draw, _) in enumerate(keys):
+                    if draw and raw[j] < cap and (not expected or j == 0):
+                        address = (y+j//2)*width + x+j%2
+                        reference.append((raw[j], address | (WIDE if expected else 0)))
+                assert emitted == reference
+                covered = sum(4 if index & WIDE else 1 for _, index in emitted)
+                assert (covered != present) == bad
+                invalid += int(bad)
+                checks += 1
+    assert all(modes[k] for k in ("empty", "uniform", "mixed", "fallback"))
+    assert 0 < invalid < checks
+    print(dict(model="T33 packed rows", cells=dict(modes), checks=checks,
+               expected_rejections=invalid))
+
+
 def sampling():
     # Check T30 horizon and penumbra index coverage over two opposite phases.
     for parity in range(2):
@@ -85,4 +197,5 @@ if __name__ == '__main__':
     if not __debug__:
         raise SystemExit("Run without Python optimization to enable assertions")
     main()
+    packed_coverage()
     sampling()

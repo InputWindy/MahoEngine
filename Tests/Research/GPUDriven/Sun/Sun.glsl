@@ -240,7 +240,7 @@ float VsmSunVisibility(vec3 world, vec3 normal, vec2 pixel) {
     // support components are reductions by min, independent of ray order.
 #ifndef RESEARCH_S10
     if ((mode==1u || mode==2u) && hasPhase && direct && rays==8u && steps==12u) {
-        // Each pair of accepted frames visits both radial strata groups.
+        // SunB visits all strata in two frames. Disc-cycle needs four.
         // Use an independent pixel permutation rather than the AO checker.
         uvec2 ij=uvec2(pixel);
         uint h=ij.x*1597334677u+ij.y*3812015801u;
@@ -284,9 +284,18 @@ float VsmSunVisibility(vec3 world, vec3 normal, vec2 pixel) {
         uint parity=(q.x^q.y^uint(jitter.x<0.))&1u;
         // Cancel the angular bucket permutation in the parity decision.
         if(mode==1u || mode==2u) parity=((scramble>>31u)^frame^sector)&1u;
+#ifdef RESEARCH_DISC_CYCLE
+        // T37 counterexample. One diameter can miss an entire blocker.
+        uint group=(((scramble>>31u)^frame)&1u) | ((((scramble>>30u)^(frame>>1u))&1u)<<1u);
+        uint budget=mode==2u ? 2u : 4u;
+        for (uint slot=0u; slot<budget; ++slot) {
+            uint bin=mode==2u ? group^(slot<<2u) : ((slot<<1u)+parity-sector)&7u;
+            uint i=(0x34712560u>>(bin*4u))&7u;
+#else
         for (uint slot=0u; slot<4u; ++slot) {
             uint j=(slot<<1u)+parity;
             uint i=(0x34712560u>>(((j-sector)&7u)*4u))&7u;
+#endif
             uint k=i>>1u;
             float radial;
             vec2 disc=vsmDisc(k,4u,rotation,radial);
@@ -294,7 +303,11 @@ float VsmSunVisibility(vec3 world, vec3 normal, vec2 pixel) {
             float phase=fract(shift+.41421356*float(k));
             count+=uint(vsmSunHitPacket(r,drift,radial,limit,12u,phase,height,range,valid));
         }
+#ifdef RESEARCH_DISC_CYCLE
+        if(valid>=0) return range.x<range.y ? 0. : 1.-float(count)/float(budget);
+#else
         if(valid>=0) return range.x<range.y ? 0. : 1.-float(count)/4.;
+#endif
     }
 #endif
     for (uint j=0u; j<rays; ++j) {
