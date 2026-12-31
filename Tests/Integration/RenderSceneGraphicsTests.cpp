@@ -43,7 +43,7 @@ FRenderSceneSnapshot MakeScene(std::uint32_t Frame)
 {
 #if defined(MAHO_TEST_RENDER_SCENE_GAMEPLAY)
     // Release both worlds before the renderer starts consuming either packet.
-    TGameplayFramework<Dimension> World;
+    TGameplayWorld<Dimension> World;
     auto* Scene = World.template AddFeature<TSceneFeature<Dimension>>();
     auto* Render = World.template AddFeature<TRenderFeature<Dimension>>();
     if (!Scene || !Render || !World.Initialize()) { return {}; }
@@ -76,7 +76,7 @@ FRenderSceneSnapshot MakeMeshScene()
 {
 #if defined(MAHO_TEST_RENDER_SCENE_GAMEPLAY)
     constexpr auto Dim = ESpaceDimType::Space3D;
-    TGameplayFramework<Dim> World;
+    TGameplayWorld<Dim> World;
     auto* Scene = World.AddFeature<TSceneFeature<Dim>>();
     auto* Render = World.AddFeature<TRenderFeature<Dim>>();
     if (!Scene || !Render || !World.Initialize()) { return {}; }
@@ -455,7 +455,7 @@ class FRenderOnlyApp final : public FEngineBase
         const auto Skin = MeshMeta(true);
         if (!Meshes || !IsValidMeshMeta(Static) || !IsValidMeshMeta(Skin)) return 9;
         if (!A || !B || A->Dimension != ESpaceDimType::Space2D || B->Dimension != ESpaceDimType::Space3D) return 8;
-        TRenderFrameworkWithPolicy<FOffscreen> Renderer;
+        TRenderFramework<FOffscreen> Renderer;
         auto* Upload = Renderer.AddFeature<FUpload>();
         if (!Upload || !Renderer.Initialize(WorkerPool(), {.InitialExtent = Extent})) return 1;
         auto& RDG = *Renderer.GetRDG();

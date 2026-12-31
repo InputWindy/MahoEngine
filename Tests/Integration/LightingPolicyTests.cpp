@@ -126,7 +126,7 @@ using FResolve = FDefaultResolve;
 using FLighting = GD::TLightingRenderFeature<FResolve>;
 using FPolicy = TComposeRenderPolicy<RenderPolicyMixins::TMobileTBDRArch, RenderPolicyMixins::THeadlessSurface,
     RenderPolicyMixins::TPruneMaterial, RenderPolicyMixins::TEnableShaderCompiler>;
-using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
+using FRenderer = TRenderFramework<FPolicy>;
 static_assert(FDefaultResolve::ResolveVariantCount == (MAHO_TEST_SHADOW_MODE == 0 ? 1 : MAHO_TEST_SHADOW_MODE == 4 ? 3 : 2));
 static_assert(FRenderer::SupportsFeature<FLighting>());
 

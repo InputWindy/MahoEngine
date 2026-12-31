@@ -76,8 +76,8 @@ public:
     bool BindReplication(Gameplay::FReplicationModel& Model);
     bool Load(const FServiceRegistry& Services, std::string_view Source,
               std::string_view Name = "game.lua");
-    template <ESpaceDimType Dim, typename Traits>
-    bool Install(TGameplayFramework<Dim, Traits>& Game)
+    template <typename TGame>
+    bool Install(TGame& Game)
     {
         if (Game.IsInitialized() || !Game.IsAtRest()) { return false; }
         const auto List = Prepare();

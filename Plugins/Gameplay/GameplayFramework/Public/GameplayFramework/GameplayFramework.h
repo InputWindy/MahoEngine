@@ -15,7 +15,65 @@
 namespace Maho
 {
 
-// Domain choices belong to the project's feature list.
+// Gameplay world choices are composed at compile time. The dimension is the
+// single source of truth for all spatially typed features attached to a world.
+struct FEmptyGameplayPolicy
+{
+    static constexpr ESpaceDimType Dimension = ESpaceDimType::Space2D;
+    static constexpr bool bUseFixedStep = false;
+    static constexpr double DefaultFixedDt = 1.0 / 60.0;
+};
+
+namespace GameplayPolicyMixins
+{
+template <ESpaceDimType Dim>
+struct TSpace
+{
+    template <typename Base>
+    struct Apply : Base
+    {
+        static constexpr ESpaceDimType Dimension = Dim;
+    };
+};
+
+template <int Hertz>
+struct TFixedStep
+{
+    template <typename Base>
+    struct Apply : Base
+    {
+        static constexpr bool bUseFixedStep = true;
+        static constexpr double DefaultFixedDt = 1.0 / Hertz;
+    };
+};
+} // namespace GameplayPolicyMixins
+
+template <typename... TMixins>
+struct TComposeGameplayPolicy;
+
+namespace Detail
+{
+template <typename Base, typename... TMixins>
+struct TGameplayPolicyChain;
+
+template <typename Base>
+struct TGameplayPolicyChain<Base>
+{
+    using Type = Base;
+};
+
+template <typename Base, typename First, typename... Rest>
+struct TGameplayPolicyChain<Base, First, Rest...>
+{
+    using Type = typename TGameplayPolicyChain<typename First::template Apply<Base>, Rest...>::Type;
+};
+} // namespace Detail
+
+template <typename... TMixins>
+struct TComposeGameplayPolicy : Detail::TGameplayPolicyChain<FEmptyGameplayPolicy, TMixins...>::Type
+{
+};
+
 template <ESpaceDimType Dim>
 struct TGameplayTraits
 {
@@ -23,6 +81,13 @@ struct TGameplayTraits
     static constexpr bool bUseFixedStep = false;
     static constexpr double DefaultFixedDt = 1.0 / 60.0;
 };
+
+template <ESpaceDimType Dim, typename TLegacyTraits>
+struct TGameplayPolicyAdapter : TLegacyTraits
+{
+    static constexpr ESpaceDimType Dimension = Dim;
+};
+
 
 struct FGameplayFrameworkDesc
 {
@@ -69,14 +134,15 @@ struct FGameplayFrameParams
 
 /// Single-driver world. The registry outlives every feature. The service registry and
 /// externally attached features must outlive the binding. Failed ticks latch until shutdown.
-template <ESpaceDimType Dim, typename TTraits = TGameplayTraits<Dim>>
+template <typename TPolicy>
 class TGameplayFramework
 {
 public:
-    using FTraits = TTraits;
-    using FSpace = TSpaceTraits<Dim>;
+    using FTraits = TPolicy;
+    static constexpr ESpaceDimType Dimension = FTraits::Dimension;
+    using FSpace = TSpaceTraits<Dimension>;
     using FTransformT = typename FSpace::FTransform;
-    static_assert(FTraits::Dimension == Dim && FTraits::DefaultFixedDt > 0.0
+    static_assert(FTraits::DefaultFixedDt > 0.0
         && FTraits::DefaultFixedDt <= std::numeric_limits<double>::max());
 
     TGameplayFramework() = default;
@@ -412,7 +478,7 @@ private:
     FGameplayContext BuildContext() const noexcept
     {
         FGameplayContext Ctx{};
-        Ctx.Dimension = Dim;
+        Ctx.Dimension = Dimension;
         Ctx.Registry = Registry;
         Ctx.Services = Services;
         Ctx.Submodules = const_cast<FGameplaySubmoduleHost*>(&SubmoduleHost);
@@ -584,5 +650,8 @@ private:
     EGameplayTickResult Result = EGameplayTickResult::NotInitialized;
     bool Busy = false;
 };
+
+template <ESpaceDimType Dim>
+using TGameplayWorld = TGameplayFramework<TComposeGameplayPolicy<GameplayPolicyMixins::TSpace<Dim>>>;
 
 } // namespace Maho

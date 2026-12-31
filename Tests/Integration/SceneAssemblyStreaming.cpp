@@ -62,7 +62,7 @@ bool TestStreaming(FTaskSystem& Tasks)
     FDoorState Saved;
     int Published = 0, Saves = 0, Rejected = 0;
     bool CleanupOk = true;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<Dim>>(FSceneFeatureDesc{ .bWorldPartition = true });
     CHECK(Scene && Game.Initialize({ "StreamingDoors" }));
     auto* Partition = Scene->GetPartition();

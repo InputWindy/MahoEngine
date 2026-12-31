@@ -3,6 +3,7 @@
 #include <EntryPoint.h>
 #include <Runtime/EngineBase.h>
 #include <RenderFramework/RenderFramework.h>
+#include "RenderTestPolicies.h"
 #include <OutputRenderFeature/OutputRenderFeature.h>
 #include <PostProcessRenderFeature/PostProcessRenderFeature.h>
 #include <SpriteRenderFeature/SpriteRenderFeature.h>
@@ -86,7 +87,7 @@ struct FBackdrop final : TRenderFeatureBase<FBackdropTraits>
 };
 
 template<class TSprite>
-struct TPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::Canvas2D>, RenderPolicyMixins::THeadlessSurface>
+struct TPolicy : RenderTests::FOfflineCanvas
 {
     static constexpr bool bHasInlineFrameHooks = true;
     static void OnBeforeRecordInline(const FRenderFrameContext& Ctx)
@@ -104,7 +105,7 @@ struct TPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::Canvas2D>, Re
 };
 
 template<class TSprite>
-using TRenderer = TRenderFrameworkWithPolicy<TPolicy<TSprite>>;
+using TRenderer = TRenderFramework<TPolicy<TSprite>>;
 
 static_assert(TRenderer<FCanvas>::SupportsPipeline<FCanvas, FLight, FUI, FOutput>());
 using FUICanvas = TUIRenderFeature<FUICanvasTraits>;
@@ -117,7 +118,7 @@ static_assert(!TRenderer<FCanvas>::SupportsPipeline<FOverlay, FLight, FOutput>()
 static_assert(!TRenderer<FCanvas>::SupportsPipeline<FUI, FOutput>());
 static_assert(!TRenderer<FCanvas>::SupportsPipeline<FCanvas, FLight, FDesktop, FOutput>());
 static_assert(!TRenderer<FCanvas>::SupportsPipeline<FCanvas, FLight, FOutput, FOutput>());
-static_assert(!TRenderFramework<ERenderProfile::HeadlessCompute>::SupportsPipeline<FCanvas>());
+static_assert(!TRenderFramework<RenderTests::FCompute>::SupportsPipeline<FCanvas>());
 static_assert(!std::same_as<FCanvas::FInput, FDisplayCanvas::FInput>);
 static_assert(!std::same_as<FCanvas::FInput, FOverlay::FInput>);
 static_assert(!std::same_as<FMobilePostProcessTraits::Backend, FLightweightPostProcessTraits::Backend>);
@@ -509,7 +510,7 @@ class FSpritePipelineTests final : public FEngineBase
         FLight Post;
         FUI UI;
         FOutput Output;
-        TRenderFrameworkWithPolicy<FShadowPolicy> Renderer;
+        TRenderFramework<FShadowPolicy> Renderer;
         REQUIRE(Renderer.AssemblePipeline(Output, UI, Post, Canvas, ShadowFeature));
         FRenderFrameworkDesc Desc;
         Desc.InitialExtent = Size;
@@ -575,7 +576,7 @@ class FSpritePipelineTests final : public FEngineBase
         FBad Sprite;
         FLight Post;
         FOutput Output;
-        TRenderFrameworkWithPolicy<TProgramPolicy<FBad,false>> Renderer;
+        TRenderFramework<TProgramPolicy<FBad,false>> Renderer;
         REQUIRE(Renderer.AssemblePipeline(Sprite, Post, Output));
         REQUIRE(!Renderer.Initialize(WorkerPool(), {.InitialExtent=Size}));
         REQUIRE(Sprite.GetBackend().WasCleanupSuccessful());
@@ -588,7 +589,7 @@ class FSpritePipelineTests final : public FEngineBase
         FBad Sprite;
         FLight Post;
         FOutput Output;
-        TRenderFrameworkWithPolicy<TProgramPolicy<FBad,false>> Renderer;
+        TRenderFramework<TProgramPolicy<FBad,false>> Renderer;
         REQUIRE(Renderer.AssemblePipeline(Sprite, Post, Output));
         REQUIRE(Renderer.Initialize(WorkerPool(), {.InitialExtent=Size}));
         auto& Batch = Sprite.GetBackend();
@@ -618,7 +619,7 @@ class FSpritePipelineTests final : public FEngineBase
         FShadow ShadowFeature;
         FLight Post;
         FOutput Output;
-        TRenderFrameworkWithPolicy<TProgramPolicy<FStage,Plane>> Renderer;
+        TRenderFramework<TProgramPolicy<FStage,Plane>> Renderer;
         if constexpr (Plane) REQUIRE(Renderer.AssemblePipeline(ShadowFeature, Canvas, Post, Output));
         else REQUIRE(Renderer.AssemblePipeline(Canvas, Post, Output));
         REQUIRE(Renderer.Initialize(WorkerPool(), {.InitialExtent=Size}));

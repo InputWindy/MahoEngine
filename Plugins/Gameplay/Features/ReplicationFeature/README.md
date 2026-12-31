@@ -63,7 +63,7 @@ bool CopyScore()
 {
     constexpr FReplicationScope Scope{73, 1, 21, 1};
     constexpr FReplicationKey Key{89, 1, 5};
-    TGameplayFramework<ESpaceDimType::Space3D> A, B;
+    TGameplayWorld<ESpaceDimType::Space3D> A, B;
     auto* Tx = A.AddFeature<FReplicationFeature>(Scope.World);
     auto* Rx = B.AddFeature<FReplicationFeature>(Scope.World);
     if (!Tx || !Rx || !A.Initialize() || !B.Initialize()) return false;

@@ -197,7 +197,7 @@ void Run(const FWorkerPool& Pool, FTaskSystem& Tasks)
 {
     using FPath = std::conditional_t<Desktop,FPlus,FMobile>;
     using FPost = std::conditional_t<Desktop,FDesktopPostProcessTraits,FMobilePostProcessTraits>;
-    using FRenderer = TRenderFrameworkWithPolicy<TPolicy<Desktop,Async>>;
+    using FRenderer = TRenderFramework<TPolicy<Desktop,Async>>;
     typename FPath::FVisibility Visibility(Quad());
     typename FPath::FLightCulling Lights;
     typename FPath::FLighting Lighting;

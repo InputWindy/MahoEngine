@@ -149,7 +149,7 @@ bool VerifyDoors(const TSceneFeature<Dim>& Scene, const IECSRegistry& Registry,
 
 bool Stress(std::size_t Count)
 {
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<Dim>>();
     CHECK(Scene && Game.Initialize());
     auto& Registry = Game.GetRegistry();

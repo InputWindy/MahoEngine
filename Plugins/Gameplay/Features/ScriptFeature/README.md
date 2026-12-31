@@ -1,6 +1,6 @@
 # ScriptFeature
 
-新玩法入口见 [Lua 玩法开发](../../../../Docs/GameplayLua.md) 和 [荷灯夜渡](../../../../Samples/LuaGame/README.md)。
+新玩法入口见 [Lua 玩法开发](../../../../Docs/GameplayLua.md) 和脚本集成测试。
 [FGameplayScripts](Public/ScriptFeature/GameplayScripts.h) 在世界装配时加载脚本，注册原生与动态 ECS 组件，并将每个脚本行为挂入既有框架。`Maho::GameplayScriptBindings` 和 `Maho::GameplayScriptUI` 可独立选用。
 
 ## Lua 玩法与网络复制

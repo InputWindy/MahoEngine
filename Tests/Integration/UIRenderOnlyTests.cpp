@@ -2,6 +2,7 @@
 // This consumer has no gameplay, input or UI backend in its build manifest.
 #include <EntryPoint.h>
 #include <RenderFramework/RenderFramework.h>
+#include "RenderTestPolicies.h"
 #include <PostProcessRenderFeature/PostProcessRenderFeature.h>
 #include <OutputRenderFeature/OutputRenderFeature.h>
 #include <Runtime/EngineBase.h>
@@ -135,8 +136,8 @@ bool CheckFeatureContracts(FResolvedRenderCaps Caps)
 {
     using FWindow = TOutputRenderFeature<FPresentOutputTraits>;
     using FCanvas = TUIRenderFeature<FUICanvasTraits>;
-    using FWindowRenderer = TRenderFramework<ERenderProfile::Canvas2D>;
-    static_assert(!TRenderFrameworkWithPolicy<FOffscreen>::SupportsPipeline<FCanvas, FWindow>());
+    using FWindowRenderer = TRenderFramework<RenderTests::FCanvas>;
+    static_assert(!TRenderFramework<FOffscreen>::SupportsPipeline<FCanvas, FWindow>());
     static_assert(!FWindowRenderer::SupportsPipeline<FWindow>());
     static_assert(FWindowRenderer::SupportsFeature<FWindow>());
     static_assert(FWindowRenderer::SupportsPipeline<FCanvas, FWindow>());
@@ -184,7 +185,7 @@ class FDrawOnlyApp final : public FEngineBase
     {
         TPostProcessRenderFeature<FDesktopPostProcessTraits> Transform({.ToneMapping = EToneMapping::Reinhard, .ExposureEV = -1.f});
         TUIRenderFeature<FUICanvasTraits> Canvas({.CanvasClear = FRHIClearColor{}});
-        TRenderFrameworkWithPolicy<FOffscreen> Renderer;
+        TRenderFramework<FOffscreen> Renderer;
         if (!Renderer.AttachExternalFeature(&Canvas)
             || !Renderer.AddFeature<TOutputRenderFeature<FOutputTraits>>(FOutputConfig{.Encoding = EOutputEncoding::SRGB})
             || !Renderer.Initialize(WorkerPool(), {.InitialExtent = Extent})) return 1;

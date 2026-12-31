@@ -13,9 +13,9 @@ namespace Maho::Gameplay
 class FIKRenderSnapshot
 {
 public:
-    template<ESpaceDimType Dim, class Traits>
+    template<class TGame>
     [[nodiscard]] static std::shared_ptr<const FIKRenderSnapshot> Capture(
-        const TGameplayFramework<Dim, Traits>& Game, const FIKFeature& IK, const TRenderFeature<Dim>& Render)
+        const TGame& Game, const FIKFeature& IK, const TRenderFeatureFor<TGame>& Render)
     {
         if (!Game.IsInitialized() || !Game.IsAtRest() || Game.GetLastTickResult() != EGameplayTickResult::Success
             || !Game.IsAttached(IK, &Game.GetRegistry()) || !Game.IsAttached(Render, &Game.GetRegistry())) return {};

@@ -321,7 +321,7 @@ bool Measure(IAnimationService& Service)
 template <ESpaceDimType Dim>
 bool Playback(IAnimationService& Service)
 {
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Animation = Game.template AddFeature<FAnimationFeature>(FAnimWorldDesc{.MaxInstances = 1});
     CHECK(Animation && Game.Initialize());
     FSource Slow(1), Fast(2);
@@ -387,7 +387,7 @@ bool Playback(IAnimationService& Service)
     CHECK(Player.Update(*DB, *Animation, R, Other, Intent, M) == E::Held);
     CHECK(Step() && Player.Update(*DB, *Animation, R, Other, Intent, M) == E::Continue);
     CHECK(R.GetComponentConst<FAnimationComponent>(Other)->Request == 0);
-    TGameplayFramework<Dim> Second;
+    TGameplayWorld<Dim> Second;
     auto* B = Second.template AddFeature<FAnimationFeature>();
     CHECK(B && Second.Initialize() && B->RegisterClip(Walk, Slow.Desc()) && B->RegisterClip(Run, Fast.Desc()));
     IECSRegistry& S = Second.GetRegistry();

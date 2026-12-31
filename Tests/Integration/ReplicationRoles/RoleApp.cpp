@@ -24,7 +24,7 @@ struct FWorld
 {
     FReplicationModel Model;
     FGameplayScripts Scripts;
-    TGameplayFramework<ESpaceDimType::Space2D> Game;
+    TGameplayWorld<ESpaceDimType::Space2D> Game;
     FReplicationScope Scope{73,1,21};
     FReplicationFeature* Link;
 

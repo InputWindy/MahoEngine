@@ -34,7 +34,7 @@ constexpr auto D3 = ESpaceDimType::Space3D;
 bool ComponentViews(FServiceRegistry& Services)
 {
     FGameplayScripts Scripts;
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     CHECK(BindGameplayComponents(Scripts));
     CHECK(Scripts.Load(Services, R"lua(
         Maho.GameplayFeature{
@@ -123,7 +123,7 @@ struct FFixed : TGameplayTraits<D2> { static constexpr bool bUseFixedStep = true
 bool MountedFeatures(FServiceRegistry& Services)
 {
     FGameplayScripts Scripts;
-    TGameplayFramework<D2, FFixed> Game;
+    TGameplayFramework<TGameplayPolicyAdapter<D2, FFixed>> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<D2>>();
     auto* Physics = Game.AddFeature<FPhysicsFeature>();
     auto* Render = Game.AddFeature<TRenderFeature<D2>>();
@@ -203,7 +203,7 @@ bool MountedFeatures(FServiceRegistry& Services)
 bool ConflictingAdd(FServiceRegistry& Services)
 {
     FGameplayScripts Scripts;
-    TGameplayFramework<D2> Game;
+    TGameplayWorld<D2> Game;
     CHECK(BindGameplayComponents(Scripts));
     CHECK(Scripts.Load(Services, R"lua(
         Maho.GameplayFeature{Name="Apply", Read={"RigidBody"}, Write={"RigidBodyInput"},
@@ -224,7 +224,7 @@ bool ConflictingAdd(FServiceRegistry& Services)
 bool RejectedWrite(FServiceRegistry& Services, std::string_view Statement)
 {
     FGameplayScripts Scripts;
-    TGameplayFramework<D2> Game;
+    TGameplayWorld<D2> Game;
     CHECK(BindGameplayComponents(Scripts));
     std::string Source = R"lua(
         Maho.GameplayFeature{

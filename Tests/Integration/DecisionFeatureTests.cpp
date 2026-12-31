@@ -50,7 +50,7 @@ bool Exercise()
 {
     FAIFeature AI;
     FAnimationFeature Animation;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     CHECK(Game.AttachExternalFeature(&AI) && Game.AttachExternalFeature(&Animation));
     CHECK(!AI.GetWorld() && !Animation.GetWorld());
     CHECK(Game.Initialize({"Actors"}) && WorldCounts(1));
@@ -134,7 +134,7 @@ bool TestFactConsumption()
     Limits.MaxAgents = 2;
     Limits.ThinkBudgetMs = 0;
     Limits.MaxDecisionsPerTick = 1;
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* AI = Game.AddFeature<FAIFeature>(Limits);
     CHECK(AI && Game.Initialize());
     const FAIStateDesc Constant[]{{70, {}}};
@@ -181,7 +181,7 @@ bool TestFactConsumption()
 
 bool TestRig()
 {
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Animation = Game.AddFeature<FAnimationFeature>();
     CHECK(Animation && Game.Initialize());
     auto& R = Game.GetRegistry();
@@ -234,7 +234,7 @@ bool TestDirectAndCapacity()
     Limits.MaxAgents = 1;
     FAnimWorldDesc AnimationLimits{};
     AnimationLimits.MaxInstances = 1;
-    TGameplayFramework<D2> Game;
+    TGameplayWorld<D2> Game;
     auto* AI = Game.AddFeature<FAIFeature>(Limits);
     auto* Animation = Game.AddFeature<FAnimationFeature>(AnimationLimits);
     CHECK(AI && Animation && Game.Initialize() && Register(*AI, *Animation));
@@ -279,14 +279,14 @@ bool TestRollbackAndIsolation(FTaskSystem& Tasks)
     FAIFeature AI;
     FAnimWorldDesc Bad{};
     Bad.MaxInstances = 0;
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     CHECK(Game.AttachExternalFeature(&AI) && Game.AddFeature<FAnimationFeature>(Bad));
     CHECK(!Game.Initialize() && !AI.GetWorld() && WorldCounts(0));
     CHECK(Game.AttachExternalFeature(&AI));
     auto* Animation = Game.AddFeature<FAnimationFeature>();
     CHECK(Animation && Game.Initialize() && Register(AI, *Animation));
 
-    TGameplayFramework<D3> Other;
+    TGameplayWorld<D3> Other;
     auto* OtherAI = Other.AddFeature<FAIFeature>();
     auto* OtherAnim = Other.AddFeature<FAnimationFeature>();
     CHECK(OtherAI && OtherAnim && Other.Initialize() && WorldCounts(2));
@@ -334,7 +334,7 @@ bool Stress()
     Limits.ThinkBudgetMs = 0;
     FAnimWorldDesc AnimationLimits{};
     AnimationLimits.MaxInstances = Count;
-    TGameplayFramework<D2> Game;
+    TGameplayWorld<D2> Game;
     auto* AI = Game.AddFeature<FAIFeature>(Limits);
     auto* Animation = Game.AddFeature<FAnimationFeature>(AnimationLimits);
     CHECK(AI && Animation && Game.Initialize() && Register(*AI, *Animation));
@@ -442,7 +442,7 @@ bool SparseAndForcedFull()
     constexpr std::size_t Rounds = 128;
     struct FActors
     {
-        TGameplayFramework<D2> Game;
+        TGameplayWorld<D2> Game;
         FAIFeature* AI = nullptr;
         FAnimationFeature* Anim = nullptr;
         std::vector<FEntity> Entities;

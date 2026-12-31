@@ -42,14 +42,12 @@ bool Driver()
     return true;
 }
 
-template<ESpaceDimType Dim>
-struct TFixed : TGameplayTraits<Dim> { static constexpr bool bUseFixedStep = true; };
-
 template<std::size_t N>
 struct TPair
 {
     static constexpr auto Dim = N == 2 ? ESpaceDimType::Space2D : ESpaceDimType::Space3D;
-    using FGame = TGameplayFramework<Dim, TFixed<Dim>>;
+    using FGame = TGameplayFramework<TComposeGameplayPolicy<
+        GameplayPolicyMixins::TSpace<Dim>, GameplayPolicyMixins::TFixedStep<60>>>;
     using FState = TMovementState<N>;
     using FAxis = std::array<float, N>;
     FReplicationScope Scope{71, 1, 27};

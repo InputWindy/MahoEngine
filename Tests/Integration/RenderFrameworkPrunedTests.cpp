@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Maho Engine contributors.
-// Build-time pruning verification test for `TRenderFramework<ERenderProfile::HeadlessCompute>`:
+// Build-time pruning verification test for `TRenderFramework<RenderTests::FCompute>`:
 //   - Links ONLY `Log + Config + RHI + RDG` (ZERO `Material`, ZERO `ShaderCompiler`, ZERO `Window`!).
 //   - Proves `TRenderFramework` is a pure, stage-free, shader-free mechanism scaffold:
 //       * `GetMaterial() == nullptr`, `GetShaderCompiler() == nullptr`, `!GetRHI()->HasPresentationSurface()`
@@ -10,6 +10,7 @@
 //       * Clean R0-3 / R1-10 `Shutdown()` and module unload.
 #include <EntryPoint.h>
 #include <RenderFramework/RenderFramework.h>
+#include "RenderTestPolicies.h"
 #include <Runtime/EngineBase.h>
 
 #include <array>
@@ -292,11 +293,10 @@ struct FCompiledOut final : TRenderFeatureBase<FFullServices>
     void OnRecord(const FRenderFrameContext&) override {}
 };
 
-using FPrunedRenderer = TRenderFramework<ERenderProfile::HeadlessCompute>;
-static_assert(std::is_same_v<FPrunedRenderer,
-    TRenderFrameworkWithPolicy<TRenderTraits<ERenderProfile::HeadlessCompute>>>);
+using FPrunedRenderer = TRenderFramework<RenderTests::FCompute>;
+static_assert(std::is_same_v<FPrunedRenderer::FTraits, RenderTests::FCompute>);
 static_assert(!FPrunedRenderer::SupportsFeature<FServiceProbe>());
-static_assert(TRenderFramework<ERenderProfile::Canvas2D>::SupportsFeature<FServiceProbe>());
+static_assert(TRenderFramework<RenderTests::FCanvas>::SupportsFeature<FServiceProbe>());
 
 struct FScopedPacket
 {

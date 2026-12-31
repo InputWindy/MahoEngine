@@ -138,7 +138,7 @@ void RunForwardShading(const FWorkerPool& Pool, FTaskSystem& Tasks)
     if constexpr (Desktop) Settings.ToneMapping = EToneMapping::Reinhard;
     TPostProcessRenderFeature<FPost> Post(Settings);
     TOutputRenderFeature<FOutputTraits> Output;
-    TRenderFrameworkWithPolicy<TPolicy<Desktop>> Renderer;
+    TRenderFramework<TPolicy<Desktop>> Renderer;
     CHECK(Renderer.AssemblePipeline(Atlas,Visibility,Lights,Lighting,Shadows,Post,Output));
     FRenderFrameworkDesc Desc;
     Desc.InitialExtent = Size;
@@ -210,7 +210,7 @@ void RunAtlas(const FWorkerPool& Pool, FTaskSystem& Tasks)
         Forward::FBakedGI,FAtlasPrograms,Forward::FAtlasMaps>;
     using FPath = Forward::TForwardPipeline<FProfile,FShadows>;
     using FPost = std::conditional_t<Desktop,FDesktopPostProcessTraits,FMobilePostProcessTraits>;
-    using FRenderer = TRenderFrameworkWithPolicy<TPolicy<Desktop>>;
+    using FRenderer = TRenderFramework<TPolicy<Desktop>>;
     auto Mesh = Quad();
     std::vector<FShaderFloat2> Secondary;
     std::vector<FShaderFloat4> Tints;

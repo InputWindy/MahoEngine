@@ -66,7 +66,7 @@ bool RunWorld()
 {
     using namespace Maho;
     constexpr auto Dim = ESpaceDimType::Space3D;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<Dim>>(FSceneFeatureDesc{.bSpatialIndex = true});
     if (!Scene || !Game.Initialize({"Demo"})) { return false; }
 

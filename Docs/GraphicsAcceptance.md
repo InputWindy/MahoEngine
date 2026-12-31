@@ -299,7 +299,7 @@ Windows x64 Vulkan 的 Development 和 Shipping 全量测试均通过 124/124。
 
 **整个 `Plugins/Graphics` 已恢复冻结。** 本次冻结包含实时方向光 VSM、GPU Driven 拆分、视图资源、共享后处理、UI 合成与输出，以及相应的公共接口、默认实现、依赖和构建接线。冻结期间仅允许验收、测试、缺陷修复和文档维护。新增能力、扩展接口、改变既有行为或依赖边界须先明确解冻。详见[项目准则](../AGENTS.md#多管线的图内资源和输出)。
 
-[RenderResources.h](../Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h) 定义本图主视图与捕获视图的资源语义。[2D 与前向样例](../Samples/GraphicsPC/README.md) 和 [GPU Driven](../Plugins/Graphics/Features/GeometryRenderFeature/README.md) 共同使用 [后处理](../Plugins/Graphics/Features/PostProcessRenderFeature/README.md)、可选的 [UI](UI.md) 与 [输出](../Plugins/Graphics/Features/OutputRenderFeature/README.md)。实时 VSM 由独立阴影步骤接入。Engine、Gameplay、RHI 和 RDG 的实现与协议均未修改。
+[RenderResources.h](../Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderResources.h) 定义本图主视图与捕获视图的资源语义。图形集成测试 和 [GPU Driven](../Plugins/Graphics/Features/GeometryRenderFeature/README.md) 共同使用 [后处理](../Plugins/Graphics/Features/PostProcessRenderFeature/README.md)、可选的 [UI](UI.md) 与 [输出](../Plugins/Graphics/Features/OutputRenderFeature/README.md)。实时 VSM 由独立阴影步骤接入。Engine、Gameplay、RHI 和 RDG 的实现与协议均未修改。
 
 ### 仓库回归
 
@@ -458,7 +458,7 @@ Windows x64 启用样例和外部提供方测试，图形后端使用 Vulkan。�
 
 ## 基线和适用范围
 
-冻结范围为 `Plugins/Graphics` 下的六个模块及其构建接入。冻结后允许修复缺陷、测试、验收和维护文档。新增功能、扩展接口或改变已有契约须由开发者明确解冻相应范围。[两套 PC 渲染样例](../Samples/GraphicsPC/README.md)是项目侧消费者，可独立扩展。Engine、Common、Window 和 Input 沿用此前的冻结基线。
+冻结范围为 `Plugins/Graphics` 下的六个模块及其构建接入。冻结后允许修复缺陷、测试、验收和维护文档。新增功能、扩展接口或改变已有契约须由开发者明确解冻相应范围。项目侧消费者可独立扩展。Engine、Common、Window 和 Input 沿用此前的冻结基线。
 
 | 模块 | 职责与边界 |
 |---|---|

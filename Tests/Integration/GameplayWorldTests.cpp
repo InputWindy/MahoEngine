@@ -15,7 +15,7 @@
 //      exact bounds + distinct counts.
 //   5. SpatialLease v2: Per-world isolation, atomic TryCommitWrite CAS under multithread contention,
 //      half-open boundary faces (no mutual lockout), ActorId auth, TTL expiry & stop-period admission closing.
-//   6. TGameplayFramework<Space3D> full E2E: 200 km LWC + async streaming + fault injection
+//   6. TGameplayWorld<Space3D> full E2E: 200 km LWC + async streaming + fault injection
 //      (failing/throwing cell loader) + CellScoped delta persistence + GlobalRoaming promotion + Frustum extract.
 #include <EntryPoint.h>
 #include <GameplayFramework/GameplayFramework.h>
@@ -194,7 +194,7 @@ bool TestSceneFeature(Maho::FTaskSystem& Tasks)
         }
     };
 
-    TGameplayFramework<ESpaceDimType::Space3D> Game;
+    TGameplayWorld<ESpaceDimType::Space3D> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<ESpaceDimType::Space3D>>(
         FSceneFeatureDesc{.bSpatialIndex = true, .ParentDestroyPolicy = EParentDestroyPolicy::DestroySubtree});
     CHECK(Scene != nullptr);
@@ -310,7 +310,7 @@ bool TestOriginJoin(Maho::FTaskSystem& Tasks)
             }).IsValid()) { Ctx.Fail(); }
         }
     };
-    TGameplayFramework<ESpaceDimType::Space3D> Game;
+    TGameplayWorld<ESpaceDimType::Space3D> Game;
     FSceneFeatureDesc Config{};
     Config.OriginPolicy = ELwcPolicyType::TileRebase;
     Config.LwcRebaseThreshold = 512;
@@ -328,7 +328,7 @@ bool TestSceneReattach()
     using namespace Maho;
     constexpr auto Dim = ESpaceDimType::Space2_5D;
     TSceneFeature<Dim> Scene({.bSpatialIndex = true, .bEditingLeases = true});
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     CHECK(Game.Initialize());
     CHECK(Game.AttachExternalFeature(&Scene));
     auto& Store = Game.GetRegistry();
@@ -423,7 +423,7 @@ bool TestSceneWithoutSpatialIndex()
     using namespace Maho;
     TSceneFeature<ESpaceDimType::Space2D> Scene;
     TSceneFeature<ESpaceDimType::Space3D> Wrong;
-    TGameplayFramework<ESpaceDimType::Space2D> Game;
+    TGameplayWorld<ESpaceDimType::Space2D> Game;
     // A dimension mismatch must roll back the first feature even without an index to inspect.
     CHECK(Game.AttachExternalFeature(&Scene));
     CHECK(Game.AttachExternalFeature(&Wrong));
@@ -863,7 +863,7 @@ bool TestSpatialLeaseV2()
     return true;
 }
 
-// ── 6. TGameplayFramework<Space3D> Full E2E + Fault Injection ────────────────────────
+// ── 6. TGameplayWorld<Space3D> Full E2E + Fault Injection ────────────────────────
 // The gameplay framework drives scene synchronization. Cell persistence stays project-specific.
 
 bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
@@ -896,7 +896,7 @@ bool TestOpenWorldFrameworkE2E(Maho::FTaskSystem& Tasks)
     // Callback captures outlive the framework, including early returns from failed checks.
     std::map<FCellKey, std::vector<FProjectEntityDelta>> SavedDeltas;
     std::atomic<int> LoadAttempts{ 0 };
-    TGameplayFramework<ESpaceDimType::Space3D> OpenWorld;
+    TGameplayWorld<ESpaceDimType::Space3D> OpenWorld;
     FSceneFeatureDesc Config{};
     Config.bSpatialIndex = true;
     Config.bWorldPartition = true;
@@ -1204,7 +1204,7 @@ bool TestStreamingBackpressure()
     std::vector<std::int64_t> Delivered;
     std::vector<double> Micros;
     Delivered.reserve(Count + 1);
-    TGameplayFramework<ESpaceDimType::Space3D> World;
+    TGameplayWorld<ESpaceDimType::Space3D> World;
     FSceneFeatureDesc Desc{};
     Desc.bWorldPartition = true;
     Desc.MaxLoadsPerFrame = Desc.MaxActivationsPerFrame = 0;
@@ -1257,7 +1257,7 @@ bool TestStreamingCompletionCosts()
 {
     using namespace Maho;
     std::vector<std::int64_t> Delivered;
-    TGameplayFramework<ESpaceDimType::Space3D> World;
+    TGameplayWorld<ESpaceDimType::Space3D> World;
     FSceneFeatureDesc Desc{};
     Desc.bWorldPartition = true;
     Desc.CompletionBudget = {3, 3, 10};

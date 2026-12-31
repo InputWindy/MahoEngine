@@ -23,11 +23,14 @@
 
 ## 项目如何选择
 
-预设档位用 `TRenderFramework<Profile>`，它直接展开为 `TRenderFrameworkWithPolicy<TRenderTraits<Profile>>`。项目已有明确策略时用 `TRenderFrameworkWithPolicy<FProjectPolicy>`，包括从某个预设派生或用 `TComposeRenderPolicy` 组合的策略。运行时的 `FRenderDeviceProfile` 仍可收紧设备要求或调整质量。
+项目用 `TComposeRenderPolicy` 组合编译期策略，直接传给 `TRenderFramework<FProjectPolicy>`。后面的 mixin 可以覆盖前面的设置。运行时的 `FRenderDeviceProfile` 仍可收紧设备要求或调整质量。
 
 ```cpp
 using namespace Maho;
-using FRenderer = TRenderFramework<ERenderProfile::MobileForward3D>;
+using FProjectPolicy = TComposeRenderPolicy<RenderPolicyMixins::TWindowedSurface,
+    RenderPolicyMixins::TEnableMaterial, RenderPolicyMixins::TEnableShaderCompiler,
+    RenderPolicyMixins::TMobileTBDRArch>;
+using FRenderer = TRenderFramework<FProjectPolicy>;
 using FCascades = Shadow::TCSMTraits<2, 512>;
 using FShadowPipeline = Shadow::TShadowPipeline<FCascades::FSamplingPolicy>;
 using FShadows = FShadowPipeline::TProducer<FCascades>;

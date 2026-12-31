@@ -837,7 +837,7 @@ int TestCellOwnership()
     std::size_t Released = 0;
     constexpr auto Dim = ESpaceDimType::Space3D;
     TSceneFeature<Dim> Scene({.bWorldPartition = true});
-    TGameplayFramework<Dim> World;
+    TGameplayWorld<Dim> World;
     REQUIRE(World.Initialize() && World.AttachExternalFeature(&Scene));
     auto& Reg = World.GetRegistry();
     const auto Sentinel = Reg.CreateEntityInPartition(1);
@@ -1278,7 +1278,7 @@ protected:
             std::size_t Requests = 0;
             // The world owns the callbacks. Captured state above it survives every failure exit.
             constexpr auto Dim = Maho::ESpaceDimType::Space3D;
-            Maho::TGameplayFramework<Dim> World;
+            Maho::TGameplayWorld<Dim> World;
             auto* Scene = World.AddFeature<Maho::TSceneFeature<Dim>>(
                 Maho::FSceneFeatureDesc{ .bWorldPartition = true });
             REQUIRE(Scene && World.Initialize({"AssetPipeline"}));

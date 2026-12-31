@@ -51,23 +51,6 @@ elseif(MAHO_BUILD_SAMPLES)
 endif()
 # Selecting the preview materializes the Vulkan, shader compiler and Lua
 # providers at configure time. Keep minimal and pruned builds SDK-free.
-set(MAHO_BUILD_ISLAND_PREVIEW AUTO CACHE STRING "Build the desktop island preview (AUTO, ON or OFF)")
-set_property(CACHE MAHO_BUILD_ISLAND_PREVIEW PROPERTY STRINGS AUTO ON OFF)
-if(NOT MAHO_BUILD_ISLAND_PREVIEW MATCHES "^(AUTO|ON|OFF)$")
-    message(FATAL_ERROR "MAHO_BUILD_ISLAND_PREVIEW must be AUTO, ON or OFF")
-endif()
-if(MAHO_BUILD_ISLAND_PREVIEW STREQUAL "ON" AND MAHO_MOBILE)
-    message(FATAL_ERROR "MAHO_BUILD_ISLAND_PREVIEW requires a desktop build")
-endif()
-if(MAHO_BUILD_ISLAND_PREVIEW STREQUAL "ON" OR
-   (MAHO_BUILD_ISLAND_PREVIEW STREQUAL "AUTO" AND MAHO_BUILD_SAMPLES AND NOT MAHO_APPLICATION_DIR
-    AND BUILD_TESTING AND MAHO_TEST_EXTERNAL_PROVIDERS AND NOT MAHO_MOBILE))
-    add_subdirectory(Samples/GraphicsValidation)
-endif()
-if(MAHO_BUILD_SAMPLES AND NOT MAHO_APPLICATION_DIR AND NOT MAHO_MOBILE AND
-   BUILD_TESTING AND MAHO_TEST_EXTERNAL_PROVIDERS)
-    add_subdirectory(Samples/LuaGame)
-endif()
 if(BUILD_TESTING AND NOT MAHO_MOBILE)
     add_subdirectory(Tests)
 endif()

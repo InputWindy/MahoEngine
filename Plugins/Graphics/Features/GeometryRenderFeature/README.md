@@ -1,6 +1,6 @@
 # GPU Driven 场景后端与绘制
 
-适用于 PC 的 `ERenderProfile::GPUDriven`，消费项目选定的 3D 场景快照。后端与绘制分开链接。使用者可以在工具里只做场景转换，也可以向绘制端交付自己生成的只读数据。参考 [Maho2 GPUDriven](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/GPUDriven)，归属见 [LICENSE.Maho2.txt](../../../../LICENSE.Maho2.txt)。
+适用于 PC 的 `RenderPolicyMixins::TGPUDrivenArch`，消费项目选定的 3D 场景快照。后端与绘制分开链接。使用者可以在工具里只做场景转换，也可以向绘制端交付自己生成的只读数据。参考 [Maho2 GPUDriven](https://github.com/InputWindy/Maho2/tree/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/GPUDriven)，归属见 [LICENSE.Maho2.txt](../../../../LICENSE.Maho2.txt)。
 
 | CMake 目标 | 用途 |
 | --- | --- |

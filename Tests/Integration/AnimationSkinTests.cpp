@@ -27,7 +27,7 @@ using namespace Maho::Gameplay;
 constexpr auto D3 = ESpaceDimType::Space3D;
 constexpr FAssetGuid Mesh{3, 1}, Skeleton{4, 2}, Walk{5, 1}, Jump{5, 2}, ForeignId{6, 1};
 using FRender = TRenderFeature<D3>;
-using FWorld = TGameplayFramework<D3>;
+using FWorld = TGameplayWorld<D3>;
 using FPalette = std::shared_ptr<const FSkinPalette>;
 static_assert(std::is_const_v<decltype(FSkeletalMeshProxy::Palette)::element_type>);
 static_assert(std::is_trivially_copyable_v<FSkeletalMeshComponent>);

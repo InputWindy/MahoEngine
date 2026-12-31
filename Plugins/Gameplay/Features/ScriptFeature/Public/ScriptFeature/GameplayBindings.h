@@ -14,7 +14,7 @@ class FGameplayScripts;
 class FPhysicsFeature;
 class IPhysicsWorld;
 struct FPhysicsBodyHandle;
-template <ESpaceDimType, typename> class TGameplayFramework;
+template <typename> class TGameplayFramework;
 template <ESpaceDimType> class TSceneFeature;
 namespace Gameplay { template <ESpaceDimType> class TRenderFeature; }
 
@@ -38,9 +38,9 @@ bool BindPhysicsRaycast(FGameplayScripts&,
 /// Optional live operations. Pass features mounted on Game and keep them attached for
 /// all script callbacks. References are borrowed on the driver and never sent to the VM.
 /// Scene.SetParent accepts {parent=entity}, with zero detaching the child.
-template <ESpaceDimType Dim, typename TTraits>
-[[nodiscard]] bool BindGameplayScene(FGameplayScripts& Scripts, TGameplayFramework<Dim, TTraits>& Game,
-    TSceneFeature<Dim>& Scene)
+template <typename TGame>
+[[nodiscard]] bool BindGameplayScene(FGameplayScripts& Scripts, TGame& Game,
+    TSceneFeature<TGame::Dimension>& Scene)
 {
     return Detail::BindSceneParent(Scripts, [&](const FGameplayContext& C, FEntity Child, FEntity Parent)
     {
@@ -50,9 +50,9 @@ template <ESpaceDimType Dim, typename TTraits>
 
 /// Render.SetMaterial accepts {slot=uint32,material=32-hex-digit GUID} for a StaticMesh.
 /// A zero GUID clears that slot. Other overrides are retained.
-template <ESpaceDimType Dim, typename TTraits>
-[[nodiscard]] bool BindGameplayRender(FGameplayScripts& Scripts, TGameplayFramework<Dim, TTraits>& Game,
-    Gameplay::TRenderFeature<Dim>& Render)
+template <typename TGame>
+[[nodiscard]] bool BindGameplayRender(FGameplayScripts& Scripts, TGame& Game,
+    Gameplay::TRenderFeature<TGame::Dimension>& Render)
 {
     return Detail::BindStaticMeshMaterial(Scripts,
         [&](const FGameplayContext& C, FEntity Entity, std::uint32_t Slot, FAssetGuid Material)
@@ -67,9 +67,9 @@ template <ESpaceDimType Dim, typename TTraits>
 /// Physics.Raycast inspects the closest hit using origin-relative {x,y,z,dx,dy,dz,range}.
 /// The result reports hit and, on a hit, whether it was the requested body (target),
 /// distance, relative point (x,y,z) and normal (nx,ny,nz). No backend IDs cross the VM.
-template <ESpaceDimType Dim, typename TTraits, typename TPhysics>
+template <typename TGame, typename TPhysics>
     requires std::same_as<TPhysics, FPhysicsFeature>
-[[nodiscard]] bool BindGameplayPhysics(FGameplayScripts& Scripts, TGameplayFramework<Dim, TTraits>& Game,
+[[nodiscard]] bool BindGameplayPhysics(FGameplayScripts& Scripts, TGame& Game,
     TPhysics& Physics)
 {
     return Detail::BindPhysicsRaycast(Scripts,

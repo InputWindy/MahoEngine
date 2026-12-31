@@ -29,6 +29,7 @@
 #include <UIRenderFeature/UIRenderFeature.h>
 #include <PostProcessRenderFeature/PostProcessRenderFeature.h>
 #include <RenderFramework/RenderFramework.h>
+#include "RenderTestPolicies.h"
 #include <RenderScene/IRenderScene.h>
 #include <Runtime/EngineBase.h>
 #include "GPUDrivenRefitWorkloads.h"
@@ -101,7 +102,7 @@ static_assert(std::is_same_v<Sh::FVSMTraits::FSamplingPolicy, Sh::FUntexturedVSM
     std::fprintf(stderr, "GPUDriven failed at line %d: %s\n", __LINE__, #Expr); \
     throw std::runtime_error(#Expr); } } while (false)
 
-struct FPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::GPUDriven>, RenderPolicyMixins::THeadlessSurface>
+struct FPolicy : RenderTests::FOfflineDriven
 {
     static constexpr bool bRequireBindless = true;
     static constexpr bool bRequireMultiDrawIndirect = true;
@@ -113,7 +114,7 @@ struct FPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::GPUDriven>, R
         Ctx.UserFrameData = nullptr;
     }
 };
-using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
+using FRenderer = TRenderFramework<FPolicy>;
 using FDirect = TGeometryRenderFeature<TGeometryTraits<void, false>>;
 using FFlat = TVisibilityRenderFeature<TVisibilityTraits<false, false, false>>;
 using FPlainRaster = TMaterialResolveRenderFeature<FDirect, FFlat>;
@@ -1500,9 +1501,8 @@ class FGPUDrivenTests final : public FEngineBase
         {
             // Exercise the actual mobile policy on the same capable device
             // used below for GPU-driven rendering. No live producer is needed.
-            using FMobilePolicy = TExtendRenderPolicy<TRenderTraits<ERenderProfile::MobileForward3D>,
-                RenderPolicyMixins::THeadlessSurface>;
-            TRenderFrameworkWithPolicy<FMobilePolicy> Mobile;
+            using FMobilePolicy = RenderTests::FOfflineMobile;
+            TRenderFramework<FMobilePolicy> Mobile;
             FRenderFrameworkDesc MobileDesc;
             MobileDesc.DebugName = "MobileShadowAdmission";
             MobileDesc.InitialExtent = {Side, Side};

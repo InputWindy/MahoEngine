@@ -15,7 +15,7 @@ namespace
 using namespace Maho;
 using namespace Maho::Gameplay;
 using namespace std::chrono_literals;
-using FGame = TGameplayFramework<ESpaceDimType::Space2D>;
+using FGame = TGameplayWorld<ESpaceDimType::Space2D>;
 using Value = FGameplayValue;
 using C = ECommandResult;
 using R = EReplicationResult;

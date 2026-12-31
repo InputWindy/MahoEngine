@@ -18,7 +18,7 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using NetResult = ENetworkResult;
 using Event = ENetworkEvent;
-using FGame = TGameplayFramework<ESpaceDimType::Space3D>;
+using FGame = TGameplayWorld<ESpaceDimType::Space3D>;
 constexpr FReplicationScope Scope{123, 777, 88, 2};
 constexpr FReplicationKey Actor{163, 17, 2};
 constexpr std::uint64_t Count = 4096;

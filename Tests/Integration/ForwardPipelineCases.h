@@ -153,17 +153,18 @@ struct FHostInputs
 };
 
 template<bool Desktop, bool Async = false>
-struct TPolicy : TExtendRenderPolicy<std::conditional_t<Desktop, TRenderTraits<ERenderProfile::DesktopForward3D>,
-    TRenderTraits<ERenderProfile::MobileForward3D>>, RenderPolicyMixins::THeadlessSurface,
+struct TPolicy : TComposeRenderPolicy<RenderPolicyMixins::THeadlessSurface,
     RenderPolicyMixins::TPruneMaterial, RenderPolicyMixins::TEnableShaderCompiler>, FHostInputs
 {
+    static constexpr auto ColorFormat = Desktop ? ERHIFormat::R16G16B16A16_SFloat : ERHIFormat::R8G8B8A8_UNorm;
+    static constexpr bool bPreferTileTransient = !Desktop;
     static constexpr bool bRequireMultiDrawIndirect = Desktop;
     static constexpr bool bPreferAsyncCompute = Async;
     static constexpr bool bUseGpuTimings = true;
     static constexpr bool bHasInlineFrameHooks = true;
 };
 
-using FBasic = TRenderFrameworkWithPolicy<TPolicy<false>>;
+using FBasic = TRenderFramework<TPolicy<false>>;
 static_assert(FBasic::SupportsPipeline<FMobile::FVisibility, FMobile::FLightCulling,
                                        FMobile::FLighting, FMobile::FTranslucency>());
 static_assert(!FBasic::SupportsPipeline<FMobile::FVisibility, FPlus::FLightCulling, FMobile::FLighting>());

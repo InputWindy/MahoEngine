@@ -46,7 +46,7 @@
 | 绘制算法与管线组合 | 消费只读快照，先复用材质与现有 RenderFeature。独立绘制职责通过项目 RenderFeature、Traits 和 [TRenderFramework](Plugins/Graphics/RenderFramework/README.md) 装配，按 RDG 契约声明资源和 Pass。 |
 | 相同职责的不同实现 | 复用公共契约，在项目侧选择或提供可替换后端。以同一组调用方和契约测试验证替换。 |
 
-**分开装配 Feature 和插件。** 项目在所属框架挂载 Feature，新增行为无需连带注册模块或服务。原生 Feature 目标按需链接，运行时所需的逻辑模块及依赖在构建时由 `maho_link_plugins` 统一选择。见 [LuaGame 构建示例](Samples/LuaGame/CMakeLists.txt)。
+**分开装配 Feature 和插件。** 项目在所属框架挂载 Feature，新增行为无需连带注册模块或服务。原生 Feature 目标按需链接，运行时所需的逻辑模块及依赖在构建时由 `maho_link_plugins` 统一选择。见项目自己的 CMake 构建清单。
 
 例如，给联机角色加护盾时，项目组件保存护盾值，玩法规则裁决扣减，复制声明决定谁可见，本地表现用现有材质参数驱动闪光。验收时检查旁观者看不到私有数值，重复交付不会二次扣减。ECS、Network 和 RHI 都无需认识护盾。可参考[字段可见性与命令去重测试](Tests/Integration/ReplicationLuaTests.cpp)。
 

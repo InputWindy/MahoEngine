@@ -24,8 +24,8 @@ using FClock = std::chrono::steady_clock;
 
 bool TestIndependentWorlds()
 {
-    TGameplayFramework<ESpaceDimType::Space2D> A;
-    TGameplayFramework<ESpaceDimType::Space2_5D> B;
+    TGameplayWorld<ESpaceDimType::Space2D> A;
+    TGameplayWorld<ESpaceDimType::Space2_5D> B;
     auto* Scene = B.AddFeature<TSceneFeature<ESpaceDimType::Space2_5D>>(
         FSceneFeatureDesc{ .bSpatialIndex = true });
     CHECK(Scene);

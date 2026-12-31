@@ -66,7 +66,7 @@ bool Run()
     constexpr auto Kind = Is2D ? ERenderProxyKind::Sprite : ERenderProxyKind::StaticMesh;
     using FWorld = TWorldTransformComponent<Dim>;
     using FComponent = std::conditional_t<Is2D, FSpriteComponent, FStaticMeshComponent>;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Render = Game.template AddFeature<TRenderFeature<Dim>>();
     CHECK(Render && Game.Initialize());
     auto& Reg = Game.GetRegistry();
@@ -253,7 +253,7 @@ bool MaterialChanges()
     constexpr std::uint32_t Slots = 64;
     constexpr std::uint32_t Last = KMaxMeshMaterialSlots - 1;
     constexpr FAssetGuid Mesh{14, 1};
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Render = Game.AddFeature<TRenderFeature<Dim>>();
     CHECK(Render && Game.Initialize());
     auto& Reg = Game.GetRegistry();

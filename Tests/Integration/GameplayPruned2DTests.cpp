@@ -370,7 +370,7 @@ bool TestLateRegistration()
 {
     using namespace Maho;
     FRetryProbe Probe;
-    TGameplayFramework<ESpaceDimType::Space2D> Game;
+    TGameplayWorld<ESpaceDimType::Space2D> Game;
     static_assert(!CAcceptsWrongModule<decltype(Game)>);
     CHECK(Game.Initialize());
     auto& Host = Game.GetSubmodules();
@@ -421,7 +421,7 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
     {
         std::vector<std::string_view> EventLog;
         EventLog.reserve(4);
-        TGameplayFramework<ESpaceDimType::Space2D> Game;
+        TGameplayWorld<ESpaceDimType::Space2D> Game;
         auto* Owner = Game.AddFeature<FProjectIndexFeature>();
         CHECK(Owner);
 
@@ -690,8 +690,8 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
         LogB.reserve(4);
         FEconomyConsumerFeature FeatureA(LogA); // Observe its detach after shutdown.
         // Two independent worlds within the same process.
-        TGameplayFramework<ESpaceDimType::Space2D> WorldA;
-        TGameplayFramework<ESpaceDimType::Space2D> WorldB;
+        TGameplayWorld<ESpaceDimType::Space2D> WorldA;
+        TGameplayWorld<ESpaceDimType::Space2D> WorldB;
 
         CHECK(WorldA.RegisterLazySubmodule<IMapStateSubmodule>([&]() { return std::make_unique<FMapStateSubmodule>(7, LogA); }));
         CHECK(!WorldA.RegisterLazySubmodule<IMapStateSubmodule>([&]() { return std::make_unique<FMapStateSubmodule>(99, LogA); })); // Duplicate rejected
@@ -764,7 +764,7 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
     {
         FProjectIndexFeature Owner;
         FMobaTickFeature MobaFeature(Owner);
-        TGameplayFramework<ESpaceDimType::Space2_5D, FMobaTraits> Moba;
+        TGameplayFramework<TGameplayPolicyAdapter<ESpaceDimType::Space2_5D, FMobaTraits>> Moba;
         CHECK(Moba.AttachExternalFeature(&Owner));
         CHECK(Moba.Initialize({ "MobaMap" }));
         CHECK(Owner.GetIndex() != nullptr);
@@ -794,7 +794,7 @@ bool RunPrunedTests(Maho::FTaskSystem& Tasks)
     // 3. A 2D project without an index feature
     //    + FTaskSystem & FMemoryAccessLedger automatic DAG derivation across 3 IGameplayFeatures!
     {
-        TGameplayFramework<ESpaceDimType::Space2D> Roguelike;
+        TGameplayWorld<ESpaceDimType::Space2D> Roguelike;
         // Register out of order (30, 20, 10) to prove deterministic submission ordering + automatic RAW edges.
         CHECK(Roguelike.AddFeature<FParallelSummaryFeature>() != nullptr);
         CHECK(Roguelike.AddFeature<FParallelHealthFeature>() != nullptr);

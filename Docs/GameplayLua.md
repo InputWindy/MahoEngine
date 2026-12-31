@@ -2,7 +2,7 @@
 
 联机项目参见 [C++ 和 Lua 共用的复制契约](ReplicationSchema.md)，包含角色选择、字段权限、命令裁决与接收通知。单机宿主无需加载复制或通信模块。
 
-本轮在 `gameengine` 的 `f640441` 上完成 Lua 玩法 P0 至 P5。开发入口是 [GameplayScripts.h](../Plugins/Gameplay/Features/ScriptFeature/Public/ScriptFeature/GameplayScripts.h)，可运行游戏见[荷灯夜渡](../Samples/LuaGame/README.md)。Engine、ECS 存储、Graphics 和 Lua 第三方源码沿用原有实现。
+本轮在 `gameengine` 的 `f640441` 上完成 Lua 玩法 P0 至 P5。开发入口是 [GameplayScripts.h](../Plugins/Gameplay/Features/ScriptFeature/Public/ScriptFeature/GameplayScripts.h)。Engine、ECS 存储、Graphics 和 Lua 第三方源码沿用原有实现。
 
 ## 数据和行为如何组合
 
@@ -148,14 +148,14 @@ end
 
 ## P5 · 可玩样例与复现
 
-[荷灯夜渡](../Samples/LuaGame/README.md) 的 [Game.lua](../Samples/LuaGame/Scripts/Game.lua) 定义组件、关卡、操作、规则、胜负、动画和绘制清单。C++ 提供桌面宿主、输入、像素图集和绘制。规则和关卡可直接通过 `--script` 替换，修改 C++ 图集或宿主能力仍需构建。
+脚本集成测试中的 Lua 脚本 定义组件、关卡、操作、规则、胜负、动画和绘制清单。C++ 提供桌面宿主、输入、像素图集和绘制。规则和关卡可直接通过 `--script` 替换，修改 C++ 图集或宿主能力仍需构建。
 
 ```powershell
 cmake --preset windows-development -DMAHO_BUILD_SAMPLES=ON -DMAHO_TEST_EXTERNAL_PROVIDERS=ON
 cmake --build --preset windows-development --parallel 8
 ctest --preset windows-development --output-on-failure
 ctest --preset windows-development -R '^Gameplay\.Scripts$' -V
-.\Binaries\Windows\x64\Development\MahoLuaGame.exe --script .\Samples\LuaGame\Scripts\Game.lua
+运行脚本集成测试
 ```
 
 静态链接使用 `windows-shipping`。脚本契约测试针对一万个动态组件测量逐行、稀疏列、整列和未变化路径，并用十万行复验整列写回。每种方法都核对查询行数和求和结果。预热一次，随后统计九次同步 Tick，时间包含查询、VM 调用、校验和发布，不含图形和场景装载。

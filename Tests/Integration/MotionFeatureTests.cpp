@@ -29,7 +29,7 @@ template <ESpaceDimType Dim>
 bool RunWorld()
 {
     using FLocal = TLocalTransformComponent<Dim>;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Physics = Game.template AddFeature<FPhysicsFeature>();
     auto* Nav = Game.template AddFeature<FNavigationFeature>();
     CHECK(Physics && Nav && Game.Initialize({"Motion"}));
@@ -145,7 +145,7 @@ template <ESpaceDimType Dim>
 bool RunAuthority()
 {
     using FLocal = TLocalTransformComponent<Dim>;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Physics = Game.template AddFeature<FPhysicsFeature>();
     CHECK(Physics && Game.Initialize({"Authority"}));
     auto& R = Game.GetRegistry();
@@ -224,7 +224,7 @@ bool RunAuthority()
     CHECK(P->GetBodyState(Physics->GetBody(E), State) && State.LinearVelocity.X == 0);
 
     // Backend rejection must leave all fields unconsumed and the old body live.
-    TGameplayFramework<Dim> Reject;
+    TGameplayWorld<Dim> Reject;
     auto* Other = Reject.template AddFeature<FPhysicsFeature>();
     CHECK(Other && Reject.Initialize({"InvalidOverride"}));
     auto& Fault = Reject.GetRegistry();
@@ -246,7 +246,7 @@ template <ESpaceDimType Dim>
 bool RunProjectedWrites()
 {
     using FLocal = TLocalTransformComponent<Dim>;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Physics = Game.template AddFeature<FPhysicsFeature>();
     CHECK(Physics && Game.Initialize({"ProjectedWrites"}));
     auto& R = Game.GetRegistry();
@@ -297,21 +297,21 @@ bool RunWorldLifetime()
     FPhysicsFeature Physics;
     FNavigationFeature Navigation;
     {
-        TGameplayFramework<D3> Rejected;
+        TGameplayWorld<D3> Rejected;
         CHECK(Rejected.AttachExternalFeature(&Physics) && Rejected.AttachExternalFeature(&Navigation));
         CHECK(Rejected.AddFeature<FRejectAttach>() && !Rejected.Initialize({"Rejected"}));
         CHECK(Counts(0) && !Physics.GetWorld() && !Navigation.GetWorld());
     }
-    TGameplayFramework<D3> A;
+    TGameplayWorld<D3> A;
     CHECK(A.AttachExternalFeature(&Physics) && A.AttachExternalFeature(&Navigation));
     CHECK(A.Initialize({"A"}) && Counts(1));
     {
-        TGameplayFramework<D3> Duplicate;
+        TGameplayWorld<D3> Duplicate;
         CHECK(Duplicate.AttachExternalFeature(&Physics));
         CHECK(!Duplicate.Initialize({"Duplicate"}) && Counts(1));
         CHECK(Physics.GetWorld() && Physics.GetWorld()->GetName() == "A.Physics");
     }
-    TGameplayFramework<D3> B;
+    TGameplayWorld<D3> B;
     auto* PhysicsB = B.AddFeature<FPhysicsFeature>();
     auto* NavB = B.AddFeature<FNavigationFeature>();
     CHECK(PhysicsB && NavB && B.Initialize({"B"}) && Counts(2));
@@ -347,7 +347,7 @@ public:
 
 bool RunOrigin()
 {
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Origin = Game.AddFeature<FTestOrigin>();
     CHECK(Origin && Game.Initialize({"Rebase"}));
     FGameplayFrameParams Step{};
@@ -398,7 +398,7 @@ bool RunSparse(std::size_t Count)
 {
     using FClock = std::chrono::steady_clock;
     using FMicros = std::chrono::duration<double, std::micro>;
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Nav = Game.AddFeature<FNavigationFeature>();
     auto* Physics = Game.AddFeature<FPhysicsFeature>();
     CHECK(Nav && Physics && Game.Initialize({"SparseMotion"}));
@@ -511,7 +511,7 @@ bool RunLoad(FTaskSystem& Tasks)
 {
     constexpr std::size_t Count = 1024;
     constexpr std::size_t Rounds = 16;
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Physics = Game.AddFeature<FPhysicsFeature>();
     auto* Nav = Game.AddFeature<FNavigationFeature>();
     CHECK(Physics && Nav && Game.Initialize({"Load"}));
@@ -633,7 +633,7 @@ bool RunRetirementOrder()
     std::array<FVec3, Count> Expected{};
     for (int Round = 0; Round < 8; ++Round)
     {
-        TGameplayFramework<D3> Game;
+        TGameplayWorld<D3> Game;
         auto* Physics = Game.AddFeature<FPhysicsFeature>();
         CHECK(Physics && Game.Initialize({"Retirement"}));
         auto& R = Game.GetRegistry();

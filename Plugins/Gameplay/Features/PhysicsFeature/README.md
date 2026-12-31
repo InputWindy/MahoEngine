@@ -12,7 +12,7 @@
 bool Simulate()
 {
     using namespace Maho;
-    TGameplayFramework<ESpaceDimType::Space3D> Game;
+    TGameplayWorld<ESpaceDimType::Space3D> Game;
     auto* Physics = Game.AddFeature<FPhysicsFeature>();
     if (!Physics || !Game.Initialize({"Sandbox"})) return false;
     FLocalTransform3DComponent Local{};

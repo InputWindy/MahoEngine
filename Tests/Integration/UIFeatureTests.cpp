@@ -42,8 +42,8 @@ bool Register(FUIFeature& Feature)
 bool Run(FTaskSystem& Tasks)
 {
     using Result = EGameplayTickResult;
-    TGameplayFramework<ESpaceDimType::Space2D, FFixed> A;
-    TGameplayFramework<ESpaceDimType::Space3D> B;
+    TGameplayFramework<TGameplayPolicyAdapter<ESpaceDimType::Space2D, FFixed>> A;
+    TGameplayWorld<ESpaceDimType::Space3D> B;
     auto* First = A.AddFeature<FUIFeature>();
     auto* Second = B.AddFeature<FUIFeature>();
     CHECK(First && Second && !A.AddFeature<FUIFeature>());
@@ -143,7 +143,7 @@ bool Run(FTaskSystem& Tasks)
     B.Shutdown();
 
     FUIFeature External;
-    TGameplayFramework<ESpaceDimType::Space3D> World;
+    TGameplayWorld<ESpaceDimType::Space3D> World;
     CHECK(World.Initialize());
     for (int I = 0; I < 24; ++I)
     {

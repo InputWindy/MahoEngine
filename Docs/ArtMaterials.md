@@ -109,7 +109,7 @@ if (!Leaf.Bind("Detail", DetailImage)
 - **阴影。** 用同一批表面生成 `CollectSilhouettes`，挂载相应的 [CSM 或实时方向光 VSM](../Plugins/Graphics/Features/ShadowRenderFeature/README.md)，将同一时间传给 `FShadowView::MaterialTime`。投影包校验轮廓表。静止时间可复用 VSM 页，时间变化只使动画包围体覆盖的页失效。预建阴影由生产方保证时刻正确。
 - **其他档位。** [Mobile Forward 与 Forward+](../Plugins/Graphics/Features/ForwardRenderFeature/README.md) 用 Traits 选择附加通道、程序表和采样槽，按 `FView::Time` 驱动变形、遮罩和 CSM，未增加独立的 Velocity 输出。Sprite 保留无光照子集。
 
-参见[四路径运动读回](../Tests/Integration/GPUDrivenMotionTests.h)、[通道与流送](../Tests/Integration/GPUDrivenChannelTests.h)和[实际场景回放](../Samples/GraphicsValidation/README.md)。
+参见[四路径运动读回](../Tests/Integration/GPUDrivenMotionTests.h)、[通道与流送](../Tests/Integration/GPUDrivenChannelTests.h)和图形集成测试。
 
 ## 自定义顶点插值
 

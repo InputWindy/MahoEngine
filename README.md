@@ -1,4 +1,6 @@
-# MahoEngine · gameengine
+# MahoEngine · classicRTS
+
+本分支提供 [ClassicRTS 即时战略示例](Samples/ClassicRTS/README.md)。在仓库根目录运行 `./Samples/ClassicRTS/Build.ps1 -Verify` 可构建并运行两局无头模拟。图形遭遇战使用本地数据包，接入方式见示例说明。
 
 `gameengine` 是通用 C++20 游戏引擎的开发基线。这里维护跨项目插件、框架、公共样例和契约测试。具体游戏的宿主、资产和项目特化留在各自的模板分支。
 
@@ -17,7 +19,7 @@
 | 音频与脚本 | [AudioFeature](Plugins/Gameplay/Features/AudioFeature/README.md) 和 [ScriptFeature](Plugins/Gameplay/Features/ScriptFeature/README.md)，后端可独立使用 |
 | 窗口、输入和 UI | [Window 与 Input](Docs/WindowInput.md)、[声明式 UI](Docs/UI.md) 由 UIFeature 或独立上下文驱动，项目按图将快照交给 UIRenderFeature |
 | 渲染场景 | [Gameplay RenderFeature](Plugins/Gameplay/Features/RenderFeature/README.md) 将 2D、2.5D 和 3D 代理交给独立的 `IRenderScene`，按图共享只读快照 |
-| 渲染 | [TRenderFramework](Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderFramework.h) 组合绘制特性，参考 [PC 2D 和 3D 前向样例](Samples/GraphicsPC/README.md) |
+| 渲染 | [TRenderFramework](Plugins/Graphics/RenderFramework/Public/RenderFramework/RenderFramework.h) 组合绘制特性，参考 RenderFramework 与集成测试 |
 
 ## 装配世界
 

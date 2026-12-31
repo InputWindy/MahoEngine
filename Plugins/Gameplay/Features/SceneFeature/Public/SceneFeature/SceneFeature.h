@@ -176,4 +176,7 @@ private:
     FSceneGraphStats Stats{};
 };
 
+template <typename TGame>
+using TSceneFeatureFor = TSceneFeature<TGame::Dimension>;
+
 } // namespace Maho

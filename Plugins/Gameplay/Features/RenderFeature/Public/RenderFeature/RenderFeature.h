@@ -121,4 +121,7 @@ private:
     std::unique_ptr<FState> State;
     FRenderFeatureStats Stats;
 };
+template <typename TGame>
+using TRenderFeatureFor = TRenderFeature<TGame::Dimension>;
+
 } // namespace Maho::Gameplay

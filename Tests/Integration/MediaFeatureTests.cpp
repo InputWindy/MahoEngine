@@ -16,7 +16,7 @@
 namespace
 {
 using namespace Maho;
-using FGame = TGameplayFramework<ESpaceDimType::Space2D>;
+using FGame = TGameplayWorld<ESpaceDimType::Space2D>;
 constexpr FAssetGuid KClip{1, 1};
 constexpr FAssetGuid KScript{1, 2};
 constexpr std::array<std::int16_t, 8> KPcm{8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192};
@@ -203,7 +203,7 @@ bool TestFailures(IAudioService& Device, IScriptRuntime& Runtime)
     CHECK(Game.Tick({}) != EGameplayTickResult::Success);
     Game.Shutdown();
 
-    TGameplayFramework<ESpaceDimType::Space3D> Space3D;
+    TGameplayWorld<ESpaceDimType::Space3D> Space3D;
     CHECK(Space3D.Initialize());
     auto* NonSpatial = Space3D.AddFeature<FAudioFeature>();
     CHECK(NonSpatial && NonSpatial->RegisterPcm16(KClip, KPcm, 48000, 1));

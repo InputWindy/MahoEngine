@@ -51,8 +51,8 @@ FRegistryState ReadState(const IECSRegistry& R)
 
 bool TestDimensions()
 {
-    TGameplayFramework<Flat> Map;
-    TGameplayFramework<Floors> House;
+    TGameplayWorld<Flat> Map;
+    TGameplayWorld<Floors> House;
     auto* Plane = Map.AddFeature<TSceneFeature<Flat>>();
     auto* Building = House.AddFeature<TSceneFeature<Floors>>();
     CHECK(Plane && Building && Map.Initialize() && House.Initialize());
@@ -119,7 +119,7 @@ bool TestPlacementLifetime()
     // Both worlds receive the same plan and the same sequence of writes.
     // A matching placement, row index and version cannot establish ownership.
     TSceneFeature<Space> Left, Right;
-    TGameplayFramework<Space> A, B;
+    TGameplayWorld<Space> A, B;
     CHECK(A.AttachExternalFeature(&Left) && B.AttachExternalFeature(&Right));
     CHECK(A.Initialize() && B.Initialize());
     TSceneAssembly<Space> One, Two;
@@ -176,7 +176,7 @@ bool TestPlacementLifetime()
 
 bool TestPendingExternalDeletion()
 {
-    TGameplayFramework<Space> Game;
+    TGameplayWorld<Space> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<Space>>();
     CHECK(Scene && Game.Initialize());
     auto& R = Game.GetRegistry();
@@ -234,7 +234,7 @@ bool AddColumns(FSceneRow& Row, std::index_sequence<I...>)
 
 bool TestBatchAndOwnership()
 {
-    TGameplayFramework<Space> Game;
+    TGameplayWorld<Space> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<Space>>();
     CHECK(Scene && Game.Initialize());
     auto& Registry = Game.GetRegistry();
@@ -345,7 +345,7 @@ bool TestBatchAndOwnership()
 
 bool TestReparentAndConflicts()
 {
-    TGameplayFramework<Space> Game;
+    TGameplayWorld<Space> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<Space>>();
     CHECK(Scene && Game.Initialize());
     auto& R = Game.GetRegistry();

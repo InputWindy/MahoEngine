@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Maho Engine contributors.
 /// @file
-/// @brief Stage-free graphics framework selected by profile or explicit policy.
+/// @brief Stage-free graphics framework selected by project policy.
 ///
-/// Architectural Model (symmetric to `TGameplayFramework<Dim, GameType, TTraits>`):
+/// Architectural Model (symmetric to `TGameplayFramework<Policy>`):
 ///   - Zero built-in shaders, zero fixed `ERenderStage` enum, zero hard-coded scene/mesh/camera models.
-///   - Compile-time pruning via `TRenderTraits<Profile>` aligns 1:1 with `maho_link_plugins(...)` (R1-12):
+///   - Compile-time pruning via the project policy aligns 1:1 with `maho_link_plugins(...)` (R1-12):
 ///     Unselected mechanisms (`WindowSurface`, `Material`, `ShaderCompiler`) are never acquired or linked.
 ///   - Runtime hardware capability negotiation (`ResolveRenderCaps<TTraits>`):
 ///     `bRequire*` gates fail fast in `Initialize()` with complete lease rollback; `bPrefer*` preferences
@@ -89,18 +89,18 @@ struct FRenderFrameParams
     FRenderBudgetPlan Budget{};
 };
 
-/// @brief Explicit policy entry point. A profile resolves to the same class below.
+/// @brief The project supplies its composed policy type.
 template <typename TTraits>
-class TRenderFrameworkWithPolicy
+class TRenderFramework
 {
 public:
     using FTraits = TTraits;
 
-    TRenderFrameworkWithPolicy() = default;
-    ~TRenderFrameworkWithPolicy() { Shutdown(); }
+    TRenderFramework() = default;
+    ~TRenderFramework() { Shutdown(); }
 
-    TRenderFrameworkWithPolicy(const TRenderFrameworkWithPolicy&) = delete;
-    TRenderFrameworkWithPolicy& operator=(const TRenderFrameworkWithPolicy&) = delete;
+    TRenderFramework(const TRenderFramework&) = delete;
+    TRenderFramework& operator=(const TRenderFramework&) = delete;
 
     /// Compile-time service pruning only. Device and per-instance requirements
     /// are checked during preflight even for types that pass this query.
@@ -1224,9 +1224,5 @@ private:
     std::vector<FFeatureEntry> Features;
     std::uint64_t              NextFeatureSeq = 0;
 };
-
-/// @brief Use a built-in profile or a project specialization of TRenderTraits.
-template <auto Profile>
-using TRenderFramework = TRenderFrameworkWithPolicy<TRenderTraits<Profile>>;
 
 } // namespace Maho

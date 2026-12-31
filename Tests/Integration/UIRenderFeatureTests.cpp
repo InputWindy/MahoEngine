@@ -46,7 +46,7 @@ struct FOffscreen : FEmptyRenderPolicy
     static constexpr ERHIFormat DepthFormat = ERHIFormat::Unknown;
 };
 
-using FRenderer = TRenderFrameworkWithPolicy<FOffscreen>;
+using FRenderer = TRenderFramework<FOffscreen>;
 constexpr FUITextureHandle Icon{7, 2};
 constexpr FRHIExtent2D Extent{256, 192};
 constexpr float Tick = 1.0f / 60.0f;
@@ -605,7 +605,7 @@ private:
         Tasks.Advance(6);
         FUIDrawSnapshot Hidden;
         {
-            TGameplayFramework<ESpaceDimType::Space3D> Game;
+            TGameplayWorld<ESpaceDimType::Space3D> Game;
             auto* Logic = Game.AddFeature<FUIFeature>();
             CHECK(Logic && Game.Initialize());
             Logic->SetOptions({.Width = 128, .Height = 96, .RenderScope = "Tools"});
