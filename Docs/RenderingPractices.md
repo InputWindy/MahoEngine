@@ -123,7 +123,7 @@
 - [可见性](../Plugins/Graphics/Features/VisibilityRenderFeature/Private/VisibilityRenderFeature.cpp) 与 [HZB 历史](../Plugins/Graphics/Features/HZBRenderFeature/Public/HZBRenderFeature/History.h) 有重测基础。主视图遮挡结论不宜直接用来删阴影投射者。[可见性与遮挡剔除](https://dev.epicgames.com/documentation/en-us/unreal-engine/visibility-and-occlusion-culling-in-unreal-engine)
 - [VSM](../Plugins/Graphics/VirtualShadowMap/) 的采样质量与页失效应分别测量。对动态植被多的场景，先量静态内容被牵连的重画成本，再决定是否值得额外静态页池。UE 提供静动态分开缓存的选项。[Virtual Shadow Maps](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine)
 - [材质服务](../Plugins/Graphics/Material/Public/Material/IMaterial.h) 与[测试](../Tests/Integration/MaterialTests.cpp) 覆盖派生数据、预热和 PSO。镜头路线验收还要测首次真正绑定时的缺失率。[PSO Precaching](https://dev.epicgames.com/documentation/en-us/unreal-engine/pso-precaching-for-unreal-engine)
-- [NanoMesh 流送](../Plugins/Graphics/Features/GeometryRenderFeature/Public/GPUDriven/VirtualStreaming.h) 有根页常驻、读取和安装预算。[浮空岛样例](../Samples/GraphicsValidation/Private/Scene.cpp) 有启动加载阶段，常驻场景成绩不能证明低预算流送。纹理还应检验可见优先和内存预算。[Texture Streaming](https://dev.epicgames.com/documentation/en-us/unreal-engine/texture-streaming-overview-for-unreal-engine)
+- [NanoMesh 流送](../Plugins/Graphics/Features/GeometryRenderFeature/Public/GPUDriven/VirtualStreaming.h) 有根页常驻、读取和安装预算。图形场景测试 有启动加载阶段，常驻场景成绩不能证明低预算流送。纹理还应检验可见优先和内存预算。[Texture Streaming](https://dev.epicgames.com/documentation/en-us/unreal-engine/texture-streaming-overview-for-unreal-engine)
 - [RDG](../Plugins/Graphics/RDG/Public/RDG/IRDG.h) 区分堆、对象和放置计划复用。稳态零创建仍需看 CPU 编图和 GPU 带宽。动态分辨率适合验证像素瓶颈，不能代替 CPU 或上传瓶颈的定位。[Dynamic Resolution](https://dev.epicgames.com/documentation/en-us/unreal-engine/dynamic-resolution-in-unreal-engine)
 
 ## 建议的先后顺序

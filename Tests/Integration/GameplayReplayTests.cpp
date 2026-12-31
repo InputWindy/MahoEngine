@@ -72,7 +72,7 @@ struct FWorld
     FNavigationFeature Nav;
     FAIFeature AI;
     FAnimationFeature Animation;
-    TGameplayFramework<D3, FTraits> Game;
+    TGameplayFramework<TGameplayPolicyAdapter<D3, FTraits>> Game;
 
     explicit FWorld(double ThinkBudget = 0)
         : AI(FAIWorldDesc{.ThinkBudgetMs = ThinkBudget, .MaxDecisionsPerTick = 1}) {}

@@ -62,7 +62,7 @@ bool Exercise()
 {
     using FWorld = TWorldTransformComponent<Dim>;
     FAIPerceptionFeature Perception;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* AI = Game.template AddFeature<FAIFeature>(FAIWorldDesc{.ThinkBudgetMs = 0});
     CHECK(AI && !Perception.SetSources({}) && Game.AttachExternalFeature(&Perception));
     CHECK(Game.Initialize() && Register(*AI) && Perception.SupportsReplay());
@@ -166,7 +166,7 @@ bool Exercise()
 
 bool Budget()
 {
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* AI = Game.AddFeature<FAIFeature>(FAIWorldDesc{.ThinkBudgetMs = 0, .MaxDecisionsPerTick = 1});
     CHECK(AI && Game.AddFeature<FAIPerceptionFeature>() && Game.Initialize() && Register(*AI));
     auto& R = Game.GetRegistry();
@@ -191,7 +191,7 @@ bool Spatial()
 {
     // Both the scene index and the AI are real selected providers. Only the project
     // query adapter connects them. The first pass publishes the initial index.
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     constexpr unsigned Count = Dim == D3 ? 4096 : 16;
     auto* Scene = Game.template AddFeature<TSceneFeature<Dim>>(
         FSceneFeatureDesc{.bSpatialIndex = true, .OriginPolicy = ELwcPolicyType::TileRebase});
@@ -283,7 +283,7 @@ bool Spatial()
 bool Failure(bool Throw)
 {
     FAIPerceptionFeature Perception;
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     CHECK(Game.AttachExternalFeature(&Perception) && Game.Initialize());
     auto& R = Game.GetRegistry();
     const auto Target = R.CreateEntity(FEntityGuidComponent{{0, 1}}, FTarget{}, Pose<D3>(1));

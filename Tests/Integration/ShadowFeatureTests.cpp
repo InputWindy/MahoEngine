@@ -49,7 +49,7 @@ struct FPolicy : TComposeRenderPolicy<
 {
     static constexpr bool bUseGpuTimings = true;
 };
-using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
+using FRenderer = TRenderFramework<FPolicy>;
 using FTraits = Shadow::TCSMTraits<4, TileSize>;
 using FSingle = Shadow::TCSMTraits<1, 64>;
 using FRequests = Shadow::TShadowRequests<FTraits>;

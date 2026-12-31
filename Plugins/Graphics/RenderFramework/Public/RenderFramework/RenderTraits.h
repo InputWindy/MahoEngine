@@ -6,7 +6,7 @@
 ///
 /// Architectural Model (Two-Tier Horizontal / Vertical Split):
 ///   1. Compile-Time Horizontal Layer (Platform / Build-Target Macro Assembly):
-///        - Projects do NOT have to lock into one engine-wide preset `TRenderTraits<Profile>`.
+///        - Pass the composed project policy directly to `TRenderFramework<Policy>`.
 ///        - Start from `FEmptyRenderPolicy` and linearly compose Mixin layers via
 ///          `TComposeRenderPolicy<Mixins...>` (zero vtable, static shadowing, VCGLib derivation-chain
 ///          philosophy) selected by platform / target build macros (`MAHO_PLATFORM_*`,
@@ -125,10 +125,6 @@ struct THasPolicyInlineHooks<T, std::void_t<decltype(T::bHasInlineFrameHooks)>>
 template <template <typename> class... TMixins>
 using TComposeRenderPolicy = typename Detail::TApplyPolicyChain<FEmptyRenderPolicy, TMixins...>::Type;
 
-/// @brief Linearly composes additional mixins on top of an existing base policy `TBase`.
-template <typename TBase, template <typename> class... TMixins>
-using TExtendRenderPolicy = typename Detail::TApplyPolicyChain<TBase, TMixins...>::Type;
-
 // ── 3. Composable Compile-Time Policy Mixins (Select via Platform / Target Build Macros) ─────────
 
 namespace RenderPolicyMixins
@@ -241,90 +237,7 @@ using TBuildConfigShaderCompiler = TPruneShaderCompiler<TBase>;
 
 } // namespace RenderPolicyMixins
 
-/// @brief Convenience macro for assembling a project render policy from mixins under `#if` build branches.
-#define MAHO_COMPOSE_RENDER_POLICY(Name, ...) using Name = ::Maho::TComposeRenderPolicy<__VA_ARGS__>
-
-// ── 4. Profile presets and TRenderTraits<Profile> ───────────────────────────────────────────────
-
-/// @brief Built-in canonical render profiles. Projects may ALSO pass their own enum values to
-///        `TRenderFramework<MyProject::EMyRenderProfile::StylizedToon>` or pass a macro-assembled
-///        policy type directly via `TRenderFrameworkWithPolicy<MyPlatformPolicy>`.
-enum class ERenderProfile : std::uint16_t
-{
-    HeadlessCompute = 0, ///< RHI + RDG only (no WindowSurface, no Material, no ShaderCompiler)
-    Canvas2D        = 1, ///< RHI + RDG + Material; 2D / UI oriented, no depth, prefers direct swapchain
-    MobileForward3D = 2, ///< RHI + RDG + Material; Reverse-Z Forward 3D, prefers TBDR transient & direct swapchain
-    GPUDriven       = 3, ///< RHI + RDG + Material; HDR FP16 + Reverse-Z, prefers Bindless & AsyncCompute
-    DesktopForward3D = 4, ///< GPU visibility, instancing and clustered lighting, no bindless requirement
-};
-
-/// @brief Default compile-time render traits. Specialize for `<Profile>` in engine or project code.
-template <auto Profile>
-struct TRenderTraits : FEmptyRenderPolicy
-{
-};
-
-// ── Built-in Canonical Preset Specializations (R1-3 Zero-Config Defaults) ─────────────────────────
-
-/// @brief Pure headless compute / baking profile: RHI + RDG only (ZERO Window, ZERO Material, ZERO ShaderCompiler).
-template <>
-struct TRenderTraits<ERenderProfile::HeadlessCompute>
-    : TComposeRenderPolicy<
-          RenderPolicyMixins::THeadlessSurface,
-          RenderPolicyMixins::TPruneMaterial,
-          RenderPolicyMixins::TPruneShaderCompiler,
-          RenderPolicyMixins::TCanvas2DDefaults>
-{
-    static constexpr bool bPreferAsyncCompute = true;
-};
-
-/// @brief 2D / Canvas / Declarative UI profile: RHI + RDG + Material, no depth buffer, direct swapchain preferred.
-template <>
-struct TRenderTraits<ERenderProfile::Canvas2D>
-    : TComposeRenderPolicy<
-          RenderPolicyMixins::TWindowedSurface,
-          RenderPolicyMixins::TEnableMaterial,
-          RenderPolicyMixins::TEnableShaderCompiler,
-          RenderPolicyMixins::TCanvas2DDefaults>
-{
-    static constexpr bool bPreferDirectSwapchain = true;
-    static constexpr bool bPreferTileTransient   = true;
-};
-
-/// @brief Mobile Forward 3D profile: Reverse-Z + Depth, prefers TBDR on-chip transient & direct swapchain.
-template <>
-struct TRenderTraits<ERenderProfile::MobileForward3D>
-    : TComposeRenderPolicy<
-          RenderPolicyMixins::TWindowedSurface,
-          RenderPolicyMixins::TEnableMaterial,
-          RenderPolicyMixins::TEnableShaderCompiler,
-          RenderPolicyMixins::TMobileTBDRArch>
-{
-};
-
-/// @brief PC Forward+ can run without a bindless table or an independent compute queue.
-template <>
-struct TRenderTraits<ERenderProfile::DesktopForward3D>
-    : TComposeRenderPolicy<RenderPolicyMixins::TWindowedSurface,
-          RenderPolicyMixins::TEnableMaterial, RenderPolicyMixins::TEnableShaderCompiler>
-{
-    static constexpr bool bRequireMultiDrawIndirect = true;
-    static constexpr bool bPreferAsyncCompute = true;
-    static constexpr ERHIFormat ColorFormat = ERHIFormat::R16G16B16A16_SFloat;
-};
-
-/// @brief GPU-driven 3D profile: HDR FP16 + Reverse-Z, prefers Bindless, AsyncCompute & MDI.
-template <>
-struct TRenderTraits<ERenderProfile::GPUDriven>
-    : TComposeRenderPolicy<
-          RenderPolicyMixins::TWindowedSurface,
-          RenderPolicyMixins::TEnableMaterial,
-          RenderPolicyMixins::TEnableShaderCompiler,
-          RenderPolicyMixins::TGPUDrivenArch>
-{
-};
-
-// ── 5. Runtime Vertical / OCF Layer: Device Tier & Quality Profile ───────────────────────────────
+// ── 4. Runtime device tier and quality settings
 
 /// @brief Runtime quality / device-tier profile (VCLib Vertical / OCF analogue).
 ///        Allows the SAME compiled binary to select per-device settings (Low / Medium / High / Ultra)

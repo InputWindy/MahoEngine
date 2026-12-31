@@ -22,7 +22,7 @@ constexpr auto Dim = ESpaceDimType::Space3D;
 constexpr FEntityGuid Hall{81, 19};
 constexpr FAssetGuid Oak{3, 1}, Walnut{3, 2};
 using FScene = TSceneFeature<Dim>;
-using FGame = TGameplayFramework<Dim>;
+using FGame = TGameplayWorld<Dim>;
 using FRenderer = TRenderFeature<Dim>;
 
 #define CHECK(...) do { if (!(__VA_ARGS__)) { \

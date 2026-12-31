@@ -137,9 +137,9 @@ struct FSelect final : TRenderFeatureBase<FSelectTraits>
     }
 };
 
-using FPolicy = TExtendRenderPolicy<TRenderTraits<ERenderProfile::MobileForward3D>,
+using FPolicy = TComposeRenderPolicy<RenderPolicyMixins::TMobileTBDRArch,
     RenderPolicyMixins::THeadlessSurface, RenderPolicyMixins::TPruneMaterial, RenderPolicyMixins::TEnableShaderCompiler>;
-using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
+using FRenderer = TRenderFramework<FPolicy>;
 using FPost = TPostProcessRenderFeature<FLightweightPostProcessTraits>;
 using FOutput = TOutputRenderFeature<FOutputTraits>;
 static_assert(FRenderer::SupportsPipeline<FBackground, FBillboardRenderFeature, FSelect, FPost, FOutput>());
@@ -241,7 +241,7 @@ struct FRun
 
     void GameplayViews()
     {
-        TGameplayFramework<Dim> Game;
+        TGameplayWorld<Dim> Game;
         auto* Feature3D = Game.AddFeature<TRenderFeature<Dim>>();
         REQUIRE(Feature3D && Game.Initialize());
         auto& ECS = Game.GetRegistry();

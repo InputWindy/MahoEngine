@@ -8,7 +8,7 @@
 namespace
 {
 using namespace Maho;
-using FGame = TGameplayFramework<ESpaceDimType::Space2D>;
+using FGame = TGameplayWorld<ESpaceDimType::Space2D>;
 using ETick = EGameplayTickResult;
 
 #define CHECK(C) do { if (!(C)) { std::fprintf(stderr, "Gameplay UI failed, line %d: %s (%.*s)\n", __LINE__, #C, \

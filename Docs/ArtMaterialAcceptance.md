@@ -1,6 +1,6 @@
 # 材质表达第一阶段验收
 
-本轮基于 `gameengine` 的 `784a7ec` 完成材质表达专项验收，Graphics 已整体恢复冻结。材质使用方式与适用范围见[材质约定](ArtMaterials.md)。场景转换、外部输入和命令行见[回放样例](../Samples/GraphicsValidation/README.md)。延续[此前的场景验收](ArtSceneAcceptance.md)，这里单独检查跨路径复用、动态轮廓和性能开销。
+本轮基于 `gameengine` 的 `784a7ec` 完成材质表达专项验收，Graphics 已整体恢复冻结。材质使用方式与适用范围见[材质约定](ArtMaterials.md)。场景转换、外部输入和命令行见图形集成测试。延续[此前的场景验收](ArtSceneAcceptance.md)，这里单独检查跨路径复用、动态轮廓和性能开销。
 
 ## 可靠性
 

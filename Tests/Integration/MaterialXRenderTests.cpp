@@ -13,6 +13,7 @@
 #include <OutputRenderFeature/OutputRenderFeature.h>
 #include <PostProcessRenderFeature/PostProcessRenderFeature.h>
 #include <RenderFramework/RenderFramework.h>
+#include "RenderTestPolicies.h"
 #include <RenderScene/IRenderScene.h>
 #include <Runtime/EngineBase.h>
 #include <TranslucencyRenderFeature/TranslucencyRenderFeature.h>
@@ -106,7 +107,7 @@ static_assert(!FMaterialSurfaceProgram::IsPortable("SetOpticalOpacity(.5);", tru
 static_assert(!FMaterialSurfaceProgram::IsPortable("surf.BaseColor=mp.CameraPosition;", true));
 static_assert(FMaterialSurfaceProgram::IsPortable("// SetOpticalOpacity(.5);\nsurf.BaseColor=vec3(1);", true));
 
-struct FPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::GPUDriven>, RenderPolicyMixins::THeadlessSurface>
+struct FPolicy : RenderTests::FOfflineDriven
 {
     static constexpr bool bHasInlineFrameHooks = true;
     static void OnBeforeRecordInline(FRenderFrameContext& Context)
@@ -116,7 +117,7 @@ struct FPolicy : TExtendRenderPolicy<TRenderTraits<ERenderProfile::GPUDriven>, R
         Context.UserFrameData = nullptr;
     }
 };
-using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
+using FRenderer = TRenderFramework<FPolicy>;
 using FGeometry = TGeometryRenderFeature<TGeometryTraits<Translucency::FAlphaTraits,false>>;
 using FWeightedGeometry = TGeometryRenderFeature<TGeometryTraits<Translucency::FWeightedOITTraits,false>>;
 using FSelection = TVisibilityRenderFeature<TVisibilityTraits<false,false,false>>;

@@ -152,7 +152,7 @@ struct FSnapshot
 
 struct FWorld
 {
-    TGameplayFramework<Dimension> Game;
+    TGameplayWorld<Dimension> Game;
     TSceneFeature<Dimension>* Scene = Game.AddFeature<TSceneFeature<Dimension>>();
     TSceneAssembly<Dimension> Assembly;
 

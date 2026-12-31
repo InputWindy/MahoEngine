@@ -13,7 +13,7 @@ namespace
 {
 using namespace Maho;
 using namespace Maho::Gameplay;
-using Game = TGameplayFramework<ESpaceDimType::Space3D>;
+using Game = TGameplayWorld<ESpaceDimType::Space3D>;
 using R = EReplicationResult;
 using Clock = std::chrono::steady_clock;
 using Role = EReplicationRole;

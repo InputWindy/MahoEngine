@@ -247,7 +247,7 @@ Inputs->Bind(Context);
 // 绑定视图、材质表及其他 Pass 资源后，按 Section 绘制。
 ```
 
-`PrepareGeometry` 失败时终止本次 Setup。成功的输入只在该图该 Pass 中使用，录制无需再访问工厂或可变代理。完整调用见 [Sprite](../Plugins/Graphics/Features/SpriteRenderFeature/Private/Batch.h) 和 [Forward3D](../Samples/GraphicsPC/Forward3D/Forward3D.cpp)，两者保留项目专用顶点格式。新增的[工厂测试](../Tests/Integration/VertexFactoryTests.h)已接入 [Material 集成测试](../Tests/Integration/MaterialTests.cpp)。[验收记录](GraphicsAcceptance.md)包含原有九种工厂的 GPU 回读，以及量化与深度工厂的集成测试。下文数据仅对应此前版本。
+`PrepareGeometry` 失败时终止本次 Setup。成功的输入只在该图该 Pass 中使用，录制无需再访问工厂或可变代理。完整调用见 Sprite 和 Forward RenderFeature 实现，两者保留项目专用顶点格式。新增的[工厂测试](../Tests/Integration/VertexFactoryTests.h)已接入 [Material 集成测试](../Tests/Integration/MaterialTests.cpp)。[验收记录](GraphicsAcceptance.md)包含原有九种工厂的 GPU 回读，以及量化与深度工厂的集成测试。下文数据仅对应此前版本。
 
 ## 通用参数系统首次验收
 

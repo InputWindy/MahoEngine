@@ -210,10 +210,10 @@ FIKTargetComponent GoalForActor()
 template<ESpaceDimType Dim>
 bool World()
 {
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     FAnimationFeature Animation;
     FIKFeature IK(Game, Animation);
-    struct FClose { TGameplayFramework<Dim>& Owner; ~FClose() { Owner.Shutdown(); } } Cleanup{Game};
+    struct FClose { TGameplayWorld<Dim>& Owner; ~FClose() { Owner.Shutdown(); } } Cleanup{Game};
     CHECK(Game.AttachExternalFeature(&IK) && Game.AttachExternalFeature(&Animation));
     CHECK(Game.Initialize() && Register(IK) && !Game.DetachExternalFeature(&Animation));
     CHECK(!Game.DetachExternalFeature(&IK));
@@ -286,7 +286,7 @@ bool World()
 
 bool WrongWorld()
 {
-    TGameplayFramework<D3> One, Two;
+    TGameplayWorld<D3> One, Two;
     auto* Producer = One.AddFeature<FAnimationFeature>();
     CHECK(Producer && One.Initialize());
     CHECK(Two.AddFeature<FAnimationFeature>() && Two.AddFeature<FIKFeature>(Two, *Producer));
@@ -297,7 +297,7 @@ bool WrongWorld()
 bool Workload()
 {
     constexpr std::size_t Count = 1024, Joints = 32, Frames = 24;
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Animation = Game.AddFeature<FAnimationFeature>();
     CHECK(Animation);
     auto* IK = Game.AddFeature<FIKFeature>(Game, *Animation);
@@ -348,7 +348,7 @@ bool Workload()
 
 bool TaskAndFailure(FTaskSystem& Tasks)
 {
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Animation = Game.AddFeature<FAnimationFeature>();
     CHECK(Animation);
     auto* IK = Game.AddFeature<FIKFeature>(Game, *Animation);
@@ -379,7 +379,7 @@ bool TaskAndFailure(FTaskSystem& Tasks)
 bool Geometry()
 {
     using namespace Maho::Gameplay;
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Animation = Game.AddFeature<FAnimationFeature>();
     CHECK(Animation);
     auto* IK = Game.AddFeature<FIKFeature>(Game, *Animation);

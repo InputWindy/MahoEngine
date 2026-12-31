@@ -137,7 +137,7 @@ void VerifySupport(const FCatalog& Data, const std::filesystem::path& Content, F
         if (Tag != "case" || !(In >> Name >> End >> Count >> Orders) || !Cases.insert(Name).second ||
             Count <= 0 || Count > 64 || End <= 0 || End > 2000 || Orders < 0 || Orders > 128)
             throw std::runtime_error("support sample header");
-        TGameplayFramework<ESpaceDimType::Space2D, FMatchTraits> Game;
+        FMatchGame Game;
         auto* Scenario = Game.AddFeature<FSupportScenario>(Data);
         if (!Scenario) throw std::runtime_error("support scenario unavailable");
         for (int I = 0; I < Count; ++I)
@@ -161,7 +161,7 @@ void VerifySupport(const FCatalog& Data, const std::filesystem::path& Content, F
         if (!Game.Initialize({.WorldName = "Support"})) throw std::runtime_error("support init");
         for (int I = 1; I <= End; ++I)
         {
-            if (Game.Tick({.FrameNumber = std::uint64_t(I), .DeltaTime = FMatchTraits::DefaultFixedDt}) !=
+            if (Game.Tick({.FrameNumber = std::uint64_t(I), .DeltaTime = FMatchPolicy::DefaultFixedDt}) !=
                 EGameplayTickResult::Success) throw std::runtime_error("support tick");
             Scenario->Check(In, Name, I, Shots, Frames);
             ++Ticks;

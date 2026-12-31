@@ -138,7 +138,7 @@ struct FGameplayTickContext : FGameplayContext
     }
 
 private:
-    template <ESpaceDimType, typename> friend class TGameplayFramework;
+    template <typename> friend class TGameplayFramework;
     bool CheckProducer() const noexcept
     {
         if (TaskError && TaskError->load(std::memory_order_acquire)) { Fail(); }

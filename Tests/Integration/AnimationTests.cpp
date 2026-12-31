@@ -362,7 +362,7 @@ bool Benchmark(IAnimationService& Service)
 #if defined(MAHO_ANIMATION_GAMEPLAY)
 bool TestFramework(FServiceRegistry& Registry, IAnimationService& Service)
 {
-    TGameplayFramework<D2> Game;
+    TGameplayWorld<D2> Game;
     auto* Feature = Game.AddFeature<FAnimationFeature>();
     CHECK(Feature && Game.Initialize({"Animated"}, Registry));
     auto* World = Feature->GetWorld();

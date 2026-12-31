@@ -35,7 +35,7 @@ template<ESpaceDimType D>
 bool CheckWorld(FTaskSystem& Tasks, std::uint64_t Frame)
 {
     FReplicationFeature Receiver(Public.World);
-    TGameplayFramework<D> A, B;
+    TGameplayWorld<D> A, B;
     auto* Src = A.template AddFeature<FReplicationFeature>(Public.World, 2);
     auto* Dst = &Receiver;
     CHECK(Src && B.AttachExternalFeature(Dst) && A.Initialize() && B.Initialize());

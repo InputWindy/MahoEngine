@@ -19,7 +19,7 @@ using namespace Maho;
 using namespace Maho::Gameplay;
 using namespace std::chrono_literals;
 using FClock = std::chrono::steady_clock;
-using FGame = TGameplayFramework<ESpaceDimType::Space3D>;
+using FGame = TGameplayWorld<ESpaceDimType::Space3D>;
 using FLink = TReplicationLink<FGameRoute>;
 using N = ENetworkResult;
 using E = EPeerEvent;

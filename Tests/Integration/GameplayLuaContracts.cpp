@@ -12,7 +12,7 @@ namespace
 {
 using namespace Maho;
 using V = FScriptValue;
-using G = TGameplayFramework<ESpaceDimType::Space2D>;
+using G = TGameplayWorld<ESpaceDimType::Space2D>;
 using R = EGameplayTickResult;
 
 #define EXPECT(...) do { if (!(__VA_ARGS__)) { std::fprintf(stderr,"Lua line %d, %s (%s)\n", \

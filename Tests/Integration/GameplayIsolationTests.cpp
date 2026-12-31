@@ -18,7 +18,7 @@
 namespace
 {
 using namespace Maho;
-using FGame = TGameplayFramework<ESpaceDimType::Space3D>;
+using FGame = TGameplayWorld<ESpaceDimType::Space3D>;
 
 #define CHECK(Cond) do { if (!(Cond)) { std::fprintf(stderr, "Isolation %d: %s\n", __LINE__, #Cond); return false; } } while (false)
 
@@ -178,7 +178,7 @@ struct FFixedTraits : TGameplayTraits<ESpaceDimType::Space3D>
 {
     static constexpr bool bUseFixedStep = true;
 };
-using FFixedGame = TGameplayFramework<ESpaceDimType::Space3D, FFixedTraits>;
+using FFixedGame = TGameplayFramework<TGameplayPolicyAdapter<ESpaceDimType::Space3D, FFixedTraits>>;
 
 bool ExerciseTime()
 {

@@ -223,7 +223,7 @@ struct FScoreSample
 
     int Match(const FCatalog& Data, int& Actions) const
     {
-        TGameplayFramework<ESpaceDimType::Space2D, FMatchTraits> Game;
+        FMatchGame Game;
         auto* Scenario = Game.AddFeature<FScoreScenario>(Data);
         Check(Scenario != nullptr, "missing feature");
         bool Fast{};
@@ -265,7 +265,7 @@ struct FScoreSample
         Check(SurrenderAvailable(V), "surrender at start");
         for (int Frame = 1; Frame <= Final; ++Frame)
         {
-            Check(Game.Tick({.FrameNumber = std::uint64_t(Frame), .DeltaTime = FMatchTraits::DefaultFixedDt}) ==
+            Check(Game.Tick({.FrameNumber = std::uint64_t(Frame), .DeltaTime = FMatchPolicy::DefaultFixedDt}) ==
                       EGameplayTickResult::Success, "tick");
             Compare(V.Frame, Frame, "frame");
             Check(Scenario->AcceptedAsExpected, "surrender command");
@@ -323,14 +323,14 @@ void VerifyScore(const FCatalog& Data, const std::filesystem::path& Content)
         throw std::runtime_error("score coverage");
     std::printf("PASS score: %d Web tallies, %d ore deposits, %d matches, %d ticks including surrender and defeat.\n",
                 Scores, Deposits, Matches, Ticks);
-    TGameplayFramework<ESpaceDimType::Space2D, FMatchTraits> Game;
+    FMatchGame Game;
     auto* Scenario = Game.AddFeature<FScoreScenario>(Data);
     if (!Scenario) throw std::runtime_error("score transaction feature");
     Scenario->Transactions = true;
     if (!Game.Initialize({.WorldName = "ScoreTransactions"})) throw std::runtime_error("score transaction setup");
     for (int Frame = 1; Frame <= 16; ++Frame)
     {
-        if (Game.Tick({.FrameNumber = std::uint64_t(Frame), .DeltaTime = FMatchTraits::DefaultFixedDt}) !=
+        if (Game.Tick({.FrameNumber = std::uint64_t(Frame), .DeltaTime = FMatchPolicy::DefaultFixedDt}) !=
             EGameplayTickResult::Success) throw std::runtime_error("score transaction tick");
         const auto& View = Scenario->View();
         const auto& H = View.Houses[0];

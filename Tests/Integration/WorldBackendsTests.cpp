@@ -23,10 +23,8 @@ constexpr auto D25 = ESpaceDimType::Space2_5D;
 constexpr auto D3 = ESpaceDimType::Space3D;
 
 template<ESpaceDimType Dim>
-struct TAllTraits : TGameplayTraits<Dim>
-{
-    static constexpr double DefaultFixedDt = 0.125;
-};
+using TAllPolicy = TComposeGameplayPolicy<
+    GameplayPolicyMixins::TSpace<Dim>, GameplayPolicyMixins::TFixedStep<8>>;
 
 struct FWorldFeatures
 {
@@ -88,9 +86,11 @@ template<ESpaceDimType Dim>
 struct TFixture
 {
     FWorldFeatures Features;
-    TSceneFeature<Dim> Scene{FSceneFeatureDesc{.OriginPolicy = ELwcPolicyType::TileRebase}};
+    using FGame = TGameplayFramework<TAllPolicy<Dim>>;
+    using FScene = TSceneFeatureFor<FGame>;
+    FScene Scene{FSceneFeatureDesc{.OriginPolicy = ELwcPolicyType::TileRebase}};
     FProbe Probe{Features};
-    TGameplayFramework<Dim, TAllTraits<Dim>> Game;
+    FGame Game;
 
     bool Initialize(const char* Name)
     {

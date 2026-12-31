@@ -2,6 +2,7 @@
 // Each CTest process links the fault fixture and injects exactly one failed idle wait.
 #include <EntryPoint.h>
 #include <RenderFramework/RenderFramework.h>
+#include "RenderTestPolicies.h"
 #include <Runtime/EngineBase.h>
 
 #include <cstdio>
@@ -14,7 +15,7 @@
 namespace
 {
 using namespace Maho;
-using FRenderer = TRenderFramework<ERenderProfile::HeadlessCompute>;
+using FRenderer = TRenderFramework<RenderTests::FCompute>;
 #define CHECK(Expr) do { if (!(Expr)) { \
     std::fprintf(stderr, "RenderFrameworkFaultTests FAILED at line %d: %s\n", __LINE__, #Expr); \
     return false; } } while (false)

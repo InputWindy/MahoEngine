@@ -36,7 +36,7 @@ FPath::FTranslucency Alpha;
 TPostProcessRenderFeature<FMobilePostProcessTraits> Post(FMobilePostProcessConfig{});
 TUIRenderFeature<FUIRenderTraits> UI;
 TOutputRenderFeature<FOutputTraits> Output;
-TRenderFrameworkWithPolicy<FProjectPolicy> Renderer;
+TRenderFramework<FProjectPolicy> Renderer;
 if (!Renderer.AssemblePipeline(Visibility, Lights, Shadows, Lighting, Alpha, Post, UI, Output))
     return false;
 if (!Renderer.Initialize(Pool, std::move(Desc)))

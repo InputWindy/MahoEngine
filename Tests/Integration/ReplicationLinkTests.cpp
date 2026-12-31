@@ -21,7 +21,7 @@ using namespace std::chrono_literals;
 using N = ENetworkResult;
 using E = ENetworkEvent;
 using R = EReplicationResult;
-using FGame = TGameplayFramework<ESpaceDimType::Space2D>;
+using FGame = TGameplayWorld<ESpaceDimType::Space2D>;
 using FBytes = std::vector<std::byte>;
 constexpr FReplicationScope Scope{48, 1, 2};
 constexpr auto Local = HAL::FEndpoint::Loopback(HAL::EIPFamily::IPv4);

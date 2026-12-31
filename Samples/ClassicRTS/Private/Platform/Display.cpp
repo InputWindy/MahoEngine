@@ -41,10 +41,24 @@ using FCanvas = Sprite::TSpriteRenderFeature<FAtlasTraits>;
 
 // As in Maho's LuaGame sample, the span lives only through declaration.
 // Sprite.Batch copies the instance data into the graph's transient buffer.
-template <bool Windowed> struct TPolicy : TRenderTraits<ERenderProfile::Canvas2D>
+template <bool Windowed> struct TSurfacePolicy;
+
+template <> struct TSurfacePolicy<true>
 {
-    static constexpr bool bUseWindowSurface = Windowed;
-    static constexpr bool bPreferDirectSwapchain = Windowed;
+    template <typename Base> using Apply = RenderPolicyMixins::TWindowedSurface<Base>;
+};
+
+template <> struct TSurfacePolicy<false>
+{
+    template <typename Base> using Apply = RenderPolicyMixins::THeadlessSurface<Base>;
+};
+
+template <bool Windowed>
+struct TPolicy : TComposeRenderPolicy<
+    RenderPolicyMixins::TEnableMaterial, RenderPolicyMixins::TEnableShaderCompiler,
+    RenderPolicyMixins::TCanvas2DDefaults, TSurfacePolicy<Windowed>::template Apply>
+{
+    static constexpr bool bPreferTileTransient = true;
     static constexpr bool bHasInlineFrameHooks = true;
     static void OnBeforeRecordInline(const FRenderFrameContext& Context)
     {
@@ -53,8 +67,10 @@ template <bool Windowed> struct TPolicy : TRenderTraits<ERenderProfile::Canvas2D
     }
 };
 
-using FOffscreen = TRenderFrameworkWithPolicy<TPolicy<false>>;
-using FWindowed = TRenderFrameworkWithPolicy<TPolicy<true>>;
+using FOffscreen = TRenderFramework<TPolicy<false>>;
+using FWindowed = TRenderFramework<TPolicy<true>>;
+static_assert(FWindowed::FTraits::bUseWindowSurface && FWindowed::FTraits::bPreferDirectSwapchain);
+static_assert(!FOffscreen::FTraits::bUseWindowSurface && !FOffscreen::FTraits::bPreferDirectSwapchain);
 
 // The same mapping handles the viewport, letterbox clipping and hit testing.
 // Window events use client units, while render targets use physical pixels.

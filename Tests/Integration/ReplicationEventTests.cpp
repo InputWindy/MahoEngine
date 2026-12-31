@@ -13,7 +13,7 @@ using D = EReplicationDirection;
 using C = ECommandResult;
 using R = EReplicationResult;
 using ValueType = FGameplayValue;
-using Game = TGameplayFramework<ESpaceDimType::Space3D>;
+using Game = TGameplayWorld<ESpaceDimType::Space3D>;
 
 #define CHECK(...) do { if (!(__VA_ARGS__)) { std::fprintf(stderr,"Event %d: %s\n", \
     __LINE__, #__VA_ARGS__); return false; } } while (false)

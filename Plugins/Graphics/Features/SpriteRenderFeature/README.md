@@ -65,4 +65,4 @@ Ctx.Blackboard->Emplace<FCanvas::FInput>(FCanvas::FInput{{Item, 1}});
 
 平面特化链接 `Maho::SpriteCSM`。在同一管线装配 `Sprite::FPlaneCSMTraits::FShadowPipeline::TProducer<T>`。实时深度使用 `T = Shadow::TCSMTraits<1, 64>` 等配置并链接 `Maho::CascadedShadowBackend`，预制深度可选 `Shadow::FPrebuiltCSMTraits`。请求放在 `Shadow::TShadowRequests<T>::Main`，本特化只接受单一主视图。平面原点和每像素步进向量使用与级联投影相同的坐标系，两个向量必须线性独立。遮挡作用于精灵的 RGB，保持覆盖率与背景透射，未提供 CSM 时拒绝本图。普通画布无需链接阴影后端。
 
-[SpritePipelineTests](../../../../Tests/Integration/SpritePipelineTests.cpp) 包含装配、失败重试、双图集、平面阴影、GPU 像素回读、程序切换、参数恢复以及不同可见数量下的资源复用测试。其中编译故障用例会故意在第二个程序中写入未定义标识符，并验证诊断归属及后续恢复。项目侧适配样例见 [Canvas2D](../../../../Samples/GraphicsPC/Canvas2D/Canvas2D.h)。
+[SpritePipelineTests](../../../../Tests/Integration/SpritePipelineTests.cpp) 包含装配、失败重试、双图集、平面阴影、GPU 像素回读、程序切换、参数恢复以及不同可见数量下的资源复用测试。其中编译故障用例会故意在第二个程序中写入未定义标识符，并验证诊断归属及后续恢复。项目侧适配由集成测试覆盖。

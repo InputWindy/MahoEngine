@@ -1,7 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
-// Render framework profile and policy integration tests:
-//   1. Built-in presets (`Canvas2D`, `MobileForward3D`, `GPUDriven`) + project-defined custom
-//      enum profile `EMyRenderProfile::StylizedToon` (via C++20 `auto Profile` NTTP, zero engine edits).
+// Render framework policy integration tests:
+//   1. Compose canvas, mobile, GPU-driven and custom project policies.
 //   2. `ResolveRenderCaps` pure capability negotiation:
 //        - `bPrefer*` soft preferences intersect with `FRHICapabilities` cleanly (graceful fallback)
 //        - `bRequire*` hard gates fail fast in `Initialize()` with complete lease/device rollback
@@ -19,6 +18,7 @@
 #include <EntryPoint.h>
 #include <GameplayFramework/GameplayFramework.h>
 #include <RenderFramework/RenderFramework.h>
+#include "RenderTestPolicies.h"
 #include <Runtime/EngineBase.h>
 
 #include <algorithm>
@@ -47,11 +47,7 @@ bool WaitForTestDevice()
 namespace
 {
 
-enum class EMyRenderProfile : std::uint8_t
-{
-    StylizedToon      = 1,
-    ImpossibleHardReq = 2,
-};
+using namespace Maho;
 
 struct FProjectRenderPacket
 {
@@ -68,66 +64,32 @@ struct FColorStateComp
     float B = 0.0f;
 };
 
-} // namespace
-
-// Project-side custom profile specialization (zero engine header edits!).
-template <>
-struct Maho::TRenderTraits<EMyRenderProfile::StylizedToon>
+struct FStylizedToon : TComposeRenderPolicy<RenderPolicyMixins::THeadlessSurface,
+    RenderPolicyMixins::TEnableMaterial, RenderPolicyMixins::TEnableShaderCompiler>
 {
-    static constexpr bool            bUseWindowSurface         = false;
-    static constexpr bool            bUseMaterial              = true;
-    static constexpr bool            bUseShaderCompiler        = true;
-    static constexpr std::size_t     DefaultFramesInFlight     = 2;
-    static constexpr bool            bUseReverseZ              = true;
-    static constexpr ERHIFormat      ColorFormat               = ERHIFormat::R8G8B8A8_UNorm;
-    static constexpr ERHIFormat      DepthFormat               = ERHIFormat::D32_SFloat;
-    static constexpr ERHISampleCount SampleCount               = ERHISampleCount::Count4;
-    static constexpr bool            bUseGpuTimings            = true;
-    static constexpr bool            bRequireBindless          = false;
-    static constexpr bool            bRequireAsyncCompute      = false;
-    static constexpr bool            bRequireMultiDrawIndirect = false;
-    static constexpr bool            bRequireMeshShaders       = false;
-    static constexpr bool            bRequireRayTracing        = false;
-    static constexpr bool            bPreferBindless           = true;
-    static constexpr bool            bPreferAsyncCompute       = true;
-    static constexpr bool            bPreferDirectSwapchain    = false;
-    static constexpr bool            bPreferTileTransient      = false;
-    static constexpr bool            bPreferMultiDrawIndirect  = true;
-    static constexpr bool            bPreferMeshShaders        = false;
-    static constexpr bool            bPreferRayTracing         = false;
+    static constexpr auto SampleCount = ERHISampleCount::Count4;
+    static constexpr bool bUseGpuTimings = true;
+    static constexpr bool bPreferBindless = true;
+    static constexpr bool bPreferAsyncCompute = true;
+    static constexpr bool bPreferMultiDrawIndirect = true;
 };
 
-// Profile that demands all cutting-edge hard requirements (used for pure ResolveRenderCaps fail-fast check).
-template <>
-struct Maho::TRenderTraits<EMyRenderProfile::ImpossibleHardReq>
+struct FImpossibleHardReq : TComposeRenderPolicy<RenderPolicyMixins::THeadlessSurface,
+    RenderPolicyMixins::TPruneMaterial, RenderPolicyMixins::TPruneShaderCompiler>
 {
-    static constexpr bool            bUseWindowSurface         = false;
-    static constexpr bool            bUseMaterial              = false;
-    static constexpr bool            bUseShaderCompiler        = false;
-    static constexpr std::size_t     DefaultFramesInFlight     = 2;
-    static constexpr bool            bUseReverseZ              = true;
-    static constexpr ERHIFormat      ColorFormat               = ERHIFormat::R8G8B8A8_UNorm;
-    static constexpr ERHIFormat      DepthFormat               = ERHIFormat::Unknown;
-    static constexpr ERHISampleCount SampleCount               = ERHISampleCount::Count8;
-    static constexpr bool            bUseGpuTimings            = false;
-    static constexpr bool            bRequireBindless          = true;
-    static constexpr bool            bRequireAsyncCompute      = true;
-    static constexpr bool            bRequireMultiDrawIndirect = true;
-    static constexpr bool            bRequireMeshShaders       = true;
-    static constexpr bool            bRequireRayTracing        = true;
-    static constexpr bool            bPreferBindless           = true;
-    static constexpr bool            bPreferAsyncCompute       = true;
-    static constexpr bool            bPreferDirectSwapchain    = false;
-    static constexpr bool            bPreferTileTransient      = false;
-    static constexpr bool            bPreferMultiDrawIndirect  = true;
-    static constexpr bool            bPreferMeshShaders        = true;
-    static constexpr bool            bPreferRayTracing         = true;
+    static constexpr auto DepthFormat = ERHIFormat::Unknown;
+    static constexpr auto SampleCount = ERHISampleCount::Count8;
+    static constexpr bool bRequireBindless = true;
+    static constexpr bool bRequireAsyncCompute = true;
+    static constexpr bool bRequireMultiDrawIndirect = true;
+    static constexpr bool bRequireMeshShaders = true;
+    static constexpr bool bRequireRayTracing = true;
+    static constexpr bool bPreferBindless = true;
+    static constexpr bool bPreferAsyncCompute = true;
+    static constexpr bool bPreferMultiDrawIndirect = true;
+    static constexpr bool bPreferMeshShaders = true;
+    static constexpr bool bPreferRayTracing = true;
 };
-
-namespace
-{
-
-using namespace Maho;
 
 #define CHECK(Expr)                                                                               \
     do                                                                                            \
@@ -307,8 +269,7 @@ public:
 };
 
 // Test the consumer-defined profile without depending on a particular application template.
-struct FHeadlessDrivenTraits : TExtendRenderPolicy<TRenderTraits<ERenderProfile::GPUDriven>,
-    RenderPolicyMixins::THeadlessSurface>
+struct FHeadlessDrivenTraits : RenderTests::FOfflineDriven
 {
     static constexpr bool bRequireBindless = true;
     static constexpr bool bRequireMultiDrawIndirect = true;
@@ -316,7 +277,7 @@ struct FHeadlessDrivenTraits : TExtendRenderPolicy<TRenderTraits<ERenderProfile:
 
 bool TestHeadlessGPUDrivenProfile()
 {
-    using Traits = TRenderFrameworkWithPolicy<FHeadlessDrivenTraits>::FTraits;
+    using Traits = TRenderFramework<FHeadlessDrivenTraits>::FTraits;
     static_assert(!Traits::bUseWindowSurface && Traits::bUseMaterial && Traits::bUseShaderCompiler);
     for (unsigned Mask = 0; Mask < 8; ++Mask)
     {
@@ -344,7 +305,7 @@ bool TestPureCapabilityNegotiation()
     LowEnd.bSupportsLazilyAllocatedMemory = true;
 
     // The shared profile records preferences. Projects choose their hard requirements.
-    const FResolvedRenderCaps DrivenOnLow = ResolveRenderCaps<TRenderTraits<ERenderProfile::GPUDriven>>(LowEnd, true);
+    const FResolvedRenderCaps DrivenOnLow = ResolveRenderCaps<RenderTests::FDriven>(LowEnd, true);
     CHECK(DrivenOnLow.bHardwareSatisfiesRequirements);
     CHECK(!DrivenOnLow.bBindlessActive);
     CHECK(!DrivenOnLow.bAsyncComputeActive);
@@ -354,18 +315,18 @@ bool TestPureCapabilityNegotiation()
     CHECK(DrivenOnLow.bReverseZ);
 
     // MobileForward3D on TBDR GPU -> activates TileTransient & DirectSwapchain!
-    const FResolvedRenderCaps MobileOnTbdr = ResolveRenderCaps<TRenderTraits<ERenderProfile::MobileForward3D>>(LowEnd, true);
+    const FResolvedRenderCaps MobileOnTbdr = ResolveRenderCaps<RenderTests::FMobile>(LowEnd, true);
     CHECK(MobileOnTbdr.bHardwareSatisfiesRequirements);
     CHECK(MobileOnTbdr.bTileTransientActive);
     CHECK(MobileOnTbdr.bDirectSwapchainActive);
 
     // StylizedToon requests 4x MSAA on GPU supporting only 1x|2x -> clamps down to 2x!
-    const FResolvedRenderCaps ToonOnLow = ResolveRenderCaps<TRenderTraits<EMyRenderProfile::StylizedToon>>(LowEnd, false);
+    const FResolvedRenderCaps ToonOnLow = ResolveRenderCaps<FStylizedToon>(LowEnd, false);
     CHECK(ToonOnLow.bHardwareSatisfiesRequirements);
     CHECK(ToonOnLow.EffectiveSampleCount == ERHISampleCount::Count2);
 
     // A hard requirement alone must fail on a graphics-only device, even with preference disabled.
-    using FDriven = TRenderTraits<ERenderProfile::GPUDriven>;
+    using FDriven = RenderTests::FDriven;
     auto Strict = FRenderDeviceProfile::FromTraits<FDriven>();
     Strict.bRequireAsyncCompute = true;
     Strict.bPreferAsyncCompute = false;
@@ -379,7 +340,7 @@ bool TestPureCapabilityNegotiation()
     CHECK(Supported.FailureReason.empty());
 
     // Multiple missing requirements must each have a diagnostic.
-    const FResolvedRenderCaps Failed = ResolveRenderCaps<TRenderTraits<EMyRenderProfile::ImpossibleHardReq>>(LowEnd, false);
+    const FResolvedRenderCaps Failed = ResolveRenderCaps<FImpossibleHardReq>(LowEnd, false);
     CHECK(!Failed.bHardwareSatisfiesRequirements);
     CHECK(!Failed.FailureReason.empty());
     CHECK(Failed.FailureReason.find("RayTracing") != std::string::npos);
@@ -387,7 +348,7 @@ bool TestPureCapabilityNegotiation()
     CHECK(Failed.FailureReason.find("AsyncComputeBatches") != std::string::npos);
 
     // Runtime profiles may add requirements but cannot relax the project's build contract.
-    using FStrict = TRenderTraits<EMyRenderProfile::ImpossibleHardReq>;
+    using FStrict = FImpossibleHardReq;
     FRenderDeviceProfile Relaxed{};
     Relaxed.bRequireBindless = Relaxed.bRequireAsyncCompute = Relaxed.bRequireMultiDrawIndirect = false;
     Relaxed.bRequireMeshShaders = Relaxed.bRequireRayTracing = false;
@@ -407,7 +368,7 @@ bool TestPureCapabilityNegotiation()
 
 bool TestFeatureRequirements()
 {
-    using FPolicy = TRenderTraits<ERenderProfile::GPUDriven>;
+    using FPolicy = RenderTests::FDriven;
     FRHICapabilities Device{};
     Device.bBindless = Device.bMultiDrawIndirect = Device.bSupportsAsyncComputeBatches = true;
     Device.bMeshShaders = Device.bRayTracing = Device.bSupportsDirectSwapchainRender = true;
@@ -542,7 +503,7 @@ bool TestFeatureRequirements()
 bool TestRequiredFeatureRollbackAndRecovery(const FWorkerPool& Pool)
 {
     {
-        TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
+        TRenderFramework<FStylizedToon> Renderer;
         FRenderFrameworkDesc ZeroDepth{};
         ZeroDepth.DeviceProfile.FramesInFlight = 0;
         CHECK(!Renderer.Initialize(Pool, std::move(ZeroDepth)));
@@ -551,7 +512,7 @@ bool TestRequiredFeatureRollbackAndRecovery(const FWorkerPool& Pool)
     }
     std::vector<std::string> Log;
     FRequiredIncompatibleFeature Bad;
-    TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
+    TRenderFramework<FStylizedToon> Renderer;
     CHECK(Renderer.AddFeature<FPacketClearFeature>(Log));
     CHECK(Renderer.AttachExternalFeature(&Bad));
 
@@ -591,20 +552,20 @@ bool TestRequiredFeatureRollbackAndRecovery(const FWorkerPool& Pool)
 
 bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
-    // 1. Bring up TGameplayFramework<Space2D, Generic> + IGameplayFeature
-    TGameplayFramework<ESpaceDimType::Space2D> Gameplay;
+    // 1. Bring up TGameplayFramework<TGameplayPolicyAdapter<Space2D, Generic>> + IGameplayFeature
+    TGameplayWorld<ESpaceDimType::Space2D> Gameplay;
     CHECK(Gameplay.AddFeature<FGameplayExtractFeature>() != nullptr);
     CHECK(Gameplay.Initialize({ "SymmetricWorld" }));
     const FEntity Palette = Gameplay.GetRegistry().CreateEntity(FColorStateComp{ 0.125f, 0.75f, 0.50f });
     CHECK(Palette.IsValid());
 
-    // 2. Bring up custom profile TRenderFramework<EMyRenderProfile::StylizedToon>
+    // 2. Bring up custom profile TRenderFramework<FStylizedToon>
     //    with an optional incompatible feature (skipped) + external FPacketClearFeature.
     std::vector<std::string> RenderLog;
     FPacketClearFeature ClearFeat(RenderLog);
     FOptionalIncompatibleFeature Optional;
     auto* OptSkip = &Optional;
-    TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
+    TRenderFramework<FStylizedToon> Renderer;
     CHECK(Renderer.AttachExternalFeature(OptSkip));
     CHECK(Renderer.AttachExternalFeature(&ClearFeat));
 
@@ -620,7 +581,7 @@ bool TestSymmetricGameplayAndRenderFrameworks(FTaskSystem& Tasks, const FWorkerP
     {
         FRDGBuilder Draft(*Renderer.GetRDG());
         const auto Original = Renderer.GetMaterial()->GetParameterSnapshot(0).Buffer;
-        TRenderFramework<EMyRenderProfile::StylizedToon> Second;
+        TRenderFramework<FStylizedToon> Second;
         FRenderFrameworkDesc Borrow{};
         Borrow.bBorrowInitializedRHI = true;
         CHECK(!Second.Initialize(Pool, std::move(Borrow)));
@@ -770,7 +731,7 @@ bool TestBuiltinPresetsHeadlessBringup(FTaskSystem& Tasks, const FWorkerPool& Po
 {
     // Verify built-in Canvas2D & GPUDriven presets compile and run cleanly off-screen (empty Surface).
     {
-        TRenderFramework<ERenderProfile::Canvas2D> Canvas;
+        TRenderFramework<RenderTests::FCanvas> Canvas;
         FRenderFrameworkDesc Desc{};
         Desc.DebugName     = "Canvas2DOffscreen";
         Desc.InitialExtent = { 32u, 32u };
@@ -784,7 +745,7 @@ bool TestBuiltinPresetsHeadlessBringup(FTaskSystem& Tasks, const FWorkerPool& Po
         Canvas.Shutdown();
     }
     {
-        TRenderFramework<ERenderProfile::GPUDriven> Driven;
+        TRenderFramework<RenderTests::FDriven> Driven;
         FRenderFrameworkDesc Desc{};
         Desc.DebugName     = "GPUDrivenOffscreen";
         Desc.InitialExtent = { 32u, 32u };
@@ -849,30 +810,16 @@ struct TInlineCountingHookMixin : TBase
 
 bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWorkerPool& Pool)
 {
-    // 1. Assemble a platform-specific policy via TComposeRenderPolicy (no preset TRenderTraits needed!).
-    //    Compile-time branch macro picks Mobile TBDR vs GPU-driven arch, then shadows surface/material pruning.
-#if MAHO_RENDER_TARGET_MOBILE
-    MAHO_COMPOSE_RENDER_POLICY(FProjectTargetPolicy,
-        RenderPolicyMixins::TMobileTBDRArch,
-        RenderPolicyMixins::THeadlessSurface,
-        RenderPolicyMixins::TPruneMaterial,
-        RenderPolicyMixins::TPruneShaderCompiler,
-        TInlineCountingHookMixin);
-#else
-    MAHO_COMPOSE_RENDER_POLICY(FProjectTargetPolicy,
-        RenderPolicyMixins::TGPUDrivenArch,
-        RenderPolicyMixins::THeadlessSurface,
-        RenderPolicyMixins::TPruneMaterial,
-        RenderPolicyMixins::TPruneShaderCompiler,
-        TInlineCountingHookMixin);
-#endif
+    using FProjectTargetPolicy = TComposeRenderPolicy<RenderPolicyMixins::TPlatformDefaultArch,
+        RenderPolicyMixins::THeadlessSurface, RenderPolicyMixins::TPruneMaterial,
+        RenderPolicyMixins::TPruneShaderCompiler, TInlineCountingHookMixin>;
 
     static_assert(!FProjectTargetPolicy::bUseWindowSurface);
     static_assert(!FProjectTargetPolicy::bUseMaterial);
     static_assert(!FProjectTargetPolicy::bUseShaderCompiler);
     static_assert(FProjectTargetPolicy::bHasInlineFrameHooks);
 
-    // 2. Runtime OCF-style FRenderDeviceProfile overrides on the SAME compiled TRenderFrameworkWithPolicy!
+    // 2. Runtime OCF-style FRenderDeviceProfile overrides on the SAME compiled TRenderFramework!
     FRHICapabilities SimulatedGpu{};
     SimulatedGpu.SupportedSampleCountsMask = 1u | 2u | 4u;
     SimulatedGpu.bBindless                 = true;
@@ -912,7 +859,7 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
     CHECK(HighCaps.bAsyncComputeActive);
     CHECK(HighCaps.bUseGpuTimingsActive);
 
-    // 3. Live execution of TRenderFrameworkWithPolicy + inline hooks + OCF optional feature defer & lazy enable!
+    // 3. Live execution of TRenderFramework + inline hooks + OCF optional feature defer & lazy enable!
     class FOptionalPostFxFeature final : public IRenderFeature
     {
     public:
@@ -938,7 +885,7 @@ bool TestMacroAssembledPolicyAndRuntimeDeviceTiers(FTaskSystem& Tasks, const FWo
 
     FOptionalPostFxFeature Optional;
     auto* PostFx = &Optional;
-    TRenderFrameworkWithPolicy<FProjectTargetPolicy> PolicyRenderer;
+    TRenderFramework<FProjectTargetPolicy> PolicyRenderer;
     CHECK(PolicyRenderer.AttachExternalFeature(PostFx));
 
     FRenderFrameworkDesc Desc{};
@@ -1012,7 +959,7 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
     FProjectRenderPacket Packet{};
     std::vector<std::string> Log;
     FPacketClearFeature Clear(Log);
-    TGameplayFramework<ESpaceDimType::Space2D> Gameplay;
+    TGameplayWorld<ESpaceDimType::Space2D> Gameplay;
     auto* Extract = Gameplay.AddFeature<FGameplayExtractFeature>();
     CHECK(Extract && Gameplay.Initialize({ "AsyncPackets" }));
     const auto Palette = Gameplay.GetRegistry().CreateEntity(FColorStateComp{ 0, .75f, .50f });
@@ -1022,7 +969,7 @@ bool TestAsyncPackets(FTaskSystem& Tasks, const FWorkerPool& Pool)
         FTaskSystem& Tasks;
         ~FDrainOnExit() { Tasks.Wait(); } // Includes producers orphaned by a failed setup.
     } Drain{ Tasks };
-    TRenderFramework<EMyRenderProfile::StylizedToon> Renderer;
+    TRenderFramework<FStylizedToon> Renderer;
     CHECK(Renderer.AttachExternalFeature(&Clear));
     FRenderFrameworkDesc Desc{};
     Desc.InitialExtent = { 32u, 32u };
@@ -1174,7 +1121,7 @@ bool TestFrameQueuePolicy(FTaskSystem& Tasks, const FWorkerPool& Pool)
     for (bool PreferAsync : {false, true})
     for (bool Timed : {false, true})
     {
-        TRenderFramework<ERenderProfile::HeadlessCompute> Renderer;
+        TRenderFramework<RenderTests::FCompute> Renderer;
         auto* Feature = Renderer.AddFeature<FQueuePolicyFeature>();
         CHECK(Feature);
         FRenderFrameworkDesc Desc{};

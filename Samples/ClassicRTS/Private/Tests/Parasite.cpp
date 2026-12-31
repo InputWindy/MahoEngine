@@ -152,7 +152,7 @@ void VerifyParasites(const FCatalog& Data, const std::filesystem::path& Content,
         if (Tag != "case" || !(In >> Name >> End >> Count >> Orders) || !Cases.insert(Name).second ||
             Count <= 0 || Count > 64 || End <= 0 || End > 2000 || Orders < 0 || Orders > 128)
             throw std::runtime_error("parasite sample header");
-        TGameplayFramework<ESpaceDimType::Space2D, FMatchTraits> Game;
+        FMatchGame Game;
         auto* Scenario = Game.AddFeature<FParasiteScenario>(Data);
         if (!Scenario) throw std::runtime_error("parasite scenario unavailable");
         for (int I = 0; I < Count; ++I)
@@ -177,7 +177,7 @@ void VerifyParasites(const FCatalog& Data, const std::filesystem::path& Content,
         if (!Game.Initialize({.WorldName = "Parasite"})) throw std::runtime_error("parasite init");
         for (int I = 1; I <= End; ++I)
         {
-            if (Game.Tick({.FrameNumber = std::uint64_t(I), .DeltaTime = FMatchTraits::DefaultFixedDt}) !=
+            if (Game.Tick({.FrameNumber = std::uint64_t(I), .DeltaTime = FMatchPolicy::DefaultFixedDt}) !=
                 EGameplayTickResult::Success) throw std::runtime_error("parasite tick");
             Scenario->Check(In, Name, I, Frames);
             ++Ticks;
@@ -186,7 +186,7 @@ void VerifyParasites(const FCatalog& Data, const std::filesystem::path& Content,
         if (Name == "drone-bite")
         {
             Scenario->DeployHost = true;
-            if (Game.Tick({.FrameNumber = std::uint64_t(End + 1), .DeltaTime = FMatchTraits::DefaultFixedDt}) !=
+            if (Game.Tick({.FrameNumber = std::uint64_t(End + 1), .DeltaTime = FMatchPolicy::DefaultFixedDt}) !=
                 EGameplayTickResult::Success) throw std::runtime_error("infested MCV deployment tick");
             const auto& Scene = Scenario->Result;
             const auto* Yard = Actor(Scene, 2);

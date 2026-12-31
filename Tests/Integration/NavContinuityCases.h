@@ -4,7 +4,7 @@
 // Included by MotionFeatureTests, shared by both navigation implementations.
 bool TestNavContinuity()
 {
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Nav = Game.AddFeature<FNavigationFeature>();
     CHECK(Nav && Game.Initialize());
     auto& Registry = Game.GetRegistry();

@@ -39,13 +39,13 @@ struct FIKStats
 class FIKFeature final : public IGameplayFeature
 {
 public:
-    template<ESpaceDimType Dim, typename Traits>
-    FIKFeature(const TGameplayFramework<Dim, Traits>& Game, FAnimationFeature& Animation,
+    template<typename TGame>
+    FIKFeature(const TGame& Game, FAnimationFeature& Animation,
         std::unique_ptr<IIKSolver> Solver = CreateIKSolver())
         : FIKFeature(&Game, Animation, std::move(Solver),
             [](const void* Host, const FAnimationFeature& Producer, const IECSRegistry* Registry) noexcept
             {
-                return static_cast<const TGameplayFramework<Dim, Traits>*>(Host)->IsAttached(Producer, Registry);
+                return static_cast<const TGame*>(Host)->IsAttached(Producer, Registry);
             }) {}
     ~FIKFeature() override;
     FIKFeature(const FIKFeature&) = delete;

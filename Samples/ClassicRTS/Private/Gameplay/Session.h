@@ -6,11 +6,10 @@
 
 namespace Maho::Skirmish
 {
-struct FMatchTraits : TGameplayTraits<ESpaceDimType::Space2D>
-{
-    static constexpr bool bUseFixedStep = true;
-    static constexpr double DefaultFixedDt = 1.0 / 45.0;
-};
+using FMatchPolicy = TComposeGameplayPolicy<
+    GameplayPolicyMixins::TSpace<ESpaceDimType::Space2D>,
+    GameplayPolicyMixins::TFixedStep<45>>;
+using FMatchGame = TGameplayFramework<FMatchPolicy>;
 class FBattleFeature;
 
 // The order joins Pending immediately after Frame and before the next fixed step.
@@ -42,7 +41,7 @@ class FSession final
     FView Snapshot;
     std::vector<FCommand> Pending;
     FGameplayScripts Scripts;
-    TGameplayFramework<ESpaceDimType::Space2D, FMatchTraits> Game;
+    FMatchGame Game;
     FBattleFeature* Battle{};
 };
 } // namespace Maho::Skirmish

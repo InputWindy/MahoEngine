@@ -10,7 +10,7 @@ namespace
 {
 using namespace Maho;
 using namespace Maho::Gameplay;
-using FGame = TGameplayFramework<ESpaceDimType::Space2D>;
+using FGame = TGameplayWorld<ESpaceDimType::Space2D>;
 using R = EReplicationResult;
 using Role = EReplicationRole;
 using FBytes = std::vector<std::byte>;

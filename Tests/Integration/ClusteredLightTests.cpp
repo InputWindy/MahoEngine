@@ -27,7 +27,7 @@ using namespace Maho::GPUDriven;
 
 using FPolicy = TComposeRenderPolicy<RenderPolicyMixins::TMobileTBDRArch, RenderPolicyMixins::THeadlessSurface,
     RenderPolicyMixins::TPruneMaterial, RenderPolicyMixins::TEnableShaderCompiler>;
-using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
+using FRenderer = TRenderFramework<FPolicy>;
 using FGrid = TLightCullingTraits<true,false>;
 using FCulling = TLightCullingRenderFeature<FGrid>;
 using FMega = TLightCullingRenderFeature<TLightCullingTraits<false,true>>;

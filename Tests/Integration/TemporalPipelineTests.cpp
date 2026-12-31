@@ -42,7 +42,7 @@ struct FWindowPolicy : FPolicy
     static constexpr bool bPreferDirectSwapchain = true;
 };
 
-using FRenderer = TRenderFrameworkWithPolicy<FPolicy>;
+using FRenderer = TRenderFramework<FPolicy>;
 using FTemporal = Temporal::TTemporalRenderFeature<Temporal::FTemporalTraits>;
 using FPost = TPostProcessRenderFeature<FDesktopPostProcessTraits>;
 using FOverlay = TUIRenderFeature<FUIRenderTraits>;
@@ -360,7 +360,7 @@ class FTemporalApp final : public FEngineBase
                 || !Pump([&] { return Desc.Surface.GetState().CanPresent(); })) return 51;
 
             TOutputRenderFeature<FPresentOutputTraits> Present;
-            TRenderFrameworkWithPolicy<FWindowPolicy> Host;
+            TRenderFramework<FWindowPolicy> Host;
             if (!Host.AssemblePipeline(Source, Resolve, Post, UI, Present)
                 || !Host.Initialize(WorkerPool(), std::move(Desc)))
             {

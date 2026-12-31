@@ -29,7 +29,7 @@ Maho::Gameplay::FRenderSceneSnapshot Extract(Maho::FAssetGuid Texture)
     using namespace Maho;
     using namespace Maho::Gameplay;
     constexpr auto Dim = ESpaceDimType::Space2D;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<Dim>>();
     auto* Render = Game.AddFeature<TRenderFeature<Dim>>();
     if (!Scene || !Render || !Game.Initialize()) { return {}; }

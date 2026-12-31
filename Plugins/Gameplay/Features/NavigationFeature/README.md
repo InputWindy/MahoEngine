@@ -12,7 +12,7 @@
 bool PlanRoute()
 {
     using namespace Maho;
-    TGameplayFramework<ESpaceDimType::Space2D> Game;
+    TGameplayWorld<ESpaceDimType::Space2D> Game;
     auto* Nav = Game.AddFeature<FNavigationFeature>();
     if (!Nav || !Game.Initialize({"Route"})) return false;
     const FNavAreaTriangle Floor[] = {{{0, 0, 0}, {8, 0, 0}, {0, 8, 0}}};

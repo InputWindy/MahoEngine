@@ -222,7 +222,7 @@ void VerifyBlockedProduction(const FCatalog& Data, FDepartureScenario::ELine Lin
 {
     using ELine = FDepartureScenario::ELine;
     const auto Type = [&](std::string_view Id) { return int(&Data.Rule(Id) - Data.Rules.data()); };
-    TGameplayFramework<ESpaceDimType::Space2D, FMatchTraits> Game;
+    FMatchGame Game;
     auto* S = Game.AddFeature<FDepartureScenario>(Data);
     if (!S) throw std::runtime_error("blocked production feature");
     S->Line = Line;
@@ -237,7 +237,7 @@ void VerifyBlockedProduction(const FCatalog& Data, FDepartureScenario::ELine Lin
     const auto& H = V.Houses[0];
     const auto& Q = H.Queues[3];
     const auto Step = [&] {
-        S->Require(Game.Tick({.FrameNumber = std::uint64_t(V.Frame + 1), .DeltaTime = FMatchTraits::DefaultFixedDt}) ==
+        S->Require(Game.Tick({.FrameNumber = std::uint64_t(V.Frame + 1), .DeltaTime = FMatchPolicy::DefaultFixedDt}) ==
                        EGameplayTickResult::Success, "tick");
         S->Require(S->Error.empty(), S->Error);
     };
@@ -400,7 +400,7 @@ void TestDeparture(const FCatalog& Data, const std::filesystem::path& Content)
     std::string Tag;
     while (In >> Tag)
     {
-        TGameplayFramework<ESpaceDimType::Space2D, FMatchTraits> Game;
+        FMatchGame Game;
         auto* S = Game.AddFeature<FDepartureScenario>(Data);
         if (!S) throw std::runtime_error("departure scenario unavailable");
         std::string Factory;
@@ -427,7 +427,7 @@ void TestDeparture(const FCatalog& Data, const std::filesystem::path& Content)
         S->Require(Game.Initialize({.WorldName = "Departure"}), "init");
         for (int I = 1; I <= Last; ++I)
         {
-            S->Require(Game.Tick({.FrameNumber = std::uint64_t(I), .DeltaTime = FMatchTraits::DefaultFixedDt}) ==
+            S->Require(Game.Tick({.FrameNumber = std::uint64_t(I), .DeltaTime = FMatchPolicy::DefaultFixedDt}) ==
                            EGameplayTickResult::Success, "fixed tick");
             Samples += S->Check(In, I);
             ++Ticks;

@@ -21,13 +21,13 @@ namespace Maho
 /// include GameplayFramework/GameplayReplayArchive.h, register the project value
 /// types and RegisterReplay<FTape>, then use Archive.Serialize and LoadGameplayReplay.
 /// Bound input bytes and step count. Change the scenario when source or rules change.
-template <typename TRules, ESpaceDimType Dim = ESpaceDimType::Space2D, typename TTraits = TGameplayTraits<Dim>>
+template <typename TRules, typename TGame = TGameplayWorld<ESpaceDimType::Space2D>>
 struct TGameplayScriptReplayWorld
 {
     using FTape = TGameplayReplay<typename TRules::FSeed, typename TRules::FInput, typename TRules::FObservation>;
 
     FGameplayScripts Scripts;
-    TGameplayFramework<Dim, TTraits> Game;
+    TGame Game;
 
     [[nodiscard]] bool Initialize(const typename TRules::FSeed& Seed)
     {

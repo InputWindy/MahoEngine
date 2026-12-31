@@ -49,7 +49,7 @@ const FRenderProxy* Find(const FRenderSceneSnapshot& Snapshot, FEntity Entity, E
 template <ESpaceDimType Dim>
 bool Hierarchy()
 {
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     // Reversed registration exercises the execution order of the two features.
     auto* Render = Game.template AddFeature<TRenderFeature<Dim>>();
     auto* Scene = Game.template AddFeature<TSceneFeature<Dim>>();
@@ -116,7 +116,7 @@ bool Hierarchy()
 
 bool Rebase()
 {
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     FSceneFeatureDesc Desc{};
     Desc.OriginPolicy = ELwcPolicyType::TileRebase;
     Desc.LwcRebaseThreshold = 512;
@@ -146,7 +146,7 @@ bool Rebase()
 
 bool ComponentsAndVisibility()
 {
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Render = Game.AddFeature<TRenderFeature<D3>>();
     CHECK(Render && Game.Initialize());
     auto& Reg = Game.GetRegistry();
@@ -245,7 +245,7 @@ bool ComponentsAndVisibility()
 
 bool GeometryLods()
 {
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     auto* Render = Game.AddFeature<TRenderFeature<D3>>();
     CHECK(Render && Game.Initialize());
     auto& Reg = Game.GetRegistry();
@@ -425,7 +425,7 @@ bool MeshOverrides()
     constexpr FAssetGuid Brick{1, 1}, Glass{1, 2}, Cloth{1, 3}, Metal{1, 4};
     constexpr std::uint32_t Last = KMaxMeshMaterialSlots - 1;
     TRenderFeature<D3> Render;
-    TGameplayFramework<D3> Game;
+    TGameplayWorld<D3> Game;
     CHECK(Game.AttachExternalFeature(&Render) && Game.Initialize());
     auto& Reg = Game.GetRegistry();
     FStatic Static{};
@@ -580,7 +580,7 @@ bool MeshOverrides()
 // independent dirty columns, and its first row is deliberately hidden.
 bool MixedDirtyChunks()
 {
-    TGameplayFramework<D2> Game;
+    TGameplayWorld<D2> Game;
     auto* Render = Game.AddFeature<TRenderFeature<D2>>();
     CHECK(Render && Game.Initialize());
     auto& Reg = Game.GetRegistry();
@@ -616,7 +616,7 @@ bool MixedDirtyChunks()
 bool WorldsAndRollback()
 {
     TRenderFeature<D2> Render;
-    TGameplayFramework<D2> A, B;
+    TGameplayWorld<D2> A, B;
     CHECK(A.AttachExternalFeature(&Render) && A.Initialize({"A"}));
     CHECK(!A.AddFeature<TRenderFeature<D3>>() && !A.AddFeature<TRenderFeature<D2>>());
     const auto Object = A.GetRegistry().CreateEntity(FWorldTransform2DComponent{}, Sprite(11));
@@ -650,7 +650,7 @@ bool WorldsAndRollback()
 // transaction cursor never advances past work that failed to reach the backend.
 bool RetryBatch()
 {
-    TGameplayFramework<D2> World;
+    TGameplayWorld<D2> World;
     CHECK(World.Initialize());
     auto& Reg = World.GetRegistry();
     TRenderFeature<D2> Render;
@@ -739,7 +739,7 @@ public:
 
 bool ProducerTasks(FTaskSystem& Tasks)
 {
-    TGameplayFramework<D2> Game;
+    TGameplayWorld<D2> Game;
     auto* Render = Game.AddFeature<TRenderFeature<D2>>();
     CHECK(Render && Game.AddFeature<FWriters>() && Game.Initialize());
     auto& Reg = Game.GetRegistry();

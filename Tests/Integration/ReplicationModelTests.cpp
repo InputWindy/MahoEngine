@@ -13,7 +13,7 @@ namespace
 {
 using namespace Maho;
 using namespace Maho::Gameplay;
-using FGame = TGameplayFramework<ESpaceDimType::Space3D>;
+using FGame = TGameplayWorld<ESpaceDimType::Space3D>;
 using Role = EReplicationRole;
 using Audience = EReplicationAudience;
 using R = EReplicationResult;

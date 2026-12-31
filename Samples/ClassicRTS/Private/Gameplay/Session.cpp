@@ -71,7 +71,7 @@ void FSession::Step()
 {
     if (Snapshot.Winner >= 0) return;
     if (!Scripts.SetInput(Battle->Intel()) ||
-        Game.Tick({.FrameNumber = std::uint64_t(Snapshot.Frame) + 1, .DeltaTime = FMatchTraits::DefaultFixedDt}) !=
+        Game.Tick({.FrameNumber = std::uint64_t(Snapshot.Frame) + 1, .DeltaTime = FMatchPolicy::DefaultFixedDt}) !=
             EGameplayTickResult::Success)
         throw std::runtime_error("gameplay tick " + std::string(Game.GetFailedFeatureName()) + " " +
                                  std::string(Scripts.Error()));

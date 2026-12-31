@@ -148,7 +148,7 @@ void RunOverlay(const FWorkerPool& Pool, FTaskSystem& Tasks)
 {
     using FPath = std::conditional_t<Desktop,FPlus,FMobile>;
     using FPost = std::conditional_t<Desktop,FDesktopPostProcessTraits,FMobilePostProcessTraits>;
-    using FRenderer = TRenderFrameworkWithPolicy<TOverlayPolicy<Desktop>>;
+    using FRenderer = TRenderFramework<TOverlayPolicy<Desktop>>;
     static_assert(!FRenderer::template SupportsPipeline<Forward::FExportDepth, Forward::FBuildHZB>());
     static_assert(!FRenderer::template SupportsPipeline<Forward::FBuildHZB, FCheckHZB>());
 

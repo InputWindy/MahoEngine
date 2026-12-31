@@ -142,7 +142,7 @@ template <ESpaceDimType Dim>
 bool TestVolume()
 {
     using FLocal = TLocalTransformComponent<Dim>;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Physics = Game.template AddFeature<FPhysicsFeature>(5u);
     CHECK(Physics && Game.Initialize({"Overlap"}));
     auto* W = Physics->GetWorld();
