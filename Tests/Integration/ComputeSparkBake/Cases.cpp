@@ -96,6 +96,77 @@ bool Project(const FSparkGraph& G, const FRowSample& Sample, const FDataSet& Ref
     return true;
 }
 
+// One live registry, one snapshot slot and one asset location. The consumer
+// retains immutable rows while the producer republishes the package.
+template<class TCook>
+bool HotReload(const FDataProduct& File, const FRecipe& Recipe, const FWindow& Window, TCook&& Produce)
+{
+    using namespace ComputeAsset;
+    auto Vfs = GetVFS();
+    auto Assets = GetAssetService();
+    CHECK(Vfs && Assets);
+    const auto Mount = Vfs->MountPhysical("/Content", File.Asset.parent_path().string(), 10, true);
+    CHECK(Mount.IsValid() && Assets->ScanContentRoot("/Content") == 1);
+    const auto Guid = File.Guid;
+    const auto Before = Assets->GetStats();
+    std::uint64_t PeakBytes{};
+    constexpr unsigned Iterations = 128;
+    {
+        TSnapshot<FDataSet> Loader;
+        ComputeAsset::FDemand Last{};
+        FRowSample Pinned;
+        for (unsigned I=0; I<Iterations; ++I)
+        {
+            CHECK(Produce() && File.Guid == Guid);
+            const auto Key = Identify(Recipe,Window);
+            const ComputeAsset::FDemand Demand{Guid,Key.Version,{Key.Step,0}};
+            auto Read = [Guid, Key](const IAssetObject& Asset)
+            {
+                FRowSample Result;
+                if (!Decode(Asset,Guid,Key,EDemand::Sample,Result)) return FRowSample{};
+                return Result;
+            };
+            // A replaced loose file alone is not a new registry record. A
+            // read in this interval must fail without retiring the snapshot.
+            if (I%16 == 0)
+            {
+                const auto Stale = Loader.Begin(Demand,Read);
+                CHECK(Loader.PumpUntil(Stale,std::chrono::seconds(5))==EStatus::Failed);
+                CHECK(Loader.Find(Last).Value==Pinned.Value);
+                (void)Assets->CollectGarbage();
+            }
+            CHECK(Assets->ScanContentRoot("/Content")==1 && Assets->GetRegisteredAssetCount()==1);
+            const auto Old = Loader.Begin(Demand,Read);
+            auto Wrong = Demand;
+            Wrong.Version ^= 1;
+            const auto Invalid = Loader.Begin(Wrong,Read);
+            CHECK(Loader.Poll(Old)==EStatus::Superseded && !Loader.Cancel(Old));
+            CHECK(Loader.PumpUntil(Invalid,std::chrono::seconds(5))==EStatus::Rejected);
+            CHECK(Loader.Find(Last).Value==Pinned.Value && !Loader.Find(Demand).Value);
+            const auto Ticket = Loader.Begin(Demand,Read);
+            CHECK(Loader.PumpUntil(Ticket,std::chrono::seconds(5))==EStatus::Published);
+            FDataSet Live;
+            const auto Sample = Loader.Find(Demand);
+            CHECK(Sample.Value && !Loader.Find(Last).Value && Evaluate(Recipe,Window,Live));
+            CHECK(*Sample.Value==Live && (!Pinned.Value || *Pinned.Value!=Live));
+            Pinned = Sample;
+            Last = Demand;
+            const auto Stats = Assets->GetStats();
+            if (Stats.ResidentMemoryBytes > PeakBytes) PeakBytes = Stats.ResidentMemoryBytes;
+            (void)Assets->CollectGarbage();
+            const auto After = Assets->GetStats();
+            CHECK(After.ResidentAssets==Before.ResidentAssets && After.ResidentMemoryBytes==Before.ResidentMemoryBytes
+                && !After.InFlightAssetLoads && !After.InFlightChunkLoads && !After.PendingCompletions);
+            CHECK(Loader.Find(Last).Value==Pinned.Value && *Pinned.Value==Live);
+        }
+    }
+    Assets->ClearRegistry();
+    CHECK(Vfs->Unmount(Mount));
+    std::printf("SparkBake same_guid_replacements=%u stale_headers=8 max_service_bytes=%llu retained_delta=0\n",
+                Iterations,static_cast<unsigned long long>(PeakBytes));
+    return true;
+}
+
 bool CheckBake(const Fs::path& Root)
 {
     FSparkGraph G;
@@ -125,6 +196,12 @@ bool CheckBake(const Fs::path& Root)
         {
             ++Evaluations;
             return Encode(Key, Sample, Bytes);
+        },
+        [&](const FRun& Run) -> FRevision
+        {
+            const auto R = Run.Get<FRecipe>(G.Recipe);
+            const auto W = Run.Get<FWindow>(G.Window);
+            return R && W ? Identify(*R, *W).Version : 0;
         }};
     FDataProduct Product;
     unsigned Binds{};
@@ -156,7 +233,12 @@ bool CheckBake(const Fs::path& Root)
     CHECK(Reload(Product, Recipe, Window, Changed) && *Changed.Value != *Loaded.Value);
     std::printf("SparkBake rows=%zu views=2 evaluations=%u cold_projection=4 moved_projection=2\n",
         Reference.Size(), Evaluations);
-    return true;
+    return HotReload(Product,Recipe,Window,[&]
+    {
+        ++Window.Sources[0].Seed;
+        Key = Identify(Recipe,Window);
+        return Cook() && !Product.ReusedSource;
+    });
 }
 
 class FSparkBakeCases final : public FEngineBase

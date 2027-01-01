@@ -47,7 +47,7 @@ bool FDeviceView::BelongsTo(FRDGGraphView& Graph) const noexcept
            Format.Valid() && Graph.GetBufferSize(Handle)==Format.Bytes();
 }
 
-std::optional<FStep> OpenStep(const FRecording& R)
+static std::optional<FStep> OpenPair(const FRecording& R)
 {
     const auto& State=R.State;
     if (!State.BelongsTo(R.Graph) || State.From>=State.To || State.To-State.From!=1 ||
@@ -56,9 +56,35 @@ std::optional<FStep> OpenStep(const FRecording& R)
     auto Prior=FDeviceView::Open(R.Graph,R.Caps,State.Previous,R.Layout,All);
     auto Next=FDeviceView::Open(R.Graph,R.Caps,State.Candidate,R.Layout,All);
     if (!Prior.BelongsTo(R.Graph) || !Next.BelongsTo(R.Graph) ||
-        R.Graph.GetBufferWrites(State.Previous).PassCount || R.Graph.GetBufferWrites(State.Candidate).PassCount)
+        R.Graph.GetBufferWrites(State.Previous).PassCount)
         return {};
     return FStep{R.Graph,R.Caps,std::move(Prior),std::move(Next),State.From,State.To};
+}
+
+std::optional<FStep> OpenStep(const FRecording& R)
+{
+    auto Pair=OpenPair(R);
+    if (Pair && R.Graph.GetBufferWrites(R.State.Candidate).PassCount) return {};
+    return Pair;
+}
+
+FTransition FTransition::Capture(const FRecording& R)
+{
+    auto Pair=OpenPair(R);
+    if (!Pair || !HasProducer(*Pair)) return {};
+    FTransition Value;
+    Value.Input=std::move(Pair->Previous);
+    Value.Output=std::move(Pair->Candidate);
+    Value.Time=Pair->To;
+    Value.Writers=R.Graph.GetBufferWrites(R.State.Candidate).PassCount;
+    return Value;
+}
+
+bool FTransition::BelongsTo(FRDGGraphView& Graph) const noexcept
+{
+    return Time && Writers && Input.BelongsTo(Graph) && Output.BelongsTo(Graph)
+        && !Graph.GetBufferWrites(Input.Buffer()).PassCount
+        && Graph.GetBufferWrites(Output.Buffer()).PassCount==Writers;
 }
 
 bool HasProducer(const FStep& S)

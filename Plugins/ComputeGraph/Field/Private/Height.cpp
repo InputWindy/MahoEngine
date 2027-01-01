@@ -2,6 +2,7 @@
 #include <ComputeField/Height.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <string_view>
@@ -136,6 +137,17 @@ bool Matches(const FSnapshot& Snapshot, FHeightKey Key) noexcept
     return Snapshot && Valid(Key) && Snapshot->Key == Key
         && Snapshot->Samples.size() == std::uint64_t{Key.Width} * Key.Height
         && std::ranges::all_of(Snapshot->Samples, [](float V) { return std::isfinite(V); });
+}
+
+std::uint64_t SampleRevision(const FSnapshot& Snapshot) noexcept
+{
+    if (!Snapshot || !Matches(Snapshot, Snapshot->Key)) return 0;
+    const auto& Key = Snapshot->Key;
+    const std::array<std::uint64_t, 4> Stamp{Key.Digest, Key.Step,
+        (std::uint64_t{Key.Width} << 32u) | Key.Height,
+        ComputeAssetHash64(Snapshot->Samples.data(), Snapshot->Samples.size() * sizeof(float))};
+    const auto Value = ComputeAssetHash64(Stamp.data(), sizeof(Stamp));
+    return Value ? Value : 1;
 }
 
 bool Encode(const FSnapshot& Snapshot, FHeightKey Requested, std::vector<std::byte>& Out)

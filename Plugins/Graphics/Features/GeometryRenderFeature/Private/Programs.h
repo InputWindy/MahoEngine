@@ -83,6 +83,10 @@ public:
     [[nodiscard]] std::size_t ProgramCount() const noexcept { return Compiled.size(); }
     [[nodiscard]] bool Displaced(std::uint32_t Program) const { return Compiled.at(Program).Displaced; }
     [[nodiscard]] bool UsesInstanceWord(std::uint32_t Program) const { return Compiled.at(Program).InstanceWord; }
+    [[nodiscard]] std::span<const ESurfaceOutput> TextureStages(std::uint32_t Program) const
+    {
+        return Compiled.at(Program).TextureStages;
+    }
     [[nodiscard]] std::span<const std::uint32_t> Slots() const noexcept { return Rows; }
     [[nodiscard]] const FVisibilityMaterials* Visibility() const { return Raster.get(); }
     [[nodiscard]] std::span<const std::uint32_t> SilhouetteRemap() const noexcept;
@@ -103,6 +107,7 @@ private:
         FMaterialInstanceHandle Instance{};
         std::array<FMaterialPassBindingLayout,12> Layouts{};
         std::array<FMaterialPassBindingLayout,4> BlendedLayouts{};
+        std::vector<ESurfaceOutput> TextureStages;
         std::uint32_t ResolveIndex=UINT32_MAX;
         bool Opaque{}, Masked{}, Blended{}, Displaced{}, Position{}, SkinChannelsOnly{}, InstanceWord{};
     };

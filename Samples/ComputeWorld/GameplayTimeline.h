@@ -57,7 +57,7 @@ public:
         auto Run = Line.Begin(Plan, Previous);
         if (!Run.BindSample(Command, Signal, {Target, 0}) || !Run.Require(Next)
             || !Compute::ScheduleCPU(Run, *Context.Tasks)
-            || !Line.Stage(std::move(Run), Next, Current.Version + 1))
+            || !Line.Stage(std::move(Run), Next, Current.Version + 1, Attempt))
             Context.Fail();
     }
 
@@ -82,7 +82,7 @@ public:
         if (!Game.IsAtRest() || Game.GetLastTickResult() == EGameplayTickResult::Success) return false;
         const auto Completed = Game.GetClock().CompletedFixedSteps;
         if (Completed > Max - Base) return false;
-        if (Line.Current().Step == Base + Completed) Line.Cancel();
+        if (Line.Current().Step == Base + Completed && Line.Pending() && !Line.Cancel(Attempt)) return false;
         if (!Confirm(Completed)) return false;
         const auto Checkpoint = Line.Current();
         return Line.Reset(Checkpoint);
@@ -92,13 +92,19 @@ public:
 
 private:
     static constexpr auto Max = std::numeric_limits<std::uint64_t>::max();
-    bool Confirm(std::uint64_t Completed) { return Completed <= Max - Base && Line.Confirm(Base + Completed); }
+    bool Confirm(std::uint64_t Completed)
+    {
+        if (Completed > Max - Base) return false;
+        const auto Step = Base + Completed;
+        return Line.Pending() ? Line.Confirm(Attempt, Step) : Line.Current().Step == Step;
+    }
     const Compute::FGraph& Plan;
     const Compute::TResourceRef<T> Previous;
     const Compute::TResourceRef<TInput> Command;
     const Compute::TResourceRef<T> Next;
     const FSource InputAt;
     Compute::TTimeline<T> Line;
+    typename Compute::TTimeline<T>::FTicket Attempt;
     std::uint64_t Base{};
 };
 }

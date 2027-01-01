@@ -99,6 +99,22 @@ struct FStep
 [[nodiscard]] std::optional<FStep> OpenStep(const FRecording& Recording);
 [[nodiscard]] bool HasProducer(const FStep& Step);
 
+// A read-only pair for consumers that need to compare occupants across one
+// accepted state and its successor. Freeze after recording the producer,
+// during FBufferState::RecordRDG. Neither view owns the device resources.
+class FTransition final
+{
+public:
+    [[nodiscard]] static FTransition Capture(const FRecording& Recording);
+    [[nodiscard]] bool BelongsTo(FRDGGraphView& Graph) const noexcept;
+    [[nodiscard]] const FDeviceView& Previous() const noexcept { return Input; }
+    [[nodiscard]] const FDeviceView& Current() const noexcept { return Output; }
+    [[nodiscard]] std::uint64_t Step() const noexcept { return Time; }
+private:
+    FDeviceView Input,Output;
+    std::uint64_t Time{},Writers{};
+};
+
 // Input may itself be the output of any earlier logical producer, e.g. a filtered
 // event batch or another device view. The callback only records RDG operations.
 // Its output is graph-local and automatically excluded from cross-graph reuse.

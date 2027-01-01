@@ -50,6 +50,8 @@ Frame.Blackboard->RequireResult<Temporal::FResult>();
 
 只处理主视图时省略 `FRequests::Captures`。要处理捕获视图，按相同顺序提供等长的 `FTemporalViews::Captures` 与 `FRequests::Captures`。空指针跳过对应视图，包括只输出深度的视图。每个参与的相机都要调用 `Prepare`。可通过 `FCamera::RenderExtent` 为捕获视图单独指定输入尺寸，输出尺寸由该视图的历史决定。同一历史不得在本图重复使用。
 
+相机换序时，`FHistory` 随相机一起移动。`Prepare` 把同一相机上次获接纳的 `PreviousGraphId`、`PreviousViewProjection` 和 `PreviousJitterUV` 一并交给几何，用于判断上一帧的有序覆盖。自行提供 `FTemporalProjection` 时也要按相机保存这三项，抖动以归一化 UV 表示。若缺少对应历史，设置 `HasHistory = false`。
+
 ```cpp
 // Renderer 已装配场景生产者、Resolve、Post、UI、Output 等。
 const auto Graph = Renderer.RenderFrame(Tasks, {.RenderExtent = InternalSize});

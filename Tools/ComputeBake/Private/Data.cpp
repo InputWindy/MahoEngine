@@ -213,7 +213,10 @@ bool CookData(const FDataCodec& Codec, std::string_view Name, const Fs::path& Ro
     Next.Asset = Root / "Content" / (Stem + ".masset");
     const auto VirtualPath = "/Content/" + Stem + ".masset";
     Next.Guid = FAssetGuid::FromPath(VirtualPath);
-    const std::string Meta = R"({"reflectedTypeName":")" + std::string(Codec.TypeTag) + R"(","compression":"None"})";
+    std::string Meta = R"({"reflectedTypeName":")" + std::string(Codec.TypeTag) + R"(","compression":"None")";
+    if (Codec.ProducerRevision)
+        Meta += R"(,"producerRevision":)" + std::to_string(Codec.ProducerRevision);
+    Meta += '}';
     const auto SidecarPath = Root / "Source" / (Stem + ".mdata.meta");
     Fs::create_directories(Root);
     const auto Stage = Root / (".bake-" + Fold(Stem));
@@ -263,6 +266,7 @@ bool CookData(const FDataCodec& Codec, std::string_view Name, const Fs::path& Ro
     Options.TargetPlatform = EAssetTargetPlatform::Neutral;
     Options.DdcDirectory = Cache;
     Options.bEnableCompression = false;
+    Options.bRawDataBlob = true;
     for (;;)
     {
         const auto Built = AssetCompiler::CompileSingleFile(Raw, Stage, Stage, Options);

@@ -97,6 +97,7 @@ void FHistory::DeviceFault() noexcept
     CommittedGraph = 0;
     PreviousSourceId = 0;
     Previous = {};
+    PreviousJitterUV = {};
     PreviousAlpha = {};
     PreviousReverseZ = false;
     Candidate = {};
@@ -131,6 +132,7 @@ bool FHistory::Prepare(const FRenderFrameContext& Ctx, const FCamera& Camera,
         && !Camera.CameraCut && Camera.HistoryWeight > 0;
     P.PreviousGraphId = P.HasHistory ? CommittedGraph : 0;
     P.PreviousViewProjection = P.HasHistory ? Previous : P.StableViewProjection;
+    if (P.HasHistory) P.PreviousJitterUV = PreviousJitterUV;
     P.JitterUV = {Camera.JitterPixels[0] / static_cast<float>(Grid.Width),
                   Camera.JitterPixels[1] / static_cast<float>(Grid.Height)};
 
@@ -170,6 +172,7 @@ ERDGSubmitStatus FHistory::Poll() noexcept
         CommittedGraph = Candidate.Projection.GraphId;
         PreviousSourceId = Candidate.SourceId;
         Previous = Candidate.Projection.StableViewProjection;
+        PreviousJitterUV = Candidate.Projection.JitterUV;
         PreviousAlpha = Candidate.Alpha;
         PreviousReverseZ = Candidate.ReverseZ;
     }

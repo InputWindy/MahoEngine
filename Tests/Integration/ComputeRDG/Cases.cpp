@@ -80,6 +80,21 @@ class FComputeCases final : public FWaterHost
             {
                 Stale = Binding;
                 CHECK(Binding.BelongsTo(Graph.View()));
+                // A valid ticket alone cannot vouch for edited handles or
+                // a different interval inside the same declaration.
+                const auto Fake = Graph.CreateTransientBuffer({Bytes, ERHIBufferUsage::Storage,
+                    ERHIMemoryUsage::GpuOnly, "Test.OtherState"});
+                CHECK(Fake.IsValid());
+                for (unsigned Field = 0; Field < 4; ++Field)
+                {
+                    auto Edited = Binding;
+                    if (Field == 0) Edited.Previous = Fake;
+                    if (Field == 1) Edited.Candidate = Fake;
+                    if (Field == 2) ++Edited.From;
+                    if (Field == 3) ++Edited.To;
+                    CHECK(!Edited.BelongsTo(Graph.View()));
+                    CHECK(!Plan.Record({Graph.View(), Pipeline, Device.GetCapabilities(), Edited, Size, 2}, Log));
+                }
                 const auto Nested = [&](const FBufferStep&) { Reentered = true; return true; };
                 CHECK(!State.RecordRDG(Graph.View(), 0, 1, Seed, Nested).IsValid() && !Reentered);
                 auto Limits = Device.GetCapabilities();

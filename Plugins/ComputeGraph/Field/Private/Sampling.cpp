@@ -1,6 +1,5 @@
 // Copyright (c) 2026 Maho Engine contributors.
-#include <ComputeField/Height.h>
-#include <ComputeGraph/Graph.h>
+#include <ComputeField/HeightBinding.h>
 
 #include <utility>
 
@@ -60,7 +59,8 @@ bool Evaluate(const std::shared_ptr<const FQuery>& Query, const FSnapshot& Cache
         return false;
     }
     const auto Start = From ? From->State : std::shared_ptr<const FField>(Query, &Query->Initial);
-    const bool Hit = !Capture && Matches(Cached, Key);
+    const auto Binding = !Capture && Cached && Cached->Key == Key ? HeightBinding(Cached) : Compute::TSample<FHeight>{};
+    const bool Hit = bool(Binding.Value);
     const bool AtTarget = From && Start->Step == Query->TargetStep;
     static const FPlan Plan;
     if (!Plan.Error.empty()) { Error = Plan.Error; return false; }
@@ -71,8 +71,7 @@ bool Evaluate(const std::shared_ptr<const FQuery>& Query, const FSnapshot& Cache
         || !Run.BindShared(Plan.Start, From ? From->Key.Digest : Version, Start)
         || (AtTarget && !Run.BindSample<FField>(
             Plan.State, {Start, From->Key.Digest, Start->Step}, {Query->TargetStep, 0}))
-        || (Hit && !Run.BindSample<FHeight>(
-            Plan.Height, {Cached, Cached->Key.Digest, Cached->Key.Step}, {Key.Step, 0}))
+        || (Hit && !Run.BindSample(Plan.Height, Binding, {Key.Step, 0}))
         || (!Capture && !Run.Request({Plan.Height,View,Time,Compute::EDeadline::Host}))
         || (NeedState && !Run.Request({Plan.State,0,Time,Compute::EDeadline::Host}))
         || !Run.Execute())

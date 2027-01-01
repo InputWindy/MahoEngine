@@ -73,7 +73,18 @@ try
 {
     FSurfaceDocument Doc;
     const std::string_view Text(reinterpret_cast<const char*>(Xml.data()), Xml.size());
-    if (!CompileMaterialX(Text, {}, Doc, Error)) { return false; }
+    if (const auto* Variant=Options.MaterialXVariant)
+    {
+        if (!CompileMaterialXOutputs(Text,{Variant->Material},Variant->Outputs,Doc,Error)) return false;
+        FMaterialSourceError Issue;
+        if (!Variant->Deformations.empty() &&
+            !Geometry::ComposeDeformedDocument(Doc,Variant->Deformations,Issue))
+        {
+            Error = Issue.Message();
+            return false;
+        }
+    }
+    else if (!CompileMaterialX(Text, {}, Doc, Error)) { return false; }
     std::error_code Ec;
     const auto Root = Fs::canonical(SourceRoot, Ec);
     if (Ec) { Error = "invalid MaterialX source root"; return false; }
@@ -88,7 +99,7 @@ try
     }
     if (!WriteSurfaceAsset(Doc, Payload))
     {
-        Error = "MaterialX result exceeds SURF v1 limits or has incompatible bindings";
+        Error = "MaterialX result exceeds SURF limits or has incompatible bindings";
         return false;
     }
     for (const auto& Entry : Dependencies) { Meta.ExtraDependencies.push_back(Entry.first); }

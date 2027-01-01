@@ -24,6 +24,7 @@ struct FStepTicket
 template<class TEvent,class TData>
 class TSimulation
 {
+    struct FFixedBurst {};
 public:
     [[nodiscard]] const TData& Rows() const noexcept { return Active; }
     [[nodiscard]] const auto& Events() const noexcept { return History; }
@@ -55,10 +56,23 @@ public:
     [[nodiscard]] bool Advance(FSchedule Rules,FStepTicket At,std::span<const TEvent> Batch,
                                TSpawn&& Spawn,TUpdate&& Update,TSimulation& Out) const
     {
+        return Advance(Rules,At,Batch,FFixedBurst{},
+                       std::forward<TSpawn>(Spawn),std::forward<TUpdate>(Update),Out);
+    }
+
+    // Count is evaluated once for each newly accepted source, including deferred
+    // children. Zero consumes the event without emitting a row. Replaying or adding
+    // other sources in the same step must never reconsider a consumed zero burst.
+    template<class TCount,class TSpawn,class TUpdate>
+    [[nodiscard]] bool Advance(FSchedule Rules,FStepTicket At,std::span<const TEvent> Batch,
+                               TCount&& Count,TSpawn&& Spawn,TUpdate&& Update,TSimulation& Out) const
+    {
+        constexpr bool Variable=!std::is_same_v<std::remove_cvref_t<TCount>,FFixedBurst>;
         if (At.Generation!=Epoch) return false;
         const auto Step=At.Step;
         if (!Rules.Valid() || Batch.size()>Rules.Capacity/Rules.MaxBirths) return false;
-        if (History.Ready() && (Rules!=History.Schedule() || Step<History.Now() || Step-History.Now()>1)) return false;
+        if (History.Ready() && (Variable!=CountsPerEvent || Rules!=History.Schedule() ||
+            Step<History.Now() || Step-History.Now()>1)) return false;
         for (const auto& E:Batch) if (E.Step!=Step) return false;
         const bool Same=History.Ready() && Step==History.Now();
         if (Same && Batch.empty())
@@ -68,6 +82,7 @@ public:
         }
         TSimulation Next;
         Next.Epoch=Epoch;
+        Next.CountsPerEvent=Variable;
         if (!History.Build(Rules,Step,Batch,Same ? std::span<const TEvent>{} : Pending(),Next.History))
             return false;
         if (Same && Next.History.Events().size()==History.Events().size())
@@ -75,7 +90,11 @@ public:
             if (&Out!=this) Out=TSimulation(*this);
             return true;
         }
-        if (Same) Next.Deferred=Deferred;
+        if (Same)
+        {
+            Next.Deferred=Deferred;
+            Next.DeferredBirths=DeferredBirths;
+        }
 
         bool Accepted=true;
         std::optional<std::map<std::uint64_t,TEvent>> Reordered;
@@ -114,9 +133,42 @@ public:
         const auto First=Step>=Rules.Lifetime ? Step-Rules.Lifetime+1 : 0;
         const auto Alive=std::lower_bound(Keys.begin(),Keys.end(),First,Earlier);
         const auto PriorEnd=Same ? std::lower_bound(Alive,Keys.end(),Step,Earlier) : Keys.end();
-        // Early retirement can make the event history much larger than the live set.
-        const auto Needed=static_cast<std::size_t>(PriorEnd-Alive)
-                         +static_cast<std::size_t>(Events.end()-BirthBegin)*Rules.MaxBirths;
+        // Validate before invoking update or spawn. A sparse event stream can have
+        // a very high per-source ceiling, so reserve the actual number requested.
+        std::vector<std::uint32_t> Counts;
+        auto Needed=static_cast<std::size_t>(PriorEnd-Alive);
+        if constexpr (Variable)
+        {
+            const auto Old=History.Events();
+            auto Previous=Same ? std::lower_bound(Old.begin(),Old.end(),Step,Earlier) : Old.end();
+            std::size_t Child=0;
+            Needed+=static_cast<std::size_t>(Keys.end()-PriorEnd);
+            Counts.reserve(static_cast<std::size_t>(Events.end()-BirthBegin));
+            for (auto It=BirthBegin; It!=Events.end(); ++It)
+            {
+                if (Previous!=Old.end() && Previous->Sequence==It->Sequence)
+                {
+                    ++Previous;
+                    Counts.push_back(0);
+                    continue;
+                }
+                if (!Same && Child<Deferred.size() && Deferred[Child].Sequence==It->Sequence)
+                {
+                    // The parent already validated and committed this count.
+                    // A matching external redelivery shares the same birth.
+                    Counts.push_back(DeferredBirths[Child++]);
+                }
+                else
+                {
+                    const auto N=Count(*It);
+                    if (!std::in_range<std::uint32_t>(N) || static_cast<std::uint32_t>(N)>Rules.MaxBirths)
+                        return false;
+                    Counts.push_back(static_cast<std::uint32_t>(N));
+                }
+                Needed+=Counts.back();
+            }
+        }
+        else Needed+=static_cast<std::size_t>(Events.end()-BirthBegin)*Rules.MaxBirths;
         if (!Next.Active.Reserve(Needed)) return false;
         auto Index=static_cast<std::size_t>(Alive-Keys.begin());
         for (; Index<Active.Size(); ++Index)
@@ -134,6 +186,27 @@ public:
             if (!Next.Active.Append(Key,std::move(Row))) return false;
         }
 
+        if (Reordered)
+        {
+            Next.Deferred.reserve(Reordered->size());
+            for (auto& Entry:*Reordered) Next.Deferred.push_back(std::move(Entry.second));
+        }
+        // Never publish an event whose count would block the next step. Resolve
+        // after sorting and deduplication so each child is counted exactly once.
+        if constexpr (Variable)
+        {
+            if (!Same)
+            {
+                Next.DeferredBirths.reserve(Next.Deferred.size());
+                for (const auto& Event:Next.Deferred)
+                {
+                    const auto N=Count(Event);
+                    if (!std::in_range<std::uint32_t>(N) || static_cast<std::uint32_t>(N)>Rules.MaxBirths)
+                        return false;
+                    Next.DeferredBirths.push_back(static_cast<std::uint32_t>(N));
+                }
+            }
+        }
         // A late event at the confirmed step inserts only its own burst. Existing births
         // retain their columns. Repeating a step never integrates a survivor twice.
         for (auto It=BirthBegin; It!=Events.end(); ++It)
@@ -147,16 +220,16 @@ public:
                     ++Index;
                 }
             }
-            else if (!EmitBurst(Event,Epoch,Rules.MaxBirths,Next.Active,
-                     [&](FIdentity Key,typename TData::FRow& Row){return Spawn(Event,Key,Row);}))
-                return false;
+            else
+            {
+                auto N=Rules.MaxBirths;
+                if constexpr (Variable) N=Counts[static_cast<std::size_t>(It-BirthBegin)];
+                if (!EmitBurst(Event,Epoch,N,Next.Active,
+                    [&](FIdentity Key,typename TData::FRow& Row){return Spawn(Event,Key,Row);}))
+                    return false;
+            }
         }
         if (Index!=Active.Size()) return false;
-        if (Reordered)
-        {
-            Next.Deferred.reserve(Reordered->size());
-            for (auto& Entry:*Reordered) Next.Deferred.push_back(std::move(Entry.second));
-        }
         Out=std::move(Next);
         return true;
     }
@@ -164,6 +237,8 @@ private:
     TEventHistory<TEvent> History;
     TData Active{};
     std::vector<TEvent> Deferred;
+    std::vector<std::uint32_t> DeferredBirths;
     std::uint32_t Epoch{1};
+    bool CountsPerEvent{};
 };
 } // namespace Maho::ComputeParticles

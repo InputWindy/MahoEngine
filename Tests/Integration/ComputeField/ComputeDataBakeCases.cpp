@@ -6,6 +6,7 @@
 #include <VFS/IVFS.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -186,6 +187,12 @@ bool CheckData(const Fs::path& Root)
     Fs::resize_file(Product.Source, MaxBytes + 1);
     CHECK(Bake() && !Product.ReusedSource && Product.ReusedPackage && Calls == 2);
     const auto OldImage = Fs::directory_iterator(Cache / "DataStepB")->path();
+    // The reader must reject a bloated cache entry before reading it or
+    // publishing it to the compiler's output. A normal miss repopulates it.
+    const auto ValidSize = Fs::file_size(OldImage);
+    Fs::resize_file(OldImage, MaxBytes + 65537u);
+    CHECK(Bake() && Product.ReusedSource && !Product.ReusedPackage && !Product.RejectedPackage
+        && Fs::file_size(OldImage) == ValidSize && Calls == 2);
     {
         std::fstream Corrupt(OldImage, std::ios::in | std::ios::out | std::ios::binary);
         Corrupt.seekp(-1, std::ios::end);
@@ -233,6 +240,52 @@ bool CheckData(const Fs::path& Root)
     return true;
 }
 
+bool CheckRaw(FTaskSystem& Tasks, const Fs::path& Root)
+{
+    const auto Cache = Root / "Cache";
+    FBytes Payload{std::byte{'M'},std::byte{'A'},std::byte{'R'},std::byte{'D'}};
+    const FDataCodec Codec{"Sample.Binary", 256u * 1024u,
+        [&](auto Data) { return std::ranges::equal(Data,Payload); },
+        [&](FBytes& Out,std::string&) { Out = Payload; return true; }};
+    FDataProduct Product;
+    std::string Error;
+    // The two opaque four-byte payloads must both round trip as Raw.
+    for (const auto Last : {std::byte{'D'}, std::byte{'C'}})
+    {
+        Payload.back() = Last;
+        CHECK(CookData(Codec,"Raw",Root,Cache,Product,Error) && !Product.ReusedSource);
+        CHECK(CookData(Codec,"Raw",Root,Cache,Product,Error) && Product.ReusedSource && Product.ReusedPackage);
+        CHECK(Fs::file_size(Product.Source) == 4);
+    }
+
+    // Independent destinations legitimately share one cold DataStepB key.
+    // Validate every package, including any concurrently observed hit.
+    Payload.resize(Codec.MaxBytes,std::byte{42});
+    constexpr unsigned Roots = 12;
+    std::atomic<unsigned> Complete{};
+    const auto Jobs = Tasks.ParallelFor("ComputeData.SharedCache", Roots, 1, [&](FTaskBuilder&)
+    {
+        return [&](std::size_t Begin, std::size_t End)
+        {
+            for (auto I = Begin; I < End; ++I)
+            {
+                FDataProduct Local;
+                std::string Reason;
+                if (CookData(Codec,"Raw",Root / std::to_string(I),Cache,Local,Reason)
+                    && !Local.ReusedSource && !Local.RejectedPackage) ++Complete;
+            }
+        };
+    });
+    CHECK(Jobs.IsValid());
+    Tasks.Wait(Jobs);
+    CHECK(Complete == Roots && CookData(Codec,"Raw",Root,Cache,Product,Error)
+        && Product.ReusedPackage && !Product.RejectedPackage);
+    for (const auto& Entry : Fs::directory_iterator(Cache / "DataStepB"))
+        CHECK(Entry.is_regular_file() && Entry.path().extension() == ".ddc");
+    std::printf("DataBake raw=MARD/MARC shared_cache_roots=%u oversized_cache=miss\n",Roots);
+    return true;
+}
+
 class FDataBakeCases final : public FEngineBase
 {
     int OnRun() override
@@ -245,7 +298,8 @@ class FDataBakeCases final : public FEngineBase
             Fs::path Path;
             ~FCleanup() { std::error_code Ec; Fs::remove_all(Path, Ec); }
         } Cleanup{Root};
-        return CheckData(Root) && CheckPublication(Root / "Publication Check") ? 0 : 1;
+        return TaskSystem().Advance(1).Frame == 1 && CheckData(Root)
+            && CheckPublication(Root / "Publication Check") && CheckRaw(TaskSystem(),Root / "Raw") ? 0 : 1;
     }
 };
 }

@@ -119,7 +119,8 @@ bool CompileDataAsset(const std::filesystem::path& SourcePath,
 
     EAssetDataEncoding Encoding = EAssetDataEncoding::Raw;
     const bool IsScene = Ext == ".mcell" && Meta.ExplicitType == EAssetType::WorldCell;
-    if (!IsSurface && (IsMarcV1Payload(SourceBytes) || Ext == ".marc"))
+    const bool RawBlob = Options.bRawDataBlob && Ext == ".mdata";
+    if (!RawBlob && !IsSurface && (IsMarcV1Payload(SourceBytes) || Ext == ".marc"))
     {
         Encoding = EAssetDataEncoding::MarcV1;
     }
@@ -168,7 +169,11 @@ bool CompileDataAsset(const std::filesystem::path& SourcePath,
     const auto Publish = [&] {
         return IsSurface ? PublishSurface(AbsOut, FinalImage, OutError) : WritePhysicalFile(AbsOut, FinalImage, OutError);
     };
-    if (DdcLoad(Options.DdcDirectory, Bucket, KeyB, FinalImage, IsSurface ? SurfaceAssetDetail::MaxBytes + 65536u : SIZE_MAX)
+    // A raw bake already knows its payload length. Limit the cache read
+    // before allocation as well as validating the resulting package later.
+    const auto MaxImage = IsSurface ? SurfaceAssetDetail::MaxBytes + 65536u
+        : RawBlob && Payload.size() <= SIZE_MAX - 65536u ? Payload.size() + 65536u : SIZE_MAX;
+    if (DdcLoad(Options.DdcDirectory, Bucket, KeyB, FinalImage, MaxImage)
         && (!(IsCell || IsSurface) || CheckCacheStamp(KeyB, FinalImage))
         && (!IsSurface || MatchesSurface(FinalImage, VirtualPath, Meta, SourceHash, PayloadHash, Payload.size())))
     {

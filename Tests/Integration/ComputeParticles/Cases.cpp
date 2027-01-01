@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Maho Engine contributors.
-#include <ComputeParticles/Simulation.h>
+#include <ComputeParticles/Population.h>
 #include <ComputeGraph/Graph.h>
 
 #include <array>
@@ -238,6 +238,88 @@ void Pressure()
     std::printf("ComputeParticles reverse_children=%u payload_copies=%zu empty_retry_copies=0\n",N,Copies);
 }
 
+void PopulationCases()
+{
+    using FGroup=TPopulation<FSignal,TDataSet<int>>;
+    using FBatch=FGroup::FBatch;
+    const auto Count=[](FEmitterId,const FSignal& E){return E.Speed;};
+    const auto Create=[](FEmitterId,const FSignal& E,FIdentity,auto& Row){Row={E.Height};return true;};
+    const auto Tick=[](FEmitterId,FIdentity,auto& Row,const auto& Send)
+    {
+        auto& Value=std::get<0>(Row);
+        if (Value==1) return Send(FSignal{3,9,3,1}) ? EResponse::Retire : EResponse::Reject;
+        ++Value;
+        return EResponse::Keep;
+    };
+    constexpr FSchedule Rules{2,2,1,4};
+    FGroup Group(70,{2,8,4,3});
+    const std::array<FAdmission,3> Choices{{{11,9,Rules},{12,9,Rules},{2,10,Rules}}};
+    std::vector<FEmitterId> Selected;
+    Check(Group.Admit(Choices,Selected) && Selected.size()==2 &&
+          Selected[0].Owner==2 && Selected[1].Owner==11 && Group.Reserved()==FReservations{2,8,4},
+          "group reservation priority");
+    const auto A=Selected[0],B=Selected[1];
+    const std::array<FAdmission,2> Duplicate{{{13,0,Rules},{13,1,Rules}}};
+    Check(!Group.Admit(Duplicate,Selected) && Selected[0]==A && Group.Reserved().Instances==2,
+          "malformed request changed group");
+    const std::array<FSignal,1> One{{{1,7,1,1}}},Two{{{1,7,2,1}}};
+    const std::array<FBatch,2> Births{{{*Group.Ticket(B),Two},{*Group.Ticket(A),One}}};
+    auto Wrong=Births;
+    Wrong[0].Ticket.Id.World=71;
+    Check(!Group.Advance(1,Wrong,Count,Create,Tick,Group) && Group.Now()==0 &&
+          Group.Advance(1,Births,Count,Create,Tick,Group) &&
+          Group.Find(A)->Rows().Keys()==Group.Find(B)->Rows().Keys() &&
+          Group.Find(A)->Rows().Column<0>()[0]==1 && Group.Find(B)->Rows().Column<0>()[0]==2,
+          "cross-world or equal local keys");
+    const auto Prior=*Group.Ticket(B);
+    Check(Group.Remove(B) && Group.Admit(std::span(Choices).first(1),Selected) && Selected.size()==1,
+          "re-admission");
+    const auto C=Selected[0];
+    Check(C.Owner==B.Owner && C!=B && !Group.Find(B) && !Group.Remove(B) &&
+          Group.Ticket(C)->At==Prior.At,"incarnation did not change");
+    const std::array<FBatch,1> Stale{{{Prior,{}}}};
+    const std::array<FSignal,1> Overflow{{{2,10,2,2}}};
+    const std::array<FBatch,1> Bad{{{*Group.Ticket(C),Overflow}}};
+    Check(Group.Drain(A) && !Group.Ticket(A) &&
+          !Group.Advance(2,Stale,Count,Create,Tick,Group) &&
+          !Group.Advance(2,Bad,Count,Create,Tick,Group) &&
+          Group.Now()==1 && Group.Find(A)->Pending().empty() && Group.Find(A)->Rows().Size()==1,
+          "stale ticket or partial population commit");
+    auto Candidate=Group;
+    Check(Group.Advance(2,{},Count,Create,Tick,Candidate) &&
+          Candidate.Find(A)->Pending().size()==1 && Group.Now()==1 &&
+          Group.Advance(2,{},Count,Create,Tick,Group) && *Group.Find(A)==*Candidate.Find(A),
+          "cancelled candidate or lost pending child");
+    Check(Group.Advance(3,{},Count,Create,Tick,Group) && Group.Find(A)->Rows().Size()==1 &&
+          Group.Advance(4,{},Count,Create,Tick,Group) && Group.Advance(5,{},Count,Create,Tick,Group) &&
+          !Group.Find(A) && Group.Reserved()==FReservations{1,4,2} && Group.Drain(C) &&
+          Group.Reserved()==FReservations{},"drain and release");
+
+    // The world limit is lower than the sum of 1,000 locally valid schedules.
+    std::vector<FAdmission> Requests;
+    for (unsigned I=1; I<=1000; ++I) Requests.push_back({I,I%5,{3,8,3,72}});
+    FGroup Busy(91,{1000,10000,2000,1000}),Reversed(91,{1000,10000,2000,1000});
+    Check(Busy.Admit(Requests,Selected) && Selected.size()==138 &&
+          Busy.Reserved()==FReservations{138,9936,1104},"world cap");
+    std::ranges::reverse(Requests);
+    std::vector<FEmitterId> Other;
+    Check(Reversed.Admit(Requests,Other) && Other==Selected,"arrival order changed grants");
+    FGroup FewSources(92,{1000,10000,15,1000});
+    Check(FewSources.Admit(Requests,Other) && Other.size()==1,"source ceiling");
+    for (unsigned Step=1; Step<=4; ++Step)
+    {
+        std::array<FSignal,8> Events;
+        for (unsigned I=0; I<Events.size(); ++I) Events[I]={Step,I,2,3};
+        std::vector<FBatch> Inputs;
+        for (const auto Id:Selected) Inputs.push_back({*Busy.Ticket(Id),Events});
+        Check(Busy.Advance(Step,Inputs,Count,Create,Tick,Busy),"population saturation");
+        std::size_t Rows{};
+        for (const auto Id:Selected) Rows+=Busy.Find(Id)->Rows().Size();
+        Check(Rows==138u*24u*std::min(Step,3u) && Rows<=10000,"live population limit");
+    }
+    std::puts("ComputeParticles requests=1000 admitted=138 peak_rows=9936 budget=10000");
+}
+
 void GraphCases()
 {
     using namespace Maho::Compute;
@@ -301,6 +383,7 @@ int main()
         BurstCases();
         StatefulCases();
         Pressure();
+        PopulationCases();
         GraphCases();
         std::puts("ComputeParticleCases PASS");
         return 0;

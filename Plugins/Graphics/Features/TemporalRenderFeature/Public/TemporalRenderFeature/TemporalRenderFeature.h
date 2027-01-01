@@ -90,6 +90,7 @@ private:
     std::uint64_t CommittedGraph = 0;
     std::uint64_t PreviousSourceId{};
     FShaderMatrix4 Previous{};
+    FShaderFloat2 PreviousJitterUV{};
     ERenderAlpha PreviousAlpha{};
     bool PreviousReverseZ{};
     FCandidate Candidate{};

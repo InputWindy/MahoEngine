@@ -172,6 +172,7 @@ struct FPrefixSelection
     std::vector<std::tuple<U32,U32,EGeometry>> Batches;
     std::vector<FSurfaceKey> Surfaces;
     std::vector<std::pair<U32,bool>> Materials;
+    std::vector<ESurfaceOutput> Stages;
     U32 Mask = 0, End = 0;
     bool Programmed = false;
 
@@ -386,6 +387,8 @@ public:
         }
         std::size_t Count = 0, Casting = 0, ProgramIndices = 0;
         RowsBySurface.assign(Surfaces.size(), {UINT32_MAX, UINT32_MAX});
+        if (Cached) Stages = Cached->Selection.Stages;
+        Private::IncludeShadowStages(Selected, Surfaces, Stages);
         if (Cached)
         {
             Count = Cached->IndexCount;
@@ -533,6 +536,9 @@ public:
                         for (const auto& B : Scene.Batches)
                             Proof.Batches.emplace_back(B.First,B.Count,B.Geometry);
                         for (const auto& M : Surfaces) Proof.Surfaces.emplace_back(M);
+                        // A later dynamic tail can drop or add the only moving
+                        // object for a material shared with the static prefix.
+                        Private::IncludeShadowStages(Prefix, Surfaces, Proof.Stages);
                         for (const auto& S : Prefix)
                         {
                             const auto Id = S.Candidate->Draw.MaterialIndex;
@@ -670,7 +676,7 @@ private:
         const bool Masked = S.Blend == ESurfaceBlend::Masked;
         U32 Image;
         if (Masked && S.Albedo.Texture.IsValid() && !Images.Add(S.Albedo, Image, true)) return false;
-        if (!Out.Inputs.AddMaterial(S, Images, nullptr, Programmed)) return false;
+        if (!Out.Inputs.AddMaterial(S, Programmed ? Stages[Id] : ESurfaceOutput{}, Images)) return false;
         const auto Program = Programmed ? Out.Silhouettes.Find(S.Program.Silhouette) : 0u;
         if (Program == UINT32_MAX) return false;
         const auto& V = S.UVScaleOffset;
@@ -1206,6 +1212,7 @@ private:
     // Pure WPO materials can have both a static and an animated binding.
     // Programmed coverage shares one row even if only some instances move.
     std::vector<std::array<U32, 2>> RowsBySurface;
+    std::vector<ESurfaceOutput> Stages;
     std::vector<U64> Order, ScratchOrder;
     Private::FShadowRemap Remap;
 };

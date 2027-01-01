@@ -26,6 +26,7 @@ struct FMaterialSource
     std::string WorldPositionOffset{}, Coverage{}, Surface{};
     float MaxDisplacement{};
     std::vector<FMaterialVarying> Varyings{};
+    ESurfaceOutput Outputs = ESurfaceOutput::All;
 };
 
 struct FMaterialSourceError
@@ -83,6 +84,7 @@ inline constexpr auto IsWord = [](char C) { return IsLetter(C) || (C>='0' && C<=
     Error = {};
     FMaterialSurfaceProgram Out;
     Out.Name = Source.Name;
+    Out.Outputs = Source.Outputs;
     Out.Silhouette.MaxDisplacement = Source.MaxDisplacement;
     Text Stage = "Declaration", Code;
     const auto Fail = [&](std::size_t At, Text Name, Text Reason)
@@ -99,6 +101,15 @@ inline constexpr auto IsWord = [](char C) { return IsLetter(C) || (C>='0' && C<=
     };
     using MaterialExpressionDetail::IsLetter;
     using MaterialExpressionDetail::IsWord;
+    if (!Out.Supports(Source.Outputs)
+        || (!Out.Supports(ESurfaceOutput::Position) && !Source.WorldPositionOffset.empty())
+        || (!Out.Supports(ESurfaceOutput::Coverage) && !Source.Coverage.empty())
+        || (!UsesAnySurfaceOutput(Source.Outputs, ESurfaceOutput::Surface)
+            && (!Source.Surface.empty() || !Source.Varyings.empty())))
+    {
+        Fail(0,"Outputs","Invalid output set or code outside the declared stages");
+        return {};
+    }
     if (Source.Name.empty() || Source.Name.find('\0') != Text::npos)
     {
         Fail(0,{},"Expected a nonempty material name");
@@ -165,6 +176,8 @@ inline constexpr auto IsWord = [](char C) { return IsLetter(C) || (C>='0' && C<=
             const auto Fn=MaterialExpressionDetail::NextToken(Code,Cursor);
             if (Cursor==Text::npos) return Fail(Begin,{},"Unterminated block comment");
             if (Fn.empty() || !IsWord(Fn.front())) continue;
+            if (MaterialExpressionDetail::IsInternalSampler(Fn))
+                return Fail(Begin,Fn,"Use SampleLevel or SampleGrad with a declared texture field");
             if (Fn=="GetInstanceWord" && !Pixel && Usage!=&FMaterialBinding::Coverage)
                 return Fail(Begin,Fn,"GetInstanceWord requires the surface or coverage stage");
             const auto Graph = MaterialExpressionDetail::GraphInput(Fn);
@@ -255,5 +268,38 @@ inline constexpr auto IsWord = [](char C) { return IsLetter(C) || (C>='0' && C<=
         }
     }
     return Out;
+}
+
+// Compile once per selected program, before selecting its external bindings.
+// The returned Bindings are the actual named dependencies, including those
+// reached through live vertex interpolators. Slot indices are local to this
+// variant. Native GLSL has one indivisible surface body: selecting any field
+// keeps the entire body. No inference about arbitrary GLSL control flow.
+[[nodiscard]] inline std::optional<FMaterialSurfaceProgram> CompileMaterialSurfaceOutputs(
+    const FMaterialSource& Source, ESurfaceOutput Outputs, FMaterialSourceError& Error)
+{
+    using E = ESurfaceOutput;
+    if (!HasSurfaceOutputs(Source.Outputs,Outputs))
+    {
+        Error = {Source.Name, "Declaration", "Outputs", "Requested outputs are empty or unavailable"};
+        return {};
+    }
+    if (Outputs == E::All) return CompileMaterialSurface(Source, Error);
+    FMaterialSource Selected;
+    Selected.Outputs = Outputs;
+    Selected.Name = Source.Name;
+    Selected.Inputs = Source.Inputs;
+    if (UsesAnySurfaceOutput(Outputs, E::Position))
+    {
+        Selected.WorldPositionOffset = Source.WorldPositionOffset;
+        Selected.MaxDisplacement = Source.MaxDisplacement;
+    }
+    if (UsesAnySurfaceOutput(Outputs, E::Coverage)) Selected.Coverage = Source.Coverage;
+    if (UsesAnySurfaceOutput(Outputs, E::Surface))
+    {
+        Selected.Surface = Source.Surface;
+        Selected.Varyings = Source.Varyings;
+    }
+    return CompileMaterialSurface(Selected, Error);
 }
 } // namespace Maho

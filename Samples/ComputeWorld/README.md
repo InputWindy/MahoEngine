@@ -9,7 +9,7 @@
 ## 接入自己的玩法
 
 1. 在 [Main.cpp](Main.cpp) 的 `FMechanism` 中声明前态、按步提供的命令和 `Evolve` 输出。将每个世界的初始样本和事件源传给 [TGameplayTimeline](GameplayTimeline.h)。同一步重试应读到相同的命令。
-2. 由宿主推进 `TaskSystem` 和 Gameplay。每次 `OnFixedTick` 先按 `CompletedFixedSteps` 确认前一步，再调度当前步的候选。只有 `WithCompletedTick` 成功才将样本交给外部消费者。
+2. 由宿主推进 `TaskSystem` 和 Gameplay。每次 `OnFixedTick` 先按尝试票据和 `CompletedFixedSteps` 确认前一步，再调度当前步的候选并保存新票据。失败时取消对应票据。相同步号重试不会接受旧票据。只有 `WithCompletedTick` 成功才将样本交给外部消费者。
 3. 展示和玩法查询使用另一份 `FInstance`，绑定已发布的只读样本。重复查询不会消耗事件。即使下一个固定步已经开始，先前持有的样本仍然有效。
 
 六帧结束时，两世界累计固定步均为 0、1、4、5、5、8。第三帧中，第一步成功，后续 Feature 在第二步拒绝候选。Gameplay 会锁定失败状态。示例先保留已成功的前缀和 `PendingFixedTime`，再重新初始化世界、挂回 Feature，并补齐剩余时间。恢复期间外部读者仍持有上一帧的样本。

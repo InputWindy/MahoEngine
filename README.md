@@ -22,7 +22,9 @@
 
 [从特例推导模型，检验新功能的接入边界](Docs/SceneComputation.md) · [现有渲染管线与测试](Plugins/Graphics/Features/README.md)
 
-[P0–P5 验收与复现](Docs/SceneComputationAcceptance.md) · [CPU 与设备粒子](Plugins/ComputeGraph/Particles/README.md) · [离线烘焙](Tools/ComputeBake/README.md) · [独立回放](Samples/ComputePlayback/README.md)
+[分层计算架构冻结稿](Docs/ComputationFreeze.md) · [P0–P7 验收与复现](Docs/ComputationAcceptance.md) · [P8–P12 运行时、烘焙和反例回归](Docs/ComputationDeliveryAcceptance.md) · [动态沙地反向验证](Samples/ComputeDunes/README.md) · [原 P0–P5 验收](Docs/SceneComputationAcceptance.md)
+
+[同源函数](Plugins/ComputeGraph/Expression/README.md) · [组合几何](Tests/Integration/ComputeDeform/README.md) · [材质输出](Tests/Integration/ComputeSurface/README.md) · [CPU 与设备粒子](Plugins/ComputeGraph/Particles/README.md) · [离线烘焙](Tools/ComputeBake/README.md) · [独立回放](Samples/ComputePlayback/README.md)
 
 | 变化的条件 | 分图 |
 |---|---|

@@ -57,6 +57,7 @@ struct FAssetMetaSettings
     std::vector<FAssetGuid> ExtraDependencies;
 };
 
+struct FMaterialXVariant;
 struct FCompileOptions
 {
     EAssetTargetPlatform  TargetPlatform = EAssetTargetPlatform::Windows;
@@ -64,6 +65,11 @@ struct FCompileOptions
     bool                  bWriteSidecarMeta = true;
     bool                  bEnableCompression = true;
     std::string           VirtualRoot = "/Content";
+    // An explicit raw .mdata payload may start with archive magic. Ignore
+    // magic for this extension only. Legacy auto-detection remains the default.
+    bool                  bRawDataBlob = false;
+    // Optional, borrowed for this synchronous compilation. Only .mtlx uses it.
+    const FMaterialXVariant* MaterialXVariant{};
 };
 
 struct FCompiledAssetOutput

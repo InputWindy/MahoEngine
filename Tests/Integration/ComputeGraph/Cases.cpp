@@ -211,6 +211,170 @@ void Mixed(FTaskSystem& Tasks)
     }
 }
 
+void Handoffs()
+{
+    FGraph G;
+    const auto A = G.Input<int>("A"), B = G.Input<int>("B");
+    const auto Sum = G.Map("Sum", [](int X, int Y) { return X + Y; }, A, B);
+    const auto GPU = G.Add<int>("Record",{Sum},[](FContext& C){ return C.Write(C.Read<int>(0)); },
+                                1,EPolicy::Transient);
+    std::string Error;
+    REQUIRE(G.Compile(Error));
+    FInstance Origin;
+    FRun Source(G,Origin);
+    REQUIRE(Source.BindSample<int>(A,{std::make_shared<const int>(8),8,8},{8,0}));
+    REQUIRE(Source.BindSample<int>(B,{std::make_shared<const int>(10),10,10},{10,0}));
+    REQUIRE(Source.Request({GPU,0,FSampleTime{10,2}}) && Source.Execute() && Source.ActualStep(Sum)==8u);
+    REQUIRE(!Source.Deliver(Sum) && Source.Commit() && !Source.Deliver(GPU));
+    const auto Batch = Source.Deliver(Sum);
+    REQUIRE(Batch && Batch->Identity().OldestStep()==8u && Batch->Identity().NewestStep()==10u);
+    FGraph Dest;
+    const auto Input = Dest.Input<int>("Received");
+    const auto Tagged = Dest.Input<int>("Height",false,"metres",1);
+    const auto Copy = Dest.Map("Copy",[](int I){ return I; },Input);
+    const auto Evolved = Dest.Evolve("Next",Input,[](int I){ return I+1; });
+    REQUIRE(!Dest.Evolves(Input,Evolved));
+    FKernelDesc Fixed{"Fixed"};
+    Fixed.AllowOverride = false;
+    const auto Locked = Dest.Add<int>(Fixed,{},[](FContext& C){ return C.Write(4); });
+    REQUIRE(Dest.Compile(Error,{false}));
+    FPort Expired;
+    {
+        FGraph Foreign;
+        Expired = Foreign.Input<int>("Temp");
+        REQUIRE(Expired.IsValid() && !Dest.Describe(Expired) && !Dest.Evolves(Expired,Evolved));
+    }
+    REQUIRE(!Expired.IsValid() && !Dest.Describe(Expired) && !Dest.Evolves(Input,Expired));
+    REQUIRE(Dest.Evolves(Input,Evolved) && !Dest.Evolves(Tagged,Evolved));
+    REQUIRE(!Dest.Evolves(Evolved,Input) && !Dest.Evolves(Input,Copy) && !Dest.Evolves(A,Evolved));
+    REQUIRE(!Dest.Describe(A) && !Dest.Describe(Locked)->AllowOverride);
+    FInstance Target;
+    Target.Reset(8);
+    FRun WrongTag(Dest,Target), WrongTime(Dest,Target), Prior(Dest,Target);
+    REQUIRE(!WrongTag.BindDelivery(Tagged,*Batch));
+    REQUIRE(!WrongTime.BindDelivery(Input,*Batch,FSampleTime{8,0}));
+    REQUIRE(Prior.AdvanceFrom(8) && Prior.BindDelivery(Input,*Batch) && Prior.Require(Evolved) && !Prior.Prepare());
+    FRun Direct(Dest,Target), Shared(Dest,Target), Point(Dest,Target), Transfer(Dest,Target);
+    REQUIRE(!Direct.Bind(Locked,7,8) && !Shared.BindShared(Locked,7,std::make_shared<const int>(8)));
+    REQUIRE(!Point.BindSample<int>(Locked,{std::make_shared<const int>(8),7,8},{8,0}));
+    REQUIRE(!Transfer.BindDelivery(Locked,*Batch));
+    FRun Wide(Dest,Target);
+    REQUIRE(Wide.BindDelivery(Input,*Batch,FSampleTime{10,2}) && Wide.Require(Copy));
+    REQUIRE(Wide.PrepareHost() && Wide.Execute() && *Wide.Get<int>(Copy)==18 && Wide.Commit());
+    REQUIRE(Wide.Deliver(Input)->Identity()==Batch->Identity());
+    // A fresh handoff of the same source must hit the cache without losing its upper time bound.
+    FRun Hit(Dest,Target);
+    REQUIRE(Hit.BindDelivery(Input,*Source.Deliver(Sum)) && Hit.Require(Copy) && Hit.Execute());
+    REQUIRE(Hit.Stats().Reused==1 && Hit.Identity(Copy)==Wide.Identity(Copy) && Hit.Commit());
+    FRun Precise(Dest,Target);
+    REQUIRE(Precise.BindDelivery(Input,*Batch) && Precise.Request({Copy,0,FSampleTime{8,0}}));
+    REQUIRE(!Precise.Prepare());
+    std::puts("Compute.Graph handoff=[8,10] exact8=rejected cached=1");
+}
+
+void CacheOrigins()
+{
+    FGraph G;
+    const auto Src = G.Input<int>("Source");
+    const auto Mid = G.Map("Mid",[](int I){ return I+1; },Src);
+    const auto View = G.Input<int>("View",true);
+    const auto Probe = G.Add<FValueIdentity>("CacheKey",{Mid},[](FContext& C)
+    {
+        return C.InputRevision(0)==1 && C.Write(C.InputIdentity(0));
+    });
+    std::string Error;
+    REQUIRE(G.Compile(Error));
+    FInstance World;
+    FRun First(G,World);
+    REQUIRE(First.Bind(Src,100,3) && First.Require(Probe) && First.Execute() && First.Commit());
+    const auto Computed = First.Deliver(Mid);
+    REQUIRE(Computed && *First.Get<int>(Mid)==4 && !Computed->Identity().Supplied());
+    REQUIRE(*First.Get<FValueIdentity>(Probe)==Computed->Identity());
+    FRun Second(G,World);
+    REQUIRE(Second.Bind(Mid,1,42) && Second.Require(Probe));
+    for (unsigned I : {1u,2u}) REQUIRE(Second.Bind(View,1,int(I),I) && Second.Require(View,I));
+    REQUIRE(Second.Execute() && Second.Commit() && Second.Stats().Executed==1);
+    const auto Bound = Second.Deliver(Mid);
+    REQUIRE(Bound && *Second.Get<int>(Mid)==42 && Bound->Identity().Supplied());
+    REQUIRE(Bound->Identity().Revision()==Computed->Identity().Revision());
+    REQUIRE(Bound->Identity()!=Computed->Identity() && Second.Identity(View,1)!=Second.Identity(View,2));
+    REQUIRE(*Second.Get<FValueIdentity>(Probe)==Bound->Identity());
+    World.Reset();
+    FRun Again(G,World);
+    REQUIRE(Again.Bind(Src,100,9) && Again.Require(Mid) && Again.Execute() && Again.Commit());
+    REQUIRE(Again.Identity(Mid)->Revision()==1 && Again.Identity(Mid)!=First.Identity(Mid));
+    // A receiving graph sees the same bare number on every request.
+    FInstance Receiver;
+    const auto Consume = [&](const TDelivery<int>& Delivery,int Expected)
+    {
+        FRun Run(G,Receiver);
+        REQUIRE(Run.BindDelivery(Src,Delivery) && Run.Require(Mid) && Run.Execute() && Run.Commit());
+        REQUIRE(*Run.Get<int>(Mid)==Expected && Run.Stats().Executed==1);
+    };
+    Consume(*Computed,5);
+    Consume(*Bound,43);
+    Consume(*Again.Deliver(Mid),11);
+}
+
+void Attempts()
+{
+    FGraph G;
+    const auto Prev = G.Input<int>("Previous"), Delta = G.Input<int>("Delta");
+    const auto Next = G.Evolve("Evolution",Prev,[](int A,int B){ return A+B; },Delta);
+    std::string Error;
+    REQUIRE(G.Compile(Error));
+    TTimeline<int> Clock, Other;
+    REQUIRE(G.Evolves(Prev,Next) && !G.Evolves(Delta,Next));
+    const TSample<int> Start{std::make_shared<const int>(40),100,5};
+    REQUIRE(Clock.Reset(Start) && Other.Reset(Start));
+    const auto Submit = [&](TTimeline<int>& Line,int Value,FRevision Version)
+    {
+        TTimeline<int>::FTicket Ticket;
+        auto Run = Line.Begin(G,Prev);
+        REQUIRE(Run.Bind(Delta,Version,Value) && Run.Require(Next) && Run.Execute());
+        REQUIRE(Line.Stage(std::move(Run),Next,Version,Ticket));
+        return Ticket;
+    };
+    const auto Old = Submit(Clock,1,101), Foreign = Submit(Other,1,101);
+    REQUIRE(!Clock.Confirm(Foreign,6) && Clock.Cancel(Old));
+    const auto Retry = Submit(Clock,2,102);
+    REQUIRE(!Clock.Confirm(6) && !Clock.Confirm(Old,6) && !Clock.Cancel(Old));
+    REQUIRE(!Clock.Confirm(Retry,7) && Clock.Pending() && Clock.Current().Version==100);
+    REQUIRE(Clock.Confirm(Retry,6) && *Clock.Current().Value==42 && !Clock.Confirm(Retry,6));
+    REQUIRE(Clock.Reset(Start));
+    const auto Reborn = Submit(Clock,1,101);
+    REQUIRE(!Clock.Confirm(Old,6) && Clock.Confirm(Reborn,6) && *Clock.Current().Value==41);
+    REQUIRE(Other.Confirm(Foreign,6));
+}
+
+void HostGate(FTaskSystem& Tasks)
+{
+    // The driver consumes an explicit host value before declaring any passes.
+    FGraph G;
+    const auto Count = G.Input<int>("Count");
+    const auto Visible = G.Map("Visible",[](int N){return N>0;},Count);
+    int Recordings{};
+    const auto Gate = G.Add<bool>("SelectPass",{Visible},[&](FContext& C)
+    {
+        const bool Needed = C.Read<bool>(0);
+        if (Needed) ++Recordings;
+        return C.Write(Needed);
+    },1,EPolicy::Transient);
+    FInstance World;
+    std::string Error;
+    REQUIRE(G.Compile(Error));
+    FRun Forbidden(G,World);
+    REQUIRE(Forbidden.Bind(Count,1,1) && Forbidden.Require(Visible) && Forbidden.Require(Gate));
+    REQUIRE(!Forbidden.PrepareHost() && !Forbidden.Execute() && Recordings==0);
+    for (int I : {0,1})
+    {
+        FRun Run(G,World);
+        REQUIRE(Run.Bind(Count,FRevision(I),I) && Run.Request({Visible,0,{},EDeadline::Host}));
+        REQUIRE(Run.Require(Gate) && ScheduleMixed(Run,Tasks));
+        REQUIRE(Recordings==I && *Run.Get<bool>(Gate)==bool(I) && Run.Commit());
+    }
+}
+
 void Temporal(FTaskSystem& Tasks)
 {
     FGraph G;
@@ -423,6 +587,10 @@ class FGraphCases final : public FEngineBase
         Projections(Tasks);
         Columns(Tasks);
         Mixed(Tasks);
+        Handoffs();
+        CacheOrigins();
+        Attempts();
+        HostGate(Tasks);
         Temporal(Tasks);
         Deadlines(Tasks);
         Invalid(Tasks);

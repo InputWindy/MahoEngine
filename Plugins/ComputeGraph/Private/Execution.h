@@ -19,6 +19,9 @@ struct FNode
     ETransfer Transfer;
     FKernel Kernel;
     std::vector<std::size_t> Parents;
+    bool AllowOverride;
+    std::string Semantic;
+    unsigned Width;
 };
 
 struct FDefinition
@@ -45,7 +48,13 @@ struct FStamp
     bool Supplied{};
     std::optional<std::uint64_t> Step;
     std::optional<std::uint64_t> Newest;
-    bool operator==(const FStamp&) const = default;
+    std::shared_ptr<const FValueIdentity> Imported{};
+    bool operator==(const FStamp& Other) const noexcept
+    {
+        return Version == Other.Version && Supplied == Other.Supplied && Step == Other.Step
+            && Newest == Other.Newest && (Imported == Other.Imported ||
+                (Imported && Other.Imported && *Imported == *Other.Imported));
+    }
 };
 
 struct FValue
@@ -77,7 +86,8 @@ struct FState
 struct FWork
 {
     const FNode* Node{};
-    FViewKey View{};
+    const FExecution* Execution{};
+    FKey Key{};
     std::vector<FWork*> Parents;
     FValue Output;
     std::string Error;
@@ -116,6 +126,7 @@ struct FExecution
         return {Port, Graph->Nodes[Port].PerView ? View : 0};
     }
     bool Reject(std::string Message);
+    [[nodiscard]] FValueIdentity Identity(const FWork&) const noexcept;
     bool IsCurrent(const FState&) const noexcept;
     bool Prepare();
     static void Evaluate(FWork& Item) noexcept;

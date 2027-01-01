@@ -13,6 +13,31 @@
 
 namespace Maho
 {
+// Logical results of the authored program. Optical opacity participates
+// in compositing, never in silhouette coverage.
+enum class ESurfaceOutput : std::uint16_t
+{
+    Position = 1, Coverage = 2, Silhouette = 3,
+    BaseColor = 4, Emissive = 8, Roughness = 16, Metallic = 32, Normal = 64, OpticalOpacity = 128,
+    Surface = 252, All = 255
+};
+
+[[nodiscard]] constexpr ESurfaceOutput operator|(ESurfaceOutput A, ESurfaceOutput B) noexcept
+{
+    return static_cast<ESurfaceOutput>(static_cast<unsigned>(A) | static_cast<unsigned>(B));
+}
+
+[[nodiscard]] constexpr bool UsesAnySurfaceOutput(ESurfaceOutput Outputs, ESurfaceOutput Mask) noexcept
+{
+    return (static_cast<unsigned>(Outputs) & static_cast<unsigned>(Mask)) != 0;
+}
+
+[[nodiscard]] constexpr bool HasSurfaceOutputs(ESurfaceOutput Available, ESurfaceOutput Requested) noexcept
+{
+    return Available <= ESurfaceOutput::All && Requested != ESurfaceOutput{}
+        && (Available | Requested) == Available;
+}
+
 enum class EMaterialInput : std::uint8_t
 {
     UV, Color, Data, Texture2D, Float, Float2, Float3, Float4, Payload,
@@ -46,6 +71,13 @@ struct FMaterialInputUsage
 
 namespace MaterialExpressionDetail
 {
+    // Only the generated accessor layer may expand a backend sampling macro.
+    // Raw slots bypass the source field table and its texture dependency.
+    [[nodiscard]] constexpr bool IsInternalSampler(std::string_view Word) noexcept
+    {
+        return Word.starts_with("MAHO_SAMPLE_");
+    }
+
     [[nodiscard]] constexpr std::optional<EMaterialInput> GraphInput(std::string_view Token) noexcept
     {
         using E = EMaterialInput;
@@ -166,7 +198,7 @@ namespace MaterialExpressionDetail
                 *InputExtent = std::max(*InputExtent, Id + 1);
                 continue;
             }
-            if (Token.starts_with("SampleMaterial") || Token.starts_with("maho") || Token.starts_with("MahoPayload")
+            if (IsInternalSampler(Token) || Token.starts_with("SampleMaterial") || Token.starts_with("maho") || Token.starts_with("MahoPayload")
                 || Token == "MahoSurfaceModel" || Token == "FSurfaceModel" || Token == "beginSurface"
                 || ((Unlit || Geometry) && Token == "SetShadingModel")) return false;
             if (Token == "Params" || Token == "VisibleRows" || Token == "RasterData" || Token == "main"
@@ -349,6 +381,7 @@ struct FMaterialVarying
     std::string Name;
     EMaterialInput Type{};
     std::string Expression;
+    bool operator==(const FMaterialVarying&) const = default;
     [[nodiscard]] bool IsValid() const noexcept
     {
         return Type>=EMaterialInput::Float && Type<=EMaterialInput::Float4 && !Name.empty()
@@ -388,6 +421,7 @@ struct FMaterialBinding
     EMaterialInput Type{};
     std::uint32_t Index{};
     bool Position{}, Coverage{}, Surface{}, Vertex{};
+    bool operator==(const FMaterialBinding&) const = default;
     [[nodiscard]] bool IsGraphResource() const noexcept
     {
         return Type >= EMaterialInput::GraphTexture2D && Type <= EMaterialInput::GraphBuffer;
@@ -413,6 +447,14 @@ struct FMaterialSurfaceProgram
     std::string Name{};
     std::vector<FMaterialBinding> Bindings{};
     std::vector<FMaterialVarying> Varyings{};
+    // A static promise about requested outputs, independent of which
+    // expressions were retained to compute them. Includes host defaults.
+    ESurfaceOutput Outputs = ESurfaceOutput::All;
+    bool operator==(const FMaterialSurfaceProgram&) const = default;
+    [[nodiscard]] bool Supports(ESurfaceOutput Requested) const noexcept
+    {
+        return HasSurfaceOutputs(Outputs,Requested);
+    }
     [[nodiscard]] const FMaterialBinding* Find(std::string_view Key) const noexcept
     {
         for (const auto& Item : Bindings) if (Item.Name == Key) return &Item;
@@ -492,6 +534,11 @@ struct FMaterialSurfaceProgram
     }
     [[nodiscard]] bool IsValid(bool Unlit = false) const noexcept
     {
+        if (!Supports(Outputs)
+            || (!Supports(ESurfaceOutput::Position) && !Silhouette.WorldPositionOffset.empty())
+            || (!Supports(ESurfaceOutput::Coverage) && !Silhouette.Coverage.empty())
+            || (!UsesAnySurfaceOutput(Outputs,ESurfaceOutput::Surface) && (!Body.empty() || !Varyings.empty())))
+            return false;
         FMaterialInputUsage Used{};
         MaterialExpressionDetail::FVaryingLayout Layout;
         for (const auto& V : Varyings)

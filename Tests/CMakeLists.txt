@@ -13,3 +13,5 @@ if(NOT CMAKE_CROSSCOMPILING)
         -P "${CMAKE_CURRENT_SOURCE_DIR}/BuildProfiles/Verify.cmake")
     set_tests_properties(Build.ProviderSelection PROPERTIES TIMEOUT 180)
 endif()
+
+include(ComputeAcceptance.cmake)

@@ -16,7 +16,7 @@ FPort FGraph::Declare(FKernelDesc Desc, const std::type_info& Type, std::span<co
     Detail::FNode Node{std::string(Desc.Name), Type, Desc.Revision, Desc.TemporaryBytes,
                        External, PerView, Desc.Policy == EPolicy::Transient, Desc.Policy == EPolicy::Batch,
                        Desc.Policy == EPolicy::Evolution, Desc.Transfer,
-                       std::move(Kernel), {}};
+                       std::move(Kernel), {}, Desc.AllowOverride, std::string(Desc.Semantic), Desc.Width};
     for (const auto& Input : Inputs)
     {
         if (!Graph.Owns(Input))
@@ -74,10 +74,27 @@ bool FGraph::Compile(std::string& Error, FCapabilities Capabilities)
 
 bool FGraph::IsCompiled() const noexcept { return Definition && Definition->Compiled; }
 
+std::optional<FKernelDesc> FGraph::Describe(FPort Port) const noexcept
+{
+    if (!Definition || !Definition->Owns(Port)) return {};
+    const auto& N = Definition->Nodes[Port.Index];
+    const auto Policy = N.Transient ? EPolicy::Transient : N.Evolution ? EPolicy::Evolution
+        : N.Batch ? EPolicy::Batch : EPolicy::Reusable;
+    return FKernelDesc{N.Name, N.Revision, Policy, N.TemporaryBytes, N.Transfer,
+                       N.AllowOverride && !N.Transient && !N.Evolution, N.Semantic, N.Width};
+}
+
 bool FGraph::Supports(FPort Port, EDeadline Deadline) const noexcept
 {
     return IsCompiled() && Definition->Owns(Port)
         && (Deadline == EDeadline::Recording || (Deadline == EDeadline::Host && !Definition->Nodes[Port.Index].Transient));
+}
+
+bool FGraph::Evolves(FPort Previous, FPort Next) const noexcept
+{
+    if (!IsCompiled() || !Definition->Owns(Previous) || !Definition->Owns(Next)) return false;
+    const auto& Node = Definition->Nodes[Next.Index];
+    return Node.Evolution && !Node.Parents.empty() && Node.Parents.front() == Previous.Index;
 }
 
 namespace Detail
@@ -118,7 +135,8 @@ bool FExecution::Prepare()
         auto& Job = It->second;
         const auto& Node = Graph->Nodes[K.Node];
         Job.Node = &Node;
-        Job.View = K.View;
+        Job.Execution = this;
+        Job.Key = K;
         if (auto Supplied = Bindings.find(K); Supplied != Bindings.end())
         {
             Job.Output = Supplied->second;
@@ -175,7 +193,8 @@ bool FExecution::Prepare()
         }
         if (Node.Evolution)
         {
-            if (!Advances || Job.Parents.front()->Output.Stamp.Step != Step - 1)
+            const auto& Prior = Job.Parents.front()->Output.Stamp;
+            if (!Advances || Prior.Step != Step - 1 || Prior.Newest != Step - 1)
                 return Reject(Node.Name + ": missing exact previous step");
             for (std::size_t I=1; I<Job.Parents.size(); ++I)
             {

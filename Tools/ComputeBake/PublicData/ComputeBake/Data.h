@@ -3,6 +3,7 @@
 
 #include <Asset/AssetTypes.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <span>
@@ -21,6 +22,9 @@ struct FDataCodec
     std::function<bool(std::span<const std::byte>)> Accept;
     // Called only on a miss. Capture the immutable input or a completed result.
     std::function<bool(std::vector<std::byte>&, std::string&)> Encode;
+    // Optional producer protocol discriminator for the local source cache.
+    // Never a replacement for Accept's validation of the domain payload.
+    std::uint64_t ProducerRevision{};
 };
 
 struct FDataProduct

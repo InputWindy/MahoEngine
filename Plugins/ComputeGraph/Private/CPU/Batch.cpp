@@ -40,11 +40,8 @@ struct Detail::FTaskAdapter
 static bool Schedule(FRun& Run, FTaskSystem& Tasks, bool AllowDriver)
 {
     using namespace Detail;
-    if (!Run.Prepare()) return false;
+    if (!(AllowDriver ? Run.Prepare() : Run.PrepareHost())) return false;
     auto& E = FTaskAdapter::Execution(Run);
-    if (!AllowDriver)
-        for (const auto* Job : E.Pending)
-            if (Job->Node->Transient) return E.Reject("Driver-only operation in a CPU batch");
     E.Phase = EPhase::Running;
     std::vector<FTaskHandle> Handles;
     Handles.reserve(E.Pending.size());

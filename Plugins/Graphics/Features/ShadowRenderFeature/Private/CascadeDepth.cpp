@@ -4,6 +4,7 @@
 #include "CascadeProjection.h"
 
 #include <RenderFramework/IRenderFeature.h>
+#include <Material/SurfaceDependencies.h>
 #include <Material/SurfaceProgram.h>
 
 #include <algorithm>
@@ -299,9 +300,13 @@ bool Collect(const FRDGGraphView& Graph, const FCascadeGeometry& Geometry, const
         {
             if (!Geometry.Silhouettes || Draw.Program > Geometry.Silhouettes->Programs.size()
                 || (!Columns.MaterialWords() && Draw.InputRow)
-                || !Columns.Fits(Vertices, std::uint64_t{Draw.InputRow} + 1, Words)
-                || (Columns.Inputs.Textures && Geometry.Textures.empty()
-                    && Geometry.Silhouettes->Programs[Draw.Program-1].Inputs().Textures)) return false;
+                || !Columns.Fits(Vertices, std::uint64_t{Draw.InputRow} + 1, Words)) return false;
+            if (Columns.Inputs.Textures && Geometry.Textures.empty())
+            {
+                const auto Inputs = GetMaterialSilhouetteDependencies(Geometry.Silhouettes->Programs[Draw.Program-1],
+                    Draw.bVertexDisplacement ? ESurfaceOutput::Silhouette : ESurfaceOutput::Coverage);
+                if (!Inputs || Inputs->Inputs.Textures) return false;
+            }
             const auto Base = static_cast<std::uint32_t>(Vertices * Columns.VertexWords()
                                                        + Draw.InputRow * Columns.MaterialWords());
             // FMaterialSilhouettes uses one-based IDs up to INT32_MAX.

@@ -29,7 +29,11 @@ private:
         const auto& Source = Document.Source;
         const auto& Program = Document.Program;
         DecodedBytes = sizeof(FSurfaceAsset) - sizeof(FResidentAsset)
-            + Source.Name.size() + Source.Surface.size() + Program.Name.size() + Program.Body.size();
+            + Source.Name.size() + Source.Surface.size() + Program.Name.size() + Program.Body.size()
+            + Source.WorldPositionOffset.size() + Source.Coverage.size()
+            + Program.Silhouette.WorldPositionOffset.size() + Program.Silhouette.Coverage.size();
+        for (const auto& V : Source.Varyings) DecodedBytes += sizeof(V) + V.Name.size() + V.Expression.size();
+        for (const auto& V : Program.Varyings) DecodedBytes += sizeof(V) + V.Name.size() + V.Expression.size();
         for (const auto& Field : Source.Inputs) DecodedBytes += sizeof(Field) + Field.Name.size();
         for (const auto& Binding : Program.Bindings) DecodedBytes += sizeof(Binding) + Binding.Name.size();
         for (const auto& Value : Document.Parameters)

@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace Maho::ComputeRDG
 {
@@ -16,11 +17,16 @@ struct FBufferStep
     std::uint64_t From{}, To{};
     [[nodiscard]] bool BelongsTo(const FRDGGraphView& Graph) const noexcept
     {
-        return Declaration && Declaration == Graph.SubmissionTicket();
+        return Declaration && Declaration == Graph.SubmissionTicket()
+            && Previous == BoundPrevious && Candidate == BoundCandidate && From == Start && To == End;
     }
 private:
     friend class FBufferState;
     FRDGSubmissionTicket Declaration;
+    // Keep source-compatible, readable fields. A modified copy is never
+    // authority for another buffer or interval in the same declaration.
+    FRDGBufferHandle BoundPrevious, BoundCandidate;
+    std::uint64_t Start{}, End{};
 };
 
 // Identifies a value independently of the graph copying it. Two chains in the
@@ -30,13 +36,15 @@ class FBufferVersion final
 {
 public:
     [[nodiscard]] std::uint64_t Step() const noexcept { return Time; }
+    // Optional domain recipe, not a hash of the physical device bytes.
+    [[nodiscard]] std::uint64_t Recipe() const noexcept { return Content; }
     [[nodiscard]] explicit operator bool() const noexcept { return bool(Producer); }
     [[nodiscard]] bool operator==(const FBufferVersion&) const noexcept = default;
 private:
     friend class FBufferState;
     FRDGSubmissionTicket Producer;
     FRDGBufferHandle Output;
-    std::uint64_t Time{};
+    std::uint64_t Time{}, Content{};
 };
 
 enum class EPublication { Idle, Pending, Accepted, Cancelled, Failed, Quarantined };
@@ -54,6 +62,7 @@ public:
     FBufferState& operator=(const FBufferState&) = delete;
 
     [[nodiscard]] std::uint64_t Step() const noexcept { return Current.Step(); }
+    [[nodiscard]] std::uint64_t SizeBytes() const noexcept { return Desc.SizeBytes; }
     [[nodiscard]] EPublication Poll() noexcept;
     [[nodiscard]] FBufferVersion Version() const noexcept { return Quarantined ? FBufferVersion{} : Current; }
 
@@ -85,6 +94,24 @@ public:
         Recording = true;
         if (!Record(Binding)) return {};
         return Finish(Graph, Binding);
+    }
+
+    // The producer derives a nonzero recipe from the inputs actually
+    // recorded. It travels with the exact candidate through cancellation,
+    // acceptance and readback. The ordinary RecordRDG path has no recipe.
+    template<class TRecord>
+    [[nodiscard]] FRDGBufferHandle RecordVersionedRDG(FRDGGraphView& Graph, std::uint64_t From, std::uint64_t To,
+        std::span<const std::byte> Initial, TRecord&& Record)
+    {
+        static_assert(std::is_same_v<std::invoke_result_t<TRecord&,const FBufferStep&>,std::uint64_t>);
+        std::uint64_t Recipe{};
+        auto Result = RecordRDG(Graph, From, To, Initial, [&](const FBufferStep& Step)
+        {
+            Recipe = Record(Step);
+            return Recipe != 0;
+        });
+        if (Result.IsValid()) Pending.Content = Recipe;
+        return Result;
     }
 
 private:

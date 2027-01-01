@@ -52,6 +52,8 @@ public:
         Private::FShadowInputs Extra;
         Private::FShadowImages Registry{Caps, Images, {}, {}};
         std::vector<U32> InputRows;
+        std::vector<ESurfaceOutput> Stages;
+        Private::IncludeShadowStages(Selected, Input.Surfaces, Stages);
         U32 RowCount = 0;
         for (const auto& S : Selected)
         {
@@ -70,7 +72,7 @@ public:
                 }
                 if (InputRows[Row] == UINT32_MAX)
                 {
-                    if (!Extra.AddMaterial(Surface, Registry, &Samples))
+                    if (!Extra.AddMaterial(Surface, Stages[Row], Registry, &Samples))
                         return Fail("Invalid cascade silhouette sample, constant or storage range");
                     InputRows[Row] = Extra.Layout.MaterialWords() ? RowCount++ : 0;
                 }

@@ -42,41 +42,6 @@ void CheckLayout()
     CHECK(!Format.Column(3,{0,1}) && !Format.Column(1,{1,Max}) && !Format.Column(2,{Max,1}));
 }
 
-std::vector<FEvent> MakeBatch(U Step)
-{
-    const U Count=Step<=5?EventLimit:Step==6?5u:Step==7?3u:0u;
-    std::vector<FEvent> Batch;
-    for (U I=0; I<Count; ++I)
-    {
-        const auto Lane=(((Step-1)%Life)*EventLimit+I)*Births;
-        Batch.push_back({Step,Step*100+I+1,Lane,0.25f*(I%4),-0.25f*(I+1)});
-    }
-    std::reverse(Batch.begin(),Batch.end());
-    if (!Batch.empty()) Batch.push_back(Batch.front());
-    return Batch;
-}
-
-// This reference never indexes resident storage. Only the comparison knows the permutation.
-FState Advance(const FState& Prior,U Step,std::span<const FEvent> Batch)
-{
-    const auto Spawn=[](const FEvent& E,FIdentity Id,FData::FRow& Row)
-    {
-        Row={E.Lane+Id.Ordinal,E.Height,E.Velocity+float(Id.Ordinal)*0.25f,0u};
-        return true;
-    };
-    const auto Update=[](FIdentity,FData::FRow& Row,const auto&)
-    {
-        auto& [Lane,Y,V,Hits]=Row;
-        V-=0.25f;
-        Y+=V;
-        if (Y<0.0f) { Y=-Y; V*=-0.5f; ++Hits; }
-        return EResponse::Keep;
-    };
-    FState Result;
-    CHECK(Prior.Advance(StepRules,Step,Batch,Spawn,Update,Result));
-    return Result;
-}
-
 struct FRequest
 {
     FRing::FTicket Ticket;
@@ -138,6 +103,7 @@ class FGPUParticleCases final : public FEngineBase
         const FWords Initial{};
         FState Reference;
         FDeviceView Old;
+        FTransition Pair;
         FRequest Prior;
         U Cancelled=0,Passes=0,Born=0,Retired=0,ContactRows=0;
         std::array<U,2> Uses{};
@@ -145,7 +111,7 @@ class FGPUParticleCases final : public FEngineBase
         {
             const auto From=State.Step();
             CHECK(From==Step-1);
-            const auto Batch=MakeBatch(Step);
+            const auto Batch=MakeBatch(Step,Step<=5?EventLimit:Step==6?5u:Step==7?3u:0u);
             auto Next=Advance(Reference,Step,Batch);
             const auto Seed=From?std::span<const std::byte>{}:std::as_bytes(std::span(Initial));
             const auto Reject=Step==2 || Step==5;
@@ -159,7 +125,7 @@ class FGPUParticleCases final : public FEngineBase
                 const auto Record=[&](const FBufferStep& Binding)
                 {
                     const FRecording R{Graph.View(),Device.GetCapabilities(),Binding,Layout};
-                    CHECK(!Old.BelongsTo(R.Graph));
+                    CHECK(!Old.BelongsTo(R.Graph) && !Pair.BelongsTo(R.Graph));
                     auto Bad=R;
                     Bad.State.Candidate=Bad.State.Previous;
                     CHECK(!OpenStep(Bad));
@@ -186,7 +152,14 @@ class FGPUParticleCases final : public FEngineBase
                         else Input.at(1).Lane=Slots;
                     }
                     const auto Recorded=Plan.Record(R,{Pipeline,std::move(Input)});
-                    if (Recorded) CHECK(HasProducer(*Open) && !OpenStep(R));
+                    Pair=FTransition::Capture(R);
+                    CHECK(Pair.BelongsTo(R.Graph)==Recorded);
+                    if (Recorded)
+                    {
+                        CHECK(HasProducer(*Open) && !OpenStep(R));
+                        CHECK(Pair.Step()==Step && Pair.Current().Buffer()==Binding.Candidate
+                            && Pair.Previous().Buffer()==Binding.Previous);
+                    }
                     return Recorded;
                 };
                 const auto Output=State.RecordRDG(Graph.View(),From,Step,Seed,Record);
@@ -203,6 +176,16 @@ class FGPUParticleCases final : public FEngineBase
                 CHECK(Ticket && RecordReadback(Graph.View(),Output,Ticket.Destination,DownloadDesc));
                 if (Cancel)
                 {
+                    // A second write after the handoff must invalidate the
+                    // read-only transition, even for the original graph.
+                    CHECK(Pair.BelongsTo(Graph.View()));
+                    const auto Target=Step==5 ? Pair.Previous().Buffer() : Output;
+                    CHECK(Graph.AddPass("Particle.UnexpectedWriter",[Target](IRDGPassBuilder& Pass)->FRDGExecuteFn
+                    {
+                        if (!Pass.WriteBuffer(Target,ERHIBufferState::StorageReadWrite)) return {};
+                        return [](const FRDGPassContext&){};
+                    }));
+                    CHECK(!Graph.HasBuildError() && !Pair.BelongsTo(Graph.View()) && !State.Candidate(Graph.View()));
                     Graph.Abort();
                     CHECK(State.Poll()==EPublication::Cancelled && State.Step()==From && Ring.Cancel(Ticket));
                     Cancel=false;

@@ -419,7 +419,7 @@ public:
     enum class EReject { None, BeforeExecute, AfterUpload, Recording };
     EReject Reject = EReject::None;
     bool DidReject = false;
-    bool ExpectMotion = false, FullMotion = false;
+    bool ExpectMotion = false, FullMotion = false, CaptureMotion = false;
     bool HasLate = false;
     bool HasVisibility = false;
     FCounts Late{};
@@ -462,7 +462,7 @@ public:
         const auto* Images = Ctx.Blackboard->Find<FRenderViews>();
         if (!Images || !Images->Main.SceneDepth.Texture.IsValid()) return Ctx.RequestAbort();
         if (Images->Main.Velocity.Texture.IsValid() != ExpectMotion) return Ctx.RequestAbort();
-        if (const auto Motion = Images->Main.Velocity.Texture; Motion.IsValid())
+        if (const auto Motion = Images->Main.Velocity.Texture; Motion.IsValid() && !CaptureMotion)
         {
             const bool Full = FullMotion;
             if (!std::ranges::all_of(Images->Captures, [](const auto& V){return V.bDepthOnly;})) return Ctx.RequestAbort();
@@ -484,7 +484,10 @@ public:
         if (!std::ranges::all_of(Captures, [](const auto& V) { return V.bDepthOnly && V.SceneDepth.Texture.IsValid(); }))
         {
             if (Captures.size() != 2) return Ctx.RequestAbort();
-            const std::array Targets{Captures[0].SceneColor.Texture, Captures[1].SceneColor.Texture};
+            const bool Velocity = CaptureMotion;
+            const std::array Targets{
+                Velocity ? Captures[0].Velocity.Texture : Captures[0].SceneColor.Texture,
+                Velocity ? Captures[1].Velocity.Texture : Captures[1].SceneColor.Texture};
             for (const auto Target : Targets)
             {
                 const auto CaptureDesc = Ctx.Builder.GetTextureDesc(Target);
@@ -501,7 +504,7 @@ public:
                 return [=](const FRDGPassContext& C)
                 {
                     FRHITextureCopyRegion Region{};
-                    Region.TextureOffset = {int(.59f * Side), Side / 2, 0};
+                    Region.TextureOffset = {Velocity ? int(Side/2+20) : int(.59f * Side), Side / 2, 0};
                     Region.Extent = {1,1,1};
                     for (unsigned I = 0; I < 2; ++I)
                         C.CommandList.CopyTextureToBuffer(C.GetRHITexture(Targets[I]), C.GetRHIBuffer(Dst),

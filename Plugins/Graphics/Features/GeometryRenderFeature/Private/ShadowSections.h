@@ -3,6 +3,7 @@
 
 #include "ShadowVertex.h"
 #include <Material/MaterialTypes.h>
+#include <Material/SurfaceDependencies.h>
 #include <ShadowRenderFeature/SilhouetteInputs.h>
 
 #include <algorithm>
@@ -58,30 +59,39 @@ struct FShadowInputs
     std::vector<U32> Materials;
     std::vector<U32> Vertices;
 
-    bool AddMaterial(const FSurface& S, FShadowImages& Images, std::vector<U32>* Sampled = nullptr,
-                     bool Programmed = true)
+    bool AddMaterial(const FSurface& S, ESurfaceOutput Stages, FShadowImages& Images,
+                     std::vector<U32>* Sampled = nullptr)
     {
+        if (Stages != ESurfaceOutput{} && !S.Program.Supports(Stages)) return false;
         const auto Words = Layout.MaterialWords();
         if (!Words) return true;
-        const auto Used = Programmed ? S.Program.Silhouette.Inputs() : FMaterialInputUsage{};
         const auto Base = Materials.size();
-        if (Used.Textures > S.Program.TextureCount || Used.Textures > S.Samples.size() || Used.Values > S.Values.size()
-            || Words > UINT32_MAX - Base || Base + Words > Images.Caps.MaxStorageBufferRange / 4) return false;
+        if (Words > UINT32_MAX - Base || Base + Words > Images.Caps.MaxStorageBufferRange / 4) return false;
+        // Keep the original shader ABI. A skipped displacement can leave a
+        // hole before a higher numbered slot that is still read by coverage.
         Materials.resize(Base + Words);
-        for (U32 I = 0; I < Used.Textures; ++I)
+        if (Stages == ESurfaceOutput{}) return true;
+        const auto Used = GetMaterialSilhouetteDependencies(S.Program.Silhouette, Stages);
+        if (!Used || Used->Textures.size() > S.Program.TextureCount || Used->Textures.size() > S.Samples.size()
+            || Used->Values.size() > S.Values.size()) return false;
+        for (U32 I = 0; I < Used->Textures.size(); ++I)
         {
+            if (!Used->Textures[I]) continue;
             U32 Image;
             if (!Images.Add(S.Samples[I], Image, true)) return false;
             Materials[Base + I] = S.Samples[I].BindlessIndex;
             if (Sampled) Sampled->push_back(Image);
         }
-        auto Offset = Base + Layout.Inputs.Textures;
-        for (U32 I = 0; I < Used.Values; ++I)
+        for (U32 I = 0; I < Used->Values.size(); ++I)
+        {
+            if (!Used->Values[I]) continue;
+            auto Offset = Base + Layout.Inputs.Textures + 4u * I;
             for (float F : S.Values[I])
             {
                 if (!std::isfinite(F)) return false;
                 Materials[Offset++] = std::bit_cast<U32>(F);
             }
+        }
         return true;
     }
 
@@ -127,6 +137,23 @@ struct FShadowSection
     bool Programmed = false;
     bool DisableDisplacement = false;
 };
+
+// One material row may serve both displaced and stationary objects.
+// Collect the union before the first row is packed, independent of draw order.
+inline void IncludeShadowStages(std::span<const FShadowSection> Sections, std::span<const FSurface> Surfaces,
+                                std::vector<ESurfaceOutput>& Stages)
+{
+    Stages.resize(Surfaces.size());
+    for (const auto& Section : Sections)
+    {
+        if (!Section.Programmed) continue;
+        const auto Row = Section.Candidate->Draw.MaterialIndex;
+        const auto& Silhouette = Surfaces[Row].Program.Silhouette;
+        if (!Silhouette.Coverage.empty()) Stages[Row] = Stages[Row] | ESurfaceOutput::Coverage;
+        if (!Section.DisableDisplacement && !Silhouette.WorldPositionOffset.empty())
+            Stages[Row] = Stages[Row] | ESurfaceOutput::Position;
+    }
+}
 
 inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowSection>& Selected,
                                  FMaterialSilhouettes& Silhouettes, std::string& Error, std::size_t Begin = 0,

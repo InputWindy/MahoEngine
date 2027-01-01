@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include <ComputeAsset/Snapshot.h>
 #include <ComputeCPU/Batch.h>
-#include <ComputeField/Height.h>
+#include <ComputeField/HeightBinding.h>
 #include <EntryPoint.h>
 #include <Runtime/EngineBase.h>
 #include <VFS/IVFS.h>
@@ -79,11 +79,12 @@ class FPlayback final : public FEngineBase
         std::string Error;
         if (!Graph.Compile(Error)) return 1;
         Compute::FInstance World;
+        const auto Binding = HeightBinding(Source.Find(Wanted).Value);
         TaskSystem().Advance(1);
         for (int I=0; I<2; ++I)
         {
             Compute::FRun Run(Graph,World);
-            if (!Source.Bind(Run, Input, Wanted)
+            if (!Run.BindSample(Input, Binding, Wanted.Time)
                 || !Run.Request({Output,0,Wanted.Time}) || !Compute::ScheduleCPU(Run,TaskSystem())
                 || Run.ActualStep(Output)!=Expected.Step || !Run.Commit()) return 1;
             auto Range = Run.Get<FRange>(Output);

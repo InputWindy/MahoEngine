@@ -9,7 +9,7 @@
 
 namespace Maho::Compute
 {
-namespace Detail { struct FDefinition; }
+namespace Detail { struct FDefinition; struct FState; struct FExecution; }
 using FRevision = std::uint64_t;
 using FViewKey = std::uint64_t;
 
@@ -53,6 +53,9 @@ struct FKernelDesc
     EPolicy Policy = EPolicy::Reusable;
     std::size_t TemporaryBytes = 0;
     ETransfer Transfer = ETransfer::None;
+    bool AllowOverride = true;
+    std::string_view Semantic{};
+    unsigned Width{};
 };
 
 // A selected operation. The name borrows storage from the compiled definition.
@@ -108,6 +111,33 @@ struct TSample
     std::shared_ptr<const T> Value;
     FRevision Version{};
     std::uint64_t Step{};
+};
+
+// An in-process cache key. Weak owners distinguish plan, instance and reset
+// without keeping their values or callbacks alive. Not a persistent revision.
+class FValueIdentity final
+{
+public:
+    [[nodiscard]] FRevision Revision() const noexcept { return Number; }
+    [[nodiscard]] bool Supplied() const noexcept { return External; }
+    [[nodiscard]] std::optional<std::uint64_t> OldestStep() const noexcept { return First; }
+    [[nodiscard]] std::optional<std::uint64_t> NewestStep() const noexcept { return Last; }
+    [[nodiscard]] bool operator==(const FValueIdentity& Other) const noexcept
+    {
+        return Number == Other.Number && External == Other.External && Port == Other.Port
+            && View == Other.View && First == Other.First && Last == Other.Last
+            && !Plan.owner_before(Other.Plan) && !Other.Plan.owner_before(Plan)
+            && !Owner.owner_before(Other.Owner) && !Other.Owner.owner_before(Owner);
+    }
+private:
+    friend struct Detail::FExecution;
+    std::weak_ptr<const Detail::FDefinition> Plan;
+    std::weak_ptr<const Detail::FState> Owner;
+    std::size_t Port{};
+    FViewKey View{};
+    FRevision Number{};
+    bool External{};
+    std::optional<std::uint64_t> First, Last;
 };
 
 struct FRunStats

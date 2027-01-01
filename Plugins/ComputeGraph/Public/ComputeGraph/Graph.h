@@ -45,6 +45,7 @@ public:
     }
     [[nodiscard]] FViewKey View() const noexcept;
     [[nodiscard]] FRevision InputRevision(std::size_t Index) const;
+    [[nodiscard]] FValueIdentity InputIdentity(std::size_t Index) const;
     FContext(const FContext&) = delete;
     FContext& operator=(const FContext&) = delete;
 private:
@@ -70,10 +71,16 @@ public:
     FGraph(FGraph&&) noexcept = default;
     FGraph& operator=(FGraph&&) noexcept = default;
 
-    template<class T> TResourceRef<T> Input(std::string_view Name, bool PerView = false)
+    template<class T> TResourceRef<T> Input(std::string_view Name, bool PerView = false,
+                                          std::string_view Semantic = {}, unsigned Width = 0)
     {
-        return TResourceRef<T>(Declare({Name}, typeid(T), {}, {}, true, PerView));
+        FKernelDesc Desc{Name};
+        Desc.Semantic = Semantic;
+        Desc.Width = Width;
+        return TResourceRef<T>(Declare(Desc, typeid(T), {}, {}, true, PerView));
     }
+    // Producer declaration. String views expire on the next declaration or destruction.
+    [[nodiscard]] std::optional<FKernelDesc> Describe(FPort Port) const noexcept;
     template<class T> TResourceRef<T> Add(std::string_view Name, std::initializer_list<FPort> Inputs,
                                          FKernel Kernel, FRevision Revision = 1,
                                          EPolicy Policy = EPolicy::Reusable)
@@ -143,6 +150,7 @@ public:
     [[nodiscard]] bool Compile(std::string& Error, FCapabilities Capabilities = {});
     [[nodiscard]] bool IsCompiled() const noexcept;
     [[nodiscard]] bool Supports(FPort Port, EDeadline Deadline) const noexcept;
+    [[nodiscard]] bool Evolves(FPort Previous, FPort Next) const noexcept;
 private:
     friend class FRun;
     FPort Declare(FKernelDesc, const std::type_info&, std::span<const FPort>, FKernel, bool, bool);
@@ -162,7 +170,25 @@ public:
     [[nodiscard]] std::uint64_t Step() const noexcept;
 private:
     friend class FRun;
+    template<class T> friend class TTimeline;
     std::shared_ptr<Detail::FState> State;
+};
+
+// An immutable handoff from a committed host output. The original identity
+// (including the entire sample window) survives subsequent graph boundaries.
+template<class T>
+class TDelivery final
+{
+    friend class FRun;
+    std::shared_ptr<const T> Value;
+    std::shared_ptr<const FValueIdentity> Source;
+    std::string Semantic;
+    unsigned Width{};
+    TDelivery(std::shared_ptr<const T> In, FValueIdentity Key, std::string_view Tag, unsigned Size)
+        : Value(std::move(In)), Source(std::make_shared<const FValueIdentity>(std::move(Key))),
+          Semantic(Tag), Width(Size) {}
+public:
+    [[nodiscard]] const FValueIdentity& Identity() const noexcept { return *Source; }
 };
 
 // Execute creates a candidate. Only an explicit Commit can replace the last confirmed snapshot.
@@ -194,8 +220,20 @@ public:
         if (!Time.Accepts(Sample.Step)) return RejectTime();
         return Supply(Port, Sample.Version, View, typeid(T), Sample.Value, Sample.Step);
     }
+    template<class T> bool BindDelivery(TResourceRef<T> Port, const TDelivery<T>& Delivery,
+                                        std::optional<FSampleTime> Time = {}, FViewKey View = 0)
+    {
+        if (!Delivery.Source) return RejectTime();
+        const auto& Key = Delivery.Identity();
+        if (Time && (!Key.OldestStep() || !Key.NewestStep() || !Time->Accepts(*Key.OldestStep())
+            || *Key.NewestStep() > Time->Step)) return RejectTime();
+        return Supply(Port, Key.Revision(), View, typeid(T), Delivery.Value, Key.OldestStep(),
+                      Delivery.Source, Delivery.Semantic, Delivery.Width);
+    }
     bool Request(const FDemand& Demand);
     [[nodiscard]] bool Prepare();
+    // Reject every selected device operation, including unrelated extra roots.
+    [[nodiscard]] bool PrepareHost();
     [[nodiscard]] std::vector<FPlannedKernel> Plan() const;
     // A missing decision means the port was culled or the plan is not available.
     [[nodiscard]] std::optional<FDecision> Explain(FPort Port, FViewKey View = 0) const noexcept;
@@ -205,6 +243,15 @@ public:
         return std::static_pointer_cast<const T>(Result(Port, View, typeid(T)));
     }
     [[nodiscard]] std::optional<std::uint64_t> ActualStep(FPort Port, FViewKey View = 0) const noexcept;
+    [[nodiscard]] std::optional<FValueIdentity> Identity(FPort Port, FViewKey View = 0) const noexcept;
+    template<class T> [[nodiscard]] std::optional<TDelivery<T>> Deliver(TResourceRef<T> Port, FViewKey View = 0) const
+    {
+        const auto Key = Identity(Port, View);
+        const auto Desc = DeliverySource(Port);
+        auto Value = Get<T>(Port, View);
+        if (!Key || !Desc || !Value) return {};
+        return TDelivery<T>(std::move(Value), *Key, Desc->Semantic, Desc->Width);
+    }
     [[nodiscard]] bool Commit();
     void Cancel() noexcept;
     [[nodiscard]] const std::string& Error() const noexcept;
@@ -216,8 +263,10 @@ private:
     bool Publish(bool Confirmed);
     bool IsEvolutionFor(const FInstance& Instance, FPort Output, const void* Prior, FRevision Version) const;
     bool RejectTime();
+    std::optional<FKernelDesc> DeliverySource(FPort) const noexcept;
     bool Supply(FPort, FRevision, FViewKey, const std::type_info&, std::shared_ptr<const void>,
-                std::optional<std::uint64_t> Step = {});
+                std::optional<std::uint64_t> Step = {}, std::shared_ptr<const FValueIdentity> Source = {},
+                std::string_view Semantic = {}, unsigned Width = 0);
     std::shared_ptr<const void> Result(FPort, FViewKey, const std::type_info&) const;
     std::unique_ptr<Detail::FExecution> Exec;
 };

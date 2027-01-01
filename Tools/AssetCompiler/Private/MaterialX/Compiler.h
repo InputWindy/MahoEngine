@@ -48,12 +48,15 @@ struct FCall
 class FTranslation
 {
 public:
-    FTranslation(const MX::DocumentPtr& Document, const FMaterialXOptions& Opt) : Doc(Document), Options(Opt) {}
+    FTranslation(const MX::DocumentPtr& Document, const FMaterialXOptions& Opt, ESurfaceOutput Selected)
+        : Doc(Document), Options(Opt), Outputs(Selected) {}
     FSurfaceDocument Build();
 private:
     using FKey = std::tuple<const MX::Element*,std::string,EPoint>;
     const MX::DocumentPtr& Doc;
     const FMaterialXOptions& Options;
+    ESurfaceOutput Outputs;
+    std::string BindingPrefix;
     FSurfaceDocument Result;
     std::map<FKey,FExpression> Done;
     std::set<const MX::Element*> Stack;

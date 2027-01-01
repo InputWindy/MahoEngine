@@ -16,7 +16,8 @@ struct FQuery
     std::uint32_t TargetStep{};
 };
 
-// Persistent content identity. Zero Digest denotes an invalid request.
+// Persistent recipe identity. Zero Digest denotes an invalid request.
+// Two accepted producers may differ within SampleTolerance.
 struct FHeightKey
 {
     std::uint32_t Width{}, Height{}, Step{};
@@ -34,6 +35,9 @@ enum class EDemand { Sample, ContinueSimulation };
 
 [[nodiscard]] FHeightKey Identify(const FQuery& Query);
 [[nodiscard]] bool Matches(const FSnapshot& Snapshot, FHeightKey Key) noexcept;
+// Runtime revision of this exact immutable output (recipe and binary32
+// values). Zero on invalid data. Use for downstream result reuse.
+[[nodiscard]] std::uint64_t SampleRevision(const FSnapshot& Snapshot) noexcept;
 [[nodiscard]] bool Encode(const FSnapshot& Snapshot, FHeightKey Requested, std::vector<std::byte>& Out);
 [[nodiscard]] bool Decode(std::span<const std::byte> Bytes, FHeightKey Requested, EDemand Demand, FSnapshot& Out);
 [[nodiscard]] bool Decode(const IAssetObject& Asset, FAssetGuid Guid, FHeightKey Requested,

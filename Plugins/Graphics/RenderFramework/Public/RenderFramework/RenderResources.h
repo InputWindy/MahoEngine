@@ -67,6 +67,9 @@ struct FTemporalProjection
     std::uint64_t GraphId = 0;
     // Accepted source of PreviousViewProjection. Zero for no tracked view history.
     std::uint64_t PreviousGraphId = 0;
+    // Raster phase of that same camera and graph. Never infer this from the
+    // current capture index. An unjittered producer can leave both phases zero.
+    FShaderFloat2 PreviousJitterUV{};
     [[nodiscard]] bool operator==(const FTemporalProjection&) const noexcept = default;
 };
 

@@ -8,12 +8,13 @@ FMaterialSilhouettes TestSilhouettes()
 {
     FMaterialSilhouettes Table;
     EXPECT(Table.Add({
-        "if (time == 1.0) offset.x = GetValue(3).x * GetData(3).x * GetColor(4).a"
-        " * SampleLevel(2, GetUV(12), 0.0).a;",
+        "if (time == 1.0) offset.x = (GetValue(3).x + GetValue(1).x) * GetData(3).x * GetColor(4).a"
+        " * SampleLevel(1, GetUV(12), 0.0).a;",
         "if (time == 2.0) alpha = 0.0;"
         "if (time == 3.0) alpha = (1.0 - SampleLevel(2, GetUV(37), 0.0).a)"
         " * GetColor(4).a * GetData(3).x * GetValue(3).y;", .36f}) == 1);
-    EXPECT(Table.Add({{}, "if (time == 0.0) alpha = 0.0;", 0.f}) == 2);
+    EXPECT(Table.Add({"if (time == 3.0) offset.x = .0625 * SampleLevel(1,uv0,0.0).r;",
+        "if (time == 0.0) alpha = 0.0;", .0625f}) == 2);
     return Table;
 }
 
@@ -25,7 +26,7 @@ struct FSnapshotShadows final : IRenderFeature
         std::unique_ptr<Sh::IVirtualCasters> Virtual;
     };
 
-    std::array<FVersion, 18> Versions;
+    std::array<FVersion, 20> Versions;
     float MaterialTime = 0;
     FVersion* Active = nullptr;
     std::unique_ptr<VirtualShadow::ILiveShadowMap> Map;
@@ -234,11 +235,13 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         Rows[0].Values.resize(4);
         Rows[0].Values[3] = {-.36f,1,0,0};
         Rows[2].Program.Silhouette = TestSilhouettes().Programs.back();
+        Rows[2].Program.TextureCount = 2;
+        Rows[2].Samples.assign(2, Rows[0].Albedo);
         Rows[2].Blend = ESurfaceBlend::Masked;
-        const auto Reject = [&](const auto& Invalid)
+        const auto Reject = [&](const auto& Invalid, std::uint32_t Mask = Leaf)
         {
             std::string Error;
-            const FShadowScene Input{Scene, Invalid, Leaf};
+            const FShadowScene Input{Scene, Invalid, Mask};
             EXPECT(!CreateCascadeCasters(Device.ResourceAccess(), Input, Error) && !Error.empty());
             EXPECT(!CreateVirtualCasters(Device.ResourceAccess(), Input, Error) && !Error.empty());
         };
@@ -303,6 +306,28 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         MovingQuad->Intent.Set(P::VertexDisplacement, false);
         StaticQuad->Draw.MaterialIndex = MovingQuad->Draw.MaterialIndex;
         Build(8, Rows, Leaf | Distant);
+        // The disabled caster still reads coverage slots 2 and 3. Only the
+        // displaced instance sharing its material needs either slot 1.
+        auto CoverageOnly = Rows;
+        CoverageOnly[0].Samples[1] = {};
+        CoverageOnly[0].Values[1][0] = std::numeric_limits<float>::infinity();
+        Build(18, CoverageOnly, Leaf);
+        Reject(CoverageOnly, Leaf | Distant);
+        Invalid = CoverageOnly;
+        Invalid[0].Samples[2] = {};
+        Reject(Invalid);
+        Invalid = CoverageOnly;
+        Invalid[0].Values[3][1] = std::numeric_limits<float>::infinity();
+        Reject(Invalid);
+        // Coverage can also be procedural. Neither backend may insist on
+        // any image (or schedule a texture read) for this programmable row.
+        auto Procedural = Rows;
+        Procedural[2].Albedo = {};
+        Procedural[2].Color.W = 1;
+        Procedural[2].Samples.clear();
+        MovingQuad->Draw.MaterialIndex = 2;
+        Build(19, Procedural, Leaf);
+        MovingQuad->Draw.MaterialIndex = 0;
         StaticQuad->Draw.MaterialIndex = 1;
         MovingQuad->Intent.Set(P::CastShadow, false);
         Build(9, Rows, Leaf);
@@ -432,6 +457,13 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
             == 4 * (Fields.VertexWords() * 4 + Fields.MaterialWords()));
         EXPECT(First.View().GetBufferSize(Pages.Materials)
             == 4 * (Fields.VertexWords() * 4 + (Fields.MaterialWords() + 8) * 2));
+        const auto& Procedural = Source.Versions[19];
+        Sh::FCascadeGeometry NoImages{};
+        VirtualShadow::FPageGeometry NoSamples{};
+        EXPECT(Procedural.Cascaded->Import(Second.View(), Projection, 1024, NoImages));
+        EXPECT(Procedural.Virtual->Import(Second.View(), NoSamples));
+        EXPECT(NoImages.Silhouettes && NoSamples.Silhouettes && NoImages.Textures.empty()
+            && NoSamples.Textures.empty());
     }
     CheckCasterUploadInterleave(Run, Source.Versions[5], false);
     CheckCasterUploadInterleave(Run, Source.Versions[6], true);
@@ -545,6 +577,8 @@ void CheckSnapshotShadows(FRun& Run, FProbe& Probe, const std::vector<FSurface>&
         FIntentStep{5,1,0,false,true}, FIntentStep{8,1,0,true,false}, FIntentStep{8,1,4,true,false},
         FIntentStep{8,2,0,true,true}, FIntentStep{8,1,0,true,false}, FIntentStep{9,1,0,true,true},
         FIntentStep{9,1,4,true,true}, FIntentStep{10,1,0,true,false}, FIntentStep{10,2,4,true,false},
+        FIntentStep{18,1,0,true,false}, FIntentStep{18,2,0,true,true}, FIntentStep{18,1,0,true,false},
+        FIntentStep{19,3,0,false,false}, FIntentStep{19,0,0,true,true},
         FIntentStep{5,1,0,false,true}})
     {
         Source.Active = &Source.Versions[Step.Version];

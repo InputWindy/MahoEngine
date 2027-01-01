@@ -29,6 +29,9 @@ struct FEvent
 };
 using FState=TSimulation<FEvent,FData>;
 
+[[nodiscard]] std::vector<FEvent> MakeBatch(U Step,U Count);
+[[nodiscard]] FState Advance(const FState& Prior,U Step,std::span<const FEvent> Batch);
+
 struct FMove
 {
     static constexpr FShaderGroupSize GroupSize{64,1,1};

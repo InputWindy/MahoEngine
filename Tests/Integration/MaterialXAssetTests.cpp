@@ -3,6 +3,7 @@
 #include <AssetCompiler/AssetCompiler.h>
 #include <AssetCompiler/MaterialX.h>
 #include <Material/SurfaceAsset.h>
+#include <Material/SurfaceDependencies.h>
 #include <Runtime/EngineBase.h>
 #include <VFS/IVFS.h>
 
@@ -88,7 +89,7 @@ bool CheckPayload(const FBytes& Image, FAssetGuid Texture)
     const auto& Blob = Header.Chunks.back();
     CHECK(Blob.Kind == EAssetChunkKind::DataBlob && Blob.Compression == EAssetCompressionType::None);
     const auto Payload = std::span(Image).subspan(Blob.FileOffset, Blob.CompressedSize);
-    CHECK(Payload.size() > 64);
+    CHECK(Payload.size() > 64 && Payload[4] == std::byte{1});
     const std::string_view TextView(reinterpret_cast<const char*>(Payload.data()), Payload.size());
     CHECK(TextView.find("Canvas.tga") == TextView.npos && TextView.find("<materialx") == TextView.npos);
     FSurfaceDocument Doc, Reference;
@@ -115,6 +116,63 @@ bool CheckPayload(const FBytes& Image, FAssetGuid Texture)
     CHECK(Invalid(0, 0) && Invalid(4, 99) && Invalid(8, 255) && Invalid(9, 0) && Invalid(13, 255));
     CHECK(Invalid(Payload.size() - 9, 128));
     CHECK(CheckDecoded(Doc, Texture));
+    return true;
+}
+
+bool CheckRecipe()
+{
+    using E=ESurfaceOutput;
+    FSurfaceDocument Doc, Reload;
+    Doc.Source.Name="Plain";
+    Doc.Source.Surface="surf.BaseColor=vec3(0.2);";
+    FMaterialSourceError Why;
+    const Geometry::FDeformation Steps[]{{"offset.z=.25;",.25f}};
+    const auto P=Geometry::CompileDeformedSurface(Doc.Source,Steps,Why);
+    CHECK(P && P->Silhouette.MaxDisplacement==.25f);
+    Doc.Program=*P;
+    FBytes Bytes{std::byte{42}};
+    CHECK(!WriteSurfaceAsset(Doc,Bytes) && Bytes==FBytes{std::byte{42}});
+    Doc.Source.WorldPositionOffset="offset.z=.25;";
+    Doc.Source.MaxDisplacement=.25f;
+    CHECK(!WriteSurfaceAsset(Doc,Bytes));
+
+    Doc.Source.WorldPositionOffset.clear();
+    Doc.Source.MaxDisplacement=0.f;
+    Doc.Source.Inputs={{"First",EMaterialInput::Float},{"Second",EMaterialInput::Float}};
+    Doc.Source.Varyings={{"V",EMaterialInput::Float,"uv0.x*uv0.x"}};
+    Doc.Source.Coverage="alpha*=.5;";
+    Doc.Source.Surface="surf.BaseColor=vec3(GetValue(First)+GetVarying(V));SetOpticalOpacity(GetValue(Second));";
+    Doc.Blend=EDocumentBlend::Translucent;
+    Doc.Parameters={{"First","a",{.5f}},{"Second","b",{.25f}}};
+    const auto Initial=CompileMaterialSurface(Doc.Source,Why);
+    CHECK(Initial && Initial->Find("First") && Initial->Find("First")->Index==0);
+    Doc.Program=*Initial;
+    const Geometry::FDeformation Move[]{{"offset.z=GetValue(Second);",.25f},{"offset.x=.125;",.125f}};
+    const auto Expected=Geometry::CompileDeformedSurface(Doc.Source,Move,Why);
+    CHECK(Geometry::ComposeDeformedDocument(Doc,Move,Why));
+    CHECK(Expected && Doc.Program==*Expected);
+    CHECK(Doc.Parameters[0].Name=="Second" && !Doc.Program.Find("Second")->IsEditable());
+    CHECK(WriteSurfaceAsset(Doc,Bytes) && Bytes[4]==std::byte{2} && ReadSurfaceAsset(Bytes,Reload));
+    CHECK(Reload.Program==Doc.Program && Reload.Program.Silhouette.MaxDisplacement==.375f);
+    CHECK(Reload.Source.Varyings==Doc.Source.Varyings && Reload.Source.Coverage==Doc.Source.Coverage);
+    const auto Position=GetMaterialSurfaceDependencies(Reload.Program,E::Position);
+    CHECK(Position && Position->Values==std::vector<bool>({true}));
+    const auto Original=Bytes;
+    auto Bad=Doc;
+    Bad.Program.Bindings.front().Position=false;
+    CHECK(!WriteSurfaceAsset(Bad,Bytes));
+    Bad=Doc;
+    Bad.Program.Varyings.front().Expression="uv0.x";
+    CHECK(!WriteSurfaceAsset(Bad,Bytes));
+    Bad=Doc;
+    Bad.Program.Outputs=E::BaseColor;
+    CHECK(!WriteSurfaceAsset(Bad,Bytes) && Bytes==Original);
+    // Corrupt the extended output mask and recompute the byte checksum.
+    const auto Offset=10+4+Doc.Source.Name.size()+4+Doc.Source.Surface.size();
+    Bytes[Offset]=Bytes[Offset+1]=std::byte{0};
+    Bytes.resize(Bytes.size()-8);
+    FAssetBinaryWriter(Bytes).WriteU64(ComputeAssetHash64(Bytes.data(),Bytes.size()));
+    CHECK(!ReadSurfaceAsset(Bytes,Reload) && Reload.Program==Doc.Program);
     return true;
 }
 
@@ -298,6 +356,46 @@ bool RoundTrip(const Fs::path& Root)
     CHECK(Plain.bSucceeded && !Plain.Outputs.front().bDdcStepBHit);
     const auto LastSuccess = Read(Material);
     CHECK(CheckPayload(LastSuccess, Replacement));
+
+    using E=ESurfaceOutput;
+    FMaterialXVariant Variant;
+    Variant.Outputs=E::BaseColor;
+    Variant.Deformations={{"offset.z=.125;",.125f},{"offset.x=.25;",.25f}};
+    Options.MaterialXVariant=&Variant;
+    const auto CheckVariant=[&](bool Hit,float Bound,bool UsesTexture)
+    {
+        const auto Result=Cook();
+        CHECK(Result.bSucceeded && Result.Outputs.size()==1 && Result.Outputs[0].bDdcStepBHit==Hit);
+        const auto Bytes=Read(Material);
+        FAssetHeader Header;
+        CHECK(ParseAssetHeader(Bytes,Header,Bytes.size()) && Header.Chunks.size()==2);
+        CHECK(Header.Dependencies.size()==unsigned(UsesTexture));
+        const auto& Blob=Header.Chunks.back();
+        const auto Payload=std::span(Bytes).subspan(Blob.FileOffset,Blob.CompressedSize);
+        FSurfaceDocument Doc;
+        CHECK(Payload.size()>16 && Payload[4]==std::byte{2} && ReadSurfaceAsset(Payload,Doc));
+        CHECK(Doc.Program.Outputs==(Variant.Outputs|E::Silhouette));
+        CHECK(!GetMaterialSurfaceDependencies(Doc.Program,E::Emissive)
+            && !GetMaterialSurfaceDependencies(Doc.Program,E::Surface));
+        CHECK(Doc.Program.Silhouette.MaxDisplacement==Bound);
+        CHECK(Doc.Program.Inputs().Textures==unsigned(UsesTexture));
+        FBytes Again;
+        CHECK(WriteSurfaceAsset(Doc,Again) && std::ranges::equal(Payload,Again));
+        return true;
+    };
+    CHECK(CheckVariant(false,.375f,true) && CheckVariant(true,.375f,true));
+    Variant.Deformations.front().MaxDisplacement=.25f;
+    CHECK(CheckVariant(false,.5f,true));
+    Variant.Outputs=E::OpticalOpacity;
+    CHECK(CheckVariant(false,.5f,false) && CheckVariant(true,.5f,false));
+    const auto GoodVariant=Read(Material);
+    Variant.Deformations.front().MaxDisplacement=-1.f;
+    CHECK(!Cook().bSucceeded && Read(Material)==GoodVariant);
+    Variant.Deformations.clear();
+    Variant.Outputs=E::Position;
+    CHECK(!Cook().bSucceeded && Read(Material)==GoodVariant);
+    Options.MaterialXVariant=nullptr;
+    CHECK(Cook().bSucceeded && Read(Material)==LastSuccess && CheckRecipe());
 
     const auto Fails = [&]
     {

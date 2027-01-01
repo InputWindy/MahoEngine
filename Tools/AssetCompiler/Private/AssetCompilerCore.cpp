@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -175,9 +176,32 @@ void DdcStore(const std::filesystem::path& DdcDir, std::string_view Bucket,
     std::uint64_t KeyHash, std::span<const std::byte> Bytes)
 {
     if (DdcDir.empty()) { return; }
-    const std::filesystem::path File = DdcDir / Bucket / (Hex64(KeyHash) + ".ddc");
+    namespace Fs = std::filesystem;
+    const auto Folder = DdcDir / Bucket;
+    const auto Name = Hex64(KeyHash);
+    const auto File = Folder / (Name + ".ddc");
+    // Two output roots can share a cache. A reader may see the old entry
+    // or a miss, never a truncated file. A collision or blocked replacement
+    // only costs a cache miss. Never clean another writer's draft.
+    const auto Draft = Folder / (".write-" + Name + "-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto Incoming = Draft / "data";
+    std::error_code Ec;
+    Fs::create_directories(Folder, Ec);
+    if (Ec || !Fs::create_directory(Draft, Ec)) return;
+    struct FCleanup
+    {
+        const Fs::path& Incoming;
+        const Fs::path& Draft;
+        ~FCleanup()
+        {
+            std::error_code Ignored;
+            Fs::remove(Incoming, Ignored);
+            Fs::remove(Draft, Ignored);
+        }
+    } Guard{Incoming, Draft};
     std::string Ignored;
-    (void)WritePhysicalFile(File, Bytes, Ignored);
+    if (WritePhysicalFile(Incoming, Bytes, Ignored)) Fs::rename(Incoming, File, Ec);
 }
 
 FAssetChunkWriteInput MakeChunkInput(EAssetChunkKind Kind,

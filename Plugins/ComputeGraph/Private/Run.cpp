@@ -4,7 +4,28 @@
 
 namespace Maho::Compute
 {
-FViewKey FContext::View() const noexcept { return Work.View; }
+FViewKey FContext::View() const noexcept { return Work.Key.View; }
+
+FValueIdentity Detail::FExecution::Identity(const FWork& WorkItem) const noexcept
+{
+    const auto& Stamp = WorkItem.Output.Stamp;
+    if (Stamp.Imported) return *Stamp.Imported;
+    FValueIdentity Result;
+    Result.Plan = Graph;
+    Result.Owner = Owner;
+    Result.Port = WorkItem.Key.Node;
+    Result.View = WorkItem.Key.View;
+    Result.Number = Stamp.Version;
+    Result.External = Stamp.Supplied;
+    Result.First = Stamp.Step;
+    Result.Last = Stamp.Newest;
+    return Result;
+}
+
+FValueIdentity FContext::InputIdentity(std::size_t Index) const
+{
+    return Work.Execution->Identity(*Work.Parents.at(Index));
+}
 
 bool FContext::Ranges(std::size_t Count, std::size_t Grain, std::span<const std::byte> Source,
                       std::span<std::byte> Dest, const Detail::FWork::FRangeBody& Body)
@@ -96,7 +117,8 @@ FRun::FRun(FRun&&) noexcept = default;
 FRun& FRun::operator=(FRun&&) noexcept = default;
 
 bool FRun::Supply(FPort Port, FRevision Revision, FViewKey View, const std::type_info& Type,
-                   std::shared_ptr<const void> Data, std::optional<std::uint64_t> Step)
+                   std::shared_ptr<const void> Data, std::optional<std::uint64_t> Step,
+                   std::shared_ptr<const FValueIdentity> Source, std::string_view Semantic, unsigned Width)
 {
     using namespace Detail;
     auto& E = *Exec;
@@ -104,10 +126,15 @@ bool FRun::Supply(FPort Port, FRevision Revision, FViewKey View, const std::type
     if (!E.Graph || !E.Graph->Compiled) return E.Reject("Compile before binding inputs");
     if (!E.Graph->Owns(Port)) return E.Reject("Unknown binding port");
     const auto& Node = E.Graph->Nodes[Port.Index];
-    if (Node.Transient || Node.Evolution) return E.Reject(Node.Name + ": cannot override a state or recording edge");
+    if (!Node.AllowOverride || Node.Transient || Node.Evolution)
+        return E.Reject(Node.Name + ": producer does not allow replacement");
     if (!Data || Node.Type != Type || (!Node.PerView && View != 0))
         return E.Reject(Node.Name + ": incompatible input");
-    if (!E.Bindings.emplace(FKey{Port.Index, View}, FValue{{Revision, true, Step, Step}, std::move(Data)}).second)
+    if (Source && (Semantic != Node.Semantic || Width != Node.Width))
+        return E.Reject(Node.Name + ": incompatible producer declaration");
+    const auto Last = Source ? Source->NewestStep() : Step;
+    if (!E.Bindings.emplace(FKey{Port.Index, View},
+        FValue{{Revision, true, Step, Last, std::move(Source)}, std::move(Data)}).second)
         return E.Reject(Node.Name + ": duplicate binding");
     return true;
 }
@@ -125,6 +152,15 @@ bool FRun::Require(FPort Port, FViewKey View)
 
 bool FRun::Prepare() { return Exec->Prepare(); }
 
+bool FRun::PrepareHost()
+{
+    if (!Prepare()) return false;
+    // Prepare puts every recording job after all host jobs.
+    if (!Exec->Pending.empty() && Exec->Pending.back()->Node->Transient)
+        return Exec->Reject("Driver-only operation in a CPU batch");
+    return true;
+}
+
 std::vector<FPlannedKernel> FRun::Plan() const
 {
     using namespace Detail;
@@ -135,7 +171,7 @@ std::vector<FPlannedKernel> FRun::Plan() const
     for (const auto* Work : Exec->Pending)
     {
         const auto& N = *Work->Node;
-        Out.push_back({N.Name,Work->View,N.Transient ? EPolicy::Transient : N.Evolution ? EPolicy::Evolution
+        Out.push_back({N.Name,Work->Key.View,N.Transient ? EPolicy::Transient : N.Evolution ? EPolicy::Evolution
             : N.Batch ? EPolicy::Batch : EPolicy::Reusable,N.Transfer,N.TemporaryBytes});
     }
     return Out;
@@ -188,6 +224,28 @@ std::optional<std::uint64_t> FRun::ActualStep(FPort Port, FViewKey View) const n
 }
 
 bool FRun::RejectTime() { return Exec->Reject("Unavailable sample time"); }
+
+std::optional<FValueIdentity> FRun::Identity(FPort Port, FViewKey View) const noexcept
+{
+    const auto& E = *Exec;
+    if ((E.Phase != Detail::EPhase::Ready && E.Phase != Detail::EPhase::Committed)
+        || !E.Graph->Owns(Port)) return {};
+    const auto It = E.Work.find(E.Key(Port.Index, View));
+    if (It == E.Work.end()) return {};
+    return E.Identity(It->second);
+}
+
+std::optional<FKernelDesc> FRun::DeliverySource(FPort Port) const noexcept
+{
+    const auto& E = *Exec;
+    if (E.Phase != Detail::EPhase::Committed || !E.Graph->Owns(Port)) return {};
+    const auto& Node = E.Graph->Nodes[Port.Index];
+    if (Node.Transient) return {};
+    FKernelDesc Desc{Node.Name};
+    Desc.Semantic = Node.Semantic;
+    Desc.Width = Node.Width;
+    return Desc;
+}
 
 bool FRun::AdvanceFrom(std::uint64_t PreviousStep)
 {

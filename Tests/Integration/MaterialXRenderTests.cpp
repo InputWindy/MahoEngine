@@ -3,6 +3,7 @@
 #include <AssetCompiler/MaterialX.h>
 #include <AssetCompiler/AssetCompiler.h>
 #include <Material/SurfaceAsset.h>
+#include <Material/SurfaceDependencies.h>
 #include <VFS/IVFS.h>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include <OutputRenderFeature/OutputRenderFeature.h>
 #include <PostProcessRenderFeature/PostProcessRenderFeature.h>
 #include <RenderFramework/RenderFramework.h>
+#include "ComputeSurface/Fixture.h"
 #include "RenderTestPolicies.h"
 #include <RenderScene/IRenderScene.h>
 #include <Runtime/EngineBase.h>
@@ -52,6 +54,10 @@ constexpr std::string_view Glass = R"xml(<?xml version="1.0"?>
   <geompropvalue name="color" type="color3">
     <input name="geomprop" type="string" value="tint"/>
   </geompropvalue>
+  <geompropvalue name="gain" type="float">
+    <input name="geomprop" type="string" value="power"/>
+    <input name="default" type="float" value="0"/>
+  </geompropvalue>
   <multiply name="paint" type="color3">
     <input name="in1" type="color3" nodename="rgb"/>
     <input name="in2" type="color3" nodename="color"/>
@@ -79,7 +85,7 @@ constexpr std::string_view Glass = R"xml(<?xml version="1.0"?>
     <input name="in2" type="float" nodename="facing"/>
   </multiply>
   <surface_unlit name="surface" type="surfaceshader">
-    <input name="emission" type="float" value="1"/>
+    <input name="emission" type="float" nodename="gain"/>
     <input name="emission_color" type="color3" nodename="paint"/>
     <input name="opacity" type="float" nodename="opacity"/>
   </surface_unlit>
@@ -90,9 +96,13 @@ constexpr std::string_view Glass = R"xml(<?xml version="1.0"?>
 
 constexpr std::string_view Solid = R"xml(<?xml version="1.0"?>
 <materialx version="1.39">
+  <geompropvalue name="alpha" type="float">
+    <input name="geomprop" type="string" value="fade"/>
+  </geompropvalue>
   <surface_unlit name="surface" type="surfaceshader">
     <input name="emission" type="float" value="0.75"/>
     <input name="emission_color" type="color3" value="0,0,1"/>
+    <input name="opacity" type="float" nodename="alpha"/>
   </surface_unlit>
   <surfacematerial name="material" type="material">
     <input name="surfaceshader" type="surfaceshader" nodename="surface"/>
@@ -127,7 +137,7 @@ using FWeightedBlend = Translucency::TRenderFeature<Translucency::FWeightedOITTr
 static_assert(FRenderer::SupportsPipeline<FGeometry,FSelection,FRaster,FBlend>());
 static_assert(FRenderer::SupportsPipeline<FWeightedGeometry,FSelection,FRaster,FWeightedBlend>());
 
-std::shared_ptr<const FScene> MakeScene()
+std::shared_ptr<const FScene> MakeScene(std::span<const float> Bounds)
 {
     constexpr FAssetGuid Mesh{1,1};
     FMeshAssetMeta Meta;
@@ -173,7 +183,7 @@ std::shared_ptr<const FScene> MakeScene()
     auto Backend = CreateBackend();
     EXPECT(Backend);
     std::string Error;
-    auto Scene = Backend->Build({Snapshot, {&Source,1}, {}, {}, {}, Materials}, Error);
+    auto Scene = Backend->Build({Snapshot, {&Source,1}, {}, {}, {}, Materials, Bounds}, Error);
     if (!Scene) throw std::runtime_error(Error);
     return Scene;
 }
@@ -204,6 +214,10 @@ FCookedSwatch CookSwatch()
     EXPECT(std::ofstream(Input / "glass.mtlx",std::ios::binary) << Glass);
     AssetCompiler::FCompileOptions Options;
     Options.TargetPlatform = EAssetTargetPlatform::Neutral;
+    AssetCompiler::FMaterialXVariant Variant;
+    Variant.Outputs = ESurfaceOutput::BaseColor | ESurfaceOutput::OpticalOpacity;
+    Variant.Deformations = {{"offset.x=.015625;",.015625f},{"offset.x=.015625;",.015625f}};
+    Options.MaterialXVariant = &Variant;
     EXPECT(AssetCompiler::CompileDirectory(Input, Root / "Output", Options, Pak).bSucceeded);
     auto Vfs = GetVFS();
     auto Assets = GetAssetService();
@@ -218,6 +232,9 @@ FCookedSwatch CookSwatch()
         auto Surface = std::dynamic_pointer_cast<const FSurfaceAsset>(Assets->GetAsset(Handle));
         EXPECT(Surface && Surface->GetDocument().Textures.size() == 1);
         Result.Document = Surface->GetDocument();
+        EXPECT(Result.Document.Program.Outputs==(Variant.Outputs|ESurfaceOutput::Silhouette)
+            && Result.Document.Program.Silhouette.MaxDisplacement==.03125f);
+        EXPECT(!GetMaterialSurfaceDependencies(Result.Document.Program,ESurfaceOutput::Emissive));
         const auto Image = Assets->FindLoadedAsset(Result.Document.Textures.front().Guid);
         EXPECT(Image && Image->GetAssetType() == EAssetType::Texture);
         const auto* Meta = Image->FindChunk(EAssetChunkKind::Metadata);
@@ -234,12 +251,47 @@ FCookedSwatch CookSwatch()
     return Result;
 }
 
-std::vector<FSurface> BindRows(const FSurfaceImage& Image, std::string& Tint, FSurfaceDocument Painted)
+void CheckVariantBindings(const FSurfaceImage& Image)
 {
+    const auto Graph = SurfaceTests::TwoImages(true);
+    FSurfaceDocument Base, Glow, Full;
+    std::string Error;
+    EXPECT(AssetCompiler::CompileMaterialXOutputs(Graph, {}, ESurfaceOutput::BaseColor, Base, Error));
+    EXPECT(AssetCompiler::CompileMaterialXOutputs(Graph, {}, ESurfaceOutput::Emissive, Glow, Error));
+    EXPECT(AssetCompiler::CompileMaterialX(Graph, {}, Full, Error));
+    EXPECT(Full.Textures.size()==2 && Full.Parameters.size()==3);
+    EXPECT(Full.Textures.front().Name == "tex0" && Full.Parameters.front().Name == "param0");
+    EXPECT(Base.Textures.size()==1 && Glow.Textures.size()==1 && Base.Parameters.size()==1 && Glow.Parameters.size()==1);
+    EXPECT(Base.Textures[0].Path=="base.png" && Glow.Textures[0].Path=="glow.png");
+    EXPECT(Base.Parameters[0].Property=="finish" && Glow.Parameters[0].Property=="power");
+    const auto Verify = [&](const FSurfaceDocument& Intended, const FSurfaceDocument& Other)
+    {
+        const std::array Correct{FSurfaceSample{Intended.Textures[0].Name, Image}};
+        const std::array Crossed{FSurfaceSample{Other.Textures[0].Name, Image}};
+        const std::array Values{FSurfaceProperty{Intended.Parameters[0].Property,{.25f,0,0,0}}};
+        FSurface Row;
+        EXPECT(BindSurfaceDocument(Intended, Materials[0], Values, Correct, Row, Error));
+        EXPECT(!BindSurfaceDocument(Intended, Materials[1], Values, Crossed, Row, Error) && !Error.empty());
+        EXPECT(!Row.Bind(Other.Parameters[0].Name, FShaderFloat4{.5f,0,0,0}));
+        EXPECT(Row.Material==Materials[0] && Row.Values[0][0]==.25f);
+    };
+    Verify(Base, Glow);
+    Verify(Glow, Base);
+    Verify(Glow, Full);
+}
+
+std::vector<FSurface> BindRows(const FSurfaceImage& Image, std::string& Tint, std::string& Power,
+                              FSurfaceDocument Painted)
+{
+    CheckVariantBindings(Image);
     std::string Error;
     FSurfaceDocument Plain;
     if (!AssetCompiler::CompileMaterialX(Solid, {}, Plain, Error)) throw std::runtime_error(Error);
-    EXPECT(Plain.Blend == EDocumentBlend::Opaque && !Plain.Program.Inputs().OpticalOpacity);
+    EXPECT(Plain.Blend == EDocumentBlend::Translucent && Plain.Parameters.size() == 1 && Plain.Parameters[0].Required);
+    if (!AssetCompiler::CompileMaterialXOutputs(Solid, {}, ESurfaceOutput::BaseColor, Plain, Error))
+        throw std::runtime_error(Error);
+    EXPECT(Plain.Blend == EDocumentBlend::Opaque && Plain.Program.Bindings.empty()
+        && !Plain.Program.Inputs().OpticalOpacity && Plain.Parameters.empty());
     EXPECT(Painted.Blend == EDocumentBlend::Translucent && Painted.Model == EDocumentModel::Unlit);
     EXPECT(Painted.Program.Inputs().OpticalOpacity && !Painted.Program.IsValid(true));
     EXPECT(Painted.Program.Silhouette.Coverage.empty() && Painted.Textures.size() == 1);
@@ -248,9 +300,12 @@ std::vector<FSurface> BindRows(const FSurfaceImage& Image, std::string& Tint, FS
     const auto Field = std::ranges::find(Painted.Parameters, "tint", &FSurfaceParameter::Property);
     EXPECT(Field != Painted.Parameters.end() && Field->Required);
     Tint = Field->Name;
+    const auto Gain = std::ranges::find(Painted.Parameters, "power", &FSurfaceParameter::Property);
+    EXPECT(Gain != Painted.Parameters.end() && !Gain->Required && Gain->Value[0] == 0.f);
+    Power = Gain->Name;
     const std::array Samples{FSurfaceSample{Map.Name,Image}};
     const std::array Red{FSurfaceProperty{"tint",{1,0,0,0}}};
-    const std::array Green{FSurfaceProperty{"tint",{0,1,0,0}}};
+    const std::array Green{FSurfaceProperty{"tint",{0,1,0,0}}, FSurfaceProperty{"power",{1,0,0,0}}};
     std::vector<FSurface> Rows(Materials.size());
     if (!BindSurfaceDocument(Plain, Materials[0], {}, {}, Rows[0], Error)
         || !BindSurfaceDocument(Painted, Materials[1], Red, Samples, Rows[1], Error)
@@ -258,6 +313,9 @@ std::vector<FSurface> BindRows(const FSurfaceImage& Image, std::string& Tint, FS
         throw std::runtime_error(Error);
     // Invalid rebinding must leave the existing row intact.
     const std::array Duplicate{Red.front(), Green.front()};
+    const std::array Removed{FSurfaceProperty{"fade",{1,0,0,0}}};
+    EXPECT(!BindSurfaceDocument(Plain, Materials[3], Removed, {}, Rows[1], Error) && !Error.empty());
+    EXPECT(!BindSurfaceDocument(Painted, Materials[3], Red, {}, Rows[1], Error) && !Error.empty());
     EXPECT(!BindSurfaceDocument(Painted, Materials[3], {}, Samples, Rows[1], Error) && !Error.empty());
     EXPECT(!BindSurfaceDocument(Painted, Materials[3], Green, {}, Rows[1], Error) && !Error.empty());
     EXPECT(!BindSurfaceDocument(Painted, Materials[3], Duplicate, Samples, Rows[1], Error) && !Error.empty());
@@ -275,9 +333,20 @@ std::vector<FSurface> BindRows(const FSurfaceImage& Image, std::string& Tint, FS
         Combined.Coverage = Forbidden;
         EXPECT(!CompileMaterialSurface(Combined, Diagnostic) && Diagnostic.Stage == "Coverage");
     }
-    Combined.Coverage = "alpha *= .5;";
+    Combined.Inputs.push_back({"cutout", EMaterialInput::Float});
+    Combined.Coverage = "alpha *= GetValue(cutout);";
+    const auto Projection = CompileMaterialSurfaceOutputs(Combined, ESurfaceOutput::Silhouette, Diagnostic);
+    EXPECT(Projection && Projection->Bindings.size() == 1 && Projection->Find("cutout")
+        && Projection->TextureCount == 0 && !Projection->Inputs().OpticalOpacity && Projection->Body.empty());
+    Painted.Parameters.push_back({"cutout","cutout",{.5f,0,0,0},false});
     auto Program = CompileMaterialSurface(Combined, Diagnostic);
     if (!Program) throw std::runtime_error(Diagnostic.Message());
+    const auto Cast = GetMaterialSurfaceDependencies(*Program, ESurfaceOutput::Silhouette);
+    const auto Shade = GetMaterialSurfaceDependencies(*Program, ESurfaceOutput::BaseColor|ESurfaceOutput::OpticalOpacity);
+    EXPECT(Cast && Cast->Bindings.size()==1 && Cast->Bindings[0].Name=="cutout" && !Cast->View
+        && Cast->Inputs==Projection->Inputs());
+    EXPECT(Shade && Shade->View && Shade->Gradients && Shade->Inputs.OpticalOpacity
+        && Shade->Inputs.Textures==1 && Shade->Bindings.size()==Painted.Program.Bindings.size());
     Painted.Source = std::move(Combined);
     Painted.Program = std::move(*Program);
     if (!BindSurfaceDocument(Painted, Materials[3], Green, Samples, Rows[3], Error))
@@ -285,7 +354,7 @@ std::vector<FSurface> BindRows(const FSurfaceImage& Image, std::string& Tint, FS
     return Rows;
 }
 
-void ReadSwatches(FRenderer& Renderer, FTaskSystem& Tasks, FView& View, int Shift, bool Blue)
+void ReadSwatches(FRenderer& Renderer, FTaskSystem& Tasks, FView& View, int Shift, bool Blue, bool Dark = false)
 {
     // One world unit spans Side/2 pixels. The camera translates parallel to
     // the strip; sample the same world points as their screen positions move.
@@ -321,9 +390,17 @@ void ReadSwatches(FRenderer& Renderer, FTaskSystem& Tasks, FView& View, int Shif
         const float Dy = 1.f / Side;
         const float Dot = .5f / std::sqrt(Dx*Dx + Dy*Dy + .25f);
         const float A = (128.f / 255.f) * Dot * (I == 4 ? .5f : 1.f);
+        // Two cooked steps displace the glass by two pixels. These two
+        // probes switch coverage only if the displacement survived loading.
+        if (I==1)
+        {
+            Check(X-7,{});
+            EXPECT(std::to_integer<int>(Data[(Side / 2 * Side + X+9) * 4 + 3])>64);
+        }
         // sRGB(128) decodes to 0.21586. Alpha is always linear.
         if (!I) Check(X,{0,0,.75f,1});
         else if (I == 3) Check(X,{}); // Same row as quad 2, reversed normal.
+        else if (I == 1 && Dark) Check(X,{0,0,0,A}); // Default zero does not affect optical opacity.
         else if (I == 1 && Blue) Check(X,{0,0,A,A});
         else if (I == 1) Check(X,{A * .21586f,0,0,A});
         else Check(X,{0,A,0,A});
@@ -384,8 +461,11 @@ class FMaterialXRenderTests final : public FEngineBase
             FTexture Texture{Renderer,*Device};
             auto Cooked = CookSwatch();
             Texture.Upload(Cooked.Pixel);
-            std::string Tint;
-            auto Rows = BindRows(Texture.Image, Tint, std::move(Cooked.Document));
+            std::string Tint, Power;
+            auto Rows = BindRows(Texture.Image, Tint, Power, std::move(Cooked.Document));
+            std::array<float,Materials.size()> Bounds{};
+            for (std::size_t I=0; I<Rows.size(); ++I)
+                Bounds[I]=Rows[I].Program.Silhouette.MaxDisplacement;
             for (auto Mode : {ESurfaceBlend::Opaque, ESurfaceBlend::Masked})
             {
                 auto Wrong = Rows[1];
@@ -401,7 +481,7 @@ class FMaterialXRenderTests final : public FEngineBase
             EXPECT(Renderer.AttachExternalFeature(&Post) && Renderer.AttachExternalFeature(&Output));
             auto& Material = *Renderer.GetMaterial();
             FView View{};
-            View.Scene = MakeScene();
+            View.Scene = MakeScene(Bounds);
             // With exactly one layer per pixel, both compositors must agree.
             const auto Run = [&](FGeometryBackend& Mesh, IRenderFeature& Composite)
             {
@@ -418,8 +498,11 @@ class FMaterialXRenderTests final : public FEngineBase
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
                 if (!Mesh.IsReady()) throw std::runtime_error(Diagnostic.Message + " " + Diagnostic.RawCompilerLog);
-                ReadSwatches(Renderer, TaskSystem(), View, 0, false);
+                ReadSwatches(Renderer, TaskSystem(), View, 0, false, true);
                 const auto Compiles = Material.GetStats().ShaderCompileCount;
+                EXPECT(!Mesh.SetSurfaceValue(Materials[3], "cutout", {1,0,0,0}));
+                EXPECT(Mesh.SetSurfaceValue(Materials[1], Power, {1,0,0,0}));
+                ReadSwatches(Renderer, TaskSystem(), View, 0, false);
                 ReadSwatches(Renderer, TaskSystem(), View, -8, false);
                 EXPECT(Mesh.SetSurfaceValue(Materials[1], Tint, {0,0,1,0}));
                 ReadSwatches(Renderer, TaskSystem(), View, -8, true);
@@ -433,7 +516,7 @@ class FMaterialXRenderTests final : public FEngineBase
         }
         EXPECT(Geometry->WasReleased() && !Device->GetCounters().ValidationErrors);
         Renderer.Shutdown();
-        std::puts("MaterialX XML, independent rows, sRGB, coverage, camera, tint, alpha and weighted OIT passed");
+        std::puts("MaterialX outputs, default-zero override, sRGB, coverage, camera, tint, alpha and weighted OIT passed");
         return 0;
     }
     catch (const std::exception& Error)

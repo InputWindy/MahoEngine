@@ -15,7 +15,10 @@ For 11 accepted steps the expected totals are 96 births, 96 retirements, 22 exec
 * Reversed batches and identical duplicate events produce the same births as the canonical sequence. The staging node deduplicates on the CPU and the shader consumes that table.
 * A conflicting duplicate at step 2 and an invalid destination at step 5 must reject recording. A cancelled initial step, cancelled full-pool replacement at step 5 and cancelled drain at step 9 must leave the confirmed state unchanged. Each attempt retries at its original step.
 * The fixture checks empty and overflowing layouts, partial multicomponent columns, empty tail slices, invalid bounds, mismatched storage sizes, capacity limits, stale views, aliasing, skipped steps and duplicate producers. A synthetic device limit rejects the two-group dispatch before adding a pass.
+* On cancelled attempts the fixture declares an additional writer after capturing the particle transition. A write to either the prior or candidate buffer invalidates the pair. Neither attempt may reach the device.
 
 ## Scope
 
 The slot pool, permutation, 32-bit event packing, generation 1, collision rule and shader belong to this test. The [device interface](../../../Plugins/ComputeGraph/Particles/Device/README.md) permits other column layouts and algorithms. The fixture checks one controlled CPU/GPU trajectory. It does not implement arbitrary CPU callback translation, a renderer, device loss recovery or a performance benchmark.
+
+[Graphics.ComputeParticleDraw](../ComputeGeometry/README.md#dynamic-particle-drawing) reuses this fixture in a renderer and checks active counts, draw coverage, motion history and shadow clearing on a second sequence.

@@ -5,7 +5,7 @@ namespace Maho::AssetCompiler::Detail
 {
 std::string FTranslation::UV(unsigned Index, EPoint Point)
 {
-    const auto Key = "coord"+std::to_string(Index);
+    const auto Key = BindingPrefix+"coord"+std::to_string(Index);
     Declare(Key,EMaterialInput::UV,Index);
     auto Code = "GetUV("+Key+")";
     if (Point==EPoint::Right) return "("+Code+"+GetUVDx("+Key+"))";
@@ -32,7 +32,7 @@ std::string FTranslation::Image(FCall& Call)
     auto V = Call.Uniform("vaddressmode");
     if (U!=V || (U!="periodic" && U!="clamp" && U!="constant"))
         Reject(Call.Node,"unsupported or asymmetric image addressing");
-    const auto Field = "tex"+std::to_string(Result.Textures.size());
+    const auto Field = BindingPrefix+"tex"+std::to_string(Result.Textures.size());
     const auto Coord = Call.Input("texcoord");
     std::string Center, Dx, Dy;
     const auto Source = Coord->hasNodeName() ? Connection(Coord) : nullptr;
@@ -48,7 +48,7 @@ std::string FTranslation::Image(FCall& Call)
         // Do not quantize a sub-texel derivative by adding it to a large UV
         // and subtracting it again. Only transformed graphs need neighbors.
         Center = UV(Index,EPoint::Center);
-        const auto Key = "coord"+std::to_string(Index);
+        const auto Key = BindingPrefix+"coord"+std::to_string(Index);
         Dx = "GetUVDx("+Key+")";
         Dy = "GetUVDy("+Key+")";
     }
@@ -85,7 +85,7 @@ std::string FTranslation::Compute(FCall& C, const std::string& Output, const std
     {
         if (C.Point!=EPoint::Center) Reject(C.Node,"vertex color derivatives unavailable");
         const auto Index = C.Index("index");
-        const auto Key = "color" + std::to_string(Index);
+        const auto Key = BindingPrefix+"color" + std::to_string(Index);
         Declare(Key,EMaterialInput::Color,Index);
         return "GetColor("+Key+")"+(Size==4 ? "" : Size==3 ? ".rgb" : ".r");
     }
@@ -136,8 +136,8 @@ std::string FTranslation::Compute(FCall& C, const std::string& Output, const std
         if (Op=="extract") Index = C.Index("index");
         else
         {
-            const auto Outputs = C.Def->getActiveOutputs();
-            while (Index<Outputs.size() && Outputs[Index]->getName()!=Output) ++Index;
+            const auto Ports = C.Def->getActiveOutputs();
+            while (Index<Ports.size() && Ports[Index]->getName()!=Output) ++Index;
         }
         if (Index>=Width(In->getType())) Reject(C.Node,"channel index out of range");
         return Read(In,C.Point).Code+"."+std::string(1,"xyzw"[Index]);

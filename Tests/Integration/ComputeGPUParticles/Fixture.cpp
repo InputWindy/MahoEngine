@@ -1,13 +1,49 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "Fixture.h"
 
+#include <algorithm>
 #include <bit>
+#include <stdexcept>
 #include <cmath>
 #include <limits>
 #include <utility>
 
 namespace Maho::ParticleTest
 {
+std::vector<FEvent> MakeBatch(U Step,U Count)
+{
+    std::vector<FEvent> Batch;
+    for (U I=0; I<Count; ++I)
+    {
+        const auto Lane=(((Step-1)%Life)*EventLimit+I)*Births;
+        Batch.push_back({Step,Step*100+I+1,Lane,0.25f*(I%4),-0.25f*(I+1)});
+    }
+    std::reverse(Batch.begin(),Batch.end());
+    if (!Batch.empty()) Batch.push_back(Batch.front());
+    return Batch;
+}
+
+// This reference never indexes resident storage. Only the comparison knows the permutation.
+FState Advance(const FState& Prior,U Step,std::span<const FEvent> Batch)
+{
+    const auto Spawn=[](const FEvent& E,FIdentity Id,FData::FRow& Row)
+    {
+        Row={E.Lane+Id.Ordinal,E.Height,E.Velocity+float(Id.Ordinal)*0.25f,0u};
+        return true;
+    };
+    const auto Update=[](FIdentity,FData::FRow& Row,const auto&)
+    {
+        auto& [Lane,Y,V,Hits]=Row;
+        V-=0.25f;
+        Y+=V;
+        if (Y<0.0f) { Y=-Y; V*=-0.5f; ++Hits; }
+        return EResponse::Keep;
+    };
+    FState Result;
+    if (!Prior.Advance(StepRules,Step,Batch,Spawn,Update,Result)) throw std::runtime_error("CPU particle step");
+    return Result;
+}
+
 // Each lane owns one destination slot. The storage permutation changes on every step,
 // so identity and lifetime must travel with the contents of the previous slot.
 const std::string_view FMove::Source=R"glsl(#version 450

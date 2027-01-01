@@ -317,7 +317,8 @@ bool FVisibilityPasses::Record(const FRenderFrameContext& Context, const FView& 
     if (Displacement.empty() && M.HasDisplacementImages)
         for (const auto& Candidate : Scene.Candidates)
             if (Candidate.Draw.MaterialIndex >= M.NeedsImages.size()
-                || M.NeedsImages[Candidate.Draw.MaterialIndex]) return false;
+                || (Candidate.Intent.Allows(Gameplay::ERenderParticipation::VertexDisplacement)
+                    && M.NeedsImages[Candidate.Draw.MaterialIndex])) return false;
     const bool Software = Options.SoftwareExtent > 0;
     const auto W = Context.TargetExtent.Width, H = Context.TargetExtent.Height;
     const auto Pixels = std::uint64_t{W} * H;

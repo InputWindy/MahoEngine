@@ -16,6 +16,8 @@ maho_configure_target(ComputeCPU)
 target_include_directories(ComputeCPU PUBLIC Public/CPU)
 target_link_libraries(ComputeCPU PUBLIC Maho::ComputeGraph Maho::Runtime)
 
+add_subdirectory(Expression)
+add_subdirectory(Rows)
 add_subdirectory(Field)
 add_subdirectory(Particles)
 add_subdirectory(Device)

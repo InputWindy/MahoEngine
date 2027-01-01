@@ -33,25 +33,6 @@ constexpr FRHIBufferDesc DeviceDesc{Bytes, ERHIBufferUsage::Storage | ERHIBuffer
 constexpr FRHIBufferDesc ReadbackDesc{Bytes, ERHIBufferUsage::TransferDst,
     ERHIMemoryUsage::GpuToCpu, "Water.Result"};
 
-// Test-only polling with a deadline. Completion of the CPU submission alone
-// does not give us permission to inspect the destination.
-inline FField ReadCompleted(FRing& Ring, const FRing::FTicket& Ticket, std::uint32_t Step)
-{
-    using E = FRing::EResult;
-    auto Field = MakeField(Size.Width, Size.Height);
-    Field.Step = Step;
-    const auto Data = std::as_writable_bytes(std::span(Field.Cells));
-    const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-    E Status;
-    do
-    {
-        Status = Ring.Poll(Ticket, Data);
-        if (Status == E::Pending) std::this_thread::yield();
-    } while (Status == E::Pending && std::chrono::steady_clock::now() < Deadline);
-    CHECK(Status == E::Ready && Ring.Poll(Ticket, Data) == E::Invalid && IsValid(Field));
-    return Field;
-}
-
 inline float MaxError(const FField& Field, const FField& Expected)
 {
     CHECK(Field.Step == Expected.Step && Field.Width == Expected.Width && Field.Height == Expected.Height);

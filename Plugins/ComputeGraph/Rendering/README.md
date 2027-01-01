@@ -21,3 +21,23 @@
 默认写整张刚体对象表。第三个构造参数可指定紧凑区间，只能作为首个几何操作。每个设备元素对应一个物理对象行。适配器拒绝空切片、行数不符、跨图借用和缺少本图写入的视图。提交时不能修改已交付的源缓冲区。仅有写入声明无法证明算法正确填充了每一行。项目负责映射稳定身份、保持保守包围盒以及在需要时另行准备候选流。该操作不处理蒙皮、地形、独立阴影或可变数量的拓扑生成。
 
 [完整调用示例](../../../Tests/Integration/ComputeGeometry/Device.h) 在图内把模拟结果交给几何操作，不回读模拟数据。测试另行回读主色、运动、深度和剔除计数。
+
+## 活粒数由设备决定
+
+需要让刚体粒子出生和退场时，使用 [DeviceParticles.h](Public/ComputeRendering/DeviceParticles.h)。一个逻辑槽对应一个对象和一个候选。物理粒子存储可以重排，项目的解码函数负责从逻辑槽找到当前行和前一行。活粒数量可为零。
+
+1. 对不可变的 `FScene` 调用 `FParticleSlots::Open(Scene, Ranges)`，检查 `Count()` 大于零。空范围表示整表。非空范围要同时给出对象和候选的起点及相同长度。仅允许连续的一对一刚体区间，检查时会遍历候选，宜在场景发布时完成。紧凑写入须为第一个几何操作。
+2. 项目提供静态函数 `bool Accept(const FLayout&, uint32_t Count, uint64_t Step)`，核对设备列布局、支持的步号和槽容量。静态字段 `Source` 提供下列 GLSL 函数体。
+
+```glsl
+bool DecodeParticle(uint slot, bool previous, out uvec4 identity, out mat4 world, out uint word)
+```
+
+解码器从 `Previous` 或 `Columns` 读取步号相差一的两份状态。`Params.Capacity` 是物理列容量，`Params.Count` 是绘制槽数。`Params.StepLo` 和 `Params.StepHi` 为当前步号的低、高 32 位。返回 false 表示空槽。存活时输出含代次的身份、最终世界矩阵和一个材质载荷字。身份须无冲突，槽号、当前物理行、截短散列都不足以证明前后帧连续性。
+
+3. 编译 `TParticleDrawShader<TProject>`。在 `FBufferState::RecordRDG` 录制完成设备生产者后、回调返回前，用 `ComputeParticlesRDG::FTransition::Capture` 保存列对。录制成功再由 `TDeviceParticles<TProject>` 绑定槽表、列对、管线和上一次绘制该状态的已接纳图编号。跨步、重置或匹配不确定时传 0。主视仍须正确设置 `GeometryHistoryKey` 与相机历史。
+4. 本图按容量执行一次投影，重写对象矩阵和载荷，保留候选范围与绘制信息。死槽的候选可见性归零，载荷清空，历史失效。只有同槽的完整身份连续且图编号匹配时才沿用旧矩阵。失去对应关系时保守拒绝历史。逐实例覆盖率与半透明沿用原有运动限制。
+
+每个槽写入 144 字节对象和 64 字节候选，空槽同样写入。紧凑区间还要合入驻留表。GPU 剔除产生实际绘制数。主视、捕获、同图的 `Shadow=true` 深度投影共用结果。独立 CSM/VSM 的主机投影包不能读取这个流。项目要保证最终几何始终位于已发布的保守边界内，排序透明还须保持原排序深度有效。适合固定拓扑及有界移动，不提供随粒子位置重新排序、跨逻辑槽追踪身份或动态扩容。
+
+[解码和接入](../../../Tests/Integration/ComputeGeometry/ParticleScene.h) 与 [图形验收](../../../Tests/Integration/ComputeGeometry/ParticleDraw.cpp) 展示物理行轮转、同槽替换、清空、恢复及晚取消重试。

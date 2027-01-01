@@ -44,6 +44,9 @@ void TestSurfaceBake()
 struct FTestProjection final : IRenderFeature
 {
     bool Stale = true, Reversed = false, StaticCamera = false;
+    bool Pair = false, SwapCaptures = false;
+    std::array<FView,2> CaptureViews{};
+    float PreviousOffset = 0;
     FRDGSubmissionTicket Last;
     std::uint64_t PreviousGraphId = 0;
     std::optional<std::uint64_t> OverrideGraphId;
@@ -51,9 +54,11 @@ struct FTestProjection final : IRenderFeature
     std::int32_t GetOrder() const noexcept override { return -5; }
     void OnRecord(const FRenderFrameContext& Ctx) override
     {
-        auto& Projection = Ctx.Blackboard->Emplace<FTemporalViews>().Main;
+        auto& Views = Ctx.Blackboard->Emplace<FTemporalViews>();
+        auto& Projection = Views.Main;
         Projection.RasterViewProjection = Ctx.Blackboard->Find<FView>()->ViewProjection;
         Projection.StableViewProjection = Projection.PreviousViewProjection = FVertexObjectData::Identity;
+        Projection.PreviousViewProjection[12] = PreviousOffset;
         if (!StaticCamera) Projection.PreviousViewProjection[13] = Reversed ? .125f : -.125f;
         if (!StaticCamera) Projection.JitterUV = {.5f/Side,0};
         if (Last.GetStatus() == ERDGSubmitStatus::Accepted) PreviousGraphId = Last.GraphId;
@@ -61,6 +66,30 @@ struct FTestProjection final : IRenderFeature
         Projection.HasHistory = PreviousGraphId != 0;
         Projection.PreviousGraphId = OverrideGraphId.value_or(PreviousGraphId);
         Projection.GraphId = Ctx.Builder.GetGraphId() + unsigned(Stale);
+        if (Pair)
+        {
+            for (unsigned I=0; I<2; ++I)
+            {
+                const float Jitter = (I==unsigned(SwapCaptures) ? .375f : -.375f)/Side;
+                auto& P = Views.Captures.emplace_back(Projection);
+                if (!SwapCaptures)
+                {
+                    P.HasHistory = false;
+                    P.PreviousGraphId = 0;
+                    P.StableViewProjection[12] = .5f/Side;
+                    P.JitterUV[0] = Jitter;
+                    P.RasterViewProjection[12] = P.StableViewProjection[12] + 2*Jitter;
+                }
+                else
+                {
+                    P.PreviousViewProjection[12] = .5f/Side;
+                    P.PreviousJitterUV[0] = Jitter;
+                }
+                CaptureViews[I] = *Ctx.Blackboard->Find<FView>();
+                CaptureViews[I].ViewProjection = P.RasterViewProjection;
+            }
+            Ctx.Blackboard->Emplace<FCaptures>(FCaptures{CaptureViews});
+        }
     }
 };
 
@@ -585,14 +614,17 @@ void TestAnimatedSurface(FRun& Run)
     auto& Host=Run.Assets;
     auto& Renderer=Host.Renderer;
     auto& Device=Host.Device;
-    FAssets TextureOwner{Device,Renderer};
-    TextureOwner.Albedo.Desc={1,1,1,ERHIFormat::R8G8B8A8_UNorm,
-        ERHITextureUsage::Sampled|ERHITextureUsage::TransferDst,"Test.Detail"};
+    FAssets TextureOwner{Device,Renderer}, HeightOwner{Device,Renderer};
     auto& Detail=TextureOwner.Albedo;
-    Detail.Texture=Device.CreateTexture(Detail.Desc);
-    EXPECT(Detail.Texture.IsValid() && Device.UploadTextureBlocking(Detail.Texture,std::as_bytes(std::span(Red))));
-    Detail.BindlessIndex=Device.RegisterBindlessTexture(Detail.Texture);
-    EXPECT(Detail.BindlessIndex!=KInvalidBindlessIndex);
+    for (auto* Image : {&Detail,&HeightOwner.Albedo})
+    {
+        Image->Desc={1,1,1,ERHIFormat::R8G8B8A8_UNorm,ERHITextureUsage::Sampled|ERHITextureUsage::TransferDst,
+            Image==&Detail ? "Test.Detail" : "Test.Displacement"};
+        Image->Texture=Device.CreateTexture(Image->Desc);
+        EXPECT(Image->Texture.IsValid() && Device.UploadTextureBlocking(Image->Texture,std::as_bytes(std::span(Red))));
+        Image->BindlessIndex=Device.RegisterBindlessTexture(Image->Texture);
+        EXPECT(Image->BindlessIndex!=KInvalidBindlessIndex);
+    }
     std::vector<FSurface> Surfaces;
     for (const auto Id:Materials) Surfaces.push_back(FSurface{Id});
     auto& L=Surfaces[0];
@@ -610,6 +642,7 @@ void TestAnimatedSurface(FRun& Run)
         {"Intensity",EMaterialInput::Float4,6,false,false,true}};
     L.Samples.assign(12,Detail);
     L.Samples[0]=Host.Albedo;
+    L.Samples[2]=HeightOwner.Albedo;
     R.Program.TextureCount=3;
     R.Samples.assign(3,Detail);
     L.Values.resize(7);
@@ -670,7 +703,8 @@ void TestAnimatedSurface(FRun& Run)
         IRenderFeature& Feature;
         FScopedFeature(FRenderer& R,IRenderFeature& F):Renderer(R),Feature(F) { EXPECT(R.AttachExternalFeature(&F)); }
         ~FScopedFeature() { (void)Renderer.DetachExternalFeature(&Feature); }
-    } A(Renderer,Projection), B(Renderer,Depth), C(Renderer,Reader);
+    } A(Renderer,Projection);
+    std::optional<FScopedFeature> B(std::in_place,Renderer,Depth), C(std::in_place,Renderer,Reader);
     Run.View={};
     auto& View=Run.View;
     View.Heights={&Host.HeightImage,1};
@@ -699,18 +733,23 @@ void TestAnimatedSurface(FRun& Run)
     const auto Animated=View.Scene;
     auto Stationary=std::make_shared<FScene>(*Animated);
     for (auto& Item:Stationary->Candidates)
-        if (Item.VisibilityMask==Static)
-        {
-            // Preserve the material row, including its time-dependent mask.
-            // Exercise both packed exceptions at once on the masked section.
-            Item.Intent.Set(ERenderParticipation::VertexDisplacement,false);
-            if (Item.Draw.MaterialIndex==1) Item.Intent.Set(ERenderParticipation::ReceiveShadow,false);
-        }
+    {
+        // Preserve the material row, including its time-dependent mask.
+        // Exercise both packed exceptions at once on the masked section.
+        Item.Intent.Set(ERenderParticipation::VertexDisplacement,false);
+        if (Item.VisibilityMask==Static && Item.Draw.MaterialIndex==1)
+            Item.Intent.Set(ERenderParticipation::ReceiveShadow,false);
+    }
+    const auto DetailBytes=RHI::Texture2DPayloadBytes(Detail.Desc);
+    const auto ColorBytes=RHI::Texture2DPayloadBytes(Host.Albedo.Desc)+DetailBytes;
+    View.Residency.MaterialTextureBytes=ColorBytes;
+    Reject(); // The same budget is sufficient only when no row can sample the displacement image.
     const unsigned Paths=Renderer.GetResolvedCaps().Raw.bShaderBufferInt64Atomics ? 4u : 3u;
     for (unsigned Path=0;Path<Paths;++Path)
     for (bool Displace:{true,false})
     {
         View.Scene=Displace ? Animated : Stationary;
+        View.Residency.MaterialTextureBytes=ColorBytes+(Displace ? DetailBytes : 0);
         Vis.bShadeBinning=Path==2;
         Vis.SoftwareExtent=Path==3 ? 64u : 0u;
         View.Visibility=Path ? &Vis : nullptr;
@@ -719,6 +758,8 @@ void TestAnimatedSurface(FRun& Run)
         View.MaterialTime=Previous;
         const auto Seed=Run.Enqueue(Static,1,0);
         EXPECT(Renderer.WaitForSubmissions() && Seed.GetStatus()==ERDGSubmitStatus::Accepted);
+        EXPECT(Counts.MaterialTextures==2u+unsigned(Displace)
+            && Counts.MaterialTextureBytes==View.Residency.MaterialTextureBytes);
         // Rejection after the geometry declaration must not advance the
         // material clock for either coverage or WPO.
         View.MaterialTime = .625f;
@@ -761,8 +802,61 @@ void TestAnimatedSurface(FRun& Run)
             Previous=Time;
         }
     }
+    View.Residency.MaterialTextureBytes=UINT64_MAX;
     std::printf("GPUDriven animated surface verified paths=%u wpo=on,off pixels=%u\n",Paths,Paths*14*Side*Side);
+    // One pixel of camera movement flips the ordered half-coverage pattern.
+    // Both frames have identical material time and no displacement.
+    View.Scene=Stationary;
+    View.Visibility=nullptr;
+    View.MaterialTime=1.f;
+    const auto SeedShift=Run.Enqueue(Static,1,2.f/Side);
+    EXPECT(Renderer.WaitForSubmissions() && SeedShift.GetStatus()==ERDGSubmitStatus::Accepted);
+    Run.Read(SeedShift.Slot);
+    const auto PriorImage=Run.Pixels;
+    Projection.PreviousOffset=2.f/Side;
+    const auto Shifted=Run.Enqueue(Static,1,0);
+    EXPECT(Renderer.WaitForSubmissions() && Shifted.GetStatus()==ERDGSubmitStatus::Accepted);
+    Run.Read(Shifted.Slot);
+    const auto ShiftMotion=Counts.ReadVelocity(Device);
+    unsigned Changed=0;
+    for (unsigned Y=Side/2-10;Y<Side/2+10;++Y)
+    for (unsigned X=Side/2+18;X<Side/2+22;++X)
+    {
+        if ((X+Y)&1u) continue;
+        const auto I=Y*Side+X;
+        FPixel Prev{},Now{};
+        std::memcpy(Prev.data(),PriorImage.data()+(I+1)*4,4);
+        std::memcpy(Now.data(),Run.Pixels.data()+I*4,4);
+        if (ShiftMotion[I][3]!=0xbc00 || Prev!=Clear || Now!=Green)
+            std::fprintf(stderr,"Ordered x=%u y=%u motion=%x,%x,%x,%x prior=%d current=%d\n",X,Y,
+                ShiftMotion[I][0],ShiftMotion[I][1],ShiftMotion[I][2],ShiftMotion[I][3],Prev[1],Now[1]);
+        EXPECT(Prev==Clear && Now==Green && ShiftMotion[I][3]==0xbc00);
+        ++Changed;
+    }
+    EXPECT(Changed==40);
+    Projection.PreviousOffset=0;
+    std::printf("GPUDriven ordered coverage newly visible=%u\n",Changed);
     TestInstanceHistory(Run,Counts,Paths);
+    C.reset();
+    B.reset();
+    // A and B share a graph and a stable camera but have opposite jitter.
+    // At x+0.75 in the old stable projection A sampled x+1, B sampled x.
+    // Restore B first. Swapping by array index inverts both validity bits.
+    View={};
+    View.Scene=Stationary;
+    View.Heights={&Host.HeightImage,1};
+    View.MaterialTime=1.f;
+    Projection.Pair=Counts.CaptureMotion=true;
+    for (bool Swap : {false,true})
+    {
+        Projection.SwapCaptures=Swap;
+        const auto Frame=Run.Enqueue(Static,1,0);
+        EXPECT(Renderer.WaitForSubmissions() && Frame.GetStatus()==ERDGSubmitStatus::Accepted);
+        Run.Read(Frame.Slot);
+    }
+    const auto PairMotion=Counts.ReadCaptures(Device);
+    EXPECT(PairMotion[0][3]==0x3c00 && PairMotion[1][3]==0xbc00);
+    std::puts("GPUDriven ordered coverage reordered captures=2");
     Run.View={};
     EXPECT(Owned.Release());
 }

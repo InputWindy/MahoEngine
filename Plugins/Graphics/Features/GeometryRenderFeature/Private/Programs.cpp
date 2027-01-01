@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "Programs.h"
-#include <Material/SurfaceCompiler.h>
+#include <Material/SurfaceDependencies.h>
 #include <Material/VertexFactories/Usage.h>
 #include <Material/VertexFactories/Varyings.h>
 #include <RHI/TextureLayout.h>
@@ -188,9 +188,24 @@ void main() {
 #endif
     // A newly uncovered texel has no matching previous material sample,
     // even if the old background happened to pass the depth test.
+#ifdef MAHO_ORDERED_HISTORY
+    if (SceneMotion.w > 0.0 && tintClip.w >= 0.0) {
+        vec4 clip = motionMatrix(4u) * vec4(PreviousWorld.xyz,1.0);
+        vec2 prior = 0.5 + 0.5 * clip.xy / clip.w + uintBitsToFloat(MotionView[8].zw);
+        if (!all(greaterThanEqual(prior,vec2(0))) || !all(lessThan(prior,vec2(1)))) {
+            SceneMotion.w = -1.0;
+        } else {
+            uvec2 cell = uvec2(prior * Params.MaterialTimes.zw);
+            if (!materialCovered(mahoRasterOpacity(uint(PARAM_FOR_SilhouetteId(MaterialRow)),baseAlpha,
+                    UV,Params.MaterialTimes.y,cell),tintClip.w))
+                SceneMotion.w = -1.0;
+        }
+    }
+#else
     if (SceneMotion.w > 0.0 && tintClip.w >= 0.0 && floatBitsToUint(Params.MaterialTimes.x) != floatBitsToUint(Params.MaterialTimes.y) &&
         !materialCovered(surfaceOpacity(MaterialRow,baseAlpha,UV,Params.MaterialTimes.y),tintClip.w))
         SceneMotion.w = -1.0;
+#endif
 #endif
     EncodedSurface = packSurface(e, tintClip.xyz, ao);
     if (Params.Sun.w < 0.0) Color = vec4(surf.BaseColor, surf.Metallic);
@@ -493,6 +508,8 @@ uint GetInstanceWord() { return mahoInstanceWord; }
         if (Program.Silhouette.Inputs().InstanceWord) Library += "#define MAHO_INSTANCE_COVERAGE\n";
     }
     Library += Silhouettes.Glsl(Inputs,VertexUsage.Glsl());
+    if (Program.Silhouette.Coverage.find("OrderedCoverage") != std::string::npos)
+        Library += "\n#define MAHO_ORDERED_HISTORY\n";
     Library += "\nvoid loadMaterialInputs(uint row) {\n";
     for (std::uint32_t I=0; I<Inputs.Values; ++I)
     {
@@ -778,17 +795,32 @@ bool FPrograms::Register(std::span<const FSurface> Surfaces, std::string& Error,
         auto& P=Compiled[Id];
         const auto& Program=*Sources[Id];
         auto Asset=MakeMaster(Resolve && P.Opaque,Program);
+        // Resolve access once per lowered program. One sample can feed both
+        // position and coverage, even with sparse, unnamed legacy slots.
+        using E = ESurfaceOutput;
+        bool PositionUV = false;
+        P.TextureStages.resize(Program.TextureCount);
+        for (const auto Stage : {E::Position, E::Coverage, E::Surface})
+        {
+            if ((Stage == E::Position && Program.Silhouette.WorldPositionOffset.empty())
+                || (Stage == E::Coverage && Program.Silhouette.Coverage.empty())
+                || (Stage == E::Surface && (!Program.TextureCount || Program.Body.empty()))) continue;
+            const auto Requested = static_cast<E>(unsigned(Program.Outputs) & unsigned(Stage));
+            const auto Use = GetMaterialSurfaceDependencies(Program, Requested);
+            if (!Use || Use->Textures.size() > P.TextureStages.size())
+            {
+                Error = "Invalid surface stage dependencies for " + Program.Name;
+                return false;
+            }
+            if (Stage == E::Position) PositionUV = Use->BaseUV;
+            for (std::size_t I=0; I<Use->Textures.size(); ++I)
+                if (Use->Textures[I]) P.TextureStages[I] = P.TextureStages[I] | Stage;
+        }
         if (P.Displaced && !P.InstanceWord)
         {
             // Opaque depth only evaluates WPO. UV0 used by the colour or
             // coverage program does not imply a vertex input for this pass.
-            FMaterialVertexUsage Position;
-            const auto& Code = Program.Silhouette.WorldPositionOffset;
-            Position.Include(Code,FMaterialVertexUsage::EStage::Position);
-            bool ReadsUV = Position.Channels().BaseUV;
-            for (std::size_t Pos=0; !ReadsUV && Pos<Code.size();)
-                ReadsUV = MaterialExpressionDetail::NextToken(Code,Pos)=="uv0";
-            if (!ReadsUV)
+            if (!PositionUV)
             {
                 if (!SkinChannelLayout)
                 {

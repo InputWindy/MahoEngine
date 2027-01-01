@@ -233,7 +233,7 @@ std::string FTranslation::Parameter(const std::string& Name, const std::string& 
     const auto [It,New] = Properties.emplace(Name,FProperty{Result.Parameters.size(),Type,Interface});
     if (It->second.Type!=Type || It->second.Interface!=Interface)
         throw std::runtime_error("ambiguous property " + Name);
-    auto Binding = "param" + std::to_string(It->second.Index);
+    auto Binding = BindingPrefix + "param" + std::to_string(It->second.Index);
     Declare(Binding,Kinds[Width(Type)-1]);
     if (New) Result.Parameters.push_back({Binding,Name,Default,Required});
     else if (const auto& P=Result.Parameters[It->second.Index]; P.Value!=Default || P.Required!=Required)
@@ -338,6 +338,18 @@ FSurfaceDocument FTranslation::Build()
     if (!Root) throw std::runtime_error("no matching surface material " + Options.Material);
     if (Root->getCategory()!="surfacematerial" || Root->getName().size()>1024) Reject(Root,"invalid surface root");
     Result.Source.Name = Root->getName();
+    // The mesh host supplies the default position and coverage. A
+    // specialized body cannot satisfy sibling surface requests.
+    Result.Source.Outputs = Outputs | ESurfaceOutput::Silhouette;
+    if (Outputs != ESurfaceOutput::Surface)
+    {
+        // Compacting two different output sets can put unrelated fields at
+        // slot zero. Keep their binding names distinct, even after cooking.
+        const auto Mask = std::to_string(static_cast<unsigned>(Outputs));
+        BindingPrefix = "mxout" + Mask + "_";
+        Result.Source.Name += "#outputs-" + Mask;
+        if (Result.Source.Name.size()>1024) Reject(Root,"specialized material name too long");
+    }
     FCall Material{Root,Definition(Root),EPoint::Center,{}};
     const auto P = Material.Input("surfaceshader");
     const auto S = Connection(P);
@@ -361,8 +373,11 @@ FSurfaceDocument FTranslation::Build()
     return std::move(Result);
 }
 
-FSurfaceDocument Translate(std::string_view Xml, const FMaterialXOptions& Options)
+FSurfaceDocument Translate(std::string_view Xml, const FMaterialXOptions& Options, ESurfaceOutput Outputs)
 {
+    if (Outputs == ESurfaceOutput{} || Outputs > ESurfaceOutput::All
+        || UsesAnySurfaceOutput(Outputs, ESurfaceOutput::Silhouette))
+        throw std::runtime_error("expected a nonempty set of surface outputs; MaterialX has no position or coverage program");
     CheckMaterialXXml(Xml);
     auto Doc = MX::createDocument();
     Doc->removeAttribute("version");
@@ -378,7 +393,7 @@ FSurfaceDocument Translate(std::string_view Xml, const FMaterialXOptions& Option
         if (Graph->hasAttribute("nodedef")) Reject(Graph,"custom implementation graphs are not accepted");
     if (!IsLinear(Doc->getColorSpace())) throw std::runtime_error("unsupported document working color space");
     Doc->setDataLibrary(Definitions());
-    return FTranslation(Doc,Options).Build();
+    return FTranslation(Doc,Options,Outputs).Build();
 }
 } // namespace Maho::AssetCompiler::Detail
 #endif
@@ -387,10 +402,16 @@ namespace Maho::AssetCompiler
 {
 bool CompileMaterialX(std::string_view Xml, const FMaterialXOptions& Options, FSurfaceDocument& Out, std::string& Error)
 {
+    return CompileMaterialXOutputs(Xml, Options, ESurfaceOutput::Surface, Out, Error);
+}
+
+bool CompileMaterialXOutputs(std::string_view Xml, const FMaterialXOptions& Options, ESurfaceOutput Outputs,
+    FSurfaceDocument& Out, std::string& Error)
+{
 #if MAHO_ASSET_MATERIALX
     try
     {
-        auto Document = Detail::Translate(Xml,Options);
+        auto Document = Detail::Translate(Xml,Options,Outputs);
         Out = std::move(Document);
         Error.clear();
         return true;
@@ -398,7 +419,7 @@ bool CompileMaterialX(std::string_view Xml, const FMaterialXOptions& Options, FS
     catch (const std::exception& E) { Error = "MaterialX: "; Error += E.what(); }
     catch (...) { Error = "MaterialX: unexpected translation failure"; }
 #else
-    (void)Xml; (void)Options; (void)Out;
+    (void)Xml; (void)Options; (void)Outputs; (void)Out;
     Error = "This offline tool was built without MAHO_ASSET_MATERIALX";
 #endif
     return false;

@@ -112,6 +112,7 @@ struct FSource final : TRenderFeatureBase<FSourceTraits>
     Temporal::FHistory A, B;
     Temporal::FHistory* Main = &A;
     Temporal::FHistory* Capture{};
+    FShaderFloat2 CaptureJitter{};
     FUIDrawSnapshot Overlay;
     Temporal::FCamera Camera{.ViewProjection = Identity, .HistoryWeight = .5f, .MotionFalloff = 0};
     float Center = .25f, Other = .75f, Depth = .5f, Alpha = 1;
@@ -214,7 +215,9 @@ struct FSource final : TRenderFeatureBase<FSourceTraits>
         }
         if (Capture)
         {
-            if (!Capture->Prepare(Ctx, Camera, Projections.Captures.emplace_back())
+            auto CaptureCamera = Camera;
+            CaptureCamera.JitterPixels = CaptureJitter;
+            if (!Capture->Prepare(Ctx, CaptureCamera, Projections.Captures.emplace_back())
                 || !Pattern(Ctx, Views.Captures.emplace_back(), Other)) return Ctx.RequestAbort();
             Requests.Captures = {Capture};
         }
@@ -567,20 +570,30 @@ class FTemporalApp final : public FEngineBase
         // All three graphs share a single application frame. Do not touch
         // either history between attempts, including the cancellation.
         Source.Capture = &Source.B;
+        Source.CaptureJitter = {-.375f, .25f};
         Source.Camera = {.ViewProjection = Identity, .CameraCut = true, .HistoryWeight = .5f, .MotionFalloff = 0};
         Source.Center = .25f;
         const auto Seed = Renderer.RenderFrame(TaskSystem());
         if (!Seed || !Renderer.WaitForSubmissions()) return false;
         Failure.Cancel = true;
         Source.Camera.SourceId = 8;
+        Source.Camera.JitterPixels = {.25f,.125f};
         Source.Center = 0.f;
         if (Renderer.RenderFrame(TaskSystem())) return false;
         Failure.Cancel = false;
         Source.Camera.SourceId = 0;
         Source.Camera.CameraCut = false;
+        Source.Camera.JitterPixels = {};
         Source.Center = .75f;
         if (!Run() || !Source.Last.HasHistory || Source.Last.PreviousGraphId != Seed.GraphId
+            || Source.Last.PreviousJitterUV != FShaderFloat2{}
             || !Check(.5f)) return false;
+        // Camera B moves to the main slot. It retains its own accepted raster phase.
+        std::swap(Source.Main, Source.Capture);
+        Source.CaptureJitter = {};
+        if (!Run() || !Source.Last.HasHistory || Source.Last.PreviousJitterUV !=
+            FShaderFloat2{-.375f/Extent.Width,.25f/Extent.Height}) return false;
+        std::swap(Source.Main, Source.Capture);
         Source.Capture = nullptr;
         return true;
     }

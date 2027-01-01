@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include <ComputeBake/Bake.h>
 
+#include <cstring>
 #include <utility>
 
 namespace Maho::ComputeBake
@@ -33,7 +34,8 @@ bool Bake(FHeightKey Requested, const FSnapshot& Completed, std::shared_ptr<cons
     {
         FSnapshot Loaded;
         return Decode(Bytes, Requested, EDemand::Sample, Loaded)
-            && (!Completed || Loaded->Samples == Completed->Samples);
+            && (!Completed || std::memcmp(Loaded->Samples.data(), Completed->Samples.data(),
+                                          Completed->Samples.size() * sizeof(float)) == 0);
     };
     Codec.Encode = [&](std::vector<std::byte>& Out, std::string& Reason)
     {

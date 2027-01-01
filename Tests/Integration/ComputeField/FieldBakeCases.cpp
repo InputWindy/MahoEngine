@@ -138,6 +138,24 @@ bool Damage(const Fs::path& Path)
     return Stream.good();
 }
 
+bool CheckSampleRevision(const Fs::path& Root)
+{
+    // A recipe can be satisfied by either signed zero. They compare
+    // equal as floats, but the exact physical outputs are distinguishable.
+    const auto Key = Identify({MakeField(1,1), {}, 0});
+    const auto A = std::make_shared<const FHeight>(FHeight{Key,{0.f}});
+    const auto B = std::make_shared<const FHeight>(FHeight{Key,{-0.f}});
+    CHECK(A->Samples == B->Samples && SampleRevision(A) != SampleRevision(B) && !SampleRevision({}));
+    FProduct Product;
+    std::string Error;
+    FSnapshot Loaded;
+    CHECK(CookHeight(Key,A,"Zero",Root,{},Product,Error));
+    CHECK(CookHeight(Key,B,"Zero",Root,{},Product,Error) && !Product.ReusedSource);
+    CHECK(Reload(Product, Loaded) && std::signbit(Loaded->Samples.front()) && SampleRevision(Loaded) == SampleRevision(B));
+    CHECK(CookHeight(Key,B,"Zero",Root,{},Product,Error) && Product.ReusedSource);
+    return true;
+}
+
 bool CheckBake(const Fs::path& Root)
 {
     auto Q = std::make_shared<FQuery>();
@@ -384,7 +402,8 @@ class FFieldBakeCases final : public FEngineBase
             Fs::path Path;
             ~FCleanup() { std::error_code Ec; Fs::remove_all(Path, Ec); }
         } Cleanup{Root};
-        return CheckSolver() && CheckBake(Root) && CheckCheckpoint(Root) ? 0 : 1;
+        return CheckSolver() && CheckBake(Root) && CheckCheckpoint(Root)
+            && CheckSampleRevision(Root / "Revision") ? 0 : 1;
     }
 };
 }

@@ -9,14 +9,16 @@
 
 namespace Maho
 {
-// SURF v1 is a cooked mesh surface. The payload carries named source and
-// defaults, never duplicated program reflection, XML or source texture paths.
+// The asset envelope is stable. The embedded SURF payload uses v1 for
+// complete surfaces and v2 for specialized or multi-stage documents. Both
+// carry named source and defaults, never XML or source texture paths.
 inline constexpr std::uint32_t KSurfaceAssetSchemaVersion = 1;
 
 namespace SurfaceAssetDetail
 {
 inline constexpr std::string_view TypeTag = "Maho.SurfaceDocument";
 inline constexpr std::uint32_t Magic = 0x46525553u; // SURF, little endian
+inline constexpr std::uint32_t Plain = 1, Extended = 2;
 inline constexpr std::size_t MaxBytes = 8u * 1024u * 1024u;
 inline constexpr std::uint32_t MaxInputs = 1024u;
 inline constexpr std::size_t MaxCode = 120'000u;
@@ -27,6 +29,36 @@ inline bool Name(FAssetBinaryReader& Reader, std::string& Value)
     return Reader.ReadString(Value, MaxName) && !Value.empty() && Value.find('\0') == Value.npos;
 }
 
+inline bool IsExtended(const FMaterialSource& Source)
+{
+    return Source.Outputs != ESurfaceOutput::All || !Source.WorldPositionOffset.empty()
+        || !Source.Coverage.empty() || !Source.Varyings.empty() || Source.MaxDisplacement != 0;
+}
+
+inline bool ReadStages(FAssetBinaryReader& R, FMaterialSource& Source)
+{
+    const auto Code=[&](std::string& Text)
+    {
+        return R.ReadString(Text, MaxCode) && Text.find('\0')==std::string::npos;
+    };
+    std::uint16_t Mask{};
+    std::uint32_t Count{};
+    if (!R.ReadU16(Mask) || !Code(Source.WorldPositionOffset) || !R.ReadF32(Source.MaxDisplacement)
+        || !Code(Source.Coverage) || !R.ReadU32(Count) || Count>MaxInputs) return false;
+    Source.Outputs=static_cast<ESurfaceOutput>(Mask);
+    if (Source.Outputs>ESurfaceOutput::All || !UsesAnySurfaceOutput(Source.Outputs,ESurfaceOutput::Surface))
+        return false;
+    Source.Varyings.resize(Count);
+    for (auto& V:Source.Varyings)
+    {
+        std::uint8_t Type{};
+        if (!Name(R,V.Name) || !R.ReadU8(Type) || !Code(V.Expression)) return false;
+        V.Type=static_cast<EMaterialInput>(Type);
+        if (!V.IsValid()) return false;
+    }
+    return IsExtended(Source);
+}
+
 inline bool RestoreProgram(FSurfaceDocument& Document)
 {
     FMaterialSourceError Error;
@@ -35,7 +67,8 @@ inline bool RestoreProgram(FSurfaceDocument& Document)
         || Program->TextureCount != Document.Textures.size() || !Program->IsValid()) { return false; }
     const auto Usage = Program->Inputs();
     if (Usage.Values != Document.Parameters.size()
-        || Usage.OpticalOpacity != (Document.Blend == EDocumentBlend::Translucent)) { return false; }
+        || Usage.OpticalOpacity != (Document.Blend == EDocumentBlend::Translucent)
+        || (Document.Blend == EDocumentBlend::Opaque && !Document.Source.Coverage.empty())) { return false; }
 
     // Match the actual first-use layout, independently of declaration order.
     for (const auto& Binding : Program->Bindings)
@@ -76,12 +109,13 @@ try
     std::uint32_t Marker{}, Version{}, Count{};
     std::uint8_t Model{}, Blend{};
     FSurfaceDocument Doc;
-    if (!R.ReadU32(Marker) || Marker != Magic || !R.ReadU32(Version) || Version != KSurfaceAssetSchemaVersion
+    if (!R.ReadU32(Marker) || Marker != Magic || !R.ReadU32(Version) || (Version != Plain && Version != Extended)
         || !R.ReadU8(Model) || Model > static_cast<std::uint8_t>(EDocumentModel::Unlit)
         || !R.ReadU8(Blend) || Blend > static_cast<std::uint8_t>(EDocumentBlend::Translucent)
         || !Name(R, Doc.Source.Name) || !R.ReadString(Doc.Source.Surface, MaxCode)
         || Doc.Source.Surface.find_first_not_of(" \t\r\n") == std::string::npos
         || Doc.Source.Surface.find('\0') != std::string::npos
+        || (Version == Extended && !ReadStages(R,Doc.Source))
         || !R.ReadU32(Count) || Count > MaxInputs) { return false; }
     Doc.Model = static_cast<EDocumentModel>(Model);
     Doc.Blend = static_cast<EDocumentBlend>(Blend);
@@ -184,19 +218,36 @@ try
     std::vector<std::byte> Bytes;
     using namespace SurfaceAssetDetail;
     const auto& Source = Doc.Source;
-    if (!Source.WorldPositionOffset.empty() || !Source.Coverage.empty() || Source.MaxDisplacement != 0
-        || !Source.Varyings.empty() || Source.Inputs.size() > MaxInputs || Source.Name.size() > MaxName
+    if (Source.WorldPositionOffset.size()>MaxCode || Source.Coverage.size()>MaxCode
+        || Source.Varyings.size()>MaxInputs || Source.Inputs.size() > MaxInputs || Source.Name.size() > MaxName
         || Source.Surface.size() > MaxCode || Doc.Textures.size() + Doc.Parameters.size() > Source.Inputs.size())
     {
         return false;
     }
     FAssetBinaryWriter W(Bytes);
     W.WriteU32(Magic);
-    W.WriteU32(KSurfaceAssetSchemaVersion);
+    const bool ExtendedSource=IsExtended(Source);
+    W.WriteU32(ExtendedSource ? Extended : Plain);
     W.WriteU8(static_cast<std::uint8_t>(Doc.Model));
     W.WriteU8(static_cast<std::uint8_t>(Doc.Blend));
     W.WriteString(Source.Name);
     W.WriteString(Source.Surface);
+    if (ExtendedSource)
+    {
+        W.WriteU16(static_cast<std::uint16_t>(Source.Outputs));
+        W.WriteString(Source.WorldPositionOffset);
+        W.WriteF32(Source.MaxDisplacement);
+        W.WriteString(Source.Coverage);
+        W.WriteU32(static_cast<std::uint32_t>(Source.Varyings.size()));
+        for (const auto& V:Source.Varyings)
+        {
+            if (V.Name.size()>MaxName || V.Expression.size()>MaxCode) return false;
+            W.WriteString(V.Name);
+            W.WriteU8(static_cast<std::uint8_t>(V.Type));
+            W.WriteString(V.Expression);
+            if (Bytes.size()>MaxBytes) return false;
+        }
+    }
     W.WriteU32(static_cast<std::uint32_t>(Source.Inputs.size()));
     for (const auto& Field : Source.Inputs)
     {
@@ -227,7 +278,7 @@ try
     // Reject an incompatible encoder or a lost binding before replacing the
     // last successful output. The runtime decoder owns the validation rules.
     FSurfaceDocument Decoded;
-    if (!ReadSurfaceAsset(Bytes, Decoded) || Decoded.Program.Body != Doc.Program.Body) { return false; }
+    if (!ReadSurfaceAsset(Bytes, Decoded) || Decoded.Program != Doc.Program) { return false; }
     Out = std::move(Bytes);
     return true;
 }

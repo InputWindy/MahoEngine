@@ -42,10 +42,10 @@ FBufferStep FBufferState::Prepare(FRDGGraphView& Graph, std::uint64_t From, std:
     if (!Output.IsValid() || Graph.GetBufferWrites(Output).PassCount) return {};
     Reader = Ticket;
     FBufferStep StepBinding;
-    StepBinding.Previous = Input;
-    StepBinding.Candidate = Output;
-    StepBinding.From = From;
-    StepBinding.To = To;
+    StepBinding.Previous = StepBinding.BoundPrevious = Input;
+    StepBinding.Candidate = StepBinding.BoundCandidate = Output;
+    StepBinding.From = StepBinding.Start = From;
+    StepBinding.To = StepBinding.End = To;
     StepBinding.Declaration = Ticket;
     return StepBinding;
 }

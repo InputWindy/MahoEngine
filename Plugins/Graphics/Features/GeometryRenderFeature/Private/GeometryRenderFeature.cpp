@@ -398,8 +398,12 @@ struct FResident : Private::FSceneBuffers, FDrawPlan
             for (const auto* Image : {&Surfaces[I].Albedo, &Surfaces[I].NormalMap,
                                       &Surfaces[I].ORM, &Surfaces[I].EmissionMap})
                 if (Image->Texture.IsValid()) Images.push_back(*Image);
-            for (const auto& Image : Surfaces[I].Samples)
-                if (Image.Texture.IsValid()) Images.push_back(Image);
+            const auto Stages = Programs.TextureStages(ProgramIds[I]);
+            const auto Active = Displaced[I] ? ESurfaceOutput::All
+                : ESurfaceOutput::Surface | ESurfaceOutput::Coverage;
+            if (Stages.size() != Surfaces[I].Samples.size()) return false;
+            for (std::size_t J=0; J<Stages.size(); ++J)
+                if (UsesAnySurfaceOutput(Stages[J], Active)) Images.push_back(Surfaces[I].Samples[J]);
         }
         std::ranges::sort(Images, {}, [](const auto& Image) { return Image.Texture.Index; });
         const auto Duplicate = std::ranges::unique(Images, {}, &FSurfaceImage::Texture);
@@ -419,10 +423,10 @@ struct FResident : Private::FSceneBuffers, FDrawPlan
                 return true;
             };
             if (Mask && Srf.Albedo.Texture.IsValid() && !AddImage(Srf.Albedo)) return false;
-            const auto Count = Srf.Program.Silhouette.Inputs().Textures;
-            if (Count > Srf.Samples.size()) return false;
-            for (std::size_t J=0; J<Count; ++J)
-                if (!AddImage(Srf.Samples[J])) return false;
+            const auto Stages = Programs.TextureStages(ProgramIds[I]);
+            const auto Active = Displaced[I] ? ESurfaceOutput::Silhouette : ESurfaceOutput::Coverage;
+            for (std::size_t J=0; J<Stages.size(); ++J)
+                if (UsesAnySurfaceOutput(Stages[J], Active) && !AddImage(Srf.Samples[J])) return false;
         }
         for (auto* List : {&MaskImages, &DisplacementImages})
         {
@@ -1242,6 +1246,7 @@ struct FGeometryBackend::FState
     FRenderRequirements ConfigRequirements{};
     const Translucency::FPass* TranslucentPass{};
     bool bResolve{}, bVelocity{};
+    bool OrderedHistory{};
     MaterialLighting::FModels Models{};
     std::string AttachError;
     FPrograms Programs;
@@ -1256,6 +1261,7 @@ struct FGeometryBackend::FState
         float MaterialTime = 0;
         bool Generated = false;
         std::uint64_t GeometryHistoryKey = 0;
+        std::uint32_t Width{}, Height{};
     };
     FSubmittedScene Accepted;
     std::deque<FSubmittedScene> Candidates;
@@ -1508,12 +1514,15 @@ struct FGeometryBackend::FState
                 if (!PrepareView(Context, Captures->Views[I], Raster, Views.Captures[I], Result.Views[I],
                     Requests.Views[I+1], I+1)) return false;
         }
-        if (bVelocity) Candidates.push_back({Graph.SubmissionTicket(), View.Scene, View.MaterialTime,
-                                             Generated, View.GeometryHistoryKey});
+        if (bVelocity)
+        {
+            Candidates.push_back({Graph.SubmissionTicket(),View.Scene,View.MaterialTime,
+                Generated,View.GeometryHistoryKey,Context.TargetExtent.Width,Context.TargetExtent.Height});
+        }
         return true;
     }
 
-    static bool PrepareView(const FRenderFrameContext& Context, const FView& View, FRasterInputs& Raster,
+    bool PrepareView(const FRenderFrameContext& Context, const FView& View, FRasterInputs& Raster,
         FRenderViewResources& Images, FOutput& Output, FSelectionInput& Input, std::size_t Index)
     {
         auto& Graph = Context.Builder;
@@ -1581,9 +1590,21 @@ struct FGeometryBackend::FState
                 // accepted object pose. No object layer may reuse that pair.
                 const bool Stale = Raster.RejectGeometryHistory || (Projection->HasHistory && (!Projection->PreviousGraphId
                     || Projection->PreviousGraphId != Raster.PreviousGraphId));
+                FShaderFloat2 Phase{};
+                if (OrderedHistory)
+                {
+                    // The camera's history follows its identity across capture reordering.
+                    // The geometry submission proves correspondence and sampling grid only.
+                    if (!std::ranges::all_of(Projection->JitterUV,Finite)
+                        || !std::ranges::all_of(Projection->PreviousJitterUV,Finite)) return false;
+                    if (Projection->HasHistory && Accepted.Width==Extent.Width && Accepted.Height==Extent.Height)
+                        Phase=Projection->PreviousJitterUV;
+                    else Phase.fill(std::numeric_limits<float>::infinity());
+                }
                 Raster.Motion[Index] = Uniform(Graph, FMotionView{Projection->StableViewProjection,
                     Projection->PreviousViewProjection, {static_cast<std::uint32_t>(View.Purpose(Index)),
-                        Stale ? 0u : View.VisibilityMask,0,0}});
+                        Stale ? 0u : View.VisibilityMask,std::bit_cast<std::uint32_t>(Phase[0]),
+                        std::bit_cast<std::uint32_t>(Phase[1])}});
                 if (!Raster.Motion[Index].IsValid()) return false;
                 Images.Velocity.Texture = Graph.CreateTransientTexture({Extent.Width,Extent.Height,1,
                     ERHIFormat::R16G16B16A16_SFloat, T::ColorAttachment | T::Sampled | T::TransferSrc,
@@ -1616,6 +1637,10 @@ FGeometryBackend::FGeometryBackend(std::vector<FSurface> Surfaces, FRenderRequir
     State->TranslucentPass = Transparency;
     State->bResolve = Resolve;
     State->bVelocity = Velocity;
+    State->OrderedHistory = Velocity && std::ranges::any_of(Surfaces,[](const FSurface& S)
+    {
+        return S.Program.Silhouette.Coverage.find("OrderedCoverage") != std::string::npos;
+    });
     State->Models = Models;
     State->Surfaces = std::move(Surfaces);
     auto& R = State->ConfigRequirements;

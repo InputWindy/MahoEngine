@@ -1,5 +1,9 @@
 # Maho 引擎架构冻结基线
 
+2027-01-01，分层计算 P8–P12 完成。按[交付与反例验收](ComputationDeliveryAcceptance.md)恢复冻结 ComputeGraph、几何与时序 Feature、材质、AssetCompiler 和 ComputeBake 涉及的通用契约。公共头与动态模块需要配套重编。任务、设备、资产注册与游戏状态的所有权保持不变。领域存档、算法、容量、负载与硬件数据仅作为接入实例。
+
+2027-01-01，按[分层计算冻结稿 v1](ComputationFreeze.md)完成 P0–P7。[逐项验收](ComputationAcceptance.md)覆盖主机与设备同源表达式、捕获与执行图绑定、行求值、粒子发射与重放、组合位置修正、历史覆盖、材质输出与可选 MaterialX 离线入口。涉及的 ComputeGraph、Graphics、AssetCompiler 和构建接线恢复冻结。外部调用方与动态模块需配套重编。领域算法、样例的编码和性能数据留在项目侧。未变更 TaskSystem、RDG、RHI 和资产容器的所有权或调度职责。
+
 2027-01-01，场景计算 P0–P5 复核后冻结共享契约。运行时覆盖可选逻辑图、精确步进、候选确认、CPU 批次、设备票据与显式读回、异步样本交接。离线覆盖主机图输出求值、领域 Codec、原始数据包验证及普通失败回滚。绘制覆盖刚体实例字、首项连续区间、同图设备列接入及独立阴影的输入拒绝。任务执行、RDG 调度、Asset 格式、Gameplay 世界写权和 RHI 队列归属不变。具体求解器、示例检查点布局和平台性能保留为验证实例。逐项判据、未覆盖的情况与重建命令见[场景计算验收](SceneComputationAcceptance.md)。涉及公共头和虚函数的调用方须一起重编。
 
 2027-01-01，本地几何输入与表面求值专项。GeometryRenderFeature、MaterialResolveRenderFeature、Material 和 RDG 声明查询的局部授权在本次验收后结束。外部消费者和动态模块需要配套重编。详见[接入方式与验收](GPUDrivenGeometryOperations.md)。
@@ -29,6 +33,24 @@
 冻结覆盖共享接口、数据语义、依赖方向、所有权、执行顺序约束和失败处理。各领域仍能独立选择，工具无需游戏循环，离线项目无需网络，无头模拟无需图形设备。样例、测试、工具内部流程和独立项目可以继续演进，须遵守所消费的共享协议，包括资产产物、诊断接入和构建接线。
 
 ## 清单与复核
+
+### 分层计算交付 P8–P12
+
+依照[冻结清单算法](GameplayAcceptance.md#冻结清单)统计本次交付的文件。合计包括 Engine、Plugins 和共享构建，子目录不重复相加。工具单列，测试、样例和外部二进制不计入合计。
+
+| 范围 | 文件数 | SHA-256 |
+|---|---:|---|
+| Engine | 141 | `3bb948bbf5c88340513f0ef12101a4b5b46f0ce6d50a66851bc5dd090e7cb8dd` |
+| Plugins | 722 | `23c4829ec4ed634d1bd213f265fd4fb3fa0dea743a24815d1b81edd538de89c8` |
+| Plugins/ComputeGraph | 56 | `c8563ff1314cb7bc629bb520a16140353f4131b19126b82a7c29529f3afda296` |
+| Plugins/Graphics | 284 | `0a8a572cca0494e3766a5ef2ee507b4448ebe9203513e6da012afaf17eda75a0` |
+| Plugins/Graphics/Features/GeometryRenderFeature | 45 | `c251318fecc300b0432c89d4a425705987732158bf0663381b72d13f937955da` |
+| Plugins/Graphics/Material | 47 | `22d4c7091ae5af2be483f6c53ea0ecca54b1a61178db66c89ea03d87ba58c138` |
+| Tools/AssetCompiler | 22 | `cdc5331e4789a342d88b57eb013ba425e43be1e0e4c441cef79275e0e8323f55` |
+| Tools/ComputeBake | 8 | `7a450d69b2a1fa85b9124fab6f923b0134e54fd30de8e184928deae2ad7d0b09` |
+| Plugins/Graphics/Features/TemporalRenderFeature | 7 | `03a53737e371e4f18e33e7c5800fd19dbb2913d8afa44527ebe5d44fef16a7a8` |
+| cmake、CMakeLists.txt、CMakePresets.json | 23 | `6b57ebd574866aab0643d21273e54a0acbba3599a2099b8925fc38a1a3851272` |
+| 合计 | 886 | `b26455cd7114c23e1442e048f31fd266c9f299d276af10446f293d2ae5731d06` |
 
 ### 本地场景计算专项
 

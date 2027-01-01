@@ -2,6 +2,8 @@
 #include <ComputeAsset/Snapshot.h>
 #include <ComputeBake/Bake.h>
 #include <ComputeCPU/Batch.h>
+#include <ComputeField/HeightBinding.h>
+#include <ComputeFieldRDG/HeightReadback.h>
 #include <VFS/IVFS.h>
 #include "WaterHost.h"
 
@@ -22,9 +24,25 @@ struct FImpact
 
 struct FPending
 {
-    FRing::FTicket Ticket;
+    FHeightReadback Sample;
+    FBufferVersion Producer;
     FHeightKey Key;
     std::shared_ptr<const FQuery> Query;
+    FSnapshot Height;
+    FField Cells;
+
+    void ReadCompleted()
+    {
+        using E = FHeightReadback::EResult;
+        const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        E Status;
+        do
+        {
+            Status = Sample.Poll(Producer, Key, Height, &Cells);
+            if (Status == E::Pending) std::this_thread::yield();
+        } while (Status == E::Pending && std::chrono::steady_clock::now() < Deadline);
+        CHECK(Status == E::Ready && Matches(Height, Key) && Sample.Poll(Producer, Key, Height) == E::Invalid);
+    }
 };
 
 FSnapshot Reload(const FProduct& Product, FHeightKey Requested, FHeightKey Other)
@@ -96,19 +114,31 @@ FSnapshot Reload(const FProduct& Product, FHeightKey Requested, FHeightKey Other
     CHECK(Plan.Compile(Error));
     Compute::FInstance Instance;
     Compute::FRun Run(Plan, Instance);
-    CHECK(!Source.Bind(Run, FromDisk, TooOld) && Source.Bind(Run, FromDisk, Lagged));
+    CHECK(!Source.Bind(Run, FromDisk, TooOld) && Run.BindSample(FromDisk, HeightBinding(Source.Find(Lagged).Value), Lagged.Time));
     CHECK(Run.Request({FirstCell, 0, Lagged.Time}) && Run.Execute() && Run.Commit());
     const auto Cell = Run.Get<float>(FirstCell);
     CHECK(Cell && *Cell == Loaded->Samples[0] && Run.ActualStep(FirstCell) == Requested.Step);
+    // Both payloads satisfy the same numerical tolerance and recipe. A
+    // downstream exact consumer must still observe their different values.
+    auto Adjacent = std::make_shared<FHeight>(*Loaded);
+    Adjacent->Samples[0] = std::nextafter(*Cell, 1.f);
+    CHECK(std::abs(Adjacent->Samples[0] - *Cell) < SampleTolerance && Adjacent->Samples[0] != *Cell);
+    CHECK(Adjacent->Key == Loaded->Key && SampleRevision(Adjacent) != SampleRevision(Loaded));
+    for (unsigned I = 0; I != 2; ++I)
+    {
+        Compute::FRun Next(Plan, Instance);
+        CHECK(Next.BindSample(FromDisk, HeightBinding(Adjacent), Lagged.Time)
+            && Next.Request({FirstCell, 0, Lagged.Time}) && Next.Execute() && Next.Commit());
+        const auto Value = Next.Get<float>(FirstCell);
+        CHECK(Value && *Value == Adjacent->Samples[0] && Next.Stats().Executed == 1 - I && Next.Stats().Reused == I);
+    }
     return Loaded;
 }
 
-FSnapshot Bake(const FPending& Request, const FField& Ready, FHeightKey Other)
+FSnapshot Bake(const FPending& Request, FHeightKey Other)
 {
-    CHECK(Ready.Step == Request.Key.Step && Ready.Width == Request.Key.Width && Ready.Height == Request.Key.Height);
-    auto Height = std::make_shared<FHeight>();
-    Height->Key = Request.Key;
-    for (const auto& Cell : Ready.Cells) Height->Samples.push_back(Cell.Height);
+    const auto& Height = Request.Height;
+    CHECK(Matches(Height,Request.Key) && Request.Producer.Recipe() == Request.Key.Digest);
     const auto Root = Fs::current_path() / ("DeviceBake-"
         + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     CHECK(Fs::create_directory(Root));
@@ -154,57 +184,78 @@ class FDeviceBakeCases final : public FWaterHost
         CHECK(Plan.Compile(Error));
         Compute::FInstance Instance;
         auto& Tasks = TaskSystem();
+        FBufferVersion Cancelled;
         const auto Submit = [&](std::uint32_t To, bool Cancel)
         {
             FRDGBuilder Graph(RDG, {ERDGQueuePolicy::AllowAsyncCompute, false});
             const auto From = State.Step();
             const auto Seed = From ? std::span<const std::byte>{} : std::as_bytes(std::span(Initial.Cells));
             Compute::FRun Run(Plan, Instance);
-            const auto Record = [&](const FBufferStep& Binding)
+            FPending Pending{};
+            const auto Record = [&](const FBufferStep& Binding) -> std::uint64_t
             {
                 const FRecording R{Graph.View(), Pipeline, Device.GetCapabilities(), Binding, Size, 4};
                 if (!Run.Bind(Input, 1, Impacts) || !Run.Bind(Recording, Graph.View().GetGraphId(), R)
-                    || !Run.Require(Output) || !Compute::ScheduleMixed(Run, Tasks)) return false;
+                    || !Run.Require(Output) || !Compute::ScheduleMixed(Run, Tasks)) return 0;
                 const auto Written = Run.Get<FRDGBufferHandle>(Output);
-                return Written && *Written == Binding.Candidate;
+                const auto Converted = Run.Get<std::vector<FImpulse>>(Log);
+                if (!Written || *Written != Binding.Candidate || !Converted || Converted->size() != Impacts.size())
+                    return 0;
+                if (From && Identify({Initial, *Converted, static_cast<std::uint32_t>(From)}).Digest
+                    != State.Version().Recipe()) return 0;
+                Pending.Query = std::make_shared<const FQuery>(FQuery{Initial, *Converted, To});
+                Pending.Key = Identify(*Pending.Query);
+                return Pending.Key.Digest;
             };
-            const auto Buffer = State.RecordRDG(Graph.View(), From, To, Seed, Record);
+            const auto Buffer = State.RecordVersionedRDG(Graph.View(), From, To, Seed, Record);
             CHECK(Buffer.IsValid());
             // Cancellation drops the CPU candidate too. Only a committed
             // conversion may be reused. The RDG declaration always runs.
             CHECK(Run.Stats().Tasks == (From ? 0u : 1u) && Run.Stats().Executed == Run.Stats().Tasks + 1);
-            const auto Converted = Run.Get<std::vector<FImpulse>>(Log);
-            CHECK(Converted && Converted->size() == Impacts.size());
-            const auto Query = std::make_shared<const FQuery>(FQuery{Initial, *Converted, To});
-            FPending Pending{Ring.Acquire(Bytes), Identify(*Query), Query};
-            CHECK(Pending.Key.Digest && Pending.Ticket);
-            CHECK(RecordReadback(Graph.View(), Buffer, Pending.Ticket.Destination, ReadbackDesc));
+            Pending.Producer = State.Candidate(Graph.View());
+            CHECK(Pending.Producer && Pending.Producer.Recipe() == Pending.Key.Digest);
+            auto Different = *Pending.Query;
+            Different.Impulses.front().Strength += 1.f;
+            CHECK(!Pending.Sample.Record(State, Graph.View(), Pending.Producer, Different, Ring, ReadbackDesc));
+            auto Short = ReadbackDesc;
+            Short.SizeBytes -= 4;
+            CHECK(!Pending.Sample.Record(State, Graph.View(), Pending.Producer, *Pending.Query, Ring, Short));
+            CHECK(Pending.Sample.Record(State, Graph.View(), Pending.Producer, *Pending.Query, Ring, ReadbackDesc));
             if (Cancel)
             {
+                Cancelled = Pending.Producer;
                 Graph.Abort();
                 Run.Cancel();
-                CHECK(Ring.Cancel(Pending.Ticket) && !Run.Commit());
+                CHECK(Pending.Sample.Cancel() && !Run.Commit());
                 CHECK(State.Poll() == EPublication::Cancelled && State.Step() == From);
                 return FPending{};
             }
             const auto Execution = Graph.Execute(Tasks);
-            CHECK(Execution && Ring.Commit(Pending.Ticket, Execution));
+            CHECK(Execution && Pending.Sample.Commit(Execution));
             Tasks.Wait(Execution.Task);
-            CHECK(State.Poll() == EPublication::Accepted && State.Step() == To && Run.Commit());
+            CHECK(State.Poll() == EPublication::Accepted && State.Version() == Pending.Producer && Run.Commit());
             return Pending;
         };
 
         Submit(4, true);
-        const auto Early = Submit(4, false);
-        const auto Late = Submit(7, false);
+        auto Early = Submit(4, false);
+        auto Late = Submit(7, false);
         CHECK(Early.Key != Late.Key && !Ring.Acquire(Bytes));
-        const auto Newer = ReadCompleted(Ring, Late.Ticket, Late.Key.Step);
-        const auto Older = ReadCompleted(Ring, Early.Ticket, Early.Key.Step);
+        CHECK(Cancelled.Step() == Early.Key.Step && Cancelled.Recipe() == Early.Key.Digest && Cancelled != Early.Producer);
+        using E = FHeightReadback::EResult;
+        CHECK(Early.Sample.Poll(Cancelled, Early.Key, Early.Height) == E::Invalid);
+        CHECK(Early.Sample.Poll(Late.Producer, Early.Key, Early.Height) == E::Invalid);
+        CHECK(Early.Sample.Poll(Early.Producer, Late.Key, Early.Height) == E::Invalid);
+        CHECK(!Early.Height && !Ring.Acquire(Bytes));
+        Late.ReadCompleted();
+        Early.ReadCompleted();
+        const auto& Newer = Late.Cells;
+        const auto& Older = Early.Cells;
         CHECK(State.Step() == Late.Key.Step && Older.Cells != Newer.Cells);
 
         // No CPU integration has taken place. Publish the older readback
         // under its own identity, independent of the current device state.
-        const auto Loaded = Bake(Early, Older, Late.Key);
+        const auto Loaded = Bake(Early, Late.Key);
         FSampleResult Result;
         CHECK(Sample(Early.Query, Loaded, false, 11, Result, Error));
         CHECK(!Result.Executed && Result.Height == Loaded && !Result.State);
@@ -216,7 +267,7 @@ class FDeviceBakeCases final : public FWaterHost
         const auto LastError = MaxError(Newer, *Result.State);
         for (std::size_t I = 0; I < Newer.Cells.size(); ++I)
             CHECK(std::abs(Newer.Cells[I].Height - Result.Height->Samples[I]) <= SampleTolerance);
-        std::printf("ComputeDeviceBake cells=%zu baked=%u resident=%u cpu_tasks=1/1/0 "
+        std::printf("ComputeDeviceBake cells=%zu baked=%u resident=%u cpu_tasks=1/1/0 mismatch=3 revision=1 "
                     "executed=0/1/2 max_abs_error=%g tolerance=%g\n", Older.Cells.size(), Older.Step,
                     Newer.Step, std::max(FirstError, LastError), SampleTolerance);
     }

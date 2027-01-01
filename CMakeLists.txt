@@ -10,6 +10,7 @@ include(MahoApplication)
 include(CTest)
 option(MAHO_BUILD_SAMPLES "Build the sample applications" ${PROJECT_IS_TOP_LEVEL})
 option(MAHO_BUILD_COMPUTE_PLAYBACK "Build the desktop runtime snapshot reader without requiring offline tools" OFF)
+option(MAHO_BUILD_COMPUTE_DUNES "Build the standalone field query application" OFF)
 set(MAHO_APPLICATION_DIR "" CACHE PATH "Use a project directory instead of the sample application")
 option(MAHO_REQUIRE_SIGNING "Fail package creation if signing is unavailable" OFF)
 
@@ -58,6 +59,15 @@ if(NOT MAHO_MOBILE AND NOT MAHO_APPLICATION_DIR STREQUAL "${MAHO_ROOT}/Samples/C
    (MAHO_BUILD_COMPUTE_PLAYBACK OR (BUILD_TESTING AND MAHO_TEST_EXTERNAL_PROVIDERS) OR
     (TARGET MahoComputeBake AND (BUILD_TESTING OR (MAHO_BUILD_SAMPLES AND NOT MAHO_APPLICATION_DIR)))))
     add_subdirectory(Samples/ComputePlayback)
+endif()
+
+if(BUILD_TESTING AND NOT MAHO_MOBILE)
+    add_subdirectory(Samples/ComputeFunction)
+    add_subdirectory(Samples/ComputeWeather)
+endif()
+if((BUILD_TESTING OR MAHO_BUILD_COMPUTE_DUNES) AND NOT MAHO_MOBILE AND
+    NOT MAHO_APPLICATION_DIR STREQUAL "${MAHO_ROOT}/Samples/ComputeDunes")
+    add_subdirectory(Samples/ComputeDunes)
 endif()
 
 if(MAHO_APPLICATION_DIR)
