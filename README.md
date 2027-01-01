@@ -1,10 +1,17 @@
-# MahoEngine · classicRTS
-
-本分支提供 [ClassicRTS 即时战略示例](Samples/ClassicRTS/README.md)。在仓库根目录运行 `./Samples/ClassicRTS/Build.ps1 -Verify` 可构建并运行两局无头模拟。图形遭遇战使用本地数据包，接入方式见示例说明。
+# Maho Engine
 
 `gameengine` 是通用 C++20 游戏引擎的开发基线。这里维护跨项目插件、框架、公共样例和契约测试。具体游戏的宿主、资产和项目特化留在各自的模板分支。
 
 引擎架构已冻结，见[基线与验收范围](Docs/ArchitectureBaseline.md)。新增游戏功能默认在项目内通过已有契约扩展。开发前阅读 [AGENTS.md](AGENTS.md) 中的 Agent 开发范式、冻结范围和 R0、R1。宿主继承 `FEngineBase`，由框架统一管理插件生命周期。应用在构建时选择实现，消费方只链接公共接口。
+
+## 从这里开始开发游戏
+
+| 你要做的事 | 先读这里 |
+|---|---|
+| 第一次接手项目，决定改动放在哪里 | [写给新 Agent 的项目开发指南](Docs/GameDevelopment.md) |
+| 新建一个能跑的游戏宿主，或先跑已有样例 | [无头起步](Docs/FirstGame.md) · [双世界升降门](Samples/ComputeWorld/README.md) |
+| 找动画、物理、联机、渲染等能力的接口和验证用例 | [按任务查文档](Docs/README.md) |
+| 判断一项功能是否已经交付 | [架构基线](Docs/ArchitectureBaseline.md) · [场景计算交付与反例](Docs/ComputationDeliveryAcceptance.md) |
 
 ## 架构指导思想 · 场景计算与渲染
 
@@ -65,26 +72,28 @@ bool RunSimulation()
 {
     using namespace Maho;
     constexpr auto Dim = ESpaceDimType::Space2D;
-    TGameplayFramework<Dim> Game;
+    TGameplayWorld<Dim> Game;
     auto* Scene = Game.AddFeature<TSceneFeature<Dim>>();
     if (!Scene || !Game.Initialize()) { return false; }
     return Game.Tick({}) == EGameplayTickResult::Success;
 }
 ```
 
-在宿主启动插件后调用上述函数。增加空间索引时，在清单里声明 `SpatialAccel` 并显式启用 `FSceneFeatureDesc::bSpatialIndex`。后端替换用 `OVERRIDES` 指定目标，参考 [ECS 替换测试](Tests/Integration/GameplayIsolationTests.cmake)和[脚本替换测试](Tests/Integration/ScriptReplacementTests.cpp)。
+在宿主启动插件后调用上述函数。按空间维度创建世界用 `TGameplayWorld<Dim>`，组合了时间步等自定义策略时用 `TGameplayFramework<FPolicy>`。增加空间索引时，在清单里声明 `SpatialAccel` 并显式启用 `FSceneFeatureDesc::bSpatialIndex`。后端替换用 `OVERRIDES` 指定目标，参考 [ECS 替换测试](Tests/Integration/GameplayIsolationTests.cmake)和[脚本替换测试](Tests/Integration/ScriptReplacementTests.cpp)。
 
 需要渲染时，用项目 Traits 分别实例化 Gameplay 和 Render 框架。先启动模拟再启动渲染，退出时反向清理。逻辑和渲染之间交接只读快照，接线示例见[渲染框架测试](Tests/Integration/RenderFrameworkTests.cpp)。
 
 ## Windows 构建与测试
 
 ### 前置依赖
-- Visual Studio 2022（C++20 桌面工具集）+ Windows SDK + CMake 3.25+
-- Vulkan SDK（提供 Vulkan 头文件、验证层与 `shaderc`）
+- Visual Studio 2022（C++20 桌面工具集）与 Windows SDK。根工程要求 CMake 3.25+，Windows 下使用 `maho_add_application` 的应用（含 MinimalApp）在[配置打包目标](cmake/MahoPackage.cmake)时要求 3.30+。
+- 需要 Vulkan 后端时准备 Vulkan SDK（头文件、验证层与 `shaderc`）。[最小无头示例](Docs/FirstGame.md)可关闭图形依赖。
 - [音频](Plugins/Gameplay/Features/AudioFeature/README.md)、[脚本](Plugins/Gameplay/Features/ScriptFeature/README.md)和 [UI](Docs/UI.md) 的默认后端分别使用随仓库提供的 miniaudio 0.11.21、Lua 5.4.7 和 Dear ImGui。源码与许可位于各自 Feature 的 `Private/ThirdParty/`，选用对应实现时按需编译，无需下载这三项依赖。
 - 资产流送及离线资源工具的外部依赖由 [cmake/MahoThirdParty.cmake](cmake/MahoThirdParty.cmake) 管理，可复用 `.cache/deps/<name>` 或 `MAHO_DEPS_CACHE_DIR` 指定的本地缓存。
 
 ### 构建并运行全量回归
+
+全量回归包含真实窗口用例。要求无头运行时，先用[无窗口回归命令](Docs/FirstGame.md)或[计算专项](Docs/ComputationDeliveryAcceptance.md)。
 
 ```powershell
 # Development（动态链接 DLL + 验证层 + 诊断宏启用）
@@ -114,6 +123,8 @@ ctest --test-dir Build/pruned -C Development -R '^(Build[.]ProviderSelection|E2E
 
 
 ## 核心文档导航
+
+完整目录按开发任务和验证范围整理在[文档索引](Docs/README.md)。以下为常用入口。
 
 | 文档 | 说明 |
 |---|---|

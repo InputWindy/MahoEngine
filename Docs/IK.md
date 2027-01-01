@@ -41,7 +41,7 @@ bool Reach()
 ```cpp
 #include <AnimationFeature/IKFeature.h>
 
-bool AddActor(Maho::TGameplayFramework<Maho::ESpaceDimType::Space3D>& Game,
+bool AddActor(Maho::TGameplayWorld<Maho::ESpaceDimType::Space3D>& Game,
               Maho::FAssetGuid ClipId, const Maho::FAnimClipDesc& Clip)
 {
     using namespace Maho;

@@ -64,8 +64,10 @@ if (!UI.Shutdown()) return false;
 
 ### Gameplay 世界
 
+在源文件顶部引入 `<GameplayFramework/GameplayFramework.h>` 和 `<UIFeature/UIFeature.h>`。下方片段放在宿主启动后执行的函数内，复用上文的 `RegisterTools`。纯工具上下文无需引入 Gameplay 框架。
+
 ```cpp
-TGameplayFramework<ESpaceDimType::Space3D> Game;
+TGameplayWorld<ESpaceDimType::Space3D> Game;
 auto* Logic = Game.AddFeature<FUIFeature>();
 if (!Logic || !Game.Initialize()) return false;
 Logic->SetOptions({.Width = 1280, .Height = 720});

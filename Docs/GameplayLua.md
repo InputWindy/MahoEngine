@@ -2,7 +2,7 @@
 
 联机项目参见 [C++ 和 Lua 共用的复制契约](ReplicationSchema.md)，包含角色选择、字段权限、命令裁决与接收通知。单机宿主无需加载复制或通信模块。
 
-本轮在 `gameengine` 的 `f640441` 上完成 Lua 玩法 P0 至 P5。开发入口是 [GameplayScripts.h](../Plugins/Gameplay/Features/ScriptFeature/Public/ScriptFeature/GameplayScripts.h)。Engine、ECS 存储、Graphics 和 Lua 第三方源码沿用原有实现。
+开发入口是 [GameplayScripts.h](../Plugins/Gameplay/Features/ScriptFeature/Public/ScriptFeature/GameplayScripts.h)。[脚本契约测试](../Tests/Integration/GameplayLuaContracts.cpp) 展示了加载模块、安装 Feature、逐帧输入和读取输出的完整调用顺序。
 
 ## 数据和行为如何组合
 
@@ -11,7 +11,7 @@
 | C++ | C++ | 物理后端发布刚体速度和场景变换 |
 | C++ | Lua | [脚本请求速度、设置父子关系和材质槽](../Tests/Integration/GameplayBindingsTests.cpp) |
 | Lua | C++ | [原生 Companion 读写动态 HP 列](../Tests/Integration/GameplayLuaContracts.cpp) |
-| Lua | Lua | [Route、Frog、Pad 由 Pond、Hop、Lanterns 处理](../Samples/LuaGame/Scripts/Game.lua) |
+| Lua | Lua | [Heal 修改动态 HP 列，ObserveHealth 读取并输出](../Tests/Integration/GameplayLuaContracts.cpp) |
 
 世界的注册表持有实体与组件数据，VM 持有函数。每种动态组件只登记一次，名称和版本是逻辑契约，当前世界中稳定的描述地址是 ECS 类型标识。原生组件沿用 `MakeComponentDesc<T>()`，不建立第二份存储。多个 Feature 共享一个世界的 VM，按 Gameplay 驱动线程顺序调用。命令和组件字段只交换普通值，不暴露 GPU、物理后端、服务借用或列地址。
 
@@ -25,7 +25,7 @@
 struct FWorld
 {
     Maho::FGameplayScripts Scripts;
-    Maho::TGameplayFramework<Maho::ESpaceDimType::Space2D> Game;
+    Maho::TGameplayWorld<Maho::ESpaceDimType::Space2D> Game;
 
     bool Open(std::string_view Source)
     {
@@ -43,6 +43,8 @@ struct FWorld
     }
 };
 ```
+
+宿主启动插件后，把下方 Lua 源码传给 `Open`。`Game.lua` 是诊断用的脚本名。首次调用 `Tick(1, 1.0/60, 7)` 成功后，`Scripts.Output().FindMapValue("hp")->AsInt()` 应为 93。
 
 ```lua
 local M = require("maho")
@@ -92,6 +94,9 @@ ECS 仍有每行、Chunk 容量和原型最多 32 类组件的上限。表、协
 原生字段可以通过[通用字段辅助函数](../Plugins/Gameplay/Features/ScriptFeature/Public/ScriptFeature/GameplayFields.h)声明，或用 `TGameplayField<T>` 定制校验。下面的请求字段可写，发布结果只读。默认禁止脚本创建原生行，允许构造时须显式传入第三个参数 `true`。
 
 ```cpp
+#include <ScriptFeature/GameplayFields.h>
+#include <ScriptFeature/GameplayScripts.h>
+
 struct FMove { float Speed = 0; float Applied = 0; };
 using namespace Maho;
 bool Expose(FGameplayScripts& Scripts)
@@ -146,21 +151,21 @@ end
 - 每次调用默认上限为 800 万条 Lua 指令、25 万个查询行、100 万个字段、10 万个结构操作和命令。超限让本次执行失败，已发布的早期阶段保留。上限用于发现意外负载，项目可按工作量拆分。统计见 `Scripts.Stats()`。
 - [回放适配器](../Plugins/Gameplay/Features/ScriptFeature/Public/ScriptFeature/GameplayScriptReplay.h) 复用 `TGameplayReplay` 和已有 Reflect、Archive。存档保存版本、种子、有序输入、时钟与项目观测值。恢复在独立 VM 和世界中重建并逐步核对，失败保留当前世界。每个行为须显式声明 `Replay=true`，外部副作用和未记录随机输入不能参与。变更规则或资产时更新场景版本。恢复成本随录制长度增长。见[二进制存档测试](../Tests/Integration/GameplayScriptReplayTests.cpp)。
 
-## P5 · 可玩样例与复现
+## P5 · 无窗口脚本验收
 
-脚本集成测试中的 Lua 脚本 定义组件、关卡、操作、规则、胜负、动画和绘制清单。C++ 提供桌面宿主、输入、像素图集和绘制。规则和关卡可直接通过 `--script` 替换，修改 C++ 图集或宿主能力仍需构建。
+在 Maho 根目录运行 [Gameplay.Scripts](../Tests/Integration/GameplayScriptTests.cmake)。桌面构建须同时开启 `BUILD_TESTING` 和 `MAHO_TEST_EXTERNAL_PROVIDERS`，关闭后者会跳过该测试的注册。[测试宿主](../Tests/Integration/GameplayScriptTests.cpp) 直接执行契约用例，覆盖字段、原生绑定、UI、回放和 Lua 生命周期。修改内嵌脚本后需重新构建测试目标。
 
 ```powershell
-cmake --preset windows-development -DMAHO_BUILD_SAMPLES=ON -DMAHO_TEST_EXTERNAL_PROVIDERS=ON
-cmake --build --preset windows-development --parallel 8
-ctest --preset windows-development --output-on-failure
-ctest --preset windows-development -R '^Gameplay\.Scripts$' -V
-运行脚本集成测试
+cmake --preset windows-development -DBUILD_TESTING=ON -DMAHO_TEST_EXTERNAL_PROVIDERS=ON
+cmake --build --preset windows-development --target MahoGameplayScriptTests
+ctest --preset windows-development -R '^Gameplay\.Scripts$' --no-tests=error -V
 ```
 
 静态链接使用 `windows-shipping`。脚本契约测试针对一万个动态组件测量逐行、稀疏列、整列和未变化路径，并用十万行复验整列写回。每种方法都核对查询行数和求和结果。预热一次，随后统计九次同步 Tick，时间包含查询、VM 调用、校验和发布，不含图形和场景装载。
 
-## 本机验收
+## 历史验收记录
+
+以下数据来自以 `gameengine` 的 `f640441` 为基线的 Lua 玩法 P0 至 P5 验收。当时使用的 LuaGame 桌面样例及其两项测试已移除。当前 `Gameplay.Scripts` 不包含旧样例的窗口验收。
 
 Windows x64 的 Development 动态链接与 Shipping 静态链接各通过 144/144。每套配置再执行五轮 `Gameplay.Scripts`、`Gameplay.LuaGame`、`Gameplay.LuaGame.Window`。窗口测试通过 Input 服务注入操作，每轮呈现 24 帧，最终 242 个可见精灵合并为一次绘制。Development 独立源码副本对脚本契约测试和所需原生模块启用 MSVC AddressSanitizer，连续通过三轮。没有在其他平台实测。
 

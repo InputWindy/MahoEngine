@@ -1,6 +1,14 @@
 # Animation 使用与验收
 
-[公共接口](../Plugins/Gameplay/Features/AnimationFeature/Public/Backend/Animation/IAnimation.h)提供按世界隔离的片段、播放实例、精灵帧和骨骼姿态。应用通过 `maho_link_plugins(MyApp Animation)` 选用逻辑模块，消费者只链接 `Maho::Animation`。插件运行时无其他插件依赖。`Maho::Asset` 提供 [AssetFormat 值类型](../Plugins/Asset/Public/Asset/AssetFormat.h)，项目自行决定如何读取资源。默认实现完全使用 Maho 和标准 C++，没有平台分支、图形设备或常驻工作线程。
+## 按角色需求选用
+
+| 项目要做的事 | 使用的接口与结果 | 默认实现的链接目标 |
+| --- | --- | --- |
+| 已知要播哪个片段，取精灵帧或骨骼姿态 | [Animation](../Plugins/Gameplay/Features/AnimationFeature/Public/Backend/Animation/IAnimation.h) 管理世界、实例、片段时钟和过渡 | 独立采样用 `Maho::Animation`，Gameplay 用 `Maho::AnimationFeature` |
+| 调整手的位置以抓住把手，或让脚跟随地面 | [IK](IK.md) 在采样之后修正一条骨链，保留原姿态 | 独立求解用 `Maho::IK`，Gameplay 另加 `Maho::IKFeature` |
+| 从多个动作里按当前姿态和期望轨迹选择片段及起播时间 | [Motion Matching](MotionMatching.md) 检索候选，播放适配器可写入下次请求 | 默认库用 `Maho::MotionMatching`，驱动 Gameplay 另加 `Maho::MotionPlayback` |
+
+[构建清单](../Plugins/Gameplay/Features/AnimationFeature/CMakeLists.txt)将这些能力分开链接。独立 IK 求解无需加载插件。独立采样或构建默认匹配库用 `maho_link_plugins(MyApp Animation)`，Gameplay 用 `maho_link_plugins(MyApp ECS Animation)`。无图形宿主也可用三者。`Maho::Asset` 提供 [AssetFormat 值类型](../Plugins/Asset/Public/Asset/AssetFormat.h)，项目负责读取资源。
 
 ## 从一个精灵开始
 
@@ -29,7 +37,7 @@ bool SampleSprite(std::uint32_t& Frame)
 }
 ```
 
-接入玩法世界时，链接 `Maho::AnimationFeature`，通过 `maho_link_plugins(MyApp ECS Animation)` 选用两个模块。用 `Game.AddFeature<FAnimationFeature>()` 挂载，初始化世界后注册片段并设置 `FAnimationComponent`。Feature 负责每次 Tick 的求值，通过 `GetWorld()` 可访问所属世界。帧号到纹理区域的对应关系由项目或渲染插件处理。用例见[组件与决策联合测试](../Tests/Integration/DecisionFeatureTests.cpp)。
+在玩法世界用 `Game.AddFeature<FAnimationFeature>()` 挂载[动画 Feature](../Plugins/Gameplay/Features/AnimationFeature/Public/AnimationFeature/AnimationFeature.h)。`Game.Initialize()` 成功后注册片段，给实体添加 [FAnimationComponent](../Plugins/Gameplay/Features/AnimationFeature/Public/Components/AnimationComponent/AnimationComponent.h)。Feature 在 `OnTick` 推进整个世界，包括通过 `GetWorld()` 创建的独立实例。项目不要再次调用该世界的 `Evaluate`。成功后读取 `bHasSprite`、`SpriteFrame` 等输出，项目负责映射到纹理区域。见[组件与决策联合测试](../Tests/Integration/DecisionFeatureTests.cpp)。
 
 ## 资源与姿态
 
@@ -49,16 +57,28 @@ bool SampleSprite(std::uint32_t& Frame)
 - `Seek` 立即采样并结束过渡。循环时间环绕在 `[0, duration)`，单次播放钳制在两端。负速率支持倒放，单次倒放通常从片尾开始。零速率保持片段时钟。`SetPaused` 同时暂停片段与过渡时间。
 - `Play` 会恢复播放。零过渡时间直接切换。正过渡时间让源、目标按各自速率推进，以经过时间占过渡时长的比例混合局部姿态。精灵帧在目标权重达到一半时切换。兼容条件是骨架 GUID、骨名、父子关系及是否包含精灵帧均一致。正时长过渡尚未结束时再次请求过渡会失败，可以直接切换。过渡期间 `SetPlayRate` 只修改目标速率。`bFinished` 表示目标单次片段按当前速率已到达端点。
 
+## 同一角色组合选片与 IK
+
+**初始化。** 先挂接 Animation，再用 `Game.AddFeature<FIKFeature>(Game, *Animation)` 挂接[同一世界的 IK](../Plugins/Gameplay/Features/AnimationFeature/Public/AnimationFeature/IKFeature.h)。初始化成功后，通过 `IK->RegisterClip` 注册所有候选片段，它同步注册到 Animation。注销也经 IK。持有动画服务借用，用相同 ID 和片段描述调用 [BuildMotionDatabase](../Plugins/Gameplay/Features/AnimationFeature/Public/AnimationFeature/MotionMatching.h)。片段须同维度、同一有效骨架 GUID，第 0 骨为唯一根。至少选一根检索骨骼，纯精灵无法建库。多个角色可共享只读库，每个角色单独持有 [FMotionPlayback](../Plugins/Gameplay/Features/AnimationFeature/Public/AnimationFeature/MotionPlayback.h)。
+
+1. **写入目标。** 初始片段和循环方式与库内定义一致。将接触点和极向点转到骨架模型空间，写入 [FIKTargetComponent](../Plugins/Gameplay/Features/AnimationFeature/Public/Components/IKComponent/IKComponent.h)。每实体一个位置目标。暂停播放时仍可改目标。
+2. **读取本帧。** Animation 采样，IK 修正，Render 按需提取。驱动线程等 Tick 成功、组件访问同步后，用 `Animation->CopyPose` 读原姿态或 `IK->GetPose` 读修正快照。需要绘制时也在此时捕获 IK 快照。
+3. **选下个动作。** `FMotionPlayback::Update` 从基础姿态检索。项目按库内时刻提供当前根坐标轴下的期望轨迹，自行驱动角色移动。只有 `Selected` 改写播放输入并递增 `Request`，此后须等下次求值才能重新取姿态。`Continue` 保留进度，暂停、非正速率或混合中返回 `Held`。重载 ECS 或替换片段数据后调用 `Reset()`。仅查询时可直接用 `Find`。
+
+[IK 求解](../Plugins/Gameplay/Features/AnimationFeature/Public/Backend/IK/IK.h)的 `TwoBone` 要求两段，`Chain` 至少一段。旋转关节及祖先要求正等比缩放，2D 和 2.5D 检查 XY 等比且链与目标同高。不可达目标可成功求解并返回 `Clamped`，玩法应检查 `Result.Error` 再决定能否抓握。
+
 ## 向 RenderFeature 交付蒙皮矩阵
 
-只选用 Animation 或 Render 时，两者仍可独立构建。需要自动交付时链接 `Maho::AnimationSkin`，用 `maho_link_plugins(MyApp ECS Animation RenderScene)` 选择运行模块。通过 [MakeAnimationSkin](../Plugins/Gameplay/Features/RenderFeature/Public/AnimationSkin/RenderFeature/AnimationSkin.h) 指定同一个世界的动画提供者。该选项声明 Animation 为 Render 的必需前置，驱动线程先完成动画求值，再从同步后的组件提取渲染快照。外置 Animation 实例须覆盖 Render 的挂接期。
+**每个网格只选一个姿态来源。** 交付 IK 结果时链接 `Maho::IKGraphics` 并选用 `RenderScene` 模块。目标组件的 `Mesh` 指向同实体网格，网格的 `AnimationSkeleton`、初始 `Pose` 与 `PoseRevision` 留空，由 IK 管理姿态键。在成功 Tick 后用 [FIKRenderSnapshot::Capture](../Plugins/Gameplay/Features/AnimationFeature/Public/IKGraphics/AnimationFeature/IKGraphics.h) 取得场景与 `PoseSources()`，保留到同步 `Build` 返回。只需玩法结果时让目标的 `Mesh` 留空。见 [IK 渲染接入](IK.md#交付给渲染)。
+
+下面演示直接交付基础动画。链接 `Maho::AnimationSkin`，用 `maho_link_plugins(MyApp ECS Animation RenderScene)` 选择运行模块。通过 [MakeAnimationSkin](../Plugins/Gameplay/Features/RenderFeature/Public/AnimationSkin/RenderFeature/AnimationSkin.h) 指定同一个世界的动画提供者。该选项声明 Animation 为 Render 的必需前置，外置 Animation 实例须覆盖 Render 的挂接期。[玩法框架](../Plugins/Gameplay/GameplayFramework/Public/GameplayFramework/GameplayFramework.h)用 `TGameplayWorld<Dim>` 选择维度，自定义策略时使用 `TGameplayFramework<TPolicy>`。
 
 ```cpp
 #include <GameplayFramework/GameplayFramework.h>
 #include <RenderFeature/AnimationSkin.h>
 #include <SceneComponent/SceneComponents.h>
 
-bool AddActor(Maho::TGameplayFramework<Maho::ESpaceDimType::Space3D>& Game,
+bool AddActor(Maho::TGameplayWorld<Maho::ESpaceDimType::Space3D>& Game,
               Maho::FAssetGuid MeshId, const Maho::FMeshAssetMeta& Mesh,
               Maho::FAssetGuid ClipId, const Maho::FAnimClipDesc& Clip)
 {
@@ -125,11 +145,23 @@ Feature 合并变更块中的实体和实际推进的托管实例，按完整代
 
 ## 来源和边界
 
-对照 [Maho2 固定版本 AnimationModule.cpp](https://github.com/InputWindy/Maho2/blob/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/Animation/Private/AnimationModule.cpp) 的骨架、序列、姿态采样与混合入口。当前接口以世界和实例管理状态。蒙太奇、IK、姿态检索、动画图、根运动提取与事件通知不在本次实现范围内。
+基础采样器最初对照 [Maho2 固定版本 AnimationModule.cpp](https://github.com/InputWindy/Maho2/blob/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/Animation/Private/AnimationModule.cpp) 的骨架、序列、姿态采样与混合入口。当时的范围不含 IK 和姿态检索。后续分别交付了 [IK 专项](Freeze/IK.md) 和 [Motion Matching 专项](Freeze/MotionMatching.md)。基础播放接口仍未提供蒙太奇、动画图、根运动提取或事件通知。
 
 轨道和层级计算参考 Khronos 的 [动画采样](https://github.khronos.org/glTF-Tutorials/gltfTutorial/gltfTutorial_007_Animations.html) 与 [节点变换](https://github.khronos.org/glTF-Tutorials/gltfTutorial/gltfTutorial_004_ScenesNodes.html)。按时间权重过渡的取舍参考 [ozz-animation 官方混合示例](https://guillaumeblanc.github.io/ozz-animation/samples/blend/)。未引入这些项目的运行库。
 
 ## 验收
+
+### IK 与动作匹配
+
+配置 `BUILD_TESTING=ON` 后在仓库根目录运行。下方测试分别验证各接口。项目组合测试还应检查 `Selected` 后保留的 IK 快照仍可读，下一次 Tick 才消费新请求。
+
+```powershell
+cmake --build --preset windows-development --parallel 4 --target MahoIKSolverTests MahoIKTests MahoIKReplacementTests MahoMotionMatchingTests MahoMotionPlaybackTests MahoMotionPlaybackReplacementTests
+ctest --preset windows-development -R '^Gameplay[.](IK|MotionMatching)([.]|$)' --output-on-failure
+```
+
+- [IK 测试](../Tests/Integration/IKTests.cpp)覆盖不可达目标、暂停改目标、姿态写权冲突和网格交付。[构建清单](../Tests/Integration/IKTests.cmake)区分独立求解、Gameplay 与替代实现。
+- [匹配测试](../Tests/Integration/MotionMatchingTests.cpp)覆盖续播、标签过滤、混合期间不重选、跨世界历史和未同步请求。[构建清单](../Tests/Integration/MotionMatchingTests.cmake)区分只读查询与两种采样器的播放接入。
 
 ### 蒙皮接线
 

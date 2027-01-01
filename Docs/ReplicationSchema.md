@@ -69,7 +69,7 @@ struct FServer
 {
     std::unique_ptr<FGameplaySchema> Stats;
     FReplicationModel Model{EReplicationRole::Publisher};
-    TGameplayFramework<ESpaceDimType::Space3D> World;
+    TGameplayWorld<ESpaceDimType::Space3D> World;
     FReplicationFeature* Tx = World.AddFeature<FReplicationFeature>(73, Model);
 
     bool Start()

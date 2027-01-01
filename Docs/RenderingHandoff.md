@@ -1,5 +1,7 @@
 # Maho 迁移交接 · 从窗口表面到 RHI 与 RDG
 
+> 历史交接记录。本文描述图形后端接入前的状态。开发新项目请从[渲染框架](../Plugins/Graphics/RenderFramework/README.md)、[管线选择](../Plugins/Graphics/Features/README.md)和[图形验收](GraphicsAcceptance.md)开始。
+
 **2026-12-24 交接。建议先确认首个图形后端、依赖许可和迁移边界。** HAL 和 Window 已重新冻结。Maho 已能安全交出原生呈现目标，尚未迁入 RHI、RDG 或可验证出图的渲染管线。
 
 目标是一套供 2D 和 3D 引擎共用的底座。精灵、声明式 UI、移动端前向渲染和 PC GPU Driven 都向同一套渲染依赖图（RDG）声明工作。具体管线选择、场景组织及最终合成由使用方决定。一次性工具、离屏任务和零插件程序仍能独立运行。

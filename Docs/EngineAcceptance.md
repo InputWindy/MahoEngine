@@ -48,7 +48,7 @@ Linux x64 两种配置均交叉编译并链接了示例、异步与模块测试�
 
 ## Core 重新冻结基线 · 2026-12-23
 
-Core 在 `c215189` 基础上完成 [R1 限定范围](../AGENTS.md#本轮-core-补齐范围与验收标准) 内的补齐和联调，现已重新冻结。冻结基线包括 `FMemory`、模块安全退出、服务借用和插件构建选择，模块 ABI 为 2。保持统一 `MahoMain`，未修改 Runtime。macOS 和 iOS 原生验收仍待 Mac 与 Xcode。
+Core 在 `c215189` 基础上完成 [R1 限定范围](../AGENTS.md#phase-22-已冻结的-core-能力与验收标准) 内的补齐和联调，现已重新冻结。冻结基线包括 `FMemory`、模块安全退出、服务借用和插件构建选择，模块 ABI 为 2。保持统一 `MahoMain`，未修改 Runtime。macOS 和 iOS 原生验收仍待 Mac 与 Xcode。
 
 | 环境 | Development | Shipping |
 |---|---|---|
