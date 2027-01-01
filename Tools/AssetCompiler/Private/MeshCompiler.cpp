@@ -16,6 +16,7 @@
 #include <meshoptimizer.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -379,6 +380,100 @@ struct FWeightAccum
     }
 };
 
+struct FStaticPlacement
+{
+    unsigned MeshIndex;
+    aiMatrix4x4 Transform;
+    const aiNode* Node;
+};
+
+// An aiMesh is a shared resource, not an occurrence in the imported scene.
+// The static mesh payload has no node table, so resolve each reference once.
+bool CollectStaticPlacements(const aiScene& Scene, std::vector<FStaticPlacement>& Out, std::string& Error)
+{
+    struct FVisit { const aiNode* Node; aiMatrix4x4 Parent; };
+    std::vector<FVisit> Pending{{Scene.mRootNode, {}}};
+    std::size_t RemainingIndices = KAssetMaxPodElements;
+    while (!Pending.empty())
+    {
+        const auto [Node, Parent] = Pending.back();
+        Pending.pop_back();
+        const auto World = Parent * Node->mTransformation;
+        for (unsigned I = 0; I < Node->mNumMeshes; ++I)
+        {
+            const auto Index = Node->mMeshes[I];
+            if (Index >= Scene.mNumMeshes)
+            {
+                Error = "Invalid static node mesh index";
+                return false;
+            }
+            const auto& Mesh = *Scene.mMeshes[Index];
+            if (!(Mesh.mPrimitiveTypes & aiPrimitiveType_TRIANGLE)) { continue; }
+            // Limit expansion before allocating any per-instance vertex arrays.
+            if (Out.size() >= KMaxMeshSections || Mesh.mNumFaces > RemainingIndices / 3u)
+            {
+                Error = "Static node instances exceed mesh section or index limits";
+                return false;
+            }
+            RemainingIndices -= Mesh.mNumFaces * 3u;
+            Out.push_back({Index, World, Node});
+        }
+        for (unsigned I = Node->mNumChildren; I > 0; --I)
+            Pending.push_back({Node->mChildren[I-1], World});
+    }
+    // Keep existing section order for unique meshes. Repeated references
+    // to the same source retain their order in the node hierarchy.
+    std::stable_sort(Out.begin(), Out.end(), [](const auto& A, const auto& B) { return A.MeshIndex < B.MeshIndex; });
+    return true;
+}
+
+bool BakeStaticPlacement(const FStaticPlacement& Placement, const aiMesh& Source, float Scale,
+    FStaticMeshLodPayload& Data, std::string& Error)
+{
+    const auto& World = Placement.Transform;
+    if (World == aiMatrix4x4{}) { return true; }
+    const auto Fail = [&](const char* Reason)
+    {
+        Error = std::string("Static node '") + Placement.Node->mName.C_Str() + "': " + Reason;
+        return false;
+    };
+    const aiMatrix3x3 Linear(World);
+    const auto Det = Linear.Determinant();
+    if (World.d1 != 0 || World.d2 != 0 || World.d3 != 0 || World.d4 != 1 || !std::isfinite(Det) || Det == 0)
+        return Fail("non-affine or singular transform");
+    auto Normal = Linear;
+    Normal.Inverse().Transpose();
+    const auto TransformDirection = [](float* Values, const aiMatrix3x3& Matrix)
+    {
+        const auto V = Matrix * aiVector3D(Values[0], Values[1], Values[2]);
+        const auto Length = std::hypot(V.x, V.y, V.z);
+        if (!std::isfinite(Length) || Length == 0) { return false; }
+        Values[0] = V.x / Length;
+        Values[1] = V.y / Length;
+        Values[2] = V.z / Length;
+        return true;
+    };
+    for (std::size_t I = 0; I < Data.Vertices.size(); ++I)
+    {
+        auto& V = Data.Vertices[I];
+        // Apply the importer's unit factor once, including node translation.
+        const auto P = (World * Source.mVertices[I]) * Scale;
+        if (!std::isfinite(P.x) || !std::isfinite(P.y) || !std::isfinite(P.z)
+            || !TransformDirection(V.Normal, Normal) || !TransformDirection(V.Tangent, Linear))
+            return Fail("invalid transformed vertex or tangent basis");
+        V.Position[0] = P.x;
+        V.Position[1] = P.y;
+        V.Position[2] = P.z;
+        if (Det < 0) { V.Tangent[3] = -V.Tangent[3]; }
+    }
+    if (Det < 0)
+    {
+        for (std::size_t I = 0; I < Data.Indices.size(); I += 3)
+            std::swap(Data.Indices[I + 1], Data.Indices[I + 2]);
+    }
+    return true;
+}
+
 // A section is a draw range. Keep indices local through all meshoptimizer
 // operations. Joining sections earlier would mix slots or require a full-mesh
 // scratch buffer per section.
@@ -397,9 +492,14 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
     std::vector<FSection> Sections;
     bool HasColor0 = false;
     const float Scale = Meta.ScaleFactor;
-    for (unsigned M = 0; M < Scene.mNumMeshes; ++M)
+    // Skeleton and animation companions retain their own local transformations.
+    const bool BakeNodes = !Skinned && !Scene.mNumAnimations;
+    std::vector<FStaticPlacement> Placements;
+    if (BakeNodes && !CollectStaticPlacements(Scene, Placements, OutError)) { return false; }
+    const auto Count = BakeNodes ? Placements.size() : Scene.mNumMeshes;
+    for (std::size_t M = 0; M < Count; ++M)
     {
-        const aiMesh* Mesh = Scene.mMeshes[M];
+        const aiMesh* Mesh = Scene.mMeshes[BakeNodes ? Placements[M].MeshIndex : M];
         if (!(Mesh->mPrimitiveTypes & aiPrimitiveType_TRIANGLE)) { continue; }
         if (Mesh->mMaterialIndex >= MeshMeta.MaterialSlots.size() || Sections.size() >= KMaxMeshSections)
         {
@@ -508,6 +608,10 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
         }
 
         if (Data.Indices.empty()) { continue; }
+        if constexpr (!Skinned)
+        {
+            if (BakeNodes && !BakeStaticPlacement(Placements[M], *Mesh, Scale, Data, OutError)) { return false; }
+        }
         OptimizeVertexIndexBuffers(Data.Vertices, Data.Indices, Colors);
         Sections.push_back({Mesh->mMaterialIndex, std::move(Data), std::move(Colors)});
     }
@@ -621,6 +725,146 @@ bool BuildMeshLods(const aiScene& Scene, const FAssetMetaSettings& Meta,
     return true;
 }
 
+struct FBundleItem
+{
+    FAssetHeader Header;
+    std::vector<FAssetChunkWriteInput> Chunks;
+    std::vector<std::byte> Encoded{};
+    std::span<const std::byte> Image{}; // Borrows Encoded or the live DDC entry through publication.
+};
+
+// Include effective input data from external .bin/.mtl files via the same
+// uncompressed chunk hashes used by the runtime. The local cache key (and its
+// physical source location) never participates in this shared identity.
+std::uint64_t BundleIdentity(std::uint64_t Recipe, const std::vector<FBundleItem>& Items)
+{
+    auto Id = HashCombine64(Recipe, Items.size());
+    const auto Append = [&](const auto& Chunks)
+    {
+        Id = HashCombine64(Id, Chunks.size());
+        for (const auto& C : Chunks)
+        {
+            Id = HashCombine64(Id, static_cast<std::uint64_t>(C.Kind));
+            Id = HashCombine64(Id, C.LevelIndex);
+            Id = HashCombine64(Id, C.UncompressedSize);
+            Id = HashCombine64(Id, C.ContentHash64);
+        }
+    };
+    for (const auto& Item : Items)
+    {
+        Id = HashCombine64(Id, static_cast<std::uint64_t>(Item.Header.AssetType));
+        if (Item.Chunks.empty()) Append(Item.Header.Chunks);
+        else Append(Item.Chunks);
+    }
+    return Id;
+}
+
+bool RestoreBundle(std::span<const std::byte> Bytes, std::uint64_t Key, std::uint64_t Recipe,
+    std::vector<FBundleItem>& Items)
+{
+    if (Bytes.size() <= 8) { return false; }
+    FAssetBinaryReader Trailer(Bytes.last(8));
+    std::uint64_t Stamp{};
+    Bytes = Bytes.first(Bytes.size()-8);
+    if (!Trailer.ReadU64(Stamp) || Stamp != HashCombine64(Key, ComputeAssetHash64(Bytes.data(),Bytes.size())))
+        return false;
+    FAssetBinaryReader R(Bytes);
+    std::uint32_t Count{};
+    if (!FMeshSourceIO::MatchInputs(R) || !R.ReadU32(Count) || !Count || Count > 256u) { return false; }
+    std::vector<FBundleItem> Candidates(Count);
+    for (auto& Item : Candidates)
+    {
+        std::uint32_t Size{};
+        if (!R.ReadU32(Size) || !R.ReadBytes(Size, Item.Image) || !ParseAssetHeader(Item.Image, Item.Header, Size))
+            return false;
+    }
+    const auto Id = BundleIdentity(Recipe, Candidates);
+    if (R.Remaining() || !std::all_of(Candidates.begin(), Candidates.end(),
+        [Id](const auto& Item) { return Item.Header.SourceHash64 == Id; })) { return false; }
+    Items.swap(Candidates);
+    return true;
+}
+
+// Publish only complete candidates. Stage files and backups in the target
+// directory, then replace companions before the primary mesh. As in ComputeBake,
+// a failed rename restores prior files. This is not a multi-file crash journal.
+bool PublishBundle(const std::vector<FBundleItem>& Items, const std::filesystem::path& MeshPath,
+    bool Cached, std::vector<FCompiledAssetOutput>& Outputs, std::string& Error)
+{
+    namespace Fs = std::filesystem;
+    const auto Stage = MeshPath.parent_path() / (".mesh-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code Ec;
+    if (!Fs::create_directories(Stage, Ec))
+    {
+        Error = "Could not stage mesh bundle";
+        return false;
+    }
+    struct FStage
+    {
+        const Fs::path& Path;
+        bool Keep{};
+        ~FStage() { if (!Keep) { std::error_code Ignored; Fs::remove_all(Path, Ignored); } }
+    } Guard{Stage};
+    struct FChange { Fs::path Incoming, Target, Backup; };
+    std::vector<FChange> Changes;
+    std::vector<FCompiledAssetOutput> Ready;
+    std::size_t Animation = 0;
+    std::size_t Primary = Items.size();
+    for (const auto& Item : Items)
+    {
+        auto Path = MeshPath;
+        const auto Type = Item.Header.AssetType;
+        // Derive destinations from this invocation, never from cache strings.
+        if (Type == EAssetType::Skeleton && Changes.empty()) Path.replace_extension(".skeleton.masset");
+        else if (Type == EAssetType::AnimationClip && Primary < Changes.size())
+            Path.replace_extension(".anim_" + std::to_string(Animation++) + ".masset");
+        else if ((Type == EAssetType::StaticMesh || Type == EAssetType::SkeletalMesh) && Primary == Items.size())
+            Primary = Changes.size();
+        else { Error = "Unexpected mesh bundle member"; return false; }
+        auto& Change = Changes.emplace_back(FChange{Stage / std::to_string(Changes.size()), Path, {}});
+        if (!WritePhysicalFile(Change.Incoming, Item.Image, Error)) { return false; }
+        const auto Status = Fs::symlink_status(Path, Ec);
+        if (Status.type() != Fs::file_type::not_found)
+        {
+            if (Ec || !Fs::is_regular_file(Status)) { Error = "Invalid mesh bundle destination"; return false; }
+            if (Path != MeshPath)
+            {
+                Change.Backup = Change.Incoming;
+                Change.Backup += ".previous";
+                if (!Fs::copy_file(Path, Change.Backup, Ec)) { Error = "Could not back up mesh companion"; return false; }
+            }
+        }
+        auto& Out = Ready.emplace_back();
+        Out.Guid = Item.Header.Guid;
+        Out.AssetType = Type;
+        Out.VirtualPath = Item.Header.VirtualPath;
+        Out.OutputFilePath = Path;
+        Out.OutputBytes = Item.Image.size();
+        Out.bDdcStepAHit = Out.bDdcStepBHit = Cached;
+    }
+    if (Primary == Items.size()) { Error = "Missing primary mesh"; return false; }
+    std::swap(Changes[Primary], Changes.back());
+    for (std::size_t I = 0; I < Changes.size(); ++I)
+    {
+        Fs::rename(Changes[I].Incoming, Changes[I].Target, Ec);
+        if (!Ec) { continue; }
+        while (I)
+        {
+            const auto& C = Changes[--I];
+            std::error_code Undo;
+            if (C.Backup.empty()) Fs::remove(C.Target, Undo);
+            else Fs::rename(C.Backup, C.Target, Undo);
+            if (Undo) { Guard.Keep = true; }
+        }
+        Error = "Could not publish mesh bundle: " + Ec.message();
+        if (Guard.Keep) Error += ". Rollback incomplete. Backups preserved at " + PathToUtf8(Stage);
+        return false;
+    }
+    Outputs.swap(Ready);
+    return true;
+}
+
 } // namespace
 
 bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
@@ -659,55 +903,25 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
     KeyB = HashCombine64(KeyB, Meta.Guid.High);
     KeyB = HashCombine64(KeyB, Meta.Guid.Low);
     KeyB = HashString64(KeyB, MeshVirtualPath);
+    KeyB = HashCombine64(KeyB, Meta.ExtraDependencies.size());
+    for (const auto& Id : Meta.ExtraDependencies)
+    {
+        KeyB = HashCombine64(KeyB, Id.High);
+        KeyB = HashCombine64(KeyB, Id.Low);
+    }
+    const auto Recipe = HashString64(KeyB, "mesh bundle v5 / static nodes, rig units, group identity");
 
     const auto SourceName = PathToUtf8(SourcePath);
-    // Resolved paths are local to this source tree. Version the bundle independently
-    // of the public mesh schema so previous bundles without an input list cannot match.
+    std::vector<FBundleItem> ProducedBundle;
+    // Local dependency resolution varies across source trees.
     if (!Options.DdcDirectory.empty())
     {
-        KeyB = HashString64(KeyB, "mesh source inputs v2 / static COLOR_0");
-        KeyB = HashString64(KeyB, PathToUtf8(std::filesystem::absolute(SourcePath)));
-    }
-
-    // Validate all external inputs before restoring any member of the bundle.
-    {
+        KeyB = HashString64(Recipe, PathToUtf8(std::filesystem::absolute(SourcePath)));
         std::vector<std::byte> CachedBundle;
-        if (DdcLoad(Options.DdcDirectory, "MeshStepB", KeyB, CachedBundle))
+        if (DdcLoad(Options.DdcDirectory, "MeshStepB", KeyB, CachedBundle)
+            && RestoreBundle(CachedBundle, KeyB, Recipe, ProducedBundle))
         {
-            FAssetBinaryReader R(CachedBundle);
-            std::uint32_t Count = 0;
-            bool bValid = FMeshSourceIO::MatchInputs(R) && R.ReadU32(Count) && Count > 0u && Count <= 256u;
-            std::vector<FCompiledAssetOutput> Restored;
-            for (std::uint32_t I = 0; bValid && I < Count; ++I)
-            {
-                std::string RelStr, VirtStr;
-                std::uint16_t TypeU16 = 0;
-                FAssetGuid Guid{};
-                std::uint32_t Size = 0;
-                std::span<const std::byte> FileBytes;
-                if (!R.ReadString(RelStr) || !R.ReadString(VirtStr) || !R.ReadU16(TypeU16)
-                    || !R.ReadGuid(Guid) || !R.ReadU32(Size) || !Size || !R.ReadBytes(Size, FileBytes))
-                {
-                    bValid = false;
-                    break;
-                }
-                const std::filesystem::path OutPath = OutputRoot / Utf8ToPath(RelStr);
-                if (!WritePhysicalFile(OutPath, FileBytes, OutError)) { return false; }
-                FCompiledAssetOutput Out{};
-                Out.Guid           = Guid;
-                Out.AssetType      = static_cast<EAssetType>(TypeU16);
-                Out.VirtualPath    = VirtStr;
-                Out.OutputFilePath = OutPath;
-                Out.OutputBytes    = FileBytes.size();
-                Out.bDdcStepAHit   = true;
-                Out.bDdcStepBHit   = true;
-                Restored.push_back(std::move(Out));
-            }
-            if (bValid)
-            {
-                for (auto& Item : Restored) { OutOutputs.push_back(std::move(Item)); }
-                return true;
-            }
+            return PublishBundle(ProducedBundle, AbsMeshOut, true, OutOutputs, OutError);
         }
     }
 
@@ -759,23 +973,33 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
     }
     const bool bHasSkeleton = !OffsetByBoneName.empty() || Scene->mNumAnimations > 0u;
 
-    struct FBundleItem
-    {
-        std::string            RelPath;
-        std::string            VirtualPath;
-        EAssetType             Type = EAssetType::StaticMesh;
-        FAssetGuid             Guid{};
-        std::vector<std::byte> FileBytes;
-    };
-    std::vector<FBundleItem> ProducedBundle;
-
     // 1. Optional Skeleton companion asset
+    const float Scale = Meta.ScaleFactor;
     FSkeletonAssetData SkeletonData{};
     std::unordered_map<std::string, std::int32_t> BoneNameToIdx;
     FAssetGuid SkeletonGuid{};
     if (bHasSkeleton)
     {
         CollectNodeHierarchy(Scene->mRootNode, -1, OffsetByBoneName, SkeletonData, BoneNameToIdx);
+        // Change units in both spaces. For uniform S, S * M * inverse(S)
+        // scales only the translation of an affine matrix. Keep bone axes,
+        // local scale and rotation in sync with the animation tracks.
+        if (Scale != 1.f)
+        {
+            for (auto& Bone : SkeletonData.Bones)
+            {
+                for (unsigned Axis = 0; Axis < 3; ++Axis)
+                {
+                    Bone.LocalRestPos[Axis] *= Scale;
+                    Bone.InverseBindMat[12 + Axis] *= Scale;
+                    if (!std::isfinite(Bone.LocalRestPos[Axis]) || !std::isfinite(Bone.InverseBindMat[12 + Axis]))
+                    {
+                        OutError = "Non-finite skeleton translation after unit conversion: " + Bone.Name;
+                        return false;
+                    }
+                }
+            }
+        }
 
         std::filesystem::path RelSkel = RelativeSourcePath;
         RelSkel.replace_extension(".skeleton.masset");
@@ -792,28 +1016,10 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
         SkelHdr.TargetPlatform = EAssetTargetPlatform::Neutral;
         SkelHdr.SchemaVersion  = 1u;
         SkelHdr.Guid           = SkeletonGuid;
-        SkelHdr.SourceHash64   = SourceHash;
         SkelHdr.VirtualPath    = SkelVirt;
         SkelHdr.TypeTag        = "Skeleton";
 
-        std::vector<std::byte> SkelFile;
-        if (!BuildAssetFileImage(SkelHdr, SkelChunks, SkelFile))
-        {
-            OutError = "BuildAssetFileImage failed for Skeleton";
-            return false;
-        }
-        const std::filesystem::path AbsSkel = OutputRoot / RelSkel;
-        if (!WritePhysicalFile(AbsSkel, SkelFile, OutError)) { return false; }
-
-        ProducedBundle.push_back({ PathToUtf8(RelSkel), SkelVirt, EAssetType::Skeleton, SkeletonGuid, SkelFile });
-
-        FCompiledAssetOutput Out{};
-        Out.Guid           = SkeletonGuid;
-        Out.AssetType      = EAssetType::Skeleton;
-        Out.VirtualPath    = SkelVirt;
-        Out.OutputFilePath = AbsSkel;
-        Out.OutputBytes    = SkelFile.size();
-        OutOutputs.push_back(std::move(Out));
+        ProducedBundle.push_back({std::move(SkelHdr), std::move(SkelChunks)});
     }
 
     // 2. Material slot table
@@ -859,7 +1065,6 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
     MeshHdr.TargetPlatform = EAssetTargetPlatform::Neutral;
     MeshHdr.SchemaVersion  = KMeshSchemaVersion;
     MeshHdr.Guid           = Meta.Guid;
-    MeshHdr.SourceHash64   = SourceHash;
     MeshHdr.VirtualPath    = MeshVirtualPath;
     MeshHdr.TypeTag        = MeshMeta.bIsSkinned ? "SkeletalMesh" : "StaticMesh";
     MeshHdr.Dependencies   = Meta.ExtraDependencies;
@@ -872,27 +1077,9 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
     AddDependency(SkeletonGuid);
     for (const auto& Slot : MeshMeta.MaterialSlots) { AddDependency(Slot.DefaultMaterial); }
 
-    std::vector<std::byte> MeshFile;
-    if (!BuildAssetFileImage(MeshHdr, AllMeshChunks, MeshFile))
-    {
-        OutError = "BuildAssetFileImage failed for Mesh";
-        return false;
-    }
-    if (!WritePhysicalFile(AbsMeshOut, MeshFile, OutError)) { return false; }
-
-    ProducedBundle.push_back({ PathToUtf8(RelMeshOut), MeshVirtualPath, MeshHdr.AssetType, Meta.Guid, MeshFile });
-    {
-        FCompiledAssetOutput Out{};
-        Out.Guid           = Meta.Guid;
-        Out.AssetType      = MeshHdr.AssetType;
-        Out.VirtualPath    = MeshVirtualPath;
-        Out.OutputFilePath = AbsMeshOut;
-        Out.OutputBytes    = MeshFile.size();
-        OutOutputs.push_back(std::move(Out));
-    }
+    ProducedBundle.push_back({std::move(MeshHdr), std::move(AllMeshChunks)});
 
     // 4. Optional AnimationClip companion assets
-    const float Scale = Meta.ScaleFactor;
     for (unsigned A = 0; A < Scene->mNumAnimations; ++A)
     {
         const aiAnimation* Anim = Scene->mAnimations[A];
@@ -966,7 +1153,6 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
         AnimHdr.TargetPlatform = EAssetTargetPlatform::Neutral;
         AnimHdr.SchemaVersion  = 1u;
         AnimHdr.Guid           = AnimGuid;
-        AnimHdr.SourceHash64   = SourceHash;
         AnimHdr.VirtualPath    = AnimVirt;
         AnimHdr.TypeTag        = "AnimationClip";
         if (SkeletonGuid.IsValid())
@@ -974,25 +1160,22 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
             AnimHdr.Dependencies.push_back(SkeletonGuid);
         }
 
-        std::vector<std::byte> AnimFile;
-        if (!BuildAssetFileImage(AnimHdr, AnimChunks, AnimFile))
+        ProducedBundle.push_back({std::move(AnimHdr), std::move(AnimChunks)});
+    }
+
+    const auto Identity = BundleIdentity(Recipe, ProducedBundle);
+    for (auto& Item : ProducedBundle)
+    {
+        Item.Header.SourceHash64 = Identity;
+        if (!BuildAssetFileImage(Item.Header, Item.Chunks, Item.Encoded))
         {
-            OutError = "BuildAssetFileImage failed for AnimationClip";
+            OutError = "Could not encode mesh bundle member " + Item.Header.VirtualPath;
             return false;
         }
-        const std::filesystem::path AbsAnim = OutputRoot / RelAnim;
-        if (!WritePhysicalFile(AbsAnim, AnimFile, OutError)) { return false; }
-
-        ProducedBundle.push_back({ PathToUtf8(RelAnim), AnimVirt, EAssetType::AnimationClip, AnimGuid, AnimFile });
-
-        FCompiledAssetOutput Out{};
-        Out.Guid           = AnimGuid;
-        Out.AssetType      = EAssetType::AnimationClip;
-        Out.VirtualPath    = AnimVirt;
-        Out.OutputFilePath = AbsAnim;
-        Out.OutputBytes    = AnimFile.size();
-        OutOutputs.push_back(std::move(Out));
+        Item.Chunks.clear();
+        Item.Image = Item.Encoded;
     }
+    if (!PublishBundle(ProducedBundle, AbsMeshOut, false, OutOutputs, OutError)) { return false; }
 
     // Store bundle in Step B DDC
     if (SourceIO && ProducedBundle.size() <= 256u)
@@ -1003,13 +1186,10 @@ bool CompileMeshOrRigAsset(const std::filesystem::path& SourcePath,
         W.WriteU32(static_cast<std::uint32_t>(ProducedBundle.size()));
         for (const FBundleItem& Item : ProducedBundle)
         {
-            if (Item.FileBytes.size() > std::numeric_limits<std::uint32_t>::max()) { return true; }
-            W.WriteString(Item.RelPath);
-            W.WriteString(Item.VirtualPath);
-            W.WriteU16(static_cast<std::uint16_t>(Item.Type));
-            W.WriteGuid(Item.Guid);
-            W.WritePodArray<std::byte>(Item.FileBytes);
+            if (Item.Image.size() > std::numeric_limits<std::uint32_t>::max()) { return true; }
+            W.WritePodArray<std::byte>(Item.Image);
         }
+        W.WriteU64(HashCombine64(KeyB, ComputeAssetHash64(BundleBytes.data(), BundleBytes.size())));
         DdcStore(Options.DdcDirectory, "MeshStepB", KeyB, BundleBytes);
     }
 

@@ -22,6 +22,7 @@
 #include <Runtime/Async/EventChannel.h>
 #include <Runtime/Async/ThreadedServer.h>
 #include <VFS/IVFS.h>
+#include <VFS/VirtualPath.h>
 
 #include "AssetCodec.h"
 
@@ -384,18 +385,24 @@ public:
 
     bool RegisterAssetRecord(const Maho::FAssetRecord& Record) override
     {
-        if (bStopping.load(std::memory_order_acquire) || !Record.Guid.IsValid() || Record.VirtualPath.empty())
+        std::string Canonical;
+        if (bStopping.load(std::memory_order_acquire) || !Record.Guid.IsValid()
+            || !Maho::TryNormalizeVirtualPath(Record.VirtualPath, Canonical))
         {
             return false;
         }
         std::lock_guard Lock(Mutex);
+        const auto Path = PathToGuid.find(Canonical);
+        if (Path != PathToGuid.end() && Path->second != Record.Guid) { return false; }
         const auto OldIt = RegistryByGuid.find(Record.Guid);
-        if (OldIt != RegistryByGuid.end() && OldIt->second.VirtualPath != Record.VirtualPath)
+        if (OldIt != RegistryByGuid.end() && OldIt->second.VirtualPath != Canonical)
         {
             PathToGuid.erase(OldIt->second.VirtualPath);
         }
-        RegistryByGuid[Record.Guid]     = Record;
-        PathToGuid[Record.VirtualPath]  = Record.Guid;
+        auto& Stored = RegistryByGuid[Record.Guid];
+        Stored = Record;
+        Stored.VirtualPath = std::move(Canonical);
+        PathToGuid[Stored.VirtualPath] = Record.Guid;
         return true;
     }
 
@@ -417,8 +424,10 @@ public:
 
     bool FindRecordByPath(std::string_view VirtualPath, Maho::FAssetRecord& OutRecord) const override
     {
+        std::string Canonical;
+        if (!Maho::TryNormalizeVirtualPath(VirtualPath, Canonical)) { return false; }
         std::lock_guard Lock(Mutex);
-        const auto Pit = PathToGuid.find(std::string(VirtualPath));
+        const auto Pit = PathToGuid.find(Canonical);
         if (Pit == PathToGuid.end()) { return false; }
         const auto Rit = RegistryByGuid.find(Pit->second);
         if (Rit == RegistryByGuid.end()) { return false; }
@@ -560,7 +569,7 @@ public:
                         Rec.TypeTag        = Header.TypeTag;
                         Rec.Dependencies   = Header.Dependencies;
                         Rec.ChunkCount     = static_cast<std::uint32_t>(Header.Chunks.size());
-                        (void)RegisterAssetRecord(Rec);
+                        if (!RegisterAssetRecord(Rec)) { return {}; }
                     }
                     else
                     {
@@ -859,32 +868,27 @@ public:
         while (!bBounded || Processed < MaxCompletions)
         {
             std::optional<FAssetIOCompletion> AssetDone;
-            {
-                std::lock_guard Lock(Mutex);
-                if (!PendingAssetCompletions.empty())
-                {
-                    AssetDone = std::move(PendingAssetCompletions.front());
-                    PendingAssetCompletions.pop_front();
-                }
-            }
-            if (!AssetDone.has_value()) { break; }
-            FinalizeAssetCompletion(std::move(*AssetDone));
-            ++Processed;
-        }
-
-        while (!bBounded || Processed < MaxCompletions)
-        {
             std::optional<FChunkIOCompletion> ChunkDone;
             {
                 std::lock_guard Lock(Mutex);
-                if (!PendingChunkCompletions.empty())
+                // Carry the turn across frames. Both queues progress even when
+                // every frame has a single completion slot and new cache hits.
+                if (!PendingAssetCompletions.empty() && (!bChunkTurn || PendingChunkCompletions.empty()))
+                {
+                    AssetDone = std::move(PendingAssetCompletions.front());
+                    PendingAssetCompletions.pop_front();
+                    bChunkTurn = true;
+                }
+                else if (!PendingChunkCompletions.empty())
                 {
                     ChunkDone = std::move(PendingChunkCompletions.front());
                     PendingChunkCompletions.pop_front();
+                    bChunkTurn = false;
                 }
+                else { break; }
             }
-            if (!ChunkDone.has_value()) { break; }
-            FinalizeChunkCompletion(std::move(*ChunkDone));
+            if (AssetDone) { FinalizeAssetCompletion(std::move(*AssetDone)); }
+            else { FinalizeChunkCompletion(std::move(*ChunkDone)); }
             ++Processed;
         }
 
@@ -911,6 +915,17 @@ public:
         MemoryBudgetBytes.store(BudgetBytes, std::memory_order_release);
     }
 
+    bool TryEvictUnreferenced(const Maho::FAssetGuid& Guid) override
+    {
+        std::shared_ptr<Maho::IAssetObject> Retired;
+        std::lock_guard Lock(Mutex);
+        const auto It = GuidToSlot.find(Guid);
+        if (It == GuidToSlot.end() || !CanEvict(Slots[It->second])) { return false; }
+        Retired = EvictLocked(It->second);
+        TotalAssetsEvicted.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
     std::size_t CollectGarbage(std::uint64_t TargetBytes) override
     {
         // Custom object destructors may call back into Asset. Release after the lock.
@@ -932,9 +947,7 @@ public:
             if (!S.bInUse) { continue; }
             const std::uint64_t Footprint = S.Asset ? S.Asset->GetMemoryFootprintBytes() : 0u;
             CurrentBytes += Footprint;
-            if (S.RefCount == 0u && S.DependencyRefs == 0u
-                && S.State != Maho::EAssetLoadState::Queued
-                && S.State != Maho::EAssetLoadState::Loading)
+            if (CanEvict(S))
             {
                 Candidates.push_back({ I, S.LastUseSeq, Footprint });
             }
@@ -960,17 +973,7 @@ public:
             {
                 break;
             }
-            FSlot& S = Slots[Cand.SlotIdx];
-            GuidToSlot.erase(S.Guid);
-            S.bInUse = false;
-            S.Guid   = {};
-            S.VirtualPath.clear();
-            S.Dependencies = std::vector<FDependency>{};
-            Retired.push_back(std::move(S.Asset));
-            S.Error.clear();
-            S.PendingCallbacks.clear();
-            S.State = Maho::EAssetLoadState::Unloaded;
-            FreeSlots.push_back(Cand.SlotIdx);
+            Retired.push_back(EvictLocked(Cand.SlotIdx));
 
             CurrentBytes = (CurrentBytes >= Cand.Bytes) ? (CurrentBytes - Cand.Bytes) : 0u;
             ++Evicted;
@@ -997,7 +1000,8 @@ public:
                     S.ResidentMemoryBytes += Slot.Asset->GetMemoryFootprintBytes();
                 }
             }
-            S.PendingCompletions = PendingAssetCompletions.size() + PendingChunkCompletions.size();
+            S.PendingCompletions = PendingAssetCompletions.size() + PendingChunkCompletions.size()
+                + CompletedAssetMailbox.Size() + CompletedChunkMailbox.Size();
         }
         S.InFlightAssetLoads     = InFlightAssetIO.load(std::memory_order_acquire);
         S.InFlightChunkLoads     = InFlightChunkIO.load(std::memory_order_acquire);
@@ -1066,6 +1070,27 @@ private:
         std::vector<Maho::FAssetLoadCallback>    PendingCallbacks;
         std::vector<FDependency>                 Dependencies;
     };
+
+    static bool CanEvict(const FSlot& Slot) noexcept
+    {
+        return Slot.bInUse && !Slot.RefCount && !Slot.DependencyRefs
+            && Slot.State != Maho::EAssetLoadState::Queued && Slot.State != Maho::EAssetLoadState::Loading;
+    }
+
+    // Caller holds Mutex, has checked CanEvict and releases the object after unlocking.
+    std::shared_ptr<Maho::IAssetObject> EvictLocked(std::uint32_t Index)
+    {
+        auto& Slot = Slots[Index];
+        FreeSlots.push_back(Index);
+        GuidToSlot.erase(Slot.Guid);
+        Slot.bInUse = false;
+        Slot.Guid = {};
+        Slot.VirtualPath.clear();
+        Slot.Dependencies = std::vector<FDependency>{};
+        Slot.Error.clear();
+        Slot.State = Maho::EAssetLoadState::Unloaded;
+        return std::move(Slot.Asset);
+    }
 
     struct FPendingRead
     {
@@ -1437,8 +1462,17 @@ private:
 
         for (auto& Cb : Callbacks)
         {
+            // A previous subscriber may synchronously evict the object and reuse the slot.
+            if (!IsCurrentSlot(Done.Handle)) { break; }
             if (Cb) { Cb(Comp); }
         }
+    }
+
+    bool IsCurrentSlot(Maho::FAssetHandle Handle) const
+    {
+        std::lock_guard Lock(Mutex);
+        return Handle.Index < Slots.size() && Slots[Handle.Index].bInUse
+            && Slots[Handle.Index].Generation == Handle.Generation;
     }
 
     void FinalizeChunkCompletion(FChunkIOCompletion&& Done)
@@ -1491,7 +1525,7 @@ private:
             catch (...) {}
         }
 
-        if (Callback)
+        if (Callback && IsCurrentSlot(Done.Handle))
         {
             Maho::FAssetChunkCompletion Comp{};
             Comp.RequestId  = Done.RequestId;
@@ -1527,6 +1561,7 @@ private:
     std::unordered_map<Maho::FAssetGuid, std::uint32_t, Maho::FAssetGuidHasher> GuidToSlot;
     std::vector<std::uint32_t>                                                  FreeSlots;
 
+    bool bChunkTurn = false;
     std::deque<FAssetIOCompletion>                                              PendingAssetCompletions;
     std::deque<FChunkIOCompletion>                                              PendingChunkCompletions;
     std::unordered_map<std::uint64_t, Maho::FAssetChunkCallback>                PendingChunkCallbacks;

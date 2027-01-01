@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <string>
@@ -97,6 +98,52 @@ bool Exercise(IAIService& Service, ESpaceDimType Dim)
     return true;
 }
 
+bool TimedAdmission(IAIService& Service)
+{
+    constexpr double Step = 1.0 / 60.0;
+    const FAITransition Enter[]{{1, 1, 0, Step}}, Leave[]{{2, 1, 0, Step}};
+    const FAIStateDesc States[]{{10, Enter}, {20, Leave}, {30, {}}};
+    for (double Start : {1.0, 0x1p50})
+    for (int Warmup : {0, 7})
+    for (double Delta : {Step, std::nextafter(Step, 0.0), std::nextafter(Step, 1.0)})
+    {
+        auto* World = Service.CreateWorld({ESpaceDimType::Space3D, 2, 0, "Timers", 1});
+        REQUIRE(World);
+        FSimulationClock Clock{};
+        Clock.DeltaTime = Start;
+        REQUIRE(World->Tick(Clock).empty());
+        // At 2^50 seconds the eighth step carries into the coarse clock.
+        Clock.DeltaTime = Step;
+        for (int I = 0; I < Warmup; ++I) { REQUIRE(World->Tick(Clock).empty()); }
+        const auto Program = World->CreateProgram(States);
+        const auto A = World->CreateAgent(Program, 1);
+        const auto B = World->CreateAgent(Program, 1);
+        REQUIRE(A.IsValid() && B.IsValid());
+        // One decision per tick. The queued agent must see the same time
+        // boundary even if the next admission advances the clock by zero.
+        Clock.DeltaTime = Delta;
+        const auto First = World->Tick(Clock);
+        REQUIRE((Delta < Step) ? First.empty() : (First.size() == 1 && First[0] == A));
+        Clock.DeltaTime = 0;
+        const auto Second = World->Tick(Clock);
+        REQUIRE((Delta < Step) ? Second.empty() : (Second.size() == 1 && Second[0] == B));
+        FAIDecision D{};
+        REQUIRE(World->GetDecision(B, D) && D.HasConsumedFacts() && D.Action == (Delta < Step ? 10u : 20u));
+        // Start a second interval from the actual state-entry time. Use a
+        // split step so the lost low bits cannot be recovered from Delta alone.
+        Clock.DeltaTime = Step * 0.5;
+        const auto Halfway = World->Tick(Clock);
+        REQUIRE(Halfway.empty() == (Delta >= Step));
+        Clock.DeltaTime = 0;
+        World->Tick(Clock);
+        Clock.DeltaTime = Step * 0.5;
+        World->Tick(Clock);
+        REQUIRE(World->GetDecision(A, D) && D.Action == (Delta < Step ? 20u : 30u));
+        REQUIRE(Service.DestroyWorld(World));
+    }
+    return true;
+}
+
 bool Stress(IAIService& Service)
 {
     FAIWorldDesc Desc{};
@@ -149,7 +196,7 @@ class FAITestApp final : public FEngineBase
         {
             if (!Exercise(*Service, Dim)) { return 1; }
         }
-        return Stress(*Service) ? 0 : 1;
+        return TimedAdmission(*Service) && Stress(*Service) ? 0 : 1;
     }
 };
 } // namespace

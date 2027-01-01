@@ -7,7 +7,7 @@ function(maho_desktop_package target assets identifier)
     set(cpack_command "${CMAKE_CPACK_COMMAND}")
     add_custom_target(${target}_assets
         COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${assets}" "-DBIN=${MAHO_BIN_DIR}"
-            "-DOUTPUT_ROOT=${CMAKE_SOURCE_DIR}/Binaries"
+            "-DOUTPUT_ROOT=${MAHO_OUTPUT_ROOT}/Binaries"
             -P "${MAHO_ROOT}/cmake/StageDesktopAssets.cmake"
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
         VERBATIM)

@@ -464,52 +464,12 @@ public:
 
     TScriptResult<FScriptValue> LoadModule(std::string_view ModuleName) override
     {
-        if (!L)
-        {
-            return TScriptResult<FScriptValue>::Fail(EScriptErrorCode::VmDisposed, "VM is disposed");
-        }
-        if (ModuleName.empty())
-        {
-            return TScriptResult<FScriptValue>::Fail(
-                EScriptErrorCode::InvalidArgument, "Module name must not be empty");
-        }
-        FStackGuard Guard(L);
-        lua_getglobal(L, "require");
-        if (!lua_isfunction(L, -1))
-        {
-            return TScriptResult<FScriptValue>::Fail(
-                EScriptErrorCode::InternalError, "Global require function is unavailable");
-        }
-        lua_pushlstring(L, ModuleName.data(), ModuleName.size());
-        return ProtectedCall(1, 1, ModuleName);
+        return RequireModule(ModuleName, false);
     }
 
     TScriptResult<FScriptValue> ReloadModule(std::string_view ModuleName) override
     {
-        if (!L)
-        {
-            return TScriptResult<FScriptValue>::Fail(EScriptErrorCode::VmDisposed, "VM is disposed");
-        }
-        if (ModuleName.empty())
-        {
-            return TScriptResult<FScriptValue>::Fail(
-                EScriptErrorCode::InvalidArgument, "Module name must not be empty");
-        }
-        {
-            FStackGuard Guard(L);
-            lua_getglobal(L, "package");
-            if (lua_istable(L, -1))
-            {
-                lua_getfield(L, -1, "loaded");
-                if (lua_istable(L, -1))
-                {
-                    lua_pushlstring(L, ModuleName.data(), ModuleName.size());
-                    lua_pushnil(L);
-                    lua_settable(L, -3);
-                }
-            }
-        }
-        return LoadModule(ModuleName);
+        return RequireModule(ModuleName, true);
     }
 
     // ── Globals, Calls & Objects ─────────────────────────────────────────────────────────────────
@@ -548,10 +508,13 @@ public:
             return TScriptResult<FScriptValue>::Fail(EScriptErrorCode::InvalidArgument, "Global name is empty");
         }
         FStackGuard Guard(L);
-        lua_pushglobaltable(L);
-        lua_pushlstring(L, Name.data(), Name.size());
-        lua_gettable(L, -2);
-        return TScriptResult<FScriptValue>::Ok(PopToValue(-1));
+        if (!lua_checkstack(L, 3))
+        {
+            return TScriptResult<FScriptValue>::Fail(EScriptErrorCode::MemoryLimitExceeded, "Global read stack");
+        }
+        lua_pushcfunction(L, &LuaReadGlobal);
+        lua_pushlightuserdata(L, &Name);
+        return ProtectedCall(1, 1, Name);
     }
 
     TScriptResult<FScriptValue> CallFunction(
@@ -1217,35 +1180,147 @@ private:
         return false;
     }
 
-    static int LuaModuleSearcher(lua_State* State)
+    struct FModuleRequest
     {
-        auto* Vm = static_cast<FLua54VM*>(lua_touserdata(State, lua_upvalueindex(1)));
-        std::size_t Len = 0;
-        const char* RawName = luaL_checklstring(State, 1, &Len);
-        const std::string_view ModuleName(RawName, Len);
+        FLua54VM* Vm;
+        std::string_view Name;
+        bool Reload;
+        const char* SetupError = nullptr;
+        TScriptResult<FScriptValue> Export;
+    };
 
-        std::string Source;
-        std::string ResolvedPath;
-        if (!Vm || !Vm->ResolveModuleSource(ModuleName, Source, ResolvedPath))
+    TScriptResult<FScriptValue> RequireModule(std::string_view Name, bool Reload)
+    {
+        using R = TScriptResult<FScriptValue>;
+        if (!L) { return R::Fail(EScriptErrorCode::VmDisposed, "VM is disposed"); }
+        if (Name.empty() || Name.find('\0') != Name.npos)
         {
-            const std::string Msg = "\n\tno Maho VFS/SourceLoader module '" + std::string(ModuleName) + "'";
-            lua_pushlstring(State, Msg.data(), Msg.size());
+            return R::Fail(EScriptErrorCode::InvalidArgument, "Expected a nonempty module name without NUL");
+        }
+        FStackGuard Guard(L);
+        FModuleRequest Request{this, Name, Reload, nullptr, {}};
+        // A zero-upvalue C function and light userdata need no Lua heap
+        // allocation. Even interning the module name must happen inside pcall.
+        if (!lua_checkstack(L, 3))
+        {
+            return R::Fail(EScriptErrorCode::MemoryLimitExceeded, "Cannot reserve module call stack");
+        }
+        lua_pushcfunction(L, &FLua54VM::LuaRequireModule);
+        lua_pushlightuserdata(L, &Request);
+        auto Result = ProtectedCall(1, 0, Name);
+        if (Request.SetupError) { return R::Fail(EScriptErrorCode::InternalError, Request.SetupError); }
+        return Result ? std::move(Request.Export) : std::move(Result);
+    }
+
+    static int LuaRequireModule(lua_State* State)
+    {
+        auto* Request = static_cast<FModuleRequest*>(lua_touserdata(State, 1));
+        if (lua_getglobal(State, "require") != LUA_TFUNCTION)
+        {
+            Request->SetupError = "Global require function is unavailable";
+            return 0;
+        }
+        const int Require = lua_gettop(State);
+        lua_pushlstring(State, Request->Name.data(), Request->Name.size());
+        if (!Request->Reload)
+        {
+            lua_call(State, 1, 1);
+            Request->Export = Request->Vm->ReadValue(-1, Request->Name);
+            return 0;
+        }
+        const int Key = lua_gettop(State);
+        if (lua_getfield(State, LUA_REGISTRYINDEX, LUA_LOADED_TABLE) != LUA_TTABLE)
+        {
+            Request->SetupError = "Module cache is unavailable";
+            return 0;
+        }
+        const int Cache = lua_gettop(State);
+        // Pin the exact export, including its closures and metatables. Only
+        // the candidate runs inside the inner pcall. The outer one protects
+        // preparation and restoration even under a tight allocation limit.
+        lua_pushvalue(State, Key);
+        lua_rawget(State, Cache);
+        const int Previous = lua_gettop(State);
+        lua_pushvalue(State, Require);
+        lua_pushvalue(State, Key);
+        lua_pushvalue(State, Key);
+        lua_pushnil(State);
+        lua_rawset(State, Cache);
+        const int Status = lua_pcall(State, 1, 1, 0);
+        if (Status == LUA_OK)
+        {
+            // Keep the previous export rooted until the host owns every result handle.
+            Request->Export = Request->Vm->ReadValue(-1, Request->Name);
+            if (Request->Export) { return 0; }
+        }
+        lua_pushvalue(State, Key);
+        lua_pushvalue(State, Previous);
+        lua_rawset(State, Cache);
+        return Status == LUA_OK ? 0 : lua_error(State);
+    }
+
+    struct FModuleSource
+    {
+        std::string Source, Path, ChunkLabel;
+        bool Found = false;
+    };
+
+    static int LuaPushSearchResult(lua_State* State)
+    {
+        const auto* Data = static_cast<const FModuleSource*>(lua_touserdata(State, 1));
+        if (!Data->Found)
+        {
+            lua_pushlstring(State, Data->Source.data(), Data->Source.size());
             return 1;
         }
-
-        const std::string ChunkLabel = FormatChunkName(ResolvedPath);
-        const int Status = luaL_loadbufferx(State, Source.data(), Source.size(), ChunkLabel.c_str(), "t");
-        if (Status != LUA_OK)
+        if (luaL_loadbufferx(State, Data->Source.data(), Data->Source.size(), Data->ChunkLabel.c_str(), "t") != LUA_OK)
         {
             return lua_error(State);
         }
-        lua_pushlstring(State, ResolvedPath.data(), ResolvedPath.size());
+        lua_pushlstring(State, Data->Path.data(), Data->Path.size());
         return 2;
+    }
+
+    static int LuaModuleSearcher(lua_State* State)
+    {
+        // Lua is built as C. Raising a Lua error can longjmp out of this
+        // callback, so keep C++ exception handling in a completed call frame.
+        std::size_t Len = 0;
+        const char* RawName = luaL_checklstring(State, 1, &Len);
+        const int Results = TrySearchModule(State, {RawName, Len});
+        if (Results == -2) { lua_pushliteral(State, "Exception while loading module source"); }
+        return Results < 0 ? lua_error(State) : Results;
+    }
+
+    static int TrySearchModule(lua_State* State, std::string_view ModuleName)
+    {
+        auto* Vm = static_cast<FLua54VM*>(lua_touserdata(State, lua_upvalueindex(1)));
+        FModuleSource Data;
+        try
+        {
+            Data.Found = Vm && Vm->ResolveModuleSource(ModuleName, Data.Source, Data.Path);
+            if (Data.Found) { Data.ChunkLabel = FormatChunkName(Data.Path); }
+            else { Data.Source = "\n\tno Maho VFS/SourceLoader module '" + std::string(ModuleName) + "'"; }
+        }
+        catch (...) { return -2; }
+
+        // Keep the owning strings outside all Lua allocations. An error
+        // returns normally here before the searcher raises it to require.
+        lua_pushcfunction(State, &FLua54VM::LuaPushSearchResult);
+        lua_pushlightuserdata(State, &Data);
+        const int Results = Data.Found ? 2 : 1;
+        return lua_pcall(State, 1, Results, 0) == LUA_OK ? Results : -1;
     }
 
     // ── Print & Error Handling ───────────────────────────────────────────────────────────────────
 
     static int LuaPrint(lua_State* State)
+    {
+        const int Result = TryPrint(State);
+        return Result < 0 ? lua_error(State) : Result;
+    }
+
+    static int TryPrint(lua_State* State)
     {
         auto* Vm = static_cast<FLua54VM*>(lua_touserdata(State, lua_upvalueindex(1)));
         const int N = lua_gettop(State);
@@ -1253,7 +1328,10 @@ private:
         for (int I = 1; I <= N; ++I)
         {
             std::size_t Len = 0;
-            const char* S = luaL_tolstring(State, I, &Len);
+            lua_pushcfunction(State, &LuaKeyString);
+            lua_pushvalue(State, I);
+            if (lua_pcall(State, 1, 1, 0) != LUA_OK) { return -1; }
+            const char* S = lua_tolstring(State, -1, &Len);
             if (I > 1)
             {
                 Line.push_back('\t');
@@ -1307,9 +1385,9 @@ private:
     TScriptResult<T> MakeErrorFromStack(int LuaStatus, std::string_view DefaultSource)
     {
         std::string FullMsg;
-        if (const char* S = lua_tostring(L, -1))
+        if (lua_type(L, -1) == LUA_TSTRING)
         {
-            FullMsg = S;
+            FullMsg = lua_tostring(L, -1);
         }
         else
         {
@@ -1351,7 +1429,16 @@ private:
                 if (bAllDigits)
                 {
                     Err.SourceName = Err.Message.substr(0, FirstColon);
-                    Err.Line       = std::stoi(LineStr);
+                    for (const char Digit : LineStr)
+                    {
+                        const auto Value = Digit - '0';
+                        if (Err.Line > ((std::numeric_limits<std::int32_t>::max)() - Value) / 10)
+                        {
+                            Err.Line = 0;
+                            break;
+                        }
+                        Err.Line = 10 * Err.Line + Value;
+                    }
                 }
             }
         }
@@ -1410,6 +1497,10 @@ private:
         }
 
         const int Status = lua_pcall(L, NumArgs, NumResults, ErrHandlerIdx);
+        // A map key can run a __tostring metamethod. Keep the quota armed.
+        auto Result = Status != LUA_OK ? MakeErrorFromStack<FScriptValue>(Status, SourceHint)
+            : NumResults ? ReadValue(-1, SourceHint)
+                         : TScriptResult<FScriptValue>::Ok(FScriptValue::MakeNull());
 
         --CallDepth;
         if (bIsTopLevel)
@@ -1417,19 +1508,20 @@ private:
             lua_sethook(L, nullptr, 0, 0);
         }
 
-        if (Status != LUA_OK)
-        {
-            auto ErrRes = MakeErrorFromStack<FScriptValue>(Status, SourceHint);
-            lua_remove(L, ErrHandlerIdx);
-            return ErrRes;
-        }
-
-        FScriptValue Result = (NumResults >= 1) ? PopToValue(-1) : FScriptValue::MakeNull();
         lua_remove(L, ErrHandlerIdx);
-        return TScriptResult<FScriptValue>::Ok(std::move(Result));
+        return Result;
     }
 
     // ── Safe Field Metamethod Helpers ────────────────────────────────────────────────────────────
+
+    static int LuaReadGlobal(lua_State* State)
+    {
+        const auto& Name = *static_cast<const std::string_view*>(lua_touserdata(State, 1));
+        lua_pushglobaltable(State);
+        lua_pushlstring(State, Name.data(), Name.size());
+        lua_gettable(State, -2);
+        return 1;
+    }
 
     static int LuaSafeGetField(lua_State* State)
     {
@@ -1485,22 +1577,38 @@ private:
 
     // ── Handle Registry ──────────────────────────────────────────────────────────────────────────
 
-    FScriptObjectRef PinObjectFromStack(int StackIdx)
+    // Only trivial C frames may be unwound by Lua. A result read can recurse
+    // through C++ arrays and maps, so isolate the allocating operations here.
+    struct FValueRead
     {
-        lua_pushvalue(L, StackIdx);
-        const int Ref = luaL_ref(L, LUA_REGISTRYINDEX);
-        const std::uint64_t Id = NextHandleId++;
-        ObjectHandles.emplace(Id, FHandleEntry{ Ref, 1u });
-        return FScriptObjectRef{ VmId, Id, 1u };
+        int Status = LUA_OK;
+        std::vector<std::uint64_t> Pins;
+    };
+
+    static int LuaPin(lua_State* State)
+    {
+        const int Ref = luaL_ref(State, LUA_REGISTRYINDEX);
+        lua_pushinteger(State, Ref);
+        return 1;
     }
 
-    FScriptFunctionRef PinFunctionFromStack(int StackIdx)
+    FScriptValue PinValue(int AbsIdx, FValueRead& Read)
     {
-        lua_pushvalue(L, StackIdx);
-        const int Ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        lua_pushcfunction(L, &LuaPin);
+        lua_pushvalue(L, AbsIdx);
+        Read.Status = lua_pcall(L, 1, 1, 0);
+        if (Read.Status != LUA_OK) { return FScriptValue::MakeNull(); }
+        const int Ref = static_cast<int>(lua_tointeger(L, -1));
+        lua_pop(L, 1);
         const std::uint64_t Id = NextHandleId++;
-        FunctionHandles.emplace(Id, FHandleEntry{ Ref, 1u });
-        return FScriptFunctionRef{ VmId, Id, 1u };
+        Read.Pins.push_back(Id);
+        if (lua_isfunction(L, AbsIdx))
+        {
+            FunctionHandles.emplace(Id, FHandleEntry{Ref, 1u});
+            return FScriptValue::MakeFunctionRef({VmId, Id, 1u});
+        }
+        ObjectHandles.emplace(Id, FHandleEntry{Ref, 1u});
+        return FScriptValue::MakeObjectRef({VmId, Id, 1u});
     }
 
     bool PushObjectHandle(FScriptObjectRef Ref)
@@ -1629,7 +1737,49 @@ private:
         return true;
     }
 
-    FScriptValue PopToValue(int StackIdx, int Depth = 0)
+    TScriptResult<void> ReadValues(int First, int Count, FScriptValue* Values, std::string_view Source)
+    {
+        FStackGuard Guard(L);
+        FValueRead Read;
+        for (int I = 0; I < Count; ++I)
+        {
+            Values[I] = PopToValue(First + I, Read);
+            if (Read.Status == LUA_OK) { continue; }
+            for (auto Id : Read.Pins)
+            {
+                if (FunctionHandles.contains(Id)) { ReleaseFunction({VmId, Id, 1u}); }
+                else { ReleaseObject({VmId, Id, 1u}); }
+            }
+            if (Read.Status == LUA_ERRMEM)
+            {
+                return TScriptResult<void>::Fail(EScriptErrorCode::MemoryLimitExceeded,
+                    "Not enough memory to deliver script values", std::string(Source));
+            }
+            return MakeErrorFromStack<void>(Read.Status, Source);
+        }
+        return TScriptResult<void>::Ok();
+    }
+
+    TScriptResult<FScriptValue> ReadValue(int Index, std::string_view Source)
+    {
+        FScriptValue Value;
+        auto Status = ReadValues(Index, 1, &Value, Source);
+        return Status ? TScriptResult<FScriptValue>::Ok(std::move(Value))
+                      : TScriptResult<FScriptValue>::Fail(std::move(Status.Error));
+    }
+
+    static int LuaKeyString(lua_State* State)
+    {
+        luaL_tolstring(State, 1, nullptr);
+        return 1;
+    }
+
+    static int LuaMapNext(lua_State* State)
+    {
+        return lua_next(State, 1) ? 2 : 0;
+    }
+
+    FScriptValue PopToValue(int StackIdx, FValueRead& Read, int Depth = 0)
     {
         const int AbsIdx = lua_absindex(L, StackIdx);
         if (Depth > KMaxMarshallingDepth)
@@ -1638,6 +1788,11 @@ private:
         }
 
         const int Type = lua_type(L, AbsIdx);
+        if ((Type == LUA_TTABLE || Type == LUA_TFUNCTION || Type == LUA_TUSERDATA) && !lua_checkstack(L, 6))
+        {
+            Read.Status = LUA_ERRMEM;
+            return FScriptValue::MakeNull();
+        }
         switch (Type)
         {
         case LUA_TNIL:
@@ -1658,14 +1813,14 @@ private:
             return FScriptValue::MakeString(std::string(S ? S : "", Len));
         }
         case LUA_TFUNCTION:
-            return FScriptValue::MakeFunctionRef(PinFunctionFromStack(AbsIdx));
+            return PinValue(AbsIdx, Read);
         case LUA_TUSERDATA:
         {
             if (auto* BytesUd = static_cast<FLuaBytesUserdata*>(luaL_testudata(L, AbsIdx, KBytesMetatableName)))
             {
                 return FScriptValue::MakeBytes(BytesUd->Data ? *BytesUd->Data : FScriptBytes{});
             }
-            return FScriptValue::MakeObjectRef(PinObjectFromStack(AbsIdx));
+            return PinValue(AbsIdx, Read);
         }
         case LUA_TTABLE:
         {
@@ -1674,7 +1829,7 @@ private:
             if (lua_getmetatable(L, AbsIdx) != 0)
             {
                 lua_pop(L, 1);
-                return FScriptValue::MakeObjectRef(PinObjectFromStack(AbsIdx));
+                return PinValue(AbsIdx, Read);
             }
 
             // Inspect whether the table is a pure 1..N contiguous sequence (Array) or Map.
@@ -1713,7 +1868,8 @@ private:
                 for (std::size_t I = 1; I <= EntryCount; ++I)
                 {
                     lua_rawgeti(L, AbsIdx, static_cast<lua_Integer>(I));
-                    Arr.push_back(PopToValue(-1, Depth + 1));
+                    Arr.push_back(PopToValue(-1, Read, Depth + 1));
+                    if (Read.Status != LUA_OK) { return FScriptValue::MakeNull(); }
                     lua_pop(L, 1);
                 }
                 return FScriptValue::MakeArray(std::move(Arr));
@@ -1722,8 +1878,15 @@ private:
             FScriptMap Map;
             Map.reserve(EntryCount);
             lua_pushnil(L);
-            while (lua_next(L, AbsIdx) != 0)
+            for (;;)
             {
+                // A key metamethod may have mutated the table since the previous row.
+                lua_pushcfunction(L, &LuaMapNext);
+                lua_pushvalue(L, AbsIdx);
+                lua_rotate(L, -3, -1);
+                Read.Status = lua_pcall(L, 2, 2, 0);
+                if (Read.Status != LUA_OK) { return FScriptValue::MakeNull(); }
+                if (lua_isnil(L, -2)) { lua_pop(L, 2); break; }
                 std::string KeyStr;
                 if (lua_type(L, -2) == LUA_TSTRING)
                 {
@@ -1737,13 +1900,17 @@ private:
                 }
                 else
                 {
-                    lua_pushvalue(L, -2);
+                    lua_pushcfunction(L, &LuaKeyString);
+                    lua_pushvalue(L, -3);
+                    Read.Status = lua_pcall(L, 1, 1, 0);
+                    if (Read.Status != LUA_OK) { return FScriptValue::MakeNull(); }
                     std::size_t KLen = 0;
-                    const char* KPtr = luaL_tolstring(L, -1, &KLen);
+                    const char* KPtr = lua_tolstring(L, -1, &KLen);
                     KeyStr.assign(KPtr ? KPtr : "", KLen);
-                    lua_pop(L, 2);
+                    lua_pop(L, 1);
                 }
-                FScriptValue Val = PopToValue(-1, Depth + 1);
+                FScriptValue Val = PopToValue(-1, Read, Depth + 1);
+                if (Read.Status != LUA_OK) { return FScriptValue::MakeNull(); }
                 Map.push_back(FScriptMapEntry{ std::move(KeyStr), std::move(Val) });
                 lua_pop(L, 1);
             }
@@ -1807,33 +1974,42 @@ private:
             return luaL_error(State, "Host function has been unregistered");
         }
 
+        const int Results = TryDispatchHostFunction(State, Ud, Vm);
+        return Results < 0 ? lua_error(State) : Results;
+    }
+
+    struct FHostResult
+    {
+        FLua54VM* Vm;
+        TScriptResult<FScriptValue> Result;
+    };
+
+    static int LuaPushHostResult(lua_State* State)
+    {
+        auto* Data = static_cast<FHostResult*>(lua_touserdata(State, 1));
+        auto& Message = Data->Result.Error.Message;
+        if (Data->Result && Data->Vm->PushValue(Data->Result.Value, Message)) { return 1; }
+        lua_pushlstring(State, Message.data(), Message.size());
+        return lua_error(State);
+    }
+
+    static int TryDispatchHostFunction(lua_State* State, FLuaHostFnUserdata* Ud, FLua54VM* Vm)
+    {
         auto Slot = *Ud->Slot;
         const int ArgCount = lua_gettop(State);
-        std::vector<FScriptValue> Args;
-        Args.reserve(static_cast<std::size_t>(ArgCount));
-        for (int I = 1; I <= ArgCount; ++I)
-        {
-            Args.push_back(Vm->PopToValue(I));
-        }
-
+        std::vector<FScriptValue> Args(static_cast<std::size_t>(ArgCount));
+        auto Read = Vm->ReadValues(1, ArgCount, Args.data(), Slot->Name);
         FScriptHostCallContext Ctx;
         Ctx.VM           = Vm;
         Ctx.Namespace    = Slot->Namespace;
         Ctx.FunctionName = Slot->Name;
 
-        TScriptResult<FScriptValue> Res = Slot->Callback(Ctx, Args);
-        if (!Res)
-        {
-            const std::string Msg = Res.Error.Message.empty() ? "Host callback failed" : Res.Error.Message;
-            return luaL_error(State, "%s", Msg.c_str());
-        }
-
-        std::string PushErr;
-        if (!Vm->PushValue(Res.Value, PushErr))
-        {
-            return luaL_error(State, "%s", PushErr.c_str());
-        }
-        return 1;
+        FHostResult Data{Vm, Read ? Slot->Callback(Ctx, Args)
+                                  : TScriptResult<FScriptValue>::Fail(std::move(Read.Error))};
+        if (!Data.Result && Data.Result.Error.Message.empty()) { Data.Result.Error.Message = "Host callback failed"; }
+        lua_pushcfunction(State, &LuaPushHostResult);
+        lua_pushlightuserdata(State, &Data);
+        return lua_pcall(State, 1, 1, 0) == LUA_OK ? 1 : -1;
     }
 
     // ── Reflected Struct Proxy Bridge (IReflectRegistry) ─────────────────────────────────────────
@@ -1853,7 +2029,9 @@ private:
         Ud->SharedState = new std::shared_ptr<FLuaReflectedProxyState>(State);
         luaL_setmetatable(L, KReflectedMetatableName);
 
-        const FScriptObjectRef Ref = PinObjectFromStack(-1);
+        auto Pinned = ReadValue(-1, "reflected object");
+        if (!Pinned) { return TScriptResult<FScriptObjectRef>::Fail(std::move(Pinned.Error)); }
+        const FScriptObjectRef Ref = Pinned.Value.AsObjectRef();
         ReflectedProxies[Ref.Id]   = std::move(State);
         return TScriptResult<FScriptObjectRef>::Ok(Ref);
     }

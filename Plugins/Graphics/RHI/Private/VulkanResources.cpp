@@ -1116,7 +1116,7 @@ FRHIBufferHandle FVulkanResourceManager::CreateBuffer(const FRHIBufferDesc& Desc
 		VkBufferDeviceAddressInfo AddressInfo{};
 		AddressInfo.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
 		AddressInfo.buffer = Buffer;
-		Entry.DeviceAddress = vkGetBufferDeviceAddress(Device, &AddressInfo);
+		Entry.DeviceAddress = Context->DynamicFunctions().GetBufferDeviceAddress(Device, &AddressInfo);
 	}
 	const bool AddressedReadback = Entry.DeviceAddress && Entry.IsReadback();
 	const auto Handle = Publish(Buffers, Entry, EDeferredType::Buffer);
@@ -1543,14 +1543,14 @@ FRHIMemoryRequirements FVulkanResourceManager::QueryPlacement(VkBuffer Buffer, V
 		VkImageMemoryRequirementsInfo2 Info{};
 		Info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
 		Info.image = Image;
-		vkGetImageMemoryRequirements2(Device, &Info, &Out);
+		Context->DynamicFunctions().GetImageMemoryRequirements2(Device, &Info, &Out);
 	}
 	else
 	{
 		VkBufferMemoryRequirementsInfo2 Info{};
 		Info.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
 		Info.buffer = Buffer;
-		vkGetBufferMemoryRequirements2(Device, &Info, &Out);
+		Context->DynamicFunctions().GetBufferMemoryRequirements2(Device, &Info, &Out);
 	}
 	const auto& Native = Out.memoryRequirements;
 	FRHIMemoryRequirements Result{ Native.size, Native.alignment };
@@ -1747,7 +1747,7 @@ FRHIBufferHandle FVulkanResourceManager::CreateAliasedBuffer(FRHIAliasingHeapHan
 		VkBufferDeviceAddressInfo AddressInfo{};
 		AddressInfo.sType  = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
 		AddressInfo.buffer = Buffer;
-		Entry.DeviceAddress = vkGetBufferDeviceAddress(Device, &AddressInfo);
+		Entry.DeviceAddress = Context->DynamicFunctions().GetBufferDeviceAddress(Device, &AddressInfo);
 	}
 	return Publish(Buffers, Entry, EDeferredType::Buffer);
 }

@@ -34,6 +34,11 @@ protected:
         Rec.AssetType   = Maho::EAssetType::DataAsset;
         Rec.VirtualPath = "/Content/AltTest.masset";
         REQUIRE(Asset->RegisterAssetRecord(Rec));
+        auto Conflict = Rec;
+        Conflict.Guid = Maho::FAssetGuid::FromPath("/Content/Other.masset");
+        Conflict.VirtualPath = "/Content//AltTest.masset";
+        REQUIRE(!Asset->RegisterAssetRecord(Conflict));
+        REQUIRE(Asset->FindRecordByPath(Conflict.VirtualPath, Conflict) && Conflict.Guid == Rec.Guid);
 
         bool bCallbackFired = false;
         const Maho::FAssetHandle Handle = Asset->LoadAsync(Rec.Guid, {},
@@ -47,6 +52,7 @@ protected:
         REQUIRE(Asset->PumpCompleted() == 1u);
         REQUIRE(bCallbackFired);
         REQUIRE(Asset->GetAsset(Handle)->GetHeader().TypeTag == "AlternativeAssetProvider");
+        REQUIRE(!Asset->TryEvictUnreferenced(Rec.Guid));
         return 0;
     }
 };

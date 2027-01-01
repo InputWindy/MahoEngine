@@ -6,6 +6,7 @@
 #include <GameplayFramework/IGameplayFeature.h>
 #include <GameplayFramework/ComponentObservation.h>
 
+#include <array>
 #include <unordered_map>
 
 namespace Maho
@@ -64,6 +65,13 @@ public:
     [[nodiscard]] bool RegisterClip(const IAssetObject& Asset, EAudioBus Bus = EAudioBus::SFX);
     [[nodiscard]] bool UnregisterClip(FAssetGuid Key) noexcept;
 
+    /// Driver only. Pause this world's registrations, including new actions
+    /// and clips registered later. Master is an independent world-wide pause.
+    /// Returns false without changing the request if the batch cannot be applied.
+    [[nodiscard]] bool SetBusPaused(EAudioBus Bus, bool bPaused) noexcept;
+    /// Effective pause in this world, including Master. Does not query the device mute.
+    [[nodiscard]] bool IsBusPaused(EAudioBus Bus) const noexcept;
+
     /// Each driver call makes at most one ordered attempt, even for identical actions.
     /// Accepted voices can finish or be stolen. A later tick failure cannot undo playback.
     /// Backend exceptions propagate. Never automatically retry an ambiguous attempt.
@@ -87,6 +95,7 @@ private:
         float Y = 0;
     };
 
+    bool AdoptClip(FAssetGuid Key, FAudioClipHandle Handle, EAudioBus Bus) noexcept;
     void Retire(FEntity Entity) noexcept;
     bool Apply(FEntity Entity, const FAudioSourceComponent& Source, const FAudioListener2D* Listener,
         const FAudioListener2D& DeviceOrigin);
@@ -94,6 +103,7 @@ private:
     TServiceLease<IAudioService> Device;
     IECSRegistry* Registry = nullptr;
     std::unordered_map<FAssetGuid, FClip, FAssetGuidHasher> Clips;
+    std::array<bool, static_cast<std::size_t>(EAudioBus::Count)> BusPaused{};
     std::unordered_map<FEntity, FPlayback, FEntityHasher> Playback;
     std::uint64_t Denied = 0;
     FComponentObservation Sources;

@@ -6,6 +6,36 @@ namespace Maho::Gameplay
 {
 using namespace Replica;
 
+namespace
+{
+// The last holder may regain the same object between projections. A delta
+// can otherwise inherit data under a new grant, or retry the old packet
+// forever in a one-slot window. Inspect the transport image, including
+// private rows in an incomplete slice waiting for their control record.
+bool MayHavePriorGrant(const IReplicationStream& Stream, const FReplicationSchema& Schema,
+    const FReplicationComponent& Id)
+{
+    const auto CarriesGrantData = [&](FReplicationView Image)
+    {
+        const auto Rows = Image.Records;
+        auto It = std::ranges::lower_bound(Rows, Id.Key(0), {}, &FReplicationRow::Key);
+        for (; It != Rows.end() && It->Key.Object == Id.Object && It->Key.Generation == Id.Generation; ++It)
+        {
+            if (It->Key.Domain == Control) return true;
+            const auto* Domain = Schema.Domain(It->Key.Domain);
+            if (Domain && Domain->Audience == EReplicationAudience::Owner) return true;
+        }
+        return false;
+    };
+    const auto Current = Stream.Current();
+    const auto Pending = Stream.Staged();
+    // A withdrawn intermediate image can still be acknowledged and become
+    // the base, even if neither endpoint currently carries private data.
+    return CarriesGrantData(Current) || CarriesGrantData(Pending) ||
+        (Pending.Sequence > Current.Sequence && Pending.Sequence - Current.Sequence > Stream.Outstanding());
+}
+} // namespace
+
 // Rebuild the identity index only after ECS column or membership edits.
 // Automatic identifiers are never recycled. Project-assigned identifiers
 // are in the low half and must advance generation when changing incarnation.
@@ -100,6 +130,15 @@ bool FReplicationModel::FImpl::RefreshIdentities()
         if (Change.Initialize) *Registry->GetComponent<FReplicationComponent>(Change.Entity) = Id;
         if (Id.Object < Automatic) Retired.erase(Id.Object);
         auto& Source = *Change.Source;
+        if (Id.Controller && Source.Identity.Generation == Id.Generation &&
+            Source.Identity.AuthorityEpoch != Id.AuthorityEpoch)
+        {
+            // Refresh is shared. Another observer may project first, so the
+            // obligation belongs to the affected stream until Build succeeds.
+            const auto Peer = Peers.find(Id.Controller);
+            if (Peer != Peers.end() && MayHavePriorGrant(*Peer->second.Stream, Schema, Id))
+                Peer->second.RenewGrant = true;
+        }
         for (auto& Sample : Source.Samples) Sample.Bytes.clear();
         for (unsigned I = 0; I != 8; ++I)
             Source.Grant[I] = static_cast<std::byte>((Id.AuthorityEpoch >> (56 - 8 * I)) & 255);
@@ -333,7 +372,9 @@ EReplicationResult FReplicationModel::Project(FReplicationScope Scope, IReplicat
     else for (auto& Pair : M.Sources) if (!Visit(Pair.second)) return R::Invalid;
     if (References && !M.ProjectReferences(M.GatheredRefs, Scope, Time, Full)) return R::Invalid;
     Stats.Projected = M.Rows.size();
-    const auto Result = Stream.BuildRows(Step, M.Rows, Budget, Full);
+    auto& Peer = M.Peers.at(Scope.Observer);
+    const auto Result = Stream.BuildRows(Step, M.Rows, Budget, Full || Peer.RenewGrant);
+    if (Result == R::Success) Peer.RenewGrant = false;
     M.Rows.clear();
     return Result;
 }

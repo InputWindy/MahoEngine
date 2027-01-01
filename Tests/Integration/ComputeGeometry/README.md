@@ -31,6 +31,34 @@ The expected active counts are `16 32 48 64 64 58 48 32 16 6 0 4 20 36 52 64`. E
 
 [ParticleDraw.cpp](ParticleDraw.cpp) submits each 16-frame sequence before reading any results. The two simulation buffers have storage usage only. Host event input and GPU dispatch capacity are independent of the active draw count. Under the same RDG, one live simulation pass feeds one live geometry pass. The GPU compacts candidates and the terminal inspection pass copies the draw count, colour, motion, primary depth, overhead depth and an oblique forward-Z shadow projection. The CPU replays the event sequence only after submission and compares all 128 × 128 pixels. The projection uses a separate `Shadow=true` capture. The standalone host-built CSM and VSM caster packets are outside this test.
 
-Opaque alternates direct and VisBuffer rendering with full table writes. Masked and translucent modes write compact intervals, leaving a row on either side outside their range. Invalid offsets and mismatched lengths must be rejected. The case exercises one bounded pool at a fixed sorting depth. It does not establish a variable-topology path, transparent depth reordering or a frame-rate target.
+Opaque alternates direct and VisBuffer rendering with full table writes. Masked and translucent modes write compact intervals, leaving a row on either side outside their range. Invalid offsets and mismatched lengths must be rejected. In this 64-slot control, particle depths stay fixed. Translucent odd frames keep the default CPU ordering. Even frames request GPU ordering and must use one live local pass with zero merge passes. Depth captures never sort.
 
 Windows x64 Shipping with Vulkan synchronization validation passed 48 accepted frames and nine cancellations. The comparator checked 786,432 screen locations across the three modes. The generated object and candidate streams totalled 13,312 bytes per accepted graph, including the empty frame. No simulation readbacks or validation errors were recorded. Per-mode submission waits and the final test readbacks remain part of the fixture. The input uses generation 1 and 32-bit step and event values. The test demonstrates replacement within that generation, without testing a generation rollover.
+
+### Transparent crossings on the GPU
+
+The same CTest also runs [Crossing.h](Crossing.h). Each of 512 tiles has overlapping red and green particles at 50% alpha. An extra blue particle on the first tile brings the count to 1,025. All immutable candidate centres have the same depth. Under the old ordering the first view gave red 64 and green 128 at pixel 8 of frame 1. Its actual particle depths require red 128 and green 64.
+
+The [device order provider](../../../Plugins/ComputeGraph/Rendering/Public/ComputeRendering/DepthOrder.h) sorts the current rigid pivots separately for opposite cameras. A second geometry operation tightens each planar Z bound on the device. The second step reverses depth. Equal-depth pairs exercise the candidate-ID tie break. The third step drains all slots, and the fourth restarts every fifth slot. The first four expected draw counts for each view are 1,025, 1,025, 0 and 205. In a fifth graph the main view is full again while a faulty capture provider writes out-of-range IDs. These include UINT_MAX and values that would wrap back into the candidate table after multiplication by 16. The capture must stay black with zero draws.
+
+There are four rejections before successful retries. A capture requesting CPU ordering cannot use the dynamically rewritten centres. A provider reporting success without declaring an output write must reject both views. The test also cancels after the terminal readback is declared and separately withholds one byte of sort budget on the empty frame. Each failure must preserve the prior published step.
+
+Each accepted graph checks one simulation and one projection shared by two views. The device order provider uses one local sort and five merge passes per view, even on the empty frame. Each view uploads 4,100 bytes of candidate IDs and requests 4,100 bytes for the output and 16,400 bytes for temporary keys. The test verifies the exact 49,200-byte logical budget across two views before allocation alignment. The deliberately faulty capture needs no keys. After five successful submissions the test reads draw counts and RGB and compares all 163,840 pixel locations within one byte per component. It covers one rigid batch and one material program at fixed capacity. It does not measure frame rate or handle geometry intersecting inside a primitive.
+
+Windows x64 Shipping passed the five graphs and four rejection checks with Vulkan synchronization validation enabled. Across this case and the 64-slot control, the run checked 950,272 pixel locations with no simulation readbacks or validation errors.
+
+### Device permutation at scale
+
+[OrderScale.h](OrderScale.h) runs five standalone graphs in the same headless test before the pixel checks. It passes sparse, increasing candidate IDs to the production provider. Each candidate references an object row in reverse order. The projection has constant clip Z and variable W equal to the negative world Z. Sorting by clip Z alone would leave every candidate tied. A stable CPU sort uses integer distance from far to near, placing zero and negative W together at the end. The test reads and compares all 65,890 output IDs only after submission. The production ordering path has no readback.
+
+One Windows x64 Development run on a GeForce RTX 5070 with Vulkan 1.3 synchronization validation gave the following results.
+
+| IDs | Candidate rows | Live sort passes | Key buffers | Key bytes | GPU sample (µs) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 65,537 | 74,901 | 12 | 2 | 1,048,592 | 381.66 |
+| 65 | 76 | 2 | 1 | 520 | 10.91 |
+| 128 | 148 | 2 | 1 | 1,024 | 11.33 |
+| 129 | 149 | 3 | 2 | 2,064 | — |
+| 31 | 37 | 1 | 0 | 0 | — |
+
+The test checks the exact scratch budget and number of live local and merge passes. Scratch excludes input and output IDs. The largest fixture uploads 14,493,140 bytes of synthetic objects, candidate rows and IDs. Each timing sums a single graph's GPU intervals for those sort passes only. It excludes fixture construction, readback and drawing. Queries retire when slots are reused, so the last two graphs had no complete sample. These are diagnostic readings without a warmup or frame-rate claim.

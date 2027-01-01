@@ -420,6 +420,17 @@ public:
 
     ENavResult ReplaceObstacles(std::span<const FBox3d> Boxes, std::uint32_t Remaining) noexcept override
     {
+        return PublishObstacles(Boxes, Remaining, true);
+    }
+
+    ENavResult SyncObstacles(std::span<const FBox3d> Boxes, std::uint32_t Remaining) noexcept override
+    {
+        return PublishObstacles(Boxes, Remaining, false);
+    }
+
+private:
+    ENavResult PublishObstacles(std::span<const FBox3d> Boxes, std::uint32_t Remaining, bool Force) noexcept
+    {
         if (Boxes.size() > 65536) return ENavResult::CapacityExceeded;
         try
         {
@@ -434,6 +445,9 @@ public:
                     if (Surface.Faces[Id].Bounds.Intersects(Local)) Blocked[Id] = 1;
                 })) return ENavResult::LocationBudgetExceeded;
             }
+            // Compare exactly what the locator and search consume. An unchanged
+            // batch must still pay its full candidate budget and validation.
+            if (!Force && Blocked == Surface.Blocked) return ENavResult::Success;
             Surface.Blocked.swap(Blocked);
             ++Revision;
             return ENavResult::Success;
@@ -441,6 +455,7 @@ public:
         catch (...) { return ENavResult::ResourceFailure; }
     }
 
+public:
     ENavResult FindPathFiltered(const FVec3d& Start, const FVec3d& Goal,
         const FNavQueryFilter& Filter, FNavPathResult& Out) const noexcept override
     {

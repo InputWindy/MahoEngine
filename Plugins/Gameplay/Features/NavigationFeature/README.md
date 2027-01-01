@@ -31,7 +31,7 @@ bool PlanRoute()
 ## 请求与结果
 
 - 活动根实体同时持有 `FNavAgentComponent` 和同维度的 `TLocalTransformComponent<Dim>`。带父节点的请求会使同步失败。根位置和 `Goal` 均为绝对坐标。2D 使用 XY 且目标 Z 为零，2.5D 以高度确定楼层，3D 使用完整坐标。
-- 驱动线程通过 `GetWorld()` 在当前原点的局部坐标中发布表面和障碍。Feature 管理世界的借用、时钟和原点迁移。解绑前必须结束外部访问。每次成功发布或平移都会改变 `GetRevision()`，已有路线随之失效。
+- 驱动线程通过 `GetWorld()` 在当前原点的局部坐标中发布表面和障碍。Feature 管理世界的借用、时钟和原点迁移。解绑前必须结束外部访问。每次成功发布或平移都会改变 `GetRevision()`，已有路线随之失效。连续提交动态障碍全量集合时，可用 [`SyncObstacles`](../../../../Docs/Navigation.md#按实际阻挡变化同步) 仅在阻挡面集合改变时发布。`ReplaceObstacles` 仍强制发布。
 - `OnTick` 在物理固定步后读取起点。起点、目标、`AreaMask`、`RequestId` 或后端版本变化时重新查询。递增 `RequestId` 可重试相同路线。`GetLastQueryCount()` 返回最近一次更新实际发起的查询次数。
 - 组件记载最近一次求值的 `Status`、`Cost` 与 `WaypointCount`。驱动线程同步 ECS 访问后，`GetPath(Entity)` 仅短借和当前起点、目标、区域与请求号完全匹配的结果。未求值时返回空指针。已求值但起点被阻挡等情况仍返回对应失败状态。明确允许沿用上一次请求时，通过 `GetLastPath(Entity)` 读取当时的请求和路线，起点、目标及路点均为绝对坐标。
 - 两种读取均要求同一活跃根实体、地图修订匹配且最近一次 Feature 更新成功。借用截至下一次输入、结构、地图或原点变化、更新或解绑。失活、销毁或移除组件后，下一次同步释放缓存，重新激活会重查。同 Tick 删加相同请求复用缓存，递增 `RequestId` 后立即禁止按当前请求读取旧结果。

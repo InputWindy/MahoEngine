@@ -20,6 +20,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -221,6 +222,73 @@ bool TestHeadlessMixerAndFeatures()
     return true;
 }
 
+bool TestVoiceBoundaries()
+{
+    auto Audio = GetAudioService();
+    CHECK(Audio);
+    FAudioDeviceDesc Desc{};
+    Desc.bHeadless = true;
+    Desc.Channels = 1;
+    Desc.MaxVoices = 1;
+    CHECK(Audio->Initialize(Desc));
+    constexpr std::array<float, 4> Pulse{.125f, .25f, .375f, .5f};
+    const auto Clip = Audio->CreateClipFromFloat32(Pulse, 48000, 1);
+    CHECK(Clip.IsValid());
+    std::array<float, 4> Out{};
+    FAudioPlayParams High{};
+    High.Priority = 255;
+    const auto First = Audio->Play(Clip, High);
+    CHECK(First.IsValid() && Audio->MixFrames(Out, 4) == 4 && Out == Pulse);
+    // The last sample was delivered. No extra silent callback should be
+    // required to admit a lower priority notification to the only slot.
+    CHECK(!Audio->IsVoicePlaying(First) && !Audio->GetStats().ActiveVoiceCount);
+    const auto Next = Audio->Play(Clip, {.Bus=EAudioBus::UI, .Pitch=2.f, .Priority=0});
+    CHECK(Next.IsValid() && !Audio->StopVoice(First));
+    CHECK(Audio->MixFrames(Out, 1) == 1 && Out[0] == Pulse[0] && Audio->IsVoicePlaying(Next));
+    CHECK(Audio->MixFrames(Out, 1) == 1 && Out[0] == Pulse[2] && !Audio->IsVoicePlaying(Next));
+    CHECK(!Audio->GetStats().VoicesStolenTotal);
+
+    // Clip and voice pauses compose. A stale member must reject the
+    // entire transition without changing even a valid prefix.
+    const auto Spare = Audio->CreateClipFromFloat32(Pulse, 48000, 1);
+    CHECK(Spare.IsValid() && Audio->DestroyClip(Spare));
+    const auto Other = Audio->CreateClipFromFloat32(Pulse, 48000, 1);
+    CHECK(Other.IsValid() && Other != Spare);
+    const std::array Stale{Clip, Spare};
+    const std::array Both{Clip, Other};
+    const auto Loop = Audio->Play(Clip, {.Pitch=.5f, .bLoop=true});
+    CHECK(Loop.IsValid() && Audio->MixFrames(Out, 1) == 1 && Out[0] == Pulse[0]);
+    CHECK(!Audio->SetClipsPaused(Stale, true) && Audio->IsVoicePlaying(Loop));
+    CHECK(Audio->SetClipsPaused(Both, true) && !Audio->IsVoicePlaying(Loop));
+    CHECK(Audio->MixFrames(Out, 4) == 4 && ComputeRms(Out) == 0);
+    CHECK(Audio->SetVoicePaused(Loop, true) && Audio->SetClipsPaused(Both, false));
+    CHECK(!Audio->IsVoicePlaying(Loop) && Audio->MixFrames(Out, 3) == 3 && Out[0] == 0);
+    CHECK(Audio->SetVoicePaused(Loop, false) && Audio->IsVoicePlaying(Loop));
+    CHECK(Audio->MixFrames(Out, 1) == 1 && Out[0] == .1875f);
+    CHECK(Audio->SetClipsPaused(Both, true));
+    // Paused voices still use the shared priority budget. Resuming a
+    // stolen voice cannot revive it or advance its replacement.
+    CHECK(!Audio->Play(Other, {.Priority=1}).IsValid());
+    const auto Replacement = Audio->Play(Other, High);
+    CHECK(Replacement.IsValid() && !Audio->IsVoicePlaying(Replacement));
+    CHECK(Audio->MixFrames(Out, 4) == 4 && ComputeRms(Out) == 0);
+    CHECK(Audio->GetStats().VoicesStolenTotal == 1 && !Audio->SetVoicePaused(Loop, false));
+    CHECK(Audio->SetClipsPaused(Both, false) && !Audio->IsVoicePlaying(Loop));
+    Audio->SetBusMuted(EAudioBus::SFX, true);
+    CHECK(Audio->MixFrames(Out, 4) == 4 && ComputeRms(Out) == 0);
+    CHECK(!Audio->IsVoicePlaying(Replacement) && !Audio->GetStats().ActiveVoiceCount);
+    CHECK(Audio->GetStats().ResidentPcmBytes >= 2 * sizeof(Pulse));
+    CHECK(Audio->SetClipsPaused(Both, true) && Audio->DestroyClip(Clip) && Audio->DestroyClip(Other));
+    CHECK(Audio->GetStats().ResidentPcmBytes == 0 && !Audio->SetClipsPaused(Both, false));
+    Audio->SetBusMuted(EAudioBus::SFX, false);
+    const auto Fresh = Audio->CreateClipFromFloat32(Pulse, 48000, 1);
+    CHECK(Fresh.IsValid() && Audio->Play(Fresh, {}).IsValid());
+    CHECK(Audio->MixFrames(Out, 4) == 4 && Out == Pulse);
+    std::puts("audio_boundary frames=4 pause_cursor=0.5 stale_batch=rejected steals=1 retired_pcm=0");
+    Audio->Shutdown();
+    return true;
+}
+
 bool TestConcurrentRestartAndMix()
 {
     auto Audio = GetAudioService();
@@ -312,12 +380,20 @@ bool TestLiveDeviceOrNullFallback()
 
 class FAudioTestApp final : public Maho::FEngineBase
 {
+    bool HeadlessOnly = false;
 protected:
+    bool OnParseCommandLine(int Argc, const char* const* Argv) override
+    {
+        HeadlessOnly = Argc == 2 && std::string_view(Argv[1]) == "--headless";
+        return Argc == 1 || HeadlessOnly;
+    }
+
     int OnRun() override
     {
         if (!TestHeadlessMixerAndFeatures()) { return 1; }
+        if (!TestVoiceBoundaries()) { return 4; }
         if (!TestConcurrentRestartAndMix()) { return 2; }
-        if (!TestLiveDeviceOrNullFallback()) { return 3; }
+        if (!HeadlessOnly && !TestLiveDeviceOrNullFallback()) { return 3; }
         std::printf("MahoAudioTests: ALL PASSED\n");
         return 0;
     }

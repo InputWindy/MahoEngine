@@ -123,6 +123,7 @@ bool TestSharedAsset()
     CHECK(Initial.IsValid());
     CHECK(A.AcquireCellAssets(Cell, { &Header.Guid, 1 }) == 1);
     CHECK(B.AcquireCellAssets(Cell, { &Header.Guid, 1 }) == 1);
+    CHECK(!Assets->TryEvictUnreferenced(Header.Guid));
     A.Shutdown();
     // No pump has run. The second world still owns the pending load.
     CHECK(!Assets->CancelLoad(Initial));
@@ -130,6 +131,36 @@ bool TestSharedAsset()
     Assets->FlushAsyncLoads();
     CHECK(B.AreCellAssetsReady(Cell));
     CHECK(Assets->CollectGarbage(0) == 0);
+
+    // One world continuously requests cached assets, another waits for a mip.
+    // A one-completion frame budget must still make progress in both FIFOs.
+    {
+        constexpr int Count = 32;
+        int Whole = 0, Chunks = 0;
+        bool Ordered = true;
+        for (int I = 0; I < Count; ++I)
+        {
+            const auto Hit = Assets->LoadAsync(Header.Guid, {}, [&, I](const auto& C)
+            {
+                if (C.State != EAssetLoadState::Ready || Whole++ != I) Ordered = false;
+            });
+            CHECK(Hit.IsValid());
+            CHECK(Assets->RequestChunkAsync(Hit, EAssetChunkKind::Metadata, 0,
+                EAssetLoadPriority::Normal, [&, I](const auto& C)
+                {
+                    if (!C.bSucceeded || Chunks++ != I) Ordered = false;
+                }).IsValid());
+            CHECK(Assets->Release(Hit));
+        }
+        CHECK(Assets->GetStats().PendingCompletions == 2 * Count);
+        for (int I = 1; I <= 2 * Count; ++I)
+        {
+            CHECK(Assets->PumpCompleted(1) == 1);
+            CHECK(Assets->GetStats().PendingCompletions == static_cast<std::size_t>(2 * Count - I));
+            CHECK(Ordered && Whole + Chunks == I && Whole <= Chunks + 1 && Chunks <= Whole + 1);
+        }
+        CHECK(Whole == Count && Chunks == Count && !Assets->PumpCompleted(1));
+    }
 
     const auto Start = FClock::now();
     int Late = 0;
@@ -143,7 +174,8 @@ bool TestSharedAsset()
         CHECK(Request.IsValid());
         B.ReleaseCellAssets(Cell);
         CHECK(Assets->Release(Cached));
-        CHECK(Assets->CollectGarbage(0) == 1);
+        CHECK(Assets->TryEvictUnreferenced(Header.Guid));
+        CHECK(!Assets->TryEvictUnreferenced(Header.Guid));
         const auto Reloaded = Assets->LoadAsync(Header.Guid);
         CHECK(Reloaded.Index == Cached.Index && Reloaded.Generation != Cached.Generation);
         CHECK(!Assets->Release(Cached) && !Assets->CancelLoad(Cached));
@@ -156,6 +188,21 @@ bool TestSharedAsset()
         Rounds, std::chrono::duration<double, std::milli>(FClock::now() - Start).count());
     B.Shutdown();
     CHECK(Assets->CollectGarbage(0) == 1);
+
+    // A callback can synchronously remove its own idle entry. A second
+    // subscriber must not see a ready result for a recycled generation.
+    FAssetHandle Next{};
+    const auto First = Assets->LoadAsync(Header.Guid, {}, [&](const auto& Result)
+    {
+        if (Result.State == EAssetLoadState::Ready && Assets->TryEvictUnreferenced(Header.Guid))
+            Next = Assets->LoadAsync(Header.Guid);
+    });
+    const auto Second = Assets->LoadAsync(Header.Guid, {}, [&](const auto&) { ++Late; });
+    CHECK(First.IsValid() && First == Second && Assets->Release(First) && Assets->Release(Second));
+    Assets->FlushAsyncLoads();
+    CHECK(Next.IsValid() && Next.Index == First.Index && Next.Generation != First.Generation && !Late);
+    Assets->FlushAsyncLoads();
+    CHECK(Assets->GetAsset(Next) && Assets->Release(Next) && Assets->TryEvictUnreferenced(Header.Guid));
 
     int Cancelled = 0;
     const auto Exclusive = Assets->LoadAsync(Header.Guid, {}, [&](const auto& Result)
@@ -216,7 +263,38 @@ bool TestDirectDependencies(FTaskSystem& Tasks)
     CHECK(Write(Parent, EAssetType::Material, { MissingMip }));
     CHECK(Write(Left, EAssetType::DataAsset, { Right, Left }));
     CHECK(Write(Right, EAssetType::DataAsset, { Left }));
+    const auto RegisteredBefore = Assets->GetRegisteredAssetCount();
     CHECK(Assets->ScanContentRoot("/Dependency") == 9);
+
+    // A failed move must preserve both directions of both path bindings.
+    FAssetRecord Existing, Occupied, Found;
+    CHECK(Assets->FindRecordByGuid(A, Existing) && Assets->FindRecordByGuid(B, Occupied));
+    auto Clash = Existing;
+    Clash.VirtualPath = Occupied.VirtualPath;
+    CHECK(!Assets->RegisterAssetRecord(Clash));
+    CHECK(Assets->FindRecordByGuid(A, Found) && Found.VirtualPath == Existing.VirtualPath);
+    CHECK(Assets->FindRecordByPath(Existing.VirtualPath, Found) && Found.Guid == A);
+    CHECK(Assets->FindRecordByPath(Occupied.VirtualPath, Found) && Found.Guid == B);
+    Clash.VirtualPath = "/" + Occupied.VirtualPath;
+    CHECK(!Assets->RegisterAssetRecord(Clash));
+    CHECK(Assets->FindRecordByPath(Clash.VirtualPath, Found) && Found.Guid == B);
+    CHECK(Assets->FindRecordByPath(Existing.VirtualPath, Found) && Found.Guid == A);
+    CHECK(Assets->GetRegisteredAssetCount() == RegisteredBefore + 9);
+
+    // Remove one idle entry while another unreferenced entry stays hot.
+    FAssetRecord TextureEntry;
+    CHECK(Assets->FindRecordByGuid(Texture, TextureEntry));
+    const auto Keep = Assets->LoadAsyncByPath("/" + TextureEntry.VirtualPath);
+    Assets->FlushAsyncLoads();
+    CHECK(Assets->FindRecordByPath(TextureEntry.VirtualPath, Found) && Found.Guid == Texture);
+    const auto Drop = Assets->LoadSync(Mesh, { .bLoadDependencies = false });
+    const auto Saved = Assets->GetAsset(Keep);
+    CHECK(Saved && Assets->GetAsset(Drop) && Assets->Release(Keep) && Assets->Release(Drop));
+    const auto Evictions = Assets->GetStats().TotalAssetsEvicted;
+    CHECK(Assets->TryEvictUnreferenced(Mesh) && !Assets->GetAsset(Drop));
+    CHECK(Assets->GetStats().TotalAssetsEvicted == Evictions + 1);
+    CHECK(Assets->LoadSync(Texture) == Keep && Assets->GetAsset(Keep) == Saved);
+    CHECK(Assets->Release(Keep) && Assets->TryEvictUnreferenced(Texture));
 
     // The mesh prefetches just the material. Explicit use, including a
     // warm hit with no surviving caller, must also pin the texture.
@@ -225,6 +303,7 @@ bool TestDirectDependencies(FTaskSystem& Tasks)
     const auto First = Assets->LoadSync(A);
     CHECK(Assets->GetAsset(First) && Assets->FindLoadedAsset(Texture) && Refs(Texture) == 1);
     CHECK(Assets->Release(First) && !Assets->Release(First) && Refs(A) == 1);
+    CHECK(!Assets->TryEvictUnreferenced(A));
     CHECK(Assets->CollectGarbage() == 1 && !Assets->FindLoadedAsset(Texture));
     const auto Cached = Assets->LoadSync(A);
     const auto Other = Assets->LoadSync(B);

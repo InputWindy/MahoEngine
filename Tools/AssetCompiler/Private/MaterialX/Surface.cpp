@@ -32,12 +32,17 @@ void FTranslation::Surface(FCall& C)
     {
         std::string Alpha;
         if (Opacity->getType()=="float") Alpha = Read(Opacity,EPoint::Center).Code;
-        else
+        else if (Opacity->hasValueString())
         {
-            if (!Opacity->hasValueString()) Reject(Opacity,"a scalar alpha is required for blending");
             const auto RGB = Numbers(Opacity);
             if (RGB[0]!=RGB[1] || RGB[0]!=RGB[2]) Reject(Opacity,"colored opacity requires a different blend model");
             Alpha = Literal(Opacity)+".x";
+        }
+        else
+        {
+            const auto RGB = Read(Opacity,EPoint::Center);
+            if (!RGB.SameRGB) Reject(Opacity,"a scalar alpha is required for blending");
+            Alpha = RGB.Code+".x";
         }
         Result.Blend = EDocumentBlend::Translucent;
         Code += "SetOpticalOpacity("+Alpha+");\n";

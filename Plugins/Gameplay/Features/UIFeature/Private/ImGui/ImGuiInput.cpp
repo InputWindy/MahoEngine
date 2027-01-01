@@ -13,6 +13,21 @@ namespace
 using K = HAL::EKey;
 using E = HAL::EWindowEvent;
 
+// Feed runs before NewFrame. Active and OuterRectClipped still describe
+// the last drawn windows here (FindHoveredWindowEx uses WasActive later).
+// Only choose a primary contact. ImGui still resolves the actual target.
+bool TouchTarget(const ImGuiContext& Context, const HAL::FWindowEvent& Event)
+{
+	if (!std::isfinite(Event.X) || !std::isfinite(Event.Y)) return false;
+	if (!Context.OpenPopupStack.empty()) return true; // Outside tap dismisses the popup.
+	const ImVec2 Point{std::floor(float(Event.X)), std::floor(float(Event.Y))};
+	for (const ImGuiWindow* Window : Context.Windows)
+		if (Window->Active && !Window->Hidden && !(Window->Flags & ImGuiWindowFlags_NoMouseInputs)
+			&& Window->OuterRectClipped.ContainsWithPad(Point, Context.Style.TouchExtraPadding))
+			return true;
+	return false;
+}
+
 ImGuiKey Translate(K Key)
 {
 	const auto Value = static_cast<unsigned>(Key);
@@ -194,6 +209,7 @@ void FBackend::Cancel(bool All)
 	auto& IO = ImGui::GetIO();
 	if (All || Context->ActiveIdSource == ImGuiInputSource_Mouse) ImGui::ClearActiveID();
 	Contact.reset();
+	Capture.TouchId.reset();
 	Buttons.reset();
 	ButtonDowns.reset();
 	CapturedButtons.reset();
@@ -269,7 +285,22 @@ void FBackend::Feed(const HAL::FWindowEvent& Event)
 		IO.AddMouseButtonEvent(0, false);
 		break;
 	case E::TouchDown: case E::TouchMove: case E::TouchUp: case E::TouchCancel:
-		if (T == E::TouchDown && !Contact && !Buttons.any()) Contact = Event.TouchId;
+		if (T == E::TouchDown && !Contact && !Buttons.any())
+		{
+			if (!TouchTarget(*Context, Event))
+			{
+				// Tapping the game can close an editor without reserving the
+				// primary pointer for the rest of a gameplay drag.
+				if (Editing && Editing == ImGui::GetActiveID())
+				{
+					ImGui::ClearActiveID();
+					EndSession();
+				}
+				break;
+			}
+			Contact = Event.TouchId;
+			Capture.TouchId = Contact;
+		}
 		if (!Contact || Event.TouchId != *Contact) break;
 		IO.AddMouseSourceEvent(Event.Pointer == HAL::EPointerType::Pen || Event.Pointer == HAL::EPointerType::Eraser
 			? ImGuiMouseSource_Pen : ImGuiMouseSource_TouchScreen);
@@ -345,6 +376,7 @@ void FBackend::Feed(const HAL::FWindowEvent& Event)
 void FBackend::ReadInput(FServiceRegistry& Services)
 {
 	Capture = {};
+	Capture.TouchId = Contact;
 	Pressed.reset();
 	ButtonDowns.reset();
 	Submit = EditorVisible = false;
@@ -528,6 +560,7 @@ void FBackend::FinishInput()
 	if (Capture.Keyboard) CapturedKeys |= Pressed;
 	Capture.Keys = CapturedKeys;
 	Capture.Buttons = CapturedButtons;
+	if (!Capture.Buttons[0]) Capture.TouchId.reset();
 	CapturedKeys &= Held;
 	CapturedButtons &= Buttons;
 	if (!Editing || PublishedWindow != Window) CloseEditor();

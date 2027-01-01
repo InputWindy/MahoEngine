@@ -5,6 +5,10 @@
 ///        Validation Layer + `VK_EXT_debug_utils` wiring, VMA ownership, and five-platform
 ///        WSI surface creation from `HAL::FNativeWindow`.
 
+// Android's API 26 link library only exports Vulkan 1.0. Let VMA load
+// commands for the negotiated API from the actual instance and device.
+#define VMA_STATIC_VULKAN_FUNCTIONS 0
+#define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
 #define VMA_IMPLEMENTATION
 #if defined(_MSC_VER)
 #	pragma warning(push, 0)
@@ -247,10 +251,20 @@ bool FVulkanContext::DeviceSupportsSurface(VkPhysicalDevice Physical, std::uint3
 	return Result == VK_SUCCESS && bSupported == VK_TRUE;
 }
 
-FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physical,
-	std::uint32_t ApiCeiling) const
+bool FVulkanContext::QueryDeviceSupport(VkInstance Owner, VkPhysicalDevice Physical,
+	std::uint32_t ApiCeiling, FVulkanDeviceSupport& Support) const
 {
-	FVulkanDeviceSupport Support{};
+	// The temporary probe and the final instance have separate dispatch lifetimes.
+	const auto GetFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+		vkGetInstanceProcAddr(Owner, "vkGetPhysicalDeviceFeatures2"));
+	const auto GetProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+		vkGetInstanceProcAddr(Owner, "vkGetPhysicalDeviceProperties2"));
+	if (!GetFeatures2 || !GetProperties2)
+	{
+		MAHO_RHI_LOG(Error, "RHI", "Missing Vulkan 1.1 physical device queries");
+		return false;
+	}
+	Support = {};
 
 	VkPhysicalDeviceProperties Properties{};
 	vkGetPhysicalDeviceProperties(Physical, &Properties);
@@ -370,7 +384,7 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 		AppendChain(ImageAtomicFeatures);
 	}
 
-	vkGetPhysicalDeviceFeatures2(Physical, &Features2);
+	GetFeatures2(Physical, &Features2);
 
 	if (bCanQuery12)
 	{
@@ -381,7 +395,7 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 		VkPhysicalDeviceProperties2 P2{};
 		P2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 		P2.pNext = &P12;
-		vkGetPhysicalDeviceProperties2(Physical, &P2);
+		GetProperties2(Physical, &P2);
 		constexpr auto Sampled = KMaxBindlessTextures + KMaxSampledTextureBindings;
 		constexpr auto Resources = Sampled + KMaxUniformBindings + KMaxStorageBufferBindings + KMaxStorageImageBindings;
 		Support.bBindless = P12.maxUpdateAfterBindDescriptorsInAllPools >= KMaxBindlessTextures
@@ -431,7 +445,7 @@ FVulkanDeviceSupport FVulkanContext::QueryDeviceSupport(VkPhysicalDevice Physica
 		&& (DeviceHasExtension(Physical, "VK_KHR_ray_query")
 			|| DeviceHasExtension(Physical, "VK_KHR_ray_tracing_pipeline"));
 	Support.bMeshShaders = DeviceHasExtension(Physical, "VK_EXT_mesh_shader");
-	return Support;
+	return true;
 }
 
 bool FVulkanContext::CreateProbeInstance(VkInstance& OutInstance, std::uint32_t& OutProbeVersion) const
@@ -532,7 +546,8 @@ FVulkanContext::FProbeCandidate FVulkanContext::ProbeHardware() const
 			continue;
 		}
 
-		const FVulkanDeviceSupport Support = QueryDeviceSupport(Candidate, ProbeVersion);
+		FVulkanDeviceSupport Support{};
+		if (!QueryDeviceSupport(Probe, Candidate, ProbeVersion, Support)) return Best;
 		const std::int32_t Score = ScorePhysicalDevice(Properties);
 		if (Best.bFound && Score <= Best.Score)
 		{
@@ -1018,7 +1033,7 @@ bool FVulkanContext::CreateLogicalDevice(const FVulkanCapabilityMask& Mask)
 		return false;
 	}
 
-	ResolveDynamicFunctions();
+	if (!ResolveDynamicFunctions(bEnableBDA, bEnableDrawIndirectCount)) return false;
 
 	vkGetDeviceQueue(Device, GraphicsFamily, 0, &GraphicsQueue);
 	if (GraphicsQueue == VK_NULL_HANDLE)
@@ -1046,13 +1061,28 @@ bool FVulkanContext::CreateLogicalDevice(const FVulkanCapabilityMask& Mask)
 	return true;
 }
 
-void FVulkanContext::ResolveDynamicFunctions()
+bool FVulkanContext::ResolveDynamicFunctions(bool bEnableBDA, bool bEnableDrawIndirectCount)
 {
 	DynFns = FVulkanDynamicFunctions{};
 	if (Device == VK_NULL_HANDLE)
 	{
-		return;
+		return false;
 	}
+	DynFns.GetBufferMemoryRequirements2 = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2>(
+		vkGetDeviceProcAddr(Device, "vkGetBufferMemoryRequirements2"));
+	DynFns.GetImageMemoryRequirements2 = reinterpret_cast<PFN_vkGetImageMemoryRequirements2>(
+		vkGetDeviceProcAddr(Device, "vkGetImageMemoryRequirements2"));
+	if (!DynFns.GetBufferMemoryRequirements2 || !DynFns.GetImageMemoryRequirements2)
+	{
+		MAHO_RHI_LOG(Error, "RHI", "Missing Vulkan 1.1 memory requirements queries");
+		return false;
+	}
+	if (bEnableBDA)
+		DynFns.GetBufferDeviceAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+			vkGetDeviceProcAddr(Device, "vkGetBufferDeviceAddress"));
+	if (bEnableDrawIndirectCount)
+		DynFns.CmdDrawIndexedIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCount>(
+			vkGetDeviceProcAddr(Device, "vkCmdDrawIndexedIndirectCount"));
 
 	if (bUsingCore13DynamicRendering)
 	{
@@ -1085,7 +1115,7 @@ void FVulkanContext::ResolveDynamicFunctions()
 			vkGetDeviceProcAddr(Device, "vkQueueSubmit2KHR"));
 	}
 	DynFns.bUseSync2 = (DynFns.CmdPipelineBarrier2 != nullptr && DynFns.QueueSubmit2 != nullptr);
-
+	return true;
 }
 
 bool FVulkanContext::CreatePipelineCache()
@@ -1122,7 +1152,25 @@ void FVulkanContext::DestroyPipelineCache()
 
 bool FVulkanContext::CreateAllocator()
 {
+	VmaVulkanFunctions Functions{};
+	Functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+	Functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+	Functions.vkGetBufferMemoryRequirements2KHR = DynFns.GetBufferMemoryRequirements2;
+	Functions.vkGetImageMemoryRequirements2KHR = DynFns.GetImageMemoryRequirements2;
+	Functions.vkBindBufferMemory2KHR = reinterpret_cast<PFN_vkBindBufferMemory2>(
+		vkGetDeviceProcAddr(Device, "vkBindBufferMemory2"));
+	Functions.vkBindImageMemory2KHR = reinterpret_cast<PFN_vkBindImageMemory2>(
+		vkGetDeviceProcAddr(Device, "vkBindImageMemory2"));
+	Functions.vkGetPhysicalDeviceMemoryProperties2KHR = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
+		vkGetInstanceProcAddr(Instance, "vkGetPhysicalDeviceMemoryProperties2"));
+	if (!Functions.vkBindBufferMemory2KHR || !Functions.vkBindImageMemory2KHR
+		|| !Functions.vkGetPhysicalDeviceMemoryProperties2KHR)
+	{
+		MAHO_RHI_LOG(Error, "RHI", "Missing Vulkan 1.1 allocator functions");
+		return false;
+	}
 	VmaAllocatorCreateInfo CreateInfo{};
+	CreateInfo.pVulkanFunctions = &Functions;
 	CreateInfo.physicalDevice   = PhysicalDevice;
 	CreateInfo.device           = Device;
 	CreateInfo.instance         = Instance;
@@ -1161,7 +1209,7 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 	Caps.MaxComputeWorkGroupInvocations = Limits.maxComputeWorkGroupInvocations;
 	Caps.bFineGrainedBarriers           = DynFns.bUseSync2;
 	Caps.bBindless                      = !Mask.bDisableBindless && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBindless;
-	Caps.bBufferDeviceAddress           = !Mask.bDisableBufferDeviceAddress && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bBufferDeviceAddress;
+	Caps.bBufferDeviceAddress           = DynFns.GetBufferDeviceAddress != nullptr;
 	// Enumeration alone does not enable these extensions or expose their commands.
 	Caps.bRayTracing                    = false;
 	Caps.bMeshShaders                   = false;
@@ -1169,7 +1217,7 @@ void FVulkanContext::FillCapabilities(const FVulkanCapabilityMask& Mask)
 	Caps.bDrawIndirectFirstInstance     = HardwareSupport.bDrawIndirectFirstInstance;
 	Caps.MaxVertexClipDistances         = HardwareSupport.MaxVertexClipDistances;
 	Caps.bMultiDrawIndirect             = HardwareSupport.bMultiDrawIndirect;
-	Caps.bDrawIndirectCount             = !Mask.bDisableDrawIndirectCount && ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bDrawIndirectCount;
+	Caps.bDrawIndirectCount             = DynFns.CmdDrawIndexedIndirectCount != nullptr;
 	Caps.bShaderBufferInt64Atomics      = ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bShaderBufferInt64Atomics;
 	Caps.bShaderImageInt64Atomics       = ApiVersion >= VK_API_VERSION_1_2 && HardwareSupport.bShaderImageInt64Atomics;
 	Caps.bTextureCompressionBC          = HardwareSupport.bTextureCompressionBC;
@@ -1286,8 +1334,8 @@ bool FVulkanContext::Initialize(bool bHeadlessMode, const FVulkanCapabilityMask&
 		return false;
 	}
 
-	HardwareSupport = QueryDeviceSupport(PhysicalDevice, ApiVersion);
-	if (!CreateLogicalDevice(CapabilityMask))
+	if (!QueryDeviceSupport(Instance, PhysicalDevice, ApiVersion, HardwareSupport)
+		|| !CreateLogicalDevice(CapabilityMask))
 	{
 		Shutdown();
 		return false;

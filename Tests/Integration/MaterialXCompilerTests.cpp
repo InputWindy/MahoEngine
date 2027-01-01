@@ -265,6 +265,81 @@ bool MaterialXOutputs()
     return true;
 }
 
+bool StandardOpacity()
+{
+    // DCCs expose the packed image as a filename on the graph and expand
+    // its alpha to match the color3 input of Standard Surface.
+    const auto Graph = [](const std::string& Expansion)
+    {
+        return Doc(R"(<nodegraph name="Coating">
+          <input name="imageFile" type="filename" value="albedo.png" colorspace="srgb_texture"/>
+          <input name="weight" type="float" value="0"/>
+          <image name="packed" type="color4">
+            <input name="file" type="filename" interfacename="imageFile"/>
+          </image>
+          <convert name="rgb" type="color3"><input name="in" type="color4" nodename="packed"/></convert>
+          <extract name="mask" type="float"><input name="in" type="color4" nodename="packed"/>
+            <input name="index" type="integer" value="3"/></extract>
+          <multiply name="fade" type="float"><input name="in1" type="float" nodename="mask"/>
+            <input name="in2" type="float" interfacename="weight"/></multiply>)"s + Expansion + R"(
+          <output name="opacity" type="color3" nodename="expanded"/>
+          <output name="color" type="color3" nodename="rgb"/>
+        </nodegraph>
+        <standard_surface name="s" type="surfaceshader">
+          <input name="base_color" type="color3" nodegraph="Coating" output="color"/>
+          <input name="opacity" type="color3" nodegraph="Coating" output="opacity"/>
+        </standard_surface>)");
+    };
+    const auto Expand = R"(<convert name="expanded" type="color3"><input name="in" type="float" nodename="fade"/></convert>)"s;
+    const auto Combine = R"(<combine3 name="expanded" type="color3">
+        <input name="in1" type="float" nodename="fade"/><input name="in2" type="float" nodename="fade"/>
+        <input name="in3" type="float" nodename="fade" output="out"/></combine3>)"s;
+    FSurfaceDocument Out;
+    std::string Error;
+    using E=ESurfaceOutput;
+    for (const auto& Operation : {Expand, Combine})
+    {
+        const auto Xml = Graph(Operation);
+        for (const auto Demand : {E::BaseColor, E::OpticalOpacity, E::Surface})
+        {
+            if (!CompileMaterialXOutputs(Xml, {}, Demand, Out, Error))
+            {
+                std::fprintf(stderr, "%s\n", Error.c_str());
+                return false;
+            }
+            const bool Blended = Demand != E::BaseColor;
+            CHECK((Out.Blend==EDocumentBlend::Translucent)==Blended && Out.Model==EDocumentModel::Lit);
+            CHECK(Out.Textures.size()==1 && Out.Textures[0].Path=="albedo.png" && Out.Textures[0].SRGB);
+            CHECK(Out.Parameters.size()==unsigned(Blended));
+            if (Blended) CHECK(Out.Parameters[0].Property=="Coating/weight" && Out.Parameters[0].Value[0]==0.f);
+            const auto Deps = GetMaterialSurfaceDependencies(Out.Program, Demand);
+            CHECK(Deps && Deps->Gradients && Deps->Inputs.OpticalOpacity==Blended && Deps->Inputs.Textures==1);
+            const auto& Code = Out.Source.Surface;
+            CHECK(Code.find("SampleGrad(")!=Code.npos && Code.find("SampleGrad(")==Code.rfind("SampleGrad("));
+        }
+    }
+    CHECK(Translate(Graph(R"(<luminance name="expanded" type="color3">
+        <input name="in" type="color3" nodename="rgb"/></luminance>)"),Out));
+    CHECK(Out.Blend==EDocumentBlend::Translucent && Out.Parameters.empty() && Out.Textures.size()==1);
+    const auto Before = Out.Program;
+    const auto Invalid = [&](std::string Xml, std::string_view Old, std::string_view New, std::string_view Where)
+    {
+        Xml.replace(Xml.find(Old), Old.size(), New);
+        return !CompileMaterialX(Xml,{},Out,Error) && Error.find(Where)!=Error.npos && Out.Program==Before;
+    };
+    // Equal defaults do not make independently editable channels scalar.
+    CHECK(Invalid(Graph(Combine),R"(nodename="fade" output="out")",R"(nodename="mask")","s/opacity"));
+    CHECK(Invalid(Graph(Expand),Expand,R"(<input name="tint" type="color3" value=".5,.5,.5"/>
+        <constant name="expanded" type="color3"><input name="value" type="color3" interfacename="tint"/></constant>)","s/opacity"));
+    CHECK(Invalid(Graph(Expand),R"(nodename="expanded")",R"(nodename="rgb")","s/opacity"));
+    CHECK(Invalid(Graph(Expand),R"(interfacename="imageFile")",R"(interfacename="weight")","packed/file"));
+    CHECK(Invalid(Graph(Expand),R"(interfacename="imageFile")",R"(interfacename="missing")","packed/file"));
+    CHECK(Invalid(Graph(Expand),R"(interfacename="imageFile")",R"(interfacename="imageFile" colorspace="raw")","packed/file"));
+    CHECK(Invalid(Graph(Expand),R"(value="albedo.png")",R"(nodename="computed")","Coating/imageFile"));
+    CHECK(Invalid(Graph(Expand),R"(value="albedo.png")",R"(value="albedo.png" fileprefix="other/")","Coating/imageFile"));
+    return true;
+}
+
 bool Contract()
 {
     FMaterialSurfaceProgram Local;
@@ -368,7 +443,8 @@ class FMaterialXCompilerTests final : public FEngineBase
 {
     int OnRun() override
     {
-        return Stress(TaskSystem()) && Contract() && MaterialXRegression() && NativeOutputs() && MaterialXOutputs() ? 0 : 1;
+        return Stress(TaskSystem()) && Contract() && MaterialXRegression() && NativeOutputs() && MaterialXOutputs()
+            && StandardOpacity() ? 0 : 1;
     }
 };
 } // namespace

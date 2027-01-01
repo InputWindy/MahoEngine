@@ -34,7 +34,7 @@ return Advanced && Destroyed;
 - 世界使用独立标识和带代次的刚体槽。销毁后旧句柄失效，跨世界使用返回失败。`IsValid()` 只检查句柄形状，具体访问受世界、槽与代次校验。标识仅在本次服务实例中有效。
 - 静态体不移动，运动学体按给定速度运动，动态体响应重力、冲量和接触。刚体可锁定旋转。`ApplyImpulseAtPoint` 接收世界坐标作用点，偏心冲量按形状惯性矩改变角速度。材料使用两体恢复系数的较大值和摩擦系数的几何平均值。
 - 双向 `Layer` 与 `CollidesWith` 都相交才产生接触。普通接触至少有一个动态体。传感器记录重叠，不施加冲量。`GetContacts()` 返回最后一个子步分离修正前的接触及本子步累计法向冲量，视图有效至下一次成功修改或世界销毁。需要保存历史时在借用期内复制。
-- `Raycast` 归一化方向，`TMin` 和 `TMax` 均为非负米数，包含两个端点。射线仅检测 `Layer & LayerMask` 匹配的刚体，包含传感器。返回最近命中，同距优先较小的槽。起点在形状内部时距离为 `TMin`，法线与射线相反。查询失败保留输出。
+- `Raycast` 接受非零有限方向，方向长度不决定射程。`TMin` 和 `TMax` 均为非负米数，包含两个端点。射线仅检测 `Layer & LayerMask` 匹配的刚体，包含传感器。返回最近命中，同距优先较小的槽。`TMin` 处位于形状内部时距离为 `TMin`，法线与射线相反。查询失败保留输出。
 - `ShiftOrigin` 从每个局部位置减去双精度偏移，平面世界忽略 Z。坐标超出可表示范围时整次失败。世界使用浮点局部坐标，远距离模拟应及时迁移原点。
 - 外部驱动每次传入一个固定步长，默认 1/60 秒。`Step` 接受大于零、最多一秒的单次步长，`SubSteps` 范围 1 到 32，`SolverIterations` 范围 1 到 64。步进失败回滚所有刚体状态，保留原接触快照。非法参数、失效句柄、内存分配失败通过返回值报告，异常不穿过插件接口。
 
@@ -93,6 +93,8 @@ for (;;)
 
 当前执行离散检测，高速物体仍可能跨越薄障碍物。项目可减小步长或增加子步。高层堆叠、复杂摩擦接触和高速运动需要按实际场景验收。尚未提供连续碰撞、网格和地形碰撞、胶囊、角色控制器、关节、休眠或跨平台逐位确定性保证。
 
+射线查询先用原方向投影，再换算为米。投影、球的弦长、盒的相交区间和最近候选比较均使用双精度，最终结果仍按单精度返回。球体用偏移与射线方向的叉积长度平方剔除未相交候选。判断端点时没有额外扩展射程。刚体位置和形状仍由单精度后端提供，查询不能恢复输入已损失的精度。
+
 ## 依据与验收
 
 参考 [Maho2 固定版本 PhysicsModule.cpp](https://github.com/InputWindy/Maho2/blob/73e19235e3582d60f33721dd2b0cdc250f52cec6/Plugins/Physics/Private/PhysicsModule.cpp) 的最近命中查询、刚体槽、施力点冲量、固定子步和接触约束处理，保留当前工程的独立世界与服务借用协议。上游 `Raycast`、`AddRigidBody`、`ApplyRigidBodyImpulse`、`SolveContactConstraintsUnlocked` 和 `StepRigidBodies` 分别位于该版本第 3076、5706、5819、6206、6426 行。
@@ -100,6 +102,8 @@ for (;;)
 固定步、句柄与世界的使用参考 [Box2D Simulation](https://box2d.org/documentation/md_simulation.html)。形状查询边界对照 [Box2D Collision](https://box2d.org/documentation/md_collision.html) 和 [PhysX Scene Queries](https://nvidia-omniverse.github.io/PhysX/physx/5.4.1/docs/SceneQueries.html)。冲量、刚体与摩擦处理参考 [PhysX Rigid Body Dynamics](https://nvidia-omniverse.github.io/PhysX/physx/5.4.1/docs/RigidBodyDynamics.html)。仅参考公开文档，无新增第三方代码或运行时依赖。
 
 [Integration.Physics](../Tests/Integration/PhysicsTests.cpp) 通过公共接口测试独立世界、句柄复用、非法输入回滚、平面与体积碰撞、运动学与传感器、旋转盒、原点迁移、掩码和最近射线。另由 `FTaskSystem::ParallelFor` 运行 24 组独立世界。性能样本包含 1024 个落地球、固定地板、两子步、六次求解、预热四帧，报告 30 帧步进和 128 次最近射线的平均耗时。该样本用于复测趋势，不设置机器相关的通过阈值。
+
+`CheckRayIntervals` 从原点沿 `(3,4,0)` 查询球心为 `(63,84,0)`、半径为 1 的球，入口应在 104 米。沿 `(20,21,0)` 查询中心为 `(20,22,0)`、半尺寸为 `(2,1,1)` 的盒，入口应在 29 米。旧实现先把方向归一化为单精度，实测分别算成 104.000008 和 29.0000019 米，漏掉射程端点。回归要求恰好等于入口的零长区间也能命中，缩短一个单精度刻度则落空。三种维度同时核对运动学目标走一整秒及拆成三步后的结果、方向缩放、出口和返回距离舍入相同时的最近目标。体积世界另检查相切和刚好错开的射线。
 
 ### 重叠验收与成本
 

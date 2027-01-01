@@ -6,7 +6,7 @@
 
 - **接手已有游戏**先查它的构建清单和启动参数。想单独确认引擎工作正常，可运行第一节。
 - **新建项目**可直接从第二节开始。示例把应用放在引擎目录外。
-- **共用工作区**请先确认输出目录。以下命令适合独立的源码副本或工作树。`-B` 只隔离构建树，同一源码根、平台和配置仍共用 [Binaries](../cmake/MahoConfig.cmake)。桌面应用会[同步 Assets](../cmake/StageDesktopAssets.cmake)，上个应用独有的文件可能被移出输出目录。源资产应另行保存。
+- **共用工作区**给各项目指定不同的 `-B` 并传入 `-DMAHO_OUTPUT_IN_BUILD_TREE=ON`。应用、模块、[同步的 Assets](../cmake/StageDesktopAssets.cmake) 和包随构建树隔离，下面的命令演示这种用法。默认值仍是 OFF，仅传 `-B` 会沿用源码根的 [Binaries 和 Packages](../cmake/MahoConfig.cmake)。同一构建树换项目仍会替换旧资产。
 
 ## 跑现有样例
 
@@ -15,7 +15,7 @@
 ```powershell
 $build = 'Build/agent-tests'
 cmake --preset windows-shipping -B $build -DBUILD_TESTING=ON -DMAHO_BUILD_SAMPLES=OFF `
-    -DMAHO_TEST_EXTERNAL_PROVIDERS=OFF -DMAHO_BUILD_ASSET_COMPILER=OFF `
+    -DMAHO_OUTPUT_IN_BUILD_TREE=ON -DMAHO_TEST_EXTERNAL_PROVIDERS=OFF -DMAHO_BUILD_ASSET_COMPILER=OFF `
     -DMAHO_TEST_GAME_TRANSPORT=OFF -DCMAKE_DISABLE_FIND_PACKAGE_Vulkan=ON `
     -DFETCHCONTENT_FULLY_DISCONNECTED=ON
 if ($LASTEXITCODE) { throw 'Configure failed' }
@@ -93,13 +93,13 @@ $app = (Resolve-Path ../GateCheck).Path
 foreach ($config in 'Development','Shipping') {
     $preset = 'windows-' + $config.ToLowerInvariant()
     $build = "Build/GateCheck-$config"
-    cmake --preset $preset -B $build "-DMAHO_APPLICATION_DIR=$app" `
+    cmake --preset $preset -B $build "-DMAHO_APPLICATION_DIR=$app" -DMAHO_OUTPUT_IN_BUILD_TREE=ON `
         -DBUILD_TESTING=OFF -DMAHO_BUILD_SAMPLES=OFF -DMAHO_BUILD_ASSET_COMPILER=OFF `
         -DCMAKE_DISABLE_FIND_PACKAGE_Vulkan=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON
     if ($LASTEXITCODE) { throw "Configure failed ($config)" }
     cmake --build $build --config $config --target GateCheck
     if ($LASTEXITCODE) { throw "Build failed ($config)" }
-    & "./Binaries/Windows/x64/$config/GateCheck.exe"
+    & "./$build/Binaries/Windows/x64/$config/GateCheck.exe"
     if ($LASTEXITCODE) { throw "GateCheck failed ($config)" }
 }
 ```

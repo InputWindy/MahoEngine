@@ -280,6 +280,15 @@ FNode FTranslation::Connection(const FPort& P)
     return Node;
 }
 
+FInput FTranslation::InterfaceInput(const FPort& P)
+{
+    const auto Graph = P->getAncestorOfType<MX::GraphElement>();
+    const auto Bound = Graph ? Graph->getInput(P->getInterfaceName()) : nullptr;
+    if (!Bound || Bound->getType()!=P->getType()) Reject(P,"invalid interface binding");
+    CheckPort(Bound);
+    return Bound;
+}
+
 FExpression FTranslation::Read(const FPort& P, EPoint Point)
 {
     FVisit Visiting(Stack,P);
@@ -293,13 +302,7 @@ FExpression FTranslation::Read(const FPort& P, EPoint Point)
         return {Type,Literal(P)};
     }
     if (P->hasColorSpace() && !IsLinear(P->getColorSpace())) Reject(P,"unsupported color transform on a connection");
-    if (P->hasInterfaceName())
-    {
-        const auto Graph = P->getAncestorOfType<MX::GraphElement>();
-        const auto Bound = Graph ? Graph->getInput(P->getInterfaceName()) : nullptr;
-        if (!Bound || Bound->getType()!=Type) Reject(P,"invalid interface binding");
-        return Read(Bound,Point);
-    }
+    if (P->hasInterfaceName()) return Read(InterfaceInput(P),Point);
     if (P->hasNodeGraphString()) return Read(OutputPort(P),Point);
     auto Value = Evaluate(Connection(P),P->getOutputString(),Point);
     if (Value.Type!=Type) Reject(P,"mismatched connection type");
@@ -321,9 +324,10 @@ FExpression FTranslation::Evaluate(const FNode& Node, const std::string& Output,
     }
     if (!Width(Type)) Reject(Node,"unsupported result type " + Type);
     FCall Call{Node,Def,Point,{}};
-    const auto Code = Compute(Call,Output,Type);
+    bool SameRGB = false;
+    const auto Code = Compute(Call,Output,Type,SameRGB);
     Call.Finish();
-    return Done.emplace(Key,FExpression{Type,Local(Type,Code)}).first->second;
+    return Done.emplace(Key,FExpression{Type,Local(Type,Code),SameRGB}).first->second;
 }
 
 FSurfaceDocument FTranslation::Build()

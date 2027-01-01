@@ -196,7 +196,9 @@ class FTest final : public FEngineBase
     {
         const auto Frames = ComputeFrames();
         Draw<false>(WorkerPool(),TaskSystem(),Frames);
+#if !MAHO_PLATFORM_ANDROID
         Draw<true>(WorkerPool(),TaskSystem(),Frames);
+#endif
         return 0;
     }
     catch (const std::exception& Error)

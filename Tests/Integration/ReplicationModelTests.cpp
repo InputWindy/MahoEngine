@@ -40,7 +40,7 @@ struct FNode
     explicit FNode(std::uint64_t Local = 0, std::size_t Capacity = 65536)
         : Model(Local ? Role::Subscriber : Role::Publisher, Local, Capacity) {}
 
-    bool Define(bool Load = false)
+    bool Define(bool Load = false, std::uint32_t OwnerPriority = 0)
     {
         Type = FGameplaySchema::Native<FPlayer>("Game.Player",{
             GameplayFields::Input<FPlayer>("HP",&FPlayer::HP),
@@ -55,7 +55,7 @@ struct FNode
         CHECK(S.AddDomain({1,"Public",Type.get(),{{"HP"}},Audience::Relevant,100,Load ? 0. : 2.}));
         if (!Load)
         {
-            CHECK(S.AddDomain({2,"Player",Type.get(),{{"X"}},Audience::Owner}));
+            CHECK(S.AddDomain({2,"Player",Type.get(),{{"X"}},Audience::Owner,OwnerPriority}));
             CHECK(S.AddDomain({3,"Others",Type.get(),{{"X",FReplicationQuantization{0,10,2}}},
                 Audience::NonOwnerRelevant}));
             CHECK(S.AddDomain({4,"Public",Extra.get(),{{"Score"}}}));
@@ -148,6 +148,116 @@ bool Permissions()
     return true;
 }
 
+// The owner leaves and comes back between two publications to that peer.
+// Its object and domain keys are unchanged. The grant is not.
+bool Regrant(bool Mixed)
+{
+    FNode A, B(21, Mixed ? 2 : 1), C(22);
+    CHECK(A.Define() && B.Define() && C.Define());
+    int Calls = 0;
+    const auto Observe = [&](const FReplicationChange& Change)
+    {
+        ++Calls;
+        const auto* Old = Change.Old.FindMapValue("X");
+        const auto* New = Change.New.FindMapValue("X");
+        if (Mixed && Calls == 1)
+        {
+            const auto* HP = Change.New.FindMapValue("HP");
+            return HP && HP->AsInt() == 40 && !Old && !New && Change.Initial;
+        }
+        return Old && Old->IsNull() && New && New->AsDouble() == 7.25 && Change.Initial == !Mixed;
+    };
+    CHECK(Mixed ? B.Model.Observe("Game.Player", {"X", "HP"}, Observe)
+                : B.Model.Observe("Game.Player", {"X"}, Observe));
+    CHECK(A.Game.Initialize() && B.Game.Initialize() && C.Game.Initialize());
+    CHECK(A.Open() && B.Open() && A.Open(22) && C.Open(22));
+    auto& Registry = A.Game.GetRegistry();
+    const auto Actor = Registry.CreateEntity(FReplicationComponent{15,1,21,1}, FPlayer{40,77,4.25f});
+    CHECK(Actor.IsValid() && A.Send(B) && A.Send(C) && B.Model.Stats().PendingChanges == 1);
+    const auto Local = B.Model.Resolve(15);
+    CHECK(B.Model.Write(Local, *B.Type, 1, FGameplayValue::MakeInt(19)));
+    CHECK(A.Model.Transfer(Actor,22) && A.Send(C) && C.Model.IsOwner(C.Model.Resolve(15)));
+    Registry.GetComponent<FPlayer>(Actor)->X = 7.25f;
+    CHECK(A.Model.Transfer(Actor,21) && A.Send(C) && !C.Model.IsOwner(C.Model.Resolve(15)));
+    CHECK(A.Feature->Publish(A.Game,A.Scope(),KReplicationHeaderBytes-1) == R::Budget);
+    CHECK(B.Model.Stats().PendingChanges == 1 && B.Read(15)->X == 4.25f);
+    CHECK(A.Send(B) && B.Model.Resolve(15) == Local && B.Read(15)->Local == 19);
+    const auto Expected = Mixed ? 2 : 1;
+    CHECK(B.Feature->Dispatch(B.Game) && B.Feature->Dispatch(B.Game) && Calls == Expected);
+    // Unchanged bytes also become an initial owner observation on renewal.
+    CHECK(A.Model.Transfer(Actor,22) && A.Model.Transfer(Actor,21) && A.Send(B));
+    CHECK(B.Feature->Dispatch(B.Game) && Calls == Expected + 1);
+    return true;
+}
+
+bool RegrantInFlight()
+{
+    FNode A, B(21);
+    CHECK(A.Define() && B.Define() && A.Game.Initialize() && B.Game.Initialize());
+    const auto S = A.Scope();
+    CHECK(A.Feature->Open({S,Role::Publisher,{.MaxInFlight=1}}) && B.Open());
+    auto& Registry = A.Game.GetRegistry();
+    const auto Actor = Registry.CreateEntity(FReplicationComponent{15,1,21,1}, FPlayer{40,77,4.25f});
+    CHECK(Actor.IsValid() && A.Send(B));
+    const auto* Stream = A.Feature->State(S);
+    Registry.GetComponent<FPlayer>(Actor)->X = 6.25f;
+    CHECK(A.Feature->Publish(A.Game,S,4096) == R::Success && Stream->Outstanding() == 1);
+    const auto Bytes = Stream->Packet();
+    const std::vector<std::byte> Old(Bytes.begin(),Bytes.end());
+    CHECK(B.Feature->Apply(B.Game,S,Old) == R::Success);
+    const auto Ack = B.Feature->State(S)->Ack();
+    const std::vector<std::byte> Delayed(Ack.begin(),Ack.end());
+    // The last grant's packet occupies the only retry slot. The first
+    // slice can afford only a grant, never both a grant and a field.
+    CHECK(A.Model.Transfer(Actor,22) && A.Model.Transfer(Actor,21));
+    Registry.GetComponent<FPlayer>(Actor)->X = 7.25f;
+    constexpr auto OnlyGrant = KReplicationHeaderBytes + KReplicationOperationBytes + 8;
+    CHECK(A.Feature->Publish(A.Game,S,OnlyGrant-9) == R::Budget);
+    CHECK(A.Feature->Publish(A.Game,S,OnlyGrant) == R::Success);
+    CHECK(Stream->Outstanding() == 1 && !Stream->Staged().Complete);
+    CHECK(B.Feature->Apply(B.Game,S,Stream->Retry()) == R::Success);
+    CHECK(!B.Read(15) && !B.Model.IsOwner(B.Model.Resolve(15)));
+    CHECK(A.Feature->Confirm(S,Delayed) == R::Stale && Stream->Outstanding() == 1);
+    CHECK(B.Feature->Apply(B.Game,S,Old) == R::Stale);
+    CHECK(A.Feature->Confirm(S,B.Feature->State(S)->Ack()) == R::Success);
+    CHECK(A.Send(B) && B.Read(15) && B.Read(15)->X == 7.25f && B.Model.IsOwner(B.Model.Resolve(15)));
+    return true;
+}
+
+// An owner row and its control record can have the same priority. The
+// first slice carries the lower domain ID, invisible until a grant arrives.
+bool RegrantBeforeControl(bool Confirm)
+{
+    FNode A, B(21);
+    int Calls = 0;
+    CHECK(A.Define(false,UINT32_MAX) && B.Define(false,UINT32_MAX));
+    CHECK(B.Model.Observe("Game.Player", {"X"}, [&](const FReplicationChange& Change)
+    {
+        ++Calls;
+        const auto* X = Change.New.FindMapValue("X");
+        return Change.Initial && X && X->AsDouble() == 7.25;
+    }));
+    CHECK(A.Game.Initialize() && B.Game.Initialize() && A.Open() && B.Open());
+    auto& Registry = A.Game.GetRegistry();
+    const auto Actor = Registry.CreateEntity(FReplicationComponent{15,1,21,1}, FPlayer{40,77,4.25f});
+    constexpr auto Slice = KReplicationHeaderBytes + KReplicationOperationBytes + 12;
+    const auto S = A.Scope();
+    const auto* Sender = A.Feature->State(S);
+    const auto* Receiver = B.Feature->State(S);
+    CHECK(Actor.IsValid() && A.Feature->Publish(A.Game,S,Slice) == R::Success);
+    CHECK(Sender->Staged().Records.size() == 1 && Sender->Staged().Records[0].Key.Domain == 2);
+    CHECK(B.Feature->Apply(B.Game,S,Sender->Packet()) == R::Success && !B.Read(15));
+    if (Confirm) CHECK(A.Feature->Confirm(S,Receiver->Ack()) == R::Success);
+    CHECK(A.Model.Transfer(Actor,22) && A.Model.Transfer(Actor,21));
+    Registry.GetComponent<FPlayer>(Actor)->X = 7.25f;
+    CHECK(A.Send(B,Slice));
+    CHECK(!B.Read(15) && !B.Model.Stats().PendingChanges);
+    CHECK(Sender->Current().Full && !Sender->Current().Complete);
+    CHECK(A.Send(B) && B.Read(15) && B.Read(15)->X == 7.25f);
+    CHECK(B.Feature->Dispatch(B.Game) && Calls == 1);
+    return true;
+}
+
 bool Load()
 {
     constexpr unsigned Count = 10000, Rounds = 36;
@@ -199,7 +309,11 @@ bool Load()
 
 class FTest final : public FEngineBase
 {
-    int OnRun() override { return Permissions() && Load() ? 0 : 1; }
+    int OnRun() override
+    {
+        return Permissions() && Regrant(false) && Regrant(true) && RegrantInFlight() &&
+            RegrantBeforeControl(true) && RegrantBeforeControl(false) && Load() ? 0 : 1;
+    }
 };
 } // namespace
 MAHO_IMPLEMENT_ENGINE(FTest)

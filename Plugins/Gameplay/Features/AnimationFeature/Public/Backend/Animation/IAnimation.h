@@ -145,6 +145,11 @@ public:
     [[nodiscard]] virtual bool CopyPose(FAnimInstanceHandle Instance,
         std::span<FAnimBonePose> Local, std::span<FMat4> Model = {}) const noexcept = 0;
     [[nodiscard]] virtual std::size_t GetInstanceCount() const noexcept = 0;
+
+    /// Test the same inputs as Play without advancing, changing the pose or
+    /// retaining a clip. The answer is valid only for the current world state.
+    [[nodiscard]] virtual bool CanPlay(FAnimInstanceHandle Instance, FAnimClipHandle Clip,
+        const FAnimPlayParams& Params = {}, double BlendSeconds = 0.0) const noexcept = 0;
 };
 
 /// Service calls are thread-safe. The creator must hold the service lease through its

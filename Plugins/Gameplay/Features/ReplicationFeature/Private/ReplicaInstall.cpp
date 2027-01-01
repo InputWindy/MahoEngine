@@ -39,6 +39,21 @@ bool Contains(FImageGroup Group, FReplicationKey Key)
     return std::ranges::binary_search(Group, Key, {}, &FReplicationRow::Key);
 }
 
+FId GrantOf(FImageGroup Image, FReplicationKey Key)
+{
+    Key.Domain = Control;
+    const auto It = std::ranges::lower_bound(Image, Key, {}, &FReplicationRow::Key);
+    if (It == Image.end() || It->Key != Key || It->Payload.size() != 8) return 0;
+    FId Grant = 0;
+    for (auto B : It->Payload) Grant = (Grant << 8) | std::to_integer<unsigned>(B);
+    return Grant;
+}
+
+bool Retained(const FNotice::FCondition& Field, FImageGroup Image)
+{
+    return Contains(Image, Field.Key) && (!Field.Grant || GrantOf(Image, Field.Key) == Field.Grant);
+}
+
 bool ContainsObject(FImageGroup Group, FReplicationObject Target)
 {
     const auto It = std::ranges::lower_bound(Group, FReplicationKey{Target.Object, Target.Generation, 0},
@@ -57,7 +72,7 @@ FEntity Find(const FIndex& Index, FReplicationObject Target)
 
 bool Visible(const FNotice& Notice, FImageGroup Image)
 {
-    return std::ranges::any_of(Notice.Required, [&](const auto& C) { return C.Changed && Contains(Image, C.Key); });
+    return std::ranges::any_of(Notice.Required, [&](const auto& C) { return C.Changed && Retained(C, Image); });
 }
 
 // Strip fields that left the observer's authorization set between Apply
@@ -71,7 +86,7 @@ void Redact(FNotice& Notice, FImageGroup Image, const FWatch& Watch, const IECSR
     std::size_t Keep = 0;
     for (std::size_t I = 0; I != Notice.Required.size(); ++I)
     {
-        if (!Contains(Image, Notice.Required[I].Key)) continue;
+        if (!Retained(Notice.Required[I], Image)) continue;
         // A previous notification may outlive the local target of an entity
         // reference. Never dispatch its old handle, even in the Old snapshot.
         const auto Fields = Watch.Type->Fields();
@@ -171,7 +186,9 @@ struct FInstallPlan
                 auto Key = Next.front().Key;
                 Key.Domain = Domain;
                 if (!Contains(Next, Key)) continue;
-                const bool Initial = !Contains(Before, Key);
+                const auto Grant = Schema.Domain(Domain)->Audience == EReplicationAudience::Owner
+                    ? GrantOf(Next, Key) : 0;
+                const bool Initial = !Contains(Before, Key) || (Grant && Grant != GrantOf(Before, Key));
                 First &= Initial;
                 const auto& Name = Type.Fields()[Field].Name;
                 auto A = Initial ? FGameplayValue{} : Type.Read(From, Field);
@@ -179,7 +196,7 @@ struct FInstallPlan
                 if ((!Initial && A.IsNull()) || B.IsNull()) return false;
                 const bool Diff = Initial || !SameValue(A, B);
                 Different |= Diff;
-                Required.push_back({Key, Initial, Diff});
+                Required.push_back({Key, Initial, Diff, Grant});
                 Old.push_back({Name, std::move(A)});
                 New.push_back({Name, std::move(B)});
             }
@@ -289,6 +306,10 @@ struct FInstallPlan
         const auto Start = Writes.size(), RemoveStart = Removes.size();
         Components.clear();
         bool Private = false, Others = false;
+        // A new grant starts an observation even if all owner bytes are
+        // unchanged. Control is the last domain in each sorted object group.
+        const bool Renewed = !Watches.empty() && !Old.empty() && Old.back().Key.Domain == Control &&
+            Next.back().Key.Domain == Control && !std::ranges::equal(Old.back().Payload, Next.back().Payload);
         for (auto Group : {Old, Next})
         {
             const bool Present = Group.data() == Next.data();
@@ -297,8 +318,7 @@ struct FInstallPlan
                 if (R.Key.Domain == Control)
                 {
                     if (!Present) continue;
-                    if (R.Payload.size() != 8) return false;
-                    for (auto B : R.Payload) Id.AuthorityEpoch = (Id.AuthorityEpoch << 8) | std::to_integer<unsigned>(B);
+                    Id.AuthorityEpoch = GrantOf(Next, R.Key);
                     if (!Id.AuthorityEpoch) return false;
                     Id.Controller = Observer;
                     continue;
@@ -317,6 +337,7 @@ struct FInstallPlan
                     It = Components.end() - 1;
                 }
                 It->Present |= Present;
+                It->Dirty |= Renewed && D->Audience == EReplicationAudience::Owner;
                 if (Present && Schema.HasReferences())
                 {
                     // The wire field may be unchanged while its target has

@@ -66,6 +66,11 @@ struct FAnimationFeature::FState
         bool bLoop = true;
         bool bPaused = false;
 
+        bool NeedsPlay(const FAnimationComponent& C) const noexcept
+        {
+            return !Instance.IsValid() || Clip != C.Clip || bLoop != C.bLoop || Request != C.Request;
+        }
+
         bool Matches(const FAnimationComponent& C) const noexcept
         {
             // BlendSeconds is consulted only on a clip transition. Editing the
@@ -131,24 +136,33 @@ struct FAnimationFeature::FState
             ? B : nullptr;
     }
 
+    struct FPlay
+    {
+        FAnimClipHandle Clip;
+        FAnimPlayParams Params;
+        double Blend;
+    };
+
+    FPlay Resolve(const FBinding& B, const FAnimationComponent& C) const noexcept
+    {
+        const auto Clip = Clips.find(C.Clip);
+        if (Clip == Clips.end()) { return {}; }
+        return {Clip->second.Handle, {C.StartSeconds, C.Rate, C.bLoop}, B.Clip != C.Clip ? C.BlendSeconds : 0};
+    }
+
     bool Apply(FEntity Entity, const FAnimationComponent& C, FBinding& B)
     {
         if (!std::isfinite(C.BlendSeconds) || C.BlendSeconds < 0) { return false; }
-        if (!B.Instance.IsValid() || B.Clip != C.Clip || B.bLoop != C.bLoop || B.Request != C.Request)
+        if (B.NeedsPlay(C))
         {
-            const auto Clip = Clips.find(C.Clip);
-            if (Clip == Clips.end()) { return false; }
-            const FAnimPlayParams Params{C.StartSeconds, C.Rate, C.bLoop};
+            const auto Next = Resolve(B, C);
+            if (!Next.Clip.IsValid()) { return false; }
             if (!B.Instance.IsValid())
             {
-                B.Instance = World->CreateInstance(Clip->second.Handle, Params);
+                B.Instance = World->CreateInstance(Next.Clip, Next.Params);
                 if (!B.Instance.IsValid()) { return false; }
             }
-            else
-            {
-                const double Blend = B.Clip != C.Clip ? C.BlendSeconds : 0;
-                if (!World->Play(B.Instance, Clip->second.Handle, Params, Blend)) { return false; }
-            }
+            else if (!World->Play(B.Instance, Next.Clip, Next.Params, Next.Blend)) { return false; }
             B.bPaused = false; // Play resumes the instance.
         }
         else
@@ -271,6 +285,14 @@ bool FAnimationFeature::UnregisterClip(FAssetGuid Id) noexcept
     State->ReleaseRig(It->second);
     State->Clips.erase(It);
     return true;
+}
+
+bool FAnimationFeature::CanSwitchClip(FEntity Entity, const FAnimationComponent& Next) const noexcept
+{
+    const auto* B = State ? State->SampledBinding(Entity) : nullptr;
+    if (!B || !B->NeedsPlay(Next) || !std::isfinite(Next.BlendSeconds) || Next.BlendSeconds < 0) { return false; }
+    const auto Play = State->Resolve(*B, Next);
+    return Play.Clip.IsValid() && State->World->CanPlay(B->Instance, Play.Clip, Play.Params, Play.Blend);
 }
 
 void FAnimationFeature::OnTick(const FGameplayTickContext& Context)

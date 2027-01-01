@@ -3,6 +3,7 @@
 
 #include "Inspect.h"
 #include "../ComputeGPUParticles/Fixture.h"
+#include <ComputeRendering/DepthOrder.h>
 #include <ComputeRendering/DeviceParticles.h>
 #include <Core/Module/ServiceRegistry.h>
 #include <Material/SurfaceCompiler.h>
@@ -75,7 +76,7 @@ FSurface Program(EMode Mode)
     return Row;
 }
 
-std::shared_ptr<const FScene> Publish(bool Compact)
+std::shared_ptr<const FScene> Publish(bool Compact,U Overlap=0)
 {
     constexpr FAssetGuid Plane{71,12}, StreamId{71,13};
     FStaticMeshLodPayload Mesh;
@@ -95,15 +96,30 @@ std::shared_ptr<const FScene> Publish(bool Compact)
     Meta.BoundsMin[0]=Meta.BoundsMin[1]=-1;
     Meta.BoundsMax[0]=Meta.BoundsMax[1]=1;
     Meta.BoundingRadius=1.42f;
+    if (Overlap)
+    {
+        Meta.BoundsMin[2]=-.5f;
+        Meta.BoundsMax[2]=.5f;
+        Meta.BoundingRadius=1.51f;
+    }
     Meta.MaterialSlots={{"Particle",Surface}};
     Meta.Lods={{0,4,6,0,1.f,{{0,6,0}}}};
     const FMeshSource Source{Plane,0,&Meta,{&Mesh,1},{}};
-    const U Count=Capacity+(Compact ? 2u : 0u);
+    const U Count=Overlap ? Overlap : Capacity+(Compact ? 2u : 0u);
     std::vector<FMeshInstance> Items(Count);
     for (U I=0; I<Count; ++I)
     {
         auto& Item=Items[I];
         Item.Identity={I+1,1};
+        if (Overlap)
+        {
+            // Every pair occupies the same XY tile. The static centre
+            // and the full allowed Z interval never change.
+            const U Cell=I%512;
+            Item.LocalTransform.Position={double(2+4*(Cell%32))/64.-1.,double(4+8*(Cell/32))/64.-1.,.5};
+            Item.LocalTransform.Scale={2./64.,4./64.,1};
+            continue;
+        }
         const U Lane=I-U(Compact);
         if (Lane>=Capacity)
         {
@@ -143,6 +159,7 @@ struct FProducer final : IRenderFeature
         ERHIMemoryUsage::GpuOnly,"ParticleDraw.Resident"};
     TCompiledShader<Sim::FMove> Move;
     TCompiledShader<FShader> Draw;
+    FDeviceDepthOrder Order;
     Sim::FPlan Plan;
     std::array<FRHIBufferHandle,2> Resident{};
     std::optional<ComputeRDG::FBufferState> State;
@@ -151,7 +168,7 @@ struct FProducer final : IRenderFeature
     Columns::FTransition Last;
     std::uint64_t Prior{};
     U Tick{};
-    bool Resolve{};
+    bool Resolve{}, DeviceOrder{};
     FVisibility Visibility{};
     std::array<FView,2> Captures{};
     std::array<FDepthTarget,2> Targets{};
@@ -167,6 +184,7 @@ struct FProducer final : IRenderFeature
         Require(bool(Move),Error);
         Draw=Ctx.ShaderCompiler->Compile<FShader>(Error);
         Require(bool(Draw),Error);
+        Require(Order.Initialize(*Ctx.ShaderCompiler,Error),Error);
         for (auto& Handle : Resident)
         {
             Handle=Ctx.RHI->CreateBuffer(Desc);
@@ -227,6 +245,7 @@ struct FProducer final : IRenderFeature
         Main.Visibility=Resolve ? &Visibility : nullptr;
         Main.Operations=Operations;
         Main.GeometryHistoryKey=73;
+        if (DeviceOrder) Main.TranslucentOrder=&Order;
         auto& Camera=Board.Emplace<FTemporalViews>().Main;
         Camera.GraphId=Graph.GetGraphId();
         Camera.PreviousGraphId=Prior;

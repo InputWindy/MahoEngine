@@ -152,6 +152,67 @@ bool TestIsolation(IAudioService& Device, IScriptRuntime& Runtime)
     return true;
 }
 
+bool TestWorldPause(IAudioService& Device)
+{
+    using EShot = EAudioOneShotResult;
+    using EBus = EAudioBus;
+    constexpr FAssetGuid Ui{7, 2}, Late{7, 3};
+    // Distinct increments expose the exact frame where each voice resumes.
+    constexpr std::array<std::int16_t, 4> Pulse{1024, 2048, 3072, 4096};
+    FAudioFeature Audio;
+    FGame A, B;
+    auto* Other = B.AddFeature<FAudioFeature>();
+    CHECK(!Audio.SetBusPaused(EBus::Master, true));
+    CHECK(A.AttachExternalFeature(&Audio) && Other && A.Initialize() && B.Initialize());
+    CHECK(!Audio.SetBusPaused(EBus::Count, true));
+    CHECK(Audio.RegisterPcm16(KClip, Pulse, 48000, 1));
+    CHECK(Audio.RegisterPcm16(Ui, Pulse, 48000, 1, EBus::UI));
+    CHECK(Other->RegisterPcm16(KClip, Pulse, 48000, 1));
+    const auto Start = Device.GetStats().VoicesPlayedTotal;
+    const auto Entity = A.GetRegistry().CreateEntity(FAudioSourceComponent{.Clip=KClip, .bLoop=true});
+    CHECK(Entity.IsValid() && A.Tick({}) == EGameplayTickResult::Success && Audio.IsPlaying(Entity));
+    const auto Sample = [&](int Units)
+    {
+        std::array<float, 2> Stereo{};
+        const float Expected = Units / 32.f;
+        return Device.MixFrames(Stereo, 1) == 1 && std::abs(Stereo[0] - Expected) < 1e-6f
+            && std::abs(Stereo[1] - Expected) < 1e-6f;
+    };
+    CHECK(Audio.PlayOneShot({KClip}) == EShot::Accepted && Sample(2));
+    CHECK(Audio.SetBusPaused(EBus::SFX, true) && !Audio.IsPlaying(Entity));
+    CHECK(Audio.IsBusPaused(EBus::SFX) && !Audio.IsBusPaused(EBus::UI));
+    CHECK(Audio.PlayOneShot({Ui}) == EShot::Accepted && Other->PlayOneShot({KClip}) == EShot::Accepted);
+    CHECK(Sample(2)); // A.UI + B.SFX only
+    CHECK(Audio.SetBusPaused(EBus::Master, true) && Audio.IsBusPaused(EBus::UI));
+    CHECK(Audio.SetBusPaused(EBus::Master, true)); // idempotent
+    CHECK(Audio.RegisterPcm16(Late, Pulse, 48000, 1, EBus::UI));
+    CHECK(Audio.PlayOneShot({Late}) == EShot::Accepted && Sample(2)); // B.SFX alone
+    CHECK(Audio.SetBusPaused(EBus::SFX, false) && Audio.IsBusPaused(EBus::SFX));
+    CHECK(Audio.SetBusPaused(EBus::UI, true));
+    CHECK(Sample(3) && Sample(4) && Sample(0));
+    CHECK(Device.GetStats().ActiveVoiceCount == 4);
+    CHECK(Audio.SetBusPaused(EBus::Master, false));
+    CHECK(!Audio.IsBusPaused(EBus::SFX) && Audio.IsBusPaused(EBus::UI));
+    CHECK(Audio.IsPlaying(Entity) && Sample(4)); // loop and first shot resume on frame 2
+    CHECK(Audio.SetBusPaused(EBus::UI, false) && Sample(9)); // 3 + 3 + 2 + 1
+    CHECK(Device.GetStats().VoicesPlayedTotal == Start + 5);
+
+    CHECK(Audio.SetBusPaused(EBus::Master, true));
+    CHECK(Audio.UnregisterClip(Ui) && Audio.UnregisterClip(KClip));
+    CHECK(Device.GetStats().ActiveVoiceCount == 1 && Sample(0));
+    CHECK(Other->PlayOneShot({KClip}) == EShot::Accepted);
+    A.Shutdown();
+    CHECK(!Audio.IsBusPaused(EBus::UI) && Device.GetStats().ActiveVoiceCount == 1 && Sample(1));
+    CHECK(A.AttachExternalFeature(&Audio) && A.Initialize());
+    CHECK(Audio.RegisterPcm16(KClip, Pulse, 48000, 1));
+    CHECK(Audio.PlayOneShot({KClip}) == EShot::Accepted && Sample(3));
+    A.Shutdown();
+    B.Shutdown();
+    CHECK(!Device.GetStats().ActiveVoiceCount && !Device.GetStats().ResidentPcmBytes);
+    std::puts("audio_pause worlds=2 buses=2 cursor_and_isolation=ok retired_pcm=0");
+    return true;
+}
+
 bool TestSynchronizedEdits(FTaskSystem& Tasks, IAudioService& Device, IScriptRuntime& Runtime)
 {
     FGame Game;
@@ -441,6 +502,7 @@ class FMediaFeatureApp final : public FEngineBase
         Desc.MaxVoices = 256;
         if (!Device->Initialize(Desc)) { return 2; }
         const bool Ok = TestIsolation(*Device, *Runtime) && TestSynchronizedEdits(TaskSystem(), *Device, *Runtime)
+            && TestWorldPause(*Device)
             && TestFailures(*Device, *Runtime)
             && TestActionDelivery(*Device, *Runtime)
             && TestLoad(*Device, *Runtime);

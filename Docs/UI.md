@@ -87,7 +87,9 @@ const auto Capture = Logic->Views().GetInputCapture();
 宿主先泵窗口事件并发布一次 Input 帧，再更新 UI。使用系统输入法时，驱动线程也要拥有窗口。
 
 - 默认后端通过每个上下文独立的游标读 `IInputFrames`，不要求项目操作 `ImGuiIO`。未安装 Input 时仍可运行无输入更新，逻辑尺寸来自 `FUIUpdateOptions`。有有效窗口数据时使用窗口逻辑尺寸和实际像素比例。`DeltaSeconds` 要有限且大于零。
-- UI 处理鼠标、滚轮、键盘及修饰键、主触点、笔和首个手柄。其他手指仍在 Input 原始记录中。触摸结束会移走悬停点。失焦、窗口代次变化或历史溢出时取消旧交互，`InputOverflow` 报告历史缺失。
+- UI 处理鼠标、滚轮、键盘及修饰键、触摸、笔和首个手柄。失焦、窗口代次变化或历史溢出时取消旧交互，`InputOverflow` 报告历史缺失。
+- 默认后端同时操纵控件的触点只有一个。没有鼠标按键或其他 UI 触点占用时，首个按在上次绘制的 UI 窗口内的触点获得交互。命中使用裁剪后的逻辑坐标，透明面板的空白处也属于该窗口。弹出菜单开启时，外部点按可关闭菜单。没有弹出菜单时，面板外按下可结束文本编辑，仍可持续控制游戏，另一指此时可点击 UI。拖入或拖出窗口都不转移触点。触摸结束会移走悬停点。
+- 多指分派用 `GetInputCapture().TouchId` 对照 `FInputFrame::Touches` 与原始事件的 `TouchId`。仅屏蔽归 UI 的触点。该可选值允许编号 0，保留到收到匹配释放的更新，取消时清空。一次 UI 更新读到多次连续点按时只报告当前或最后释放的触点。其余手指仍由项目按需处理。
 - 项目按 `Mouse`、`Keyboard`、`Text` 决定游戏输入分派，结合 `Buttons` 和 `Keys` 屏蔽已捕获的按下及相应释放。隐藏面板仍保留已捕获的释放。UI 不改写其他读者的帧或自动禁用动作映射。快速按下和松开可能分两次 UI 更新处理。
 - `IWindow::SetTextInput` 负责系统会话。同一窗口一次只有一个原生文本编辑者。UI 在 UTF-16 文档和 UTF-8 字节位置间转换选区，按会话隔离字符。预编辑不写入业务值，取消时丢弃，已提交文档与关闭通知同批抵达时保留最终文本。原生会话失败会报告 `TextSessionFailed`。没有可用原生会话时只能使用已有的键盘字符和布局输入。
 - 默认内置字体覆盖有限。中文等字形需要项目在首次更新前调用一次 `SetFontData`，传入有授权、受信任且覆盖所需字符的字体字节。UI 复制数据。这里只做基本格式检查，不能用于不可信文件。独立的 [UIFontAtlas](../Plugins/Gameplay/Features/UIFeature/Public/Types/UI/UIFontAtlas.h) 和字体回退元数据仍可用于排版分析，不会自动安装字体到 ImGui。
@@ -151,7 +153,7 @@ target_link_libraries(MyTool PRIVATE Maho::UI)
 maho_link_plugins(MyTool UI OVERRIDES UI=ProjectUI)
 ```
 
-[替代后端](../Tests/Integration/AlternativeUIBackend.cpp) 与默认实现运行相同的[独立上下文](../Tests/Integration/UITests.cpp)和[世界测试](../Tests/Integration/UIFeatureTests.cpp)。[输入测试](../Tests/Integration/UIInputTests.cpp)覆盖事件、会话隔离和 2,000 按钮。可从二进制目录执行 `MahoPluginUIInputTests.exe <受信任的中文字体路径>` 追加字形扩容检查。
+[替代后端](../Tests/Integration/AlternativeUIBackend.cpp) 与默认实现运行相同的[独立上下文](../Tests/Integration/UITests.cpp)和[世界测试](../Tests/Integration/UIFeatureTests.cpp)。[输入测试](../Tests/Integration/UIInputTests.cpp)覆盖事件、会话隔离和 2,000 按钮。`Integration.UIInput` 另以 640×360 逻辑坐标、1280×720 像素模拟同帧与跨帧双指操作，检查面板外拖动与按钮点击并存、触点取消、失焦和窗口换代。可从二进制目录执行 `MahoPluginUIInputTests.exe <受信任的中文字体路径>` 追加字形扩容检查。
 
 ## UI 逻辑与绘制拆分时的验收记录
 

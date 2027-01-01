@@ -63,6 +63,25 @@ struct FResidencyLimits
     bool bDeviceHierarchyTables = false;
 };
 
+// Optional sorted-alpha permutation after world-space generation. The
+// recording is per colour view, inside the same graph as geometry and cull.
+// Indices are eligible FCandidate IDs in increasing order. Read only the
+// supplied inputs. Write a complete permutation into Output, one uint per
+// ID. The draw path requires one rigid batch and one material program.
+struct FOrderInputs
+{
+    FShaderMatrix4 ViewProjection;
+    FRDGBufferHandle Objects, Candidates, Indices;
+    std::uint32_t Count;
+};
+class ITranslucentOrder
+{
+public:
+    virtual ~ITranslucentOrder() = default;
+    [[nodiscard]] virtual bool Record(const FRenderFrameContext&, const FOrderInputs&,
+        FRDGBufferHandle Output) const = 0;
+};
+
 struct FView
 {
     static constexpr bool bDeclarationOnly = true;
@@ -95,6 +114,9 @@ struct FView
     // motion across frames with generated geometry.
     std::span<const IGeometryOperation* const> Operations{};
     std::uint64_t GeometryHistoryKey{};
+    // Null keeps the existing CPU order by immutable section centre.
+    // Borrowed for declaration only. Each colour capture selects its own.
+    const ITranslucentOrder* TranslucentOrder = nullptr;
     [[nodiscard]] Gameplay::ERenderParticipation Purpose(std::size_t ViewIndex) const noexcept
     {
         using E = Gameplay::ERenderParticipation;

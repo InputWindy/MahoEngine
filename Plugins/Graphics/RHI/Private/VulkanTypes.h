@@ -539,10 +539,13 @@ template <typename TMapping>
 	return Mapping;
 }
 
-/// @brief Dispatch table for dynamic-rendering / synchronization2 functions that differ between
-///        Vulkan 1.3 Core, Vulkan 1.1/1.2 KHR extensions, and pure Vulkan 1.1 legacy fallback.
+/// @brief Device dispatch for commands newer than the Vulkan 1.0 loader exports.
 struct FVulkanDynamicFunctions
 {
+	PFN_vkGetBufferMemoryRequirements2 GetBufferMemoryRequirements2 = nullptr;
+	PFN_vkGetImageMemoryRequirements2  GetImageMemoryRequirements2  = nullptr;
+	PFN_vkGetBufferDeviceAddress       GetBufferDeviceAddress       = nullptr;
+	PFN_vkCmdDrawIndexedIndirectCount  CmdDrawIndexedIndirectCount  = nullptr;
 	PFN_vkCmdBeginRendering       CmdBeginRendering       = nullptr;
 	PFN_vkCmdEndRendering         CmdEndRendering         = nullptr;
 	PFN_vkCmdPipelineBarrier2     CmdPipelineBarrier2     = nullptr;

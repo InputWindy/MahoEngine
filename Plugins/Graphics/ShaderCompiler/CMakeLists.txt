@@ -11,7 +11,11 @@ find_package(Vulkan REQUIRED)
 get_filename_component(_maho_vk_root "${Vulkan_INCLUDE_DIRS}" DIRECTORY)
 
 set(_maho_shaderc_dll "")
-if(WIN32)
+if(ANDROID AND MAHO_ANDROID_SHADERC_ROOT)
+    # A host SDK is not a substitute for an archive built for this ABI.
+    set(_maho_shaderc_lib "${MAHO_ANDROID_SHADERC_ROOT}/${ANDROID_ABI}/libshaderc_combined.a")
+    set(_maho_shaderc_include "${MAHO_ANDROID_SHADERC_ROOT}/${ANDROID_ABI}/include")
+elseif(WIN32)
     set(_maho_shaderc_lib "")
     # Prefer shaderc_shared.lib (C ABI import library -> shaderc_shared.dll):
     # shaderc_combined.lib is built with a specific MSVC STL minor version (e.g. 14.44+)
@@ -35,11 +39,14 @@ else()
         HINTS "${_maho_vk_root}/lib" "${_maho_vk_root}/Lib" "$ENV{VULKAN_SDK}/lib")
 endif()
 
-find_path(_maho_shaderc_include shaderc/shaderc.hpp HINTS ${Vulkan_INCLUDE_DIRS} "$ENV{VULKAN_SDK}/Include" NO_CACHE)
-if(NOT _maho_shaderc_include OR NOT _maho_shaderc_lib OR NOT EXISTS "${_maho_shaderc_lib}")
+if(NOT (ANDROID AND MAHO_ANDROID_SHADERC_ROOT))
+    find_path(_maho_shaderc_include shaderc/shaderc.hpp HINTS ${Vulkan_INCLUDE_DIRS} "$ENV{VULKAN_SDK}/Include" NO_CACHE)
+endif()
+if(NOT EXISTS "${_maho_shaderc_include}/shaderc/shaderc.hpp" OR NOT EXISTS "${_maho_shaderc_lib}")
     message(FATAL_ERROR
         "Selected ShaderCompiler provider requires shaderc headers and a target shaderc library. "
-        "Checked '${_maho_vk_root}/Lib' and VULKAN_SDK.")
+        "Checked '${_maho_vk_root}/Lib' and VULKAN_SDK. On Android see cmake/Android/Shaderc.cmake "
+        "and set MAHO_ANDROID_SHADERC_ROOT for ${ANDROID_ABI}.")
 endif()
 
 maho_add_plugin(

@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <utility>
+#include <vector>
 
 namespace Maho
 {
@@ -81,6 +82,7 @@ void FAudioFeature::OnDetach(const FGameplayContext& Context) noexcept
     Playback.clear();
     for (const auto& Entry : Clips) { (void)Device->DestroyClip(Entry.second.Handle); }
     Clips.clear();
+    BusPaused.fill(false);
     Sources = {};
     HadListener = false;
     Device.Reset();
@@ -91,21 +93,57 @@ bool FAudioFeature::RegisterPcm16(FAssetGuid Key, std::span<const std::int16_t> 
     std::uint32_t SampleRate, std::uint16_t Channels, EAudioBus Bus)
 {
     if (!Device || !Key.IsValid() || Bus >= EAudioBus::Count || Clips.contains(Key)) { return false; }
-    const auto Handle = Device->CreateClipFromPcm16(Samples, SampleRate, Channels);
-    if (!Handle.IsValid()) { return false; }
-    try { Clips.emplace(Key, FClip{Handle, Bus}); }
-    catch (...) { (void)Device->DestroyClip(Handle); return false; }
-    return true;
+    return AdoptClip(Key, Device->CreateClipFromPcm16(Samples, SampleRate, Channels), Bus);
 }
 
 bool FAudioFeature::RegisterClip(const IAssetObject& Asset, EAudioBus Bus)
 {
     const auto Key = Asset.GetGuid();
     if (!Device || !Key.IsValid() || Bus >= EAudioBus::Count || Clips.contains(Key)) { return false; }
-    const auto Handle = Device->CreateClipFromAsset(Asset);
+    return AdoptClip(Key, Device->CreateClipFromAsset(Asset), Bus);
+}
+
+bool FAudioFeature::AdoptClip(FAssetGuid Key, FAudioClipHandle Handle, EAudioBus Bus) noexcept
+{
     if (!Handle.IsValid()) { return false; }
-    try { Clips.emplace(Key, FClip{Handle, Bus}); }
-    catch (...) { (void)Device->DestroyClip(Handle); return false; }
+    // No Play can target a new registration until its pause is installed.
+    if (!IsBusPaused(Bus) || Device->SetClipsPaused({&Handle, 1}, true))
+    {
+        try { if (Clips.emplace(Key, FClip{Handle, Bus}).second) { return true; } }
+        catch (...) {}
+    }
+    (void)Device->DestroyClip(Handle);
+    return false;
+}
+
+bool FAudioFeature::IsBusPaused(EAudioBus Bus) const noexcept
+{
+    return Bus < EAudioBus::Count && (BusPaused[static_cast<std::size_t>(EAudioBus::Master)]
+        || BusPaused[static_cast<std::size_t>(Bus)]);
+}
+
+bool FAudioFeature::SetBusPaused(EAudioBus Bus, bool bPaused) noexcept
+{
+    if (!Device || !Device->IsInitialized() || Bus >= EAudioBus::Count) { return false; }
+    auto& Requested = BusPaused[static_cast<std::size_t>(Bus)];
+    if (Requested == bPaused) { return true; }
+    std::vector<FAudioClipHandle> Batch;
+    try
+    {
+        for (const auto& Entry : Clips)
+        {
+            const auto& Clip = Entry.second;
+            if (Bus != EAudioBus::Master && Clip.Bus != Bus) { continue; }
+            // A second pause still covers this clip after an individual release.
+            const bool OtherPause = Bus == EAudioBus::Master
+                ? Clip.Bus != Bus && BusPaused[static_cast<std::size_t>(Clip.Bus)]
+                : IsBusPaused(EAudioBus::Master);
+            if (!OtherPause) { Batch.push_back(Clip.Handle); }
+        }
+    }
+    catch (...) { return false; }
+    if (!Device->SetClipsPaused(Batch, bPaused)) { return false; }
+    Requested = bPaused;
     return true;
 }
 

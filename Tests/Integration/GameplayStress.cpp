@@ -47,7 +47,7 @@ struct TStressTraits : TGameplayTraits<KDim<Is2D>>
 };
 
 template <bool Is2D>
-using TGame = TGameplayFramework<KDim<Is2D>, TStressTraits<Is2D>>;
+using TGame = TGameplayFramework<TStressTraits<Is2D>>;
 
 template <bool Is2D>
 auto* AddScene(TGame<Is2D>& Game, std::uint32_t Capacity = 256)

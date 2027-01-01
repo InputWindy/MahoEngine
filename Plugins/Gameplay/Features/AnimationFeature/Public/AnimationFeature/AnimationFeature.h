@@ -56,6 +56,9 @@ public:
     [[nodiscard]] FComponentSyncStats GetLastSyncStats() const noexcept;
     [[nodiscard]] bool RegisterClip(FAssetGuid Id, const FAnimClipDesc& Clip) noexcept;
     [[nodiscard]] bool UnregisterClip(FAssetGuid Id) noexcept;
+    /// Preview a clip, loop or Request change against a synchronized, live
+    /// instance. Does not reserve the target or write to the component.
+    [[nodiscard]] bool CanSwitchClip(FEntity Entity, const FAnimationComponent& Next) const noexcept;
     /// Driver-only. Requires synchronized ECS access and a completed feature tick.
     /// Rejects unsynchronized playback edits without writing either output.
     [[nodiscard]] bool CopyPose(FEntity Entity, std::span<FAnimBonePose> Local,

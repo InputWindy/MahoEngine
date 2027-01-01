@@ -97,7 +97,7 @@ void Exercise(FServiceRegistry& Registry, const char* FontPath)
 	const auto OldCount = First->Vertices.size();
 	CHECK(!UI.Update(0) && UI.GetDrawPacket() == First);
 	Tick({Pointer(E::MouseDown)});
-	CHECK(UI.GetInputCapture().Buttons.test(0));
+	CHECK(UI.GetInputCapture().Buttons.test(0) && !UI.GetInputCapture().TouchId);
 	Tick({Pointer(E::MouseUp)});
 	CHECK(UI.GetInputCapture().Buttons.test(0));
 	auto Clicks = Drain();
@@ -140,12 +140,68 @@ void Exercise(FServiceRegistry& Registry, const char* FontPath)
 	CHECK(Drain().empty());
 	Tick({Pointer(E::TouchDown)});
 	Tick({Pointer(E::TouchCancel)});
+	CHECK(!UI.GetInputCapture().TouchId && !UI.GetInputCapture().Buttons.any());
 	Tick({});
 	CHECK(Drain().empty());
 	Tick({Pointer(E::TouchDown)});
 	Tick({Pointer(E::TouchUp)});
 	Tick({}); Tick({});
 	CHECK(Drain().size()==1 && !UI.GetInputCapture().Mouse);
+	// Left thumb on gameplay, right thumb on Save. Positions are logical
+	// (640x360, with a 320x180 panel), even on a 1280x720 framebuffer.
+	auto Walk = Pointer(E::TouchDown, 500, 300);
+	Walk.TouchId = 0;
+	auto Cross = Pointer(E::TouchMove);
+	Cross.TouchId = Walk.TouchId;
+	auto Lift = Cross;
+	Lift.Type = E::TouchUp;
+	for (bool Together : {false, true})
+	{
+		if (Together) Tick({Walk, Pointer(E::TouchDown)});
+		else
+		{
+			Tick({Walk});
+			CHECK(!UI.GetInputCapture().Mouse && !UI.GetInputCapture().Buttons.any() && !UI.GetInputCapture().TouchId);
+			Tick({Pointer(E::TouchDown)});
+		}
+		CHECK(UI.GetInputCapture().Buttons.test(0) && UI.GetInputCapture().TouchId==42 && Peer.GetInputCapture().TouchId==42);
+		std::vector<FInputFrame> Samples;
+		auto Last = Number - 1;
+		CHECK(Input->ReadInputFrames(Last, Samples)==EInputFrameRead::Complete && Samples.size()==1);
+		CHECK(Samples[0].Touches.size()==2 && Samples[0].Touches[0].TouchId==0 && Samples[0].Touches[1].TouchId==42);
+		Tick({Cross, Pointer(E::TouchUp)});
+		CHECK(UI.GetInputCapture().TouchId==42);
+		Tick({Lift});
+		Tick({});
+		const auto Saved = Drain();
+		CHECK(Saved.size()==1 && Saved.front().NodeId=="Save" && Saved.front().Type==EUIEventType::Clicked);
+		CHECK(!UI.GetInputCapture().Mouse && !UI.GetInputCapture().Buttons.any() && !UI.GetInputCapture().TouchId);
+	}
+	// Zero can also own the control. A second finger cannot steal or
+	// cancel it, and leaving the panel does not transfer the drag.
+	auto Press = Pointer(E::TouchDown);
+	Press.TouchId = 0;
+	auto Outside = Walk;
+	Outside.Type = E::TouchMove;
+	Tick({Press, Pointer(E::TouchDown)});
+	CHECK(UI.GetInputCapture().TouchId==0);
+	Tick({Outside, Pointer(E::TouchCancel)});
+	CHECK(UI.GetInputCapture().TouchId==0);
+	Tick({Lift});
+	CHECK(UI.GetInputCapture().TouchId==0);
+	Tick({}); Tick({});
+	CHECK(Drain().size()==1 && !UI.GetInputCapture().TouchId);
+	Tick({Press});
+	Tick({Event{E::FocusLost}});
+	CHECK(!UI.GetInputCapture().TouchId && !UI.GetInputCapture().Buttons.any());
+	Tick({Event{E::FocusGained}, Lift});
+	Tick({});
+	CHECK(Drain().empty());
+	Tick({Press});
+	++Metrics.Generation;
+	Tick({Lift});
+	Tick({});
+	CHECK(!UI.GetInputCapture().TouchId && Drain().empty());
 	Tick({Pointer(E::MouseMove, 25, 43), Pointer(E::MouseDown,25,43)});
 	Tick({Pointer(E::MouseUp,25,43)});
 	Tick({});
@@ -248,6 +304,12 @@ void Exercise(FServiceRegistry& Registry, const char* FontPath)
 	Text = Drain();
 	CHECK(!UI.GetInputCapture().Text && Text.size()==1 && Text[0].NodeId=="Other"
 		&& Text[0].StringValue=="final" && Text[0].Type==EUIEventType::TextChanged);
+	Tick({});
+	CHECK(Drain().empty());
+	FocusField(43);
+	Tick({Walk});
+	CHECK(!UI.GetInputCapture().Text && !UI.GetInputCapture().TouchId);
+	Tick({Cross, Lift});
 	Tick({});
 	CHECK(Drain().empty());
 

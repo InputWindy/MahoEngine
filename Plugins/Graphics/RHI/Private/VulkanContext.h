@@ -173,7 +173,8 @@ private:
 	};
 
 	[[nodiscard]] FProbeCandidate      ProbeHardware() const;
-	[[nodiscard]] FVulkanDeviceSupport QueryDeviceSupport(VkPhysicalDevice Physical, std::uint32_t ApiCeiling) const;
+	[[nodiscard]] bool QueryDeviceSupport(VkInstance Owner, VkPhysicalDevice Physical, std::uint32_t ApiCeiling,
+		FVulkanDeviceSupport& Support) const;
 	[[nodiscard]] std::int32_t         ScorePhysicalDevice(const VkPhysicalDeviceProperties& Properties) const;
 	[[nodiscard]] std::uint32_t        FindGraphicsQueueFamily(VkPhysicalDevice Physical) const;
 	[[nodiscard]] std::uint32_t        FindDedicatedComputeQueueFamily(VkPhysicalDevice Physical) const;
@@ -185,7 +186,7 @@ private:
 	[[nodiscard]] bool CreateInstance(bool bEnableValidation, const std::vector<const char*>& Extensions);
 	[[nodiscard]] bool PickPhysicalDevice(const FProbeCandidate& Preferred, const FVulkanCapabilityMask& Mask);
 	[[nodiscard]] bool CreateLogicalDevice(const FVulkanCapabilityMask& Mask);
-	void               ResolveDynamicFunctions();
+	[[nodiscard]] bool ResolveDynamicFunctions(bool bEnableBDA, bool bEnableDrawIndirectCount);
 	[[nodiscard]] bool CreatePipelineCache();
 	void               DestroyPipelineCache();
 	[[nodiscard]] bool CreateAllocator();

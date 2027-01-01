@@ -40,6 +40,14 @@ cmake --build --preset windows-shipping --target MahoAssetCompiler
 
 默认虚拟路径是 `/Content/Glass.masset`。把首次生成的 `.meta` 和源文件一同保存、移动，网格槽位和实例用 GUID 引用。材质与纹理应有不同输出路径。`CompileSingleFile` 解析引用，`CompileDirectory` 还会编译目录中的纹理。纹理 GUID 改变时引用方需要重建。同一 GUID 只更换像素时，重编纹理即可。
 
+### DCC 把底色和透明度放在同一张 RGBA 贴图时
+
+参考[测试中的 Film 源图](../Tests/Integration/MaterialXRenderTests.cpp)。用一个 `image<color4>` 节点，RGB 接 `standard_surface.base_color`，用 `extract` 取索引 3 的线性 Alpha。即使 RGB 按 sRGB 解码，Alpha 仍按线性值读取。两个输出共用同一节点时，生成一次采样。
+
+- `image.file` 可直接填相对路径，也可用 `interfacename` 接所在图的静态 `filename` 输入。文件名在离线发布时解析成纹理 GUID。图输入和图像节点声明的色彩空间须相容，动态文件名、路径前缀和越出源根的引用会被拒绝。
+- `standard_surface.opacity` 要求 `color3`。先将 Alpha 乘以可调的标量，再用 `convert` 将 `float` 扩成 `color3`。也可用 `combine3` 将同一个标量接到三个分量。还支持等值 RGB 字面量和 `luminance` 的灰度输出。可分通道修改的颜色即使默认值为灰色也会被拒绝，避免热改后丢失通道差异。
+- 验证时检查[资产回读](../Tests/Integration/MaterialXAssetTests.cpp)的 GUID 和采样器，分别在排序 Alpha 和加权 OIT 下检查单层像素。测试图中 Alpha 为 `128/255`，把 `Sheet/fade` 从 0.5 调到 1，透明背景上的输出 Alpha 应从 `64/255` 变成 `128/255`，无需重编着色器。
+
 ## 只交付需要的输出
 
 [命令行](../Tools/AssetCompiler/Private/Main.cpp)默认编译完整表面。需要专用变体时，在链接 `Maho::AssetCompiler` 的桌面工具里设置 `FCompileOptions::MaterialXVariant`。以下玻璃保留半透明混合，另加一次沿 X 轴的位移。调用方检查返回值的 `bSucceeded`，失败时记录 `Error`。

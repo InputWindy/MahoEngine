@@ -376,7 +376,7 @@ bool TaskAndFailure(FTaskSystem& Tasks)
 }
 
 #if defined(MAHO_TEST_IK_GRAPHICS)
-bool Geometry()
+bool Geometry(bool AutoSkin)
 {
     using namespace Maho::Gameplay;
     TGameplayWorld<D3> Game;
@@ -419,7 +419,8 @@ bool Geometry()
     const auto Before = Render->Snapshot();
     const auto OldRevision = Reg.GetComponentConst<FSkeletalMeshComponent>(Actor)->PoseRevision;
     Reg.GetComponent<FIKTargetComponent>(Actor)->Goal.Target = {0, 1, 0};
-    Skin.Pose = {91, 2}; // external owner
+    if (AutoSkin) Skin.AnimationSkeleton = RigId; // auto skin owns the palette, even without a manual key
+    else Skin.Pose = {91, 2}; // external owner
     const auto Conflict = Reg.CreateEntity(FWorldTransform3DComponent{}, Skin, Goal, Paused);
     CHECK(Conflict.IsValid() && Game.Tick({}) == ETick::FeatureFailed && Game.GetFailedFeatureName() == "IK");
     CHECK(Reg.GetComponentConst<FSkeletalMeshComponent>(Actor)->PoseRevision == OldRevision);
@@ -462,7 +463,7 @@ class FIKTests final : public FEngineBase
         if (!TwoBone() || !Chains() || !World<D2>() || !World<D25>() || !World<D3>() || !WrongWorld()
             || !TaskAndFailure(TaskSystem()) || !Workload()) return 1;
 #if defined(MAHO_TEST_IK_GRAPHICS)
-        if (!Geometry()) return 1;
+        if (!Geometry(false) || !Geometry(true)) return 1;
 #endif
         return 0;
     }

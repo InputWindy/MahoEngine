@@ -136,39 +136,53 @@ bool Intersect(const FBody& A, const FBody& B, int Dimensions, FPhysicsContact& 
     return true;
 }
 
-bool RayShape(const FBody& B, int Dimensions, const FRay3& Ray, float& Distance, FVec3& Normal) noexcept
+// Project the original direction before converting to metres. Rounding a
+// normalized direction first can move an exact hit past either closed bound.
+struct FQueryRay
 {
-    const FVec3 FromCenter = Ray.Origin - B.Desc.State.Position;
-    Normal = -Ray.Direction;
+    FVec3d Origin, Direction, Unit;
+    double Length, LengthSq, TMin;
+};
+
+bool RayShape(const FBody& B, int Dimensions, const FQueryRay& Ray, double& Distance, FVec3& Normal) noexcept
+{
+    const auto FromCenter = Ray.Origin - FVec3d::FromFloat(B.Desc.State.Position);
     if (B.Desc.Shape == EPhysicsShape::Sphere)
     {
-        // Use the perpendicular distance to avoid subtracting two large squared lengths.
-        const float Along = -FromCenter.Dot(Ray.Direction);
-        const auto Perp = FromCenter + Ray.Direction * Along;
-        const float Radicand = B.Desc.Radius * B.Desc.Radius - Perp.LengthSq();
+        // |offset x direction| is the perpendicular distance scaled by
+        // |direction|. Reject misses before dividing or taking a square root.
+        const double Radius = B.Desc.Radius;
+        const auto Cross = FromCenter.Cross(Ray.Direction);
+        const double Radicand = Radius * Radius * Ray.LengthSq - Cross.LengthSq();
         if (!(Radicand >= 0)) return false;
-        const float Half = std::sqrt(Radicand);
+        const double Along = -FromCenter.Dot(Ray.Direction) / Ray.Length;
+        const double Half = std::sqrt(Radicand) / Ray.Length;
         if (Along + Half < Ray.TMin || Along - Half > Distance) return false;
-        const float Entry = Along - Half;
+        const double Entry = Along - Half;
         Distance = (std::max)(Ray.TMin, Entry);
-        if (Entry >= Ray.TMin) Normal = (Perp - Ray.Direction * Half) / B.Desc.Radius;
+        if (Entry >= Ray.TMin)
+        {
+            const auto Perp = Ray.Direction.Cross(Cross) / Ray.LengthSq;
+            Normal = ((Perp - Ray.Unit * Half) / Radius).ToFloat();
+        }
         return true;
     }
 
-    float Entry = Ray.TMin;
-    float Exit = Distance;
+    double Entry = Ray.TMin;
+    double Exit = Distance;
     for (int I = 0; I < Dimensions; ++I)
     {
-        const float Origin = FromCenter.Dot(B.Axes[I]);
-        const float Direction = Ray.Direction.Dot(B.Axes[I]);
-        const float Extent = Component(B.Desc.HalfExtent, I);
+        const auto Axis = FVec3d::FromFloat(B.Axes[I]);
+        const double Origin = FromCenter.Dot(Axis);
+        const double Direction = Ray.Direction.Dot(Axis);
+        const double Extent = Component(B.Desc.HalfExtent, I);
         if (Direction == 0)
         {
             if (std::abs(Origin) > Extent) return false;
             continue;
         }
-        float Near = (-Extent - Origin) / Direction;
-        float Far = (Extent - Origin) / Direction;
+        double Near = (-Extent - Origin) * Ray.Length / Direction;
+        double Far = (Extent - Origin) * Ray.Length / Direction;
         if (Near > Far) std::swap(Near, Far);
         if (Near >= Entry)
         {
@@ -247,26 +261,32 @@ void FWorld::FindContacts(FPairs& Sample)
 
 bool FWorld::Raycast(const FRay3& Ray, FPhysicsRaycastHit& Out, std::uint64_t Mask) const noexcept
 {
-    const float Length = Ray.Direction.Length();
+    const auto Direction = FVec3d::FromFloat(Ray.Direction);
+    const double LengthSq = Direction.LengthSq();
+    const double Length = std::sqrt(LengthSq);
     if (!Mask || !Ray.Origin.IsFinite() || !(Length > 0) || !std::isfinite(Length)
         || !(Ray.TMin >= 0 && Ray.TMin <= Ray.TMax) || !std::isfinite(Ray.TMax)
         || (Planar && (Ray.Origin.Z != 0 || Ray.Direction.Z != 0))) return false;
-    FRay3 UnitRay = Ray;
-    UnitRay.Direction /= Length;
+    const FQueryRay Query{FVec3d::FromFloat(Ray.Origin), Direction, Direction / Length, Length, LengthSq, Ray.TMin};
+    const auto InsideNormal = -Query.Unit.ToFloat();
     FPhysicsRaycastHit Best;
-    Best.Distance = Ray.TMax;
+    double Closest = Ray.TMax;
     for (auto I : Active)
     {
         const auto& B = Bodies[I];
         if (!(B.Desc.Layer & Mask)) continue;
-        FVec3 Normal;
-        float Distance = Best.Distance;
-        if (!RayShape(B, Planar ? 2 : 3, UnitRay, Distance, Normal)) continue;
-        if (Best.Body.IsValid() && Distance == Best.Distance && I > Best.Body.Index) continue;
-        Best = { { I, B.Generation, WorldId }, B.Desc.UserData,
-            Ray.Origin + UnitRay.Direction * Distance, Normal, Distance };
+        auto Normal = InsideNormal;
+        double Distance = Closest;
+        if (!RayShape(B, Planar ? 2 : 3, Query, Distance, Normal)) continue;
+        if (Best.Body.IsValid() && Distance == Closest && I > Best.Body.Index) continue;
+        Closest = Distance;
+        Best.Body = { I, B.Generation, WorldId };
+        Best.UserData = B.Desc.UserData;
+        Best.Normal = Normal;
     }
     if (!Best.Body.IsValid()) return false;
+    Best.Distance = static_cast<float>(Closest);
+    Best.Point = (Query.Origin + Query.Unit * Closest).ToFloat();
     Out = Best;
     return true;
 }

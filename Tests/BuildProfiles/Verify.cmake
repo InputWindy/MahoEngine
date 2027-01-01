@@ -2,6 +2,7 @@
 set(command "${CMAKE_COMMAND}" -S "${SOURCE}" -B "${BINARY}" -G "${GENERATOR}"
     "-DMAHO_CONFIGURATION=${CONFIG}" "-DMAHO_APPLICATION_DIR=${CMAKE_CURRENT_LIST_DIR}"
     -DBUILD_TESTING=OFF -DCMAKE_DISABLE_FIND_PACKAGE_Vulkan=ON -DCMAKE_DISABLE_FIND_PACKAGE_Protobuf=ON
+    -DMAHO_OUTPUT_IN_BUILD_TREE=ON
     -DFETCHCONTENT_FULLY_DISCONNECTED=ON "-DMAHO_DEPS_CACHE_DIR=${BINARY}/empty")
 if(PLATFORM)
     list(APPEND command -A "${PLATFORM}")
@@ -36,3 +37,18 @@ if(NOT result STREQUAL "0" OR NOT log MATCHES "ComputeStandalone PASS square=49"
     message(FATAL_ERROR "Standalone computation failed:\n${log}\n${errors}")
 endif()
 message(STATUS "ComputeStandalone passed in isolated provider profile")
+
+if(WIN32 OR CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${BINARY}" --config "${CONFIG}"
+                            --target MinimalApp_assets COMMAND_ERROR_IS_FATAL ANY)
+    file(GLOB_RECURSE staged "${BINARY}/Binaries/hello.txt")
+    list(LENGTH staged copies)
+    if(NOT copies EQUAL 1)
+        message(FATAL_ERROR "Expected one isolated asset tree, got '${staged}'")
+    endif()
+    file(SHA256 "${staged}" actual)
+    file(SHA256 "${SOURCE}/Samples/MinimalApp/Assets/hello.txt" expected)
+    if(NOT actual STREQUAL expected)
+        message(FATAL_ERROR "Staged resource does not match the selected project")
+    endif()
+endif()

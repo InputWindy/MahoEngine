@@ -85,6 +85,8 @@ bool TestSpritePlayback(IAnimationService& Service)
     Tick(*A, 1.5);
     CHECK(A->GetPlayback(Left, State) && State.bFinished && State.SpriteFrame == 33);
     CHECK(!A->Seek(Left, NaN) && !A->SetPlayRate(Left, NaN));
+    CHECK(!A->CanPlay(Left, Other) && !A->CanPlay(Left, Clip, {}, -1));
+    CHECK(!A->CanPlay(Left, Clip, {NaN}) && !A->CanPlay(Left, Clip, {0, NaN}));
     CHECK(!A->Play(Left, Other) && !A->Play(Left, Clip, {}, -1));
     Tick(*A, NaN);
     CHECK(A->GetPlayback(Left, State) && State.TimeSeconds == 1);
@@ -212,8 +214,12 @@ bool TestRigAndBlend(IAnimationService& Service)
     Rig.Channel.RotationKeys = {{0, {0, 0, 0, -1}}, {2, {0, 0, 0, 1}}};
     Rig.Channel.ScaleKeys.clear();
     const auto B = World->RegisterClip(Rig.Desc());
-    CHECK(B.IsValid() && World->Play(Player, B, {}, 1));
+    CHECK(B.IsValid() && World->CanPlay(Player, B, {}, 1));
+    FAnimPlaybackState Unchanged{};
+    CHECK(World->GetPlayback(Player, Unchanged) && Unchanged.Clip == A && Unchanged.TimeSeconds == 1);
+    CHECK(World->Play(Player, B, {}, 1));
     CHECK(!World->UnregisterClip(A) && !World->UnregisterClip(B));
+    CHECK(!World->CanPlay(Player, A, {}, 0.5) && World->CanPlay(Player, A));
     CHECK(!World->Play(Player, A, {}, 0.5));
     Tick(*World, 0.5);
     FAnimPlaybackState State{};
@@ -227,9 +233,11 @@ bool TestRigAndBlend(IAnimationService& Service)
     CHECK(World->SetPaused(Player, false));
     Tick(*World, 0.5);
     CHECK(World->CopyPose(Player, Local) && Near(std::abs(Local[0].Rotation.W), 1));
-    CHECK(Near(Local[0].Position.X, 22) && World->UnregisterClip(A));
+    CHECK(Near(Local[0].Position.X, 22) && World->CanPlay(Player, A) && World->UnregisterClip(A));
+    CHECK(!World->CanPlay(Player, A));
     Rig.Bones[1].Name = "other";
-    CHECK(!World->Play(Player, World->RegisterClip(Rig.Desc())));
+    const auto WrongRig = World->RegisterClip(Rig.Desc());
+    CHECK(WrongRig.IsValid() && !World->CanPlay(Player, WrongRig) && !World->Play(Player, WrongRig));
     CHECK(World->GetPlayback(Player, State) && State.Clip == B);
     CHECK(World->DestroyInstance(Player) && World->UnregisterClip(B));
     return Service.DestroyWorld(World);

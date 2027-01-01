@@ -133,7 +133,7 @@ bool HotReload(const FDataProduct& File, const FRecipe& Recipe, const FWindow& W
                 const auto Stale = Loader.Begin(Demand,Read);
                 CHECK(Loader.PumpUntil(Stale,std::chrono::seconds(5))==EStatus::Failed);
                 CHECK(Loader.Find(Last).Value==Pinned.Value);
-                (void)Assets->CollectGarbage();
+                CHECK(Assets->TryEvictUnreferenced(Guid));
             }
             CHECK(Assets->ScanContentRoot("/Content")==1 && Assets->GetRegisteredAssetCount()==1);
             const auto Old = Loader.Begin(Demand,Read);
@@ -153,7 +153,7 @@ bool HotReload(const FDataProduct& File, const FRecipe& Recipe, const FWindow& W
             Last = Demand;
             const auto Stats = Assets->GetStats();
             if (Stats.ResidentMemoryBytes > PeakBytes) PeakBytes = Stats.ResidentMemoryBytes;
-            (void)Assets->CollectGarbage();
+            CHECK(Assets->TryEvictUnreferenced(Guid));
             const auto After = Assets->GetStats();
             CHECK(After.ResidentAssets==Before.ResidentAssets && After.ResidentMemoryBytes==Before.ResidentMemoryBytes
                 && !After.InFlightAssetLoads && !After.InFlightChunkLoads && !After.PendingCompletions);

@@ -105,7 +105,7 @@ struct FAudioStats
     std::uint32_t SampleRate          = 0u;
     std::uint16_t Channels            = 0u;
     std::uint32_t ClipCount           = 0u;
-    std::uint32_t ActiveVoiceCount    = 0u;
+    std::uint32_t ActiveVoiceCount    = 0u; ///< Occupied slots, including paused voices.
     std::uint32_t MaxVoices           = 0u;
     std::uint64_t TotalMixedFrames    = 0u;
     std::uint64_t VoicesPlayedTotal   = 0u;
@@ -113,6 +113,7 @@ struct FAudioStats
     bool          bDeviceActive       = false;
     bool          bHeadless           = true;
     std::string   BackendName;
+    std::uint64_t ResidentPcmBytes    = 0u; ///< PCM storage capacity held by the mixer, excluding metadata.
 };
 
 /// @brief Runtime Audio service (`Audio` logical module).
@@ -176,6 +177,9 @@ public:
     virtual bool SetVoicePitch(FAudioVoiceHandle Voice, float Pitch) noexcept = 0;
     virtual bool SetVoicePan(FAudioVoiceHandle Voice, float Pan) noexcept = 0;
     virtual bool SetVoicePosition2D(FAudioVoiceHandle Voice, float WorldX, float WorldY) noexcept = 0;
+    /// False when paused by either voice or clip, stolen, stopped or fully consumed.
+    /// A muted bus still advances playback. A non-looping voice releases its slot
+    /// on the output frame that advances its cursor to or beyond the clip end.
     [[nodiscard]] virtual bool IsVoicePlaying(FAudioVoiceHandle Voice) const noexcept = 0;
 
     // ── Bus & Listener Control ─────────────────────────────────────────────────────────────────
@@ -200,6 +204,16 @@ public:
     // ── Diagnostics ────────────────────────────────────────────────────────────────────────────
 
     [[nodiscard]] virtual FAudioStats GetStats() const = 0;
+
+    /// Freeze or resume all voices of the listed registrations at one mixer boundary.
+    /// Applies to future Play calls until changed or destroyed. Voice-local pauses
+    /// remain independent. Frozen voices still count against the polyphony limit
+    /// and can be stopped or stolen. Invalid handles, an unavailable device or an
+    /// unsupported backend reject the entire batch. The span is borrowed for this call.
+    [[nodiscard]] virtual bool SetClipsPaused(std::span<const FAudioClipHandle>, bool) noexcept
+    {
+        return false;
+    }
 };
 
 /// @brief Acquires a scoped lease to `IAudioService` (empty when `Audio` is not installed or stopping).

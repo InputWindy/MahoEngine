@@ -100,6 +100,7 @@ struct FAudioClipRecord
 {
     std::uint64_t      Generation = 0u;
     bool               bAlive     = false;
+    bool               bPaused    = false;
     std::uint32_t      SampleRate = 48000u;
     std::uint16_t      Channels   = 1u;
     std::uint64_t      FrameCount = 0u;
@@ -429,6 +430,9 @@ public:
     bool DestroyClip(Maho::FAudioClipHandle Clip) noexcept override
     {
         if (!IsInitialized() || !Clip.IsValid()) { return false; }
+        // Free the allocation after releasing the callback lock. clear()
+        // would pin the largest PCM block in every retired slot.
+        FAudioClipRecord Retired;
         std::lock_guard<std::mutex> Lock(Mutex);
         if (!IsInitialized() || Clip.Index >= Clips.size()) { return false; }
         FAudioClipRecord& Rec = Clips[Clip.Index];
@@ -445,9 +449,7 @@ public:
             }
         }
 
-        Rec.bAlive = false;
-        Rec.Samples.clear();
-        Rec.DebugName.clear();
+        std::swap(Rec, Retired);
         return true;
     }
 
@@ -457,6 +459,19 @@ public:
         std::lock_guard<std::mutex> Lock(Mutex);
         if (!IsInitialized() || Clip.Index >= Clips.size()) { return false; }
         return Clips[Clip.Index].bAlive && Clips[Clip.Index].Generation == Clip.Generation;
+    }
+
+    bool SetClipsPaused(std::span<const Maho::FAudioClipHandle> Batch, bool bPaused) noexcept override
+    {
+        std::lock_guard<std::mutex> Lock(Mutex);
+        if (!IsInitialized()) { return false; }
+        for (const auto Handle : Batch)
+        {
+            if (Handle.Index >= Clips.size() || !Clips[Handle.Index].bAlive
+                || Clips[Handle.Index].Generation != Handle.Generation) { return false; }
+        }
+        for (const auto Handle : Batch) { Clips[Handle.Index].bPaused = bPaused; }
+        return true;
     }
 
     [[nodiscard]] Maho::FAudioVoiceHandle Play(Maho::FAudioClipHandle Clip,
@@ -619,7 +634,7 @@ public:
         std::lock_guard<std::mutex> Lock(Mutex);
         if (!IsInitialized() || Voice.Index >= Voices.size()) { return false; }
         const FAudioVoiceRecord& V = Voices[Voice.Index];
-        return V.bActive && !V.bPaused && V.Generation == Voice.Generation;
+        return V.bActive && !V.bPaused && V.Generation == Voice.Generation && !Clips[V.Clip.Index].bPaused;
     }
 
     void SetBusVolume(Maho::EAudioBus Bus, float Volume) noexcept override
@@ -692,6 +707,7 @@ public:
         Out.BackendName       = BackendName;
         for (const FAudioClipRecord& C : Clips)
         {
+            Out.ResidentPcmBytes += C.Samples.capacity() * sizeof(float);
             if (C.bAlive) { ++Out.ClipCount; }
         }
         for (const FAudioVoiceRecord& V : Voices)
@@ -781,6 +797,7 @@ private:
                 V.bActive = false;
                 continue;
             }
+            if (Clip.bPaused) { continue; }
 
             const std::size_t BusIdx = ToBusIndex(V.Bus);
             const bool  bMuted       = bMasterMuted || BusMuted[BusIdx];
@@ -815,20 +832,6 @@ private:
 
             for (std::uint32_t Frame = 0u; Frame < FrameCount; ++Frame)
             {
-                if (V.FrameCursor >= static_cast<double>(Clip.FrameCount))
-                {
-                    if (V.bLoop)
-                    {
-                        V.FrameCursor = std::fmod(V.FrameCursor, static_cast<double>(Clip.FrameCount));
-                    }
-                    else
-                    {
-                        V.bActive = false;
-                        V.Clip    = Maho::KInvalidAudioClip;
-                        break;
-                    }
-                }
-
                 if (Gain > 0.0f)
                 {
                     const std::uint64_t F0   = static_cast<std::uint64_t>(V.FrameCursor);
@@ -866,6 +869,21 @@ private:
                 }
 
                 V.FrameCursor += Step;
+                // Retire on the frame that crosses the end, even when it
+                // is the final frame in the block. Muted voices advance too.
+                if (V.FrameCursor >= static_cast<double>(Clip.FrameCount))
+                {
+                    if (V.bLoop)
+                    {
+                        V.FrameCursor = std::fmod(V.FrameCursor, static_cast<double>(Clip.FrameCount));
+                    }
+                    else
+                    {
+                        V.bActive = false;
+                        V.Clip = Maho::KInvalidAudioClip;
+                        break;
+                    }
+                }
             }
         }
 

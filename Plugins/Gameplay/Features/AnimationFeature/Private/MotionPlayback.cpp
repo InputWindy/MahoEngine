@@ -17,9 +17,10 @@ try
         Reset();
         return EMotionResult::Invalid;
     }
-    Local.resize(C->BoneCount);
-    Model.resize(C->BoneCount);
-    if (!Animation.CopyPose(Entity, Local, Model))
+    // The same bone count and clip ID can occur on an unrelated rig.
+    // A partition can also restart playback without changing the entity.
+    const auto Sample = Animation.GetSkinSample(Registry, Entity, Database.GetSkeletonGuid());
+    if (!Sample.Instance.IsValid() || Sample.InverseBind.size() != C->BoneCount)
     {
         Reset();
         return EMotionResult::Invalid;
@@ -30,27 +31,45 @@ try
         Reset();
         return EMotionResult::Held;
     }
-    const bool Continuous = PreviousEntity == Entity && PreviousClip == C->Clip && PreviousRequest == C->Request
+    const bool SamePlayback = PreviousEntity == Entity && PreviousInstance == Sample.Instance
+        && PreviousClip == C->Clip && PreviousRequest == C->Request
         && PreviousStart == C->StartSeconds && PreviousLoop == C->bLoop
-        && C->TimeSeconds > PreviousSeconds && Previous.size() == Model.size();
-    const double Interval = Continuous ? C->TimeSeconds - PreviousSeconds : 0;
+        && Model.size() == C->BoneCount;
+    // A failed switch still observed a real pose. Reuse that pair only for
+    // an identical observation. Otherwise slide the window by one sample.
+    const bool Retry = SamePlayback && RetryInterval > 0 && PreviousSeconds == C->TimeSeconds
+        && RetryRevision == Sample.Revision;
+    const double Interval = Retry ? RetryInterval
+        : SamePlayback && C->TimeSeconds > PreviousSeconds ? C->TimeSeconds - PreviousSeconds : 0;
+    RetryInterval = 0;
+    if (!Retry)
+    {
+        Previous.swap(Model);
+        Local.resize(C->BoneCount);
+        Model.resize(C->BoneCount);
+        if (!Animation.CopyPose(Entity, Local, Model))
+        {
+            Reset();
+            return EMotionResult::Invalid;
+        }
+        PreviousEntity = Entity;
+        PreviousInstance = Sample.Instance;
+        PreviousClip = C->Clip;
+        PreviousRequest = C->Request;
+        PreviousSeconds = C->TimeSeconds;
+        PreviousStart = C->StartSeconds;
+        PreviousLoop = C->bLoop;
+    }
     Pose.resize(Database.GetBones().size());
     if (!MotionDetail::Project(Database.GetBones(), Local, Model, Previous, Interval, Pose))
     {
         Reset();
         return EMotionResult::Invalid;
     }
-    PreviousEntity = Entity;
-    PreviousClip = C->Clip;
-    PreviousRequest = C->Request;
-    PreviousSeconds = C->TimeSeconds;
-    PreviousStart = C->StartSeconds;
-    PreviousLoop = C->bLoop;
-    Previous.swap(Model);
 
     FMotionQuery Query{Pose, Intent, C->Clip, C->TimeSeconds, C->bFinished};
     auto& W = Query.Intent.Weights;
-    if (!Continuous && W.Velocity > 0 && std::isfinite(W.Velocity))
+    if (!Interval && W.Velocity > 0 && std::isfinite(W.Velocity))
     {
         // Discontinuities (including loop wraps) are not measured motion.
         W.Velocity = 0;
@@ -67,12 +86,23 @@ try
         {
             return EMotionResult::Invalid;
         }
+        auto Candidate = *C;
+        Candidate.Clip = Match.Clip;
+        Candidate.StartSeconds = Match.Seconds;
+        Candidate.bLoop = Match.bLoop;
+        ++Candidate.Request;
+        if (!Animation.CanSwitchClip(Entity, Candidate))
+        {
+            RetryInterval = Interval;
+            RetryRevision = Sample.Revision;
+            return EMotionResult::Invalid;
+        }
         auto* Next = Registry.GetComponent<FAnimationComponent>(Entity);
         if (!Next) { return EMotionResult::Invalid; }
-        Next->Clip = Match.Clip;
-        Next->StartSeconds = Match.Seconds;
-        Next->bLoop = Match.bLoop;
-        ++Next->Request;
+        Next->Clip = Candidate.Clip;
+        Next->StartSeconds = Candidate.StartSeconds;
+        Next->bLoop = Candidate.bLoop;
+        Next->Request = Candidate.Request;
         Reset();
     }
     if (Result == EMotionResult::Selected || Result == EMotionResult::Continue) { Out = Match; }

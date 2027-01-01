@@ -3,6 +3,8 @@
 
 #include <Material/SurfaceCompiler.h>
 
+#include <algorithm>
+#include <array>
 #include <span>
 
 namespace Maho
@@ -28,13 +30,36 @@ struct FLandscapeProgram
     std::vector<FControl> Controls;
 };
 
+// Half-open rectangle in the base level of a linear weight atlas. The tile
+// endpoints are samples, so map them to texel centres, not rectangle edges.
+struct FLandscapeWeightRegion
+{
+    std::uint32_t X{}, Y{}, Width{}, Height{};
+
+    [[nodiscard]] constexpr std::optional<std::array<float,4>> ScaleBias(
+        std::uint32_t AtlasWidth, std::uint32_t AtlasHeight) const noexcept
+    {
+        // Above 2^23 a float can no longer represent every half-texel.
+        if (!Width || !Height || AtlasWidth > (1u << 23) || AtlasHeight > (1u << 23)
+            || X >= AtlasWidth || Y >= AtlasHeight || Width > AtlasWidth-X || Height > AtlasHeight-Y)
+            return {};
+        const float W = static_cast<float>(AtlasWidth), H = static_cast<float>(AtlasHeight);
+        return std::array{static_cast<float>(Width-1)/W, static_cast<float>(Height-1)/H,
+                          (static_cast<float>(X)+.5f)/W, (static_cast<float>(Y)+.5f)/H};
+    }
+};
+
 // Pure authoring step. One ordinary program covers all painted tiles with
 // the same computation. Layer bodies share named resources declared in
 // Source.Inputs. TerrainWeightN and TerrainCoord are generated field names.
 // EmptyLayer is an explicit policy for an unpainted (all-zero) pixel.
+// ControlWindows is empty or indexed by control image. A nonempty entry
+// names a Float4 input holding UV scale.xy and bias.zw for that image.
+// Empty entries retain unmodified tile UVs. Supply isolated mip levels
+// with sufficient padding when using mipmapped atlases.
 [[nodiscard]] inline std::optional<FLandscapeProgram> CompileLandscapeMaterial(
     FMaterialSource Source, std::span<const FLandscapeLayer> Layers,
-    std::size_t EmptyLayer, FMaterialSourceError& Error)
+    std::size_t EmptyLayer, std::span<const std::string_view> ControlWindows, FMaterialSourceError& Error)
 {
     const auto Fail = [&](std::string Reason) -> std::optional<FLandscapeProgram>
     {
@@ -70,6 +95,8 @@ struct FLandscapeProgram
         }
         if (Depth) return Fail("Unbalanced landscape layer");
     }
+    if (!ControlWindows.empty() && ControlWindows.size() != Out.Controls.size())
+        return Fail("Specify one window entry per landscape control image");
     std::string Coord;
     for (const auto& Field : Source.Inputs)
     {
@@ -91,9 +118,22 @@ struct FLandscapeProgram
         if (!Out.Controls[I].Mask) return Fail("Unused control image between layers");
         const auto N = std::to_string(I);
         const auto Name = "TerrainWeight" + N;
+        std::string UV = "GetUV(" + Coord + ")";
+        std::string Dx = "GetUVDx(" + Coord + ")", Dy = "GetUVDy(" + Coord + ")";
+        if (!ControlWindows.empty() && !ControlWindows[I].empty())
+        {
+            const auto Field = std::ranges::find(Source.Inputs, ControlWindows[I], &FMaterialInput::Name);
+            if (Field == Source.Inputs.end() || Field->Type != EMaterialInput::Float4)
+                return Fail("Expected a Float4 landscape window for control image " + N);
+            const auto Window = "landWindow" + N;
+            Code += "vec4 " + Window + " = GetValue(" + Field->Name + ");\n";
+            UV = "clamp(" + UV + ", vec2(0), vec2(1)) * " + Window + ".xy + " + Window + ".zw";
+            Dx += " * " + Window + ".xy";
+            Dy += " * " + Window + ".xy";
+        }
         Source.Inputs.push_back({Name, EMaterialInput::Texture2D});
-        Code += "vec4 landWeights" + N + " = clamp(SampleGrad(" + Name + ", GetUV(" + Coord
-            + "), GetUVDx(" + Coord + "), GetUVDy(" + Coord + ")), vec4(0), vec4(1));\n";
+        Code += "vec4 landWeights" + N + " = clamp(SampleGrad(" + Name + ", " + UV
+            + ", " + Dx + ", " + Dy + "), vec4(0), vec4(1));\n";
     }
     const auto Weight = [](const FLandscapeLayer& Layer)
     {
@@ -143,5 +183,12 @@ surf.Metallic = landORM.z;
     }
     Out.Program = std::move(*Compiled);
     return Out;
+}
+
+[[nodiscard]] inline std::optional<FLandscapeProgram> CompileLandscapeMaterial(
+    FMaterialSource Source, std::span<const FLandscapeLayer> Layers,
+    std::size_t EmptyLayer, FMaterialSourceError& Error)
+{
+    return CompileLandscapeMaterial(std::move(Source), Layers, EmptyLayer, {}, Error);
 }
 } // namespace Maho

@@ -159,7 +159,9 @@ public:
     /// @return Number of valid `.masset` records discovered/updated.
     virtual std::size_t ScanContentRoot(std::string_view VirtualRoot = "/Content") = 0;
 
-    /// @brief Manually registers or updates an asset record (useful for tests or custom manifests).
+    /// @brief Register or move one GUID. Virtual paths use VFS normalization.
+    ///        A path owned by another GUID is rejected
+    ///        without changing either entry. Live reads retain their original manifest.
     virtual bool RegisterAssetRecord(const FAssetRecord& Record) = 0;
 
     virtual void ClearRegistry() = 0;
@@ -223,6 +225,8 @@ public:
     /// @brief Drains completed asset & chunk loads from `AssetIO` (`TMailbox`), runs main-thread
     ///        finalization, fires user callbacks, and enforces LRU memory budget.
     /// @param MaxCompletions 0 = drain all pending completions; >0 = frame time-slicing cap.
+    ///        The default provider alternates ready asset and chunk queues under contention,
+    ///        preserving FIFO within each queue even when the frame budget is one.
     /// @return Number of completions processed.
     virtual std::size_t PumpCompleted(std::size_t MaxCompletions = 0) = 0;
 
@@ -237,6 +241,12 @@ public:
     /// @param TargetBytes Keep resident memory <= TargetBytes (0 = evict all unreferenced assets).
     /// @return Number of assets evicted.
     virtual std::size_t CollectGarbage(std::uint64_t TargetBytes = 0) = 0;
+
+    /// @brief Try to drop just the current cache entry for Guid at this synchronization
+    ///        point. Does not change the manifest or cancel a live load. Returns false
+    ///        when absent, referenced, pinned, loading or unsupported by this provider.
+    ///        Like global eviction, this discards undelivered callbacks for that slot.
+    virtual bool TryEvictUnreferenced(const FAssetGuid&) { return false; }
 
     [[nodiscard]] virtual FAssetStreamingStats GetStats() const = 0;
     [[nodiscard]] virtual bool IsAsyncIOActive() const noexcept = 0;

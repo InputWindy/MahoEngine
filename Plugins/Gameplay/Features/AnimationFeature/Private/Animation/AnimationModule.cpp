@@ -237,16 +237,19 @@ public:
         return true;
     }
 
+    bool CanPlay(FAnimInstanceHandle Handle, FAnimClipHandle Clip, const FAnimPlayParams& Params,
+                 double BlendSeconds) const noexcept override
+    {
+        return PlayTarget(Find(Handle), Clip, Params, BlendSeconds) != nullptr;
+    }
+
     bool Play(FAnimInstanceHandle Handle, FAnimClipHandle Clip, const FAnimPlayParams& Params,
               double BlendSeconds) noexcept override
     {
         auto* Player = Find(Handle);
-        const auto It = Clips.find(Clip.Value);
-        if (!Accepting.load() || !Player || It == Clips.end() || !Valid(Params)
-            || !std::isfinite(BlendSeconds) || BlendSeconds < 0
-            || (BlendSeconds > 0 && Player->Source.Clip)
-            || !Player->Target.Clip->Compatible(*It->second)) { return false; }
-        Player->Play(It->second, Params, BlendSeconds);
+        const auto* Target = PlayTarget(Player, Clip, Params, BlendSeconds);
+        if (!Target) { return false; }
+        Player->Play(*Target, Params, BlendSeconds);
         UpdateMembership(Slots[Handle.Index]);
         return true;
     }
@@ -331,6 +334,16 @@ public:
     }
 
 private:
+    const std::shared_ptr<const FClip>* PlayTarget(const FPlayer* Player, FAnimClipHandle Clip,
+        const FAnimPlayParams& Params, double BlendSeconds) const noexcept
+    {
+        if (!Accepting.load() || !Player || !Valid(Params)
+            || !std::isfinite(BlendSeconds) || BlendSeconds < 0
+            || (BlendSeconds > 0 && Player->Source.Clip)) { return nullptr; }
+        const auto It = Clips.find(Clip.Value);
+        return It != Clips.end() && Player->Target.Clip->Compatible(*It->second) ? &It->second : nullptr;
+    }
+
     void SwapRows(std::uint32_t A, std::uint32_t B) noexcept
     {
         if (A == B) { return; }

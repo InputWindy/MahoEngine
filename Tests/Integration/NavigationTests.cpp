@@ -119,12 +119,28 @@ bool TestSurface(INavigationService& Nav)
     EXPECT(Find() == E::Success && std::abs(Path.Cost - Detour) < 1e-9);
     const auto BlockedRevision = Path.Revision;
     const std::array BlockGoal{ FBox3d{ {2.1, .1, -1}, {2.9, .9, 1} } };
+    // Moving/duplicating a box within the same two blocked faces changes no route.
+    // Off-surface boxes and input order must not affect this equivalence either.
+    const FBox3d ChangedBox{{1.3, .2, -1}, {1.4, .25, 1}};
+    const FBox3d Outside{{4, 0, 0}, {5, 1, 1}};
+    EXPECT(World->SyncObstacles(std::array{Outside, ChangedBox, ChangedBox}) == E::Success);
+    EXPECT(World->SyncObstacles(std::array{ChangedBox, Outside}) == E::Success);
+    EXPECT(World->GetRevision() == BlockedRevision);
+    EXPECT(Find() == E::Success && Path.Revision == BlockedRevision && std::abs(Path.Cost - Detour) < 1e-9);
+    // Validate the entire batch before publishing, even for a repeated prefix.
+    EXPECT(World->SyncObstacles(std::array{ChangedBox, FBox3d{}}) == E::InvalidInput);
+    EXPECT(World->SyncObstacles(BlockMiddle, 0) == E::LocationBudgetExceeded);
+    EXPECT(World->SyncObstacles(BlockGoal, 0) == E::LocationBudgetExceeded);
     EXPECT(World->ReplaceObstacles(BlockGoal, 0) == E::LocationBudgetExceeded);
     EXPECT(World->ReplaceObstacles(std::array{FBox3d{}}) == E::InvalidInput);
     EXPECT(Find() == E::Success && Path.Revision == BlockedRevision);
-    EXPECT(World->ReplaceObstacles(BlockGoal) == E::Success);
+    // The same number of faces can block the goal instead of the detour.
+    EXPECT(World->SyncObstacles(BlockGoal) == E::Success && World->GetRevision() == BlockedRevision + 1);
     EXPECT(Find() == E::GoalBlocked);
-    EXPECT(World->ReplaceObstacles({}) == E::Success);
+    EXPECT(World->ReplaceObstacles(BlockGoal) == E::Success && World->GetRevision() == BlockedRevision + 2);
+    EXPECT(World->SyncObstacles({}) == E::Success && World->GetRevision() == BlockedRevision + 3);
+    EXPECT(World->SyncObstacles({}) == E::Success && World->GetRevision() == BlockedRevision + 3);
+    EXPECT(World->ReplaceObstacles({}) == E::Success && World->GetRevision() == BlockedRevision + 4);
     EXPECT(Find() == E::Success && std::abs(Path.Cost - BaseCost) < 1e-9);
     EXPECT(World->ReplaceSurface({}) == E::Success && Find() == E::EmptySurface);
     Faces.clear();
@@ -183,6 +199,8 @@ bool TestFloors(INavigationService& Nav, ESpaceDimType Dim)
     EXPECT(Path.Cost == Cost && Path.Waypoints.front() == Start - Delta && Path.Waypoints.back() == Goal - Delta);
     const auto Block = FBox3d::FromCenterExtent(Goal - Delta, {.1, .1, .1});
     EXPECT(World->ReplaceObstacles(std::array{Block}) == E::Success);
+    const auto Blocked = World->GetRevision();
+    EXPECT(World->SyncObstacles(std::array{Block}) == E::Success && World->GetRevision() == Blocked);
     EXPECT(!World->FindPath(Start - Delta, Goal - Delta, UINT64_MAX, Path) && Path.Status == E::GoalBlocked);
 
     const std::array Ramp{ Floors[0], FNavAreaTriangle{Project(4, 0, 0), Project(0, 4, 0), Project(4, 4, 2)} };
@@ -258,11 +276,12 @@ bool TestConcurrentQueries(INavigationService& Nav, FTaskSystem& Tasks)
     const std::array Block{FBox3d::FromCenterExtent(Goal, {.1, .1, .1})};
     for (int I = 0; I < 16; ++I)
     {
-        if (World->ReplaceObstacles(Block) != E::Success || World->ReplaceObstacles({}) != E::Success)
+        if (World->SyncObstacles(Block) != E::Success || World->SyncObstacles(Block) != E::Success ||
+            World->SyncObstacles({}) != E::Success || World->SyncObstacles({}) != E::Success)
             Valid = false;
     }
     Tasks.Wait(Readers);
-    EXPECT(Valid.load());
+    EXPECT(Valid.load() && World->GetRevision() == Reference.Revision + 32);
     EXPECT(Nav.DestroyWorld(World));
     return true;
 }

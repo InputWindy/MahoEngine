@@ -65,8 +65,9 @@ static_assert(offsetof(GPUDriven::FCandidate,VisibilityMask)==13*sizeof(std::uin
 //                     out mat4 world, out uint word)
 // Return false for a dead slot. Live identities include generation. A slot
 // lookup may map to different physical rows in Previous and Columns. Return
-// finite transforms inside the published envelope. Keep sort depth invariant
-// for sorted translucency. No CPU active-count query or per-view repacking.
+// finite transforms inside the published envelope. For sorted alpha with
+// changing depths, provide a current per-view order (see DepthOrder.h).
+// No CPU active-count query or per-view repacking of the geometry.
 template<class TProject>
 struct TParticleDrawShader
 {

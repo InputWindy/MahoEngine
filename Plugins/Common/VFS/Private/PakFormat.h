@@ -23,6 +23,7 @@
 #pragma once
 
 #include <VFS/IVFS.h>
+#include <VFS/VirtualPath.h>
 
 #include <array>
 #include <cstddef>
@@ -72,75 +73,10 @@ inline constexpr std::uint32_t KPakCompressionNone = 0;
 
 // ── Path canonicalization (the ONE traversal guard both the module and the builder use) ────────
 
-/// @brief Longest path the archive accepts, in bytes (a runaway TOC must not allocate forever).
-inline constexpr std::size_t KPakMaxPathBytes = 1024u;
+using Maho::TryNormalizeVirtualPath;
 
 /// @brief Most entries one archive may declare (a corrupt header must not drive a huge allocation).
 inline constexpr std::uint32_t KPakMaxEntries = 262144u;
-
-/// @brief Splits a path into `/`-or-`\`-separated segments and rejects everything unsafe.
-///
-/// Rejected: an empty input, an embedded NUL, a segment that is `.` or `..` (the traversal guard),
-/// a segment containing `:` (a drive letter or a Windows alternate data stream), and an absurd length.
-/// Empty segments (`//`, a leading `/`) are skipped, so `/a//b/` and `a/b` split identically.
-/// @return `false` (leaving `OutSegments` unspecified) when the path is unsafe.
-[[nodiscard]] inline bool SplitPathSegments(std::string_view In,
-    std::vector<std::string_view>& OutSegments)
-{
-    OutSegments.clear();
-    if (In.empty() || In.size() > KPakMaxPathBytes)
-    {
-        return false;
-    }
-
-    std::size_t Pos = 0;
-    while (Pos <= In.size())
-    {
-        const std::size_t      Separator = In.find_first_of("/\\", Pos);
-        const std::string_view Segment   = (Separator == std::string_view::npos)
-            ? In.substr(Pos)
-            : In.substr(Pos, Separator - Pos);
-
-        if (!Segment.empty())
-        {
-            if (Segment == "." || Segment == "..")
-            {
-                return false; // the traversal attempt: refused before it can ever reach a backend
-            }
-            if (Segment.find(':') != std::string_view::npos
-                || Segment.find('\0') != std::string_view::npos)
-            {
-                return false;
-            }
-            OutSegments.push_back(Segment);
-        }
-
-        if (Separator == std::string_view::npos)
-        {
-            break;
-        }
-        Pos = Separator + 1u;
-    }
-    return true;
-}
-
-/// @brief Canonicalizes a VIRTUAL path to `"/a/b/c"` (no trailing slash, no empty segment).
-/// @return `false` for an empty path, for `"/"` alone, and for anything `SplitPathSegments` rejects.
-[[nodiscard]] inline bool TryNormalizeVirtualPath(std::string_view In, std::string& Out)
-{
-    Out.clear();
-    std::vector<std::string_view> Segments;
-    if (!SplitPathSegments(In, Segments) || Segments.empty())
-    {
-        return false;
-    }
-    for (const std::string_view Segment : Segments)
-    {
-        Out.push_back('/');
-        Out.append(Segment);
-    }
-    return true;
-}
 
 /// @brief Canonicalizes a MOUNT POINT: `"/"` (the root) or `"/a/b"` (via `TryNormalizeVirtualPath`).
 [[nodiscard]] inline bool TryNormalizeMountPoint(std::string_view In, std::string& Out)

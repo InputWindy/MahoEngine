@@ -1,5 +1,7 @@
 # Maho 引擎架构冻结基线
 
+2027-01-02，按[跨品类能力验收](GameReadiness.md)恢复本轮局部冻结。范围包括 Runtime 邮箱计数、VFS 路径与 Asset 生命周期、Gameplay 涉及的世界与后端、ComputeGraph 绘制接入、Graphics 透明排序与地表权重、Vulkan 入口、资产编译和构建打包接线。共享契约以本轮已验证范围为限。替代后端需核对接口并重编，网格、骨架与动画须整组重烘。机型性能、项目算法和发行条件留在项目验收。
+
 2027-01-01，分层计算 P8–P12 完成。按[交付与反例验收](ComputationDeliveryAcceptance.md)恢复冻结 ComputeGraph、几何与时序 Feature、材质、AssetCompiler 和 ComputeBake 涉及的通用契约。公共头与动态模块需要配套重编。任务、设备、资产注册与游戏状态的所有权保持不变。领域存档、算法、容量、负载与硬件数据仅作为接入实例。
 
 2027-01-01，按[分层计算冻结稿 v1](ComputationFreeze.md)完成 P0–P7。[逐项验收](ComputationAcceptance.md)覆盖主机与设备同源表达式、捕获与执行图绑定、行求值、粒子发射与重放、组合位置修正、历史覆盖、材质输出与可选 MaterialX 离线入口。涉及的 ComputeGraph、Graphics、AssetCompiler 和构建接线恢复冻结。外部调用方与动态模块需配套重编。领域算法、样例的编码和性能数据留在项目侧。未变更 TaskSystem、RDG、RHI 和资产容器的所有权或调度职责。
@@ -33,6 +35,24 @@
 冻结覆盖共享接口、数据语义、依赖方向、所有权、执行顺序约束和失败处理。各领域仍能独立选择，工具无需游戏循环，离线项目无需网络，无头模拟无需图形设备。样例、测试、工具内部流程和独立项目可以继续演进，须遵守所消费的共享协议，包括资产产物、诊断接入和构建接线。
 
 ## 清单与复核
+
+### 跨品类能力验收
+
+以 `0656c88` 为起点，按[冻结清单算法](GameplayAcceptance.md#冻结清单)纳入已跟踪文件与本轮未忽略的新文件。合计覆盖 Engine、Plugins 和共享构建，子目录不重复相加。两项工具单列。文档、样例和测试目录不纳入合计。历史表按原版本保留。
+
+| 范围 | 文件数 | SHA-256 |
+|---|---:|---|
+| Engine | 141 | `57952336fc89524d4cd61a9b45a2497d0c3ff56b8e391f8797bfbb0619fba185` |
+| Plugins | 724 | `2ccb85028be706283bacc89726466b39d99d9e8fbb9f78625ca2ff7dc38c5a23` |
+| Plugins/Common/VFS | 5 | `3104b75d84ecab4c1b9d9e69d27972386d7a9cb47808c51f7cf3f46bd177b17f` |
+| Plugins/Asset | 28 | `1fd1d1c32044b55785b11112f0bad11fff7e22f62a9a9fc4e42f176c84cbcfb0` |
+| Plugins/Gameplay | 288 | `d89553b8c561227fa9b215a4a1d1730bd14ef0eb1f5a1853af4d9ea2196ad632` |
+| Plugins/ComputeGraph | 57 | `039cd5ba7e37e4e94ebbd61331ef16954787e16518e30520cd23670e3173a89f` |
+| Plugins/Graphics | 284 | `3b818a8f65543f99f45d5f2e090753b62c8eab688c14e247834c4777e7e51a5e` |
+| Tools/AssetCompiler | 22 | `9e353e041bf86efa32336c9505034dcaf127ed191f783f623c8db8522f3360af` |
+| Tools/ComputeBake | 8 | `8e2c22fae8bbece27116a92acb9c7c4e8d50f146295f91a191266ab9a1dd2f3f` |
+| cmake、CMakeLists.txt、CMakePresets.json | 24 | `c8a1c76e2836e45bc68b9b0ebea58e4e3eafc7a270cd7732c29c9434539b71d3` |
+| 合计 | 889 | `6203e4e7ee601cccca831da6baf5476276244ad258ecb0cca32e4f0735331735` |
 
 ### 分层计算交付 P8–P12
 

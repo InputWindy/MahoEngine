@@ -819,7 +819,7 @@ bool ValidView(const FView& View)
 // The resident tables can have readers in other flight slots. Every writer
 // receives a distinct target. Only the final full-capacity versions reach
 // selection, direct raster, visibility, resolve and depth captures.
-bool GenerateGeometry(const FRenderFrameContext& Context, const FView& View, bool Sorted,
+bool GenerateGeometry(const FRenderFrameContext& Context, const FView& View, bool CpuOrder,
                       const std::shared_ptr<FResident>& Pool, Private::FGeometryRangeCache& Cache,
                       FGeometryStreams& Streams, FSceneUploadStats& Stats)
 {
@@ -832,9 +832,9 @@ bool GenerateGeometry(const FRenderFrameContext& Context, const FView& View, boo
         const auto Mask = static_cast<std::uint32_t>(Op->Outputs());
         if (!Mask || (Mask & ~15u)) return false;
         const auto Writes = [Mask](EGeometryStream S) { return (Mask & static_cast<std::uint32_t>(S)) != 0; };
-        // The CPU ordering and the spatial nodes both depend on the original
-        // candidate centers. For dynamic bounds use flat GPU culling and OIT.
-        if (Writes(EGeometryStream::Candidates) && (Sorted || View.Hierarchy) && !Op->PreservesBounds()) return false;
+        // The CPU ordering and spatial nodes use the original centres.
+        // Flat culling and device ordering consume the updated candidates.
+        if (Writes(EGeometryStream::Candidates) && (CpuOrder || View.Hierarchy) && !Op->PreservesBounds()) return false;
         if (Writes(EGeometryStream::Objects) && Pool->DeformedBlends && !Op->PreservesFixedObjects()) return false;
         const auto Ranges = Op->WriteRanges();
         const bool Compact = Ranges != FGeometryWriteRanges{};
@@ -1186,8 +1186,25 @@ bool RecordTranslucency(const FRenderFrameContext& Context, Translucency::ICompo
             Count = static_cast<std::uint32_t>(Order.size());
             Stats.Sorted += Count;
             const auto Bytes = std::as_bytes(std::span(Order));
+            if (View.TranslucentOrder && !Context.Budget.ReserveBytes(2ull*Bytes.size())) return false;
             Indices = Graph.CreateTransientBuffer({Bytes.size(), U::Storage, ERHIMemoryUsage::CpuToGpu,
                 "Translucency.Order"}, Bytes);
+            if (View.TranslucentOrder)
+            {
+                if (!Indices.IsValid()) return false;
+                const FOrderInputs Inputs{View.ViewProjection, Shared->Resources->Objects, Source.Candidates, Indices, Count};
+                const auto Sorted = Graph.CreateTransientBuffer({Bytes.size(), U::Storage, ERHIMemoryUsage::GpuOnly,
+                    "Translucency.DeviceOrder"});
+                const auto Writes = [&]
+                {
+                    return std::array{Graph.GetBufferWrites(Inputs.Objects).PassCount,
+                        Graph.GetBufferWrites(Inputs.Candidates).PassCount, Graph.GetBufferWrites(Indices).PassCount};
+                };
+                const auto Before = Writes();
+                if (!Sorted.IsValid() || !View.TranslucentOrder->Record(Context,Inputs,Sorted)
+                    || Writes()!=Before || !Graph.GetBufferWrites(Sorted).WriteFirst) return false;
+                Indices = Sorted;
+            }
         }
         else Indices = Pool.TransparentIDs.Import(Graph);
         if (!Indices.IsValid() || Runs.empty()) return false;
@@ -1358,6 +1375,11 @@ struct FGeometryBackend::FState
     {
         auto& Graph = Context.Builder;
         const auto& S = *View.Scene;
+        const auto ValidOrder = [&](const FView& V)
+        {
+            return !V.TranslucentOrder || (!V.DepthOnly && TranslucentPass && TranslucentPass->Sorted);
+        };
+        if (!ValidOrder(View)) return false;
         const bool Generated = !View.Operations.empty();
         if (Generated && S.Batches.empty()) return false;
         if (!Generated && !Ranges.Retire(Graph)) return false;
@@ -1392,6 +1414,7 @@ struct FGeometryBackend::FState
             for (std::size_t I = 0; I < Captures->Views.size(); ++I)
             {
                 const auto& Capture = Captures->Views[I];
+                if (!ValidOrder(Capture)) return false;
                 if (!Capture.Operations.empty() && (Capture.GeometryHistoryKey != View.GeometryHistoryKey
                     || !std::ranges::equal(Capture.Operations, View.Operations))) return false;
                 if (Conflicts(Capture.DepthOnly, View.DepthOnly) || !ValidView(Capture) || Capture.Scene != View.Scene || SharesWrites(Capture, View)
@@ -1485,8 +1508,19 @@ struct FGeometryBackend::FState
                     static_cast<std::uint32_t>(S.Objects.size()), static_cast<std::uint32_t>(S.Candidates.size()),
                     static_cast<std::uint32_t>(S.Vertices.size()), static_cast<std::uint32_t>(S.Indices.size()),
                     Raster.PreviousGraphId};
-                const bool Sorted = !Pool->Transparent.empty() && TranslucentPass && TranslucentPass->Sorted;
-                if (!GenerateGeometry(Context, View, Sorted, Pool, Ranges, Streams, Main.Uploads)) return false;
+                bool CpuOrder = false;
+                if (!Pool->Transparent.empty() && TranslucentPass && TranslucentPass->Sorted)
+                {
+                    const auto NeedsCentres = [&](const FView& V, std::size_t Index)
+                    {
+                        return !V.DepthOnly && !V.TranslucentOrder
+                            && (Pool->TransparentLayers.For(V.Purpose(Index)) & V.VisibilityMask) != 0u;
+                    };
+                    CpuOrder = NeedsCentres(View,0);
+                    for (std::size_t I=0; !CpuOrder && I<Count; ++I)
+                        CpuOrder = NeedsCentres(Captures->Views[I],I+1);
+                }
+                if (!GenerateGeometry(Context, View, CpuOrder, Pool, Ranges, Streams, Main.Uploads)) return false;
                 Requests.Candidates = Streams.Candidates;
                 Resources.Objects = Streams.Objects;
                 Resources.Vertices = Streams.Vertices;

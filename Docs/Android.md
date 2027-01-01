@@ -95,6 +95,35 @@ int FApplication::OnRun()
 3. 系统要求保存时，App Glue 立即复制最近发布的快照。`SaveState` 事件用于通知本次保存请求已处理。等到收到事件才发布会错过本次保存。
 4. Activity 重建或后台进程被回收后，系统如有保留快照，新入口能读取它。需要长期保留的内容请写入[应用数据目录](HAL-Paths.md)。
 
+## 实际玩法与离屏绘制
+
+[AndroidGameplay](../Tests/E2E/AndroidGameplay/CMakeLists.txt) 将同一份桌面集成用例打进设备进程，使用框架正常入口和静态插件装配。每个用例用独立构建目录。Motion 覆盖物理和导航，Media 覆盖无声混音及 Lua，Assets 覆盖 VFS 和跨世界流送，Forward 运行 Mobile 前向路径并逐像素核对地表位移、深度和颜色。
+
+在源码根用 PowerShell 执行。先按上文配置 SDK、JDK、NDK，设置 `$serial` 为专用测试设备的 adb 标识。以下示例面向 x86_64 模拟器。ARM64 设备改用 `arm64-v8a`。Forward 需要已授权的 VMA 头文件和该 ABI 的 shaderc。下面第一条构建指令从 NDK 27.2 自带的源码离线生成 shaderc，可以在多个项目间复用。仅做前三项时可以跳过。ndk-build 要求路径不含空格。
+
+```powershell
+$abi = 'x86_64'
+$root = Join-Path (Get-Location) 'Build/android-check'
+cmake "-DABI=$abi" "-DOUTPUT=$root/shaderc" -P cmake/Android/Shaderc.cmake
+if ($LASTEXITCODE) { throw 'shaderc' }
+foreach ($case in 'Motion','Media','Assets','Forward') {
+    $build = "$root/$abi-$case"
+    cmake --preset android-development -B $build "-DANDROID_ABI=$abi" `
+        "-DMAHO_APPLICATION_DIR=$PWD/Tests/E2E/AndroidGameplay" "-DMAHO_DEVICE_CASE=$case" `
+        "-DMAHO_ANDROID_SHADERC_ROOT=$root/shaderc" -DMAHO_OUTPUT_IN_BUILD_TREE=ON
+    if ($LASTEXITCODE) { throw "Configure $case" }
+    cmake --build $build --target maho_package
+    if ($LASTEXITCODE) { throw "Package $case" }
+    cmake "-DSERIAL=$serial" "-DAPK=$build/Packages/Device$case.apk" `
+        -P Tests/E2E/AndroidGameplay/Run.cmake
+    if ($LASTEXITCODE) { throw "Run $case" }
+}
+```
+
+[运行脚本](../Tests/E2E/AndroidGameplay/Run.cmake) 在指定设备上安装或更新对应的测试包，停止该包的旧进程并启动新进程。通过本轮标记、ActivityManager 的包名和进程号核对 `MahoMain` 退出值。设备若过滤系统日志，脚本不能确认成功。Shipping 交叉构建用 `android-shipping`，未签名包只检查封装。设备条件和实测结果见[跨品类验收](GameReadiness.md)。
+
+重复安装同包名的 Development 包时，应保留调试签名和生成它的构建目录。签名不匹配时 Android 会拒绝覆盖，脚本不会自动卸载已有应用。换构建目录时可用新的专用测试设备，或继续使用原签名。
+
 ## 验证
 
 在已解锁的 ARM64 测试设备安装 Development 示例。将 `SERIAL` 替换为 `adb devices` 列出的目标序列号。
@@ -119,6 +148,8 @@ cmake -DSERIAL=SERIAL "-DAPK=Build/android-lifecycle/Packages/AndroidLifecycle.a
 
 成功时打印 `Android lifecycle checks passed`。脚本检查首帧提交、焦点和内存事件、前后台往返、窗口重建、进程重建后的状态恢复、系统返回和主动退出。签名冲突时请检查设备上的测试包是否来自另一个构建目录。
 
-要单独验证同进程 Activity 重建，可重新启动测试应用并在设备设置中调整字体大小，再切回应用。用 `adb -s SERIAL logcat -d -s MahoLifecycle:I Maho:I` 查看同一进程中旧入口的 `LEAVE exit=1 destroyed=1` 和新入口的 `ENTER restored=1 count=2`。验证后恢复原字体设置。
+示例每次进入 `MahoMain` 都将快照中的单字节计数加一。冷启动首个入口应为 `restored=0 count=1`。系统可能在首次获焦前多次重建 Activity。脚本逐次核对旧入口正常退出和新入口恢复的计数，只由最后一个入口证明窗口提交和获焦。普通前后台往返须保留原进程和入口。回收进程后 PID 须变化，恢复计数须在最后一次入口的基础上再加一，超过 255 时回到 0。
+
+要单独验证同进程 Activity 重建，可重新启动测试应用并在设备设置中调整字体大小，再切回应用。用 `adb -s SERIAL logcat -d -s MahoLifecycle:I Maho:I` 查看同一进程中旧入口的 `LEAVE exit=1 destroyed=1` 和新入口的 `ENTER restored=1`，核对计数递增。验证后恢复原字体设置。
 
 详见 [NDK 原生应用说明](https://developer.android.com/ndk/guides/concepts)、[zipalign](https://developer.android.com/tools/zipalign) 和 [apksigner](https://developer.android.com/tools/apksigner)。

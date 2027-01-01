@@ -47,17 +47,21 @@ FBytes Read(const Fs::path& File)
 }
 
 constexpr std::string_view Xml = R"xml(<materialx version="1.39">
-  <image name="fabric" type="color3">
-    <input name="file" type="filename" value="../Textures/Canvas.tga" colorspace="srgb_texture" />
-    <input name="filtertype" type="string" value="closest" />
-    <input name="uaddressmode" type="string" value="clamp" />
-    <input name="vaddressmode" type="string" value="clamp" />
-  </image>
+  <nodegraph name="Swatch">
+    <input name="albedo" type="filename" value="../Textures/Canvas.tga" colorspace="srgb_texture" />
+    <image name="fabric" type="color3">
+      <input name="file" type="filename" interfacename="albedo" />
+      <input name="filtertype" type="string" value="closest" />
+      <input name="uaddressmode" type="string" value="clamp" />
+      <input name="vaddressmode" type="string" value="clamp" />
+    </image>
+    <output name="color" type="color3" nodename="fabric" />
+  </nodegraph>
   <geompropvalue name="light" type="float">
     <input name="geomprop" type="string" value="gain" />
   </geompropvalue>
   <surface_unlit name="glow" type="surfaceshader">
-    <input name="emission_color" type="color3" nodename="fabric" />
+    <input name="emission_color" type="color3" nodegraph="Swatch" output="color" />
     <input name="emission" type="float" nodename="light" />
     <input name="opacity" type="float" value="0.75" />
   </surface_unlit>

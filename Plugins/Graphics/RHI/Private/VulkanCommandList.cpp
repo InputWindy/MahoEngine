@@ -1511,7 +1511,7 @@ void FVulkanCommandList::DrawIndexedIndirectCount(FRHIBufferHandle ArgBuffer, st
 		return Fail();
 	}
 	if (!PrepareDrawOrDispatch(VK_PIPELINE_BIND_POINT_GRAPHICS, true)) return;
-	vkCmdDrawIndexedIndirectCount(CommandBuffer, ArgResolved.Buffer, Offset, CountResolved.Buffer,
+	Context.DynamicFunctions().CmdDrawIndexedIndirectCount(CommandBuffer, ArgResolved.Buffer, Offset, CountResolved.Buffer,
 		CountOffset, MaxDrawCount, Stride);
 }
 

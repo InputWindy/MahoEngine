@@ -38,6 +38,14 @@ bool DecodeParticle(uint slot, bool previous, out uvec4 identity, out mat4 world
 3. 编译 `TParticleDrawShader<TProject>`。在 `FBufferState::RecordRDG` 录制完成设备生产者后、回调返回前，用 `ComputeParticlesRDG::FTransition::Capture` 保存列对。录制成功再由 `TDeviceParticles<TProject>` 绑定槽表、列对、管线和上一次绘制该状态的已接纳图编号。跨步、重置或匹配不确定时传 0。主视仍须正确设置 `GeometryHistoryKey` 与相机历史。
 4. 本图按容量执行一次投影，重写对象矩阵和载荷，保留候选范围与绘制信息。死槽的候选可见性归零，载荷清空，历史失效。只有同槽的完整身份连续且图编号匹配时才沿用旧矩阵。失去对应关系时保守拒绝历史。逐实例覆盖率与半透明沿用原有运动限制。
 
-每个槽写入 144 字节对象和 64 字节候选，空槽同样写入。紧凑区间还要合入驻留表。GPU 剔除产生实际绘制数。主视、捕获、同图的 `Shadow=true` 深度投影共用结果。独立 CSM/VSM 的主机投影包不能读取这个流。项目要保证最终几何始终位于已发布的保守边界内，排序透明还须保持原排序深度有效。适合固定拓扑及有界移动，不提供随粒子位置重新排序、跨逻辑槽追踪身份或动态扩容。
+每个槽写入 144 字节对象和 64 字节候选，空槽同样写入。紧凑区间还要合入驻留表。GPU 剔除产生实际绘制数。主视、捕获、同图的 `Shadow=true` 深度投影共用结果。独立 CSM/VSM 的主机投影包不能读取这个流。项目要保证最终几何始终位于已发布的保守边界内。适合固定拓扑及有界移动，不提供跨逻辑槽追踪身份或动态扩容。
 
 [解码和接入](../../../Tests/Integration/ComputeGeometry/ParticleScene.h) 与 [图形验收](../../../Tests/Integration/ComputeGeometry/ParticleDraw.cpp) 展示物理行轮转、同槽替换、清空、恢复及晚取消重试。
+
+## 随设备模拟更新透明顺序
+
+默认排序 Alpha 使用发布时的包围盒中心。如果透明刚体在模拟中交换远近，固定中心会给出过期的混合顺序。可用 [FDeviceDepthOrder](Public/ComputeRendering/DepthOrder.h) 读取几何操作写出的本帧刚体矩阵。项目将几何原点放在期望的排序点，并确保经过视图层和用途筛选的透明候选共用一个刚体批次及一个材质程序。
+
+在 Feature 中持有一个 `FDeviceDepthOrder Order`，附加时检查 `Order.Initialize(*Context.ShaderCompiler, Error)`。在每个需要动态排序的彩色视图设置 `View.TranslucentOrder = &Order`。同一实例可以服务多个视图，各视图按独立矩阵计算反向深度 z/w，从远到近，同深度按候选编号递增。只重排索引，模拟行、几何行与历史身份保持不变。无须将粒子数或位置回读到主机。不要为纯深度或加权 OIT 视图指定该提供方。
+
+每视图有 N 个参与候选时，CPU 收集并上传 4N 字节的索引，GPU 输出 4N 字节的排序结果。每 64 项在共享内存内排序，随后每轮通过二分查找归并相邻有序段，最坏工作量为 O(N log² N)。N ≤ 64 无额外键缓冲，65 到 128 项占 8N 字节，更大规模交替使用两份共 16N 字节的临时键缓冲。活粒数为零时仍按候选容量工作。该策略不处理相交表面、同一段内的自遮挡或顶点位移改变的真实逐像素次序。参见[双视图交叉测试](../../../Tests/Integration/ComputeGeometry/Crossing.h)。

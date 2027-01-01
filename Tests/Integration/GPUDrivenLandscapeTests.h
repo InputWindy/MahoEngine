@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Maho Engine contributors.
-// The actual terrain pass must use a tile's binding on both visibility paths.
+// With or without a visibility request, terrain uses its direct heightfield pass.
 void TestLandscapeLayers(FRun& Run)
 {
     auto& Device = Run.Assets.Device;
@@ -36,8 +36,38 @@ void TestLandscapeLayers(FRun& Run)
     Bad[1] = {1, "/* return; */ surf.BaseColor = vec3(0); // }"};
     EXPECT(CompileLandscapeMaterial(Source, Bad, 2, Diagnostic));
 
+    // UV0 covers the whole tile, while UV1 belongs to the height atlas.
+    // Two paint atlases pack the same tiles in opposite order.
+    Source.Name = "Packed terrain";
+    Source.Inputs.push_back({"PaintWindow", E::Float4});
+    Source.Inputs.push_back({"MaskWindow", E::Float4});
+    const std::array<std::string_view, 2> Windows{"PaintWindow", "MaskWindow"};
+    const auto Packed = CompileLandscapeMaterial(Source, Layers, 2, Windows, Diagnostic);
+    EXPECT(Packed && Packed->Program.TextureCount == Program->Program.TextureCount);
+    EXPECT(!CompileLandscapeMaterial(Source, Layers, 2, std::span(Windows).first(1), Diagnostic));
+    for (auto Name : {"Tint", "Absent", "DetailMap"})
+    {
+        auto Invalid = Windows;
+        Invalid[0] = Name;
+        EXPECT(!CompileLandscapeMaterial(Source, Layers, 2, Invalid, Diagnostic));
+    }
+    auto Mixed = Windows;
+    Mixed[1] = {};
+    const auto Partial = CompileLandscapeMaterial(Source, Layers, 2, Mixed, Diagnostic);
+    EXPECT(Partial && Partial->Program.Find("PaintWindow") && !Partial->Program.Find("MaskWindow"));
+    constexpr FLandscapeWeightRegion Start{0,0,2,1}, End{2,0,2,1}, Point{0,0,1,1};
+    static_assert(Start.ScaleBias(4,1) == FShaderFloat4{.25f,0,.125f,.5f});
+    static_assert(End.ScaleBias(4,1) == FShaderFloat4{.25f,0,.625f,.5f});
+    static_assert(FLandscapeWeightRegion{2,1,1,3}.ScaleBias(4,4) == FShaderFloat4{0,.5f,.625f,.375f});
+    static_assert(!Start.ScaleBias(0,1) && !Start.ScaleBias(4,0) && !End.ScaleBias(3,1));
+    static_assert(!Point.ScaleBias((1u << 23) + 1u,1));
+    static_assert(!FLandscapeWeightRegion{0,0,0,1}.ScaleBias(4,1));
+    static_assert(!FLandscapeWeightRegion{1,1,1,UINT32_MAX}.ScaleBias(4,4));
+    static_assert(!FLandscapeWeightRegion{UINT32_MAX,0,2,1}.ScaleBias(4,1));
+
     std::optional<FGeometry> Geometry;
     FCountProbe Counts;
+    FAssets Atlas{Device, Renderer};
     FAssets First{Device, Renderer}, Second{Device, Renderer}, Third{Device, Renderer}, Owned{Device, Renderer};
     Owned.Upload();
     const auto Control = [&](FSurfaceImage& Image, const std::array<FPixel, 4>& Pixels)
@@ -53,7 +83,10 @@ void TestLandscapeLayers(FRun& Run)
     Control(First.Albedo, {R, RG, A, Clear});
     Control(Second.Albedo, {Clear, Clear, Clear, Clear});
     Control(Third.Albedo, {R, R, R, R});
+    Control(Atlas.Albedo, {R, FPixel{0,255,0,0}, FPixel{0,0,255,0}, A});
     constexpr FAssetGuid FirstMap{50,1}, SecondMap{50,2};
+    constexpr FAssetGuid PackedGround{50,3}, PackedLeft{50,4}, PackedRight{50,5};
+    constexpr FAssetGuid LeftWindow{50,6}, RightWindow{50,7};
     std::string Error;
     const std::array ControlA{First.Albedo, Second.Albedo};
     const std::array ControlB{Second.Albedo, Third.Albedo};
@@ -73,8 +106,14 @@ void TestLandscapeLayers(FRun& Run)
     Tampered = {};
     Tampered.Landscape = L->Landscape;
     EXPECT(!LandscapeDetail::ValidPaint(Tampered));
+    const std::array Atlases{Atlas.Albedo, First.Albedo};
+    auto PL = MakeLandscapeSurface(*Packed, {PackedGround, LeftWindow}, PackedLeft, Atlases, Error);
+    auto PR = MakeLandscapeSurface(*Packed, {PackedGround, RightWindow}, PackedRight, Atlases, Error);
+    EXPECT(PL && PR);
+    EXPECT(PL->Bind("PaintWindow", *Start.ScaleBias(4,1)) && PL->Bind("MaskWindow", *End.ScaleBias(4,1)));
+    EXPECT(PR->Bind("PaintWindow", *End.ScaleBias(4,1)) && PR->Bind("MaskWindow", *Start.ScaleBias(4,1)));
     std::vector<FSurface> Surfaces;
-    for (auto* S : {&*L, &*Rhs})
+    for (auto* S : {&*L, &*Rhs, &*PL, &*PR})
     {
         S->Model = ESurfaceModel::Unlit;
         EXPECT(S->Bind("Tint", FShaderFloat4{1,0,0,0}));
@@ -88,7 +127,7 @@ void TestLandscapeLayers(FRun& Run)
     WaitForPrograms(*Geometry, *Renderer.GetMaterial());
 
     const FHeightSource Grid{Height, 2, 2, 0, 0, {2.f, 2.f}, 0.f, .5f, {}};
-    const std::array Ids{Left, Right};
+    const std::array Ids{Left, Right, PackedLeft, PackedRight};
     auto Backend = CreateBackend();
     const auto Build = [&](FAssetGuid Map)
     {
@@ -113,6 +152,7 @@ void TestLandscapeLayers(FRun& Run)
         View.Visibility = Resolve ? &Visibility : nullptr;
         const auto G = Run.Enqueue(Landscape, 1, 0);
         EXPECT(Renderer.WaitForSubmissions() && G.GetStatus() == ERDGSubmitStatus::Accepted);
+        EXPECT(!Counts.HasVisibility); // Only opaque rigid geometry produces a visibility ID buffer.
         Run.Read(G.Slot);
         Counts.Check(Device, *Scene, {0,0,0,1});
     };
@@ -188,9 +228,43 @@ void TestLandscapeLayers(FRun& Run)
         Near(127, Yellow);
         std::swap(Pair[0], Pair[1]);
     }
+    // Without a per-image window, x=63 reads A instead of G and both tiles
+    // repeat the whole atlas. Check every centre in each half, including
+    // the two pixels on either side of the seam.
+    Pair[0].Payload = FLandscapeProxy{Height, PackedGround, LeftWindow, 1, 1};
+    Pair[1].Payload = FLandscapeProxy{Height, PackedGround, RightWindow, 1, 1};
+    const auto CheckPacked = [&](bool Resolve, bool Single)
+    {
+        View.Visibility = Resolve ? &Visibility : nullptr;
+        const auto G = Run.Enqueue(Landscape, 1, 0);
+        EXPECT(Renderer.WaitForSubmissions() && G.GetStatus() == ERDGSubmitStatus::Accepted);
+        EXPECT(!Counts.HasVisibility);
+        Run.Read(G.Slot);
+        for (unsigned X = 0; X < Side/2; ++X)
+        {
+            const auto GreenByte = static_cast<std::uint8_t>((2*X + 1)*255 / Side);
+            Near(X, Single ? Red : FPixel{static_cast<std::uint8_t>(255 - GreenByte), GreenByte, 0, 255});
+            // Second control contributes yellow, with equal weight.
+            Near(X + Side/2, {128, static_cast<std::uint8_t>((255 + GreenByte)/2), 128, 255});
+        }
+    };
+    for (bool Resolve : {false, true})
+    {
+        View.Scene = Backend->Build({Publish(Pair), {}, {}, {}, {&Half,1}, Ids, {}, Bindings}, Error);
+        EXPECT(View.Scene && View.Scene->Batches.size() == 2);
+        CheckPacked(Resolve, false);
+        std::swap(Pair[0], Pair[1]);
+    }
+    // Retarget only the left tile's first control without republishing
+    // geometry. A one-texel window has zero gradients on both axes.
+    const auto [SX, SY, BX, BY] = *Point.ScaleBias(4,1);
+    EXPECT(Geometry->SetSurfaceValue(PackedLeft, "PaintWindow", {SX, SY, BX, BY}));
+    CheckPacked(false, true);
+    CheckPacked(true, true);
     View = {};
     EXPECT(Owned.Release());
-    std::printf("Landscape 5 layers, 2 control maps, 2 painted variants, 1 draw per tile, "
+    std::printf("Landscape 5 layers, 2 control maps, 2 whole + 2 atlas rows, 1 draw per tile, "
+                "opposite packing and single-texel update verified, direct terrain, "
                 "stable geometry copies=0, warm CPU to acceptance p50/p95 %.1f/%.1f us\n",
                 AcceptedUs[10], AcceptedUs[19]);
 }

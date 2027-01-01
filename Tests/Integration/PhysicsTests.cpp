@@ -203,6 +203,95 @@ void CheckQueries(IPhysicsService& Physics, ESpaceDimType Dimension)
     MAHO_VERIFY(Physics.DestroyWorld(World));
 }
 
+bool CheckRayIntervals(IPhysicsService& Physics, ESpaceDimType Dimension)
+{
+    FPhysicsWorldDesc Desc{};
+    Desc.Dimension = Dimension;
+    Desc.Gravity = {};
+    Desc.SubSteps = 1;
+    auto* World = Physics.CreateWorld(Desc);
+    MAHO_VERIFY(World);
+    FPhysicsBodyDesc Moving{};
+    Moving.Motion = EPhysicsMotion::Kinematic;
+    Moving.State.Position = {60, 80, 0};
+    Moving.State.LinearVelocity = {3, 4, 0};
+    Moving.Radius = 1;
+    Moving.Layer = 1;
+    const auto Ball = World->CreateBody(Moving);
+    FPhysicsBodyDesc Trigger{};
+    Trigger.Motion = EPhysicsMotion::Static;
+    Trigger.Shape = EPhysicsShape::Box;
+    Trigger.State.Position = {20, 22, 0};
+    Trigger.HalfExtent = {2, 1, 1};
+    Trigger.Layer = 2;
+    Trigger.bSensor = true;
+    const auto Box = World->CreateBody(Trigger);
+    MAHO_VERIFY(Ball.IsValid() && Box.IsValid());
+
+    // Exact integer triangles. The sphere center ends at 21*(3,4), so
+    // first contact is 21*5 - 1. The box starts at Y=21 along (20,21).
+    const auto Check = [&](FPhysicsBodyHandle Target, std::uint64_t Mask, FVec3 Direction, float Range)
+    {
+        FRay3 Ray{{}, Direction, 0, Range};
+        FPhysicsRaycastHit Hit{};
+        const bool AtLimit = World->Raycast(Ray, Hit, Mask);
+        Ray.TMax = std::nextafter(Range, 0.f);
+        const bool TooShort = World->Raycast(Ray, Hit, Mask);
+        Ray.TMin = Ray.TMax = Range;
+        const bool AtPoint = World->Raycast(Ray, Hit, Mask);
+        Ray.TMin = 0;
+        Ray.TMax = Range + 1;
+        const bool Beyond = World->Raycast(Ray, Hit, Mask);
+        if (AtLimit && !TooShort && AtPoint && Beyond && Hit.Body == Target && Hit.Distance == Range)
+            return true;
+        std::fprintf(stderr, "Physics ray layer=%llu range=%g limit=%d short=%d point=%d actual=%.9g\n",
+            static_cast<unsigned long long>(Mask), Range, AtLimit, TooShort, AtPoint, Hit.Distance);
+        return false;
+    };
+    MAHO_VERIFY(World->Step(1));
+    bool Valid = Check(Ball, 1, {3, 4, 0}, 104);
+    Valid &= Check(Box, 2, {20, 21, 0}, 29);
+    FPhysicsRaycastHit Front{};
+    Valid &= World->Raycast({{}, {3, 4, 0}, 0, 104}, Front, 1) &&
+        Near(Front.Point.X, 62.4f) && Near(Front.Point.Y, 83.2f) &&
+        Near(Front.Normal.X, -.6f) && Near(Front.Normal.Y, -.8f);
+    Valid &= World->Raycast({{}, {20, 21, 0}, 0, 29}, Front, 2) &&
+        Near(Front.Point.X, 20) && Near(Front.Point.Y, 21) && Near(Front.Normal.Y, -1);
+    MAHO_VERIFY(World->SetBodyState(Ball, Moving.State));
+    MAHO_VERIFY(World->Step(.125) && World->Step(.375) && World->Step(.5));
+    Valid &= Check(Ball, 1, {3, 4, 0}, 104);
+    if (Dimension != ESpaceDimType::Space2D)
+    {
+        FPhysicsRaycastHit Hit{};
+        FRay3 Tangent{{0, 0, 1}, {3, 4, 0}, 0, 106};
+        Valid &= World->Raycast(Tangent, Hit, 1) && Hit.Body == Ball && Hit.Distance == 105 && Near(Hit.Normal.Z, 1);
+        Tangent.Origin.Z = std::nextafter(1.f, 2.f);
+        Valid &= !World->Raycast(Tangent, Hit, 1) && Hit.Body == Ball && Hit.Distance == 105;
+    }
+    // Normalizing (5,12) before projecting can still round above 91 in
+    // double precision. The scale of a nonzero direction does not set range.
+    Moving.State.Position = {35, 84, 0};
+    Moving.State.LinearVelocity = {};
+    MAHO_VERIFY(World->SetBodyState(Ball, Moving.State));
+    for (const float Scale : {0x1p-90f, 1.f, 0x1p90f})
+    {
+        Valid &= Check(Ball, 1, {5 * Scale, 12 * Scale, 0}, 90);
+        Valid &= Check(Box, 2, {20 * Scale, 21 * Scale, 0}, 29);
+    }
+    const FVec3 Direction{5, 12, 0};
+    FPhysicsRaycastHit Exit{};
+    Valid &= World->Raycast({{}, Direction, 92, 92}, Exit, 1) && Exit.Distance == 92;
+    Valid &= !World->Raycast({{}, Direction, std::nextafter(92.f, 93.f), 93}, Exit, 1) && Exit.Distance == 92;
+    // The two entry distances round to the same returned float. Select the
+    // nearest shape first, reserving the slot tie break for equal distances.
+    Moving.Radius = std::nextafter(1.f, 2.f);
+    const auto Nearer = World->CreateBody(Moving);
+    MAHO_VERIFY(Nearer.IsValid());
+    Valid &= World->Raycast({{}, Direction, 0, 91}, Exit, 1) && Exit.Body == Nearer && Exit.Distance == 90;
+    MAHO_VERIFY(Physics.DestroyWorld(World));
+    return Valid;
+}
+
 void CheckRotatedBoxesAndRollback(IPhysicsService& Physics)
 {
     FPhysicsWorldDesc Desc;
@@ -376,6 +465,7 @@ class FPhysicsTestApp final : public FEngineBase
             CheckFallingBodies(*Physics, Dimension);
             CheckQueries(*Physics, Dimension);
             CheckTransientOverlap(*Physics, Dimension);
+            if (!CheckRayIntervals(*Physics, Dimension)) return 1;
         }
         CheckParallelWorlds(TaskSystem());
         MAHO_VERIFY(Physics->GetWorldCount() == 0);

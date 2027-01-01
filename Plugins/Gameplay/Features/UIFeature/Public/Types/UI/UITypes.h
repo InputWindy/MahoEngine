@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1798,6 +1799,9 @@ struct FUIInputCapture
 	std::bitset<5> Buttons;
 	std::uint64_t LastInputFrame = 0;
 	std::uint64_t TextSession = 0;
+	// Current or most recently released UI contact in this update. Zero
+	// is a valid id. A physical mouse, cancellation or no capture has none.
+	std::optional<std::uint64_t> TouchId;
 };
 
 /// Read-only diagnostics. Readers copy metadata only, never controls or user text.

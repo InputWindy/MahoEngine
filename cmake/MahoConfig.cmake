@@ -95,8 +95,16 @@ if(MAHO_IOS_SIMULATOR)
 else()
     set(MAHO_VARIANT "${MAHO_PLATFORM}/${MAHO_ARCH}/${MAHO_CONFIGURATION}")
 endif()
-set(MAHO_BIN_DIR "${CMAKE_SOURCE_DIR}/Binaries/${MAHO_VARIANT}")
-set(MAHO_PACKAGE_DIR "${CMAKE_SOURCE_DIR}/Packages/${MAHO_VARIANT}")
+# Two projects may share the same checkout, platform and configuration.
+# Opt in per build tree so executables, modules, assets and packages move together.
+option(MAHO_OUTPUT_IN_BUILD_TREE "Keep runtime and packaged outputs under the build directory" OFF)
+if(MAHO_OUTPUT_IN_BUILD_TREE)
+    set(MAHO_OUTPUT_ROOT "${CMAKE_BINARY_DIR}")
+else()
+    set(MAHO_OUTPUT_ROOT "${CMAKE_SOURCE_DIR}")
+endif()
+set(MAHO_BIN_DIR "${MAHO_OUTPUT_ROOT}/Binaries/${MAHO_VARIANT}")
+set(MAHO_PACKAGE_DIR "${MAHO_OUTPUT_ROOT}/Packages/${MAHO_VARIANT}")
 message(STATUS "Maho ${MAHO_VARIANT} | modular=${MAHO_MODULAR}")
 
 # Keep each compiler/toolchain's own optimization and runtime flags.

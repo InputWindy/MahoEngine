@@ -53,6 +53,7 @@ struct FPublisherPeer
     std::shared_ptr<FSelection> Selection;
     mutable FInstalledSet Confirmed, Pending;
     FCommandOutbox Events;
+    bool RenewGrant = false;
     FPublisherPeer(FReplicationScope S, IReplicationStream& State, FCommandLimits Limits)
         : Scope(S), Stream(&State), Events(S, Limits, ECommandLane::Event) {}
 };
@@ -72,7 +73,12 @@ struct FNotice
 {
     std::size_t Index;
     FReplicationChange Change;
-    struct FCondition { FReplicationKey Key; bool Initial, Changed; };
+    struct FCondition
+    {
+        FReplicationKey Key;
+        bool Initial, Changed;
+        FId Grant; // zero for fields whose visibility does not require ownership
+    };
     std::vector<FCondition> Required;
 };
 } // namespace Replica

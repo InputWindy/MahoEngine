@@ -109,10 +109,38 @@ constexpr std::string_view Solid = R"xml(<?xml version="1.0"?>
   </surfacematerial>
 </materialx>)xml";
 
+// A published graph supplies one image to two outputs. Standard Surface
+// needs color3 opacity even though the authored mask is always scalar.
+constexpr std::string_view Film = R"xml(<materialx version="1.38">
+  <nodegraph name="Sheet">
+    <input name="file" type="filename" value="swatch.tga" colorspace="srgb_texture"/>
+    <input name="fade" type="float" value="0.5"/>
+    <image name="map" type="color4"><input name="file" type="filename" interfacename="file"/></image>
+    <convert name="rgb" type="color3"><input name="in" type="color4" nodename="map"/></convert>
+    <extract name="alpha" type="float">
+      <input name="in" type="color4" nodename="map"/><input name="index" type="integer" value="3"/>
+    </extract>
+    <multiply name="mask" type="float">
+      <input name="in1" type="float" nodename="alpha"/><input name="in2" type="float" interfacename="fade"/>
+    </multiply>
+    <convert name="gray" type="color3"><input name="in" type="float" nodename="mask"/></convert>
+    <output name="base" type="color3" nodename="rgb"/>
+    <output name="opacity" type="color3" nodename="gray"/>
+  </nodegraph>
+  <standard_surface name="surface" type="surfaceshader">
+    <input name="base" type="float" value="1"/>
+    <input name="base_color" type="color3" nodegraph="Sheet" output="base"/>
+    <input name="opacity" type="color3" nodegraph="Sheet" output="opacity"/>
+  </standard_surface>
+  <surfacematerial name="film" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="surface"/>
+  </surfacematerial>
+</materialx>)xml";
+
 constexpr unsigned Side = 128;
-constexpr std::array Materials{FAssetGuid{2,1}, FAssetGuid{2,2}, FAssetGuid{2,3}, FAssetGuid{2,4}};
-constexpr std::array Centers{-.625f, -.3125f, 0.f, .3125f, .625f};
-constexpr std::array Slots{0u, 1u, 2u, 2u, 3u};
+constexpr std::array Materials{FAssetGuid{2,1}, FAssetGuid{2,2}, FAssetGuid{2,3}, FAssetGuid{2,4}, FAssetGuid{2,5}};
+constexpr std::array Centers{-.625f, -.3125f, 0.f, .3125f, .625f, -.875f};
+constexpr std::array Slots{0u, 1u, 2u, 2u, 3u, 4u};
 static_assert(!FMaterialSurfaceProgram::IsPortable("SetOpticalOpacity(.5);", true));
 static_assert(!FMaterialSurfaceProgram::IsPortable("surf.BaseColor=mp.CameraPosition;", true));
 static_assert(FMaterialSurfaceProgram::IsPortable("// SetOpticalOpacity(.5);\nsurf.BaseColor=vec3(1);", true));
@@ -141,11 +169,11 @@ std::shared_ptr<const FScene> MakeScene(std::span<const float> Bounds)
 {
     constexpr FAssetGuid Mesh{1,1};
     FMeshAssetMeta Meta;
-    Meta.BoundsMin[0] = -.75f;
+    Meta.BoundsMin[0] = -1.f;
     Meta.BoundsMin[1] = -.5f;
     Meta.BoundsMax[0] = .75f;
     Meta.BoundsMax[1] = .5f;
-    Meta.BoundingRadius = 1.f;
+    Meta.BoundingRadius = 1.125f;
     for (const auto Id : Materials)
         Meta.MaterialSlots.push_back({"Slot" + std::to_string(Meta.MaterialSlots.size()), Id});
     auto& Desc = Meta.Lods.emplace_back();
@@ -171,7 +199,7 @@ std::shared_ptr<const FScene> MakeScene(std::span<const float> Bounds)
     Proxy.Object = 1;
     Proxy.Payload = FStaticMeshProxy{Mesh};
     Proxy.RelativePosition = {0,0,.5f};
-    Proxy.RelativeWorldAabb = {{-.75f,-.5f,.5f}, {.75f,.5f,.5f}};
+    Proxy.RelativeWorldAabb = {{-1.f,-.5f,.5f}, {.75f,.5f,.5f}};
     auto Service = GetService<IRenderSceneService>();
     EXPECT(Service);
     auto* Stream = Service->CreateScene(ESpaceDimType::Space3D);
@@ -192,7 +220,7 @@ std::shared_ptr<const FScene> MakeScene(std::span<const float> Bounds)
 // change an instance in flight without reading the source XML a second time.
 struct FCookedSwatch
 {
-    FSurfaceDocument Document;
+    FSurfaceDocument Document, Standard;
     std::vector<std::byte> Pixel;
 };
 
@@ -212,26 +240,36 @@ FCookedSwatch CookSwatch()
     constexpr std::uint8_t Tga[] = {0,0,2,0,0,0,0,0,0,0,0,0,1,0,1,0,32,40,255,255,128,128};
     EXPECT(std::ofstream(Input / "swatch.tga",std::ios::binary).write(reinterpret_cast<const char*>(Tga),sizeof Tga));
     EXPECT(std::ofstream(Input / "glass.mtlx",std::ios::binary) << Glass);
+    EXPECT(std::ofstream(Input / "film.mtlx",std::ios::binary) << Film);
     AssetCompiler::FCompileOptions Options;
     Options.TargetPlatform = EAssetTargetPlatform::Neutral;
     AssetCompiler::FMaterialXVariant Variant;
     Variant.Outputs = ESurfaceOutput::BaseColor | ESurfaceOutput::OpticalOpacity;
     Variant.Deformations = {{"offset.x=.015625;",.015625f},{"offset.x=.015625;",.015625f}};
     Options.MaterialXVariant = &Variant;
-    EXPECT(AssetCompiler::CompileDirectory(Input, Root / "Output", Options, Pak).bSucceeded);
+    const auto Report = AssetCompiler::CompileDirectory(Input, Root / "Output", Options, Pak);
+    for (const auto& Error : Report.Errors) std::fprintf(stderr,"%s\n",Error.c_str());
+    EXPECT(Report.bSucceeded);
     auto Vfs = GetVFS();
     auto Assets = GetAssetService();
     EXPECT(Vfs && Assets && Assets->RegisterFactory(EAssetType::Material, std::make_shared<FSurfaceAssetFactory>()));
     const auto Mount = Vfs->MountPak("/Content", Pak.string(), 10);
-    EXPECT(Mount.IsValid() && Assets->ScanContentRoot("/Content") == 2);
+    EXPECT(Mount.IsValid() && Assets->ScanContentRoot("/Content") == 3);
     const auto Handle = Assets->LoadAsync(FAssetGuid::FromPath("/Content/glass.masset"));
-    EXPECT(Handle.IsValid());
+    const auto Other = Assets->LoadAsync(FAssetGuid::FromPath("/Content/film.masset"));
+    EXPECT(Handle.IsValid() && Other.IsValid());
     Assets->FlushAsyncLoads();
     FCookedSwatch Result;
     {
         auto Surface = std::dynamic_pointer_cast<const FSurfaceAsset>(Assets->GetAsset(Handle));
         EXPECT(Surface && Surface->GetDocument().Textures.size() == 1);
         Result.Document = Surface->GetDocument();
+        auto Standard = std::dynamic_pointer_cast<const FSurfaceAsset>(Assets->GetAsset(Other));
+        EXPECT(Standard && Standard->GetDocument().Textures.size()==1);
+        Result.Standard = Standard->GetDocument();
+        const auto& Map = Result.Standard.Textures.front();
+        EXPECT(Map.Path.empty() && Map.Guid==Result.Document.Textures.front().Guid && Map.SRGB && !Map.Clamp && !Map.Nearest);
+        EXPECT(Result.Standard.Program.Outputs==Result.Document.Program.Outputs);
         EXPECT(Result.Document.Program.Outputs==(Variant.Outputs|ESurfaceOutput::Silhouette)
             && Result.Document.Program.Silhouette.MaxDisplacement==.03125f);
         EXPECT(!GetMaterialSurfaceDependencies(Result.Document.Program,ESurfaceOutput::Emissive));
@@ -244,7 +282,7 @@ FCookedSwatch CookSwatch()
             && Desc.Format == EAssetTextureFormat::RGBA8_SRGB && Desc.Width == 1 && Desc.Height == 1);
         Result.Pixel = Mip->Bytes;
     }
-    EXPECT(Assets->Release(Handle) && Assets->CollectGarbage() == 2);
+    EXPECT(Assets->Release(Handle) && Assets->Release(Other) && Assets->CollectGarbage() == 3);
     Assets->UnregisterFactory(EAssetType::Material);
     Assets->ClearRegistry();
     EXPECT(Vfs->Unmount(Mount));
@@ -281,7 +319,7 @@ void CheckVariantBindings(const FSurfaceImage& Image)
 }
 
 std::vector<FSurface> BindRows(const FSurfaceImage& Image, std::string& Tint, std::string& Power,
-                              FSurfaceDocument Painted)
+                              FSurfaceDocument Painted, const FSurfaceDocument& Standard)
 {
     CheckVariantBindings(Image);
     std::string Error;
@@ -351,6 +389,12 @@ std::vector<FSurface> BindRows(const FSurfaceImage& Image, std::string& Tint, st
     Painted.Program = std::move(*Program);
     if (!BindSurfaceDocument(Painted, Materials[3], Green, Samples, Rows[3], Error))
         throw std::runtime_error(Error);
+    EXPECT(Standard.Model==EDocumentModel::Lit && Standard.Blend==EDocumentBlend::Translucent);
+    EXPECT(Standard.Parameters.size()==1 && Standard.Parameters.front().Property=="Sheet/fade"
+        && !Standard.Parameters.front().Required && Standard.Parameters.front().Value[0]==.5f);
+    const std::array Shared{FSurfaceSample{Standard.Textures.front().Name, Image}};
+    if (!BindSurfaceDocument(Standard, Materials[4], {}, Shared, Rows[4], Error))
+        throw std::runtime_error(Error);
     return Rows;
 }
 
@@ -398,7 +442,12 @@ void ReadSwatches(FRenderer& Renderer, FTaskSystem& Tasks, FView& View, int Shif
             EXPECT(std::to_integer<int>(Data[(Side / 2 * Side + X+9) * 4 + 3])>64);
         }
         // sRGB(128) decodes to 0.21586. Alpha is always linear.
-        if (!I) Check(X,{0,0,.75f,1});
+        if (I==5)
+        {
+            const float Alpha = (128.f/255.f)*(Dark ? .5f : 1.f);
+            Check(X,{.21586f*Alpha,Alpha,Alpha,Alpha});
+        }
+        else if (!I) Check(X,{0,0,.75f,1});
         else if (I == 3) Check(X,{}); // Same row as quad 2, reversed normal.
         else if (I == 1 && Dark) Check(X,{0,0,0,A}); // Default zero does not affect optical opacity.
         else if (I == 1 && Blue) Check(X,{0,0,A,A});
@@ -462,7 +511,7 @@ class FMaterialXRenderTests final : public FEngineBase
             auto Cooked = CookSwatch();
             Texture.Upload(Cooked.Pixel);
             std::string Tint, Power;
-            auto Rows = BindRows(Texture.Image, Tint, Power, std::move(Cooked.Document));
+            auto Rows = BindRows(Texture.Image, Tint, Power, std::move(Cooked.Document), Cooked.Standard);
             std::array<float,Materials.size()> Bounds{};
             for (std::size_t I=0; I<Rows.size(); ++I)
                 Bounds[I]=Rows[I].Program.Silhouette.MaxDisplacement;
@@ -502,6 +551,7 @@ class FMaterialXRenderTests final : public FEngineBase
                 const auto Compiles = Material.GetStats().ShaderCompileCount;
                 EXPECT(!Mesh.SetSurfaceValue(Materials[3], "cutout", {1,0,0,0}));
                 EXPECT(Mesh.SetSurfaceValue(Materials[1], Power, {1,0,0,0}));
+                EXPECT(Mesh.SetSurfaceValue(Materials[4], Cooked.Standard.Parameters.front().Name, {1,0,0,0}));
                 ReadSwatches(Renderer, TaskSystem(), View, 0, false);
                 ReadSwatches(Renderer, TaskSystem(), View, -8, false);
                 EXPECT(Mesh.SetSurfaceValue(Materials[1], Tint, {0,0,1,0}));
@@ -516,7 +566,7 @@ class FMaterialXRenderTests final : public FEngineBase
         }
         EXPECT(Geometry->WasReleased() && !Device->GetCounters().ValidationErrors);
         Renderer.Shutdown();
-        std::puts("MaterialX outputs, default-zero override, sRGB, coverage, camera, tint, alpha and weighted OIT passed");
+        std::puts("MaterialX outputs, graph filenames, Standard opacity, default-zero override, sRGB, coverage, camera, tint, alpha and weighted OIT passed");
         return 0;
     }
     catch (const std::exception& Error)

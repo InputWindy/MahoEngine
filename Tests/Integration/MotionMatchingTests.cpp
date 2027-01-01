@@ -318,6 +318,80 @@ bool Measure(IAnimationService& Service)
 }
 
 #if defined(MAHO_TEST_MOTION_GAMEPLAY)
+bool Streaming(IAnimationService& Service, bool Delayed)
+{
+    const auto DB = Library(Service, D3);
+    TGameplayWorld<D3> Game;
+    auto* Animation = Game.AddFeature<FAnimationFeature>(FAnimWorldDesc{.MaxInstances = 1});
+    FSource Slow(1), Fast(2);
+    CHECK(DB && Animation && Game.Initialize() && Animation->RegisterClip(Walk, Slow.Desc()));
+    auto& R = Game.GetRegistry();
+    const auto Actor = R.CreateEntityInPartition(7, FAnimationComponent{Walk});
+    CHECK(Actor.IsValid());
+    FGameplayFrameParams Frame{};
+    Frame.DeltaTime = 0.125;
+    const auto Step = [&] { ++Frame.FrameNumber; return Game.Tick(Frame) == EGameplayTickResult::Success; };
+    const auto Read = [&]() -> const auto& { return *R.GetComponentConst<FAnimationComponent>(Actor); };
+    FMotionPlayback Player;
+    FMotionIntent Intent{{}, {0, 1, 0, 0, 0}, 1};
+    FMotionMatch Match{};
+    const auto Update = [&] { return Player.Update(*DB, *Animation, R, Actor, Intent, Match); };
+    CHECK(Step() && Update() == E::Held);
+
+    // No matching call while the partition sleeps. The same entity, clip,
+    // request and increasing clock conceal a replaced playback instance.
+    const auto Old = Animation->GetSkinSample(R, Actor, Rig).Instance;
+    R.SetPartitionGroupActive(7, false);
+    CHECK(Step() && !Animation->GetWorld()->GetInstanceCount());
+    R.SetPartitionGroupActive(7, true);
+    Frame.DeltaTime = 0.25;
+    CHECK(Step() && Read().TimeSeconds == 0.25);
+    CHECK(Old.IsValid() && Animation->GetSkinSample(R, Actor, Rig).Instance != Old);
+    CHECK(Update() == E::Held && Step() && Update() == E::Continue);
+
+    // Streamed candidates may disappear or be rebound while the actor
+    // keeps its current clip. Reject before writing any playback request.
+    Intent = {{}, {1, 0, 0, 0, 0}, 2};
+    const auto Rejected = [&]
+    {
+        const auto Version = R.GetComponentWriteVersion();
+        Match = {Walk, 0.375, 123, false};
+        return Update() == E::Invalid && Match.Clip == Walk && Match.Seconds == 0.375
+            && Match.Cost == 123 && !Match.bLoop && R.GetComponentWriteVersion() == Version
+            && !Read().Request && Read().Clip == Walk && Animation->CopyPose(Actor, {});
+    };
+    CHECK(Rejected() && Step());
+    auto OtherRig = Fast.Desc();
+    OtherRig.SkeletonGuid = {9, 3};
+    CHECK(Animation->RegisterClip(Run, OtherRig) && Rejected() && Step());
+    CHECK(Animation->UnregisterClip(Run));
+    const FAnimSpriteKey Sprite[]{{0, 3}};
+    auto SpriteTrack = Fast.Desc();
+    SpriteTrack.Sprites = Sprite;
+    CHECK(Animation->RegisterClip(Run, SpriteTrack) && Rejected() && Step());
+    CHECK(Animation->UnregisterClip(Run) && Animation->RegisterClip(Run, Fast.Desc()));
+
+    // A database with another skeleton but identical bone count and clip
+    // IDs must fail even when the two registered clips can play together.
+    auto WrongSlow = Slow.Desc();
+    WrongSlow.SkeletonGuid = OtherRig.SkeletonGuid;
+    const FMotionClip Clips[]{{Walk, WrongSlow, 1}, {Run, OtherRig, 2}};
+    const auto Wrong = BuildMotionDatabase(Service, {Clips, Bones, Horizons, 0.25, D3});
+    CHECK(Wrong && Player.Update(*Wrong, *Animation, R, Actor, Intent, Match) == E::Invalid);
+    CHECK(Match.Cost == 123 && Read().Clip == Walk && !Read().Request);
+    // At t=.25,.5,.75 the foot is at y=.5,1,.5. Retrying immediately
+    // must see the ascent. Retrying a tick later must see the descent.
+    Intent.Weights = {0, 1, 0, 0, 0};
+    CHECK(Read().TimeSeconds == 0.25 && Update() == E::Held && Step());
+    CHECK(Read().TimeSeconds == 0.5 && Animation->UnregisterClip(Run) && Rejected() && Rejected());
+    if (Delayed) { CHECK(Step() && Read().TimeSeconds == 0.75); }
+    CHECK(Animation->RegisterClip(Run, Fast.Desc()));
+    CHECK(Update() == E::Selected && Read().Clip == Run && Read().Request == 1);
+    CHECK(Match.Seconds == (Delayed ? 0.75 : 0.0));
+    CHECK(Step() && Animation->CopyPose(Actor, {}) && Read().Clip == Run);
+    return true;
+}
+
 template <ESpaceDimType Dim>
 bool Playback(IAnimationService& Service)
 {
@@ -350,6 +424,15 @@ bool Playback(IAnimationService& Service)
     CHECK(Read().Request == 1 && Read().Clip == Run && Read().StartSeconds == M.Seconds);
     CHECK(Update() == E::Invalid); // The feature hasn't consumed this edit.
     CHECK(Step() && Read().BlendAlpha == 0.5f && Read().TimeSeconds == 0.5 && Read().SpriteFrame == 20);
+    auto Proposed = Read();
+    const auto BeforeProbe = R.GetComponentWriteVersion();
+    CHECK(!Animation->CanSwitchClip(Actor, Proposed)); // no new play request
+    ++Proposed.Request;
+    CHECK(Animation->CanSwitchClip(Actor, Proposed)); // same-clip restart is a cut
+    Proposed.Clip = Walk;
+    CHECK(!Animation->CanSwitchClip(Actor, Proposed)); // another positive fade would fail
+    Proposed.BlendSeconds = 0;
+    CHECK(Animation->CanSwitchClip(Actor, Proposed) && R.GetComponentWriteVersion() == BeforeProbe);
     FAnimBonePose Pose[2];
     CHECK(Animation->CopyPose(Actor, Pose) && Pose[0].Position.X == 0.75f);
     Intent.RequiredTags = 1;
@@ -417,7 +500,8 @@ class FMotionTests final : public FEngineBase
         if (!Service || !Search(*Service, D2) || !Search(*Service, D25) || !Search(*Service, D3)
             || !Turns(*Service) || !InvalidBuild(*Service) || !Exhaustive(*Service) || !Measure(*Service)) { return 1; }
 #if defined(MAHO_TEST_MOTION_GAMEPLAY)
-        if (!Playback<D2>(*Service) || !Playback<D25>(*Service) || !Playback<D3>(*Service)) { return 1; }
+        if (!Playback<D2>(*Service) || !Playback<D25>(*Service) || !Playback<D3>(*Service)
+            || !Streaming(*Service, false) || !Streaming(*Service, true)) { return 1; }
 #endif
         if (!Midpoints(*Service)) { return 1; }
         return Service->GetWorldCount() ? 1 : 0;

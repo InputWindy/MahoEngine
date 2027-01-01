@@ -15,6 +15,23 @@
 
 片段和声部句柄仅在服务本次装载及对应实例存活期间有效。各自的 64 位代次跨设备重启递增，重新初始化后旧句柄失效。代次耗尽时拒绝对应创建，不抢占现有声部，也不增加抢占计数。相同优先级按声部代次从早到晚抢占。
 
+## 暂停、恢复与资源退场
+
+两局共用同一个设备时，项目可以在玩法驱动线程只暂停其中一局的音效，保留该局 UI 和另一局的声音。下面的函数在打开暂停菜单和关闭菜单时各调用一次。宿主应检查返回值。
+
+```cpp
+bool PauseEffects(Maho::FAudioFeature& WorldAudio, bool Pause)
+{
+    return WorldAudio.SetBusPaused(Maho::EAudioBus::SFX, Pause);
+}
+```
+
+- 每个世界独立记录暂停状态。本世界的 `Master` 覆盖所有总线。子总线可独立切换，恢复 `Master` 时仍保留子总线的暂停。`IsBusPaused` 查询两者合成后的状态。重复设置同一开关幂等，解绑会清空本世界的开关。
+- 暂停冻结混音游标，影响循环、一次性播放和暂停期间新注册的片段。仍然提交的新播放会照常申请声部，暂停的声部仍占并发预算，可被抢占或停止。项目如要丢弃暂停期间的输入，应在提交前过滤。恢复不会重播已结束或被抢占的声音。
+- 设备的 `SetBusMuted` 为共享静音，游标继续推进。`SetVoicePaused` 是独立的单声部开关。任一暂停生效时 `IsVoicePlaying` 和 Feature 的 `IsPlaying` 返回假。`ActiveVoiceCount` 统计已占槽位，包含暂停。非循环声部在播完最后一个输出帧时释放槽位，下一个请求可立即使用。
+- 切换时 Feature 收集本世界需要变更的片段，调用一次 `IAudioService::SetClipsPaused`。默认后端在同一混音锁内先核对全部代次再更新。旧句柄、停止中的设备或不支持批量暂停的替代后端会拒绝整批，Feature 保留原开关。新增片段须先应用暂停状态再对调用方可见。仅切换开关时需要收集句柄，混音回调不分配该列表。
+- 默认后端销毁片段时先停止引用它的全部声部，在混音锁外释放 PCM 存储。`GetStats().ResidentPcmBytes` 统计混音器持有的 PCM 容量，不含元数据、资产缓存和设备缓冲。数值归零不保证操作系统的进程内存立即下降。
+
 ## 播放语义
 
 - 每次 `OnTick` 在相关 ECS 写入完成后，按实体索引、世代及组件最终状态核对播放请求。跨 Tick 移除、失活或设置 `bPlay = false` 会停止播放。两个 Tick 之间删除再装回相同配置会保留原声部。递增 `Request` 可显式重播。
@@ -39,3 +56,15 @@ for (const auto& Shot : Shots)
 - 每次调用最多提交一次。后端异常向驱动方传播，不自动重试。后续 Feature 失败不会撤销已提交的播放。注销片段或解绑世界时，销毁片段一并停止引用它的全部声部，包括尚未结束的逐次播放。
 
 `Gameplay.MediaFeatures` 和 `Gameplay.MediaFeaturesReplacement` 用同一套无声混音测试验证多世界、位置和参数更新、停机、重播、声部耗尽以及大批量实体变化。替代目标重新编译同一份混音器，验证构建时替换。
+
+## 无设备验证
+
+在启用 `BUILD_TESTING` 和 `MAHO_TEST_EXTERNAL_PROVIDERS` 的 Windows x64 构建中，从引擎根目录执行。`$build` 指向已配置的 Shipping 构建目录。
+
+```powershell
+cmake --build "$build" --config Shipping --target MahoAudioTests MahoMediaFeatureTests MahoMediaFeatureReplacementTests
+.\Binaries\Windows\x64\Shipping\MahoAudioTests.exe --headless
+ctest --test-dir "$build" -C Shipping -R '^Gameplay[.]MediaFeatures(Replacement)?$' --no-tests=error --output-on-failure
+```
+
+[设备测试](../../../../Tests/Integration/AudioTests.cpp) 用四个采样值验证整块结束时的单槽复用、半帧游标的暂停恢复、抢占、批量拒绝和容量归零。[世界测试](../../../../Tests/Integration/MediaFeatureTests.cpp) 以两局共用同一片段 GUID 的方式对照每个声道，覆盖子总线和主总线交错切换、暂停中注册、单局退出和重新挂接。常规 `Integration.Audio` 与 `Integration.AudioStop` 还会尝试打开系统输出设备，单独列入带设备的验收。

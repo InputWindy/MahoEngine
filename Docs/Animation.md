@@ -57,6 +57,12 @@ bool SampleSprite(std::uint32_t& Frame)
 - `Seek` 立即采样并结束过渡。循环时间环绕在 `[0, duration)`，单次播放钳制在两端。负速率支持倒放，单次倒放通常从片尾开始。零速率保持片段时钟。`SetPaused` 同时暂停片段与过渡时间。
 - `Play` 会恢复播放。零过渡时间直接切换。正过渡时间让源、目标按各自速率推进，以经过时间占过渡时长的比例混合局部姿态。精灵帧在目标权重达到一半时切换。兼容条件是骨架 GUID、骨名、父子关系及是否包含精灵帧均一致。正时长过渡尚未结束时再次请求过渡会失败，可以直接切换。过渡期间 `SetPlayRate` 只修改目标速率。`bFinished` 表示目标单次片段按当前速率已到达端点。
 
+### 切换已流送的动作
+
+资源分批到达时，匹配库中可能已经有奔跑片段，当前世界却只注册了行走。先复制当前组件，在副本上设置目标片段、起始时间和循环方式。需要原片段重启时递增 `Request`。驱动线程在本帧动画成功同步后调用 [CanSwitchClip(Entity, Next)](../Plugins/Gameplay/Features/AnimationFeature/Public/AnimationFeature/AnimationFeature.h)，成功再申请组件写权。未注册或不兼容时保留原播放，等片段就绪后重试。仅修改起始时间属于 `Seek`，无需做切换预检。
+
+独立世界的 `CanPlay` 与 `Play` 共用[同一套检查](../Plugins/Gameplay/Features/AnimationFeature/Private/Animation/AnimationModule.cpp)。预检不修改实例、不保留资源，结果只对当前状态有效。项目仍须保持目标片段注册到切换执行。替代动画后端也须实现 `IAnimationWorld::CanPlay` 并重新编译。
+
 ## 同一角色组合选片与 IK
 
 **初始化。** 先挂接 Animation，再用 `Game.AddFeature<FIKFeature>(Game, *Animation)` 挂接[同一世界的 IK](../Plugins/Gameplay/Features/AnimationFeature/Public/AnimationFeature/IKFeature.h)。初始化成功后，通过 `IK->RegisterClip` 注册所有候选片段，它同步注册到 Animation。注销也经 IK。持有动画服务借用，用相同 ID 和片段描述调用 [BuildMotionDatabase](../Plugins/Gameplay/Features/AnimationFeature/Public/AnimationFeature/MotionMatching.h)。片段须同维度、同一有效骨架 GUID，第 0 骨为唯一根。至少选一根检索骨骼，纯精灵无法建库。多个角色可共享只读库，每个角色单独持有 [FMotionPlayback](../Plugins/Gameplay/Features/AnimationFeature/Public/AnimationFeature/MotionPlayback.h)。
@@ -69,7 +75,7 @@ bool SampleSprite(std::uint32_t& Frame)
 
 ## 向 RenderFeature 交付蒙皮矩阵
 
-**每个网格只选一个姿态来源。** 交付 IK 结果时链接 `Maho::IKGraphics` 并选用 `RenderScene` 模块。目标组件的 `Mesh` 指向同实体网格，网格的 `AnimationSkeleton`、初始 `Pose` 与 `PoseRevision` 留空，由 IK 管理姿态键。在成功 Tick 后用 [FIKRenderSnapshot::Capture](../Plugins/Gameplay/Features/AnimationFeature/Public/IKGraphics/AnimationFeature/IKGraphics.h) 取得场景与 `PoseSources()`，保留到同步 `Build` 返回。只需玩法结果时让目标的 `Mesh` 留空。见 [IK 渲染接入](IK.md#交付给渲染)。
+**每个网格只选一个姿态来源。** 交付 IK 结果时链接 `Maho::IKGraphics` 并选用 `RenderScene` 模块。目标组件的 `Mesh` 指向同实体网格，网格的 `AnimationSkeleton`、初始 `Pose` 与 `PoseRevision` 留空，由 IK 管理姿态键。若该网格同时要求自动蒙皮，IK 在写入本批任何网格键前拒绝这一帧。在成功 Tick 后用 [FIKRenderSnapshot::Capture](../Plugins/Gameplay/Features/AnimationFeature/Public/IKGraphics/AnimationFeature/IKGraphics.h) 取得场景与 `PoseSources()`，保留到同步 `Build` 返回。只需玩法结果时让目标的 `Mesh` 留空。见 [IK 渲染接入](IK.md#交付给渲染)。
 
 下面演示直接交付基础动画。链接 `Maho::AnimationSkin`，用 `maho_link_plugins(MyApp ECS Animation RenderScene)` 选择运行模块。通过 [MakeAnimationSkin](../Plugins/Gameplay/Features/RenderFeature/Public/AnimationSkin/RenderFeature/AnimationSkin.h) 指定同一个世界的动画提供者。该选项声明 Animation 为 Render 的必需前置，外置 Animation 实例须覆盖 Render 的挂接期。[玩法框架](../Plugins/Gameplay/GameplayFramework/Public/GameplayFramework/GameplayFramework.h)用 `TGameplayWorld<Dim>` 选择维度，自定义策略时使用 `TGameplayFramework<TPolicy>`。
 
@@ -161,7 +167,7 @@ ctest --preset windows-development -R '^Gameplay[.](IK|MotionMatching)([.]|$)' -
 ```
 
 - [IK 测试](../Tests/Integration/IKTests.cpp)覆盖不可达目标、暂停改目标、姿态写权冲突和网格交付。[构建清单](../Tests/Integration/IKTests.cmake)区分独立求解、Gameplay 与替代实现。
-- [匹配测试](../Tests/Integration/MotionMatchingTests.cpp)覆盖续播、标签过滤、混合期间不重选、跨世界历史和未同步请求。[构建清单](../Tests/Integration/MotionMatchingTests.cmake)区分只读查询与两种采样器的播放接入。
+- [匹配测试](../Tests/Integration/MotionMatchingTests.cpp)覆盖续播、标签过滤、混合期间不重选、跨世界历史和未同步请求。`Streaming` 另测分区重建、同骨数错骨架、缺失或不兼容目标及补齐后重试。[构建清单](../Tests/Integration/MotionMatchingTests.cmake)区分只读查询与两种采样器的播放接入。
 
 ### 蒙皮接线
 

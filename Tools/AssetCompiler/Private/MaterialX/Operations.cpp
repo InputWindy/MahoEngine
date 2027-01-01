@@ -16,12 +16,20 @@ std::string FTranslation::UV(unsigned Index, EPoint Point)
 std::string FTranslation::Image(FCall& Call)
 {
     if (Call.Point!=EPoint::Center) Reject(Call.Node,"dependent texture coordinates require additional derivatives");
-    const auto File = Call.Input("file");
-    const auto Path = Call.Uniform("file");
+    const auto Port = Call.Input("file");
+    const auto File = Port->hasInterfaceName() ? InterfaceInput(Port) : Port;
+    if (!File->hasValueString()) Reject(File,"requires a static filename");
+    const auto& Path = File->getValueString();
     if (Path.empty() || Path.size()>1024 || Path.find_first_of("<>:\\\r\n")!=Path.npos
-        || Path.front()=='/' || !File->getActiveFilePrefix().empty())
+        || Path.front()=='/' || !File->getActiveFilePrefix().empty() || !Port->getActiveFilePrefix().empty())
         Reject(File,"expected a relative single-image asset path without prefixes");
-    const auto& Color = File->getActiveColorSpace();
+    // The graph filename may describe the texture's encoding. The image
+    // may do so too, but the view has only one decoding mode.
+    const auto& Declared = Port->getActiveColorSpace();
+    const auto& Color = File->hasColorSpace() ? File->getColorSpace() : Declared;
+    if (File!=Port && (Port->hasColorSpace() || Call.Node->hasColorSpace())
+        && Color!=Declared && !(IsLinear(Color) && IsLinear(Declared)))
+        Reject(Port,"conflicting image and filename color spaces");
     const auto& Type = Call.Node->getType();
     const bool SRGB = Color=="srgb_texture";
     if ((!SRGB && !IsLinear(Color)) || (SRGB && !Type.starts_with("color")))
@@ -72,7 +80,7 @@ std::string FTranslation::Image(FCall& Call)
     return Sample;
 }
 
-std::string FTranslation::Compute(FCall& C, const std::string& Output, const std::string& Type)
+std::string FTranslation::Compute(FCall& C, const std::string& Output, const std::string& Type, bool& SameRGB)
 {
     const auto& Op = C.Node->getCategory();
     const auto Get = [&](const std::string& Key) { return Read(C.Input(Key),C.Point).Code; };
@@ -123,6 +131,7 @@ std::string FTranslation::Compute(FCall& C, const std::string& Output, const std
         const auto In = C.Input("in");
         const auto N = Width(In->getType());
         const auto Value = Read(In,C.Point).Code;
+        SameRGB = N==1 && Type=="color3";
         if (Size==3 && N==2) return Cast(Value+",0.0");
         if (Size==4 && N==2) return Cast(Value+",0.0,1.0");
         if (Size==4 && N==3) return Cast(Value+",1.0");
@@ -144,11 +153,20 @@ std::string FTranslation::Compute(FCall& C, const std::string& Output, const std
     }
     if (Op=="combine2" || Op=="combine3" || Op=="combine4")
     {
-        std::string Args;
+        std::string Args, First;
+        SameRGB = Op=="combine3" && Type=="color3";
         for (const auto& In : C.Def->getActiveInputs())
         {
+            // Each evaluated result has a unique local. Repeated references
+            // to one scalar share it, including explicit 'out' aliases.
+            const auto Arg = Get(In->getName());
+            if (SameRGB)
+            {
+                if (First.empty()) First = Arg;
+                SameRGB = In->getType()=="float" && Arg==First;
+            }
             if (!Args.empty()) Args += ',';
-            Args += Get(In->getName());
+            Args += Arg;
         }
         return Cast(Args);
     }
@@ -193,6 +211,7 @@ std::string FTranslation::Compute(FCall& C, const std::string& Output, const std
     {
         const auto X=Get("in"), W=Get("lumacoeffs");
         const auto Y="dot("+X+".rgb,"+W+")";
+        SameRGB = Type=="color3";
         return Size==4 ? "vec4(vec3("+Y+"),"+X+".a)" : Cast(Y);
     }
 

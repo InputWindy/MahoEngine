@@ -24,6 +24,8 @@ enum class EPoint { Center, Right, Down };
 struct FExpression
 {
     std::string Type, Code;
+    // Structural proof for every instance. A color's current default is not proof.
+    bool SameRGB = false;
 };
 struct FCall
 {
@@ -71,7 +73,8 @@ private:
     std::string Local(const std::string& Type, const std::string& Expr);
     FExpression Read(const FPort& Port, EPoint Point);
     FExpression Evaluate(const FNode& Node, const std::string& Output, EPoint Point);
-    std::string Compute(FCall& Call, const std::string& Output, const std::string& Type);
+    std::string Compute(FCall& Call, const std::string& Output, const std::string& Type, bool& SameRGB);
+    FInput InterfaceInput(const FPort& Port);
     std::string Image(FCall& Call);
     std::string UV(unsigned Index, EPoint Point);
     void Surface(FCall& Call);

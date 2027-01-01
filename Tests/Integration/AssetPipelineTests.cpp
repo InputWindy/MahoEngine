@@ -50,6 +50,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string>
@@ -187,7 +188,7 @@ bool GenerateTestObjSphere(const std::filesystem::path& Path, int Rings, int Sec
 ///        - 1 skinned mesh (4 vertices, 2 triangles) with JOINTS_0 + WEIGHTS_0
 ///        - 2-bone skeleton (`Root` -> `UpperArm`) with inverseBindMatrices
 ///        - 1 animation (`Wave`) animating `UpperArm` rotation & translation over 1.0s
-bool GenerateTestRiggedGlb(const std::filesystem::path& Path, bool SplitMaterials = false)
+bool GenerateTestRiggedGlb(const std::filesystem::path& Path, bool SplitMaterials = false, const char* Material = "Stone")
 {
     std::vector<std::byte> Bin;
     auto Align4 = [&]() { while ((Bin.size() & 3u) != 0u) { Bin.push_back(std::byte{ 0 }); } };
@@ -265,6 +266,9 @@ bool GenerateTestRiggedGlb(const std::filesystem::path& Path, bool SplitMaterial
     };
     for (float F : Rots) { AppendF32LE(Bin, F); }
     const std::size_t LenRot = Bin.size() - OffRot;
+    const std::size_t OffMove = Bin.size();
+    for (float F : {0.f,1.f,0.f, .25f,1.f,0.f, 0.f,1.f,0.f}) { AppendF32LE(Bin, F); }
+    const std::size_t LenMove = Bin.size() - OffMove;
     Align4();
 
     char JsonBuf[4096]{};
@@ -279,13 +283,15 @@ bool GenerateTestRiggedGlb(const std::filesystem::path& Path, bool SplitMaterial
             "{\"name\":\"UpperArm\",\"translation\":[0,1,0]}"
         "],"
         "\"skins\":[{\"inverseBindMatrices\":6,\"joints\":[1,2]}],"
-        "\"materials\":[{\"name\":\"Stone\"},{\"name\":\"Glass\"}],"
+        "\"materials\":[{\"name\":\"%s\"},{\"name\":\"Glass\"}],"
         "\"meshes\":[{\"name\":\"HeroMesh\",\"primitives\":[{\"attributes\":{"
             "\"POSITION\":1,\"NORMAL\":2,\"TEXCOORD_0\":3,\"JOINTS_0\":4,\"WEIGHTS_0\":5"
         "},\"material\":0,\"indices\":0}%s]}],"
         "\"animations\":[{\"name\":\"Wave\","
-            "\"samplers\":[{\"input\":7,\"interpolation\":\"LINEAR\",\"output\":8}],"
-            "\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"rotation\"}}]"
+            "\"samplers\":[{\"input\":7,\"interpolation\":\"LINEAR\",\"output\":8},"
+                          "{\"input\":7,\"interpolation\":\"LINEAR\",\"output\":10}],"
+            "\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"rotation\"}},"
+                          "{\"sampler\":1,\"target\":{\"node\":2,\"path\":\"translation\"}}]"
         "}],"
         "\"buffers\":[{\"byteLength\":%zu}],"
         "\"bufferViews\":["
@@ -295,6 +301,7 @@ bool GenerateTestRiggedGlb(const std::filesystem::path& Path, bool SplitMaterial
             "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
             "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
             "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu,\"target\":34962},"
+            "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu},"
             "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu},"
             "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu},"
             "{\"buffer\":0,\"byteOffset\":%zu,\"byteLength\":%zu}"
@@ -309,10 +316,11 @@ bool GenerateTestRiggedGlb(const std::filesystem::path& Path, bool SplitMaterial
             "{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},"
             "{\"bufferView\":7,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]},"
             "{\"bufferView\":8,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},"
-            "{\"bufferView\":0,\"byteOffset\":6,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+            "{\"bufferView\":0,\"byteOffset\":6,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},"
+            "{\"bufferView\":9,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}"
         "]"
         "}",
-        SplitMaterials ? R"(,{"attributes":{"POSITION":1,"NORMAL":2,"TEXCOORD_0":3,"JOINTS_0":4,"WEIGHTS_0":5},"material":1,"indices":9})" : "",
+        Material, SplitMaterials ? R"(,{"attributes":{"POSITION":1,"NORMAL":2,"TEXCOORD_0":3,"JOINTS_0":4,"WEIGHTS_0":5},"material":1,"indices":9})" : "",
         Bin.size(),
         OffIdx, LenIdx,
         OffPos, LenPos,
@@ -322,7 +330,7 @@ bool GenerateTestRiggedGlb(const std::filesystem::path& Path, bool SplitMaterial
         OffWeights, LenWeights,
         OffIbm, LenIbm,
         OffTime, LenTime,
-        OffRot, LenRot, SplitMaterials ? 3 : 6);
+        OffRot, LenRot, OffMove, LenMove, SplitMaterials ? 3 : 6);
 
     std::string Json(JsonBuf);
     while ((Json.size() & 3u) != 0u) { Json.push_back(' '); }
@@ -548,6 +556,271 @@ int TestMeshMetaRejection(const Maho::FMeshAssetMeta& Meta)
     Lod.IndexCount += 3u;
     Lod.Submeshes.front().IndexCount = Lod.IndexCount;
     REQUIRE(!SerializeMeshMeta(Bad, Bytes));
+    return 0;
+}
+
+int TestStaticMeshNodes(const std::filesystem::path& Root)
+{
+    using namespace Maho;
+    using namespace Maho::AssetCompiler;
+    const auto Raw = Root / "NodeInputs", Output = Root / "NodeOutputs";
+    const auto Source = Raw / "Panels.gltf";
+    // One tilted triangle, two references. The nonuniform parent scale acts
+    // on both child translations. The second panel also mirrors its X axis.
+    std::string Json = R"({
+      "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+      "nodes":[{"translation":[10,2,3],"scale":[2,3,1],"children":[1,2]},
+               {"mesh":0,"translation":[1,2,0]},
+               {"mesh":0,"translation":[-2,0,1],"scale":[-1,1,1]}],
+      "materials":[{"name":"Panel"}],
+      "meshes":[{"primitives":[{"material":0,"attributes":{
+        "POSITION":0,"NORMAL":1,"TANGENT":2,"TEXCOORD_0":3,"COLOR_0":4}}]}],
+      "buffers":[{"uri":"Panel.bin","byteLength":192}],
+      "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},
+                     {"buffer":0,"byteOffset":36,"byteLength":36},
+                     {"buffer":0,"byteOffset":72,"byteLength":48},
+                     {"buffer":0,"byteOffset":120,"byteLength":24},
+                     {"buffer":0,"byteOffset":144,"byteLength":48}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]},
+                   {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},
+                   {"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"},
+                   {"bufferView":3,"componentType":5126,"count":3,"type":"VEC2"},
+                   {"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"}]
+    })";
+    constexpr float U=.70710678f;
+    std::vector<std::byte> Buffer;
+    for (float V : {0.f,0.f,0.f, 1.f,0.f,1.f, 0.f,1.f,0.f,
+                    -U,0.f,U, -U,0.f,U, -U,0.f,U,
+                    U,0.f,U,1.f, U,0.f,U,1.f, U,0.f,U,1.f,
+                    0.f,0.f, 1.f,0.f, 0.f,1.f,
+                    1.f,0.f,0.f,1.f, 0.f,1.f,0.f,.5f, 0.f,0.f,1.f,.25f})
+        AppendF32LE(Buffer,V);
+    REQUIRE(Buffer.size()==192 && WriteFile(Raw / "Panel.bin",Buffer) && WriteTextFile(Source,Json));
+    REQUIRE(WriteTextFile(Raw / "Panels.gltf.meta",R"({"scaleFactor":0.5})"));
+    FCompileOptions Options{};
+    Options.DdcDirectory = Root / "NodeCache";
+    Options.bEnableCompression = false;
+    const auto Cook = [&] { return CompileSingleFile(Source,Raw,Output,Options); };
+    const auto Cold = Cook();
+    if (!Cold.bSucceeded) std::fprintf(stderr,"Static nodes: %s\n", Cold.Error.c_str());
+    REQUIRE(Cold.bSucceeded && Cold.Outputs.size()==1 && !Cold.Outputs[0].bDdcStepBHit);
+    const auto& Product = Cold.Outputs[0];
+    const auto Read = [&]
+    {
+        std::ifstream F(Product.OutputFilePath,std::ios::binary);
+        std::vector<std::byte> Bytes(static_cast<std::size_t>(Product.OutputBytes));
+        if (!F.read(reinterpret_cast<char*>(Bytes.data()),static_cast<std::streamsize>(Bytes.size()))) Bytes.clear();
+        return Bytes;
+    };
+    const auto Image = Read();
+    FAssetHeader Header{};
+    REQUIRE(ParseAssetHeader(Image,Header,Image.size()) && Header.AssetType==EAssetType::StaticMesh);
+    const auto Chunk = [&](EAssetChunkKind Kind) -> std::span<const std::byte>
+    {
+        for (const auto& C : Header.Chunks)
+            if (C.Kind==Kind && C.LevelIndex==0 && C.Compression==EAssetCompressionType::None)
+                return std::span(Image).subspan(C.FileOffset,C.CompressedSize);
+        return {};
+    };
+    FMeshAssetMeta Meta;
+    FStaticMeshLodPayload Lod;
+    FMeshletPayload Clusters;
+    std::vector<FMeshColor0> Colors;
+    REQUIRE(DeserializeMeshMeta(Chunk(EAssetChunkKind::Metadata),Meta));
+    REQUIRE(Meta.Lods.size()==1 && Meta.Lods[0].Submeshes.size()==2 && !Meta.bIsSkinned);
+    REQUIRE(Meta.BoundsMin[0]==2 && Meta.BoundsMin[1]==1 && Meta.BoundsMin[2]==1.5f);
+    REQUIRE(Meta.BoundsMax[0]==7 && Meta.BoundsMax[1]==5.5f && Meta.BoundsMax[2]==2.5f);
+    REQUIRE(DeserializeStaticMeshLod(Chunk(EAssetChunkKind::MeshLod),Lod));
+    REQUIRE(Lod.Vertices.size()==6 && Lod.Indices.size()==6);
+    REQUIRE(DeserializeMeshColor0(Chunk(EAssetChunkKind::MeshColor0),6,Colors));
+    REQUIRE(DeserializeMeshlets(Chunk(EAssetChunkKind::Meshlets),Clusters) && Clusters.Meshlets.size()==2);
+    float Signs[2]{};
+    for (const auto& S : Meta.Lods[0].Submeshes)
+    {
+        REQUIRE(Meta.MaterialSlots[S.MaterialSlot].Name=="Panel" && S.IndexCount==3 && S.MeshletCount==1);
+        const auto& Part = Clusters.Meshlets[S.MeshletOffset];
+        unsigned Seen = 0;
+        for (unsigned J=0; J<3; ++J)
+        {
+            const auto Index = Lod.Indices[S.IndexOffset+J];
+            REQUIRE(Index<6);
+            const auto& V = Lod.Vertices[Index];
+            const auto& C = Colors[Index];
+            const auto& P = V.Position;
+            const bool Mirrored = P[0]<4.f;
+            const float Sign = Mirrored ? -1.f : 1.f;
+            const float A = Sign/std::sqrt(5.f);
+            REQUIRE(P[0]==(Mirrored ? 3.f : 6.f)+Sign*C.G);
+            REQUIRE(P[1]==(Mirrored ? 1.f : 4.f)+1.5f*C.B);
+            REQUIRE(P[2]==(Mirrored ? 2.f : 1.5f)+.5f*C.G);
+            REQUIRE(C.A==C.R+.5f*C.G+.25f*C.B && V.UV0[0]==C.G);
+            REQUIRE(std::abs(V.Normal[0]+A)<1e-5f && std::abs(V.Normal[2]-2.f/std::sqrt(5.f))<1e-5f);
+            REQUIRE(std::abs(V.Tangent[0]-2.f*A)<1e-5f && std::abs(V.Tangent[2]-1.f/std::sqrt(5.f))<1e-5f);
+            Signs[Mirrored] = V.Tangent[3];
+            const auto& Next = Colors[Lod.Indices[S.IndexOffset+(J+1)%3]];
+            const float Winding = C.R*Next.G + C.G*Next.B + C.B*Next.R;
+            REQUIRE(Winding==(Mirrored ? 0.f : 1.f));
+            Seen |= C.R==1 ? 1u : C.G==1 ? 2u : C.B==1 ? 4u : 0u;
+            const float X=P[0]-Part.Center[0], Y=P[1]-Part.Center[1], Z=P[2]-Part.Center[2];
+            REQUIRE(X*X+Y*Y+Z*Z<=Part.Radius*Part.Radius+1e-5f);
+        }
+        REQUIRE(Seen==7u);
+    }
+    REQUIRE(Signs[0]*Signs[1]==-1.f);
+    const auto Warm = Cook();
+    REQUIRE(Warm.bSucceeded && Warm.Outputs[0].bDdcStepBHit && Read()==Image);
+    Json.replace(Json.find("[-1,1,1]"),8,"[0,1,1]");
+    REQUIRE(WriteTextFile(Source,Json));
+    const auto Rejected = Cook();
+    REQUIRE(!Rejected.bSucceeded && !Rejected.Error.empty() && Read()==Image);
+    return 0;
+}
+
+int TestRigPublication(const std::filesystem::path& Root)
+{
+    namespace Fs = std::filesystem;
+    using namespace Maho;
+    using namespace Maho::AssetCompiler;
+    const auto Raw = Root / "RigInput", Output = Root / "RigCooked";
+    const auto Source = Raw / "Panel.glb", Meta = Raw / "Panel.glb.meta";
+    FCompileOptions Options;
+    Options.VirtualRoot = "/Rig";
+    Options.bEnableCompression = false;
+    Options.DdcDirectory = Root / "RigCache";
+    const auto Cook = [&] { return CompileSingleFile(Source,Raw,Output,Options); };
+    const auto Read = [](const Fs::path& Path)
+    {
+        std::ifstream F(Path,std::ios::binary | std::ios::ate);
+        const auto Size = static_cast<std::streamoff>(F.tellg());
+        std::vector<std::byte> Bytes(Size>0 ? static_cast<std::size_t>(Size) : 0u);
+        F.seekg(0);
+        if (Size>0 && !F.read(reinterpret_cast<char*>(Bytes.data()),Size)) Bytes.clear();
+        return Bytes;
+    };
+    REQUIRE(GenerateTestRiggedGlb(Source) && WriteTextFile(Meta,R"({"scaleFactor":1})"));
+    const auto Initial = Cook();
+    REQUIRE(Initial.bSucceeded && Initial.Outputs.size()==3);
+    auto Files = GetVFS();
+    auto Assets = GetAssetService();
+    REQUIRE(Files && Assets);
+    const auto Mount = Files->MountPhysical("/Rig",Output.string(),10,true);
+    REQUIRE(Mount.IsValid() && Assets->ScanContentRoot("/Rig")==3);
+    std::array<FAssetRecord,3> Records;
+    std::array<std::vector<std::byte>,3> Original;
+    for (std::size_t I=0; I<3; ++I)
+    {
+        REQUIRE(Assets->FindRecordByGuid(Initial.Outputs[I].Guid,Records[I]));
+        Original[I] = Read(Initial.Outputs[I].OutputFilePath);
+        REQUIRE(Original[I].size()==Records[I].FileSizeBytes && Records[I].SourceHash64==Records[0].SourceHash64);
+    }
+
+    // The skeleton is valid but the later mesh metadata is not. No member
+    // of this failed cook should be published or returned to the caller.
+    REQUIRE(WriteTextFile(Meta,R"({"scaleFactor":0.5})"));
+    REQUIRE(GenerateTestRiggedGlb(Source,false,std::string(600,'A').c_str()));
+    const auto Broken = Cook();
+    REQUIRE(!Broken.bSucceeded && Broken.Error.find("material slot metadata")!=Broken.Error.npos);
+    REQUIRE(Broken.Outputs.empty());
+    for (std::size_t I=0; I<3; ++I) REQUIRE(Read(Initial.Outputs[I].OutputFilePath)==Original[I]);
+    REQUIRE(GenerateTestRiggedGlb(Source));
+    const auto Scaled = Cook();
+    REQUIRE(Scaled.bSucceeded && Scaled.Outputs.size()==3);
+    const auto Load = [&](const FAssetRecord& Record, EAssetLoadState Expected)
+    {
+        FAssetLoadOptions ReadOne;
+        ReadOne.bLoadDependencies = false;
+        const auto Handle = Assets->LoadAsync(Record.Guid,ReadOne);
+        REQUIRE(Handle.IsValid());
+        Assets->FlushAsyncLoads();
+        const bool Good = Assets->GetLoadState(Handle)==Expected
+            && bool(Assets->GetAsset(Handle))==(Expected==EAssetLoadState::Ready);
+        REQUIRE(Assets->Release(Handle));
+        (void)Assets->CollectGarbage(0);
+        REQUIRE(Good);
+        return 0;
+    };
+    for (const auto& Record : Records) REQUIRE(Load(Record,EAssetLoadState::Failed)==0);
+    REQUIRE(Assets->ScanContentRoot("/Rig")==3);
+    std::uint64_t Identity{};
+    for (const auto& Old : Records)
+    {
+        FAssetRecord New;
+        REQUIRE(Assets->FindRecordByGuid(Old.Guid,New) && New.VirtualPath==Old.VirtualPath);
+        REQUIRE(New.ChunkCount==Old.ChunkCount && New.FileSizeBytes==Old.FileSizeBytes
+            && New.Dependencies==Old.Dependencies && New.SourceHash64!=Old.SourceHash64);
+        if (!Identity) Identity = New.SourceHash64;
+        REQUIRE(New.SourceHash64==Identity && Load(New,EAssetLoadState::Ready)==0);
+    }
+    REQUIRE(Files->Unmount(Mount));
+
+    // Same source and effective settings at a different physical location,
+    // with the DDC disabled, must produce exactly the same three files.
+    const auto Clone = Root / "RigClone";
+    REQUIRE(GenerateTestRiggedGlb(Clone / "Panel.glb"));
+    REQUIRE(WriteTextFile(Clone / "Panel.glb.meta",R"({"scaleFactor":0.50})"));
+    auto Direct = Options;
+    Direct.DdcDirectory.clear();
+    const auto Rebuilt = CompileSingleFile(Clone / "Panel.glb",Clone,Root / "Copy",Direct);
+    REQUIRE(Rebuilt.bSucceeded && Rebuilt.Outputs.size()==3);
+    for (std::size_t I=0; I<3; ++I)
+        REQUIRE(Read(Scaled.Outputs[I].OutputFilePath)==Read(Rebuilt.Outputs[I].OutputFilePath));
+
+    // An invalid companion destination must fail during staging.
+    REQUIRE(WriteTextFile(Meta,R"({"scaleFactor":1})"));
+    const auto Blocked = Output / "Panel.anim_0.masset";
+    Fs::rename(Blocked,Root / "Held");
+    REQUIRE(Fs::create_directory(Blocked));
+    const auto Failed = Cook();
+    REQUIRE(!Failed.bSucceeded && Failed.Outputs.empty());
+    for (const auto& Item : Rebuilt.Outputs)
+        if (Item.AssetType!=EAssetType::AnimationClip)
+            REQUIRE(Read(Output / Item.OutputFilePath.filename())==Read(Item.OutputFilePath));
+    REQUIRE(Fs::remove(Blocked));
+    Fs::rename(Root / "Held",Blocked);
+
+    // The primary is published last. On Windows an open input stream allows
+    // inspection but prevents replacement, after both companions have changed.
+    // Probe rename semantics on this volume. POSIX permits renaming open files.
+    const auto Primary = Output / "Panel.masset";
+    const auto Clean = [&] { return std::distance(Fs::directory_iterator(Output),Fs::directory_iterator{})==3; };
+    {
+        std::ifstream Reader(Primary,std::ios::binary);
+        REQUIRE(Reader.is_open());
+        std::error_code RenameError;
+        Fs::rename(Primary,Root / "Held",RenameError);
+        if (RenameError)
+        {
+            const auto Interrupted = Cook();
+            REQUIRE(!Interrupted.bSucceeded && Interrupted.Outputs.empty());
+            REQUIRE(Interrupted.Error.starts_with("Could not publish mesh bundle:"));
+            REQUIRE(Clean());
+            for (std::size_t I=0; I<3; ++I)
+            {
+                const auto Expected = Read(Rebuilt.Outputs[I].OutputFilePath);
+                REQUIRE(Expected!=Original[I] && Read(Scaled.Outputs[I].OutputFilePath)==Expected);
+            }
+            std::printf("Mesh bundle rollback verified after blocked primary replacement\n");
+        }
+        else
+        {
+            Fs::rename(Root / "Held",Primary);
+        }
+    }
+    const auto Restored = Cook();
+    REQUIRE(Restored.bSucceeded && Restored.Outputs.size()==3 && Clean());
+    for (std::size_t I=0; I<3; ++I)
+        REQUIRE(Restored.Outputs[I].bDdcStepBHit && Read(Restored.Outputs[I].OutputFilePath)==Original[I]);
+    for (const auto& Entry : Fs::directory_iterator(Options.DdcDirectory / "MeshStepB"))
+    {
+        auto Bad = Read(Entry.path());
+        REQUIRE(Bad.size()>32);
+        Bad[Bad.size()-20] ^= std::byte{1};
+        REQUIRE(WriteFile(Entry.path(),Bad));
+    }
+    const auto Repaired = Cook();
+    REQUIRE(Repaired.bSucceeded && Repaired.Outputs.size()==3);
+    for (std::size_t I=0; I<3; ++I)
+        REQUIRE(!Repaired.Outputs[I].bDdcStepBHit && Read(Repaired.Outputs[I].OutputFilePath)==Original[I]);
     return 0;
 }
 
@@ -815,6 +1088,11 @@ public:
             {
                 Tex->AppendChunk(Chunk);
             }
+            if (EvictOnChunk)
+            {
+                auto Service = Maho::GetAssetService();
+                Evicted = Service && Service->TryEvictUnreferenced(Asset.GetGuid());
+            }
         }
     }
 
@@ -823,6 +1101,8 @@ public:
     std::atomic<bool>        bDecodedOffMainThread{ false };
     std::atomic<bool>        bFinalizedOnMainThread{ false };
     std::atomic<std::size_t> StreamedChunkCountOnMain{ 0 };
+    bool EvictOnChunk = false;
+    bool Evicted = false;
 };
 
 int TestCellOwnership()
@@ -952,11 +1232,14 @@ protected:
 
         REQUIRE(TestMeshMaterialSlots(Root, false) == 0);
         REQUIRE(TestMeshMaterialSlots(Root, true) == 0);
+        REQUIRE(TestStaticMeshNodes(Root) == 0);
 
         // ── 1. Generate real DCC fixtures ────────────────────────────────────────────────────
         REQUIRE(GenerateTestTga(SrcDir / "Textures" / "Albedo.tga", 64, 64));
         REQUIRE(GenerateTestObjSphere(SrcDir / "Meshes" / "Sphere.obj", 12, 16));
         REQUIRE(GenerateTestRiggedGlb(SrcDir / "Characters" / "Hero.glb"));
+        const auto RigMeta = SrcDir / "Characters" / "Hero.glb.meta";
+        REQUIRE(WriteTextFile(RigMeta, R"({"scaleFactor":0.5})"));
         REQUIRE(GenerateTestWav(SrcDir / "Audio" / "Theme.wav", 44100, 2, 12000));
         REQUIRE(WriteTextFile(SrcDir / "Data" / "Config.json",
             "{\"$type\":\"FGameConfigData\",\"$version\":1,\"maxPlayers\":64,\"map\":\"Island\"}"));
@@ -984,6 +1267,16 @@ protected:
         REQUIRE(WinSum2.bSucceeded);
         REQUIRE(WinSum2.AssetsProduced == 7u);
         REQUIRE(WinSum2.DdcStepBHits == 7u);
+
+        // A units-only edit invalidates the entire mesh/skeleton/clip bundle.
+        for (const bool Restore : {false, true})
+        {
+            REQUIRE(WriteTextFile(RigMeta, Restore ? R"({"scaleFactor":0.5})" : R"({"scaleFactor":1})"));
+            const auto Rig = Maho::AssetCompiler::CompileSingleFile(SrcDir / "Characters/Hero.glb",
+                SrcDir, OutWinDir, WinOpts);
+            REQUIRE(Rig.bSucceeded && Rig.Outputs.size()==3);
+            for (const auto& Item : Rig.Outputs) { REQUIRE(Item.bDdcStepBHit==Restore); }
+        }
 
         // Cross-platform compile for Android (ASTC 4x4) MUST reuse Step A DDC for Texture!
         Maho::AssetCompiler::FCompileOptions AndOpts = WinOpts;
@@ -1167,6 +1460,23 @@ protected:
         REQUIRE(AnimTracks.Channels.size() == 1u);
         REQUIRE(AnimTracks.Channels[0].BoneName == "UpperArm");
         REQUIRE(AnimTracks.Channels[0].RotationKeys.size() == 3u);
+        // At half scale, the rest pivot must be y=.5. At the middle key
+        // the arm turns 45 degrees and translates .125 in X about that pivot.
+        const auto& Arm = AnimTracks.Channels[0];
+        REQUIRE(AnimMeta.SkeletonGuid==HeroMeta.SkeletonGuid && Arm.BoneIndex>=0);
+        REQUIRE(static_cast<std::size_t>(Arm.BoneIndex)<SkelData.Bones.size() && Arm.PositionKeys.size()==3);
+        const auto& Bind = SkelData.Bones[static_cast<std::size_t>(Arm.BoneIndex)];
+        REQUIRE(Bind.Name==Arm.BoneName && Bind.LocalRestPos[1]==.5f && Bind.InverseBindMat[13]==-.5f);
+        REQUIRE(Bind.LocalRestScale[1]==1.f && Bind.InverseBindMat[5]==1.f && Bind.InverseBindMat[15]==1.f);
+        REQUIRE(HeroMeta.BoundsMax[0]==.25f && HeroMeta.BoundsMax[1]==1.f);
+        const auto& MoveKey = Arm.PositionKeys[1];
+        const auto& Q = Arm.RotationKeys[1];
+        REQUIRE(MoveKey.Time==.5f && Q.Time==MoveKey.Time && MoveKey.Value[0]==.125f && MoveKey.Value[1]==.5f);
+        const float X = HeroMeta.BoundsMax[0] + Bind.InverseBindMat[12];
+        const float Y = HeroMeta.BoundsMax[1] + Bind.InverseBindMat[13];
+        const float Cos = 1.f - 2.f*Q.Value[2]*Q.Value[2], Sin = 2.f*Q.Value[2]*Q.Value[3];
+        REQUIRE(std::abs((MoveKey.Value[0]+Cos*X-Sin*Y) - (.125f-.25f/std::sqrt(2.f))) < 1e-5f);
+        REQUIRE(std::abs((MoveKey.Value[1]+Sin*X+Cos*Y) - (.5f+.75f/std::sqrt(2.f))) < 1e-5f);
 
         // ── 7. AudioClip progressive PCM page streaming ──────────────────────────────────────
         const Maho::FAssetHandle AudioHandle = Asset->LoadAsyncByPath("/Content/Audio/Theme.masset", ProgOpts);
@@ -1372,9 +1682,24 @@ protected:
             (void)Asset->CollectGarbage(0u);
         }
 
+        // The factory hook is an external call: it may retire a now-idle
+        // asset before its chunk callback would otherwise be dispatched.
+        Maho::FAssetRecord Record;
+        REQUIRE(Asset->FindRecordByPath("/Content/Textures/Albedo.masset", Record));
+        const auto ChunkOwner = Asset->LoadSync(Record.Guid);
+        REQUIRE(ChunkOwner.IsValid() && Asset->GetAsset(ChunkOwner));
+        bool LateChunk = false;
+        TexFactory->EvictOnChunk = true;
+        REQUIRE(Asset->RequestChunkAsync(ChunkOwner, Maho::EAssetChunkKind::TextureMip, 0u,
+            Maho::EAssetLoadPriority::Normal, [&](const auto&) { LateChunk = true; }).IsValid());
+        REQUIRE(Asset->Release(ChunkOwner));
+        Asset->FlushAsyncLoads();
+        REQUIRE(TexFactory->Evicted && !LateChunk && !Asset->GetAsset(ChunkOwner));
+
         // Unregister custom factory before shutdown (R0-3)
         Asset->UnregisterFactory(Maho::EAssetType::Texture);
         REQUIRE(VFS->Unmount(WinPakMount));
+        REQUIRE(TestRigPublication(Root)==0);
         return 0;
     }
 };

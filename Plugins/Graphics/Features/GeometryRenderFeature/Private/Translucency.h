@@ -24,10 +24,30 @@ inline bool OrderTranslucency(const FView& View, std::size_t ViewIndex, std::spa
     std::span<const std::uint32_t> Programs, std::vector<std::uint32_t>& Order, std::vector<FTransparentRun>& Runs)
 {
     struct FKey { double Z; std::uint32_t Id; };
-    std::vector<FKey> Keys;
-    Keys.reserve(Candidates.size());
     const auto& M = View.ViewProjection;
     const auto& Items = View.Scene->Candidates;
+    // A single pipeline and vertex binding can address any permutation.
+    // Do not silently order independent runs when their depths interleave.
+    if (View.TranslucentOrder)
+    {
+        Order.reserve(Candidates.size());
+        for (const auto Id : Candidates)
+        {
+            const auto& Item = Items[Id];
+            if (!(Item.VisibilityMask & View.VisibilityMask) || !Item.Intent.Allows(View.Purpose(ViewIndex))) continue;
+            const auto Program = Programs[Item.Draw.MaterialIndex];
+            if (View.Scene->Batches[Item.Batch].Geometry != EGeometry::Rigid) return false;
+            if (Runs.empty()) Runs.push_back({Item.Batch,0,0,Program,{}});
+            auto& Run = Runs.front();
+            if (Run.Batch != Item.Batch || Run.Program != Program) return false;
+            ++Run.Count;
+            Run.Layers.Include(Item);
+            Order.push_back(Id);
+        }
+        return true;
+    }
+    std::vector<FKey> Keys;
+    Keys.reserve(Candidates.size());
     for (const auto Id : Candidates)
     {
         const auto& Item = Items[Id];

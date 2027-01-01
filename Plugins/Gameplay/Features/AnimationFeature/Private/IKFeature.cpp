@@ -144,7 +144,8 @@ struct FIKFeature::FState
         const bool Owned = Old && !Old->Skin.empty() && Mesh->Pose == Old->Pose && Mesh->PoseRevision == Old->Revision;
         if (Next && !Next->Skin.empty())
         {
-            if (Mesh->Mesh != Next->Target.Mesh || (!Owned && (Mesh->Pose.IsValid() || Mesh->PoseRevision)))
+            if (Mesh->Mesh != Next->Target.Mesh || Mesh->AnimationSkeleton.IsValid()
+                || (!Owned && (Mesh->Pose.IsValid() || Mesh->PoseRevision)))
                 return false;
             Row.Set = !Owned || Old != Next;
         }

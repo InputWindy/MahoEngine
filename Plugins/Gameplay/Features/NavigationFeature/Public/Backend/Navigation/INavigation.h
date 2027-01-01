@@ -104,7 +104,8 @@ public:
     [[nodiscard]] virtual ESpaceDimType    GetDimension() const noexcept = 0;
 
     /// Revision of the currently published surface, obstacles and local origin.
-    /// Every successful replacement or origin shift invalidates earlier path results.
+    /// Every successful replacement, origin shift or effective obstruction change
+    /// invalidates earlier path results. SyncObstacles can retain this revision.
     [[nodiscard]] virtual std::uint64_t GetRevision() const = 0;
 
     /// The default service is synchronous and has no agent simulation to tick.
@@ -118,11 +119,17 @@ public:
     [[nodiscard]] virtual ENavResult ReplaceSurface(std::span<const FNavAreaTriangle> Triangles,
         std::span<const FNavOffMeshLinkDesc> Links = {}) noexcept = 0;
     /// Conservatively blocks all triangles whose bounding boxes intersect an obstacle.
+    /// Forces publication on success, even if the same faces are still blocked.
     [[nodiscard]] virtual ENavResult ReplaceObstacles(std::span<const FBox3d> Boxes,
         std::uint32_t MaxCandidateTests = 1048576) noexcept = 0;
     /// Partial output is opt-in and always retains its non-success status.
     [[nodiscard]] virtual ENavResult FindPathFiltered(const FVec3d& Start, const FVec3d& Goal,
         const FNavQueryFilter& Filter, FNavPathResult& OutPath) const noexcept = 0;
+
+    /// Same complete batch, validation and budget as ReplaceObstacles. Publishes
+    /// only if the set of blocked triangles changes, independent of box order.
+    [[nodiscard]] virtual ENavResult SyncObstacles(std::span<const FBox3d> Boxes,
+        std::uint32_t MaxCandidateTests = 1048576) noexcept = 0;
 };
 
 /// Service calls are thread-safe. Keep the service lease alive for all access to

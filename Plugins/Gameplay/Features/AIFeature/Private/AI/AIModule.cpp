@@ -33,6 +33,48 @@ struct FProgram
     std::size_t Users = 0;
 };
 
+// State entry can be much later than world creation. Preserve both the
+// sub-clock delta and its rounding error when a step is split across ticks.
+struct FTime
+{
+    double Seconds = 0;
+    double Remainder = 0;
+    double Residual = 0;
+
+    // TwoSum: keep the rounded sum in Value and return the lost part.
+    static double Add(double& Value, double Delta) noexcept
+    {
+        const double Sum = Value + Delta;
+        const double Added = Sum - Value;
+        const double Lost = (Value - (Sum - Added)) + (Delta - Added);
+        Value = Sum;
+        return Lost;
+    }
+
+    bool Advance(double Delta) noexcept
+    {
+        if (Delta < 0 || !std::isfinite(Seconds + Delta)) { return false; }
+        if (Delta == 0) { return true; }
+        auto Next = *this;
+        const double Lost = Add(Next.Seconds, Delta);
+        Next.Residual += Add(Next.Remainder, Lost);
+        Next.Remainder = Add(Next.Seconds, Next.Remainder);
+        if (!std::isfinite(Next.Seconds)) { return false; }
+        Next.Residual = Add(Next.Remainder, Next.Residual);
+        *this = Next;
+        return true;
+    }
+
+    double Since(const FTime& Start) const noexcept
+    {
+        // Across a carry, the two remainders can almost cancel a whole
+        // clock increment. Apply their rounding error after cancellation.
+        double Fraction = Remainder;
+        const double Lost = Add(Fraction, -Start.Remainder);
+        return ((Seconds - Start.Seconds) + Fraction) + (Lost + (Residual - Start.Residual));
+    }
+};
+
 struct FAgent
 {
     FProgram* Program = nullptr;
@@ -43,7 +85,7 @@ struct FAgent
     std::uint64_t FactsRevision = 0;
     std::uint64_t ConsumedFactsRevision = 0;
     double EvaluatedAt = 0;
-    double Entered = 0;
+    FTime Entered;
     // Intrusive indices allow cancellation and fact coalescing without allocating during Tick.
     std::uint32_t Next = None;
     std::uint32_t Prev = None;
@@ -179,12 +221,11 @@ public:
         if (!Accepting) { return {}; }
         Stats = {};
         Stats.Pending = Pending;
-        if (Clock.DeltaTime < 0 || !std::isfinite(Time + Clock.DeltaTime))
+        if (!Time.Advance(Clock.DeltaTime))
         {
             Stats.InvalidClock = true;
             return {};
         }
-        Time += Clock.DeltaTime;
         if (!Pending) { return {}; }
         using FClock = std::chrono::steady_clock;
         const auto Start = Budget > 0 ? FClock::now() : FClock::time_point{};
@@ -203,7 +244,7 @@ public:
             auto& A = Agents[Index];
             Unlink(A);
             A.ConsumedFactsRevision = A.FactsRevision;
-            A.EvaluatedAt = Time;
+            A.EvaluatedAt = Time.Seconds;
             const auto& States = A.Program->States;
             bool Revisit = false;
             for (const auto& Rule : States[A.State].Rules)
@@ -212,7 +253,7 @@ public:
                 {
                     continue;
                 }
-                if (Time - A.Entered < Rule.MinimumStateSeconds)
+                if (Rule.MinimumStateSeconds > 0 && Time.Since(A.Entered) < Rule.MinimumStateSeconds)
                 {
                     Revisit = true;
                     continue;
@@ -270,7 +311,7 @@ private:
     const std::uint32_t Capacity;
     const double Budget;
     const std::uint32_t Limit;
-    double Time = 0;
+    FTime Time;
     std::uint64_t NextProgram = 1;
     std::uint32_t Count = 0, Pending = 0, Head = None, Tail = None, Free = None;
     FAITickStats Stats{};

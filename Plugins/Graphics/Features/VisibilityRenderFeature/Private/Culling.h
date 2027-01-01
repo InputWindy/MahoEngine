@@ -188,6 +188,10 @@ void main() {
         i = Windows[lane];
         uint start = lane * 5u;
         for (uint k=0u;k<5u;++k) Commands[start+k] = 0u;
+        // An external order provider may emit an invalid ID. Fail closed
+        // before indexing masks or multiplying by the 16-word stride.
+        // NumCandidates is the sorted subset, not the scene capacity.
+        if (i >= uint(Candidates.length()) / 16u) return;
     }
 #if MASKS > 0
     if (Selected[i] == 0u) return;

@@ -211,6 +211,13 @@ public:
 		return Inbox->Incoming.empty();
 	}
 
+	/// Number waiting at the instant of observation, not a synchronization fence.
+	[[nodiscard]] std::size_t Size() const
+	{
+		std::lock_guard Lock(Inbox->Mutex);
+		return Inbox->Incoming.size();
+	}
+
 	void Clear() { Inbox->Discard(false); }
 
 private:

@@ -7,6 +7,8 @@
 #include <TranslucencyRenderFeature/TranslucencyRenderFeature.h>
 #include "../RenderTestPolicies.h"
 #include "ParticleScene.h"
+#include "Crossing.h"
+#include "OrderScale.h"
 
 #include <chrono>
 #include <thread>
@@ -183,7 +185,7 @@ struct FProbe final : IRenderFeature
     }
 };
 
-void CheckGraph(IRDGService& Service,std::uint64_t Graph)
+void CheckGraph(IRDGService& Service,std::uint64_t Graph,std::string_view Simulation,U Orders,U Merges)
 {
     FRDGGraphInspectSnapshot Snapshot{};
     Require(Service.GetLastCompiledGraphSnapshot(Snapshot) && Snapshot.GraphId==Graph,"graph inspection");
@@ -193,20 +195,99 @@ void CheckGraph(IRDGService& Service,std::uint64_t Graph)
         Require(std::ranges::count_if(Snapshot.Passes,Match)==1,"pass "+std::string(Name));
         return *std::ranges::find_if(Snapshot.Passes,Match);
     };
-    const auto& Simulate=Pass("Particle.Integrate");
+    const auto& Simulate=Pass(Simulation);
     const auto& Project=Pass("Compute.ParticleDraws");
+    const auto& Ready=Simulation=="ParticleDraw.Advance" ? Pass("ParticleDraw.Bounds") : Project;
     Require(Simulate.ExecOrder<Project.ExecOrder
         && std::ranges::find(Project.Dependencies,Simulate.DeclaredIndex)!=Project.Dependencies.end()
         && std::ranges::find(Project.ReadResources,"Compute.Candidate")!=Project.ReadResources.end(),
         "missing same-graph particle dependency");
+    U Local=0, Merge=0;
+    for (const auto& P : Snapshot.Passes)
+    {
+        if (!P.bAlive) continue;
+        if (P.Name=="Compute.OrderDepth")
+        {
+            Require(Ready.ExecOrder<P.ExecOrder,"sorting before the instance update");
+            ++Local;
+        }
+        if (P.Name=="Compute.MergeDepth") ++Merge;
+    }
+    Require(Local==Orders && Merge==Merges,"unexpected number of depth ordering passes");
 }
 
 struct FTest final : FEngineBase
 {
+    void CheckCrossings(FRenderer& Renderer,IRHI& Device,FCrossing& Crossing,FCrossProbe& Colors,FBlend& Blend)
+    {
+        Require(Renderer.AttachExternalFeature(&Crossing) && Renderer.AttachExternalFeature(&Colors),"crossing features");
+        auto& Tasks=TaskSystem();
+        const auto Before=Device.GetCounters();
+        for (U Tick=1; Tick<=Colors.Hosts.size(); ++Tick)
+        {
+            Crossing.Tick=Tick;
+            Crossing.CPUCapture=Tick==1;
+            Crossing.Omit=Tick==2;
+            Colors.Cancel=Tick==2;
+            // Input IDs, output IDs, and two key buffers per colour view.
+            constexpr std::uint64_t Bytes=2*CrossingCount*(4+4+8+8);
+            std::array Limits{FRenderAllocation{.Feature=&Blend,.Bytes=Bytes-(Tick==3)}};
+            for (;;)
+            {
+                const auto Number=Tasks.Frame()+1;
+                Require(Tasks.Advance(Number).Frame==Number,"crossing clock");
+                const auto Submitted=Renderer.RenderFrame(Tasks,{.Budget={.Allocations=Limits}});
+                if (Crossing.CPUCapture || Limits[0].Bytes<Bytes)
+                {
+                    Require(!Submitted && (Crossing.CPUCapture
+                            ? Renderer.GetLastError().ends_with("Geometry.GPUResident") : Limits[0].Usage.Rejected)
+                        && Crossing.State->Poll()==ComputeRDG::EPublication::Cancelled
+                        && Crossing.State->Step()==Tick-1,"CPU order or too-small sort budget was accepted");
+                    Crossing.CPUCapture=false;
+                    Limits[0].Bytes=Bytes;
+                    continue;
+                }
+                if (Crossing.Omit)
+                {
+                    Require(Crossing.Bad.Called && !Submitted
+                        && Renderer.GetLastError().ends_with(Translucency::FAlphaTraits::Name)
+                        && Crossing.State->Poll()==ComputeRDG::EPublication::Cancelled
+                        && Crossing.State->Step()==Tick-1,"missing order was not rejected");
+                    Crossing.Omit=false;
+                    continue;
+                }
+                if (Colors.Cancel)
+                {
+                    Require(!Submitted && Renderer.GetLastError().ends_with(Colors.GetName())
+                        && Crossing.State->Poll()==ComputeRDG::EPublication::Cancelled
+                        && Crossing.State->Step()==Tick-1,"crossing cancellation");
+                    Colors.Cancel=false;
+                    continue;
+                }
+                if (!Submitted) throw std::runtime_error("crossing "+std::string(Renderer.GetLastError()));
+                Require(Renderer.WaitForSubmissions() && Submitted.GetStatus()==ERDGSubmitStatus::Accepted
+                    && Submitted.GetSubmitResult().Presentation==ERHIPresentationResult::NotRequested
+                    && Crossing.State->Poll()==ComputeRDG::EPublication::Accepted
+                    && Crossing.State->Step()==Tick,"crossing submission");
+                const U Views=Tick==5 ? 1 : 2;
+                Require(Limits[0].Usage.Bytes==Bytes-(2-Views)*16*CrossingCount,"sort byte accounting");
+                CheckGraph(*Renderer.GetRDG(),Submitted.GraphId,"ParticleDraw.Advance",Views,5*Views);
+                break;
+            }
+        }
+        Require(Device.GetCounters().Readbacks==Before.Readbacks && Device.WaitIdle(),"crossing readback order");
+        Colors.Check(Device);
+        Require(Renderer.DetachExternalFeature(&Colors) && Renderer.DetachExternalFeature(&Crossing),"retire crossing");
+        std::printf("PASS transparent crossing candidates=%u views=2 frames=5 pixels=%u cancelled=4\n",CrossingCount,10*Pixels);
+    }
+
     int OnRun() override try
     {
         FProducer Producer;
         FProbe Probe(Producer);
+        FCrossing Crossing;
+        FCrossProbe Colors(Crossing);
+        FOrderScale Scale;
         std::optional<FBase> Geometry;
         FSelect Select;
         FRaster Raster;
@@ -219,10 +300,11 @@ struct FTest final : FEngineBase
         if (!Renderer.Initialize(WorkerPool(),std::move(Desc))) throw std::runtime_error(std::string(Renderer.GetLastError()));
         auto Device=GetRHI();
         Require(Device && !Device->HasPresentationSurface(),"headless only");
+        auto& Tasks=TaskSystem();
+        Scale.Run(Renderer,*Device,Tasks);
         Require(Renderer.AttachExternalFeature(&Producer) && Renderer.AttachExternalFeature(&Select)
             && Renderer.AttachExternalFeature(&Raster) && Renderer.AttachExternalFeature(&Blend)
             && Renderer.AttachExternalFeature(&Probe),"attach render stages");
-        auto& Tasks=TaskSystem();
         U Frames=0, Cancelled=0;
         for (auto Mode : {EMode::Opaque,EMode::Masked,EMode::Translucent})
         {
@@ -244,6 +326,7 @@ struct FTest final : FEngineBase
             {
                 Producer.Tick=T;
                 Producer.Resolve=Mode==EMode::Opaque && T%2==0;
+                Producer.DeviceOrder=Mode==EMode::Translucent && T%2==0;
                 Probe.Cancel=T==5 || T==11 || T==12;
                 for (;;)
                 {
@@ -265,7 +348,7 @@ struct FTest final : FEngineBase
                         && Submitted.GetSubmitResult().Presentation==ERHIPresentationResult::NotRequested
                         && State.Poll()==ComputeRDG::EPublication::Accepted && State.Step()==T,"submit");
                     Producer.Prior=Submitted.GraphId;
-                    CheckGraph(*Renderer.GetRDG(),Submitted.GraphId);
+                    CheckGraph(*Renderer.GetRDG(),Submitted.GraphId,"Particle.Integrate",U(Producer.DeviceOrder),0);
                     ++Frames;
                     break;
                 }
@@ -273,6 +356,12 @@ struct FTest final : FEngineBase
             Require(Device->GetCounters().Readbacks==Before.Readbacks,"readback before final submission");
             Require(Device->WaitIdle(),"wait for test pixels");
             Probe.Check(*Device);
+            if (Mode==EMode::Translucent)
+            {
+                Require(Renderer.DetachExternalFeature(&Probe) && Renderer.DetachExternalFeature(&Producer),
+                    "retire particle pair");
+                CheckCrossings(Renderer,*Device,Crossing,Colors,Blend);
+            }
             Require(Renderer.DetachExternalFeature(&*Geometry) && Geometry->WasReleased(),"retire geometry");
         }
         Require(!Device->GetCounters().ValidationErrors,"GPU validation");

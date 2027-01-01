@@ -727,17 +727,7 @@ public:
                 if (Shared) FrameCtx.Budget.Bytes = Unassigned;
                 Usage.GraphId = Graph.GetGraphId();
                 // Keep the receipt even if OnRecord throws and the graph unwinds.
-                struct FMeasure
-                {
-                    using Clock = std::chrono::steady_clock;
-                    FRenderBudgetUsage& Stats;
-                    Clock::time_point Begin = Clock::now();
-                    ~FMeasure()
-                    {
-                        Stats.RecordNs = static_cast<std::uint64_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-Begin).count());
-                    }
-                } Measure{Usage};
+                FRecordTimer Measure{Usage};
                 Record();
             }
             else
@@ -951,6 +941,19 @@ private:
         LastError = "Include all features in AssemblePipeline before initialization";
         return false;
     }
+
+    // A named type keeps the destructor linkable across generic lambda instantiations on the NDK.
+    struct FRecordTimer
+    {
+        using Clock = std::chrono::steady_clock;
+        FRenderBudgetUsage& Stats;
+        Clock::time_point Begin = Clock::now();
+        ~FRecordTimer()
+        {
+            Stats.RecordNs = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-Begin).count());
+        }
+    };
 
     static FRenderAllocation* FindAllocation(const FRenderBudgetPlan& Plan, const IRenderFeature* Feature) noexcept
     {

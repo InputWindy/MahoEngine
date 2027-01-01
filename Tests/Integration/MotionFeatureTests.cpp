@@ -492,6 +492,44 @@ bool RunSparse(std::size_t Count)
         "physics_max=%zu nav_max=%zu dense_us=%.3f\n", Count, Rounds, Idle, Times[64], Times[126],
         PhysicsMax, NavMax, All);
 
+    // The same obstacle moves above a walkable face, then settles and lifts.
+    // Forced publication invalidates every request even when no face is blocked.
+    const auto BoxAt = [](double X, double Y)
+    {
+        return std::array{FBox3d::FromCenterExtent({X, Y, 2}, {.1, .1, .1})};
+    };
+    const auto ForcedStart = FClock::now();
+    CHECK(N->ReplaceObstacles(BoxAt(1, 1)) == ENavResult::Success);
+    CHECK(!Nav->GetPath(Actors.front()) && Sync() && Nav->GetLastQueryCount() == Count);
+    const auto ForcedUs = FMicros(FClock::now() - ForcedStart).count();
+    const auto Open = N->GetRevision();
+    const auto QuietStart = FClock::now();
+    for (std::size_t I = 0; I < Rounds; ++I)
+    {
+        CHECK(N->SyncObstacles(BoxAt(1.0 + I, 1)) == ENavResult::Success && N->GetRevision() == Open);
+        CHECK(Nav->GetPath(Actors.front()) && Sync() && !Nav->GetLastQueryCount() && !Nav->GetLastCandidateCount());
+    }
+    const auto QuietUs = FMicros(FClock::now() - QuietStart).count() / Rounds;
+    CHECK(N->SyncObstacles(BoxAt(1, 0)) == ENavResult::Success && N->GetRevision() == Open + 1);
+    CHECK(!Nav->GetLastPath(Actors.front()) && Sync() && Nav->GetLastQueryCount() == Count);
+    for (const auto E : Actors)
+    {
+        const auto* Path = Nav->GetPath(E);
+        CHECK(Path && Path->Status == ENavResult::StartBlocked && Path->Waypoints.empty());
+    }
+    CHECK(N->SyncObstacles(BoxAt(8, 0)) == ENavResult::Success && N->GetRevision() == Open + 1);
+    CHECK(Sync() && !Nav->GetLastQueryCount() && !Nav->GetLastCandidateCount());
+    CHECK(N->SyncObstacles(BoxAt(8, 1)) == ENavResult::Success && N->GetRevision() == Open + 2);
+    CHECK(!Nav->GetPath(Actors.back()) && Sync() && Nav->GetLastQueryCount() == Count);
+    for (const auto E : Actors)
+    {
+        const auto* Path = Nav->GetPath(E);
+        CHECK(Path && Path->bComplete && Path->Revision == Open + 2 && Path->Waypoints.back() == Agent.Goal);
+    }
+    std::printf("motion_obstacles n=%zu forced_queries=%zu forced_us=%.3f unchanged_rounds=%zu "
+        "unchanged_queries=0 unchanged_mean_us=%.3f changed_queries=%zu\n", Count, Count, ForcedUs,
+        Rounds, QuietUs, Count*2);
+
     // Force lifecycle overflow. All surviving bindings must still be correct.
     constexpr std::size_t Removed = 1024;
     for (std::size_t I = 0; I < Removed; ++I) { CHECK(R.DestroyEntity(Actors[I])); }

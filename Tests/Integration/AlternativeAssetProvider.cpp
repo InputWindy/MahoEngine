@@ -3,6 +3,7 @@
 /// @brief Alternative `Asset` module implementation used to verify R1-4 build-time plugin replacement
 ///        without modifying any consumer code or logical module name.
 #include <Asset/IAsset.h>
+#include <VFS/VirtualPath.h>
 #include <Core/Module/Module.h>
 
 #include <memory>
@@ -37,8 +38,15 @@ public:
 
     bool RegisterAssetRecord(const Maho::FAssetRecord& Record) override
     {
+        std::string Canonical;
+        if (!Record.Guid.IsValid() || !Maho::TryNormalizeVirtualPath(Record.VirtualPath, Canonical)) { return false; }
         std::lock_guard Lock(Mutex);
+        for (const auto& [Guid, Entry] : Records)
+        {
+            if (Record.Guid != Guid && Entry.VirtualPath == Canonical) { return false; }
+        }
         Records[Record.Guid] = Record;
+        Records[Record.Guid].VirtualPath = std::move(Canonical);
         return true;
     }
 
@@ -59,10 +67,12 @@ public:
 
     bool FindRecordByPath(std::string_view VirtualPath, Maho::FAssetRecord& OutRecord) const override
     {
+        std::string Canonical;
+        if (!Maho::TryNormalizeVirtualPath(VirtualPath, Canonical)) { return false; }
         std::lock_guard Lock(Mutex);
         for (const auto& [G, R] : Records)
         {
-            if (R.VirtualPath == VirtualPath) { OutRecord = R; return true; }
+            if (R.VirtualPath == Canonical) { OutRecord = R; return true; }
         }
         return false;
     }

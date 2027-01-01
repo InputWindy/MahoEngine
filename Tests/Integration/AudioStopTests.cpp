@@ -149,6 +149,7 @@ void CheckStandalone()
     CHECK(!Audio->Initialize(Desc) && !GetAudioService(Registry));
     CHECK(!Audio->Play(Clip).IsValid() && !Audio->DestroyClip(Clip));
     CHECK(!Audio->SetVoiceVolume(Voice, 1.f) && !Audio->StopVoice(Voice));
+    CHECK(!Audio->SetClipsPaused({&Clip, 1}, true));
     Audio->SetBusVolume(EAudioBus::SFX, 0.5f);
     CHECK(Audio->GetBusVolume(EAudioBus::SFX) == 0.25f);
     CHECK(Audio->MixFrames(Samples, 16) == 0);

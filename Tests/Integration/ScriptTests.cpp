@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -68,6 +69,206 @@ void WriteVfsText(IVirtualFileSystem& Vfs, std::string_view Path, std::string_vi
 {
     const auto* Ptr = reinterpret_cast<const std::byte*>(Content.data());
     MAHO_VERIFY(Vfs.WriteFile(Path, std::span<const std::byte>(Ptr, Content.size())));
+}
+
+void CheckReloadRecovery(IScriptRuntime& Runtime)
+{
+    constexpr std::string_view Name = "gameplay.round";
+    constexpr std::string_view Original = R"(
+        local n = 0
+        return { step = function() n = n + 1 return n end }
+    )";
+    constexpr std::string_view Broken = R"(
+        package.loaded[...] = { step = function() return -1 end }
+        error('incomplete rules')
+    )";
+    std::string_view Source = Original;
+    FScriptVMDesc Desc;
+    Desc.SourceLoader = [&](std::string_view Key, std::string& Out, std::string& Path)
+    {
+        if (Key != Name) { return false; }
+        if (Source.empty()) { throw std::runtime_error("source unavailable"); }
+        Out = Source;
+        Path = "round.lua";
+        return true;
+    };
+    Desc.Name = "FirstWorld";
+    auto First = Runtime.CreateVM(Desc);
+    Desc.Name = "OtherWorld";
+    auto Other = Runtime.CreateVM(Desc);
+    MAHO_VERIFY(First && First.Value && Other && Other.Value);
+
+    const auto Start = [](IScriptVM& Vm)
+    {
+        auto Result = Vm.ExecuteSource("saved = require('gameplay.round') return saved.step()");
+        MAHO_VERIFY(Result && Result.Value.AsInt() == 1);
+    };
+    const auto CheckOld = [&](IScriptVM& Vm, int Expected)
+    {
+        auto Next = Vm.CallFunction(Name, "step");
+        MAHO_VERIFY(Next && Next.Value.AsInt() == Expected);
+        auto Same = Vm.ExecuteSource("return rawequal(require('gameplay.round'), saved)");
+        MAHO_VERIFY(Same && Same.Value.AsBool());
+    };
+
+    auto& Vm = *First.Value;
+    Start(Vm);
+    Source = Broken;
+    // An interrupted first load must not leave a half-initialized export.
+    MAHO_VERIFY(!Other.Value->ReloadModule(Name));
+    auto Empty = Other.Value->ExecuteSource("return package.loaded['gameplay.round'] == nil");
+    MAHO_VERIFY(Empty && Empty.Value.AsBool());
+    Source = Original;
+    Start(*Other.Value);
+
+    Source = "return {";
+    MAHO_VERIFY(!Vm.ReloadModule(Name));
+    CheckOld(Vm, 2);
+    Source = Broken;
+    auto Failure = Vm.ReloadModule(Name);
+    MAHO_VERIFY(!Failure && Failure.Error.Message.find("incomplete rules") != std::string::npos);
+    CheckOld(Vm, 3);
+    Source = {};
+    auto LoaderError = Vm.ReloadModule(Name);
+    MAHO_VERIFY(!LoaderError && LoaderError.Error.Code == EScriptErrorCode::RuntimeError);
+    CheckOld(Vm, 4);
+    Vm.SetInstructionLimit(5000u);
+    Source = "while true do end";
+    auto Aborted = Vm.ReloadModule(Name);
+    MAHO_VERIFY(!Aborted && Aborted.Error.Code == EScriptErrorCode::InstructionLimitExceeded);
+    Vm.SetInstructionLimit(0u);
+    CheckOld(Vm, 5);
+
+    Source = "return { version = 2 }";
+    auto Updated = Vm.ReloadModule(Name);
+    MAHO_VERIFY(Updated && Updated.Value.IsMap());
+    auto Now = Vm.ExecuteSource("return require('gameplay.round').version");
+    MAHO_VERIFY(Now && Now.Value.AsInt() == 2);
+    CheckOld(*Other.Value, 2); // The very same source loader, but a separate cache.
+    std::printf("[ScriptTests] Reload recovered old export and closure, isolated 2 VMs, retry succeeded\n");
+}
+
+void CheckModuleMemoryRecovery(IScriptRuntime& Runtime)
+{
+    // Longer than Lua's short-string pool, even when this name is cached.
+    constexpr std::string_view Name = "gameplay.round.rules.a_long_module_name_for_memory_accounting";
+    int Searches = 0;
+    bool LongPath = false;
+    FScriptVMDesc Desc;
+    Desc.Name = "ModuleBudget";
+    Desc.SourceLoader = [&](std::string_view Key, std::string& Source, std::string& Path)
+    {
+        if (Key != Name) { return false; }
+        ++Searches;
+        Source = "return " + std::to_string(Searches);
+        Path = LongPath ? std::string(256 * 1024, 'x') : "round.lua";
+        return true;
+    };
+    auto Created = Runtime.CreateVM(Desc);
+    MAHO_VERIFY(Created && Created.Value);
+    auto& Vm = *Created.Value;
+    auto First = Vm.LoadModule(Name);
+    MAHO_VERIFY(First && First.Value.AsInt() == 1 && Searches == 1);
+    const auto Before = Vm.GetMemoryStats();
+    MAHO_VERIFY(Before.CurrentBytes > 1);
+    Vm.SetMemoryLimit(1);
+    auto Read = Vm.LoadModule(Name);
+    auto Reload = Vm.ReloadModule(Name);
+    Vm.SetMemoryLimit(Before.LimitBytes);
+    MAHO_VERIFY(!Read && Read.Error.Code == EScriptErrorCode::MemoryLimitExceeded);
+    MAHO_VERIFY(!Reload && Reload.Error.Code == EScriptErrorCode::MemoryLimitExceeded);
+    MAHO_VERIFY(Vm.GetMemoryStats().FailedAllocCount > Before.FailedAllocCount && Searches == 1);
+    auto Cached = Vm.LoadModule(Name);
+    MAHO_VERIFY(Cached && Cached.Value.AsInt() == 1 && Searches == 1);
+
+    // The compiled chunk retains its 256 KiB source label. The lower limit
+    // rejects that label. The higher limit permits it, but cannot fit the
+    // additional 256 KiB path returned by the searcher alongside the chunk.
+    LongPath = true;
+    for (int Attempt = 0; Attempt < 2; ++Attempt)
+    {
+        const auto Headroom = (Attempt ? 384u : 64u) * 1024;
+        Vm.SetMemoryLimit(Vm.GetMemoryStats().CurrentBytes + Headroom);
+        auto OverBudget = Vm.ReloadModule(Name);
+        Vm.SetMemoryLimit(Before.LimitBytes);
+        MAHO_VERIFY(!OverBudget && OverBudget.Error.Code == EScriptErrorCode::MemoryLimitExceeded);
+        MAHO_VERIFY((Vm.GetMemoryStats().PeakBytes >= 256u * 1024) == (Attempt == 1));
+        Cached = Vm.LoadModule(Name);
+        MAHO_VERIFY(Cached && Cached.Value.AsInt() == 1 && Searches == 2 + Attempt);
+    }
+    LongPath = false;
+    auto Retry = Vm.ReloadModule(Name);
+    MAHO_VERIFY(Retry && Retry.Value.AsInt() == 4 && Searches == 4);
+    std::printf("[ScriptTests] Module memory limits recovered at name, chunk label and path, retry succeeded\n");
+}
+
+void CheckExportDelivery(IScriptRuntime& Runtime)
+{
+    std::string Source = "return 12";
+    FScriptVMDesc Desc;
+    Desc.Name = "ExportDelivery";
+    Desc.SourceLoader = [&](std::string_view, std::string& Out, std::string& Path)
+    {
+        Out = Source;
+        Path = "export.lua";
+        return true;
+    };
+    auto Created = Runtime.CreateVM(Desc);
+    MAHO_VERIFY(Created && Created.Value);
+    auto& Vm = *Created.Value;
+    auto Old = Vm.LoadModule("rules");
+    MAHO_VERIFY(Old && Old.Value.AsInt() == 12);
+    auto Live = Vm.ExecuteSource("return function() return 42 end");
+    MAHO_VERIFY(Live && Live.Value.IsFunctionRef());
+
+    // Preallocate the Lua table. Only converting the *already loaded*
+    // function and object references to host handles should exceed the limit.
+    Source = "return candidate";
+    for (bool Reload : {false, true})
+    {
+        MAHO_VERIFY(Vm.ExecuteSource(R"(
+            local f, obj = function() end, setmetatable({}, {})
+            weak = setmetatable({f, obj}, {__mode = 'v'})
+            candidate = {}
+            for i=1,32768,2 do candidate[i], candidate[i+1] = f, obj end
+            package.loaded.cached = candidate
+        )"));
+        Vm.CollectGarbage();
+        const auto Before = Vm.GetMemoryStats();
+        Vm.SetMemoryLimit(Before.CurrentBytes + 64u * 1024);
+        auto Failed = Reload ? Vm.ReloadModule("rules") : Vm.LoadModule("cached");
+        Vm.SetMemoryLimit(Before.LimitBytes);
+        MAHO_VERIFY(!Failed && Failed.Error.Code == EScriptErrorCode::MemoryLimitExceeded);
+        MAHO_VERIFY(Vm.GetMemoryStats().FailedAllocCount > Before.FailedAllocCount);
+        MAHO_VERIFY(Vm.ExecuteSource("package.loaded.cached = nil candidate = nil"));
+        Vm.CollectGarbage();
+        Vm.CollectGarbage();
+        auto Released = Vm.ExecuteSource("return weak[1] == nil and weak[2] == nil");
+        MAHO_VERIFY(Released && Released.Value.AsBool());
+        Old = Vm.LoadModule("rules");
+        MAHO_VERIFY(Old && Old.Value.AsInt() == 12);
+    }
+    Source = "return {[setmetatable({}, {__tostring=function() error('bad key') end})]=1}";
+    auto BadKey = Vm.ReloadModule("rules");
+    MAHO_VERIFY(!BadKey && BadKey.Error.Code == EScriptErrorCode::RuntimeError
+        && BadKey.Error.Message.find("bad key") != std::string::npos);
+    Vm.SetInstructionLimit(5000);
+    Source = "return {[setmetatable({}, {__tostring=function() while true do end end})]=1}";
+    auto Endless = Vm.ReloadModule("rules");
+    Vm.SetInstructionLimit(0);
+    MAHO_VERIFY(!Endless && Endless.Error.Code == EScriptErrorCode::InstructionLimitExceeded);
+    Old = Vm.LoadModule("rules");
+    MAHO_VERIFY(Old && Old.Value.AsInt() == 12);
+    auto StillLive = Vm.Invoke(Live.Value.AsFunctionRef());
+    MAHO_VERIFY(StillLive && StillLive.Value.AsInt() == 42);
+    Vm.ReleaseFunction(Live.Value.AsFunctionRef());
+    Source = "return function() return 17 end";
+    auto Retry = Vm.ReloadModule("rules");
+    MAHO_VERIFY(Retry && Retry.Value.IsFunctionRef());
+    auto NewResult = Vm.Invoke(Retry.Value.AsFunctionRef());
+    MAHO_VERIFY(NewResult && NewResult.Value.AsInt() == 17);
+    Vm.ReleaseFunction(Retry.Value.AsFunctionRef());
+    std::printf("[ScriptTests] Recovered export conversion, 32768 values, weak refs released, retry succeeded\n");
 }
 
 class FScriptIntegrationTestApp final : public FEngineBase
@@ -205,6 +406,10 @@ protected:
         // Missing module returns ModuleNotFound
         auto MissingMod = Vm.LoadModule("gameplay.does_not_exist");
         MAHO_VERIFY(!MissingMod && MissingMod.Error.Code == EScriptErrorCode::ModuleNotFound);
+        CheckReloadRecovery(*Runtime);
+        CheckModuleMemoryRecovery(*Runtime);
+        CheckExportDelivery(*Runtime);
+        MAHO_VERIFY(Runtime->GetActiveVMCount() == 1u);
 
         // ── 6. Host C++ Functions, Script Closures & OOP Object Handles ──────────────────────────
         int HostCallCount = 0;
@@ -233,6 +438,14 @@ protected:
         // Host error propagates cleanly into Lua pcall / C++ TScriptResult
         auto HostErrTest = Vm.ExecuteSource("return engine.math.add_scaled(1)", "host_err.lua");
         MAHO_VERIFY(!HostErrTest && HostErrTest.Error.Message.find("add_scaled requires 2 arguments") != std::string::npos);
+        auto BadArg = Vm.ExecuteSource(R"(
+            local key = setmetatable({}, {__tostring = function() error("bad argument key") end})
+            return engine.math.add_scaled(2, {[key]=3})
+        )");
+        MAHO_VERIFY(!BadArg && BadArg.Error.Message.find("bad argument key") != std::string::npos
+            && HostCallCount == 2);
+        auto BadPrint = Vm.ExecuteSource("print('prefix', setmetatable({}, {__tostring = function() error('bad print') end}))");
+        MAHO_VERIFY(!BadPrint && BadPrint.Error.Message.find("bad print") != std::string::npos);
 
         // Unregister removes host function
         MAHO_VERIFY(Vm.UnregisterHostFunction("engine.math", "add_scaled"));
