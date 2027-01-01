@@ -38,13 +38,8 @@ public:
     bool Build(const FShadowScene& Input, const FRHICapabilities& Caps, std::string& Error)
     {
         std::vector<Private::FShadowSection> Selected;
-        if (!Private::SelectShadowSections(Input, Selected, Error)) return false;
-        Silhouettes = CollectSilhouettes(Input.Surfaces);
-        if (!Silhouettes.IsValid())
-        {
-            Error = "Invalid cascade silhouette expression";
-            return false;
-        }
+        std::vector<U32> Programs;
+        if (!Private::SelectShadowSections(Input, Selected, Silhouettes, Error, 0, &Programs)) return false;
         std::erase_if(Selected, [&](const auto& S)
         {
             return Private::ConstantHole(Input.Surfaces[S.Candidate->Draw.MaterialIndex]);
@@ -54,12 +49,6 @@ public:
         const auto Fail = [&](const char* Reason) { Error = Reason; return false; };
         std::size_t Count = 0, ProgramIndices = 0;
         std::vector<U32> ByRow(Input.Surfaces.size(), UINT32_MAX);
-        std::vector<U32> Programs(Input.Surfaces.size());
-        for (std::size_t I=0; I<Programs.size(); ++I)
-        {
-            Programs[I] = Silhouettes.Find(Input.Surfaces[I].Program.Silhouette);
-            if (Programs[I] == UINT32_MAX) return Fail("Missing cascade silhouette program");
-        }
         Private::FShadowInputs Extra;
         Private::FShadowImages Registry{Caps, Images, {}, {}};
         std::vector<U32> InputRows;

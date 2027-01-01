@@ -1,0 +1,11 @@
+add_library(ComputeSnow STATIC Private/Snow.cpp Private/SnowGraph.cpp)
+maho_configure_target(ComputeSnow)
+target_include_directories(ComputeSnow PUBLIC Public)
+target_link_libraries(ComputeSnow PUBLIC Maho::ComputeGraph)
+
+add_executable(ComputeSnowCases Private/Cases.cpp)
+maho_configure_target(ComputeSnowCases)
+target_link_libraries(ComputeSnowCases PRIVATE ComputeSnow)
+if(BUILD_TESTING)
+    add_test(NAME ComputeSnowCases COMMAND ComputeSnowCases)
+endif()

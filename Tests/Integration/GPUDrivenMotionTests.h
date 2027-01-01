@@ -205,6 +205,41 @@ void TestSparseTransforms(FRun& Run, FCountProbe& Probe, unsigned Count)
     }
 }
 
+// Keep every object bit unchanged so only the operation's continuity key
+// can invalidate an otherwise compatible object and camera history.
+struct FMotionObjectCopyCS
+{
+    static constexpr FShaderGroupSize GroupSize{64,1,1};
+    MAHO_BEGIN_SHADER_PARAMETERS(FParameters)
+        MAHO_READ_BUFFER(SrcObjects)
+        MAHO_WRITE_BUFFER(DstObjects)
+        MAHO_SHADER_VALUE(std::uint32_t, Words)
+    MAHO_END_SHADER_PARAMETERS()
+    static constexpr auto Source = R"glsl(#version 460
+#include <Maho/Parameters.glsl>
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < Params.Words) DstObjects[i] = SrcObjects[i];
+}
+)glsl";
+};
+
+struct FMotionObjectCopy final : IGeometryOperation
+{
+    TCompiledShader<FMotionObjectCopyCS> Shader;
+    std::uint64_t ExpectedPrevious = 0;
+    EGeometryStream Outputs() const noexcept override { return EGeometryStream::Objects; }
+    bool PreservesFixedObjects() const noexcept override { return true; }
+    bool Record(const FRenderFrameContext& Ctx, const FGeometryStreams& In, const FGeometryStreams& Out) const override
+    {
+        if (In.PreviousGraphId != ExpectedPrevious || In.Objects == Out.Objects) return false;
+        const auto Words = In.ObjectCount * std::uint32_t(sizeof(FVertexObjectData)/sizeof(std::uint32_t));
+        const FMotionObjectCopyCS::FParameters P{In.Objects, Out.Objects, Words};
+        return Ctx.Builder.AddPass("Test.MotionObjectCopy", Ctx.Pipelines.GetOrCreateComputePipeline(Shader),
+            P, Dispatch2D({Words,1}));
+    }
+};
+
 void TestMotion(FRun& Run)
 {
     TestSurfaceBake();
@@ -249,6 +284,7 @@ void TestMotion(FRun& Run)
         const auto G = Run.Enqueue(Static,1,1.f/Side);
         EXPECT(Renderer.WaitForSubmissions() && G.GetStatus()==ERDGSubmitStatus::Accepted);
         Run.Read(G.Slot);
+        return G.GraphId;
     };
     // Change sign in the second graph. Reusing stale readback bytes must fail.
     for (unsigned Step = 0; Step < 3; ++Step)
@@ -300,6 +336,53 @@ void TestMotion(FRun& Run)
             EXPECT(Counts.ReadCaptures(Host.Device)[0][3]==0xbc00);
         }
         Projection.OverrideGraphId.reset();
+    }
+    {
+        FMotionObjectCopy Copy;
+        std::string Error;
+        Copy.Shader = Renderer.GetShaderCompiler()->Compile<FMotionObjectCopyCS>(Error);
+        if (!Copy.Shader) std::fprintf(stderr, "Motion copy shader failed: %s\n", Error.c_str());
+        EXPECT(Copy.Shader);
+        const std::array<const IGeometryOperation*,1> Operations{&Copy};
+        const auto Sample = [&] { return Counts.ReadCaptures(Host.Device)[0]; };
+        Draw(Current);
+        EXPECT(Sample()[3]==0x3c00);
+        Run.View.Operations = Operations;
+        Run.View.GeometryHistoryKey = 11;
+        const auto Accepted = Draw(Earlier);
+        EXPECT(Counts.GeneratedBytes && Sample()[3]==0xbc00);
+
+        // A different key reached declaration but never replaced the accepted pose.
+        Run.View.GeometryHistoryKey = 22;
+        Run.View.Scene = Current;
+        Counts.DidReject = false;
+        Counts.Reject = FCountProbe::EReject::BeforeExecute;
+        Run.Tasks.Advance(Run.Tasks.Frame()+1);
+        EXPECT(!Renderer.RenderFrame(Run.Tasks,{.UserFrameData=&Run.View}) && Counts.DidReject);
+        Counts.Reject = FCountProbe::EReject::None;
+        Run.View.GeometryHistoryKey = 11;
+        Copy.ExpectedPrevious = Accepted;
+        Draw(Current);
+        const auto Moved = Sample();
+        EXPECT(std::abs(int(Moved[0])-0x3000)<=1 && Moved[3]==0x3c00);
+
+        Copy.ExpectedPrevious = 0;
+        Run.View.GeometryHistoryKey = 22;
+        Draw(Current);
+        EXPECT(Sample()[3]==0xbc00);
+        Run.View.GeometryHistoryKey = 0;
+        Run.View.Operations = {};
+        Draw(Current);
+        EXPECT(!Counts.GeneratedBytes && Sample()[3]==0xbc00);
+        Draw(Current);
+        EXPECT(Sample()[3]==0x3c00);
+        Run.View.Operations = Operations;
+        for (unsigned I=0; I<2; ++I)
+        {
+            Draw(Current);
+            EXPECT(Sample()[3]==0xbc00); // Zero never establishes continuity.
+        }
+        Run.View.Operations = {};
     }
     Projection.StaticCamera = true;
     Counts.FullMotion = true;

@@ -1,5 +1,11 @@
 # Loaded as MAHO_APPLICATION_DIR. No third-party checkout or SDK is available.
 set(integration "${MAHO_ROOT}/Tests/Integration")
+add_executable(ComputeStandalone ComputeStandalone.cpp)
+maho_configure_target(ComputeStandalone)
+target_link_libraries(ComputeStandalone PRIVATE Maho::ComputeGraph)
+set_target_properties(ComputeStandalone PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/run/$<CONFIG>")
+add_custom_target(RunComputeStandalone COMMAND "$<TARGET_FILE:ComputeStandalone>"
+    DEPENDS ComputeStandalone VERBATIM)
 add_subdirectory("${MAHO_ROOT}/Samples/MinimalApp" MinimalApp)
 function(add_host name source)
     add_executable(${name} "${integration}/${source}" "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
@@ -33,14 +39,14 @@ find_package(Threads REQUIRED)
 target_link_libraries(UIWithoutImGui PRIVATE Maho::UI Threads::Threads)
 maho_link_plugins(UIWithoutImGui UI OVERRIDES UI=TestUIBackend)
 
-foreach(contract IN ITEMS RenderScene RenderProxyTypes RenderSceneTypes RenderSceneGraphics RenderComponent RenderFeature RHI ShaderCompiler Audio Asset Script UI UIBackend UIDrawTypes UIRenderFeature
+foreach(contract IN ITEMS ComputeTypes ComputeGraph ComputeCPU ComputeRDG RenderScene RenderProxyTypes RenderSceneTypes RenderSceneGraphics RenderComponent RenderFeature RHI ShaderCompiler Audio Asset Script UI UIBackend UIDrawTypes UIRenderFeature
         AI Animation Physics Navigation SpatialAccel SpatialLease WorldPartition
         Network Replication ReplicationFeature ReplicationNetwork)
     if(NOT TARGET Maho::${contract})
         message(FATAL_ERROR "Missing public contract Maho::${contract}")
     endif()
 endforeach()
-foreach(provider IN ITEMS MahoRenderScene MahoRHI MahoShaderCompiler MahoAudio MahoAsset MahoScriptLua54 MahoAssetCompiler MahoUI
+foreach(provider IN ITEMS MahoComputeBake MahoComputePlayback MahoRenderScene MahoRHI MahoShaderCompiler MahoAudio MahoAsset MahoScriptLua54 MahoAssetCompiler MahoUI
         MahoAI MahoAnimation MahoPhysics MahoNavigation MahoSpatialLease MahoWorldPartition
         Maho::ThirdParty::MiniAudio Maho::ThirdParty::Lua54
         MahoGameTransport GameNetworkingSockets_s)

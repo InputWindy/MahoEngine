@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Maho Engine contributors.
+add_executable(ComputeAnimationCases Cases.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(ComputeAnimationCases)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(ComputeAnimationCases PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+target_link_libraries(ComputeAnimationCases PRIVATE Maho::ComputeCPU Maho::Animation)
+maho_link_plugins(ComputeAnimationCases Animation)
+add_test(NAME Compute.Animation COMMAND ComputeAnimationCases WORKING_DIRECTORY "$<TARGET_FILE_DIR:ComputeAnimationCases>")
+set_tests_properties(Compute.Animation PROPERTIES TIMEOUT 45)

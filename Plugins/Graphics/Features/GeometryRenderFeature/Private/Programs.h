@@ -66,17 +66,23 @@ public:
     [[nodiscard]] FRHIPipelineHandle Pipeline(std::uint32_t Program, EGeometry Geometry, const FRHIRenderTargetLayout& Targets,
         ERHICompareOp Compare, EDepthPath Path, bool Translucent) const;
     [[nodiscard]] const FMaterialPassBindingLayout& Bindings(std::uint32_t Program, EGeometry Geometry,
-        bool Depth, bool Clip, bool Blended) const
+        bool Depth, EDepthPath Path, bool Blended) const
     {
         const auto& P = Compiled.at(Program);
         if (Blended) return P.BlendedLayouts.at(static_cast<std::size_t>(Geometry));
-        return P.Layouts.at(static_cast<std::size_t>(Geometry) + (Depth ? (Clip ? 8u : 4u) : 0u));
+        if (Depth && SkinWithoutUV(Program, Geometry, Path)) return *SkinChannelLayout;
+        return P.Layouts.at(static_cast<std::size_t>(Geometry) + (Depth ? (Path != EDepthPath::Position ? 8u : 4u) : 0u));
+    }
+    [[nodiscard]] bool SkinWithoutUV(std::uint32_t Program, EGeometry Geometry, EDepthPath Path) const
+    {
+        return Geometry == EGeometry::Skin && Path == EDepthPath::Displaced && Compiled.at(Program).SkinChannelsOnly;
     }
     [[nodiscard]] std::span<const std::uint32_t> ProgramIds() const noexcept { return RowPrograms; }
     [[nodiscard]] std::span<const FVisibilityProgram> ResolvePrograms() const noexcept { return ResolveTable; }
     [[nodiscard]] std::uint32_t ResolveIndex(std::uint32_t Program) const { return Compiled.at(Program).ResolveIndex; }
     [[nodiscard]] std::size_t ProgramCount() const noexcept { return Compiled.size(); }
     [[nodiscard]] bool Displaced(std::uint32_t Program) const { return Compiled.at(Program).Displaced; }
+    [[nodiscard]] bool UsesInstanceWord(std::uint32_t Program) const { return Compiled.at(Program).InstanceWord; }
     [[nodiscard]] std::span<const std::uint32_t> Slots() const noexcept { return Rows; }
     [[nodiscard]] const FVisibilityMaterials* Visibility() const { return Raster.get(); }
     [[nodiscard]] std::span<const std::uint32_t> SilhouetteRemap() const noexcept;
@@ -98,7 +104,7 @@ private:
         std::array<FMaterialPassBindingLayout,12> Layouts{};
         std::array<FMaterialPassBindingLayout,4> BlendedLayouts{};
         std::uint32_t ResolveIndex=UINT32_MAX;
-        bool Opaque{}, Masked{}, Blended{}, Displaced{}, Position{};
+        bool Opaque{}, Masked{}, Blended{}, Displaced{}, Position{}, SkinChannelsOnly{}, InstanceWord{};
     };
     std::vector<FCompiled> Compiled;
     std::vector<std::uint32_t> RowPrograms;
@@ -117,6 +123,7 @@ private:
     std::unordered_map<FAssetGuid, FAuthored, FAssetGuidHasher> Authored;
     std::vector<std::uint32_t> Rows;
     std::size_t RegisteredFactories = 0;
+    std::unique_ptr<FMaterialPassBindingLayout> SkinChannelLayout;
     bool RegisteredShading = false, RegisteredPass = false, RegisteredTranslucent = false;
     bool RegisteredDepth = false, RegisteredDepthClip = false, RegisteredDisplaced = false;
     bool RegisteredResolve = false, RegisteredPulling = false;

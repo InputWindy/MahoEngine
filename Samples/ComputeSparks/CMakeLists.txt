@@ -1,0 +1,12 @@
+add_library(ComputeSparks STATIC Private/Sparks.cpp Private/SparkGraph.cpp)
+maho_configure_target(ComputeSparks)
+target_include_directories(ComputeSparks PUBLIC Public)
+target_link_libraries(ComputeSparks PUBLIC Maho::ComputeGraph Maho::ComputeParticles)
+add_subdirectory(Snapshot EXCLUDE_FROM_ALL)
+
+add_executable(ComputeSparkCases Private/Cases.cpp)
+maho_configure_target(ComputeSparkCases)
+target_link_libraries(ComputeSparkCases PRIVATE ComputeSparks)
+if(BUILD_TESTING)
+    add_test(NAME ComputeSparkCases COMMAND ComputeSparkCases)
+endif()

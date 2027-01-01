@@ -436,6 +436,7 @@ public:
 		FRHIBufferHandle Buffer, const FRHIBufferDesc& Desc,
 		ERHIBufferState InitialState = ERHIBufferState::ShaderRead) override;
 	[[nodiscard]] std::uint64_t GetBufferSize(FRDGBufferHandle Handle) const noexcept override;
+	[[nodiscard]] FRDGBufferWrites GetBufferWrites(FRDGBufferHandle Handle) const noexcept override;
 
 	bool                               SetPresentSource(FRDGTextureHandle Handle) noexcept override;
 	[[nodiscard]] FRDGTextureHandle    GetPresentSource() const noexcept override;

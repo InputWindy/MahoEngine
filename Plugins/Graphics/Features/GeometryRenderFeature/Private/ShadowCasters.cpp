@@ -352,9 +352,8 @@ public:
         if (Cached && (Cached->Sorted != (MinSpatialClusters && Cached->Clusters.size() >= MinSpatialClusters)
             || !Cached->Map->Matches(Scene) || !Cached->Selection.Matches(Input))) Cached = nullptr;
         std::vector<Private::FShadowSection> Selected;
-        if (!Private::SelectShadowSections(Input,Selected,Error,Cached ? Cached->Selection.End : 0u)) return false;
-        Out.Silhouettes = CollectSilhouettes(Surfaces);
-        if (!Out.Silhouettes.IsValid()) return Fail("Invalid shadow silhouette expression");
+        if (!Private::SelectShadowSections(Input,Selected,Out.Silhouettes,Error,Cached ? Cached->Selection.End : 0u))
+            return false;
         // An animated receiver elsewhere in the scene does not turn this
         // packet into a programmable one. Avoid allocating its columns.
         if ((Cached && Cached->Selection.Programmed)

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <GPUDriven/Surface.h>
+#include <GPUDriven/GeometryOperation.h>
 #include <GPUDriven/Lighting.h>
 #include <GPUDriven/Visibility.h>
 #include <GPUDriven/VirtualGeometry.h>
@@ -87,6 +88,13 @@ struct FView
     // For an indirect-light capture use contributor eligibility instead
     // of the regular camera channel. A shadow depth target takes priority.
     bool IndirectCapture = false;
+    // Shared by all captures. Empty capture declarations inherit the main
+    // operations. Set a nonzero continuity key only when the final object
+    // matrices reconstruct the previous surface from the current vertices.
+    // Change the key when replacing identities or topology. Zero rejects
+    // motion across frames with generated geometry.
+    std::span<const IGeometryOperation* const> Operations{};
+    std::uint64_t GeometryHistoryKey{};
     [[nodiscard]] Gameplay::ERenderParticipation Purpose(std::size_t ViewIndex) const noexcept
     {
         using E = Gameplay::ERenderParticipation;
@@ -137,6 +145,8 @@ struct FSceneUploadStats
     // Device copies include retries, even if no new host data was written.
     // DeviceResidentBytes excludes staging and host-visible table storage.
     std::uint64_t DeviceCopyBytes = 0, DeviceCopyRanges = 0, DeviceResidentBytes = 0;
+    // Sum of declared transient outputs before any RDG storage reuse.
+    std::uint64_t GeneratedBytes = 0;
 };
 
 // Shared images are in FRenderViews. This entry contains only GPUDriven data.

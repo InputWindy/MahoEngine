@@ -387,7 +387,13 @@ public:
                 Error = "Invalid forward surface program";
                 return false;
             }
-            if (Program.Inputs().OpticalOpacity)
+            const auto Inputs = Program.Inputs();
+            if (Inputs.InstanceWord)
+            {
+                Error = "GetInstanceWord requires GPUDriven rigid objects: " + Program.Name;
+                return false;
+            }
+            if (Inputs.OpticalOpacity)
             {
                 Error = "SetOpticalOpacity requires GPUDriven translucency: " + Program.Name;
                 return false;

@@ -1,5 +1,4 @@
-# The nested build only configures. Existing E2E and integration tests
-# exercise these contracts at runtime in both desktop link modes.
+# The standalone executable has a private output directory and no provider.
 set(command "${CMAKE_COMMAND}" -S "${SOURCE}" -B "${BINARY}" -G "${GENERATOR}"
     "-DMAHO_CONFIGURATION=${CONFIG}" "-DMAHO_APPLICATION_DIR=${CMAKE_CURRENT_LIST_DIR}"
     -DBUILD_TESTING=OFF -DCMAKE_DISABLE_FIND_PACKAGE_Vulkan=ON -DCMAKE_DISABLE_FIND_PACKAGE_Protobuf=ON
@@ -28,3 +27,12 @@ foreach(request IN ITEMS None RHI ShaderCompiler None)
         message(FATAL_ERROR "Expected an unavailable ${request} diagnostic:\n${log}\n${errors}")
     endif()
 endforeach()
+
+# Compiling and running catches link-time dependencies hidden by EXCLUDE_FROM_ALL.
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${BINARY}" --config "${CONFIG}"
+                        --target RunComputeStandalone
+                RESULT_VARIABLE result OUTPUT_VARIABLE log ERROR_VARIABLE errors)
+if(NOT result STREQUAL "0" OR NOT log MATCHES "ComputeStandalone PASS square=49")
+    message(FATAL_ERROR "Standalone computation failed:\n${log}\n${errors}")
+endif()
+message(STATUS "ComputeStandalone passed in isolated provider profile")

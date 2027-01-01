@@ -91,6 +91,9 @@ void resolveAt(vec2 screenPos) {
     row.w &= 0x3fffffffu;
     bool displace = (drawRow & 0x40000000u) == 0u;
     uint object = row.x * 36u;
+#ifdef MAHO_INSTANCE_WORD
+    mahoInstanceWord = LoadInstanceWord(VFObjects,row.x);
+#endif
 #ifdef MAHO_VELOCITY
     bool history = hasSurfaceHistory(uvec2(VFObjects[object+34u], VFObjects[object+35u]));
 #endif
@@ -190,11 +193,9 @@ void resolveAt(vec2 screenPos) {
     vec3 previous = mat3(v0.PreviousWorldPosition,v1.PreviousWorldPosition,v2.PreviousWorldPosition) * t;
     SceneMotion = history ? surfaceMotion(world,previous) : vec4(0,0,0,-1);
 #endif
-    FMaterialPixelParams mp = FMaterialPixelParams(world, n, uv, row.w, Params.MaterialTimes.x,
-        tangent,Params.MaterialEye.xyz,screenPos/Params.Extent);
-    FMaterialSurfaceOut surf = MahoDefaultSurface();
     float ao;
-    Surface(mp, tangent, dx, dy, surf, ao);
+    FMaterialSurfaceOut surf = mahoEvaluatePixel(row.w, world, n, tangent, uv,
+        dx, dy, screenPos, Params.Extent, ao);
     vec4 e = surfaceEmission(surf,row.w);
     vec3 tint = PARAM_FOR_TintClip(row.w).xyz;
     EncodedSurface = packSurface(e,tint,ao);

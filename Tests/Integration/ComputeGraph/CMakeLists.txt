@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Maho Engine contributors.
+add_executable(ComputeGraphCases Cases.cpp "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+maho_configure_target(ComputeGraphCases)
+if(MAHO_PLATFORM STREQUAL "MacOS")
+    target_sources(ComputeGraphCases PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+endif()
+target_link_libraries(ComputeGraphCases PRIVATE Maho::ComputeCPU Maho::GameplayFramework)
+maho_link_plugins(ComputeGraphCases ECS)
+add_test(NAME Compute.Graph COMMAND ComputeGraphCases WORKING_DIRECTORY "$<TARGET_FILE_DIR:ComputeGraphCases>")
+set_tests_properties(Compute.Graph PROPERTIES TIMEOUT 45)

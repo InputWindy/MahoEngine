@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="764" height="768" viewBox="-14 -12 764 768"
+     role="img" aria-labelledby="title description" stroke-linecap="round" stroke-linejoin="round"
+     font-family="Segoe UI, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<title id="title">Maho 场景计算与渲染 · Mobile 3D</title>
+<desc id="description">Mobile 3D。拟议逻辑图可交付玩法与模拟结果。资产和场景快照也可直接进入渲染。RDG 借助 TaskSystem 录制并通过 RHI 提交。</desc>
+<style>
+  @media (prefers-color-scheme: dark) {
+    [fill="#ffffff"] { fill: #121923 }
+    [stroke="#ffffff"] { stroke: #121923 }
+    [fill="#152237"] { fill: #f1f5fb }
+    [fill="#425269"] { fill: #c2cfe0 }
+    [stroke="#8190a2"] { stroke: #99acc4 }
+    [stroke="#cbd5df"] { stroke: #475a74 }
+    [fill="#eef2f7"] { fill: #293748 }
+    [fill="#2358aa"] { fill: #8cbaff }
+    [stroke="#2358aa"] { stroke: #8cbaff }
+    [fill="#a44812"] { fill: #ffb57e }
+    [stroke="#a44812"] { stroke: #ffb57e }
+    [fill="#eef4fd"] { fill: #192944 }
+    [fill="#fff7ef"] { fill: #33251e }
+  }
+</style>
+<rect x="-14" y="-12" width="764" height="768" fill="#ffffff"/>
+<defs>
+  <marker id="maho-arr-a" orient="auto" markerUnits="userSpaceOnUse" refX="8" refY="5" markerWidth="10" markerHeight="10">
+    <path d="M1 1L8 5L1 9" fill="none" stroke="#2358aa" stroke-width="1.35"/>
+  </marker>
+  <marker id="maho-arr-b" orient="auto" markerUnits="userSpaceOnUse" refX="8" refY="5" markerWidth="10" markerHeight="10">
+    <path d="M1 1L8 5L1 9" fill="none" stroke="#a44812" stroke-width="1.35"/>
+  </marker>
+  <marker id="maho-arr-g" orient="auto" markerUnits="userSpaceOnUse" refX="8" refY="5" markerWidth="10" markerHeight="10">
+    <path d="M1 1L8 5L1 9" fill="none" stroke="#8190a2" stroke-width="1.35"/>
+  </marker>
+</defs>
+<g transform="translate(126.68 17) scale(1)">
+  <circle cx="0" cy="0" r="12" stroke="#2358aa" fill="#ffffff" stroke-width="1.1"/>
+  <path d="M0 -9V-7 M9 0H7 M0 9V7 M-9 0H-7" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <path d="M0 -5V0L6 3" fill="none" stroke="#2358aa" stroke-width="1.7"/>
+  <circle cx="0" cy="0" r="1.4" stroke="#2358aa" fill="#2358aa" stroke-width="1.1"/>
+</g>
+<g transform="translate(390.32 17) scale(1)">
+  <path d="M-14 -6H-7L-5 -10H3L6 -6H14V9H-14Z" fill="#ffffff" stroke="#8190a2" stroke-width="1.15"/>
+  <circle cx="0" cy="1" r="5.5" stroke="#2358aa" fill="#ffffff" stroke-width="1.1"/>
+  <circle cx="0" cy="1" r="2.3" stroke="#2358aa" fill="#eef2f7" stroke-width="1.1"/>
+  <path d="M8 -3h3" fill="none" stroke="#2358aa" stroke-width="1.5"/>
+</g>
+<text x="126.68" y="48" fill="#152237" text-anchor="middle" font-size="13" font-weight="400">Gameplay 与世界时钟</text>
+<text x="390.32" y="48" fill="#152237" text-anchor="middle" font-size="13" font-weight="400">相机、阴影与工具</text>
+<path d="M126.68 58V66H390.32V58" fill="none" stroke="#2358aa" stroke-width="1.15"/>
+<path d="M258.5 66V86" fill="none" stroke="#2358aa" stroke-width="1.25" marker-end="url(#maho-arr-a)"/>
+<text x="268.5" y="82" fill="#2358aa" text-anchor="start" font-size="11.5" font-weight="500">Demand</text>
+<rect x="5" y="94" width="507" height="86" fill="#eef4fd" stroke="#2358aa" rx="10" stroke-width="1.15" stroke-dasharray="5 4"/>
+<text x="258.5" y="116" fill="#152237" text-anchor="middle" font-size="16" font-weight="600">ComputeGraph</text>
+<text x="258.5" y="134" fill="#2358aa" text-anchor="middle" font-size="12" font-weight="500">拟议 · 可选的逻辑计算图</text>
+<text x="91.19" y="161" fill="#152237" text-anchor="middle" font-size="12.5" font-weight="400">资源与版本</text>
+<text x="258.5" y="161" fill="#152237" text-anchor="middle" font-size="12.5" font-weight="400">Kernel 依赖</text>
+<text x="425.81" y="161" fill="#152237" text-anchor="middle" font-size="12.5" font-weight="400">执行计划</text>
+<path d="M128.19 157H216.5" fill="none" stroke="#2358aa" stroke-width="1.25" marker-end="url(#maho-arr-a)"/>
+<path d="M300.5 157H386.81" fill="none" stroke="#2358aa" stroke-width="1.25" marker-end="url(#maho-arr-a)"/>
+<path d="M89.5 185v17" fill="none" stroke="#2358aa" stroke-width="1.25" marker-end="url(#maho-arr-a)"/>
+<g transform="translate(89.5 221) scale(0.92)">
+  <path d="M-13 0H-6L-3 -8L2 8L6 0H14" fill="none" stroke="#2358aa" stroke-width="1.5"/>
+  <circle cx="-13" cy="0" r="2" stroke="#2358aa" fill="#ffffff" stroke-width="1.1"/>
+  <circle cx="14" cy="0" r="2" stroke="#2358aa" fill="#ffffff" stroke-width="1.1"/>
+</g>
+<text x="89.5" y="248" fill="#152237" text-anchor="middle" font-size="13" font-weight="500">玩法与工具</text>
+<text x="89.5" y="265" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">挂点 · 事件</text>
+<path d="M258.5 185v17" fill="none" stroke="#2358aa" stroke-width="1.25" marker-end="url(#maho-arr-a)"/>
+<g transform="translate(258.5 221) scale(0.92)">
+  <path d="M-16 4L-7 -9L16 -5L8 10Z" fill="#ffffff" stroke="#8190a2" stroke-width="1.05"/>
+  <path d="M-11 -2Q-5 -7 0 -2T12 2M-14 2Q-6 -3 0 2T10 6M-5 6L2 -7M2 8L9 -6" fill="none" stroke="#2358aa" stroke-width="1.15"/>
+</g>
+<text x="258.5" y="248" fill="#152237" text-anchor="middle" font-size="13" font-weight="500">后续模拟</text>
+<text x="258.5" y="265" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">状态 · 场</text>
+<path d="M427.5 185v17" fill="none" stroke="#2358aa" stroke-width="1.25" marker-end="url(#maho-arr-a)"/>
+<g transform="translate(427.5 221) scale(0.92)">
+  <path d="M-13 -8H-6V8H-13ZM6 -8H13V8H6Z" fill="#ffffff" stroke="#2358aa" stroke-width="1.1"/>
+  <path d="M-6 -5H6M-6 0H6M-6 5H6M-16 0H-13M13 0H16" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+</g>
+<text x="427.5" y="248" fill="#152237" text-anchor="middle" font-size="13" font-weight="500">渲染适配</text>
+<text x="427.5" y="265" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">几何 · 属性</text>
+<path d="M427.5 274V289" fill="none" stroke="#a44812" stroke-width="1.25" marker-end="url(#maho-arr-b)"/>
+<g transform="translate(621.5 17) scale(1.1)">
+  <path d="M-16 4l10 -5 22 5 -10 6Z" fill="#ffffff" stroke="#8190a2" stroke-width="1.05"/>
+  <path d="M-16 -1l10 -5 22 5 -10 6Z" fill="#ffffff" stroke="#8190a2" stroke-width="1.05"/>
+  <path d="M-16 -6l10 -5 22 5 -10 6Z" fill="#ffffff" stroke="#8190a2" stroke-width="1.05"/>
+  <path d="M-10 -6l7 -3 14 3 -7 4Z" fill="#fff7ef" stroke="#a44812" stroke-width="1.1"/>
+</g>
+<text x="621.5" y="48" fill="#152237" text-anchor="middle" font-size="13" font-weight="400">场景快照与资产</text>
+<path d="M621.5 58V289" fill="none" stroke="#a44812" stroke-width="1.25" marker-end="url(#maho-arr-b)"/>
+<rect x="577.5" y="132" width="88" height="42" fill="#ffffff" stroke="#ffffff" rx="0" stroke-width="1.15"/>
+<text x="621.5" y="148" fill="#a44812" text-anchor="middle" font-size="12.5" font-weight="500">直接输入</text>
+<text x="621.5" y="166" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">网格 · 材质 · UI</text>
+<rect x="5" y="295" width="726" height="222" fill="#fff7ef" stroke="#a44812" rx="10" stroke-width="1.15"/>
+<text x="368" y="319" fill="#152237" text-anchor="middle" font-size="16" font-weight="600">RenderFramework</text>
+<text x="368" y="339" fill="#a44812" text-anchor="middle" font-size="12" font-weight="500">项目按 Traits 装配管线   ·   各路径使用匹配的几何和材质接口</text>
+<text x="368" y="365" fill="#a44812" text-anchor="middle" font-size="14" font-weight="600">Mobile 3D</text>
+<g transform="translate(132.48 403) scale(1.03)">
+  <path d="M-13 0L0 -8L13 0L0 8Z" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <circle cx="-13" cy="0" r="2.8" stroke="#a44812" fill="#ffffff" stroke-width="1.1"/>
+  <circle cx="0" cy="-8" r="2.8" stroke="#a44812" fill="#ffffff" stroke-width="1.1"/>
+  <circle cx="0" cy="8" r="2.8" stroke="#a44812" fill="#ffffff" stroke-width="1.1"/>
+  <circle cx="13" cy="0" r="2.8" stroke="#a44812" fill="#ffffff" stroke-width="1.1"/>
+</g>
+<path d="M157.48 403H333" fill="none" stroke="#a44812" stroke-width="1.25" marker-end="url(#maho-arr-b)"/>
+<text x="132.48" y="438" fill="#152237" text-anchor="middle" font-size="13" font-weight="500">CPU 剔除</text>
+<text x="132.48" y="455" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">实例</text>
+<g transform="translate(368 403) scale(0.94)">
+  <g transform="matrix(1 .23 -.51 .7 -22 -17)">
+    <g transform="translate(7 5)">
+      <path d="M0 0H46l2 3v29H2L0 29Z" fill="#eef2f7" stroke="#8190a2" stroke-width="0.95"/>
+      <path d="M0 0H46V29H0Z" fill="#ffffff" stroke="#8190a2" stroke-width="0.95"/>
+      <path d="M2 26L15 6L29 25L36 16L44 26Z" fill="#fff7ef" stroke="#a44812" stroke-width="1"/>
+      <path d="M15 6L17 18L28 25M2 26L17 18" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+      <circle cx="35" cy="7" r="3" stroke="#a44812" fill="#ffffff" stroke-width="1.1"/>
+    </g>
+  </g>
+</g>
+<path d="M404 403H578.52" fill="none" stroke="#a44812" stroke-width="1.25" marker-end="url(#maho-arr-b)"/>
+<text x="368" y="438" fill="#152237" text-anchor="middle" font-size="13" font-weight="500">直接绘制</text>
+<text x="368" y="455" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">网格</text>
+<g transform="translate(603.52 403) scale(1.03)">
+  <rect x="-10" y="-9" width="20" height="18" fill="#ffffff" stroke="#8190a2" rx="2" stroke-width="1.15"/>
+  <rect x="-6" y="-5" width="12" height="10" fill="#fff7ef" stroke="#a44812" rx="1" stroke-width="1.15"/>
+  <path d="M-6 -12v3M-6 9v3M-13 -6h3M10 -6h3" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <path d="M0 -12v3M0 9v3M-13 0h3M10 0h3" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <path d="M6 -12v3M6 9v3M-13 6h3M10 6h3" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+</g>
+<text x="603.52" y="438" fill="#152237" text-anchor="middle" font-size="13" font-weight="500">Forward</text>
+<text x="603.52" y="455" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">简单灯光</text>
+<path d="M603.52 464v8H273v10" fill="none" stroke="#a44812" stroke-width="1.25" marker-end="url(#maho-arr-b)"/>
+<text x="348" y="503" fill="#152237" text-anchor="end" font-size="13" font-weight="500">后处理与 UI（可选）</text>
+<path d="M355 498h31" fill="none" stroke="#a44812" stroke-width="1.25" marker-end="url(#maho-arr-b)"/>
+<text x="399" y="503" fill="#152237" text-anchor="start" font-size="13" font-weight="500">窗口或离屏纹理</text>
+<path d="M5 541H731" fill="none" stroke="#cbd5df" stroke-width="1.15"/>
+<text x="6" y="566" fill="#152237" text-anchor="start" font-size="14" font-weight="600">物理执行</text>
+<text x="729" y="566" fill="#425269" text-anchor="end" font-size="12" font-weight="400">现有后端 · 箭头指向所用能力</text>
+<text x="114.08" y="599" fill="#152237" text-anchor="middle" font-size="13" font-weight="500">CPU Kernel</text>
+<text x="368" y="599" fill="#152237" text-anchor="middle" font-size="13" font-weight="500">GPU Kernel</text>
+<text x="621.92" y="599" fill="#152237" text-anchor="middle" font-size="13" font-weight="500">绘制与内联求值</text>
+<text x="114.08" y="616" fill="#425269" text-anchor="middle" font-size="11.5" font-weight="400">批量计算</text>
+<text x="368" y="616" fill="#425269" text-anchor="middle" font-size="11.5" font-weight="400">计算 Pass</text>
+<text x="621.92" y="616" fill="#425269" text-anchor="middle" font-size="11.5" font-weight="400">VF · 材质</text>
+<path d="M114.08 626V651" fill="none" stroke="#2358aa" stroke-width="1.25" marker-end="url(#maho-arr-a)"/>
+<path d="M368 626V651" fill="none" stroke="#a44812" stroke-width="1.25" marker-end="url(#maho-arr-b)"/>
+<path d="M621.92 626V637H380V652" fill="none" stroke="#a44812" stroke-width="1.25" marker-end="url(#maho-arr-b)"/>
+<g transform="translate(114.08 673) scale(1.05)">
+  <path d="M-12 -7h24" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <rect x="-11" y="-9" width="9" height="4" fill="#eef4fd" stroke="#2358aa" rx="1" stroke-width="1.15"/>
+  <path d="M-12 0h24" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <rect x="-8" y="-2" width="9" height="4" fill="#eef4fd" stroke="#2358aa" rx="1" stroke-width="1.15"/>
+  <path d="M-12 7h24" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <rect x="-5" y="5" width="9" height="4" fill="#eef4fd" stroke="#2358aa" rx="1" stroke-width="1.15"/>
+</g>
+<g transform="translate(368 673) scale(1.15)">
+  <path d="M-13 0L0 -8L13 0L0 8Z" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <circle cx="-13" cy="0" r="2.8" stroke="#a44812" fill="#ffffff" stroke-width="1.1"/>
+  <circle cx="0" cy="-8" r="2.8" stroke="#a44812" fill="#ffffff" stroke-width="1.1"/>
+  <circle cx="0" cy="8" r="2.8" stroke="#a44812" fill="#ffffff" stroke-width="1.1"/>
+  <circle cx="13" cy="0" r="2.8" stroke="#a44812" fill="#ffffff" stroke-width="1.1"/>
+</g>
+<g transform="translate(621.92 673) scale(1.05)">
+  <rect x="-10" y="-9" width="20" height="18" fill="#ffffff" stroke="#8190a2" rx="2" stroke-width="1.15"/>
+  <rect x="-6" y="-5" width="12" height="10" fill="#fff7ef" stroke="#a44812" rx="1" stroke-width="1.15"/>
+  <path d="M-6 -12v3M-6 9v3M-13 -6h3M10 -6h3" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <path d="M0 -12v3M0 9v3M-13 0h3M10 0h3" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+  <path d="M6 -12v3M6 9v3M-13 6h3M10 6h3" fill="none" stroke="#8190a2" stroke-width="1.15"/>
+</g>
+<path d="M343 673H139.08" fill="none" stroke="#8190a2" stroke-width="1.25" marker-end="url(#maho-arr-g)"/>
+<path d="M393 673H596.92" fill="none" stroke="#8190a2" stroke-width="1.25" marker-end="url(#maho-arr-g)"/>
+<text x="241.04" y="666" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">录制与提交任务</text>
+<text x="494.96" y="666" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">队列提交</text>
+<text x="114.08" y="705" fill="#152237" text-anchor="middle" font-size="14" font-weight="600">TaskSystem</text>
+<text x="368" y="705" fill="#152237" text-anchor="middle" font-size="14" font-weight="600">RDG</text>
+<text x="621.92" y="705" fill="#152237" text-anchor="middle" font-size="14" font-weight="600">RHI / GPU</text>
+<text x="368" y="734" fill="#425269" text-anchor="middle" font-size="12" font-weight="400">CPU → GPU  快照上传     ·     GPU → CPU  异步读回</text>
+</svg>

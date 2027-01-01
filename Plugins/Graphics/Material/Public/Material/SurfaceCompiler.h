@@ -165,6 +165,8 @@ inline constexpr auto IsWord = [](char C) { return IsLetter(C) || (C>='0' && C<=
             const auto Fn=MaterialExpressionDetail::NextToken(Code,Cursor);
             if (Cursor==Text::npos) return Fail(Begin,{},"Unterminated block comment");
             if (Fn.empty() || !IsWord(Fn.front())) continue;
+            if (Fn=="GetInstanceWord" && !Pixel && Usage!=&FMaterialBinding::Coverage)
+                return Fail(Begin,Fn,"GetInstanceWord requires the surface or coverage stage");
             const auto Graph = MaterialExpressionDetail::GraphInput(Fn);
             const bool Texture=Fn=="SampleLevel" || Fn=="SampleGrad";
             const bool Payload=Fn=="GetPayload" || Fn=="SetPayload";

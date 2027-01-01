@@ -1,0 +1,17 @@
+# Copyright (c) 2026 Maho Engine contributors.
+if(TARGET Maho::AssetCompiler)
+    function(maho_add_compute_bake_test target library)
+        add_executable(${target} "${target}.cpp" "${MAHO_ROOT}/Engine/Runtime/Private/EntryPoint.cpp")
+        maho_configure_target(${target})
+        target_link_libraries(${target} PRIVATE Maho::Runtime Maho::VFS ${library})
+        if(MAHO_PLATFORM STREQUAL "MacOS")
+            target_sources(${target} PRIVATE "${MAHO_ROOT}/Engine/Runtime/Private/MacOS/MacOSEntryPoint.cpp")
+        endif()
+        maho_link_plugins(${target} VFS Asset)
+        add_test(NAME Integration.${target} COMMAND ${target}
+            WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>")
+        set_tests_properties(Integration.${target} PROPERTIES TIMEOUT 120)
+    endfunction()
+    maho_add_compute_bake_test(FieldBakeCases Maho::ComputeBakeOffline)
+    maho_add_compute_bake_test(ComputeDataBakeCases Maho::ComputeBakeData)
+endif()

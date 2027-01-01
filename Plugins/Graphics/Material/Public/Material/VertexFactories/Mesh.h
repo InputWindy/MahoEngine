@@ -192,15 +192,16 @@ MAHO_BEGIN_SHADER_PARAMETERS(FSkinClipParameters)
     MAHO_READ_BUFFER(VFChannels)
 MAHO_END_SHADER_PARAMETERS()
 
-template<bool Clip>
-struct TSkinDepthFactory final : TStandardVertexFactory<TSkinDepthFactory<Clip>,
+template<bool Clip, bool BaseUV = Clip>
+struct TSkinDepthFactory final : TStandardVertexFactory<TSkinDepthFactory<Clip,BaseUV>,
     std::conditional_t<Clip, FSkinClipParameters, FSkinDepthParameters>>
 {
-    static constexpr std::string_view Name = Clip ? "Skin.PositionUV" : "Skin.Position";
+    static_assert(Clip || !BaseUV);
+    static constexpr std::string_view Name = BaseUV ? "Skin.PositionUV" : Clip ? "Skin.PositionChannels" : "Skin.Position";
     static constexpr auto Streams = FSkinVertexFactory::Streams;
     static constexpr auto Inputs = [] {
         const auto& A = FSkinVertexFactory::Inputs;
-        if constexpr (Clip) return std::array{A[0], A[3], A[4], A[5], A[6]};
+        if constexpr (BaseUV) return std::array{A[0], A[3], A[4], A[5], A[6]};
         else return std::array{A[0], A[4], A[5], A[6]};
     }();
     static constexpr std::array<std::string_view, 7> Source{
@@ -209,7 +210,7 @@ struct TSkinDepthFactory final : TStandardVertexFactory<TSkinDepthFactory<Clip>,
         R"glsl(
     }
     vec3 p = (VFObjectMatrix(0u) * skin * vec4(VFPosition, 1)).xyz;
-)glsl", Clip ? "return VFDepthOutput(p, VFUV0); }\n" : "return VFDepthOutput(p, vec2(0)); }\n"};
+)glsl", BaseUV ? "return VFDepthOutput(p, VFUV0); }\n" : "return VFDepthOutput(p, vec2(0)); }\n"};
 };
 
 // A local Hermite segment with normalized-parameter tangents. Pack the source

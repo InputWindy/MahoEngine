@@ -6,6 +6,30 @@
 
 引擎架构已冻结，见[基线与验收范围](Docs/ArchitectureBaseline.md)。新增游戏功能默认在项目内通过已有契约扩展。开发前阅读 [AGENTS.md](AGENTS.md) 中的 Agent 开发范式、冻结范围和 R0、R1。宿主继承 `FEngineBase`，由框架统一管理插件生命周期。应用在构建时选择实现，消费方只链接公共接口。
 
+## 架构指导思想 · 场景计算与渲染
+
+**先问谁在什么条件下需要哪一版结果，再推导必要的计算，最后选择执行方式。** 静态网格可以直接读取资产。骨骼动画从同一份姿态求出武器挂点和蒙皮矩阵。匀速飞行的粒子可以按年龄直接求位置，受连续冲击的波场则需要保留上一步的状态。这些特例揭示了三个可以独立变化的因素。
+
+| 概念 | 设计时要回答的问题 |
+|---|---|
+| 资源与版本（Resource） | 哪些数据需要跨步保留？哪些结果可以从已有版本重新求出？ |
+| 算法（Kernel） | 读取哪些输入和上下文，写出什么结果？哪些部分可以由项目替换？ |
+| 需求（Demand） | 谁需要结果，何时需要，允许滞后多久？世界时钟请求下一步状态，视图请求指定时刻的绘制数据。 |
+
+下图保留设计评审时的标注。虚线框中的 [ComputeGraph](Plugins/ComputeGraph/README.md) 已作为可选目标实现。上半图展示结果的去向，下半图展示执行能力。玩法和后续模拟可以直接使用计算结果。需要绘制时，项目用 Traits 装配渲染管线，GPU Driven 是其中一种选择。
+
+![场景计算与渲染总图。时钟、视图和工具提出需求，结果可供玩法、模拟或渲染使用。场景快照和资产也能直接进入 RenderFramework。](Docs/Images/SceneComputation/Overview.svg)
+
+[从特例推导模型，检验新功能的接入边界](Docs/SceneComputation.md) · [现有渲染管线与测试](Plugins/Graphics/Features/README.md)
+
+[P0–P5 验收与复现](Docs/SceneComputationAcceptance.md) · [CPU 与设备粒子](Plugins/ComputeGraph/Particles/README.md) · [离线烘焙](Tools/ComputeBake/README.md) · [独立回放](Samples/ComputePlayback/README.md)
+
+| 变化的条件 | 分图 |
+|---|---|
+| 去掉图形设备、绘制或模拟 | [无头专服](Docs/Images/SceneComputation/Server.svg) · [离屏 GPU 模拟](Docs/Images/SceneComputation/ComputeOnly.svg) · [静态场景](Docs/Images/SceneComputation/StaticScene.svg) |
+| 换一条渲染路径 | [2D 画布](Docs/Images/SceneComputation/Canvas2D.svg) · [Mobile 3D](Docs/Images/SceneComputation/Mobile3D.svg) · [PC Forward+](Docs/Images/SceneComputation/ForwardPlus.svg) · [PC GPU Driven](Docs/Images/SceneComputation/GPUDriven.svg) |
+| 改变结果的来源 | [实时求值与离线烘焙](Docs/Images/SceneComputation/Baking.svg) · [快照与资产的边界](Docs/SceneComputation.md#烘焙与实时求值) |
+
 ## 选择模块
 
 | 需求 | 入口 |

@@ -16,6 +16,8 @@
 #include <GPUDriven/VirtualStreaming.h>
 #include <SpatialAccel/ISpatialAccel.h>
 #include <GPUDriven/GeometryRenderFeature.h>
+#include <GPUDriven/InstanceData.h>
+#include <GPUDriven/ComputeVertexFactory.h>
 #include <GPUDriven/Landscape.h>
 #include <GPUDriven/ShadowCasters.h>
 #include <GPUDriven/CascadeCasters.h>
@@ -419,6 +421,7 @@ public:
     bool DidReject = false;
     bool ExpectMotion = false, FullMotion = false;
     bool HasLate = false;
+    bool HasVisibility = false;
     FCounts Late{};
     std::string_view GetName() const noexcept override { return "GPUDriven.TestCounts"; }
     std::int32_t GetOrder() const noexcept override { return 601; }
@@ -433,6 +436,7 @@ public:
         const auto* Out = Ctx.Blackboard->Find<FOutput>();
         if (!Out || !Out->BatchCount || Out->BatchCount > FCounts{}.size()) return Ctx.RequestAbort();
         static_cast<FSceneUploadStats&>(*this) = Out->Uploads;
+        HasVisibility = Out->Visibility.Ids.IsValid();
         if (Reject == EReject::BeforeExecute)
         {
             DidReject = true;
@@ -1451,6 +1455,11 @@ struct FRun
 #include "GPUDrivenStreamingTests.h"
 #include "GPUDrivenResolutionTests.h"
 #include "GPUDrivenDepthTests.h"
+#include "GPUDrivenGeneratedGeometryTests.h"
+#include "GPUDrivenProtocolTests.h"
+#include "GPUDrivenInstanceWordTests.h"
+#include "GPUDrivenMaterialInputTests.h"
+#include "GPUDrivenGeneratedInstancesTests.h"
 #include "GPUDrivenQuantizedTests.h"
 #include "GPUDrivenSurfaceTests.h"
 MAHO_BEGIN_SHADER_PARAMETERS(FWrongPassParameters)
@@ -1716,6 +1725,7 @@ class FGPUDrivenTests final : public FEngineBase
         EXPECT(Renderer.AttachExternalFeature(&Output));
         Run.Fixed();
         Run.Rigid();
+        TestGeneratedInstances(Run);
         TestGPUDrivenVariations(Run);
         std::printf("GPUDriven TestOcclusion\n");
         TestOcclusion(Run, HZBPass);
@@ -1751,6 +1761,9 @@ class FGPUDrivenTests final : public FEngineBase
         TestMaterialChannels(Run);
         TestLandscapeLayers(Run);
         TestMaterialVaryings(Run);
+        TestMaterialInputContract();
+        TestMaterialProtocol(Run);
+        TestRigidInstanceWord(Run);
         TestMaterialResources(Run);
         TestProjectShading(Run, Lights, Lighting);
         EXPECT(Renderer.AttachExternalFeature(&UntexturedVSM));

@@ -48,6 +48,19 @@ void Surface(in FMaterialPixelParams mp, vec4 WorldTangent, vec2 dx, vec2 dy,
              inout FMaterialSurfaceOut surf, out float ao) {
 )glsl";
 
+// Both paths supply interpolated attributes, raw UV0 gradients and pixel centres.
+// Derivatives must be supplied by the caller since resolve can run in a vertex stage.
+inline constexpr std::string_view SurfacePixelEvaluation = R"glsl(
+FMaterialSurfaceOut mahoEvaluatePixel(uint materialRow, vec3 world, vec3 normal, vec4 tangent,
+    vec2 uv, vec2 dx, vec2 dy, vec2 pixel, vec2 extent, out float ao) {
+    FMaterialPixelParams mp = FMaterialPixelParams(world, normal, uv, materialRow, Params.MaterialTimes.x,
+        tangent, Params.MaterialEye.xyz, pixel / extent);
+    FMaterialSurfaceOut surf = MahoDefaultSurface();
+    Surface(mp, tangent, dx, dy, surf, ao);
+    return surf;
+}
+)glsl";
+
 inline void AppendSurfaceBase(std::string& Out)
 {
     Out += "\nconst uint SurfaceSlotMask = " + std::to_string(FMaterialTextureRef::KSlotMask) + "u;\n";
@@ -75,6 +88,7 @@ inline void AppendSurfaceProgram(const FMaterialEmitContext& Ctx, std::string& O
     Out += Ctx.FindWrappedCodeBlock("Surface");
     Out += Ctx.FindWrappedCodeBlock("Dispatch");
     Out += "}\n";
+    Out += SurfacePixelEvaluation;
 }
 
 inline void HashSurfaceProgram(FMaterialHasher& H) noexcept
@@ -89,6 +103,7 @@ inline void HashSurfaceProgram(FMaterialHasher& H) noexcept
     H.AppendText(MaterialCoverage);
     H.AppendText(SurfaceSampler);
     H.AppendText(SurfaceSignature);
+    H.AppendText(SurfacePixelEvaluation);
     H.AppendU32(FMaterialTextureRef::KSlotMask);
 }
 

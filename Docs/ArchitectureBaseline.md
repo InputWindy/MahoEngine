@@ -1,5 +1,9 @@
 # Maho 引擎架构冻结基线
 
+2027-01-01，场景计算 P0–P5 复核后冻结共享契约。运行时覆盖可选逻辑图、精确步进、候选确认、CPU 批次、设备票据与显式读回、异步样本交接。离线覆盖主机图输出求值、领域 Codec、原始数据包验证及普通失败回滚。绘制覆盖刚体实例字、首项连续区间、同图设备列接入及独立阴影的输入拒绝。任务执行、RDG 调度、Asset 格式、Gameplay 世界写权和 RHI 队列归属不变。具体求解器、示例检查点布局和平台性能保留为验证实例。逐项判据、未覆盖的情况与重建命令见[场景计算验收](SceneComputationAcceptance.md)。涉及公共头和虚函数的调用方须一起重编。
+
+2027-01-01，本地几何输入与表面求值专项。GeometryRenderFeature、MaterialResolveRenderFeature、Material 和 RDG 声明查询的局部授权在本次验收后结束。外部消费者和动态模块需要配套重编。详见[接入方式与验收](GPUDrivenGeometryOperations.md)。
+
 2026-12-30，T28 的 GeometryRenderFeature、MaterialResolveRenderFeature、VirtualShadowMap 与验收测试恢复冻结。新增混合场景姿态增量发布、可选的设备端绘制表和分块复用。外部消费者需重编，输入约束与 Windows 验收范围见[共享几何与阴影更新](GraphicsAcceptance.md#t28-共享几何与阴影更新)。Engine、Gameplay、RHI、RDG、其他领域与共享构建保持原基线。
 
 2026-12-29，`gameengine`。在八项集成基线 `b6cff81` 上完成 [MaterialX 材质资产](MaterialX.md)专项。Asset、Graphics 和 AssetCompiler 的本轮局部授权已结束。Engine、Gameplay 和共享构建契约保持原基线。新增游戏功能遵循 [Agent 开发范式](../AGENTS.md#架构冻结后的-agent-开发范式)。
@@ -16,6 +20,7 @@
 | [App](WindowInput.md)、[Common](CommonAcceptance.md) | 窗口与输入分工，通用服务可按需组合，使用者只依赖公共契约 | 窗口用途、输入映射、反射登记及存档内容 |
 | [Asset](../Plugins/Asset/Public/Asset/IAsset.h)、[Inspect](../Plugins/Inspect/Public/Inspect/IInspect.h) | 逻辑资产身份、格式与加载协议，观测能力可独立裁剪 | 内容、离线生产流程、驻留策略、观测主题 |
 | [Gameplay](GameplayAcceptance.md) | 按世界隔离 ECS 与 Feature，明确写权、时间、连续性和交付，向绘制端发布只读事实 | 组件、Lua 或 C++ 行为、后端、模拟与复制规则 |
+| [ComputeGraph](../Plugins/ComputeGraph/README.md) | 依赖声明、版本与时间窗、按需裁剪、候选隔离、主机与设备提交分离 | 算法、数据列、阶段、采样精度、事件、驻留、快照身份与编解码 |
 | [场景资产](SceneAssetFormat.md)与[场景装配](SceneAssembly.md) | 统一场景和预制体定义、稳定的实例路径、显式角色绑定、原子发布、兼容状态保留和分区拒绝处理 | 美术导出、角色语义、组件适配、替身、状态迁移与存档 |
 | [Network](NetworkAcceptance.md) | 通信可独立运行。传输、远端应用与玩法生效分别确认 | 拓扑、接收者、授权、预测和按端构建 |
 | [Graphics](GraphicsAcceptance.md) | RenderFramework 校验装配，Feature 按实际输入决策，RDG 编排图与同步，RHI 适配图形 API | 管线组合、材质、后端、视图、预算与输出 |
@@ -24,6 +29,39 @@
 冻结覆盖共享接口、数据语义、依赖方向、所有权、执行顺序约束和失败处理。各领域仍能独立选择，工具无需游戏循环，离线项目无需网络，无头模拟无需图形设备。样例、测试、工具内部流程和独立项目可以继续演进，须遵守所消费的共享协议，包括资产产物、诊断接入和构建接线。
 
 ## 清单与复核
+
+### 本地场景计算专项
+
+基于 `3fe0633` 的本地工作树，包含前一轮几何专项和本轮新增源文件。按[相同算法](GameplayAcceptance.md#冻结清单)统计已跟踪和未忽略的新文件，按目录分组。共享构建仅在根 CMake 清单增加目标选择。合计覆盖 Engine、Plugins 和共享构建，工具单列，样例与测试留在契约之外。历史表保留当时的版本。
+
+| 范围 | 文件数 | SHA-256 |
+|---|---:|---|
+| `Engine/` | 141 | `3bb948bbf5c88340513f0ef12101a4b5b46f0ce6d50a66851bc5dd090e7cb8dd` |
+| `Plugins/` | 701 | `d0f75fdc2a58d68e4bb9d05a31cc4f1324e9a8a8cca3b554a192f7f028a864d5` |
+| `Plugins/ComputeGraph/` | 37 | `47de66b64c8b15a1ebccd37e091a2a8ca304bf55465fb309863025275be42e27` |
+| `Plugins/Graphics/` | 282 | `44c1533605ade97a1d4aafc560e237794efd8c96108913ce4dde030cc5cc9573` |
+| `Plugins/Graphics/Features/GeometryRenderFeature/` | 45 | `ce72706bffafe6087e06d6a34aa75f66a3351b0782da2c0b69d0a3898c5c30f5` |
+| `Plugins/Graphics/Features/MaterialResolveRenderFeature/` | 8 | `2b28410841921469d3501bbfb704a3d3f35b9e968baa275a51097250d919d868` |
+| `Plugins/Graphics/Features/ForwardRenderFeature/` | 10 | `9c8a94fe15cd5977ebe8eaaef29386d461eae150aa1844e79a6daafaa9063887` |
+| `Plugins/Graphics/Material/` | 45 | `1589e11f7584a9535269f8c14ef4d72a8f55bb7e36c79a1f13b380e681ab6d93` |
+| `Plugins/Graphics/RDG/` | 10 | `937a0a81af1e53cb803b29f2444e5b0726701753d26a7c287d43b23ac6b26f34` |
+| `cmake/`、根 `CMakeLists.txt`、`CMakePresets.json` | 23 | `a45c73354acf4a692b4bce0114a7adb9c2430637759d896cce4a54640d0f4100` |
+| 合计 | 865 | `923010052e7d7f85b7a1baf2b4b918edce61ff1b7c4678009bcfb71b9c1424c9` |
+| `Tools/ComputeBake/` | 8 | `5ca22ef27958ee2a7bd399d8babc4ec38d0c84413c139706d22f2da34236bfd4` |
+
+### 本地几何专项补充
+
+基于 `3fe0633` 的本地工作树，按同一规范统计受影响的目录并计入本次新增的两个公共头。下方历史集成清单仍对应其各自版本。
+
+| 范围 | 文件数 | SHA-256 |
+|---|---:|---|
+| `Plugins/Graphics/` | 280 | `d9be8dbd6f1ee1ba7e804020a6c8fb59613119ebbb5048f3b27145157d7b89b4` |
+| `Plugins/Graphics/Features/GeometryRenderFeature/` | 43 | `0cf94126a09b506f56376eb5bb698633a499ce05dc2f2c4e0c55f7e3a016b9f5` |
+| `Plugins/Graphics/Features/MaterialResolveRenderFeature/` | 8 | `c6efebc0a37433b77d9dfcc13401a7bbaed9aa9d59630e8cb964819c446137e2` |
+| `Plugins/Graphics/Material/` | 45 | `e3925e9d1e77f1b413c9965913cedaeb19d4e69e18486da183f0ecc9d1af757b` |
+| `Plugins/Graphics/RDG/` | 10 | `937a0a81af1e53cb803b29f2444e5b0726701753d26a7c287d43b23ac6b26f34` |
+
+### 历史集成清单
 
 [历史单项清单](Freeze/)记录各自的独立验收。八项集成版使用 `b6cff81` 复核，下表包括材质、静态顶点色、实景回放和 T28 共享几何与阴影更新。按[冻结清单算法](GameplayAcceptance.md#冻结清单)读取文件，去除开头的 UTF-8 BOM 并把 CRLF 转为 LF。合计行将所有纳入文件统一排序后计算。随插件分发的文档、第三方源码与许可计入所属目录。表内共享构建采用原有已冻结版本，本次未更改这三处。工作区中独立于本专项的其他工具与根构建改动未计入。
 

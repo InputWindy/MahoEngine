@@ -27,6 +27,7 @@ struct FMaterialInputUsage
     std::uint32_t UVs{}, Colors{}, Textures{}, Values{}, Data{}, Payloads{};
     std::uint32_t VaryingPacks{}, GraphResources{};
     bool OpticalOpacity{}; // Requires a translucent pass with surface-stage opacity.
+    bool InstanceWord{}; // Per-object raw uint. Requires a compatible draw path.
     constexpr void Include(const FMaterialInputUsage& Other) noexcept
     {
         UVs = std::max(UVs,Other.UVs);
@@ -38,6 +39,7 @@ struct FMaterialInputUsage
         VaryingPacks = std::max(VaryingPacks,Other.VaryingPacks);
         GraphResources = std::max(GraphResources,Other.GraphResources);
         OpticalOpacity |= Other.OpticalOpacity;
+        InstanceWord |= Other.InstanceWord;
     }
     constexpr bool operator==(const FMaterialInputUsage&) const noexcept = default;
 };
@@ -111,6 +113,19 @@ namespace MaterialExpressionDetail
             if (Token == "SetOpticalOpacity")
             {
                 PendingOpacityCall = true;
+                continue;
+            }
+            if (Token == "GetInstanceWord")
+            {
+                if (Unlit) return false;
+                for (char Expected : {'(', ')'})
+                {
+                    while (!Code.empty() && (Code.front() == ' ' || Code.front() == '\t'
+                        || Code.front() == '\n' || Code.front() == '\r')) Code.remove_prefix(1);
+                    if (Code.empty() || Code.front() != Expected) return false;
+                    Code.remove_prefix(1);
+                }
+                Inputs.InstanceWord = true;
                 continue;
             }
             auto* InputExtent = Token == "GetUV" || Token == "GetUVDx" || Token == "GetUVDy" ? &Inputs.UVs
@@ -195,7 +210,7 @@ struct FMaterialSilhouette
         FMaterialInputUsage Used{};
         return std::isfinite(MaxDisplacement)
             && (WorldPositionOffset.empty() ? MaxDisplacement == 0 : MaxDisplacement > 0)
-            && MaterialExpressionDetail::Check(WorldPositionOffset, false, true, Used)
+            && MaterialExpressionDetail::Check(WorldPositionOffset, false, true, Used) && !Used.InstanceWord
             && MaterialExpressionDetail::Check(Coverage, false, true, Used);
     }
     bool operator==(const FMaterialSilhouette&) const = default;
@@ -477,7 +492,7 @@ struct FMaterialSurfaceProgram
     }
     [[nodiscard]] bool IsValid(bool Unlit = false) const noexcept
     {
-        auto Used = Silhouette.Inputs();
+        FMaterialInputUsage Used{};
         MaterialExpressionDetail::FVaryingLayout Layout;
         for (const auto& V : Varyings)
         {
@@ -490,6 +505,8 @@ struct FMaterialSurfaceProgram
             }
             if (Layout.Add(V.Type).Pack>=UINT16_MAX) return false;
         }
+        if (Used.InstanceWord) return false; // The vertex interpolator stage has no flat object input.
+        Used.Include(Silhouette.Inputs());
         return Silhouette.IsValid() && MaterialExpressionDetail::Check(Body, Unlit, false, Used)
             && Used.VaryingPacks==Layout.Packs && (!Used.GraphResources || !Bindings.empty())
             && TextureCount == Used.Textures && ValidBindings();
@@ -508,6 +525,8 @@ bool materialCovered(float opacity, float cutoff) {
 }
 )glsl";
 
+// InstanceId is the internal material instance row used by the parameter ABI.
+// It carries no scene object or draw identity and is unavailable to surface authors.
 inline constexpr std::string_view MaterialSurfaceABI = R"glsl(
 struct FMaterialPixelParams {
     vec3 WorldPos;

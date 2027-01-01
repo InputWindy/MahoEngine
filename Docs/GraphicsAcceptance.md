@@ -1,5 +1,15 @@
 # Graphics 冻结与验收
 
+## 场景计算结果接入
+
+2027-01-01，Windows x64，Vulkan 离屏。Development 与 Shipping 均通过原几何专项的八项回归和新增四项图形用例。2D 画布、Mobile 3D、Forward+ 和 GPU Driven 通过各自公共接口接收结果。新增刚体实例字解决共享材质行无法区分两个实例的问题。Forward 会拒绝声明该输入的程序。连续区间写入仅作用于 GPU Driven 操作链首项。新增 8 张图从设备模拟直接生成刚体行，模拟结果无需回读。独立 CSM 和 VSM 对所选投影物检查实例覆盖依赖，其他未选材质不影响有效投影物。见[双视图读回](../Tests/Integration/ComputeGeometry/README.md)、[显存与时序](../Tests/Integration/ComputeScale/README.md)和[完整验收范围](SceneComputationAcceptance.md)。
+
+## GPU Driven 几何输入与材质协议
+
+2027-01-01，Windows x64，Vulkan 离屏。Development 动态链接和 Shipping 静态链接均通过 8 项 CTest。包括 Graphics.GPUDriven、Graphics.GPUDrivenBackend、Integration.Material、Integration.ShaderParameters、Integration.RenderFramework、Integration.RDGPipelineCache、Integration.RDGGraphStress 和 Integration.RDGQueueStress。Development 首次暴露蒙皮位移深度路径的未使用 UV0 输入。修正后在不放宽 Vulkan 校验条件的情况下复测通过。
+
+变更涵盖 GeometryRenderFeature、MaterialResolveRenderFeature、Material 与 RDG 的缓冲写入声明查询。详见[接入协议、测试和限制](GPUDrivenGeometryOperations.md)。未改变 RHI、Gameplay 或共享构建选择。既有独立 VSM 和 CSM 回归保留，新增几何共享验证限于图内视图和 DepthOnly 阴影捕获。未测其他平台。
+
 ## T28 共享几何与阴影更新
 
 2026-12-30，Windows x64，Development 动态与 Shipping 静态。专项范围为 GeometryRenderFeature、MaterialResolveRenderFeature、VirtualShadowMap 和对应测试。无新依赖，未改变 Gameplay、RHI、RDG 或其他模块的构建与所有权约定。

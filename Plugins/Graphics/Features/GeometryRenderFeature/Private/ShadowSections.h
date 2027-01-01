@@ -129,7 +129,8 @@ struct FShadowSection
 };
 
 inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowSection>& Selected,
-                                 std::string& Error, std::size_t Begin = 0)
+                                 FMaterialSilhouettes& Silhouettes, std::string& Error, std::size_t Begin = 0,
+                                 std::vector<std::uint32_t>* Programs = nullptr)
 {
     const auto Fail = [&](const char* Reason) { Error = Reason; return false; };
     const auto& Scene = Input.Scene;
@@ -141,6 +142,25 @@ inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowS
         || Scene.QuantizationBounds.size() > std::size_t{UINT16_MAX} + 1
         || !std::ranges::equal(Scene.Materials, Rows, {}, std::identity{}, &FSurface::Material))
         return Fail("Invalid shadow surface or geometry table");
+    // Keep a stable program table across masks. Independent shadow shaders
+    // have no object stream, so exclude instance coverage from their GLSL
+    // even when another, programmable caster uses the same material table.
+    std::vector<bool> InstanceCoverage;
+    if (Programs) Programs->resize(Rows.size());
+    for (std::size_t I = 0; I < Rows.size(); ++I)
+    {
+        const auto& Program = Rows[I].Program.Silhouette;
+        if (!Program.Coverage.empty() && Program.Inputs().InstanceWord)
+        {
+            if (!Program.IsValid()) return Fail("Invalid shadow silhouette expression");
+            if (InstanceCoverage.empty()) InstanceCoverage.resize(Rows.size());
+            InstanceCoverage[I] = true;
+            continue;
+        }
+        const auto Id = Silhouettes.Add(Program);
+        if (Id == UINT32_MAX) return Fail("Invalid shadow silhouette expression");
+        if (Programs) (*Programs)[I] = Id;
+    }
     if (!Input.Mask) return true;
 
     // Begin is an already validated, unchanged rigid range. No object
@@ -180,6 +200,8 @@ inline bool SelectShadowSections(const FShadowScene& Input, std::vector<FShadowS
         Prev = &C;
         const auto& S = Rows[D.MaterialIndex];
         if (S.Blend == ESurfaceBlend::Translucent) continue;
+        if (!InstanceCoverage.empty() && InstanceCoverage[D.MaterialIndex])
+            return Fail("GetInstanceWord coverage requires an in-graph GPUDriven depth view");
         if (!S.Material.IsValid() || S.Blend > ESurfaceBlend::Masked || !S.UVScaleOffset.IsFinite()
             || (S.Blend == ESurfaceBlend::Opaque && !S.Program.Silhouette.Coverage.empty())
             || !(S.Color.W >= 0 && S.Color.W <= 1 && S.AlphaCutoff >= 0 && S.AlphaCutoff <= 1))

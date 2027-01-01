@@ -9,6 +9,7 @@ include(MahoPlugin)
 include(MahoApplication)
 include(CTest)
 option(MAHO_BUILD_SAMPLES "Build the sample applications" ${PROJECT_IS_TOP_LEVEL})
+option(MAHO_BUILD_COMPUTE_PLAYBACK "Build the desktop runtime snapshot reader without requiring offline tools" OFF)
 set(MAHO_APPLICATION_DIR "" CACHE PATH "Use a project directory instead of the sample application")
 option(MAHO_REQUIRE_SIGNING "Fail package creation if signing is unavailable" OFF)
 
@@ -28,6 +29,7 @@ add_subdirectory(Plugins/Inspect EXCLUDE_FROM_ALL)
 add_subdirectory(Plugins/Graphics EXCLUDE_FROM_ALL)
 add_subdirectory(Plugins/Network)
 add_subdirectory(Plugins/Gameplay EXCLUDE_FROM_ALL)
+add_subdirectory(Plugins/ComputeGraph EXCLUDE_FROM_ALL)
 # A normal desktop test build exercises every provider, including the
 # offline tool. Application-only builds default to the requested plugins.
 option(MAHO_TEST_EXTERNAL_PROVIDERS "Test providers using external libraries and SDKs" ON)
@@ -42,6 +44,20 @@ endif()
 if(MAHO_BUILD_ASSET_COMPILER STREQUAL "ON" OR
    (MAHO_BUILD_ASSET_COMPILER STREQUAL "AUTO" AND BUILD_TESTING AND MAHO_TEST_EXTERNAL_PROVIDERS AND NOT MAHO_MOBILE))
     add_subdirectory(Tools/AssetCompiler)
+    add_subdirectory(Tools/ComputeBake)
+endif()
+
+if(((MAHO_BUILD_SAMPLES AND NOT MAHO_APPLICATION_DIR) OR BUILD_TESTING) AND NOT MAHO_MOBILE)
+    add_subdirectory(Samples/ComputeSparks)
+    add_subdirectory(Samples/ComputeSnow)
+    if(NOT MAHO_APPLICATION_DIR STREQUAL "${MAHO_ROOT}/Samples/ComputeWorld")
+        add_subdirectory(Samples/ComputeWorld)
+    endif()
+endif()
+if(NOT MAHO_MOBILE AND NOT MAHO_APPLICATION_DIR STREQUAL "${MAHO_ROOT}/Samples/ComputePlayback" AND
+   (MAHO_BUILD_COMPUTE_PLAYBACK OR (BUILD_TESTING AND MAHO_TEST_EXTERNAL_PROVIDERS) OR
+    (TARGET MahoComputeBake AND (BUILD_TESTING OR (MAHO_BUILD_SAMPLES AND NOT MAHO_APPLICATION_DIR)))))
+    add_subdirectory(Samples/ComputePlayback)
 endif()
 
 if(MAHO_APPLICATION_DIR)

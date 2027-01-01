@@ -300,6 +300,14 @@ public:
 	[[nodiscard]] virtual bool HasError() const noexcept = 0;
 };
 
+// Declaration-time inspection only. A write declaration does not prove
+// execution or full coverage. Stale or unused handles report zero writers.
+struct FRDGBufferWrites
+{
+    std::uint32_t PassCount = 0;
+    bool WriteFirst = false;
+};
+
 namespace Detail
 {
 // Construction and deletion stay in the module that knows the concrete type.
@@ -340,6 +348,7 @@ public:
 		FRHIBufferHandle Buffer, const FRHIBufferDesc& Desc,
 		ERHIBufferState InitialState) = 0;
 	[[nodiscard]] virtual std::uint64_t    GetBufferSize(FRDGBufferHandle Handle) const noexcept = 0;
+	[[nodiscard]] virtual FRDGBufferWrites GetBufferWrites(FRDGBufferHandle Handle) const noexcept = 0;
 	virtual bool                      SetPresentSource(FRDGTextureHandle Handle) noexcept = 0;
 	[[nodiscard]] virtual FRDGTextureHandle GetPresentSource() const noexcept = 0;
 	[[nodiscard]] virtual FRDGTextureHandle ImportSwapchainTexture() = 0;
@@ -620,6 +629,12 @@ public:
 		if (!IsValid()) return {};
 		return Recording->GetBufferSize(Handle);
 	}
+	/// Inspect completed declarations in this graph, independent of execution and culling.
+	[[nodiscard]] FRDGBufferWrites GetBufferWrites(FRDGBufferHandle Handle) const noexcept
+	{
+		if (!IsValid()) return {};
+		return Recording->GetBufferWrites(Handle);
+	}
 
 	/// @brief Names the RDG texture this graph's present pass will blit to the swapchain.
 	///        Starts invalid every graph. Leaving it unset performs an off-screen submit with no present.
@@ -706,6 +721,7 @@ public:
 	using FRDGGraphView::GetTextureExtent;
 	using FRDGGraphView::GetTextureFormat;
 	using FRDGGraphView::GetBufferSize;
+	using FRDGGraphView::GetBufferWrites;
 	using FRDGGraphView::ImportSwapchainTexture;
 	using FRDGGraphView::GetSwapchainExtent;
 	using FRDGGraphView::GetSwapchainFormat;

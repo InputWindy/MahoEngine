@@ -1,9 +1,11 @@
 // Copyright (c) 2026 Maho Engine contributors.
 #include "Programs.h"
+#include <Material/SurfaceCompiler.h>
 #include <Material/VertexFactories/Usage.h>
 #include <Material/VertexFactories/Varyings.h>
 #include <RHI/TextureLayout.h>
 #include <GPUDriven/Detail/SurfaceModels.h>
+#include <GPUDriven/InstanceData.h>
 #include <GPUDriven/Landscape.h>
 #include <MaterialResolveRenderFeature/VisibilityBuffer.h>
 
@@ -52,6 +54,7 @@ const TQuantizedSplineFactory<> Spline;
 const FLandscapeVertexFactory Landscape;
 constexpr std::array<const IMaterialVertexFactory*, 4> Factories{&Rigid, &Skin, &Spline, &Landscape};
 template<class VF> const VF DepthInputs;
+const TSkinDepthFactory<true,false> SkinChannels;
 template<bool Clip> constexpr std::array<const IMaterialVertexFactory*, 4> DepthFactories{
     &DepthInputs<TQuantizedVertexFactory<DepthFetch<Clip>>>, &DepthInputs<TSkinDepthFactory<Clip>>,
     &DepthInputs<TQuantizedSplineFactory<DepthFetch<Clip>>>, &DepthInputs<TLandscapeDepthFactory<Clip>>};
@@ -76,8 +79,8 @@ void prepareVertex(uint id, uint row, vec2 uv) {
 }
 )glsl";
 
-// Read the final two words of the same object record from each factory's
-// binding. The first padding word is reserved for the skin channel flag.
+// Position and motion use the final two words. The preceding word belongs
+// to the factory (rigid instance attribute or skin channel flag).
 constexpr std::string_view RigidHistory = R"glsl(
 uvec2 historyExclusions(uint object) {
     uint i = object * 36u + 34u;
@@ -89,6 +92,20 @@ uvec2 historyExclusions(uint object) { return VFObject[8].zw; }
 )glsl";
 constexpr std::string_view TileHistory = R"glsl(
 uvec2 historyExclusions(uint object) { return VFTile[8].zw; }
+)glsl";
+
+// Only the coverage subset crosses the rasterizer on a masked depth pass.
+constexpr std::string_view InstanceInterpolant = R"glsl(
+#if defined(MAHO_INSTANCE_WORD) && (!defined(MAHO_DEPTH_MASKED) || defined(MAHO_INSTANCE_COVERAGE))
+#define MAHO_PASS_INSTANCE
+layout(location=MAHO_FIRST_CHANNEL) flat MAHO_DIRECTION uint mahoPassInstance;
+#undef MAHO_FIRST_CHANNEL
+#ifdef MAHO_DEPTH_MASKED
+#define MAHO_FIRST_CHANNEL 3
+#else
+#define MAHO_FIRST_CHANNEL 7
+#endif
+#endif
 )glsl";
 
 constexpr std::string_view VertexMain = R"glsl(
@@ -104,6 +121,9 @@ layout(location=5) out vec4 PreviousWorld;
 void main() {
     uint item = uint(gl_InstanceIndex);
     uint object = VisibleRows[item * 4u];
+#ifdef MAHO_PASS_INSTANCE
+    mahoPassInstance = LoadInstanceWord(VFObjects,object);
+#endif
     FVertexFactoryOutput vertex = GetVertexFactoryOutput(uint(gl_VertexIndex), object);
     DrawRow = VisibleRows[item * 4u + 3u];
     uint MaterialRow = DrawRow & 0x3fffffffu;
@@ -141,12 +161,13 @@ layout(location=5) in vec4 PreviousWorld;
 void main() {
     uint MaterialRow = DrawRow & 0x3fffffffu;
     loadMaterialInputs(MaterialRow);
+#ifdef MAHO_PASS_INSTANCE
+    mahoInstanceWord = mahoPassInstance;
+#endif
     mahoPixelInputs(UV);
-    FMaterialPixelParams mp = FMaterialPixelParams(World, Normal, UV, MaterialRow, Params.MaterialTimes.x,
-        WorldTangent,Params.MaterialEye.xyz,gl_FragCoord.xy/Params.MaterialTimes.zw);
-    FMaterialSurfaceOut surf = MahoDefaultSurface();
     float ao;
-    Surface(mp, WorldTangent, dFdx(UV), dFdy(UV), surf, ao);
+    FMaterialSurfaceOut surf = mahoEvaluatePixel(MaterialRow, World, Normal, WorldTangent, UV,
+        dFdx(UV), dFdy(UV), gl_FragCoord.xy, Params.MaterialTimes.zw, ao);
     vec4 tintClip = PARAM_FOR_TintClip(MaterialRow);
     float baseAlpha = surf.Opacity;
     surf.Opacity = surfaceOpacity(MaterialRow, baseAlpha, UV, Params.MaterialTimes.x);
@@ -161,6 +182,10 @@ void main() {
 #else
 #ifdef MAHO_VELOCITY
     SceneMotion = PreviousWorld.w > 0.5 ? surfaceMotion(World, PreviousWorld.xyz) : vec4(0,0,0,-1);
+#ifdef MAHO_INSTANCE_COVERAGE
+    // No previous coverage word is available to prove sample continuity.
+    SceneMotion.w = -1.0;
+#endif
     // A newly uncovered texel has no matching previous material sample,
     // even if the old background happened to pass the depth test.
     if (SceneMotion.w > 0.0 && tintClip.w >= 0.0 && floatBitsToUint(Params.MaterialTimes.x) != floatBitsToUint(Params.MaterialTimes.y) &&
@@ -196,6 +221,9 @@ layout(location=1) flat out uint Row;
 #endif
 void main() {
     uint i = uint(gl_InstanceIndex) * 4u;
+#ifdef MAHO_PASS_INSTANCE
+    mahoPassInstance = LoadInstanceWord(VFObjects,VisibleRows[i]);
+#endif
     FVertexFactoryOutput vertex = GetVertexFactoryOutput(uint(gl_VertexIndex), VisibleRows[i]);
     UV = vertex.UV0;
     uint draw = VisibleRows[i + 3u];
@@ -210,6 +238,9 @@ layout(location=0) in vec2 UV;
 layout(location=1) flat in uint Row;
 void main() {
     loadMaterialInputs(Row);
+#ifdef MAHO_PASS_INSTANCE
+    mahoInstanceWord = mahoPassInstance;
+#endif
     mahoPixelInputs(UV);
     vec4 transform = PARAM_FOR_UVScaleOffset(Row);
     vec4 base = SurfaceBase(Row, materialUV(UV,transform), dFdx(UV)*transform.xy, dFdy(UV)*transform.xy);
@@ -240,10 +271,16 @@ public:
         const IMaterialVertexFactory& VF) const noexcept override
     {
         const auto& Allowed = PositionOnly ? DepthFactories<false> : (MaskDepth || Displaced) ? DepthFactories<true> : Factories;
+        const auto Accepts = [&](const IMaterialVertexFactory* F)
+        {
+            if constexpr (Displaced)
+                if (F == DepthFactories<true>[1] && Asset.HasUsageTag(SkinChannels.GetUsageTag())) F = &SkinChannels;
+            return F->GetName() == VF.GetName();
+        };
         return Asset.Domain == "GPUDriven" && Asset.ShadingModel == PolicyModel.GetName()
             && Asset.BlendMode == EMaterialBlendModeType::Opaque && Asset.HasUsageTag(VF.GetUsageTag())
             && Asset.HasUsageTag(GetName())
-            && std::ranges::any_of(Allowed, [&](const auto* F) { return F->GetName() == VF.GetName(); });
+            && std::ranges::any_of(Allowed, Accepts);
     }
 
     std::vector<EShaderStageType> GetRequiredStages(const FMaterialAsset&,
@@ -309,6 +346,7 @@ public:
                 if constexpr (!Displaced)
                 {
                     Out += "\n#define MAHO_DIRECTION out\n";
+                    Out += InstanceInterpolant;
                     Out += VertexChannels::Interpolants;
                     Out += VertexChannels::Vertex;
                 }
@@ -321,6 +359,7 @@ public:
         if constexpr (PositionOnly || Displaced) return false;
         if (Stage != EShaderStageType::Fragment) return false;
         Out += "\n#define MAHO_DIRECTION in\n";
+        Out += InstanceInterpolant;
         Out += VertexChannels::Interpolants;
         Out += VertexChannels::Pixel;
         if constexpr (MaskDepth)
@@ -364,6 +403,7 @@ public:
             H.AppendText(VertexChannels::Position);
             H.AppendText(VertexChannels::Pixel);
             H.AppendText(VertexInputs);
+            H.AppendText(InstanceInterpolant);
             H.AppendText(RigidHistory);
             H.AppendText(FixedHistory);
             H.AppendText(TileHistory);
@@ -419,7 +459,9 @@ FMaterialAsset MakeMaster(bool Resolve, const FMaterialSurfaceProgram& Program)
     Asset.BlendMode = EMaterialBlendModeType::Opaque;
     Asset.bTwoSided = true;
     for (std::size_t I = 0; I < 3 * Factories.size(); ++I)
-        Asset.UsageTags.emplace_back(FactoryAt(I)->GetUsageTag());
+        // The position-only permutation is shared by every material.
+        if (!Inputs.InstanceWord || I % Factories.size() == 0 || I / Factories.size() == 1)
+            Asset.UsageTags.emplace_back(FactoryAt(I)->GetUsageTag());
     if (Resolve) Asset.UsageTags.emplace_back(VisibilityFactory().GetUsageTag());
     Asset.Params = {
         {.Name="Metallic", .Type=EMaterialParamType::Float, .UiGroup={}},
@@ -439,7 +481,18 @@ FMaterialAsset MakeMaster(bool Resolve, const FMaterialSurfaceProgram& Program)
     };
     FMaterialVertexUsage VertexUsage;
     VertexUsage.Include(Program);
-    std::string Library = Silhouettes.Glsl(Inputs,VertexUsage.Glsl());
+    std::string Library;
+    if (Inputs.InstanceWord)
+    {
+        Library += FRigidInstanceWord::Shader;
+        Library += R"glsl(
+#define MAHO_INSTANCE_WORD
+uint mahoInstanceWord;
+uint GetInstanceWord() { return mahoInstanceWord; }
+)glsl";
+        if (Program.Silhouette.Inputs().InstanceWord) Library += "#define MAHO_INSTANCE_COVERAGE\n";
+    }
+    Library += Silhouettes.Glsl(Inputs,VertexUsage.Glsl());
     Library += "\nvoid loadMaterialInputs(uint row) {\n";
     for (std::uint32_t I=0; I<Inputs.Values; ++I)
     {
@@ -670,6 +723,7 @@ bool FPrograms::Register(std::span<const FSurface> Surfaces, std::string& Error,
         const auto Id=It->second;
         RowPrograms.push_back(Id);
         auto& P=Compiled[Id];
+        P.InstanceWord = Inputs.InstanceWord;
         P.Opaque |= S.Blend==ESurfaceBlend::Opaque;
         P.Masked |= S.Blend==ESurfaceBlend::Masked;
         P.Blended |= S.Blend==ESurfaceBlend::Translucent;
@@ -724,6 +778,29 @@ bool FPrograms::Register(std::span<const FSurface> Surfaces, std::string& Error,
         auto& P=Compiled[Id];
         const auto& Program=*Sources[Id];
         auto Asset=MakeMaster(Resolve && P.Opaque,Program);
+        if (P.Displaced && !P.InstanceWord)
+        {
+            // Opaque depth only evaluates WPO. UV0 used by the colour or
+            // coverage program does not imply a vertex input for this pass.
+            FMaterialVertexUsage Position;
+            const auto& Code = Program.Silhouette.WorldPositionOffset;
+            Position.Include(Code,FMaterialVertexUsage::EStage::Position);
+            bool ReadsUV = Position.Channels().BaseUV;
+            for (std::size_t Pos=0; !ReadsUV && Pos<Code.size();)
+                ReadsUV = MaterialExpressionDetail::NextToken(Code,Pos)=="uv0";
+            if (!ReadsUV)
+            {
+                if (!SkinChannelLayout)
+                {
+                    auto Layout = std::make_unique<FMaterialPassBindingLayout>(
+                        DisplacedDepth.GetBindingLayout(Asset,SkinChannels,true));
+                    if (!Layout->IsValid(true) || !Material->RegisterVertexFactory(&SkinChannels)) return false;
+                    SkinChannelLayout=std::move(Layout);
+                }
+                P.SkinChannelsOnly=true;
+                Asset.UsageTags.emplace_back(SkinChannels.GetUsageTag());
+            }
+        }
         if (!AppendMaterialResources(Asset,Program))
         {
             Error="Invalid material graph resource declaration for "+Program.Name;
@@ -886,9 +963,11 @@ EMaterialPermutationState FPrograms::GetState(FMaterialCompileDiagnostic* Diagno
         };
         for (std::size_t I=0; I<Factories.size(); ++I)
         {
-            if (P.Opaque || P.Masked) Check(*Factories[I],Pass);
             if (P.Position) Check(*DepthFactories<false>[I],DepthPass);
-            if (P.Displaced) Check(*DepthFactories<true>[I],DisplacedDepth);
+            if (P.InstanceWord && I != 0) continue;
+            if (P.Opaque || P.Masked) Check(*Factories[I],Pass);
+            if (P.Displaced) Check(I==1 && P.SkinChannelsOnly ? static_cast<const IMaterialVertexFactory&>(SkinChannels)
+                : *DepthFactories<true>[I],DisplacedDepth);
             if (P.Masked) Check(*DepthFactories<true>[I],DepthClip);
             if (P.Blended && RegisteredTranslucent) Check(*Factories[I],*BlendPass->Shader);
         }
@@ -920,7 +999,8 @@ FRHIPipelineHandle FPrograms::Pipeline(std::uint32_t Program, EGeometry Geometry
         : Path == EDepthPath::Masked ? DepthClip.GetName() : DisplacedDepth.GetName();
     if (Depth && Path==EDepthPath::Position) Program=PositionProgram;
     if (Program>=Compiled.size()) return {};
-    return Material->GetGraphicsPipeline(Compiled[Program].Instance, Inputs[Index]->GetName(),
+    const auto Name = Depth && SkinWithoutUV(Program,Geometry,Path) ? SkinChannels.GetName() : Inputs[Index]->GetName();
+    return Material->GetGraphicsPipeline(Compiled[Program].Instance, Name,
         Depth ? DepthName : Translucent ? BlendPass->Shader->GetName() : Pass.GetName(),
         Target, EMaterialPipelinePolicy::Exact);
 }
@@ -960,6 +1040,8 @@ bool FPrograms::Release(const FRenderContext& Context) noexcept
             || !RemovePass(RegisteredDepth,DepthPass) || !RemovePass(RegisteredPass,Pass)) return false;
         if (RegisteredShading && !Material->UnregisterShadingModel(PolicyModel.GetName())) return false;
         RegisteredShading=false;
+        if (SkinChannelLayout && !Material->UnregisterVertexFactory(SkinChannels.GetName())) return false;
+        SkinChannelLayout.reset();
         while (RegisteredFactories)
         {
             if (!Material->UnregisterVertexFactory(FactoryAt(RegisteredFactories-1)->GetName())) return false;
@@ -979,6 +1061,7 @@ void FPrograms::OnDeviceFault() noexcept
     Authored.clear();
     Rows.clear();
     RegisteredFactories = 0;
+    SkinChannelLayout.reset();
     RegisteredShading = RegisteredResolve = RegisteredPulling = false;
     RegisteredPass = RegisteredTranslucent = RegisteredDepth = RegisteredDepthClip = RegisteredDisplaced = false;
     Compiled.clear();

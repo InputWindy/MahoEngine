@@ -635,6 +635,30 @@ std::uint64_t FGraphRecording::GetBufferSize(FRDGBufferHandle Handle) const noex
 	return (Node != nullptr) ? Node->Desc.SizeBytes : 0;
 }
 
+FRDGBufferWrites FGraphRecording::GetBufferWrites(FRDGBufferHandle Handle) const noexcept
+{
+	const auto& State = Active();
+	const auto* Node = State.ResolveBufferNode(Handle);
+	if (!Node || Node->Declaration.PassIndex == UINT32_MAX) return {};
+	// Only queried at producer boundaries. Avoid counters on every pass and
+	// buffer in graphs that do not inspect declarations.
+	FRDGBufferWrites Result{};
+	bool First = true;
+	for (const auto& Pass : State.Passes)
+	{
+		for (const auto& Access : Pass.BufferAccesses)
+		{
+			if (Access.ResourceIndex != Handle.Index) continue;
+			if (First) Result.WriteFirst = Access.bIsWrite && !Access.bReadFirst;
+			Result.PassCount += Access.bIsWrite;
+			First = false;
+			break;
+		}
+		if (Pass.DeclaredIndex == Node->Declaration.PassIndex) break;
+	}
+	return Result;
+}
+
 // ── Transient declarations (physical allocation deferred to Phase 2 compile) ──────────────
 
 bool SameTextureDesc(const FRHITextureDesc& Lhs, const FRHITextureDesc& Rhs) noexcept

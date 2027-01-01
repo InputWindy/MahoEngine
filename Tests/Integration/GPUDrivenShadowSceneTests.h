@@ -52,7 +52,8 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
     EXPECT(CreateVirtualCasters(RHI, {*All, Rows, ~std::uint32_t(Landscape)}, Error) && Error.empty());
 
     const auto Check = [&](const FShadowScene& SourceData, unsigned Fine, unsigned CoarseCount,
-                           unsigned Total, unsigned Clusters, unsigned Repeat, bool ReadsTime = false)
+                           unsigned Total, unsigned Clusters, unsigned Repeat, bool ReadsTime = false,
+                           const FMaterialSilhouettes* ExpectedPrograms = nullptr)
     {
         const auto Start = FClock::now();
         const auto C = CreateCascadeCasters(RHI, SourceData, Error);
@@ -64,7 +65,7 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
         std::array Projection{FVertexObjectData::Identity, FVertexObjectData::Identity};
         Projection[0][0] = Projection[0][5] = 32;
         Projection[1][0] = Projection[1][5] = .001f;
-        const auto Programs = CollectSilhouettes(SourceData.Surfaces);
+        const auto Programs = ExpectedPrograms ? *ExpectedPrograms : CollectSilhouettes(SourceData.Surfaces);
         const bool Programmed = !Programs.Programs.empty();
         const Sh::FSilhouetteLayout SilhouetteLayout{Programs};
         std::size_t RangeCount = 0;
@@ -424,6 +425,31 @@ void CheckShadowScenePackets(FRenderer& Renderer, IRHI& Device)
     Rows[2].Blend = ESurfaceBlend::Translucent;
     Check({*All, Rows, Instances}, 18, 12, 30, 5, 1);
     Rows[2].Blend = ESurfaceBlend::Opaque;
+    // Standalone shadows cannot evaluate instance coverage. A different
+    // programmable caster must still import a usable table in both paths.
+    {
+        auto Mixed = Rows;
+        for (auto& Row : Mixed) Row.Program.Silhouette = {"offset.y = uv0.x * .01;", {}, .01f};
+        const auto Expected = CollectSilhouettes(Mixed);
+        auto& Word = Mixed[2]; // Override is used by Dynamic and Instances, not Static.
+        Word.Blend = ESurfaceBlend::Masked;
+        Word.Program.Silhouette = {{}, "alpha *= float(GetInstanceWord() & 1u);", 0.f};
+        EXPECT(Word.Program.Silhouette.IsValid() && CollectSilhouettes(Mixed).Inputs().InstanceWord);
+        Reject({*All, Mixed, Instances});
+        EXPECT(Error.find("GetInstanceWord") != std::string::npos);
+        Check({*All, Mixed, Static}, 12, 6, 18, 3, 1, false, &Expected);
+        auto NonCaster = *All;
+        for (auto& Candidate : NonCaster.Candidates)
+            if (Candidate.VisibilityMask & Dynamic)
+                Candidate.Intent.Set(Gameplay::ERenderParticipation::CastShadow, false);
+        Check({NonCaster, Mixed, Static | Dynamic}, 12, 6, 18, 3, 1, false, &Expected);
+        Word.Blend = ESurfaceBlend::Translucent;
+        Check({*All, Mixed, Instances}, 18, 12, 30, 5, 1, false, &Expected);
+        Word.Blend = ESurfaceBlend::Opaque;
+        Word.Program.Silhouette = Mixed[0].Program.Silhouette;
+        Word.Program.Body = "surf.BaseColor = unpackUnorm4x8(GetInstanceWord()).rgb;";
+        Check({*All, Mixed, Instances}, 24, 12, 36, 6, 1);
+    }
     const auto Grid = BuildScene(EScene::Grid);
     Check({*Grid, Rows, Instances}, GridSize*12, GridSize*6, GridSize*18, GridSize*3, 64);
     // One bounded WPO across every supported caster factory and across
