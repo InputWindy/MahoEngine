@@ -141,3 +141,4 @@ ctest --test-dir Build/pruned -C Development -R '^(Build[.]ProviderSelection|E2E
 | [Graphics 验收](Docs/GraphicsAcceptance.md) | 图形冻结基线、VertexFactory GPU 回读和测试方法 |
 | [Gameplay 验收](Docs/GameplayAcceptance.md) | ECS、框架和全部领域的冻结基线、网格迁移与压测 |
 | [Tools/InspectMCP/README.md](Tools/InspectMCP/README.md) | Agent-First 运行时观测与 MCP 桥接指南 |
+| [QQ × Codex](Tools/QQCodex/README.md) | Windows 开发机独立工具，检测并启动 Codex、配置 QQ 机器人、转发会话回复与附件 |

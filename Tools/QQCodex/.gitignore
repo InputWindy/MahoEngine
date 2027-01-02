@@ -1,0 +1,13 @@
+/runtime/
+/vendor/
+/node_modules/
+/dist/
+/.prepare-*/
+/.qq-test-*/
+*.zip
+*.zip.sha256
+*.bin
+*.owner
+*.sessions.json
+/media/
+.env*
